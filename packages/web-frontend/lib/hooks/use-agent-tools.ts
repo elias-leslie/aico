@@ -29,6 +29,8 @@ export interface AgentTool {
   enabled: boolean
   aliases: string[]
   context_hook: string | null
+  /** Tether can pass a prompt when this tool starts. */
+  accepts_first_message?: boolean
   /** The tool draws its own status line (context fill, usage) under the session. */
   status_line: boolean
   created_at: string | null

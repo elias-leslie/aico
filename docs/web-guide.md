@@ -16,6 +16,8 @@ The web app targets **Linux with systemd** and needs **Tether**, the session dae
 
 Projects come from Tether: by default its local list (`~/.config/tether/projects.json`).
 
+From **New session**, choose **New project** beside the project search. Enter the name, review the folder, and select **Create project and start**. Aico creates and registers the local Git repo with a README, roadmap, and project identity. The agent checks the new project before acting on the first message. If the launch is refused, the project is ready to select and start again. Project creation is available on the machine serving Aico when its projects folder exists. That folder is the parent of Aico’s registered checkout, or the one set by `AICO_PROJECTS_ROOT`.
+
 See the [Changelog](../CHANGELOG.md) for shipped changes.
 
 ## Features

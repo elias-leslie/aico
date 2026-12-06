@@ -4,6 +4,7 @@
 import { existsSync } from 'node:fs'
 import { isAbsolute, normalize, sep } from 'node:path'
 import { INTENTS, type Intent } from '@aico/status'
+import { transaction } from '@aico/store'
 import { type Database, openTasksDb, tasksDbPathFromEnv } from './db'
 
 export interface Project {
@@ -231,24 +232,26 @@ export class Registry {
           ? `project ${input.id} is already registered`
           : `project ${input.id} was retired; it keeps its history`,
       )
-    const now = this.now()
-    this.db
-      .prepare(
-        'INSERT INTO projects (id, name, root_path, category, created_at) VALUES (?, ?, ?, ?, ?)',
-      )
-      .run(
-        input.id,
-        input.name?.trim() || input.id,
-        normalize(input.root),
-        input.category ?? null,
-        now,
-      )
-    this.db
-      .prepare(
-        "INSERT INTO project_events (project_id, action, recorded_at) VALUES (?, 'registered', ?)",
-      )
-      .run(input.id, now)
-    return this.get(input.id) as Project
+    return transaction(this.db, () => {
+      const now = this.now()
+      this.db
+        .prepare(
+          'INSERT INTO projects (id, name, root_path, category, created_at) VALUES (?, ?, ?, ?, ?)',
+        )
+        .run(
+          input.id,
+          input.name?.trim() || input.id,
+          normalize(input.root),
+          input.category ?? null,
+          now,
+        )
+      this.db
+        .prepare(
+          "INSERT INTO project_events (project_id, action, recorded_at) VALUES (?, 'registered', ?)",
+        )
+        .run(input.id, now)
+      return this.get(input.id) as Project
+    })
   }
 
   /** Retire a project: it leaves lists and cwd matching; its tasks and history stay. */

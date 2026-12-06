@@ -1,8 +1,9 @@
 'use client'
 
+import { MAX_PROJECT_NAME, projectIdForName } from '@aico/shared/project-name'
 import * as Dialog from '@radix-ui/react-dialog'
 import { clsx } from 'clsx'
-import { Search } from 'lucide-react'
+import { Plus, Search } from 'lucide-react'
 import { type ReactNode, useMemo, useState } from 'react'
 import {
   pickerGlance,
@@ -22,6 +23,11 @@ import {
   type ProjectSetting,
   useProjectSettings,
 } from '@/lib/hooks/use-project-settings'
+import {
+  type NewProject,
+  newProjectFirstMessage,
+  useProjectSetup,
+} from '@/lib/hooks/use-project-setup'
 import { useStatus } from '@/lib/hooks/use-status'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { sessionHostLabel } from '@/lib/machines'
@@ -61,6 +67,10 @@ function matchesProject(project: ProjectSetting, query: string): boolean {
     project.name.toLowerCase().includes(query) ||
     (project.root_path ?? '').toLowerCase().includes(query)
   )
+}
+
+function focusProjectName(input: HTMLInputElement | null) {
+  input?.focus()
 }
 
 /**
@@ -135,6 +145,8 @@ export function NewSessionDialog({
   )
   const [starting, setStarting] = useState(false)
   const [startError, setStartError] = useState<string | null>(null)
+  const [newProjectName, setNewProjectName] = useState<string | null>(null)
+  const [newProject, setNewProject] = useState<NewProject | null>(null)
   const {
     hosts,
     isLoading: hostsLoading,
@@ -166,6 +178,9 @@ export function NewSessionDialog({
   const host = hosts.some((h) => h.name === pickedHost)
     ? (pickedHost ?? undefined)
     : undefined
+  const setup = useProjectSetup(isOpen && !host)
+  const creating = newProjectName !== null
+  const newProjectId = projectIdForName(newProjectName ?? '')
   // A session on another host starts in one of that host's projects.
   const remote = useHostProjects(host)
   // A host that is off can't list them; starting there turns it on, and its
@@ -174,8 +189,20 @@ export function NewSessionDialog({
     !!host &&
     remote.isError &&
     hosts.find((h) => h.name === host)?.state !== 'connected'
-  const { projects, isLoading, isError, refetch } =
-    host && !away ? remote : local
+  const list = host && !away ? remote : local
+  const { isLoading, isError, refetch } = list
+  const preparedProject = host ? null : newProject
+  const projects = useMemo(() => {
+    if (
+      !preparedProject ||
+      list.projects.some((p) => p.id === preparedProject.id)
+    )
+      return list.projects
+    return [
+      { ...preparedProject, enabled: true, mode: SHELL_MODE, display_order: 0 },
+      ...list.projects,
+    ]
+  }, [list.projects, preparedProject])
 
   const normalizedQuery = query.trim().toLowerCase()
   const visibleProjects = useMemo(
@@ -194,6 +221,10 @@ export function NewSessionDialog({
     projects.find((p) => p.enabled !== false)?.id ??
     null
   const project = visibleProjects.find((p) => p.id === projectId)
+  const checkProject =
+    project?.id === preparedProject?.id ? preparedProject : null
+  const verifying = creating || !!checkProject
+  const canVerify = tool?.accepts_first_message === true
 
   const close = () => {
     setQuery('')
@@ -203,45 +234,69 @@ export function NewSessionDialog({
     setPickedHost(null)
     setName('')
     setFirstMessage('')
+    setNewProjectName(null)
+    setNewProject(null)
     setStartError(null)
     setStarting(false)
     onClose()
   }
   const start = async () => {
-    if (!project || starting) return
-    const mode = tool ? tool.slug : SHELL_MODE
-    const named = name.trim()
-    const message = tool ? firstMessage.trim() : ''
-    const extra: [string?, string?, string?] = message
-      ? [host, named || undefined, message]
-      : named
-        ? [host, named]
-        : host
-          ? [host]
-          : []
-    const started = onStart(project.id, project.root_path, mode, ...extra)
-    const remember = () => {
-      setLastProjectId(project.id)
-      if (tool) setLastToolSlug(tool.slug)
-    }
-    if (!(started instanceof Promise)) {
-      remember()
-      close()
+    if (
+      starting ||
+      (creating ? !newProjectId || !setup.root || !!host : !project)
+    )
       return
-    }
+    if (verifying && !canVerify) return
     setStarting(true)
     setStartError(null)
+    let freshlyCreated = false
     try {
-      await started
-      remember()
+      const prepared = creating
+        ? await setup.create(newProjectName.trim())
+        : null
+      if (prepared) {
+        freshlyCreated = true
+        setNewProject(prepared)
+        setPickedProjectId(prepared.id)
+        setQuery('')
+        setNewProjectName(null)
+      }
+      const target = prepared ?? project
+      if (!target) return
+      const named = name.trim()
+      const check = prepared ?? checkProject
+      const message = check
+        ? newProjectFirstMessage(check, firstMessage.trim())
+        : tool
+          ? firstMessage.trim()
+          : ''
+      const extra: [string?, string?, string?] = message
+        ? [host, named || undefined, message]
+        : named
+          ? [host, named]
+          : host
+            ? [host]
+            : []
+      const started = onStart(
+        target.id,
+        target.root_path,
+        tool?.slug ?? SHELL_MODE,
+        ...extra,
+      )
+      if (started instanceof Promise) await started
+      setLastProjectId(target.id)
+      if (tool) setLastToolSlug(tool.slug)
       close()
     } catch (error) {
-      setStarting(false)
-      setStartError(
+      const detail =
         error instanceof Error && error.message
           ? error.message
-          : 'Couldn’t start the session.',
-      )
+          : creating && !freshlyCreated
+            ? 'Couldn’t create the project.'
+            : 'Couldn’t start the session.'
+      setStartError(freshlyCreated ? `Project created. ${detail}` : detail)
+    } finally {
+      setStarting(false)
     }
   }
 
@@ -260,7 +315,7 @@ export function NewSessionDialog({
     <Dialog.Root
       open={isOpen}
       onOpenChange={(open) => {
-        if (!open) close()
+        if (!open && !(starting && verifying)) close()
       }}
     >
       <Dialog.Portal>
@@ -342,6 +397,7 @@ export function NewSessionDialog({
                         <button
                           key={h.name ?? ''}
                           type="button"
+                          disabled={(creating && !!h.name) || starting}
                           aria-pressed={(h.name ?? undefined) === host}
                           onClick={() => setPickedHost(h.name)}
                           className="lantern-tool"
@@ -372,25 +428,89 @@ export function NewSessionDialog({
 
             <div className="projects overscroll-contain pb-2">
               <SectionTitle>Project</SectionTitle>
-              <div className="px-[18px]">
-                <label className="lantern-field">
-                  <Search className="h-4 w-4 flex-shrink-0" strokeWidth={1.7} />
-                  <input
-                    type="search"
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    placeholder="Find a project"
-                    aria-label="Find a project"
-                    className="text-sm"
-                  />
-                </label>
-              </div>
+              {creating ? (
+                <div className="space-y-2 px-[18px]">
+                  <div className="flex items-center gap-2">
+                    <label className="lantern-field min-w-0 flex-1">
+                      <input
+                        type="text"
+                        placeholder="Project name"
+                        aria-label="Project name"
+                        value={newProjectName}
+                        maxLength={MAX_PROJECT_NAME}
+                        disabled={starting}
+                        onChange={(event) =>
+                          setNewProjectName(event.target.value)
+                        }
+                        ref={focusProjectName}
+                        className="text-sm"
+                      />
+                    </label>
+                    <button
+                      className="lantern-btn"
+                      type="button"
+                      disabled={starting}
+                      onClick={() => {
+                        setNewProjectName(null)
+                        setStartError(null)
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {setup.root && newProjectId && (
+                    <p
+                      className="break-all font-mono text-xs"
+                      style={{ color: 'var(--mist)' }}
+                    >
+                      {setup.root === '/' ? '' : setup.root}/{newProjectId}
+                    </p>
+                  )}
+                  {newProjectName.trim() && !newProjectId && (
+                    <p className="text-xs" style={{ color: 'var(--mist)' }}>
+                      Include a letter A–Z or a digit in the project name.
+                    </p>
+                  )}
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 px-[18px]">
+                  <label className="lantern-field min-w-0 flex-1">
+                    <Search
+                      className="h-4 w-4 flex-shrink-0"
+                      strokeWidth={1.7}
+                    />
+                    <input
+                      type="search"
+                      value={query}
+                      onChange={(event) => setQuery(event.target.value)}
+                      placeholder="Find a project"
+                      aria-label="Find a project"
+                      className="text-sm"
+                    />
+                  </label>
+                  {!host && setup.root && (
+                    <button
+                      type="button"
+                      className="lantern-btn shrink-0"
+                      disabled={starting}
+                      onClick={() => {
+                        setNewProjectName('')
+                        setKind('agent')
+                        setStartError(null)
+                      }}
+                    >
+                      <Plus size={15} aria-hidden="true" />
+                      New project
+                    </button>
+                  )}
+                </div>
+              )}
               {away && (
                 <Note>{`${sessionHostLabel(host)} is off or out of reach. Starting a session there turns it on first.`}</Note>
               )}
-              {isLoading ? (
+              {creating ? null : isLoading && !preparedProject ? (
                 <Note>Loading projects…</Note>
-              ) : isError ? (
+              ) : isError && !preparedProject ? (
                 <Note>
                   {host
                     ? `${remote.error?.message || `Couldn’t load projects on ${sessionHostLabel(host)}`}.`
@@ -424,6 +544,7 @@ export function NewSessionDialog({
                       type="button"
                       role="radio"
                       aria-checked={p.id === projectId}
+                      disabled={starting && verifying}
                       onClick={() => setPickedProjectId(p.id)}
                       className="lantern-choice"
                     >
@@ -439,6 +560,9 @@ export function NewSessionDialog({
                     </button>
                   ))}
                 </div>
+              )}
+              {verifying && !canVerify && (
+                <Note>Choose an agent that can verify the project.</Note>
               )}
             </div>
           </div>
@@ -493,7 +617,13 @@ export function NewSessionDialog({
                       void start()
                     }
                   }}
-                  placeholder={project ? `Defaults to “${project.name}”` : ''}
+                  placeholder={
+                    creating
+                      ? 'Defaults to the project name'
+                      : project
+                        ? `Defaults to “${project.name}”`
+                        : ''
+                  }
                   aria-label="Name (optional)"
                   autoComplete="off"
                   className="text-sm"
@@ -504,13 +634,21 @@ export function NewSessionDialog({
             <button
               type="button"
               onClick={() => void start()}
-              disabled={!project || starting}
+              disabled={
+                starting ||
+                (creating ? !newProjectId || !setup.root : !project) ||
+                (verifying && !canVerify)
+              }
               className="lantern-btn primary h-11! w-full text-sm!"
             >
               {starting
-                ? (startingLabel(hosts.find((h) => h.name === host)) ??
-                  'Starting…')
-                : startText}
+                ? creating
+                  ? 'Creating project…'
+                  : (startingLabel(hosts.find((h) => h.name === host)) ??
+                    'Starting…')
+                : creating
+                  ? 'Create project and start'
+                  : startText}
             </button>
           </div>
         </Dialog.Content>

@@ -55,7 +55,13 @@ export interface WebConfig {
    * (`AICO_PROJECTS_BUSY_SECONDS`), how long a project's last commit time is reused
    * (`AICO_PROJECTS_ACTIVITY_SECONDS`) and the Proxmox call's timeout (`AICO_PROJECTS_PVE_TIMEOUT_SECONDS`).
    */
-  projects: { pollMs: number; busyMs: number; activityMs: number; pveTimeoutMs: number }
+  projects: {
+    pollMs: number
+    busyMs: number
+    activityMs: number
+    pveTimeoutMs: number
+    root: string | null
+  }
   /** Owner notices (notify.ts): the phone push files, the outbox pace, the OmniNull hub's door. */
   serviceApps: { listen: { host: string; port: number } | null }
   notify: NotifyConfig
@@ -464,6 +470,7 @@ export function loadConfig(
       settleMs: positiveInt(env.AICO_STATUS_SETTLE_SECONDS, DEFAULT_STATUS_SETTLE_SECONDS) * 1000,
     },
     projects: {
+      root: env.AICO_PROJECTS_ROOT?.trim() ? expandHome(env.AICO_PROJECTS_ROOT.trim(), home) : null,
       pollMs: positiveInt(env.AICO_PROJECTS_POLL_SECONDS, DEFAULT_PROJECTS_POLL_SECONDS) * 1000,
       busyMs: positiveInt(env.AICO_PROJECTS_BUSY_SECONDS, DEFAULT_PROJECTS_BUSY_SECONDS) * 1000,
       activityMs:

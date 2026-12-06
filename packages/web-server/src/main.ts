@@ -48,6 +48,7 @@ import { PortfolioAiOwner } from './owners/portfolio-ai'
 import type { OwnerAdapter } from './owners/types'
 import { VehiclesOwner } from './owners/vehicles'
 import { Places } from './places'
+import { registerProjectSetupRoutes } from './project-setup'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerRoutineRoutes } from './routines'
 import { createWebServer } from './server'
@@ -272,6 +273,7 @@ function serve(): void {
     ? pveRequest(process.env, { timeoutMs: config.projects.pveTimeoutMs })
     : null
   const registry = new Registry(openTasksDb(tasksDbPathFromEnv(process.env)))
+  registerProjectSetupRoutes(api, registry, tether, config.projects.root)
   const places = new Places({
     declared: () => registry.list().flatMap((project) => project.runtime),
     guests: proxmox

@@ -26,6 +26,7 @@ const tools = [
     color: null,
     description: null,
     aliases: ['claude'],
+    accepts_first_message: true,
   },
   { slug: 'codex', name: 'Codex', color: null, description: null, aliases: [] },
   { slug: 'pi', name: 'Pi', color: null, description: null, aliases: [] },
@@ -35,6 +36,14 @@ vi.mock('@/lib/hooks/use-project-settings', () => ({
   useProjectSettings: () => projectState,
 }))
 const statusState = vi.hoisted(() => ({ machine: 'davion-sidarli' }))
+const projectSetup = vi.hoisted(() => ({
+  root: '/srv/workspaces/projects',
+  create: vi.fn(),
+}))
+vi.mock('@/lib/hooks/use-project-setup', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/hooks/use-project-setup')>()),
+  useProjectSetup: () => projectSetup,
+}))
 const hostState = vi.hoisted(() => ({
   hosts: [] as Array<{ name: string; state: string; wake?: unknown }>,
   isLoading: false,
@@ -103,6 +112,7 @@ function renderDialog(defaultProjectId?: string, onStart = vi.fn<Start>()) {
 describe('NewSessionDialog', () => {
   beforeEach(() => {
     localStorage.clear()
+    projectSetup.create.mockReset()
     projectState.projects = [
       { id: 'aico', name: 'Aico', root_path: '/srv/aico' },
       { id: 'neri', name: 'Neri', root_path: '/srv/neri' },
@@ -116,6 +126,88 @@ describe('NewSessionDialog', () => {
       lab: [{ id: 'neri', name: 'Neri', root_path: '/home/u/neri' }],
     }
     hostProjects.failures = {}
+  })
+
+  it('creates a repo before starting the agent and delivers the check and the first message', async () => {
+    const created = {
+      id: 'my-project',
+      name: 'My Project',
+      root_path: '/srv/workspaces/projects/my-project',
+    }
+    projectSetup.create.mockResolvedValue(created)
+    const { onStart, onClose } = renderDialog('aico')
+    fireEvent.click(screen.getByRole('button', { name: 'New project' }))
+    const projectName = screen.getByRole('textbox', { name: 'Project name' })
+    expect(projectName).toHaveFocus()
+    fireEvent.change(projectName, { target: { value: created.name } })
+    expect(screen.getByText(created.root_path)).toBeVisible()
+    fireEvent.change(screen.getByLabelText('First message'), {
+      target: { value: 'Build a sample.' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Create project and start' }),
+    )
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+    expect(projectSetup.create).toHaveBeenCalledWith(created.name)
+    expect(projectSetup.create).toHaveBeenCalledBefore(onStart)
+    expect(onStart).toHaveBeenCalledWith(
+      created.id,
+      created.root_path,
+      'claude-code',
+      undefined,
+      undefined,
+      expect.stringMatching(/Project setup verified[\s\S]+Build a sample\.$/),
+    )
+  })
+
+  it('keeps a created project selected and verifies it on a launch retry', async () => {
+    projectSetup.create.mockResolvedValue({
+      id: 'my-project',
+      name: 'My Project',
+      root_path: '/srv/workspaces/projects/my-project',
+    })
+    const launch = vi
+      .fn<Start>()
+      .mockRejectedValueOnce(new Error('The agent is busy.'))
+    const { onClose } = renderDialog('aico', launch)
+    fireEvent.click(screen.getByRole('button', { name: 'New project' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), {
+      target: { value: 'My Project' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Create project and start' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Project created. The agent is busy.',
+    )
+    expect(screen.getByRole('radio', { name: /My Project/ })).toBeChecked()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in My Project' }),
+    )
+    expect(onClose).toHaveBeenCalledOnce()
+    expect(projectSetup.create).toHaveBeenCalledOnce()
+    expect(launch.mock.calls[1]?.[5]).toContain('Project setup verified')
+  })
+
+  it('keeps the draft visible if project creation is refused', async () => {
+    projectSetup.create.mockRejectedValue(
+      new Error('The folder already exists.'),
+    )
+    const { onStart } = renderDialog('aico')
+    fireEvent.click(screen.getByRole('button', { name: 'New project' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project name' }), {
+      target: { value: 'My Project' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Create project and start' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'The folder already exists.',
+    )
+    expect(screen.getByRole('textbox', { name: 'Project name' })).toHaveValue(
+      'My Project',
+    )
+    expect(onStart).not.toHaveBeenCalled()
   })
 
   it('says what each subscription has left beside its agent, and nothing when not known', () => {
