@@ -278,6 +278,22 @@ describe('snapshot', () => {
     expect(next.sessions.map((s) => s.id)).toEqual(['bbbbbbbb'])
   })
 
+  it('keeps shutdown evidence only while a session is still awaiting restore', () => {
+    const stopped: ContinuitySnapshot = {
+      ...previous,
+      sessions: previous.sessions.map((session) => ({ ...session, shutdownAt: 2 })),
+    }
+    const next = mergeSnapshot(
+      stopped,
+      [{ id: 'aaaaaaaa', tool: 'claude-code', resumeId: CLAUDE }],
+      (id) => id === 'bbbbbbbb',
+      'new-boot',
+      5,
+    )
+    expect(next.sessions.find((session) => session.id === 'aaaaaaaa')?.shutdownAt).toBeUndefined()
+    expect(next.sessions.find((session) => session.id === 'bbbbbbbb')?.shutdownAt).toBe(2)
+  })
+
   it('restores only sessions whose workload is gone', () => {
     const status: Record<string, string> = { aaaaaaaa: 'pending', bbbbbbbb: 'running' }
     expect(restoreCandidates(previous, (id) => status[id] ?? null).map((s) => s.id)).toEqual([

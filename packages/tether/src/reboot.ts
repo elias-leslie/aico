@@ -90,6 +90,8 @@ export interface ContinuityOptions {
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   log?: (message: string) => void
+  /** Same shutdown probe as crash recovery; unavailable evidence is not a normal stop. */
+  hostStopping?: () => Promise<boolean>
 }
 
 interface Observed {
@@ -120,6 +122,8 @@ export class Continuity {
   private readonly log: (message: string) => void
   private readonly desktopReady: () => boolean
   private readonly headless: boolean
+  private readonly hostStopping: () => Promise<boolean>
+  private readonly normalStops = new Set<string>()
   /** Sessions still waiting to be restored; the observer keeps them listed. */
   private readonly awaitingRestore = new Set<string>()
   /** Terminal launch failures retain their saved conversation until repaired or ended. */
@@ -155,6 +159,8 @@ export class Continuity {
     this.log = options.log ?? ((message) => console.log(`[tether:continuity] ${message}`))
     this.desktopReady = options.desktopReady ?? (() => true)
     this.headless = options.headless ?? false
+    this.hostStopping =
+      options.hostStopping ?? (() => this.recovery?.hostStopping() ?? Promise.resolve(false))
   }
 
   /** Restore what the last boot left running, then keep the snapshot fresh. */
@@ -179,6 +185,26 @@ export class Continuity {
     this.stopped = true
     if (this.timer) clearInterval(this.timer)
     this.timer = null
+  }
+
+  /** Freeze the last usable snapshot before shutdown tears down its panes. */
+  async shutdown(): Promise<void> {
+    this.stop()
+    await this.observing?.catch(() => {})
+    if (await this.hostStopping().catch(() => false)) this.recordNormalStop()
+  }
+
+  private recordNormalStop(): void {
+    const snapshot = readJsonFile<ContinuitySnapshot>(this.snapshotPath)
+    if (!snapshot || snapshot.bootId !== currentBootId()) return
+    writeJsonFile(this.snapshotPath, {
+      ...snapshot,
+      sessions: snapshot.sessions.map((session) =>
+        this.recovery?.hasActiveCrash(session.id)
+          ? session
+          : { ...session, shutdownAt: this.now() },
+      ),
+    })
   }
 
   setRecovery(recovery: Recovery | null): void {
@@ -206,6 +232,11 @@ export class Continuity {
   }
 
   private async observeOnce(): Promise<Observed[]> {
+    if (this.stopped) return []
+    if (await this.hostStopping().catch(() => false)) {
+      this.recordNormalStop()
+      return []
+    }
     const observed: Observed[] = []
     for (const row of listWidgets()) {
       if (this.awaitingRestore.has(row.id)) continue
@@ -240,17 +271,25 @@ export class Continuity {
       }
       observed.push({ row, resumeId, idle, blocked })
     }
-    const snapshot = mergeSnapshot(
-      readJsonFile<ContinuitySnapshot>(this.snapshotPath),
-      observed.map(({ row, resumeId }) => ({ id: row.id, tool: row.tool, resumeId })),
-      (id) =>
-        this.awaitingRestore.has(id) ||
-        this.failedRestore.has(id) ||
-        Boolean(this.recovery?.retains(id)),
-      currentBootId(),
-      this.now(),
-    )
-    writeJsonFile(this.snapshotPath, snapshot)
+    // A pass that started before SIGTERM must not erase the shutdown record.
+    if (!this.stopped) {
+      if (await this.hostStopping().catch(() => false)) this.recordNormalStop()
+      else if (!this.stopped) {
+        // No await between reading and writing: a concurrent restore may just
+        // have consumed its marker while this pass was probing shutdown.
+        const snapshot = mergeSnapshot(
+          readJsonFile<ContinuitySnapshot>(this.snapshotPath),
+          observed.map(({ row, resumeId }) => ({ id: row.id, tool: row.tool, resumeId })),
+          (id) =>
+            this.awaitingRestore.has(id) ||
+            this.failedRestore.has(id) ||
+            Boolean(this.recovery?.retains(id)),
+          currentBootId(),
+          this.now(),
+        )
+        writeJsonFile(this.snapshotPath, snapshot)
+      }
+    }
     return observed
   }
 
@@ -321,6 +360,11 @@ export class Continuity {
       )
     }
     this.wentDown = snapshot ? this.howItWentDown(snapshot) : null
+    this.normalStops.clear()
+    for (const session of snapshot?.sessions ?? []) {
+      if (Number.isFinite(session.shutdownAt) && (session.shutdownAt ?? 0) >= session.observedAt)
+        this.normalStops.add(session.id)
+    }
     const previous = readJsonFile<RestoreReport>(this.reportPath)
     for (const failed of previous?.failed ?? []) this.failedRestore.add(failed.id)
     const statuses = new Map<string, string>()
@@ -420,6 +464,7 @@ export class Continuity {
     resume: string | null,
   ): Promise<{ prompt: string; settle: () => void }> {
     const account =
+      !this.normalStops.has(id) &&
       this.wentDown &&
       (await this.recovery
         ?.bootAccount(id, resume, this.wentDown.at, this.wentDown.cause)
@@ -435,6 +480,25 @@ export class Continuity {
       this.recovery?.lostNote(id, base, this.wentDown?.at ?? this.now()).catch(() => null) ??
       Promise.resolve(null)
     )
+  }
+
+  /** Consume normal-stop proof at confirmation, before restoring another session. */
+  private restored(id: string, resumed: boolean): { status: 'restored'; resumed: boolean } {
+    this.normalStops.delete(id)
+    const snapshot = readJsonFile<ContinuitySnapshot>(this.snapshotPath)
+    if (
+      snapshot?.sessions.some((session) => session.id === id && session.shutdownAt !== undefined)
+    ) {
+      writeJsonFile(this.snapshotPath, {
+        ...snapshot,
+        sessions: snapshot.sessions.map((session) => {
+          if (session.id !== id) return session
+          const { shutdownAt: _, ...running } = session
+          return running
+        }),
+      })
+    }
+    return { status: 'restored', resumed }
   }
 
   private async restoreOne(
@@ -486,7 +550,7 @@ export class Continuity {
           ? { status: 'retry', reason }
           : { status: 'failed', reason }
       }
-      if (!isAgent(row.tool)) return { status: 'restored', resumed: false }
+      if (!isAgent(row.tool)) return this.restored(id, false)
       const confirmed = await this.confirmAgent(id, resume)
       if (confirmed.status === 'restored') account?.settle()
       return confirmed
@@ -530,7 +594,7 @@ export class Continuity {
             ? observeAgent(nodeProcFs, this.home, pane.pid)
             : null
       if (agent && (resume === null || agent.resumeId === resume))
-        return { status: 'restored', resumed: resume !== null }
+        return this.restored(id, resume !== null)
       other = agent !== null
       if (this.now() >= deadline)
         return {

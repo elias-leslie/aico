@@ -9,23 +9,29 @@ import {
   reserveRootRequest,
 } from '@aico/session-engine/catalog'
 import {
+  type ContinuitySnapshot,
+  currentBootId,
   RESUME_PROMPT,
   type RestoreReport,
   readJsonFile,
   writeJsonFile,
 } from '@aico/session-engine/continuity'
+import type { AbandonedScope } from '@aico/session-engine/engine'
 import { rootLaunchEnvironment } from '@aico/session-engine/root-launch'
 import { initStore } from '@aico/session-engine/testing'
+import { AgentAdmissionDenied } from '@aico/shared/host-pressure'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LifecycleApiContext } from './lifecycle-api'
 import { Continuity } from './reboot'
-import type { Recovery } from './recovery'
-import { MACHINE_DOWN } from './recovery-facts'
+import { Recovery } from './recovery'
+import { MACHINE_DOWN, SERVER_LOST } from './recovery-facts'
 
 const h = vi.hoisted(() => ({
   status: 'pending',
   exit: 78,
   agent: false,
+  stopping: false,
+  bootId: 'current-boot',
   probe: null as
     | null
     | { kind: 'waiting'; reason: string }
@@ -49,6 +55,7 @@ vi.mock('@aico/session-engine/continuity', async (original) => ({
     h.agent
       ? { pid: 7, resumeId: '3e0161b0-9591-4f68-a80a-656951537274', idle: null, blocked: false }
       : null,
+  currentBootId: () => h.bootId,
 }))
 vi.mock('@aico/session-engine/entry-agent', () => ({
   probeEntryAgent: async () => h.probe ?? { kind: 'unconfigured' },
@@ -70,6 +77,7 @@ function continuity(
     now: () => now,
     sleep,
     log: () => {},
+    hostStopping: async () => h.stopping,
   })
 }
 
@@ -82,6 +90,8 @@ beforeEach(() => {
   h.status = 'pending'
   h.exit = 78
   h.agent = false
+  h.stopping = false
+  h.bootId = 'current-boot'
   h.probe = null
   h.launches = []
   h.ensure.mockReset().mockImplementation(async () => {
@@ -212,6 +222,7 @@ describe('the account a restored session wakes to', () => {
       bootAccount: account,
       lostNote,
       retains: () => false,
+      hasActiveCrash: () => false,
       inspect: async () => {},
     } as unknown as Recovery)
     const prompts: string[] = []
@@ -236,6 +247,235 @@ describe('the account a restored session wakes to', () => {
     expect(prompts).toEqual(['TRUE ACCOUNT'])
     expect(account).toHaveBeenCalledWith(ID, RESUME, 1000, MACHINE_DOWN)
     expect(settle).toHaveBeenCalledOnce()
+  })
+
+  it('a normal shutdown resumes quietly after vacation without a preparation command', async () => {
+    const { account, prompts } = restored()
+    h.status = 'running'
+    await service.observe()
+    h.stopping = true
+    await service.shutdown()
+    now += 30 * 24 * 3600_000
+    h.bootId = 'next-boot'
+    h.stopping = false
+    h.status = 'pending'
+    service = continuity()
+    const resumed = restored()
+    const report = await service.restoreAfterStart()
+    expect(report?.restored).toMatchObject([{ id: ID, resumed: true }])
+    expect(account).not.toHaveBeenCalled()
+    expect(prompts).toEqual([])
+    expect(resumed.account).not.toHaveBeenCalled()
+    expect(resumed.prompts).toEqual([RESUME_PROMPT])
+    expect(RESUME_PROMPT).toMatch(/last turn was complete.*stay idle/i)
+    expect(RESUME_PROMPT).not.toMatch(/crash|restart|commit|relaunch/i)
+  })
+
+  it('a saved normal shutdown never becomes a crash account at startup', async () => {
+    writeJsonFile(join(dir, 'continuity.json'), {
+      v: 1,
+      bootId: 'previous-boot',
+      updatedAt: now,
+      sessions: [{ id: ID, tool: 'pi', resumeId: RESUME, observedAt: now, shutdownAt: now }],
+    })
+    now += 30 * 24 * 3600_000
+    const { account, prompts } = restored()
+    await service.restoreAfterStart()
+    expect(account).not.toHaveBeenCalled()
+    expect(prompts).toEqual([RESUME_PROMPT])
+  })
+
+  it('consumes each successful restore before an immediate subsequent loss', async () => {
+    const other = 'b0070002'
+    insertWidget(other, 'pi')
+    writeJsonFile(join(dir, 'continuity.json'), {
+      v: 1,
+      bootId: 'old',
+      updatedAt: now,
+      sessions: [ID, other].map((id) => ({
+        id,
+        tool: 'pi',
+        resumeId: RESUME,
+        observedAt: now,
+        shutdownAt: now,
+      })),
+    })
+    const { account } = restored()
+    const launch = h.ensure.getMockImplementation()
+    h.ensure.mockImplementation(async (id: string) => {
+      if (id === other) throw new Error('simulate loss before the second restore finishes')
+      return launch?.()
+    })
+    await service.restoreAfterStart()
+    expect(account).not.toHaveBeenCalled()
+    expect(
+      readJsonFile<{ sessions: { id: string; shutdownAt?: number }[] }>(
+        join(dir, 'continuity.json'),
+      )?.sessions.find((s) => s.id === ID)?.shutdownAt,
+    ).toBeUndefined()
+  })
+
+  it('records normal shutdown even while the disappearing pane is being classified', async () => {
+    h.status = 'running'
+    h.agent = true
+    await service.observe()
+    let releaseProbe: (state: string) => void = () => {}
+    const probing = new Promise<string>((resolve) => {
+      releaseProbe = resolve
+    })
+    const recovery = new Recovery(
+      { paths: { stateDir: dir, runtimeDir: join(dir, 'run') } } as LifecycleApiContext,
+      {
+        now: () => now,
+        log: () => {},
+        run: async () => probing,
+        engine: { agentExitMarkers: () => [], removeAgentExitMarker: () => {} },
+      },
+    )
+    const event: AbandonedScope = {
+      widgetId: ID,
+      scopeUnit: `tmux-spawn-${ID}.scope`,
+      scopeInvocationId: null,
+      tmuxServerId: 'test-server',
+      serverUnit: null,
+      serverInvocationId: null,
+      serverDead: false,
+      startup: false,
+      at: now,
+    }
+    const classifying = recovery.onAbandoned(event)
+    expect(recovery.retains(ID)).toBe(true)
+    service.setRecovery(recovery)
+    h.stopping = true
+    await service.shutdown()
+    releaseProbe('stopping')
+    await classifying
+    expect(recovery.retains(ID)).toBe(false)
+    h.status = 'pending'
+    service = continuity()
+    const { account } = restored()
+    await service.restoreAfterStart()
+    expect(account).not.toHaveBeenCalled()
+  })
+
+  it('does not discard the saved session when its pane stops before the daemon', async () => {
+    h.status = 'running'
+    h.agent = true
+    await service.observe()
+    h.status = 'pending'
+    h.stopping = true
+    await service.observe()
+    await service.shutdown()
+    expect(
+      readJsonFile<{ sessions: unknown[] }>(join(dir, 'continuity.json'))?.sessions,
+    ).toHaveLength(1)
+    h.stopping = false
+    service = continuity()
+    const { account } = restored()
+    await service.restoreAfterStart()
+    expect(account).not.toHaveBeenCalled()
+  })
+
+  it('freezes the previous snapshot when shutdown begins during an observation', async () => {
+    h.status = 'running'
+    h.agent = true
+    await service.observe()
+    h.status = 'pending'
+    let probes = 0
+    service = new Continuity({ paths: { stateDir: dir } } as LifecycleApiContext, {
+      headless: true,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+      hostStopping: async () => ++probes > 1,
+    })
+    await service.observe()
+    h.bootId = 'next-boot'
+    service = continuity()
+    const { account } = restored()
+    const report = await service.restoreAfterStart()
+    expect(report?.restored).toMatchObject([{ id: ID, resumed: true }])
+    expect(account).not.toHaveBeenCalled()
+  })
+
+  it('a daemon stop while the host is running does not excuse a lost tmux server', async () => {
+    writeJsonFile(join(dir, 'continuity.json'), {
+      v: 1,
+      bootId: currentBootId(),
+      updatedAt: now,
+      sessions: [{ id: ID, tool: 'pi', resumeId: RESUME, observedAt: now }],
+    })
+    await service.shutdown()
+    service = continuity()
+    const { account } = restored()
+    await service.restoreAfterStart()
+    expect(account).toHaveBeenCalledWith(ID, RESUME, now, SERVER_LOST)
+  })
+
+  it('does not mark an unavailable shutdown probe as an intentional stop', async () => {
+    service = new Continuity({ paths: { stateDir: dir } } as LifecycleApiContext, {
+      headless: true,
+      now: () => now,
+      sleep: async () => {},
+      log: () => {},
+      hostStopping: async () => {
+        throw new Error('bus unavailable')
+      },
+    })
+    await service.shutdown()
+    service = continuity()
+    const { account } = restored()
+    await service.restoreAfterStart()
+    expect(account).toHaveBeenCalledWith(ID, RESUME, now, MACHINE_DOWN)
+  })
+
+  it('does not let a shutdown record older than the session observation hide a failure', async () => {
+    writeJsonFile(join(dir, 'continuity.json'), {
+      v: 1,
+      bootId: 'old',
+      updatedAt: now,
+      sessions: [{ id: ID, tool: 'pi', resumeId: RESUME, observedAt: now, shutdownAt: now - 1 }],
+    })
+    const { account } = restored()
+    await service.restoreAfterStart()
+    expect(account).toHaveBeenCalledWith(ID, RESUME, now, MACHINE_DOWN)
+  })
+
+  it('keeps the normal-stop evidence when restore waits through another daemon restart', async () => {
+    writeJsonFile(join(dir, 'continuity.json'), {
+      v: 1,
+      bootId: 'old',
+      updatedAt: now,
+      sessions: [{ id: ID, tool: 'pi', resumeId: RESUME, observedAt: now, shutdownAt: now }],
+    })
+    h.ensure.mockRejectedValue(new AgentAdmissionDenied('busy'))
+    service = continuity(async (ms) => {
+      now += ms
+      service.stop()
+    })
+    const lost = vi.fn(async () => null as never)
+    const recovery = {
+      lostNote: lost,
+      bootAccount: vi.fn(),
+      retains: () => false,
+      hasActiveCrash: () => false,
+      inspect: async () => {},
+    }
+    service.setRecovery(recovery as unknown as Recovery)
+    const report = await service.restoreAfterStart()
+    expect(report?.pending).toHaveLength(1)
+    // The observer rebases the file to this boot while retaining pending sessions.
+    const snapshot = readJsonFile<ContinuitySnapshot>(join(dir, 'continuity.json'))
+    writeJsonFile(join(dir, 'continuity.json'), {
+      ...snapshot,
+      bootId: currentBootId(),
+      updatedAt: now,
+    })
+    service = continuity()
+    const { account, prompts } = restored()
+    await service.restoreAfterStart()
+    expect(account).not.toHaveBeenCalled()
+    expect(prompts).toEqual([RESUME_PROMPT])
   })
 
   it('a checkpointed reboot still puts back what was sent, and counts it once shown', async () => {

@@ -27,8 +27,8 @@ import {
 } from './proc-fs'
 
 export const RESUME_PROMPT =
-  'Tether resumed this session after a host reboot. Continue where you left off. ' +
-  'Processes, servers and watchers you started before the reboot are gone; restart any you still need.'
+  'Tether restored this session. If your last turn was complete, stay idle and wait for the owner. ' +
+  'Otherwise continue only the unfinished work, checking live state as needed.'
 
 export const CHECKPOINT_PROMPT =
   'A host reboot is pending. Checkpoint now: commit or save work in progress and write down your next step. ' +
@@ -41,6 +41,8 @@ export interface SnapshotSession {
    * that has not started a conversation yet). */
   resumeId: string | null
   observedAt: number
+  /** The host or user manager was stopping normally. Retained while restore is pending. */
+  shutdownAt?: number
 }
 
 export interface ContinuitySnapshot {

@@ -1012,6 +1012,7 @@ export async function startDaemon(
     hosts,
     ready,
     close: async () => {
+      await context.continuity?.shutdown()
       await fleet?.close()
       idleOff?.stop()
       hosts?.close()

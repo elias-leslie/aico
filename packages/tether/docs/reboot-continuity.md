@@ -4,7 +4,7 @@ Every session that was running before a reboot comes back afterwards, and its ag
 
 ## What Tether records
 
-Every 60 seconds Tether writes `<stateDir>/continuity.json` (`~/.local/state/tether/<instance>/`). It lists each running session's ID, its tool, and the agent's native resume ID. The catalog already holds the session's tool, name and project. The snapshot adds only the resume ID, which the catalog cannot know:
+Every 60 seconds Tether writes `<stateDir>/continuity.json` (`~/.local/state/tether/<instance>/`). It lists each running session's ID, its tool, and the agent's native resume ID. The catalog already holds the session's tool, name and project. The snapshot adds the resume ID and normal-stop evidence:
 
 | Tool | Resume ID source | Relaunch |
 | --- | --- | --- |
@@ -15,12 +15,16 @@ Every 60 seconds Tether writes `<stateDir>/continuity.json` (`~/.local/state/tet
 
 If an agent is between conversations, the session keeps the last resume ID Tether saw.
 
+Normal shutdown needs no preparation command. When the system or user manager reports `stopping`, Tether freezes its last usable snapshot and records the normal stop on each session. It does this both during observation and at daemon shutdown, so panes stopping first cannot erase the saved sessions. Existing crash recoveries keep their own cause. A daemon restart while the managers are running does not record a normal host stop.
+
+Normal-stop evidence stays with sessions waiting for admission or another prerequisite, including across daemon restarts and long periods powered off. Confirmation of a successful restore consumes that session's evidence immediately, before other sessions finish restoring. A fresh observation of an already-running session also clears its evidence, so it cannot excuse a later failure.
+
 ## After boot
 
 `tether@default` starts with the user manager (linger). Startup reconciliation then finds that the tmux servers recorded before the reboot are dead. It clears those sessions' allocation, which leaves them `pending`. Each session that was running in the snapshot and is now `pending` gets restored:
 
 1. Tether waits up to 5 minutes for `DISPLAY` or `WAYLAND_DISPLAY` to reach the user manager, so restored panes have the desktop session.
-2. It recreates each session in its project directory and launches the tool. When the session has a resume ID, the launch uses the tool's resume adapter and passes this prompt as an argument: "Tether resumed this session after a host reboot. Continue where you left off. …"
+2. It recreates each session in its project directory and launches the tool. When the session has a resume ID, the launch uses the tool's resume adapter. A normal stop uses a short prompt: if the last turn finished, stay idle; otherwise continue only unfinished work and check live state as needed. It does not gather a crash account or create a recovery checklist. Unexplained loss still uses the crash account. Queued input is preserved in both cases.
 3. Agent admission still applies. Deferred admission, an unavailable reservation, and an entry's exit 75 (temporary prerequisites) stay pending and retry every 30 seconds until the prerequisites return. Pending attempts and their original conversation IDs survive a Tether restart. There is no elapsed-time cutoff for these conditions.
 4. If Aico is connected, Tether asks it to show each restored session.
 

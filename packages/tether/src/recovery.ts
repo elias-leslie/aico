@@ -639,7 +639,11 @@ export class Recovery {
   /** Continuity keeps this session's saved conversation: it is being
    * classified or has a crash record still waiting, recovering or held. */
   retains(id: string): boolean {
-    if (this.classifying.has(id)) return true
+    return this.classifying.has(id) || this.hasActiveCrash(id)
+  }
+
+  /** A proven crash still owns recovery; classification alone is not proof. */
+  hasActiveCrash(id: string): boolean {
     const record = this.records.get(id)
     return Boolean(record && ACTIVE.has(record.state))
   }
@@ -759,7 +763,7 @@ export class Recovery {
 
   /** The host is shutting down or the user is logging out: units stop on
    * purpose and nothing that ends is a crash. */
-  private async hostStopping(): Promise<boolean> {
+  async hostStopping(): Promise<boolean> {
     for (const scope of [[], ['--user']]) {
       const state = await this.run(
         'systemctl',
