@@ -351,9 +351,8 @@ select {
   color: var(--ember);
 }
 
-/* New session picker: what to start stays put above the projects, which
-   scroll on their own. With the phone's keyboard open there's no room for
-   that, so it all scrolls together and the first message stays in view. */
+/* The project list scrolls on its own. While naming a project or in a short
+   window, scroll the choices together so the project field has room. */
 .lantern-new-session {
   display: flex;
   flex: 1;
@@ -368,7 +367,16 @@ select {
   overflow-y: auto;
 }
 
-@media (max-height: 600px) {
+.lantern-new-session[data-creating-project] {
+  overflow-y: auto;
+}
+
+.lantern-new-session[data-creating-project] .projects {
+  flex: none;
+  overflow: visible;
+}
+
+@media (max-height: 720px) {
   .lantern-new-session {
     overflow-y: auto;
   }

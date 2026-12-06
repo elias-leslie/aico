@@ -70,7 +70,8 @@ function matchesProject(project: ProjectSetting, query: string): boolean {
 }
 
 function focusProjectName(input: HTMLInputElement | null) {
-  input?.focus()
+  input?.focus({ preventScroll: true })
+  input?.scrollIntoView?.({ block: 'center' })
 }
 
 /**
@@ -337,7 +338,10 @@ export function NewSessionDialog({
           {isMobile && <SheetHandle />}
           <SheetTitleBar title="New session" />
 
-          <div className="lantern-new-session">
+          <div
+            className="lantern-new-session"
+            data-creating-project={creating || undefined}
+          >
             <div className="flex-none pb-1">
               <SectionTitle>Start</SectionTitle>
               <div className="px-[18px]">
