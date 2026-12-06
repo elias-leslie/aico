@@ -2,6 +2,8 @@
 
 The owner shut the workstation down for vacation. Tether restored an idle conversation with a false crash report and a recovery checklist.
 
-Extend the existing continuity snapshot and shutdown-state probe. Record an intentional host/user-manager stop durably, without requiring the owner to prepare a reboot. Restore the conversation with a short instruction to stay idle if its last turn finished, or continue only unfinished work. Preserve queued input, placement and admission. A routine Tether restart must not excuse a lost server; actual power cuts and agent crashes keep their recovery path.
+Tether now saves evidence of an orderly system or user manager stop in its existing continuity snapshot. No preparation command is needed. After startup, the short resume instruction leaves finished conversations idle and lets unfinished work continue. Queued input is preserved. An unexplained server loss or an actual crash still follows the recovery path.
 
-Verification: reproduce the false classification in the existing restore tests; cover shutdown/startup across a long absence, stopping panes, daemon restart, stale markers, deferred restore, and unexpected loss. Run focused tests and managed checks, independent review, then deploy the Tether manual worker and verify the live release. No physical shutdown is required or authorized for testing.
+Deployed to the workstation on December 6, 2026 in `b402afb1`. Four dependency updates cleared the release security scan. Full acceptance passed with 5,673 JavaScript tests and 1,659 Python tests. Both running local sessions kept their IDs and generations through the deployed restart. The separate `tether@dev` lifecycle harness passed 13 checks, including daemon restart and cleanup.
+
+The 119 focused tests cover the original false crash, a long time powered off, shutdown and restore races, deferred restore, and unexpected loss. Shutdown and startup were simulated in those tests. The workstation stayed up during verification.

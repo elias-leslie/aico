@@ -2,7 +2,6 @@
 Aico is a Linux companion for people working with terminal AI tools. Agent sessions keep running in the background and open in a browser or on the phone, owned by Tether, the session daemon. It also runs the owner's status, backups, notes and project tooling.
 
 ## Now
-- Tether: quiet normal shutdown/startup, with real crash recovery preserved (plan: docs/plans/tether-shutdown-continuity.md)
 - Family Shopping: model fallback, fault repair and Dadbot handoff (plan: docs/plans/family-shopping.md)
 - Notifications leftovers: home alarm, update ready and phone pairing can't get a Settings switch until the next Android release; the Proxmox sender's own alarms (when no Aico answers) reach the phone but aren't on the shared list
 ## Next
