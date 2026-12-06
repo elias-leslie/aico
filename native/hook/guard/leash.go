@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -430,8 +431,13 @@ func (l *Leash) commandWhy(args []string) string {
 		return ""
 	}
 	exe := exeName(args[0])
-	if exe == "st" && l.sameProjectReview(args[1:]) {
-		return ""
+	if exe == "st" {
+		switch {
+		case slices.Equal(args[1:], []string{"aico", "--help"}),
+			slices.Equal(args[1:], []string{"aico", "create", "--help"}),
+			l.sameProjectReview(args[1:]):
+			return ""
+		}
 	}
 	words := l.words(exe, args[1:])
 	for _, allowed := range l.f.AllowedCommands {

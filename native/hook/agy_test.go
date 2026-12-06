@@ -143,6 +143,11 @@ func TestAgyCanDelegateReviewInItsProject(t *testing.T) {
 	check := func(command string) string {
 		return agyCheck(t, root, "run_command", map[string]any{"CommandLine": command})
 	}
+	for _, command := range []string{"st aico --help", "st aico create --help"} {
+		if reason := check(command); reason != "" {
+			t.Errorf("review help was refused: %s", reason)
+		}
+	}
 	if reason := check(base + " --work-role review"); reason != "" {
 		t.Fatalf("local review was refused: %s", reason)
 	}
