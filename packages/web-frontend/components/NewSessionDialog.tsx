@@ -4,7 +4,7 @@ import { MAX_PROJECT_NAME, projectIdForName } from '@aico/shared/project-name'
 import * as Dialog from '@radix-ui/react-dialog'
 import { clsx } from 'clsx'
 import { Plus, Search } from 'lucide-react'
-import { type ReactNode, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import {
   pickerGlance,
   pickerSuffix,
@@ -67,11 +67,6 @@ function matchesProject(project: ProjectSetting, query: string): boolean {
     project.name.toLowerCase().includes(query) ||
     (project.root_path ?? '').toLowerCase().includes(query)
   )
-}
-
-function focusProjectName(input: HTMLInputElement | null) {
-  input?.focus({ preventScroll: true })
-  input?.scrollIntoView?.({ block: 'center' })
 }
 
 /**
@@ -182,6 +177,12 @@ export function NewSessionDialog({
   const setup = useProjectSetup(isOpen && !host)
   const creating = newProjectName !== null
   const newProjectId = projectIdForName(newProjectName ?? '')
+  const projectNameInput = useRef<HTMLInputElement>(null)
+  useEffect(() => {
+    if (!creating || starting) return
+    projectNameInput.current?.focus({ preventScroll: true })
+    projectNameInput.current?.scrollIntoView?.({ block: 'center' })
+  }, [creating, starting])
   // A session on another host starts in one of that host's projects.
   const remote = useHostProjects(host)
   // A host that is off can't list them; starting there turns it on, and its
@@ -446,7 +447,7 @@ export function NewSessionDialog({
                         onChange={(event) =>
                           setNewProjectName(event.target.value)
                         }
-                        ref={focusProjectName}
+                        ref={projectNameInput}
                         className="text-sm"
                       />
                     </label>

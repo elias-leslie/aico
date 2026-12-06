@@ -204,9 +204,9 @@ describe('NewSessionDialog', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'The folder already exists.',
     )
-    expect(screen.getByRole('textbox', { name: 'Project name' })).toHaveValue(
-      'My Project',
-    )
+    const projectName = screen.getByRole('textbox', { name: 'Project name' })
+    expect(projectName).toHaveValue('My Project')
+    expect(projectName).toHaveFocus()
     expect(onStart).not.toHaveBeenCalled()
   })
 
