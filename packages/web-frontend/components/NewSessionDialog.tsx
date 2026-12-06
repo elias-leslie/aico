@@ -3,7 +3,15 @@
 import { MAX_PROJECT_NAME, projectIdForName } from '@aico/shared/project-name'
 import * as Dialog from '@radix-ui/react-dialog'
 import { clsx } from 'clsx'
-import { CircleMinus, Plus, Search } from 'lucide-react'
+import {
+  CircleAlert,
+  CircleMinus,
+  Ellipsis,
+  Plus,
+  Power,
+  Search,
+  WifiOff,
+} from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import {
   pickerGlance,
@@ -40,6 +48,12 @@ const SHELL_MODE = 'shell'
 const LAST_PROJECT_KEY = 'aico:new-session-project'
 const LAST_AGENT_KEY = 'aico:new-session-agent'
 const MAX_NAME = 160
+const HOST_STATE_ICON = {
+  connecting: Ellipsis,
+  offline: WifiOff,
+  powered_off: Power,
+  identity_changed: CircleAlert,
+}
 
 interface NewSessionDialogProps {
   isOpen: boolean
@@ -405,6 +419,10 @@ export function NewSessionDialog({
                     guest &&
                     `${guest.kind === 'ct' ? 'CT' : 'VM'} ${guest.vmid}${guest.node ? ` on ${guest.node}` : ''}`
                   const note = HOST_STATE_LABELS[candidate.state]
+                  const StateIcon =
+                    candidate.state === 'connected'
+                      ? null
+                      : HOST_STATE_ICON[candidate.state]
                   const detail =
                     place || (!candidate.name ? 'Serving this page' : null)
                   return (
@@ -421,7 +439,11 @@ export function NewSessionDialog({
                       }}
                       className="lantern-tool min-w-0"
                       title={
-                        [candidate.name ? null : 'Serving this page', place]
+                        [
+                          candidate.name ? null : 'Serving this page',
+                          place,
+                          note,
+                        ]
                           .filter(Boolean)
                           .join(' · ') || undefined
                       }
@@ -437,13 +459,16 @@ export function NewSessionDialog({
                           </span>
                         )}
                       </span>
-                      {note && (
-                        <span
-                          className="ml-auto flex-none text-xs"
-                          style={{ color: 'var(--mist)' }}
-                        >
-                          {note}
-                        </span>
+                      {StateIcon && (
+                        <>
+                          <StateIcon
+                            size={14}
+                            aria-hidden="true"
+                            className="ml-auto shrink-0"
+                            style={{ color: 'var(--mist)' }}
+                          />
+                          <span className="sr-only">{note}</span>
+                        </>
                       )}
                     </button>
                   )
