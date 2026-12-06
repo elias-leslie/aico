@@ -182,7 +182,7 @@ import {
   forgetDelivery,
   withLastDelivery,
 } from './tui/delivery'
-import { detectTuiFromProcessNames, parseProcessTable, processTreeNames } from './tui/detect'
+import { detectTuiFromProcessTree, parseProcessTable } from './tui/detect'
 import {
   type AgentExitMarker,
   effectiveTuiPath,
@@ -2113,21 +2113,26 @@ async function liveTuiForWidget(widgetId: string): Promise<TuiSpec | undefined> 
     const { stdout: psOut } = await execFileAsync(PS_BIN, ['-eo', 'pid=,ppid=,comm='], {
       timeout: TMUX_QUERY_TIMEOUT_MS,
     })
-    const names = processTreeNames(parseProcessTable(psOut), rootPid)
-    return detectTuiFromProcessNames(listTuis(), names)
+    return detectTuiFromProcessTree(listTuis(), parseProcessTable(psOut), rootPid)
   } catch {
     return undefined
   }
 }
 
-// If the user exits one TUI manually and starts another inside the shell, tmux
-// keeps the same session but the stored `tool` slug can go stale. Use the live
-// process tree to repair the metadata on attach. Resolves true when it changed.
+// The supervisor owns the selected tool while its agent runs. Only look for
+// agents started by hand in a shell, including after the selected agent exits.
 export async function reconcileWidgetTool(widgetId: string): Promise<boolean> {
   const row = getWidget(widgetId)
-  if (!row) return false
+  if (!row || agentExitOf(row)?.state === 'started') return false
   const live = await liveTuiForWidget(widgetId)
   if (!live || live.slug === row.tool) return false
+  const current = getWidget(widgetId)
+  if (
+    !current ||
+    current.tool !== row.tool ||
+    sessionGeneration(current) !== sessionGeneration(row)
+  )
+    return false
   setWidgetTool(widgetId, live.slug)
   console.log(`[tether] reconciled ${widgetId} TUI metadata: ${row.tool} -> ${live.slug}`)
   publishSession(widgetId)

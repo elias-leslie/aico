@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { detectTuiFromProcessNames, parseProcessTable, processTreeNames } from './detect'
+import { detectTuiFromProcessTree, parseProcessTable } from './detect'
+import { ADAPTERS } from './registry'
 import type { TuiSpec } from './spec'
 
 const spec = (slug: string, processName: string, order: number): TuiSpec => ({
@@ -21,7 +22,7 @@ describe('process table parsing', () => {
     ])
   })
 
-  it('walks the full process tree under the pane root', () => {
+  it('only inspects the processes under the pane root', () => {
     const rows = parseProcessTable(`
       10 1 bash
       11 10 node
@@ -29,20 +30,41 @@ describe('process table parsing', () => {
       13 12 gitnexus
       20 1 claude
     `)
-    expect(processTreeNames(rows, 10)).toEqual(['bash', 'node', 'codex', 'gitnexus'])
+    const tools = [spec('claude-code', 'claude', 0), spec('codex', 'codex', 1)]
+    expect(detectTuiFromProcessTree(tools, rows, 10)?.slug).toBe('codex')
   })
 })
 
 describe('TUI detection', () => {
-  it('detects the TUI whose process name is present', () => {
-    const detected = detectTuiFromProcessNames(
-      [spec('claude-code', 'claude', 0), spec('codex', 'codex', 1)],
-      ['bash', 'node', 'codex', 'gitnexus'],
-    )
-    expect(detected?.slug).toBe('codex')
+  const tools = ADAPTERS.map(({ seed }, index) => spec(seed.slug, seed.processName, index))
+
+  it('keeps Antigravity as the main agent when it runs a Codex review', () => {
+    const rows = parseProcessTable(`
+      10 1 bash
+      11 10 agy
+      12 11 bash
+      13 12 codex
+    `)
+    expect(detectTuiFromProcessTree(tools, rows, 10)?.slug).toBe('agy')
+  })
+
+  it.each(tools)('keeps $slug as the main agent across all registered reviewers', (main) => {
+    for (const reviewer of tools) {
+      const rows = parseProcessTable(
+        `10 1 bash\n11 10 ${main.processName}\n12 11 bash\n13 12 ${reviewer.processName}`,
+      )
+      expect(detectTuiFromProcessTree(tools, rows, 10)?.slug, reviewer.slug).toBe(main.slug)
+    }
+  })
+
+  it('leaves the recorded tool alone when independent agents share the shell', () => {
+    const rows = parseProcessTable('10 1 bash\n11 10 codex\n12 10 agy')
+    const tools = [spec('codex', 'codex', 1), spec('agy', 'agy', 2)]
+    expect(detectTuiFromProcessTree(tools, rows, 10)).toBeUndefined()
   })
 
   it('ignores specs without a process name', () => {
-    expect(detectTuiFromProcessNames([spec('shell', '', 99)], ['bash'])).toBeUndefined()
+    const rows = parseProcessTable('10 1 bash')
+    expect(detectTuiFromProcessTree([spec('shell', '', 99)], rows, 10)).toBeUndefined()
   })
 })

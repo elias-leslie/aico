@@ -135,6 +135,34 @@ func TestAgyLeashRefuses(t *testing.T) {
 	}
 }
 
+func TestAgyCanDelegateReviewInItsProject(t *testing.T) {
+	root := agySetup(t)
+	t.Setenv("AICO_WIDGET_ID", "ab123456")
+	t.Setenv("AICO_PROJECT_ID", "example")
+	base := `st aico create example-review "Review README for broken links" --tool codex --model gpt-6.2-sol --reasoning-effort xhigh --project example --project-root ` + strconv.Quote(root)
+	check := func(command string) string {
+		return agyCheck(t, root, "run_command", map[string]any{"CommandLine": command})
+	}
+	if reason := check(base + " --work-role review"); reason != "" {
+		t.Fatalf("local review was refused: %s", reason)
+	}
+	for _, command := range []string{
+		base + " --work-role research",
+		base + " --work-role review --host auto",
+		base + " --work-role review --project other",
+		strings.ReplaceAll(base, "--project example", "--project other") + " --work-role review",
+		strings.ReplaceAll(base, strconv.Quote(root), "/other") + " --work-role review",
+	} {
+		if check(command) == "" {
+			t.Errorf("unexpectedly allowed %s", command)
+		}
+	}
+	t.Setenv("AICO_WIDGET_ID", "")
+	if check(base+" --work-role review") == "" {
+		t.Fatal("unmanaged Antigravity was allowed to launch a review")
+	}
+}
+
 // What a careless agent does by accident: the shapes a review found getting through.
 func TestAgyLeashSeesThroughShellShapes(t *testing.T) {
 	root := agySetup(t)

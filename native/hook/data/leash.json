@@ -86,7 +86,7 @@
     {"argv": ["fuser"], "why": "it can stop processes this agent doesn't own."},
     {"argv": ["tether"], "why": "only tether ask and tether share are open to this agent."},
     {"argv": ["st", "commit"], "option": "--skip-checks", "why": "a failed check stays failed: say so in your report, with what it said."},
-    {"argv": ["st", "aico"], "why": "starting or ending sessions is the coordinator's job."},
+    {"argv": ["st", "aico"], "why": "to delegate a review, use st aico create REQUEST \"REVIEW BRIEF\" --tool TOOL --work-role review --project PROJECT --project-root PATH with this session's project and folder. Pass --model and --reasoning-effort if requested. Other session changes go through the coordinator."},
     {"argv": ["aico", "tether"], "why": "starting or ending sessions is the coordinator's job."},
     {"argv": ["st", "service"], "why": "deploys and restarts are the coordinator's job."},
     {"argv": ["st", "publish"], "why": "publishing is the coordinator's job."},

@@ -61,12 +61,14 @@ type leashCommand struct {
 
 // Leash is data/leash.json, compiled.
 type Leash struct {
-	f       leashFile
-	tools   set
-	runners set
-	nulls   set
-	delete  set
-	rules   *Rules
+	f             leashFile
+	tools         set
+	runners       set
+	nulls         set
+	delete        set
+	rules         *Rules
+	reviewProject string
+	reviewRoot    string
 }
 
 // LoadLeash reads data/leash.json; the guard's rules give it the shell parsing.
@@ -100,12 +102,13 @@ func LoadLeash(path string, rules *Rules) (*Leash, error) {
 
 // Call is one tool call as the leash sees it.
 type Call struct {
-	Tool    string   // the tool's own name
-	Command string   // a shell tool's command
-	Path    string   // a file tool's path
-	Writes  bool     // the file tool changes Path
-	Cwd     string   // where a shell command starts
-	Roots   []string // the session's folders: changes stay in these
+	Tool          string   // the tool's own name
+	Command       string   // a shell tool's command
+	Path          string   // a file tool's path
+	Writes        bool     // the file tool changes Path
+	Cwd           string   // where a shell command starts
+	Roots         []string // the session's folders: changes stay in these
+	ReviewProject string   // the managed session's project ID, when present
 }
 
 func (l *Leash) refuse(why string) string { return strings.ReplaceAll(l.f.Refusal, "{why}", why) }
@@ -120,6 +123,11 @@ func (l *Leash) Check(c Call) string {
 	}
 	roots := l.roots(c)
 	if c.Command != "" {
+		if c.ReviewProject != "" && len(c.Roots) > 0 && strings.HasPrefix(c.Roots[0], "/") {
+			scoped := *l
+			scoped.reviewProject, scoped.reviewRoot = c.ReviewProject, c.Roots[0]
+			l = &scoped
+		}
 		cwd := normPath(expandUser(c.Cwd))
 		if why := l.closedWhy(cwd); why != "" {
 			return l.refuse(why)
@@ -422,6 +430,9 @@ func (l *Leash) commandWhy(args []string) string {
 		return ""
 	}
 	exe := exeName(args[0])
+	if exe == "st" && l.sameProjectReview(args[1:]) {
+		return ""
+	}
 	words := l.words(exe, args[1:])
 	for _, allowed := range l.f.AllowedCommands {
 		if hasPrefix(exe, words, allowed) {
@@ -442,6 +453,34 @@ func (l *Leash) commandWhy(args []string) string {
 		}
 	}
 	return ""
+}
+
+// Only the ordinary local review launch is open, with its project and folder
+// bound to the caller. The create handler still validates the request and tool.
+func (l *Leash) sameProjectReview(args []string) bool {
+	if l.reviewProject == "" || len(args) < 4 || args[0] != "aico" || args[1] != "create" ||
+		args[2] == "" || strings.HasPrefix(args[2], "-") || args[3] == "" || strings.HasPrefix(args[3], "-") {
+		return false
+	}
+	values := make(map[string]string)
+	for i := 4; i < len(args); i++ {
+		flag, value, inline := strings.Cut(args[i], "=")
+		switch flag {
+		case "--project", "--project-root", "--work-role", "--tool", "--model", "--reasoning-effort":
+		default:
+			return false
+		}
+		if !inline && i+1 < len(args) {
+			i++
+			value = args[i]
+		}
+		if value == "" || strings.HasPrefix(value, "-") || values[flag] != "" {
+			return false
+		}
+		values[flag] = value
+	}
+	return values["--work-role"] == "review" && values["--tool"] != "" &&
+		values["--project"] == l.reviewProject && values["--project-root"] == l.reviewRoot
 }
 
 // words is a command's arguments without its options, skipping the values of the options that take one.

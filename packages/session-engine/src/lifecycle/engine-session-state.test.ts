@@ -17,6 +17,7 @@ import {
   ensureSessionSerialized,
   internalSessionState,
   lastEnsureFailure,
+  reconcileWidgetTool,
   rootManagedGateState,
   verifiedCurrentManagedPane,
 } from './engine'
@@ -166,6 +167,24 @@ beforeEach(() => {
 })
 
 describe('engine session state', () => {
+  it('keeps the selected tool on attach while the supervised agent is running', async () => {
+    const row = seed({ tmuxSessionId: '$3' })
+    const unit = 'tmux-spawn-00000000-0000-4000-8000-000000000021.scope'
+    store.db
+      .prepare('UPDATE sessions SET tool = ?, scope_unit = ? WHERE id = ?')
+      .run('agy', unit, row.id)
+    const readFile = mocks.readFileSync.getMockImplementation()
+    mocks.readFileSync.mockImplementation((path: unknown, ...args: unknown[]) =>
+      typeof path === 'string' && path.endsWith(`/agent-exits/${unit}`)
+        ? 'started\n'
+        : readFile?.(path, ...args),
+    )
+
+    await expect(reconcileWidgetTool(row.id)).resolves.toBe(false)
+    expect(mocks.execFile).not.toHaveBeenCalled()
+    expect(getWidget(row.id)?.tool).toBe('agy')
+  })
+
   it('uses a surviving gate environment and cwd when checking a recovered launch', async () => {
     const seeded = seed({ tmuxSessionId: '$3' })
     const unit = 'tmux-spawn-00000000-0000-4000-8000-000000000002.scope'

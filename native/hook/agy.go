@@ -172,8 +172,12 @@ func agyCall(in map[string]any) guard.Call {
 	call, _ := in["toolCall"].(map[string]any)
 	args, _ := call["args"].(map[string]any)
 	name := str(call["name"])
+	var project string
+	if os.Getenv("AICO_WIDGET_ID") != "" {
+		project = os.Getenv("AICO_PROJECT_ID")
+	}
 	return guard.Call{Tool: name, Command: str(args["CommandLine"]), Path: str(args["Path"]),
-		Writes: name == "write_file" || name == "edit_file", Cwd: agyCwd(in), Roots: agyRoots(in)}
+		Writes: name == "write_file" || name == "edit_file", Cwd: agyCwd(in), Roots: agyRoots(in), ReviewProject: project}
 }
 
 func agyDispatch(event string, in map[string]any) {
