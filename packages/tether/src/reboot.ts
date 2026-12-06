@@ -200,7 +200,9 @@ export class Continuity {
     writeJsonFile(this.snapshotPath, {
       ...snapshot,
       sessions: snapshot.sessions.map((session) =>
-        this.recovery?.hasActiveCrash(session.id)
+        this.recovery?.hasActiveCrash(session.id) ||
+        this.awaitingRestore.has(session.id) ||
+        this.failedRestore.has(session.id)
           ? session
           : { ...session, shutdownAt: this.now() },
       ),
@@ -238,8 +240,12 @@ export class Continuity {
       return []
     }
     const observed: Observed[] = []
+    const skippedRestore = new Set<string>()
     for (const row of listWidgets()) {
-      if (this.awaitingRestore.has(row.id)) continue
+      if (this.awaitingRestore.has(row.id)) {
+        skippedRestore.add(row.id)
+        continue
+      }
       let status: string
       try {
         status = await verifySessionStatus(row)
@@ -281,6 +287,7 @@ export class Continuity {
           readJsonFile<ContinuitySnapshot>(this.snapshotPath),
           observed.map(({ row, resumeId }) => ({ id: row.id, tool: row.tool, resumeId })),
           (id) =>
+            skippedRestore.has(id) ||
             this.awaitingRestore.has(id) ||
             this.failedRestore.has(id) ||
             Boolean(this.recovery?.retains(id)),
@@ -486,15 +493,16 @@ export class Continuity {
   private restored(id: string, resumed: boolean): { status: 'restored'; resumed: boolean } {
     this.normalStops.delete(id)
     const snapshot = readJsonFile<ContinuitySnapshot>(this.snapshotPath)
-    if (
-      snapshot?.sessions.some((session) => session.id === id && session.shutdownAt !== undefined)
-    ) {
+    if (snapshot?.sessions.some((session) => session.id === id)) {
+      const now = this.now()
       writeJsonFile(this.snapshotPath, {
         ...snapshot,
+        bootId: currentBootId(),
+        updatedAt: now,
         sessions: snapshot.sessions.map((session) => {
           if (session.id !== id) return session
           const { shutdownAt: _, ...running } = session
-          return running
+          return { ...running, observedAt: now }
         }),
       })
     }

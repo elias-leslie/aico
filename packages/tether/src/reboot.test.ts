@@ -358,6 +358,69 @@ describe('the account a restored session wakes to', () => {
     expect(account).not.toHaveBeenCalled()
   })
 
+  it('keeps a session that confirms while the observer is probing shutdown', async () => {
+    let finishProbe: (stopping: boolean) => void = () => {}
+    let reachedProbe: () => void = () => {}
+    const probing = new Promise<void>((resolve) => {
+      reachedProbe = resolve
+    })
+    const answer = new Promise<boolean>((resolve) => {
+      finishProbe = resolve
+    })
+    let probes = 0
+    service = new Continuity({ paths: { stateDir: dir } } as LifecycleApiContext, {
+      headless: true,
+      now: () => now,
+      log: () => {},
+      hostStopping: async () => {
+        if (++probes !== 2) return false
+        reachedProbe()
+        return answer
+      },
+    })
+    restored()
+    h.ensure.mockImplementation(async () => {
+      void service.observe()
+      await probing
+      h.status = 'running'
+      h.agent = true
+      return true
+    })
+    const report = await service.restoreAfterStart()
+    expect(report?.restored).toHaveLength(1)
+    const observation = service.observe()
+    finishProbe(false)
+    await observation
+    expect(
+      readJsonFile<ContinuitySnapshot>(join(dir, 'continuity.json'))?.sessions.map((s) => s.id),
+    ).toContain(ID)
+  })
+
+  it('handles another normal shutdown immediately after a successful restore', async () => {
+    writeJsonFile(join(dir, 'continuity.json'), {
+      v: 1,
+      bootId: 'previous-boot',
+      updatedAt: now,
+      sessions: [{ id: ID, tool: 'pi', resumeId: RESUME, observedAt: now, shutdownAt: now }],
+    })
+    service = new Continuity({ paths: { stateDir: dir } } as LifecycleApiContext, {
+      headless: true,
+      now: () => now,
+      log: () => {},
+      hostStopping: async () => true,
+    })
+    const first = restored()
+    expect((await service.restoreAfterStart())?.restored).toHaveLength(1)
+    await service.shutdown()
+    h.bootId = 'third-boot'
+    h.status = 'pending'
+    service = continuity()
+    const second = restored()
+    expect((await service.restoreAfterStart())?.restored).toHaveLength(1)
+    expect(first.account).not.toHaveBeenCalled()
+    expect(second.account).not.toHaveBeenCalled()
+  })
+
   it('does not discard the saved session when its pane stops before the daemon', async () => {
     h.status = 'running'
     h.agent = true
