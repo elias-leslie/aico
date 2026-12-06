@@ -6,7 +6,7 @@ import type { HostChoice } from './hooks/use-hosts'
 import type { MachineGuest } from './hooks/use-machine-guests'
 import {
   MACHINE_LABEL,
-  thisMachineLabel,
+  thisMachineHostname,
   WORKSTATION_LABEL,
 } from './machine-name'
 import {
@@ -84,9 +84,7 @@ function standbyOf(rows: readonly StatusRow[], up: Up): Standby {
 
 /** What a session host is called in lists of places to start a session. */
 export function sessionHostLabel(name: string | null): string {
-  if (name === null) return thisMachineLabel()
-  const machine = SESSION_HOST_MACHINE[name] ?? name
-  return MACHINE_LABEL[machine] ?? name
+  return name ?? thisMachineHostname() ?? 'This server'
 }
 
 export type Up =

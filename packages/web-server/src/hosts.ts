@@ -2,6 +2,7 @@
 // Tether's hub does the work (docs/api-v1.md "Remote hosts"); these routes pass
 // it through and keep Tether's own reason as the detail the app shows.
 
+import { hostname } from 'node:os'
 import {
   HOST_CREATE_TIMEOUT_MS,
   hostLogins,
@@ -43,10 +44,12 @@ export function registerHostRoutes(router: Router, tether: TetherClient) {
   // The remote hosts ("This computer" is implied), with their link state, the
   // sessions running there, and a start in progress or its failure.
   router.on('GET', '/api/hosts', async () => {
-    const hosts = await tetherCall(() => tether.hosts())
+    const roster = await tetherCall(() => tether.hostRoster())
     return {
-      items: hosts.map((host) => ({
+      hostname: roster.hostname ?? hostname(),
+      items: roster.items.map((host) => ({
         name: host.name,
+        ...(host.hostname ? { hostname: host.hostname } : {}),
         state: host.state,
         since: host.since ?? null,
         sessions: host.sessions ?? 0,

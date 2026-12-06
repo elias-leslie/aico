@@ -378,10 +378,15 @@ export class TetherClient {
 
   /** The remote hosts the hub federates; empty from a Tether without hosts. */
   async hosts(): Promise<HostInfo[]> {
+    return (await this.hostRoster()).items
+  }
+
+  /** The local Tether's hostname and its remote session hosts. */
+  async hostRoster(): Promise<{ hostname?: string; items: HostInfo[] }> {
     try {
-      return (await this.json<{ items: HostInfo[] }>('GET', '/v1/hosts')).items
+      return await this.json('GET', '/v1/hosts')
     } catch (error) {
-      if (error instanceof TetherError && error.status === 404) return []
+      if (error instanceof TetherError && error.status === 404) return { items: [] }
       throw error
     }
   }

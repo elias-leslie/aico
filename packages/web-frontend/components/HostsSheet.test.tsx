@@ -126,21 +126,25 @@ describe('HostsSheet', () => {
     push.mockReset()
     stubFetch()
   })
-  it('calls the aico link the Standby in the sign-in section, keeping the raw name for the API', async () => {
+  it('uses the hostname in the sign-in section and the link for requests', async () => {
     state.hosts = [host({ name: 'aico' })]
     state.logins.aico = loginsFor({ host: 'aico' })
     render(
       <QueryClientProvider client={new QueryClient()}>
-        <HostSignIn host="aico" connected onOpened={() => {}} />
+        <HostSignIn
+          host="aico"
+          hostname="lab-box"
+          connected
+          onOpened={() => {}}
+        />
       </QueryClientProvider>,
     )
     expect(
       await screen.findByRole('button', {
-        name: 'Sign in to Codex on Standby',
+        name: 'Sign in to Codex on lab-box',
       }),
     ).toBeInTheDocument()
-    expect(screen.getByLabelText('Sign-in on Standby')).toBeInTheDocument()
-    expect(document.body.textContent).not.toMatch(/\baico\b/)
+    expect(screen.getByLabelText('Sign-in on lab-box')).toBeInTheDocument()
   })
 
   it('says it is loading, then that no other hosts exist', async () => {
@@ -252,7 +256,7 @@ describe('HostsSheet', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Trust' }))
     const dialog = await screen.findByTestId('confirm-dialog')
     expect(dialog).toHaveTextContent(
-      'Trust the machine now answering as agent-work?',
+      'Trust the machine now answering on the agent-work link?',
     )
     expect(state.posts).toEqual([])
     fireEvent.click(within(dialog).getByTestId('confirm-dialog-confirm'))

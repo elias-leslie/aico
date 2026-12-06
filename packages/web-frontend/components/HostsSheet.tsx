@@ -30,7 +30,6 @@ import {
   syncLine,
   useSyncStatus,
 } from '@/lib/hooks/use-sync-status'
-import { sessionHostLabel } from '@/lib/machines'
 import { plural } from '@/lib/status'
 import { ConfirmationDialog } from './ConfirmationDialog'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
@@ -260,7 +259,7 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
       await refresh()
     } catch (failure) {
       setError(
-        messageOf(failure, `Couldn’t power on ${sessionHostLabel(host.name)}.`),
+        messageOf(failure, `Couldn’t power on ${host.hostname || host.name}.`),
       )
     } finally {
       setBusy(null)
@@ -280,7 +279,7 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
         setConfirmError(
           messageOf(
             failure,
-            `Couldn’t power off ${sessionHostLabel(host.name)}.`,
+            `Couldn’t power off ${host.hostname || host.name}.`,
           ),
         )
       } else if (failure instanceof HostCallError && failure.status === 409) {
@@ -294,7 +293,7 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
         setError(
           messageOf(
             failure,
-            `Couldn’t power off ${sessionHostLabel(host.name)}.`,
+            `Couldn’t power off ${host.hostname || host.name}.`,
           ),
         )
       }
@@ -308,7 +307,7 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
     if (sessions > 0) {
       setConfirm({
         kind: 'off',
-        message: `${plural(sessions, 'session')} running on ${sessionHostLabel(host.name)} will end.`,
+        message: `${plural(sessions, 'session')} running on ${host.hostname || host.name} will end.`,
         confirmText: 'Power off',
       })
     } else {
@@ -325,7 +324,7 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
       await refresh()
     } catch (failure) {
       setConfirmError(
-        messageOf(failure, `Couldn’t trust ${sessionHostLabel(host.name)}.`),
+        messageOf(failure, `Couldn’t trust ${host.hostname || host.name}.`),
       )
     } finally {
       setBusy(null)
@@ -346,7 +345,7 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
           className="min-w-0 break-words"
           style={{ font: '500 15px/1.2 var(--font-display)' }}
         >
-          {sessionHostLabel(host.name)}
+          {host.hostname || host.name}
         </h3>
         <Chip tone={status.tone} testId="host-status">
           {status.text}
@@ -417,11 +416,11 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
         title={
           confirm?.kind === 'trust'
             ? 'Trust this machine?'
-            : `Power off ${sessionHostLabel(host.name)}?`
+            : `Power off ${host.hostname || host.name}?`
         }
         message={
           confirm?.kind === 'trust'
-            ? `Trust the machine now answering as ${sessionHostLabel(host.name)}?`
+            ? `Trust the machine now answering on the ${host.name} link?`
             : (confirm?.message ?? '')
         }
         confirmText={
@@ -462,10 +461,12 @@ function SyncState({ peer }: { peer: PeerSync }) {
 
 export function HostSignIn({
   host,
+  hostname = host,
   connected,
   onOpened,
 }: {
   host: string
+  hostname?: string
   connected: boolean
   onOpened: () => void
 }) {
@@ -485,7 +486,7 @@ export function HostSignIn({
   if (!connected) {
     return (
       <p className="mt-3 text-[12px]" style={{ color: 'var(--mist)' }}>
-        Sign-in can be checked once {sessionHostLabel(host)} is connected.
+        Sign-in can be checked once {hostname} is connected.
       </p>
     )
   }
@@ -515,8 +516,8 @@ export function HostSignIn({
       const message = messageOf(
         failure,
         action === 'sign_in'
-          ? `Couldn’t start sign-in on ${sessionHostLabel(host)}.`
-          : `Couldn’t sign out on ${sessionHostLabel(host)}.`,
+          ? `Couldn’t start sign-in on ${hostname}.`
+          : `Couldn’t sign out on ${hostname}.`,
       )
       if (action === 'sign_out') setSignOutError(message)
       else setToolError(message)
@@ -531,7 +532,7 @@ export function HostSignIn({
   } else if (logins.isError || !logins.data) {
     body = (
       <p className="text-[13px] break-words">
-        Couldn’t check sign-in on {sessionHostLabel(host)}:{' '}
+        Couldn’t check sign-in on {hostname}:{' '}
         {logins.error instanceof Error
           ? logins.error.message
           : 'no answer from the host'}
@@ -541,7 +542,7 @@ export function HostSignIn({
   } else {
     body = (
       <LoginRows
-        host={host}
+        hostname={hostname}
         data={logins.data}
         busyTool={busyTool}
         toolName={toolName}
@@ -555,10 +556,7 @@ export function HostSignIn({
   }
 
   return (
-    <section
-      aria-label={`Sign-in on ${sessionHostLabel(host)}`}
-      className="mt-3"
-    >
+    <section aria-label={`Sign-in on ${hostname}`} className="mt-3">
       <h4 className="lantern-sec mb-1.5">Sign-in</h4>
       {body}
       {toolError && (
@@ -580,8 +578,8 @@ export function HostSignIn({
         title={`Sign out of ${signOutTool ? toolName(signOutTool) : ''}?`}
         message={
           logins.data?.actions[signOutTool ?? '']?.signOut === 'session'
-            ? `A session opens on ${sessionHostLabel(host)} to finish signing out of ${signOutTool ? toolName(signOutTool) : ''}.`
-            : `Sessions on ${sessionHostLabel(host)} will need to sign in to ${signOutTool ? toolName(signOutTool) : ''} again.`
+            ? `A session opens on ${hostname} to finish signing out of ${signOutTool ? toolName(signOutTool) : ''}.`
+            : `Sessions on ${hostname} will need to sign in to ${signOutTool ? toolName(signOutTool) : ''} again.`
         }
         confirmText="Sign out"
         pendingText="Signing out…"
@@ -600,14 +598,14 @@ export function HostSignIn({
 }
 
 function LoginRows({
-  host,
+  hostname,
   data,
   busyTool,
   toolName,
   onSignIn,
   onSignOut,
 }: {
-  host: string
+  hostname: string
   data: HostLogins
   busyTool: string | null
   toolName: (slug: string) => string
@@ -615,9 +613,7 @@ function LoginRows({
   onSignOut: (tool: string) => void
 }) {
   if (data.tools.length === 0) {
-    return (
-      <Note flush>No tools to sign in to on {sessionHostLabel(host)}.</Note>
-    )
+    return <Note flush>No tools to sign in to on {hostname}.</Note>
   }
   return (
     <ul className="flex flex-col gap-2">
@@ -645,7 +641,7 @@ function LoginRows({
               <button
                 type="button"
                 className="lantern-btn small ml-auto"
-                aria-label={`Sign in to ${name} on ${sessionHostLabel(host)}`}
+                aria-label={`Sign in to ${name} on ${hostname}`}
                 disabled={busyTool !== null}
                 onClick={() => onSignIn(tool.tool)}
               >
@@ -688,7 +684,7 @@ function LoginRows({
                     <button
                       type="button"
                       className="lantern-btn small ghost"
-                      aria-label={`Sign in to ${name} on ${sessionHostLabel(host)} again`}
+                      aria-label={`Sign in to ${name} on ${hostname} again`}
                       disabled={busyTool !== null}
                       onClick={() => onSignIn(tool.tool)}
                     >
@@ -703,7 +699,7 @@ function LoginRows({
                     <button
                       type="button"
                       className="lantern-btn small ghost"
-                      aria-label={`Sign out of ${name} on ${sessionHostLabel(host)}`}
+                      aria-label={`Sign out of ${name} on ${hostname}`}
                       disabled={busyTool !== null}
                       onClick={() => onSignOut(tool.tool)}
                     >

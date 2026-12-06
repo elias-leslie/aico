@@ -386,8 +386,10 @@ export class Hub {
 
   /** `GET /v1/hosts`. */
   hosts(): Record<string, unknown>[] {
+    const identities = this.identities()
     return [...this.peers.values()].map((peer) => ({
       name: peer.name,
+      hostname: identities[peer.name]?.hostname ?? null,
       ssh: peer.entry.ssh,
       control: peer.control,
       ...(peer.entry.stateDir ? { stateDir: peer.entry.stateDir } : {}),

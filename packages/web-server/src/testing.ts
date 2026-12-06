@@ -102,7 +102,9 @@ export class FakeTether {
   failTool: string | null = null
   holder: { generation: string; holder: unknown } = { generation: 'g1', holder: null }
   /** The hub's linked hosts (`hosts()`). */
-  hostRows: { name: string; state: string; ssh: string; sessions: number }[] = []
+  hostRows: { name: string; hostname?: string; state: string; ssh: string; sessions: number }[] = []
+  hostname = 'lab-box'
+  unavailableTool: string | null = null
   /** Answers to the hub's host routes, by `METHOD path` (an Error is thrown). */
   hostAnswers = new Map<string, { status: number; body: unknown } | Error>()
   /** Errors the next `attach` calls throw, in order. */
@@ -228,8 +230,12 @@ export class FakeTether {
   }
 
   async hosts() {
+    return (await this.hostRoster()).items
+  }
+
+  async hostRoster() {
     this.record('hosts')
-    return this.hostRows
+    return { hostname: this.hostname, items: this.hostRows }
   }
 
   async recordInput(id: string, input: unknown) {
@@ -323,6 +329,9 @@ export class FakeTether {
         projectId: (input.projectId as string) ?? null,
         projectRoot: (input.projectRoot as string) ?? null,
         name: (input.name as string) ?? null,
+        ...(input.tool === this.unavailableTool
+          ? { failure: { code: 'workload_unavailable', reason: 'Launcher is missing.' } }
+          : {}),
       })
       return { status: 201, body: session }
     }

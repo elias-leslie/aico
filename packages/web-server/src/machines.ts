@@ -24,6 +24,7 @@ export interface MachineGuest {
   /** The machine name Status and Tether know it by. */
   machine: string
   vmid: number
+  node?: string
   kind: 'vm' | 'ct'
   state: PlaceState
   since: string | null
@@ -98,6 +99,7 @@ export class MachinesService {
       return {
         machine: place.machine ?? guest.name,
         vmid: guest.vmid,
+        node: guest.node,
         kind: kindOf(guest),
         state: view.state,
         since: view.since,

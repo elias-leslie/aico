@@ -15,7 +15,6 @@ import {
   title,
   type Who,
 } from '@/lib/logins'
-import { sessionHostLabel } from '@/lib/machines'
 import { AddLogin } from './AddLogin'
 import { HostSignIn } from './HostsSheet'
 import type { AccessChoices } from './LoginAccess'
@@ -299,7 +298,7 @@ export function LoginsPage() {
           {hosts.map((host) => (
             <Row
               key={host.name}
-              name={sessionHostLabel(host.name)}
+              name={host.hostname || host.name}
               chip={host.state === 'connected' ? 'ok' : 'off'}
               chipText={
                 host.state === 'connected' ? 'Connected' : 'Not connected'
@@ -307,6 +306,7 @@ export function LoginsPage() {
             >
               <HostSignIn
                 host={host.name}
+                hostname={host.hostname || host.name}
                 connected={host.state === 'connected'}
                 onOpened={() => {
                   window.location.href = '/'

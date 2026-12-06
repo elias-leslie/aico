@@ -3,7 +3,7 @@
 import { MAX_PROJECT_NAME, projectIdForName } from '@aico/shared/project-name'
 import * as Dialog from '@radix-ui/react-dialog'
 import { clsx } from 'clsx'
-import { Plus, Search } from 'lucide-react'
+import { CircleMinus, Plus, Search } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import {
   pickerGlance,
@@ -11,7 +11,10 @@ import {
   type QuotaGlance,
   quotaGlances,
 } from '@/lib/frame/quota'
-import { type AgentTool, useAgentTools } from '@/lib/hooks/use-agent-tools'
+import {
+  type AgentTool,
+  useSessionAgentTools,
+} from '@/lib/hooks/use-agent-tools'
 import {
   HOST_STATE_LABELS,
   startingLabel,
@@ -19,6 +22,7 @@ import {
   useHosts,
 } from '@/lib/hooks/use-hosts'
 import { useLocalStorageState } from '@/lib/hooks/use-local-storage-state'
+import { useMachineGuests } from '@/lib/hooks/use-machine-guests'
 import {
   type ProjectSetting,
   useProjectSettings,
@@ -28,9 +32,7 @@ import {
   newProjectFirstMessage,
   useProjectSetup,
 } from '@/lib/hooks/use-project-setup'
-import { useStatus } from '@/lib/hooks/use-status'
 import { useUsage } from '@/lib/hooks/use-usage'
-import { sessionHostLabel } from '@/lib/machines'
 import { AgentIcon, getAgentColor } from './AgentIcon'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
 
@@ -79,24 +81,33 @@ function AgentChoices({
   tools,
   glances,
   picked,
+  hostname,
+  checkAvailability,
   onPick,
 }: {
   tools: readonly AgentTool[]
   glances: readonly QuotaGlance[]
   picked: string | undefined
+  hostname: string
+  checkAvailability: boolean
   onPick: (slug: string) => void
 }) {
   return tools.map((t) => {
-    const glance = pickerGlance(glances, [t.slug, ...t.aliases])
+    const missing = checkAvailability && t.launchable === false
+    const glance = missing
+      ? undefined
+      : pickerGlance(glances, [t.slug, ...t.aliases])
     const suffix = glance && pickerSuffix(glance)
     return (
       <button
         key={t.slug}
         type="button"
         aria-pressed={t.slug === picked}
-        onClick={() => onPick(t.slug)}
+        aria-disabled={missing || undefined}
+        onClick={missing ? undefined : () => onPick(t.slug)}
         className="lantern-tool"
-        title={glance?.answer}
+        title={missing ? `Missing on ${hostname}` : glance?.answer}
+        style={missing ? { color: 'var(--mist)' } : undefined}
       >
         <AgentIcon slug={t.slug} color={getAgentColor(t.slug, t.color)} />
         <span className="flex min-w-0 flex-col leading-tight">
@@ -107,6 +118,16 @@ function AgentChoices({
             </span>
           )}
         </span>
+        {missing && (
+          <>
+            <CircleMinus
+              size={14}
+              className="ml-auto shrink-0"
+              aria-hidden="true"
+            />
+            <span className="sr-only">Missing on {hostname}</span>
+          </>
+        )}
       </button>
     )
   })
@@ -121,9 +142,6 @@ export function NewSessionDialog({
   isMobile = false,
 }: NewSessionDialogProps) {
   const local = useProjectSettings()
-  const { enabledTools, defaultTool } = useAgentTools()
-  // Only while open, so a closed dialog doesn't poll usage.
-  const glances = quotaGlances(useUsage(isOpen).report)
   const [query, setQuery] = useState('')
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
   const [kind, setKind] = useState<'agent' | 'shell'>('agent')
@@ -145,35 +163,52 @@ export function NewSessionDialog({
   const [newProject, setNewProject] = useState<NewProject | null>(null)
   const {
     hosts,
+    hostname,
     isLoading: hostsLoading,
     isError: hostsError,
   } = useHosts(isOpen, starting && !!pickedHost)
-  // Status says which machine serves this page: on the Standby, "here" isn't the Workstation.
-  useStatus()
+  const selectedHost = hosts.find((candidate) => candidate.name === pickedHost)
+  const host = selectedHost?.name
+  const localHostname = hostname || 'This server'
+  const targetHostname = selectedHost?.hostname || host || localHostname
+  const { guests } = useMachineGuests(false, isOpen && !!hostname)
+  const hostConnected = !selectedHost || selectedHost.state === 'connected'
+  const localTools = useSessionAgentTools(undefined, isOpen)
+  const remoteTools = useSessionAgentTools(
+    host,
+    isOpen && !!host && hostConnected,
+  )
+  const catalogue = host && hostConnected ? remoteTools : localTools
+  const { tools } = catalogue
+  const selectableTools = tools.filter(
+    (t) => !hostConnected || t.launchable !== false,
+  )
+  const defaultTool =
+    selectableTools.find((t) => t.is_default) ?? selectableTools[0]
+  // Usage describes the local sign-in.
+  const glances = quotaGlances(useUsage(isOpen && !host).report)
 
   // The pick, else the agent this device started last, else the newest
   // session's, else the registry's default; past one with no plan to the next
   // that has one, unless it is picked.
-  const enabledTool = (slug: string | null | undefined) =>
-    enabledTools.find((t) => t.slug === slug)
+  const selectableTool = (slug: string | null | undefined) =>
+    selectableTools.find((t) => t.slug === slug)
   const rememberedTool =
-    enabledTool(lastToolSlug) ?? enabledTool(recentAgentSlug)
+    selectableTool(lastToolSlug) ?? selectableTool(recentAgentSlug)
   const hasPlan = (candidate: AgentTool | undefined) =>
     !!candidate &&
-    pickerGlance(glances, [candidate.slug, ...candidate.aliases])?.state !==
-      'no_plan'
+    (!!host ||
+      pickerGlance(glances, [candidate.slug, ...candidate.aliases])?.state !==
+        'no_plan')
   const tool =
     kind === 'agent'
-      ? (enabledTool(pickedToolSlug) ??
-        [rememberedTool, defaultTool, ...enabledTools].find(hasPlan) ??
+      ? (selectableTool(pickedToolSlug) ??
+        [rememberedTool, defaultTool, ...selectableTools].find(hasPlan) ??
         rememberedTool ??
         defaultTool)
       : undefined
   const toolIsLastUsed =
     !!tool && !pickedToolSlug && tool.slug === rememberedTool?.slug
-  const host = hosts.some((h) => h.name === pickedHost)
-    ? (pickedHost ?? undefined)
-    : undefined
   const setup = useProjectSetup(isOpen && !host)
   const creating = newProjectName !== null
   const newProjectId = projectIdForName(newProjectName ?? '')
@@ -184,13 +219,10 @@ export function NewSessionDialog({
     projectNameInput.current?.scrollIntoView?.({ block: 'center' })
   }, [creating, starting])
   // A session on another host starts in one of that host's projects.
-  const remote = useHostProjects(host)
-  // A host that is off can't list them; starting there turns it on, and its
-  // projects sit at the same paths as here.
-  const away =
-    !!host &&
-    remote.isError &&
-    hosts.find((h) => h.name === host)?.state !== 'connected'
+  const remote = useHostProjects(hostConnected ? host : undefined)
+  // Offer known project IDs when a host is away. Its Tether resolves the path
+  // once it is reachable.
+  const away = !!host && !hostConnected
   const list = host && !away ? remote : local
   const { isLoading, isError, refetch } = list
   const preparedProject = host ? null : newProject
@@ -227,6 +259,7 @@ export function NewSessionDialog({
     project?.id === preparedProject?.id ? preparedProject : null
   const verifying = creating || !!checkProject
   const canVerify = tool?.accepts_first_message === true
+  const canStart = kind === 'shell' || !!tool
 
   const close = () => {
     setQuery('')
@@ -245,6 +278,7 @@ export function NewSessionDialog({
   const start = async () => {
     if (
       starting ||
+      !canStart ||
       (creating ? !newProjectId || !setup.root || !!host : !project)
     )
       return
@@ -281,7 +315,7 @@ export function NewSessionDialog({
             : []
       const started = onStart(
         target.id,
-        target.root_path,
+        away ? null : target.root_path,
         tool?.slug ?? SHELL_MODE,
         ...extra,
       )
@@ -302,16 +336,19 @@ export function NewSessionDialog({
     }
   }
 
-  const startLabel = !project
-    ? visibleProjects.length > 0
-      ? 'Pick a project'
-      : 'Start'
-    : tool
-      ? `Start ${tool.name} in ${project.name}`
-      : `Start a shell in ${project.name}`
-  const startText = host
-    ? `${startLabel} on ${sessionHostLabel(host)}`
-    : startLabel
+  const startLabel = !canStart
+    ? 'Start'
+    : !project
+      ? visibleProjects.length > 0
+        ? 'Pick a project'
+        : 'Start'
+      : tool
+        ? `Start ${tool.name} in ${project.name}`
+        : `Start a shell in ${project.name}`
+  const startText =
+    host && project && canStart
+      ? `${startLabel} on ${targetHostname}`
+      : startLabel
 
   return (
     <Dialog.Root
@@ -344,32 +381,134 @@ export function NewSessionDialog({
             data-creating-project={creating || undefined}
           >
             <div className="flex-none pb-1">
+              <SectionTitle>Runs on</SectionTitle>
+              <fieldset
+                aria-label="Runs on"
+                aria-busy={hostsLoading || undefined}
+                className="lantern-tools mx-[18px]"
+                data-testid="new-session-hosts"
+              >
+                {[
+                  {
+                    name: null,
+                    hostname: localHostname,
+                    state: 'connected' as const,
+                  },
+                  ...hosts,
+                ].map((candidate) => {
+                  const label =
+                    candidate.hostname || candidate.name || localHostname
+                  const guest =
+                    guests?.find((item) => item.machine === label) ??
+                    guests?.find((item) => item.machine === candidate.name)
+                  const place =
+                    guest &&
+                    `${guest.kind === 'ct' ? 'CT' : 'VM'} ${guest.vmid}${guest.node ? ` on ${guest.node}` : ''}`
+                  const note = HOST_STATE_LABELS[candidate.state]
+                  const detail =
+                    place || (!candidate.name ? 'Serving this page' : null)
+                  return (
+                    <button
+                      key={candidate.name ?? ''}
+                      type="button"
+                      disabled={(creating && !!candidate.name) || starting}
+                      aria-pressed={(candidate.name ?? undefined) === host}
+                      onClick={() => {
+                        if (candidate.name === pickedHost) return
+                        setPickedHost(candidate.name)
+                        setPickedToolSlug(null)
+                        setStartError(null)
+                      }}
+                      className="lantern-tool min-w-0"
+                      title={
+                        [candidate.name ? null : 'Serving this page', place]
+                          .filter(Boolean)
+                          .join(' · ') || undefined
+                      }
+                    >
+                      <span className="flex min-w-0 flex-col leading-tight">
+                        <span className="truncate">{label}</span>
+                        {detail && (
+                          <span
+                            className="truncate text-xs"
+                            style={{ color: 'var(--mist)' }}
+                          >
+                            {detail}
+                          </span>
+                        )}
+                      </span>
+                      {note && (
+                        <span
+                          className="ml-auto flex-none text-xs"
+                          style={{ color: 'var(--mist)' }}
+                        >
+                          {note}
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </fieldset>
+              {hostsError && <Note>Couldn’t load other hosts.</Note>}
+            </div>
+
+            <div className="flex-none pb-1">
               <SectionTitle>Start</SectionTitle>
               <div className="px-[18px]">
-                {enabledTools.length > 0 && (
-                  <fieldset aria-label="Session kind" className="lantern-seg">
-                    {(['agent', 'shell'] as const).map((value) => (
-                      <button
-                        key={value}
-                        type="button"
-                        aria-pressed={kind === value}
-                        onClick={() => setKind(value)}
-                      >
-                        {value === 'agent' ? 'Agent' : 'Shell'}
-                      </button>
-                    ))}
-                  </fieldset>
-                )}
-                {kind === 'agent' && enabledTools.length > 0 && (
+                <fieldset aria-label="Session kind" className="lantern-seg">
+                  {(['agent', 'shell'] as const).map((value) => (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={kind === value}
+                      onClick={() => setKind(value)}
+                    >
+                      {value === 'agent' ? 'Agent' : 'Shell'}
+                    </button>
+                  ))}
+                </fieldset>
+                {kind === 'agent' && tools.length > 0 && (
                   <fieldset aria-label="Agent" className="lantern-tools mt-2.5">
                     <AgentChoices
-                      tools={enabledTools}
-                      glances={glances}
+                      tools={tools}
+                      glances={host ? [] : glances}
                       picked={tool?.slug}
+                      hostname={targetHostname}
+                      checkAvailability={hostConnected}
                       onPick={setPickedToolSlug}
                     />
                   </fieldset>
                 )}
+                {kind === 'agent' &&
+                  (catalogue.isLoading ||
+                    catalogue.isError ||
+                    !tool ||
+                    away) && (
+                    <p
+                      className="mt-1.5 text-xs"
+                      style={{ color: 'var(--mist)' }}
+                      aria-live="polite"
+                    >
+                      {catalogue.isLoading ? (
+                        'Checking agents…'
+                      ) : catalogue.isError ? (
+                        <>
+                          Couldn’t check agents.{' '}
+                          <button
+                            type="button"
+                            className="underline"
+                            onClick={() => void catalogue.refetch()}
+                          >
+                            Try again
+                          </button>
+                        </>
+                      ) : away ? (
+                        'Agents will be checked when this host connects.'
+                      ) : (
+                        `No agents available on ${targetHostname}.`
+                      )}
+                    </p>
+                  )}
                 {toolIsLastUsed && (
                   <p
                     className="mt-1.5 text-xs"
@@ -381,55 +520,6 @@ export function NewSessionDialog({
                 )}
               </div>
             </div>
-
-            {(hosts.length > 0 || hostsError) && (
-              <div className="flex-none pb-1">
-                <SectionTitle>Runs on</SectionTitle>
-                {hostsError ? (
-                  <Note>Couldn’t load hosts. New sessions run here.</Note>
-                ) : (
-                  <fieldset
-                    aria-label="Runs on"
-                    className="lantern-tools mx-[18px]"
-                    data-testid="new-session-hosts"
-                  >
-                    {[
-                      { name: null, state: 'connected' as const },
-                      ...hosts,
-                    ].map((h) => {
-                      const note = h.name ? HOST_STATE_LABELS[h.state] : ''
-                      return (
-                        <button
-                          key={h.name ?? ''}
-                          type="button"
-                          disabled={(creating && !!h.name) || starting}
-                          aria-pressed={(h.name ?? undefined) === host}
-                          onClick={() => setPickedHost(h.name)}
-                          className="lantern-tool"
-                        >
-                          <span className="truncate">
-                            {sessionHostLabel(h.name)}
-                          </span>
-                          {note && (
-                            <span
-                              className="ml-auto flex-none text-xs"
-                              style={{ color: 'var(--mist)' }}
-                            >
-                              {note}
-                            </span>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </fieldset>
-                )}
-              </div>
-            )}
-            {hostsLoading && hosts.length === 0 && (
-              <p className="sr-only" aria-live="polite">
-                Loading hosts…
-              </p>
-            )}
 
             <div className="projects overscroll-contain pb-2">
               <SectionTitle>Project</SectionTitle>
@@ -511,14 +601,14 @@ export function NewSessionDialog({
                 </div>
               )}
               {away && (
-                <Note>{`${sessionHostLabel(host)} is off or out of reach. Starting a session there turns it on first.`}</Note>
+                <Note>{`${targetHostname} is off or out of reach. Starting a session there turns it on first.`}</Note>
               )}
               {creating ? null : isLoading && !preparedProject ? (
                 <Note>Loading projects…</Note>
               ) : isError && !preparedProject ? (
                 <Note>
                   {host
-                    ? `${remote.error?.message || `Couldn’t load projects on ${sessionHostLabel(host)}`}.`
+                    ? `${remote.error?.message || `Couldn’t load projects on ${targetHostname}`}.`
                     : "Couldn't load projects."}{' '}
                   <button
                     type="button"
@@ -531,9 +621,7 @@ export function NewSessionDialog({
                 </Note>
               ) : projects.length === 0 ? (
                 <Note>
-                  {host
-                    ? `No projects on ${sessionHostLabel(host)}.`
-                    : 'No projects.'}
+                  {host ? `No projects on ${targetHostname}.` : 'No projects.'}
                 </Note>
               ) : visibleProjects.length === 0 ? (
                 <Note>No project matches “{query.trim()}”.</Note>
@@ -556,7 +644,7 @@ export function NewSessionDialog({
                       <span aria-hidden="true" className="radio" />
                       <span className="min-w-0">
                         <span className="block truncate text-sm">{p.name}</span>
-                        {p.root_path && (
+                        {p.root_path && !away && (
                           <span className="path block truncate">
                             {p.root_path}
                           </span>
@@ -641,6 +729,7 @@ export function NewSessionDialog({
               onClick={() => void start()}
               disabled={
                 starting ||
+                !canStart ||
                 (creating ? !newProjectId || !setup.root : !project) ||
                 (verifying && !canVerify)
               }
@@ -649,8 +738,7 @@ export function NewSessionDialog({
               {starting
                 ? creating
                   ? 'Creating project…'
-                  : (startingLabel(hosts.find((h) => h.name === host)) ??
-                    'Starting…')
+                  : (startingLabel(selectedHost) ?? 'Starting…')
                 : creating
                   ? 'Create project and start'
                   : startText}

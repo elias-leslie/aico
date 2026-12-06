@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { HostChoice } from './hooks/use-hosts'
 import type { MachineGuest } from './hooks/use-machine-guests'
+import { rememberWorkstation } from './machine-name'
 import {
   autostartHint,
   buildMachines,
@@ -283,9 +284,10 @@ describe('served from the standby', () => {
 })
 
 describe('sessionHostLabel', () => {
-  it('names this computer and the Proxmox link the same as Machines', () => {
-    expect(sessionHostLabel(null)).toBe('Workstation')
-    expect(sessionHostLabel('aico')).toBe('Standby')
+  it('uses hostnames for the current server and its session links', () => {
+    rememberWorkstation('lab-box')
+    expect(sessionHostLabel(null)).toBe('lab-box')
+    expect(sessionHostLabel('aico')).toBe('aico')
     expect(sessionHostLabel('agent-work')).toBe('agent-work')
   })
 })

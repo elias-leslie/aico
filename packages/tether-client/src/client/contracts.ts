@@ -159,6 +159,8 @@ export interface PeerMark {
 /** One remote host from `GET /v1/hosts` ("This computer" is implied, not listed). */
 export interface HostInfo {
   name: string
+  /** The hostname last verified by Tether. */
+  hostname?: string | null
   /** The ssh Host alias the link uses. */
   ssh: string
   /** The link's ssh ControlMaster socket (`$XDG_RUNTIME_DIR/aico/fleet/<name>/exec.sock`). */

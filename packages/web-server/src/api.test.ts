@@ -616,13 +616,21 @@ describe('panes', () => {
 
   it('starts a tab on a linked host, and says why when the host is away', async () => {
     tether.hostRows = [
-      { name: 'agent-work', state: 'connected', ssh: 'agent-work', sessions: 0 },
+      {
+        name: 'agent-work',
+        hostname: 'build-box',
+        state: 'connected',
+        ssh: 'agent-work',
+        sessions: 0,
+      },
       { name: 'lab', state: 'offline', ssh: 'lab', sessions: 1 },
     ]
     expect((await call('GET', '/api/hosts')).body).toEqual({
+      hostname: 'lab-box',
       items: [
         {
           name: 'agent-work',
+          hostname: 'build-box',
           state: 'connected',
           since: null,
           sessions: 0,
@@ -708,7 +716,30 @@ describe('panes', () => {
   })
 
   it('lists no hosts when Tether links to none', async () => {
-    expect((await call('GET', '/api/hosts')).body).toEqual({ items: [] })
+    expect((await call('GET', '/api/hosts')).body).toEqual({ hostname: 'lab-box', items: [] })
+  })
+
+  it('launches a remote-only tool and rolls back a tab when the host can’t launch it', async () => {
+    tether.hostRows = [{ name: 'worker', state: 'connected', ssh: 'worker', sessions: 0 }]
+    const pane = {
+      pane_type: 'project',
+      pane_name: 'Aico',
+      project_id: 'aico',
+      agent_tool_slug: 'worker-agent',
+      host: 'worker',
+    }
+    const started = await call('POST', '/api/panes', pane)
+    expect(started.status).toBe(200)
+    expect(started.body.active_mode).toBe('worker-agent')
+    expect(tether.sessions.size).toBe(2)
+
+    tether.unavailableTool = 'worker-agent'
+    expect(await call('POST', '/api/panes', pane)).toMatchObject({
+      status: 409,
+      body: { detail: 'Launcher is missing.' },
+    })
+    expect(tether.sessions.size).toBe(2)
+    expect(store.listPanes()).toHaveLength(1)
   })
 
   it('validates the request and the tool', async () => {
@@ -871,6 +902,27 @@ describe('projects, tools, health', () => {
     expect(all[0].status_line).toBe(false)
     const enabled = (await call('GET', '/api/agent-tools?enabled_only=true')).body
     expect(enabled.map((t: { slug: string }) => t.slug)).toEqual(['shell', 'claude'])
+  })
+
+  it('reports launchability from the requested host and keeps older answers unknown', async () => {
+    tether.hostAnswers.set('GET /v1/tools?host=worker&availability=1', {
+      status: 200,
+      body: {
+        items: [
+          { slug: 'worker-agent', launchable: true },
+          { slug: 'codex', launchable: false },
+          { slug: 'pi' },
+        ],
+      },
+    })
+    const { status, body } = await call('GET', '/api/agent-tools?availability=1&host=worker')
+    expect(status).toBe(200)
+    expect(body).toEqual([
+      expect.objectContaining({ slug: 'codex', launchable: false }),
+      expect.objectContaining({ slug: 'pi', launchable: null }),
+      expect.objectContaining({ slug: 'worker-agent', launchable: true }),
+    ])
+    expect((await call('GET', '/api/agent-tools?host=../worker')).status).toBe(422)
   })
 
   it('reports health from Tether', async () => {

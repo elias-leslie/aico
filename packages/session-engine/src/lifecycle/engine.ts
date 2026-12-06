@@ -25,7 +25,7 @@ import {
 } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
 import { homedir, uptime } from 'node:os'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import { hostAdmissionPath, readHostAdmission } from '@aico/shared/host-admission'
 import { AgentAdmissionDenied } from '@aico/shared/host-pressure'
@@ -183,7 +183,13 @@ import {
   withLastDelivery,
 } from './tui/delivery'
 import { detectTuiFromProcessNames, parseProcessTable, processTreeNames } from './tui/detect'
-import { type AgentExitMarker, paneCommand, paneGatePath, parseAgentExitMarker } from './tui/launch'
+import {
+  type AgentExitMarker,
+  effectiveTuiPath,
+  paneCommand,
+  paneGatePath,
+  parseAgentExitMarker,
+} from './tui/launch'
 import { agentProcessNames, getTui, listTuis } from './tui/registry'
 import type { ContextStatus, TuiSpec } from './tui/spec'
 
@@ -994,6 +1000,11 @@ function createInternalSession(
   )
 }
 
+function paneLauncherEnvironment(): { PATH: string; HOME: string } {
+  const env = cfg().env
+  return { PATH: agentPanePath(paneGatePath(env)), HOME: env.HOME ?? homedir() }
+}
+
 /** Pane environment (docs/compat-contract.md "Pane environment markers"). */
 export function managedEnvironment(
   widgetId: string,
@@ -1010,15 +1021,13 @@ export function managedEnvironment(
   // The launch gate and supervisor never source shell profiles. Pin the exact
   // service PATH onto every new/respawned pane so context verification and the
   // command that actually runs cannot resolve different launcher binaries.
-  environment.PATH = paneGatePath(cfg().env)
   // Agent shims go first on PATH so a system-bus systemctl/systemd-run/pkexec
   // from an agent fails at once instead of popping the owner's polkit dialog
   // (scripts/shims/). Skipped until the installer has created the directory.
-  environment.PATH = agentPanePath(environment.PATH)
   // The durable tmux server starts under the user manager, whose HOME may
   // differ from this process (for example in an isolated test run). Keep the
   // pane's home aligned with the daemon profile and its chosen cwd.
-  environment.HOME = cfg().env.HOME ?? homedir()
+  Object.assign(environment, paneLauncherEnvironment())
   // Clipboard image paste and desktop notifications need the live desktop
   // session, even in panes of a server that started before it existed.
   Object.assign(environment, cfg().graphicalEnv?.())
@@ -2146,6 +2155,27 @@ function fail(widgetId: string, failure: EnsureFailure): false {
 
 export function lastEnsureFailure(widgetId: string): EnsureFailure | undefined {
   return ensureFailures.get(widgetId)
+}
+
+/** Check a registry launcher without starting a session. Project-relative
+ * launchers and lookup paths can only be checked when a project is known. */
+export async function launcherAvailable(tool: TuiSpec): Promise<boolean | null> {
+  const executable = tool.command[0]
+  if (!executable) return null
+  const graphical = cfg().graphicalEnv?.()
+  const base = { ...cfg().env, ...graphical }
+  const environment = {
+    ...tmuxServerEnvironment(base, passthroughFromEnv(base)),
+    ...paneLauncherEnvironment(),
+    ...graphical,
+  }
+  const path = effectiveTuiPath(tool, environment)
+  if (
+    !isAbsolute(executable) &&
+    (executable.includes('/') || path.split(':').some((dir) => !isAbsolute(dir)))
+  )
+    return null
+  return !!(await resolveLauncher(executable, tool, { env: environment }))
 }
 
 /** Check the host executable only for a new direct launch. Entry sessions run

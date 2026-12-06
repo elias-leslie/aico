@@ -1,6 +1,4 @@
-// What a machine is called, everywhere: the main Aico's computer is the Workstation, the Proxmox
-// host is the Proxmox host, the second Aico (machine `aico`) is the Standby, others go by their own name. Status says which machine it runs on;
-// until it has, a machine goes by its own name.
+// Role labels for Status and Machines. Session surfaces show hostnames.
 
 /** The machine that is this workstation (Status's `machine`), once Status has said. */
 let workstation: string | null = null
@@ -23,6 +21,5 @@ export function machineLabel(key: string): string {
   return workstation !== null && key === workstation ? WORKSTATION_LABEL : key
 }
 
-/** The machine serving this page, by what it is called; the Workstation until Status has said. */
-export const thisMachineLabel = (): string =>
-  workstation === null ? WORKSTATION_LABEL : machineLabel(workstation)
+/** The hostname serving this page, once Status has reported it. */
+export const thisMachineHostname = (): string | null => workstation

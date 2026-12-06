@@ -94,12 +94,12 @@ describe('TerminalTabs session controls', () => {
       ),
     ).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-    // One on the Workstation says so.
+    // With no hostname in Status yet, the local session says where it is.
     slots.list = [slot]
     slots.ending = slot
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
     expect(
-      screen.getByText(/^End “Work shell” \(Shell on Workstation\)\?/),
+      screen.getByText(/^End “Work shell” \(Shell on This server\)\?/),
     ).toBeInTheDocument()
   })
 

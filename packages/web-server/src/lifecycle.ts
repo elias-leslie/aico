@@ -168,6 +168,13 @@ export function createLifecycle(deps: LifecycleDeps) {
         initialPrompt: input.firstMessage,
       }),
     )
+    if (input.host && descriptor.failure?.code === 'workload_unavailable') {
+      await endSession(descriptor.id)
+      throw new HttpError(
+        409,
+        descriptor.failure.reason || 'The agent couldn’t start on this host.',
+      )
+    }
     const link = store.link(descriptor.id, input.paneId, descriptor.tool || input.mode)
     return fromTether(descriptor, link)
   }

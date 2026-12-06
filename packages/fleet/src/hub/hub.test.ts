@@ -464,6 +464,13 @@ describe('hub', () => {
     expect(reload).not.toHaveBeenCalled()
   })
 
+  it('shows the last verified hostname even when the link drops', async () => {
+    expect(hub.hosts()).toMatchObject([{ name: 'vm', hostname: 'vm-1', state: 'connected' }])
+    await peer.stop()
+    await vi.waitFor(() => expect(state()).toBe('offline'))
+    expect(hub.hosts()).toMatchObject([{ name: 'vm', hostname: 'vm-1', state: 'offline' }])
+  })
+
   it('keeps a down peer’s sessions as stale, never gone, and resyncs on return', async () => {
     events = []
     await peer.stop()

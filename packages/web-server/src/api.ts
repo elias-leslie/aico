@@ -137,8 +137,9 @@ export function buildApi(deps: ApiDeps): Router {
     if (paneType === 'adhoc' && projectId)
       throw new HttpError(400, 'project_id must be empty for adhoc panes')
     // `shell`: the tab holds a shell alone, with no agent beside it.
+    // The destination resolves its own agent slugs, including after a wake.
     const agentMode =
-      toolRef === SHELL_MODE ? SHELL_MODE : toolRef ? await requireTool(toolRef) : null
+      toolRef && toolRef !== SHELL_MODE && !host ? await requireTool(toolRef) : (toolRef ?? null)
     const created = await life.createPane({
       paneType,
       paneName,
@@ -428,7 +429,13 @@ export function buildApi(deps: ApiDeps): Router {
 
   router.on('GET', '/api/agent-tools', async (ctx) => {
     const enabledOnly = ctx.query.get('enabled_only') === 'true'
-    const { items } = await tetherCall(() => listTools(tether))
+    const host = ctx.query.get('host')
+    if (host !== null && (host.length > 64 || !HOST_NAME.test(host)))
+      throw new HttpError(422, 'host must be a host name')
+    const query = new URLSearchParams()
+    if (host) query.set('host', host)
+    if (ctx.query.get('availability') === '1') query.set('availability', '1')
+    const { items } = await tetherCall(() => listTools(tether, query))
     const iso = (ms: unknown) =>
       typeof ms === 'number' && ms > 0 ? new Date(ms).toISOString() : null
     return items
@@ -445,6 +452,9 @@ export function buildApi(deps: ApiDeps): Router {
         display_order: typeof tool.displayOrder === 'number' ? tool.displayOrder : 0,
         is_default: tool.isDefault === true,
         enabled: tool.enabled !== false,
+        ...(query.has('availability')
+          ? { launchable: typeof tool.launchable === 'boolean' ? tool.launchable : null }
+          : {}),
         aliases: Array.isArray(tool.aliases) ? tool.aliases : [],
         context_hook: tool.contextHook ?? null,
         accepts_first_message: tool.rootCapable === true,

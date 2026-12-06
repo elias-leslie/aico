@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request, type Server } from 'node:http'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Hub } from '@aico/fleet/hub/hub'
 import { peerRequest, peerStream } from '@aico/fleet/peer-http'
@@ -318,6 +318,35 @@ describe('lifecycle API (no tmux started)', () => {
 })
 
 describe('agent tools API', () => {
+  it('identifies a standalone machine without host configuration', async () => {
+    expect(await call('GET', '/v1/hosts')).toMatchObject({
+      status: 200,
+      body: { hostname: hostname(), items: [] },
+    })
+  })
+
+  it('checks an executable, an absent launcher and a project-relative launcher', async () => {
+    const executable = join(dir, 'test-agent')
+    writeFileSync(executable, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    for (const [slug, command] of [
+      ['ready-agent', executable],
+      ['missing-agent', join(dir, 'missing')],
+      ['project-agent', './bin/agent'],
+    ]) {
+      expect((await call('POST', '/v1/tools', { slug, name: slug, command })).status).toBe(201)
+    }
+    expect(await call('GET', '/v1/tools?availability=1')).toMatchObject({
+      status: 200,
+      body: {
+        items: expect.arrayContaining([
+          expect.objectContaining({ slug: 'ready-agent', launchable: true }),
+          expect.objectContaining({ slug: 'missing-agent', launchable: false }),
+          expect.objectContaining({ slug: 'project-agent', launchable: null }),
+        ]),
+      },
+    })
+  })
+
   it('lists, creates from a command string, patches and deletes', async () => {
     const list = await call('GET', '/v1/tools')
     expect(list.body).toMatchObject({ defaultSlug: 'codex' })

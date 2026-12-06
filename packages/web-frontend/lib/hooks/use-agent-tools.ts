@@ -27,6 +27,8 @@ export interface AgentTool {
   display_order: number
   is_default: boolean
   enabled: boolean
+  /** Whether Tether found this launcher on the selected host. */
+  launchable?: boolean | null
   aliases: string[]
   context_hook: string | null
   /** Tether can pass a prompt when this tool starts. */
@@ -50,6 +52,37 @@ function isAgentTool(tool: Pick<AgentTool, 'slug'>): boolean {
 
 async function fetchAgentTools(): Promise<AgentTool[]> {
   return apiFetch('/api/agent-tools', undefined, 'Failed to fetch agent tools')
+}
+
+export function useSessionAgentTools(
+  host: string | undefined,
+  enabled: boolean,
+) {
+  const query = useQuery({
+    queryKey: ['agent-tools', 'availability', host],
+    queryFn: () => {
+      const params = new URLSearchParams({
+        availability: '1',
+        enabled_only: 'true',
+      })
+      if (host) params.set('host', host)
+      return apiFetch<AgentTool[]>(
+        `/api/agent-tools?${params}`,
+        undefined,
+        'Couldn’t check agents',
+      )
+    },
+    enabled,
+    staleTime: 0,
+    retry: false,
+  })
+  return {
+    tools:
+      query.data?.filter((tool) => tool.enabled && isAgentTool(tool)) ?? [],
+    isLoading: query.isLoading,
+    isError: query.isError,
+    refetch: query.refetch,
+  }
 }
 
 async function switchPaneAgentTool(

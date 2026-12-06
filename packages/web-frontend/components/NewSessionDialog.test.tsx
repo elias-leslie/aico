@@ -8,7 +8,6 @@ import {
 } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { rememberWorkstation } from '@/lib/machine-name'
 import { NewSessionDialog } from './NewSessionDialog'
 
 type Start = ComponentProps<typeof NewSessionDialog>['onStart']
@@ -35,7 +34,6 @@ const tools = [
 vi.mock('@/lib/hooks/use-project-settings', () => ({
   useProjectSettings: () => projectState,
 }))
-const statusState = vi.hoisted(() => ({ machine: 'davion-sidarli' }))
 const projectSetup = vi.hoisted(() => ({
   root: '/srv/workspaces/projects',
   create: vi.fn(),
@@ -45,7 +43,13 @@ vi.mock('@/lib/hooks/use-project-setup', async (importOriginal) => ({
   useProjectSetup: () => projectSetup,
 }))
 const hostState = vi.hoisted(() => ({
-  hosts: [] as Array<{ name: string; state: string; wake?: unknown }>,
+  hostname: 'davion-sidarli',
+  hosts: [] as Array<{
+    name: string
+    hostname?: string
+    state: string
+    wake?: unknown
+  }>,
   isLoading: false,
   isError: false,
 }))
@@ -56,11 +60,16 @@ const hostProjects = vi.hoisted(() => ({
   >,
   failures: {} as Record<string, string>,
 }))
-vi.mock('@/lib/hooks/use-status', () => ({
-  useStatus: () => {
-    rememberWorkstation(statusState.machine)
-    return {}
-  },
+const guestState = vi.hoisted(() => ({
+  guests: [] as Array<{
+    machine: string
+    kind: string
+    vmid: number
+    node: string
+  }>,
+}))
+vi.mock('@/lib/hooks/use-machine-guests', () => ({
+  useMachineGuests: () => guestState,
 }))
 vi.mock('@/lib/hooks/use-hosts', async (importOriginal) => ({
   startingLabel: (
@@ -85,8 +94,21 @@ vi.mock('@/lib/hooks/use-hosts', async (importOriginal) => ({
     }
   },
 }))
+const toolState = vi.hoisted(() => ({
+  lists: {} as Record<string, unknown[]>,
+  select: vi.fn(),
+  pending: '',
+}))
 vi.mock('@/lib/hooks/use-agent-tools', () => ({
-  useAgentTools: () => ({ enabledTools: tools, defaultTool: tools[0] }),
+  useSessionAgentTools: (host: string | undefined, enabled: boolean) => {
+    toolState.select(host, enabled)
+    return {
+      tools: enabled ? (toolState.lists[host ?? 'local'] ?? tools) : [],
+      isLoading: enabled && host === toolState.pending,
+      isError: false,
+      refetch: vi.fn(),
+    }
+  },
 }))
 
 const usage = vi.hoisted(() => ({
@@ -120,7 +142,12 @@ describe('NewSessionDialog', () => {
     projectState.isLoading = false
     projectState.isError = false
     hostState.hosts = []
+    hostState.hostname = 'davion-sidarli'
     hostState.isError = false
+    guestState.guests = []
+    toolState.lists = {}
+    toolState.select.mockClear()
+    toolState.pending = ''
     hostProjects.lists = {
       'agent-work': [{ id: 'neri', name: 'Neri', root_path: '/home/u/neri' }],
       lab: [{ id: 'neri', name: 'Neri', root_path: '/home/u/neri' }],
@@ -276,40 +303,53 @@ describe('NewSessionDialog', () => {
     usage.report = null
   })
 
-  it('offers no host choice when Tether links to no host', () => {
+  it('shows the standalone host’s own hostname even without any links', () => {
+    hostState.hostname = 'lab-box'
     renderDialog()
-    expect(screen.queryByRole('group', { name: 'Runs on' })).toBeNull()
+    const hosts = screen.getByRole('group', { name: 'Runs on' })
+    expect(
+      within(hosts).getByRole('button', { name: /lab-box/ }),
+    ).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('names this machine the Standby when the Standby serves the page', () => {
-    statusState.machine = 'aico'
-    hostState.hosts = [{ name: 'davion-sidarli', state: 'offline' }]
+  it('distinguishes the current guest, its physical host and a linked hostname', () => {
+    hostState.hostname = 'aico'
+    hostState.hosts = [
+      { name: 'desk-link', hostname: 'davion-sidarli', state: 'offline' },
+    ]
+    guestState.guests = [
+      { machine: 'aico', kind: 'ct', vmid: 190, node: 'davion-gem' },
+    ]
     renderDialog('neri')
     const hosts = screen.getByRole('group', { name: 'Runs on' })
-    expect(within(hosts).getByRole('button', { name: 'Standby' })).toBeTruthy()
+    const here = within(hosts).getByRole('button', {
+      name: /aico CT 190 on davion-gem/,
+    })
+    expect(here).toHaveAttribute('aria-pressed', 'true')
+    expect(here).toHaveAttribute(
+      'title',
+      'Serving this page · CT 190 on davion-gem',
+    )
     expect(
-      within(hosts).getAllByRole('button', { name: /Workstation/ }),
-    ).toHaveLength(1)
-    statusState.machine = 'davion-sidarli'
-    rememberWorkstation('davion-sidarli')
+      within(hosts).getByRole('button', { name: 'davion-sidarli offline' }),
+    ).toBeVisible()
   })
 
-  it('starts on a chosen host, with Workstation as the default', () => {
+  it('starts on a chosen host and uses its registered link for routing', () => {
     hostState.hosts = [
-      { name: 'agent-work', state: 'connected' },
+      { name: 'agent-work', hostname: 'build-box', state: 'connected' },
       { name: 'lab', state: 'offline' },
     ]
     const { onStart } = renderDialog('neri')
     const hosts = screen.getByRole('group', { name: 'Runs on' })
-    expect(screen.getByRole('button', { name: 'Workstation' })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    )
+    expect(
+      screen.getByRole('button', { name: /davion-sidarli/ }),
+    ).toHaveAttribute('aria-pressed', 'true')
     expect(hosts).toHaveTextContent('offline')
-    fireEvent.click(screen.getByRole('button', { name: 'agent-work' }))
+    fireEvent.click(screen.getByRole('button', { name: 'build-box' }))
     fireEvent.click(
       screen.getByRole('button', {
-        name: 'Start Claude Code in Neri on agent-work',
+        name: 'Start Claude Code in Neri on build-box',
       }),
     )
     expect(onStart).toHaveBeenCalledWith(
@@ -318,6 +358,46 @@ describe('NewSessionDialog', () => {
       'claude-code',
       'agent-work',
     )
+  })
+
+  it('selects from the connected host’s available tools and marks a missing launcher', () => {
+    hostState.hosts = [{ name: 'lab', hostname: 'lab-box', state: 'connected' }]
+    toolState.lists.lab = [
+      { ...tools[0], launchable: false },
+      { ...tools[1], slug: 'lab-agent', name: 'Lab Agent', launchable: true },
+    ]
+    const { onStart } = renderDialog('neri')
+    fireEvent.click(screen.getByRole('button', { name: 'lab-box' }))
+    expect(
+      screen.getByRole('button', { name: 'Claude Code Missing on lab-box' }),
+    ).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.queryByRole('button', { name: 'Pi' })).toBeNull()
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Start Lab Agent in Neri on lab-box',
+      }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'neri',
+      '/home/u/neri',
+      'lab-agent',
+      'lab',
+    )
+  })
+
+  it('waits for the selected host’s agent list and keeps shell available', () => {
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    toolState.pending = 'lab'
+    toolState.lists.lab = []
+    const { onStart } = renderDialog('neri')
+    fireEvent.click(screen.getByRole('button', { name: 'lab' }))
+    expect(screen.getByText('Checking agents…')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Shell' }))
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start a shell in Neri on lab' }),
+    )
+    expect(onStart).toHaveBeenCalledWith('neri', '/home/u/neri', 'shell', 'lab')
   })
 
   it('shows the host starting while a create waits on it', async () => {
@@ -370,13 +450,17 @@ describe('NewSessionDialog', () => {
   })
 
   it("starts on a host that is off in this computer's projects, which turns it on", () => {
-    hostState.hosts = [{ name: 'agent-work', state: 'offline' }]
+    hostState.hosts = [{ name: 'agent-work', state: 'powered_off' }]
     delete hostProjects.lists['agent-work']
     hostProjects.failures['agent-work'] =
       'agent-work is offline (not reachable)'
     const { onStart } = renderDialog('neri')
     fireEvent.click(screen.getByRole('button', { name: /^agent-work/ }))
     expect(screen.getByText(/agent-work is off or out of reach/)).toBeTruthy()
+    expect(
+      screen.getByText('Agents will be checked when this host connects.'),
+    ).toBeVisible()
+    expect(toolState.select).not.toHaveBeenCalledWith('agent-work', true)
     fireEvent.click(
       screen.getByRole('button', {
         name: 'Start Claude Code in Neri on agent-work',
@@ -384,7 +468,7 @@ describe('NewSessionDialog', () => {
     )
     expect(onStart).toHaveBeenCalledWith(
       'neri',
-      '/srv/neri',
+      null,
       'claude-code',
       'agent-work',
     )

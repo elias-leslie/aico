@@ -74,13 +74,16 @@ export function respawnSession(
 }
 
 /** Every tool in Tether's registry (the shared client's `tools()` lists enabled ones only). */
-export async function listTools(tether: TetherClient): Promise<{
+export async function listTools(
+  tether: TetherClient,
+  query?: URLSearchParams,
+): Promise<{
   items: Record<string, unknown>[]
   defaultSlug: string | null
 }> {
   const { body } = await tether.request<{ items?: unknown; defaultSlug?: unknown }>(
     'GET',
-    '/v1/tools',
+    query?.size ? `/v1/tools?${query}` : '/v1/tools',
   )
   return {
     items: Array.isArray(body?.items)
@@ -153,6 +156,7 @@ export function toHttpError(error: unknown, notFound?: string): HttpError {
     ]
     let detail = error.code === 'not_found' && notFound ? notFound : knownDetail
     if (error.code === 'host_unavailable') detail = hostUnavailable(error)
+    if (error.code === 'workload_unavailable' && error.reason) detail = error.reason
     if ((error.code === 'blocked' || error.code === 'admission_denied') && error.reason)
       detail = `${detail} (${error.reason})`
     return new HttpError(status, detail, error)

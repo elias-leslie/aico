@@ -7,7 +7,7 @@ import type { Hub } from '@aico/fleet/hub/hub'
 import { installedRelease } from '@aico/fleet/hub/update'
 import { isPeerRequest } from '@aico/fleet/peer-http'
 import { getWidget } from '@aico/session-engine/catalog'
-import { lifecycleStatus } from '@aico/session-engine/engine'
+import { launcherAvailable, lifecycleStatus } from '@aico/session-engine/engine'
 import type { EventBus, TetherEvent } from '@aico/session-engine/events'
 import {
   DEFAULT_MEMORY_POLICY,
@@ -30,6 +30,7 @@ import {
   isDeliveryTool,
   isRootCreateTool,
   supportsInstructions,
+  toolSpec,
 } from '@aico/session-engine/tui/registry'
 import {
   HttpError,
@@ -361,8 +362,16 @@ function buildRouter(context: ServerContext): Router {
       if (host) return requireHub(context).query(res, host, withoutHost('/v1/tools', query))
       const enabledOnly = query.get('enabled') === '1' || query.get('enabled') === 'true'
       const tools = store.listTools({ enabledOnly })
+      const probe = query.get('availability') === '1'
       sendJson(res, 200, {
-        items: tools.map(toolJson),
+        items: probe
+          ? await Promise.all(
+              tools.map(async (tool) => ({
+                ...toolJson(tool),
+                launchable: tool.enabled ? await launcherAvailable(toolSpec(tool)) : null,
+              })),
+            )
+          : tools.map(toolJson),
         defaultSlug: store.defaultTool()?.slug ?? null,
       })
     })
@@ -430,7 +439,7 @@ function buildRouter(context: ServerContext): Router {
       streamEvents(context, req, res, query)
     })
     .add('GET', '/v1/hosts', (_req, res) => {
-      sendJson(res, 200, { items: context.hub?.hosts() ?? [] })
+      sendJson(res, 200, { hostname: machineIdentity().name, items: context.hub?.hosts() ?? [] })
     })
     .add('POST', '/v1/hosts/:name/trust', (_req, res, params) => {
       requireHub(context).trust(params.name ?? '')

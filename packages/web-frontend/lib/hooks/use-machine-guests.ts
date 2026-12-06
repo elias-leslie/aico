@@ -9,6 +9,7 @@ export interface MachineGuest {
   /** The machine name Status and Tether know it by. */
   machine: string
   vmid: number
+  node?: string
   kind: 'vm' | 'ct'
   state: 'running' | 'stopped' | 'down' | 'starting' | 'unknown'
   since: string | null
@@ -38,7 +39,7 @@ const POLL_BUSY_MS = 2_000
 
 /** The Proxmox guests (`fast`: ask every 2 s, while a start is being followed); `guests` is null when they could not be read (and `failure` says why),
  * never an empty list standing in for unknown. */
-export function useMachineGuests(fast = false) {
+export function useMachineGuests(fast = false, enabled = true) {
   const query = useQuery({
     queryKey: ['machine-guests'],
     queryFn: () =>
@@ -48,6 +49,7 @@ export function useMachineGuests(fast = false) {
         'Couldn’t read the Proxmox guests',
       ),
     staleTime: 5_000,
+    enabled,
     refetchInterval: (current) =>
       fast || current.state.data?.items.some((guest) => guest.busy)
         ? POLL_BUSY_MS

@@ -7,6 +7,7 @@ import type { ProjectSetting } from './use-project-settings'
 /** A Tether peer a session can run on, and whether it can be reached now. */
 export interface HostChoice {
   name: string
+  hostname?: string | null
   state:
     | 'connected'
     | 'connecting'
@@ -47,7 +48,7 @@ export const WAKE_STEP_LABELS = {
 export function startingLabel(host: HostChoice | undefined): string | null {
   if (!host || !isStarting(host)) return null
   const step = host.wake?.step ? WAKE_STEP_LABELS[host.wake.step] : null
-  return `Starting ${host.name}…${step ? ` ${step}` : ''}`
+  return `Starting ${host.hostname || host.name}…${step ? ` ${step}` : ''}`
 }
 
 export const HOST_STATE_LABELS: Record<HostChoice['state'], string> = {
@@ -64,7 +65,7 @@ export function useHosts(enabled = true, watch = false) {
   const query = useQuery({
     queryKey: ['hosts'],
     queryFn: () =>
-      apiFetch<{ items: HostChoice[] }>(
+      apiFetch<{ hostname?: string; items: HostChoice[] }>(
         '/api/hosts',
         undefined,
         'Couldn’t load hosts',
@@ -77,6 +78,7 @@ export function useHosts(enabled = true, watch = false) {
         : false,
   })
   return {
+    hostname: query.data?.hostname,
     hosts: query.data?.items ?? [],
     isLoading: query.isLoading,
     isError: query.isError,
