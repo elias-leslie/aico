@@ -79,17 +79,27 @@ describe('context inventory and use', () => {
     const path = join(dir, 'context.db')
     try {
       const old = openContext(path)
+      old
+        .prepare('INSERT INTO launch_tools (name, label, position) VALUES (?, ?, ?)')
+        .run('antigravity', 'Antigravity', 1)
       old.exec('DROP TABLE role_context_overrides; PRAGMA user_version = 3')
       old.close()
       const upgraded = openContext(path)
       try {
-        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 11 })
+        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 12 })
         expect(
           upgraded.prepare('SELECT count(*) AS n FROM role_context_overrides').get(),
         ).toMatchObject({ n: 0 })
         expect(
           upgraded.prepare("SELECT jobs FROM launch_deny WHERE provider = 'antigravity'").get(),
         ).toMatchObject({ jobs: '["hunting","recon"]' })
+        expect(
+          upgraded
+            .prepare(
+              "SELECT json_extract(default_row, '$.model') AS model FROM launch_tools WHERE name = 'antigravity'",
+            )
+            .get(),
+        ).toMatchObject({ model: 'gemini-4-neon' })
       } finally {
         upgraded.close()
       }

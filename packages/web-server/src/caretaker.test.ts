@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   actionsFor,
   askChain,
@@ -443,22 +443,17 @@ describe('caretaker question and answers', () => {
     expect(parseAnswer({ action: 'x' })).toBeNull()
   })
 
-  it('falls from the subscription to the free tier, and says why when nothing answers', async () => {
+  it('only permits the free tier with the synthetic drill', async () => {
     const down = { sub: async () => ({ failed: 'signed out' }) }
-    expect(
-      await askChain(POLICY, 'q', {
-        ...down,
-        free: async () => '{"diagnosis":"d","action":"none"}',
-      }),
-    ).toEqual({ diagnosis: 'd', action: 'none', model: POLICY.free_tier_models[0] })
-    const failed = await askChain(POLICY, 'q', {
-      ...down,
-      free: async () => {
-        throw new Error('no key')
-      },
-    })
+    const free = vi.fn(async () => '{"diagnosis":"d","action":"none"}')
+    const failed = await askChain(POLICY, 'private diagnostic evidence', { ...down, free })
     expect('failed' in failed && failed.failed).toContain('signed out')
-    expect('failed' in failed && failed.failed).toContain('no key')
+    expect(free).not.toHaveBeenCalled()
+    expect(await askChain(POLICY, 'synthetic drill', { ...down, free }, true)).toEqual({
+      diagnosis: 'd',
+      action: 'none',
+      model: POLICY.free_tier_models[0],
+    })
   })
 
   it('the shipped policy gives no action any way to delete, deploy, publish or send', () => {

@@ -1,7 +1,7 @@
 {
   "about": "`aico caretaker`: when a Status problem outlasts self-healing, one question to a model, one action from this list, then one look to see it cleared. The model only ever names an action id; the commands are here, run without a shell. It reads what `evidence` allows, and has no tools. Everything here is policy: change it here, not in the code.",
   "role": "operations",
-  "models": ["gemini-4-argon", "gemini-3.8-flash"],
+  "models": ["gemini-4-neon", "gemini-4-carbon-low"],
   "free_tier_models": ["gemini-flash-latest", "gemini-flash-lite-latest"],
   "settle_minutes": 10,
   "verify_minutes": 10,

@@ -258,6 +258,9 @@ const MIGRATIONS = [
    UPDATE launch_deny SET jobs = '["hunting","recon"]',
      reason = 'Antigravity is unavailable for hunting and recon.'
      WHERE provider = 'antigravity' AND source = 'Usage-burn lane 13, 2026-11-08';`,
+  `UPDATE launch_tools SET
+     default_row = '{"model":"gemini-4-neon","effort":null,"alternates":[{"model":"gemini-4-carbon-low","effort":null,"when":"Neon is unavailable for the task"}],"why":"Use the active Antigravity subscription with Neon as the default."}'
+     WHERE name = 'antigravity' AND json_extract(default_row, '$.model') IN ('gemini-4-argon-high', 'gemini-3.8-flash-high');`,
 ]
 
 /** The context DB file in a data directory. */

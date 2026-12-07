@@ -5,7 +5,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { createServer, type IncomingMessage, type RequestListener, type Server } from 'node:http'
 import { join } from 'node:path'
-import { type AskResult, ask, dataDir } from '@aico/agent'
+import { type AskOutcome, type AskResult, ask, dataDir } from '@aico/agent'
 import { Catalog, contextDbPath, getPrompt, openContext } from '@aico/context'
 import { privateFile, secretsDir } from '@aico/fleet/secrets'
 import { NoticeError, parseNotice } from '@aico/notify'
@@ -145,13 +145,15 @@ function ownRow(value: unknown, app: string, machine: string) {
   }
 }
 
-/** A local model lives on the workstation's GPU: its failure here says that, not "fetch failed". */
-function localModelOff<T extends { outcome: { kind: string; detail?: unknown } }>(
-  provider: string,
-  result: T,
-): T {
-  if (provider !== 'local' || result.outcome.kind !== 'error') return result
-  const detail = `This model runs on the workstation's GPU, and it isn't reachable: ${String(result.outcome.detail ?? 'no answer')}`
+/** A connection failure applies to every model served by the workstation's Ollama. */
+function localModelOff<T extends { outcome: AskOutcome }>(provider: string, result: T): T {
+  if (
+    provider !== 'local' ||
+    result.outcome.kind !== 'error' ||
+    result.outcome.provider_unavailable !== 'transport'
+  )
+    return result
+  const detail = `The workstation's GPU is unreachable: ${result.outcome.detail}`
   return { ...result, outcome: { ...result.outcome, detail } }
 }
 
@@ -307,24 +309,34 @@ function serviceAppsRouter(deps: ServiceAppsDeps): Router {
     const modelSearch = async (): Promise<Record<string, unknown>> => {
       try {
         const discover = deps.publicSearch ?? publicSearchFallback
-        const args = [
-          value,
-          settings.evidence.public_search_model,
-          settings.evidence.max_results,
-          env,
-        ] as const
-        if (!retail) return await discover(...args)
         const purpose = settings.evidence.purposes.product_offers
-        const task = `${readPrompt(purpose.prompt)}\n\n${JSON.stringify({
-          query: value,
-          market: purpose.market,
-          currency: purpose.currency,
-          ...(body.rejected_urls !== undefined && { rejected_urls: body.rejected_urls }),
-        })}`
-        return await discover(...args, task, undefined, undefined, {
-          rejectedUrls: (body.rejected_urls ?? []) as string[],
-          nonPurchaseUrls: purpose.non_purchase_urls,
-        })
+        const task = retail
+          ? `${readPrompt(purpose.prompt)}\n\n${JSON.stringify({
+              query: value,
+              market: purpose.market,
+              currency: purpose.currency,
+              ...(body.rejected_urls !== undefined && { rejected_urls: body.rejected_urls }),
+            })}`
+          : undefined
+        const searchWith = (model: string) => {
+          const args = [value, model, settings.evidence.max_results, env] as const
+          return (
+            retail
+              ? discover(...args, task, undefined, undefined, {
+                  rejectedUrls: (body.rejected_urls ?? []) as string[],
+                  nonPurchaseUrls: purpose.non_purchase_urls,
+                })
+              : discover(...args)
+          ).catch(() => ({ error: 'Public search fallback unavailable' }))
+        }
+        let result: Record<string, unknown> = await searchWith(
+          settings.evidence.public_search_model,
+        )
+        for (const model of settings.evidence.public_search_fallback_models) {
+          if (!publicSearchUnavailable(result) || result.provider_unavailable) break
+          result = await searchWith(model)
+        }
+        return result
       } catch {
         return { error: 'Public search fallback unavailable' }
       }
@@ -413,6 +425,8 @@ function serviceAppsRouter(deps: ServiceAppsDeps): Router {
       model: model.id,
       cwd: process.cwd(),
       question: prompted,
+      // agy's native schema mode leaves search_web available. Validate the reply here.
+      schemaInPrompt: true,
       ...(body.schema !== undefined && { schema: body.schema }),
       // ask validates every image and its combined size before dispatch.
       ...(body.images !== undefined && {
@@ -433,17 +447,35 @@ function serviceAppsRouter(deps: ServiceAppsDeps): Router {
     }
     let result: AskResult & { provider?: string } = await callAsk(request)
     let resultProvider = model.provider
+    const unavailableProviders = new Set<string>()
+    let retriedInvalidSchema = false
+    const canFallBack = () =>
+      !retriedInvalidSchema &&
+      (wantsFreeTier(result.outcome) || result.outcome.kind === 'schema_invalid')
     for (const fallbackModel of profile.fallback_models ?? []) {
-      if (!wantsFreeTier(result.outcome) && result.outcome.kind !== 'schema_invalid') break
+      if (!canFallBack()) break
+      if (
+        (result.outcome.kind === 'error' && result.outcome.provider_unavailable) ||
+        (resultProvider === 'gemini' &&
+          result.outcome.kind === 'bad_input' &&
+          result.outcome.too_big)
+      )
+        unavailableProviders.add(resultProvider)
       const fallback = catalog.get(fallbackModel.model)
-      if (!fallback || fallback.provider === 'claude')
-        throw new HttpError(503, 'App fallback model is unavailable')
+      if (!fallback || fallback.provider === 'claude') {
+        console.warn(
+          `[service-apps] ${app}/${slug}: unavailable configured fallback ${fallbackModel.model}`,
+        )
+        continue
+      }
+      if (unavailableProviders.has(fallback.provider)) continue
       if (fallbackModel.subscription_only) {
         const now = new Date().toISOString()
         const facts = deps.usageFacts ? deps.usageFacts(now) : productUsageFacts(env, now)
         if (!subscriptionAvailable(fallback.provider, facts, now)) continue
       }
       const first = result
+      retriedInvalidSchema = first.outcome.kind === 'schema_invalid'
       const second = await callAsk({ ...request, model: fallback.id })
       result = {
         ...second,
@@ -456,14 +488,16 @@ function serviceAppsRouter(deps: ServiceAppsDeps): Router {
       }
       resultProvider = fallback.provider
     }
-    if (profile.free_tier && body.images === undefined && wantsFreeTier(result.outcome)) {
+    if (profile.free_tier && body.images === undefined && canFallBack()) {
       console.warn(
         `[service-apps] ${app}/${slug}: ${model.id} did not answer, trying the free tier`,
       )
       const previous = result
       try {
         result = await (deps.freeTier ?? askFreeTier)(
-          settings.free_tier,
+          result.outcome.kind === 'schema_invalid'
+            ? { ...settings.free_tier, models: settings.free_tier.models.slice(0, 1) }
+            : settings.free_tier,
           prompted,
           body.schema,
           result,

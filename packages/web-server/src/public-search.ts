@@ -70,9 +70,13 @@ function noResults(query: string): Payload {
 }
 
 export function publicSearchUnavailable(payload: Payload): boolean {
-  return Boolean(
-    payload.error === 'Public search fallback unavailable' &&
-      (payload.detail === undefined || payload.detail === 'error' || payload.detail === 'silent'),
+  return (
+    payload.error === 'Public search fallback malformed result' ||
+    (payload.error === 'Public search fallback unavailable' &&
+      (payload.detail === undefined ||
+        payload.detail === 'error' ||
+        payload.detail === 'silent' ||
+        payload.detail === 'schema_invalid'))
   )
 }
 
@@ -147,8 +151,18 @@ export async function publicSearchFallback(
 ): Promise<Payload> {
   try {
     const result = await search(task ?? query, model, {}, env)
-    if (result.outcome.kind !== 'done')
-      return { error: 'Public search fallback unavailable', detail: result.outcome.kind, query }
+    if (result.outcome.kind !== 'done') {
+      const outcome = result.outcome
+      return {
+        error: 'Public search fallback unavailable',
+        detail: outcome.kind,
+        query,
+        ...(outcome.kind === 'error' &&
+          outcome.provider_unavailable && {
+            provider_unavailable: outcome.provider_unavailable,
+          }),
+      }
+    }
     const raw = result.outcome.data
     if (
       retail &&

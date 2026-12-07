@@ -1,7 +1,7 @@
 {
   "max_body_bytes": 8388608,
   "free_tier": {
-    "about": "Used by a role marked free_tier when Antigravity is out or the prompt is too big for it. Google's free tier may train on what it is sent, so a role with private household or financial text stays unmarked and fails instead.",
+    "about": "Only roles whose callers send public text may use the Gemini Developer API free tier. Private text and attachments stay on eligible subscription or local routes.",
     "models": ["gemini-flash-latest", "gemini-flash-lite-latest"],
     "wire_silence_seconds": 300
   },
@@ -9,60 +9,126 @@
     "portfolio-ai": {
       "agents": {
         "risk-manager": {
-          "model": "gemini-4-argon",
-          "prompts": ["risk-manager-system-prompt"]
+          "model": "gemini-4-neon",
+          "prompts": ["risk-manager-system-prompt"],
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "equity-analyst": {
-          "model": "gemini-3.8-flash",
-          "prompts": ["equity-analyst-system-prompt"]
+          "model": "gemini-4-neon",
+          "prompts": ["equity-analyst-system-prompt"],
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "household-list-parser": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "fallback_models": [
-            { "model": "codex/gpt-6.1-sol", "subscription_only": true },
-            { "model": "local/qwen3-vl:8b-instruct" }
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "local/qwen3-vl:8b-instruct"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            }
           ],
           "prompts": ["household-list-parser-system-prompt"]
         },
         "household-receipt-vision": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "fallback_models": [
-            { "model": "codex/gpt-6.1-sol", "subscription_only": true },
-            { "model": "local/qwen3-vl:8b-instruct" }
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "local/qwen3-vl:8b-instruct"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            }
           ],
           "prompts": ["household-receipt-vision-system-prompt"]
         },
         "household-shelf-tag-vision": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "fallback_models": [
-            { "model": "codex/gpt-6.1-sol", "subscription_only": true },
-            { "model": "local/qwen3-vl:8b-instruct" }
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "local/qwen3-vl:8b-instruct"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            }
           ],
           "prompts": []
         },
         "credit-card-offer-reviewer": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "fallback_models": [
-            { "model": "codex/gpt-6.1-sol", "subscription_only": true },
-            { "model": "local/qwen3-vl:8b-instruct" }
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            },
+            {
+              "model": "local/qwen3-vl:8b-instruct"
+            }
           ],
           "prompts": ["credit-card-offer-reviewer-system-prompt"]
         },
         "chat": {
-          "model": "gemini-3.8-flash",
-          "prompts": ["chat-system-prompt", "workspace-search-discipline"]
+          "model": "gemini-4-neon",
+          "prompts": ["chat-system-prompt", "workspace-search-discipline"],
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "household-price-scout": {
-          "model": "gemini-3.8-flash",
-          "fallback_models": [{ "model": "codex/gpt-6.1-sol", "subscription_only": true }],
+          "model": "gemini-4-neon",
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "local/gemma4:12b-it-qat"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            }
+          ],
           "prompts": ["household-price-scout-system-prompt"],
           "free_tier": true
         },
         "financial-document-reviewer": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "fallback_models": [
-            { "model": "codex/gpt-6.1-sol", "subscription_only": true },
-            { "model": "local/qwen3-vl:8b-instruct" }
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            },
+            {
+              "model": "local/qwen3-vl:8b-instruct"
+            }
           ],
           "prompts": [
             "financial-document-reviewer-system-prompt",
@@ -71,10 +137,17 @@
           ]
         },
         "credit-card-researcher": {
-          "model": "gemini-4-argon",
-          "fallback_models": [{ "model": "codex/gpt-6.1-sol", "subscription_only": true }],
-          "prompts": ["credit-card-researcher-system-prompt"],
-          "free_tier": true
+          "model": "gemini-4-neon",
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            },
+            {
+              "model": "codex/gpt-6.1-sol",
+              "subscription_only": true
+            }
+          ],
+          "prompts": ["credit-card-researcher-system-prompt"]
         }
       },
       "prompts": [
@@ -104,59 +177,103 @@
     "jobinator-4000": {
       "agents": {
         "jobs-prep": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-prep-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-evaluator": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-evaluator-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-tailor": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-tailor-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-cover-codex": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-cover-codex-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-company": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-company-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-screener": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-screener-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-critic-gemini": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-critic-gemini-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-tailor-gemini": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-tailor-gemini-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-cover": {
-          "model": "gemini-3.8-flash",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-cover-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-evaluator-codex": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-evaluator-codex-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         },
         "jobs-critic-codex": {
-          "model": "gemini-4-argon",
+          "model": "gemini-4-neon",
           "prompts": ["jobs-critic-codex-system-prompt"],
-          "free_tier": true
+          "fallback_models": [
+            {
+              "model": "gemini-4-carbon-low"
+            }
+          ]
         }
       },
       "prompts": [
@@ -177,17 +294,30 @@
   },
   "evidence": {
     "max_results": 5,
-    "public_search_model": "gemini-3.8-flash",
+    "public_search_model": "gemini-4-neon",
     "purposes": {
       "product_offers": {
         "prompt": "public-retail-discovery",
         "market": "US",
         "currency": "USD",
         "non_purchase_urls": [
-          { "host": "target.com", "path_prefix": "/s/" },
-          { "host": "target.com", "query_key": "showOnlyQuestions", "query_value": "true" },
-          { "host": "walmart.com", "path_prefix": "/browse/" },
-          { "host": "walmart.com", "path_prefix": "/c/kp/" },
+          {
+            "host": "target.com",
+            "path_prefix": "/s/"
+          },
+          {
+            "host": "target.com",
+            "query_key": "showOnlyQuestions",
+            "query_value": "true"
+          },
+          {
+            "host": "walmart.com",
+            "path_prefix": "/browse/"
+          },
+          {
+            "host": "walmart.com",
+            "path_prefix": "/c/kp/"
+          },
           {
             "host": "californiaoliveranch.com",
             "path_prefix": "/collections/",
@@ -196,6 +326,7 @@
         ]
       }
     },
-    "max_chars": 50000
+    "max_chars": 50000,
+    "public_search_fallback_models": ["gemini-4-carbon-low"]
   }
 }

@@ -267,7 +267,7 @@ const DEFAULT_EMPTY_PANE_DAYS = 7
 // vision-extract (bake-off 2026-11-02): agy with a Gemini Flash model first, a
 // local ollama vision model as the fallback.
 const DEFAULT_VISION_ROUTES: RouteName[] = ['agy', 'ollama']
-const DEFAULT_AGY_MODEL = 'gemini-3.8-flash-low'
+const DEFAULT_AGY_MODEL = 'gemini-4-neon-low'
 const DEFAULT_OLLAMA_URL = 'http://localhost:11434'
 const DEFAULT_OLLAMA_MODEL = 'qwen3-vl:8b-instruct'
 const DEFAULT_VISION_CONCURRENCY = 2

@@ -258,7 +258,7 @@ describe('agy', () => {
       'agy-public-search',
       `cp .agents/agents/aico-public-search.md "${dir}/search-agent.md"\n${echoing(step)}\n${echoing(output)}`,
     )
-    const result = await publicSearch('public query', 'gemini-3.8-flash', {
+    const result = await publicSearch('public query', 'gemini-4-neon', {
       context,
       bins: { agy },
     })
@@ -275,46 +275,54 @@ describe('agy', () => {
     expect(readFileSync(`${dir}/search-agent.md`, 'utf8')).toContain('tools: [search_web]')
     const noCall = fakeBin('agy-public-no-call', echoing(output))
     expect(
-      (await publicSearch('public query', 'gemini-3.8-flash', { context, bins: { agy: noCall } }))
-        .outcome,
+      (
+        await publicSearch('public query', 'gemini-4-carbon-low', {
+          context,
+          bins: { agy: noCall },
+        })
+      ).outcome,
     ).toMatchObject({ kind: 'error', detail: expect.stringContaining('no completed search_web') })
   })
 
-  it('stages images for the restricted reader and removes them after a structured answer', async () => {
-    const agy = fakeBin(
-      'agy-image',
-      `pwd > "${dir}/agy-image.cwd"\ncat image-1.png > "${dir}/agy-image.first"\ncat image-2.jpg > "${dir}/agy-image.second"\nstat -c %a image-1.png > "${dir}/agy-image.mode"\ncp .agy-settings.json "${dir}/agy-image.settings"\ncp .agents/agents/aico-image-reader.md "${dir}/agy-image.agent"\n${echoing(agyResult({ response: '```json\n{"answer":42}\n```' }))}`,
-    )
-    const result = await ask(
-      request('gemini-3.8-flash', {
-        images: [
-          { data: 'eA==', mimeType: 'image/png' },
-          { data: 'eQ==', mimeType: 'image/jpeg' },
-        ],
-        schema: SCHEMA,
-      }),
-      { context, bins: { agy } },
-    )
-    expect(result.outcome).toMatchObject({ kind: 'done', data: { answer: 42 } })
-    const scratch = readFileSync(`${dir}/agy-image.cwd`, 'utf8').trim()
-    const args = readFileSync(`${agy}.args`, 'utf8').split('\n')
-    expect(args.join('\n')).toContain(`${scratch}/image-1.png`)
-    expect(args.join('\n')).toContain(`${scratch}/image-2.jpg`)
-    expect(args.join('\n')).toContain('Open the attached images to read them')
-    expect(args.join('\n')).not.toContain('You have no tools and must not call any')
-    expect(args).not.toContain('--json-schema')
-    expect(args).toContain('aico-image-reader')
-    expect(readFileSync(`${dir}/agy-image.agent`, 'utf8')).toContain('tools: [read_file]')
-    expect(readFileSync(`${dir}/agy-image.first`, 'utf8')).toBe('x')
-    expect(readFileSync(`${dir}/agy-image.second`, 'utf8')).toBe('y')
-    expect(readFileSync(`${dir}/agy-image.mode`, 'utf8').trim()).toBe('600')
-    const permissions = JSON.parse(readFileSync(`${dir}/agy-image.settings`, 'utf8')).permissions
-    expect(permissions.allow).toEqual([`read_file(${scratch})`])
-    expect(permissions.deny).toEqual(
-      expect.arrayContaining(['write_file(*)', 'command(*)', 'read_file(/etc)']),
-    )
-    expect(existsSync(scratch)).toBe(false)
-  })
+  it.each(['gemini-4-neon', 'gemini-4-carbon-low'])(
+    'stages images for %s and removes them after a structured answer',
+    async (model) => {
+      const agy = fakeBin(
+        'agy-image',
+        `pwd > "${dir}/agy-image.cwd"\ncat image-1.png > "${dir}/agy-image.first"\ncat image-2.jpg > "${dir}/agy-image.second"\nstat -c %a image-1.png > "${dir}/agy-image.mode"\ncp .agy-settings.json "${dir}/agy-image.settings"\ncp .agents/agents/aico-image-reader.md "${dir}/agy-image.agent"\n${echoing(agyResult({ response: '```json\n{"answer":42}\n```' }))}`,
+      )
+      const result = await ask(
+        request(model, {
+          images: [
+            { data: 'eA==', mimeType: 'image/png' },
+            { data: 'eQ==', mimeType: 'image/jpeg' },
+          ],
+          schema: SCHEMA,
+        }),
+        { context, bins: { agy } },
+      )
+      expect(result.outcome).toMatchObject({ kind: 'done', model, data: { answer: 42 } })
+      const scratch = readFileSync(`${dir}/agy-image.cwd`, 'utf8').trim()
+      const args = readFileSync(`${agy}.args`, 'utf8').split('\n')
+      expect(args.join('\n')).toContain(`${scratch}/image-1.png`)
+      expect(args.join('\n')).toContain(`${scratch}/image-2.jpg`)
+      expect(args.join('\n')).toContain('Open the attached images to read them')
+      expect(args.join('\n')).not.toContain('You have no tools and must not call any')
+      expect(args).not.toContain('--json-schema')
+      expect(args).toContain('aico-image-reader')
+      expect(args[args.indexOf('--model') + 1]).toBe(model)
+      expect(readFileSync(`${dir}/agy-image.agent`, 'utf8')).toContain('tools: [read_file]')
+      expect(readFileSync(`${dir}/agy-image.first`, 'utf8')).toBe('x')
+      expect(readFileSync(`${dir}/agy-image.second`, 'utf8')).toBe('y')
+      expect(readFileSync(`${dir}/agy-image.mode`, 'utf8').trim()).toBe('600')
+      const permissions = JSON.parse(readFileSync(`${dir}/agy-image.settings`, 'utf8')).permissions
+      expect(permissions.allow).toEqual([`read_file(${scratch})`])
+      expect(permissions.deny).toEqual(
+        expect.arrayContaining(['write_file(*)', 'command(*)', 'read_file(/etc)']),
+      )
+      expect(existsSync(scratch)).toBe(false)
+    },
+  )
 
   it('cleans staged images after a provider failure and rejects invalid images before launch', async () => {
     const agy = fakeBin(
@@ -376,6 +384,21 @@ describe('agy', () => {
     expect(deny).toEqual(expect.arrayContaining(['read_file(*)', 'write_file(*)', 'command(*)']))
   })
 
+  it.each(['gemini-4-neon', 'gemini-4-carbon-low'])(
+    'checks structured app answers without search_web on %s',
+    async (model) => {
+      const agy = fakeBin('agy-app-schema', echoing(agyResult({ response: '{"answer":1}' })))
+      const result = await ask(request(model, { schema: SCHEMA, schemaInPrompt: true }), {
+        context,
+        bins: { agy },
+      })
+      expect(result.outcome).toMatchObject({ kind: 'done', model, data: { answer: 1 } })
+      const args = readFileSync(`${agy}.args`, 'utf8').split('\n')
+      expect(args).toContain('aico-answer')
+      expect(args).not.toContain('--json-schema')
+    },
+  )
+
   it('runs with every tool off and an agent with none, in a folder of its own', async () => {
     const agy = fakeBin(
       'agy-locked',
@@ -402,6 +425,7 @@ describe('agy', () => {
     const result = await ask(request('gemini-3.8-flash'), { context, bins: { agy } })
     expect(result.outcome).toMatchObject({
       kind: 'error',
+      provider_unavailable: 'auth',
       detail: expect.stringContaining('authentication failed'),
     })
   })

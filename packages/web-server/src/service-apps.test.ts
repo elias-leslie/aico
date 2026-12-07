@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AskResult, ask } from '@aico/agent'
+import { Catalog } from '@aico/context'
 import { secretsDir, writePrivate } from '@aico/fleet/secrets'
 import { NeedsYou, Notifier, NotifyStore, Outbox, parseNotice } from '@aico/notify'
 import { StatusStore } from '@aico/status'
@@ -152,15 +153,32 @@ it('uses subscription Gemini and local fallback for private household vision rol
   const roles = SERVICE_APPS['portfolio-ai']?.agents
   for (const slug of ['household-receipt-vision', 'household-shelf-tag-vision']) {
     expect(roles?.[slug]).toMatchObject({
-      model: 'gemini-3.8-flash',
+      model: 'gemini-4-neon',
       fallback_models: [
-        { model: 'codex/gpt-6.1-sol', subscription_only: true },
+        { model: 'gemini-4-carbon-low' },
         { model: 'local/qwen3-vl:8b-instruct' },
+        { model: 'codex/gpt-6.1-sol', subscription_only: true },
       ],
     })
     expect(roles?.[slug]?.free_tier).not.toBe(true)
   }
   expect(roles?.['household-price-scout']?.free_tier).toBe(true)
+})
+
+it('uses catalog IDs for every configured model and reserves search for agy', () => {
+  const catalog = new Catalog()
+  for (const { agents } of Object.values(SERVICE_APPS))
+    for (const profile of Object.values(agents))
+      for (const model of [
+        profile.model,
+        ...(profile.fallback_models ?? []).map((row) => row.model),
+      ])
+        expect(catalog.get(model)?.id).toBe(model)
+  for (const model of [
+    settings.evidence.public_search_model,
+    ...settings.evidence.public_search_fallback_models,
+  ])
+    expect(catalog.get(model)?.provider).toBe('gemini')
 })
 
 it('takes a token only directly on the LAN and never via browser or proxy headers', async () => {
@@ -394,7 +412,12 @@ it('uses the local vision fallback on image provider failure while keeping reque
     wallMs: 1,
   })
   run.mockResolvedValueOnce({
-    outcome: { kind: 'error', model: 'local/qwen3-vl:8b-instruct', detail: 'connection failed' },
+    outcome: {
+      kind: 'error',
+      model: 'local/qwen3-vl:8b-instruct',
+      detail: 'connection failed',
+      provider_unavailable: 'transport',
+    },
     tokens: { input: 0, output: 0 },
     wallMs: 1,
   })
@@ -835,17 +858,100 @@ it('rejects full-content query misuse, non-booleans and caller-selected artifact
   expect(page).not.toHaveBeenCalled()
 })
 
+it('skips failed provider groups and invalid model IDs, and budgets one schema retry', async () => {
+  server.closeAllConnections()
+  await new Promise((done) => server.close(done))
+  const neon = 'gemini-4-neon'
+  const carbon = 'gemini-4-carbon-low'
+  const gemma = 'local/gemma4:12b-it-qat'
+  const qwen = 'local/qwen3-vl:8b-instruct'
+  const free = vi.fn<NonNullable<ServiceAppsDeps['freeTier']>>()
+  server = await listen(
+    {
+      ...apps,
+      'portfolio-ai': {
+        ...apps['portfolio-ai'],
+        agents: {
+          review: {
+            model: neon,
+            fallback_models: [carbon, 'unknown-fallback', gemma, qwen].map((model) => ({ model })),
+            prompts: ['review-prompt'],
+            free_tier: true,
+          },
+        },
+      },
+    },
+    free,
+  )
+  const invalid = {
+    kind: 'schema_invalid',
+    model: neon,
+    errors: ['wrong shape'],
+    text: '{}',
+  } as const
+  const send = async (outcomes: AskResult['outcome'][]) => {
+    run.mockClear()
+    for (const outcome of outcomes)
+      run.mockResolvedValueOnce({ outcome, tokens: { input: 0, output: 0 }, wallMs: 1 })
+    return call('POST', '/v1/ask', {
+      agent_slug: 'review',
+      question: 'Compare',
+      schema: { type: 'object' },
+    })
+  }
+  const attempted = () => run.mock.calls.map(([request]) => request.model)
+  const localAnswer = { kind: 'done', model: gemma, text: '{}' } as const
+  for (const outcome of [
+    { kind: 'error', model: neon, detail: 'sign-in required', provider_unavailable: 'auth' },
+    {
+      kind: 'error',
+      model: neon,
+      detail: 'account quota exhausted',
+      provider_unavailable: 'quota',
+    },
+    { kind: 'bad_input', detail: 'CLI argument too big', too_big: true },
+  ] satisfies AskResult['outcome'][]) {
+    expect((await send([outcome, localAnswer])).status).toBe(200)
+    expect(attempted()).toEqual([neon, gemma])
+  }
+  expect(run.mock.calls[0]?.[0].schemaInPrompt).toBe(true)
+
+  let response = await send([
+    { ...invalid, errors: ['wrong shape'] },
+    { ...invalid, errors: ['still wrong'], model: carbon },
+  ])
+  expect(response.status).toBe(502)
+  expect(await response.json()).toMatchObject({
+    outcome: { kind: 'schema_invalid', model: carbon },
+  })
+  expect(attempted()).toEqual([neon, carbon])
+  expect(free).not.toHaveBeenCalled()
+
+  free.mockResolvedValueOnce({
+    outcome: { kind: 'done', model: 'flash', text: '{}' },
+    tokens: { input: 0, output: 0 },
+    wallMs: 1,
+  })
+  response = await send([
+    { kind: 'error', model: neon, detail: 'sign-in required', provider_unavailable: 'auth' },
+    {
+      kind: 'error',
+      model: gemma,
+      detail: 'Ollama connection failed',
+      provider_unavailable: 'transport',
+    },
+  ])
+  expect(response.status).toBe(200)
+  expect(attempted()).toEqual([neon, gemma])
+  expect(free).toHaveBeenCalledOnce()
+})
+
 it('falls back when a site-scoped search returns only unrelated domains', async () => {
   search.mockResolvedValueOnce({ results: [{ url: 'https://bing.com/irrelevant' }] })
   publicFallback.mockResolvedValueOnce({ results: [{ url: 'https://www.costco.com/item' }] })
   const response = await call('POST', '/v1/ask/evidence', { query: 'site:costco.com olive oil' })
   expect(await response.json()).toMatchObject({ results: [{ url: 'https://www.costco.com/item' }] })
-  expect(publicFallback).toHaveBeenCalledWith(
-    'site:costco.com olive oil',
-    'gemini-3.8-flash',
-    5,
-    env,
-  )
+  expect(publicFallback).toHaveBeenCalledWith('site:costco.com olive oil', 'gemini-4-neon', 5, env)
 })
 
 it('uses actual model-assisted discovery first for retail offers instead of accepting generic leads', async () => {
@@ -864,7 +970,7 @@ it('uses actual model-assisted discovery first for retail offers instead of acce
   })
   expect(publicFallback).toHaveBeenCalledWith(
     'Acme X100 blue price',
-    'gemini-3.8-flash',
+    'gemini-4-neon',
     5,
     env,
     `${retailTask}\n\n${JSON.stringify({ query: 'Acme X100 blue price', market: 'US', currency: 'USD' })}`,
@@ -894,7 +1000,7 @@ it('passes public failed leads to the configured retail task for discovery refin
   expect(response.status).toBe(200)
   expect(publicFallback).toHaveBeenCalledWith(
     'extra virgin olive oil price',
-    'gemini-3.8-flash',
+    'gemini-4-neon',
     5,
     env,
     `${retailTask}\n\n${JSON.stringify({ query: 'extra virgin olive oil price', market: 'US', currency: 'USD', rejected_urls })}`,
@@ -946,7 +1052,11 @@ it('retains ordinary search as the retail fallback when the model search is unav
     results: [{ url: 'https://retailer.example/product' }],
     fallback_reason: 'Model-assisted retail discovery unavailable',
   })
-  expect(publicFallback.mock.invocationCallOrder[0]).toBeLessThan(
+  expect(publicFallback.mock.calls.map(([, model]) => model)).toEqual([
+    'gemini-4-neon',
+    'gemini-4-carbon-low',
+  ])
+  expect(publicFallback.mock.invocationCallOrder[1]).toBeLessThan(
     search.mock.invocationCallOrder[0] as number,
   )
 })
@@ -1009,22 +1119,33 @@ it('keeps unusable retail URLs distinct from unavailable discovery', async () =>
   expect(search).not.toHaveBeenCalled()
 })
 
-it('reports malformed completed retail discovery without falling back to shared search', async () => {
+it('falls back from malformed Neon discovery to Carbon and then to shared search', async () => {
   const modelSearch = vi.fn().mockResolvedValue({
     outcome: { kind: 'done', data: { results: [{ url: 'https://www.target.com/s/oil' }] } },
   })
-  publicFallback.mockImplementationOnce((query, model, max, env, task, _search, _fetch, retail) =>
-    publicSearchFallback(query, model, max, env, task, modelSearch, undefined, retail),
-  )
-  search.mockResolvedValue({ results: [{ url: 'https://retailer.example/product' }] })
+  publicFallback
+    .mockImplementationOnce((query, model, max, env, task, _search, _fetch, retail) =>
+      publicSearchFallback(query, model, max, env, task, modelSearch, undefined, retail),
+    )
+    .mockResolvedValueOnce({
+      error: 'Public search fallback unavailable',
+      detail: 'schema_invalid',
+    })
+  search.mockResolvedValueOnce({ results: [{ url: 'https://retailer.example/product' }] })
   const response = await call('POST', '/v1/ask/evidence', {
     query: 'oil',
     intent: 'product_offers',
   })
-  search.mockResolvedValue({ results: [] })
-  expect(await response.json()).toMatchObject({ error: 'Public search fallback malformed result' })
+  expect(await response.json()).toMatchObject({
+    results: [{ url: 'https://retailer.example/product' }],
+    fallback_reason: 'Model-assisted retail discovery unavailable',
+  })
   expect(modelSearch).toHaveBeenCalledOnce()
-  expect(search).not.toHaveBeenCalled()
+  expect(publicFallback.mock.calls.map(([, model]) => model)).toEqual([
+    'gemini-4-neon',
+    'gemini-4-carbon-low',
+  ])
+  expect(search).toHaveBeenCalledOnce()
 })
 
 it('reports an unavailable required retail prompt honestly when shared discovery also fails', async () => {
@@ -1114,20 +1235,7 @@ it('refuses private and credential-bearing evidence URLs without a network fetch
 })
 
 it('routes migrated Portfolio defaults through models the subscription CLI serves', async () => {
-  // Captured provider contract: agy models lists Gemini 3.8 Flash; the old Hub
-  // API-only 3.1/3.5 Flash routes fail in that subscription CLI.
-  run.mockImplementation(async (request) => ({
-    outcome:
-      request.model.startsWith('gemini-') && request.model !== 'gemini-3.8-flash'
-        ? {
-            kind: 'error',
-            model: request.model,
-            detail: 'Model not served by the subscription CLI',
-          }
-        : { kind: 'done', model: request.model, text: '{}' },
-    tokens: { input: 0, output: 0 },
-    wallMs: 0,
-  }))
+  // Both service defaults must be accepted by the subscription CLI.
   server.closeAllConnections()
   await new Promise<void>((done) => server.close(() => done()))
   server = createServiceAppsServer({
@@ -1141,7 +1249,18 @@ it('routes migrated Portfolio defaults through models the subscription CLI serve
   })
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
-  for (const slug of ['chat', 'equity-analyst', 'household-list-parser'])
+  for (const slug of ['chat', 'equity-analyst', 'household-list-parser']) {
+    run
+      .mockResolvedValueOnce({
+        outcome: { kind: 'error', model: 'gemini-4-neon', detail: 'Simulated Neon outage' },
+        tokens: { input: 0, output: 0 },
+        wallMs: 0,
+      })
+      .mockResolvedValueOnce({
+        outcome: { kind: 'done', model: 'gemini-4-carbon-low', text: '{}' },
+        tokens: { input: 1, output: 1 },
+        wallMs: 1,
+      })
     expect(
       (
         await call('POST', '/v1/ask', {
@@ -1150,6 +1269,10 @@ it('routes migrated Portfolio defaults through models the subscription CLI serve
         })
       ).status,
     ).toBe(200)
+  }
+  expect(run.mock.calls.map(([request]) => request.model)).toEqual(
+    Array.from({ length: 3 }, () => ['gemini-4-neon', 'gemini-4-carbon-low']).flat(),
+  )
 })
 
 describe('standby in front of the workstation', () => {

@@ -1,5 +1,5 @@
 import type { AskResult } from '@aico/agent'
-import type { generate } from '@aico/video'
+import { GeminiError, type generate } from '@aico/video'
 import { describe, expect, it, vi } from 'vitest'
 import { askFreeTier, FREE_TIER_PROVIDER, wantsFreeTier } from './ask-free-tier'
 import { SERVICE_APPS } from './service-apps'
@@ -27,9 +27,7 @@ describe('which roles may fall to the free tier', () => {
         .filter(([, profile]) => profile.free_tier)
         .map(([slug]) => slug),
     )
-    expect(
-      marked.filter((slug) => /household|financial|chat|offer|risk|equity/.test(slug)),
-    ).toEqual(['household-price-scout'])
+    expect(marked).toEqual(['household-price-scout'])
   })
 })
 
@@ -53,6 +51,13 @@ describe('free tier', () => {
     const result = await askFreeTier(policy, 'q', SCHEMA, first, {}, send)
     expect(result.outcome).toMatchObject({ kind: 'done', model: 'lite', data: { n: 7 } })
     expect(JSON.stringify(send.mock.calls[0])).toContain('JSON Schema')
+  })
+
+  it('keeps a Developer API safety refusal terminal', async () => {
+    const send = answers(new GeminiError('Gemini returned no text (SAFETY)', 'empty'), '{"n":7}')
+    const result = await askFreeTier(policy, 'q', SCHEMA, first, {}, send)
+    expect(result.outcome).toMatchObject({ kind: 'model_refused', model: 'flash' })
+    expect(send).toHaveBeenCalledOnce()
   })
 
   it('both down: one pass down the list, one failure naming both routes', async () => {

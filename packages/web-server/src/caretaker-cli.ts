@@ -37,7 +37,7 @@ const CARETAKER_USAGE = `Usage: aico caretaker <command>
   drill                 prove it on a made-up failure: real model call, one action, cleared, logged
   drill --leash         the made-up failure asks for something off the list: refused, nothing runs
   drill --free-tier     the same drill with the Antigravity models skipped
-When a Status problem outlasts self-healing it asks a model (Antigravity, then the Gemini free tier)
+When a Status problem outlasts self-healing it asks an Antigravity model
 to pick one action from data/caretaker.json, once per problem, up to a daily limit, and logs it on the
 Caretaker row in Status. It can't run anything else.`
 
@@ -130,7 +130,7 @@ function routes(policy: Policy, io: CaretakerIo) {
   return {
     sub: async (model: string, question: string, schema?: unknown) => {
       const { outcome } = await ask(
-        { model, question, schema, role: policy.role, cwd: io.dataDir },
+        { model, question, schema, schemaInPrompt: true, role: policy.role, cwd: io.dataDir },
         {},
         io.env,
       )
@@ -159,10 +159,15 @@ async function askModels(
   skipSub: boolean,
 ): Promise<ModelAnswer | { failed: string }> {
   const via = routes(policy, io)
-  return askChain(skipSub ? { ...policy, models: [] } : policy, text, {
-    sub: (model, question) => via.sub(model, question, ANSWER_SCHEMA),
-    free: via.free,
-  })
+  return askChain(
+    skipSub ? { ...policy, models: [] } : policy,
+    text,
+    {
+      sub: (model, question) => via.sub(model, question, ANSWER_SCHEMA),
+      free: via.free,
+    },
+    skipSub,
+  )
 }
 
 function deps(

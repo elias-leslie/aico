@@ -332,6 +332,90 @@
       "aliases": ["argon"]
     },
     {
+      "id": "gemini-4-neon",
+      "name": "Gemini 4 Neon",
+      "provider": "gemini",
+      "family": "gemini-neon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-neon-low",
+      "name": "Gemini 4 Neon (low)",
+      "provider": "gemini",
+      "family": "gemini-neon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-neon-medium",
+      "name": "Gemini 4 Neon (medium)",
+      "provider": "gemini",
+      "family": "gemini-neon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-neon-high",
+      "name": "Gemini 4 Neon (high)",
+      "provider": "gemini",
+      "family": "gemini-neon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-neon-xhigh",
+      "name": "Gemini 4 Neon (xhigh)",
+      "provider": "gemini",
+      "family": "gemini-neon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-carbon-low",
+      "name": "Gemini 4 Carbon (low)",
+      "provider": "gemini",
+      "family": "gemini-carbon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-carbon-medium",
+      "name": "Gemini 4 Carbon (medium)",
+      "provider": "gemini",
+      "family": "gemini-carbon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-carbon-high",
+      "name": "Gemini 4 Carbon (high)",
+      "provider": "gemini",
+      "family": "gemini-carbon",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-hydrogen-low",
+      "name": "Gemini 4 Hydrogen (low)",
+      "provider": "gemini",
+      "family": "gemini-hydrogen",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-hydrogen-medium",
+      "name": "Gemini 4 Hydrogen (medium)",
+      "provider": "gemini",
+      "family": "gemini-hydrogen",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-hydrogen-high",
+      "name": "Gemini 4 Hydrogen (high)",
+      "provider": "gemini",
+      "family": "gemini-hydrogen",
+      "aliases": []
+    },
+    {
+      "id": "gemini-4-hydrogen-xhigh",
+      "name": "Gemini 4 Hydrogen (xhigh)",
+      "provider": "gemini",
+      "family": "gemini-hydrogen",
+      "aliases": []
+    },
+    {
       "id": "kimi-code/kimi-for-coding",
       "name": "Kimi Code",
       "provider": "kimi-code",

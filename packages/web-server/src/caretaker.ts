@@ -178,7 +178,7 @@ export const ANSWER_SCHEMA = {
   required: ['diagnosis', 'action'],
 }
 
-/** The chain: each Antigravity model through `ask`, then the free-tier key. */
+/** Diagnostic inputs stay on the subscription. The synthetic drill can test the free tier. */
 export async function askChain(
   policy: Policy,
   text: string,
@@ -186,6 +186,7 @@ export async function askChain(
     sub(model: string, text: string): Promise<{ data?: unknown; text?: string; failed?: string }>
     free(model: string, text: string): Promise<string>
   },
+  freeTierDrill = false,
 ): Promise<ModelAnswer | { failed: string }> {
   const failures: string[] = []
   for (const model of policy.models) {
@@ -194,7 +195,7 @@ export async function askChain(
     if (answer) return { ...answer, model }
     failures.push(`${model}: ${out.failed ?? 'answer did not fit'}`)
   }
-  for (const model of policy.free_tier_models) {
+  for (const model of freeTierDrill ? policy.free_tier_models : []) {
     try {
       const answer = parseAnswer(
         await via.free(
@@ -279,7 +280,7 @@ export async function routeCheck(
   if (!freeWhy)
     return {
       state: 'warn',
-      meaning: `Antigravity doesn't answer, so its apps may fail and the caretaker runs on the free tier: ${maskSecrets(sub.failed ?? 'no answer')}. Sign in again with agy.`,
+      meaning: `Antigravity doesn't answer, so its apps and caretaker diagnoses may fail: ${maskSecrets(sub.failed ?? 'no answer')}. Sign in again with agy.`,
     }
   return {
     state: 'failed',

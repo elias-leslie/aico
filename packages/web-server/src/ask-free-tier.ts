@@ -4,7 +4,7 @@
 
 import { type AskOutcome, type AskResult, compileSchema, jsonIn } from '@aico/agent'
 import { maskSecrets } from '@aico/shared/secrets'
-import { generate, silenceBound } from '@aico/video'
+import { GeminiError, generate, silenceBound } from '@aico/video'
 
 export const FREE_TIER_PROVIDER = 'gemini-free-tier'
 
@@ -22,7 +22,7 @@ export type AskFallback = (
   send?: typeof generate,
 ) => Promise<AskResult & { provider?: string }>
 
-/** A dead or absent model, or a prompt it can't take. A refusal, a swap or a bad answer stays what it is. */
+/** Availability failures may advance the chain. The caller budgets retries for invalid answers. */
 export function wantsFreeTier(outcome: AskOutcome): boolean {
   return (
     outcome.kind === 'error' ||
@@ -78,6 +78,23 @@ export const askFreeTier: AskFallback = async (
         })
       failures.push(`${model}: ${errors.join(', ')}`)
     } catch (error) {
+      if (
+        error instanceof GeminiError &&
+        error.kind === 'empty' &&
+        /\((?:SAFETY|BLOCKLIST|PROHIBITED_CONTENT|SPII|IMAGE_SAFETY|MODEL_ARMOR)\)$/.test(
+          error.message,
+        )
+      )
+        return {
+          outcome: {
+            kind: 'model_refused',
+            model,
+            refusal: { kind: 'refusal', category: 'safety', detail: error.message },
+          },
+          tokens: { input: 0, output: 0 },
+          wallMs: first.wallMs + Date.now() - started,
+          provider: FREE_TIER_PROVIDER,
+        }
       failures.push(`${model}: ${(error as Error).message}`)
     }
   }

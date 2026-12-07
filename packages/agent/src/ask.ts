@@ -58,6 +58,8 @@ Anthropic API is never called. The only time limit is wire silence (5 min with n
 Exit: 0 answered, 1 error or silent connection, 2 usage, 3 refused by the rules,
 4 the model refused or was swapped, 5 the answer did not fit --schema.`
 
+type ProviderUnavailable = 'auth' | 'quota' | 'transport'
+
 export type AskOutcome =
   | { kind: 'done'; model: string; text: string; data?: unknown }
   | Refused
@@ -67,7 +69,7 @@ export type AskOutcome =
   | { kind: 'tool_denied'; model: string; detail: string }
   | { kind: 'schema_invalid'; model: string; errors: string[]; text: string }
   | { kind: 'bad_input'; detail: string; too_big?: true }
-  | { kind: 'error'; model: string; detail: string }
+  | { kind: 'error'; model: string; detail: string; provider_unavailable?: ProviderUnavailable }
 
 export interface AskResult {
   outcome: AskOutcome
@@ -85,6 +87,8 @@ export interface AskRequest {
   effort?: string
   /** Internal public-only discovery mode; never accepts attachments. */
   publicSearch?: boolean
+  /** Keep agy's no-tool agent even for schema requests. */
+  schemaInPrompt?: boolean
   cwd: string
 }
 
@@ -241,8 +245,21 @@ interface Answer {
   tokens: { input: number; output: number }
 }
 
-function failed(model: string, detail: string, tokens = NO_TOKENS): Answer {
-  return { outcome: { kind: 'error', model, detail }, tokens }
+function failed(
+  model: string,
+  detail: string,
+  tokens = NO_TOKENS,
+  providerUnavailable?: ProviderUnavailable,
+): Answer {
+  return {
+    outcome: {
+      kind: 'error',
+      model,
+      detail,
+      ...(providerUnavailable && { provider_unavailable: providerUnavailable }),
+    },
+    tokens,
+  }
 }
 
 /**
@@ -347,6 +364,23 @@ async function viaClaude(
   return { outcome: { text, data: result.structured_output }, tokens }
 }
 
+/** Failures shared by every model on the same Antigravity subscription. */
+function agyUnavailable(detail: string): ProviderUnavailable | undefined {
+  if (
+    /\b(?:unauthenticated|authentication (?:failed|required)|not (?:logged|signed) in|sign[ -]in required|login required|invalid (?:access token|credentials))\b/i.test(
+      detail,
+    )
+  )
+    return 'auth'
+  if (
+    /\b(?:account|subscription|plan)\b.{0,80}\b(?:quota|usage|rate)\b.{0,45}\b(?:limit|exceeded|exhausted|reached)\b|\b(?:quota|usage limit)\b.{0,45}\b(?:account|subscription|plan)\b/i.test(
+      detail,
+    )
+  )
+    return 'quota'
+  return undefined
+}
+
 /** `agy -p` answers from text, or reads only staged images under the existing reader policy. */
 async function viaAgy(
   entry: { id: string },
@@ -358,6 +392,8 @@ async function viaAgy(
   silenceMs: number,
   scratch: string,
 ): Promise<Answer> {
+  const nativeSchema =
+    schema !== undefined && !req.images?.length && !req.publicSearch && !req.schemaInPrompt
   let lockdown: string[]
   try {
     if (req.publicSearch) {
@@ -384,7 +420,7 @@ async function viaAgy(
       )
       lockdown = ['--agent', 'aico-image-reader', ...agyReaderFlags(scratch)]
     } else {
-      lockdown = agyAnswerFlags(scratch, schema !== undefined)
+      lockdown = agyAnswerFlags(scratch, nativeSchema)
     }
   } catch (error) {
     return failed(entry.id, `could not set up agy's limits: ${(error as Error).message}`)
@@ -392,8 +428,7 @@ async function viaAgy(
   const args = ['-p', prompt, ...lockdown, '--model', entry.id, '--output-format', 'stream-json']
   if (req.effort) args.push('--effort', req.effort)
   // With a custom agent agy's native schema mode can fail to finish. Validate its JSON ourselves.
-  if (schema !== undefined && !req.images?.length && !req.publicSearch)
-    args.push('--json-schema', JSON.stringify(schema))
+  if (nativeSchema) args.push('--json-schema', JSON.stringify(schema))
   // agy takes the prompt as an argument, and Linux refuses a single argument of 128 KiB or more with
   // E2BIG. Its stdin is no way round: seen live, it cuts a prompt there at about 175 KB and still
   // says SUCCESS, answering from the first part.
@@ -409,25 +444,18 @@ async function viaAgy(
     }
   const run = await runCli(deps.bins?.agy ?? 'agy', args, null, process.env, scratch, silenceMs)
   if (run.silent) return silentOutcome(entry.id, silenceMs)
-  if (run.missing) return failed(entry.id, 'the agy command is not installed')
+  if (run.missing)
+    return failed(entry.id, 'the agy command is not installed', NO_TOKENS, 'transport')
   const events = jsonLines(run.lines)
-  if (
-    req.publicSearch &&
-    !events.some((line) => {
-      const step = line.step_update as Record<string, unknown> | undefined
-      return (
-        line.event === 'step_update' &&
-        step?.step_type === 'tool' &&
-        step.tool_name === 'search_web' &&
-        step.state === 'DONE'
-      )
-    })
-  )
-    return failed(entry.id, 'public search unavailable: no completed search_web call was observed')
   const found = events.reverse().find((line) => line.event === 'result')
   const result = found?.result as Record<string, unknown> | undefined
   if (!result)
-    return failed(entry.id, `agy ended without a result (exit ${run.code}): ${run.stderr.trim()}`)
+    return failed(
+      entry.id,
+      `agy ended without a result (exit ${run.code}): ${run.stderr.trim()}`,
+      NO_TOKENS,
+      agyUnavailable(run.stderr),
+    )
   const usage = (result.usage ?? {}) as Record<string, unknown>
   const tokens = { input: num(usage.input_tokens), output: num(usage.output_tokens) }
   const response = String(result.response ?? '')
@@ -442,20 +470,42 @@ async function viaAgy(
       tokens,
     }
   if (result.status !== 'SUCCESS') {
+    const detail =
+      result.error && typeof result.error === 'object'
+        ? JSON.stringify(result.error)
+        : String(result.error ?? result.status ?? 'failed')
     const refusal = refusalOf(
       {
         stopReason: 'error',
-        errorMessage: String(result.error ?? result.status ?? ''),
+        errorMessage: detail,
       } as AssistantMessage,
       harness,
     )
     if (refusal) return { outcome: { kind: 'model_refused', model: entry.id, refusal }, tokens }
     return failed(
       entry.id,
-      `agy: ${String(result.error ?? result.status ?? 'failed')} ${response}`.trim(),
+      `agy: ${detail} ${response}`.trim(),
       tokens,
+      agyUnavailable(detail) ?? agyUnavailable(run.stderr),
     )
   }
+  if (
+    req.publicSearch &&
+    !events.some((line) => {
+      const step = line.step_update as Record<string, unknown> | undefined
+      return (
+        line.event === 'step_update' &&
+        step?.step_type === 'tool' &&
+        step.tool_name === 'search_web' &&
+        step.state === 'DONE'
+      )
+    })
+  )
+    return failed(
+      entry.id,
+      'public search unavailable: no completed search_web call was observed',
+      tokens,
+    )
   if (!response.trim() && result.structured_output === undefined)
     return failed(entry.id, 'agy answered with nothing', tokens)
   return { outcome: { text: response, data: result.structured_output }, tokens }
@@ -478,6 +528,7 @@ async function viaOllama(
   const watch = silenceWatch(silenceMs)
   const arm = watch.arm
   arm()
+  let connected = false
   try {
     const res = await fetch(new URL('/api/chat', base), {
       method: 'POST',
@@ -497,6 +548,7 @@ async function viaOllama(
         ...(req.schema !== undefined && { format: req.schema }),
       }),
     })
+    connected = true
     if (!res.ok || !res.body) return failed(model, `Ollama HTTP ${res.status}`)
     let buffer = '',
       text = ''
@@ -529,6 +581,7 @@ async function viaOllama(
       tokens: { input: num(last.prompt_eval_count), output: num(last.eval_count) },
     }
   } catch (error) {
+    if (!connected) return failed(model, 'Ollama connection failed', NO_TOKENS, 'transport')
     return watch.silent ? silentOutcome(model, silenceMs) : failed(model, (error as Error).message)
   } finally {
     watch.stop()
