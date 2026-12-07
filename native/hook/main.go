@@ -4,7 +4,7 @@
 //	aico-hook claude|codex|pi   a hook event on stdin (Claude-style JSON; the event is hook_event_name)
 //	aico-hook guard             the guard only: {} or a PreToolUse deny (Aico's agent harness)
 //	aico-hook codex-trust       mark this config's Codex hooks trusted through Codex's own /hooks flow
-//	aico-hook agy EVENT         Antigravity's hooks: its own payload and answers, with the leash on top (agy.go)
+//	aico-hook agy EVENT         Antigravity's hooks: its own payload and answers, with the shared guard (agy.go)
 //	aico-hook agy-install       put those hooks in agy's shared hooks.json
 //	aico-hook lease|sessions|inbox|import-legacy   the agent's coordination verbs and inbox hook (coord.go)
 //

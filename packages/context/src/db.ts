@@ -249,6 +249,15 @@ const MIGRATIONS = [
   `UPDATE launch_tools SET
      default_row = replace(default_row, '"when":"A diagnosis, or', '"when":"a diagnosis, or')
      WHERE name = 'antigravity';`,
+  // Antigravity coordinators use the same hooks as the other interactive tools.
+  `UPDATE launch_tools SET
+     note = 'Uses the shared Aico guard and coordination hooks for interactive sessions, including coordinators.'
+     WHERE name = 'antigravity';
+   UPDATE launch_providers SET why = 'Interactive sessions use the shared Aico guard and coordination hooks.'
+     WHERE name = 'antigravity';
+   UPDATE launch_deny SET jobs = '["hunting","recon"]',
+     reason = 'Antigravity is unavailable for hunting and recon.'
+     WHERE provider = 'antigravity' AND source = 'Usage-burn lane 13, 2026-11-08';`,
 ]
 
 /** The context DB file in a data directory. */

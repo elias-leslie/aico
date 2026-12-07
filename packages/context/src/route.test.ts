@@ -5,8 +5,9 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
+import { openContext, putSetting } from './db'
 import { formatLaunch, formatOptions } from './format'
-import type { LaunchPolicy } from './launch'
+import { type LaunchPolicy, loadPolicy } from './launch'
 import { Catalog } from './models'
 import {
   type Credit,
@@ -130,6 +131,28 @@ describe('route', () => {
     const payload = route(policy, catalog, { role: 'implementation', tool: 'agy' })
     expect(payload.rows[0]?.tool).toBe('antigravity')
     expect(payload).toEqual(route(policy, catalog, { role: 'implementation', tool: 'antigravity' }))
+  })
+
+  it('allows Antigravity coordinators under the stored launch policy', () => {
+    const db = openContext(':memory:')
+    try {
+      putSetting(db, 'launch', { version: 5, about: '', usage_providers: [], work_roles: [] })
+      const stored = loadPolicy(db)!
+      const current = {
+        ...policy,
+        providers: { ...policy.providers, ...stored.providers },
+        deny: stored.deny,
+      }
+      for (const [role, allowed] of [
+        ['coordinator', true],
+        ['hunting', false],
+        ['recon', false],
+      ] as const) {
+        expect(route(current, catalog, { role, tool: 'agy' }).rows[0]?.allowed).toBe(allowed)
+      }
+    } finally {
+      db.close()
+    }
   })
 
   it('refuses a tool by its own deny row, under either name', () => {

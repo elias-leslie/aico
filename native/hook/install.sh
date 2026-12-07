@@ -35,6 +35,6 @@ for d in "$base"/releases/*/; do # keep this release and the one before it
 done
 install -d "$HOME/.local/bin"
 ln -sfn "$base/current/aico-hook" "$HOME/.local/bin/aico-hook.tmp" && mv -T "$HOME/.local/bin/aico-hook.tmp" "$HOME/.local/bin/aico-hook"
-# Antigravity reads its hooks from one shared file; it is how an agy session gets its limits and its rules.
+# Antigravity reads its shared guard and coordination hooks from one config file.
 "$base/current/aico-hook" agy-install
 echo "aico-hook $rel installed: $HOME/.local/bin/aico-hook -> $base/current/aico-hook"

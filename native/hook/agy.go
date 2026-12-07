@@ -10,13 +10,12 @@ import (
 	"strconv"
 	"strings"
 
-	"aico/hook/guard"
 	"aico/hook/lease"
 )
 
 // aico-hook agy EVENT: Antigravity's command hooks (~/.gemini/config/hooks.json), one event per call. Its payload
 // is its own JSON (toolCall, conversationId, workspacePaths); this turns it into the Claude-style payload the guard
-// and leases read, adds the leash, and answers in agy's form: {"decision":"ask"} or {"decision":"deny","reason":...}.
+// and leases read and answers in agy's form: {"decision":"ask"} or {"decision":"deny","reason":...}.
 //
 // agy treats a hook that fails (non-zero exit, bad JSON, timeout, not found) as "go ahead" (seen live, agy 1.5.3).
 // So only a printed deny stops a tool, and on any fault here the answer for a tool call is a deny. A missing binary
@@ -39,7 +38,9 @@ func agyMain(args []string) int {
 	}
 	raw, _ := io.ReadAll(os.Stdin)
 	var in map[string]any
-	_ = json.Unmarshal(raw, &in)
+	if json.Unmarshal(raw, &in) != nil {
+		in = nil
+	}
 	fmt.Println(agyAnswer(event, in))
 	return 0
 }
@@ -120,41 +121,22 @@ func agyCwd(in map[string]any) string {
 			}
 		}
 	}
-	return agyRoots(in)[0]
-}
-
-func agyRoots(in map[string]any) []string {
 	list, _ := in["workspacePaths"].([]any)
-	var out []string
 	for _, v := range list {
 		if s := str(v); s != "" {
-			out = append(out, s)
+			return s
 		}
 	}
-	if len(out) == 0 {
-		out = append(out, expand(agyScratch))
-	}
-	return out
+	return expand(agyScratch)
 }
 
-// agyPreTool: the leash, then the guard and leases. A lease warning can't be shown on an allowed call in agy's
+// agyPreTool runs the shared guard and leases. A lease warning can't be shown on an allowed call in agy's
 // form, so an edit of a file another agent is working on is refused instead, which is the safer way round here.
 func agyPreTool(in map[string]any) string {
-	if in == nil {
+	payload := agyPayload("PreToolUse", in)
+	if str(payload["tool_name"]) == "" {
 		return agyDeny(agyDeadlineNote + " (its input wasn't readable), so it was refused. Tell the owner.")
 	}
-	rules, err := loadRules()
-	if err != nil {
-		return agyDeny(fmt.Sprintf("%s (guard rules: %v), so it was refused. Tell the owner.", agyDeadlineNote, err))
-	}
-	leash, err := guard.LoadLeash(filepath.Join(dataDir(), "leash.json"), rules)
-	if err != nil {
-		return agyDeny(fmt.Sprintf("%s (limits: %v), so it was refused. Tell the owner.", agyDeadlineNote, err))
-	}
-	if why := leash.Check(agyCall(in)); why != "" {
-		return agyDeny(why)
-	}
-	payload := agyPayload("PreToolUse", in)
 	raw, _ := json.Marshal(payload)
 	out := handle("agy", "PreToolUse", payload, raw)
 	if out.Deny != "" {
@@ -166,18 +148,6 @@ func agyPreTool(in map[string]any) string {
 		}
 	}
 	return agyGoAhead
-}
-
-func agyCall(in map[string]any) guard.Call {
-	call, _ := in["toolCall"].(map[string]any)
-	args, _ := call["args"].(map[string]any)
-	name := str(call["name"])
-	var project string
-	if os.Getenv("AICO_WIDGET_ID") != "" {
-		project = os.Getenv("AICO_PROJECT_ID")
-	}
-	return guard.Call{Tool: name, Command: str(args["CommandLine"]), Path: str(args["Path"]),
-		Writes: name == "write_file" || name == "edit_file", Cwd: agyCwd(in), Roots: agyRoots(in), ReviewProject: project}
 }
 
 func agyDispatch(event string, in map[string]any) {

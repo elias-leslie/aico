@@ -83,10 +83,13 @@ describe('context inventory and use', () => {
       old.close()
       const upgraded = openContext(path)
       try {
-        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 10 })
+        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 11 })
         expect(
           upgraded.prepare('SELECT count(*) AS n FROM role_context_overrides').get(),
         ).toMatchObject({ n: 0 })
+        expect(
+          upgraded.prepare("SELECT jobs FROM launch_deny WHERE provider = 'antigravity'").get(),
+        ).toMatchObject({ jobs: '["hunting","recon"]' })
       } finally {
         upgraded.close()
       }
