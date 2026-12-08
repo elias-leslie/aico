@@ -151,9 +151,12 @@ const call = (method: string, path: string, body?: unknown, headers: Record<stri
 
 it('uses subscription Gemini and local fallback for private household vision roles', () => {
   const roles = SERVICE_APPS['portfolio-ai']?.agents
-  for (const slug of ['household-receipt-vision', 'household-shelf-tag-vision']) {
+  for (const [slug, model] of [
+    ['household-receipt-vision', 'gemini-4-neon'],
+    ['household-shelf-tag-vision', 'gemini-4-neon-low'],
+  ] as const) {
     expect(roles?.[slug]).toMatchObject({
-      model: 'gemini-4-neon',
+      model,
       fallback_models: [
         { model: 'gemini-4-carbon-low' },
         { model: 'local/qwen3-vl:8b-instruct' },

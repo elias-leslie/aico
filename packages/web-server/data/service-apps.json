@@ -59,7 +59,7 @@
           "prompts": ["household-receipt-vision-system-prompt"]
         },
         "household-shelf-tag-vision": {
-          "model": "gemini-4-neon",
+          "model": "gemini-4-neon-low",
           "fallback_models": [
             {
               "model": "gemini-4-carbon-low"
