@@ -17,6 +17,7 @@
   },
   "type": "module",
   "exports": {
+    "./accounts": "./src/lifecycle/accounts.ts",
     "./agent-admission": "./src/lifecycle/agent-admission.ts",
     "./agent-state": "./src/agent-state.ts",
     "./catalog": "./src/lifecycle/catalog.ts",

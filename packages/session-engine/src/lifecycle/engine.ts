@@ -41,6 +41,13 @@ import {
 import type { EventBus } from '../events'
 import { agentExitMarkerDir, ownsTmuxServerUnit, type TetherPaths } from '../paths'
 import {
+  accountsFile,
+  loadAccounts,
+  pickAccount,
+  projectToolingEnv,
+  resolveAccountEnv,
+} from './accounts'
+import {
   type AdmissionRequest,
   type AdmissionTicket,
   AgentAdmission,
@@ -1010,12 +1017,14 @@ export function managedEnvironment(
   widgetId: string,
   toolSlug: string,
   projectId?: string | null,
+  options?: { accountId?: string | null; ownerEmail?: string | null },
 ): Record<string, string> {
   const row = getWidget(widgetId)
+  const resolvedProject = projectId === undefined ? (row?.projectId ?? null) : projectId
   const environment = ownershipEnvironment({
     widgetId,
     sessionId: row?.sessionId ?? `aico-widget-${widgetId}`,
-    projectId: projectId === undefined ? (row?.projectId ?? null) : projectId,
+    projectId: resolvedProject,
     tool: toolSlug,
   })
   // The launch gate and supervisor never source shell profiles. Pin the exact
@@ -1037,6 +1046,22 @@ export function managedEnvironment(
   // is never exported (it is Aico's process override, not a pane marker).
   if (row?.origin === 'a-term' && row.aTermSessionId) {
     environment.A_TERM_SESSION_ID = row.aTermSessionId
+  }
+  const configured = loadAccounts(accountsFile()).accounts
+  if (configured.length > 0) {
+    if (resolvedProject) {
+      Object.assign(
+        environment,
+        projectToolingEnv(configured, resolvedProject, { ownerEmail: options?.ownerEmail }),
+      )
+    }
+    const chosen = pickAccount(configured, {
+      provider: toolSlug,
+      accountId: options?.accountId,
+      ownerEmail: options?.ownerEmail,
+      projectId: resolvedProject,
+    })
+    if (chosen) Object.assign(environment, resolveAccountEnv(chosen))
   }
   return sessionEnvironment(environment)
 }

@@ -1,0 +1,134 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { type LoginCaller, LoginStore } from './logins'
+
+describe('Logins project, ownerEmail, and localOnly scoping', () => {
+  let dir: string
+  let env: NodeJS.ProcessEnv
+  let store: LoginStore
+
+  const owner: LoginCaller = { role: 'owner', machine: 'kasadis-gem', owner: true }
+  const sysAgent: LoginCaller = {
+    role: 'developer',
+    machine: 'kasadis-gem',
+    project: 'seeyousunday',
+    userEmail: 'nate@gmail.com',
+  }
+  const otherProjectAgent: LoginCaller = {
+    role: 'developer',
+    machine: 'kasadis-gem',
+    project: 'other-app',
+    userEmail: 'nate@gmail.com',
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'aico-logins-scope-'))
+    env = { ...process.env, AICO_DATA_DIR: dir }
+    store = new LoginStore(env, () => '2026-12-09T15:00:00.000Z', 'kasadis-gem')
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('enforces project scoping on reads and exposes forProject() safely', () => {
+    store.set(
+      'sys-github-pat',
+      'ghp_seeyousunday_secret',
+      { kind: 'API key', machines: ['kasadis-gem'], roles: ['*'] },
+      owner,
+    )
+    store.setScope('sys-github-pat', owner, { projects: ['seeyousunday'] })
+
+    expect(store.value('sys-github-pat', sysAgent, 'push').toString()).toBe(
+      'ghp_seeyousunday_secret',
+    )
+    expect(() => store.value('sys-github-pat', otherProjectAgent, 'push')).toThrow(
+      /project other-app is not allowed/,
+    )
+    expect(() =>
+      store.value('sys-github-pat', { role: 'developer', machine: 'kasadis-gem' }, 'push'),
+    ).toThrow(/project \(none\) is not allowed/)
+
+    expect(store.forProject('seeyousunday', sysAgent).map((e) => e.name)).toEqual([
+      'sys-github-pat',
+    ])
+    expect(store.forProject('other-app', otherProjectAgent)).toEqual([])
+  })
+
+  it('never replicates localOnly AI subscription logins even to full peer hubs', () => {
+    store.set(
+      'sys-dev-token',
+      'shared-dev-secret',
+      { kind: 'API key', machines: ['kasadis-gem', 'nate-mbp'], roles: ['*'] },
+      owner,
+    )
+    store.setScope('sys-dev-token', owner, { projects: ['seeyousunday'] })
+
+    store.set(
+      'claude-personal-sub1',
+      'sk-ant-private',
+      { kind: 'tool login', machines: ['kasadis-gem'], roles: ['*'] },
+      owner,
+    )
+    store.setScope('claude-personal-sub1', owner, {
+      ownerEmail: 'owner@gmail.com',
+      localOnly: true,
+    })
+
+    // Snapshot to a full peer hub includes the shared project secret, NEVER the localOnly AI login.
+    const fullSnap = store.snapshot('nate-mbp', true)
+    expect(fullSnap.entries.map((item) => item.entry.name)).toEqual(['sys-dev-token'])
+    expect(fullSnap.entries[0]?.entry.projects).toEqual(['seeyousunday'])
+
+    // Owner-scoped localOnly login blocks another user on the same machine.
+    expect(() =>
+      store.value(
+        'claude-personal-sub1',
+        { role: 'developer', machine: 'kasadis-gem', userEmail: 'nate@gmail.com' },
+        'run claude',
+      ),
+    ).toThrow(/owned by owner@gmail.com/)
+
+    expect(
+      store
+        .value(
+          'claude-personal-sub1',
+          { role: 'developer', machine: 'kasadis-gem', userEmail: 'owner@gmail.com' },
+          'run claude',
+        )
+        .toString(),
+    ).toBe('sk-ant-private')
+
+    // Replicating the shared project secret into Nate's hub preserves projects scope cleanly.
+    const peerDir = mkdtempSync(join(tmpdir(), 'aico-logins-peer-'))
+    try {
+      const peerStore = new LoginStore(
+        { ...process.env, AICO_DATA_DIR: peerDir },
+        () => '2026-12-09T15:01:00.000Z',
+        'nate-mbp',
+      )
+      peerStore.mergeSnapshot(fullSnap, 'nate-mbp')
+      expect(
+        peerStore
+          .value(
+            'sys-dev-token',
+            { role: 'developer', machine: 'nate-mbp', project: 'seeyousunday' },
+            'dev',
+          )
+          .toString(),
+      ).toBe('shared-dev-secret')
+      expect(() =>
+        peerStore.value(
+          'sys-dev-token',
+          { role: 'developer', machine: 'nate-mbp', project: 'other-app' },
+          'dev',
+        ),
+      ).toThrow(/project other-app is not allowed/)
+    } finally {
+      rmSync(peerDir, { recursive: true, force: true })
+    }
+  })
+})

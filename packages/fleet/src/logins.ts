@@ -38,6 +38,12 @@ export interface Login {
   machines: string[]
   roles: string[]
   deniedRoles?: string[]
+  /** Optional project allowlist (e.g. `['seeyousunday']`); omitted/empty means all projects. */
+  projects?: string[]
+  /** Optional normalized owner Gmail for multi-user Collab hubs. */
+  ownerEmail?: string
+  /** When true, this login stays strictly on this machine and never replicates to peer hubs. */
+  localOnly?: boolean
   created: string
   rotated: string | null
   lastUsed: string | null
@@ -66,6 +72,10 @@ export interface LoginCaller {
   role: string
   machine: string
   session?: string
+  /** Active project id for project-scoped logins (e.g. GitHub/Cloudflare/dev secrets). */
+  project?: string
+  /** Verified caller email for owner-scoped localOnly logins. */
+  userEmail?: string
   owner?: boolean
   /** Tether lists this session as a coordinator, whatever work role it was started with. */
   coordinator?: boolean
@@ -83,7 +93,7 @@ export interface LoginAudit {
 export interface LoginGap {
   /** policy: a restricted role does not use this login (a key, or an account the owner has not marked
    * hunters OK); no grant or assignment opens it. */
-  kind: 'machine' | 'role' | 'session' | 'policy'
+  kind: 'machine' | 'role' | 'session' | 'project' | 'owner' | 'policy'
   value: string
 }
 /** A login an agent may not use yet: what it is, what is missing and the one command that fixes it. */
@@ -141,11 +151,15 @@ const gapText = (gap: LoginGap, entry: Login) =>
     ? `machine ${gap.value} is not allowed`
     : gap.kind === 'session'
       ? `session ${gap.value} is not assigned target ${entry.lab?.target}`
-      : gap.kind === 'role'
-        ? `role ${gap.value} is not allowed`
-        : entry.lab?.kind === 'account'
-          ? `role ${gap.value} does not use the owner's real accounts`
-          : `role ${gap.value} does not use this kind of login`
+      : gap.kind === 'project'
+        ? `project ${gap.value} is not allowed (scoped to ${(entry.projects ?? []).join(', ')})`
+        : gap.kind === 'owner'
+          ? `owned by ${entry.ownerEmail ?? 'another user'}`
+          : gap.kind === 'role'
+            ? `role ${gap.value} is not allowed`
+            : entry.lab?.kind === 'account'
+              ? `role ${gap.value} does not use the owner's real accounts`
+              : `role ${gap.value} does not use this kind of login`
 /** Backup keys, API keys, passwords and tool logins stay the owner's (owner decision 2026-11-08). */
 const OWNER_CHANGES =
   "This key is the owner's: only the owner changes it, on the Logins page. Ask the owner only if a key you need doesn't exist yet (one tether ask create)."
@@ -410,6 +424,18 @@ export class LoginStore {
     const gaps: LoginGap[] = []
     if (!entry.machines.includes(caller.machine))
       gaps.push({ kind: 'machine', value: caller.machine })
+    if (entry.projects && entry.projects.length > 0) {
+      if (!caller.project || !entry.projects.includes(caller.project))
+        gaps.push({ kind: 'project', value: caller.project || '(none)' })
+    }
+    if (
+      entry.localOnly &&
+      entry.ownerEmail &&
+      caller.userEmail &&
+      caller.userEmail.trim().toLowerCase() !== entry.ownerEmail.trim().toLowerCase()
+    ) {
+      gaps.push({ kind: 'owner', value: caller.userEmail.trim().toLowerCase() })
+    }
     const assigned =
       !!caller.session && !!index.assignments[caller.session]?.includes(entry.lab?.target || '')
     const named = entry.roles.includes(caller.role) && !entry.deniedRoles?.includes(caller.role)
@@ -1145,11 +1171,72 @@ export class LoginStore {
     this.owner(caller)
     return this.trim(this.read().audit)
   }
+  /** Set project, ownerEmail, and localOnly scope on a saved login (owner-only, audited). */
+  setScope(
+    name: string,
+    caller: LoginCaller,
+    scope: { projects?: string[] | null; ownerEmail?: string | null; localOnly?: boolean },
+  ): Login {
+    this.owner(caller)
+    const PROJECT_ID = /^[a-z0-9][a-z0-9._-]{0,79}$/
+    const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+    let updated!: Login
+    this.change((index) => {
+      const entry = this.find(index, loginName(name))
+      if (!entry) throw new LoginError(noLogin(name, caller))
+      const changes: string[] = []
+      if (scope.projects !== undefined) {
+        if (scope.projects === null || scope.projects.length === 0) {
+          delete entry.projects
+          changes.push('projects all')
+        } else {
+          const clean = [...new Set(scope.projects.map((p) => p.trim().toLowerCase()))]
+          if (clean.some((p) => !PROJECT_ID.test(p)))
+            throw new LoginError('Invalid project id in login scope')
+          entry.projects = clean
+          changes.push(`projects ${clean.join(',')}`)
+        }
+      }
+      if (scope.ownerEmail !== undefined) {
+        if (scope.ownerEmail === null || !scope.ownerEmail.trim()) {
+          delete entry.ownerEmail
+          changes.push('ownerEmail cleared')
+        } else {
+          const email = scope.ownerEmail.trim().toLowerCase()
+          if (!EMAIL.test(email)) throw new LoginError('Invalid ownerEmail in login scope')
+          entry.ownerEmail = email
+          changes.push(`ownerEmail ${email}`)
+        }
+      }
+      if (scope.localOnly !== undefined) {
+        if (scope.localOnly) entry.localOnly = true
+        else delete entry.localOnly
+        changes.push(`localOnly ${scope.localOnly ? 'on' : 'off'}`)
+      }
+      entry.revision = this.revision(index)
+      this.record(index, caller, 'scope', entry.name, false, changes.join('; '))
+      updated = { ...entry }
+    })
+    return updated
+  }
+
+  /** Project-scoped logins visible and usable by `caller` for `project`. */
+  forProject(project: string, caller: LoginCaller): Login[] {
+    const index = this.read()
+    const scopedCaller: LoginCaller = { ...caller, project }
+    return index.entries.filter(
+      (entry) =>
+        Boolean(entry.projects?.includes(project)) &&
+        this.allowed(entry, scopedCaller, index, false),
+    )
+  }
+
   snapshot(machine: string, full: boolean): LoginSnapshot {
     const index = this.read()
     const entries = index.entries.filter(
       (entry) =>
         !policy.localFiles.includes(entry.file) &&
+        entry.localOnly !== true &&
         (full || (!entry.verifierOnly && entry.machines.includes(machine))),
     )
     const targets = new Set(entries.flatMap((entry) => (entry.lab ? [entry.lab.target] : [])))
@@ -1231,7 +1318,16 @@ export class LoginStore {
         !value.length ||
         Buffer.byteLength(value) > policy.maxValueBytes ||
         !Array.isArray(entry.machines) ||
-        !Array.isArray(entry.roles)
+        !Array.isArray(entry.roles) ||
+        entry.localOnly === true ||
+        (entry.projects !== undefined &&
+          (!Array.isArray(entry.projects) ||
+            entry.projects.some(
+              (p) => typeof p !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(p),
+            ))) ||
+        (entry.ownerEmail !== undefined &&
+          (typeof entry.ownerEmail !== 'string' ||
+            !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(entry.ownerEmail)))
       )
         throw new LoginError('Invalid login snapshot')
       if (!snapshot.full && !entry.machines.includes(machine))
