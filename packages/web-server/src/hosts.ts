@@ -65,19 +65,31 @@ export function registerHostRoutes(router: Router, tether: TetherClient) {
     return hostCall(() => hostLogins(tether, host))
   })
 
-  router.on('POST', '/api/hosts/:host/power', async (ctx) => {
-    const host = hostName(ctx.params.host)
-    const body = objectBody(await ctx.body())
-    if (body.action !== 'on' && body.action !== 'off')
-      throw new HttpError(400, 'action must be on or off')
-    return hostCall(() => hostPower(tether, host, body.action as 'on' | 'off', body.force === true))
-  })
+  router.on(
+    'POST',
+    '/api/hosts/:host/power',
+    async (ctx) => {
+      const host = hostName(ctx.params.host)
+      const body = objectBody(await ctx.body())
+      if (body.action !== 'on' && body.action !== 'off')
+        throw new HttpError(400, 'action must be on or off')
+      return hostCall(() =>
+        hostPower(tether, host, body.action as 'on' | 'off', body.force === true),
+      )
+    },
+    { ownerOnly: true },
+  )
 
-  router.on('POST', '/api/hosts/:host/trust', async (ctx) => {
-    const host = hostName(ctx.params.host)
-    await hostCall(() => trustHost(tether, host))
-    return { trusted: true }
-  })
+  router.on(
+    'POST',
+    '/api/hosts/:host/trust',
+    async (ctx) => {
+      const host = hostName(ctx.params.host)
+      await hostCall(() => trustHost(tether, host))
+      return { trusted: true }
+    },
+    { ownerOnly: true },
+  )
 
   // Sign in or out of one tool there. A sign-in (and a sign-out done inside the
   // tool) answers with the session it opened on the host.

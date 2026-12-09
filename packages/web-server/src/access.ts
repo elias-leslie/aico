@@ -24,6 +24,16 @@ export interface AccessConfig {
 
 export type AccessRefusal = 'access_required'
 
+export interface AccessIdentity {
+  viaCloudflare: boolean
+  /** Verified lowercase email claim from the Access JWT, or null (local or service token). */
+  email: string | null
+}
+
+export type AccessResult =
+  | { ok: true; identity: AccessIdentity }
+  | { ok: false; refusal: AccessRefusal }
+
 /** Headers only Cloudflare's edge sets on a request it forwards. */
 const EDGE_HEADERS = ['cf-ray', 'cf-connecting-ip']
 const HOST_PATTERN = /^([a-z0-9.-]+)(:[0-9]{1,5})?$/
@@ -69,43 +79,57 @@ export class AccessVerifier {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** Why a request is refused, or null. Only requests the Cloudflare edge forwarded are checked. */
-  async check(headers: IncomingHttpHeaders): Promise<AccessRefusal | null> {
-    if (!viaCloudflare(headers)) return null
+  /** Verify a request and return its verified Access identity (or refusal). Local requests pass without a token. */
+  async verify(headers: IncomingHttpHeaders): Promise<AccessResult> {
+    if (!viaCloudflare(headers))
+      return { ok: true, identity: { viaCloudflare: false, email: null } }
     const token = headers['cf-access-jwt-assertion']
-    if (typeof token !== 'string' || !this.config) return 'access_required'
+    if (typeof token !== 'string' || !this.config) return { ok: false, refusal: 'access_required' }
     const host = HOST_PATTERN.exec((headers.host ?? '').toLowerCase())?.[1]
     const audience = host ? this.config.audiences[host] : undefined
-    if (!audience) return 'access_required'
-    return (await this.valid(token, audience)) ? null : 'access_required'
+    if (!audience) return { ok: false, refusal: 'access_required' }
+    const claims = await this.validClaims(token, audience)
+    if (!claims) return { ok: false, refusal: 'access_required' }
+    const rawEmail = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : ''
+    const email = rawEmail.includes('@') ? rawEmail : null
+    return { ok: true, identity: { viaCloudflare: true, email } }
   }
 
-  private async valid(token: string, audience: string): Promise<boolean> {
+  /** Why a request is refused, or null. Only requests the Cloudflare edge forwarded are checked. */
+  async check(headers: IncomingHttpHeaders): Promise<AccessRefusal | null> {
+    const result = await this.verify(headers)
+    return result.ok ? null : result.refusal
+  }
+
+  private async validClaims(
+    token: string,
+    audience: string,
+  ): Promise<Record<string, unknown> | null> {
     const parts = token.split('.')
-    if (parts.length !== 3) return false
+    if (parts.length !== 3) return null
     const [h64, p64, s64] = parts as [string, string, string]
     const header = decodePart(h64)
     const claims = decodePart(p64)
-    if (!header || !claims || header.alg !== 'RS256' || typeof header.kid !== 'string') return false
+    if (!header || !claims || header.alg !== 'RS256' || typeof header.kid !== 'string') return null
     const key = await this.key(header.kid)
-    if (!key) return false
+    if (!key) return null
     const signed = verify(
       'RSA-SHA256',
       Buffer.from(`${h64}.${p64}`),
       key,
       Buffer.from(s64, 'base64url'),
     )
-    if (!signed) return false
+    if (!signed) return null
     const now = this.now() / 1000
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud]
-    return (
+    const valid =
       aud.includes(audience) &&
       claims.iss === `https://${this.config?.teamDomain}` &&
       claims.type === 'app' &&
       typeof claims.exp === 'number' &&
       claims.exp + LEEWAY_S > now &&
       (claims.nbf === undefined || (typeof claims.nbf === 'number' && claims.nbf - LEEWAY_S <= now))
-    )
+    return valid ? claims : null
   }
 
   private async key(kid: string): Promise<KeyObject | undefined> {

@@ -92,33 +92,43 @@ export function registerAwayRoutes(router: Router, options: AwayRoutes): void {
   let going = false
   const state = () => (options.setup ?? awayStatus)()
   router.on('GET', '/api/machines/away', () => state())
-  router.on('POST', '/api/machines/away', async () => {
-    const ready = await state()
-    if (!ready.enabled) throw new HttpError(409, ready.reason ?? 'Shutting down is not set up.')
-    if (going) throw new HttpError(409, 'Already shutting down.')
-    going = true
-    try {
-      const result = await (options.start ?? (() => startApart(['away', '--all'])))()
-      if (result && result.code !== 0) throw new HttpError(502, refusalOf(result.output))
-      return { started: result === null }
-    } finally {
-      going = false
-    }
-  })
-  router.on('POST', '/api/machines/:machine/shut-down', async (ctx) => {
-    const machine = ctx.params.machine ?? ''
-    if (!MACHINE.test(machine)) throw new HttpError(422, 'Unknown machine')
-    if (going) throw new HttpError(409, 'Already shutting down.')
-    going = true
-    try {
-      const shutDown = options.shutDown ?? ((name) => startApart(['power', 'off', name]))
-      const result = await shutDown(machine)
-      if (result && result.code !== 0) throw new HttpError(502, refusalOf(result.output))
-      return { started: true }
-    } finally {
-      going = false
-    }
-  })
+  router.on(
+    'POST',
+    '/api/machines/away',
+    async () => {
+      const ready = await state()
+      if (!ready.enabled) throw new HttpError(409, ready.reason ?? 'Shutting down is not set up.')
+      if (going) throw new HttpError(409, 'Already shutting down.')
+      going = true
+      try {
+        const result = await (options.start ?? (() => startApart(['away', '--all'])))()
+        if (result && result.code !== 0) throw new HttpError(502, refusalOf(result.output))
+        return { started: result === null }
+      } finally {
+        going = false
+      }
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'POST',
+    '/api/machines/:machine/shut-down',
+    async (ctx) => {
+      const machine = ctx.params.machine ?? ''
+      if (!MACHINE.test(machine)) throw new HttpError(422, 'Unknown machine')
+      if (going) throw new HttpError(409, 'Already shutting down.')
+      going = true
+      try {
+        const shutDown = options.shutDown ?? ((name) => startApart(['power', 'off', name]))
+        const result = await shutDown(machine)
+        if (result && result.code !== 0) throw new HttpError(502, refusalOf(result.output))
+        return { started: true }
+      } finally {
+        going = false
+      }
+    },
+    { ownerOnly: true },
+  )
   router.on('POST', '/api/machines/outage', async (ctx) => {
     if (!fromThisMachine(ctx.req))
       throw new HttpError(403, 'Planned outages are marked only by programs on this machine')

@@ -29,6 +29,8 @@ export interface WebConfig {
   phoneHosts: string[]
   /** The Access gate tunnel-forwarded requests must have passed (identity `access`); null refuses them all. */
   access: AccessConfig | null
+  /** Optional multi-user directory (`AICO_USERS_CONFIG` or `~/.config/aico/users.json`). Absent = single-owner mode. */
+  usersFile: string
   pairing: PairingConfig
   /** packages/web-frontend's static export, served at `/`. */
   staticDir: string
@@ -521,6 +523,9 @@ export function loadConfig(
     },
     captureTypesFile: resolve(
       expandHome(env.AICO_CAPTURE_TYPES_FILE?.trim() || '~/.config/aico/capture-types.json', home),
+    ),
+    usersFile: resolve(
+      expandHome(env.AICO_USERS_CONFIG?.trim() || '~/.config/aico/users.json', home),
     ),
     portfolio: {
       url: urlOrOff(env.AICO_PORTFOLIO_URL, DEFAULT_PORTFOLIO_URL),

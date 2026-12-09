@@ -3,12 +3,15 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { API_CSP } from './guard'
 import { HttpError } from './tether'
+import type { RequestUser } from './users'
 
 export interface RequestContext {
   req: IncomingMessage
   res: ServerResponse
   params: Record<string, string>
   query: URLSearchParams
+  /** The resolved request user (single-owner local or verified Cloudflare Access user). */
+  user?: RequestUser
   /** The parsed JSON body (undefined when none was sent). */
   body(): Promise<unknown>
 }
@@ -27,6 +30,8 @@ interface Route {
   handler: Handler
   /** A bigger body than the router's own, for a route that takes a file. */
   maxBodyBytes?: number
+  /** When true, multi-user hubs refuse collaborators with 403 owner_required. */
+  ownerOnly?: boolean
 }
 
 export function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -74,7 +79,7 @@ export class Router {
     method: string,
     path: string,
     handler: Handler,
-    options: { maxBodyBytes?: number } = {},
+    options: { maxBodyBytes?: number; ownerOnly?: boolean } = {},
   ): this {
     const names: string[] = []
     const source = path
@@ -96,12 +101,18 @@ export class Router {
       names,
       handler,
       maxBodyBytes: options.maxBodyBytes,
+      ownerOnly: options.ownerOnly,
     })
     return this
   }
 
   /** Answers the request; false when no route has its path. */
-  async handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+  async handle(
+    req: IncomingMessage,
+    res: ServerResponse,
+    url: URL,
+    user?: RequestUser,
+  ): Promise<boolean> {
     const method = req.method ?? 'GET'
     let pathMatched = false
     for (const route of this.routes) {
@@ -109,6 +120,13 @@ export class Router {
       if (!match) continue
       pathMatched = true
       if (route.method !== method) continue
+      if (route.ownerOnly && user?.multiUser && user.role !== 'owner') {
+        sendJson(res, 403, {
+          error: 'owner_required',
+          detail: 'Only the hub owner can perform this action',
+        })
+        return true
+      }
       const params: Record<string, string> = {}
       route.names.forEach((name, index) => {
         params[name] = decodeURIComponent(match[index + 1])
@@ -120,6 +138,7 @@ export class Router {
           res,
           params,
           query: url.searchParams,
+          user,
           body: () => {
             body ??= readBody(req, route.maxBodyBytes ?? this.maxBodyBytes)
             return body

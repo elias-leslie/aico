@@ -65,27 +65,34 @@ export function createLifecycle(deps: LifecycleDeps) {
   const { tether, store } = deps
   const size = deps.defaultSize ?? DEFAULT_SIZE
 
-  async function listSessions(): Promise<WebSession[]> {
+  async function listSessions(userEmail?: string | null): Promise<WebSession[]> {
     const links = new Map(store.listLinks().map((link) => [link.session_id, link]))
-    const seen = store.seenAt()
+    const seen = userEmail ? store.userSeenAt(userEmail) : store.seenAt()
+    const owners = store.sessionOwners()
     const descriptors = await tetherCall(() => tether.listSessions())
     const sessions = descriptors
       .filter((descriptor) => typeof descriptor.id === 'string')
       .map((descriptor) =>
-        fromTether(descriptor, links.get(descriptor.id) ?? null, seen.get(descriptor.id) ?? null),
+        fromTether(
+          descriptor,
+          links.get(descriptor.id) ?? null,
+          seen.get(descriptor.id) ?? null,
+          owners.get(descriptor.id) ?? null,
+        ),
       )
     numberSessions(sessions)
     return sortSessions(sessions)
   }
 
-  async function getSession(id: string): Promise<WebSession> {
+  async function getSession(id: string, userEmail?: string | null): Promise<WebSession> {
     const descriptor = await tetherCall(() => findSession(tether, id))
     if (!descriptor) throw new HttpError(404, `Session ${id} not found`)
-    return fromTether(descriptor, store.getLink(id), store.seenAt().get(id) ?? null)
+    const seen = userEmail ? store.userSeenAt(userEmail).get(id) : store.seenAt().get(id)
+    return fromTether(descriptor, store.getLink(id), seen ?? null, store.sessionOwner(id))
   }
 
-  async function sessionsById(): Promise<Map<string, WebSession>> {
-    return new Map((await listSessions()).map((session) => [session.id, session]))
+  async function sessionsById(userEmail?: string | null): Promise<Map<string, WebSession>> {
+    return new Map((await listSessions(userEmail)).map((session) => [session.id, session]))
   }
 
   function withSessions(pane: Pane, known: Map<string, WebSession>): PaneView {
@@ -97,11 +104,11 @@ export function createLifecycle(deps: LifecycleDeps) {
     return { ...pane, sessions }
   }
 
-  async function paneById(id: string, requireLive = true) {
+  async function paneById(id: string, requireLive = true, userEmail?: string | null) {
     const panes = store.listPanes()
     const order = panes.findIndex((pane) => pane.id === id)
     if (order < 0) throw new HttpError(404, `Pane ${id} not found`)
-    const pane = withSessions(panes[order], await sessionsById())
+    const pane = withSessions(panes[order], await sessionsById(userEmail))
     if (requireLive && pane.sessions.length === 0)
       throw new HttpError(404, `Pane ${id} has no live sessions`)
     return { pane, order }

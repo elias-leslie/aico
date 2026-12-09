@@ -18,7 +18,7 @@ import { hostNameFrom } from './config'
 import { baseOf, type SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 4
+export const SCHEMA_VERSION = 5
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -53,6 +53,27 @@ const MIGRATIONS: Record<number, string> = {
         seq         INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS notice_choices_seq ON notice_choices (seq);`,
+  // Multi-user (Collab Aico) session ownership and per-user seen timestamps.
+  4: `CREATE TABLE IF NOT EXISTS session_owners (
+        session_id  TEXT PRIMARY KEY,
+        owner_email TEXT NOT NULL,
+        owner_name  TEXT NOT NULL,
+        sync_at     INTEGER NOT NULL DEFAULT 0,
+        origin      TEXT    NOT NULL DEFAULT '',
+        prev        INTEGER,
+        prev_origin TEXT,
+        deleted     INTEGER NOT NULL DEFAULT 0,
+        seq         INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS session_owners_seq ON session_owners (seq);
+      CREATE TABLE IF NOT EXISTS user_session_seen (
+        user_email TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        seen_at    INTEGER NOT NULL,
+        seq        INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_email, session_id)
+      );
+      CREATE INDEX IF NOT EXISTS user_session_seen_seq ON user_session_seen (seq);`,
 }
 
 /**
@@ -133,6 +154,11 @@ export interface ProjectSettings {
   enabled: boolean
   display_order: number
   active_mode: string
+}
+
+export interface SessionOwner {
+  email: string
+  name: string
 }
 
 // SQLite file plumbing shared with notes-db.ts: opening a private file, the `meta`
@@ -577,6 +603,95 @@ export class WebStore {
   seenAt(): Map<string, number> {
     const rows = this.db.prepare('SELECT session_id, seen_at FROM session_seen').all() as Row[]
     return new Map(rows.map((row) => [String(row.session_id), Number(row.seen_at)]))
+  }
+
+  /** Record that a specific user had these sessions open at `at`; keeps the newest `keep` per user. */
+  markUserSeen(
+    userEmail: string,
+    sessionIds: readonly string[],
+    at: number,
+    keep = SEEN_KEEP,
+  ): void {
+    const normalized = userEmail.trim().toLowerCase()
+    if (!normalized) return
+    this.transaction(() => {
+      const current = this.db.prepare(
+        'SELECT seen_at FROM user_session_seen WHERE user_email = ? AND session_id = ?',
+      )
+      const upsert = this.db.prepare(
+        `INSERT INTO user_session_seen (user_email, session_id, seen_at, seq) VALUES (?, ?, ?, ?)
+         ON CONFLICT (user_email, session_id) DO UPDATE SET seen_at = excluded.seen_at, seq = excluded.seq`,
+      )
+      for (const id of sessionIds) {
+        const row = current.get(normalized, id) as Row | undefined
+        if (!row || at > Number(row.seen_at)) upsert.run(normalized, id, at, this.stamp().seq)
+      }
+      this.db
+        .prepare(
+          `DELETE FROM user_session_seen
+           WHERE user_email = ?
+             AND session_id NOT IN (
+               SELECT session_id FROM user_session_seen WHERE user_email = ? ORDER BY seen_at DESC LIMIT ?
+             )`,
+        )
+        .run(normalized, normalized, keep)
+    })
+  }
+
+  /** When each session was last open by a specific user (ms). */
+  userSeenAt(userEmail: string): Map<string, number> {
+    const normalized = userEmail.trim().toLowerCase()
+    if (!normalized) return new Map()
+    const rows = this.db
+      .prepare('SELECT session_id, seen_at FROM user_session_seen WHERE user_email = ?')
+      .all(normalized) as Row[]
+    return new Map(rows.map((row) => [String(row.session_id), Number(row.seen_at)]))
+  }
+
+  /** Record which user started a session (synced across peer hubs). */
+  setSessionOwner(sessionId: string, email: string, name: string): void {
+    const normalized = email.trim().toLowerCase()
+    const label = name.trim() || normalized
+    if (!normalized) return
+    this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT session_id FROM session_owners WHERE session_id = ?')
+        .get(sessionId)
+      if (existing) {
+        this.edit('session_owners', 'session_id', sessionId, {
+          owner_email: normalized,
+          owner_name: label,
+          deleted: 0,
+        })
+      } else {
+        this.insertRow('session_owners', {
+          session_id: sessionId,
+          owner_email: normalized,
+          owner_name: label,
+        })
+      }
+    })
+  }
+
+  sessionOwner(sessionId: string): SessionOwner | null {
+    const row = this.db
+      .prepare(
+        'SELECT owner_email, owner_name FROM session_owners WHERE session_id = ? AND deleted = 0',
+      )
+      .get(sessionId) as Row | undefined
+    return row ? { email: String(row.owner_email), name: String(row.owner_name) } : null
+  }
+
+  sessionOwners(): Map<string, SessionOwner> {
+    const rows = this.db
+      .prepare('SELECT session_id, owner_email, owner_name FROM session_owners WHERE deleted = 0')
+      .all() as Row[]
+    return new Map(
+      rows.map((row) => [
+        String(row.session_id),
+        { email: String(row.owner_email), name: String(row.owner_name) },
+      ]),
+    )
   }
 
   // -- Project settings --------------------------------------------------------

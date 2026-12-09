@@ -70,6 +70,7 @@ import { TerminalHub } from './terminal'
 import { ThermalGuardDelivery } from './thermal-guard'
 import { registerTrayRoutes } from './tray'
 import { registerUsageRoutes } from './usage-routes'
+import { loadUsersConfig, UserDirectory } from './users'
 
 function serve(): void {
   const config = loadConfig()
@@ -103,6 +104,7 @@ function serve(): void {
     tether,
     historyLines: HISTORY_LINES,
     touched: (id) => store.touchLink(id),
+    sessionOwner: (id) => store.sessionOwner(id),
   })
   const thermal = new ThermalGuardDelivery({
     machine,
@@ -370,6 +372,7 @@ function serve(): void {
   })
   app.register(api)
   registerExportRoutes(api, config, sync.loop)
+  const users = new UserDirectory(loadUsersConfig(config.usersFile))
   const server = createWebServer(
     config,
     api,
@@ -378,6 +381,8 @@ function serve(): void {
       // The deploy's link to the frontend build it serves (scripts/systemd/aico-web.service).
       served: process.env.AICO_WEB_FRONTEND?.trim() || null,
     }),
+    undefined,
+    users,
   )
 
   const serviceApps = config.serviceApps.listen

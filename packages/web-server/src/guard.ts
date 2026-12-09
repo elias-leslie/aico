@@ -46,6 +46,10 @@ function hostIn(host: string | undefined, names: readonly string[] | undefined):
   return match !== null && (names ?? []).includes(match[1])
 }
 
+export function isPhoneHost(host: string | undefined, config: GuardConfig): boolean {
+  return hostIn(host, config.phoneHosts)
+}
+
 /**
  * The only request targets a phone host serves, read from the raw request line (before any URL
  * parser tidies it): `/api/app/` and plain path characters, an optional query. No dot segments

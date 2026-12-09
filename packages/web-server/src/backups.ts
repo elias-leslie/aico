@@ -72,15 +72,20 @@ export function registerBackupRoutes(
     }
     return cached.value
   })
-  router.on('POST', '/api/backups/run', async (ctx) => {
-    const body = objectBody(await ctx.body()),
-      target = requiredString(body, 'target')
-    if (!['native', 'drive', 'append'].includes(target))
-      throw new HttpError(422, 'Choose T7, Drive or CT 160.')
-    const started = await run(['request', target])
-    cached = null
-    return started
-  })
+  router.on(
+    'POST',
+    '/api/backups/run',
+    async (ctx) => {
+      const body = objectBody(await ctx.body()),
+        target = requiredString(body, 'target')
+      if (!['native', 'drive', 'append'].includes(target))
+        throw new HttpError(422, 'Choose T7, Drive or CT 160.')
+      const started = await run(['request', target])
+      cached = null
+      return started
+    },
+    { ownerOnly: true },
+  )
   router.on('GET', '/api/backups/snapshots', (ctx) => {
     const source = ctx.query.get('source')
     if (!source) throw new HttpError(422, 'Choose a backup source.')
@@ -93,21 +98,26 @@ export function registerBackupRoutes(
     if (!source || !snapshot || !path) throw new HttpError(422, 'Choose a snapshot and folder.')
     return run(['browse', source, snapshot, path, '--target', targetOf(ctx.query.get('target'))])
   })
-  router.on('POST', '/api/backups/restore', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const source = requiredString(body, 'source'),
-      snapshot = requiredString(body, 'snapshot'),
-      path = requiredString(body, 'path'),
-      to = requiredString(body, 'to')
-    return run([
-      'restore',
-      source,
-      snapshot,
-      path,
-      '--to',
-      to,
-      '--target',
-      targetOf(requiredString(body, 'target')),
-    ])
-  })
+  router.on(
+    'POST',
+    '/api/backups/restore',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const source = requiredString(body, 'source'),
+        snapshot = requiredString(body, 'snapshot'),
+        path = requiredString(body, 'path'),
+        to = requiredString(body, 'to')
+      return run([
+        'restore',
+        source,
+        snapshot,
+        path,
+        '--to',
+        to,
+        '--target',
+        targetOf(requiredString(body, 'target')),
+      ])
+    },
+    { ownerOnly: true },
+  )
 }

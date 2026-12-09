@@ -53,8 +53,10 @@ import {
   VIEWER_CREDIT_BYTES,
 } from '@aico/tether-client/term'
 import { WebSocket } from 'ws'
+import type { SessionOwner } from './db'
 import { InputLine, type TakenLine } from './input-line'
 import { findSession } from './tether'
+import type { RequestUser } from './users'
 
 export const TERMINAL_PATH = /^\/ws\/([^/]+)$/
 /** The close code the page treats as "this session is gone" (no reconnect). */
@@ -101,6 +103,8 @@ export interface TerminalDeps {
   tether: TetherClient
   /** Marks the session's tab as just viewed. */
   touched(sessionId: string): void
+  /** Who started the session (multi-user Collab hubs); null/omitted on single-owner hubs. */
+  sessionOwner?(sessionId: string): SessionOwner | null
   /** The most history lines a seed carries (and the page's scrollback holds). */
   historyLines: number
   openLink?(
@@ -336,10 +340,28 @@ export class TerminalHub {
   }
 
   /** Serve one upgraded socket for `sessionId` until either side closes. */
-  async serve(ws: WebSocket, req: IncomingMessage, sessionId: string): Promise<void> {
+  async serve(
+    ws: WebSocket,
+    req: IncomingMessage,
+    sessionId: string,
+    user?: RequestUser,
+  ): Promise<void> {
     const { tether } = this.deps
     const viewer: ViewerLabel = { app: 'web', device: deviceLabel(req.headers['user-agent']) }
     let automated = isAutomatedViewer(req.headers['user-agent'])
+    const requestedMode = new URL(req.url ?? '/', 'http://localhost').searchParams.get('mode')
+    const owner = this.deps.sessionOwner?.(sessionId) ?? null
+    let readOnly =
+      requestedMode === 'watch'
+        ? true
+        : requestedMode === 'join'
+          ? false
+          : Boolean(
+              user?.multiUser &&
+                user.email &&
+                owner?.email &&
+                owner.email.toLowerCase() !== user.email.toLowerCase(),
+            )
     const dead = (message: string) =>
       ws.close(SESSION_DEAD_CODE, JSON.stringify({ error: 'session_dead', message }))
     if (!SESSION_ID.test(sessionId)) return dead('Invalid session id')
@@ -396,6 +418,17 @@ export class TerminalHub {
     ws.send(
       controlFrame({ __ctrl: true, transport: 'control', history_lines: this.deps.historyLines }),
     )
+    const sendAccessMode = () => {
+      if (ws.readyState !== WebSocket.OPEN) return
+      ws.send(
+        controlFrame({
+          __ctrl: true,
+          access_mode: readOnly ? 'watch' : 'interactive',
+          ...(owner ? { session_owner: owner } : {}),
+        }),
+      )
+    }
+    if (readOnly || owner !== null) sendAccessMode()
     let waitTimer: NodeJS.Timeout | undefined
     await Promise.race([
       first,
@@ -417,8 +450,8 @@ export class TerminalHub {
       historyLines = historyLinesOf(message.message, this.deps.historyLines) ?? historyLines
       if (message.message.automated === true) automated = true
     }
-    // An automated browser attaches unsized, as an observer does.
-    if (automated) size = null
+    // An automated browser or read-only watch socket attaches unsized, as an observer does.
+    if (automated || readOnly) size = null
 
     // A session on a remote host can lose its link (the host went down, or
     // ssh dropped) while this socket stays open: the page then shows the
@@ -429,8 +462,8 @@ export class TerminalHub {
     let detach = () => {}
     let claimed = false
     // An automated socket may claim: nobody holds the size, an automated
-    // view does, or this one does.
-    let mayClaim = !automated
+    // view does, or this one does. A read-only watch socket never claims.
+    let mayClaim = !automated && !readOnly
     let lastNotice = ''
     let lastHostState = ''
     let retries = 0
@@ -699,6 +732,36 @@ export class TerminalHub {
 
     const handle = (message: ClientMessage) => {
       const control = message.kind === 'control' ? message.message : null
+      if (control && typeof control.interactive === 'boolean') {
+        const nextReadOnly = !control.interactive
+        if (nextReadOnly !== readOnly) {
+          readOnly = nextReadOnly
+          if (readOnly) claimed = false
+          mayClaim = !automated && !readOnly
+          sendAccessMode()
+        }
+        if (readOnly) return
+      }
+      if (readOnly) {
+        if (control?.probe === true && ws.readyState === WebSocket.OPEN)
+          ws.send(controlFrame({ __ctrl: true, pong: true, live: isCurrent() && link !== null }))
+        if (control?.reconnect === true && !isCurrent()) {
+          retries = 0
+          void attach()
+          return
+        }
+        if (!isCurrent() || !link || !control) return
+        if (control.refresh === 'screen') link.repaint()
+        else if (control.refresh) {
+          const more = historyLinesOf(control, this.deps.historyLines)
+          if (more !== null) {
+            historyLines = more
+            link.setHistoryLines(more)
+          }
+          link.reseed()
+        }
+        return
+      }
       // Before the live-link check: what's dropped below is what most needs keeping.
       if (message.kind === 'data')
         for (const sent of line?.feed(message.text) ?? []) remember(sent, 'sent')

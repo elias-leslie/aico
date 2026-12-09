@@ -3,7 +3,7 @@
 // Every session is a Tether session; Tether words the title and badge.
 
 import { type SessionDescriptor, wakeClock } from '@aico/tether-client'
-import type { Link } from './db'
+import type { Link, SessionOwner } from './db'
 import { HttpError } from './tether'
 
 export const SHELL_MODE = 'shell'
@@ -76,6 +76,9 @@ export interface WebSession {
    * a substituted model, a pick in the window) or a refusal paused it; null
    * when there is nothing to show. */
   model_switch: ModelSwitch | null
+  /** Multi-user hub attribution: who started this session, when recorded. */
+  owner_email?: string | null
+  owner_name?: string | null
 }
 
 export type ModelSwitchKind = 'refusal' | 'substituted' | 'changed' | 'paused'
@@ -179,6 +182,7 @@ export function fromTether(
   descriptor: SessionDescriptor,
   link: Link | null,
   seenAt: number | null = null,
+  owner: SessionOwner | null = null,
 ): WebSession {
   const mode = descriptor.tool || SHELL_MODE
   const status = typeof descriptor.status === 'string' ? descriptor.status : null
@@ -252,6 +256,7 @@ export function fromTether(
         ? { state: descriptor.peer.state, since: descriptor.peer.since }
         : null,
     model_switch: modelSwitchOf((descriptor as { modelSwitch?: unknown }).modelSwitch),
+    ...(owner ? { owner_email: owner.email, owner_name: owner.name } : {}),
   }
 }
 

@@ -91,8 +91,11 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
-  router.on('GET', '/api/panes', async () => {
-    const known = await sessionsById()
+  const seenEmail = (user?: { email: string | null; multiUser: boolean }) =>
+    user?.multiUser && user.email ? user.email : null
+
+  router.on('GET', '/api/panes', async (ctx) => {
+    const known = await sessionsById(seenEmail(ctx.user))
     const items = store
       .listPanes()
       .map((pane, order) => ({ pane: withSessions(pane, known), order }))
@@ -152,12 +155,16 @@ export function buildApi(deps: ApiDeps): Router {
       resumeId,
       firstMessage,
     })
-    const { pane: view, order } = await paneById(created.id, false)
+    if (ctx.user?.multiUser && ctx.user.email) {
+      for (const session of created.sessions)
+        store.setSessionOwner(session.id, ctx.user.email, ctx.user.name)
+    }
+    const { pane: view, order } = await paneById(created.id, false, seenEmail(ctx.user))
     return paneResponse(view, order)
   })
 
   router.on('GET', '/api/panes/:paneId', async (ctx) => {
-    const { pane, order } = await paneById(ctx.params.paneId)
+    const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
     return paneResponse(pane, order)
   })
 
@@ -235,10 +242,11 @@ export function buildApi(deps: ApiDeps): Router {
 
   // -- Sessions -----------------------------------------------------------------
 
-  router.on('GET', '/api/sessions', async () => {
+  router.on('GET', '/api/sessions', async (ctx) => {
     // Tabs are never detached any more, so include_detached changes nothing.
-    const seen = store.seenAt()
-    const items = [...(await listSessions())] as unknown[]
+    const email = seenEmail(ctx.user)
+    const seen = email ? store.userSeenAt(email) : store.seenAt()
+    const items = [...(await listSessions(email))] as unknown[]
     if (deps.chats) {
       // Only open chats are listed; each summary is built once, with the asks read once.
       const open = deps.chats.listOpen()
@@ -250,17 +258,19 @@ export function buildApi(deps: ApiDeps): Router {
     return { items, total: items.length }
   })
 
-  router.on('GET', '/api/sessions/:sessionId', async (ctx) =>
-    deps.chats?.has(ctx.params.sessionId)
+  router.on('GET', '/api/sessions/:sessionId', async (ctx) => {
+    const email = seenEmail(ctx.user)
+    const seen = email ? store.userSeenAt(email) : store.seenAt()
+    return deps.chats?.has(ctx.params.sessionId)
       ? chatSession(
           deps.chats.summary(ctx.params.sessionId),
           await deps.asks.list(),
-          store.seenAt().get(ctx.params.sessionId) ?? 0,
+          seen.get(ctx.params.sessionId) ?? 0,
         )
-      : getSession(ctx.params.sessionId),
-  )
+      : getSession(ctx.params.sessionId, email)
+  })
 
-  // The owner has these sessions open now: every device's list stops calling
+  // The viewer has these sessions open now: each user's list stops calling
   // their finished turns new.
   router.on('POST', '/api/sessions/seen', async (ctx) => {
     const body = objectBody(await ctx.body())
@@ -272,11 +282,15 @@ export function buildApi(deps: ApiDeps): Router {
     )
       throw new HttpError(400, 'ids must be up to 50 session ids')
     const at = Date.now()
-    store.markSeen(ids as string[], at)
-    // Tether's waiting notice: an opened session no longer waits unseen. Best effort.
-    void tether.markSeen(ids as string[]).catch((error) => {
-      console.warn(`[aico-web] seen not passed to Tether: ${(error as Error).message}`)
-    })
+    const email = seenEmail(ctx.user)
+    if (email) store.markUserSeen(email, ids as string[], at)
+    if (!ctx.user?.multiUser || ctx.user.role === 'owner') {
+      store.markSeen(ids as string[], at)
+      // Tether's waiting notice: an opened session no longer waits unseen. Best effort.
+      void tether.markSeen(ids as string[]).catch((error) => {
+        console.warn(`[aico-web] seen not passed to Tether: ${(error as Error).message}`)
+      })
+    }
     return { seen_at: at }
   })
 
@@ -493,14 +507,27 @@ export function buildApi(deps: ApiDeps): Router {
 
   // -- Auth, health -------------------------------------------------------------
 
-  // The app has no login of its own (Cloudflare Access gates the public host);
-  // host-steward's public-gate check (checks.toml) still reads this path.
-  router.on('GET', '/api/auth/session', () => ({
-    enabled: false,
-    mode: 'none',
-    authenticated: true,
-    identity: 'local',
-  }))
+  // On single-owner hubs, host-steward's public-gate check (checks.toml) reads this path.
+  // On multi-user (Collab) hubs, this returns the verified Cloudflare Access user and role.
+  router.on('GET', '/api/auth/session', (ctx) => {
+    if (ctx.user?.multiUser) {
+      return {
+        enabled: true,
+        mode: ctx.user.mode,
+        authenticated: true,
+        identity: ctx.user.email ?? 'local',
+        email: ctx.user.email,
+        name: ctx.user.name,
+        role: ctx.user.role,
+      }
+    }
+    return {
+      enabled: false,
+      mode: 'none',
+      authenticated: true,
+      identity: 'local',
+    }
+  })
 
   router.on('GET', '/health', async (ctx) => {
     let version: Awaited<ReturnType<TetherClient['version']>> | null = null

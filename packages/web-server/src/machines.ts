@@ -249,30 +249,45 @@ export function registerMachineRoutes(
     held = { value, at: now() }
     return value
   })
-  router.on('POST', '/api/machines/:machine/restart-service', async (ctx) => {
-    const machine = machineName(ctx.params.machine)
-    const unit = objectBody(await ctx.body()).unit
-    if (typeof unit !== 'string' || !UNIT.test(unit)) throw new HttpError(422, 'Unknown service')
-    const message = await power(['restart', unit, '--on', machine])
-    services = null
-    return { message }
-  })
-  router.on('POST', '/api/machines/:machine/power', async (ctx) => {
-    const machine = machineName(ctx.params.machine)
-    const body = objectBody(await ctx.body())
-    if (
-      body.action !== 'on' &&
-      body.action !== 'off' &&
-      body.action !== 'restart' &&
-      body.action !== 'stop'
-    )
-      throw new HttpError(400, 'action must be on, off, restart or stop')
-    return service.power(machine, body.action, body.force === true)
-  })
-  router.on('POST', '/api/machines/:machine/autostart', async (ctx) => {
-    const machine = machineName(ctx.params.machine)
-    const body = objectBody(await ctx.body())
-    if (typeof body.on !== 'boolean') throw new HttpError(400, 'on must be true or false')
-    return service.autostart(machine, body.on)
-  })
+  router.on(
+    'POST',
+    '/api/machines/:machine/restart-service',
+    async (ctx) => {
+      const machine = machineName(ctx.params.machine)
+      const unit = objectBody(await ctx.body()).unit
+      if (typeof unit !== 'string' || !UNIT.test(unit)) throw new HttpError(422, 'Unknown service')
+      const message = await power(['restart', unit, '--on', machine])
+      services = null
+      return { message }
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'POST',
+    '/api/machines/:machine/power',
+    async (ctx) => {
+      const machine = machineName(ctx.params.machine)
+      const body = objectBody(await ctx.body())
+      if (
+        body.action !== 'on' &&
+        body.action !== 'off' &&
+        body.action !== 'restart' &&
+        body.action !== 'stop'
+      )
+        throw new HttpError(400, 'action must be on, off, restart or stop')
+      return service.power(machine, body.action, body.force === true)
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'POST',
+    '/api/machines/:machine/autostart',
+    async (ctx) => {
+      const machine = machineName(ctx.params.machine)
+      const body = objectBody(await ctx.body())
+      if (typeof body.on !== 'boolean') throw new HttpError(400, 'on must be true or false')
+      return service.autostart(machine, body.on)
+    },
+    { ownerOnly: true },
+  )
 }
