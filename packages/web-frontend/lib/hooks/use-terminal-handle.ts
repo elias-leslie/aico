@@ -18,6 +18,7 @@ interface UseTerminalHandleOptions {
   inputArrived: () => Promise<boolean>
   claimSize: () => void
   reconnectHost: () => void
+  setInteractive?: (interactive: boolean) => void
   status: ConnectionStatus
   terminalRef: React.RefObject<XtermTerminal | null>
   search: (
@@ -38,6 +39,7 @@ export function useTerminalHandle(
     inputArrived,
     claimSize,
     reconnectHost,
+    setInteractive,
     status,
     terminalRef,
     search,
@@ -53,6 +55,7 @@ export function useTerminalHandle(
       reconnect,
       claimSize,
       reconnectHost,
+      setInteractive,
       getContent: () => getTerminalContent(terminalRef.current),
       sendInput,
       pasteInput,
@@ -71,6 +74,7 @@ export function useTerminalHandle(
       status,
       claimSize,
       reconnectHost,
+      setInteractive,
     ],
   )
 }

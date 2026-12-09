@@ -118,6 +118,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       onFilePaste,
       onSizeHolderChange,
       onHostStateChange,
+      onAccessModeChange,
     },
     ref,
   ) {
@@ -193,6 +194,8 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     const hostAwayRef = useRef(false)
     const onHostStateChangeRef = useRef(onHostStateChange)
     onHostStateChangeRef.current = onHostStateChange
+    const onAccessModeChangeRef = useRef(onAccessModeChange)
+    onAccessModeChangeRef.current = onAccessModeChange
 
     // History lines this view's seeds carry: a phone loads the last few
     // thousand (a slow link pays for each line on every attach) and more on
@@ -270,6 +273,9 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         onHostState: (frame) => {
           hostAwayRef.current = frame.state !== 'live'
           onHostStateChangeRef.current?.(hostAwayRef.current ? frame : null)
+        },
+        onAccessMode: (frame) => {
+          onAccessModeChangeRef.current?.(frame)
         },
         // The size this view would take, sent unclaimed at connect: the
         // server claims with it only when nobody holds the size yet.
@@ -464,12 +470,21 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       wsRef.current.send(JSON.stringify({ __ctrl: true, reconnect: true }))
     }, [wsRef])
 
+    const setInteractive = useCallback(
+      (interactive: boolean) => {
+        if (wsRef.current?.readyState !== WebSocket.OPEN) return
+        wsRef.current.send(JSON.stringify({ __ctrl: true, interactive }))
+      },
+      [wsRef],
+    )
+
     useTerminalHandle(ref, {
       reconnect,
       sendInput: sendUsedInput,
       inputArrived,
       claimSize,
       reconnectHost,
+      setInteractive,
       status,
       terminalRef,
       search,
@@ -503,6 +518,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         hostAwayRef.current = false
         onHostStateChangeRef.current?.(null)
       }
+      onAccessModeChangeRef.current?.(null)
     }, [status])
 
     useEffect(() => {

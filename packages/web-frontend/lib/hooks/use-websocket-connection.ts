@@ -46,10 +46,17 @@ export interface HistoryFrame {
   total: number
 }
 
+/** Server-enforced watch/interactive mode for shared sessions (`access_mode`). */
+export interface AccessModeFrame {
+  mode: 'watch' | 'interactive'
+  owner: { email: string; name: string } | null
+}
+
 export interface WebSocketConnectionCallbacks {
   onMessage?: (data: string) => void
   onSizeHolder?: (holder: SizeHolderFrame) => void
   onHostState?: (frame: HostStateFrame) => void
+  onAccessMode?: (frame: AccessModeFrame) => void
   /** How much history the server's seed carries (sent before the seed). */
   onHistoryLines?: (historyLines: number) => void
   onHistory?: (frame: HistoryFrame) => void
@@ -333,6 +340,24 @@ export function dispatchControlMessage(
       if (typeof historyLines === 'number' && historyLines > 0) {
         callbacks.onHistoryLines?.(historyLines)
       }
+      return true
+    }
+
+    if (
+      control.access_mode === 'watch' ||
+      control.access_mode === 'interactive'
+    ) {
+      const rawOwner = control.session_owner as
+        | Record<string, unknown>
+        | undefined
+      const owner =
+        rawOwner &&
+        typeof rawOwner === 'object' &&
+        typeof rawOwner.email === 'string' &&
+        typeof rawOwner.name === 'string'
+          ? { email: rawOwner.email, name: rawOwner.name }
+          : null
+      callbacks.onAccessMode?.({ mode: control.access_mode, owner })
       return true
     }
 

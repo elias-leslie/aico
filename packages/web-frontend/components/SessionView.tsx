@@ -14,8 +14,13 @@ import {
   SignInLinkNotice,
   SizeClaimedNotice,
   SizeHolderNotice,
+  WatchModeNotice,
 } from '@/components/TerminalNotice'
-import type { ConnectionStatus, HostAway } from '@/components/terminal.types'
+import type {
+  AccessModeState,
+  ConnectionStatus,
+  HostAway,
+} from '@/components/terminal.types'
 import { UnifiedTerminalHeaderContent as UnifiedTerminalHeader } from '@/components/terminal-header'
 import type { ProjectSource } from '@/lib/api/pane-files'
 import { type FilesRequest, setFilesOpener } from '@/lib/files-opener'
@@ -196,6 +201,15 @@ export function SessionView({
       setHostAway(away === null ? null : { ...away, key: termKey }),
     [termKey],
   )
+  // Server-enforced watch-only / interactive mode on shared sessions.
+  const [accessMode, setAccessMode] = useState<
+    (AccessModeState & { key: string }) | null
+  >(null)
+  const onAccessModeChange = useCallback(
+    (access: AccessModeState | null) =>
+      setAccessMode(access === null ? null : { ...access, key: termKey }),
+    [termKey],
+  )
   useEffect(() => {
     if (status === 'connected') setConnectedKey(termKey)
   }, [status, termKey])
@@ -247,11 +261,29 @@ export function SessionView({
       ? hostAway
       : null
 
+  const watchHere =
+    !chat &&
+    !awayHere &&
+    accessMode?.key === termKey &&
+    accessMode.mode === 'watch' &&
+    status === 'connected'
+      ? accessMode
+      : null
   const holderShown =
-    !chat && !awayHere && sizeHolder?.key === termKey && status === 'connected'
+    !chat &&
+    !awayHere &&
+    !watchHere &&
+    sizeHolder?.key === termKey &&
+    status === 'connected'
   // Use here was pressed on this terminal and the size is this view's now.
-  const claimedShown = !holderShown && claimedKey === termKey
-  const sizeNotice = holderShown ? (
+  const claimedShown = !watchHere && !holderShown && claimedKey === termKey
+  const sizeNotice = watchHere ? (
+    <WatchModeNotice
+      ownerName={watchHere.owner?.name ?? null}
+      onJoin={() => handleRef.current?.setInteractive?.(true)}
+      isMobile={isMobile}
+    />
+  ) : holderShown ? (
     <SizeHolderNotice
       holder={sizeHolder.name}
       onUseHere={() => {
@@ -374,6 +406,7 @@ export function SessionView({
               }
               onSizeHolderChange={onSizeHolderChange}
               onHostStateChange={onHostStateChange}
+              onAccessModeChange={onAccessModeChange}
             />
           )}
           {sessionId && !chat && (

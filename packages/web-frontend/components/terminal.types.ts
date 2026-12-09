@@ -13,6 +13,13 @@ export interface TerminalProps {
   /** A remote session's host can't be reached: its name and why, or null
    * while the session is live. */
   onHostStateChange?: (away: HostAway | null) => void
+  /** Watch-only / interactive mode on a shared session. */
+  onAccessModeChange?: (access: AccessModeState | null) => void
+}
+
+export interface AccessModeState {
+  mode: 'watch' | 'interactive'
+  owner: { email: string; name: string } | null
 }
 
 export interface HostAway {
@@ -48,6 +55,8 @@ export interface TerminalHandle {
   claimSize: () => void
   /** Ask the server to attach again to a remote session's host now. */
   reconnectHost: () => void
+  /** Switch a shared session between watch-only and interactive typing. */
+  setInteractive?: (interactive: boolean) => void
   getContent: () => string
   sendInput: (data: string) => void
   /** Send text wrapped in bracketed paste sequences — needed for TUI apps like Claude Code */

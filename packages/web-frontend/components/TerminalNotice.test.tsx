@@ -7,6 +7,7 @@ import {
   ModelSwitchNotice,
   SignInLinkNotice,
   SizeHolderNotice,
+  WatchModeNotice,
 } from './TerminalNotice'
 
 describe('ConnectionNotice', () => {
@@ -74,6 +75,16 @@ describe('SizeHolderNotice', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Use here' }))
     expect(onUseHere).toHaveBeenCalledOnce()
+  })
+})
+
+describe('WatchModeNotice', () => {
+  it('names who owns the session and offers Join', () => {
+    const onJoin = vi.fn()
+    render(<WatchModeNotice ownerName="Partner" onJoin={onJoin} />)
+    expect(screen.getByRole('status')).toHaveTextContent('Watching Partner')
+    fireEvent.click(screen.getByRole('button', { name: 'Join' }))
+    expect(onJoin).toHaveBeenCalledOnce()
   })
 })
 

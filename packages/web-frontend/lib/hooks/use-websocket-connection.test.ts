@@ -440,6 +440,29 @@ describe('size holder', () => {
   })
 })
 
+describe('access mode', () => {
+  it('dispatches watch and interactive frames with optional session owner', () => {
+    const onAccessMode = vi.fn()
+    const callbacks = { ...buildCallbacks(), onAccessMode }
+    expect(
+      dispatchControlMessage(
+        '{"__ctrl":true,"access_mode":"watch","session_owner":{"email":"a@b.com","name":"Alice"}}',
+        callbacks,
+      ),
+    ).toBe(true)
+    expect(
+      dispatchControlMessage(
+        '{"__ctrl":true,"access_mode":"interactive"}',
+        callbacks,
+      ),
+    ).toBe(true)
+    expect(onAccessMode.mock.calls).toEqual([
+      [{ mode: 'watch', owner: { email: 'a@b.com', name: 'Alice' } }],
+      [{ mode: 'interactive', owner: null }],
+    ])
+  })
+})
+
 describe('browser viewer id', () => {
   it("is one id for the browser's tabs, kept in storage", () => {
     localStorage.removeItem('aico.viewer-id')

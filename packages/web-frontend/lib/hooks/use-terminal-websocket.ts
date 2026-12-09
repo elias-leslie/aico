@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ConnectionStatus } from '../../components/Terminal'
 import {
+  type AccessModeFrame,
   type HistoryFrame,
   type HostStateFrame,
   openWebSocketConnection,
@@ -27,6 +28,8 @@ interface UseTerminalWebSocketOptions {
   onSizeHolder?: (holder: SizeHolderFrame) => void
   /** Called when the server says whether a remote session's host can be reached */
   onHostState?: (frame: HostStateFrame) => void
+  /** Called when the server reports watch-only or interactive mode on a shared session */
+  onAccessMode?: (frame: AccessModeFrame) => void
   /** Called with how much history the server's seed carries (sent before the seed) */
   onHistoryLines?: (historyLines: number) => void
   /** Called after each seed with the history it carried and could have */
@@ -73,6 +76,7 @@ export function useTerminalWebSocket({
   onMessage,
   onSizeHolder,
   onHostState,
+  onAccessMode,
   onHistoryLines,
   onHistory,
   getHistoryLines,
@@ -96,6 +100,7 @@ export function useTerminalWebSocket({
   const onMessageRef = useRef(onMessage)
   const onSizeHolderRef = useRef(onSizeHolder)
   const onHostStateRef = useRef(onHostState)
+  const onAccessModeRef = useRef(onAccessMode)
   const onHistoryLinesRef = useRef(onHistoryLines)
   const onHistoryRef = useRef(onHistory)
   const getHistoryLinesRef = useRef(getHistoryLines)
@@ -109,6 +114,7 @@ export function useTerminalWebSocket({
     onMessageRef.current = onMessage
     onSizeHolderRef.current = onSizeHolder
     onHostStateRef.current = onHostState
+    onAccessModeRef.current = onAccessMode
     onHistoryLinesRef.current = onHistoryLines
     onHistoryRef.current = onHistory
     getHistoryLinesRef.current = getHistoryLines
@@ -120,6 +126,7 @@ export function useTerminalWebSocket({
     onMessage,
     onSizeHolder,
     onHostState,
+    onAccessMode,
     onHistoryLines,
     onHistory,
     getHistoryLines,
@@ -163,6 +170,7 @@ export function useTerminalWebSocket({
       {
         onSizeHolder: (holder) => onSizeHolderRef.current?.(holder),
         onHostState: (frame) => onHostStateRef.current?.(frame),
+        onAccessMode: (frame) => onAccessModeRef.current?.(frame),
         onMessage: (data) => onMessageRef.current?.(data),
         onHistoryLines: (historyLines) =>
           onHistoryLinesRef.current?.(historyLines),

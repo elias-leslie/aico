@@ -133,6 +133,43 @@ export function SizeHolderNotice({
   )
 }
 
+interface WatchModeNoticeProps {
+  ownerName: string | null
+  onJoin: () => void
+  isMobile?: boolean
+}
+
+/** Server-enforced watch-only mode on another engineer's session: typing and
+ * paste stay blocked until the viewer clicks Join. */
+export function WatchModeNotice({
+  ownerName,
+  onJoin,
+  isMobile = false,
+}: WatchModeNoticeProps) {
+  return (
+    <div
+      className="lantern-size-bar"
+      role="status"
+      aria-live="polite"
+      data-testid="watch-mode-notice"
+    >
+      <p>
+        {ownerName ? `Watching ${ownerName}` : 'Watch-only'}
+        {!isMobile && (
+          <span className="d">. Typing is paused until you join.</span>
+        )}
+      </p>
+      <button
+        type="button"
+        className="lantern-btn small primary"
+        onClick={onJoin}
+      >
+        Join
+      </button>
+    </div>
+  )
+}
+
 interface SizeClaimedNoticeProps {
   onDismiss: () => void
   isMobile?: boolean
