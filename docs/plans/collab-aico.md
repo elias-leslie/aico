@@ -28,7 +28,7 @@ YOUR SIDE (works 100% if others are off)          COLLABORATOR SIDE (e.g., Nate 
 
 **Naming & Scaling for Many Collaborators:**
 - **Owner-qualified device/hub IDs:** `<person>-<device>` (e.g., `kasadis-gem`, `nate-mbp`, `nate-studio`) paired with each node's immutable Ed25519 public-key fingerprint in `/etc/aico/fleet-peers.json`. Avoids generic `mac`/`gem` collisions as collaborators and devices grow.
-- **Cloudflare Universal SSL awareness:** Free Cloudflare Universal SSL covers one subdomain level (`*.summitflow.dev`). Default 3rd-level templates (`collab-<hub-id>.summitflow.dev` and `<project>-<slug>.summitflow.dev`, e.g., `sys-nate-map.summitflow.dev`) work at $0 with zero cert errors; `previewHostnameTemplate` is configurable per project so projects on their own domain (`<slug>.seeyousunday.org`) or with Cloudflare ACM (`<slug>.<project>.summitflow.dev`) work identically.
+- **Cloudflare Universal SSL (decided: free 3rd-level names):** Stick with free 1-level wildcard names on `summitflow.dev` (`collab-<hub-id>.summitflow.dev` for hubs, `<project>-<slug>.summitflow.dev` for previews — e.g. `collab-kasadis-gem.summitflow.dev`, `collab-nate-mbp.summitflow.dev`, `sys-nate-map.summitflow.dev`) at $0 with zero cert errors. `previewHostnameTemplate` remains configurable per project for projects with their own domain (`<slug>.seeyousunday.org`).
 - **Descriptive preview slugs:** Prefer descriptive slugs (`sys-audit`, `sys-nate-map`, `sys-claim-flow`) defaulting from `<project>-<owner>-<branch-slug>` with automatic numeric suffix fallback only on collision.
 
 **Segmentation guarantees:**

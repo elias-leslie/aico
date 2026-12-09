@@ -91,56 +91,64 @@ export function registerLoginRoutes(
       return { saved: true, warning: client.warning }
     })(),
   )
-  router.on('POST', '/api/logins', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body())
-      const entry = await client.set(
-        requiredString(body, 'name'),
-        requiredString(body, 'value'),
-        { kind: body.kind as LoginKind, notes: typeof body.notes === 'string' ? body.notes : '' },
-        owner,
-      )
-      return { entry, warning: client.warning }
-    })(),
+  router.on(
+    'POST',
+    '/api/logins',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body())
+        const entry = await client.set(
+          requiredString(body, 'name'),
+          requiredString(body, 'value'),
+          { kind: body.kind as LoginKind, notes: typeof body.notes === 'string' ? body.notes : '' },
+          owner,
+        )
+        return { entry, warning: client.warning }
+      })(),
+    { ownerOnly: true },
   )
-  router.on('POST', '/api/logins/lab', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body()),
-        target = requiredString(body, 'target'),
-        actor = requiredString(body, 'actor')
-      const p = labPayload(
-        JSON.stringify({
-          schema_version: 1,
-          reference: labIdentity(target, actor).reference,
-          kind: body.kind || 'account',
-          expires_at: body.expires_at || null,
-          values: body.values,
-        }),
-        target,
-        actor,
-      )
-      // A page the check (and st browser login) refuses is refused before it is saved.
-      if (p.kind === 'account' && p.values.login_url) loginPage(p.values.login_url)
-      const entry = await client.set(
-        labIdentity(target, actor).name,
-        JSON.stringify(p),
-        {
-          kind: 'lab login',
-          notes: typeof body.notes === 'string' ? body.notes : '',
-          lab: {
-            target,
-            actor,
-            kind: p.kind,
-            expires_at: p.expires_at,
-            fields: Object.keys(p.values),
+  router.on(
+    'POST',
+    '/api/logins/lab',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body()),
+          target = requiredString(body, 'target'),
+          actor = requiredString(body, 'actor')
+        const p = labPayload(
+          JSON.stringify({
+            schema_version: 1,
+            reference: labIdentity(target, actor).reference,
+            kind: body.kind || 'account',
+            expires_at: body.expires_at || null,
+            values: body.values,
+          }),
+          target,
+          actor,
+        )
+        // A page the check (and st browser login) refuses is refused before it is saved.
+        if (p.kind === 'account' && p.values.login_url) loginPage(p.values.login_url)
+        const entry = await client.set(
+          labIdentity(target, actor).name,
+          JSON.stringify(p),
+          {
+            kind: 'lab login',
+            notes: typeof body.notes === 'string' ? body.notes : '',
+            lab: {
+              target,
+              actor,
+              kind: p.kind,
+              expires_at: p.expires_at,
+              fields: Object.keys(p.values),
+            },
           },
-        },
-        owner,
-        body.replace === true,
-      )
-      const url = entry.lab?.kind === 'account' ? entry.lab.login_url : undefined
-      return { entry, warning: client.warning, ...(url ? { probe: await probe(url) } : {}) }
-    })(),
+          owner,
+          body.replace === true,
+        )
+        const url = entry.lab?.kind === 'account' ? entry.lab.login_url : undefined
+        return { entry, warning: client.warning, ...(url ? { probe: await probe(url) } : {}) }
+      })(),
+    { ownerOnly: true },
   )
   // Checks a login page for a password field before or after it is saved.
   router.on('POST', '/api/logins/probe', (ctx) =>
@@ -172,86 +180,110 @@ export function registerLoginRoutes(
       }
     })(),
   )
-  router.on('POST', '/api/logins/:name/replace', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body())
-      const entry = await client.set(
-        ctx.params.name,
-        requiredString(body, 'value'),
-        {},
-        owner,
-        true,
-      )
-      return { entry, warning: client.warning }
-    })(),
+  router.on(
+    'POST',
+    '/api/logins/:name/replace',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body())
+        const entry = await client.set(
+          ctx.params.name,
+          requiredString(body, 'value'),
+          {},
+          owner,
+          true,
+        )
+        return { entry, warning: client.warning }
+      })(),
+    { ownerOnly: true },
   )
-  router.on('PATCH', '/api/logins/lab/:target/:actor', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body())
-      if (
-        body.set !== undefined &&
-        (!body.set || typeof body.set !== 'object' || Array.isArray(body.set))
-      )
-        throw new LoginError('Invalid lab fields')
-      if (
-        body.remove !== undefined &&
-        (!Array.isArray(body.remove) || body.remove.some((name) => typeof name !== 'string'))
-      )
-        throw new LoginError('Invalid fields to remove')
-      if (
-        body.expires_at !== undefined &&
-        body.expires_at !== null &&
-        typeof body.expires_at !== 'string'
-      )
-        throw new LoginError('Invalid lab login expiry')
-      const entry = await client.patchLab(
-        ctx.params.target,
-        ctx.params.actor,
-        {
-          set: body.set as Record<string, string> | undefined,
-          remove: body.remove as string[] | undefined,
-          expires_at: body.expires_at as string | null | undefined,
-        },
-        owner,
-      )
-      return { entry, warning: client.warning }
-    })(),
+  router.on(
+    'PATCH',
+    '/api/logins/lab/:target/:actor',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body())
+        if (
+          body.set !== undefined &&
+          (!body.set || typeof body.set !== 'object' || Array.isArray(body.set))
+        )
+          throw new LoginError('Invalid lab fields')
+        if (
+          body.remove !== undefined &&
+          (!Array.isArray(body.remove) || body.remove.some((name) => typeof name !== 'string'))
+        )
+          throw new LoginError('Invalid fields to remove')
+        if (
+          body.expires_at !== undefined &&
+          body.expires_at !== null &&
+          typeof body.expires_at !== 'string'
+        )
+          throw new LoginError('Invalid lab login expiry')
+        const entry = await client.patchLab(
+          ctx.params.target,
+          ctx.params.actor,
+          {
+            set: body.set as Record<string, string> | undefined,
+            remove: body.remove as string[] | undefined,
+            expires_at: body.expires_at as string | null | undefined,
+          },
+          owner,
+        )
+        return { entry, warning: client.warning }
+      })(),
+    { ownerOnly: true },
   )
-  router.on('POST', '/api/logins/:name/reveal', (ctx) =>
-    safe(async (client) => ({
-      value: (await client.value(ctx.params.name, owner, 'reveal')).toString(),
-      hideAfter: loginPolicy.revealSeconds,
-    }))(),
+  router.on(
+    'POST',
+    '/api/logins/:name/reveal',
+    (ctx) =>
+      safe(async (client) => ({
+        value: (await client.value(ctx.params.name, owner, 'reveal')).toString(),
+        hideAfter: loginPolicy.revealSeconds,
+      }))(),
+    { ownerOnly: true },
   )
-  router.on('POST', '/api/logins/:name/grants', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body())
-      if ((body.type !== 'machine' && body.type !== 'role') || typeof body.granted !== 'boolean')
-        throw new LoginError('Choose a machine or role grant')
-      const entry = await client.grant(
-        ctx.params.name,
-        body.type,
-        requiredString(body, 'value'),
-        body.granted,
-        owner,
-      )
-      return { entry, warning: client.warning }
-    })(),
+  router.on(
+    'POST',
+    '/api/logins/:name/grants',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body())
+        if ((body.type !== 'machine' && body.type !== 'role') || typeof body.granted !== 'boolean')
+          throw new LoginError('Choose a machine or role grant')
+        const entry = await client.grant(
+          ctx.params.name,
+          body.type,
+          requiredString(body, 'value'),
+          body.granted,
+          owner,
+        )
+        return { entry, warning: client.warning }
+      })(),
+    { ownerOnly: true },
   )
   // The owner's mark on a real account; the store refuses every other caller.
-  router.on('POST', '/api/logins/:name/hunters-ok', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body())
-      if (typeof body.on !== 'boolean') throw new LoginError('Choose on or off')
-      const entry = await client.huntersOk(ctx.params.name, body.on, owner)
-      return { entry, warning: client.warning }
-    })(),
+  router.on(
+    'POST',
+    '/api/logins/:name/hunters-ok',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body())
+        if (typeof body.on !== 'boolean') throw new LoginError('Choose on or off')
+        const entry = await client.huntersOk(ctx.params.name, body.on, owner)
+        return { entry, warning: client.warning }
+      })(),
+    { ownerOnly: true },
   )
-  router.on('POST', '/api/logins/:name/remove', (ctx) =>
-    safe(async (client) => {
-      const body = objectBody(await ctx.body())
-      await client.remove(ctx.params.name, owner, body.confirm === ctx.params.name)
-      return { removed: true, warning: client.warning }
-    })(),
+  router.on(
+    'POST',
+    '/api/logins/:name/remove',
+    (ctx) =>
+      safe(async (client) => {
+        const body = objectBody(await ctx.body())
+        await client.remove(ctx.params.name, owner, body.confirm === ctx.params.name)
+        return { removed: true, warning: client.warning }
+      })(),
+    { ownerOnly: true },
   )
 }
