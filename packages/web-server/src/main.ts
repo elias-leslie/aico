@@ -2,7 +2,9 @@
 // environment and project.identity.json (config.ts). With a command
 // (`tsession`, `tclaude`, `tcodex`) the same bundle is the terminal CLI.
 
+import { execFile } from 'node:child_process'
 import { join } from 'node:path'
+import { promisify } from 'node:util'
 import { agentDbPath, ChatSessions, openAgentDb, tetherPush } from '@aico/agent'
 import { guestAction, guestTask, listGuests, proxmoxFrom, setGuestOnboot } from '@aico/fleet/power'
 import { pveRequest } from '@aico/fleet/proxmox'
@@ -27,6 +29,8 @@ import { registerChangeRoutes } from './changes'
 import { chatStarter } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { CLI_COMMANDS, runCli } from './cli'
+import { type HubFleetIdentity, registerCollabRoutes } from './collab'
+import { createCollabCloudflareClient, loadCollabCloudflareConfig } from './collab-cloudflare'
 import { HISTORY_LINES, loadConfig } from './config'
 import { registerContextRoutes } from './context'
 import { WebStore } from './db'
@@ -386,6 +390,34 @@ function serve(): void {
   app.register(api)
   registerExportRoutes(api, config, sync.loop)
   const users = new UserDirectory(loadUsersConfig(config.usersFile))
+  const execFileAsync = promisify(execFile)
+  let cachedIdentity: HubFleetIdentity | null = null
+  const readHubIdentity = async (): Promise<HubFleetIdentity | null> => {
+    if (cachedIdentity) return cachedIdentity
+    try {
+      const tetherBin = process.env.TETHER_BIN || 'tether'
+      const { stdout } = await execFileAsync(tetherBin, ['fleet', 'identity', 'full'], {
+        timeout: 4000,
+      })
+      const parsed = JSON.parse(stdout.trim()) as HubFleetIdentity
+      if (parsed.publicKey) cachedIdentity = parsed
+      return cachedIdentity
+    } catch {
+      return null
+    }
+  }
+  registerCollabRoutes(api, {
+    store,
+    users,
+    usersFile: config.usersFile,
+    registry,
+    hostName: config.hostName,
+    publicHost: config.publicHost,
+    accessTeamDomain: config.access?.teamDomain ?? null,
+    cloudflare: createCollabCloudflareClient(loadCollabCloudflareConfig(process.env)),
+    readHubIdentity,
+    onUserChanged: (email) => terminals.disconnectUser(email),
+  })
   const server = createWebServer(
     config,
     api,

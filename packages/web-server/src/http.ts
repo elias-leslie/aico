@@ -23,6 +23,15 @@ export const RAW = Symbol('raw response')
 
 const MAX_BODY_BYTES = 1 << 20
 
+export interface RouteOptions {
+  /** A bigger body than the router's own, for a route that takes a file. */
+  maxBodyBytes?: number
+  /** When true, multi-user hubs refuse collaborators with 403 owner_required. */
+  ownerOnly?: boolean
+  /** When true, collaborators on multi-user hubs may access this `/api/*` route (unless ownerOnly is set). */
+  collaborator?: boolean
+}
+
 interface Route {
   method: string
   pattern: RegExp
@@ -32,6 +41,8 @@ interface Route {
   maxBodyBytes?: number
   /** When true, multi-user hubs refuse collaborators with 403 owner_required. */
   ownerOnly?: boolean
+  /** When true, collaborators on multi-user hubs may access this `/api/*` route. */
+  collaborator?: boolean
 }
 
 export function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -75,12 +86,7 @@ export class Router {
 
   constructor(private readonly maxBodyBytes = MAX_BODY_BYTES) {}
 
-  on(
-    method: string,
-    path: string,
-    handler: Handler,
-    options: { maxBodyBytes?: number; ownerOnly?: boolean } = {},
-  ): this {
+  on(method: string, path: string, handler: Handler, options: RouteOptions = {}): this {
     const names: string[] = []
     const source = path
       .split('/')
@@ -102,6 +108,7 @@ export class Router {
       handler,
       maxBodyBytes: options.maxBodyBytes,
       ownerOnly: options.ownerOnly,
+      collaborator: options.collaborator,
     })
     return this
   }
@@ -120,10 +127,14 @@ export class Router {
       if (!match) continue
       pathMatched = true
       if (route.method !== method) continue
-      if (route.ownerOnly && user?.multiUser && user.role !== 'owner') {
+      if (
+        user?.multiUser &&
+        user.role !== 'owner' &&
+        (route.ownerOnly || (url.pathname.startsWith('/api/') && !route.collaborator))
+      ) {
         sendJson(res, 403, {
           error: 'owner_required',
-          detail: 'Only the hub owner can perform this action',
+          detail: 'Only the hub owner may use this route',
         })
         return true
       }

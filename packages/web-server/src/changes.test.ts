@@ -90,6 +90,12 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       role: 'collaborator',
       mode: 'cloudflare-access',
       multiUser: true,
+      permissions: {
+        projects: 'all',
+        interactiveTerminals: true,
+        managePreviews: true,
+        linkPeerHub: true,
+      },
     })
     return { status, json: text ? JSON.parse(text) : {} }
   }

@@ -8,11 +8,12 @@
 // `sys-nate-map.summitflow.dev`) so free Cloudflare Universal SSL works with
 // zero cert mismatches; projects with their own domain can use `<slug>.<domain>`.
 
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type { PreviewRow, WebStore } from './db'
 import { objectBody, optionalInt, optionalString, type Router, requiredString } from './http'
 import { HttpError } from './tether'
+import { canAccessProject } from './users'
 
 const PREVIEW_PORT_MIN = 3100
 const PREVIEW_PORT_MAX = 3199
@@ -151,78 +152,130 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
     await options.onCaddyUpdated?.(options.caddyFile)
   }
 
-  router.on('GET', '/api/previews', (ctx) => {
-    const project = ctx.query.get('project')?.trim().toLowerCase() || null
-    const filterHost = ctx.query.get('host')?.trim().toLowerCase() || null
-    const owner = ctx.query.get('owner')?.trim().toLowerCase() || null
-    const items = store.listPreviews().filter((item) => {
-      if (project && item.project_id.toLowerCase() !== project) return false
-      if (filterHost && item.host.toLowerCase() !== filterHost) return false
-      if (owner && (item.owner_email ?? '').toLowerCase() !== owner) return false
-      return true
-    })
-    return { items, total: items.length }
-  })
-
-  router.on('POST', '/api/previews', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const projectId = requiredString(body, 'project_id', { max: 80, pattern: PROJECT_ID })
-    const rawSlug = requiredString(body, 'slug', { max: 80 })
-    const domain = optionalString(body, 'domain', { max: 253 }) || defaultDomain
-    const prefix = optionalString(body, 'prefix', { max: 32 }) || null
-    const template = optionalString(body, 'template', { max: 120 }) || null
-    const branch = optionalString(body, 'branch', { max: 120 }) || null
-    const title = optionalString(body, 'title', { max: 160 }) || null
-    const explicitPort = optionalInt(body, 'port')
-
-    const existing = store.listPreviews()
-    const port =
-      explicitPort !== undefined
-        ? explicitPort
-        : allocatePreviewPort(existing, host, PREVIEW_PORT_MIN, PREVIEW_PORT_MAX)
-    if (port < 1024 || port > 65_535)
-      throw new HttpError(422, 'port must be between 1024 and 65535')
-
-    const takenUrls = new Set(existing.map((p) => p.url))
-    const slug = normalizeSlug(rawSlug)
-    let url: string
-    let finalSlug = slug
-    if (domain) {
-      const built = buildPreviewHostname({
-        projectId,
-        slug,
-        domain,
-        prefix,
-        template,
-        takenUrls,
-      })
-      url = `https://${built.hostname}`
-      finalSlug = built.slug
-    } else {
-      url = `http://127.0.0.1:${port}`
+  // Ensure Caddy always has a readable non-empty snippet on startup.
+  if (options.caddyFile && !existsSync(options.caddyFile)) {
+    try {
+      writeCaddyFileAtomic(
+        options.caddyFile,
+        renderPreviewCaddy(store.listPreviews(), host, options.caddyListenPort ?? 8080),
+      )
+    } catch {
+      // Non-fatal if the path is not writable in a read-only test environment.
     }
+  }
 
-    const id = `${host}:${projectId}:${finalSlug}`
-    const row = store.upsertPreview({
-      id,
-      projectId,
-      slug: finalSlug,
-      host,
-      port,
-      url,
-      branch,
-      ownerEmail: ctx.user?.email ?? null,
-      ownerName: ctx.user?.name ?? null,
-      title,
-    })
-    await syncCaddy()
-    return row
-  })
+  router.on(
+    'GET',
+    '/api/previews',
+    (ctx) => {
+      const project = ctx.query.get('project')?.trim().toLowerCase() || null
+      const filterHost = ctx.query.get('host')?.trim().toLowerCase() || null
+      const owner = ctx.query.get('owner')?.trim().toLowerCase() || null
+      const items = store.listPreviews().filter((item) => {
+        if (!canAccessProject(ctx.user, item.project_id)) return false
+        if (project && item.project_id.toLowerCase() !== project) return false
+        if (filterHost && item.host.toLowerCase() !== filterHost) return false
+        if (owner && (item.owner_email ?? '').toLowerCase() !== owner) return false
+        return true
+      })
+      return { items, total: items.length }
+    },
+    { collaborator: true },
+  )
 
-  router.on('DELETE', '/api/previews/:id', async (ctx) => {
-    const deleted = store.deletePreview(ctx.params.id)
-    if (!deleted) throw new HttpError(404, `Preview ${ctx.params.id} not found`)
-    await syncCaddy()
-    return { deleted: true, id: ctx.params.id }
-  })
+  router.on(
+    'POST',
+    '/api/previews',
+    async (ctx) => {
+      if (ctx.user?.permissions?.managePreviews === false) {
+        throw new HttpError(403, 'You do not have permission to manage previews on this hub')
+      }
+      const body = objectBody(await ctx.body())
+      const projectId = requiredString(body, 'project_id', { max: 80, pattern: PROJECT_ID })
+      if (!canAccessProject(ctx.user, projectId)) {
+        throw new HttpError(403, `Access to project ${projectId} is not granted`)
+      }
+      const rawSlug = requiredString(body, 'slug', { max: 80 })
+      const domain = optionalString(body, 'domain', { max: 253 }) || defaultDomain
+      const prefix = optionalString(body, 'prefix', { max: 32 }) || null
+      const template = optionalString(body, 'template', { max: 120 }) || null
+      const branch = optionalString(body, 'branch', { max: 120 }) || null
+      const title = optionalString(body, 'title', { max: 160 }) || null
+      const explicitPort = optionalInt(body, 'port')
+
+      if (
+        ctx.user?.role === 'collaborator' &&
+        explicitPort !== undefined &&
+        (explicitPort < PREVIEW_PORT_MIN || explicitPort > PREVIEW_PORT_MAX)
+      ) {
+        throw new HttpError(
+          403,
+          `Collaborator preview ports must be between ${PREVIEW_PORT_MIN} and ${PREVIEW_PORT_MAX}`,
+        )
+      }
+
+      const existing = store.listPreviews()
+      const port =
+        explicitPort !== undefined
+          ? explicitPort
+          : allocatePreviewPort(existing, host, PREVIEW_PORT_MIN, PREVIEW_PORT_MAX)
+      if (port < 1024 || port > 65_535)
+        throw new HttpError(422, 'port must be between 1024 and 65535')
+
+      const takenUrls = new Set(existing.map((p) => p.url))
+      const slug = normalizeSlug(rawSlug)
+      let url: string
+      let finalSlug = slug
+      if (domain) {
+        const built = buildPreviewHostname({
+          projectId,
+          slug,
+          domain,
+          prefix,
+          template,
+          takenUrls,
+        })
+        url = `https://${built.hostname}`
+        finalSlug = built.slug
+      } else {
+        url = `http://127.0.0.1:${port}`
+      }
+
+      const id = `${host}:${projectId}:${finalSlug}`
+      const row = store.upsertPreview({
+        id,
+        projectId,
+        slug: finalSlug,
+        host,
+        port,
+        url,
+        branch,
+        ownerEmail: ctx.user?.email ?? null,
+        ownerName: ctx.user?.name ?? null,
+        title,
+      })
+      await syncCaddy()
+      return row
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'DELETE',
+    '/api/previews/:id',
+    async (ctx) => {
+      if (ctx.user?.permissions?.managePreviews === false) {
+        throw new HttpError(403, 'You do not have permission to manage previews on this hub')
+      }
+      const existing = store.listPreviews().find((p) => p.id === ctx.params.id)
+      if (existing && !canAccessProject(ctx.user, existing.project_id)) {
+        throw new HttpError(403, `Access to project ${existing.project_id} is not granted`)
+      }
+      const deleted = store.deletePreview(ctx.params.id)
+      if (!deleted) throw new HttpError(404, `Preview ${ctx.params.id} not found`)
+      await syncCaddy()
+      return { deleted: true, id: ctx.params.id }
+    },
+    { collaborator: true },
+  )
 }

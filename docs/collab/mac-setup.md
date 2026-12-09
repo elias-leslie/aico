@@ -1,4 +1,17 @@
-# Collab Aico — macOS Collaborator Setup (Isolated Lima VM)
+# Collab Aico — Collaborator Setup (UI Invite + Isolated VM)
+
+## Quickest Way (Recommended): Use the Invite Link
+1. Open the **invite link** shared by the hub owner (`https://<hub>/invite?id=...`) and sign in with Gmail — browser access to `/changes`, previews, and sessions is active immediately.
+2. In **Connect your own machine**, pick your OS (**macOS**, **Linux**, or **Windows**), VM preference, device name, and domain option, then click **Generate setup instructions**.
+3. Click **Download join bundle** and either paste the **Copy prompt for your agent** into your coding agent (Claude Code, Codex, Gemini, Antigravity, Cursor) or run:
+   ```bash
+   ./scripts/collab-join.sh --bundle ~/Downloads/aico-join-<device>.json
+   ```
+4. Paste the printed `aico-peer:...` pairing string back into the invite page so the hub owner can click **Approve & pair**.
+
+---
+
+## Manual Reference (macOS Isolated Lima VM)
 
 This sets up an isolated Ubuntu Linux VM on macOS (Apple Silicon) running your own independent Aico Hub + Tether + dev environment (`collab-<you>-<device>`, e.g. `collab-nate-mbp`).
 

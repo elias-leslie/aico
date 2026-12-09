@@ -30,6 +30,7 @@ import { byText, SHELL_MODE } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
 import { HttpError, listTools } from './tether'
 import { registerUploadRoutes, uploadTargets } from './uploads'
+import { canAccessProject, type RequestUser } from './users'
 
 export interface ApiDeps {
   tether: TetherClient
@@ -94,306 +95,443 @@ export function buildApi(deps: ApiDeps): Router {
   const seenEmail = (user?: { email: string | null; multiUser: boolean }) =>
     user?.multiUser && user.email ? user.email : null
 
-  router.on('GET', '/api/panes', async (ctx) => {
-    const known = await sessionsById(seenEmail(ctx.user))
-    const items = store
-      .listPanes()
-      .map((pane, order) => ({ pane: withSessions(pane, known), order }))
-      .filter(({ pane }) => pane.sessions.length > 0)
-      .map(({ pane, order }) => paneResponse(pane, order))
-    return { items, total: items.length }
-  })
+  const isCollaborator = (user?: RequestUser) => Boolean(user?.multiUser && user.role !== 'owner')
+
+  const requireInteractive = (user?: RequestUser) => {
+    if (isCollaborator(user) && !user?.permissions.interactiveTerminals) {
+      throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
+    }
+  }
+
+  const requireProjectAccess = (
+    user: RequestUser | undefined,
+    projectId: string | null | undefined,
+  ) => {
+    if (!canAccessProject(user, projectId)) {
+      throw new HttpError(
+        403,
+        projectId
+          ? `Access to project ${projectId} is not granted`
+          : 'Access to ad-hoc sessions requires access to all projects',
+      )
+    }
+  }
+
+  router.on(
+    'GET',
+    '/api/panes',
+    async (ctx) => {
+      const known = await sessionsById(seenEmail(ctx.user))
+      const items = store
+        .listPanes()
+        .filter((pane) => canAccessProject(ctx.user, pane.project_id))
+        .map((pane, order) => ({ pane: withSessions(pane, known), order }))
+        .filter(({ pane }) => pane.sessions.length > 0)
+        .map(({ pane, order }) => paneResponse(pane, order))
+      return { items, total: items.length }
+    },
+    { collaborator: true },
+  )
 
   // Tabs are never detached any more; the UI still asks.
-  router.on('GET', '/api/panes/detached', () => ({ items: [], total: 0 }))
+  router.on('GET', '/api/panes/detached', () => ({ items: [], total: 0 }), { collaborator: true })
 
-  router.on('POST', '/api/panes', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const paneType = requiredString(body, 'pane_type')
-    if (paneType !== 'project' && paneType !== 'adhoc')
-      throw new HttpError(422, "pane_type must be 'project' or 'adhoc'")
-    const paneName = requiredString(body, 'pane_name', { max: 255 })
-    const projectId = optionalString(body, 'project_id', { max: 128 }) || null
-    const workingDir = optionalString(body, 'working_dir', { max: 4096 }) || null
-    const toolRef = optionalString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
-    const host = optionalString(body, 'host', { max: 64, pattern: HOST_NAME }) || null
-    const sessionName = optionalString(body, 'session_name', { max: MAX_SESSION_NAME }) || null
-    const continueFrom =
-      optionalString(body, 'continue_from', { max: 8, pattern: SESSION_ID }) || null
-    if (continueFrom && (paneType !== 'project' || !toolRef || toolRef === SHELL_MODE || host))
-      throw new HttpError(400, 'continue_from needs a project tab, an agent tool and this computer')
-    // Reopen an ended session: its tool resumes that conversation (Tether checks the id).
-    const resumeId = optionalString(body, 'resume_id', { max: 64, pattern: RESUME_ID }) || null
-    if (resumeId && (paneType !== 'project' || !toolRef || toolRef === SHELL_MODE || host))
-      throw new HttpError(400, 'resume_id needs a project tab, an agent tool and this computer')
-    if (resumeId && continueFrom)
-      throw new HttpError(400, 'resume_id and continue_from cannot be combined')
-    // What the new agent is told first, by the launch prompt Tether gives a root.
-    const firstMessage = optionalString(body, 'first_message')?.trim() || null
-    if (
-      firstMessage &&
-      (paneType !== 'project' || toolRef === SHELL_MODE || resumeId || continueFrom)
-    )
-      throw new HttpError(400, 'first_message needs a project tab starting a new agent')
-    if (paneType === 'project' && !projectId)
-      throw new HttpError(400, 'project_id required for project panes')
-    if (paneType === 'adhoc' && projectId)
-      throw new HttpError(400, 'project_id must be empty for adhoc panes')
-    // `shell`: the tab holds a shell alone, with no agent beside it.
-    // The destination resolves its own agent slugs, including after a wake.
-    const agentMode =
-      toolRef && toolRef !== SHELL_MODE && !host ? await requireTool(toolRef) : (toolRef ?? null)
-    const created = await life.createPane({
-      paneType,
-      paneName,
-      projectId,
-      workingDir,
-      agentMode,
-      host,
-      sessionName,
-      continueFrom,
-      resumeId,
-      firstMessage,
-    })
-    if (ctx.user?.multiUser && ctx.user.email) {
-      for (const session of created.sessions)
-        store.setSessionOwner(session.id, ctx.user.email, ctx.user.name)
-    }
-    const { pane: view, order } = await paneById(created.id, false, seenEmail(ctx.user))
-    return paneResponse(view, order)
-  })
-
-  router.on('GET', '/api/panes/:paneId', async (ctx) => {
-    const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
-    return paneResponse(pane, order)
-  })
-
-  router.on('PATCH', '/api/panes/:paneId', async (ctx) => {
-    const id = ctx.params.paneId
-    const body = objectBody(await ctx.body())
-    const name = optionalString(body, 'pane_name', { max: 255 })
-    const activeMode = optionalString(body, 'active_mode', { max: 100, pattern: SLUG })
-    let { pane } = await paneById(id)
-    if (activeMode !== undefined) {
-      if (!pane.project_id && activeMode !== SHELL_MODE)
-        throw new HttpError(400, 'Ad-hoc panes only support shell mode')
+  router.on(
+    'POST',
+    '/api/panes',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const body = objectBody(await ctx.body())
+      const paneType = requiredString(body, 'pane_type')
+      if (paneType !== 'project' && paneType !== 'adhoc')
+        throw new HttpError(422, "pane_type must be 'project' or 'adhoc'")
+      const paneName = requiredString(body, 'pane_name', { max: 255 })
+      const projectId = optionalString(body, 'project_id', { max: 128 }) || null
+      const workingDir = optionalString(body, 'working_dir', { max: 4096 }) || null
+      const toolRef = optionalString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
+      const host = optionalString(body, 'host', { max: 64, pattern: HOST_NAME }) || null
+      const sessionName = optionalString(body, 'session_name', { max: MAX_SESSION_NAME }) || null
+      const continueFrom =
+        optionalString(body, 'continue_from', { max: 8, pattern: SESSION_ID }) || null
+      if (continueFrom && (paneType !== 'project' || !toolRef || toolRef === SHELL_MODE || host))
+        throw new HttpError(
+          400,
+          'continue_from needs a project tab, an agent tool and this computer',
+        )
+      // Reopen an ended session: its tool resumes that conversation (Tether checks the id).
+      const resumeId = optionalString(body, 'resume_id', { max: 64, pattern: RESUME_ID }) || null
+      if (resumeId && (paneType !== 'project' || !toolRef || toolRef === SHELL_MODE || host))
+        throw new HttpError(400, 'resume_id needs a project tab, an agent tool and this computer')
+      if (resumeId && continueFrom)
+        throw new HttpError(400, 'resume_id and continue_from cannot be combined')
+      // What the new agent is told first, by the launch prompt Tether gives a root.
+      const firstMessage = optionalString(body, 'first_message')?.trim() || null
       if (
-        activeMode === SHELL_MODE &&
-        pane.project_id &&
-        !pane.sessions.some((session) => session.mode === SHELL_MODE)
-      ) {
+        firstMessage &&
+        (paneType !== 'project' || toolRef === SHELL_MODE || resumeId || continueFrom)
+      )
+        throw new HttpError(400, 'first_message needs a project tab starting a new agent')
+      if (paneType === 'project' && !projectId)
+        throw new HttpError(400, 'project_id required for project panes')
+      if (paneType === 'adhoc' && projectId)
+        throw new HttpError(400, 'project_id must be empty for adhoc panes')
+      requireProjectAccess(ctx.user, paneType === 'project' ? projectId : null)
+      // `shell`: the tab holds a shell alone, with no agent beside it.
+      // The destination resolves its own agent slugs, including after a wake.
+      const agentMode =
+        toolRef && toolRef !== SHELL_MODE && !host ? await requireTool(toolRef) : (toolRef ?? null)
+      const created = await life.createPane({
+        paneType,
+        paneName,
+        projectId,
+        workingDir,
+        agentMode,
+        host,
+        sessionName,
+        continueFrom,
+        resumeId,
+        firstMessage,
+      })
+      if (ctx.user?.multiUser && ctx.user.email) {
+        for (const session of created.sessions)
+          store.setSessionOwner(session.id, ctx.user.email, ctx.user.name)
+      }
+      const { pane: view, order } = await paneById(created.id, false, seenEmail(ctx.user))
+      return paneResponse(view, order)
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'GET',
+    '/api/panes/:paneId',
+    async (ctx) => {
+      const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
+      requireProjectAccess(ctx.user, pane.project_id)
+      return paneResponse(pane, order)
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'PATCH',
+    '/api/panes/:paneId',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const id = ctx.params.paneId
+      const body = objectBody(await ctx.body())
+      const name = optionalString(body, 'pane_name', { max: 255 })
+      const activeMode = optionalString(body, 'active_mode', { max: 100, pattern: SLUG })
+      let { pane } = await paneById(id)
+      requireProjectAccess(ctx.user, pane.project_id)
+      if (activeMode !== undefined) {
+        if (!pane.project_id && activeMode !== SHELL_MODE)
+          throw new HttpError(400, 'Ad-hoc panes only support shell mode')
+        if (
+          activeMode === SHELL_MODE &&
+          pane.project_id &&
+          !pane.sessions.some((session) => session.mode === SHELL_MODE)
+        ) {
+          await newSession({
+            paneId: id,
+            mode: SHELL_MODE,
+            projectId: pane.project_id,
+            workingDir: pane.sessions[0]?.working_dir ?? null,
+          })
+          pane = (await paneById(id)).pane
+        }
+        if (pane.project_id && !pane.sessions.some((session) => session.mode === activeMode))
+          throw new HttpError(400, `Mode '${activeMode}' not available on this pane`)
+      }
+      if (name !== undefined || activeMode !== undefined) store.updatePane(id, { name, activeMode })
+      const { pane: view, order } = await paneById(id, false)
+      return paneResponse(view, order)
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'DELETE',
+    '/api/panes/:paneId',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const id = ctx.params.paneId
+      const pane = store.getPane(id)
+      if (!pane) throw new HttpError(404, `Pane ${id} not found`)
+      requireProjectAccess(ctx.user, pane.project_id)
+      for (const link of store.linksForPane(id)) await endSession(link.session_id)
+      store.deletePane(id)
+      return { deleted: true, id }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'PUT',
+    '/api/panes/:paneId/agent-tool',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const id = ctx.params.paneId
+      const body = objectBody(await ctx.body())
+      const ref = requiredString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
+      const { pane } = await paneById(id, false)
+      requireProjectAccess(ctx.user, pane.project_id)
+      if (!pane.project_id) throw new HttpError(400, 'Only project panes support agent tools')
+      const slug = await requireTool(ref)
+      const agent = pane.sessions.find((session) => session.mode !== SHELL_MODE)
+      if (agent?.can_respawn) {
+        const descriptor = await tetherCall(
+          () => tether.loadTui(agent.id, String(agent.generation), slug),
+          `Session ${agent.id} not found`,
+        )
+        store.updateLink(agent.id, { mode: descriptor.tool || slug })
+      } else {
+        const shell = pane.sessions.find((session) => session.mode === SHELL_MODE)
+        // The row is named for the session on screen: the new agent takes that name, so the
+        // switch doesn't rename the row (the shell's name would otherwise vanish from the list).
+        const shown = pane.sessions.find((session) => session.mode === pane.active_mode) ?? shell
+        const keep = shown ? (shown.task ?? (shown.name !== shown.id ? shown.name : null)) : null
+        if (agent) await endSession(agent.id)
         await newSession({
           paneId: id,
-          mode: SHELL_MODE,
+          mode: slug,
           projectId: pane.project_id,
-          workingDir: pane.sessions[0]?.working_dir ?? null,
+          workingDir: shell?.working_dir ?? null,
+          name: keep,
         })
-        pane = (await paneById(id)).pane
       }
-      if (pane.project_id && !pane.sessions.some((session) => session.mode === activeMode))
-        throw new HttpError(400, `Mode '${activeMode}' not available on this pane`)
-    }
-    if (name !== undefined || activeMode !== undefined) store.updatePane(id, { name, activeMode })
-    const { pane: view, order } = await paneById(id, false)
-    return paneResponse(view, order)
-  })
-
-  router.on('DELETE', '/api/panes/:paneId', async (ctx) => {
-    const id = ctx.params.paneId
-    if (!store.getPane(id)) throw new HttpError(404, `Pane ${id} not found`)
-    for (const link of store.linksForPane(id)) await endSession(link.session_id)
-    store.deletePane(id)
-    return { deleted: true, id }
-  })
-
-  router.on('PUT', '/api/panes/:paneId/agent-tool', async (ctx) => {
-    const id = ctx.params.paneId
-    const body = objectBody(await ctx.body())
-    const ref = requiredString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
-    const { pane } = await paneById(id, false)
-    if (!pane.project_id) throw new HttpError(400, 'Only project panes support agent tools')
-    const slug = await requireTool(ref)
-    const agent = pane.sessions.find((session) => session.mode !== SHELL_MODE)
-    if (agent?.can_respawn) {
-      const descriptor = await tetherCall(
-        () => tether.loadTui(agent.id, String(agent.generation), slug),
-        `Session ${agent.id} not found`,
-      )
-      store.updateLink(agent.id, { mode: descriptor.tool || slug })
-    } else {
-      const shell = pane.sessions.find((session) => session.mode === SHELL_MODE)
-      // The row is named for the session on screen: the new agent takes that name, so the
-      // switch doesn't rename the row (the shell's name would otherwise vanish from the list).
-      const shown = pane.sessions.find((session) => session.mode === pane.active_mode) ?? shell
-      const keep = shown ? (shown.task ?? (shown.name !== shown.id ? shown.name : null)) : null
-      if (agent) await endSession(agent.id)
-      await newSession({
-        paneId: id,
-        mode: slug,
-        projectId: pane.project_id,
-        workingDir: shell?.working_dir ?? null,
-        name: keep,
-      })
-    }
-    store.updatePane(id, { activeMode: slug })
-    const { pane: view, order } = await paneById(id, false)
-    return paneResponse(view, order)
-  })
+      store.updatePane(id, { activeMode: slug })
+      const { pane: view, order } = await paneById(id, false)
+      return paneResponse(view, order)
+    },
+    { collaborator: true },
+  )
 
   // -- Sessions -----------------------------------------------------------------
 
-  router.on('GET', '/api/sessions', async (ctx) => {
-    // Tabs are never detached any more, so include_detached changes nothing.
-    const email = seenEmail(ctx.user)
-    const seen = email ? store.userSeenAt(email) : store.seenAt()
-    const items = [...(await listSessions(email))] as unknown[]
-    if (deps.chats) {
-      // Only open chats are listed; each summary is built once, with the asks read once.
-      const open = deps.chats.listOpen()
-      if (open.length > 0) {
-        const asks = await deps.asks.list()
-        for (const chat of open) items.push(chatSession(chat, asks, seen.get(chat.id) ?? 0))
+  router.on(
+    'GET',
+    '/api/sessions',
+    async (ctx) => {
+      // Tabs are never detached any more, so include_detached changes nothing.
+      const email = seenEmail(ctx.user)
+      const seen = email ? store.userSeenAt(email) : store.seenAt()
+      const items = [
+        ...(await listSessions(email)).filter((session) =>
+          canAccessProject(ctx.user, session.project_id),
+        ),
+      ] as unknown[]
+      if (deps.chats && !isCollaborator(ctx.user)) {
+        // Only open chats are listed; each summary is built once, with the asks read once.
+        const open = deps.chats.listOpen()
+        if (open.length > 0) {
+          const asks = await deps.asks.list()
+          for (const chat of open) items.push(chatSession(chat, asks, seen.get(chat.id) ?? 0))
+        }
       }
-    }
-    return { items, total: items.length }
-  })
+      return { items, total: items.length }
+    },
+    { collaborator: true },
+  )
 
-  router.on('GET', '/api/sessions/:sessionId', async (ctx) => {
-    const email = seenEmail(ctx.user)
-    const seen = email ? store.userSeenAt(email) : store.seenAt()
-    return deps.chats?.has(ctx.params.sessionId)
-      ? chatSession(
+  router.on(
+    'GET',
+    '/api/sessions/:sessionId',
+    async (ctx) => {
+      const email = seenEmail(ctx.user)
+      const seen = email ? store.userSeenAt(email) : store.seenAt()
+      if (deps.chats?.has(ctx.params.sessionId)) {
+        if (isCollaborator(ctx.user))
+          throw new HttpError(403, 'Only the hub owner may access chats')
+        return chatSession(
           deps.chats.summary(ctx.params.sessionId),
           await deps.asks.list(),
           seen.get(ctx.params.sessionId) ?? 0,
         )
-      : getSession(ctx.params.sessionId, email)
-  })
+      }
+      const session = await getSession(ctx.params.sessionId, email)
+      requireProjectAccess(ctx.user, session.project_id)
+      return session
+    },
+    { collaborator: true },
+  )
 
   // The viewer has these sessions open now: each user's list stops calling
   // their finished turns new.
-  router.on('POST', '/api/sessions/seen', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const ids = Array.isArray(body.ids) ? body.ids : null
-    if (
-      !ids ||
-      ids.length > 50 ||
-      !ids.every((id) => typeof id === 'string' && SESSION_ID.test(id))
-    )
-      throw new HttpError(400, 'ids must be up to 50 session ids')
-    const at = Date.now()
-    const email = seenEmail(ctx.user)
-    if (email) store.markUserSeen(email, ids as string[], at)
-    if (!ctx.user?.multiUser || ctx.user.role === 'owner') {
-      store.markSeen(ids as string[], at)
-      // Tether's waiting notice: an opened session no longer waits unseen. Best effort.
-      void tether.markSeen(ids as string[]).catch((error) => {
-        console.warn(`[aico-web] seen not passed to Tether: ${(error as Error).message}`)
-      })
-    }
-    return { seen_at: at }
-  })
-
-  router.on('PATCH', '/api/sessions/:sessionId', async (ctx) => {
-    const id = ctx.params.sessionId
-    const body = objectBody(await ctx.body())
-    const name = optionalString(body, 'name', { max: MAX_SESSION_NAME })
-    const displayOrder = optionalInt(body, 'display_order')
-    if (deps.chats?.has(id)) {
-      if (name !== undefined) deps.chats.rename(id, name)
-      return chatSession(
-        deps.chats.summary(id),
-        await deps.asks.list(),
-        store.seenAt().get(id) ?? 0,
+  router.on(
+    'POST',
+    '/api/sessions/seen',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const ids = Array.isArray(body.ids) ? body.ids : null
+      if (
+        !ids ||
+        ids.length > 50 ||
+        !ids.every((id) => typeof id === 'string' && SESSION_ID.test(id))
       )
-    }
-    const session = await getSession(id)
-    if (displayOrder !== undefined && session.pane_id) store.updateLink(id, { displayOrder })
-    if (name !== undefined)
-      await tetherCall(
-        () => tether.rename(id, String(session.generation), name.trim() || null),
-        `Session ${id} not found`,
-      )
-    return getSession(id)
-  })
-
-  router.on('DELETE', '/api/sessions/:sessionId', async (ctx) => {
-    const id = ctx.params.sessionId
-    const result = (fields: Partial<Record<string, unknown>> = {}) => ({
-      deleted: true,
-      id,
-      next_session_id: null,
-      pane_id: null,
-      pane_deleted: false,
-      is_external: false,
-      ...fields,
-    })
-    if (deps.chats?.has(id)) {
-      await deps.chats.stop(id, true)
-      for (const ask of await deps.asks.list())
-        if (ask.session === id && ask.state === 'open') await deps.asks.act(ask.id, 'withdraw')
-      return result()
-    }
-    const link = store.getLink(id)
-    // "End, keep check-in": its check-ins outlive the session (Tether starts a new one then).
-    const keepWakes = ctx.query.get('keepWakes') === 'true'
-    await endSession(id, { keepWakes })
-    if (!link) return result({ is_external: true })
-    const pane = store.getPane(link.pane_id)
-    if (!pane) return result()
-    const remaining = store.linksForPane(pane.id)
-    const onlyShells = remaining.every((other) => other.mode === SHELL_MODE)
-    if (remaining.length === 0 || (link.mode !== SHELL_MODE && onlyShells)) {
-      for (const companion of remaining) await endSession(companion.session_id)
-      store.deletePane(pane.id)
-      return result({ pane_id: pane.id, pane_deleted: true })
-    }
-    const next = remaining[0]
-    if (pane.active_mode !== next.mode) store.updatePane(pane.id, { activeMode: next.mode })
-    return result({ next_session_id: next.session_id, pane_id: pane.id })
-  })
-
-  router.on('POST', '/api/sessions/:sessionId/reset', async (ctx) =>
-    respawn(await getSession(ctx.params.sessionId)),
+        throw new HttpError(400, 'ids must be up to 50 session ids')
+      const at = Date.now()
+      const email = seenEmail(ctx.user)
+      if (email) store.markUserSeen(email, ids as string[], at)
+      if (!ctx.user?.multiUser || ctx.user.role === 'owner') {
+        store.markSeen(ids as string[], at)
+        // Tether's waiting notice: an opened session no longer waits unseen. Best effort.
+        void tether.markSeen(ids as string[]).catch((error) => {
+          console.warn(`[aico-web] seen not passed to Tether: ${(error as Error).message}`)
+        })
+      }
+      return { seen_at: at }
+    },
+    { collaborator: true },
   )
 
-  router.on('POST', '/api/reset-all', async () => {
-    const known = await sessionsById()
-    let count = 0
-    for (const link of store.listLinks()) {
-      const session = known.get(link.session_id)
-      if (!session) continue
-      try {
-        await respawn(session)
-        count += 1
-      } catch (error) {
-        if (!(error instanceof HttpError)) throw error
-        console.warn(`[aico-web] reset-all skipped session=${session.id}: ${error.detail}`)
+  router.on(
+    'PATCH',
+    '/api/sessions/:sessionId',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const id = ctx.params.sessionId
+      const body = objectBody(await ctx.body())
+      const name = optionalString(body, 'name', { max: MAX_SESSION_NAME })
+      const displayOrder = optionalInt(body, 'display_order')
+      if (deps.chats?.has(id)) {
+        if (isCollaborator(ctx.user))
+          throw new HttpError(403, 'Only the hub owner may access chats')
+        if (name !== undefined) deps.chats.rename(id, name)
+        return chatSession(
+          deps.chats.summary(id),
+          await deps.asks.list(),
+          store.seenAt().get(id) ?? 0,
+        )
       }
-    }
-    return { reset_count: count }
-  })
+      const session = await getSession(id)
+      requireProjectAccess(ctx.user, session.project_id)
+      if (displayOrder !== undefined && session.pane_id) store.updateLink(id, { displayOrder })
+      if (name !== undefined)
+        await tetherCall(
+          () => tether.rename(id, String(session.generation), name.trim() || null),
+          `Session ${id} not found`,
+        )
+      return getSession(id)
+    },
+    { collaborator: true },
+  )
 
-  router.on('GET', '/api/sessions/:sessionId/agent-state', async (ctx) => {
-    const session = await getSession(ctx.params.sessionId)
-    return {
-      session_id: session.id,
-      agent_state: session.agent_state,
-      claude_state: session.agent_state,
-    }
-  })
+  router.on(
+    'DELETE',
+    '/api/sessions/:sessionId',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const id = ctx.params.sessionId
+      const result = (fields: Partial<Record<string, unknown>> = {}) => ({
+        deleted: true,
+        id,
+        next_session_id: null,
+        pane_id: null,
+        pane_deleted: false,
+        is_external: false,
+        ...fields,
+      })
+      if (deps.chats?.has(id)) {
+        if (isCollaborator(ctx.user))
+          throw new HttpError(403, 'Only the hub owner may access chats')
+        await deps.chats.stop(id, true)
+        for (const ask of await deps.asks.list())
+          if (ask.session === id && ask.state === 'open') await deps.asks.act(ask.id, 'withdraw')
+        return result()
+      }
+      if (isCollaborator(ctx.user)) {
+        const session = await getSession(id)
+        requireProjectAccess(ctx.user, session.project_id)
+      }
+      const link = store.getLink(id)
+      // "End, keep check-in": its check-ins outlive the session (Tether starts a new one then).
+      const keepWakes = ctx.query.get('keepWakes') === 'true'
+      await endSession(id, { keepWakes })
+      if (!link) return result({ is_external: true })
+      const pane = store.getPane(link.pane_id)
+      if (!pane) return result()
+      const remaining = store.linksForPane(pane.id)
+      const onlyShells = remaining.every((other) => other.mode === SHELL_MODE)
+      if (remaining.length === 0 || (link.mode !== SHELL_MODE && onlyShells)) {
+        for (const companion of remaining) await endSession(companion.session_id)
+        store.deletePane(pane.id)
+        return result({ pane_id: pane.id, pane_deleted: true })
+      }
+      const next = remaining[0]
+      if (pane.active_mode !== next.mode) store.updatePane(pane.id, { activeMode: next.mode })
+      return result({ next_session_id: next.session_id, pane_id: pane.id })
+    },
+    { collaborator: true },
+  )
 
-  router.on('POST', '/api/sessions/:sessionId/start-agent', async (ctx) => {
-    const session = await getSession(ctx.params.sessionId)
-    const result = await life.startAgent(session)
-    return {
-      session_id: session.id,
-      started: result.started,
-      message: result.message,
-      agent_state: result.state,
-      claude_state: result.state,
-    }
-  })
+  router.on(
+    'POST',
+    '/api/sessions/:sessionId/reset',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const session = await getSession(ctx.params.sessionId)
+      requireProjectAccess(ctx.user, session.project_id)
+      return respawn(session)
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/reset-all',
+    async () => {
+      const known = await sessionsById()
+      let count = 0
+      for (const link of store.listLinks()) {
+        const session = known.get(link.session_id)
+        if (!session) continue
+        try {
+          await respawn(session)
+          count += 1
+        } catch (error) {
+          if (!(error instanceof HttpError)) throw error
+          console.warn(`[aico-web] reset-all skipped session=${session.id}: ${error.detail}`)
+        }
+      }
+      return { reset_count: count }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'GET',
+    '/api/sessions/:sessionId/agent-state',
+    async (ctx) => {
+      const session = await getSession(ctx.params.sessionId)
+      requireProjectAccess(ctx.user, session.project_id)
+      return {
+        session_id: session.id,
+        agent_state: session.agent_state,
+        claude_state: session.agent_state,
+      }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/sessions/:sessionId/start-agent',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const session = await getSession(ctx.params.sessionId)
+      requireProjectAccess(ctx.user, session.project_id)
+      const result = await life.startAgent(session)
+      return {
+        session_id: session.id,
+        started: result.started,
+        message: result.message,
+        agent_state: result.state,
+        claude_state: result.state,
+      }
+    },
+    { collaborator: true },
+  )
 
   // -- Projects and tools ---------------------------------------------------------
 
@@ -414,71 +552,88 @@ export function buildApi(deps: ApiDeps): Router {
   }
 
   // `?host=` lists the projects on that host, for a session started there.
-  router.on('GET', '/api/projects', async (ctx) => {
-    const host = ctx.query.get('host') || undefined
-    if (host !== undefined && (host.length > 64 || !HOST_NAME.test(host)))
-      throw new HttpError(422, 'host must be a host name')
-    const projects = await tetherCall(() => tether.projects(false, host))
-    const settings = store.allProjectSettings()
-    return projects
-      .filter((project) => project.id)
-      .map((project) => projectResponse(project.id, project, settings))
-      .sort((a, b) => a.display_order - b.display_order || byText(a.name, b.name))
-  })
+  router.on(
+    'GET',
+    '/api/projects',
+    async (ctx) => {
+      const host = ctx.query.get('host') || undefined
+      if (host !== undefined && (host.length > 64 || !HOST_NAME.test(host)))
+        throw new HttpError(422, 'host must be a host name')
+      const projects = await tetherCall(() => tether.projects(false, host))
+      const settings = store.allProjectSettings()
+      return projects
+        .filter((project) => project.id && canAccessProject(ctx.user, project.id))
+        .map((project) => projectResponse(project.id, project, settings))
+        .sort((a, b) => a.display_order - b.display_order || byText(a.name, b.name))
+    },
+    { collaborator: true },
+  )
 
-  router.on('PUT', '/api/projects/:projectId/mode', async (ctx) => {
-    const id = ctx.params.projectId
-    const body = objectBody(await ctx.body())
-    const mode = requiredString(body, 'mode', { max: 100, pattern: SLUG })
-    store.upsertProjectSettings(id, { activeMode: mode })
-    const projects = await tetherCall(() => tether.projects())
-    return projectResponse(
-      id,
-      projects.find((project) => project.id === id),
-      store.allProjectSettings(),
-    )
-  })
+  router.on(
+    'PUT',
+    '/api/projects/:projectId/mode',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const id = ctx.params.projectId
+      requireProjectAccess(ctx.user, id)
+      const body = objectBody(await ctx.body())
+      const mode = requiredString(body, 'mode', { max: 100, pattern: SLUG })
+      store.upsertProjectSettings(id, { activeMode: mode })
+      const projects = await tetherCall(() => tether.projects())
+      return projectResponse(
+        id,
+        projects.find((project) => project.id === id),
+        store.allProjectSettings(),
+      )
+    },
+    { collaborator: true },
+  )
 
   registerHostRoutes(router, tether)
 
-  router.on('GET', '/api/agent-tools', async (ctx) => {
-    const enabledOnly = ctx.query.get('enabled_only') === 'true'
-    const host = ctx.query.get('host')
-    if (host !== null && (host.length > 64 || !HOST_NAME.test(host)))
-      throw new HttpError(422, 'host must be a host name')
-    const query = new URLSearchParams()
-    if (host) query.set('host', host)
-    if (ctx.query.get('availability') === '1') query.set('availability', '1')
-    const { items } = await tetherCall(() => listTools(tether, query))
-    const iso = (ms: unknown) =>
-      typeof ms === 'number' && ms > 0 ? new Date(ms).toISOString() : null
-    return items
-      .filter((tool) => typeof tool.slug === 'string')
-      .map((tool) => ({
-        id: tool.id ?? tool.slug,
-        slug: tool.slug,
-        name: tool.name ?? tool.slug,
-        command: tool.command ?? null,
-        argv: Array.isArray(tool.argv) ? tool.argv : [],
-        process_name: tool.processName ?? null,
-        description: tool.description ?? null,
-        color: tool.color ?? null,
-        display_order: typeof tool.displayOrder === 'number' ? tool.displayOrder : 0,
-        is_default: tool.isDefault === true,
-        enabled: tool.enabled !== false,
-        ...(query.has('availability')
-          ? { launchable: typeof tool.launchable === 'boolean' ? tool.launchable : null }
-          : {}),
-        aliases: Array.isArray(tool.aliases) ? tool.aliases : [],
-        context_hook: tool.contextHook ?? null,
-        accepts_first_message: tool.rootCapable === true,
-        status_line: tool.statusLine === true,
-        created_at: iso(tool.createdAt),
-        updated_at: iso(tool.updatedAt),
-      }))
-      .filter((tool) => !enabledOnly || tool.enabled)
-      .sort((a, b) => a.display_order - b.display_order || byText(String(a.name), String(b.name)))
-  })
+  router.on(
+    'GET',
+    '/api/agent-tools',
+    async (ctx) => {
+      const enabledOnly = ctx.query.get('enabled_only') === 'true'
+      const host = ctx.query.get('host')
+      if (host !== null && (host.length > 64 || !HOST_NAME.test(host)))
+        throw new HttpError(422, 'host must be a host name')
+      const query = new URLSearchParams()
+      if (host) query.set('host', host)
+      if (ctx.query.get('availability') === '1') query.set('availability', '1')
+      const { items } = await tetherCall(() => listTools(tether, query))
+      const iso = (ms: unknown) =>
+        typeof ms === 'number' && ms > 0 ? new Date(ms).toISOString() : null
+      return items
+        .filter((tool) => typeof tool.slug === 'string')
+        .map((tool) => ({
+          id: tool.id ?? tool.slug,
+          slug: tool.slug,
+          name: tool.name ?? tool.slug,
+          command: tool.command ?? null,
+          argv: Array.isArray(tool.argv) ? tool.argv : [],
+          process_name: tool.processName ?? null,
+          description: tool.description ?? null,
+          color: tool.color ?? null,
+          display_order: typeof tool.displayOrder === 'number' ? tool.displayOrder : 0,
+          is_default: tool.isDefault === true,
+          enabled: tool.enabled !== false,
+          ...(query.has('availability')
+            ? { launchable: typeof tool.launchable === 'boolean' ? tool.launchable : null }
+            : {}),
+          aliases: Array.isArray(tool.aliases) ? tool.aliases : [],
+          context_hook: tool.contextHook ?? null,
+          accepts_first_message: tool.rootCapable === true,
+          status_line: tool.statusLine === true,
+          created_at: iso(tool.createdAt),
+          updated_at: iso(tool.updatedAt),
+        }))
+        .filter((tool) => !enabledOnly || tool.enabled)
+        .sort((a, b) => a.display_order - b.display_order || byText(String(a.name), String(b.name)))
+    },
+    { collaborator: true },
+  )
 
   // -- Files and agent shares -------------------------------------------------------
 
@@ -509,43 +664,54 @@ export function buildApi(deps: ApiDeps): Router {
 
   // On single-owner hubs, host-steward's public-gate check (checks.toml) reads this path.
   // On multi-user (Collab) hubs, this returns the verified Cloudflare Access user and role.
-  router.on('GET', '/api/auth/session', (ctx) => {
-    if (ctx.user?.multiUser) {
-      return {
-        enabled: true,
-        mode: ctx.user.mode,
-        authenticated: true,
-        identity: ctx.user.email ?? 'local',
-        email: ctx.user.email,
-        name: ctx.user.name,
-        role: ctx.user.role,
+  router.on(
+    'GET',
+    '/api/auth/session',
+    (ctx) => {
+      if (ctx.user?.multiUser) {
+        return {
+          enabled: true,
+          mode: ctx.user.mode,
+          authenticated: true,
+          identity: ctx.user.email ?? 'local',
+          email: ctx.user.email,
+          name: ctx.user.name,
+          role: ctx.user.role,
+          permissions: ctx.user.permissions,
+        }
       }
-    }
-    return {
-      enabled: false,
-      mode: 'none',
-      authenticated: true,
-      identity: 'local',
-    }
-  })
+      return {
+        enabled: false,
+        mode: 'none',
+        authenticated: true,
+        identity: 'local',
+      }
+    },
+    { collaborator: true },
+  )
 
-  router.on('GET', '/health', async (ctx) => {
-    let version: Awaited<ReturnType<TetherClient['version']>> | null = null
-    try {
-      version = await tether.version()
-    } catch {
-      // Reported below as unhealthy.
-    }
-    if (!version || !compatibleVersion(version)) {
-      sendJson(ctx.res, 503, { service: 'aico-web', status: 'unhealthy' })
-      return RAW
-    }
-    return {
-      service: 'aico-web',
-      status: 'healthy',
-      tether: { status: 'healthy', apiVersion: version.apiVersion, version: version.version },
-    }
-  })
+  router.on(
+    'GET',
+    '/health',
+    async (ctx) => {
+      let version: Awaited<ReturnType<TetherClient['version']>> | null = null
+      try {
+        version = await tether.version()
+      } catch {
+        // Reported below as unhealthy.
+      }
+      if (!version || !compatibleVersion(version)) {
+        sendJson(ctx.res, 503, { service: 'aico-web', status: 'unhealthy' })
+        return RAW
+      }
+      return {
+        service: 'aico-web',
+        status: 'healthy',
+        tether: { status: 'healthy', apiVersion: version.apiVersion, version: version.version },
+      }
+    },
+    { collaborator: true },
+  )
 
   return router
 }

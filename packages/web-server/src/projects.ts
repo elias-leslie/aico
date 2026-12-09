@@ -24,6 +24,7 @@ import { translate } from './pane-files'
 import { type Places, type PlaceView, POWER_ACTIONS, type PowerAction, runStateOf } from './places'
 import { SHELL_MODE } from './sessions'
 import { HttpError } from './tether'
+import { canAccessProject } from './users'
 
 const exec = promisify(execFile)
 
@@ -452,30 +453,63 @@ const DEFAULT_TIMELINE = 40
 const MAX_TIMELINE = 100
 
 export function registerProjectRoutes(router: Router, service: ProjectsService): void {
-  router.on('GET', '/api/projects/overview', () => service.overview())
-  router.on('GET', '/api/projects/:id', (ctx) => service.detail(ctx.params.id))
-  router.on('GET', '/api/projects/:id/timeline', (ctx) => {
-    const before = ctx.query.get('before') || undefined
-    if (before !== undefined && !SHA.test(before))
-      throw new HttpError(422, 'before must be a commit id')
-    const raw = ctx.query.get('limit')
-    const limit = raw === null ? DEFAULT_TIMELINE : Number(raw)
-    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TIMELINE)
-      throw new HttpError(422, `limit must be 1 to ${MAX_TIMELINE}`)
-    return service.timeline(ctx.params.id, before, limit)
-  })
-  router.on('GET', '/api/projects/:id/plan', (ctx) => {
-    const path = ctx.query.get('path')
-    if (!path) throw new HttpError(422, 'path is required')
-    return service.plan(ctx.params.id, path)
-  })
-  router.on('POST', '/api/projects/:id/places/:index/power', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const action = requiredString(body, 'action', { max: 20 })
-    if (!(POWER_ACTIONS as readonly string[]).includes(action))
-      throw new HttpError(422, `action must be ${POWER_ACTIONS.join(', ')}`)
-    const index = Number(ctx.params.index)
-    if (!Number.isInteger(index) || index < 0) throw new HttpError(422, 'index must be a number')
-    return service.power(ctx.params.id, index, action as PowerAction)
-  })
+  router.on(
+    'GET',
+    '/api/projects/overview',
+    async (ctx) => (await service.overview()).filter((row) => canAccessProject(ctx.user, row.id)),
+    { collaborator: true },
+  )
+  router.on(
+    'GET',
+    '/api/projects/:id',
+    (ctx) => {
+      if (!canAccessProject(ctx.user, ctx.params.id))
+        throw new HttpError(403, `Access to project ${ctx.params.id} is not granted`)
+      return service.detail(ctx.params.id)
+    },
+    { collaborator: true },
+  )
+  router.on(
+    'GET',
+    '/api/projects/:id/timeline',
+    (ctx) => {
+      if (!canAccessProject(ctx.user, ctx.params.id))
+        throw new HttpError(403, `Access to project ${ctx.params.id} is not granted`)
+      const before = ctx.query.get('before') || undefined
+      if (before !== undefined && !SHA.test(before))
+        throw new HttpError(422, 'before must be a commit id')
+      const raw = ctx.query.get('limit')
+      const limit = raw === null ? DEFAULT_TIMELINE : Number(raw)
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_TIMELINE)
+        throw new HttpError(422, `limit must be 1 to ${MAX_TIMELINE}`)
+      return service.timeline(ctx.params.id, before, limit)
+    },
+    { collaborator: true },
+  )
+  router.on(
+    'GET',
+    '/api/projects/:id/plan',
+    (ctx) => {
+      if (!canAccessProject(ctx.user, ctx.params.id))
+        throw new HttpError(403, `Access to project ${ctx.params.id} is not granted`)
+      const path = ctx.query.get('path')
+      if (!path) throw new HttpError(422, 'path is required')
+      return service.plan(ctx.params.id, path)
+    },
+    { collaborator: true },
+  )
+  router.on(
+    'POST',
+    '/api/projects/:id/places/:index/power',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const action = requiredString(body, 'action', { max: 20 })
+      if (!(POWER_ACTIONS as readonly string[]).includes(action))
+        throw new HttpError(422, `action must be ${POWER_ACTIONS.join(', ')}`)
+      const index = Number(ctx.params.index)
+      if (!Number.isInteger(index) || index < 0) throw new HttpError(422, 'index must be a number')
+      return service.power(ctx.params.id, index, action as PowerAction)
+    },
+    { ownerOnly: true },
+  )
 }

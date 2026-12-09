@@ -56,11 +56,13 @@ import { WebSocket } from 'ws'
 import type { SessionOwner } from './db'
 import { InputLine, type TakenLine } from './input-line'
 import { findSession } from './tether'
-import type { RequestUser } from './users'
+import { canAccessProject, type RequestUser } from './users'
 
 export const TERMINAL_PATH = /^\/ws\/([^/]+)$/
 /** The close code the page treats as "this session is gone" (no reconnect). */
 export const SESSION_DEAD_CODE = 4000
+/** Closed because the user lacks permission for this project/session or their access changed. */
+const ACCESS_DENIED_CODE = 4003
 /** Closed for a reason the page retries ("service restart"). */
 export const RECONNECT_CODE = 1012
 
@@ -263,6 +265,7 @@ const defaultOpenLink = (
 
 export class TerminalHub {
   private readonly views = new Map<string, Set<View>>()
+  private readonly socketsByEmail = new Map<string, Set<WebSocket>>()
   private readonly openLink: NonNullable<TerminalDeps['openLink']>
 
   constructor(private readonly deps: TerminalDeps) {
@@ -273,6 +276,29 @@ export class TerminalHub {
   stop(): void {
     for (const views of this.views.values())
       for (const view of views) view.close(1001, 'server stopping')
+  }
+
+  /** Close every open terminal socket for `email` so revoked/changed permissions apply immediately. */
+  disconnectUser(email: string): number {
+    const key = email.trim().toLowerCase()
+    const sockets = this.socketsByEmail.get(key)
+    if (!sockets || sockets.size === 0) return 0
+    let closed = 0
+    for (const socket of [...sockets]) {
+      try {
+        socket.close(
+          ACCESS_DENIED_CODE,
+          JSON.stringify({
+            error: 'permissions_changed',
+            message: 'Access permissions changed; reconnect to continue',
+          }),
+        )
+        closed += 1
+      } catch {
+        // Socket already closed.
+      }
+    }
+    return closed
   }
 
   get openCount(): number {
@@ -351,8 +377,10 @@ export class TerminalHub {
     let automated = isAutomatedViewer(req.headers['user-agent'])
     const requestedMode = new URL(req.url ?? '/', 'http://localhost').searchParams.get('mode')
     const owner = this.deps.sessionOwner?.(sessionId) ?? null
-    let readOnly =
-      requestedMode === 'watch'
+    const canInteract = user?.permissions?.interactiveTerminals ?? true
+    let readOnly = !canInteract
+      ? true
+      : requestedMode === 'watch'
         ? true
         : requestedMode === 'join'
           ? false
@@ -369,6 +397,12 @@ export class TerminalHub {
     let open = true
     let cleanup = () => {}
     let alive = true
+    const userKey = user?.email ? user.email.trim().toLowerCase() : null
+    if (userKey) {
+      const set = this.socketsByEmail.get(userKey) ?? new Set<WebSocket>()
+      set.add(ws)
+      this.socketsByEmail.set(userKey, set)
+    }
     const beat = setInterval(() => {
       if (!alive) return ws.terminate()
       alive = false
@@ -380,6 +414,11 @@ export class TerminalHub {
     ws.on('close', () => {
       open = false
       clearInterval(beat)
+      if (userKey) {
+        const set = this.socketsByEmail.get(userKey)
+        set?.delete(ws)
+        if (set?.size === 0) this.socketsByEmail.delete(userKey)
+      }
       cleanup()
     })
     ws.on('error', () => {})
@@ -415,6 +454,13 @@ export class TerminalHub {
     }
     if (!descriptor) return dead('Session not found')
     if (!open) return
+    if (!canAccessProject(user, descriptor.projectId)) {
+      ws.close(
+        ACCESS_DENIED_CODE,
+        JSON.stringify({ error: 'session_dead', message: 'Access to this project is not granted' }),
+      )
+      return
+    }
     ws.send(
       controlFrame({ __ctrl: true, transport: 'control', history_lines: this.deps.historyLines }),
     )
@@ -733,11 +779,13 @@ export class TerminalHub {
     const handle = (message: ClientMessage) => {
       const control = message.kind === 'control' ? message.message : null
       if (control && typeof control.interactive === 'boolean') {
-        const nextReadOnly = !control.interactive
+        const nextReadOnly = !canInteract ? true : !control.interactive
         if (nextReadOnly !== readOnly) {
           readOnly = nextReadOnly
           if (readOnly) claimed = false
           mayClaim = !automated && !readOnly
+          sendAccessMode()
+        } else if (!canInteract && control.interactive) {
           sendAccessMode()
         }
         if (readOnly) return

@@ -15,6 +15,7 @@ import type { ChangeReviewRow, ChangeReviewStatus, PreviewRow, WebStore } from '
 import { objectBody, optionalString, type Router, requiredString } from './http'
 import { stripTrailers } from './projects'
 import { HttpError } from './tether'
+import { canAccessProject } from './users'
 
 const execFileAsync = promisify(execFile)
 
@@ -297,155 +298,182 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
   const git = deps.git ?? defaultGit
   const now = deps.now ?? Date.now
 
-  router.on('GET', '/api/changes', async (ctx) => {
-    const projectFilter = ctx.query.get('project')?.trim().toLowerCase() || null
-    const authorFilter = ctx.query.get('author')?.trim().toLowerCase() || null
-    const hostFilter = ctx.query.get('host')?.trim().toLowerCase() || null
-    const stateFilter = ctx.query.get('state')?.trim().toLowerCase() || 'all'
-    const windowParam = ctx.query.get('window')?.trim().toLowerCase() || '7d'
-    const rawLimit = Number(ctx.query.get('limit') ?? DEFAULT_LIMIT)
-    const limit = Number.isFinite(rawLimit)
-      ? Math.max(1, Math.min(MAX_LIMIT, Math.trunc(rawLimit)))
-      : DEFAULT_LIMIT
+  router.on(
+    'GET',
+    '/api/changes',
+    async (ctx) => {
+      const projectFilter = ctx.query.get('project')?.trim().toLowerCase() || null
+      const authorFilter = ctx.query.get('author')?.trim().toLowerCase() || null
+      const hostFilter = ctx.query.get('host')?.trim().toLowerCase() || null
+      const stateFilter = ctx.query.get('state')?.trim().toLowerCase() || 'all'
+      const windowParam = ctx.query.get('window')?.trim().toLowerCase() || '7d'
+      const rawLimit = Number(ctx.query.get('limit') ?? DEFAULT_LIMIT)
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(MAX_LIMIT, Math.trunc(rawLimit)))
+        : DEFAULT_LIMIT
 
-    const nowMs = now()
-    const nowIso = new Date(nowMs).toISOString()
-    const cutoffMs = windowCutoffMs(windowParam, nowMs)
-    const previews = deps.store.listPreviews()
-    const reviews = deps.store.listChangeReviews()
+      const nowMs = now()
+      const nowIso = new Date(nowMs).toISOString()
+      const cutoffMs = windowCutoffMs(windowParam, nowMs)
+      const previews = deps.store.listPreviews()
+      const reviews = deps.store.listChangeReviews()
 
-    const projects = deps.registry.list().filter((p) => p.retired_at === null && p.root_path)
-    const collected: ChangeItem[] = []
-    const perProjectLimit = projectFilter ? limit : Math.min(25, limit)
+      const projects = deps.registry
+        .list()
+        .filter((p) => p.retired_at === null && p.root_path && canAccessProject(ctx.user, p.id))
+      const collected: ChangeItem[] = []
+      const perProjectLimit = projectFilter ? limit : Math.min(25, limit)
 
-    for (const project of projects) {
-      if (projectFilter && project.id.toLowerCase() !== projectFilter) continue
-      if (!project.root_path || !existsSync(project.root_path)) continue
-      const target = { id: project.id, name: project.name, root_path: project.root_path }
-      const [wip, commits] = await Promise.all([
-        collectProjectWip(git, target, deps.host, nowIso, previews, reviews),
-        collectProjectCommits(git, target, deps.host, perProjectLimit, previews, reviews),
-      ])
-      collected.push(...wip, ...commits)
-    }
+      for (const project of projects) {
+        if (projectFilter && project.id.toLowerCase() !== projectFilter) continue
+        if (!project.root_path || !existsSync(project.root_path)) continue
+        const target = { id: project.id, name: project.name, root_path: project.root_path }
+        const [wip, commits] = await Promise.all([
+          collectProjectWip(git, target, deps.host, nowIso, previews, reviews),
+          collectProjectCommits(git, target, deps.host, perProjectLimit, previews, reviews),
+        ])
+        collected.push(...wip, ...commits)
+      }
 
-    const filtered = collected
-      .filter((item) => {
-        if (hostFilter && item.host.toLowerCase() !== hostFilter) return false
-        if (authorFilter) {
-          const hay = `${item.author_name} ${item.author_email ?? ''}`.toLowerCase()
-          if (!hay.includes(authorFilter)) return false
+      const filtered = collected
+        .filter((item) => {
+          if (hostFilter && item.host.toLowerCase() !== hostFilter) return false
+          if (authorFilter) {
+            const hay = `${item.author_name} ${item.author_email ?? ''}`.toLowerCase()
+            if (!hay.includes(authorFilter)) return false
+          }
+          if (stateFilter === 'wip' && item.kind !== 'wip') return false
+          if (stateFilter === 'committed' && item.kind !== 'commit') return false
+          if (stateFilter === 'review' && item.review?.status !== 'needs_review') return false
+          if (cutoffMs !== null && item.kind !== 'wip' && Date.parse(item.at) < cutoffMs)
+            return false
+          return true
+        })
+        .sort((a, b) => {
+          // Needs-review and live WIP stay at the top for fast triage, then newest first.
+          const score = (item: ChangeItem) =>
+            (item.review?.status === 'needs_review' ? 2 : 0) + (item.kind === 'wip' ? 1 : 0)
+          const diff = score(b) - score(a)
+          if (diff !== 0) return diff
+          return Date.parse(b.at) - Date.parse(a.at)
+        })
+        .slice(0, limit)
+
+      const filterProjects = [...new Set(projects.map((p) => p.id))].sort()
+      const filterAuthors = [
+        ...new Set(collected.map((i) => i.author_email || i.author_name).filter(Boolean)),
+      ].sort()
+      const filterHosts = [...new Set(collected.map((i) => i.host))].sort()
+
+      return {
+        items: filtered,
+        total: filtered.length,
+        filters: {
+          projects: filterProjects,
+          authors: filterAuthors,
+          hosts: filterHosts,
+        },
+      }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'GET',
+    '/api/changes/diff',
+    async (ctx) => {
+      const projectId = ctx.query.get('project')?.trim() ?? ''
+      const ref = ctx.query.get('ref')?.trim() ?? ''
+      const requestedWorktree = ctx.query.get('worktree')?.trim() || null
+      if (!PROJECT_ID.test(projectId)) throw new HttpError(422, 'Invalid project id')
+      if (!canAccessProject(ctx.user, projectId)) {
+        throw new HttpError(403, `Access to project ${projectId} is not granted`)
+      }
+      if (ref !== 'wip' && !SHA.test(ref))
+        throw new HttpError(422, 'ref must be "wip" or a commit SHA')
+
+      const project = deps.registry.get(projectId)
+      if (!project?.root_path || !existsSync(project.root_path)) {
+        throw new HttpError(404, `Project ${projectId} has no local checkout`)
+      }
+
+      let targetRoot = resolve(project.root_path)
+      if (requestedWorktree) {
+        const wanted = resolve(requestedWorktree)
+        let allowed = [targetRoot]
+        try {
+          const rawWt = await git(targetRoot, ['worktree', 'list', '--porcelain'])
+          allowed = parseWorktrees(rawWt, targetRoot).map((w) => resolve(w.path))
+        } catch {
+          // fall back to main root only
         }
-        if (stateFilter === 'wip' && item.kind !== 'wip') return false
-        if (stateFilter === 'committed' && item.kind !== 'commit') return false
-        if (stateFilter === 'review' && item.review?.status !== 'needs_review') return false
-        if (cutoffMs !== null && item.kind !== 'wip' && Date.parse(item.at) < cutoffMs) return false
-        return true
-      })
-      .sort((a, b) => {
-        // Needs-review and live WIP stay at the top for fast triage, then newest first.
-        const score = (item: ChangeItem) =>
-          (item.review?.status === 'needs_review' ? 2 : 0) + (item.kind === 'wip' ? 1 : 0)
-        const diff = score(b) - score(a)
-        if (diff !== 0) return diff
-        return Date.parse(b.at) - Date.parse(a.at)
-      })
-      .slice(0, limit)
+        if (!allowed.includes(wanted)) {
+          throw new HttpError(403, 'worktree path is not a registered worktree of this project')
+        }
+        targetRoot = wanted
+      }
 
-    const filterProjects = [...new Set(projects.map((p) => p.id))].sort()
-    const filterAuthors = [
-      ...new Set(collected.map((i) => i.author_email || i.author_name).filter(Boolean)),
-    ].sort()
-    const filterHosts = [...new Set(collected.map((i) => i.host))].sort()
-
-    return {
-      items: filtered,
-      total: filtered.length,
-      filters: {
-        projects: filterProjects,
-        authors: filterAuthors,
-        hosts: filterHosts,
-      },
-    }
-  })
-
-  router.on('GET', '/api/changes/diff', async (ctx) => {
-    const projectId = ctx.query.get('project')?.trim() ?? ''
-    const ref = ctx.query.get('ref')?.trim() ?? ''
-    const requestedWorktree = ctx.query.get('worktree')?.trim() || null
-    if (!PROJECT_ID.test(projectId)) throw new HttpError(422, 'Invalid project id')
-    if (ref !== 'wip' && !SHA.test(ref))
-      throw new HttpError(422, 'ref must be "wip" or a commit SHA')
-
-    const project = deps.registry.get(projectId)
-    if (!project?.root_path || !existsSync(project.root_path)) {
-      throw new HttpError(404, `Project ${projectId} has no local checkout`)
-    }
-
-    let targetRoot = resolve(project.root_path)
-    if (requestedWorktree) {
-      const wanted = resolve(requestedWorktree)
-      let allowed = [targetRoot]
+      let rawDiff: string
       try {
-        const rawWt = await git(targetRoot, ['worktree', 'list', '--porcelain'])
-        allowed = parseWorktrees(rawWt, targetRoot).map((w) => resolve(w.path))
-      } catch {
-        // fall back to main root only
+        if (ref === 'wip') {
+          const tracked = await git(targetRoot, ['diff', 'HEAD', '--no-color'])
+          const untracked = (
+            await git(targetRoot, ['ls-files', '--others', '--exclude-standard'])
+          ).trim()
+          rawDiff = untracked
+            ? `${tracked}\n\n# Untracked files:\n${untracked
+                .split('\n')
+                .map((f) => `+ ${f}`)
+                .join('\n')}\n`
+            : tracked
+        } else {
+          rawDiff = await git(targetRoot, ['show', '--stat', '--patch', '--no-color', ref])
+        }
+      } catch (error) {
+        throw new HttpError(404, `Could not read diff for ${ref}: ${(error as Error).message}`)
       }
-      if (!allowed.includes(wanted)) {
-        throw new HttpError(403, 'worktree path is not a registered worktree of this project')
+
+      const bytes = Buffer.byteLength(rawDiff, 'utf8')
+      const truncated = bytes > MAX_DIFF_BYTES
+      const diff = truncated ? `${rawDiff.slice(0, MAX_DIFF_BYTES)}\n\n… diff truncated …` : rawDiff
+      return {
+        project_id: projectId,
+        ref,
+        truncated,
+        bytes,
+        diff,
       }
-      targetRoot = wanted
-    }
+    },
+    { collaborator: true },
+  )
 
-    let rawDiff: string
-    try {
-      if (ref === 'wip') {
-        const tracked = await git(targetRoot, ['diff', 'HEAD', '--no-color'])
-        const untracked = (
-          await git(targetRoot, ['ls-files', '--others', '--exclude-standard'])
-        ).trim()
-        rawDiff = untracked
-          ? `${tracked}\n\n# Untracked files:\n${untracked
-              .split('\n')
-              .map((f) => `+ ${f}`)
-              .join('\n')}\n`
-          : tracked
-      } else {
-        rawDiff = await git(targetRoot, ['show', '--stat', '--patch', '--no-color', ref])
+  router.on(
+    'POST',
+    '/api/changes/review',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const changeKey = requiredString(body, 'change_key', { max: 180, pattern: CHANGE_KEY })
+      const projectId = requiredString(body, 'project_id', { max: 80, pattern: PROJECT_ID })
+      if (!changeKey.startsWith(`${projectId}:`)) {
+        throw new HttpError(422, 'change_key must belong to the specified project_id')
       }
-    } catch (error) {
-      throw new HttpError(404, `Could not read diff for ${ref}: ${(error as Error).message}`)
-    }
-
-    const bytes = Buffer.byteLength(rawDiff, 'utf8')
-    const truncated = bytes > MAX_DIFF_BYTES
-    const diff = truncated ? `${rawDiff.slice(0, MAX_DIFF_BYTES)}\n\n… diff truncated …` : rawDiff
-    return {
-      project_id: projectId,
-      ref,
-      truncated,
-      bytes,
-      diff,
-    }
-  })
-
-  router.on('POST', '/api/changes/review', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    const changeKey = requiredString(body, 'change_key', { max: 180, pattern: CHANGE_KEY })
-    const projectId = requiredString(body, 'project_id', { max: 80, pattern: PROJECT_ID })
-    const status = requiredString(body, 'status')
-    if (status !== 'needs_review' && status !== 'reviewed' && status !== 'none') {
-      throw new HttpError(422, 'status must be needs_review, reviewed, or none')
-    }
-    const note = optionalString(body, 'note', { max: 1000 }) ?? ''
-    return deps.store.setChangeReview({
-      changeKey,
-      projectId,
-      status: status as ChangeReviewStatus,
-      note,
-      updatedByEmail: ctx.user?.email ?? null,
-      updatedByName: ctx.user?.name ?? null,
-    })
-  })
+      if (!canAccessProject(ctx.user, projectId)) {
+        throw new HttpError(403, `Access to project ${projectId} is not granted`)
+      }
+      const status = requiredString(body, 'status')
+      if (status !== 'needs_review' && status !== 'reviewed' && status !== 'none') {
+        throw new HttpError(422, 'status must be needs_review, reviewed, or none')
+      }
+      const note = optionalString(body, 'note', { max: 1000 }) ?? ''
+      return deps.store.setChangeReview({
+        changeKey,
+        projectId,
+        status: status as ChangeReviewStatus,
+        note,
+        updatedByEmail: ctx.user?.email ?? null,
+        updatedByName: ctx.user?.name ?? null,
+      })
+    },
+    { collaborator: true },
+  )
 }

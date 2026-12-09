@@ -18,7 +18,7 @@ import { hostNameFrom } from './config'
 import { baseOf, type SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 6
+export const SCHEMA_VERSION = 7
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -112,6 +112,34 @@ const MIGRATIONS: Record<number, string> = {
         seq              INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS change_reviews_seq ON change_reviews (seq);`,
+  // Collaborator invites & peer onboarding state (hub-local, never synced across peers).
+  6: `CREATE TABLE IF NOT EXISTS collab_invites (
+        id                     TEXT PRIMARY KEY,
+        email                  TEXT NOT NULL,
+        name                   TEXT NOT NULL,
+        role                   TEXT NOT NULL,
+        permissions_json       TEXT NOT NULL,
+        device_slug            TEXT,
+        domain_mode            TEXT NOT NULL DEFAULT 'host',
+        custom_domain          TEXT,
+        peer_hostname          TEXT,
+        fleet_hostname         TEXT,
+        preview_hostname       TEXT,
+        tunnel_id              TEXT,
+        access_app_id          TEXT,
+        access_aud             TEXT,
+        status                 TEXT NOT NULL DEFAULT 'pending',
+        enrolled_os            TEXT,
+        enrolled_vm_mode       TEXT,
+        enrolled_device        TEXT,
+        enrolled_public_key    TEXT,
+        enrolled_code          TEXT,
+        created_by_email       TEXT,
+        created_at             TEXT NOT NULL,
+        expires_at             TEXT NOT NULL,
+        updated_at             TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS collab_invites_email ON collab_invites (email);`,
 }
 
 /**
@@ -223,6 +251,35 @@ export interface ChangeReviewRow {
   note: string
   updated_by_email: string | null
   updated_by_name: string | null
+  updated_at: string
+}
+
+export type CollabInviteStatus = 'pending' | 'setup' | 'enrolled' | 'paired' | 'revoked'
+
+export interface CollabInviteRow {
+  id: string
+  email: string
+  name: string
+  role: 'owner' | 'collaborator'
+  permissions_json: string
+  device_slug: string | null
+  domain_mode: 'host' | 'custom'
+  custom_domain: string | null
+  peer_hostname: string | null
+  fleet_hostname: string | null
+  preview_hostname: string | null
+  tunnel_id: string | null
+  access_app_id: string | null
+  access_aud: string | null
+  status: CollabInviteStatus
+  enrolled_os: string | null
+  enrolled_vm_mode: string | null
+  enrolled_device: string | null
+  enrolled_public_key: string | null
+  enrolled_code: string | null
+  created_by_email: string | null
+  created_at: string
+  expires_at: string
   updated_at: string
 }
 
@@ -988,5 +1045,136 @@ export class WebStore {
     return settings(
       this.db.prepare('SELECT * FROM project_settings WHERE project_id = ?').get(projectId) as Row,
     )
+  }
+
+  // -- Collaborator invites (hub-local) ---------------------------------------
+
+  private inviteFromRow(row: Row): CollabInviteRow {
+    return {
+      id: String(row.id),
+      email: String(row.email),
+      name: String(row.name),
+      role: row.role === 'owner' ? 'owner' : 'collaborator',
+      permissions_json: String(row.permissions_json),
+      device_slug: row.device_slug === null ? null : String(row.device_slug),
+      domain_mode: row.domain_mode === 'custom' ? 'custom' : 'host',
+      custom_domain: row.custom_domain === null ? null : String(row.custom_domain),
+      peer_hostname: row.peer_hostname === null ? null : String(row.peer_hostname),
+      fleet_hostname: row.fleet_hostname === null ? null : String(row.fleet_hostname),
+      preview_hostname: row.preview_hostname === null ? null : String(row.preview_hostname),
+      tunnel_id: row.tunnel_id === null ? null : String(row.tunnel_id),
+      access_app_id: row.access_app_id === null ? null : String(row.access_app_id),
+      access_aud: row.access_aud === null ? null : String(row.access_aud),
+      status: String(row.status) as CollabInviteStatus,
+      enrolled_os: row.enrolled_os === null ? null : String(row.enrolled_os),
+      enrolled_vm_mode: row.enrolled_vm_mode === null ? null : String(row.enrolled_vm_mode),
+      enrolled_device: row.enrolled_device === null ? null : String(row.enrolled_device),
+      enrolled_public_key:
+        row.enrolled_public_key === null ? null : String(row.enrolled_public_key),
+      enrolled_code: row.enrolled_code === null ? null : String(row.enrolled_code),
+      created_by_email: row.created_by_email === null ? null : String(row.created_by_email),
+      created_at: String(row.created_at),
+      expires_at: String(row.expires_at),
+      updated_at: String(row.updated_at),
+    }
+  }
+
+  listCollabInvites(): CollabInviteRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM collab_invites ORDER BY created_at DESC')
+      .all() as Row[]
+    return rows.map((row) => this.inviteFromRow(row))
+  }
+
+  getCollabInvite(id: string): CollabInviteRow | null {
+    const row = this.db.prepare('SELECT * FROM collab_invites WHERE id = ?').get(id) as
+      | Row
+      | undefined
+    return row ? this.inviteFromRow(row) : null
+  }
+
+  createCollabInvite(input: {
+    id: string
+    email: string
+    name: string
+    role: 'owner' | 'collaborator'
+    permissionsJson: string
+    deviceSlug?: string | null
+    domainMode?: 'host' | 'custom'
+    customDomain?: string | null
+    peerHostname?: string | null
+    fleetHostname?: string | null
+    previewHostname?: string | null
+    tunnelId?: string | null
+    accessAppId?: string | null
+    accessAud?: string | null
+    createdByEmail?: string | null
+    expiresAt: string
+  }): CollabInviteRow {
+    const at = now()
+    this.db
+      .prepare(
+        `INSERT INTO collab_invites (
+          id, email, name, role, permissions_json, device_slug, domain_mode, custom_domain,
+          peer_hostname, fleet_hostname, preview_hostname, tunnel_id, access_app_id, access_aud,
+          status, created_by_email, created_at, expires_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
+      )
+      .run(
+        input.id,
+        input.email.trim().toLowerCase(),
+        input.name.trim(),
+        input.role,
+        input.permissionsJson,
+        input.deviceSlug ?? null,
+        input.domainMode ?? 'host',
+        input.customDomain ?? null,
+        input.peerHostname ?? null,
+        input.fleetHostname ?? null,
+        input.previewHostname ?? null,
+        input.tunnelId ?? null,
+        input.accessAppId ?? null,
+        input.accessAud ?? null,
+        input.createdByEmail ?? null,
+        at,
+        input.expiresAt,
+        at,
+      )
+    return this.getCollabInvite(input.id) as CollabInviteRow
+  }
+
+  updateCollabInvite(
+    id: string,
+    patch: Partial<{
+      name: string
+      role: 'owner' | 'collaborator'
+      permissions_json: string
+      device_slug: string | null
+      domain_mode: 'host' | 'custom'
+      custom_domain: string | null
+      peer_hostname: string | null
+      fleet_hostname: string | null
+      preview_hostname: string | null
+      tunnel_id: string | null
+      access_app_id: string | null
+      access_aud: string | null
+      status: CollabInviteStatus
+      enrolled_os: string | null
+      enrolled_vm_mode: string | null
+      enrolled_device: string | null
+      enrolled_public_key: string | null
+      enrolled_code: string | null
+    }>,
+  ): CollabInviteRow | null {
+    const existing = this.getCollabInvite(id)
+    if (!existing) return null
+    const entries = Object.entries(patch).filter(([, v]) => v !== undefined)
+    if (entries.length === 0) return existing
+    const sets = entries.map(([k]) => `${k} = ?`)
+    sets.push('updated_at = ?')
+    const values = entries.map(([, v]) => v as Value)
+    values.push(now(), id)
+    this.db.prepare(`UPDATE collab_invites SET ${sets.join(', ')} WHERE id = ?`).run(...values)
+    return this.getCollabInvite(id)
   }
 }

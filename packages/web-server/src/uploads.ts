@@ -20,6 +20,7 @@ import type { UploadConfig } from './config'
 import { RAW, type Router, sendJson } from './http'
 import { type Lifecycle, tetherCall } from './lifecycle'
 import { HttpError } from './tether'
+import { canAccessProject, type RequestUser } from './users'
 
 const ALLOWED_MIME_TYPES = [
   'image/png',
@@ -160,6 +161,8 @@ export class RateLimiter {
 /** Where an upload for a session goes: the host it runs on, or null for this computer. */
 export interface UploadTargets {
   hostOf(sessionId: string): Promise<RemoteHost | null>
+  /** Verify collaborator access to `sessionId` before accepting an upload. */
+  checkAccess?(sessionId: string, user?: RequestUser): Promise<void>
   /** Tests pass a fake for the ssh send. */
   send?: typeof uploadToHost
 }
@@ -170,6 +173,17 @@ export function uploadTargets(
   tether: TetherClient,
 ): UploadTargets {
   return {
+    async checkAccess(sessionId, user) {
+      const session = await life.getSession(sessionId)
+      if (!canAccessProject(user, session.project_id)) {
+        throw new HttpError(
+          403,
+          session.project_id
+            ? `Access to project ${session.project_id} is not granted`
+            : 'Access to ad-hoc sessions requires access to all projects',
+        )
+      }
+    },
     async hostOf(sessionId) {
       const session = await life.getSession(sessionId)
       const host = session.host
@@ -199,50 +213,67 @@ export function registerUploadRoutes(
 ): void {
   const limiter = new RateLimiter()
 
-  router.on('GET', '/api/files/limits', () => ({ max_bytes: config.maxBytes }))
-
-  router.on('POST', '/api/files', async (ctx) => {
-    if (!limiter.allow(ctx.req.socket.remoteAddress ?? '')) {
-      sendJson(ctx.res, 429, { detail: `Rate limit exceeded: ${RATE_LIMIT} per 1 minute` })
-      ctx.req.resume()
-      return RAW
-    }
-    const file = await readUpload(ctx.req, config)
-    const content = new Uint8Array(await file.arrayBuffer())
-    if (content.length === 0) throw new HttpError(400, 'Empty file not allowed')
-    const mime = validateMimeType(content, file.type || 'application/octet-stream')
-    const filename = `${randomUUID()}${MIME_TO_EXTENSION[mime] ?? ''}`
-    // A session on another host reads files there: send it the file, not this computer.
-    const sessionId = ctx.query.get('session_id')
-    const remote = sessionId && targets ? await targets.hostOf(sessionId) : null
-    if (remote) {
-      try {
-        const sent = await (targets?.send ?? uploadToHost)(remote, content, filename, {
-          dir: config.remoteDir,
-          maxAgeMs: config.maxAgeMs,
-        })
-        console.log(
-          `[aico-web] file sent host=${remote.host} filename=${filename} size=${content.length} mime_type=${mime}`,
-        )
-        return { path: sent, filename, size: content.length, mime_type: mime, host: remote.host }
-      } catch (error) {
-        if (!(error instanceof RemoteUploadError)) throw error
-        console.error(
-          `[aico-web] file send failed host=${remote.host} kind=${error.kind}: ${error.message}`,
-        )
-        throw error.kind === 'offline'
-          ? offline(remote.host)
-          : new HttpError(502, `${remote.host} didn’t accept the file, so it wasn’t sent.`)
-      }
-    }
-    await mkdir(config.dir, { recursive: true, mode: 0o700 })
-    const path = join(config.dir, filename)
-    await writeFile(path, content, { flag: 'wx', mode: 0o600 })
-    console.log(
-      `[aico-web] file uploaded filename=${filename} size=${content.length} mime_type=${mime}`,
-    )
-    return { path: shellPath(path), filename, size: content.length, mime_type: mime }
+  router.on('GET', '/api/files/limits', () => ({ max_bytes: config.maxBytes }), {
+    collaborator: true,
   })
+
+  router.on(
+    'POST',
+    '/api/files',
+    async (ctx) => {
+      const sessionId = ctx.query.get('session_id')
+      if (ctx.user?.multiUser && ctx.user.role !== 'owner') {
+        if (!ctx.user.permissions.interactiveTerminals) {
+          throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
+        }
+        if (sessionId && targets?.checkAccess) {
+          await targets.checkAccess(sessionId, ctx.user)
+        } else if (!sessionId && ctx.user.permissions.projects !== 'all') {
+          throw new HttpError(403, 'session_id is required when project access is restricted')
+        }
+      }
+      if (!limiter.allow(ctx.req.socket.remoteAddress ?? '')) {
+        sendJson(ctx.res, 429, { detail: `Rate limit exceeded: ${RATE_LIMIT} per 1 minute` })
+        ctx.req.resume()
+        return RAW
+      }
+      const file = await readUpload(ctx.req, config)
+      const content = new Uint8Array(await file.arrayBuffer())
+      if (content.length === 0) throw new HttpError(400, 'Empty file not allowed')
+      const mime = validateMimeType(content, file.type || 'application/octet-stream')
+      const filename = `${randomUUID()}${MIME_TO_EXTENSION[mime] ?? ''}`
+      // A session on another host reads files there: send it the file, not this computer.
+      const remote = sessionId && targets ? await targets.hostOf(sessionId) : null
+      if (remote) {
+        try {
+          const sent = await (targets?.send ?? uploadToHost)(remote, content, filename, {
+            dir: config.remoteDir,
+            maxAgeMs: config.maxAgeMs,
+          })
+          console.log(
+            `[aico-web] file sent host=${remote.host} filename=${filename} size=${content.length} mime_type=${mime}`,
+          )
+          return { path: sent, filename, size: content.length, mime_type: mime, host: remote.host }
+        } catch (error) {
+          if (!(error instanceof RemoteUploadError)) throw error
+          console.error(
+            `[aico-web] file send failed host=${remote.host} kind=${error.kind}: ${error.message}`,
+          )
+          throw error.kind === 'offline'
+            ? offline(remote.host)
+            : new HttpError(502, `${remote.host} didn’t accept the file, so it wasn’t sent.`)
+        }
+      }
+      await mkdir(config.dir, { recursive: true, mode: 0o700 })
+      const path = join(config.dir, filename)
+      await writeFile(path, content, { flag: 'wx', mode: 0o600 })
+      console.log(
+        `[aico-web] file uploaded filename=${filename} size=${content.length} mime_type=${mime}`,
+      )
+      return { path: shellPath(path), filename, size: content.length, mime_type: mime }
+    },
+    { collaborator: true },
+  )
 }
 
 export interface UploadCleanupStats {

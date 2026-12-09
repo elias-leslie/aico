@@ -20,6 +20,7 @@ import type { RequestContext, Router } from './http'
 import type { Lifecycle } from './lifecycle'
 import { SHELL_MODE, type WebSession } from './sessions'
 import { HttpError, toHttpError } from './tether'
+import { canAccessProject, type RequestUser } from './users'
 
 const SESSION_ID = /^[0-9a-f]{8}$/
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i
@@ -56,8 +57,20 @@ async function folderOf(
   return { root: await realpath(root) }
 }
 
-async function paneFolder(life: Lifecycle, paneId: string): Promise<PaneFolder> {
+async function paneFolder(
+  life: Lifecycle,
+  paneId: string,
+  user?: RequestUser,
+): Promise<PaneFolder> {
   const { pane } = await life.paneById(paneId, false)
+  if (!canAccessProject(user, pane.project_id)) {
+    throw new HttpError(
+      403,
+      pane.project_id
+        ? `Access to project ${pane.project_id} is not granted`
+        : 'Access to ad-hoc pane files requires access to all projects',
+    )
+  }
   const withDir = pane.sessions.filter((session) => session.working_dir)
   const chosen =
     withDir.find((session) => session.mode === SHELL_MODE) ??
@@ -67,9 +80,22 @@ async function paneFolder(life: Lifecycle, paneId: string): Promise<PaneFolder> 
 }
 
 /** A session outside any tab (one `st aico create` started): its own working directory. */
-async function sessionFolder(life: Lifecycle, sessionId: string): Promise<PaneFolder> {
+async function sessionFolder(
+  life: Lifecycle,
+  sessionId: string,
+  user?: RequestUser,
+): Promise<PaneFolder> {
   if (!SESSION_ID.test(sessionId)) throw new HttpError(400, 'Invalid session id')
-  return folderOf(await life.getSession(sessionId), 'Session')
+  const session = await life.getSession(sessionId)
+  if (!canAccessProject(user, session.project_id)) {
+    throw new HttpError(
+      403,
+      session.project_id
+        ? `Access to project ${session.project_id} is not granted`
+        : 'Access to ad-hoc session files requires access to all projects',
+    )
+  }
+  return folderOf(session, 'Session')
 }
 
 /** The host's answer to `GET /v1/sessions/:id/files/<route>`, its refusals in plain words. */
@@ -126,33 +152,50 @@ function registerFolderRoutes(
 ): void {
   // Where the project folder is, so Everywhere can start in it; a folder on another host is
   // named by host (this computer's files are not that folder).
-  router.on('GET', `${base}/root`, async (ctx) => {
-    const folder = await folders(ctx)
-    return 'host' in folder ? { root: null, host: folder.host } : { root: folder.root, host: null }
-  })
+  router.on(
+    'GET',
+    `${base}/root`,
+    async (ctx) => {
+      const folder = await folders(ctx)
+      return 'host' in folder
+        ? { root: null, host: folder.host }
+        : { root: folder.root, host: null }
+    },
+    { collaborator: true },
+  )
 
-  router.on('GET', `${base}/tree`, async (ctx) => {
-    const folder = await folders(ctx)
-    const path = ctx.query.get('path') ?? ''
-    if ('host' in folder) return remoteFiles(tether, folder, 'tree', path)
-    try {
-      return listDirectory(folder.root, path)
-    } catch (error) {
-      throw translate(error)
-    }
-  })
+  router.on(
+    'GET',
+    `${base}/tree`,
+    async (ctx) => {
+      const folder = await folders(ctx)
+      const path = ctx.query.get('path') ?? ''
+      if ('host' in folder) return remoteFiles(tether, folder, 'tree', path)
+      try {
+        return listDirectory(folder.root, path)
+      } catch (error) {
+        throw translate(error)
+      }
+    },
+    { collaborator: true },
+  )
 
-  router.on('GET', `${base}/content`, async (ctx) => {
-    const path = ctx.query.get('path')
-    if (path === null) throw new HttpError(422, 'path is required')
-    const folder = await folders(ctx)
-    if ('host' in folder) return remoteFiles(tether, folder, 'content', path)
-    try {
-      return readFile(folder.root, path)
-    } catch (error) {
-      throw translate(error)
-    }
-  })
+  router.on(
+    'GET',
+    `${base}/content`,
+    async (ctx) => {
+      const path = ctx.query.get('path')
+      if (path === null) throw new HttpError(422, 'path is required')
+      const folder = await folders(ctx)
+      if ('host' in folder) return remoteFiles(tether, folder, 'content', path)
+      try {
+        return readFile(folder.root, path)
+      } catch (error) {
+        throw translate(error)
+      }
+    },
+    { collaborator: true },
+  )
 }
 
 export function registerPaneFileRoutes(
@@ -162,9 +205,9 @@ export function registerPaneFileRoutes(
 ): void {
   registerFolderRoutes(router, tether, '/api/panes/:paneId/files', (ctx) => {
     validateUuid(ctx.params.paneId)
-    return paneFolder(life, ctx.params.paneId)
+    return paneFolder(life, ctx.params.paneId, ctx.user)
   })
   registerFolderRoutes(router, tether, '/api/sessions/:sessionId/files', (ctx) =>
-    sessionFolder(life, ctx.params.sessionId),
+    sessionFolder(life, ctx.params.sessionId, ctx.user),
   )
 }

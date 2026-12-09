@@ -1,0 +1,949 @@
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openTasksDb, Registry } from '@aico/tasks'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { WebSocket } from 'ws'
+import { buildApi } from './api'
+import { Asks } from './asks'
+import { registerChangeRoutes } from './changes'
+import { registerCollabRoutes } from './collab'
+import { type CollabCloudflareClient, createCollabCloudflareClient } from './collab-cloudflare'
+import { WebStore } from './db'
+import { Router } from './http'
+import { registerPreviewRoutes } from './previews'
+import { ProjectsService, registerProjectRoutes } from './projects'
+import { createWebServer } from './server'
+import { Shows } from './shows'
+import { createStaticSite } from './static'
+import { TerminalHub } from './terminal'
+import { descriptor, FakeTether } from './testing'
+import { QUIET } from './testing-notices'
+import { loadUsersConfig, saveUsersConfig, UserDirectory } from './users'
+
+const TEST_PUBKEY = 'MCowBQYDK2VwAyEAHl8owOue5idM3OQjVTO5i2oEeGItliR4XjhXmzUOukA='
+const NATE_PUBKEY = 'MCowBQYDK2VwAyEAxDaYEt1Qk6qh5G/pDsSdCtO0MCW3UOgC0NFkyiJ8PzI='
+
+function makeFakeCloudflare() {
+  const synced: { email: string; action: 'add' | 'remove' }[] = []
+  const provisioned: { deviceSlug: string; expectedTunnelId?: string | null }[] = []
+  const deletedTunnels: { tunnelId: string; hostnames?: string[] }[] = []
+  const client: CollabCloudflareClient = {
+    configured: true,
+    domain: 'summitflow.dev',
+    async syncPolicyEmail(email, action) {
+      synced.push({ email, action })
+      return { ok: true, detail: `${action} ${email}` }
+    },
+    async ensurePeerTunnel({ deviceSlug, previewSlug, expectedTunnelId }) {
+      provisioned.push({ deviceSlug, expectedTunnelId })
+      return {
+        tunnelId: `tun-${deviceSlug}`,
+        peerHostname: `collab-${deviceSlug}.summitflow.dev`,
+        fleetHostname: `fleet-${deviceSlug}.summitflow.dev`,
+        previewHostname: `${previewSlug}.summitflow.dev`,
+        accessAppId: `app-${deviceSlug}`,
+        accessAud: 'a'.repeat(64),
+      }
+    },
+    async getTunnelToken(tunnelId) {
+      return `token-for-${tunnelId}`
+    },
+    async deletePeerTunnel(tunnelId, hostnames) {
+      deletedTunnels.push({ tunnelId, hostnames })
+      return { ok: true, detail: `deleted ${tunnelId}` }
+    },
+  }
+  return { client, synced, provisioned, deletedTunnels }
+}
+
+describe('Collab invites, permissions & peer onboarding', () => {
+  let dir: string
+  let store: WebStore
+  let registry: Registry
+  let usersFile: string
+  let allowlistPath: string
+  let fleetConfigPath: string
+  let users: UserDirectory
+  let cf: ReturnType<typeof makeFakeCloudflare>
+  let userChangedCalls: string[]
+  let baseUrl: string
+  let closeServer: () => Promise<void>
+  let verifiedEmail: string | null
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'aico-collab-'))
+    store = new WebStore(join(dir, 'web.db'), { hostName: 'collab-kasadis-gem' })
+    registry = new Registry(openTasksDb(join(dir, 'tasks.db')))
+    registry.register({
+      id: 'seeyousunday',
+      root: join(dir, 'seeyousunday'),
+      name: 'SeeYouSunday',
+    })
+    registry.register({
+      id: 'private-proj',
+      root: join(dir, 'private-proj'),
+      name: 'Private',
+    })
+    usersFile = join(dir, 'users.json')
+    allowlistPath = join(dir, 'fleet-peers.json')
+    fleetConfigPath = join(dir, 'fleet.json')
+    saveUsersConfig(usersFile, {
+      users: [{ email: 'eliasleslie@gmail.com', name: 'Elias', role: 'owner' }],
+    })
+    users = new UserDirectory(loadUsersConfig(usersFile))
+    cf = makeFakeCloudflare()
+    userChangedCalls = []
+    verifiedEmail = 'eliasleslie@gmail.com'
+
+    const router = new Router()
+    registerCollabRoutes(router, {
+      store,
+      users,
+      usersFile,
+      registry,
+      hostName: 'collab-kasadis-gem',
+      publicHost: 'collab-kasadis-gem.summitflow.dev',
+      accessTeamDomain: 'summitflow.cloudflareaccess.com',
+      cloudflare: cf.client,
+      fleetAllowlistPath: allowlistPath,
+      fleetConfigPath,
+      readHubIdentity: () => ({
+        name: 'collab-kasadis-gem',
+        role: 'full',
+        publicKey: TEST_PUBKEY,
+        code: 'CA6B-5C78-D9A1',
+      }),
+      onUserChanged: (email) => userChangedCalls.push(email),
+    })
+    registerPreviewRoutes(router, {
+      store,
+      host: 'collab-kasadis-gem',
+      defaultDomain: 'summitflow.dev',
+      caddyFile: join(dir, 'previews.caddy'),
+    })
+    registerChangeRoutes(router, {
+      registry,
+      store,
+      host: 'collab-kasadis-gem',
+    })
+    router.on('GET', '/api/personal-secret', () => ({ secret: 'owner-only' }))
+
+    const fakeTerminals = {
+      serve: vi.fn(),
+      closeAll: vi.fn(),
+    } as never
+    const server = createWebServer(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        publicHost: 'collab-kasadis-gem.summitflow.dev',
+        allowedHostnames: ['localhost', '127.0.0.1', 'collab-kasadis-gem.summitflow.dev'],
+        allowedOrigins: ['https://collab-kasadis-gem.summitflow.dev'],
+        phoneHosts: [],
+        access: null,
+        usersFile,
+      } as never,
+      router,
+      fakeTerminals,
+      createStaticSite(join(dir, 'static')),
+      {
+        verify: async () => ({
+          ok: true,
+          identity: { email: verifiedEmail, viaCloudflare: true },
+        }),
+      } as never,
+      users,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    baseUrl = `http://127.0.0.1:${addr.port}`
+    closeServer = () => new Promise<void>((resolve) => server.close(() => resolve()))
+  })
+
+  afterEach(async () => {
+    if (closeServer) await closeServer()
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  const req = (path: string, init: RequestInit = {}) =>
+    fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers: {
+        host: 'collab-kasadis-gem.summitflow.dev',
+        origin: 'https://collab-kasadis-gem.summitflow.dev',
+        'cf-ray': 'test-ray',
+        'content-type': 'application/json',
+        ...(init.headers ?? {}),
+      },
+    })
+
+  it('runs the full invite -> immediate access -> setup -> bundle -> enroll -> approve -> revoke lifecycle', async () => {
+    // 1. Owner invites Nate with selected project scope + peer linking.
+    const createRes = await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'nate.freeman.npi@gmail.com',
+        name: 'Nate Freeman',
+        role: 'collaborator',
+        deviceSlug: 'nate-mbp',
+        permissions: {
+          projects: ['seeyousunday'],
+          interactiveTerminals: true,
+          managePreviews: true,
+          linkPeerHub: true,
+        },
+      }),
+    })
+    expect(createRes.status).toBe(200)
+    const created = (await createRes.json()) as {
+      invite: { id: string; peerHostname: string; inviteUrl: string; status: string }
+      cloudflare: { policySynced: boolean; tunnelProvisioned: boolean }
+    }
+    expect(created.invite.status).toBe('pending')
+    expect(created.invite.peerHostname).toBe('collab-nate-mbp.summitflow.dev')
+    expect(created.cloudflare.policySynced).toBe(true)
+    expect(created.cloudflare.tunnelProvisioned).toBe(true)
+    expect(cf.synced).toContainEqual({ email: 'nate.freeman.npi@gmail.com', action: 'add' })
+
+    // 2. Nate immediately gets scoped browser access without restart (Option 2A).
+    verifiedEmail = 'nate.freeman.npi@gmail.com'
+    const allowedPreview = await req('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: 'seeyousunday', slug: 'map' }),
+    })
+    expect(allowedPreview.status).toBe(200)
+    const deniedPreview = await req('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: 'private-proj', slug: 'secret' }),
+    })
+    expect(deniedPreview.status).toBe(403)
+
+    // Collaborator cannot access owner-only /api/collab management endpoint.
+    const adminAttempt = await req('/api/collab')
+    expect(adminAttempt.status).toBe(403)
+
+    // 3. Nate opens his invite and generates tailored macOS Lima agent instructions.
+    const setupRes = await req(`/api/invites/${created.invite.id}/setup`, {
+      method: 'POST',
+      body: JSON.stringify({
+        os: 'macos',
+        vmMode: 'fresh_vm',
+        deviceSlug: 'nate-mbp',
+        domainMode: 'host',
+      }),
+    })
+    expect(setupRes.status).toBe(200)
+    const setup = (await setupRes.json()) as {
+      agentPrompt: string
+      bundleFilename: string
+      invite: { status: string }
+    }
+    expect(setup.invite.status).toBe('setup')
+    expect(setup.bundleFilename).toBe('aico-join-nate-mbp.json')
+    expect(setup.agentPrompt).toContain('Lima')
+    expect(setup.agentPrompt).toContain('SeeYouSunday')
+    expect(setup.agentPrompt).toContain(TEST_PUBKEY)
+
+    // 4. Nate downloads authenticated join bundle (no-store, contains tunnel token).
+    const bundleRes = await req(`/api/invites/${created.invite.id}/bundle`)
+    expect(bundleRes.status).toBe(200)
+    expect(bundleRes.headers.get('cache-control')).toBe('no-store')
+    const bundle = (await bundleRes.json()) as {
+      cloudflare: { tunnelToken: string }
+      peerName: string
+      remoteHub: { publicKey: string }
+    }
+    expect(bundle.peerName).toBe('collab-nate-mbp')
+    expect(bundle.cloudflare.tunnelToken).toBe('token-for-tun-nate-mbp')
+    expect(bundle.remoteHub.publicKey).toBe(TEST_PUBKEY)
+
+    // 5. Nate's agent outputs aico-peer:... and Nate submits it to enroll.
+    const pairingPayload = Buffer.from(
+      JSON.stringify({
+        name: 'collab-nate-mbp',
+        publicKey: NATE_PUBKEY,
+        code: 'ABCD-1234-EF56',
+      }),
+      'utf8',
+    ).toString('base64url')
+    const enrollRes = await req(`/api/invites/${created.invite.id}/enroll`, {
+      method: 'POST',
+      body: JSON.stringify({ pairingString: `aico-peer:${pairingPayload}` }),
+    })
+    expect(enrollRes.status).toBe(200)
+    const enrolled = (await enrollRes.json()) as {
+      invite: { status: string; enrolledPublicKey: string; enrolledCode: string }
+    }
+    expect(enrolled.invite.status).toBe('enrolled')
+    expect(enrolled.invite.enrolledPublicKey).toBe(NATE_PUBKEY)
+    expect(enrolled.invite.enrolledCode).toBe('ABCD-1234-EF56')
+
+    // 6. Owner clicks Approve & Pair -> pins key + adds WAN peerHub.
+    verifiedEmail = 'eliasleslie@gmail.com'
+    const approveRes = await req(`/api/collab/invites/${created.invite.id}/approve`, {
+      method: 'POST',
+      body: '{}',
+    })
+    expect(approveRes.status).toBe(200)
+    const approved = (await approveRes.json()) as {
+      invite: { status: string }
+      peerName: string
+      pin: { pinned: boolean }
+      fleet: { updated: boolean }
+    }
+    expect(approved.invite.status).toBe('paired')
+    expect(approved.pin.pinned).toBe(true)
+    expect(approved.fleet.updated).toBe(true)
+    const pinsDoc = JSON.parse(readFileSync(allowlistPath, 'utf8')) as {
+      pins: { name: string; publicKey: string }[]
+    }
+    expect(pinsDoc.pins).toContainEqual({
+      name: 'collab-nate-mbp',
+      publicKey: NATE_PUBKEY,
+      role: 'full',
+    })
+    const fleetDoc = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as {
+      peers: { name: string; wan: boolean; peerHub: boolean }[]
+    }
+    expect(fleetDoc.peers[0]).toMatchObject({
+      name: 'collab-nate-mbp',
+      wan: true,
+      peerHub: true,
+    })
+
+    // 7. Owner updates Nate's permissions live to disable managePreviews.
+    const patchRes = await req(
+      `/api/collab/users/${encodeURIComponent('nate.freeman.npi@gmail.com')}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          permissions: {
+            projects: ['seeyousunday'],
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: true,
+          },
+        }),
+      },
+    )
+    expect(patchRes.status).toBe(200)
+    verifiedEmail = 'nate.freeman.npi@gmail.com'
+    const blockedPreview = await req('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: 'seeyousunday', slug: 'blocked' }),
+    })
+    expect(blockedPreview.status).toBe(403)
+
+    // 8. Owner revokes Nate -> removed from users.json, CF policy, fleet pins, WAN peer, and tunnel.
+    verifiedEmail = 'eliasleslie@gmail.com'
+    const revokeRes = await req(
+      `/api/collab/users/${encodeURIComponent('nate.freeman.npi@gmail.com')}`,
+      { method: 'DELETE' },
+    )
+    expect(revokeRes.status).toBe(200)
+    expect(cf.synced).toContainEqual({ email: 'nate.freeman.npi@gmail.com', action: 'remove' })
+    expect(cf.deletedTunnels).toHaveLength(1)
+    expect(cf.deletedTunnels[0]?.tunnelId).toBe('tun-nate-mbp')
+    expect(userChangedCalls).toContain('nate.freeman.npi@gmail.com')
+    const pinsAfter = JSON.parse(readFileSync(allowlistPath, 'utf8')) as { pins: unknown[] }
+    expect(pinsAfter.pins).toHaveLength(0)
+    const fleetAfter = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as { peers: unknown[] }
+    expect(fleetAfter.peers).toHaveLength(0)
+
+    // Last owner cannot be revoked.
+    const selfRevoke = await req(
+      `/api/collab/users/${encodeURIComponent('eliasleslie@gmail.com')}`,
+      { method: 'DELETE' },
+    )
+    expect(selfRevoke.status).toBe(409)
+  })
+
+  it('supports bring-your-own-domain (Option 3A) and Windows/Linux setup prompts', async () => {
+    const createRes = await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'alex@example.com',
+        name: 'Alex',
+        domainMode: 'custom',
+      }),
+    })
+    const { invite } = (await createRes.json()) as { invite: { id: string } }
+    verifiedEmail = 'alex@example.com'
+
+    const setupRes = await req(`/api/invites/${invite.id}/setup`, {
+      method: 'POST',
+      body: JSON.stringify({
+        os: 'windows',
+        vmMode: 'fresh_vm',
+        deviceSlug: 'alex-win',
+        domainMode: 'custom',
+        customDomain: 'alexdev.org',
+      }),
+    })
+    expect(setupRes.status).toBe(200)
+    const setup = (await setupRes.json()) as {
+      agentPrompt: string
+      invite: { peerHostname: string; domainMode: string }
+    }
+    expect(setup.invite.domainMode).toBe('custom')
+    expect(setup.invite.peerHostname).toBe('collab-alex-win.alexdev.org')
+    expect(setup.agentPrompt).toContain('WSL2')
+    expect(setup.agentPrompt).toContain('alexdev.org')
+    expect(setup.agentPrompt).toContain('collab-join.sh')
+  })
+
+  it('enforces default-deny on unmarked /api/* routes, preview port bounds, and review change_key prefix', async () => {
+    await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'scoped@example.com',
+        name: 'Scoped',
+        role: 'collaborator',
+        permissions: {
+          projects: ['seeyousunday'],
+          interactiveTerminals: true,
+          managePreviews: true,
+          linkPeerHub: false,
+        },
+      }),
+    })
+
+    // Owner reaches unmarked /api/personal-secret, collaborator gets 403 owner_required.
+    expect((await req('/api/personal-secret')).status).toBe(200)
+    verifiedEmail = 'scoped@example.com'
+    const deniedPersonal = await req('/api/personal-secret')
+    expect(deniedPersonal.status).toBe(403)
+    expect(await deniedPersonal.json()).toMatchObject({ error: 'owner_required' })
+
+    // Preview port outside 3100..3199 is refused for collaborators, inside is allowed.
+    const badPort = await req('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: 'seeyousunday', slug: 'badport', port: 3002 }),
+    })
+    expect(badPort.status).toBe(403)
+
+    const goodPort = await req('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: 'seeyousunday', slug: 'okport', port: 3105 }),
+    })
+    expect(goodPort.status).toBe(200)
+
+    // Review change_key must match project_id prefix.
+    const mismatchReview = await req('/api/changes/review', {
+      method: 'POST',
+      body: JSON.stringify({
+        project_id: 'seeyousunday',
+        change_key: 'private-proj:deadbeef',
+        status: 'reviewed',
+      }),
+    })
+    expect(mismatchReview.status).toBe(422)
+  })
+
+  it('refuses hub-name slug hijack, locks provisioned deviceSlug on /setup, and rejects re-enroll after paired', async () => {
+    const created = (await (
+      await req('/api/collab/invites', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: 'nate@example.com',
+          name: 'Nate',
+          deviceSlug: 'nate-box',
+          domainMode: 'host',
+        }),
+      })
+    ).json()) as { invite: { id: string } }
+    expect(cf.provisioned).toHaveLength(1)
+
+    verifiedEmail = 'nate@example.com'
+    // Collaborator attempting hub's own slug is rejected with 409.
+    const hubHijack = await req(`/api/invites/${created.invite.id}/setup`, {
+      method: 'POST',
+      body: JSON.stringify({ deviceSlug: 'kasadis-gem', domainMode: 'host' }),
+    })
+    expect(hubHijack.status).toBe(409)
+
+    // Repeating /setup with a different slug keeps owner-provisioned slug locked without spawning extra tunnels.
+    const setupRes = await req(`/api/invites/${created.invite.id}/setup`, {
+      method: 'POST',
+      body: JSON.stringify({ deviceSlug: 'spam-new-tunnel', domainMode: 'host' }),
+    })
+    expect(setupRes.status).toBe(200)
+    const setup = (await setupRes.json()) as { invite: { deviceSlug: string } }
+    expect(setup.invite.deviceSlug).toBe('nate-box')
+    expect(cf.provisioned).toHaveLength(1)
+
+    // Enroll + approve, then attempting to re-enroll after paired returns 409.
+    const enroll1 = await req(`/api/invites/${created.invite.id}/enroll`, {
+      method: 'POST',
+      body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'nate-box' }),
+    })
+    expect(enroll1.status).toBe(200)
+
+    verifiedEmail = 'eliasleslie@gmail.com'
+    expect(
+      (await req(`/api/collab/invites/${created.invite.id}/approve`, { method: 'POST' })).status,
+    ).toBe(200)
+
+    verifiedEmail = 'nate@example.com'
+    const reEnroll = await req(`/api/invites/${created.invite.id}/enroll`, {
+      method: 'POST',
+      body: JSON.stringify({ publicKey: TEST_PUBKEY, deviceSlug: 'nate-box' }),
+    })
+    expect(reEnroll.status).toBe(409)
+  })
+
+  it('merges partial PATCH permissions, syncs live permissions onto invites, and fails approve when pin fails', async () => {
+    const created = (await (
+      await req('/api/collab/invites', {
+        method: 'POST',
+        body: JSON.stringify({
+          email: 'live@example.com',
+          name: 'Live User',
+          deviceSlug: 'live-dev',
+          permissions: {
+            projects: ['seeyousunday'],
+            interactiveTerminals: false,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        }),
+      })
+    ).json()) as { invite: { id: string } }
+
+    // Partial PATCH only turns off linkPeerHub: projects & interactiveTerminals stay intact!
+    const patched = await req(`/api/collab/users/${encodeURIComponent('live@example.com')}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ permissions: { linkPeerHub: false } }),
+    })
+    expect(patched.status).toBe(200)
+    const patchedJson = (await patched.json()) as {
+      user: {
+        permissions: {
+          projects: string[]
+          interactiveTerminals: boolean
+          managePreviews: boolean
+          linkPeerHub: boolean
+        }
+      }
+    }
+    expect(patchedJson.user.permissions).toEqual({
+      projects: ['seeyousunday'],
+      interactiveTerminals: false,
+      managePreviews: true,
+      linkPeerHub: false,
+    })
+
+    // Live permissions immediately apply to /api/invites/:id and block /bundle and /enroll.
+    verifiedEmail = 'live@example.com'
+    const invDetail = (await (await req(`/api/invites/${created.invite.id}`)).json()) as {
+      invite: { permissions: { linkPeerHub: boolean; interactiveTerminals: boolean } }
+    }
+    expect(invDetail.invite.permissions.linkPeerHub).toBe(false)
+    expect(invDetail.invite.permissions.interactiveTerminals).toBe(false)
+    expect((await req(`/api/invites/${created.invite.id}/bundle`)).status).toBe(403)
+    expect(
+      (
+        await req(`/api/invites/${created.invite.id}/enroll`, {
+          method: 'POST',
+          body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'live-dev' }),
+        })
+      ).status,
+    ).toBe(403)
+
+    // Re-enable linkPeerHub, enroll, then make allowlistPath unwritable (a directory) -> approve returns 500, stays enrolled!
+    verifiedEmail = 'eliasleslie@gmail.com'
+    await req(`/api/collab/users/${encodeURIComponent('live@example.com')}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ permissions: { linkPeerHub: true } }),
+    })
+    verifiedEmail = 'live@example.com'
+    expect(
+      (
+        await req(`/api/invites/${created.invite.id}/enroll`, {
+          method: 'POST',
+          body: JSON.stringify({ publicKey: NATE_PUBKEY, deviceSlug: 'live-dev' }),
+        })
+      ).status,
+    ).toBe(200)
+
+    mkdirSync(allowlistPath, { recursive: true })
+    verifiedEmail = 'eliasleslie@gmail.com'
+    const badApprove = await req(`/api/collab/invites/${created.invite.id}/approve`, {
+      method: 'POST',
+    })
+    expect(badApprove.status).toBe(500)
+    expect(store.getCollabInvite(created.invite.id)?.status).toBe('enrolled')
+  })
+})
+
+describe('Cloudflare client tunnel hijack prevention and previewsAppId coverage', () => {
+  it('refuses adopting an existing tunnel with a different ID and adds previewHostname to previewsAppId', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-cf-'))
+    const tokenFile = join(dir, 'token')
+    writeFileSync(tokenFile, 'secret-token')
+    try {
+      const calls: { method: string; url: string; body?: unknown }[] = []
+      const fakeFetch = (async (input: string | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method ?? 'GET'
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined
+        calls.push({ method, url, body })
+        if (url.includes('/cfd_tunnel?is_deleted=false&name=collab-taken')) {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              result: [{ id: 'existing-tun-99', name: 'collab-taken' }],
+            }),
+          )
+        }
+        if (url.includes('/cfd_tunnel?is_deleted=false&name=collab-fresh')) {
+          return new Response(JSON.stringify({ success: true, result: [] }))
+        }
+        if (method === 'POST' && url.endsWith('/cfd_tunnel')) {
+          return new Response(JSON.stringify({ success: true, result: { id: 'new-tun-1' } }))
+        }
+        if (url.includes('/dns_records?')) {
+          return new Response(JSON.stringify({ success: true, result: [] }))
+        }
+        if (url.includes('/access/apps?per_page=100')) {
+          return new Response(JSON.stringify({ success: true, result: [] }))
+        }
+        if (method === 'POST' && url.endsWith('/access/apps')) {
+          return new Response(
+            JSON.stringify({ success: true, result: { id: 'app-new', aud: 'a'.repeat(64) } }),
+          )
+        }
+        if (method === 'GET' && url.endsWith('/access/apps/previews-app-1')) {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              result: {
+                id: 'previews-app-1',
+                name: 'Previews',
+                domain: 'sys-main.summitflow.dev',
+                type: 'self_hosted',
+                self_hosted_domains: ['sys-main.summitflow.dev'],
+              },
+            }),
+          )
+        }
+        return new Response(JSON.stringify({ success: true, result: {} }))
+      }) as typeof fetch
+
+      const client = createCollabCloudflareClient(
+        {
+          accountId: 'acc-1',
+          zoneId: 'zone-1',
+          domain: 'summitflow.dev',
+          accessPolicyId: 'pol-1',
+          previewsAppId: 'previews-app-1',
+          tokenFile,
+        },
+        fakeFetch,
+      )
+
+      // Refuses adopting existing tunnel when expectedTunnelId does not match!
+      await expect(
+        client.ensurePeerTunnel({
+          deviceSlug: 'taken',
+          previewSlug: 'sys-taken',
+          displayName: 'Taken',
+          expectedTunnelId: null,
+        }),
+      ).rejects.toThrow(/already in use/i)
+
+      // Fresh tunnel creates tunnel and adds previewHostname to previewsAppId's self_hosted_domains!
+      const res = await client.ensurePeerTunnel({
+        deviceSlug: 'fresh',
+        previewSlug: 'sys-fresh',
+        displayName: 'Fresh',
+        expectedTunnelId: null,
+      })
+      expect(res.tunnelId).toBe('new-tun-1')
+      const previewPut = calls.find(
+        (c) => c.method === 'PUT' && c.url.endsWith('/access/apps/previews-app-1'),
+      )
+      expect(previewPut?.body).toMatchObject({
+        self_hosted_domains: ['sys-main.summitflow.dev', 'sys-fresh.summitflow.dev'],
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('ensureOwnerSeeded localhost refusal and workbench/terminal project scope enforcement', () => {
+  it('refuses invite creation from localhost when users.json is empty and user has no email', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-seed-'))
+    const store = new WebStore(join(dir, 'web.db'), { hostName: 'collab-local' })
+    const registry = new Registry(openTasksDb(join(dir, 'tasks.db')))
+    const users = new UserDirectory(null)
+    const router = new Router()
+    registerCollabRoutes(router, {
+      store,
+      users,
+      usersFile: join(dir, 'users.json'),
+      registry,
+      hostName: 'collab-local',
+      publicHost: null,
+      accessTeamDomain: null,
+      cloudflare: makeFakeCloudflare().client,
+    })
+
+    const server = createWebServer(
+      {
+        allowedHostnames: ['127.0.0.1', 'localhost'],
+        allowedOrigins: ['http://127.0.0.1'],
+        phoneHosts: [],
+        access: null,
+      },
+      router,
+      { serve: vi.fn(), stop: vi.fn() } as never,
+      undefined,
+      {
+        verify: async () => ({ ok: true, identity: { viaCloudflare: false, email: null } }),
+      } as never,
+      users,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/api/collab/invites`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ email: 'nate@example.com', name: 'Nate' }),
+      })
+      expect(res.status).toBe(400)
+      expect(await res.json()).toMatchObject({
+        detail: expect.stringContaining('Configure at least one owner email'),
+      })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('enforces project scope and interactiveTerminals across panes, sessions, projects, and WebSockets', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-scope-'))
+    const store = new WebStore(join(dir, 'web.db'), { hostName: 'collab-gem' })
+    const registry = new Registry(openTasksDb(join(dir, 'tasks.db')))
+    registry.register({ id: 'seeyousunday', root: dir, name: 'SeeYouSunday' })
+    registry.register({ id: 'private-proj', root: dir, name: 'Private' })
+
+    const tether = new FakeTether()
+    tether.projectList = [
+      { id: 'seeyousunday', name: 'SeeYouSunday', root: dir },
+      { id: 'private-proj', name: 'Private', root: dir },
+    ]
+    tether.sessions.set(
+      'aaaa1111',
+      descriptor({ id: 'aaaa1111', projectId: 'seeyousunday', label: 'sys', tool: 'shell' }),
+    )
+    tether.sessions.set(
+      'bbbb2222',
+      descriptor({ id: 'bbbb2222', projectId: 'private-proj', label: 'priv', tool: 'shell' }),
+    )
+    tether.sessions.set(
+      'cccc3333',
+      descriptor({ id: 'cccc3333', projectId: null, label: 'adhoc', tool: 'shell' }),
+    )
+    const pAllowed = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'SYS',
+      activeMode: 'shell',
+    })
+    store.link('aaaa1111', pAllowed.id, 'shell')
+    const pDenied = store.createPane({
+      projectId: 'private-proj',
+      name: 'PRIV',
+      activeMode: 'shell',
+    })
+    store.link('bbbb2222', pDenied.id, 'shell')
+    const pAdhoc = store.createPane({ projectId: null, name: 'ADHOC', activeMode: 'shell' })
+    store.link('cccc3333', pAdhoc.id, 'shell')
+
+    const asks = new Asks({ tether: tether.client, publicHost: null, notices: QUIET })
+    const shows = new Shows({ tether: tether.client })
+    const api = buildApi({
+      tether: tether.client,
+      store,
+      asks,
+      shows,
+      uploads: { dir, remoteDir: '~/uploads', maxBytes: 1024, maxAgeMs: 60_000 },
+    })
+    registerProjectRoutes(
+      api,
+      new ProjectsService({
+        registry,
+        status: { read: () => ({ rows: [], updatedAt: 0 }) } as never,
+        tether: tether.client,
+        asks,
+        places: { view: () => ({}) } as never,
+        activityMs: 60_000,
+      }),
+    )
+
+    const terminals = new TerminalHub({
+      tether: tether.client,
+      historyLines: 100,
+      touched: () => {},
+    })
+
+    let currentEmail = 'scoped@example.com'
+    const users = new UserDirectory({
+      users: [
+        { email: 'owner@example.com', name: 'Owner', role: 'owner' },
+        {
+          email: 'scoped@example.com',
+          name: 'Scoped',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: false,
+          },
+        },
+        {
+          email: 'watcher@example.com',
+          name: 'Watcher',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: false,
+          },
+        },
+      ],
+    })
+
+    const server = createWebServer(
+      {
+        allowedHostnames: ['127.0.0.1', 'collab.example'],
+        allowedOrigins: ['https://collab.example'],
+        phoneHosts: [],
+        access: null,
+      },
+      api,
+      terminals,
+      undefined,
+      {
+        verify: async () => ({ ok: true, identity: { viaCloudflare: true, email: currentEmail } }),
+      } as never,
+      users,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const call = (path: string, init: RequestInit = {}) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {
+        ...init,
+        headers: {
+          host: 'collab.example',
+          origin: 'https://collab.example',
+          'content-type': 'application/json',
+          ...(init.headers ?? {}),
+        },
+      })
+
+    try {
+      // Filtered lists show only seeyousunday (no private-proj, no adhoc).
+      const panes = (await (await call('/api/panes')).json()) as { items: { project_id: string }[] }
+      expect(panes.items.map((p) => p.project_id)).toEqual(['seeyousunday'])
+
+      const sessions = (await (await call('/api/sessions')).json()) as { items: { id: string }[] }
+      expect(sessions.items.map((s) => s.id)).toEqual(['aaaa1111'])
+
+      const projects = (await (await call('/api/projects')).json()) as { id: string }[]
+      expect(projects.map((p) => p.id)).toEqual(['seeyousunday'])
+
+      const overview = (await (await call('/api/projects/overview')).json()) as { id: string }[]
+      expect(overview.map((p) => p.id)).toEqual(['seeyousunday'])
+
+      // Direct project/session/pane/power access checks.
+      expect((await call('/api/projects/private-proj')).status).toBe(403)
+      expect((await call('/api/projects/seeyousunday')).status).toBe(200)
+      expect(
+        (
+          await call('/api/projects/seeyousunday/places/0/power', {
+            method: 'POST',
+            body: JSON.stringify({ action: 'restart' }),
+          })
+        ).status,
+      ).toBe(403)
+      expect((await call('/api/sessions/bbbb2222')).status).toBe(403)
+      expect((await call('/api/sessions/cccc3333')).status).toBe(403)
+      expect((await call(`/api/panes/${pDenied.id}`)).status).toBe(403)
+      expect(
+        (
+          await call('/api/panes', {
+            method: 'POST',
+            body: JSON.stringify({ pane_type: 'adhoc', pane_name: 'Shell' }),
+          })
+        ).status,
+      ).toBe(403)
+      expect(
+        (
+          await call('/api/panes', {
+            method: 'POST',
+            body: JSON.stringify({
+              pane_type: 'project',
+              project_id: 'private-proj',
+              pane_name: 'Private',
+            }),
+          })
+        ).status,
+      ).toBe(403)
+      // Owner-only reset-all is blocked for collaborators.
+      expect((await call('/api/reset-all', { method: 'POST' })).status).toBe(403)
+
+      // WebSocket to ungranted project closes with 4003.
+      const closeCode = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/bbbb2222`, {
+          headers: { host: 'collab.example', origin: 'https://collab.example' },
+        })
+        ws.once('close', (code) => resolve(code))
+        ws.once('error', reject)
+      })
+      expect(closeCode).toBe(4003)
+
+      // Active WebSocket to granted project is closed with 4003 when disconnectUser(email) is called.
+      const liveWs = new WebSocket(`ws://127.0.0.1:${port}/ws/aaaa1111`, {
+        headers: { host: 'collab.example', origin: 'https://collab.example' },
+      })
+      await new Promise<void>((resolve, reject) => {
+        liveWs.once('open', resolve)
+        liveWs.once('error', reject)
+      })
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      const disconnectedCode = new Promise<number>((resolve) => {
+        liveWs.once('close', (code) => resolve(code))
+      })
+      expect(terminals.disconnectUser('scoped@example.com')).toBe(1)
+      expect(await disconnectedCode).toBe(4003)
+
+      // Watch-only collaborator (interactiveTerminals: false) cannot mutate panes/sessions.
+      currentEmail = 'watcher@example.com'
+      expect(
+        (
+          await call('/api/panes', {
+            method: 'POST',
+            body: JSON.stringify({
+              pane_type: 'project',
+              project_id: 'seeyousunday',
+              pane_name: 'Blocked',
+            }),
+          })
+        ).status,
+      ).toBe(403)
+      expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

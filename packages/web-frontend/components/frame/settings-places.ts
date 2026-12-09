@@ -5,6 +5,7 @@ import {
   Smartphone,
   Undo2,
   UserRound,
+  Users,
 } from 'lucide-react'
 import type { ComponentType } from 'react'
 
@@ -25,6 +26,12 @@ export const SETTINGS_PLACES: readonly SettingsPlace[] = [
     icon: Bell,
   },
   { label: 'Logins', href: '/logins', hint: 'agent sign-ins', icon: UserRound },
+  {
+    label: 'Collaborators',
+    href: '/collaborators',
+    hint: 'invites, permissions, and peer hubs',
+    icon: Users,
+  },
   {
     label: 'Grants',
     href: '/grants',

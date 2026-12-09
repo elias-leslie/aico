@@ -160,6 +160,7 @@ check_prerequisites() {
 install_units() {
   local unit changed=0
   for unit in scripts/systemd/*.service scripts/systemd/*.timer; do
+    [ -e "$unit" ] || continue
     install_content "$(render "$unit")" "$UNIT_DIR/$(basename "$unit")" 0644 && changed=1
   done
   # The generic template, for test instances such as tether@dev.

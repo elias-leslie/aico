@@ -234,7 +234,7 @@ describe('AccessVerifier.verify and UserDirectory', () => {
   it('resolves allowlisted users, refuses unlisted Gmail, and preserves single-user defaults', () => {
     const single = new UserDirectory(null)
     expect(single.enabled).toBe(false)
-    expect(single.resolve({ viaCloudflare: true, email: 'anyone@gmail.com' })).toEqual({
+    expect(single.resolve({ viaCloudflare: true, email: 'anyone@gmail.com' })).toMatchObject({
       ok: true,
       user: {
         email: 'anyone@gmail.com',
@@ -251,7 +251,7 @@ describe('AccessVerifier.verify and UserDirectory', () => {
         { email: 'partner@gmail.com', name: 'Partner', role: 'collaborator' },
       ],
     })
-    expect(multi.resolve({ viaCloudflare: false, email: null })).toEqual({
+    expect(multi.resolve({ viaCloudflare: false, email: null })).toMatchObject({
       ok: true,
       user: {
         email: 'owner@gmail.com',
@@ -261,7 +261,7 @@ describe('AccessVerifier.verify and UserDirectory', () => {
         multiUser: true,
       },
     })
-    expect(multi.resolve({ viaCloudflare: true, email: 'partner@gmail.com' })).toEqual({
+    expect(multi.resolve({ viaCloudflare: true, email: 'partner@gmail.com' })).toMatchObject({
       ok: true,
       user: {
         email: 'partner@gmail.com',
@@ -395,6 +395,12 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       email: 'partner@gmail.com',
       name: 'Partner',
       role: 'collaborator',
+      permissions: {
+        projects: 'all',
+        interactiveTerminals: true,
+        managePreviews: true,
+        linkPeerHub: true,
+      },
     })
 
     const refused = await httpRequest(port, 'GET', '/api/auth/session', edgeHeaders(strangerJwt))

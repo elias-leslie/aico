@@ -140,6 +140,12 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
         role: 'collaborator',
         mode: 'cloudflare-access',
         multiUser: true,
+        permissions: {
+          projects: 'all',
+          interactiveTerminals: true,
+          managePreviews: true,
+          linkPeerHub: true,
+        },
       })
       return { status, json: responseText ? JSON.parse(responseText) : {} }
     }
