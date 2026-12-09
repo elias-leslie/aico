@@ -1,7 +1,8 @@
 'use client'
 
-import { Folder, Palette, StickyNote } from 'lucide-react'
+import { Folder, GitCompare, Palette, StickyNote } from 'lucide-react'
 import type { ComponentType } from 'react'
+import { ChangesView } from '@/components/changes/ChangesView'
 import { DesignsView } from '@/components/designs/DesignsView'
 import { handOffNote } from '@/components/notes/NoteEditor'
 import { NotesView } from '@/components/notes/NotesView'
@@ -28,4 +29,5 @@ export const TAB_VIEWS: Record<WorkbenchTab, TabView> = {
   },
   files: { icon: Folder, Content: FilesTab },
   designs: { icon: Palette, Content: DesignsView },
+  changes: { icon: GitCompare, Content: ChangesView },
 }

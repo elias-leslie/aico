@@ -6,6 +6,7 @@ export const WORKBENCH_TABS = [
   { id: 'notes', label: 'Notes' },
   { id: 'files', label: 'Files' },
   { id: 'designs', label: 'Designs' },
+  { id: 'changes', label: 'Changes' },
 ] as const
 
 export type WorkbenchTab = (typeof WORKBENCH_TABS)[number]['id']

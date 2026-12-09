@@ -23,6 +23,7 @@ import { registerBackupRoutes } from './backups'
 import { CanaryEvents, createCanaryServer, registerCanaryRoutes } from './canary'
 import { CanaryPoller } from './canary-poll'
 import { CaptureRouter } from './capture-router'
+import { registerChangeRoutes } from './changes'
 import { chatStarter } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { CLI_COMMANDS, runCli } from './cli'
@@ -48,6 +49,7 @@ import { PortfolioAiOwner } from './owners/portfolio-ai'
 import type { OwnerAdapter } from './owners/types'
 import { VehiclesOwner } from './owners/vehicles'
 import { Places } from './places'
+import { baseDomainFromHost, registerPreviewRoutes } from './previews'
 import { registerProjectSetupRoutes } from './project-setup'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerRoutineRoutes } from './routines'
@@ -302,6 +304,17 @@ function serve(): void {
       activityMs: config.projects.activityMs,
     }),
   )
+  registerPreviewRoutes(api, {
+    store,
+    host: config.hostName,
+    defaultDomain: baseDomainFromHost(config.publicHost),
+    caddyFile: process.env.AICO_PREVIEWS_CADDY_FILE?.trim() || null,
+  })
+  registerChangeRoutes(api, {
+    registry,
+    store,
+    host: config.hostName,
+  })
   const machines = new MachinesService(places, registry, tether)
   notify.hubFleet = () => hubMachines(machines.guests().items, status)
   registerMachineRoutes(api, machines)

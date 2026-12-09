@@ -18,7 +18,7 @@ import { hostNameFrom } from './config'
 import { baseOf, type SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 5
+export const SCHEMA_VERSION = 6
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -74,6 +74,44 @@ const MIGRATIONS: Record<number, string> = {
         PRIMARY KEY (user_email, session_id)
       );
       CREATE INDEX IF NOT EXISTS user_session_seen_seq ON user_session_seen (seq);`,
+  // M4/M5: synced test-server preview registry and async review markers across peer hubs.
+  5: `CREATE TABLE IF NOT EXISTS previews (
+        id          TEXT PRIMARY KEY,
+        project_id  TEXT NOT NULL,
+        slug        TEXT NOT NULL,
+        host        TEXT NOT NULL,
+        port        INTEGER NOT NULL,
+        url         TEXT NOT NULL,
+        branch      TEXT,
+        owner_email TEXT,
+        owner_name  TEXT,
+        title       TEXT,
+        created_at  TEXT NOT NULL,
+        updated_at  TEXT NOT NULL,
+        sync_at     INTEGER NOT NULL DEFAULT 0,
+        origin      TEXT    NOT NULL DEFAULT '',
+        prev        INTEGER,
+        prev_origin TEXT,
+        deleted     INTEGER NOT NULL DEFAULT 0,
+        seq         INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS previews_seq ON previews (seq);
+      CREATE TABLE IF NOT EXISTS change_reviews (
+        change_key       TEXT PRIMARY KEY,
+        project_id       TEXT NOT NULL,
+        status           TEXT NOT NULL,
+        note             TEXT NOT NULL DEFAULT '',
+        updated_by_email TEXT,
+        updated_by_name  TEXT,
+        updated_at       TEXT NOT NULL,
+        sync_at          INTEGER NOT NULL DEFAULT 0,
+        origin           TEXT    NOT NULL DEFAULT '',
+        prev             INTEGER,
+        prev_origin      TEXT,
+        deleted          INTEGER NOT NULL DEFAULT 0,
+        seq              INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS change_reviews_seq ON change_reviews (seq);`,
 }
 
 /**
@@ -159,6 +197,33 @@ export interface ProjectSettings {
 export interface SessionOwner {
   email: string
   name: string
+}
+
+export interface PreviewRow {
+  id: string
+  project_id: string
+  slug: string
+  host: string
+  port: number
+  url: string
+  branch: string | null
+  owner_email: string | null
+  owner_name: string | null
+  title: string | null
+  created_at: string
+  updated_at: string
+}
+
+export type ChangeReviewStatus = 'needs_review' | 'reviewed' | 'none'
+
+export interface ChangeReviewRow {
+  change_key: string
+  project_id: string
+  status: ChangeReviewStatus
+  note: string
+  updated_by_email: string | null
+  updated_by_name: string | null
+  updated_at: string
 }
 
 // SQLite file plumbing shared with notes-db.ts: opening a private file, the `meta`
@@ -692,6 +757,133 @@ export class WebStore {
         { email: String(row.owner_email), name: String(row.owner_name) },
       ]),
     )
+  }
+
+  // -- Test-server previews ----------------------------------------------------
+
+  listPreviews(): PreviewRow[] {
+    return this.db
+      .prepare(
+        `SELECT id, project_id, slug, host, port, url, branch, owner_email, owner_name, title, created_at, updated_at
+         FROM previews WHERE deleted = 0 ORDER BY updated_at DESC, id`,
+      )
+      .all() as unknown as PreviewRow[]
+  }
+
+  getPreview(id: string): PreviewRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, project_id, slug, host, port, url, branch, owner_email, owner_name, title, created_at, updated_at
+         FROM previews WHERE id = ? AND deleted = 0`,
+      )
+      .get(id) as unknown as PreviewRow | undefined
+    return row ?? null
+  }
+
+  upsertPreview(input: {
+    id: string
+    projectId: string
+    slug: string
+    host: string
+    port: number
+    url: string
+    branch?: string | null
+    ownerEmail?: string | null
+    ownerName?: string | null
+    title?: string | null
+  }): PreviewRow {
+    const at = now()
+    this.transaction(() => {
+      const existing = this.db.prepare('SELECT id FROM previews WHERE id = ?').get(input.id)
+      if (existing) {
+        this.edit('previews', 'id', input.id, {
+          project_id: input.projectId,
+          slug: input.slug,
+          host: input.host,
+          port: input.port,
+          url: input.url,
+          branch: input.branch ?? null,
+          owner_email: input.ownerEmail ?? null,
+          owner_name: input.ownerName ?? null,
+          title: input.title ?? null,
+          updated_at: at,
+          deleted: 0,
+        })
+      } else {
+        this.insertRow('previews', {
+          id: input.id,
+          project_id: input.projectId,
+          slug: input.slug,
+          host: input.host,
+          port: input.port,
+          url: input.url,
+          branch: input.branch ?? null,
+          owner_email: input.ownerEmail ?? null,
+          owner_name: input.ownerName ?? null,
+          title: input.title ?? null,
+          created_at: at,
+          updated_at: at,
+        })
+      }
+    })
+    return this.getPreview(input.id) as PreviewRow
+  }
+
+  deletePreview(id: string): boolean {
+    return this.transaction(() => {
+      if (!this.getPreview(id)) return false
+      return this.edit('previews', 'id', id, { deleted: 1, updated_at: now() })
+    })
+  }
+
+  // -- Async change reviews ----------------------------------------------------
+
+  listChangeReviews(): Map<string, ChangeReviewRow> {
+    const rows = this.db
+      .prepare(
+        `SELECT change_key, project_id, status, note, updated_by_email, updated_by_name, updated_at
+         FROM change_reviews WHERE deleted = 0`,
+      )
+      .all() as unknown as ChangeReviewRow[]
+    return new Map(rows.map((row) => [row.change_key, row]))
+  }
+
+  setChangeReview(input: {
+    changeKey: string
+    projectId: string
+    status: ChangeReviewStatus
+    note: string
+    updatedByEmail?: string | null
+    updatedByName?: string | null
+  }): ChangeReviewRow {
+    const at = now()
+    this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT change_key FROM change_reviews WHERE change_key = ?')
+        .get(input.changeKey)
+      if (existing) {
+        this.edit('change_reviews', 'change_key', input.changeKey, {
+          project_id: input.projectId,
+          status: input.status,
+          note: input.note,
+          updated_by_email: input.updatedByEmail ?? null,
+          updated_by_name: input.updatedByName ?? null,
+          updated_at: at,
+          deleted: 0,
+        })
+      } else {
+        this.insertRow('change_reviews', {
+          change_key: input.changeKey,
+          project_id: input.projectId,
+          status: input.status,
+          note: input.note,
+          updated_by_email: input.updatedByEmail ?? null,
+          updated_by_name: input.updatedByName ?? null,
+          updated_at: at,
+        })
+      }
+    })
+    return this.listChangeReviews().get(input.changeKey) as ChangeReviewRow
   }
 
   // -- Project settings --------------------------------------------------------

@@ -17,6 +17,7 @@ vi.mock('@/components/workbench/tab-views', () => ({
     notes: { icon: () => null, Content: () => <p>The notes view</p> },
     files: { icon: () => null, Content: () => <p>The files view</p> },
     designs: { icon: () => null, Content: () => <p>The designs view</p> },
+    changes: { icon: () => null, Content: () => <p>The changes view</p> },
   },
 }))
 

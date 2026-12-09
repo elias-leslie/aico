@@ -1,0 +1,97 @@
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ChangesView } from './ChangesView'
+
+describe('ChangesView', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('lists changes, expands inline diff, and toggles review status', async () => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input, init) => {
+        const url = String(input)
+        if (url.startsWith('/api/changes/diff')) {
+          return new Response(
+            JSON.stringify({
+              project_id: 'seeyousunday',
+              ref: 'wip',
+              truncated: false,
+              bytes: 28,
+              diff: '+Added church map clusters\n',
+            }),
+            { status: 200 },
+          )
+        }
+        if (url === '/api/changes/review' && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              change_key: 'seeyousunday:wip:kasadis-gem:main',
+              project_id: 'seeyousunday',
+              status: 'needs_review',
+              note: '',
+              updated_by_email: 'nate.freeman.npi@gmail.com',
+              updated_by_name: 'Nate Freeman',
+              updated_at: '2026-12-09T15:00:00Z',
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                change_key: 'seeyousunday:wip:kasadis-gem:main',
+                kind: 'wip',
+                project_id: 'seeyousunday',
+                project_name: 'SeeYouSunday',
+                host: 'kasadis-gem',
+                branch: 'main',
+                worktree_path: '/srv/workspaces/projects/seeyousunday',
+                sha: null,
+                subject: '1 uncommitted change in map.tsx',
+                author_name: 'Nate Freeman',
+                author_email: 'nate.freeman.npi@gmail.com',
+                at: new Date().toISOString(),
+                files_changed: 1,
+                insertions: 12,
+                deletions: 2,
+                files: ['web/src/map.tsx'],
+                preview_url: 'https://sys-nate-map.summitflow.dev',
+                review: null,
+              },
+            ],
+            total: 1,
+            filters: {
+              projects: ['seeyousunday'],
+              authors: ['nate.freeman.npi@gmail.com'],
+              hosts: ['kasadis-gem'],
+            },
+          }),
+          { status: 200 },
+        )
+      })
+
+    render(<ChangesView />)
+
+    expect(
+      await screen.findByText('1 uncommitted change in map.tsx'),
+    ).toBeVisible()
+    expect(screen.getByRole('link', { name: /Preview/i })).toHaveAttribute(
+      'href',
+      'https://sys-nate-map.summitflow.dev',
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Diff' }))
+    expect(await screen.findByText(/\+Added church map clusters/)).toBeVisible()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Request review' }))
+    await waitFor(() => {
+      expect(
+        screen.getByRole('button', { name: 'Mark reviewed' }),
+      ).toBeVisible()
+    })
+    expect(fetchMock).toHaveBeenCalled()
+  })
+})
