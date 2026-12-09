@@ -20,7 +20,7 @@ import type { UploadConfig } from './config'
 import { RAW, type Router, sendJson } from './http'
 import { type Lifecycle, tetherCall } from './lifecycle'
 import { HttpError } from './tether'
-import { canAccessProject, type RequestUser } from './users'
+import { canAccessHost, canAccessProject, type RequestUser } from './users'
 
 const ALLOWED_MIME_TYPES = [
   'image/png',
@@ -171,6 +171,7 @@ export interface UploadTargets {
 export function uploadTargets(
   life: Pick<Lifecycle, 'getSession'>,
   tether: TetherClient,
+  localHostName?: string,
 ): UploadTargets {
   return {
     async checkAccess(sessionId, user) {
@@ -182,6 +183,10 @@ export function uploadTargets(
             ? `Access to project ${session.project_id} is not granted`
             : 'Access to ad-hoc sessions requires access to all projects',
         )
+      }
+      if (!canAccessHost(user, session.host, localHostName)) {
+        const target = session.host?.trim() || localHostName?.trim() || 'this host'
+        throw new HttpError(403, `Access to host ${target} is not granted`)
       }
     },
     async hostOf(sessionId) {
@@ -210,6 +215,7 @@ export function registerUploadRoutes(
   router: Router,
   config: UploadConfig,
   targets?: UploadTargets,
+  localHostName?: string,
 ): void {
   const limiter = new RateLimiter()
 
@@ -228,8 +234,14 @@ export function registerUploadRoutes(
         }
         if (sessionId && targets?.checkAccess) {
           await targets.checkAccess(sessionId, ctx.user)
-        } else if (!sessionId && ctx.user.permissions.projects !== 'all') {
-          throw new HttpError(403, 'session_id is required when project access is restricted')
+        } else if (!sessionId) {
+          if (ctx.user.permissions.projects !== 'all') {
+            throw new HttpError(403, 'session_id is required when project access is restricted')
+          }
+          if (!canAccessHost(ctx.user, null, localHostName)) {
+            const target = localHostName?.trim() || 'this host'
+            throw new HttpError(403, `Access to host ${target} is not granted`)
+          }
         }
       }
       if (!limiter.allow(ctx.req.socket.remoteAddress ?? '')) {

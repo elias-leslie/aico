@@ -1,6 +1,15 @@
 'use client'
 
-import { Folder, Plus, Server } from 'lucide-react'
+import {
+  Folder,
+  GitCompare,
+  PanelsTopLeft,
+  Plus,
+  Server,
+  UserRound,
+} from 'lucide-react'
+import Link from 'next/link'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { NeedsYouLauncher } from '../asks/NeedsYou'
 import { useFrame } from './FrameContext'
@@ -26,6 +35,40 @@ const DOT: Record<string, string> = {
   pending: 'var(--mist)',
 }
 
+function SystemRailItem() {
+  const system = useSystemState()
+  const systemLabel = system.chips.length
+    ? `System: ${system.chips.map((chip) => chip.text).join(', ')}`
+    : system.pending
+      ? 'System: checking'
+      : `System: all OK${system.machines ? `, ${system.machines}` : ''}`
+  return (
+    <RailPopover
+      label={systemLabel}
+      panelLabel="System"
+      className="lantern-icon-btn compact relative"
+      extra={{ 'data-testid': 'rail-system', 'data-worst': system.worst }}
+      icon={
+        <>
+          <Server className="h-[18px] w-[18px]" strokeWidth={1.7} />
+          <span
+            aria-hidden="true"
+            className="lantern-mark"
+            style={{
+              position: 'absolute',
+              top: 6,
+              right: 6,
+              background: DOT[system.worst],
+            }}
+          />
+        </>
+      }
+    >
+      <SystemSection popout />
+    </RailPopover>
+  )
+}
+
 /** The rail: one icon for each section of the Panel. Needs you carries its count, System the dot of its
  * worst state, Projects what is running; each pops out beside the rail with the same content the
  * Panel shows, without widening it. New session sits above; the Quota meter and Settings below. The
@@ -42,17 +85,13 @@ export function Rail({
   onNewSession?: () => void
 }) {
   const frame = useFrame()
-  const system = useSystemState()
+  const auth = useAuthSession()
   const { tree } = useProjectTree(slots)
   const sessions = tree.groups.reduce(
     (total, group) => total + group.teams.length,
     0,
   )
-  const systemLabel = system.chips.length
-    ? `System: ${system.chips.map((chip) => chip.text).join(', ')}`
-    : system.pending
-      ? 'System: checking'
-      : `System: all OK${system.machines ? `, ${system.machines}` : ''}`
+  const collabTitle = `${auth.name ?? auth.email ?? 'Collaborator'} · Collaborator`
   return (
     <div
       data-testid="session-sidebar"
@@ -72,34 +111,16 @@ export function Rail({
         </button>
       )}
       <Divider />
-      <NeedsYouLauncher
-        slots={slots}
-        currentId={currentId}
-        onSelect={onSelect}
-      />
-      <RailPopover
-        label={systemLabel}
-        panelLabel="System"
-        className="lantern-icon-btn compact relative"
-        extra={{ 'data-testid': 'rail-system', 'data-worst': system.worst }}
-        icon={
-          <>
-            <Server className="h-[18px] w-[18px]" strokeWidth={1.7} />
-            <span
-              aria-hidden="true"
-              className="lantern-mark"
-              style={{
-                position: 'absolute',
-                top: 6,
-                right: 6,
-                background: DOT[system.worst],
-              }}
-            />
-          </>
-        }
-      >
-        <SystemSection popout />
-      </RailPopover>
+      {!auth.isCollaborator && (
+        <>
+          <NeedsYouLauncher
+            slots={slots}
+            currentId={currentId}
+            onSelect={onSelect}
+          />
+          <SystemRailItem />
+        </>
+      )}
       <RailPopover
         label={
           sessions
@@ -141,10 +162,63 @@ export function Rail({
           />
         </GlancePopover>
       </RailPopover>
+      {auth.isCollaborator && (
+        <>
+          <Link
+            href="/changes"
+            className="lantern-icon-btn compact"
+            aria-label="Changes"
+            title="Changes"
+            data-testid="rail-changes"
+            onClick={(event) => {
+              if (!frame) return
+              event.preventDefault()
+              frame.open('/changes')
+            }}
+          >
+            <GitCompare
+              className="h-[18px] w-[18px]"
+              strokeWidth={1.7}
+              aria-hidden="true"
+            />
+          </Link>
+          <Link
+            href="/workbench"
+            className="lantern-icon-btn compact"
+            aria-label="Workbench"
+            title="Workbench"
+            data-testid="rail-workbench"
+          >
+            <PanelsTopLeft
+              className="h-[18px] w-[18px]"
+              strokeWidth={1.7}
+              aria-hidden="true"
+            />
+          </Link>
+        </>
+      )}
       <span className="flex-1" />
       <Divider />
-      <QuotaMeter icon />
-      <SettingsMenu frame={frame} icon />
+      {auth.isCollaborator ? (
+        <span
+          className="lantern-icon-btn compact"
+          title={collabTitle}
+          aria-label={collabTitle}
+          data-testid="rail-collaborator-badge"
+          style={{ pointerEvents: 'none', color: 'var(--mist)' }}
+        >
+          <UserRound
+            className="h-[18px] w-[18px]"
+            strokeWidth={1.7}
+            aria-hidden="true"
+          />
+        </span>
+      ) : (
+        <>
+          <QuotaMeter icon />
+          <SettingsMenu frame={frame} icon />
+        </>
+      )}
     </div>
   )
 }

@@ -1,5 +1,12 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { Panel } from './Panel'
 
 const state = vi.hoisted(() => ({
@@ -46,6 +53,12 @@ describe('Panel', () => {
     state.phone = false
     state.tier = 'panel'
     state.open.mockClear()
+    resetAuthSessionForTest()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    resetAuthSessionForTest()
   })
 
   it('lists Needs you, System, then Projects, in that order', () => {
@@ -127,5 +140,70 @@ describe('Panel', () => {
       ).getByRole('link', { name: /Grants/ }),
     )
     expect(state.open).toHaveBeenLastCalledWith('/grants')
+  })
+
+  it('hides owner-only chrome for collaborators and keeps Changes, Projects, Workbench, and Sessions', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/session') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              mode: 'cloudflare-access',
+              authenticated: true,
+              email: 'nate.freeman.npi@gmail.com',
+              name: 'Nate Freeman',
+              role: 'collaborator',
+              permissions: {
+                projects: ['seeyousunday'],
+                hosts: ['collab-kasadis-gem'],
+                interactiveTerminals: true,
+                managePreviews: true,
+                linkPeerHub: true,
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }),
+    )
+
+    render(<Panel slots={slots} onSelect={vi.fn()} />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('collaborator-badge')).toBeVisible()
+    })
+
+    // Owner-only sections and footer controls are hidden.
+    expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
+    expect(screen.queryByRole('region', { name: 'System' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Quota/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Notes' })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Capture/ })).toBeNull()
+
+    // Collaborator workspace links, sessions, and quiet badge remain visible.
+    const workspace = screen.getByRole('navigation', { name: 'Workspace' })
+    expect(
+      within(workspace).getByRole('link', { name: 'Changes' }),
+    ).toBeVisible()
+    expect(
+      within(workspace).getByRole('link', { name: 'Projects' }),
+    ).toBeVisible()
+    expect(
+      within(workspace).getByRole('link', { name: 'Workbench' }),
+    ).toBeVisible()
+    expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
+    expect(screen.getByTestId('collaborator-badge')).toHaveTextContent(
+      'Nate Freeman',
+    )
+    expect(screen.getByTestId('collaborator-badge')).toHaveTextContent(
+      'Collaborator',
+    )
+
+    fireEvent.click(within(workspace).getByRole('link', { name: 'Changes' }))
+    expect(state.open).toHaveBeenCalledWith('/changes')
   })
 })

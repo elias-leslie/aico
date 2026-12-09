@@ -15,7 +15,7 @@ import { Shows } from './shows'
 import { TerminalHub, type TerminalLink } from './terminal'
 import { descriptor, FakeTether } from './testing'
 import { QUIET } from './testing-notices'
-import { loadUsersConfig, UserDirectory } from './users'
+import { canAccessHost, loadUsersConfig, resolvePermissions, UserDirectory } from './users'
 
 const TEAM = 'team.cloudflareaccess.com'
 const AUD = 'a'.repeat(64)
@@ -280,6 +280,86 @@ describe('AccessVerifier.verify and UserDirectory', () => {
       user: { email: 'owner@gmail.com', role: 'owner', multiUser: true },
     })
   })
+
+  it('validates permissions.hosts in users.json and evaluates canAccessHost accurately', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-hosts-'))
+    try {
+      const file = join(dir, 'users.json')
+      writeFileSync(
+        file,
+        JSON.stringify({
+          users: [
+            {
+              email: 'owner@gmail.com',
+              name: 'Owner',
+              role: 'owner',
+              permissions: { hosts: ['collab-only'] },
+            },
+            {
+              email: 'legacy@gmail.com',
+              name: 'Legacy',
+              role: 'collaborator',
+              permissions: { projects: ['seeyousunday'] },
+            },
+            {
+              email: 'pinned@gmail.com',
+              name: 'Pinned',
+              role: 'collaborator',
+              permissions: {
+                projects: ['seeyousunday'],
+                hosts: ['Collab-Kasadis-Gem', 'collab-kasadis-gem'],
+              },
+            },
+          ],
+        }),
+      )
+      const loaded = loadUsersConfig(file)
+      expect(loaded?.users[0]?.permissions?.hosts).toBe('all')
+      expect(loaded?.users[1]?.permissions?.hosts).toBe('all')
+      expect(loaded?.users[2]?.permissions?.hosts).toEqual(['collab-kasadis-gem'])
+
+      const badHost = join(dir, 'bad-host.json')
+      writeFileSync(
+        badHost,
+        JSON.stringify({
+          users: [
+            { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
+            {
+              email: 'bad@gmail.com',
+              name: 'Bad',
+              role: 'collaborator',
+              permissions: { hosts: ['not a valid host!'] },
+            },
+          ],
+        }),
+      )
+      expect(() => loadUsersConfig(badHost)).toThrow(/invalid host/)
+
+      const dirUsers = new UserDirectory(loaded)
+      const ownerRes = dirUsers.resolve({ viaCloudflare: true, email: 'owner@gmail.com' })
+      const legacyRes = dirUsers.resolve({ viaCloudflare: true, email: 'legacy@gmail.com' })
+      const pinnedRes = dirUsers.resolve({ viaCloudflare: true, email: 'pinned@gmail.com' })
+      expect(ownerRes.ok && ownerRes.user.permissions.hosts).toBe('all')
+      expect(legacyRes.ok && legacyRes.user.permissions.hosts).toBe('all')
+      expect(pinnedRes.ok && pinnedRes.user.permissions.hosts).toEqual(['collab-kasadis-gem'])
+
+      if (!ownerRes.ok || !legacyRes.ok || !pinnedRes.ok) throw new Error('expected ok')
+      expect(canAccessHost(undefined, 'davion-sidarli', 'davion-sidarli')).toBe(true)
+      expect(canAccessHost(ownerRes.user, 'davion-sidarli', 'davion-sidarli')).toBe(true)
+      expect(canAccessHost(legacyRes.user, null, 'davion-sidarli')).toBe(true)
+      expect(canAccessHost(pinnedRes.user, null, 'davion-sidarli')).toBe(false)
+      expect(canAccessHost(pinnedRes.user, 'davion-sidarli', 'davion-sidarli')).toBe(false)
+      expect(canAccessHost(pinnedRes.user, 'aico', 'davion-sidarli')).toBe(false)
+      expect(canAccessHost(pinnedRes.user, 'collab-kasadis-gem', 'davion-sidarli')).toBe(true)
+      expect(canAccessHost(pinnedRes.user, null, 'collab-kasadis-gem')).toBe(true)
+      expect(canAccessHost(pinnedRes.user, null, undefined)).toBe(false)
+
+      expect(resolvePermissions('owner', { hosts: ['collab-only'] }).hosts).toBe('all')
+      expect(resolvePermissions('collaborator', undefined).hosts).toBe('all')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mode', () => {
@@ -397,6 +477,7 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       role: 'collaborator',
       permissions: {
         projects: 'all',
+        hosts: 'all',
         interactiveTerminals: true,
         managePreviews: true,
         linkPeerHub: true,
@@ -484,5 +565,344 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       })
     })
     expect(status).toBe(403)
+  })
+})
+
+describe('Host execution pinning (allowedHosts) across panes, sessions, files, uploads, and WebSockets', () => {
+  let dir: string
+  let server: Server
+  let port: number
+  let store: WebStore
+  let tether: FakeTether
+  let linkState: ReturnType<typeof fakeLink>
+  let localPaneId: string
+  let collabPaneId: string
+
+  beforeEach(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'aico-host-pin-'))
+    store = new WebStore(':memory:', { hostName: 'davion-sidarli' })
+    tether = new FakeTether()
+    tether.hostRows = [
+      { name: 'collab-kasadis-gem', state: 'connected', ssh: 'collab-kasadis-gem', sessions: 1 },
+      { name: 'collab-nate-mbp', state: 'connected', ssh: 'collab-nate-mbp', sessions: 0 },
+      { name: 'aico', state: 'connected', ssh: 'aico', sessions: 1 },
+    ]
+    tether.hostAnswers.set('GET /v1/sessions/bbbb2222/files/tree', {
+      status: 200,
+      body: { host: 'collab-kasadis-gem', path: '', entries: [] },
+    })
+
+    // Local personal workstation session on davion-sidarli (host: null).
+    tether.sessions.set(
+      'aaaa1111',
+      descriptor({
+        id: 'aaaa1111',
+        projectId: 'seeyousunday',
+        projectRoot: dir,
+        label: 'local-sys',
+        tool: 'shell',
+        host: null,
+      }),
+    )
+    // Allowed collab host session on collab-kasadis-gem.
+    tether.sessions.set(
+      'bbbb2222',
+      descriptor({
+        id: 'bbbb2222',
+        projectId: 'seeyousunday',
+        projectRoot: '/home/kasadis/workspaces/seeyousunday',
+        label: 'collab-sys',
+        tool: 'shell',
+        host: 'collab-kasadis-gem',
+      }),
+    )
+    // Ungranted remote host session on aico CT 190.
+    tether.sessions.set(
+      'cccc3333',
+      descriptor({
+        id: 'cccc3333',
+        projectId: 'seeyousunday',
+        projectRoot: '/srv/seeyousunday',
+        label: 'ct190-sys',
+        tool: 'shell',
+        host: 'aico',
+      }),
+    )
+
+    const pLocal = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'Local SYS',
+      activeMode: 'shell',
+    })
+    store.link('aaaa1111', pLocal.id, 'shell')
+    localPaneId = pLocal.id
+
+    const pCollab = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'Collab SYS',
+      activeMode: 'shell',
+    })
+    store.link('bbbb2222', pCollab.id, 'shell')
+    collabPaneId = pCollab.id
+
+    const pAico = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'Aico CT190',
+      activeMode: 'shell',
+    })
+    store.link('cccc3333', pAico.id, 'shell')
+
+    linkState = fakeLink()
+    const asks = new Asks({ tether: tether.client, publicHost: null, notices: QUIET })
+    const shows = new Shows({ tether: tether.client })
+    const api = buildApi({
+      tether: tether.client,
+      store,
+      asks,
+      shows,
+      localHostName: 'davion-sidarli',
+      uploads: { dir, remoteDir: '~/uploads', maxBytes: 4096, maxAgeMs: 60_000 },
+    })
+
+    const terminals = new TerminalHub({
+      tether: tether.client,
+      historyLines: 200,
+      touched: () => {},
+      sessionOwner: (id) => store.sessionOwner(id),
+      localHostName: 'davion-sidarli',
+      openLink: () => linkState.link,
+    })
+
+    const users = new UserDirectory({
+      users: [
+        { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
+        {
+          email: 'nate@gmail.com',
+          name: 'Nate',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-kasadis-gem'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        },
+        {
+          email: 'multi@gmail.com',
+          name: 'Multi',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-kasadis-gem', 'collab-nate-mbp'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        },
+      ],
+    })
+
+    server = createWebServer(
+      {
+        allowedHostnames: ['127.0.0.1', 'collab.example'],
+        allowedOrigins: ['https://collab.example'],
+        phoneHosts: ['phone.example'],
+        access: accessConfig,
+      },
+      api,
+      terminals,
+      undefined,
+      makeVerifier(),
+      users,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = (server.address() as AddressInfo).port
+  })
+
+  afterEach(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('blocks collaborator on davion-sidarli and aico while allowing collab-kasadis-gem across HTTP, files, uploads, and WS', async () => {
+    const nateJwt = jwt({ email: 'nate@gmail.com' })
+    const multiJwt = jwt({ email: 'multi@gmail.com' })
+    const ownerJwt = jwt({ email: 'owner@gmail.com' })
+
+    // 1. Lists hide davion-sidarli and aico sessions/panes from Nate, while owner sees all 3.
+    const nateSessions = await httpRequest(port, 'GET', '/api/sessions', edgeHeaders(nateJwt))
+    expect(nateSessions.status).toBe(200)
+    expect((nateSessions.json.items as { id: string }[]).map((s) => s.id)).toEqual(['bbbb2222'])
+
+    const natePanes = await httpRequest(port, 'GET', '/api/panes', edgeHeaders(nateJwt))
+    expect(natePanes.status).toBe(200)
+    expect((natePanes.json.items as { id: string }[]).map((p) => p.id)).toEqual([collabPaneId])
+
+    const ownerSessions = await httpRequest(port, 'GET', '/api/sessions', edgeHeaders(ownerJwt))
+    expect(ownerSessions.status).toBe(200)
+    expect((ownerSessions.json.items as { id: string }[]).map((s) => s.id).sort()).toEqual([
+      'aaaa1111',
+      'bbbb2222',
+      'cccc3333',
+    ])
+
+    // 2. Direct session & pane routes on davion-sidarli and aico return 403; collab-kasadis-gem works.
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/aaaa1111', edgeHeaders(nateJwt))).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/cccc3333', edgeHeaders(nateJwt))).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/bbbb2222', edgeHeaders(nateJwt))).status,
+    ).toBe(200)
+    expect(
+      (
+        await httpRequest(port, 'PATCH', '/api/sessions/aaaa1111', edgeHeaders(nateJwt), {
+          name: 'nope',
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'DELETE', '/api/sessions/aaaa1111', edgeHeaders(nateJwt))).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'POST', '/api/sessions/aaaa1111/reset', edgeHeaders(nateJwt)))
+        .status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'POST', '/api/sessions/aaaa1111/start-agent', edgeHeaders(nateJwt)))
+        .status,
+    ).toBe(403)
+
+    expect(
+      (await httpRequest(port, 'GET', `/api/panes/${localPaneId}`, edgeHeaders(nateJwt))).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'GET', `/api/panes/${collabPaneId}`, edgeHeaders(nateJwt))).status,
+    ).toBe(200)
+    expect(
+      (
+        await httpRequest(port, 'PATCH', `/api/panes/${localPaneId}`, edgeHeaders(nateJwt), {
+          pane_name: 'hijack',
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'DELETE', `/api/panes/${localPaneId}`, edgeHeaders(nateJwt))).status,
+    ).toBe(403)
+    expect(
+      (
+        await httpRequest(
+          port,
+          'PUT',
+          `/api/panes/${localPaneId}/agent-tool`,
+          edgeHeaders(nateJwt),
+          { agent_tool_slug: 'claude' },
+        )
+      ).status,
+    ).toBe(403)
+
+    // 3. Pane files & session files on davion-sidarli return 403; collab-kasadis-gem works.
+    expect(
+      (await httpRequest(port, 'GET', `/api/panes/${localPaneId}/files/tree`, edgeHeaders(nateJwt)))
+        .status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/aaaa1111/files/tree', edgeHeaders(nateJwt)))
+        .status,
+    ).toBe(403)
+    expect(
+      (
+        await httpRequest(
+          port,
+          'GET',
+          `/api/panes/${collabPaneId}/files/tree`,
+          edgeHeaders(nateJwt),
+        )
+      ).status,
+    ).toBe(200)
+
+    // 4. Uploads targeting davion-sidarli session return 403.
+    expect(
+      (await httpRequest(port, 'POST', '/api/files?session_id=aaaa1111', edgeHeaders(nateJwt)))
+        .status,
+    ).toBe(403)
+
+    // 5. POST /api/panes refuses davion-sidarli / aico, auto-defaults single allowed host, requires explicit host when >1 allowed.
+    const spawnLocal = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(nateJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Attempt Local',
+      agent_tool_slug: 'shell',
+      host: 'davion-sidarli',
+    })
+    expect(spawnLocal.status).toBe(403)
+
+    const spawnAico = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(nateJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Attempt CT190',
+      agent_tool_slug: 'shell',
+      host: 'aico',
+    })
+    expect(spawnAico.status).toBe(403)
+
+    // Omitting host with a single allowed host defaults to collab-kasadis-gem (never davion-sidarli).
+    const spawnDefault = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(nateJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Pinned Spawn',
+      agent_tool_slug: 'shell',
+    })
+    expect(spawnDefault.status).toBe(200)
+    expect((spawnDefault.json.sessions as { host: string }[])[0]?.host).toBe('collab-kasadis-gem')
+
+    // Multi-host collaborator omitting host gets 403; explicit allowed host succeeds.
+    const multiNoHost = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(multiJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Ambiguous',
+      agent_tool_slug: 'shell',
+    })
+    expect(multiNoHost.status).toBe(403)
+
+    const multiExplicit = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(multiJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Explicit Nate',
+      agent_tool_slug: 'shell',
+      host: 'collab-nate-mbp',
+    })
+    expect(multiExplicit.status).toBe(200)
+    expect((multiExplicit.json.sessions as { host: string }[])[0]?.host).toBe('collab-nate-mbp')
+
+    // 6. WebSocket to davion-sidarli closes with 4003; WebSocket to collab-kasadis-gem connects cleanly.
+    const deniedWs = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/aaaa1111`, {
+        headers: { ...edgeHeaders(nateJwt), origin: 'https://collab.example' },
+      })
+      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }))
+      ws.once('error', reject)
+    })
+    expect(deniedWs.code).toBe(4003)
+    expect(deniedWs.reason).toContain('Access to this host is not granted')
+
+    const allowedFrames: Buffer[] = []
+    const allowedWs = new WebSocket(`ws://127.0.0.1:${port}/ws/bbbb2222`, {
+      headers: { ...edgeHeaders(nateJwt), origin: 'https://collab.example' },
+    })
+    allowedWs.on('message', (data) => {
+      allowedFrames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+    })
+    await new Promise<void>((resolve, reject) => {
+      allowedWs.once('open', resolve)
+      allowedWs.once('error', reject)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    expect(parseControlFrames(allowedFrames).some((f) => f.transport === 'control')).toBe(true)
+    allowedWs.close()
   })
 })

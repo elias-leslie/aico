@@ -31,6 +31,7 @@ import {
   tierKey,
   toggledTier,
 } from '@/lib/frame/tiers'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useLocalStorageState } from '@/lib/hooks/use-local-storage-state'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { settingsPlaceAt } from './settings-places'
@@ -45,6 +46,7 @@ const DOCKED_QUERY =
 const ROOMY_QUERY = '(min-width: 1024px)'
 /** Where Full opens when no page is chosen yet. */
 const DEFAULT_FULL_PAGE = '/status'
+const COLLAB_DEFAULT_FULL_PAGE = '/changes'
 
 /** Asks for more room while something is shown; returns how to hand it back. */
 export type Widen = () => () => void
@@ -112,6 +114,7 @@ export function FrameProvider({
 }) {
   const router = useRouter()
   const pathname = usePathname() ?? '/'
+  const { isCollaborator } = useAuthSession()
   // Settings is a dialog over the session (AppFrame), not a page on the left side.
   const onPage = pathname !== '/' && !settingsPlaceAt(pathname)
   const docked = useMediaQuery(DOCKED_QUERY)
@@ -163,7 +166,10 @@ export function FrameProvider({
     (next: Tier) => {
       if (next === 'full') {
         setFull(true)
-        if (!onPage) router.push(DEFAULT_FULL_PAGE)
+        if (!onPage)
+          router.push(
+            isCollaborator ? COLLAB_DEFAULT_FULL_PAGE : DEFAULT_FULL_PAGE,
+          )
         return
       }
       setFull(false)
@@ -171,12 +177,13 @@ export function FrameProvider({
       // Only Full has room for a page; the narrower ones go home.
       if (onPage) router.push(homeHref())
     },
-    [onPage, router, setStored],
+    [isCollaborator, onPage, router, setStored],
   )
   const toggle = useCallback(() => setTier(toggledTier(tier)), [setTier, tier])
   const open = useCallback(
     (href: string) => {
       if (settingsPlaceAt(href.split('?')[0] ?? href)) {
+        if (isCollaborator) return
         router.push(href)
         return
       }
@@ -184,7 +191,7 @@ export function FrameProvider({
       setSheetOpen(true)
       if (href !== pathname + (window.location.search || '')) router.push(href)
     },
-    [pathname, router],
+    [isCollaborator, pathname, router],
   )
   // Items that need room ask for it while they are expanded; the panel is wider while any does.
   const [wanting, setWanting] = useState(0)

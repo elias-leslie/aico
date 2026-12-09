@@ -169,7 +169,7 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
         sub={
           invite.status === 'revoked'
             ? `Invite revoked on ${hub.name} (${invite.email})`
-            : `You have access to ${hub.name} (${invite.email})`
+            : `${hub.url} is your single workspace for sessions, projects, and changes (${invite.email})`
         }
       >
         {invite.status !== 'revoked' && (
@@ -204,6 +204,12 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
       {invite.status !== 'revoked' && (
         <Group title="Your browser access is active now">
           <Row
+            name="Shared hub"
+            meta={`${hub.url} — use this single workspace in any browser for projects, sessions, and changes`}
+            chip="ok"
+            chipText="active"
+          />
+          <Row
             name="Projects"
             meta={
               invite.permissions.projects === 'all'
@@ -237,9 +243,14 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
         !invite.expired && (
           <section className={kit.group} aria-label="Connect your own machine">
             <h3 className="lantern-sec">
-              Connect your own machine (optional — work offline & host your own
-              previews)
+              Connect your own machine (optional — local offline capability &
+              local previews)
             </h3>
+            <Quiet>
+              Everything works right here at {hub.url} in one place. Connecting
+              your own machine adds local offline capability and local previews
+              alongside this hub.
+            </Quiet>
 
             {invite.status === 'paired' ? (
               <Notice>

@@ -2,6 +2,7 @@
 
 import { usePathname, useSearchParams } from 'next/navigation'
 import { type ReactNode, Suspense } from 'react'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { SettingsDialog } from '../settings/SettingsDialog'
 import { TerminalSkeleton } from '../TerminalSkeleton'
 import { TerminalTabs } from '../TerminalTabs'
@@ -44,6 +45,7 @@ function Sessions() {
  * inside the left side; the session stays mounted while they change. */
 export function AppFrame({ children }: { children: ReactNode }) {
   const pathname = usePathname() ?? '/'
+  const { isCollaborator } = useAuthSession()
   if (isStandalone(pathname)) return children
   const settings = settingsPlaceAt(pathname)
   return (
@@ -59,7 +61,9 @@ export function AppFrame({ children }: { children: ReactNode }) {
         </div>
       </div>
       {/* Settings opens over the session, which stays mounted underneath. */}
-      {settings && <SettingsDialog place={settings}>{children}</SettingsDialog>}
+      {!isCollaborator && settings && (
+        <SettingsDialog place={settings}>{children}</SettingsDialog>
+      )}
     </FrameProvider>
   )
 }

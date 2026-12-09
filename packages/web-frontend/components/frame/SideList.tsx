@@ -8,12 +8,15 @@ import {
   Database,
   Folder,
   Gauge,
+  GitCompare,
+  PanelsTopLeft,
   Server,
   StickyNote,
 } from 'lucide-react'
 import Link from 'next/link'
 import type { ComponentType } from 'react'
 import { shownProject } from '@/lib/frame/shown-project'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { useStatus } from '@/lib/hooks/use-status'
 import { plural } from '@/lib/status'
@@ -87,9 +90,62 @@ const PLACES: readonly (readonly Place[])[] = [
   ],
 ]
 
-/** Full's side list: every place to dig, the chosen one marked. Notes opens
- * in its own window. */
-export function SideList({
+const COLLABORATOR_PLACES: readonly Place[] = [
+  {
+    label: 'Changes',
+    href: '/changes',
+    icon: GitCompare,
+    match: (path) => path === '/changes',
+  },
+  {
+    label: 'Projects',
+    href: '/projects',
+    icon: Folder,
+    match: (path) => path === '/projects',
+  },
+  {
+    label: 'Workbench',
+    href: '/workbench',
+    icon: PanelsTopLeft,
+    match: (path) => path === '/workbench',
+  },
+]
+
+function CollaboratorSideList({
+  pathname,
+  query,
+}: {
+  pathname: string
+  query: URLSearchParams
+}) {
+  return (
+    <nav
+      className={styles.sideList}
+      aria-label="Workspace"
+      data-testid="frame-side-list"
+    >
+      <div className={styles.sideGroup}>
+        {COLLABORATOR_PLACES.map((place) => {
+          const Icon = place.icon
+          const current = place.match(pathname, query)
+          return (
+            <Link
+              key={place.label}
+              href={place.href}
+              className={clsx(styles.sideItem)}
+              aria-current={current ? 'page' : undefined}
+            >
+              <Icon className="h-4 w-4" strokeWidth={1.7} />
+              {place.label}
+            </Link>
+          )
+        })}
+      </div>
+    </nav>
+  )
+}
+
+function OwnerSideList({
   pathname,
   query,
 }: {
@@ -163,4 +219,20 @@ export function SideList({
       ))}
     </nav>
   )
+}
+
+/** Full's side list: every place to dig, the chosen one marked. Notes opens
+ * in its own window. Collaborators see only Changes, Projects, and Workbench. */
+export function SideList({
+  pathname,
+  query,
+}: {
+  pathname: string
+  query: URLSearchParams
+}) {
+  const { isCollaborator } = useAuthSession()
+  if (isCollaborator) {
+    return <CollaboratorSideList pathname={pathname} query={query} />
+  }
+  return <OwnerSideList pathname={pathname} query={query} />
 }

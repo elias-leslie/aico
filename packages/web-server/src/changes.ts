@@ -15,17 +15,22 @@ import type { ChangeReviewRow, ChangeReviewStatus, PreviewRow, WebStore } from '
 import { objectBody, optionalString, type Router, requiredString } from './http'
 import { stripTrailers } from './projects'
 import { HttpError } from './tether'
-import { canAccessProject } from './users'
+import { canAccessProject, type RequestUser } from './users'
 
 const execFileAsync = promisify(execFile)
 
-export type GitRunner = (root: string, args: string[]) => Promise<string>
+export type GitRunner = (
+  root: string,
+  args: string[],
+  options?: { timeoutMs?: number },
+) => Promise<string>
 
-const defaultGit: GitRunner = async (root, args) =>
+const defaultGit: GitRunner = async (root, args, options) =>
   (
     await execFileAsync('git', ['-C', root, ...args], {
-      timeout: 10_000,
+      timeout: options?.timeoutMs ?? 10_000,
       maxBuffer: 8 << 20,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
     })
   ).stdout
 
@@ -35,6 +40,13 @@ const PROJECT_ID = /^[a-z0-9][a-z0-9._-]{0,79}$/
 const MAX_DIFF_BYTES = 128 * 1024
 const DEFAULT_LIMIT = 60
 const MAX_LIMIT = 200
+const PEER_TIMEOUT_MS = 3_000
+const FETCH_TIMEOUT_MS = 15_000
+
+export interface ChangesPeer {
+  host: string
+  url: string
+}
 
 interface ChangeItem {
   change_key: string
@@ -61,8 +73,179 @@ export interface ChangesDeps {
   registry: Pick<Registry, 'list' | 'get'>
   store: WebStore
   host: string
+  peers?: readonly ChangesPeer[]
+  peersEnv?: string
+  fetchFn?: typeof fetch
   git?: GitRunner
   now?: () => number
+}
+
+function normalizePeerEntry(hostRaw: unknown, urlRaw: unknown): ChangesPeer | null {
+  if (typeof hostRaw !== 'string' || typeof urlRaw !== 'string') return null
+  const host = hostRaw.trim()
+  const url = urlRaw.trim().replace(/\/+$/, '')
+  if (!host || !url) return null
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  } catch {
+    return null
+  }
+  return { host, url }
+}
+
+/**
+ * Parse `AICO_CHANGES_PEERS` from either a JSON array
+ * (`[{"host":"collab-kasadis-gem","url":"http://10.20.0.111:3002"}]`)
+ * or comma-separated `host=url` pairs.
+ */
+export function parseChangesPeers(raw: string | undefined): ChangesPeer[] {
+  const trimmed = raw?.trim()
+  if (!trimmed) return []
+  const out: ChangesPeer[] = []
+  const seen = new Set<string>()
+  const push = (entry: ChangesPeer | null) => {
+    if (!entry) return
+    const key = entry.host.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(entry)
+  }
+
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>
+            push(normalizePeerEntry(rec.host, rec.url))
+          }
+        }
+      }
+    } catch {
+      return []
+    }
+    return out
+  }
+
+  for (const part of trimmed.split(',')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    push(normalizePeerEntry(part.slice(0, eq), part.slice(eq + 1)))
+  }
+  return out
+}
+
+function normalizePeers(peers: readonly ChangesPeer[], localHost: string): ChangesPeer[] {
+  const localLower = localHost.trim().toLowerCase()
+  const seen = new Set<string>()
+  const out: ChangesPeer[] = []
+  for (const raw of peers) {
+    const entry = normalizePeerEntry(raw.host, raw.url)
+    if (!entry) continue
+    const key = entry.host.toLowerCase()
+    if (key === localLower || seen.has(key)) continue
+    seen.add(key)
+    out.push(entry)
+  }
+  return out
+}
+
+function canAccessHost(user: RequestUser | undefined, host: string | null | undefined): boolean {
+  if (user?.role !== 'collaborator' || !user.permissions) return true
+  const hosts = (user.permissions as { hosts?: 'all' | string[] }).hosts
+  if (!hosts || hosts === 'all' || !Array.isArray(hosts)) return true
+  if (!host) return false
+  const needle = host.trim().toLowerCase()
+  if (!needle) return false
+  return hosts.some((h) => h.trim().toLowerCase() === needle)
+}
+
+function freshestReview(
+  a: ChangeReviewRow | null,
+  b: ChangeReviewRow | null,
+): ChangeReviewRow | null {
+  if (!a) return b
+  if (!b) return a
+  const ta = Date.parse(a.updated_at || '') || 0
+  const tb = Date.parse(b.updated_at || '') || 0
+  return tb > ta ? b : a
+}
+
+function mergeDuplicateChange(existing: ChangeItem, incoming: ChangeItem): ChangeItem {
+  const existingIsWip = existing.kind === 'wip'
+  const incomingIsWip = incoming.kind === 'wip'
+  const [primary, secondary] =
+    incomingIsWip && !existingIsWip
+      ? [incoming, existing]
+      : !incomingIsWip && existingIsWip
+        ? [existing, incoming]
+        : Date.parse(incoming.at) > Date.parse(existing.at)
+          ? [incoming, existing]
+          : [existing, incoming]
+  return {
+    ...primary,
+    branch: primary.branch ?? secondary.branch,
+    files: primary.files.length > 0 ? primary.files : secondary.files,
+    preview_url: primary.preview_url ?? secondary.preview_url,
+    review: freshestReview(primary.review, secondary.review),
+  }
+}
+
+interface PeerChangesPayload {
+  items?: unknown
+  filters?: {
+    projects?: unknown
+    hosts?: unknown
+  }
+}
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetchFn(url, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+function isChangeItem(raw: unknown): raw is ChangeItem {
+  if (!raw || typeof raw !== 'object') return false
+  const item = raw as Record<string, unknown>
+  return (
+    typeof item.change_key === 'string' &&
+    (item.kind === 'wip' || item.kind === 'commit') &&
+    typeof item.project_id === 'string' &&
+    typeof item.project_name === 'string' &&
+    typeof item.subject === 'string' &&
+    typeof item.at === 'string'
+  )
+}
+
+function formatGitError(error: unknown): string {
+  const err = error as { stderr?: string | Buffer; message?: string }
+  const stderr =
+    typeof err?.stderr === 'string'
+      ? err.stderr.trim()
+      : Buffer.isBuffer(err?.stderr)
+        ? err.stderr.toString('utf8').trim()
+        : ''
+  const raw = stderr || err?.message || 'git fetch failed'
+  const firstLine =
+    raw
+      .split('\n')
+      .map((l) => l.trim())
+      .find(Boolean) ?? raw
+  return firstLine.slice(0, 240)
 }
 
 interface WorktreeInfo {
@@ -297,6 +480,11 @@ async function collectProjectCommits(
 export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
   const git = deps.git ?? defaultGit
   const now = deps.now ?? Date.now
+  const fetchFn = deps.fetchFn ?? globalThis.fetch
+  const peers = normalizePeers(
+    deps.peers ?? parseChangesPeers(deps.peersEnv ?? process.env.AICO_CHANGES_PEERS),
+    deps.host,
+  )
 
   router.on(
     'GET',
@@ -307,6 +495,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const hostFilter = ctx.query.get('host')?.trim().toLowerCase() || null
       const stateFilter = ctx.query.get('state')?.trim().toLowerCase() || 'all'
       const windowParam = ctx.query.get('window')?.trim().toLowerCase() || '7d'
+      const localOnly = ctx.query.get('localOnly') === '1' || ctx.query.get('localOnly') === 'true'
       const rawLimit = Number(ctx.query.get('limit') ?? DEFAULT_LIMIT)
       const limit = Number.isFinite(rawLimit)
         ? Math.max(1, Math.min(MAX_LIMIT, Math.trunc(rawLimit)))
@@ -318,26 +507,119 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const previews = deps.store.listPreviews()
       const reviews = deps.store.listChangeReviews()
 
-      const projects = deps.registry
-        .list()
-        .filter((p) => p.retired_at === null && p.root_path && canAccessProject(ctx.user, p.id))
-      const collected: ChangeItem[] = []
+      const allowedLocal = canAccessHost(ctx.user, deps.host)
+      const projects = allowedLocal
+        ? deps.registry
+            .list()
+            .filter((p) => p.retired_at === null && p.root_path && canAccessProject(ctx.user, p.id))
+        : []
       const perProjectLimit = projectFilter ? limit : Math.min(25, limit)
 
-      for (const project of projects) {
-        if (projectFilter && project.id.toLowerCase() !== projectFilter) continue
-        if (!project.root_path || !existsSync(project.root_path)) continue
-        const target = { id: project.id, name: project.name, root_path: project.root_path }
-        const [wip, commits] = await Promise.all([
-          collectProjectWip(git, target, deps.host, nowIso, previews, reviews),
-          collectProjectCommits(git, target, deps.host, perProjectLimit, previews, reviews),
-        ])
-        collected.push(...wip, ...commits)
+      const collectLocal = async (): Promise<ChangeItem[]> => {
+        const localItems: ChangeItem[] = []
+        for (const project of projects) {
+          if (projectFilter && project.id.toLowerCase() !== projectFilter) continue
+          if (!project.root_path || !existsSync(project.root_path)) continue
+          const target = { id: project.id, name: project.name, root_path: project.root_path }
+          const [wip, commits] = await Promise.all([
+            collectProjectWip(git, target, deps.host, nowIso, previews, reviews),
+            collectProjectCommits(git, target, deps.host, perProjectLimit, previews, reviews),
+          ])
+          localItems.push(...wip, ...commits)
+        }
+        return localItems
       }
 
-      const filtered = collected
+      const allowedPeers = localOnly
+        ? []
+        : peers.filter((peer) => canAccessHost(ctx.user, peer.host))
+      const offlinePeers: string[] = []
+      const peerFilterProjects: string[] = []
+      const peerFilterHosts: string[] = []
+
+      const collectPeer = async (peer: ChangesPeer): Promise<ChangeItem[]> => {
+        const params = new URLSearchParams({ localOnly: '1' })
+        if (projectFilter) params.set('project', projectFilter)
+        if (windowParam) params.set('window', windowParam)
+        params.set('limit', String(limit))
+        const url = `${peer.url}/api/changes?${params}`
+        try {
+          const res = await fetchWithTimeout(fetchFn, url, PEER_TIMEOUT_MS)
+          if (!res.ok) {
+            offlinePeers.push(peer.host)
+            return []
+          }
+          const payload = (await res.json()) as PeerChangesPayload
+          if (!payload || !Array.isArray(payload.items)) {
+            offlinePeers.push(peer.host)
+            return []
+          }
+          if (Array.isArray(payload.filters?.projects)) {
+            for (const p of payload.filters.projects) {
+              if (typeof p === 'string' && canAccessProject(ctx.user, p)) {
+                peerFilterProjects.push(p)
+              }
+            }
+          }
+          if (Array.isArray(payload.filters?.hosts)) {
+            for (const h of payload.filters.hosts) {
+              if (typeof h === 'string' && canAccessHost(ctx.user, h)) {
+                peerFilterHosts.push(h)
+              }
+            }
+          }
+          const normalized: ChangeItem[] = []
+          for (const raw of payload.items) {
+            if (!isChangeItem(raw)) continue
+            const itemHost = raw.host?.trim() || peer.host
+            if (!canAccessProject(ctx.user, raw.project_id)) continue
+            if (!canAccessHost(ctx.user, itemHost)) continue
+            let changeKey = raw.change_key
+            if (
+              raw.kind === 'wip' &&
+              !changeKey.toLowerCase().includes(`:${itemHost.toLowerCase()}:`)
+            ) {
+              const keyBranch = (raw.branch ?? 'detached')
+                .toLowerCase()
+                .replace(/[^a-z0-9._/-]/g, '-')
+              changeKey = `${raw.project_id}:wip:${itemHost}:${keyBranch}`
+            }
+            normalized.push({
+              ...raw,
+              change_key: changeKey,
+              host: itemHost,
+              files: Array.isArray(raw.files) ? raw.files : [],
+              preview_url: raw.preview_url ?? previewFor(previews, raw.project_id, raw.branch),
+              review: freshestReview(raw.review ?? null, reviews.get(changeKey) ?? null),
+            })
+          }
+          return normalized
+        } catch {
+          // Off is just off: an unreachable peer never fails the feed.
+          offlinePeers.push(peer.host)
+          return []
+        }
+      }
+
+      const [localItems, ...peerItemGroups] = await Promise.all([
+        collectLocal(),
+        ...allowedPeers.map((peer) => collectPeer(peer)),
+      ])
+
+      const allCollected: ChangeItem[] = [...localItems, ...peerItemGroups.flat()]
+
+      const hostScoped = hostFilter
+        ? allCollected.filter((item) => item.host.toLowerCase() === hostFilter)
+        : allCollected
+
+      const dedupedByKey = new Map<string, ChangeItem>()
+      for (const item of hostScoped) {
+        const existing = dedupedByKey.get(item.change_key)
+        dedupedByKey.set(item.change_key, existing ? mergeDuplicateChange(existing, item) : item)
+      }
+
+      const filtered = [...dedupedByKey.values()]
         .filter((item) => {
-          if (hostFilter && item.host.toLowerCase() !== hostFilter) return false
           if (authorFilter) {
             const hay = `${item.author_name} ${item.author_email ?? ''}`.toLowerCase()
             if (!hay.includes(authorFilter)) return false
@@ -359,11 +641,19 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         })
         .slice(0, limit)
 
-      const filterProjects = [...new Set(projects.map((p) => p.id))].sort()
-      const filterAuthors = [
-        ...new Set(collected.map((i) => i.author_email || i.author_name).filter(Boolean)),
+      const filterProjects = [
+        ...new Set([
+          ...projects.map((p) => p.id),
+          ...peerFilterProjects,
+          ...allCollected.map((i) => i.project_id),
+        ]),
       ].sort()
-      const filterHosts = [...new Set(collected.map((i) => i.host))].sort()
+      const filterAuthors = [
+        ...new Set(allCollected.map((i) => i.author_email || i.author_name).filter(Boolean)),
+      ].sort()
+      const filterHosts = [
+        ...new Set([...allCollected.map((i) => i.host), ...peerFilterHosts]),
+      ].sort()
 
       return {
         items: filtered,
@@ -373,6 +663,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
           authors: filterAuthors,
           hosts: filterHosts,
         },
+        ...(offlinePeers.length > 0 ? { offlinePeers: [...new Set(offlinePeers)].sort() } : {}),
       }
     },
     { collaborator: true },
@@ -385,12 +676,49 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const projectId = ctx.query.get('project')?.trim() ?? ''
       const ref = ctx.query.get('ref')?.trim() ?? ''
       const requestedWorktree = ctx.query.get('worktree')?.trim() || null
+      const requestedHost = ctx.query.get('host')?.trim() || null
       if (!PROJECT_ID.test(projectId)) throw new HttpError(422, 'Invalid project id')
       if (!canAccessProject(ctx.user, projectId)) {
         throw new HttpError(403, `Access to project ${projectId} is not granted`)
       }
       if (ref !== 'wip' && !SHA.test(ref))
         throw new HttpError(422, 'ref must be "wip" or a commit SHA')
+
+      const targetHost = requestedHost || deps.host
+      if (!canAccessHost(ctx.user, targetHost)) {
+        throw new HttpError(403, `Access to host ${targetHost} is not granted`)
+      }
+
+      if (requestedHost && requestedHost.toLowerCase() !== deps.host.toLowerCase()) {
+        const peer = peers.find((p) => p.host.toLowerCase() === requestedHost.toLowerCase())
+        if (!peer) {
+          throw new HttpError(404, `Unknown host ${requestedHost}`)
+        }
+        const params = new URLSearchParams({ project: projectId, ref })
+        if (requestedWorktree) params.set('worktree', requestedWorktree)
+        let res: Response
+        try {
+          res = await fetchWithTimeout(
+            fetchFn,
+            `${peer.url}/api/changes/diff?${params}`,
+            PEER_TIMEOUT_MS,
+          )
+        } catch {
+          throw new HttpError(502, `Peer ${peer.host} is offline or timed out`)
+        }
+        if (!res.ok) {
+          let detail = `Peer ${peer.host} could not load diff (${res.status})`
+          try {
+            const body = (await res.json()) as { detail?: unknown }
+            if (typeof body?.detail === 'string' && body.detail.trim()) detail = body.detail
+          } catch {
+            // keep fallback detail
+          }
+          const status = res.status >= 400 && res.status < 500 ? res.status : 502
+          throw new HttpError(status, detail)
+        }
+        return (await res.json()) as unknown
+      }
 
       const project = deps.registry.get(projectId)
       if (!project?.root_path || !existsSync(project.root_path)) {
@@ -443,6 +771,80 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         bytes,
         diff,
       }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/changes/fetch',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const projectId = optionalString(body, 'project_id', { max: 80, pattern: PROJECT_ID })
+
+      let targets: { id: string; root_path: string }[]
+      if (projectId) {
+        if (!canAccessProject(ctx.user, projectId)) {
+          throw new HttpError(403, `Access to project ${projectId} is not granted`)
+        }
+        if (!canAccessHost(ctx.user, deps.host)) {
+          throw new HttpError(403, `Access to host ${deps.host} is not granted`)
+        }
+        const project = deps.registry.get(projectId)
+        if (
+          !project ||
+          project.retired_at !== null ||
+          !project.root_path ||
+          !existsSync(project.root_path)
+        ) {
+          throw new HttpError(404, `Project ${projectId} has no local checkout`)
+        }
+        targets = [{ id: project.id, root_path: project.root_path }]
+      } else {
+        if (!canAccessHost(ctx.user, deps.host)) {
+          return { fetched: [], failed: [] }
+        }
+        targets = deps.registry
+          .list()
+          .filter(
+            (p): p is typeof p & { root_path: string } =>
+              p.retired_at === null &&
+              Boolean(p.root_path) &&
+              existsSync(p.root_path as string) &&
+              canAccessProject(ctx.user, p.id),
+          )
+          .map((p) => ({ id: p.id, root_path: p.root_path }))
+      }
+
+      const fetched: string[] = []
+      const failed: { project_id: string; error: string }[] = []
+
+      await Promise.all(
+        targets.map(async (project) => {
+          let remotes: string
+          try {
+            remotes = (await git(project.root_path, ['remote'], { timeoutMs: 5_000 })).trim()
+          } catch (error) {
+            if (projectId) {
+              failed.push({ project_id: project.id, error: formatGitError(error) })
+            }
+            return
+          }
+          if (!remotes) return
+          try {
+            await git(project.root_path, ['fetch', '--all', '--prune'], {
+              timeoutMs: FETCH_TIMEOUT_MS,
+            })
+            fetched.push(project.id)
+          } catch (error) {
+            failed.push({ project_id: project.id, error: formatGitError(error) })
+          }
+        }),
+      )
+
+      fetched.sort()
+      failed.sort((a, b) => a.project_id.localeCompare(b.project_id))
+      return { fetched, failed }
     },
     { collaborator: true },
   )

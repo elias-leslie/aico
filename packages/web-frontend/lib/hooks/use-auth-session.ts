@@ -1,0 +1,169 @@
+'use client'
+
+import { useEffect, useSyncExternalStore } from 'react'
+import type { UserPermissions, UserRole } from '@/lib/api/collab'
+
+export interface AuthSession {
+  role: UserRole
+  isCollaborator: boolean
+  multiUser: boolean
+  name: string | null
+  email: string | null
+  permissions: UserPermissions | null
+}
+
+interface AuthSessionResponse {
+  enabled?: boolean
+  multiUser?: boolean
+  role?: UserRole
+  name?: string | null
+  email?: string | null
+  permissions?: UserPermissions | null
+}
+
+const DEFAULT_SESSION: AuthSession = Object.freeze({
+  role: 'owner',
+  isCollaborator: false,
+  multiUser: false,
+  name: null,
+  email: null,
+  permissions: null,
+})
+
+const RETRY_COOLDOWN_MS = 15_000
+
+let currentSession: AuthSession = DEFAULT_SESSION
+let loadedFetch: typeof fetch | null = null
+let inFlight: Promise<void> | null = null
+let inFlightFetch: typeof fetch | null = null
+let failedFetch: typeof fetch | null = null
+let failedAt = 0
+const listeners = new Set<() => void>()
+
+function emit() {
+  for (const listener of listeners) listener()
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function getSnapshot(): AuthSession {
+  return currentSession
+}
+
+function getServerSnapshot(): AuthSession {
+  return DEFAULT_SESSION
+}
+
+function samePermissions(
+  a: UserPermissions | null,
+  b: UserPermissions | null,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+function sameSession(a: AuthSession, b: AuthSession): boolean {
+  return (
+    a.role === b.role &&
+    a.isCollaborator === b.isCollaborator &&
+    a.multiUser === b.multiUser &&
+    a.name === b.name &&
+    a.email === b.email &&
+    samePermissions(a.permissions, b.permissions)
+  )
+}
+
+function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
+  if (!raw || typeof raw !== 'object') return DEFAULT_SESSION
+  const role: UserRole = raw.role === 'collaborator' ? 'collaborator' : 'owner'
+  const multiUser = Boolean(
+    raw.enabled ?? raw.multiUser ?? role === 'collaborator',
+  )
+  const name =
+    typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : null
+  const email =
+    typeof raw.email === 'string' && raw.email.trim() ? raw.email.trim() : null
+  const permissions = raw.permissions ?? null
+  return {
+    role,
+    isCollaborator: role === 'collaborator',
+    multiUser,
+    name,
+    email,
+    permissions,
+  }
+}
+
+function loadAuthSession(): void {
+  if (typeof globalThis.fetch !== 'function') return
+  const fetchFn = globalThis.fetch
+  if (loadedFetch === fetchFn) return
+  if (inFlight && inFlightFetch === fetchFn) return
+  if (failedFetch === fetchFn && Date.now() - failedAt < RETRY_COOLDOWN_MS) {
+    return
+  }
+
+  inFlightFetch = fetchFn
+  inFlight = (async () => {
+    try {
+      const res = await fetchFn('/api/auth/session', {
+        credentials: 'include',
+      })
+      if (!res?.ok) {
+        failedFetch = fetchFn
+        failedAt = Date.now()
+        return
+      }
+      const data = (await res.json()) as AuthSessionResponse
+      const next = parseAuthSession(data)
+      loadedFetch = fetchFn
+      failedFetch = null
+      if (!sameSession(currentSession, next)) {
+        currentSession = next
+        emit()
+      }
+    } catch {
+      failedFetch = fetchFn
+      failedAt = Date.now()
+    } finally {
+      if (inFlightFetch === fetchFn) {
+        inFlight = null
+        inFlightFetch = null
+      }
+    }
+  })()
+}
+
+/** Reset cached auth session state between unit tests. */
+export function resetAuthSessionForTest(): void {
+  currentSession = DEFAULT_SESSION
+  loadedFetch = null
+  inFlight = null
+  inFlightFetch = null
+  failedFetch = null
+  failedAt = 0
+  emit()
+}
+
+/**
+ * Current authenticated session from `GET /api/auth/session`.
+ * Defaults to single-owner mode (`role: 'owner', multiUser: false`) so
+ * personal hubs and existing tests render immediately without flicker.
+ */
+export function useAuthSession(): AuthSession {
+  const session = useSyncExternalStore(
+    subscribe,
+    getSnapshot,
+    getServerSnapshot,
+  )
+  useEffect(() => {
+    loadAuthSession()
+  }, [])
+  return session
+}

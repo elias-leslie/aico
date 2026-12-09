@@ -20,7 +20,7 @@ import type { RequestContext, Router } from './http'
 import type { Lifecycle } from './lifecycle'
 import { SHELL_MODE, type WebSession } from './sessions'
 import { HttpError, toHttpError } from './tether'
-import { canAccessProject, type RequestUser } from './users'
+import { canAccessHost, canAccessProject, type RequestUser } from './users'
 
 const SESSION_ID = /^[0-9a-f]{8}$/
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i
@@ -61,6 +61,7 @@ async function paneFolder(
   life: Lifecycle,
   paneId: string,
   user?: RequestUser,
+  localHostName?: string,
 ): Promise<PaneFolder> {
   const { pane } = await life.paneById(paneId, false)
   if (!canAccessProject(user, pane.project_id)) {
@@ -70,6 +71,21 @@ async function paneFolder(
         ? `Access to project ${pane.project_id} is not granted`
         : 'Access to ad-hoc pane files requires access to all projects',
     )
+  }
+  if (pane.sessions.length === 0) {
+    if (!canAccessHost(user, null, localHostName)) {
+      throw new HttpError(
+        403,
+        `Access to host ${localHostName?.trim() || 'this host'} is not granted`,
+      )
+    }
+  } else {
+    for (const session of pane.sessions) {
+      if (!canAccessHost(user, session.host, localHostName)) {
+        const target = session.host?.trim() || localHostName?.trim() || 'this host'
+        throw new HttpError(403, `Access to host ${target} is not granted`)
+      }
+    }
   }
   const withDir = pane.sessions.filter((session) => session.working_dir)
   const chosen =
@@ -84,6 +100,7 @@ async function sessionFolder(
   life: Lifecycle,
   sessionId: string,
   user?: RequestUser,
+  localHostName?: string,
 ): Promise<PaneFolder> {
   if (!SESSION_ID.test(sessionId)) throw new HttpError(400, 'Invalid session id')
   const session = await life.getSession(sessionId)
@@ -94,6 +111,10 @@ async function sessionFolder(
         ? `Access to project ${session.project_id} is not granted`
         : 'Access to ad-hoc session files requires access to all projects',
     )
+  }
+  if (!canAccessHost(user, session.host, localHostName)) {
+    const target = session.host?.trim() || localHostName?.trim() || 'this host'
+    throw new HttpError(403, `Access to host ${target} is not granted`)
   }
   return folderOf(session, 'Session')
 }
@@ -202,12 +223,13 @@ export function registerPaneFileRoutes(
   router: Router,
   life: Lifecycle,
   tether: TetherClient,
+  localHostName?: string,
 ): void {
   registerFolderRoutes(router, tether, '/api/panes/:paneId/files', (ctx) => {
     validateUuid(ctx.params.paneId)
-    return paneFolder(life, ctx.params.paneId, ctx.user)
+    return paneFolder(life, ctx.params.paneId, ctx.user, localHostName)
   })
   registerFolderRoutes(router, tether, '/api/sessions/:sessionId/files', (ctx) =>
-    sessionFolder(life, ctx.params.sessionId, ctx.user),
+    sessionFolder(life, ctx.params.sessionId, ctx.user, localHostName),
   )
 }

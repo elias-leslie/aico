@@ -36,10 +36,14 @@ import {
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/
+const HOST_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
 const DOMAIN_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
 const ED25519_PUB_PATTERN = /^[A-Za-z0-9+/=]{40,120}$/
 const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000
+const WAN_FORWARDER_PORT_MIN = 17449
+const WAN_FORWARDER_PORT_MAX = 17499
+const PERSONAL_PRIMARY_HOSTS = new Set(['davion-sidarli', 'aico', 'davion-gem'])
 
 type OnboardingOs = 'macos' | 'linux' | 'windows'
 type OnboardingVmMode = 'fresh_vm' | 'existing_vm' | 'direct'
@@ -135,6 +139,23 @@ function parsePermissionsInput(
       }
     }
   }
+  let hosts: 'all' | string[] = base?.hosts ?? 'all'
+  if (obj.hosts !== undefined) {
+    if (obj.hosts === 'all') {
+      hosts = 'all'
+    } else {
+      if (!Array.isArray(obj.hosts)) {
+        throw new HttpError(422, 'permissions.hosts must be "all" or an array of host names')
+      }
+      hosts = []
+      for (const item of obj.hosts) {
+        if (typeof item !== 'string' || !HOST_NAME_PATTERN.test(item.trim().toLowerCase())) {
+          throw new HttpError(422, `Invalid host "${String(item)}"`)
+        }
+        hosts.push(item.trim().toLowerCase())
+      }
+    }
+  }
   const flag = (key: 'interactiveTerminals' | 'managePreviews' | 'linkPeerHub'): boolean => {
     const val = obj[key]
     if (val === undefined) return base ? base[key] : true
@@ -143,6 +164,7 @@ function parsePermissionsInput(
   }
   return resolvePermissions(role, {
     projects,
+    hosts,
     interactiveTerminals: flag('interactiveTerminals'),
     managePreviews: flag('managePreviews'),
     linkPeerHub: flag('linkPeerHub'),
@@ -371,25 +393,116 @@ function unpinFleetPeer(allowlistPath: string, name: string): boolean {
   }
 }
 
-function upsertFleetWanPeer(
+export interface FleetForwarderInfo {
+  unitName: string
+  localPort: number
+  tunnelHostname: string
+  command: string
+  systemdUnit: string
+}
+
+export interface UpsertFleetWanPeerResult {
+  updated: boolean
+  note: string
+  localPort?: number
+  tunnelHostname?: string
+  forwarder?: FleetForwarderInfo
+}
+
+function peerEndpointPort(peer: Record<string, unknown>): number | null {
+  const endpoint = peer.endpoint
+  if (!endpoint || typeof endpoint !== 'object' || Array.isArray(endpoint)) return null
+  const { address, port } = endpoint as Record<string, unknown>
+  if (
+    address === '127.0.0.1' &&
+    typeof port === 'number' &&
+    Number.isInteger(port) &&
+    port >= WAN_FORWARDER_PORT_MIN &&
+    port <= WAN_FORWARDER_PORT_MAX
+  ) {
+    return port
+  }
+  return null
+}
+
+function allocateWanForwarderPort(peers: Record<string, unknown>[], peerName: string): number {
+  const existing = peers.find((p) => p.name === peerName)
+  const existingPort = existing ? peerEndpointPort(existing) : null
+  if (existingPort !== null) return existingPort
+  const used = new Set<number>()
+  for (const peer of peers) {
+    if (peer.name === peerName) continue
+    const port = peerEndpointPort(peer)
+    if (port !== null) used.add(port)
+  }
+  for (let port = WAN_FORWARDER_PORT_MIN; port <= WAN_FORWARDER_PORT_MAX; port += 1) {
+    if (!used.has(port)) return port
+  }
+  throw new Error(
+    `No unused local forwarder port available in ${WAN_FORWARDER_PORT_MIN}..${WAN_FORWARDER_PORT_MAX}`,
+  )
+}
+
+function buildCloudflaredForwarder(
+  peerName: string,
+  fleetHostname: string,
+  localPort: number,
+): FleetForwarderInfo {
+  const unitName = `cloudflared-fleet-${normalizeSlug(peerName, 36)}.service`
+  const command = `cloudflared access tcp --hostname ${fleetHostname} --url 127.0.0.1:${localPort}`
+  const systemdUnit = [
+    '[Unit]',
+    `Description=cloudflared TCP forwarder for fleet peer ${peerName}`,
+    'After=network-online.target',
+    'Wants=network-online.target',
+    '',
+    '[Service]',
+    'Type=simple',
+    `ExecStart=/usr/bin/${command}`,
+    'Restart=always',
+    'RestartSec=5s',
+    '',
+    '[Install]',
+    'WantedBy=multi-user.target',
+    '',
+  ].join('\n')
+  return {
+    unitName,
+    localPort,
+    tunnelHostname: fleetHostname,
+    command,
+    systemdUnit,
+  }
+}
+
+export function upsertFleetWanPeer(
   fleetConfigPath: string,
   peerName: string,
   fleetHostname: string,
-): { updated: boolean; note: string } {
+): UpsertFleetWanPeerResult {
   try {
     const doc = readJsonOr<Record<string, unknown>>(fleetConfigPath, {})
     const peers = Array.isArray(doc.peers) ? [...(doc.peers as Record<string, unknown>[])] : []
+    const localPort = allocateWanForwarderPort(peers, peerName)
     const entry = {
       name: peerName,
-      endpoint: { address: fleetHostname, port: 7449 },
+      endpoint: { address: '127.0.0.1', port: localPort },
       wan: true,
       peerHub: true,
+      tunnelHostname: fleetHostname,
     }
     const idx = peers.findIndex((p) => p.name === peerName)
     if (idx >= 0) peers[idx] = { ...peers[idx], ...entry }
     else peers.push(entry)
     writeJsonAtomic(fleetConfigPath, { ...doc, peers }, 0o600)
-    return { updated: true, note: `Added WAN peerHub ${peerName} to ${fleetConfigPath}` }
+    const forwarder = buildCloudflaredForwarder(peerName, fleetHostname, localPort)
+    return {
+      updated: true,
+      note: `Added WAN peerHub ${peerName} on 127.0.0.1:${localPort} (${fleetHostname}) in ${fleetConfigPath}`,
+      localPort,
+      tunnelHostname: fleetHostname,
+      forwarder,
+    }
   } catch (error) {
     return {
       updated: false,
@@ -441,6 +554,64 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       .map((p) => ({ id: p.id, name: p.name, rootPath: p.root_path }))
       .sort((a, b) => a.name.localeCompare(b.name))
 
+  const listAvailableHosts = (): string[] => {
+    const hosts = new Set<string>()
+    const localLower = hostName.trim().toLowerCase()
+    const isExcludedPrimary = (candidate: string) =>
+      PERSONAL_PRIMARY_HOSTS.has(candidate) ||
+      (!localLower.startsWith('collab-') && candidate === localLower)
+
+    if (localLower.startsWith('collab-') && HOST_NAME_PATTERN.test(localLower)) {
+      hosts.add(localLower)
+    }
+
+    const fleetDoc = readJsonOr<{ peers?: unknown[] }>(fleetConfigPath, {})
+    if (Array.isArray(fleetDoc.peers)) {
+      for (const rawPeer of fleetDoc.peers) {
+        if (!rawPeer || typeof rawPeer !== 'object' || Array.isArray(rawPeer)) continue
+        const peer = rawPeer as Record<string, unknown>
+        const name = typeof peer.name === 'string' ? peer.name.trim().toLowerCase() : ''
+        if (!name || !HOST_NAME_PATTERN.test(name) || isExcludedPrimary(name)) continue
+        if (name.startsWith('collab-') || peer.peerHub === true || peer.wan === true) {
+          hosts.add(name)
+        }
+      }
+    }
+
+    for (const row of store.listCollabInvites()) {
+      if (row.status === 'revoked') continue
+      const perms = livePermissionsFor(row)
+      if (Array.isArray(perms.hosts)) {
+        for (const h of perms.hosts) {
+          const normalized = h.trim().toLowerCase()
+          if (HOST_NAME_PATTERN.test(normalized) && !isExcludedPrimary(normalized)) {
+            hosts.add(normalized)
+          }
+        }
+      }
+      if (row.enrolled_device) {
+        const peerName = `collab-${normalizeSlug(row.enrolled_device, 28)}`
+        if (HOST_NAME_PATTERN.test(peerName) && !isExcludedPrimary(peerName)) {
+          hosts.add(peerName)
+        }
+      }
+    }
+
+    for (const user of users.list()) {
+      if (user.role === 'owner') continue
+      if (Array.isArray(user.permissions?.hosts)) {
+        for (const h of user.permissions.hosts) {
+          const normalized = h.trim().toLowerCase()
+          if (HOST_NAME_PATTERN.test(normalized) && !isExcludedPrimary(normalized)) {
+            hosts.add(normalized)
+          }
+        }
+      }
+    }
+
+    return [...hosts].sort((a, b) => a.localeCompare(b))
+  }
+
   const persistUsers = (nextUsers: UserRecord[]) => {
     saveUsersConfig(usersFile, { users: nextUsers })
     users.replace({ users: nextUsers })
@@ -481,6 +652,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           domain: cloudflare.domain,
         },
         projects: listAvailableProjects(),
+        availableHosts: listAvailableHosts(),
         users: users.list(),
         invites: store
           .listCollabInvites()
@@ -766,6 +938,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         peerName,
         pin,
         fleet,
+        ...(fleet.forwarder ? { forwarder: fleet.forwarder } : {}),
       }
     },
     { ownerOnly: true },

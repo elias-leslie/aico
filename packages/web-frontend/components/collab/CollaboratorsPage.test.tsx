@@ -32,6 +32,7 @@ const overviewMock = {
       rootPath: '/home/kasadis/workspaces/projects/seeyousunday',
     },
   ],
+  availableHosts: ['collab-kasadis-gem', 'davion-sidarli'],
   users: [
     {
       email: 'eliasleslie@gmail.com',
@@ -207,6 +208,133 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     })
   })
 
+  it('defaults allowed execution hosts to collab-* plus custom deviceSlug in the invite form and edits per-host checkboxes on collaborators', async () => {
+    const inviteBodies: unknown[] = []
+    const patchBodies: unknown[] = []
+    const withCollab = {
+      ...overviewMock,
+      availableHosts: [
+        'collab-kasadis-gem',
+        'collab-nate-mbp',
+        'davion-sidarli',
+      ],
+      users: [
+        ...overviewMock.users,
+        {
+          email: 'nate.freeman.npi@gmail.com',
+          name: 'Nate Freeman',
+          role: 'collaborator' as const,
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-kasadis-gem'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        },
+      ],
+    }
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab') {
+          return new Response(JSON.stringify(withCollab), { status: 200 })
+        }
+        if (url === '/api/collab/invites' && init?.method === 'POST') {
+          inviteBodies.push(JSON.parse(String(init.body)))
+          return new Response(
+            JSON.stringify({
+              invite: overviewMock.invites[0],
+              inviteUrl: overviewMock.invites[0].inviteUrl,
+              cloudflare: {
+                policySynced: true,
+                tunnelProvisioned: true,
+                detail: 'Cloudflare synced',
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (url.startsWith('/api/collab/users/') && init?.method === 'PATCH') {
+          patchBodies.push(JSON.parse(String(init.body)))
+          return new Response(JSON.stringify({ user: withCollab.users[1] }), {
+            status: 200,
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<CollaboratorsPage />)
+
+    // Summary row includes allowed hosts.
+    expect(
+      await screen.findByText(/hosts: collab-kasadis-gem/i),
+    ).toBeInTheDocument()
+
+    // Open invite form and verify default collab-* hosts + custom slug host.
+    fireEvent.click(
+      screen.getByRole('button', { name: /Invite collaborator/i }),
+    )
+    expect(
+      screen.getByText(
+        /Collaborators can only run terminals on selected collab VMs — never on your personal workstation\./i,
+      ),
+    ).toBeVisible()
+
+    const gemBox = screen.getByLabelText(
+      'collab-kasadis-gem',
+    ) as HTMLInputElement
+    const nateBox = screen.getByLabelText('collab-nate-mbp') as HTMLInputElement
+    const workstationBox = screen.getByLabelText(
+      'davion-sidarli',
+    ) as HTMLInputElement
+    expect(gemBox.checked).toBe(true)
+    expect(nateBox.checked).toBe(true)
+    expect(workstationBox.checked).toBe(false)
+
+    fireEvent.change(screen.getByLabelText(/^Name$/i), {
+      target: { value: 'Alex Dev' },
+    })
+    fireEvent.change(screen.getByLabelText(/Gmail address/i), {
+      target: { value: 'alex@gmail.com' },
+    })
+    fireEvent.change(screen.getByLabelText(/Device slug/i), {
+      target: { value: 'alex-air' },
+    })
+    const customBox = screen.getByLabelText(
+      'collab-alex-air',
+    ) as HTMLInputElement
+    expect(customBox.checked).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: /Create invite link/i }))
+    await waitFor(() => {
+      expect(inviteBodies).toHaveLength(1)
+    })
+    expect(inviteBodies[0]).toMatchObject({
+      permissions: {
+        hosts: ['collab-kasadis-gem', 'collab-nate-mbp', 'collab-alex-air'],
+      },
+    })
+
+    // Expand existing collaborator edit drawer and toggle a host checkbox.
+    fireEvent.click(screen.getByText('Nate Freeman'))
+    const editNateBox = await screen.findByLabelText('collab-nate-mbp')
+    expect((editNateBox as HTMLInputElement).checked).toBe(false)
+    fireEvent.click(editNateBox)
+
+    await waitFor(() => {
+      expect(patchBodies).toHaveLength(1)
+    })
+    expect(patchBodies[0]).toMatchObject({
+      permissions: {
+        hosts: ['collab-kasadis-gem', 'collab-nate-mbp'],
+      },
+    })
+  })
+
   it('shows immediate browser access, gates download bundle on saved domainMode, and displays revoked/expired notices on InviteJoinPage', async () => {
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -296,6 +424,14 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     render(<InviteJoinPage inviteId="inv-1" />)
 
     expect(await screen.findByText(/Welcome, Nate Freeman/i)).toBeTruthy()
+    expect(
+      screen.getByText(
+        /is your single workspace for sessions, projects, and changes/i,
+      ),
+    ).toBeTruthy()
+    expect(
+      screen.getByText(/adds local offline capability and local previews/i),
+    ).toBeTruthy()
     expect(screen.getByRole('link', { name: /Open Changes/i })).toBeTruthy()
 
     // Changing dropdown locally to 'host' must NOT show Download button until saved!

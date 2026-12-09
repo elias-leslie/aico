@@ -16,6 +16,7 @@ export type CollabInviteStatus =
 
 export interface UserPermissions {
   projects: 'all' | string[]
+  hosts?: 'all' | string[]
   interactiveTerminals: boolean
   managePreviews: boolean
   linkPeerHub: boolean
@@ -76,6 +77,7 @@ export interface CollabOverview {
     domain: string | null
   }
   projects: { id: string; name: string; rootPath: string | null }[]
+  availableHosts?: string[]
   users: CollabUser[]
   invites: CollabInvite[]
 }

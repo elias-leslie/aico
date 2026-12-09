@@ -94,4 +94,115 @@ describe('ChangesView', () => {
     })
     expect(fetchMock).toHaveBeenCalled()
   })
+
+  it('shows host filter when multiple hosts exist, passes host on diff, and triggers Fetch git', async () => {
+    const requests: { url: string; method: string; body?: string }[] = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input)
+      const method = init?.method ?? 'GET'
+      const body = typeof init?.body === 'string' ? init.body : undefined
+      requests.push({ url, method, body })
+
+      if (url === '/api/changes/fetch' && method === 'POST') {
+        return new Response(
+          JSON.stringify({ fetched: ['seeyousunday'], failed: [] }),
+          { status: 200 },
+        )
+      }
+      if (url.startsWith('/api/changes/diff')) {
+        return new Response(
+          JSON.stringify({
+            project_id: 'seeyousunday',
+            ref: 'wip',
+            truncated: false,
+            bytes: 20,
+            diff: '+peer macbook diff\n',
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              change_key: 'seeyousunday:wip:collab-nate-mbp:main',
+              kind: 'wip',
+              project_id: 'seeyousunday',
+              project_name: 'SeeYouSunday',
+              host: 'collab-nate-mbp',
+              branch: 'main',
+              worktree_path: '/Users/nate/seeyousunday',
+              sha: null,
+              subject: 'Uncommitted change in map.tsx',
+              author_name: 'collab-nate-mbp',
+              author_email: null,
+              at: new Date().toISOString(),
+              files_changed: 1,
+              insertions: 4,
+              deletions: 1,
+              files: ['map.tsx'],
+              preview_url: null,
+              review: null,
+            },
+          ],
+          total: 1,
+          filters: {
+            projects: ['seeyousunday'],
+            authors: ['collab-nate-mbp'],
+            hosts: ['collab-kasadis-gem', 'collab-nate-mbp'],
+          },
+        }),
+        { status: 200 },
+      )
+    })
+
+    render(<ChangesView />)
+
+    expect(
+      await screen.findByText('Uncommitted change in map.tsx'),
+    ).toBeVisible()
+
+    // Host selector appears when more than one host is present.
+    const hostSelect = screen.getByLabelText('Host')
+    expect(hostSelect).toBeVisible()
+    fireEvent.change(hostSelect, { target: { value: 'collab-nate-mbp' } })
+
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.method === 'GET' &&
+            r.url.includes('/api/changes?') &&
+            r.url.includes('host=collab-nate-mbp'),
+        ),
+      ).toBe(true)
+    })
+
+    // Expanding inline diff passes item.host to /api/changes/diff.
+    fireEvent.click(screen.getByRole('button', { name: 'Diff' }))
+    expect(await screen.findByText(/\+peer macbook diff/)).toBeVisible()
+    expect(
+      requests.some(
+        (r) =>
+          r.url.startsWith('/api/changes/diff?') &&
+          r.url.includes('host=collab-nate-mbp'),
+      ),
+    ).toBe(true)
+
+    // Clicking Fetch git posts to /api/changes/fetch and reloads changes.
+    const countBefore = requests.filter((r) =>
+      r.url.startsWith('/api/changes?'),
+    ).length
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch git' }))
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.url === '/api/changes/fetch' && r.method === 'POST',
+        ),
+      ).toBe(true)
+      expect(
+        requests.filter((r) => r.url.startsWith('/api/changes?')).length,
+      ).toBeGreaterThan(countBefore)
+    })
+  })
 })

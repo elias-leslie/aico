@@ -106,9 +106,10 @@ if (bundle.remoteHub?.name && bundle.remoteHub?.fleetHostname) {
   const peers = Array.isArray(current.peers) ? current.peers : []
   const entry = {
     name: bundle.remoteHub.name,
-    endpoint: { address: bundle.remoteHub.fleetHostname, port: 7449 },
+    endpoint: { address: '127.0.0.1', port: 17449 },
     wan: true,
     peerHub: true,
+    tunnelHostname: bundle.remoteHub.fleetHostname,
   }
   const idx = peers.findIndex((p) => p.name === entry.name)
   if (idx >= 0) peers[idx] = { ...peers[idx], ...entry }
@@ -197,6 +198,34 @@ WantedBy=multi-user.target
 UNIT
   sudo systemctl daemon-reload
   sudo systemctl enable --now cloudflared-collab.service
+fi
+
+# Install and start local cloudflared TCP forwarder for the inviting hub's fleet tunnel.
+REMOTE_FLEET_HOST="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.remoteHub?.fleetHostname || "")' "$BUNDLE")"
+if [ -n "$REMOTE_FLEET_HOST" ] && command -v cloudflared >/dev/null 2>&1; then
+  if [[ "$REMOTE_FLEET_HOST" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
+    CLOUDFLARED_BIN="$(command -v cloudflared)"
+    sudo tee /etc/systemd/system/cloudflared-fleet-remote.service >/dev/null <<UNIT
+[Unit]
+Description=cloudflared TCP forwarder for remote Collab Aico hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${CLOUDFLARED_BIN} access tcp --hostname ${REMOTE_FLEET_HOST} --url 127.0.0.1:17449
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now cloudflared-fleet-remote.service
+    sudo systemctl restart cloudflared-fleet-remote.service
+  else
+    echo "collab-join: skipping cloudflared-fleet-remote.service (invalid remoteHub.fleetHostname)" >&2
+  fi
 fi
 
 # Generate Ed25519 fleet identity and print the 1-line pairing string.

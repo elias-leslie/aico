@@ -1,6 +1,6 @@
 'use client'
 
-import { ExternalLink, FileDiff, RefreshCw } from 'lucide-react'
+import { Download, ExternalLink, FileDiff, RefreshCw } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import {
   type ChangeDiffResponse,
@@ -11,6 +11,7 @@ import {
   fetchChangeDiff,
   fetchChanges,
   saveChangeReview,
+  triggerChangesFetch,
 } from '@/lib/api/changes'
 
 const STATE_OPTIONS: {
@@ -48,6 +49,7 @@ export interface ChangesViewProps {
 
 export function ChangesView({ initialProject = '' }: ChangesViewProps) {
   const [project, setProject] = useState(initialProject)
+  const [host, setHost] = useState('')
   const [stateFilter, setStateFilter] =
     useState<NonNullable<ChangesQuery['state']>>('all')
   const [windowFilter, setWindowFilter] =
@@ -55,6 +57,8 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
   const [data, setData] = useState<ChangesResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [fetchingGit, setFetchingGit] = useState(false)
+  const [fetchError, setFetchError] = useState<string | null>(null)
 
   const [openKey, setOpenKey] = useState<string | null>(null)
   const [diffs, setDiffs] = useState<Record<string, ChangeDiffResponse>>({})
@@ -68,6 +72,7 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
     try {
       const result = await fetchChanges({
         project: project || undefined,
+        host: host || undefined,
         state: stateFilter,
         window: windowFilter,
       })
@@ -77,11 +82,29 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
     } finally {
       setLoading(false)
     }
-  }, [project, stateFilter, windowFilter])
+  }, [project, host, stateFilter, windowFilter])
 
   useEffect(() => {
     void load()
   }, [load])
+
+  const handleFetchGit = async () => {
+    setFetchingGit(true)
+    setFetchError(null)
+    try {
+      const result = await triggerChangesFetch(project || undefined)
+      if (result.failed.length > 0) {
+        setFetchError(
+          `Fetch failed for ${result.failed.map((f) => f.project_id).join(', ')}`,
+        )
+      }
+      await load()
+    } catch (err) {
+      setFetchError((err as Error).message || 'Could not fetch git')
+    } finally {
+      setFetchingGit(false)
+    }
+  }
 
   const toggleDiff = async (item: ChangeItem) => {
     const key = item.change_key
@@ -103,6 +126,7 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
         item.project_id,
         ref,
         item.kind === 'wip' ? item.worktree_path : undefined,
+        item.host,
       )
       setDiffs((prev) => ({ ...prev, [key]: res }))
     } catch (err) {
@@ -142,6 +166,7 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
 
   const items = data?.items ?? []
   const projects = data?.filters.projects ?? []
+  const hosts = data?.filters.hosts ?? []
 
   return (
     <div
@@ -174,6 +199,33 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
             </option>
           ))}
         </select>
+
+        {hosts.length > 1 && (
+          <>
+            <label className="sr-only" htmlFor="changes-host-filter">
+              Host
+            </label>
+            <select
+              id="changes-host-filter"
+              aria-label="Host"
+              value={host}
+              onChange={(e) => setHost(e.target.value)}
+              className="rounded px-2 py-1 text-xs"
+              style={{
+                backgroundColor: 'var(--ink)',
+                color: 'var(--bone)',
+                border: '1px solid var(--frame-edge)',
+              }}
+            >
+              <option value="">All hosts</option>
+              {hosts.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </>
+        )}
 
         <div
           className="flex flex-wrap items-center gap-1"
@@ -231,23 +283,60 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
           })}
         </div>
 
-        <button
-          type="button"
-          onClick={() => void load()}
-          aria-label="Refresh changes"
-          className="ml-auto inline-flex items-center gap-1 rounded px-2 py-1 text-xs"
-          style={{
-            backgroundColor: 'var(--paper)',
-            color: 'var(--bone)',
-            border: '1px solid var(--frame-edge)',
-          }}
-        >
-          <RefreshCw className="h-3.5 w-3.5" />
-          Refresh
-        </button>
+        <div className="ml-auto flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={fetchingGit}
+            onClick={() => void handleFetchGit()}
+            aria-label="Fetch git"
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs disabled:opacity-50"
+            style={{
+              backgroundColor: 'var(--paper)',
+              color: 'var(--mist)',
+              border: '1px solid var(--frame-edge)',
+            }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            {fetchingGit ? 'Fetching…' : 'Fetch git'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void load()}
+            aria-label="Refresh changes"
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs"
+            style={{
+              backgroundColor: 'var(--paper)',
+              color: 'var(--bone)',
+              border: '1px solid var(--frame-edge)',
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Refresh
+          </button>
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-3">
+        {fetchError && (
+          <div
+            className="mb-2 flex items-center justify-between gap-2 rounded p-2 text-xs"
+            style={{
+              backgroundColor: 'var(--paper)',
+              border: '1px solid var(--ember)',
+            }}
+          >
+            <span>{fetchError}</span>
+            <button
+              type="button"
+              onClick={() => setFetchError(null)}
+              className="rounded px-1.5 py-0.5 text-xs"
+              style={{ color: 'var(--mist)' }}
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {loading && !data && (
           <p className="text-xs" style={{ color: 'var(--mist)' }}>
             Loading changes…

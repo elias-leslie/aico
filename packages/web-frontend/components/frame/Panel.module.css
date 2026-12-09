@@ -103,3 +103,54 @@
   font-size: 12px;
   text-align: right;
 }
+
+/* Collaborator workspace shortcuts and quiet identity indicator. */
+.collabNav {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.collabLink {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: 8px;
+  color: var(--bone);
+  font-size: 13.5px;
+  text-decoration: none;
+  transition:
+    background 0.18s var(--ease-arrival),
+    color 0.18s var(--ease-arrival);
+}
+.collabLink:hover {
+  background: var(--wash);
+}
+.collabLink:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+.collabLink svg {
+  flex: none;
+  color: var(--mist);
+}
+.collabBadge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  font-size: 12.5px;
+  color: var(--mist);
+}
+.collabName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--bone);
+}

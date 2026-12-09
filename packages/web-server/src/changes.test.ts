@@ -2,8 +2,8 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { parseNumstat, parseWorktrees, registerChangeRoutes } from './changes'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { parseChangesPeers, parseNumstat, parseWorktrees, registerChangeRoutes } from './changes'
 import { WebStore } from './db'
 import { Router } from './http'
 
@@ -173,5 +173,359 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
     const reviewOnly = await invoke('GET', '/api/changes?state=review')
     expect(reviewOnly.json.items).toHaveLength(1)
     expect(reviewOnly.json.items[0].change_key).toBe(commitKey)
+  })
+
+  it('parses AICO_CHANGES_PEERS from JSON array and comma-separated host=url pairs', () => {
+    expect(
+      parseChangesPeers('[{"host":"collab-kasadis-gem","url":"http://10.20.0.111:3002/"}]'),
+    ).toEqual([{ host: 'collab-kasadis-gem', url: 'http://10.20.0.111:3002' }])
+
+    expect(
+      parseChangesPeers(
+        'collab-kasadis-gem=http://10.20.0.111:3002/, collab-nate-mbp=https://nate.example.com, bad=ftp://nope',
+      ),
+    ).toEqual([
+      { host: 'collab-kasadis-gem', url: 'http://10.20.0.111:3002' },
+      { host: 'collab-nate-mbp', url: 'https://nate.example.com' },
+    ])
+
+    expect(parseChangesPeers('')).toEqual([])
+  })
+
+  it('fans out to peers with localOnly=1, deduplicates SHAs, filters access, and tolerates offline peers', async () => {
+    const localSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], {
+      encoding: 'utf8',
+    }).trim()
+
+    const calledUrls: string[] = []
+    const peerFetch: typeof fetch = vi.fn(async (input) => {
+      const url = String(input)
+      calledUrls.push(url)
+      if (url.startsWith('http://10.20.0.112:3002')) {
+        throw new Error('EHOSTUNREACH')
+      }
+      if (url.startsWith('http://10.20.0.111:3002/api/changes/diff')) {
+        return new Response(
+          JSON.stringify({
+            project_id: 'seeyousunday',
+            ref: 'wip',
+            truncated: false,
+            bytes: 18,
+            diff: '+peer diff line\n',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              change_key: `seeyousunday:${localSha}`,
+              kind: 'commit',
+              project_id: 'seeyousunday',
+              project_name: 'SeeYouSunday',
+              host: 'collab-kasadis-gem',
+              branch: 'main',
+              worktree_path: '/srv/peer/seeyousunday',
+              sha: localSha,
+              subject: 'Initial church directory',
+              author_name: 'Nate Freeman',
+              author_email: 'nate.freeman.npi@gmail.com',
+              at: new Date().toISOString(),
+              files_changed: 1,
+              insertions: 1,
+              deletions: 0,
+              files: ['README.md'],
+              preview_url: null,
+              review: {
+                change_key: `seeyousunday:${localSha}`,
+                project_id: 'seeyousunday',
+                status: 'needs_review',
+                note: 'Peer review note',
+                updated_by_email: 'nate.freeman.npi@gmail.com',
+                updated_by_name: 'Nate Freeman',
+                updated_at: '2026-12-09T20:00:00Z',
+              },
+            },
+            {
+              change_key: 'seeyousunday:wip:collab-kasadis-gem:feat/map',
+              kind: 'wip',
+              project_id: 'seeyousunday',
+              project_name: 'SeeYouSunday',
+              host: 'collab-kasadis-gem',
+              branch: 'feat/map',
+              worktree_path: '/srv/peer/seeyousunday-wt',
+              sha: null,
+              subject: 'Uncommitted change in map.tsx',
+              author_name: 'collab-kasadis-gem',
+              author_email: null,
+              at: new Date().toISOString(),
+              files_changed: 1,
+              insertions: 5,
+              deletions: 1,
+              files: ['map.tsx'],
+              preview_url: 'https://sys-map.summitflow.dev',
+              review: null,
+            },
+            {
+              change_key: 'secret-proj:wip:collab-kasadis-gem:main',
+              kind: 'wip',
+              project_id: 'secret-proj',
+              project_name: 'Secret',
+              host: 'collab-kasadis-gem',
+              branch: 'main',
+              worktree_path: '/srv/peer/secret',
+              sha: null,
+              subject: 'Should be hidden from restricted collaborator',
+              author_name: 'collab-kasadis-gem',
+              author_email: null,
+              at: new Date().toISOString(),
+              files_changed: 1,
+              insertions: 1,
+              deletions: 0,
+              files: ['secret.txt'],
+              preview_url: null,
+              review: null,
+            },
+          ],
+          total: 3,
+          filters: {
+            projects: ['seeyousunday', 'secret-proj'],
+            authors: ['collab-kasadis-gem'],
+            hosts: ['collab-kasadis-gem'],
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const projects = [
+      { id: 'seeyousunday', name: 'SeeYouSunday', root_path: repoDir, retired_at: null },
+    ]
+    const fedRouter = new Router()
+    registerChangeRoutes(fedRouter, {
+      registry: {
+        list: () => projects as never,
+        get: (id: string) => projects.find((p) => p.id === id) as never,
+      },
+      store,
+      host: 'kasadis-gem',
+      peers: [
+        { host: 'collab-kasadis-gem', url: 'http://10.20.0.111:3002' },
+        { host: 'collab-nate-mbp', url: 'http://10.20.0.112:3002' },
+      ],
+      fetchFn: peerFetch,
+    })
+
+    const invokeFed = async (
+      method: string,
+      path: string,
+      perms: Record<string, unknown> = {
+        projects: ['seeyousunday'],
+        interactiveTerminals: true,
+        managePreviews: true,
+        linkPeerHub: true,
+      },
+    ) => {
+      let status = 200
+      let text = ''
+      const req = {
+        method,
+        on(event: string, cb: (...args: unknown[]) => void) {
+          if (event === 'end') cb()
+          return this
+        },
+        destroy() {},
+      }
+      const res = {
+        statusCode: 200,
+        setHeader() {},
+        end(chunk?: string) {
+          status = this.statusCode
+          text = chunk ?? ''
+        },
+      }
+      await fedRouter.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
+        email: 'nate.freeman.npi@gmail.com',
+        name: 'Nate Freeman',
+        role: 'collaborator',
+        mode: 'cloudflare-access',
+        multiUser: true,
+        permissions: perms as never,
+      })
+      return { status, json: text ? JSON.parse(text) : {} }
+    }
+
+    const res = await invokeFed('GET', '/api/changes')
+    expect(res.status).toBe(200)
+    // Both peers were queried with localOnly=1 so peers never recurse.
+    expect(calledUrls.some((u) => u.includes('10.20.0.111:3002/api/changes?localOnly=1'))).toBe(
+      true,
+    )
+    expect(calledUrls.some((u) => u.includes('10.20.0.112:3002/api/changes?localOnly=1'))).toBe(
+      true,
+    )
+    // Offline peer is reported without failing the feed.
+    expect(res.json.offlinePeers).toEqual(['collab-nate-mbp'])
+    // Secret project was filtered out by canAccessProject.
+    expect(res.json.filters.projects).toEqual(['seeyousunday'])
+    expect(res.json.filters.hosts).toEqual(['collab-kasadis-gem', 'kasadis-gem'])
+    // Duplicate commit SHA is deduplicated (1 commit + 2 distinct-host WIP = 3 items),
+    // and keeps both the local preview_url and the peer's fresher review metadata.
+    expect(res.json.items).toHaveLength(3)
+    const dedupedCommit = res.json.items.find(
+      (i: { change_key: string }) => i.change_key === `seeyousunday:${localSha}`,
+    )
+    expect(dedupedCommit.preview_url).toBe('https://sys-main.summitflow.dev')
+    expect(dedupedCommit.review.note).toBe('Peer review note')
+
+    // localOnly=1 prevents any peer fan-out.
+    calledUrls.length = 0
+    const localOnlyRes = await invokeFed('GET', '/api/changes?localOnly=1')
+    expect(localOnlyRes.status).toBe(200)
+    expect(calledUrls).toEqual([])
+    expect(localOnlyRes.json.offlinePeers).toBeUndefined()
+
+    // Collaborator host restriction filters items and peers by allowed hosts.
+    calledUrls.length = 0
+    const hostRestricted = await invokeFed('GET', '/api/changes', {
+      projects: ['seeyousunday'],
+      hosts: ['collab-kasadis-gem'],
+      interactiveTerminals: true,
+      managePreviews: true,
+      linkPeerHub: true,
+    })
+    expect(hostRestricted.status).toBe(200)
+    expect(
+      hostRestricted.json.items.every((i: { host: string }) => i.host === 'collab-kasadis-gem'),
+    ).toBe(true)
+    expect(calledUrls.every((u) => u.includes('10.20.0.111'))).toBe(true)
+
+    // Peer diff proxying forwards to peer when host matches a configured peer.
+    const peerDiff = await invokeFed(
+      'GET',
+      '/api/changes/diff?project=seeyousunday&ref=wip&host=collab-kasadis-gem&worktree=/srv/peer/seeyousunday-wt',
+    )
+    expect(peerDiff.status).toBe(200)
+    expect(peerDiff.json.diff).toContain('+peer diff line')
+
+    // Unauthorized project is refused before proxying.
+    const deniedDiff = await invokeFed(
+      'GET',
+      '/api/changes/diff?project=secret-proj&ref=wip&host=collab-kasadis-gem',
+    )
+    expect(deniedDiff.status).toBe(403)
+
+    // Offline peer diff returns 502.
+    const offlineDiff = await invokeFed(
+      'GET',
+      '/api/changes/diff?project=seeyousunday&ref=wip&host=collab-nate-mbp',
+    )
+    expect(offlineDiff.status).toBe(502)
+  })
+
+  it('runs git fetch --all --prune via POST /api/changes/fetch for granted local repos with remotes', async () => {
+    const bareDir = mkdtempSync(join(tmpdir(), 'aico-changes-bare-'))
+    const secondClone = mkdtempSync(join(tmpdir(), 'aico-changes-clone-'))
+    const noRemoteDir = mkdtempSync(join(tmpdir(), 'aico-changes-noremote-'))
+    const brokenRemoteDir = mkdtempSync(join(tmpdir(), 'aico-changes-broken-'))
+    try {
+      runGit(bareDir, ['init', '--bare', '-b', 'main'])
+      runGit(repoDir, ['remote', 'add', 'origin', bareDir])
+      runGit(repoDir, ['push', '-u', 'origin', 'main'])
+
+      runGit(secondClone, ['clone', '-b', 'main', bareDir, '.'])
+      writeFileSync(join(secondClone, 'REMOTE.md'), 'from peer\n')
+      runGit(secondClone, ['add', 'REMOTE.md'])
+      runGit(secondClone, ['commit', '-m', 'Remote commit'])
+      runGit(secondClone, ['push', 'origin', 'main'])
+
+      runGit(noRemoteDir, ['init', '-b', 'main'])
+      runGit(brokenRemoteDir, ['init', '-b', 'main'])
+      runGit(brokenRemoteDir, ['remote', 'add', 'origin', '/nonexistent/aico-missing-remote.git'])
+
+      const projects = [
+        { id: 'seeyousunday', name: 'SeeYouSunday', root_path: repoDir, retired_at: null },
+        { id: 'localonly', name: 'LocalOnly', root_path: noRemoteDir, retired_at: null },
+        { id: 'broken', name: 'Broken', root_path: brokenRemoteDir, retired_at: null },
+        { id: 'denied', name: 'Denied', root_path: repoDir, retired_at: null },
+      ]
+      const fetchRouter = new Router()
+      registerChangeRoutes(fetchRouter, {
+        registry: {
+          list: () => projects as never,
+          get: (id: string) => projects.find((p) => p.id === id) as never,
+        },
+        store,
+        host: 'kasadis-gem',
+      })
+
+      const callFetch = async (body: unknown) => {
+        const payload = JSON.stringify(body)
+        let status = 200
+        let text = ''
+        const req = {
+          method: 'POST',
+          on(event: string, cb: (...args: unknown[]) => void) {
+            if (event === 'data' && payload) cb(Buffer.from(payload))
+            if (event === 'end') cb()
+            return this
+          },
+          destroy() {},
+        }
+        const res = {
+          statusCode: 200,
+          setHeader() {},
+          end(chunk?: string) {
+            status = this.statusCode
+            text = chunk ?? ''
+          },
+        }
+        await fetchRouter.handle(
+          req as never,
+          res as never,
+          new URL('http://127.0.0.1/api/changes/fetch'),
+          {
+            email: 'nate.freeman.npi@gmail.com',
+            name: 'Nate Freeman',
+            role: 'collaborator',
+            mode: 'cloudflare-access',
+            multiUser: true,
+            permissions: {
+              projects: ['seeyousunday', 'localonly', 'broken'],
+              interactiveTerminals: true,
+              managePreviews: true,
+              linkPeerHub: true,
+            },
+          },
+        )
+        return { status, json: text ? JSON.parse(text) : {} }
+      }
+
+      const allRes = await callFetch({})
+      expect(allRes.status).toBe(200)
+      expect(allRes.json.fetched).toEqual(['seeyousunday'])
+      expect(allRes.json.failed).toHaveLength(1)
+      expect(allRes.json.failed[0].project_id).toBe('broken')
+
+      // Confirm remote tracking ref actually updated in repoDir.
+      const remoteLog = execFileSync(
+        'git',
+        ['-C', repoDir, 'log', 'origin/main', '-n', '1', '--format=%s'],
+        {
+          encoding: 'utf8',
+        },
+      ).trim()
+      expect(remoteLog).toBe('Remote commit')
+
+      // Unauthorized project_id is refused with 403.
+      const deniedRes = await callFetch({ project_id: 'denied' })
+      expect(deniedRes.status).toBe(403)
+    } finally {
+      rmSync(bareDir, { recursive: true, force: true })
+      rmSync(secondClone, { recursive: true, force: true })
+      rmSync(noRemoteDir, { recursive: true, force: true })
+      rmSync(brokenRemoteDir, { recursive: true, force: true })
+    }
   })
 })

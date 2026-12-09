@@ -1,5 +1,6 @@
-import { fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { AppFrame } from './AppFrame'
 
 const nav = vi.hoisted(() => ({
@@ -53,6 +54,12 @@ describe('AppFrame', () => {
     window.localStorage.clear()
     window.history.replaceState(null, '', '/')
     asks.open.mockClear()
+    resetAuthSessionForTest()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    resetAuthSessionForTest()
   })
 
   it('carries the offline strip over the side and the session', () => {
@@ -122,5 +129,32 @@ describe('AppFrame', () => {
     expect(screen.getByText('The page')).toBeInTheDocument()
     expect(screen.queryByTestId('app-frame')).toBeNull()
     expect(screen.queryByTestId('terminal-tabs')).toBeNull()
+  })
+
+  it('hides the Settings dialog when /api/auth/session returns role collaborator', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/session') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              mode: 'cloudflare-access',
+              authenticated: true,
+              email: 'nate.freeman.npi@gmail.com',
+              name: 'Nate Freeman',
+              role: 'collaborator',
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }),
+    )
+
+    show('/logins')
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Settings' })).toBeNull()
+    })
   })
 })

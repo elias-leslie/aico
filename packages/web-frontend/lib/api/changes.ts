@@ -41,6 +41,12 @@ export interface ChangesResponse {
     authors: string[]
     hosts: string[]
   }
+  offlinePeers?: string[]
+}
+
+export interface ChangesFetchResponse {
+  fetched: string[]
+  failed: { project_id: string; error: string }[]
 }
 
 export interface ChangeDiffResponse {
@@ -81,12 +87,26 @@ export async function fetchChangeDiff(
   projectId: string,
   ref: string,
   worktree?: string | null,
+  host?: string | null,
 ): Promise<ChangeDiffResponse> {
   const params = new URLSearchParams({ project: projectId, ref })
   if (worktree) params.set('worktree', worktree)
+  if (host) params.set('host', host)
   const res = await fetch(`/api/changes/diff?${params}`)
   if (!res.ok) throw new Error(`Could not load diff (${res.status})`)
   return (await res.json()) as ChangeDiffResponse
+}
+
+export async function triggerChangesFetch(
+  projectId?: string,
+): Promise<ChangesFetchResponse> {
+  const res = await fetch('/api/changes/fetch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(projectId ? { project_id: projectId } : {}),
+  })
+  if (!res.ok) throw new Error(`Could not fetch git (${res.status})`)
+  return (await res.json()) as ChangesFetchResponse
 }
 
 export async function saveChangeReview(input: {

@@ -10,6 +10,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClickOutside } from '@/lib/hooks/use-click-outside'
 import type { Frame } from './FrameContext'
 import styles from './Panel.module.css'
@@ -37,6 +38,7 @@ export function SettingsMenu({
   frame: Frame | null
   icon?: boolean
 }) {
+  const { isCollaborator } = useAuthSession()
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
@@ -47,6 +49,7 @@ export function SettingsMenu({
   useEffect(() => {
     if (open) menu.current?.querySelector<HTMLElement>('a')?.focus()
   }, [open])
+  if (isCollaborator) return null
   const items = () =>
     Array.from(menu.current?.querySelectorAll<HTMLElement>('a') ?? [])
   return (
@@ -133,6 +136,8 @@ export function SettingsPage({
   frame: Frame | null
   onBack: () => void
 }) {
+  const { isCollaborator } = useAuthSession()
+  if (isCollaborator) return null
   return (
     <section
       className={styles.settingsPage}

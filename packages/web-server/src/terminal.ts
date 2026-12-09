@@ -56,7 +56,7 @@ import { WebSocket } from 'ws'
 import type { SessionOwner } from './db'
 import { InputLine, type TakenLine } from './input-line'
 import { findSession } from './tether'
-import { canAccessProject, type RequestUser } from './users'
+import { canAccessHost, canAccessProject, type RequestUser } from './users'
 
 export const TERMINAL_PATH = /^\/ws\/([^/]+)$/
 /** The close code the page treats as "this session is gone" (no reconnect). */
@@ -107,6 +107,8 @@ export interface TerminalDeps {
   touched(sessionId: string): void
   /** Who started the session (multi-user Collab hubs); null/omitted on single-owner hubs. */
   sessionOwner?(sessionId: string): SessionOwner | null
+  /** This hub's own host name (used for collaborator host allowlist checks on local sessions). */
+  localHostName?: string
   /** The most history lines a seed carries (and the page's scrollback holds). */
   historyLines: number
   openLink?(
@@ -458,6 +460,19 @@ export class TerminalHub {
       ws.close(
         ACCESS_DENIED_CODE,
         JSON.stringify({ error: 'session_dead', message: 'Access to this project is not granted' }),
+      )
+      return
+    }
+    if (
+      !canAccessHost(
+        user,
+        typeof descriptor.host === 'string' ? descriptor.host : null,
+        this.deps.localHostName,
+      )
+    ) {
+      ws.close(
+        ACCESS_DENIED_CODE,
+        JSON.stringify({ error: 'session_dead', message: 'Access to this host is not granted' }),
       )
       return
     }

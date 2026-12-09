@@ -111,6 +111,7 @@ function serve(): void {
     historyLines: HISTORY_LINES,
     touched: (id) => store.touchLink(id),
     sessionOwner: (id) => store.sessionOwner(id),
+    localHostName: config.hostName,
   })
   const thermal = new ThermalGuardDelivery({
     machine,
@@ -209,6 +210,7 @@ function serve(): void {
     shows,
     asks,
     chats,
+    localHostName: config.hostName,
     captures: {
       store: notes,
       blobsDir,
@@ -318,6 +320,7 @@ function serve(): void {
     registry,
     store,
     host: config.hostName,
+    peersEnv: process.env.AICO_CHANGES_PEERS,
   })
   const machines = new MachinesService(places, registry, tether)
   notify.hubFleet = () => hubMachines(machines.guests().items, status)

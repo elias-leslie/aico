@@ -1,7 +1,7 @@
 'use client'
 
 import { Check, Copy, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react'
-import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import {
   approveCollabPeer,
   type CollabInvite,
@@ -46,6 +46,22 @@ function inviteChip(status: CollabInvite['status']): {
   }
 }
 
+function peerHostFromSlug(slug: string): string | null {
+  const normalized = slug
+    .trim()
+    .toLowerCase()
+    .replace(/^collab-/, '')
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+  return normalized ? `collab-${normalized}` : null
+}
+
+function defaultCollabHosts(availableHosts?: string[]): string[] {
+  return (availableHosts ?? []).filter((host) =>
+    host.toLowerCase().startsWith('collab-'),
+  )
+}
+
 function summarizePermissions(user: CollabUser): string {
   if (user.role === 'owner') return 'Owner · full hub access'
   const proj =
@@ -54,12 +70,20 @@ function summarizePermissions(user: CollabUser): string {
       : user.permissions.projects.length === 0
         ? 'no projects'
         : user.permissions.projects.join(', ')
+  const hostsSummary =
+    user.permissions.hosts === undefined
+      ? null
+      : user.permissions.hosts === 'all'
+        ? 'all hosts'
+        : user.permissions.hosts.length === 0
+          ? 'no hosts'
+          : `hosts: ${user.permissions.hosts.join(', ')}`
   const caps: string[] = [
     user.permissions.interactiveTerminals ? 'interactive' : 'watch-only',
   ]
   if (user.permissions.managePreviews) caps.push('previews')
   if (user.permissions.linkPeerHub) caps.push('peer hub')
-  return `${proj} · ${caps.join(', ')}`
+  return [proj, hostsSummary, caps.join(', ')].filter(Boolean).join(' · ')
 }
 
 export function CollaboratorsPage() {
@@ -81,6 +105,9 @@ export function CollaboratorsPage() {
     'selected',
   )
   const [selectedProjects, setSelectedProjects] = useState<string[]>([])
+  const [selectedHosts, setSelectedHosts] = useState<string[]>([])
+  const [includeCustomSlugHost, setIncludeCustomSlugHost] = useState(true)
+  const hostsTouchedRef = useRef(false)
   const [interactiveTerminals, setInteractiveTerminals] = useState(true)
   const [managePreviews, setManagePreviews] = useState(true)
   const [linkPeerHub, setLinkPeerHub] = useState(true)
@@ -92,6 +119,11 @@ export function CollaboratorsPage() {
       setError('')
       setSelectedProjects((prev) =>
         prev.length > 0 ? prev : overview.projects.map((p) => p.id),
+      )
+      setSelectedHosts((prev) =>
+        hostsTouchedRef.current || prev.length > 0
+          ? prev
+          : defaultCollabHosts(overview.availableHosts),
       )
     } catch (err) {
       setError((err as Error).message || 'Could not load collaborators')
@@ -118,22 +150,45 @@ export function CollaboratorsPage() {
     )
   }
 
+  const toggleHost = (host: string) => {
+    hostsTouchedRef.current = true
+    setSelectedHosts((prev) =>
+      prev.includes(host) ? prev.filter((h) => h !== host) : [...prev, host],
+    )
+  }
+
+  const availableHosts = data?.availableHosts ?? []
+  const customSlugHost =
+    role === 'collaborator' && linkPeerHub ? peerHostFromSlug(deviceSlug) : null
+  const showCustomSlugHost =
+    customSlugHost !== null && !availableHosts.includes(customSlugHost)
+
   const handleCreateInvite = async (event: FormEvent) => {
     event.preventDefault()
     setBusyKey('create-invite')
     setError('')
     setMessage('')
     try {
+      const allowedHosts = [
+        ...new Set([
+          ...selectedHosts,
+          ...(showCustomSlugHost && includeCustomSlugHost && customSlugHost
+            ? [customSlugHost]
+            : []),
+        ]),
+      ]
       const permissions: UserPermissions =
         role === 'owner'
           ? {
               projects: 'all',
+              hosts: 'all',
               interactiveTerminals: true,
               managePreviews: true,
               linkPeerHub: true,
             }
           : {
               projects: projectScope === 'all' ? 'all' : selectedProjects,
+              hosts: allowedHosts,
               interactiveTerminals,
               managePreviews,
               linkPeerHub,
@@ -157,6 +212,9 @@ export function CollaboratorsPage() {
       setName('')
       setEmail('')
       setDeviceSlug('')
+      hostsTouchedRef.current = false
+      setIncludeCustomSlugHost(true)
+      setSelectedHosts(defaultCollabHosts(data?.availableHosts))
       setShowInviteForm(false)
       await load()
     } catch (err) {
@@ -423,6 +481,76 @@ export function CollaboratorsPage() {
                   </div>
                 )}
 
+                <div style={{ gridColumn: '1 / -1' }}>
+                  <div style={{ fontWeight: 500, marginBottom: '0.2rem' }}>
+                    Allowed execution hosts
+                  </div>
+                  <Quiet>
+                    Collaborators can only run terminals on selected collab VMs
+                    — never on your personal workstation.
+                  </Quiet>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: '0.5rem',
+                      marginTop: '0.4rem',
+                    }}
+                  >
+                    {availableHosts.length === 0 && !showCustomSlugHost ? (
+                      <Quiet>
+                        No collab VMs registered yet. Enter a device slug above
+                        to include their paired VM.
+                      </Quiet>
+                    ) : (
+                      <>
+                        {availableHosts.map((host) => (
+                          <label
+                            key={host}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.35rem',
+                              padding: '0.25rem 0.6rem',
+                              border: '1px solid var(--border)',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedHosts.includes(host)}
+                              onChange={() => toggleHost(host)}
+                            />
+                            <span>{host}</span>
+                          </label>
+                        ))}
+                        {showCustomSlugHost && customSlugHost && (
+                          <label
+                            key={customSlugHost}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '0.35rem',
+                              padding: '0.25rem 0.6rem',
+                              border: '1px solid var(--border)',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={includeCustomSlugHost}
+                              onChange={() =>
+                                setIncludeCustomSlugHost((v) => !v)
+                              }
+                            />
+                            <span>{customSlugHost}</span>
+                          </label>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
                 <div
                   style={{
                     gridColumn: '1 / -1',
@@ -651,6 +779,81 @@ export function CollaboratorsPage() {
                         )}
                       </div>
                     )}
+                  </div>
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: '0.4rem',
+                    }}
+                  >
+                    <div style={{ fontWeight: 500 }}>
+                      Allowed execution hosts
+                    </div>
+                    <Quiet>
+                      Collaborators can only run terminals on selected collab
+                      VMs — never on your personal workstation.
+                    </Quiet>
+                    {(() => {
+                      const userHosts = Array.isArray(user.permissions.hosts)
+                        ? user.permissions.hosts
+                        : []
+                      const hostChoices = [
+                        ...new Set([
+                          ...(data.availableHosts ?? []),
+                          ...userHosts,
+                        ]),
+                      ]
+                      const currentHosts =
+                        user.permissions.hosts === 'all'
+                          ? hostChoices
+                          : userHosts
+                      if (hostChoices.length === 0) {
+                        return <Quiet>No execution hosts available yet.</Quiet>
+                      }
+                      return (
+                        <div
+                          style={{
+                            display: 'flex',
+                            flexWrap: 'wrap',
+                            gap: '0.5rem',
+                          }}
+                        >
+                          {hostChoices.map((host) => {
+                            const checked = currentHosts.includes(host)
+                            return (
+                              <label
+                                key={host}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '0.35rem',
+                                  padding: '0.25rem 0.6rem',
+                                  border: '1px solid var(--border)',
+                                  borderRadius: '6px',
+                                }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  disabled={busyKey === `user:${user.email}`}
+                                  checked={checked}
+                                  onChange={() => {
+                                    const next = checked
+                                      ? currentHosts.filter((h) => h !== host)
+                                      : [...currentHosts, host]
+                                    void handleUpdateUser(user, {
+                                      ...user.permissions,
+                                      hosts: next,
+                                    })
+                                  }}
+                                />
+                                <span>{host}</span>
+                              </label>
+                            )
+                          })}
+                        </div>
+                      )
+                    })()}
                   </div>
                   <Actions>
                     <button

@@ -30,7 +30,7 @@ import { byText, SHELL_MODE } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
 import { HttpError, listTools } from './tether'
 import { registerUploadRoutes, uploadTargets } from './uploads'
-import { canAccessProject, type RequestUser } from './users'
+import { canAccessHost, canAccessProject, type RequestUser } from './users'
 
 export interface ApiDeps {
   tether: TetherClient
@@ -45,6 +45,8 @@ export interface ApiDeps {
   captures?: CaptureDeps
   /** The size a new session starts at, before any viewer claims one. */
   defaultSize?: { cols: number; rows: number }
+  /** This hub's own host name (used for collaborator host allowlist checks on local sessions). */
+  localHostName?: string
 }
 
 const SLUG = /^[a-z0-9_-]+$/
@@ -58,7 +60,7 @@ const RESUME_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/
 
 export function buildApi(deps: ApiDeps): Router {
   const life = createLifecycle(deps)
-  const { tether, store } = deps
+  const { tether, store, localHostName } = deps
   const {
     listSessions,
     getSession,
@@ -117,11 +119,33 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
+  const requireHostAccess = (user: RequestUser | undefined, host: string | null | undefined) => {
+    if (!canAccessHost(user, host, localHostName)) {
+      const target = host?.trim() || localHostName?.trim() || 'this host'
+      throw new HttpError(403, `Access to host ${target} is not granted`)
+    }
+  }
+
+  const requirePaneHostAccess = (user: RequestUser | undefined, pane: PaneView) => {
+    if (pane.sessions.length === 0) {
+      requireHostAccess(user, null)
+      return
+    }
+    for (const session of pane.sessions) {
+      requireHostAccess(user, session.host)
+    }
+  }
+
   router.on(
     'GET',
     '/api/panes',
     async (ctx) => {
-      const known = await sessionsById(seenEmail(ctx.user))
+      const allKnown = await sessionsById(seenEmail(ctx.user))
+      const known = new Map(
+        [...allKnown.entries()].filter(([, session]) =>
+          canAccessHost(ctx.user, session.host, localHostName),
+        ),
+      )
       const items = store
         .listPanes()
         .filter((pane) => canAccessProject(ctx.user, pane.project_id))
@@ -149,7 +173,28 @@ export function buildApi(deps: ApiDeps): Router {
       const projectId = optionalString(body, 'project_id', { max: 128 }) || null
       const workingDir = optionalString(body, 'working_dir', { max: 4096 }) || null
       const toolRef = optionalString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
-      const host = optionalString(body, 'host', { max: 64, pattern: HOST_NAME }) || null
+      const requestedHost = optionalString(body, 'host', { max: 64, pattern: HOST_NAME }) || null
+      let targetHost = requestedHost
+      if (isCollaborator(ctx.user)) {
+        const allowedHosts = ctx.user?.permissions.hosts
+        if (Array.isArray(allowedHosts) && !targetHost) {
+          if (allowedHosts.length === 1) {
+            targetHost = allowedHosts[0] ?? null
+          } else {
+            throw new HttpError(
+              403,
+              allowedHosts.length === 0
+                ? `Access to host ${localHostName?.trim() || 'this host'} is not granted`
+                : 'Explicit host is required when host access is restricted',
+            )
+          }
+        }
+      }
+      requireHostAccess(ctx.user, targetHost)
+      const host =
+        targetHost && localHostName && targetHost.toLowerCase() === localHostName.toLowerCase()
+          ? null
+          : targetHost
       const sessionName = optionalString(body, 'session_name', { max: MAX_SESSION_NAME }) || null
       const continueFrom =
         optionalString(body, 'continue_from', { max: 8, pattern: SESSION_ID }) || null
@@ -208,6 +253,7 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
       requireProjectAccess(ctx.user, pane.project_id)
+      requirePaneHostAccess(ctx.user, pane)
       return paneResponse(pane, order)
     },
     { collaborator: true },
@@ -224,6 +270,7 @@ export function buildApi(deps: ApiDeps): Router {
       const activeMode = optionalString(body, 'active_mode', { max: 100, pattern: SLUG })
       let { pane } = await paneById(id)
       requireProjectAccess(ctx.user, pane.project_id)
+      requirePaneHostAccess(ctx.user, pane)
       if (activeMode !== undefined) {
         if (!pane.project_id && activeMode !== SHELL_MODE)
           throw new HttpError(400, 'Ad-hoc panes only support shell mode')
@@ -237,6 +284,7 @@ export function buildApi(deps: ApiDeps): Router {
             mode: SHELL_MODE,
             projectId: pane.project_id,
             workingDir: pane.sessions[0]?.working_dir ?? null,
+            host: pane.sessions[0]?.host ?? null,
           })
           pane = (await paneById(id)).pane
         }
@@ -259,6 +307,10 @@ export function buildApi(deps: ApiDeps): Router {
       const pane = store.getPane(id)
       if (!pane) throw new HttpError(404, `Pane ${id} not found`)
       requireProjectAccess(ctx.user, pane.project_id)
+      if (isCollaborator(ctx.user)) {
+        const { pane: view } = await paneById(id, false)
+        requirePaneHostAccess(ctx.user, view)
+      }
       for (const link of store.linksForPane(id)) await endSession(link.session_id)
       store.deletePane(id)
       return { deleted: true, id }
@@ -276,6 +328,7 @@ export function buildApi(deps: ApiDeps): Router {
       const ref = requiredString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
       const { pane } = await paneById(id, false)
       requireProjectAccess(ctx.user, pane.project_id)
+      requirePaneHostAccess(ctx.user, pane)
       if (!pane.project_id) throw new HttpError(400, 'Only project panes support agent tools')
       const slug = await requireTool(ref)
       const agent = pane.sessions.find((session) => session.mode !== SHELL_MODE)
@@ -297,6 +350,7 @@ export function buildApi(deps: ApiDeps): Router {
           mode: slug,
           projectId: pane.project_id,
           workingDir: shell?.working_dir ?? null,
+          host: shell?.host ?? agent?.host ?? null,
           name: keep,
         })
       }
@@ -317,8 +371,10 @@ export function buildApi(deps: ApiDeps): Router {
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
       const items = [
-        ...(await listSessions(email)).filter((session) =>
-          canAccessProject(ctx.user, session.project_id),
+        ...(await listSessions(email)).filter(
+          (session) =>
+            canAccessProject(ctx.user, session.project_id) &&
+            canAccessHost(ctx.user, session.host, localHostName),
         ),
       ] as unknown[]
       if (deps.chats && !isCollaborator(ctx.user)) {
@@ -351,6 +407,7 @@ export function buildApi(deps: ApiDeps): Router {
       }
       const session = await getSession(ctx.params.sessionId, email)
       requireProjectAccess(ctx.user, session.project_id)
+      requireHostAccess(ctx.user, session.host)
       return session
     },
     { collaborator: true },
@@ -406,6 +463,7 @@ export function buildApi(deps: ApiDeps): Router {
       }
       const session = await getSession(id)
       requireProjectAccess(ctx.user, session.project_id)
+      requireHostAccess(ctx.user, session.host)
       if (displayOrder !== undefined && session.pane_id) store.updateLink(id, { displayOrder })
       if (name !== undefined)
         await tetherCall(
@@ -443,6 +501,7 @@ export function buildApi(deps: ApiDeps): Router {
       if (isCollaborator(ctx.user)) {
         const session = await getSession(id)
         requireProjectAccess(ctx.user, session.project_id)
+        requireHostAccess(ctx.user, session.host)
       }
       const link = store.getLink(id)
       // "End, keep check-in": its check-ins outlive the session (Tether starts a new one then).
@@ -472,6 +531,7 @@ export function buildApi(deps: ApiDeps): Router {
       requireInteractive(ctx.user)
       const session = await getSession(ctx.params.sessionId)
       requireProjectAccess(ctx.user, session.project_id)
+      requireHostAccess(ctx.user, session.host)
       return respawn(session)
     },
     { collaborator: true },
@@ -505,6 +565,7 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       const session = await getSession(ctx.params.sessionId)
       requireProjectAccess(ctx.user, session.project_id)
+      requireHostAccess(ctx.user, session.host)
       return {
         session_id: session.id,
         agent_state: session.agent_state,
@@ -521,6 +582,7 @@ export function buildApi(deps: ApiDeps): Router {
       requireInteractive(ctx.user)
       const session = await getSession(ctx.params.sessionId)
       requireProjectAccess(ctx.user, session.project_id)
+      requireHostAccess(ctx.user, session.host)
       const result = await life.startAgent(session)
       return {
         session_id: session.id,
@@ -559,6 +621,7 @@ export function buildApi(deps: ApiDeps): Router {
       const host = ctx.query.get('host') || undefined
       if (host !== undefined && (host.length > 64 || !HOST_NAME.test(host)))
         throw new HttpError(422, 'host must be a host name')
+      if (host !== undefined) requireHostAccess(ctx.user, host)
       const projects = await tetherCall(() => tether.projects(false, host))
       const settings = store.allProjectSettings()
       return projects
@@ -599,6 +662,7 @@ export function buildApi(deps: ApiDeps): Router {
       const host = ctx.query.get('host')
       if (host !== null && (host.length > 64 || !HOST_NAME.test(host)))
         throw new HttpError(422, 'host must be a host name')
+      if (host) requireHostAccess(ctx.user, host)
       const query = new URLSearchParams()
       if (host) query.set('host', host)
       if (ctx.query.get('availability') === '1') query.set('availability', '1')
@@ -637,12 +701,17 @@ export function buildApi(deps: ApiDeps): Router {
 
   // -- Files and agent shares -------------------------------------------------------
 
-  registerUploadRoutes(router, deps.uploads, uploadTargets(life, tether))
+  registerUploadRoutes(
+    router,
+    deps.uploads,
+    uploadTargets(life, tether, localHostName),
+    localHostName,
+  )
   if (deps.captures) {
     registerCaptureRoutes(router, deps.captures)
     registerNoteRoutes(router, deps.captures)
   }
-  registerPaneFileRoutes(router, life, tether)
+  registerPaneFileRoutes(router, life, tether, localHostName)
   registerFileLocationRoutes(router, { shortcuts: deps.fileShortcuts ?? [] })
   registerShowRoutes(router, deps.shows)
   registerAskRoutes(router, deps.asks, (ask) => {

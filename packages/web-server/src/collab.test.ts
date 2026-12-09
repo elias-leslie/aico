@@ -7,7 +7,7 @@ import { WebSocket } from 'ws'
 import { buildApi } from './api'
 import { Asks } from './asks'
 import { registerChangeRoutes } from './changes'
-import { registerCollabRoutes } from './collab'
+import { registerCollabRoutes, upsertFleetWanPeer } from './collab'
 import { type CollabCloudflareClient, createCollabCloudflareClient } from './collab-cloudflare'
 import { WebStore } from './db'
 import { Router } from './http'
@@ -291,11 +291,25 @@ describe('Collab invites, permissions & peer onboarding', () => {
       invite: { status: string }
       peerName: string
       pin: { pinned: boolean }
-      fleet: { updated: boolean }
+      fleet: {
+        updated: boolean
+        localPort: number
+        tunnelHostname: string
+        forwarder: { unitName: string; localPort: number; command: string; systemdUnit: string }
+      }
+      forwarder: { unitName: string; localPort: number; command: string; systemdUnit: string }
     }
     expect(approved.invite.status).toBe('paired')
     expect(approved.pin.pinned).toBe(true)
     expect(approved.fleet.updated).toBe(true)
+    expect(approved.fleet.localPort).toBe(17449)
+    expect(approved.fleet.tunnelHostname).toBe('fleet-nate-mbp.summitflow.dev')
+    expect(approved.forwarder.command).toBe(
+      'cloudflared access tcp --hostname fleet-nate-mbp.summitflow.dev --url 127.0.0.1:17449',
+    )
+    expect(approved.forwarder.systemdUnit).toContain(
+      'ExecStart=/usr/bin/cloudflared access tcp --hostname fleet-nate-mbp.summitflow.dev --url 127.0.0.1:17449',
+    )
     const pinsDoc = JSON.parse(readFileSync(allowlistPath, 'utf8')) as {
       pins: { name: string; publicKey: string }[]
     }
@@ -305,12 +319,20 @@ describe('Collab invites, permissions & peer onboarding', () => {
       role: 'full',
     })
     const fleetDoc = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as {
-      peers: { name: string; wan: boolean; peerHub: boolean }[]
+      peers: {
+        name: string
+        endpoint: { address: string; port: number }
+        wan: boolean
+        peerHub: boolean
+        tunnelHostname: string
+      }[]
     }
     expect(fleetDoc.peers[0]).toMatchObject({
       name: 'collab-nate-mbp',
+      endpoint: { address: '127.0.0.1', port: 17449 },
       wan: true,
       peerHub: true,
+      tunnelHostname: 'fleet-nate-mbp.summitflow.dev',
     })
 
     // 7. Owner updates Nate's permissions live to disable managePreviews.
@@ -522,6 +544,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       user: {
         permissions: {
           projects: string[]
+          hosts: 'all' | string[]
           interactiveTerminals: boolean
           managePreviews: boolean
           linkPeerHub: boolean
@@ -530,6 +553,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     }
     expect(patchedJson.user.permissions).toEqual({
       projects: ['seeyousunday'],
+      hosts: 'all',
       interactiveTerminals: false,
       managePreviews: true,
       linkPeerHub: false,
@@ -575,6 +599,135 @@ describe('Collab invites, permissions & peer onboarding', () => {
     })
     expect(badApprove.status).toBe(500)
     expect(store.getCollabInvite(created.invite.id)?.status).toBe('enrolled')
+  })
+
+  it('persists permissions.hosts on invite + partial PATCH and exposes filtered availableHosts on GET /api/collab', async () => {
+    writeFileSync(
+      fleetConfigPath,
+      JSON.stringify({
+        machine: 'davion-sidarli',
+        peers: [
+          { name: 'davion-sidarli', endpoint: { address: '192.168.86.10', port: 7449 } },
+          { name: 'aico', endpoint: { address: '192.168.86.59', port: 7449 } },
+          { name: 'agent-work', endpoint: { address: '192.168.86.60', port: 7449 } },
+          { name: 'collab-shared-vm', endpoint: { address: '192.168.86.99', port: 7449 } },
+          {
+            name: 'partner-box',
+            endpoint: { address: '127.0.0.1', port: 17449 },
+            wan: true,
+            peerHub: true,
+          },
+        ],
+      }),
+    )
+
+    const createRes = await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'pinned@example.com',
+        name: 'Pinned User',
+        deviceSlug: 'pinned-box',
+        permissions: {
+          projects: ['seeyousunday'],
+          hosts: ['collab-kasadis-gem', 'collab-extra'],
+          interactiveTerminals: true,
+          managePreviews: true,
+          linkPeerHub: false,
+        },
+      }),
+    })
+    expect(createRes.status).toBe(200)
+    const created = (await createRes.json()) as {
+      invite: { permissions: { hosts: string[] } }
+    }
+    expect(created.invite.permissions.hosts).toEqual(['collab-kasadis-gem', 'collab-extra'])
+
+    // Partial PATCH preserves permissions.hosts while updating managePreviews.
+    const patchRes = await req(`/api/collab/users/${encodeURIComponent('pinned@example.com')}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ permissions: { managePreviews: false } }),
+    })
+    expect(patchRes.status).toBe(200)
+    const patched = (await patchRes.json()) as {
+      user: { permissions: { hosts: string[]; managePreviews: boolean } }
+    }
+    expect(patched.user.permissions.hosts).toEqual(['collab-kasadis-gem', 'collab-extra'])
+    expect(patched.user.permissions.managePreviews).toBe(false)
+
+    // GET /api/collab returns availableHosts with collab/peerHub hosts and excludes davion-sidarli/aico/agent-work.
+    const overviewRes = await req('/api/collab')
+    expect(overviewRes.status).toBe(200)
+    const overview = (await overviewRes.json()) as { availableHosts: string[] }
+    expect(overview.availableHosts).toEqual([
+      'collab-extra',
+      'collab-kasadis-gem',
+      'collab-shared-vm',
+      'partner-box',
+    ])
+    expect(overview.availableHosts).not.toContain('davion-sidarli')
+    expect(overview.availableHosts).not.toContain('aico')
+    expect(overview.availableHosts).not.toContain('agent-work')
+  })
+
+  it('allocates deterministic local forwarder ports (17449+) with tunnelHostname in upsertFleetWanPeer', () => {
+    const first = upsertFleetWanPeer(
+      fleetConfigPath,
+      'collab-nate-mbp',
+      'fleet-nate-mbp.summitflow.dev',
+    )
+    expect(first.updated).toBe(true)
+    expect(first.localPort).toBe(17449)
+    expect(first.tunnelHostname).toBe('fleet-nate-mbp.summitflow.dev')
+    expect(first.forwarder?.command).toBe(
+      'cloudflared access tcp --hostname fleet-nate-mbp.summitflow.dev --url 127.0.0.1:17449',
+    )
+    expect(first.forwarder?.unitName).toBe('cloudflared-fleet-collab-nate-mbp.service')
+
+    const second = upsertFleetWanPeer(
+      fleetConfigPath,
+      'collab-alex-vm',
+      'fleet-alex-vm.summitflow.dev',
+    )
+    expect(second.updated).toBe(true)
+    expect(second.localPort).toBe(17450)
+    expect(second.forwarder?.command).toBe(
+      'cloudflared access tcp --hostname fleet-alex-vm.summitflow.dev --url 127.0.0.1:17450',
+    )
+
+    // Re-upserting the first peer keeps its existing allocated port deterministically.
+    const repeat = upsertFleetWanPeer(
+      fleetConfigPath,
+      'collab-nate-mbp',
+      'fleet-nate-mbp.summitflow.dev',
+    )
+    expect(repeat.updated).toBe(true)
+    expect(repeat.localPort).toBe(17449)
+
+    const doc = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as {
+      peers: {
+        name: string
+        endpoint: { address: string; port: number }
+        wan: boolean
+        peerHub: boolean
+        tunnelHostname: string
+      }[]
+    }
+    expect(doc.peers).toEqual([
+      {
+        name: 'collab-nate-mbp',
+        endpoint: { address: '127.0.0.1', port: 17449 },
+        wan: true,
+        peerHub: true,
+        tunnelHostname: 'fleet-nate-mbp.summitflow.dev',
+      },
+      {
+        name: 'collab-alex-vm',
+        endpoint: { address: '127.0.0.1', port: 17450 },
+        wan: true,
+        peerHub: true,
+        tunnelHostname: 'fleet-alex-vm.summitflow.dev',
+      },
+    ])
   })
 })
 

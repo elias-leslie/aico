@@ -14,6 +14,8 @@ export type UserRole = 'owner' | 'collaborator'
 export interface UserPermissions {
   /** 'all' = current and future projects; string[] = allowlisted project IDs only. */
   projects: 'all' | string[]
+  /** 'all' = any host in the fleet; string[] = allowlisted hostnames only. */
+  hosts?: 'all' | string[]
   /** Allow switching from watch mode to interactive input on this hub. */
   interactiveTerminals: boolean
   /** Allow starting and stopping test-server previews on this hub. */
@@ -21,6 +23,8 @@ export interface UserPermissions {
   /** Allow pairing/connecting their own peer hub. */
   linkPeerHub: boolean
 }
+
+export type ResolvedUserPermissions = UserPermissions & { hosts: 'all' | string[] }
 
 export interface UserRecord {
   email: string
@@ -48,9 +52,11 @@ export type UserResolution = { ok: true; user: RequestUser } | { ok: false; refu
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/
+const HOST_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
-const FULL_PERMISSIONS: UserPermissions = Object.freeze({
+const FULL_PERMISSIONS: ResolvedUserPermissions = Object.freeze({
   projects: 'all',
+  hosts: 'all',
   interactiveTerminals: true,
   managePreviews: true,
   linkPeerHub: true,
@@ -60,10 +66,11 @@ const FULL_PERMISSIONS: UserPermissions = Object.freeze({
 export function resolvePermissions(
   role: UserRole,
   raw?: Partial<UserPermissions> | null,
-): UserPermissions {
+): ResolvedUserPermissions {
   if (role === 'owner' || !raw) {
     return {
       projects: 'all',
+      hosts: 'all',
       interactiveTerminals: true,
       managePreviews: true,
       linkPeerHub: true,
@@ -73,8 +80,13 @@ export function resolvePermissions(
     raw.projects === 'all' || raw.projects === undefined
       ? 'all'
       : [...new Set(raw.projects.map((p) => p.trim().toLowerCase()).filter(Boolean))]
+  const hosts =
+    raw.hosts === 'all' || raw.hosts === undefined
+      ? 'all'
+      : [...new Set(raw.hosts.map((h) => h.trim().toLowerCase()).filter(Boolean))]
   return {
     projects,
+    hosts,
     interactiveTerminals: raw.interactiveTerminals ?? true,
     managePreviews: raw.managePreviews ?? true,
     linkPeerHub: raw.linkPeerHub ?? true,
@@ -94,12 +106,25 @@ export function canAccessProject(
   return user.permissions.projects.some((id) => id.toLowerCase() === needle)
 }
 
+/** True when `user` is allowed to access sessions, terminals, or files on `host` (null/empty = `localHostName`). */
+export function canAccessHost(
+  user: RequestUser | undefined,
+  host: string | null | undefined,
+  localHostName?: string,
+): boolean {
+  if (!user || !user.multiUser || user.role === 'owner' || !user.permissions) return true
+  if (user.permissions.hosts === undefined || user.permissions.hosts === 'all') return true
+  const effective = (host?.trim() || localHostName?.trim() || '').toLowerCase()
+  if (!effective) return false
+  return user.permissions.hosts.some((h) => h.toLowerCase() === effective)
+}
+
 function parsePermissions(
   path: string,
   email: string,
   role: UserRole,
   raw: unknown,
-): UserPermissions | undefined {
+): ResolvedUserPermissions | undefined {
   if (raw === undefined || raw === null) return undefined
   if (typeof raw !== 'object' || Array.isArray(raw))
     throw new Error(`${path}: user ${email} permissions must be an object`)
@@ -115,6 +140,17 @@ function parsePermissions(
       projects.push(item.trim().toLowerCase())
     }
   }
+  let hosts: 'all' | string[] = 'all'
+  if (obj.hosts !== undefined && obj.hosts !== 'all') {
+    if (!Array.isArray(obj.hosts))
+      throw new Error(`${path}: user ${email} permissions.hosts must be "all" or string[]`)
+    hosts = []
+    for (const item of obj.hosts) {
+      if (typeof item !== 'string' || !HOST_NAME_PATTERN.test(item.trim().toLowerCase()))
+        throw new Error(`${path}: user ${email} has invalid host "${String(item)}"`)
+      hosts.push(item.trim().toLowerCase())
+    }
+  }
   const boolOrDefault = (key: string): boolean => {
     const val = obj[key]
     if (val === undefined) return true
@@ -124,6 +160,7 @@ function parsePermissions(
   }
   return resolvePermissions(role, {
     projects,
+    hosts,
     interactiveTerminals: boolOrDefault('interactiveTerminals'),
     managePreviews: boolOrDefault('managePreviews'),
     linkPeerHub: boolOrDefault('linkPeerHub'),

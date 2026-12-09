@@ -1,5 +1,12 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { Rail } from './Rail'
 
 const state = vi.hoisted(() => ({
@@ -56,6 +63,12 @@ beforeEach(() => {
   state.worst = 'failed'
   state.chips = [{ text: '3 problems', tone: 'failed' }]
   state.groups = [{ teams: [1, 2, 3] }]
+  resetAuthSessionForTest()
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  resetAuthSessionForTest()
 })
 
 describe('Rail', () => {
@@ -126,5 +139,43 @@ describe('Rail', () => {
     expect(settings).toHaveAttribute('aria-haspopup', 'menu')
     fireEvent.click(settings)
     expect(screen.getByRole('menuitem', { name: /Logins/ })).toBeVisible()
+  })
+
+  it('hides owner-only rail items for collaborators and exposes Changes, Projects, and Workbench', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/session') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              mode: 'cloudflare-access',
+              authenticated: true,
+              email: 'nate.freeman.npi@gmail.com',
+              name: 'Nate Freeman',
+              role: 'collaborator',
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }),
+    )
+
+    render(<Rail slots={[]} onSelect={vi.fn()} onNewSession={vi.fn()} />)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('rail-collaborator-badge')).toBeVisible()
+    })
+
+    expect(screen.queryByRole('button', { name: /^Needs you/ })).toBeNull()
+    expect(screen.queryByTestId('rail-system')).toBeNull()
+    expect(screen.queryByRole('button', { name: /^Quota/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
+
+    expect(screen.getByRole('button', { name: 'New session' })).toBeVisible()
+    expect(screen.getByTestId('rail-projects')).toBeVisible()
+    expect(screen.getByTestId('rail-changes')).toBeVisible()
+    expect(screen.getByTestId('rail-workbench')).toBeVisible()
   })
 })
