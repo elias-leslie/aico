@@ -13,7 +13,14 @@ export interface FleetSettings {
   stateDir: string
   allowlist: string
   listen: Endpoint
-  peers: { name: string; endpoint: Endpoint; tools?: string[]; hardware?: string }[]
+  peers: {
+    name: string
+    endpoint: Endpoint
+    tools?: string[]
+    hardware?: string
+    /** Explicit WAN peer (e.g. Cloudflare TCP tunnel hostname or Tailnet CGNAT IP); still pinned by Ed25519 TLS. */
+    wan?: boolean
+  }[]
   /** Optional label for the physical computer this machine runs on. Peers with the same label
    * share a computer (a VM beside this one, say); containers need none, they share this kernel. */
   hardware?: string
@@ -50,6 +57,19 @@ export function lanAddress(address: string): boolean {
   const [a, b] = address.split('.').map(Number)
   return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
 }
+
+const WAN_HOSTNAME =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
+
+/** Explicit WAN peer endpoint: LAN/loopback (e.g. cloudflared access tcp), CGNAT 100.64/10, or lowercase DNS hostname. */
+export function wanAddress(address: string): boolean {
+  if (lanAddress(address)) return true
+  if (isIP(address) === 4) {
+    const [a, b] = address.split('.').map(Number)
+    return a === 100 && b >= 64 && b <= 127
+  }
+  return address.length <= 253 && WAN_HOSTNAME.test(address)
+}
 export function localAddress(address: string): boolean {
   return (
     lanAddress(address) &&
@@ -76,14 +96,24 @@ export function readSettings(env: NodeJS.ProcessEnv, controlSocket: string): Fle
     throw error
   }
   const value = JSON.parse(raw) as FleetSettings
-  const endpoint = (e: Endpoint) =>
-    e && lanAddress(e.address) && Number.isInteger(e.port) && e.port > 0 && e.port <= 65535
+  const endpoint = (e: Endpoint, wan = false) =>
+    e &&
+    (wan ? wanAddress(e.address) : lanAddress(e.address)) &&
+    Number.isInteger(e.port) &&
+    e.port > 0 &&
+    e.port <= 65535
   if (
     !endpoint(value.listen) ||
     !Array.isArray(value.peers) ||
-    value.peers.some((peer) => !endpoint(peer.endpoint))
+    value.peers.some(
+      (peer) =>
+        (peer.wan !== undefined && typeof peer.wan !== 'boolean') ||
+        !endpoint(peer.endpoint, peer.wan === true),
+    )
   )
-    throw new Error('Fleet endpoints must be literal LAN addresses')
+    throw new Error(
+      'Fleet endpoints must be literal LAN addresses (or explicit wan peer addresses)',
+    )
   // At boot the network can come up after the service: a retry fixes this one, unlike the error above.
   if (!localAddress(value.listen.address))
     throw new Error(

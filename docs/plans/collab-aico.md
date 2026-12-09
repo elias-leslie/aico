@@ -7,29 +7,34 @@ Start on the **Light Path** (stock Linux Tether inside isolated Lima `vz` VMs on
 
 ---
 
-## Target Topology (Symmetric Dual-Hub)
+## Target Topology (Symmetric Peer-to-Peer Hubs, N Collaborators)
 
 ```text
-YOUR SIDE (works 100% if his Mac is off)         HIS SIDE (works 100% if your boxes are off)
+YOUR SIDE (works 100% if others are off)          COLLABORATOR SIDE (e.g., Nate Freeman)
 ┌──────────────────────────────────────────┐     ┌──────────────────────────────────────────────┐
-│ davion-gem (Proxmox)                     │     │ His Mac (Apple Silicon, Lima vz)             │
-│  ├─ collab-gem (CT/VM: Aico Web + Hub)   │<───>│  ├─ collab-mac (Lima VM: Aico Web + Hub +    │
-│  │   https://gem.collab.summitflow.dev   │ WAN │  │   Tether, mounts: [], localhost:3002 +     │
-│  ├─ collab-dev (VM: shared project work) │Ed255│  │   https://mac.collab.summitflow.dev)       │
-│  └─ *.dev.<project-domain> (previews)    │TLS  │  ├─ Extra cloned collab-* Lima VMs           │
-│                                          │ via │  ├─ aico-lima-host (scoped LaunchAgent:      │
-│  Proxmox API -> power/wake/snapshots     │ CF  │  │   list/start/stop/clone/APFS snapshot)     │
-│                                          │     │  └─ *.mac.dev.<project-domain> (previews)    │
+│ davion-gem (Proxmox)                     │     │ Nate's Mac (Apple Silicon, Lima vz)          │
+│  ├─ hub: kasadis-gem (Aico Web + Hub)    │<───>│  ├─ hub: nate-mbp (Lima VM: Aico Web + Hub + │
+│  │   https://collab-kasadis-gem.         │ WAN │  │   Tether, mounts: [], localhost:3002 +     │
+│  │   summitflow.dev                      │Ed255│  │   https://collab-nate-mbp.summitflow.dev)  │
+│  ├─ dev VMs: kasadis-dev-* (seeyousunday)│TLS  │  ├─ Extra cloned collab-* Lima VMs           │
+│  └─ previews: sys-<slug>.summitflow.dev  │ via │  ├─ aico-lima-host (scoped LaunchAgent:      │
+│                                          │ CF  │  │   list/start/stop/clone/APFS snapshot)     │
+│  Proxmox API -> power/wake/snapshots     │     │  └─ previews: sys-nate-<slug>.summitflow.dev │
 └──────────────────────────────────────────┘     └──────────────────────────────────────────────┘
                                          \         /
                                     GitHub (per-project)
                                    async source of truth
 ```
 
+**Naming & Scaling for Many Collaborators:**
+- **Owner-qualified device/hub IDs:** `<person>-<device>` (e.g., `kasadis-gem`, `nate-mbp`, `nate-studio`) paired with each node's immutable Ed25519 public-key fingerprint in `/etc/aico/fleet-peers.json`. Avoids generic `mac`/`gem` collisions as collaborators and devices grow.
+- **Cloudflare Universal SSL awareness:** Free Cloudflare Universal SSL covers one subdomain level (`*.summitflow.dev`). Default 3rd-level templates (`collab-<hub-id>.summitflow.dev` and `<project>-<slug>.summitflow.dev`, e.g., `sys-nate-map.summitflow.dev`) work at $0 with zero cert errors; `previewHostnameTemplate` is configurable per project so projects on their own domain (`<slug>.seeyousunday.org`) or with Cloudflare ACM (`<slug>.<project>.summitflow.dev`) work identically.
+- **Descriptive preview slugs:** Prefer descriptive slugs (`sys-audit`, `sys-nate-map`, `sys-claim-flow`) defaulting from `<project>-<owner>-<branch-slug>` with automatic numeric suffix fallback only on collision.
+
 **Segmentation guarantees:**
-- Personal `davion-sidarli` Aico, `kasadis` home, Neri, homelab backups, and personal Logins stay completely walled off from `collab-gem` / `collab-dev`.
-- His Mac Lima VMs run with `mounts: []` (no macOS filesystem mount, no SSH agent forwarding); `aico-lima-host` only manages allowlisted `collab-*` Lima instances (zero arbitrary shell).
-- Either side works 100% independently when the other side is powered off; unreachable/stopped hosts show cleanly as **Off** (never Failed/Late).
+- Personal `davion-sidarli` Aico, `kasadis` home, Neri, homelab backups, and personal Logins stay completely walled off from `kasadis-gem` / `kasadis-dev-*`.
+- Collaborator Mac Lima VMs run with `mounts: []` (no macOS filesystem mount, no SSH agent forwarding); `aico-lima-host` only manages allowlisted `collab-*` Lima instances (zero arbitrary shell).
+- Every hub works 100% independently when any other hub is powered off; unreachable/stopped hosts show cleanly as **Off** (never Failed/Late).
 
 ---
 

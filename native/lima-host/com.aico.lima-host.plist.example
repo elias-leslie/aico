@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.aico.lima-host</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/REPLACE_USER/.local/share/aico-lima-host/server.mjs</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>AICO_LIMA_HOST_TOKEN_FILE</key>
+    <string>/Users/REPLACE_USER/.config/aico-lima-host/token</string>
+    <key>AICO_LIMA_HOST_PORT</key>
+    <string>7489</string>
+    <key>AICO_LIMA_PREFIX</key>
+    <string>collab-</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/REPLACE_USER/Library/Logs/aico-lima-host.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/REPLACE_USER/Library/Logs/aico-lima-host.err.log</string>
+</dict>
+</plist>

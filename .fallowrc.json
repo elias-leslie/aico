@@ -6,7 +6,8 @@
     "vitest.load-proof.ts",
     "packages/checks/src/vitest-tmp.ts",
     "packages/web-frontend/public/sw.js",
-    "packages/web-frontend/test-stubs/*"
+    "packages/web-frontend/test-stubs/*",
+    "native/lima-host/server.mjs"
   ],
   "ignorePatterns": [
     "docs/plans/**/*.html",

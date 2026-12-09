@@ -1,0 +1,65 @@
+# Isolated Ubuntu 24.04 LTS Lima template for Collab Aico on macOS (Apple Silicon).
+#
+# Segmentation guarantees:
+# - mounts: []          -> zero access to macOS /Users or personal files
+# - ssh.forwardAgent: false -> zero forwarding of personal macOS SSH keys
+# - vmType: vz          -> Apple Virtualization.framework (fast, low RAM/battery, systemd + cgroup v2)
+# - Automatic localhost port forwarding: Aico web (:3002) and dev servers (:3040, :3100-3199)
+#   are reachable natively in the Mac's browser at http://localhost:<port>.
+
+vmType: "vz"
+rosetta:
+  enabled: true
+  binfmt: true
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: "aarch64"
+  - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-amd64.img"
+    arch: "x86_64"
+
+cpus: 4
+memory: "8GiB"
+disk: "60GiB"
+
+# Hard isolation: never mount the host macOS filesystem inside the collab VM.
+mounts: []
+
+ssh:
+  forwardAgent: false
+
+portForwards:
+  # Local Aico Web UI (works even with zero internet)
+  - guestPort: 3002
+    hostPort: 3002
+  # Primary dev server + preview port range
+  - guestPort: 3040
+    hostPort: 3040
+  - guestPortRange: [3100, 3199]
+    hostPortRange: [3100, 3199]
+
+provision:
+  - mode: system
+    script: |
+      #!/usr/bin/env bash
+      set -euxo pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        ca-certificates curl git jq tmux build-essential python3 python3-venv \
+        caddy gnupg lsb-release
+      # Node.js 22 LTS
+      if ! command -v node >/dev/null 2>&1; then
+        curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+        apt-get install -y nodejs
+      fi
+      # cloudflared (outbound Cloudflare Tunnel for hub, WAN fleet, and previews)
+      if ! command -v cloudflared >/dev/null 2>&1; then
+        mkdir -p --mode=0755 /usr/share/keyrings
+        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
+        echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared noble main' \
+          | tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
+        apt-get update && apt-get install -y cloudflared
+      fi
+      # Enable systemd user lingering for Tether background sessions.
+      loginctl enable-linger "${LIMA_CIDATA_USER:-ubuntu}" || true

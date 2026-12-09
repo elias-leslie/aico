@@ -402,6 +402,7 @@ export class Hub {
       apiVersion: peer.apiVersion,
       update: peer.update,
       canSleep: peer.entry.sleep !== null,
+      ...(peer.entry.peerHub ? { peerHub: true } : {}),
     }))
   }
 
@@ -415,6 +416,8 @@ export class Hub {
    * peer that names no API, or a newer one, is left alone. A peer on the same
    * API but another build is `checkBuild`'s. */
   private checkRelease(peer: Peer): void {
+    // Independent collaborator hubs manage their own releases; never auto-overwrite them.
+    if (peer.entry.peerHub) return
     // The production updater sends only verified, signed releases.
     const from = peer.apiVersion
     if (
@@ -441,6 +444,7 @@ export class Hub {
    * cost); `releaseAction` decides. Called when the host's list is in and,
    * for a host that waited on its sessions, by the sweep. */
   private checkBuild(peer: Peer): void {
+    if (peer.entry.peerHub) return
     const name = peer.name
     if (!peer.live || this.updates.has(name)) return
     const api = peer.apiVersion

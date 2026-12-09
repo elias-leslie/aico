@@ -99,6 +99,16 @@ describe('hosts registry', () => {
     })
   })
 
+  it('accepts peerHub: true for independent collaborator hubs and rejects non-boolean values', () => {
+    const ok = parseHosts(JSON.stringify([{ ...VALID, name: 'nate-mbp', peerHub: true }]))
+    expect(ok.errors).toEqual([])
+    expect(ok.hosts[0]).toMatchObject({ name: 'nate-mbp', peerHub: true })
+
+    const bad = parseHosts(JSON.stringify([{ ...VALID, peerHub: 'yes' }]))
+    expect(bad.hosts).toEqual([])
+    expect(bad.errors[0]).toContain('peerHub must be true or false')
+  })
+
   it('keeps an entry with fields it does not know, and says which', () => {
     const { hosts, errors, held } = parseHosts(
       JSON.stringify([{ ...VALID, password: 'x', later: 1 }]),

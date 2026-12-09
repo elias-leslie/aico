@@ -36,6 +36,8 @@ export interface HostEntry {
   /** Minutes a powered-on host with a `sleep` command may sit with no sessions before the hub
    * powers it off (src/hub/idle-off.ts); 0 keeps it on. */
   idleOffMin: number
+  /** Independent collaborator hub (symmetric peer-to-peer federation): never auto-updated by this hub. */
+  peerHub?: boolean
 }
 
 export interface HostsLoad {
@@ -71,6 +73,7 @@ const FIELDS = new Set([
   'stateDir',
   'idleOffMin',
   'forwards',
+  'peerHub',
 ])
 /** A loopback URL on the host: safe to pass through the remote shell unquoted. */
 const HEALTH_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}(\/[A-Za-z0-9._~/-]*)?$/
@@ -190,6 +193,8 @@ function parseEntry(value: unknown, index: number): HostEntry | string {
   }
   if (raw.forwards !== undefined && !forwardPorts(raw.forwards))
     return `${name}: forwards must be a list of ports 1-65535`
+  if (raw.peerHub !== undefined && typeof raw.peerHub !== 'boolean')
+    return `${name}: peerHub must be true or false`
   return {
     name,
     ssh,
@@ -203,6 +208,7 @@ function parseEntry(value: unknown, index: number): HostEntry | string {
     wakeTimeoutSec,
     stateDir,
     idleOffMin,
+    ...(raw.peerHub === true ? { peerHub: true } : {}),
   }
 }
 

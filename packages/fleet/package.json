@@ -35,6 +35,8 @@
     "./releases": "./src/releases.ts",
     "./power": "./src/power.ts",
     "./proxmox": "./src/proxmox.ts",
+    "./vm-provider": "./src/vm-provider.ts",
+    "./lima": "./src/lima.ts",
     "./hub/hub": "./src/hub/hub.ts",
     "./hub/host-admin": "./src/hub/host-admin.ts",
     "./hub/idle-off": "./src/hub/idle-off.ts",
