@@ -500,6 +500,83 @@ describe('Needs you', () => {
     await needsYou.noticeAccepted(store.accept(plain, 'local', [], 0).id, plain)
     expect(asks.created).toHaveLength(1)
   })
+
+  it('files no ask when a notice type is silenced everywhere, unless turned back on', async () => {
+    const store = new NotifyStore(':memory:')
+    const asks = new FakeAsks()
+    const todo = parseNotice({
+      v: 1,
+      source: 'jobinator-4000',
+      kind: 'todo',
+      title: 'Follow-ups due',
+      body: '4 waiting on you.',
+      open: 'https://jobinator.example/followups',
+      actions: ['open', 'done'],
+    })
+    const { id } = store.accept(todo, 'local', [], 0)
+    await new NeedsYou({ store, asks }).noticeAccepted(id, todo)
+    expect(asks.created).toEqual([])
+
+    const enabled = new NeedsYou({
+      store,
+      asks,
+      choices: {
+        choice: (type, channel) => (type === 'jobinator' && channel === 'desktop' ? true : null),
+      },
+    })
+    await enabled.noticeAccepted(id, todo)
+    expect(asks.created).toHaveLength(1)
+    store.close()
+  })
+
+  it('files no "Was this you?" ask for routine OmniNull upload / new destination alerts, but keeps serious rules', async () => {
+    const store = new NotifyStore(':memory:')
+    const asks = new FakeAsks()
+    const needsYou = new NeedsYou({ store, asks })
+    const routine = [
+      parseNotice({
+        v: 1,
+        source: 'ominull',
+        severity: 'warning',
+        title: 'Security alert on LAPTOP-85T7CI9J',
+        body: 'chrome.exe on LAPTOP-85T7CI9J sent 1.0 MB to akamai, somewhere this device never sent anything before at 02:27 UTC.',
+        key: 'alerts:r1',
+        fields: [{ label: 'Rule', value: 'upload to a new place' }],
+        actions: ['expected', 'not-expected'],
+      }),
+      parseNotice({
+        v: 1,
+        source: 'ominull',
+        severity: 'warning',
+        title: 'Security alert on davion-sidarli',
+        body: 'codex on davion-sidarli reached 172.64.155.209:443 for the first time and sent 2.3 MB there within the hour.',
+        key: 'alerts:r2',
+        fields: [{ label: 'Rule', value: 'agent new destination' }],
+        actions: ['expected', 'not-expected'],
+      }),
+    ]
+    for (const notice of routine) {
+      const { id } = store.accept(notice, 'ominull', [], 0)
+      await needsYou.noticeAccepted(id, notice)
+    }
+    expect(asks.created).toEqual([])
+
+    const serious = parseNotice({
+      v: 1,
+      source: 'ominull',
+      severity: 'critical',
+      title: 'Security alert on aico',
+      body: 'Decoy credential touched on aico.',
+      key: 'alerts:s1',
+      fields: [{ label: 'Rule', value: 'DECOY_TOUCH' }],
+      actions: ['expected', 'not-expected'],
+    })
+    const { id } = store.accept(serious, 'ominull', [], 1)
+    await needsYou.noticeAccepted(id, serious)
+    expect(asks.created).toHaveLength(1)
+    expect(asks.created[0]?.question).toMatch(/^Was this you\? Security alert on aico/)
+    store.close()
+  })
 })
 
 describe('phone route for info notices', () => {

@@ -10,6 +10,7 @@ export {
   NO_CHOICES,
   type NoticeChannel,
   type NoticeChoices,
+  silencedEverywhere,
 } from './choices'
 export {
   b64u,
@@ -29,6 +30,7 @@ export {
   type AskPort,
   type AskRequest,
   alertIds,
+  isRoutineOminull,
   NeedsYou,
   NOT_ME,
   THAT_WAS_ME,

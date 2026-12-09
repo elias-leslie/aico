@@ -221,6 +221,47 @@ describe('POST /api/ominull/push', () => {
     expect(stored).toMatchObject({ via: 'ominull', askId: 'ask1' })
   })
 
+  it('keeps routine OmniNull upload / new destination alerts and silenced jobinator notices out of Needs you', async () => {
+    const routineOminull = {
+      v: 1,
+      source: 'ominull',
+      severity: 'warning',
+      title: 'Security alert on LAPTOP-85T7CI9J',
+      body: 'chrome.exe sent 1.0 MB to akamai, somewhere this device never sent anything before at 02:27 UTC.',
+      key: 'alerts:routine-1',
+      fields: [{ label: 'Rule', value: 'upload to a new place' }],
+      actions: ['expected', 'not-expected'],
+    }
+    const pushRes = await call('POST', '/api/ominull/push', {
+      body: { notices: [routineOminull] },
+      headers: { 'x-api-key': KEY },
+    })
+    expect(pushRes.status).toBe(200)
+    const jobRes = await call('POST', '/api/notices', {
+      body: {
+        v: 1,
+        source: 'jobinator-4000',
+        kind: 'todo',
+        severity: 'warning',
+        title: 'Follow-ups due',
+        body: '4 waiting on you.',
+        key: 'jobinator:followups',
+        actions: ['open', 'done'],
+      },
+    })
+    expect(jobRes.status).toBe(200)
+    await settle()
+    expect(tetherCalls).toEqual([])
+    expect(hub.store.get(pushRes.body.notices[0].id)?.notice).toMatchObject({
+      push: 'tray',
+      desktop_card: false,
+    })
+    expect(hub.store.get(jobRes.body.id)?.notice).toMatchObject({
+      push: 'tray',
+      desktop_card: false,
+    })
+  })
+
   it('refuses a missing or unknown key, a proxied caller, and anything not the hub’s', async () => {
     const push = (body: unknown, headers: Record<string, string> = { 'x-api-key': KEY }) =>
       call('POST', '/api/ominull/push', { body, headers })

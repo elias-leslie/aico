@@ -5,6 +5,7 @@
 // "That was me" on an OmniNull alert goes back to the hub's verdict route.
 
 import type { StatusRow } from '@aico/status'
+import { NO_CHOICES, type NoticeChoices, silencedEverywhere } from './choices'
 import { asksOwner, asksVerdict, type Notice } from './notice'
 import type { NotifyStore } from './store'
 
@@ -46,6 +47,38 @@ export function alertIds(notice: Notice): string[] {
   const match = /^alerts:(.+)$/.exec(notice.key ?? '')
   if (notice.source !== 'ominull' || !match) return []
   return [...new Set((match[1] as string).split(',').filter(Boolean))].slice(0, MAX_VERDICT_IDS)
+}
+
+const ROUTINE_OMINULL_RULE = /upload to a new place|new[\s_-]+destination/i
+const ROUTINE_OMINULL_TEXT =
+  /somewhere this device never sent anything before|reached .+ for the first time and sent/i
+
+/** Routine OmniNull first-seen destination / upload alerts stay in the tray without paging or
+ * raising a "Was this you?" Needs you card; serious rules keep paging as security events. */
+export function isRoutineOminull(notice: {
+  source?: unknown
+  title?: unknown
+  body?: unknown
+  fields?: unknown
+}): boolean {
+  if (notice.source !== 'ominull') return false
+  if (Array.isArray(notice.fields)) {
+    for (const field of notice.fields) {
+      if (
+        field &&
+        typeof field === 'object' &&
+        typeof (field as { label?: unknown }).label === 'string' &&
+        /^rule$/i.test((field as { label: string }).label) &&
+        typeof (field as { value?: unknown }).value === 'string' &&
+        ROUTINE_OMINULL_RULE.test((field as { value: string }).value)
+      ) {
+        return true
+      }
+    }
+  }
+  if (typeof notice.title === 'string' && ROUTINE_OMINULL_TEXT.test(notice.title)) return true
+  if (typeof notice.body === 'string' && ROUTINE_OMINULL_TEXT.test(notice.body)) return true
+  return false
 }
 
 const cut = (text: string, max: number) =>
@@ -108,6 +141,7 @@ export class NeedsYou {
       store: NotifyStore
       asks: AskPort
       verdict?: VerdictPort | null
+      choices?: NoticeChoices
       now?: () => number
     },
   ) {}
@@ -119,6 +153,8 @@ export class NeedsYou {
   /** A notice just accepted: files its ask when it asks the owner something. */
   async noticeAccepted(id: string, notice: Notice): Promise<void> {
     if (!asksOwner(notice)) return
+    if (isRoutineOminull(notice)) return
+    if (silencedEverywhere(notice, this.options.choices ?? NO_CHOICES)) return
     const askId = await this.options.asks.create(noticeAsk(id, notice))
     this.options.store.setAsk(id, askId)
   }

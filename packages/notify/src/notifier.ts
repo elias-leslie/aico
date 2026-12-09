@@ -11,7 +11,7 @@ import {
   type NoticeChoices,
 } from './choices'
 import type { PhoneSender } from './fcm'
-import type { NeedsYou } from './needs-you'
+import { isRoutineOminull, type NeedsYou } from './needs-you'
 import { type Notice, parseNotice } from './notice'
 import type { Outbox } from './outbox'
 import { type Accepted, ANY_PHONE, type NotifyStore, type Via } from './store'
@@ -45,12 +45,18 @@ function aboutOf(
 /**
  * An OmniNull detection page (an alert keyed `alerts:<id>`, warning or critical) is a security
  * event whatever the hub's own routing says; the hub is not ours to change, so the reason is
- * added here, once, at the door.
+ * added here, once, at the door. Routine first-seen upload / new-destination notices are never
+ * promoted (and any interrupt is dropped) so they stay quietly in the tray.
  */
 function hubPage(value: unknown, via: Via): unknown {
   const body = value as Record<string, unknown> | null
-  if (via !== 'ominull' || !body || typeof body !== 'object' || body.interrupt !== undefined)
-    return value
+  if (via !== 'ominull' || !body || typeof body !== 'object') return value
+  if (isRoutineOminull(body)) {
+    if (body.interrupt === undefined) return value
+    const { interrupt: _dropped, ...rest } = body
+    return rest
+  }
+  if (body.interrupt !== undefined) return value
   const page =
     (body.kind === undefined || body.kind === 'alert') &&
     (body.severity === 'warning' || body.severity === 'critical') &&
@@ -71,11 +77,15 @@ export class Notifier {
     const now = (this.options.now ?? Date.now)()
     const parsed = parseNotice(hubPage(value, via))
     const choices = this.options.choices ?? NO_CHOICES
+    const routine = isRoutineOminull(parsed)
+    const { interrupt: _interrupt, phone_reason: _phoneReason, ...quietRoutine } = parsed
     const notice = {
-      ...applyDailyLimit(applyPhoneChoice(parsed, choices), () =>
-        this.pushedToday(typeOf(parsed), now),
-      ),
-      desktop_card: desktopCard(parsed, choices),
+      ...(routine
+        ? { ...quietRoutine, push: 'tray' as const }
+        : applyDailyLimit(applyPhoneChoice(parsed, choices), () =>
+            this.pushedToday(typeOf(parsed), now),
+          )),
+      desktop_card: routine ? false : desktopCard(parsed, choices),
       ...aboutOf(parsed, this.options.machine),
       ...(this.options.raisedBy ? { raised_by: this.options.raisedBy } : {}),
     }

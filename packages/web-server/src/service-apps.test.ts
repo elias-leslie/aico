@@ -734,7 +734,11 @@ it('withdraws the ask when a condition resolves while its ask is still being cre
     noticeSettled = done
   })
   const close = vi.fn(async () => {})
-  const needsYou = new NeedsYou({ store: notices, asks: { create: () => created, close } })
+  const needsYou = new NeedsYou({
+    store: notices,
+    asks: { create: () => created, close },
+    choices: { choice: () => true },
+  })
   const accepted = needsYou.noticeAccepted.bind(needsYou)
   vi.spyOn(needsYou, 'noticeAccepted').mockImplementation(async (id, notice) => {
     await accepted(id, notice)

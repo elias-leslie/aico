@@ -171,7 +171,7 @@ const RULES: readonly Rule[] = [
     label: 'Jobinator follow-ups',
     hint: 'Job follow-ups that are due.',
     phone: false,
-    desktop: true,
+    desktop: false,
     match: source('jobinator-4000'),
   },
   {

@@ -144,6 +144,75 @@ describe('the rule', () => {
     const spoofed = notifier.receive({ ...page, key: 'alerts:abc', title: 'From local' }, 'local')
     expect(store.get(spoofed.id)?.notice.push).toBe('tray')
   })
+
+  it('keeps routine OmniNull upload / new destination notices off the phone and desktop, while keeping serious rules paging', () => {
+    const store = new NotifyStore(':memory:')
+    const notifier = new Notifier({
+      store,
+      sender: { devices: () => [] } as never,
+      outbox: { kick: async () => 0 } as never,
+      needsYou: { noticeAccepted: async () => {} } as never,
+      choices: { choice: () => true },
+      log: () => {},
+    })
+    const base = {
+      v: 1,
+      source: 'ominull',
+      kind: 'alert',
+      severity: 'warning',
+      title: 'Security alert on LAPTOP-85T7CI9J',
+      actions: ['expected', 'not-expected'],
+    }
+    const upload = notifier.receive(
+      {
+        ...base,
+        key: 'alerts:u1',
+        body: 'chrome.exe sent 1.0 MB to akamai, somewhere this device never sent anything before at 02:27 UTC.',
+        fields: [{ label: 'Rule', value: 'upload to a new place' }],
+      },
+      'ominull',
+    )
+    expect(store.get(upload.id)?.notice).toMatchObject({ push: 'tray', desktop_card: false })
+    expect(store.get(upload.id)?.notice.interrupt).toBeUndefined()
+
+    const newDest = notifier.receive(
+      {
+        ...base,
+        key: 'alerts:u2',
+        body: 'codex on davion-sidarli reached 172.64.155.209:443 (Cloudflare, Inc.) for the first time and sent 2.3 MB there within the hour.',
+        fields: [{ label: 'Rule', value: 'agent new destination' }],
+        interrupt: 'security',
+      },
+      'ominull',
+    )
+    expect(store.get(newDest.id)?.notice).toMatchObject({ push: 'tray', desktop_card: false })
+    expect(store.get(newDest.id)?.notice.interrupt).toBeUndefined()
+
+    for (const [key, rule] of [
+      ['alerts:s1', 'DECOY_TOUCH'],
+      ['alerts:s2', 'THREAT_INTEL_MATCH'],
+      ['alerts:s3', 'lab escape'],
+      ['alerts:s4', 'LATERAL_PORT_SWEEP'],
+      ['alerts:s5', 'ENDPOINT_SILENT'],
+      ['alerts:s6', 'AGENT_UPLOAD_VOLUME'],
+    ] as const) {
+      const taken = notifier.receive(
+        {
+          ...base,
+          severity: 'critical',
+          key,
+          body: `Serious alert (${rule})`,
+          fields: [{ label: 'Rule', value: rule }],
+        },
+        'ominull',
+      )
+      expect(store.get(taken.id)?.notice, rule).toMatchObject({
+        interrupt: 'security',
+        push: 'phone',
+        desktop_card: true,
+      })
+    }
+  })
 })
 
 describe('what pops up as a corner card', () => {

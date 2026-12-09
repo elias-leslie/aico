@@ -767,6 +767,50 @@ describe('Needs you page', () => {
     expect(within(card).queryByRole('button', { name: 'Done' })).toBeNull()
   })
 
+  it('dismisses an app notice or an agent ask without answering or marking done', async () => {
+    state.asks = [
+      ask({
+        id: 'aaaaaaaaaaaa',
+        session: null,
+        requester: 'ominull',
+        question: 'Was this you? Security alert on host (#19f2ad)',
+        options: ['That was me', 'Not me'],
+        recommended: null,
+        body: 'Notice body.',
+        command: null,
+        origin: 'notice',
+        blocking: false,
+        answerTo: null,
+      }),
+      ask({
+        id: 'bbbbbbbbbbbb',
+        question: 'Finish the single Linux partition?',
+      }),
+    ]
+    render(<NeedsYouPage />)
+    const [appCard, agentCard] = screen.getAllByTestId('ask-card')
+    fireEvent.click(
+      within(appCard as HTMLElement).getByRole('button', { name: 'Dismiss' }),
+    )
+    expect(state.sent).toEqual([
+      { id: 'aaaaaaaaaaaa', reply: { kind: 'dismiss' } },
+    ])
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'Dismissed “ominull”.',
+    )
+
+    fireEvent.click(
+      within(agentCard as HTMLElement).getByRole('button', { name: 'Dismiss' }),
+    )
+    expect(state.sent).toEqual([
+      { id: 'aaaaaaaaaaaa', reply: { kind: 'dismiss' } },
+      { id: 'bbbbbbbbbbbb', reply: { kind: 'dismiss' } },
+    ])
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'Dismissed “Disk merge”.',
+    )
+  })
+
   it('gives a failed Status row the same card: Done and its command, no agent reply', () => {
     state.asks = [
       ask({

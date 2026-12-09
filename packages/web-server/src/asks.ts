@@ -611,6 +611,10 @@ export function registerAskRoutes(router: Router, asks: Asks, answered?: (ask: A
     ask: await asks.act(ctx.params.askId, 'done'),
   }))
 
+  router.on('POST', '/api/asks/:askId/dismiss', async (ctx) => ({
+    ask: await asks.act(ctx.params.askId, 'withdraw'),
+  }))
+
   // Links only: approving happens on the grant page with the security key.
   router.on('GET', '/api/approvals', async () => {
     const taps = await asks.approvals()

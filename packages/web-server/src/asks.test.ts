@@ -2,8 +2,11 @@
 // blocking ask naming the session (never the question), the answer passed
 // through, and the pending host grants as links.
 
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, expect, it } from 'vitest'
-import { type Ask, Asks, askNotice, validateAsk } from './asks'
+import { type Ask, Asks, askNotice, registerAskRoutes, validateAsk } from './asks'
+import { Router } from './http'
 import { NotesStore } from './notes-db'
 import { QUIET, recorder } from './testing-notices'
 
@@ -213,6 +216,33 @@ describe('list and answer', () => {
       body: { option: 0, note: 'go' },
     })
     await expect(asks.act('../x', 'done')).rejects.toMatchObject({ status: 404 })
+  })
+
+  it('POST /api/asks/:askId/dismiss withdraws the ask without answering or marking done', async () => {
+    const tether = fakeTether({
+      'POST /v1/asks/abcdefabcdef/withdraw': { ...ASK, state: 'withdrawn' },
+    })
+    const asks = new Asks({ tether: tether.client as never, publicHost: null, notices: QUIET })
+    const router = new Router()
+    registerAskRoutes(router, asks)
+    const server = createServer((req, res) => {
+      void router.handle(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const res = await fetch(`http://127.0.0.1:${port}/api/asks/abcdefabcdef/dismiss`, {
+        method: 'POST',
+      })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ ask: { ...ASK, state: 'withdrawn' } })
+      expect(tether.calls).toEqual([
+        { method: 'POST', path: '/v1/asks/abcdefabcdef/withdraw', body: undefined },
+      ])
+    } finally {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })
 

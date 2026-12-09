@@ -93,3 +93,11 @@ export function desktopCard(notice: Notice, choices: NoticeChoices): boolean {
 export function desktopOff(type: string, choices: NoticeChoices): boolean {
   return decide(choices, type, 'desktop') === false
 }
+
+/** Whether a notice is off on both phone and desktop, so it stays in the tray without raising a
+ * Needs you card. Approval taps always remain visible. */
+export function silencedEverywhere(notice: Notice, choices: NoticeChoices): boolean {
+  const type = typeOf(notice)
+  if (type === 'approval') return false
+  return decide(choices, type, 'phone') === false && decide(choices, type, 'desktop') === false
+}

@@ -305,7 +305,7 @@ export function AskForm({
   )
 }
 
-/** The buttons under the form: Done, Open, Open session, Reply "Done", Not now. */
+/** The buttons under the form: Done, Open, Open session, Reply "Done", Not now, Dismiss. */
 export function AskActions({
   app,
   hasOptions,
@@ -418,6 +418,18 @@ export function AskActions({
           Not now
         </button>
       )}
+      <button
+        type="button"
+        className={app ? 'lantern-ask-later' : 'lantern-btn ghost small'}
+        disabled={busy}
+        onClick={() => onSend({ kind: 'dismiss' }, 'Dismissed')}
+        title={
+          waitTitle ??
+          'Clears this without answering, marking it done, or confirming anything'
+        }
+      >
+        Dismiss
+      </button>
     </div>
   )
 }

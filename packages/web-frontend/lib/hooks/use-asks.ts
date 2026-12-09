@@ -213,6 +213,7 @@ export type AskReply =
       skippedFiles?: boolean
     }
   | { kind: 'done' }
+  | { kind: 'dismiss' }
 
 /** Answer or close an ask; the lists and the sessions (their needs-you mark) refresh. */
 export function useAskReply() {

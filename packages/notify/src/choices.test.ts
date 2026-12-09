@@ -2,7 +2,14 @@
 // and apply to the next notice and to a push still queued.
 
 import { describe, expect, it } from 'vitest'
-import { desktopCard, desktopOff, type NoticeChannel, type NoticeChoices } from './choices'
+import {
+  desktopCard,
+  desktopOff,
+  NO_CHOICES,
+  type NoticeChannel,
+  type NoticeChoices,
+  silencedEverywhere,
+} from './choices'
 import { parseNotice } from './notice'
 import { Notifier } from './notifier'
 import { Outbox } from './outbox'
@@ -190,10 +197,13 @@ describe('the desktop switch', () => {
   const choose = (value: boolean | null): NoticeChoices => ({ choice: () => value })
 
   it('follows the rule with no choice, and beats it either way', () => {
-    const asks = parseNotice(followUps)
+    const asks = parseNotice({ ...followUps, source: 'browser-automation', key: 'browser:1' })
+    const jobinator = parseNotice(followUps)
     const row = parseNotice({ ...followUps, kind: 'alert', source: 'aico', key: 'status:1' })
     expect(desktopCard(asks, choose(null))).toBe(true)
     expect(desktopCard(asks, choose(false))).toBe(false)
+    expect(desktopCard(jobinator, choose(null))).toBe(false)
+    expect(desktopCard(jobinator, choose(true))).toBe(true)
     expect(desktopCard(row, choose(null))).toBe(false)
     expect(desktopCard(row, choose(true))).toBe(true)
     expect(desktopOff('approval', choose(false))).toBe(true)
@@ -202,6 +212,31 @@ describe('the desktop switch', () => {
   it('never pops an ok', () => {
     const ok = parseNotice({ ...followUps, kind: 'info', severity: 'ok' })
     expect(desktopCard(ok, choose(true))).toBe(false)
+  })
+
+  it('marks a type silenced everywhere only when both phone and desktop are off, never approvals', () => {
+    const jobinator = parseNotice(followUps)
+    expect(silencedEverywhere(jobinator, NO_CHOICES)).toBe(true)
+    expect(
+      silencedEverywhere(jobinator, {
+        choice: (type, ch) => (type === 'jobinator' && ch === 'desktop' ? true : null),
+      }),
+    ).toBe(false)
+    expect(
+      silencedEverywhere(jobinator, {
+        choice: (type, ch) => (type === 'jobinator' && ch === 'phone' ? true : null),
+      }),
+    ).toBe(false)
+
+    const browser = parseNotice({ ...followUps, source: 'browser-automation', key: 'browser:1' })
+    expect(silencedEverywhere(browser, NO_CHOICES)).toBe(false)
+    expect(silencedEverywhere(browser, choose(false))).toBe(true)
+
+    const approval = parseNotice({
+      ...waiting,
+      key: 'approve:elevate:1',
+    })
+    expect(silencedEverywhere(approval, choose(false))).toBe(false)
   })
 })
 

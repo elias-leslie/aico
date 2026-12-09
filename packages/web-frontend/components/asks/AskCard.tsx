@@ -70,6 +70,10 @@ export function AskCard({
       .then(({ ask: saved }) => {
         // Sent: the files are the agent's now, not a draft.
         dropAskCaptureQueue(ask.id)
+        if (answer.kind === 'dismiss') {
+          onSent?.(`Dismissed “${asker.name}”.`)
+          return
+        }
         onSent?.(
           `${saved.delivery === 'wake' ? 'Sent to' : 'Saved for'} “${(saved.answerTo && nameOf(saved.answerTo)) || asker.name}”: ${said}${/[.!?]”?$/.test(said) ? '' : '.'}`,
         )

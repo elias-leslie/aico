@@ -303,6 +303,7 @@ export class NotifyHub {
       store: this.store,
       asks: tetherAsks(deps.tether),
       verdict: hubVerdict(config.ominull),
+      choices: deps.choices,
     })
     this.notifier = new Notifier({
       store: this.store,
