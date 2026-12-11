@@ -12,6 +12,15 @@ export interface ChangeReview {
   updated_at: string
 }
 
+export type ChangePrChecksState = 'pass' | 'fail' | 'pending' | 'unknown'
+
+export interface ChangePrInfo {
+  number: number
+  url: string
+  state: 'open' | 'merged' | 'closed'
+  checks: ChangePrChecksState
+}
+
 export interface ChangeItem {
   change_key: string
   kind: 'wip' | 'commit'
@@ -30,6 +39,9 @@ export interface ChangeItem {
   deletions: number
   files: string[]
   preview_url: string | null
+  session_id?: string | null
+  session_name?: string | null
+  pr?: ChangePrInfo | null
   review: ChangeReview | null
 }
 
@@ -61,7 +73,7 @@ export interface ChangesQuery {
   project?: string
   author?: string
   host?: string
-  state?: 'all' | 'wip' | 'review' | 'committed'
+  state?: 'all' | 'wip' | 'review' | 'reviewed' | 'committed'
   window?: '24h' | '7d' | '30d' | 'all'
   limit?: number
 }

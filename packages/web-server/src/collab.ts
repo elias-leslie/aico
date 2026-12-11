@@ -20,6 +20,16 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Registry } from '@aico/tasks'
 import type { CollabCloudflareClient } from './collab-cloudflare'
+import {
+  type CollabStateSync,
+  type CollabStateSyncConfigPatch,
+  type CollabStateSyncStatus,
+  DEFAULT_AGE_KEY_LOGIN_NAME,
+  DEFAULT_PAT_LOGIN_NAME,
+  DEFAULT_STATE_BRANCH,
+  DEFAULT_SYNC_INTERVAL_SECONDS,
+  normalizePersonId,
+} from './collab-state-sync'
 import type { CollabInviteRow, WebStore } from './db'
 import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
 import { baseDomainFromHost, normalizeSlug } from './previews'
@@ -87,6 +97,8 @@ export interface CollabRouteOptions {
   cloudflare: CollabCloudflareClient
   fleetAllowlistPath?: string
   fleetConfigPath?: string
+  /** Optional Option 2 private `aico-collab-state` syncer for owner status/config endpoints. */
+  collabStateSync?: CollabStateSync
   /** Optional reader for this hub's public Ed25519 fleet identity. */
   readHubIdentity?: () => Promise<HubFleetIdentity | null> | HubFleetIdentity | null
   /** Optional callback fired when a user's permissions change or access is revoked (e.g. close active terminal sockets). */
@@ -698,6 +710,29 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     return [{ email: currentUser.email, name: currentUser.name || 'Owner', role: 'owner' }]
   }
 
+  const stateSyncStatus = (): CollabStateSyncStatus =>
+    options.collabStateSync
+      ? options.collabStateSync.status()
+      : {
+          state: 'unconfigured',
+          configured: false,
+          repoUrl: null,
+          branch: DEFAULT_STATE_BRANCH,
+          personId: normalizePersonId(hostName),
+          patLoginName: DEFAULT_PAT_LOGIN_NAME,
+          patConfigured: false,
+          ageKeyLoginName: DEFAULT_AGE_KEY_LOGIN_NAME,
+          ageKeyConfigured: false,
+          ageRecipientsCount: 0,
+          intervalSeconds: DEFAULT_SYNC_INTERVAL_SECONDS,
+          lastSyncAt: null,
+          lastPullAt: null,
+          lastPushAt: null,
+          pendingPush: false,
+          detail: 'Not configured · local only',
+          watermarks: {},
+        }
+
   // -- Owner management endpoints --------------------------------------------
 
   router.on(
@@ -724,6 +759,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           configured: cloudflare.configured,
           domain: cloudflare.domain,
         },
+        collabStateSync: stateSyncStatus(),
         projects: listAvailableProjects(),
         availableHosts: listAvailableHosts(),
         users: users.list(),
@@ -731,6 +767,80 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           .listCollabInvites()
           .map((row) => toInviteView(row, publicHost, nowMs, livePermissionsFor(row))),
       }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on('GET', '/api/collab/state-sync', () => ({ status: stateSyncStatus() }), {
+    ownerOnly: true,
+  })
+
+  router.on(
+    'PUT',
+    '/api/collab/state-sync',
+    async (ctx) => {
+      if (!options.collabStateSync) {
+        throw new HttpError(503, 'State sync is not enabled on this hub')
+      }
+      const body = objectBody(await ctx.body())
+      for (const forbidden of ['pat', 'token', 'secret', 'privateKey', 'agePrivateKey']) {
+        if (body[forbidden] !== undefined) {
+          throw new HttpError(
+            422,
+            'Do not pass PAT or private key values here; store them in Aico Logins and set the login name',
+          )
+        }
+      }
+      const patch: CollabStateSyncConfigPatch = {}
+      if (body.repoUrl !== undefined) {
+        if (body.repoUrl === null || body.repoUrl === '') {
+          patch.repoUrl = null
+        } else if (typeof body.repoUrl === 'string') {
+          patch.repoUrl = body.repoUrl
+        } else {
+          throw new HttpError(422, 'repoUrl must be a string or null')
+        }
+      }
+      const branch = optionalString(body, 'branch', { max: 120 })
+      if (branch !== undefined) patch.branch = branch
+      const patLoginName = optionalString(body, 'patLoginName', { max: 80 })
+      if (patLoginName !== undefined) patch.patLoginName = patLoginName
+      const ageKeyLoginName = optionalString(body, 'ageKeyLoginName', { max: 80 })
+      if (ageKeyLoginName !== undefined) patch.ageKeyLoginName = ageKeyLoginName
+      const personId = optionalString(body, 'personId', { max: 64 })
+      if (personId !== undefined) patch.personId = personId
+      if (body.intervalSeconds !== undefined) {
+        if (typeof body.intervalSeconds !== 'number') {
+          throw new HttpError(422, 'intervalSeconds must be a number')
+        }
+        patch.intervalSeconds = body.intervalSeconds
+      }
+      if (body.ageRecipients !== undefined) {
+        if (
+          !Array.isArray(body.ageRecipients) ||
+          body.ageRecipients.some((r) => typeof r !== 'string')
+        ) {
+          throw new HttpError(422, 'ageRecipients must be an array of age public key strings')
+        }
+        patch.ageRecipients = body.ageRecipients as string[]
+      }
+      try {
+        return { status: options.collabStateSync.updateConfig(patch) }
+      } catch (error) {
+        throw new HttpError(422, (error as Error).message || 'Invalid state sync configuration')
+      }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/collab/state-sync/run',
+    async () => {
+      if (!options.collabStateSync) {
+        throw new HttpError(503, 'State sync is not enabled on this hub')
+      }
+      return { status: await options.collabStateSync.syncNow() }
     },
     { ownerOnly: true },
   )

@@ -25,6 +25,25 @@ const overviewMock = {
     },
   },
   cloudflare: { configured: true, domain: 'summitflow.dev' },
+  collabStateSync: {
+    state: 'unconfigured' as const,
+    configured: false,
+    repoUrl: null,
+    branch: 'main',
+    personId: 'kasadis',
+    patLoginName: 'aico-collab-state-pat',
+    patConfigured: false,
+    ageKeyLoginName: 'aico-collab-age-key',
+    ageKeyConfigured: false,
+    ageRecipientsCount: 0,
+    intervalSeconds: 120,
+    lastSyncAt: null,
+    lastPullAt: null,
+    lastPushAt: null,
+    pendingPush: false,
+    detail: 'Not configured · local only',
+    watermarks: {},
+  },
   projects: [
     {
       id: 'seeyousunday',
@@ -279,9 +298,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       screen.getByRole('button', { name: /Invite collaborator/i }),
     )
     expect(
-      screen.getByText(
-        /Collaborators can only run terminals on selected collab VMs — never on your personal workstation\./i,
-      ),
+      screen.getByText(/never on your personal workstation/i),
     ).toBeVisible()
 
     const gemBox = screen.getByLabelText(
@@ -470,5 +487,171 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(
       screen.queryByRole('button', { name: /Generate setup instructions/i }),
     ).toBeNull()
+  })
+
+  it('exposes directionality note, yourSessions + per-project visibility, viewChanges/reviewChanges, personal-host join lock on davion-sidarli, and aico-collab-state sync card', async () => {
+    const patchBodies: unknown[] = []
+    const syncPuts: unknown[] = []
+    let syncRunCount = 0
+
+    const personalOverview = {
+      ...overviewMock,
+      hub: {
+        ...overviewMock.hub,
+        name: 'davion-sidarli',
+        personalHost: true,
+        interactiveCollabAllowed: false,
+      },
+      users: [
+        ...overviewMock.users,
+        {
+          email: 'nate.freeman.npi@gmail.com',
+          name: 'Nate Freeman',
+          role: 'collaborator' as const,
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-kasadis-gem'],
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: true,
+            viewChanges: true,
+            reviewChanges: false,
+            yourSessions: 'hidden' as const,
+            yourSessionsByProject: {},
+          },
+        },
+      ],
+    }
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab') {
+          return new Response(JSON.stringify(personalOverview), { status: 200 })
+        }
+        if (url.startsWith('/api/collab/users/') && init?.method === 'PATCH') {
+          patchBodies.push(JSON.parse(String(init.body)))
+          return new Response(
+            JSON.stringify({ user: personalOverview.users[1] }),
+            { status: 200 },
+          )
+        }
+        if (url === '/api/collab/state-sync' && init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body)) as { repoUrl: string }
+          syncPuts.push(body)
+          return new Response(
+            JSON.stringify({
+              status: {
+                ...overviewMock.collabStateSync,
+                state: 'off',
+                configured: true,
+                repoUrl: body.repoUrl,
+                patConfigured: true,
+                detail: 'Configured · waiting for next sync',
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (url === '/api/collab/state-sync/run' && init?.method === 'POST') {
+          syncRunCount += 1
+          return new Response(
+            JSON.stringify({
+              status: {
+                ...overviewMock.collabStateSync,
+                state: 'synced',
+                configured: true,
+                repoUrl:
+                  'https://github.com/elias-leslie/aico-collab-state.git',
+                patConfigured: true,
+                lastSyncAt: new Date().toISOString(),
+                detail: 'Synced',
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    render(<CollaboratorsPage />)
+
+    // Explicit per-hub directionality note is visible.
+    expect(
+      await screen.findByText(/Controls what collaborators see on this hub/i),
+    ).toBeVisible()
+
+    // Expand Nate Freeman's permission controls.
+    fireEvent.click(screen.getByText('Nate Freeman'))
+
+    // On personal workstation davion-sidarli, Join is locked/disabled with explanation tooltip.
+    const defaultGroup = screen.getByRole('radiogroup', {
+      name: /Your sessions visibility for Nate Freeman/i,
+    })
+    const joinButtons = screen.getAllByRole('radio', { name: /Join/i })
+    expect(joinButtons.length).toBeGreaterThanOrEqual(2)
+    for (const btn of joinButtons) {
+      expect(btn).toBeDisabled()
+      expect(btn.getAttribute('title')).toMatch(/davion-sidarli/i)
+    }
+
+    // Switching default yourSessions to Watch sends PATCH.
+    const defaultWatch = defaultGroup.querySelectorAll(
+      '[role="radio"]',
+    )[1] as HTMLElement
+    fireEvent.click(defaultWatch)
+    await waitFor(() => {
+      expect(patchBodies.length).toBeGreaterThanOrEqual(1)
+    })
+    expect(patchBodies[0]).toMatchObject({
+      permissions: { yourSessions: 'watch' },
+    })
+
+    // Per-project visibility override sends yourSessionsByProject.
+    const projGroup = screen.getByRole('radiogroup', {
+      name: /Your sessions for SeeYouSunday/i,
+    })
+    const projWatch = projGroup.querySelectorAll(
+      '[role="radio"]',
+    )[1] as HTMLElement
+    fireEvent.click(projWatch)
+    await waitFor(() => {
+      expect(patchBodies.length).toBeGreaterThanOrEqual(2)
+    })
+    expect(patchBodies[1]).toMatchObject({
+      permissions: { yourSessionsByProject: { seeyousunday: 'watch' } },
+    })
+
+    // Review changes toggle sends reviewChanges: true.
+    fireEvent.click(screen.getByRole('switch', { name: /Review changes/i }))
+    await waitFor(() => {
+      expect(patchBodies.length).toBeGreaterThanOrEqual(3)
+    })
+    expect(patchBodies[2]).toMatchObject({
+      permissions: { reviewChanges: true },
+    })
+
+    // Configure aico-collab-state sync card and trigger Sync now.
+    fireEvent.click(screen.getByRole('button', { name: /Configure/i }))
+    fireEvent.change(screen.getByLabelText(/Private state repository URL/i), {
+      target: {
+        value: 'https://github.com/elias-leslie/aico-collab-state.git',
+      },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Save sync settings/i }))
+    await waitFor(() => {
+      expect(syncPuts).toHaveLength(1)
+    })
+    expect(syncPuts[0]).toMatchObject({
+      repoUrl: 'https://github.com/elias-leslie/aico-collab-state.git',
+    })
+
+    const syncNowBtn = await screen.findByRole('button', { name: /Sync now/i })
+    fireEvent.click(syncNowBtn)
+    await waitFor(() => {
+      expect(syncRunCount).toBe(1)
+    })
   })
 })

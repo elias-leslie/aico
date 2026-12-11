@@ -1,0 +1,280 @@
+/* Collaborators & Hubs Permissions styles — strictly Lantern tokens. */
+
+.directionNote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 8px 12px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--mist);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.directionNote strong {
+  color: var(--bone);
+  font-weight: 600;
+}
+
+.directionIcon {
+  flex: none;
+  color: var(--lantern);
+}
+
+.syncCard {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 12px;
+  background: var(--rim);
+}
+
+.syncHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.syncTitle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--bone);
+}
+
+.syncTitleIcon {
+  color: var(--lantern);
+  flex: none;
+}
+
+.syncHeadActions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.syncMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  margin-top: 8px;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.syncMono {
+  font-family: var(--font-mono);
+  color: var(--bone);
+}
+
+.syncDot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.syncDotOk {
+  background: var(--jade);
+}
+
+.syncDotOff {
+  border: 1.5px solid var(--mist);
+  background: transparent;
+}
+
+.keyIcon {
+  vertical-align: -2px;
+  margin-right: 4px;
+}
+
+.syncFormWrap {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgb(var(--glass-rgb) / 0.07);
+}
+
+.stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sectionBlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.blockLabel {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--bone);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.blockHint {
+  margin: 0;
+  color: var(--mist);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.pillRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.checkPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 10px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--bone);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition:
+    border-color 0.16s var(--ease-arrival),
+    background 0.16s var(--ease-arrival);
+}
+
+.checkPill:hover {
+  background: var(--paper);
+}
+
+.checkPill input {
+  flex: none;
+  width: auto;
+  min-height: 0;
+  margin: 0;
+  accent-color: var(--lantern);
+}
+
+.seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 8px;
+  background: var(--ink);
+}
+
+.segBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mist);
+  font: 12px var(--font-ui);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background 0.16s var(--ease-arrival),
+    color 0.16s var(--ease-arrival);
+}
+
+.segBtn:hover:not(:disabled) {
+  color: var(--bone);
+}
+
+.segBtn:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 1px;
+}
+
+.segBtn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.segBtnActive {
+  background: var(--paper-veil);
+  color: var(--lantern);
+  font-weight: 600;
+}
+
+.lockBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--mist);
+  font-size: 11px;
+}
+
+.projectVisList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.projectVisRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid rgb(var(--glass-rgb) / 0.08);
+  border-radius: 8px;
+  background: rgb(var(--ink-rgb) / 0.55);
+}
+
+.projectVisName {
+  font-size: 12.5px;
+  color: var(--bone);
+  font-weight: 500;
+}
+
+.fullSpan {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 640px) {
+  .segBtn {
+    height: 36px;
+    padding: 0 12px;
+  }
+
+  .checkPill {
+    min-height: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .checkPill,
+  .segBtn {
+    transition: none;
+  }
+}

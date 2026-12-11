@@ -9,6 +9,7 @@ import { Asks } from './asks'
 import { registerChangeRoutes } from './changes'
 import { registerCollabRoutes, upsertFleetWanPeer } from './collab'
 import { type CollabCloudflareClient, createCollabCloudflareClient } from './collab-cloudflare'
+import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
 import { registerPreviewRoutes } from './previews'
@@ -1222,6 +1223,159 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       await new Promise<void>((resolve) => server.close(() => resolve()))
       store.close()
       rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('exposes owner-only collabStateSync status/config endpoints and never accepts or exposes PAT secret values', async () => {
+    const syncDir = mkdtempSync(join(tmpdir(), 'aico-collab-sync-api-'))
+    const localStore = new WebStore(join(syncDir, 'web.db'), { hostName: 'collab-kasadis-gem' })
+    const localReg = new Registry(openTasksDb(join(syncDir, 'tasks.db')))
+    const localUsersFile = join(syncDir, 'users.json')
+    saveUsersConfig(localUsersFile, {
+      users: [
+        { email: 'eliasleslie@gmail.com', name: 'Elias', role: 'owner' },
+        {
+          email: 'nate@example.com',
+          name: 'Nate',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-kasadis-gem'],
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: false,
+            viewChanges: true,
+            reviewChanges: true,
+            yourSessions: 'hidden',
+          },
+        },
+      ],
+    })
+    const localUsers = new UserDirectory(loadUsersConfig(localUsersFile))
+    const secretPat = 'github_pat_never_leak_this_secret_value'
+    const stateSync = new CollabStateSync({
+      dataDir: syncDir,
+      configPath: join(syncDir, 'collab-state-sync.json'),
+      hostName: 'collab-kasadis-gem',
+      store: localStore,
+      secrets: {
+        hasSecret: (name) => name === 'aico-collab-state-pat',
+        readSecret: (name) => (name === 'aico-collab-state-pat' ? secretPat : null),
+      },
+    })
+
+    const router = new Router()
+    registerCollabRoutes(router, {
+      store: localStore,
+      users: localUsers,
+      usersFile: localUsersFile,
+      registry: localReg,
+      hostName: 'collab-kasadis-gem',
+      publicHost: 'collab-kasadis-gem.summitflow.dev',
+      accessTeamDomain: null,
+      cloudflare: makeFakeCloudflare().client,
+      collabStateSync: stateSync,
+    })
+
+    let actorEmail = 'eliasleslie@gmail.com'
+    const server = createWebServer(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        publicHost: 'collab-kasadis-gem.summitflow.dev',
+        allowedHostnames: ['localhost', '127.0.0.1', 'collab-kasadis-gem.summitflow.dev'],
+        allowedOrigins: ['https://collab-kasadis-gem.summitflow.dev'],
+        phoneHosts: [],
+        access: null,
+        usersFile: localUsersFile,
+      } as never,
+      router,
+      { serve: vi.fn(), closeAll: vi.fn() } as never,
+      createStaticSite(join(syncDir, 'static')),
+      {
+        verify: async () => ({
+          ok: true,
+          identity: { email: actorEmail, viaCloudflare: true },
+        }),
+      } as never,
+      localUsers,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const port = (server.address() as { port: number }).port
+    const call = (path: string, init?: RequestInit) =>
+      fetch(`http://127.0.0.1:${port}${path}`, {
+        ...init,
+        headers: {
+          host: 'collab-kasadis-gem.summitflow.dev',
+          origin: 'https://collab-kasadis-gem.summitflow.dev',
+          'content-type': 'application/json',
+          ...(init?.headers ?? {}),
+        },
+      })
+
+    try {
+      const overviewRes = await call('/api/collab')
+      expect(overviewRes.status).toBe(200)
+      const overviewText = await overviewRes.text()
+      expect(overviewText).not.toContain(secretPat)
+      const overview = JSON.parse(overviewText)
+      expect(overview.collabStateSync).toMatchObject({
+        state: 'unconfigured',
+        configured: false,
+        patConfigured: true,
+        patLoginName: 'aico-collab-state-pat',
+      })
+
+      // Reject raw secret fields and embedded credentials in repoUrl.
+      const rejectSecret = await call('/api/collab/state-sync', {
+        method: 'PUT',
+        body: JSON.stringify({ pat: secretPat }),
+      })
+      expect(rejectSecret.status).toBe(422)
+
+      const rejectCredUrl = await call('/api/collab/state-sync', {
+        method: 'PUT',
+        body: JSON.stringify({ repoUrl: `https://${secretPat}@github.com/org/state.git` }),
+      })
+      expect(rejectCredUrl.status).toBe(422)
+
+      // Valid owner config update succeeds without exposing PAT.
+      const updated = await call('/api/collab/state-sync', {
+        method: 'PUT',
+        body: JSON.stringify({
+          repoUrl: 'https://github.com/elias-leslie/aico-collab-state.git',
+          branch: 'main',
+          personId: 'kasadis',
+        }),
+      })
+      expect(updated.status).toBe(200)
+      const updatedText = await updated.text()
+      expect(updatedText).not.toContain(secretPat)
+      expect(JSON.parse(updatedText).status).toMatchObject({
+        configured: true,
+        repoUrl: 'https://github.com/elias-leslie/aico-collab-state.git',
+        branch: 'main',
+        personId: 'kasadis',
+        patConfigured: true,
+      })
+
+      // Collaborator is refused on all state-sync endpoints.
+      actorEmail = 'nate@example.com'
+      expect((await call('/api/collab/state-sync')).status).toBe(403)
+      expect(
+        (
+          await call('/api/collab/state-sync', {
+            method: 'PUT',
+            body: JSON.stringify({ repoUrl: null }),
+          })
+        ).status,
+      ).toBe(403)
+      expect((await call('/api/collab/state-sync/run', { method: 'POST' })).status).toBe(403)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      localStore.close()
+      localReg.db.close()
+      rmSync(syncDir, { recursive: true, force: true })
     }
   })
 })

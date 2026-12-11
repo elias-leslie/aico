@@ -1,21 +1,33 @@
 // Universal, filterable "Recent Changes" feed + inline diffs + async review
-// markers (Milestone 5).
+// markers (Milestone 5 / P5b).
 //
 // Aggregates live uncommitted WIP across all checkouts/worktrees and recent
 // Git commits across every registered project, joins active test-server preview
-// URLs and synced review markers, and serves capped diffs for desktop/mobile
-// review without needing to wade through GitHub.
+// URLs, active Tether sessions (`session_id` for 1-tap Open session), lazy-cached
+// read-only GitHub PR badges (with Actions-jobs fallback on check-runs 403), and
+// synced review markers (both web.db and Option 2 `aico-collab-state`), and serves
+// capped diffs for desktop/mobile review without needing to wade through GitHub.
 
 import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { Registry } from '@aico/tasks'
+import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
+import type { CollabStateSync } from './collab-state-sync'
 import type { ChangeReviewRow, ChangeReviewStatus, PreviewRow, WebStore } from './db'
 import { objectBody, optionalString, type Router, requiredString } from './http'
 import { stripTrailers } from './projects'
 import { HttpError } from './tether'
-import { canAccessHost, canAccessProject, canReviewChanges, canViewChanges } from './users'
+import {
+  canAccessHost,
+  canAccessProject,
+  canReviewChanges,
+  canViewChanges,
+  canViewSession,
+  type RequestUser,
+} from './users'
 
 const execFileAsync = promisify(execFile)
 
@@ -23,6 +35,11 @@ export type GitRunner = (
   root: string,
   args: string[],
   options?: { timeoutMs?: number },
+) => Promise<string>
+
+export type GhRunner = (
+  args: string[],
+  options?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
 ) => Promise<string>
 
 const defaultGit: GitRunner = async (root, args, options) =>
@@ -34,6 +51,15 @@ const defaultGit: GitRunner = async (root, args, options) =>
     })
   ).stdout
 
+const defaultGh: GhRunner = async (args, options) =>
+  (
+    await execFileAsync('gh', args, {
+      timeout: options?.timeoutMs ?? 4_000,
+      maxBuffer: 2 << 20,
+      env: options?.env ?? process.env,
+    })
+  ).stdout
+
 const SHA = /^[0-9a-f]{7,40}$/
 const CHANGE_KEY = /^[a-z0-9._:/-]{3,180}$/i
 const PROJECT_ID = /^[a-z0-9][a-z0-9._-]{0,79}$/
@@ -42,10 +68,20 @@ const DEFAULT_LIMIT = 60
 const MAX_LIMIT = 200
 const PEER_TIMEOUT_MS = 3_000
 const FETCH_TIMEOUT_MS = 15_000
+const DEFAULT_PR_CACHE_TTL_MS = 60_000
 
 export interface ChangesPeer {
   host: string
   url: string
+}
+
+export type ChangePrChecksState = 'pass' | 'fail' | 'pending' | 'unknown'
+
+interface ChangePrInfo {
+  number: number
+  url: string
+  state: 'open' | 'merged' | 'closed'
+  checks: ChangePrChecksState
 }
 
 interface ChangeItem {
@@ -66,6 +102,9 @@ interface ChangeItem {
   deletions: number
   files: string[]
   preview_url: string | null
+  session_id: string | null
+  session_name?: string | null
+  pr: ChangePrInfo | null
   review: ChangeReviewRow | null
 }
 
@@ -73,10 +112,17 @@ export interface ChangesDeps {
   registry: Pick<Registry, 'list' | 'get'>
   store: WebStore
   host: string
+  tether?: Pick<TetherClient, 'listSessions'>
+  collabStateSync?: Pick<CollabStateSync, 'readReviews' | 'writeReview' | 'syncNow'>
   peers?: readonly ChangesPeer[]
   peersEnv?: string
   fetchFn?: typeof fetch
   git?: GitRunner
+  gh?: GhRunner
+  /** Optional path to `~/.config/aico/accounts.json` for per-project `GH_CONFIG_DIR` lookup. */
+  accountsPath?: string
+  /** Optional TTL in ms for read-only GitHub PR badge cache (default 60s). */
+  prCacheTtlMs?: number
   now?: () => number
 }
 
@@ -163,6 +209,19 @@ function freshestReview(
   return tb > ta ? b : a
 }
 
+function mergeReviewsMap(
+  local: ReadonlyMap<string, ChangeReviewRow>,
+  synced: ReadonlyMap<string, ChangeReviewRow> | null,
+): Map<string, ChangeReviewRow> {
+  const merged = new Map<string, ChangeReviewRow>(local)
+  if (!synced) return merged
+  for (const [key, row] of synced) {
+    const best = freshestReview(merged.get(key) ?? null, row)
+    if (best) merged.set(key, best)
+  }
+  return merged
+}
+
 function mergeDuplicateChange(existing: ChangeItem, incoming: ChangeItem): ChangeItem {
   const existingIsWip = existing.kind === 'wip'
   const incomingIsWip = incoming.kind === 'wip'
@@ -179,6 +238,9 @@ function mergeDuplicateChange(existing: ChangeItem, incoming: ChangeItem): Chang
     branch: primary.branch ?? secondary.branch,
     files: primary.files.length > 0 ? primary.files : secondary.files,
     preview_url: primary.preview_url ?? secondary.preview_url,
+    session_id: primary.session_id ?? secondary.session_id,
+    session_name: primary.session_name ?? secondary.session_name,
+    pr: primary.pr ?? secondary.pr,
     review: freshestReview(primary.review, secondary.review),
   }
 }
@@ -187,6 +249,7 @@ interface PeerChangesPayload {
   items?: unknown
   filters?: {
     projects?: unknown
+    authors?: unknown
     hosts?: unknown
   }
 }
@@ -293,6 +356,120 @@ export function parseNumstat(stdout: string): {
   return { files, insertions, deletions }
 }
 
+/** Parse `owner/repo` from a GitHub git remote URL (SSH or HTTPS). */
+export function parseGithubRepoSlug(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim()
+  if (!trimmed) return null
+  const ssh = /^git@github\.com:([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?$/i.exec(trimmed)
+  if (ssh?.[1]) return ssh[1]
+  const https =
+    /^https?:\/\/(?:[^@\s]+@)?github\.com\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)(?:\.git)?\/?$/i.exec(
+      trimmed,
+    )
+  if (https?.[1]) return https[1]
+  return null
+}
+
+function expandHomePath(path: string, home = homedir()): string {
+  if (path === '~') return home
+  if (path.startsWith('~/')) return join(home, path.slice(2))
+  return isAbsolute(path) ? path : resolve(home, path)
+}
+
+function defaultAccountsPath(): string {
+  if (process.env.AICO_ACCOUNTS_CONFIG?.trim())
+    return resolve(process.env.AICO_ACCOUNTS_CONFIG.trim())
+  const base = process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), '.config')
+  return join(base, 'aico', 'accounts.json')
+}
+
+interface GithubAccountEntry {
+  provider?: string
+  projects?: string[]
+  configDir?: string
+  env?: Record<string, string>
+  isDefault?: boolean
+}
+
+/** Resolve per-project `GH_CONFIG_DIR` from `~/.config/aico/accounts.json` (read-only). */
+export function resolveGithubConfigDir(
+  projectId: string,
+  accountsPath = defaultAccountsPath(),
+): string | null {
+  if (!existsSync(accountsPath)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(accountsPath, 'utf8')) as {
+      accounts?: GithubAccountEntry[]
+    }
+    if (!Array.isArray(parsed?.accounts)) return null
+    const needle = projectId.trim().toLowerCase()
+    const ghAccounts = parsed.accounts.filter(
+      (a) => typeof a?.provider === 'string' && a.provider.trim().toLowerCase() === 'github',
+    )
+    if (ghAccounts.length === 0) return null
+    const byProject = ghAccounts.filter(
+      (a) => Array.isArray(a.projects) && a.projects.some((p) => p.toLowerCase() === needle),
+    )
+    const chosen =
+      byProject.find((a) => a.isDefault) ??
+      byProject[0] ??
+      ghAccounts.find((a) => a.isDefault && (!a.projects || a.projects.length === 0)) ??
+      ghAccounts.find((a) => !a.projects || a.projects.length === 0) ??
+      null
+    if (!chosen) return null
+    const dir = chosen.configDir?.trim() || chosen.env?.GH_CONFIG_DIR?.trim()
+    return dir ? expandHomePath(dir) : null
+  } catch {
+    return null
+  }
+}
+
+const FAIL_CONCLUSIONS = new Set([
+  'failure',
+  'timed_out',
+  'cancelled',
+  'action_required',
+  'startup_failure',
+  'stale',
+])
+const PASS_CONCLUSIONS = new Set(['success', 'neutral', 'skipped'])
+
+export function summarizeChecksFromRuns(
+  items: readonly { status?: string | null; conclusion?: string | null }[],
+): ChangePrChecksState {
+  if (items.length === 0) return 'unknown'
+  let hasPass = false
+  let hasPending = false
+  for (const run of items) {
+    const conclusion = (run.conclusion ?? '').toLowerCase()
+    const status = (run.status ?? '').toLowerCase()
+    if (FAIL_CONCLUSIONS.has(conclusion)) return 'fail'
+    if (status && status !== 'completed') {
+      hasPending = true
+    } else if (PASS_CONCLUSIONS.has(conclusion)) {
+      hasPass = true
+    } else if (conclusion || status) {
+      hasPending = true
+    }
+  }
+  if (hasPending) return 'pending'
+  if (hasPass) return 'pass'
+  return 'unknown'
+}
+
+function isCheckRunsForbidden(error: unknown): boolean {
+  const err = error as { stderr?: string | Buffer; message?: string }
+  const text = `${typeof err?.stderr === 'string' ? err.stderr : Buffer.isBuffer(err?.stderr) ? err.stderr.toString('utf8') : ''} ${err?.message ?? ''}`
+  return /\b403\b|resource not accessible|forbidden/i.test(text)
+}
+
+function normalizePrState(raw: unknown): ChangePrInfo['state'] {
+  const s = String(raw ?? '').toLowerCase()
+  if (s === 'merged') return 'merged'
+  if (s === 'closed') return 'closed'
+  return 'open'
+}
+
 function windowCutoffMs(windowParam: string | null, nowMs: number): number | null {
   if (!windowParam || windowParam === 'all') return null
   if (windowParam === '24h') return nowMs - 24 * 3600_000
@@ -320,6 +497,68 @@ function branchFromDecorations(raw: string): string | null {
     const clean = token.trim().replace(/^HEAD ->\s*/, '')
     if (!clean || clean.startsWith('tag:') || clean === 'HEAD' || clean.includes('/HEAD')) continue
     return clean.replace(/^origin\//, '')
+  }
+  return null
+}
+
+interface VisibleSession {
+  id: string
+  name: string
+  projectId: string | null
+  projectRoot: string | null
+  host: string
+  working: boolean
+  createdAt: number
+}
+
+function visibleSessionsForUser(
+  descriptors: readonly SessionDescriptor[],
+  user: RequestUser | undefined,
+  localHost: string,
+  store: WebStore,
+): VisibleSession[] {
+  const out: VisibleSession[] = []
+  for (const s of descriptors) {
+    if (!s.available) continue
+    const sessionHost = (s.host ?? localHost).trim()
+    if (!canAccessHost(user, sessionHost, localHost)) continue
+    if (s.projectId && !canAccessProject(user, s.projectId)) continue
+    const owner = store.sessionOwner(s.id)
+    if (!canViewSession(user, s.projectId, owner?.email ?? null)) continue
+    out.push({
+      id: s.id,
+      name: s.displayTitle?.trim() || s.name?.trim() || s.label || s.id,
+      projectId: s.projectId ? s.projectId.toLowerCase() : null,
+      projectRoot: s.projectRoot ? resolve(s.projectRoot) : null,
+      host: sessionHost.toLowerCase(),
+      working: s.state === 'working',
+      createdAt: s.createdAt ?? 0,
+    })
+  }
+  return out
+}
+
+function matchSessionForChange(
+  item: Pick<ChangeItem, 'project_id' | 'host' | 'worktree_path'>,
+  sessions: readonly VisibleSession[],
+): { id: string; name: string } | null {
+  if (sessions.length === 0) return null
+  const itemHost = item.host.toLowerCase()
+  const itemProject = item.project_id.toLowerCase()
+  const itemPath = item.worktree_path ? resolve(item.worktree_path) : null
+
+  const sameHost = sessions.filter((s) => s.host === itemHost)
+  const pool = sameHost.filter((s) => s.projectId === itemProject)
+  const rank = (a: VisibleSession, b: VisibleSession) =>
+    Number(b.working) - Number(a.working) || b.createdAt - a.createdAt
+
+  if (itemPath) {
+    const exactPath = pool.filter((s) => s.projectRoot === itemPath).sort(rank)
+    if (exactPath[0]) return { id: exactPath[0].id, name: exactPath[0].name }
+  }
+  if (pool.length > 0) {
+    const sorted = [...pool].sort(rank)
+    if (sorted[0]) return { id: sorted[0].id, name: sorted[0].name }
   }
   return null
 }
@@ -402,6 +641,9 @@ async function collectProjectWip(
       deletions,
       files: files.slice(0, 20),
       preview_url: previewFor(previews, project.id, branch),
+      session_id: null,
+      session_name: null,
+      pr: null,
       review: reviews.get(changeKey) ?? null,
     })
   }
@@ -461,6 +703,9 @@ async function collectProjectCommits(
       deletions: stats.deletions,
       files: stats.files.slice(0, 20),
       preview_url: previewFor(previews, project.id, branch),
+      session_id: null,
+      session_name: null,
+      pr: null,
       review: reviews.get(changeKey) ?? null,
     })
   }
@@ -469,12 +714,141 @@ async function collectProjectCommits(
 
 export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
   const git = deps.git ?? defaultGit
+  const gh = deps.gh ?? defaultGh
   const now = deps.now ?? Date.now
   const fetchFn = deps.fetchFn ?? globalThis.fetch
+  const prCacheTtlMs = deps.prCacheTtlMs ?? DEFAULT_PR_CACHE_TTL_MS
   const peers = normalizePeers(
     deps.peers ?? parseChangesPeers(deps.peersEnv ?? process.env.AICO_CHANGES_PEERS),
     deps.host,
   )
+
+  const prCache = new Map<string, { expiresAt: number; value: ChangePrInfo | null }>()
+  const repoSlugCache = new Map<string, { expiresAt: number; slug: string | null }>()
+
+  const getGithubSlug = async (projectId: string, rootPath: string): Promise<string | null> => {
+    const cached = repoSlugCache.get(projectId)
+    if (cached && cached.expiresAt > now()) return cached.slug
+    let slug: string | null = null
+    try {
+      const remoteUrl = (
+        await git(rootPath, ['remote', 'get-url', 'origin'], { timeoutMs: 2_000 })
+      ).trim()
+      slug = parseGithubRepoSlug(remoteUrl)
+    } catch {
+      slug = null
+    }
+    repoSlugCache.set(projectId, { expiresAt: now() + 5 * 60_000, slug })
+    return slug
+  }
+
+  const fetchPrChecks = async (
+    slug: string,
+    sha: string,
+    ghEnv: NodeJS.ProcessEnv,
+  ): Promise<ChangePrChecksState> => {
+    try {
+      const raw = await gh(['api', `repos/${slug}/commits/${sha}/check-runs`], {
+        env: ghEnv,
+        timeoutMs: 4_000,
+      })
+      const parsed = JSON.parse(raw) as {
+        check_runs?: { status?: string; conclusion?: string }[]
+      }
+      if (Array.isArray(parsed.check_runs)) {
+        return summarizeChecksFromRuns(parsed.check_runs)
+      }
+      return 'unknown'
+    } catch (error) {
+      // [G:7000f65f]: fine-grained PATs return 403 on check-runs; fall back to Actions workflow runs.
+      if (!isCheckRunsForbidden(error)) return 'unknown'
+      try {
+        const runsRaw = await gh(
+          ['api', `repos/${slug}/actions/runs?head_sha=${sha}&per_page=10`],
+          {
+            env: ghEnv,
+            timeoutMs: 4_000,
+          },
+        )
+        const runsParsed = JSON.parse(runsRaw) as {
+          workflow_runs?: { status?: string; conclusion?: string }[]
+        }
+        if (Array.isArray(runsParsed.workflow_runs)) {
+          return summarizeChecksFromRuns(runsParsed.workflow_runs)
+        }
+      } catch {
+        return 'unknown'
+      }
+      return 'unknown'
+    }
+  }
+
+  const lookupPrForBranch = async (
+    projectId: string,
+    rootPath: string,
+    branch: string,
+  ): Promise<ChangePrInfo | null> => {
+    if (!branch || branch === 'HEAD' || branch === 'main' || branch === 'master') return null
+    const cacheKey = `${projectId}:${branch}`
+    const cached = prCache.get(cacheKey)
+    if (cached && cached.expiresAt > now()) return cached.value
+
+    const slug = await getGithubSlug(projectId, rootPath)
+    if (!slug) {
+      prCache.set(cacheKey, { expiresAt: now() + prCacheTtlMs, value: null })
+      return null
+    }
+
+    const ghConfigDir = resolveGithubConfigDir(projectId, deps.accountsPath)
+    const ghEnv: NodeJS.ProcessEnv = ghConfigDir
+      ? { ...process.env, GH_CONFIG_DIR: ghConfigDir }
+      : { ...process.env }
+
+    let value: ChangePrInfo | null = null
+    try {
+      const raw = await gh(
+        [
+          'pr',
+          'list',
+          '--repo',
+          slug,
+          '--head',
+          branch,
+          '--state',
+          'all',
+          '--limit',
+          '1',
+          '--json',
+          'number,url,state,headRefOid',
+        ],
+        { env: ghEnv, timeoutMs: 4_000 },
+      )
+      const list = JSON.parse(raw) as {
+        number?: number
+        url?: string
+        state?: string
+        headRefOid?: string
+      }[]
+      const pr = Array.isArray(list) ? list[0] : null
+      if (pr && typeof pr.number === 'number' && typeof pr.url === 'string') {
+        const checks =
+          typeof pr.headRefOid === 'string' && SHA.test(pr.headRefOid)
+            ? await fetchPrChecks(slug, pr.headRefOid, ghEnv)
+            : 'unknown'
+        value = {
+          number: pr.number,
+          url: pr.url,
+          state: normalizePrState(pr.state),
+          checks,
+        }
+      }
+    } catch {
+      value = null
+    }
+
+    prCache.set(cacheKey, { expiresAt: now() + prCacheTtlMs, value })
+    return value
+  }
 
   router.on(
     'GET',
@@ -498,7 +872,8 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const nowIso = new Date(nowMs).toISOString()
       const cutoffMs = windowCutoffMs(windowParam, nowMs)
       const previews = deps.store.listPreviews()
-      const reviews = deps.store.listChangeReviews()
+      const syncedReviews = deps.collabStateSync ? deps.collabStateSync.readReviews() : null
+      const reviews = mergeReviewsMap(deps.store.listChangeReviews(), syncedReviews)
 
       const allowedLocal = canAccessHost(ctx.user, deps.host, deps.host)
       const projects = allowedLocal
@@ -506,6 +881,10 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
             .list()
             .filter((p) => p.retired_at === null && p.root_path && canAccessProject(ctx.user, p.id))
         : []
+      const projectRootById = new Map<string, string>()
+      for (const p of projects) {
+        if (p.root_path) projectRootById.set(p.id, p.root_path)
+      }
       const perProjectLimit = projectFilter ? limit : Math.min(25, limit)
 
       const collectLocal = async (): Promise<ChangeItem[]> => {
@@ -523,11 +902,22 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         return localItems
       }
 
+      const collectSessions = async (): Promise<VisibleSession[]> => {
+        if (!deps.tether) return []
+        try {
+          const all = await deps.tether.listSessions()
+          return visibleSessionsForUser(all, ctx.user, deps.host, deps.store)
+        } catch {
+          return []
+        }
+      }
+
       const allowedPeers = localOnly
         ? []
         : peers.filter((peer) => canAccessHost(ctx.user, peer.host, deps.host))
       const offlinePeers: string[] = []
       const peerFilterProjects: string[] = []
+      const peerFilterAuthors: string[] = []
       const peerFilterHosts: string[] = []
 
       const collectPeer = async (peer: ChangesPeer): Promise<ChangeItem[]> => {
@@ -552,6 +942,11 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
               if (typeof p === 'string' && canAccessProject(ctx.user, p)) {
                 peerFilterProjects.push(p)
               }
+            }
+          }
+          if (Array.isArray(payload.filters?.authors)) {
+            for (const a of payload.filters.authors) {
+              if (typeof a === 'string' && a.trim()) peerFilterAuthors.push(a.trim())
             }
           }
           if (Array.isArray(payload.filters?.hosts)) {
@@ -583,6 +978,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
               host: itemHost,
               files: Array.isArray(raw.files) ? raw.files : [],
               preview_url: raw.preview_url ?? previewFor(previews, raw.project_id, raw.branch),
+              session_id: typeof raw.session_id === 'string' ? raw.session_id : null,
+              session_name: typeof raw.session_name === 'string' ? raw.session_name : null,
+              pr: raw.pr ?? null,
               review: freshestReview(raw.review ?? null, reviews.get(changeKey) ?? null),
             })
           }
@@ -594,8 +992,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         }
       }
 
-      const [localItems, ...peerItemGroups] = await Promise.all([
+      const [localItems, visibleSessions, ...peerItemGroups] = await Promise.all([
         collectLocal(),
+        collectSessions(),
         ...allowedPeers.map((peer) => collectPeer(peer)),
       ])
 
@@ -619,7 +1018,12 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
           }
           if (stateFilter === 'wip' && item.kind !== 'wip') return false
           if (stateFilter === 'committed' && item.kind !== 'commit') return false
-          if (stateFilter === 'review' && item.review?.status !== 'needs_review') return false
+          if (
+            (stateFilter === 'review' || stateFilter === 'needs_review') &&
+            item.review?.status !== 'needs_review'
+          )
+            return false
+          if (stateFilter === 'reviewed' && item.review?.status !== 'reviewed') return false
           if (cutoffMs !== null && item.kind !== 'wip' && Date.parse(item.at) < cutoffMs)
             return false
           return true
@@ -634,6 +1038,46 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         })
         .slice(0, limit)
 
+      // Match active sessions (respecting collaborator visibility) and lazily attach PR badges.
+      const prPairs = new Map<string, { projectId: string; rootPath: string; branch: string }>()
+      for (const item of filtered) {
+        if (!item.session_id) {
+          const matched = matchSessionForChange(item, visibleSessions)
+          if (matched) {
+            item.session_id = matched.id
+            item.session_name = matched.name
+          }
+        }
+        if (!localOnly && !item.pr && item.branch) {
+          const rootPath = projectRootById.get(item.project_id)
+          if (rootPath) {
+            const pairKey = `${item.project_id}:${item.branch}`
+            if (!prPairs.has(pairKey)) {
+              prPairs.set(pairKey, {
+                projectId: item.project_id,
+                rootPath,
+                branch: item.branch,
+              })
+            }
+          }
+        }
+      }
+
+      if (prPairs.size > 0) {
+        const prResults = new Map<string, ChangePrInfo | null>()
+        await Promise.all(
+          [...prPairs.entries()].map(async ([key, target]) => {
+            const info = await lookupPrForBranch(target.projectId, target.rootPath, target.branch)
+            prResults.set(key, info)
+          }),
+        )
+        for (const item of filtered) {
+          if (!item.pr && item.branch) {
+            item.pr = prResults.get(`${item.project_id}:${item.branch}`) ?? null
+          }
+        }
+      }
+
       const filterProjects = [
         ...new Set([
           ...projects.map((p) => p.id),
@@ -642,7 +1086,10 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         ]),
       ].sort()
       const filterAuthors = [
-        ...new Set(allCollected.map((i) => i.author_email || i.author_name).filter(Boolean)),
+        ...new Set([
+          ...allCollected.map((i) => i.author_email || i.author_name).filter(Boolean),
+          ...peerFilterAuthors,
+        ]),
       ].sort()
       const filterHosts = [
         ...new Set([...allCollected.map((i) => i.host), ...peerFilterHosts]),
@@ -818,8 +1265,8 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const fetched: string[] = []
       const failed: { project_id: string; error: string }[] = []
 
-      await Promise.all(
-        targets.map(async (project) => {
+      await Promise.all([
+        ...targets.map(async (project) => {
           let remotes: string
           try {
             remotes = (await git(project.root_path, ['remote'], { timeoutMs: 5_000 })).trim()
@@ -839,7 +1286,11 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
             failed.push({ project_id: project.id, error: formatGitError(error) })
           }
         }),
-      )
+        ...(deps.collabStateSync ? [deps.collabStateSync.syncNow().catch(() => null)] : []),
+      ])
+
+      // Bust brief PR cache after an explicit user fetch so badges refresh.
+      prCache.clear()
 
       fetched.sort()
       failed.sort((a, b) => a.project_id.localeCompare(b.project_id))
@@ -869,7 +1320,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         throw new HttpError(422, 'status must be needs_review, reviewed, or none')
       }
       const note = optionalString(body, 'note', { max: 1000 }) ?? ''
-      return deps.store.setChangeReview({
+      const saved = deps.store.setChangeReview({
         changeKey,
         projectId,
         status: status as ChangeReviewStatus,
@@ -877,6 +1328,29 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         updatedByEmail: ctx.user?.email ?? null,
         updatedByName: ctx.user?.name ?? null,
       })
+
+      // Mirror commit review markers to Option 2 `aico-collab-state` best-effort
+      // (never fails local review save when state sync is unconfigured or offline).
+      if (deps.collabStateSync) {
+        const suffix = changeKey.slice(projectId.length + 1)
+        if (SHA.test(suffix)) {
+          await deps.collabStateSync
+            .writeReview({
+              projectId,
+              sha: suffix,
+              status: saved.status,
+              note: saved.note,
+              updatedByEmail: saved.updated_by_email,
+              updatedByName: saved.updated_by_name,
+              updatedAt: saved.updated_at,
+            })
+            .catch(() => {
+              // Calm off: local DB review is already persisted.
+            })
+        }
+      }
+
+      return saved
     },
     { collaborator: true },
   )

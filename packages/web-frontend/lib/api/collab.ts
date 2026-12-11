@@ -1,10 +1,11 @@
-// Client API for Collab invites, permissions, and peer hub onboarding.
+// Client API for Collab invites, permissions, peer hub onboarding, and Option 2 state sync.
 
 function fetchWithAuth(url: string, init?: RequestInit): Promise<Response> {
   return fetch(url, { credentials: 'include', ...init })
 }
 
 export type UserRole = 'owner' | 'collaborator'
+export type SessionVisibility = 'hidden' | 'watch' | 'join'
 export type OnboardingOs = 'macos' | 'linux' | 'windows'
 export type OnboardingVmMode = 'fresh_vm' | 'existing_vm' | 'direct'
 export type CollabInviteStatus =
@@ -20,6 +21,10 @@ export interface UserPermissions {
   interactiveTerminals: boolean
   managePreviews: boolean
   linkPeerHub: boolean
+  viewChanges?: boolean
+  reviewChanges?: boolean
+  yourSessions?: SessionVisibility
+  yourSessionsByProject?: Record<string, SessionVisibility>
 }
 
 export interface CollabUser {
@@ -57,6 +62,28 @@ export interface CollabInvite {
   updatedAt: string
 }
 
+export type CollabStateSyncState = 'unconfigured' | 'synced' | 'off' | 'stale'
+
+export interface CollabStateSyncStatus {
+  state: CollabStateSyncState
+  configured: boolean
+  repoUrl: string | null
+  branch: string
+  personId: string
+  patLoginName: string
+  patConfigured: boolean
+  ageKeyLoginName: string
+  ageKeyConfigured: boolean
+  ageRecipientsCount: number
+  intervalSeconds: number
+  lastSyncAt: string | null
+  lastPullAt: string | null
+  lastPushAt: string | null
+  pendingPush: boolean
+  detail: string
+  watermarks: Record<string, string>
+}
+
 export interface CollabOverview {
   multiUserEnabled: boolean
   hub: {
@@ -71,11 +98,14 @@ export interface CollabOverview {
       publicKey: string
       code?: string
     } | null
+    personalHost?: boolean
+    interactiveCollabAllowed?: boolean
   }
   cloudflare: {
     configured: boolean
     domain: string | null
   }
+  collabStateSync?: CollabStateSyncStatus
   projects: { id: string; name: string; rootPath: string | null }[]
   availableHosts?: string[]
   users: CollabUser[]
@@ -122,6 +152,36 @@ async function readJson<T>(res: Response): Promise<T> {
 
 export async function fetchCollabOverview(): Promise<CollabOverview> {
   return readJson<CollabOverview>(await fetchWithAuth('/api/collab'))
+}
+
+export async function updateCollabStateSync(input: {
+  repoUrl?: string | null
+  branch?: string
+  patLoginName?: string
+  ageKeyLoginName?: string
+  personId?: string
+  intervalSeconds?: number
+  ageRecipients?: string[]
+}): Promise<{ status: CollabStateSyncStatus }> {
+  return readJson<{ status: CollabStateSyncStatus }>(
+    await fetchWithAuth('/api/collab/state-sync', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    }),
+  )
+}
+
+export async function triggerCollabStateSync(): Promise<{
+  status: CollabStateSyncStatus
+}> {
+  return readJson<{ status: CollabStateSyncStatus }>(
+    await fetchWithAuth('/api/collab/state-sync/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }),
+  )
 }
 
 export async function createCollabInvite(input: {

@@ -1,17 +1,24 @@
 'use client'
 
 import {
+  Check,
   ChevronRight,
   Download,
   ExternalLink,
   FileDiff,
+  GitPullRequest,
+  Globe,
+  Play,
   RefreshCw,
+  X,
 } from 'lucide-react'
 import Link from 'next/link'
-import { useCallback, useEffect, useState } from 'react'
+import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { useFrame } from '@/components/frame/FrameContext'
 import {
   type ChangeDiffResponse,
   type ChangeItem,
+  type ChangePrInfo,
   type ChangeReviewStatus,
   type ChangesQuery,
   type ChangesResponse,
@@ -20,6 +27,8 @@ import {
   saveChangeReview,
   triggerChangesFetch,
 } from '@/lib/api/changes'
+import styles from './ChangesView.module.css'
+import { DiffViewer } from './DiffViewer'
 
 const STATE_OPTIONS: {
   id: NonNullable<ChangesQuery['state']>
@@ -28,6 +37,7 @@ const STATE_OPTIONS: {
   { id: 'all', label: 'All' },
   { id: 'wip', label: 'WIP' },
   { id: 'review', label: 'Needs review' },
+  { id: 'reviewed', label: 'Reviewed' },
   { id: 'committed', label: 'Committed' },
 ]
 
@@ -50,6 +60,31 @@ function shortTime(iso: string): string {
   return `${Math.floor(hours / 24)}d`
 }
 
+function prChecksClass(checks: ChangePrInfo['checks']): string {
+  switch (checks) {
+    case 'pass':
+      return styles.prDotPass
+    case 'fail':
+      return styles.prDotFail
+    case 'pending':
+      return styles.prDotPending
+    default:
+      return styles.prDotUnknown
+  }
+}
+
+function prChecksTitle(pr: ChangePrInfo): string {
+  const stateLabel =
+    pr.checks === 'pass'
+      ? 'checks passed'
+      : pr.checks === 'fail'
+        ? 'checks failed'
+        : pr.checks === 'pending'
+          ? 'checks running'
+          : 'checks status unavailable'
+  return `PR #${pr.number} (${pr.state}) · ${stateLabel} · read-only`
+}
+
 export interface ChangesViewProps {
   initialProject?: string
   /** Optional session/checkout scope when docked beside a session. */
@@ -62,6 +97,12 @@ export interface ChangesViewProps {
   onOpenAllChanges?: (href: string) => void
 }
 
+interface PendingReviewDraft {
+  changeKey: string
+  status: ChangeReviewStatus
+  note: string
+}
+
 export function ChangesView({
   initialProject = '',
   scopeProject,
@@ -70,7 +111,9 @@ export function ChangesView({
   showAllChangesLink = false,
   onOpenAllChanges,
 }: ChangesViewProps) {
+  const frame = useFrame()
   const [project, setProject] = useState(scopeProject ?? initialProject)
+  const [author, setAuthor] = useState('')
   const [host, setHost] = useState(scopeHost ?? '')
   const [branchFilter, setBranchFilter] = useState(scopeBranch ?? '')
   const [stateFilter, setStateFilter] =
@@ -88,6 +131,8 @@ export function ChangesView({
   const [diffLoading, setDiffLoading] = useState<string | null>(null)
   const [diffError, setDiffError] = useState<Record<string, string>>({})
   const [savingKey, setSavingKey] = useState<string | null>(null)
+  const [reviewError, setReviewError] = useState<string | null>(null)
+  const [draft, setDraft] = useState<PendingReviewDraft | null>(null)
 
   // Keep docked scope in sync when switching active sessions or checkouts.
   useEffect(() => {
@@ -106,6 +151,7 @@ export function ChangesView({
     try {
       const result = await fetchChanges({
         project: project || undefined,
+        author: author || undefined,
         host: host || undefined,
         state: stateFilter,
         window: windowFilter,
@@ -116,7 +162,7 @@ export function ChangesView({
     } finally {
       setLoading(false)
     }
-  }, [project, host, stateFilter, windowFilter])
+  }, [project, author, host, stateFilter, windowFilter])
 
   useEffect(() => {
     void load()
@@ -173,13 +219,28 @@ export function ChangesView({
     }
   }
 
-  const updateReview = async (item: ChangeItem, status: ChangeReviewStatus) => {
+  const startReviewNote = (item: ChangeItem, status: ChangeReviewStatus) => {
+    setReviewError(null)
+    setDraft({
+      changeKey: item.change_key,
+      status,
+      note: item.review?.note ?? '',
+    })
+  }
+
+  const submitReview = async (
+    item: ChangeItem,
+    status: ChangeReviewStatus,
+    note: string,
+  ) => {
     setSavingKey(item.change_key)
+    setReviewError(null)
     try {
       const saved = await saveChangeReview({
         change_key: item.change_key,
         project_id: item.project_id,
         status,
+        note: note.trim(),
       })
       setData((prev) =>
         prev
@@ -193,9 +254,18 @@ export function ChangesView({
             }
           : prev,
       )
+      setDraft((cur) => (cur?.changeKey === item.change_key ? null : cur))
+    } catch (err) {
+      setReviewError((err as Error).message || 'Could not save review')
     } finally {
       setSavingKey((cur) => (cur === item.change_key ? null : cur))
     }
+  }
+
+  const handleDraftSubmit = (event: FormEvent, item: ChangeItem) => {
+    event.preventDefault()
+    if (!draft || draft.changeKey !== item.change_key) return
+    void submitReview(item, draft.status, draft.note)
   }
 
   const rawItems = data?.items ?? []
@@ -203,21 +273,38 @@ export function ChangesView({
     ? rawItems.filter((item) => item.branch === branchFilter)
     : rawItems
   const projects = data?.filters.projects ?? []
+  const authors = data?.filters.authors ?? []
   const hosts = data?.filters.hosts ?? []
+  const offlinePeers = data?.offlinePeers ?? []
+  const offlineSet = new Set(offlinePeers.map((h) => h.toLowerCase()))
+  const allHosts = [...new Set([...hosts, ...offlinePeers])].sort()
+
+  const hasActiveFilters = Boolean(
+    project ||
+      author ||
+      host ||
+      branchFilter ||
+      stateFilter !== 'all' ||
+      windowFilter !== '7d',
+  )
+
+  const clearFilters = () => {
+    setProject('')
+    setAuthor('')
+    setHost('')
+    setBranchFilter('')
+    setStateFilter('all')
+    setWindowFilter('7d')
+  }
+
   const allChangesHref = project
     ? `/changes?project=${encodeURIComponent(project)}`
     : '/changes'
 
   return (
-    <div
-      className="flex h-full min-h-0 flex-col overflow-hidden"
-      style={{ backgroundColor: 'var(--rim)', color: 'var(--bone)' }}
-    >
-      <div
-        className="flex flex-wrap items-center gap-2 px-3 py-2"
-        style={{ borderBottom: '1px solid var(--frame-edge)' }}
-      >
-        <label className="sr-only" htmlFor="changes-project-filter">
+    <div className={styles.root}>
+      <div className={styles.toolbar}>
+        <label className={styles.srOnly} htmlFor="changes-project-filter">
           Project
         </label>
         <select
@@ -225,12 +312,7 @@ export function ChangesView({
           aria-label="Project"
           value={project}
           onChange={(e) => setProject(e.target.value)}
-          className="rounded px-2 py-1 text-xs"
-          style={{
-            backgroundColor: 'var(--ink)',
-            color: 'var(--bone)',
-            border: '1px solid var(--frame-edge)',
-          }}
+          className={`${styles.select} ${project ? styles.selectActive : ''}`}
         >
           <option value="">All projects</option>
           {projects.map((id) => (
@@ -240,9 +322,27 @@ export function ChangesView({
           ))}
         </select>
 
-        {hosts.length > 1 && (
+        <label className={styles.srOnly} htmlFor="changes-author-filter">
+          Author
+        </label>
+        <select
+          id="changes-author-filter"
+          aria-label="Author"
+          value={author}
+          onChange={(e) => setAuthor(e.target.value)}
+          className={`${styles.select} ${author ? styles.selectActive : ''}`}
+        >
+          <option value="">Everyone</option>
+          {authors.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
+        </select>
+
+        {allHosts.length > 1 && (
           <>
-            <label className="sr-only" htmlFor="changes-host-filter">
+            <label className={styles.srOnly} htmlFor="changes-host-filter">
               Host
             </label>
             <select
@@ -250,15 +350,10 @@ export function ChangesView({
               aria-label="Host"
               value={host}
               onChange={(e) => setHost(e.target.value)}
-              className="rounded px-2 py-1 text-xs"
-              style={{
-                backgroundColor: 'var(--ink)',
-                color: 'var(--bone)',
-                border: '1px solid var(--frame-edge)',
-              }}
+              className={`${styles.select} ${host ? styles.selectActive : ''}`}
             >
               <option value="">All hosts</option>
-              {hosts.map((name) => (
+              {allHosts.map((name) => (
                 <option key={name} value={name}>
                   {name}
                 </option>
@@ -267,11 +362,7 @@ export function ChangesView({
           </>
         )}
 
-        <div
-          className="flex flex-wrap items-center gap-1"
-          role="group"
-          aria-label="Change state"
-        >
+        <div className={styles.seg} role="group" aria-label="Change state">
           {STATE_OPTIONS.map((opt) => {
             const active = stateFilter === opt.id
             return (
@@ -280,14 +371,7 @@ export function ChangesView({
                 type="button"
                 aria-pressed={active}
                 onClick={() => setStateFilter(opt.id)}
-                className="rounded px-2 py-1 text-xs"
-                style={{
-                  backgroundColor: active
-                    ? 'var(--beacon-tint)'
-                    : 'var(--paper)',
-                  color: active ? 'var(--lantern)' : 'var(--mist)',
-                  border: '1px solid var(--frame-edge)',
-                }}
+                className={`${styles.segBtn} ${active ? styles.segBtnActive : ''}`}
               >
                 {opt.label}
               </button>
@@ -295,11 +379,7 @@ export function ChangesView({
           })}
         </div>
 
-        <div
-          className="flex items-center gap-1"
-          role="group"
-          aria-label="Time window"
-        >
+        <div className={styles.seg} role="group" aria-label="Time window">
           {WINDOW_OPTIONS.map((opt) => {
             const active = windowFilter === opt.id
             return (
@@ -308,14 +388,7 @@ export function ChangesView({
                 type="button"
                 aria-pressed={active}
                 onClick={() => setWindowFilter(opt.id)}
-                className="rounded px-2 py-1 text-xs"
-                style={{
-                  backgroundColor: active
-                    ? 'var(--beacon-tint)'
-                    : 'var(--paper)',
-                  color: active ? 'var(--lantern)' : 'var(--mist)',
-                  border: '1px solid var(--frame-edge)',
-                }}
+                className={`${styles.segBtn} ${active ? styles.segBtnActive : ''}`}
               >
                 {opt.label}
               </button>
@@ -328,18 +401,25 @@ export function ChangesView({
             type="button"
             onClick={() => setBranchFilter('')}
             title="Show all branches"
-            className="inline-flex items-center gap-1 rounded px-2 py-1 font-mono text-xs"
-            style={{
-              backgroundColor: 'var(--beacon-tint)',
-              color: 'var(--lantern)',
-              border: '1px solid var(--frame-edge)',
-            }}
+            className={styles.branchChip}
           >
-            {branchFilter} ×
+            <span>{branchFilter}</span>
+            <X size={11} aria-hidden="true" />
           </button>
         )}
 
-        <div className="ml-auto flex items-center gap-1.5">
+        {hasActiveFilters && !scopeProject && (
+          <button
+            type="button"
+            onClick={clearFilters}
+            className={`${styles.btn} ${styles.btnGhost}`}
+          >
+            <X size={12} aria-hidden="true" />
+            Clear
+          </button>
+        )}
+
+        <div className={styles.toolbarActions}>
           {showAllChangesLink && (
             <Link
               href={allChangesHref}
@@ -348,11 +428,10 @@ export function ChangesView({
                 event.preventDefault()
                 onOpenAllChanges(allChangesHref)
               }}
-              className="inline-flex items-center gap-0.5 rounded px-2 py-1 text-xs"
-              style={{ color: 'var(--lantern)' }}
+              className={styles.allLink}
             >
               All changes
-              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              <ChevronRight size={14} aria-hidden="true" />
             </Link>
           )}
           <button
@@ -360,289 +439,388 @@ export function ChangesView({
             disabled={fetchingGit}
             onClick={() => void handleFetchGit()}
             aria-label="Fetch git"
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs disabled:opacity-50"
-            style={{
-              backgroundColor: 'var(--paper)',
-              color: 'var(--mist)',
-              border: '1px solid var(--frame-edge)',
-            }}
+            className={styles.btn}
           >
-            <Download className="h-3.5 w-3.5" />
-            {fetchingGit ? 'Fetching…' : 'Fetch git'}
+            <Download size={13} aria-hidden="true" />
+            {fetchingGit ? 'Fetching…' : 'Fetch'}
           </button>
 
           <button
             type="button"
             onClick={() => void load()}
             aria-label="Refresh changes"
-            className="inline-flex items-center gap-1 rounded px-2 py-1 text-xs"
-            style={{
-              backgroundColor: 'var(--paper)',
-              color: 'var(--bone)',
-              border: '1px solid var(--frame-edge)',
-            }}
+            className={styles.btn}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
+            <RefreshCw size={13} aria-hidden="true" />
             Refresh
           </button>
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
-        {fetchError && (
-          <div
-            className="mb-2 flex items-center justify-between gap-2 rounded p-2 text-xs"
-            style={{
-              backgroundColor: 'var(--paper)',
-              border: '1px solid var(--ember)',
-            }}
-          >
-            <span>{fetchError}</span>
-            <button
-              type="button"
-              onClick={() => setFetchError(null)}
-              className="rounded px-1.5 py-0.5 text-xs"
-              style={{ color: 'var(--mist)' }}
-            >
-              Dismiss
-            </button>
-          </div>
-        )}
-        {loading && !data && (
-          <p className="text-xs" style={{ color: 'var(--mist)' }}>
-            Loading changes…
-          </p>
-        )}
+      <div className={styles.scrollArea}>
+        <div className={styles.inner}>
+          {allHosts.length > 1 && (
+            <div className={styles.hostBar} aria-label="Host filter pills">
+              {allHosts.map((h) => {
+                const isOff = offlineSet.has(h.toLowerCase())
+                const selected = host.toLowerCase() === h.toLowerCase()
+                return (
+                  <button
+                    key={h}
+                    type="button"
+                    aria-pressed={selected}
+                    title={
+                      isOff
+                        ? `${h} is off · showing synced reviews and last pushed git state`
+                        : `${h} · filter changes on this host`
+                    }
+                    onClick={() => setHost(selected ? '' : h)}
+                    className={`${styles.hostPill} ${selected ? styles.hostPillSelected : ''} ${isOff ? styles.hostPillOff : ''}`}
+                  >
+                    <span
+                      className={`${styles.powerDot} ${isOff ? styles.powerDotOff : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{h}</span>
+                    {isOff && <span className={styles.offTag}>off</span>}
+                  </button>
+                )
+              })}
+            </div>
+          )}
 
-        {error && (
-          <div
-            className="flex items-center justify-between gap-2 rounded p-3 text-xs"
-            style={{
-              backgroundColor: 'var(--paper)',
-              border: '1px solid var(--ember)',
-            }}
-          >
-            <span>{error}</span>
-            <button
-              type="button"
-              onClick={() => void load()}
-              className="lantern-btn small primary"
-            >
-              Retry
-            </button>
-          </div>
-        )}
+          {offlinePeers.length > 0 && (
+            <div className={styles.offlineBanner} role="status">
+              <span
+                className={`${styles.powerDot} ${styles.powerDotOff}`}
+                aria-hidden="true"
+              />
+              <span>
+                {offlinePeers.join(', ')}{' '}
+                {offlinePeers.length === 1 ? 'is' : 'are'} off · showing synced
+                reviews and last pushed git state
+              </span>
+            </div>
+          )}
 
-        {!loading && !error && items.length === 0 && (
-          <div
-            className="flex flex-wrap items-center gap-2 text-xs"
-            style={{ color: 'var(--mist)' }}
-          >
-            <p>
-              {branchFilter && rawItems.length > 0
-                ? `No changes on ${branchFilter} in this window.`
-                : 'No changes match these filters.'}
-            </p>
-            {branchFilter && rawItems.length > 0 && (
+          {fetchError && (
+            <div className={styles.errorBanner} role="alert">
+              <span>{fetchError}</span>
               <button
                 type="button"
-                onClick={() => setBranchFilter('')}
-                className="lantern-btn small"
+                onClick={() => setFetchError(null)}
+                className={`${styles.btn} ${styles.btnGhost}`}
               >
-                Show all branches ({rawItems.length})
+                Dismiss
               </button>
-            )}
-          </div>
-        )}
+            </div>
+          )}
 
-        <ul className="space-y-2">
-          {items.map((item) => {
-            const isOpen = openKey === item.change_key
-            const diff = diffs[item.change_key]
-            const reviewStatus = item.review?.status ?? 'none'
-            return (
-              <li
-                key={item.change_key}
-                className="rounded p-2.5"
-                style={{
-                  backgroundColor: 'var(--ink)',
-                  border: '1px solid var(--frame-edge)',
-                }}
+          {reviewError && (
+            <div className={styles.errorBanner} role="alert">
+              <span>{reviewError}</span>
+              <button
+                type="button"
+                onClick={() => setReviewError(null)}
+                className={`${styles.btn} ${styles.btnGhost}`}
               >
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  <span
-                    className="rounded px-1.5 py-0.5 font-medium"
-                    style={{
-                      backgroundColor: 'var(--paper)',
-                      color: 'var(--bone)',
-                    }}
-                  >
-                    {item.project_name}
-                  </span>
-                  {item.branch && (
-                    <span
-                      className="rounded px-1.5 py-0.5 font-mono"
-                      style={{
-                        backgroundColor: 'var(--paper)',
-                        color: 'var(--mist)',
-                      }}
-                    >
-                      {item.branch}
-                    </span>
-                  )}
-                  <span style={{ color: 'var(--mist)' }}>{item.host}</span>
-                  {item.kind === 'wip' && (
-                    <span
-                      className="rounded px-1.5 py-0.5"
-                      style={{
-                        backgroundColor: 'var(--beacon-tint)',
-                        color: 'var(--lantern)',
-                      }}
-                    >
-                      WIP
-                    </span>
-                  )}
-                  {reviewStatus === 'needs_review' && (
-                    <span
-                      className="rounded px-1.5 py-0.5"
-                      style={{
-                        backgroundColor: 'var(--beacon-tint)',
-                        color: 'var(--lantern)',
-                      }}
-                    >
-                      Review
-                    </span>
-                  )}
-                  {reviewStatus === 'reviewed' && (
-                    <span
-                      className="rounded px-1.5 py-0.5"
-                      style={{
-                        backgroundColor: 'var(--paper)',
-                        color: 'var(--jade)',
-                      }}
-                    >
-                      Reviewed
-                    </span>
-                  )}
-                  <span
-                    className="ml-auto font-mono"
-                    style={{ color: 'var(--mist)' }}
-                  >
-                    +{item.insertions} / -{item.deletions} ·{' '}
-                    {shortTime(item.at)}
-                  </span>
-                </div>
+                Dismiss
+              </button>
+            </div>
+          )}
 
-                <p className="mt-1.5 text-sm leading-snug">{item.subject}</p>
+          {loading && !data && <p className={styles.quiet}>Loading changes…</p>}
 
-                <div
-                  className="mt-2 flex flex-wrap items-center gap-2 text-xs"
-                  style={{ color: 'var(--mist)' }}
+          {error && (
+            <div className={styles.errorBanner} role="alert">
+              <span>{error}</span>
+              <button
+                type="button"
+                onClick={() => void load()}
+                className={`${styles.btn} ${styles.btnAmber}`}
+              >
+                Retry
+              </button>
+            </div>
+          )}
+
+          {!loading && !error && items.length === 0 && (
+            <div className={styles.empty}>
+              <FileDiff size={20} aria-hidden="true" />
+              <span>
+                {branchFilter && rawItems.length > 0
+                  ? `No changes on ${branchFilter} in this window.`
+                  : 'No changes match these filters.'}
+              </span>
+              {branchFilter && rawItems.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setBranchFilter('')}
+                  className={styles.btn}
                 >
-                  <span>{item.author_name}</span>
-                  {item.sha && (
-                    <span className="font-mono">{item.sha.slice(0, 7)}</span>
-                  )}
-                  {item.preview_url && (
-                    <a
-                      href={item.preview_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 underline"
-                      style={{ color: 'var(--lantern)' }}
+                  Show all branches ({rawItems.length})
+                </button>
+              )}
+            </div>
+          )}
+
+          <ul className={styles.list}>
+            {items.map((item) => {
+              const isOpen = openKey === item.change_key
+              const diff = diffs[item.change_key]
+              const reviewStatus = item.review?.status ?? 'none'
+              const isHostOff = offlineSet.has(item.host.toLowerCase())
+              const isDrafting = draft?.changeKey === item.change_key
+              const sessionHref = item.session_id
+                ? `/?session=${encodeURIComponent(item.session_id)}`
+                : null
+
+              return (
+                <li
+                  key={item.change_key}
+                  className={`${styles.card} ${reviewStatus === 'reviewed' ? styles.cardReviewed : ''}`}
+                >
+                  <div className={styles.cardTop}>
+                    <span className={`${styles.chip} ${styles.chipBone}`}>
+                      {item.project_name}
+                    </span>
+                    {item.branch && (
+                      <span className={`${styles.chip} ${styles.chipMono}`}>
+                        {item.branch}
+                      </span>
+                    )}
+                    <span
+                      className={styles.hostMeta}
+                      title={
+                        isHostOff
+                          ? `${item.host} is off · showing last synced state`
+                          : item.host
+                      }
                     >
-                      Preview
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  )}
-                  <div className="ml-auto flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => void toggleDiff(item)}
-                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs"
-                      style={{
-                        backgroundColor: 'var(--paper)',
-                        color: 'var(--bone)',
-                        border: '1px solid var(--frame-edge)',
-                      }}
-                    >
-                      <FileDiff className="h-3 w-3" />
-                      {isOpen ? 'Hide diff' : 'Diff'}
-                    </button>
-                    {reviewStatus !== 'needs_review' ? (
+                      <span
+                        className={`${styles.powerDot} ${isHostOff ? styles.powerDotOff : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{item.host}</span>
+                      {isHostOff && <span className={styles.offTag}>off</span>}
+                    </span>
+                    {item.kind === 'wip' && (
+                      <span
+                        className={`${styles.chip} ${styles.chipBeacon}`}
+                        title="Uncommitted work in the working tree"
+                      >
+                        WIP
+                      </span>
+                    )}
+                    {reviewStatus === 'needs_review' && (
+                      <span className={`${styles.chip} ${styles.chipBeacon}`}>
+                        Review
+                      </span>
+                    )}
+                    {reviewStatus === 'reviewed' && (
+                      <span className={`${styles.chip} ${styles.chipJade}`}>
+                        Reviewed
+                      </span>
+                    )}
+                    {item.pr && (
+                      <a
+                        href={item.pr.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={styles.prBadge}
+                        title={prChecksTitle(item.pr)}
+                      >
+                        <GitPullRequest size={11} aria-hidden="true" />
+                        <span>PR #{item.pr.number}</span>
+                        <span
+                          className={`${styles.prDot} ${prChecksClass(item.pr.checks)}`}
+                          aria-hidden="true"
+                        />
+                      </a>
+                    )}
+                    <span className={styles.stat}>
+                      <span className={styles.addStat}>+{item.insertions}</span>{' '}
+                      <span className={styles.delStat}>−{item.deletions}</span>{' '}
+                      · {shortTime(item.at)}
+                    </span>
+                  </div>
+
+                  <p className={styles.subject}>{item.subject}</p>
+
+                  <div className={styles.cardFooter}>
+                    <span className={styles.author}>{item.author_name}</span>
+                    {item.sha && (
+                      <span className={styles.sha}>{item.sha.slice(0, 7)}</span>
+                    )}
+                    {item.preview_url && (
+                      <a
+                        href={item.preview_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className={styles.actionLink}
+                      >
+                        <Globe size={12} aria-hidden="true" />
+                        <span>Preview</span>
+                        <ExternalLink size={11} aria-hidden="true" />
+                      </a>
+                    )}
+                    {sessionHref && (
+                      <Link
+                        href={sessionHref}
+                        onClick={(event) => {
+                          if (!frame) return
+                          event.preventDefault()
+                          frame.open(sessionHref)
+                        }}
+                        title={
+                          item.session_name
+                            ? `Open ${item.session_name}`
+                            : 'Open live session'
+                        }
+                        className={styles.actionLink}
+                      >
+                        <Play size={12} aria-hidden="true" />
+                        <span>Open session</span>
+                      </Link>
+                    )}
+
+                    <div className={styles.cardActions}>
                       <button
                         type="button"
-                        disabled={savingKey === item.change_key}
-                        onClick={() => void updateReview(item, 'needs_review')}
-                        className="rounded px-2 py-0.5 text-xs"
-                        style={{
-                          backgroundColor: 'var(--paper)',
-                          color: 'var(--lantern)',
-                          border: '1px solid var(--frame-edge)',
-                        }}
+                        aria-expanded={isOpen}
+                        onClick={() => void toggleDiff(item)}
+                        className={styles.btn}
                       >
-                        Request review
+                        <FileDiff size={13} aria-hidden="true" />
+                        {isOpen ? 'Hide diff' : 'Diff'}
                       </button>
-                    ) : (
+
+                      {reviewStatus === 'needs_review' ? (
+                        <button
+                          type="button"
+                          disabled={savingKey === item.change_key}
+                          onClick={() => startReviewNote(item, 'reviewed')}
+                          className={`${styles.btn} ${styles.btnJade}`}
+                        >
+                          <Check size={13} aria-hidden="true" />
+                          Mark reviewed
+                        </button>
+                      ) : reviewStatus === 'reviewed' ? (
+                        <button
+                          type="button"
+                          disabled={savingKey === item.change_key}
+                          title="Reviewed · click to ask for another look"
+                          onClick={() => startReviewNote(item, 'needs_review')}
+                          className={`${styles.btn} ${styles.btnGhost}`}
+                        >
+                          <Check
+                            size={13}
+                            className={styles.addStat}
+                            aria-hidden="true"
+                          />
+                          Reviewed
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={savingKey === item.change_key}
+                          onClick={() => startReviewNote(item, 'needs_review')}
+                          className={`${styles.btn} ${styles.btnLantern}`}
+                        >
+                          Request review
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {item.review?.note && !isDrafting && (
+                    <div className={styles.noteBox}>
+                      <Check
+                        size={13}
+                        className={styles.noteIcon}
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {item.review.note}
+                        {item.review.updated_by_name && (
+                          <span className={styles.noteMeta}>
+                            — {item.review.updated_by_name}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  )}
+
+                  {isDrafting && draft && (
+                    <form
+                      className={styles.noteForm}
+                      onSubmit={(e) => handleDraftSubmit(e, item)}
+                    >
+                      <input
+                        type="text"
+                        aria-label="Review note"
+                        value={draft.note}
+                        onChange={(e) =>
+                          setDraft((cur) =>
+                            cur ? { ...cur, note: e.target.value } : cur,
+                          )
+                        }
+                        placeholder={
+                          draft.status === 'reviewed'
+                            ? 'Add a review note (optional)'
+                            : 'What should they look at? (optional)'
+                        }
+                        className={styles.noteInput}
+                      />
+                      <button
+                        type="submit"
+                        disabled={savingKey === item.change_key}
+                        className={`${styles.btn} ${
+                          draft.status === 'reviewed'
+                            ? styles.btnJade
+                            : styles.btnAmber
+                        }`}
+                      >
+                        {savingKey === item.change_key
+                          ? 'Saving…'
+                          : draft.status === 'reviewed'
+                            ? 'Save review'
+                            : 'Send request'}
+                      </button>
                       <button
                         type="button"
-                        disabled={savingKey === item.change_key}
-                        onClick={() => void updateReview(item, 'reviewed')}
-                        className="rounded px-2 py-0.5 text-xs"
-                        style={{
-                          backgroundColor: 'var(--paper)',
-                          color: 'var(--jade)',
-                          border: '1px solid var(--frame-edge)',
-                        }}
+                        onClick={() => setDraft(null)}
+                        className={`${styles.btn} ${styles.btnGhost}`}
                       >
-                        Mark reviewed
+                        Cancel
                       </button>
-                    )}
-                  </div>
-                </div>
+                    </form>
+                  )}
 
-                {item.review?.note && (
-                  <p
-                    className="mt-1.5 rounded px-2 py-1 text-xs"
-                    style={{
-                      backgroundColor: 'var(--paper)',
-                      color: 'var(--bone)',
-                    }}
-                  >
-                    {item.review.note}
-                  </p>
-                )}
-
-                {isOpen && (
-                  <div className="mt-2">
-                    {diffLoading === item.change_key && (
-                      <p className="text-xs" style={{ color: 'var(--mist)' }}>
-                        Loading diff…
-                      </p>
-                    )}
-                    {diffError[item.change_key] && (
-                      <p className="text-xs" style={{ color: 'var(--ember)' }}>
-                        {diffError[item.change_key]}
-                      </p>
-                    )}
-                    {diff && (
-                      <pre
-                        className="max-h-96 overflow-auto rounded p-2 font-mono text-[11px] leading-relaxed"
-                        style={{
-                          backgroundColor: 'var(--rim)',
-                          color: 'var(--bone)',
-                          border: '1px solid var(--frame-edge)',
-                        }}
-                      >
-                        {diff.diff || '(empty diff)'}
-                      </pre>
-                    )}
-                  </div>
-                )}
-              </li>
-            )
-          })}
-        </ul>
+                  {isOpen && (
+                    <div>
+                      {diffLoading === item.change_key && (
+                        <p className={styles.quiet}>Loading diff…</p>
+                      )}
+                      {diffError[item.change_key] && (
+                        <div className={styles.errorBanner} role="alert">
+                          <span>{diffError[item.change_key]}</span>
+                        </div>
+                      )}
+                      {diff && (
+                        <DiffViewer
+                          diff={diff.diff}
+                          truncated={diff.truncated}
+                          bytes={diff.bytes}
+                        />
+                      )}
+                    </div>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </div>
       </div>
     </div>
   )

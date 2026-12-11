@@ -31,6 +31,7 @@ import { readChatAttachments } from './chat-attachments'
 import { CLI_COMMANDS, runCli } from './cli'
 import { type HubFleetIdentity, registerCollabRoutes } from './collab'
 import { createCollabCloudflareClient, loadCollabCloudflareConfig } from './collab-cloudflare'
+import { CollabStateSync } from './collab-state-sync'
 import { HISTORY_LINES, loadConfig } from './config'
 import { registerContextRoutes } from './context'
 import { WebStore } from './db'
@@ -338,10 +339,17 @@ function serve(): void {
       browserProjectRoot: registry.get('browser-automation')?.root_path ?? null,
     }),
   })
+  const collabStateSync = new CollabStateSync({
+    dataDir: config.dataDir,
+    hostName: config.hostName,
+    store,
+  })
   registerChangeRoutes(api, {
     registry,
     store,
     host: config.hostName,
+    tether,
+    collabStateSync,
     peersEnv: process.env.AICO_CHANGES_PEERS,
   })
   const machines = new MachinesService(places, registry, tether)
@@ -451,6 +459,7 @@ function serve(): void {
     publicHost: config.publicHost,
     accessTeamDomain: config.access?.teamDomain ?? null,
     cloudflare: createCollabCloudflareClient(loadCollabCloudflareConfig(process.env)),
+    collabStateSync,
     readHubIdentity,
     onUserChanged: (email) => terminals.disconnectUser(email),
   })
@@ -485,6 +494,7 @@ function serve(): void {
   }
 
   background.start()
+  collabStateSync.start()
   const canaryListen = process.env.AICO_CANARY_LISTEN
   const canaryPrimary = canaryListen
     ? primaryUrl(process.env, canaryListen.split(':')[1] as string)
@@ -527,6 +537,7 @@ function serve(): void {
     serviceApps?.close()
     serviceApps?.closeAllConnections()
     background.stop()
+    collabStateSync.stop()
     places.stop()
     registry.db.close()
     reader.stop()

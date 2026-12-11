@@ -3,9 +3,19 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { parseChangesPeers, parseNumstat, parseWorktrees, registerChangeRoutes } from './changes'
+import {
+  parseChangesPeers,
+  parseGithubRepoSlug,
+  parseNumstat,
+  parseWorktrees,
+  registerChangeRoutes,
+  resolveGithubConfigDir,
+  summarizeChecksFromRuns,
+} from './changes'
+import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
+import { descriptor } from './testing'
 
 function runGit(cwd: string, args: string[]) {
   execFileSync('git', ['-C', cwd, ...args], {
@@ -594,6 +604,244 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       rmSync(secondClone, { recursive: true, force: true })
       rmSync(noRemoteDir, { recursive: true, force: true })
       rmSync(brokenRemoteDir, { recursive: true, force: true })
+    }
+  })
+
+  it('matches active session_id respecting collaborator visibility, resolves per-project GH_CONFIG_DIR PR badges with check-runs 403 fallback, and syncs aico-collab-state reviews', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'aico-changes-p5b-'))
+    const featureRepo = join(tmpRoot, 'seeyousunday')
+    const bareStateRepo = join(tmpRoot, 'aico-collab-state.git')
+    const accountsPath = join(tmpRoot, 'accounts.json')
+    try {
+      execFileSync('git', ['init', '-b', 'nate/checkout', featureRepo], { stdio: 'pipe' })
+      runGit(featureRepo, ['remote', 'add', 'origin', 'git@github.com:summitflow/seeyousunday.git'])
+      writeFileSync(join(featureRepo, 'checkout.ts'), 'export const stripe = true\n')
+      runGit(featureRepo, ['add', 'checkout.ts'])
+      runGit(featureRepo, ['commit', '-m', 'Add Stripe payment sheet'])
+      const commitSha = execFileSync('git', ['-C', featureRepo, 'rev-parse', 'HEAD'], {
+        encoding: 'utf8',
+      }).trim()
+
+      // Per-project GH_CONFIG_DIR configuration.
+      writeFileSync(
+        accountsPath,
+        JSON.stringify({
+          accounts: [
+            {
+              id: 'gh-sys',
+              provider: 'github',
+              label: 'SeeYouSunday GitHub',
+              projects: ['seeyousunday'],
+              configDir: join(tmpRoot, 'gh-sys-config'),
+            },
+          ],
+        }),
+      )
+      expect(resolveGithubConfigDir('seeyousunday', accountsPath)).toBe(
+        join(tmpRoot, 'gh-sys-config'),
+      )
+      expect(parseGithubRepoSlug('git@github.com:summitflow/seeyousunday.git')).toBe(
+        'summitflow/seeyousunday',
+      )
+      expect(parseGithubRepoSlug('https://github.com/elias-leslie/aico.git')).toBe(
+        'elias-leslie/aico',
+      )
+      expect(
+        summarizeChecksFromRuns([
+          { status: 'completed', conclusion: 'success' },
+          { status: 'completed', conclusion: 'failure' },
+        ]),
+      ).toBe('fail')
+
+      // Set up Option 2 aico-collab-state repo with a peer's synced review.
+      execFileSync('git', ['init', '--bare', '-b', 'main', bareStateRepo], { stdio: 'pipe' })
+      const peerSync = new CollabStateSync({
+        dataDir: join(tmpRoot, 'peer-sync'),
+        configPath: join(tmpRoot, 'peer-sync.json'),
+        hostName: 'collab-nate-mbp',
+        allowLocalRepo: true,
+        secrets: { hasSecret: () => true, readSecret: () => null },
+      })
+      peerSync.updateConfig({ repoUrl: bareStateRepo, personId: 'nate' })
+      await peerSync.writeReview({
+        projectId: 'seeyousunday',
+        sha: commitSha,
+        status: 'reviewed',
+        note: 'Looks great from Nate offline shift',
+        updatedByEmail: 'nate.freeman.npi@gmail.com',
+        updatedByName: 'Nate Freeman',
+        updatedAt: '2026-12-11T15:00:00.000Z',
+      })
+
+      const localSync = new CollabStateSync({
+        dataDir: join(tmpRoot, 'local-sync'),
+        configPath: join(tmpRoot, 'local-sync.json'),
+        hostName: 'kasadis-gem',
+        allowLocalRepo: true,
+        secrets: { hasSecret: () => true, readSecret: () => null },
+      })
+      localSync.updateConfig({ repoUrl: bareStateRepo, personId: 'kasadis' })
+      await localSync.syncNow()
+
+      // Active sessions: owner's session + Nate's session.
+      const ownerSession = descriptor({
+        id: 'sess-owner',
+        projectId: 'seeyousunday',
+        projectRoot: featureRepo,
+        name: 'owner-checkout',
+        state: 'working',
+      })
+      store.setSessionOwner('sess-owner', 'eliasleslie@gmail.com', 'Kasadis')
+
+      // Mock gh runner: check-runs returns 403 -> falls back to Actions workflow_runs.
+      const ghCalls: { args: string[]; ghConfigDir?: string }[] = []
+      const ghMock = vi.fn(async (args: string[], options?: { env?: NodeJS.ProcessEnv }) => {
+        ghCalls.push({ args, ghConfigDir: options?.env?.GH_CONFIG_DIR })
+        if (args[0] === 'pr' && args[1] === 'list') {
+          return JSON.stringify([
+            {
+              number: 14,
+              url: 'https://github.com/summitflow/seeyousunday/pull/14',
+              state: 'OPEN',
+              headRefOid: commitSha,
+            },
+          ])
+        }
+        if (args[1]?.includes('/check-runs')) {
+          const err = new Error('HTTP 403: Resource not accessible by personal access token')
+          throw err
+        }
+        if (args[1]?.includes('/actions/runs')) {
+          return JSON.stringify({
+            workflow_runs: [{ status: 'completed', conclusion: 'success' }],
+          })
+        }
+        return '{}'
+      })
+
+      const projects = [
+        { id: 'seeyousunday', name: 'SeeYouSunday', root_path: featureRepo, retired_at: null },
+      ]
+      const p5bRouter = new Router()
+      registerChangeRoutes(p5bRouter, {
+        registry: {
+          list: () => projects as never,
+          get: (id: string) => projects.find((p) => p.id === id) as never,
+        },
+        store,
+        host: 'kasadis-gem',
+        tether: { listSessions: async () => [ownerSession] },
+        collabStateSync: localSync,
+        accountsPath,
+        gh: ghMock,
+        prCacheTtlMs: 60_000,
+      })
+
+      const call = async (
+        method: string,
+        path: string,
+        user: { role: 'owner' | 'collaborator'; yourSessions?: 'hidden' | 'watch' | 'join' },
+        body?: unknown,
+      ) => {
+        const payload = body === undefined ? '' : JSON.stringify(body)
+        let status = 200
+        let text = ''
+        const req = {
+          method,
+          on(event: string, cb: (...args: unknown[]) => void) {
+            if (event === 'data' && payload) cb(Buffer.from(payload))
+            if (event === 'end') cb()
+            return this
+          },
+          destroy() {},
+        }
+        const res = {
+          statusCode: 200,
+          setHeader() {},
+          end(chunk?: string) {
+            status = this.statusCode
+            text = chunk ?? ''
+          },
+        }
+        await p5bRouter.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), {
+          email: user.role === 'owner' ? 'eliasleslie@gmail.com' : 'nate.freeman.npi@gmail.com',
+          name: user.role === 'owner' ? 'Kasadis' : 'Nate Freeman',
+          role: user.role,
+          mode: 'cloudflare-access',
+          multiUser: true,
+          permissions: {
+            projects: 'all',
+            hosts: 'all',
+            interactiveTerminals: false,
+            managePreviews: true,
+            linkPeerHub: true,
+            viewChanges: true,
+            reviewChanges: true,
+            yourSessions: user.yourSessions ?? 'hidden',
+          },
+        })
+        return { status, json: text ? JSON.parse(text) : {} }
+      }
+
+      // Owner sees session_id, PR #14 with checks='pass' via Actions fallback, and Nate's synced review!
+      const ownerRes = await call('GET', '/api/changes?state=reviewed', { role: 'owner' })
+      expect(ownerRes.status).toBe(200)
+      expect(ownerRes.json.items).toHaveLength(1)
+      expect(ownerRes.json.items[0]).toMatchObject({
+        sha: commitSha,
+        session_id: 'sess-owner',
+        pr: {
+          number: 14,
+          url: 'https://github.com/summitflow/seeyousunday/pull/14',
+          state: 'open',
+          checks: 'pass',
+        },
+        review: {
+          status: 'reviewed',
+          note: 'Looks great from Nate offline shift',
+        },
+      })
+      // Verified per-project GH_CONFIG_DIR was passed to gh!
+      expect(ghCalls[0]?.ghConfigDir).toBe(join(tmpRoot, 'gh-sys-config'))
+      const callsAfterFirst = ghCalls.length
+
+      // Collaborator with yourSessions='hidden' does NOT see owner's session_id; PR result is cached!
+      const collabHidden = await call('GET', '/api/changes', {
+        role: 'collaborator',
+        yourSessions: 'hidden',
+      })
+      expect(collabHidden.status).toBe(200)
+      expect(collabHidden.json.items[0].session_id).toBeNull()
+      expect(collabHidden.json.items[0].pr?.number).toBe(14)
+      expect(ghCalls.length).toBe(callsAfterFirst)
+
+      // Collaborator with yourSessions='watch' DOES see owner's session_id!
+      const collabWatch = await call('GET', '/api/changes', {
+        role: 'collaborator',
+        yourSessions: 'watch',
+      })
+      expect(collabWatch.json.items[0].session_id).toBe('sess-owner')
+
+      // Posting a review note mirrors to aico-collab-state and syncs back to peer!
+      const postReview = await call(
+        'POST',
+        '/api/changes/review',
+        { role: 'owner' },
+        {
+          change_key: `seeyousunday:${commitSha}`,
+          project_id: 'seeyousunday',
+          status: 'needs_review',
+          note: 'Please test on phone 390px',
+        },
+      )
+      expect(postReview.status).toBe(200)
+      await peerSync.syncNow()
+      expect(peerSync.readReviews().get(`seeyousunday:${commitSha}`)).toMatchObject({
+        status: 'needs_review',
+        note: 'Please test on phone 390px',
+      })
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
 })
