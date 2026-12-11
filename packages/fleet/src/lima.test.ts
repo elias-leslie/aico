@@ -158,6 +158,57 @@ describe('LimaVmProvider + native/lima-host end-to-end', () => {
     expect(caught).toBeInstanceOf(LimaError)
     expect((caught as LimaError).unreachable).toBe(true)
   })
+
+  it('serves the local on-demand VM dashboard and enforces same-origin CSRF nonce on /ui/*', async () => {
+    const htmlRes = await fetch(`${baseUrl}/`)
+    expect(htmlRes.status).toBe(200)
+    expect(htmlRes.headers.get('content-type')).toContain('text/html')
+    const html = await htmlRes.text()
+    expect(html).toContain('Aico VM Control')
+    expect(html).toContain('https://aico.summitflow.dev')
+
+    const nonceMatch = /const NONCE = "([0-9a-f]{64})"/.exec(html)
+    expect(nonceMatch).not.toBeNull()
+    const nonce = nonceMatch?.[1] as string
+
+    // Missing nonce is refused.
+    const noNonce = await fetch(`${baseUrl}/ui/guests`)
+    expect(noNonce.status).toBe(403)
+
+    // Cross-origin POST is refused even with nonce.
+    const badOrigin = await fetch(`${baseUrl}/ui/guests/collab-nate-mbp/start`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        'X-Aico-Lima-Token': nonce,
+      },
+    })
+    expect(badOrigin.status).toBe(403)
+
+    // Valid same-origin UI GET & POST start/stop/restart succeed.
+    const uiList = await fetch(`${baseUrl}/ui/guests`, {
+      headers: { 'X-Aico-Lima-Token': nonce },
+    })
+    expect(uiList.status).toBe(200)
+
+    const uiStart = await fetch(`${baseUrl}/ui/guests/collab-nate-mbp/start`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'X-Aico-Lima-Token': nonce,
+      },
+    })
+    expect(uiStart.status).toBe(200)
+
+    const uiRestart = await fetch(`${baseUrl}/ui/guests/collab-nate-mbp/restart`, {
+      method: 'POST',
+      headers: {
+        Origin: baseUrl,
+        'X-Aico-Lima-Token': nonce,
+      },
+    })
+    expect(uiRestart.status).toBe(200)
+  })
 })
 
 describe('ProxmoxVmProvider adapter', () => {

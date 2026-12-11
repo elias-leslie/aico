@@ -1,13 +1,18 @@
 # Collab Aico — Collaborator Setup (UI Invite + Isolated VM)
 
 ## Quickest Way (Recommended): Use the Invite Link
-1. Open the **invite link** shared by the hub owner (`https://<hub>/invite?id=...`) and sign in with Gmail — browser access to `/changes`, previews, and sessions is active immediately.
+1. Open the **invite link** shared by the hub owner (`https://aico.summitflow.dev/invite?id=...`) and sign in with Gmail — browser access to `/changes`, previews, and sessions is active immediately.
 2. In **Connect your own machine**, pick your OS (**macOS**, **Linux**, or **Windows**), VM preference, device name, and domain option, then click **Generate setup instructions**.
 3. Click **Download join bundle** and either paste the **Copy prompt for your agent** into your coding agent (Claude Code, Codex, Gemini, Antigravity, Cursor) or run:
    ```bash
    ./scripts/collab-join.sh --bundle ~/Downloads/aico-join-<device>.json
    ```
 4. Paste the printed `aico-peer:...` pairing string back into the invite page so the hub owner can click **Approve & pair**.
+
+## On-Demand Mac VM Control (Zero Idle RAM / Battery Burn)
+- `collab-join.sh` automatically installs the lightweight `aico-lima-host` LaunchAgent (~15 MB idle RAM, 0% CPU) while leaving the Linux VM itself **on-demand** (not forced to boot on login).
+- Bookmark **`http://127.0.0.1:7489`** (or use Chrome/Safari **Add to Dock**) for 1-click **Start VM**, **Stop VM (free RAM)**, **Restart**, **Take Snapshot**, and **Open Aico** — even when the VM is powered off.
+- **Optional macOS menubar indicator:** install [SwiftBar](https://github.com/swiftbar/SwiftBar) (`brew install --cask swiftbar`) and symlink `~/.local/share/aico-lima-host/aico-vm.5s.sh` into your SwiftBar plugins folder for a `🟢 Aico VM` / `⚪ Aico Off` menubar toggle.
 
 ---
 

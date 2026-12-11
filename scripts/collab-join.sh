@@ -39,14 +39,34 @@ command -v node >/dev/null 2>&1 || { echo "collab-join: Node.js 22+ is required"
 
 PEER_NAME="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.peerName || "collab-dev")' "$BUNDLE")"
 
-# macOS host entrypoint: delegate into an isolated Ubuntu Lima VM.
+# macOS host entrypoint: install lightweight on-demand VM controller + delegate into isolated Ubuntu Lima VM.
 if [ "$(uname -s)" = "Darwin" ]; then
   command -v limactl >/dev/null 2>&1 || {
     echo "collab-join: Lima is not installed. Run: brew install lima cloudflared node" >&2
     exit 1
   }
+  # Install lightweight aico-lima-host LaunchAgent (~15 MB idle RAM) so the VM can be started/stopped
+  # on demand from http://127.0.0.1:7489 without burning battery/RAM when not collaborating.
+  LIMA_HOST_DIR="$HOME/.local/share/aico-lima-host"
+  LIMA_CFG_DIR="$HOME/.config/aico-lima-host"
+  mkdir -p "$LIMA_HOST_DIR" "$LIMA_CFG_DIR" "$HOME/Library/LaunchAgents"
+  chmod 700 "$LIMA_CFG_DIR"
+  cp "$REPO/native/lima-host/lima-host.mjs" "$REPO/native/lima-host/server.mjs" "$REPO/native/lima-host/aico-vm.5s.sh" "$LIMA_HOST_DIR/"
+  chmod +x "$LIMA_HOST_DIR/aico-vm.5s.sh"
+  if [ ! -f "$LIMA_CFG_DIR/token" ]; then
+    openssl rand -hex 32 > "$LIMA_CFG_DIR/token"
+    chmod 600 "$LIMA_CFG_DIR/token"
+  fi
+  PLIST="$HOME/Library/LaunchAgents/com.aico.lima-host.plist"
+  NODE_BIN="$(command -v node)"
+  sed -e "s#REPLACE_USER#$USER#g" -e "s#/opt/homebrew/bin/node#$NODE_BIN#g" \
+    "$REPO/native/lima-host/com.aico.lima-host.plist.example" > "$PLIST"
+  launchctl unload "$PLIST" >/dev/null 2>&1 || true
+  launchctl load -w "$PLIST" >/dev/null 2>&1 || true
+  echo "==> On-demand VM dashboard ready at http://127.0.0.1:7489 (bookmark or Add to Dock)"
+
   if ! limactl list -q | grep -qx "$PEER_NAME"; then
-    echo "==> Creating isolated Lima VM $PEER_NAME"
+    echo "==> Creating isolated Lima VM $PEER_NAME (on-demand; stop anytime from http://127.0.0.1:7489)"
     limactl start --yes --name="$PEER_NAME" "$REPO/docs/collab/lima-collab.yaml"
   else
     limactl start "$PEER_NAME" >/dev/null 2>&1 || true

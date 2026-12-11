@@ -15,11 +15,13 @@ function loadToken() {
 const port = Number(process.env.AICO_LIMA_HOST_PORT || 7489)
 const prefix = process.env.AICO_LIMA_PREFIX?.trim() || 'collab-'
 const limaHome = process.env.LIMA_HOME?.trim() || undefined
+const hubUrl = process.env.AICO_HUB_URL?.trim() || undefined
 
 const server = createLimaHostServer({
   token: loadToken(),
   prefix,
   limaHome,
+  hubUrl,
 })
 
 server.listen(port, '127.0.0.1', () => {
