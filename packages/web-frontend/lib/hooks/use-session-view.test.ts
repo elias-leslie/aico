@@ -1,10 +1,10 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
+import { buildActiveSessions } from '@/lib/utils/slot'
 import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import {
   afterSessionEnds,
   agentNeedsStart,
-  buildSessionSlots,
   deriveActiveSessionId,
   modeSwitchFailure,
   needsAgentSwitch,
@@ -82,17 +82,23 @@ describe('the switcher list', () => {
     const agent = session('agent', { project_id: 'aico', mode: 'claude' })
     const view = session('view', { project_id: 'aico', is_external: true })
     const loose = session('loose')
-    const slots = buildSessionSlots(
+    const list = buildActiveSessions(
       [pane('p1', [shell, agent])],
       [shell, agent, view, loose],
       new Map([['aico', 'Aico']]),
     )
-    expect(
-      slots.map((slot) => slot.slotId ?? `pane:${'paneId' in slot}`),
-    ).toEqual(['pane:true', 'session-view', 'session-loose'])
+    expect(list.map((s) => s.id)).toEqual([
+      'pane-p1',
+      'session-view',
+      'session-loose',
+    ])
     // Another agent's View: listed, but never offers Reset.
-    expect(slots[1]).toMatchObject({ type: 'project', can: { reset: false } })
-    expect(slots[2]).toMatchObject({ type: 'adhoc', isExternal: false })
+    expect(list[1]).toMatchObject({
+      canSwitchMode: true,
+      isExternal: true,
+      can: { reset: false },
+    })
+    expect(list[2]).toMatchObject({ canSwitchMode: false, isExternal: false })
   })
 })
 

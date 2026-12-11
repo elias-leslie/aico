@@ -14,11 +14,7 @@ import {
 } from '@/lib/hooks/use-session-attention'
 import { useSessionView } from '@/lib/hooks/use-session-view'
 import { useVisualViewportHeight } from '@/lib/hooks/use-visual-viewport-height'
-import {
-  getSlotSessionId,
-  type PaneSlot,
-  type TerminalSlot,
-} from '@/lib/utils/slot'
+import type { ActiveSession } from '@/lib/utils/slot'
 import { ConfirmationDialog } from './ConfirmationDialog'
 import { NewChatDialog } from './chat/NewChatDialog'
 import { SessionWaiting } from './frame/SessionWaiting'
@@ -45,16 +41,14 @@ export function TerminalTabs({
     window.addEventListener('aico:new-chat', open)
     return () => window.removeEventListener('aico:new-chat', open)
   }, [])
-  const [sessionToEnd, setSessionToEnd] = useState<
-    TerminalSlot | PaneSlot | null
-  >(null)
+  const [sessionToEnd, setSessionToEnd] = useState<ActiveSession | null>(null)
   const [endSessionPending, setEndSessionPending] = useState(false)
   const [endSessionError, setEndSessionError] = useState<string | null>(null)
 
   const {
     isLoading,
     sessions,
-    terminalSlots,
+    activeSessions,
     fontSize,
     setFontSize,
     isMobile,
@@ -62,18 +56,16 @@ export function TerminalTabs({
     handleStatusChange,
     terminalStatuses,
     activeSessionId,
-    activeStatus,
     handleKeyboardInput,
     handleKeyboardPaste,
-    handleComposeInput,
     handleNewTerminalForProject,
     showTerminalManager,
     handleOpenTerminalManager,
     handleCloseTerminalManager,
-    handleSlotSwitch,
-    handleSlotReset,
-    handleSlotCloseSession,
-    handleSlotModeSwitch,
+    handleSwitchSession,
+    handleResetSession,
+    handleCloseSession,
+    handleModeSwitch,
     isModeSwitching,
     modeSwitchError,
     clearModeSwitchError,
@@ -106,7 +98,7 @@ export function TerminalTabs({
     setEndSessionPending(true)
     setEndSessionError(null)
     try {
-      await handleSlotCloseSession(sessionToEnd, { keepCheckIns })
+      await handleCloseSession(sessionToEnd, { keepCheckIns })
       setSessionToEnd(null)
     } catch (error) {
       setEndSessionError(
@@ -119,10 +111,10 @@ export function TerminalTabs({
     }
   }
   const { agentTools } = useAgentTools()
-  const pendingSessionId = sessionToEnd ? getSlotSessionId(sessionToEnd) : null
+  const pendingSessionId = sessionToEnd?.sessionId || null
   // Named as its row is, with agent and host: many sessions share a name.
   const pendingSessionName = sessionToEnd
-    ? sessionWhoWhere(terminalSlots ?? [], sessionToEnd, agentTools)
+    ? sessionWhoWhere(activeSessions ?? [], sessionToEnd, agentTools)
     : ''
 
   // Ending a session cancels its check-ins and armed waits unless the owner
@@ -153,7 +145,7 @@ export function TerminalTabs({
 
   // Before the first list: say loading, or that the server can't be reached
   // (a failed first read is not an empty list).
-  if (isLoading || (serverDown && terminalSlots.length === 0)) {
+  if (isLoading || (serverDown && activeSessions.length === 0)) {
     return (
       <div className={clsx('flex flex-col h-full min-h-0', className)}>
         <SessionWaiting onNewSession={handleOpenTerminalManager} />
@@ -174,22 +166,22 @@ export function TerminalTabs({
   return (
     <>
       <TerminalContent
-        terminalSlots={terminalSlots}
+        activeSessions={activeSessions}
         fontSize={fontSize}
         setFontSize={setFontSize}
         isMobile={isMobile}
         setTerminalRef={setTerminalRef}
         handleStatusChange={handleStatusChange}
         terminalStatuses={terminalStatuses}
-        onSlotSwitch={handleSlotSwitch}
-        onSlotReset={handleSlotReset}
-        onSlotCloseSession={(slot) => {
+        onSwitchSession={handleSwitchSession}
+        onResetSession={handleResetSession}
+        onCloseSession={(session) => {
           setEndSessionError(null)
-          setSessionToEnd(slot)
+          setSessionToEnd(session)
         }}
         handleOpenTerminalManager={handleOpenTerminalManager}
         handleUploadClick={handleUploadClick}
-        onModeSwitch={handleSlotModeSwitch}
+        onModeSwitch={handleModeSwitch}
         isModeSwitching={isModeSwitching}
         fileInputRef={fileInputRef}
         progress={progress}
@@ -206,10 +198,8 @@ export function TerminalTabs({
         handleFileSelect={handleFileSelect}
         sessions={sessions}
         activeSessionId={activeSessionId}
-        activeStatus={activeStatus}
         handleKeyboardInput={handleKeyboardInput}
         handleKeyboardPaste={handleKeyboardPaste}
-        handleComposeInput={handleComposeInput}
         className={className}
       />
 

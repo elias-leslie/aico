@@ -31,12 +31,11 @@ import {
   useSignInLink,
 } from '@/lib/hooks/use-host-admin'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
-import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import {
-  getSlotName,
-  getSlotSessionId,
-  getSlotWorkingDir,
-  isPaneSlot,
+  type ActiveSession,
+  filesSourceFor,
+  getShownSession,
+  type SessionRef,
 } from '@/lib/utils/slot'
 import { openFilesWindow } from '@/lib/workbench'
 
@@ -57,52 +56,34 @@ function SignInLink({ sessionId, tool }: { sessionId: string; tool: string }) {
 }
 
 export interface SessionViewProps {
-  slots: (TerminalSlot | PaneSlot)[]
+  sessions: ActiveSession[]
   activeSessionId?: string | null
   fontSize: TerminalFontSize
   isMobile?: boolean
   onTerminalRef?: (sessionId: string, handle: TerminalHandle | null) => void
   onStatusChange?: (sessionId: string, status: ConnectionStatus) => void
   terminalStatuses?: Map<string, ConnectionStatus>
-  onSwitch?: (slot: TerminalSlot | PaneSlot) => void
+  onSwitch?: (session: SessionRef) => void
   onFontSizeChange?: (size: TerminalFontSize) => void
-  onReset?: (slot: TerminalSlot | PaneSlot) => void
-  onCloseSession?: (slot: TerminalSlot | PaneSlot) => void
+  onReset?: (session: ActiveSession) => void
+  onCloseSession?: (session: ActiveSession) => void
   onUpload?: (sessionId?: string) => void
   onFilePaste?: (file: File, sessionId?: string) => void | Promise<void>
   onNewSession?: () => void
   onModeSwitch?: (
-    slot: TerminalSlot | PaneSlot,
+    session: ActiveSession,
     mode: TerminalMode,
   ) => void | Promise<void>
   isModeSwitching?: boolean
-  /** Desktop: whether the compose box is shown */
-  composeOpen?: boolean
-  onToggleCompose?: () => void
   onChatBack?: () => void
-}
-
-/** The active session, or one of the user's own when none is chosen
- * (undefined); null shows none, as for a link to a session that is gone. */
-export function getShownSlot(
-  slots: (TerminalSlot | PaneSlot)[],
-  activeSessionId?: string | null,
-): TerminalSlot | PaneSlot | undefined {
-  if (activeSessionId === null) return undefined
-  const activeSlot = activeSessionId
-    ? slots.find((slot) => getSlotSessionId(slot) === activeSessionId)
-    : undefined
-  // A free-standing View opens only when chosen: it may be another agent's
-  // live session.
-  return activeSlot ?? slots.find(isPaneSlot)
 }
 
 /**
  * One session at a time: its bar (switcher, mode, search, files, menu) over
- * its terminal.
+ * its live view.
  */
 export function SessionView({
-  slots,
+  sessions,
   activeSessionId,
   fontSize,
   isMobile = false,
@@ -118,8 +99,6 @@ export function SessionView({
   onNewSession,
   onModeSwitch,
   isModeSwitching,
-  composeOpen,
-  onToggleCompose,
   onChatBack,
 }: SessionViewProps) {
   const [refreshVersion, setRefreshVersion] = useState(0)
@@ -128,30 +107,24 @@ export function SessionView({
     null,
   )
   const handleRef = useRef<TerminalHandle | null>(null)
-  const slot = getShownSlot(slots, activeSessionId)
-  const sessionId = slot ? getSlotSessionId(slot) : null
+  const session = getShownSession(sessions, activeSessionId)
+  const sessionId = session?.sessionId || null
   // A sign-in session shows the link its tool printed as one tappable link.
-  const signInTool = slot ? signInToolOf(slot.task ?? getSlotName(slot)) : null
-  // Its tab's folder, or (a session outside any tab) its own.
-  const project: ProjectSource | null =
-    slot && isPaneSlot(slot)
-      ? { kind: 'pane', paneId: slot.paneId }
-      : sessionId
-        ? { kind: 'session', sessionId }
-        : null
+  const signInTool = session
+    ? signInToolOf(session.task ?? session.title)
+    : null
+  // Its container's folder, or (a standalone session) its own.
+  const project: ProjectSource | null = session ? filesSourceFor(session) : null
   // Shares and clicked paths open in this view's Files.
   // With no session open they open on Home and Shared.
   // Files opens in the Workbench window; where that can't be (a phone, a blocked window,
   // a session on another host, whose files are not here) it opens in this view.
   const showFiles = (request: FilesRequest | null) => {
-    const remote = !!slot?.host
-    const project = slot
-      ? (slot.projectKey ?? (slot.type === 'project' ? slot.projectId : null))
-      : null
+    const remote = !!session?.host
     const opened =
       !remote &&
       openFilesWindow({
-        project,
+        project: session?.projectId ?? null,
         session: sessionId,
         path: request?.kind === 'path' ? request.path : undefined,
         shared:
@@ -165,17 +138,17 @@ export function SessionView({
     setFilesOpener((request) => showFilesRef.current(request))
     return () => setFilesOpener(null)
   }, [])
-  const sessionName = (session: string) => {
-    const match = slots.find((candidate) =>
-      getSlotSessionId(candidate)?.startsWith(session),
+  const sessionName = (prefix: string) => {
+    const match = sessions.find((candidate) =>
+      candidate.sessionId?.startsWith(prefix),
     )
-    return match ? getSlotName(match) : null
+    return match ? match.title : null
   }
   const status = sessionId ? terminalStatuses?.get(sessionId) : undefined
-  // Which terminal (session and redraw) has shown live output.
+  // Which view (session and redraw) has shown live output.
   const termKey = `${sessionId}:${refreshVersion}`
   const [connectedKey, setConnectedKey] = useState<string | null>(null)
-  // Another device holds this terminal's shared size ("Viewing on …").
+  // Another device holds this session's shared size ("Viewing on …").
   const [sizeHolder, setSizeHolder] = useState<{
     key: string
     name: string
@@ -185,7 +158,7 @@ export function SessionView({
       setSizeHolder(name === null ? null : { key: termKey, name }),
     [termKey],
   )
-  // Use here was pressed on this terminal: the bar confirms it for a while.
+  // Use here was pressed on this session: the bar confirms it for a while.
   const [claimedKey, setClaimedKey] = useState<string | null>(null)
   useEffect(() => {
     if (!claimedKey) return
@@ -236,11 +209,11 @@ export function SessionView({
     />
   )
 
-  if (!slot) {
+  if (!session) {
     return (
       <>
         <EmptySessionState
-          slots={slots}
+          slots={sessions}
           onOpen={onSwitch}
           onNewSession={onNewSession}
           onFiles={() => showFiles(null)}
@@ -250,12 +223,11 @@ export function SessionView({
     )
   }
 
-  if (slot.chat && sessionId)
+  if (session.chat && sessionId)
     return <ChatSession key={sessionId} id={sessionId} onBack={onChatBack} />
 
-  const workingDir = getSlotWorkingDir(slot)
-  // A chat has no terminal to refit, search or type keys into.
-  const chat = slot.chat === true
+  // A chat has no PTY to refit, search or type keys into.
+  const chat = session.chat === true
   const awayHere =
     !chat && hostAway?.key === termKey && status === 'connected'
       ? hostAway
@@ -275,7 +247,7 @@ export function SessionView({
     !watchHere &&
     sizeHolder?.key === termKey &&
     status === 'connected'
-  // Use here was pressed on this terminal and the size is this view's now.
+  // Use here was pressed on this session and the size is this view's now.
   const claimedShown = !watchHere && !holderShown && claimedKey === termKey
   const sizeNotice = watchHere ? (
     <WatchModeNotice
@@ -303,16 +275,18 @@ export function SessionView({
     <div className="h-full w-full" style={{ backgroundColor: 'var(--rim)' }}>
       <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
         <UnifiedTerminalHeader
-          slot={slot}
+          session={session}
           isActive={true}
           fontSize={fontSize}
           onFontSizeChange={chat ? undefined : onFontSizeChange}
           onReset={
-            onReset && slot.can.reset && !chat ? () => onReset(slot) : undefined
+            onReset && session.can.reset && !chat
+              ? () => onReset(session)
+              : undefined
           }
           onCloseSession={
-            onCloseSession && slot.can.end
-              ? () => onCloseSession(slot)
+            onCloseSession && session.can.end
+              ? () => onCloseSession(session)
               : undefined
           }
           onRefresh={chat ? undefined : refresh}
@@ -323,11 +297,9 @@ export function SessionView({
               : undefined
           }
           onModeSwitch={
-            onModeSwitch ? (mode) => onModeSwitch(slot, mode) : undefined
+            onModeSwitch ? (mode) => onModeSwitch(session, mode) : undefined
           }
           isModeSwitching={isModeSwitching}
-          composeOpen={composeOpen}
-          onToggleCompose={chat ? undefined : onToggleCompose}
           isMobile={isMobile}
           searchAlwaysOpen={!isMobile}
           connectionStatus={
@@ -357,14 +329,14 @@ export function SessionView({
           }
         />
 
-        {slot.modelSwitch && (
+        {session.modelSwitch && (
           <ModelSwitchNotice
-            key={slot.modelSwitch.key}
-            change={slot.modelSwitch}
+            key={session.modelSwitch.key}
+            change={session.modelSwitch}
           />
         )}
 
-        {slot && !signInTool && <ContinueNotice slot={slot} />}
+        {!signInTool && <ContinueNotice slot={session} />}
 
         {signInTool && sessionId && (
           <SignInLink sessionId={sessionId} tool={signInTool} />
@@ -373,7 +345,7 @@ export function SessionView({
         {/* The size bar sits above the session, never over its output. */}
         {sizeNotice}
 
-        {/* Ink terminal inside one steady frame-edge hairline */}
+        {/* Ink session surface inside one steady frame-edge hairline */}
         <div
           className="relative mx-1 mb-1 min-h-0 min-w-0 flex-1 overflow-hidden rounded"
           style={{
@@ -390,10 +362,8 @@ export function SessionView({
                 onTerminalRef?.(sessionId, handle)
               }}
               sessionId={sessionId}
-              sessionMode={
-                slot.type === 'project' ? slot.activeMode : slot.sessionMode
-              }
-              workingDir={workingDir || undefined}
+              sessionMode={session.mode}
+              workingDir={session.workingDir || undefined}
               className="h-full"
               fontSize={fontSize}
               onStatusChange={(status) => onStatusChange?.(sessionId, status)}

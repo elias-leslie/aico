@@ -1,24 +1,25 @@
 import { clsx } from 'clsx'
 import { FileUploadDropzone } from '@/components/FileUploadDropzone'
-import { getShownSlot, SessionView } from '@/components/SessionView'
+import { SessionView } from '@/components/SessionView'
 import {
   UploadDoneToast,
   UploadErrorToast,
   UploadProgressToast,
 } from '@/components/UploadStatusToast'
+import { getShownSession } from '@/lib/utils/slot'
 import type { TerminalContentProps } from './types'
 
-/** The slice of the content's props the session slots and upload surface use, plus the compose and layout switches. */
+/** The slice of content props used by the active session view and upload surface. */
 type TerminalFileSectionProps = Pick<
   TerminalContentProps,
-  | 'terminalSlots'
+  | 'activeSessions'
   | 'fontSize'
   | 'setTerminalRef'
   | 'handleStatusChange'
   | 'terminalStatuses'
-  | 'onSlotSwitch'
-  | 'onSlotReset'
-  | 'onSlotCloseSession'
+  | 'onSwitchSession'
+  | 'onResetSession'
+  | 'onCloseSession'
   | 'setFontSize'
   | 'handleOpenTerminalManager'
   | 'handleUploadClick'
@@ -36,27 +37,23 @@ type TerminalFileSectionProps = Pick<
   | 'activeSessionId'
   | 'isMobile'
 > & {
-  composeOpen?: boolean
-  onToggleCompose?: () => void
   onChatBack?: () => void
 }
 
 export function TerminalFileSection({
-  terminalSlots,
+  activeSessions,
   fontSize,
   setTerminalRef,
   handleStatusChange,
   terminalStatuses,
-  onSlotSwitch,
-  onSlotReset,
-  onSlotCloseSession,
+  onSwitchSession,
+  onResetSession,
+  onCloseSession,
   setFontSize,
   handleOpenTerminalManager,
   handleUploadClick,
   onModeSwitch,
   isModeSwitching,
-  composeOpen,
-  onToggleCompose,
   onChatBack,
   fileInputRef,
   progress,
@@ -71,7 +68,8 @@ export function TerminalFileSection({
   isMobile,
 }: TerminalFileSectionProps) {
   // A chat takes typed messages, not dropped files.
-  const chatShown = getShownSlot(terminalSlots, activeSessionId)?.chat === true
+  const chatShown =
+    getShownSession(activeSessions, activeSessionId)?.chat === true
   return (
     <>
       {/* Hidden file input for upload button */}
@@ -105,24 +103,22 @@ export function TerminalFileSection({
         )}
       >
         <SessionView
-          slots={terminalSlots}
+          sessions={activeSessions}
           activeSessionId={activeSessionId}
           fontSize={fontSize}
           isMobile={isMobile ?? false}
           onTerminalRef={setTerminalRef}
           onStatusChange={handleStatusChange}
           terminalStatuses={terminalStatuses}
-          onSwitch={onSlotSwitch}
+          onSwitch={onSwitchSession}
           onFontSizeChange={setFontSize}
-          onReset={onSlotReset}
-          onCloseSession={onSlotCloseSession}
+          onReset={onResetSession}
+          onCloseSession={onCloseSession}
           onUpload={handleUploadClick}
           onFilePaste={handleFileSelect}
           onNewSession={handleOpenTerminalManager}
           onModeSwitch={onModeSwitch}
           isModeSwitching={isModeSwitching}
-          composeOpen={composeOpen}
-          onToggleCompose={onToggleCompose}
           onChatBack={onChatBack}
         />
       </FileUploadDropzone>

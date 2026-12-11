@@ -6,6 +6,7 @@ import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import { apiFetch } from '../api-fetch'
 import {
   type PaneListResponse,
+  paneSessionsAsSessions,
   type TerminalPane,
   usePaneListError,
   useTerminalPanes,
@@ -135,5 +136,19 @@ describe('useTerminalPanes', () => {
     )
     expect(result.current.list.isError).toBe(true)
     expect(result.current.panes.isLoading).toBe(false)
+  })
+
+  it('normalizes pane sessions with the pane project, order, and timestamps', () => {
+    const sessions = paneSessionsAsSessions(detachedPane)
+    expect(sessions).toEqual([
+      {
+        ...detachedPane.sessions[0],
+        user_id: null,
+        project_id: 'project-a',
+        display_order: 0,
+        created_at: '2026-03-06T00:00:00Z',
+        last_accessed_at: '2026-03-06T00:00:00Z',
+      },
+    ])
   })
 })

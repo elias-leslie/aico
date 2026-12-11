@@ -4,11 +4,11 @@ import type {
   TerminalSearchResult,
 } from '@/components/terminal.types'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
-import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
+import type { ActiveSession } from '@/lib/utils/slot'
 import type { TerminalMode } from '../ModeToggle'
 
 export interface UnifiedTerminalHeaderProps {
-  slot: TerminalSlot | PaneSlot
+  session: ActiveSession
   isActive?: boolean
   /** Text size, stepped in the session menu */
   fontSize?: TerminalFontSize
@@ -18,7 +18,7 @@ export interface UnifiedTerminalHeaderProps {
   onRefresh?: () => void
   onFiles?: () => void
   onUpload?: () => void
-  /** Callback for mode switch (shell <-> agent) - only for project slots */
+  /** Callback for mode switch (shell <-> agent) - only for project sessions */
   onModeSwitch?: (mode: TerminalMode) => void | Promise<void>
   /** Whether mode switch is in progress */
   isModeSwitching?: boolean
@@ -31,10 +31,6 @@ export interface UnifiedTerminalHeaderProps {
     options?: TerminalSearchOptions,
   ) => TerminalSearchResult
   onClearSearch?: () => void
-  /** Desktop: whether the compose box is shown */
-  composeOpen?: boolean
-  /** Desktop: show or hide the compose box */
-  onToggleCompose?: () => void
 }
 
 export interface IconButtonProps {

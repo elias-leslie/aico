@@ -9,10 +9,17 @@ import {
   TETHER_CAN,
 } from '@/test-stubs/session-fixtures'
 import {
-  paneSessionsAsSessions,
-  paneToSlot,
+  buildActiveSessions,
+  filesSourceFor,
+  fromPane,
+  fromSession,
+  getShownSession,
+  getSlotName,
+  getSlotPanelId,
+  getSlotSessionId,
+  isPaneSlot,
+  renameTarget,
   sessionTitle,
-  sessionToSlot,
 } from './slot'
 
 // One session per kind, as the backend lists it: `source`, the informational
@@ -66,7 +73,6 @@ function makePane(
 
 describe('sessionTitle', () => {
   it.each([
-    // kind, pane, free-standing, linked to a pane not loaded here
     ['tether', 'Incident review', 'Incident review', 'Incident review'],
     ['root', 'Incident review', 'Incident review', 'Incident review'],
     ['ownTmux', 'Pane name', 'Neri · Incident review', 'Neri'],
@@ -83,8 +89,11 @@ describe('sessionTitle', () => {
     ).toBe(unloaded)
   })
 
-  it('falls back to the session name for a linked session whose project name is unknown', () => {
+  it('falls back to the session name when the project display name is unknown', () => {
     expect(sessionTitle(makeSession('ownTmux'), { place: 'unloaded' })).toBe(
+      'Incident review',
+    )
+    expect(sessionTitle(makeSession('ownTmux'), { place: 'free' })).toBe(
       'Incident review',
     )
   })
@@ -117,17 +126,10 @@ describe('sessionTitle', () => {
       }),
     ).toBe('Incident review')
   })
-
-  it('keeps a free-standing name when the project display name is unavailable', () => {
-    expect(sessionTitle(makeSession('ownTmux'), { place: 'free' })).toBe(
-      'Incident review',
-    )
-  })
 })
 
-describe('sessionToSlot', () => {
+describe('fromSession', () => {
   it.each([
-    // kind, place, rename, reset, end
     ['tether', 'free', true, false, true],
     ['tether', 'unloaded', true, true, true],
     ['root', 'free', true, false, true],
@@ -139,7 +141,7 @@ describe('sessionToSlot', () => {
       const session = makeSession(kind, { is_external: place === 'free' })
       for (const as of ['project', 'adhoc'] as const) {
         expect(
-          sessionToSlot(session, { as, place, projectName: 'Neri' }).can,
+          fromSession(session, { as, place, projectName: 'Neri' }).can,
         ).toEqual({ rename, reset, end })
       }
     },
@@ -148,13 +150,12 @@ describe('sessionToSlot', () => {
   it('never offers Reset on a free-standing View, even when the session can be respawned', () => {
     const session = makeSession('tether', { is_external: true })
     expect(session.can_respawn).toBe(true)
-    expect(
-      sessionToSlot(session, { as: 'adhoc', place: 'free' }).can.reset,
-    ).toBe(false)
+    expect(fromSession(session, { as: 'adhoc', place: 'free' }).can.reset).toBe(
+      false,
+    )
   })
 
   it.each([
-    // kind, as, task, shows the session title
     ['root', 'project', null, true],
     ['root', 'adhoc', null, false],
     ['root', 'adhoc', 'Focus', true],
@@ -163,16 +164,16 @@ describe('sessionToSlot', () => {
     ['tether', 'adhoc', 'Focus', true],
     ['ownTmux', 'adhoc', 'Focus', false],
   ] as const)(
-    'shows the session title for a %s %s slot with task %s: %s',
+    'shows the session title for a %s %s session with task %s: %s',
     (kind, as, task, shows) => {
       const session = makeSession(kind, { task, is_external: true })
       expect(
-        sessionToSlot(session, { as, place: 'free' }).showsSessionTitle,
+        fromSession(session, { as, place: 'free' }).showsSessionTitle,
       ).toBe(shows)
     },
   )
 
-  it('carries the model switch to the session window', () => {
+  it('carries model switch and coordinator chip to ActiveSession', () => {
     const change = {
       key: 'k1',
       kind: 'changed',
@@ -186,260 +187,300 @@ describe('sessionToSlot', () => {
       checked: true,
       rewind_to: null,
     } as const
-    const session = makeSession('tether', { model_switch: change })
+    const active = fromSession(
+      makeSession('tether', {
+        model_switch: change,
+        badge: { kind: 'coordinator', text: 'Coordinator', color: '#f0a35e' },
+      }),
+      { as: 'adhoc', place: 'unloaded' },
+    )
+    expect(active.modelSwitch).toEqual(change)
+    expect(active.showsSessionTitle).toBe(true)
+    expect(active.badge).toEqual({ label: 'Coordinator', color: '#f0a35e' })
     expect(
-      sessionToSlot(session, { as: 'adhoc', place: 'unloaded' }).modelSwitch,
-    ).toEqual(change)
-    expect(
-      sessionToSlot(makeSession('tether', { model_switch: null }), {
+      fromSession(makeSession('tether', { model_switch: null }), {
         as: 'adhoc',
         place: 'unloaded',
       }).modelSwitch,
     ).toBeUndefined()
   })
 
-  it('shows the session title for a Tether session with a coordinator chip', () => {
-    const session = makeSession('tether', {
-      badge: { kind: 'coordinator', text: 'Coordinator', color: '#f0a35e' },
-    })
-    const slot = sessionToSlot(session, { as: 'adhoc', place: 'unloaded' })
-    expect(slot.showsSessionTitle).toBe(true)
-    expect(slot.badge).toEqual({ label: 'Coordinator', color: '#f0a35e' })
-  })
-
-  it('builds a project slot for a linked session whose pane is not loaded here', () => {
+  it('builds a unified project ActiveSession for an unloaded project session', () => {
     const session = makeSession('ownTmux', { mode: 'shell' })
-    const slot = sessionToSlot(session, {
+    const active = fromSession(session, {
       as: 'project',
       place: 'unloaded',
       projectName: 'Neri',
       slotId: 'session-ownTmux-session',
     })
-    expect(slot).toEqual({
-      slotId: 'session-ownTmux-session',
-      type: 'project',
+    expect(active).toMatchObject({
+      id: 'session-ownTmux-session',
+      sessionId: 'ownTmux-session',
+      title: 'Neri',
+      mode: 'shell',
+      workingDir: '/workspace/neri',
       projectId: 'neri',
-      projectName: 'Neri',
-      rootPath: '/workspace/neri',
-      activeMode: 'shell',
-      activeSessionId: 'ownTmux-session',
-      task: undefined,
-      projectLabel: null,
-      projectKey: 'neri',
-      badge: null,
-      checkIns: [],
-      coordinator: false,
-      coordinatorId: null,
-      parentId: null,
-      createdAt: session.created_at,
+      canSwitchMode: true,
+      companions: [],
+      isExternal: false,
       can: { rename: false, reset: false, end: false },
       showsSessionTitle: false,
     })
+    expect(active.paneId).toBeUndefined()
   })
 
-  it('builds a free-standing ad hoc View', () => {
+  it('builds a free-standing ad-hoc ActiveSession with project context preserved', () => {
     const session = makeSession('ownTmux', { is_external: true })
-    const slot = sessionToSlot(session, {
+    const active = fromSession(session, {
       as: 'adhoc',
       place: 'free',
       projectName: 'Neri',
     })
-    expect(slot).toEqual({
-      type: 'adhoc',
+    expect(active).toMatchObject({
+      id: 'adhoc-ownTmux-session',
       sessionId: 'ownTmux-session',
-      name: 'Neri · Incident review',
+      title: 'Neri · Incident review',
+      mode: 'codex',
       workingDir: '/workspace/neri',
-      sessionMode: 'codex',
+      projectId: 'neri',
+      canSwitchMode: false,
+      companions: [],
       isExternal: true,
-      task: undefined,
-      projectLabel: null,
-      projectKey: 'neri',
-      badge: null,
-      checkIns: [],
-      coordinator: false,
-      coordinatorId: null,
-      parentId: null,
-      createdAt: session.created_at,
-      can: { rename: false, reset: false, end: false },
-      showsSessionTitle: false,
     })
   })
 
-  it('builds an ad hoc slot for a session without a project even when asked for a project slot', () => {
-    const slot = sessionToSlot(makeSession('tether', { project_id: null }), {
+  it('disables mode switching when a session has no project_id even if asked as project', () => {
+    const active = fromSession(makeSession('tether', { project_id: null }), {
       as: 'project',
       place: 'unloaded',
     })
-    expect(slot).toMatchObject({ type: 'adhoc', isExternal: false })
-  })
-})
-
-describe('paneSessionsAsSessions', () => {
-  it('places pane sessions in the pane project and order and keeps every session field', () => {
-    const tether = makeSession('tether', {
-      project_id: null,
-      display_order: 7,
-      task: 'Focus',
+    expect(active).toMatchObject({
+      canSwitchMode: false,
+      type: 'adhoc',
+      projectId: null,
+      isExternal: false,
     })
-    const own = makeSession('ownTmux', { mode: 'shell' })
-    const sessions = paneSessionsAsSessions(makePane('project', [tether, own]))
-    expect(sessions).toEqual([
-      {
-        ...tether,
-        user_id: null,
-        project_id: 'neri',
-        display_order: 0,
-        created_at: '2026-10-01T00:00:00Z',
-        last_accessed_at: '2026-10-01T00:00:00Z',
-      },
-      {
-        ...own,
-        user_id: null,
-        project_id: 'neri',
-        display_order: 1,
-        created_at: '2026-10-01T00:00:00Z',
-        last_accessed_at: '2026-10-01T00:00:00Z',
-      },
-    ])
   })
 })
 
-describe('paneToSlot', () => {
+describe('fromPane', () => {
   it.each(['Focus', 'Project X — Focus'])(
-    'shows a root pane under the title Tether gives it: %s',
+    'shows a root container under the title Tether gives it: %s',
     (name) => {
       const root = makeSession('root', { name, project_id: 'project-x' })
       const pane = makePane('project', [root], {
         project_id: 'project-x',
         pane_name: 'Root: exact-request',
       })
-      expect(paneToSlot(pane)).toMatchObject({
-        projectName: name,
-        activeSessionId: 'root-session',
+      expect(fromPane(pane)).toMatchObject({
+        id: 'pane-pane-1',
+        paneId: 'pane-1',
+        title: name,
+        sessionId: 'root-session',
         can: { rename: true, reset: false, end: true },
         showsSessionTitle: true,
       })
     },
   )
 
-  it('keeps the pane name for a session Tether does not own', () => {
+  it('keeps the container name for a session Tether does not own', () => {
     const pane = makePane('project', [makeSession('ownTmux')], {
       pane_name: 'Root: exact-request',
     })
-    expect(paneToSlot(pane)).toMatchObject({
-      projectName: 'Root: exact-request',
+    expect(fromPane(pane)).toMatchObject({
+      title: 'Root: exact-request',
       can: { rename: false, reset: false, end: false },
       showsSessionTitle: false,
     })
   })
 
-  it("names the pane's other running session, so switching what runs hides none", () => {
+  it('tracks live companion sessions (for workbench Shell tab and sidebar copy)', () => {
     const shell = makeSession('tether', { id: 's1', mode: 'shell' })
     const agent = makeSession('tether', { id: 's2', mode: 'claude' })
     const both = makePane('project', [agent, shell], { active_mode: 'claude' })
-    expect(paneToSlot(both)).toMatchObject({
-      activeSessionId: 's2',
+
+    const onAgent = fromPane(both)
+    expect(onAgent).toMatchObject({
+      sessionId: 's2',
+      mode: 'claude',
+      companions: [{ sessionId: 's1', mode: 'shell' }],
       alsoRunning: ['shell'],
     })
-    // Back on the shell, the agent is the one named.
-    expect(paneToSlot({ ...both, active_mode: 'shell' })).toMatchObject({
-      activeSessionId: 's1',
+
+    const onShell = fromPane({ ...both, active_mode: 'shell' })
+    expect(onShell).toMatchObject({
+      sessionId: 's1',
+      mode: 'shell',
+      companions: [{ sessionId: 's2', mode: 'claude' }],
       alsoRunning: ['claude'],
     })
-    // One session, or a dead companion: nothing to name.
-    expect(paneToSlot({ ...both, sessions: [agent] })).not.toHaveProperty(
-      'alsoRunning',
-    )
-    expect(
-      paneToSlot({
-        ...both,
-        sessions: [agent, { ...shell, is_alive: false }],
-      }),
-    ).not.toHaveProperty('alsoRunning')
+
+    // Single session or dead companion produces no companions or alsoRunning.
+    const solo = fromPane({ ...both, sessions: [agent] })
+    expect(solo.companions).toEqual([])
+    expect(solo).not.toHaveProperty('alsoRunning')
+
+    const deadCompanion = fromPane({
+      ...both,
+      sessions: [agent, { ...shell, is_alive: false }],
+    })
+    expect(deadCompanion.companions).toEqual([])
+    expect(deadCompanion).not.toHaveProperty('alsoRunning')
   })
 
-  it("opens a project pane on its mode's session, else its shell", () => {
+  it("opens a project container on its active mode's session, else its shell", () => {
     const shell = makeSession('tether', { id: 's1', mode: 'shell' })
     const agent = makeSession('tether', { id: 's2', mode: 'claude' })
     const pane = makePane('project', [shell, agent], { active_mode: 'claude' })
-    expect(paneToSlot(pane)).toMatchObject({
+    expect(fromPane(pane)).toMatchObject({
       paneId: 'pane-1',
-      activeMode: 'claude',
-      activeSessionId: 's2',
+      mode: 'claude',
+      sessionId: 's2',
     })
-    // A stale mode (no codex session here) falls back to the shell.
     expect(
-      paneToSlot({ ...pane, active_mode: 'codex', sessions: [shell] }),
-    ).toMatchObject({ activeMode: 'shell', activeSessionId: 's1' })
+      fromPane({ ...pane, active_mode: 'codex', sessions: [shell] }),
+    ).toMatchObject({ mode: 'shell', sessionId: 's1' })
   })
 
-  it('maps an adhoc pane to its one session', () => {
+  it('maps an ad-hoc container and handles empty containers safely', () => {
     const shell = makeSession('ownTmux', { id: 's3', mode: 'shell' })
     expect(
-      paneToSlot(makePane('adhoc', [shell], { pane_name: 'Ad-Hoc' })),
+      fromPane(makePane('adhoc', [shell], { pane_name: 'Ad-Hoc' })),
     ).toMatchObject({
-      type: 'adhoc',
+      id: 'pane-pane-1',
       paneId: 'pane-1',
       sessionId: 's3',
-      name: 'Ad-Hoc',
+      title: 'Ad-Hoc',
       workingDir: '/workspace/neri',
-      sessionMode: 'shell',
+      mode: 'shell',
+      canSwitchMode: false,
+    })
+
+    expect(fromPane(makePane('project', []))).toMatchObject({
+      title: 'Pane name',
+      sessionId: null,
+      can: { rename: false, reset: false, end: false },
+      showsSessionTitle: false,
+    })
+    expect(fromPane(makePane('adhoc', []))).toMatchObject({
+      sessionId: '',
+      title: 'Pane name',
+      can: { rename: false, reset: false, end: false },
     })
   })
 
-  it('offers no Reset on an adhoc pane holding a root session, nor its title without a task', () => {
-    const slot = paneToSlot(
+  it('offers no Reset on an ad-hoc container holding a root session, nor its title without a task', () => {
+    const active = fromPane(
       makePane('adhoc', [makeSession('root', { project_id: null })]),
     )
-
-    expect(slot).toMatchObject({
-      type: 'adhoc',
+    expect(active).toMatchObject({
+      canSwitchMode: false,
       can: { rename: true, reset: false, end: true },
       showsSessionTitle: false,
     })
   })
+})
 
-  it('offers nothing on a pane without a session', () => {
-    expect(paneToSlot(makePane('project', []))).toMatchObject({
-      projectName: 'Pane name',
-      activeSessionId: null,
-      can: { rename: false, reset: false, end: false },
-      showsSessionTitle: false,
+describe('buildActiveSessions and selectors', () => {
+  it('lists container-backed sessions first, then standalone sessions once each', () => {
+    const shell = makeSession('tether', { id: 'shell', mode: 'shell' })
+    const agent = makeSession('tether', { id: 'agent', mode: 'claude' })
+    const view = makeSession('tether', {
+      id: 'view',
+      is_external: true,
+      mode: 'codex',
     })
-    expect(paneToSlot(makePane('adhoc', []))).toMatchObject({
-      sessionId: '',
-      name: 'Pane name',
-      can: { rename: false, reset: false, end: false },
+    const loose = makeSession('tether', { id: 'loose', project_id: null })
+
+    const list = buildActiveSessions(
+      [makePane('project', [shell, agent], { id: 'p1', active_mode: 'shell' })],
+      [shell, agent, view, loose],
+      new Map([['neri', 'Neri']]),
+    )
+    expect(list.map((s) => s.id)).toEqual([
+      'pane-p1',
+      'session-view',
+      'session-loose',
+    ])
+    expect(list[0]?.companions).toEqual([
+      { sessionId: 'agent', mode: 'claude' },
+    ])
+    expect(list[1]).toMatchObject({
+      canSwitchMode: true,
+      isExternal: true,
+      can: { reset: false },
+    })
+    expect(list[2]).toMatchObject({
+      canSwitchMode: false,
+      isExternal: false,
     })
   })
 
-  it.each([
-    ['adhoc', null],
-    ['project', 'proj'],
-  ] as const)(
-    'names a %s pane after its Tether session',
-    (paneType, projectId) => {
-      const coordinator = makeSession('tether', {
-        name: 'Coordinator',
-        task: 'Coordinator',
-        is_coordinator: true,
-        badge: { kind: 'coordinator', text: 'Coordinator', color: '#f0a35e' },
-        mode: 'shell',
-      })
-      const slot = paneToSlot(
-        makePane(paneType, [coordinator], {
-          project_id: projectId,
-          pane_name: 'Old pane name',
-        }),
-      )
+  it('getShownSession picks the active id, else first container session, never an external View unasked', () => {
+    const own = fromPane(
+      makePane('project', [makeSession('tether', { id: 's1' })], { id: 'p1' }),
+    )
+    const external = fromSession(
+      makeSession('ownTmux', { id: 'ext', is_external: true }),
+      { as: 'adhoc', place: 'free' },
+    )
+    expect(getShownSession([external, own], 'ext')?.sessionId).toBe('ext')
+    expect(getShownSession([external, own], undefined)?.sessionId).toBe('s1')
+    expect(getShownSession([external], undefined)).toBeUndefined()
+    expect(getShownSession([external, own], null)).toBeUndefined()
+  })
 
-      expect(slot.type === 'project' ? slot.projectName : slot.name).toBe(
-        'Coordinator',
-      )
-      expect(slot.can).toEqual({ rename: true, reset: true, end: true })
-      expect(slot.showsSessionTitle).toBe(true)
-      expect(slot.task).toBe('Coordinator')
-      expect(slot.badge).toEqual({ label: 'Coordinator', color: '#f0a35e' })
-    },
-  )
+  it('renameTarget routes to Tether session when allowed, else container, else null', () => {
+    const tetherPane = fromPane(
+      makePane('project', [makeSession('tether', { id: 's1' })], { id: 'p1' }),
+    )
+    const ownTmuxPane = fromPane(
+      makePane('project', [makeSession('ownTmux', { id: 's2' })], { id: 'p2' }),
+    )
+    const freeTether = fromSession(
+      makeSession('tether', { id: 's3', is_external: true }),
+      { as: 'adhoc', place: 'free' },
+    )
+    const freeOwnTmux = fromSession(
+      makeSession('ownTmux', { id: 's4', is_external: true }),
+      { as: 'adhoc', place: 'free' },
+    )
+
+    expect(renameTarget(tetherPane)).toEqual({ kind: 'session', id: 's1' })
+    expect(renameTarget(ownTmuxPane)).toEqual({ kind: 'pane', id: 'p2' })
+    expect(renameTarget(freeTether)).toEqual({ kind: 'session', id: 's3' })
+    expect(renameTarget(freeOwnTmux)).toBeNull()
+  })
+
+  it('filesSourceFor picks container folder when pane-backed, else session folder', () => {
+    const backed = fromPane(
+      makePane('project', [makeSession('tether', { id: 's1' })], { id: 'p1' }),
+    )
+    const free = fromSession(
+      makeSession('tether', { id: 's2', is_external: true }),
+      { as: 'project', place: 'free' },
+    )
+    expect(filesSourceFor(backed)).toEqual({ kind: 'pane', paneId: 'p1' })
+    expect(filesSourceFor(free)).toEqual({ kind: 'session', sessionId: 's2' })
+  })
+
+  it('keeps legacy slot accessors consistent with canonical ActiveSession fields', () => {
+    const backed = fromPane(
+      makePane('project', [makeSession('tether', { id: 's1' })], { id: 'p1' }),
+    )
+    const free = fromSession(
+      makeSession('ownTmux', { id: 's2', is_external: true }),
+      { as: 'adhoc', place: 'free', projectName: 'Neri' },
+    )
+
+    expect(getSlotPanelId(backed)).toBe(backed.id)
+    expect(getSlotSessionId(backed)).toBe(backed.sessionId)
+    expect(getSlotName(backed)).toBe(backed.title)
+    expect(isPaneSlot(backed)).toBe(true)
+
+    expect(getSlotPanelId(free)).toBe(free.id)
+    expect(getSlotSessionId(free)).toBe(free.sessionId)
+    expect(getSlotName(free)).toBe(free.title)
+    expect(isPaneSlot(free)).toBe(false)
+  })
 })

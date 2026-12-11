@@ -182,12 +182,17 @@ const resetSession = (sessionId: string) =>
 const resetAllSessions = () =>
   apiFetch<{ reset_count: number }>('/api/reset-all', { method: 'POST' })
 
-const invalidatePanesAndSessions = (
+/** Query keys shared across session and pane hooks. */
+export const ACTIVE_PANES_QUERY_KEY = ['terminal-panes'] as const
+export const DETACHED_PANES_QUERY_KEY = ['terminal-detached-panes'] as const
+const SESSIONS_QUERY_KEY = ['terminal-sessions'] as const
+
+export const invalidatePanesAndSessions = (
   queryClient: ReturnType<typeof useQueryClient>,
 ) => {
-  queryClient.invalidateQueries({ queryKey: ['terminal-panes'] })
-  queryClient.invalidateQueries({ queryKey: ['terminal-detached-panes'] })
-  queryClient.invalidateQueries({ queryKey: ['terminal-sessions'] })
+  queryClient.invalidateQueries({ queryKey: ACTIVE_PANES_QUERY_KEY })
+  queryClient.invalidateQueries({ queryKey: DETACHED_PANES_QUERY_KEY })
+  queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
 }
 
 /** Hook for managing terminal sessions with backend sync */

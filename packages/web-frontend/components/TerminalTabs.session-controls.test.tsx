@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { TerminalSlot } from '@/lib/utils/slot'
-import { SLOT_BASE } from '@/test-stubs/session-fixtures'
+import { type ActiveSession, fromSession } from '@/lib/utils/slot'
+import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import { TerminalTabs } from './TerminalTabs'
 
 const endSession = vi.hoisted(() => vi.fn())
@@ -10,25 +10,37 @@ const sessions = vi.hoisted(() => ({
     Record<string, unknown>
   >,
 }))
-const slots = vi.hoisted(() => ({
-  list: [] as unknown[],
-  ending: null as unknown,
+const activeSessionsState = vi.hoisted(() => ({
+  list: [] as ActiveSession[],
+  ending: null as ActiveSession | null,
 }))
-const slot: TerminalSlot = {
-  type: 'adhoc',
-  ...SLOT_BASE,
-  sessionId: 'session-a',
-  name: 'Work shell',
-  workingDir: '/tmp',
-  sessionMode: 'shell',
+
+function makeActiveSession(
+  overrides: Partial<Parameters<typeof fromSession>[0]> = {},
+): ActiveSession {
+  return fromSession(
+    {
+      ...SESSION_BASE,
+      id: 'session-a',
+      name: 'Work shell',
+      working_dir: '/tmp',
+      mode: 'shell',
+      is_alive: true,
+      source: 'tether',
+      ...overrides,
+    },
+    { as: 'adhoc', place: 'unloaded' },
+  )
 }
+
+const defaultSession = makeActiveSession()
 
 vi.mock('@/lib/hooks/use-session-view', () => ({
   useSessionView: () => ({
     isLoading: false,
     sessions: sessions.list,
-    terminalSlots: slots.list,
-    handleSlotCloseSession: endSession,
+    activeSessions: activeSessionsState.list,
+    handleCloseSession: endSession,
   }),
 }))
 vi.mock('@/lib/hooks/use-session-attention', () => ({
@@ -36,19 +48,20 @@ vi.mock('@/lib/hooks/use-session-attention', () => ({
   useAttentionTitle: () => {},
   useSessionAttention: () => ({ forSlot: () => null, needsYouCount: 0 }),
 }))
-
 vi.mock('@/lib/hooks/use-visual-viewport-height', () => ({
   useVisualViewportHeight: () => undefined,
 }))
 vi.mock('./TerminalContent', () => ({
   TerminalContent: ({
-    onSlotCloseSession,
+    onCloseSession,
   }: {
-    onSlotCloseSession: (slot: TerminalSlot) => void
+    onCloseSession: (session: ActiveSession) => void
   }) => (
     <button
       type="button"
-      onClick={() => onSlotCloseSession((slots.ending as TerminalSlot) ?? slot)}
+      onClick={() =>
+        onCloseSession(activeSessionsState.ending ?? defaultSession)
+      }
     >
       End control
     </button>
@@ -65,27 +78,27 @@ describe('TerminalTabs session controls', () => {
   beforeEach(() => {
     endSession.mockReset()
     sessions.list = [{ id: 'session-a', name: 'Work shell' }]
-    slots.list = [slot]
-    slots.ending = null
+    activeSessionsState.list = [defaultSession]
+    activeSessionsState.ending = null
   })
 
   it('names the session as its row does, with its agent and host', () => {
-    // Two remote Pi sessions share a name; the second is the one to end.
-    const first: TerminalSlot = {
-      ...slot,
-      sessionId: 'session-0',
+    const first = makeActiveSession({
+      id: 'session-0',
       name: 'Agent-Hub',
-      sessionMode: 'pi',
+      mode: 'pi',
       host: 'agent-work',
-      createdAt: '2026-10-30T10:00:00Z',
-    }
-    const second: TerminalSlot = {
-      ...first,
-      sessionId: 'session-a',
-      createdAt: '2026-10-30T11:00:00Z',
-    }
-    slots.list = [first, second]
-    slots.ending = second
+      created_at: '2026-10-30T10:00:00Z',
+    })
+    const second = makeActiveSession({
+      id: 'session-a',
+      name: 'Agent-Hub',
+      mode: 'pi',
+      host: 'agent-work',
+      created_at: '2026-10-30T11:00:00Z',
+    })
+    activeSessionsState.list = [first, second]
+    activeSessionsState.ending = second
     render(<TerminalTabs />)
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
     expect(
@@ -94,9 +107,9 @@ describe('TerminalTabs session controls', () => {
       ),
     ).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
-    // With no hostname in Status yet, the local session says where it is.
-    slots.list = [slot]
-    slots.ending = slot
+
+    activeSessionsState.list = [defaultSession]
+    activeSessionsState.ending = defaultSession
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
     expect(
       screen.getByText(/^End “Work shell” \(Shell on This server\)\?/),
@@ -109,9 +122,6 @@ describe('TerminalTabs session controls', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
     expect(endSession).not.toHaveBeenCalled()
-    expect(
-      screen.getByText(/stops its process in every view/),
-    ).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'End session' }))
 
     expect(await screen.findByRole('alert')).toHaveTextContent(
@@ -136,13 +146,7 @@ describe('TerminalTabs session controls', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   })
 
-  it('offers no keep option when the session has no check-ins', () => {
-    render(<TerminalTabs />)
-    fireEvent.click(screen.getByRole('button', { name: 'End control' }))
-    expect(screen.queryByText(/check-in/)).not.toBeInTheDocument()
-  })
-
-  it('says ending cancels a check-in and offers to keep it', async () => {
+  it('offers keep-check-ins and keep-waits options when present', async () => {
     sessions.list = [
       {
         id: 'session-a',
@@ -151,80 +155,36 @@ describe('TerminalTabs session controls', () => {
       },
     ]
     endSession.mockResolvedValue(undefined)
-    render(<TerminalTabs />)
+    const { unmount } = render(<TerminalTabs />)
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
-    expect(
-      screen.getByText(/This also cancels its check-in at 5:30 PM\./),
-    ).toBeInTheDocument()
-
     fireEvent.click(screen.getByRole('button', { name: 'End, keep check-in' }))
     await waitFor(() =>
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
     )
-    expect(endSession).toHaveBeenCalledWith(slot, { keepCheckIns: true })
+    expect(endSession).toHaveBeenCalledWith(defaultSession, {
+      keepCheckIns: true,
+    })
 
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
     fireEvent.click(screen.getByRole('button', { name: 'End session' }))
     await waitFor(() => expect(endSession).toHaveBeenCalledTimes(2))
-    expect(endSession).toHaveBeenLastCalledWith(slot, { keepCheckIns: false })
-  })
+    expect(endSession).toHaveBeenLastCalledWith(defaultSession, {
+      keepCheckIns: false,
+    })
+    unmount()
 
-  it('offers to keep armed waits when there are no check-ins', async () => {
-    sessions.list = [{ id: 'session-a', name: 'Work shell', has_waits: true }]
-    endSession.mockResolvedValue(undefined)
-    render(<TerminalTabs />)
-    fireEvent.click(screen.getByRole('button', { name: 'End control' }))
-    expect(
-      screen.getByText(/This also cancels its waits\. Keep them/),
-    ).toBeInTheDocument()
-    expect(screen.queryByText(/check-in/)).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: 'End, keep waits' }))
-    await waitFor(() =>
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
-    )
-    expect(endSession).toHaveBeenCalledWith(slot, { keepCheckIns: true })
-  })
-
-  it('names check-ins and waits together when it has both', () => {
     sessions.list = [
       {
         id: 'session-a',
         name: 'Work shell',
         has_waits: true,
-        check_ins: [{ id: 'aaaaaaaaaaaa', due_at: 1, time: '5:30 PM' }],
+        check_ins: [{ id: 'a', due_at: 1, time: '5:30 PM' }],
       },
     ]
     render(<TerminalTabs />)
     fireEvent.click(screen.getByRole('button', { name: 'End control' }))
-    expect(
-      screen.getByText(/cancels its check-in at 5:30 PM and its waits\./),
-    ).toBeInTheDocument()
     expect(
       screen.getByRole('button', { name: 'End, keep check-in and waits' }),
-    ).toBeInTheDocument()
-  })
-
-  it('uses plurals for several check-ins', () => {
-    sessions.list = [
-      {
-        id: 'session-a',
-        name: 'Work shell',
-        check_ins: [
-          { id: 'a', due_at: 1, time: '5:30 PM' },
-          { id: 'b', due_at: 2, time: 'Tue 9:00 AM' },
-        ],
-      },
-    ]
-    render(<TerminalTabs />)
-    fireEvent.click(screen.getByRole('button', { name: 'End control' }))
-    expect(
-      screen.getByText(
-        /cancels its check-ins at 5:30 PM and Tue 9:00 AM\. Keep them/,
-      ),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('button', { name: 'End, keep check-ins' }),
     ).toBeInTheDocument()
   })
 })

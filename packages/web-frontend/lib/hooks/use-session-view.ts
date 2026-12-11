@@ -7,14 +7,11 @@ import type { TerminalMode } from '@/components/ModeToggle'
 import type { ConnectionStatus, TerminalHandle } from '@/components/Terminal'
 import { getAgentState } from '@/lib/utils/agent-state'
 import {
+  type ActiveSession,
+  buildActiveSessions,
   getSlotSessionId,
-  isPaneSlot,
-  type PaneSlot,
-  paneToSlot,
-  sessionToSlot,
-  type TerminalSlot,
+  type SessionRef,
 } from '@/lib/utils/slot'
-import { commitComposeInput } from './compose-input'
 import { useAgentPolling } from './use-agent-polling'
 import { useAgentTools } from './use-agent-tools'
 import { useLocalStorageState } from './use-local-storage-state'
@@ -23,12 +20,13 @@ import { useProjectSettings } from './use-project-settings'
 import { useSessionShortcuts } from './use-session-shortcuts'
 import { useTerminalActionHandlers } from './use-terminal-action-handlers'
 import {
-  type PaneListResponse,
+  getCachedPanes,
   type TerminalPane,
   useTerminalPanes,
 } from './use-terminal-panes'
 import {
   type DeleteSessionResult,
+  invalidatePanesAndSessions,
   type TerminalSession,
   useTerminalSessions,
 } from './use-terminal-sessions'
@@ -42,8 +40,6 @@ import { useTerminalSettings } from './use-terminal-settings'
  * One session is on screen at a time; new sessions are created detached, so no
  * layout or pane limit applies.
  */
-
-type Slot = TerminalSlot | PaneSlot
 
 const LAST_ACTIVE_SESSION_KEY = 'aTerm:last-active-session-id'
 const NEW_SESSION_MODAL = 'terminal-manager'
@@ -86,8 +82,8 @@ export function deriveActiveSessionId(
   }
 
   // Picked without the user asking, so never a free-standing View (no web app
-  // pane shows it): that is another app's or agent's session. A remembered one
-  // counts as unasked too: older builds remembered such a View they had
+  // container shows it): that is another app's or agent's session. A remembered
+  // one counts as unasked too: older builds remembered such a View they had
   // picked by themselves.
   const shown = sessions.filter((session) => !session.is_external)
 
@@ -108,33 +104,6 @@ export function deriveActiveSessionId(
   // Never "the first session": it may be the owner's or another agent's, and
   // the URL sync would open it (claiming its size).
   return null
-}
-
-/**
- * Every session the switcher lists: the user's own panes, then each session
- * no pane shows (another app's or agent's session, or one whose pane is gone).
- */
-export function buildSessionSlots(
-  panes: TerminalPane[],
-  sessions: TerminalSession[],
-  projectNames: Map<string, string>,
-): Slot[] {
-  const paneSessionIds = new Set(
-    panes.flatMap((pane) => pane.sessions.map((session) => session.id)),
-  )
-  const sessionSlots = sessions
-    .filter((session) => !paneSessionIds.has(session.id))
-    .map((session) =>
-      sessionToSlot(session, {
-        as: session.project_id ? 'project' : 'adhoc',
-        place: session.is_external ? 'free' : 'unloaded',
-        projectName: session.project_id
-          ? projectNames.get(session.project_id)
-          : undefined,
-        slotId: `session-${session.id}`,
-      }),
-    )
-  return [...panes.map(paneToSlot), ...sessionSlots]
 }
 
 const createdTime = (session: TerminalSession) =>
@@ -261,8 +230,7 @@ export function useSessionView({
     isLoading: projectsLoading,
   } = useProjectSettings()
   const {
-    panes: attachedPanes,
-    detachedPanes,
+    allPanes: panes,
     isLoading: panesLoading,
     loadFailed: panesFailed,
     createProjectPane,
@@ -272,16 +240,12 @@ export function useSessionView({
   const { startAgent } = useAgentPolling()
   const { switchTool, agentTools } = useAgentTools()
 
-  const panes = useMemo(
-    () => [...attachedPanes, ...detachedPanes],
-    [attachedPanes, detachedPanes],
-  )
   const projectNames = useMemo(
     () => new Map(projects.map((project) => [project.id, project.name])),
     [projects],
   )
-  const terminalSlots = useMemo(
-    () => buildSessionSlots(panes, sessions, projectNames),
+  const activeSessions = useMemo(
+    () => buildActiveSessions(panes, sessions, projectNames),
     [panes, projectNames, sessions],
   )
   const isLoading = sessionsLoading || projectsLoading || panesLoading
@@ -322,7 +286,7 @@ export function useSessionView({
   // Only a session the switcher lists is shown; nothing is picked for the user.
   const activeSessionId =
     chosenSessionId &&
-    terminalSlots.some((slot) => getSlotSessionId(slot) === chosenSessionId)
+    activeSessions.some((s) => (s.sessionId || null) === chosenSessionId)
       ? chosenSessionId
       : null
 
@@ -506,9 +470,6 @@ export function useSessionView({
   const [terminalStatuses, setTerminalStatuses] = useState<
     Map<string, ConnectionStatus>
   >(new Map())
-  const activeStatus = activeSessionId
-    ? terminalStatuses.get(activeSessionId)
-    : undefined
   const { fontSize, setFontSize } = useTerminalSettings(
     sessions.find((session) => session.id === activeSessionId)?.project_id ??
       undefined,
@@ -536,11 +497,6 @@ export function useSessionView({
     (text: string) => void activeHandle()?.pasteInput(text),
     [activeHandle],
   )
-  const handleComposeInput = useCallback(
-    (sessionId: string, text: string, action: 'insert' | 'send') =>
-      commitComposeInput(terminalRefs.current, sessionId, text, action),
-    [],
-  )
   const setTerminalRef = useCallback(
     (sessionId: string, handle: TerminalHandle | null) =>
       handle
@@ -550,33 +506,33 @@ export function useSessionView({
   )
 
   // --- Switcher actions ----------------------------------------------------
-  const handleSlotSwitch = useCallback(
-    (slot: Slot) => {
-      const sessionId = getSlotSessionId(slot)
+  const handleSwitchSession = useCallback(
+    (session: SessionRef) => {
+      const sessionId = getSlotSessionId(session)
       if (sessionId) switchToSession(sessionId)
     },
     [switchToSession],
   )
 
   // Resets only the visible session (shell or agent, not both).
-  const handleSlotReset = useCallback(
-    async (slot: Slot) => {
-      const sessionId = getSlotSessionId(slot)
-      if (!sessionId || !slot.can.reset) return
+  const handleResetSession = useCallback(
+    async (session: ActiveSession) => {
+      const sessionId = session.sessionId || null
+      if (!sessionId || !session.can.reset) return
       const newSession = await reset(sessionId)
       // The pane lists pick up the new session id.
-      await queryClient.invalidateQueries({ queryKey: ['terminal-panes'] })
-      await queryClient.invalidateQueries({
-        queryKey: ['terminal-detached-panes'],
-      })
+      invalidatePanesAndSessions(queryClient)
       switchToSession(newSession.id)
     },
     [reset, switchToSession, queryClient],
   )
 
-  const handleSlotCloseSession = useCallback(
-    async (slot: Slot, options: { keepCheckIns?: boolean } = {}) => {
-      const sessionId = getSlotSessionId(slot)
+  const handleCloseSession = useCallback(
+    async (
+      session: ActiveSession,
+      options: { keepCheckIns?: boolean } = {},
+    ) => {
+      const sessionId = session.sessionId || null
       if (!sessionId) return
       const next = afterSessionEnds(
         await remove(sessionId, options),
@@ -599,26 +555,21 @@ export function useSessionView({
     message: string
   } | null>(null)
   const clearModeSwitchError = useCallback(() => setModeSwitchError(null), [])
-  const handleSlotModeSwitch = useCallback(
-    async (slot: Slot, mode: TerminalMode) => {
-      if (slot.type !== 'project') return
+  const handleModeSwitch = useCallback(
+    async (session: ActiveSession, mode: TerminalMode) => {
+      if (!session.canSwitchMode || !session.projectId) return
       setIsModeSwitching(true)
       setModeSwitchError(null)
       try {
         const projectSessions = sessionsRef.current.filter(
-          (s) => s.project_id === slot.projectId,
+          (s) => s.project_id === session.projectId,
         )
         // The cached lists, not this render's: a just-closed pane must not
         // be switched.
-        const cached = (key: string) =>
-          queryClient.getQueryData<PaneListResponse>([key])?.items
-        const freshPanes = [
-          ...(cached('terminal-panes') ?? panes),
-          ...(cached('terminal-detached-panes') ?? []),
-        ]
-        const pane = isPaneSlot(slot)
-          ? freshPanes.find((p) => p.id === slot.paneId)
-          : freshPanes.find((p) => p.project_id === slot.projectId)
+        const freshPanes = getCachedPanes(queryClient, panes)
+        const pane = session.paneId
+          ? freshPanes.find((p) => p.id === session.paneId)
+          : freshPanes.find((p) => p.project_id === session.projectId)
 
         let target: TerminalSession | undefined
         if (pane) {
@@ -637,7 +588,7 @@ export function useSessionView({
             await startAgent(target.id)
         } else {
           // A project session with no pane here: switch the project's mode.
-          await switchMode(slot.projectId, mode)
+          await switchMode(session.projectId, mode)
           target = projectSessions.find((s) => s.mode === mode)
           if (!target) return
           if (mode !== 'shell' && agentNeedsStart(getAgentState(target)))
@@ -690,16 +641,15 @@ export function useSessionView({
     setModalParam(null)
   }, [setModalParam])
 
-  useSessionShortcuts(terminalSlots, activeSessionId, handleSlotSwitch)
+  useSessionShortcuts(activeSessions, activeSessionId, handleSwitchSession)
   const uploads = useTerminalActionHandlers({ terminalRefs, activeSessionId })
 
   return {
     isLoading,
     isMobile,
     sessions,
-    terminalSlots,
+    activeSessions,
     activeSessionId,
-    activeStatus,
     terminalStatuses,
     fontSize,
     setFontSize,
@@ -707,15 +657,14 @@ export function useSessionView({
     handleStatusChange,
     handleKeyboardInput,
     handleKeyboardPaste,
-    handleComposeInput,
     handleNewTerminalForProject,
     showTerminalManager,
     handleOpenTerminalManager,
     handleCloseTerminalManager,
-    handleSlotSwitch,
-    handleSlotReset,
-    handleSlotCloseSession,
-    handleSlotModeSwitch,
+    handleSwitchSession,
+    handleResetSession,
+    handleCloseSession,
+    handleModeSwitch,
     isModeSwitching,
     modeSwitchError,
     clearModeSwitchError,

@@ -5,11 +5,11 @@ import type {
 } from '@/components/terminal.types'
 import type { UploadDone } from '@/lib/hooks/use-terminal-action-handlers'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
-import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
+import type { ActiveSession, SessionRef } from '@/lib/utils/slot'
 
 export interface TerminalContentProps {
-  // Terminal state
-  terminalSlots: (TerminalSlot | PaneSlot)[]
+  // Session state
+  activeSessions: ActiveSession[]
   fontSize: TerminalFontSize
 
   setFontSize: (size: TerminalFontSize) => void
@@ -19,12 +19,12 @@ export interface TerminalContentProps {
   setTerminalRef: (sessionId: string, handle: TerminalHandle | null) => void
   handleStatusChange: (sessionId: string, status: ConnectionStatus) => void
   terminalStatuses: Map<string, ConnectionStatus>
-  onSlotSwitch: (slot: TerminalSlot | PaneSlot) => void
-  onSlotReset: (slot: TerminalSlot | PaneSlot) => void
-  onSlotCloseSession: (slot: TerminalSlot | PaneSlot) => void
+  onSwitchSession: (session: SessionRef) => void
+  onResetSession: (session: ActiveSession) => void
+  onCloseSession: (session: ActiveSession) => void
   handleOpenTerminalManager?: () => void
   handleUploadClick: (sessionId?: string) => void
-  onModeSwitch: (slot: TerminalSlot | PaneSlot, mode: string) => void
+  onModeSwitch: (session: ActiveSession, mode: string) => void
   isModeSwitching: boolean
 
   // File upload
@@ -38,18 +38,12 @@ export interface TerminalContentProps {
   handleFileInputChange: (e: React.ChangeEvent<HTMLInputElement>) => void
   handleFileSelect: (file: File, targetSessionId?: string) => void
 
-  // Phone typing, and the desktop compose box
+  // Phone typing
   sessions: Array<{ id: string }>
   activeSessionId?: string | null
-  activeStatus?: ConnectionStatus
   handleKeyboardInput: (input: string) => void
   /** Phone: text as one bracketed paste into the active session. */
   handleKeyboardPaste: (text: string) => void
-  handleComposeInput: (
-    sessionId: string,
-    text: string,
-    action: 'insert' | 'send',
-  ) => Promise<boolean>
 
   // Class name
   className?: string

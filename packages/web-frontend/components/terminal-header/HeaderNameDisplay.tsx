@@ -1,14 +1,14 @@
 'use client'
 
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { getSlotName, type PaneSlot, type TerminalSlot } from '@/lib/utils/slot'
+import type { ActiveSession } from '@/lib/utils/slot'
 import { CoordinatorBadge } from '../CoordinatorBadge'
 import { useFrame } from '../frame/FrameContext'
 import { HostBadge } from '../HostBadge'
 import { SessionTitle } from '../SessionTitle'
 
 interface HeaderNameDisplayProps {
-  slot: TerminalSlot | PaneSlot
+  session: ActiveSession
   isActive: boolean
   isMobile: boolean
   onRename?: (newName: string) => void
@@ -17,20 +17,20 @@ interface HeaderNameDisplayProps {
 }
 
 export const HeaderNameDisplay = memo(function HeaderNameDisplay({
-  slot,
+  session,
   isActive,
   isMobile,
   onRename,
   isEditing = false,
   onEditingChange,
 }: HeaderNameDisplayProps) {
-  const name = getSlotName(slot)
+  const name = session.title
   // The rail already marks coordinators and their lanes, and its width leaves the title little room.
   const frame = useFrame()
   const railShowing = frame?.docked === true && frame.tier === 'rail'
   // A session renamed in Tether renames its task; the project stays the
   // workspace's.
-  const renameValue = slot.can.rename ? (slot.task ?? '') : name
+  const renameValue = session.can.rename ? (session.task ?? '') : name
   const textColor = isActive ? 'var(--bone)' : 'var(--mist)'
 
   const [editValue, setEditValue] = useState(renameValue)
@@ -99,8 +99,10 @@ export const HeaderNameDisplay = memo(function HeaderNameDisplay({
   // The name; the connection chip beside it is the header's.
   return (
     <span className="flex min-w-0 items-center gap-1.5 overflow-hidden">
-      {!railShowing && <CoordinatorBadge badge={slot.badge} dot={isMobile} />}
-      <HostBadge host={slot.host} state={slot.hostState} />
+      {!railShowing && (
+        <CoordinatorBadge badge={session.badge} dot={isMobile} />
+      )}
+      <HostBadge host={session.host} state={session.hostState} />
       <span
         className="flex min-w-0 max-w-[320px] items-center overflow-hidden px-1.5 py-0.5"
         style={{
@@ -110,7 +112,7 @@ export const HeaderNameDisplay = memo(function HeaderNameDisplay({
         }}
         title={name}
       >
-        <SessionTitle name={name} task={slot.task} />
+        <SessionTitle name={name} task={session.task} />
       </span>
     </span>
   )

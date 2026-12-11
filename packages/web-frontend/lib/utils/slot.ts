@@ -1,14 +1,17 @@
 /**
- * Slot helper utilities for discriminated union access, and the one mapper
- * from a session to the Slot the UI renders.
+ * Unified UI session model (`ActiveSession`) and the one mapper from backend
+ * panes and sessions to the flat model used by session views, headers, and P2's
+ * docked Workbench.
  *
- * PaneSlot (pane-based) is the primary type. TerminalSlot (session-based)
- * exists only for sessions shown without a web app pane here: a free-standing
- * View, or a session whose pane is not loaded in this window.
+ * Replaces the old 4-type sprawl (`ProjectSlot`, `AdHocSlot`, `PaneBasedSlot`,
+ * `AdHocPaneSlot`). Every object produced by `fromPane`, `fromSession`, or
+ * `buildActiveSessions` has one flat canonical shape (`id`, `sessionId`,
+ * `title`, `mode`, `workingDir`, `projectId`, `canSwitchMode`, `paneId`,
+ * `companions`, `isExternal`, `can`).
  *
- * Every Slot is built by `paneToSlot` or `sessionToSlot`. What a Slot may do
- * (`can`) comes from the backend's capability flags; the UI never derives a
- * permission from `source` or `is_root`.
+ * Deprecated `TerminalSlot` / `PaneSlot` / `ProjectSlot` / `AdHocSlot` aliases
+ * and `getSlot*` helpers remain exported at the bottom strictly for sibling
+ * sidebar/asks modules until they migrate directly to `ActiveSession`.
  */
 
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
@@ -22,9 +25,9 @@ import {
   getCoordinatorBadge,
 } from './coordinator-badge'
 
-/** What the UI offers on a Slot, from the backend's `can_*` flags. */
-export interface SlotCapabilities {
-  /** Rename the session in Tether (otherwise a rename names the pane). */
+/** What the UI offers on a session, from the backend's `can_*` flags. */
+export interface SessionCapabilities {
+  /** Rename the session in Tether (otherwise a rename names its container). */
   rename: boolean
   /** Reset (respawn) the session. Never offered on a free-standing View. */
   reset: boolean
@@ -32,28 +35,34 @@ export interface SlotCapabilities {
   end: boolean
 }
 
-interface SlotSessionFields {
+/** Another live session running beside the active one in the same container
+ * (e.g. a Shell beside an agent, directly addressable by P2's Workbench). */
+export interface SessionCompanion {
+  sessionId: string
+  mode: string
+}
+
+/** Shared display and metadata fields carried by every session in the UI. */
+interface SessionMetadata {
   /** Tether's name alone (the rename input), without the project. */
   task?: string | null
   /** The project it belongs to, when its name does not already say it. */
   projectLabel?: string | null
-  /** The id of the project the session belongs to (the session's `project_id`); null when it has none. */
+  /** The id of the project the session belongs to (`project_id`); null when none. */
   projectKey?: string | null
-  /** What a working agent is doing now, one short line; absent when it is not working. */
+  /** What a working agent is doing now, one short line; absent when not working. */
   doing?: string | null
   /** Coordinator or lane chip, as Aico shows it. */
   badge?: CoordinatorBadgeInfo | null
-  /** The session's pending check-ins, oldest first. */
+  /** Pending check-ins, oldest first. */
   checkIns?: SessionCheckIn[]
-  /** Coordinator lineage: the session coordinates lanes, or names the
-   * coordinator and the session that launched it (the session list folds
-   * teams, nested by launcher). */
+  /** Coordinator lineage (the session list folds teams, nested by launcher). */
   coordinator?: boolean
   coordinatorId?: string | null
   parentId?: string | null
-  /** When the session (or its pane) began: the session list's order. */
+  /** When the session (or its container) began: the session list's order. */
   createdAt?: string | null
-  can: SlotCapabilities
+  can: SessionCapabilities
   /** An Aico chat: the view shows its transcript, not a terminal. */
   chat?: boolean
   chatSummary?: import('../chat').ChatSummary
@@ -66,101 +75,62 @@ interface SlotSessionFields {
   /** The header shows the session title (`Project — Task`) in place of the
    * project switcher. */
   showsSessionTitle: boolean
-}
-
-// A project session (its pane shows its shell or its agent)
-export interface ProjectSlot extends SlotSessionFields {
+  /** Optional explicit UI id override (used for standalone session entries). */
   slotId?: string
-  type: 'project'
-  projectId: string
-  projectName: string
-  rootPath: string | null
-  activeMode: string
-  // Current active session (based on mode)
-  activeSessionId: string | null
-}
-
-export interface AdHocSlot extends SlotSessionFields {
-  slotId?: string
-  type: 'adhoc'
-  sessionId: string
-  name: string
-  workingDir: string | null
-  sessionMode?: string
-  /** A free-standing View: no web app pane shows this session. */
-  isExternal?: boolean
-}
-
-export type TerminalSlot = ProjectSlot | AdHocSlot
-
-/**
- * Get the active session ID for a slot.
- * For project slots, returns the active session ID.
- * Works with both TerminalSlot and PaneSlot.
- */
-export function getSlotSessionId(slot: TerminalSlot | PaneSlot): string | null {
-  if (slot.type === 'project') {
-    return slot.activeSessionId
-  }
-  return slot.sessionId
-}
-
-/**
- * Get a unique panel ID for a slot.
- */
-export function getSlotPanelId(slot: TerminalSlot | PaneSlot): string {
-  if (slot.slotId) {
-    return slot.slotId
-  }
-  if (isPaneSlot(slot)) {
-    return `pane-${slot.paneId}`
-  }
-  if (slot.type === 'project') {
-    return `project-${slot.projectId}`
-  }
-  return `adhoc-${slot.sessionId}`
-}
-
-/** A slot's title (a pane's number is part of its name). */
-export function getSlotName(slot: TerminalSlot | PaneSlot): string {
-  return slot.type === 'project' ? slot.projectName : slot.name
-}
-
-/**
- * Get working directory for a slot.
- */
-export function getSlotWorkingDir(
-  slot: TerminalSlot | PaneSlot,
-): string | null {
-  if (slot.type === 'project') {
-    return slot.rootPath
-  }
-  return slot.workingDir
-}
-
-// ============================================================================
-// Pane-based Slot Derivation
-// ============================================================================
-
-/**
- * Extended slot type that includes the pane ID for direct DB operations.
- * This type wraps the base TerminalSlot with additional pane metadata.
- */
-export interface PaneBasedSlot extends ProjectSlot {
-  /** Pane ID for DB operations (swap, delete, etc.) */
-  paneId: string
-  /** The modes of the pane's other running sessions (the shell beside an
-   * agent, or the agent beside the shell). The row is the pane's one entry,
-   * so it names them; nothing the pane runs is left unlisted. */
+  /** Backing container/pane id when managed by a web app container. */
+  paneId?: string
+  /** Modes of companion live sessions (read by sidebar/end-dialog helpers). */
   alsoRunning?: string[]
 }
 
-export interface AdHocPaneSlot extends AdHocSlot {
-  /** Pane ID for DB operations */
-  paneId: string
+/** Canonical shallow fields present on every `ActiveSession`. */
+interface ActiveSessionCore extends SessionMetadata {
+  /** Unique UI key (`pane-<paneId>`, `session-<sessionId>`, `project-<id>`, or `adhoc-<id>`). */
+  id: string
+  /** Active backend session id (`null` only for an empty project container). */
+  sessionId: string | null
+  /** Display title (Tether name, container name, or project-prefixed name). */
+  title: string
+  /** Current mode / tool slug (`'shell'`, `'claude-code'`, `'codex'`, ...). */
+  mode: string
+  /** Working directory, if known. */
+  workingDir: string | null
+  /** Project id if associated with a project; null when unscoped. */
+  projectId: string | null
+  /** True when the session belongs to a project context that supports mode switching. */
+  canSwitchMode: boolean
+  /** Other live sessions running beside the active one in the same container. */
+  companions: SessionCompanion[]
+  /** True for a free-standing View not owned by a container here. */
+  isExternal: boolean
 }
 
-export type PaneSlot = PaneBasedSlot | AdHocPaneSlot
+/**
+ * Unified UI model for an active or listed session.
+ *
+ * Canonical code reads `id`, `sessionId`, `title`, `mode`, `workingDir`,
+ * `projectId`, `canSwitchMode`, `paneId`, `companions`, `isExternal`, and `can`
+ * directly with zero wrapper checks. The legacy project/adhoc bridge fields are
+ * populated on the same flat object so unmigrated sidebar/notice components
+ * consume `ActiveSession` directly without conversion layers.
+ */
+export type ActiveSession =
+  | (ActiveSessionCore & {
+      type: 'project'
+      canSwitchMode: true
+      projectId: string
+      projectName: string
+      rootPath: string | null
+      activeMode: string
+      activeSessionId: string | null
+    })
+  | (ActiveSessionCore & {
+      type: 'adhoc'
+      canSwitchMode: false
+      sessionId: string
+      name: string
+      sessionMode?: string
+    })
 
 export type SessionTitleOptions =
   | { place: 'pane'; paneName: string }
@@ -193,8 +163,8 @@ function freeSessionTitle(
 /**
  * The title a session shows. A Tether session keeps Tether's name everywhere
  * (the backend fills in the workspace name when it has none). Otherwise: in a
- * pane, the pane's name; free-standing, the project-prefix rule; linked to a
- * pane not loaded here, the project's name.
+ * container, the container's name; free-standing, the project-prefix rule;
+ * linked to an unloaded container, the project's name.
  */
 export function sessionTitle(
   session: Pick<TerminalSession, 'name' | 'project_id' | 'source'>,
@@ -211,16 +181,16 @@ export function sessionTitle(
   }
 }
 
-const NO_CAPABILITIES: SlotCapabilities = {
+const NO_CAPABILITIES: SessionCapabilities = {
   rename: false,
   reset: false,
   end: false,
 }
 
-function slotFields(
+function sessionMetadata(
   session: TerminalSession | undefined,
-  type: TerminalSlot['type'],
-): SlotSessionFields {
+  canSwitchMode: boolean,
+): SessionMetadata {
   if (!session) {
     return { can: NO_CAPABILITIES, showsSessionTitle: false }
   }
@@ -251,12 +221,86 @@ function slotFields(
       end: session.can_end,
     },
     showsSessionTitle:
-      (type === 'project' && !!session.is_root) ||
+      (canSwitchMode && !!session.is_root) ||
       (ownerTitled(session) && (!!session.task || !!badge)),
   }
 }
 
-export interface SessionToSlotOptions {
+interface BuildActiveSessionInput {
+  id: string
+  slotId?: string
+  paneId?: string
+  projectId: string | null
+  canSwitchMode: boolean
+  session: TerminalSession | undefined
+  title: string
+  mode: string
+  sessionMode?: string
+  companions?: SessionCompanion[]
+  isExternal: boolean
+  createdAt?: string | null
+}
+
+/** Single unified builder for `ActiveSession`. */
+function createActiveSession(input: BuildActiveSessionInput): ActiveSession {
+  const {
+    id,
+    slotId,
+    paneId,
+    projectId,
+    canSwitchMode,
+    session,
+    title,
+    mode,
+    sessionMode,
+    companions = [],
+    isExternal,
+    createdAt,
+  } = input
+  const meta = sessionMetadata(session, canSwitchMode)
+  const workingDir = session?.working_dir ?? null
+  const alsoRunning = companions.map((c) => c.mode)
+  const shared = {
+    ...meta,
+    ...(slotId ? { slotId } : {}),
+    ...(paneId ? { paneId } : {}),
+    ...(alsoRunning.length > 0 ? { alsoRunning } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
+    id,
+    title,
+    mode,
+    workingDir,
+    companions,
+    isExternal,
+  }
+
+  if (canSwitchMode && projectId) {
+    const sessionId = session?.id ?? null
+    return {
+      ...shared,
+      type: 'project',
+      canSwitchMode: true,
+      projectId,
+      projectName: title,
+      rootPath: workingDir,
+      activeMode: mode,
+      activeSessionId: sessionId,
+      sessionId,
+    }
+  }
+
+  return {
+    ...shared,
+    type: 'adhoc',
+    canSwitchMode: false,
+    projectId,
+    sessionId: session?.id ?? '',
+    name: title,
+    sessionMode: sessionMode ?? session?.mode,
+  }
+}
+
+export interface FromSessionOptions {
   /** `project` needs the session's `project_id`. */
   as: 'project' | 'adhoc'
   place: 'free' | 'unloaded'
@@ -264,114 +308,213 @@ export interface SessionToSlotOptions {
   slotId?: string
 }
 
-/** The Slot for a session shown without a pane here. */
-export function sessionToSlot(
+/** Map a standalone backend session (no container loaded here) to `ActiveSession`. */
+export function fromSession(
   session: TerminalSession,
-  options: SessionToSlotOptions,
-): TerminalSlot {
-  const title = sessionTitle(session, {
-    place: options.place,
-    projectName: options.projectName,
-  })
-  const slotId = options.slotId ? { slotId: options.slotId } : {}
-  if (options.as === 'project' && session.project_id) {
-    return {
-      ...slotId,
-      type: 'project',
-      projectId: session.project_id,
-      projectName: title,
-      rootPath: session.working_dir,
-      activeMode: session.mode,
-      activeSessionId: session.id,
-      ...slotFields(session, 'project'),
-    }
-  }
-  return {
-    ...slotId,
-    type: 'adhoc',
-    sessionId: session.id,
-    name: title,
-    workingDir: session.working_dir,
+  options: FromSessionOptions,
+): ActiveSession {
+  const canSwitchMode = options.as === 'project' && Boolean(session.project_id)
+  const id =
+    options.slotId ??
+    (canSwitchMode ? `project-${session.project_id}` : `adhoc-${session.id}`)
+  return createActiveSession({
+    id,
+    slotId: options.slotId,
+    projectId: session.project_id ?? null,
+    canSwitchMode,
+    session,
+    title: sessionTitle(session, {
+      place: options.place,
+      projectName: options.projectName,
+    }),
+    mode: session.mode,
     sessionMode: session.mode,
     isExternal: options.place === 'free',
-    ...slotFields(session, 'adhoc'),
-  }
+  })
 }
 
-/** A pane's sessions as full sessions, placed in the pane's project and
- * ordered as the pane lists them. */
-export function paneSessionsAsSessions(pane: TerminalPane): TerminalSession[] {
-  return pane.sessions.map((session, index) => ({
-    ...session,
-    user_id: null,
-    project_id: pane.project_id,
-    display_order: index,
-    created_at: pane.created_at,
-    last_accessed_at: pane.created_at,
-  }))
-}
-
-/** The pane's other running sessions, as the row's `alsoRunning` field. */
-function alsoRunningFields(
-  pane: TerminalPane,
-  shown: TerminalSession | undefined,
-): { alsoRunning?: string[] } {
-  const others = pane.sessions
-    .filter((s) => s.id !== shown?.id && s.is_alive !== false)
-    .map((s) => s.mode)
-  return others.length > 0 ? { alsoRunning: others } : {}
-}
-
-/**
- * Convert a TerminalPane to a TerminalSlot for UI rendering. A pane's title is its
- * session's Tether name or else the pane's own name, so it never needs the
- * project's display name.
- */
-export function paneToSlot(pane: TerminalPane): PaneSlot {
-  if (pane.pane_type === 'project') {
-    const activeSession =
-      pane.sessions.find((s) => s.mode === pane.active_mode) ??
+/** Map a backend container (`TerminalPane`) and its companion sessions to `ActiveSession`. */
+export function fromPane(pane: TerminalPane): ActiveSession {
+  const isProject = pane.pane_type === 'project' && Boolean(pane.project_id)
+  const activeSession = isProject
+    ? (pane.sessions.find((s) => s.mode === pane.active_mode) ??
       pane.sessions.find((s) => s.mode === 'shell') ??
-      pane.sessions[0]
-    return {
-      type: 'project',
-      paneId: pane.id,
-      projectId: pane.project_id!,
-      projectName: activeSession
-        ? sessionTitle(activeSession, {
-            place: 'pane',
-            paneName: pane.pane_name,
-          })
-        : pane.pane_name,
-      rootPath: activeSession?.working_dir ?? null,
-      activeMode: activeSession?.mode ?? pane.active_mode,
-      activeSessionId: activeSession?.id ?? null,
-      ...alsoRunningFields(pane, activeSession),
-      ...slotFields(activeSession, 'project'),
-      // The pane's start, so switching agent and shell never moves the row.
-      createdAt: pane.created_at,
-    }
-  }
+      pane.sessions[0])
+    : pane.sessions[0]
+  const companions: SessionCompanion[] = isProject
+    ? pane.sessions
+        .filter((s) => s.id !== activeSession?.id && s.is_alive !== false)
+        .map((s) => ({ sessionId: s.id, mode: s.mode }))
+    : []
+  const title = activeSession
+    ? sessionTitle(activeSession, { place: 'pane', paneName: pane.pane_name })
+    : pane.pane_name
 
-  // Ad-hoc pane
-  const session = pane.sessions[0]
-  return {
-    type: 'adhoc',
+  return createActiveSession({
+    id: `pane-${pane.id}`,
     paneId: pane.id,
-    sessionId: session?.id ?? '',
-    name: session
-      ? sessionTitle(session, { place: 'pane', paneName: pane.pane_name })
-      : pane.pane_name,
-    workingDir: session?.working_dir ?? null,
-    sessionMode: session?.mode,
-    ...slotFields(session, 'adhoc'),
-    createdAt: pane.created_at ?? session?.created_at,
-  }
+    projectId: isProject
+      ? pane.project_id
+      : (activeSession?.project_id ?? null),
+    canSwitchMode: isProject,
+    session: activeSession,
+    title,
+    mode: activeSession?.mode ?? pane.active_mode ?? 'shell',
+    sessionMode: activeSession?.mode,
+    companions,
+    isExternal: false,
+    // Keep the container's start time so toggling shell/agent never reorders rows.
+    createdAt: isProject
+      ? pane.created_at
+      : (pane.created_at ?? activeSession?.created_at),
+  })
 }
 
 /**
- * Check if a slot is a PaneSlot (has paneId).
+ * Every session the switcher lists: container-backed sessions first, then each
+ * session no container shows (another app's/agent's View or an unloaded session).
  */
-export function isPaneSlot(slot: TerminalSlot | PaneSlot): slot is PaneSlot {
-  return 'paneId' in slot
+export function buildActiveSessions(
+  panes: readonly TerminalPane[],
+  sessions: readonly TerminalSession[],
+  projectNames: ReadonlyMap<string, string>,
+): ActiveSession[] {
+  const coveredIds = new Set(
+    panes.flatMap((pane) => pane.sessions.map((session) => session.id)),
+  )
+  const standalone = sessions
+    .filter((session) => !coveredIds.has(session.id))
+    .map((session) =>
+      fromSession(session, {
+        as: session.project_id ? 'project' : 'adhoc',
+        place: session.is_external ? 'free' : 'unloaded',
+        projectName: session.project_id
+          ? projectNames.get(session.project_id)
+          : undefined,
+        slotId: `session-${session.id}`,
+      }),
+    )
+  return [...panes.map(fromPane), ...standalone]
+}
+
+/**
+ * The active session on screen, or the first container-owned session when none
+ * is explicitly chosen (`undefined`); `null` shows none (e.g. a link to a gone session).
+ */
+export function getShownSession(
+  sessions: readonly ActiveSession[],
+  activeSessionId?: string | null,
+): ActiveSession | undefined {
+  if (activeSessionId === null) return undefined
+  const active = activeSessionId
+    ? sessions.find((s) => (s.sessionId || null) === activeSessionId)
+    : undefined
+  // A free-standing View opens only when chosen: it may be another agent's live session.
+  return active ?? sessions.find((s) => Boolean(s.paneId))
+}
+
+/** Where a header rename writes: Tether when the backend allows it, else its container. */
+export function renameTarget(
+  session: Pick<ActiveSession, 'can' | 'sessionId' | 'paneId'>,
+): { kind: 'session'; id: string } | { kind: 'pane'; id: string } | null {
+  const sessionId = session.sessionId || null
+  if (session.can.rename && sessionId) {
+    return { kind: 'session', id: sessionId }
+  }
+  if (session.paneId) {
+    return { kind: 'pane', id: session.paneId }
+  }
+  return null
+}
+
+/** Where Files opens for a session: its container folder if backed by one, else the session's own. */
+export function filesSourceFor(
+  session: Pick<ActiveSession, 'paneId' | 'sessionId'>,
+):
+  | { kind: 'pane'; paneId: string }
+  | { kind: 'session'; sessionId: string }
+  | null {
+  if (session.paneId) return { kind: 'pane', paneId: session.paneId }
+  const sessionId = session.sessionId || null
+  return sessionId ? { kind: 'session', sessionId } : null
+}
+
+// ============================================================================
+// Compatibility exports for sibling modules outside this seam
+// (components/frame/*, components/asks/*, SessionList, ContinueNotice,
+//  EmptySessionState, use-session-attention, use-session-shortcuts)
+// ============================================================================
+
+/** @deprecated Use `SessionCapabilities`. */
+export type SlotCapabilities = SessionCapabilities
+
+/** @deprecated Use `ActiveSession`. */
+export interface ProjectSlot extends SessionMetadata {
+  type: 'project'
+  projectId: string
+  projectName: string
+  rootPath: string | null
+  activeMode: string
+  activeSessionId: string | null
+  id?: string
+  sessionId?: string | null
+  title?: string
+  mode?: string
+  workingDir?: string | null
+  canSwitchMode?: true
+  companions?: SessionCompanion[]
+  isExternal?: boolean
+}
+
+/** @deprecated Use `ActiveSession`. */
+export interface AdHocSlot extends SessionMetadata {
+  type: 'adhoc'
+  sessionId: string
+  name: string
+  workingDir: string | null
+  sessionMode?: string
+  isExternal?: boolean
+  id?: string
+  title?: string
+  mode?: string
+  projectId?: string | null
+  canSwitchMode?: false
+  companions?: SessionCompanion[]
+}
+
+/** @deprecated Use `ActiveSession`. */
+export type TerminalSlot = ProjectSlot | AdHocSlot
+
+/** @deprecated Use `ActiveSession` (check `session.paneId`). */
+export type PaneSlot = TerminalSlot & { paneId: string }
+
+/** Union accepting either a canonical `ActiveSession` or a legacy `TerminalSlot` from unmigrated callers. */
+export type SessionRef = ActiveSession | TerminalSlot
+
+/** @deprecated Read `session.sessionId` on `ActiveSession`. */
+export function getSlotSessionId(slot: SessionRef): string | null {
+  if (slot.type === 'project') {
+    return slot.activeSessionId
+  }
+  return slot.sessionId
+}
+
+/** @deprecated Read `session.id` on `ActiveSession`. */
+export function getSlotPanelId(slot: SessionRef): string {
+  if (slot.id) return slot.id
+  if (slot.slotId) return slot.slotId
+  if (slot.paneId) return `pane-${slot.paneId}`
+  if (slot.type === 'project') return `project-${slot.projectId}`
+  return `adhoc-${slot.sessionId}`
+}
+
+/** @deprecated Read `session.title` on `ActiveSession`. */
+export function getSlotName(slot: SessionRef): string {
+  if (slot.title !== undefined) return slot.title
+  return slot.type === 'project' ? slot.projectName : slot.name
+}
+
+/** @deprecated Read `Boolean(session.paneId)` on `ActiveSession`. */
+export function isPaneSlot(slot: SessionRef): slot is PaneSlot {
+  return typeof slot.paneId === 'string' && slot.paneId.length > 0
 }

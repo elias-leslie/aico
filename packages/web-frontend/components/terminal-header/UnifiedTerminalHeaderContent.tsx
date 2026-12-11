@@ -1,12 +1,12 @@
 'use client'
 
 import { clsx } from 'clsx'
-import { Folder, Pencil, StickyNote } from 'lucide-react'
+import { Folder, StickyNote } from 'lucide-react'
 import { memo, useCallback, useState } from 'react'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
 import { useTerminalPanes } from '@/lib/hooks/use-terminal-panes'
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
-import { getSlotPanelId, getSlotSessionId, isPaneSlot } from '@/lib/utils/slot'
+import { renameTarget } from '@/lib/utils/slot'
 import { openNotes, workbenchTip } from '@/lib/workbench'
 import { CaptureLauncher } from '../capture/CaptureLauncher'
 import { useFrame } from '../frame/FrameContext'
@@ -25,7 +25,7 @@ const CHECK_IN_SHELL_NOTE =
 
 export const UnifiedTerminalHeaderContent = memo(
   function UnifiedTerminalHeaderContent({
-    slot,
+    session,
     isActive = false,
     fontSize,
     onFontSizeChange,
@@ -41,8 +41,6 @@ export const UnifiedTerminalHeaderContent = memo(
     searchAlwaysOpen = false,
     onSearch,
     onClearSearch,
-    composeOpen = false,
-    onToggleCompose,
   }: UnifiedTerminalHeaderProps) {
     const { enabledTools } = useAgentTools()
     const { renamePane } = useTerminalPanes()
@@ -52,21 +50,19 @@ export const UnifiedTerminalHeaderContent = memo(
     // a hidden side, a phone. Rename still opens the name field.
     const frame = useFrame()
     const listShowsRow = !!frame?.docked && frame.tier === 'panel'
-    const paneId = isPaneSlot(slot) ? slot.paneId : null
-    // A session the backend lets us rename keeps its name in Tether (Aico
-    // shows it too); a pane name is only for sessions Tether does not own.
-    const sessionRenameId = slot.can.rename ? getSlotSessionId(slot) : null
-    const canRename = !!paneId || !!sessionRenameId
+    const target = renameTarget(session)
+    const canRename = target !== null
     // Notes opens on the session's project; a session in no project opens All.
-    const notesProject =
-      slot.projectKey ?? (slot.type === 'project' ? slot.projectId : null)
+    const notesProject = session.projectId
 
     const handleRename = useCallback(
       (newName: string) => {
-        if (sessionRenameId) updateSession(sessionRenameId, { name: newName })
-        else if (paneId) renamePane(paneId, newName)
+        if (!target) return
+        if (target.kind === 'session')
+          updateSession(target.id, { name: newName })
+        else renamePane(target.id, newName)
       },
-      [paneId, renamePane, sessionRenameId, updateSession],
+      [renamePane, target, updateSession],
     )
     const hasSessionActions =
       !!onUpload ||
@@ -79,7 +75,7 @@ export const UnifiedTerminalHeaderContent = memo(
 
     return (
       <div
-        data-testid={`terminal-header-${getSlotPanelId(slot)}`}
+        data-testid={`terminal-header-${session.id}`}
         className={clsx(
           '@container relative flex h-12 flex-shrink-0 items-center gap-1',
           isMobile ? 'pr-1 pl-1.5' : 'pr-1.5 pl-2.5',
@@ -88,9 +84,9 @@ export const UnifiedTerminalHeaderContent = memo(
         <SideEdgeButton />
 
         {/* The session's tool mark; switches shell <-> agent on a project */}
-        {slot.type === 'project' && onModeSwitch && (
+        {session.canSwitchMode && onModeSwitch && (
           <ModeToggle
-            value={slot.activeMode}
+            value={session.mode}
             onChange={onModeSwitch}
             disabled={isModeSwitching}
             isLoading={isModeSwitching}
@@ -106,7 +102,7 @@ export const UnifiedTerminalHeaderContent = memo(
           )}
         >
           <HeaderNameDisplay
-            slot={slot}
+            session={session}
             isActive={isActive}
             isMobile={isMobile}
             onRename={canRename ? handleRename : undefined}
@@ -117,8 +113,8 @@ export const UnifiedTerminalHeaderContent = memo(
 
         <PaneStatusBadge status={connectionStatus} compact={isMobile} />
         <ContextFillBadge
-          sessionId={getSlotSessionId(slot)}
-          mode={slot.type === 'project' ? slot.activeMode : slot.sessionMode}
+          sessionId={session.sessionId || null}
+          mode={session.mode}
         />
 
         <div className="min-w-1 flex-1" />
@@ -131,22 +127,6 @@ export const UnifiedTerminalHeaderContent = memo(
               isMobile={isMobile}
               alwaysOpen={searchAlwaysOpen}
             />
-          )}
-
-          {onToggleCompose && (
-            <button
-              type="button"
-              onClick={onToggleCompose}
-              aria-pressed={composeOpen}
-              data-testid="compose-toggle"
-              title="Compose text (stays open once opened)"
-              aria-label="Compose"
-              className="lantern-btn ghost"
-              style={{ height: 34, padding: '0 10px' }}
-            >
-              <Pencil className="h-4 w-4" strokeWidth={1.7} />
-              <span className="hidden @min-[760px]:inline">Compose</span>
-            </button>
           )}
 
           {/* Notes opens on this session's project. Icon only under 760px; on a phone it is in the session menu, where the bar has no room for another 44px target. */}
@@ -166,7 +146,7 @@ export const UnifiedTerminalHeaderContent = memo(
           )}
           <CaptureLauncher variant={isMobile ? 'touch' : 'bar'} />
 
-          {/* Icon only on a phone and when the session pane is under 760px, so the bar fits. */}
+          {/* Icon only on a phone and when the session view is under 760px, so the bar fits. */}
           {onFiles &&
             (isMobile ? (
               <HeaderIconButton
@@ -194,13 +174,9 @@ export const UnifiedTerminalHeaderContent = memo(
           {hasSessionActions && (
             <PaneOverflowMenu
               onRename={canRename ? () => setIsRenaming(true) : undefined}
-              checkInSessionId={getSlotSessionId(slot)}
+              checkInSessionId={session.sessionId || null}
               checkInUnavailable={
-                (slot.type === 'project'
-                  ? slot.activeMode
-                  : slot.sessionMode) === 'shell'
-                  ? CHECK_IN_SHELL_NOTE
-                  : undefined
+                session.mode === 'shell' ? CHECK_IN_SHELL_NOTE : undefined
               }
               onCloseSession={onCloseSession}
               onRefresh={onRefresh}

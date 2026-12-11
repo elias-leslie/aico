@@ -1,11 +1,13 @@
 'use client'
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback } from 'react'
-import { paneSessionsAsSessions } from '@/lib/utils/slot'
+import { useCallback, useMemo } from 'react'
 import { apiFetch } from '../api-fetch'
 import { markCreatedHere } from '../created-here'
 import {
+  ACTIVE_PANES_QUERY_KEY,
+  DETACHED_PANES_QUERY_KEY,
+  invalidatePanesAndSessions,
   SESSION_REFRESH_MS,
   type TerminalSession,
 } from './use-terminal-sessions'
@@ -92,16 +94,34 @@ const api = {
   },
 }
 
-const ACTIVE_PANES_QUERY_KEY = ['terminal-panes']
-const DETACHED_PANES_QUERY_KEY = ['terminal-detached-panes']
-const SESSIONS_QUERY_KEY = ['terminal-sessions']
-const ACTIVE_SESSIONS_QUERY_KEY = ['terminal-sessions', false]
-const ALL_SESSIONS_QUERY_KEY = ['terminal-sessions', true]
+const ACTIVE_SESSIONS_QUERY_KEY = ['terminal-sessions', false] as const
+const ALL_SESSIONS_QUERY_KEY = ['terminal-sessions', true] as const
 
-const invalidatePanesAndSessions = (qc: ReturnType<typeof useQueryClient>) => {
-  qc.invalidateQueries({ queryKey: ACTIVE_PANES_QUERY_KEY })
-  qc.invalidateQueries({ queryKey: DETACHED_PANES_QUERY_KEY })
-  qc.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
+/** A pane's sessions as full sessions, placed in the pane's project and
+ * ordered as the pane lists them. */
+export function paneSessionsAsSessions(pane: TerminalPane): TerminalSession[] {
+  return pane.sessions.map((session, index) => ({
+    ...session,
+    user_id: null,
+    project_id: pane.project_id,
+    display_order: index,
+    created_at: pane.created_at,
+    last_accessed_at: pane.created_at,
+  }))
+}
+
+/** Read the latest attached + detached panes directly from React Query cache. */
+export function getCachedPanes(
+  queryClient: ReturnType<typeof useQueryClient>,
+  fallback: readonly TerminalPane[],
+): TerminalPane[] {
+  const attached =
+    queryClient.getQueryData<PaneListResponse>(ACTIVE_PANES_QUERY_KEY)?.items ??
+    fallback
+  const detached =
+    queryClient.getQueryData<PaneListResponse>(DETACHED_PANES_QUERY_KEY)
+      ?.items ?? []
+  return [...attached, ...detached]
 }
 
 const sortPanes = (items: TerminalPane[]) =>
@@ -278,6 +298,10 @@ export function useTerminalPanes() {
 
   const panes = data?.items ?? []
   const detachedPanes = detachedData?.items ?? []
+  const allPanes = useMemo(
+    () => [...panes, ...detachedPanes],
+    [panes, detachedPanes],
+  )
 
   const createMutation = useMutation({
     mutationFn: api.createPane,
@@ -351,6 +375,7 @@ export function useTerminalPanes() {
   return {
     panes,
     detachedPanes,
+    allPanes,
     // New sessions are detached panes: a link to one waits for both lists.
     isLoading:
       (activeQuery.isLoading || detachedQuery.isLoading) && !loadFailed,

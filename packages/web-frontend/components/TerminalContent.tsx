@@ -1,12 +1,10 @@
 import { clsx } from 'clsx'
-import { useCallback, useEffect, useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { publishShownSession } from '@/lib/frame/shown-session'
-import { useLocalStorageState } from '@/lib/hooks/use-local-storage-state'
 import {
-  getSlotPanelId,
-  getSlotSessionId,
-  type PaneSlot,
-  type TerminalSlot,
+  type ActiveSession,
+  getShownSession,
+  type SessionRef,
 } from '@/lib/utils/slot'
 import { sharedLinkTarget } from '@/lib/workbench'
 import { SessionAsk } from './asks/SessionAsk'
@@ -14,37 +12,31 @@ import { useFrame } from './frame/FrameContext'
 import { LeftSide } from './frame/LeftSide'
 import { Panel } from './frame/Panel'
 import { Rail } from './frame/Rail'
-import { NativeKeyboardInput } from './keyboard/NativeKeyboardInput'
-import { getShownSlot } from './SessionView'
 import { TerminalFileSection } from './terminal-content/TerminalFileSection'
 import { TerminalMobileSection } from './terminal-content/TerminalMobileSection'
 import type { TerminalContentProps } from './terminal-content/types'
 
 export type { TerminalContentProps }
 
-/** Desktop browsers hide the compose box until it is opened, then remember
- * it on this device. Phones type straight into the session instead. */
-const COMPOSE_OPEN_KEY = 'a-term-compose-open'
-
 /**
- * Renders the terminal content area with all modals and overlays
- * Extracted from TerminalTabs to reduce component size
+ * Renders the session content area with navigation frame, file upload,
+ * active session ask, and phone native typing bar.
  */
 export function TerminalContent(props: TerminalContentProps) {
   return <TerminalContentBody {...props} />
 }
 
 function TerminalContentBody({
-  terminalSlots,
+  activeSessions,
   fontSize,
   setFontSize,
   isMobile,
   setTerminalRef,
   handleStatusChange,
   terminalStatuses,
-  onSlotSwitch,
-  onSlotReset,
-  onSlotCloseSession,
+  onSwitchSession,
+  onResetSession,
+  onCloseSession,
   handleOpenTerminalManager,
   handleUploadClick,
   onModeSwitch,
@@ -60,10 +52,8 @@ function TerminalContentBody({
   handleFileSelect,
   sessions,
   activeSessionId,
-  activeStatus,
   handleKeyboardInput,
   handleKeyboardPaste,
-  handleComposeInput,
   className,
 }: TerminalContentProps) {
   // A share notice's Open from before shares went quiet still leads to the share.
@@ -71,16 +61,8 @@ function TerminalContentBody({
     const target = sharedLinkTarget(window.location.search)
     if (target) window.location.replace(target)
   }, [])
-  const [composeOpen, setComposeOpen] = useLocalStorageState(
-    COMPOSE_OPEN_KEY,
-    false,
-  )
   const frame = useFrame()
-  const shownSlot = getShownSlot(terminalSlots, activeSessionId)
-  const shownMode =
-    shownSlot && 'activeMode' in shownSlot
-      ? shownSlot.activeMode
-      : shownSlot?.sessionMode
+  const shown = getShownSession(activeSessions, activeSessionId)
   // A deep link or a session picked from the sheet shows that session.
   const setSheetOpen = frame?.setSheetOpen
   // Not on first render: a page opened by its link (/needs-you on a phone)
@@ -94,28 +76,16 @@ function TerminalContentBody({
     }
     setSheetOpen?.(false)
   }, [activeSessionId])
-  useShownSessionPublisher(shownSlot)
+  useShownSessionPublisher(shown)
   const atFull = frame?.docked === true && frame.tier === 'full'
-  const select = (slot: TerminalSlot | PaneSlot) => {
-    onSlotSwitch(slot)
+  const select = (session: SessionRef) => {
+    onSwitchSession(session)
     if (frame && !frame.docked) frame.setSheetOpen(false)
     else if (atFull) frame?.setTier('panel')
   }
-  const currentId = shownSlot ? getSlotPanelId(shownSlot) : undefined
+  const currentId = shown?.id
   // A chat has no terminal to type keys into.
-  const chatShown = shownSlot?.chat === true
-  const composeInputRef = useRef<HTMLInputElement | HTMLTextAreaElement>(null)
-  const focusComposeRef = useRef(false)
-  const toggleCompose = useCallback(() => {
-    focusComposeRef.current = !composeOpen
-    setComposeOpen(!composeOpen)
-  }, [composeOpen, setComposeOpen])
-  useEffect(() => {
-    if (composeOpen && focusComposeRef.current) {
-      focusComposeRef.current = false
-      composeInputRef.current?.focus()
-    }
-  }, [composeOpen])
+  const chatShown = shown?.chat === true
 
   return (
     <div
@@ -128,7 +98,7 @@ function TerminalContentBody({
         onNewSession={handleOpenTerminalManager}
         rail={
           <Rail
-            slots={terminalSlots}
+            slots={activeSessions}
             currentId={currentId}
             onSelect={select}
             onNewSession={handleOpenTerminalManager}
@@ -136,7 +106,7 @@ function TerminalContentBody({
         }
         panel={
           <Panel
-            slots={terminalSlots}
+            slots={activeSessions}
             currentId={currentId}
             onSelect={select}
           />
@@ -149,52 +119,44 @@ function TerminalContentBody({
         data-testid="session-side"
       >
         {/* The session, file upload input, and upload status toasts */}
-        {
-          <TerminalFileSection
-            terminalSlots={terminalSlots}
-            fontSize={fontSize}
-            setTerminalRef={setTerminalRef}
-            handleStatusChange={handleStatusChange}
-            terminalStatuses={terminalStatuses}
-            onSlotSwitch={onSlotSwitch}
-            onSlotReset={onSlotReset}
-            onSlotCloseSession={onSlotCloseSession}
-            setFontSize={setFontSize}
-            handleOpenTerminalManager={handleOpenTerminalManager}
-            handleUploadClick={handleUploadClick}
-            onModeSwitch={onModeSwitch}
-            isModeSwitching={isModeSwitching}
-            fileInputRef={fileInputRef}
-            progress={progress}
-            isUploading={isUploading}
-            uploadError={uploadError}
-            clearUploadError={clearUploadError}
-            uploadDone={uploadDone}
-            clearUploadDone={clearUploadDone}
-            handleFileInputChange={handleFileInputChange}
-            handleFileSelect={handleFileSelect}
-            activeSessionId={activeSessionId}
-            isMobile={isMobile}
-            onChatBack={
-              frame && !frame.docked
-                ? () => frame.setSheetOpen(true)
-                : undefined
-            }
-            composeOpen={composeOpen}
-            onToggleCompose={isMobile ? undefined : toggleCompose}
-          />
-        }
+        <TerminalFileSection
+          activeSessions={activeSessions}
+          fontSize={fontSize}
+          setTerminalRef={setTerminalRef}
+          handleStatusChange={handleStatusChange}
+          terminalStatuses={terminalStatuses}
+          onSwitchSession={onSwitchSession}
+          onResetSession={onResetSession}
+          onCloseSession={onCloseSession}
+          setFontSize={setFontSize}
+          handleOpenTerminalManager={handleOpenTerminalManager}
+          handleUploadClick={handleUploadClick}
+          onModeSwitch={onModeSwitch}
+          isModeSwitching={isModeSwitching}
+          fileInputRef={fileInputRef}
+          progress={progress}
+          isUploading={isUploading}
+          uploadError={uploadError}
+          clearUploadError={clearUploadError}
+          uploadDone={uploadDone}
+          clearUploadDone={clearUploadDone}
+          handleFileInputChange={handleFileInputChange}
+          handleFileSelect={handleFileSelect}
+          activeSessionId={activeSessionId}
+          isMobile={isMobile}
+          onChatBack={
+            frame && !frame.docked ? () => frame.setSheetOpen(true) : undefined
+          }
+        />
 
         {/* The open session's question for the owner, above where you type */}
         <SessionAsk
-          sessionId={
-            !chatShown && shownSlot ? getSlotSessionId(shownSlot) : null
-          }
+          sessionId={!chatShown && shown ? shown.sessionId || null : null}
           className="order-3 flex-none"
         />
 
         {/* Phone typing and key row, while a session is open */}
-        {!chatShown && shownSlot && (
+        {!chatShown && shown && (
           <TerminalMobileSection
             sessions={sessions}
             activeSessionId={activeSessionId}
@@ -204,33 +166,14 @@ function TerminalContentBody({
             isMobile={isMobile}
           />
         )}
-
-        {!chatShown &&
-          !isMobile &&
-          composeOpen &&
-          activeSessionId &&
-          sessions.length > 0 && (
-            <div className="order-3">
-              <NativeKeyboardInput
-                key={activeSessionId}
-                inputRef={composeInputRef}
-                sessionId={activeSessionId}
-                connected={activeStatus === 'connected'}
-                keepOnDevice={Boolean(shownMode) && shownMode !== 'shell'}
-                onCommit={handleComposeInput}
-              />
-            </div>
-          )}
       </div>
     </div>
   )
 }
 
 /** Tell the frame which session is on screen, so leaving a page comes back to it. */
-function useShownSessionPublisher(
-  slot: TerminalSlot | PaneSlot | null | undefined,
-) {
-  const sessionId = slot ? getSlotSessionId(slot) : null
+function useShownSessionPublisher(session: ActiveSession | null | undefined) {
+  const sessionId = session?.sessionId || null
   useEffect(() => {
     publishShownSession(sessionId)
     return () => publishShownSession(null)
