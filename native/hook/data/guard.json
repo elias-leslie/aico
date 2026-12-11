@@ -228,6 +228,7 @@
     "pvesm_free": "BLOCKED:pvesm free:This {proxmox_advice}",
     "pvesh_delete": "BLOCKED:pvesh delete:This API call {proxmox_advice}",
     "tmux_server": "BLOCKED:tmux server:Every session on an Aico machine lives in one tmux server, so this ends them all. End one session with st aico root end; test on your own tmux -S socket in a temp folder.",
+    "tmux_socket": "BLOCKED:tmux -S {target}:tmux -S chmods the target path as its socket, so pointing it at /proc or a directory corrupts permissions. Pass a dedicated socket file path instead (for example under /tmp or /run/user).",
     "pkill_self": "BLOCKED:pkill -f:The pattern matches this command's own shell, so it would kill the shell and skip every later step. Use fuser -k PORT/tcp, or bracket a letter and keep the plain text out of the command: pkill -f '[d]adbot.web'.",
     "durable_state": "BLOCKED:delete {target}:This is Aico durable state (backups, secrets, blobs, archive, or a database or key file) and has no undo; agents never delete it by hand. Scratch under the same roots (logs, captures, deliveries) stays deletable by its own path."
   }

@@ -231,6 +231,12 @@ func agyInbox(in map[string]any) string {
 
 // agyHooks is the hook set `aico-hook agy-install` writes: Aico's entry in agy's shared hooks.json. Timeouts sit
 // well above the guard's own deadline (2 s); a timeout lets the tool run, so the guard must answer first.
+// Matchers stay narrowed to tools the hook actually inspects so read-only calls (read_file, etc.) skip spawning.
+const (
+	agyPreToolMatcher  = "run_command|write_file|edit_file|mcp__.*|AskUserQuestion|request_user_input|request_user_input_async"
+	agyPostToolMatcher = "run_command"
+)
+
 func agyHooks(binary string) map[string]any {
 	one := func(event string, seconds int) map[string]any {
 		return map[string]any{"type": "command", "command": binary + " agy " + event, "timeout": seconds}
@@ -238,8 +244,8 @@ func agyHooks(binary string) map[string]any {
 	return map[string]any{
 		"SessionStart":  []any{one("SessionStart", 20)},
 		"PreInvocation": []any{one("PreInvocation", 5)},
-		"PreToolUse":    []any{map[string]any{"matcher": "*", "hooks": []any{one("PreToolUse", 15)}}},
-		"PostToolUse":   []any{map[string]any{"matcher": "*", "hooks": []any{one("PostToolUse", 5)}}},
+		"PreToolUse":    []any{map[string]any{"matcher": agyPreToolMatcher, "hooks": []any{one("PreToolUse", 15)}}},
+		"PostToolUse":   []any{map[string]any{"matcher": agyPostToolMatcher, "hooks": []any{one("PostToolUse", 5)}}},
 	}
 }
 

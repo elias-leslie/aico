@@ -2,13 +2,16 @@ package guard
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
 
 // The irreversible-command policy: whole-tree git discards, recursive delete of
-// protected roots, and disk, snapshot, backup and Proxmox destruction. Pure
-// string and path logic over an argv; nothing here touches the filesystem.
+// protected roots, tmux -S socket path hazards (/proc or existing directories),
+// and disk, snapshot, backup and Proxmox destruction. Mostly string and path
+// logic over an argv; tmux -S also stats/resolves symlinks on the local host to
+// reject existing directories and /proc targets.
 
 // evaluateIrreversible walks the command the way the publication policy does,
 // tracking `cd` so later segments are judged in the directory they run in.
@@ -176,6 +179,141 @@ func (r *Rules) tmuxServerDecision(name string, args []string) (decision, bool) 
 		}
 	}
 	return decision{}, false
+}
+
+// tmuxSocketDecision blocks `tmux -S <path>` when <path> targets /proc or an
+// existing/known directory: tmux chmods the -S path as its socket, so passing a
+// /proc symlink (such as /proc/<pid>/cwd) or a directory corrupts directory permissions.
+func (r *Rules) tmuxSocketDecision(args []string, cwd string) (decision, bool) {
+	for _, raw := range tmuxSocketPaths(args) {
+		if target, unsafe := r.unsafeTmuxSocket(raw, cwd); unsafe {
+			return blocked(r.message("tmux_socket", "{target}", target))
+		}
+	}
+	return decision{}, false
+}
+
+// tmuxSocketPaths returns every top-level `-S <socket-path>` argument passed before the
+// tmux subcommand (stopping at `--` or the first positional token so subcommand flags
+// like `tmux capture-pane -S -40` are never mistaken for the server socket).
+func tmuxSocketPaths(args []string) []string {
+	var paths []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			continue
+		}
+		cluster := arg[1:]
+		for j := 0; j < len(cluster); j++ {
+			switch cluster[j] {
+			case 'S':
+				if j+1 < len(cluster) {
+					paths = append(paths, cluster[j+1:])
+				} else if i+1 < len(args) {
+					i++
+					paths = append(paths, args[i])
+				}
+				j = len(cluster)
+			case 'c', 'f', 'L', 'T':
+				if j+1 < len(cluster) {
+					j = len(cluster)
+				} else if i+1 < len(args) {
+					i++
+					j = len(cluster)
+				}
+			}
+		}
+	}
+	return paths
+}
+
+func isDirSyntax(p string) bool {
+	return p == "" || p == "." || p == ".." ||
+		strings.HasSuffix(p, "/") || strings.HasSuffix(p, "/.") || strings.HasSuffix(p, "/..")
+}
+
+func expandTmuxVars(token, cwd string) string {
+	home := expandUser("~")
+	for _, prefix := range []string{"${HOME}", "$HOME"} {
+		if token == prefix || strings.HasPrefix(token, prefix+"/") {
+			token = home + token[len(prefix):]
+		}
+	}
+	if cwd != "" {
+		for _, prefix := range []string{"${PWD}", "$PWD"} {
+			if token == prefix || strings.HasPrefix(token, prefix+"/") {
+				token = cwd + token[len(prefix):]
+			}
+		}
+	}
+	return expandUser(token)
+}
+
+func cleanPosix(p string) string {
+	for strings.HasPrefix(p, "//") {
+		p = p[1:]
+	}
+	return normPath(p)
+}
+
+func (r *Rules) unsafeTmuxSocket(raw, cwd string) (string, bool) {
+	if isDirSyntax(raw) {
+		if raw == "" {
+			return "<empty>", true
+		}
+		return raw, true
+	}
+	if under(cleanPosix(raw), "/proc") {
+		return raw, true
+	}
+	expanded := expandTmuxVars(raw, cwd)
+	if isDirSyntax(expanded) {
+		return expanded, true
+	}
+	target := cleanPosix(joinPath(cwd, expanded))
+	if under(target, "/proc") {
+		return target, true
+	}
+	if strings.ContainsAny(target, "$`") {
+		return "", false
+	}
+	// Known directory roots stay blocked even when the path does not exist locally (e.g. ssh or test HOME).
+	home := cleanPosix(expandUser("~"))
+	if strings.Count(target, "/") <= 1 || target == home ||
+		r.protectedParents.has(dirName(target)) || r.protectedExact.has(target) {
+		return target, true
+	}
+	// Local filesystem check: os.Stat follows symlinks, catching any existing directory or symlink to one.
+	if info, err := os.Stat(target); err == nil && info.IsDir() {
+		return target, true
+	}
+	if link, err := os.Readlink(target); err == nil {
+		if isDirSyntax(link) {
+			return target, true
+		}
+		resolved := cleanPosix(joinPath(dirName(target), link))
+		if under(resolved, "/proc") {
+			return target, true
+		}
+	}
+	if real, err := filepath.EvalSymlinks(target); err == nil {
+		real = cleanPosix(real)
+		if under(real, "/proc") {
+			return target, true
+		}
+		if info, err := os.Stat(real); err == nil && info.IsDir() {
+			return target, true
+		}
+	}
+	if parent := dirName(target); parent != "" {
+		if realParent, err := filepath.EvalSymlinks(parent); err == nil && under(cleanPosix(realParent), "/proc") {
+			return target, true
+		}
+	}
+	return "", false
 }
 
 // pkillReachesTmux tries a pkill pattern on what pkill would match it against: the server's process name,
@@ -856,6 +994,8 @@ func (r *Rules) systemDecision(tokens []string, cwd string) (decision, bool) {
 	switch name {
 	case "pkill", "killall", "systemctl":
 		return r.tmuxServerDecision(name, tokens[1:])
+	case "tmux":
+		return r.tmuxSocketDecision(tokens[1:], cwd)
 	case "rm":
 		return r.rmDecision(tokens, cwd)
 	case "unlink", "shred", "truncate":

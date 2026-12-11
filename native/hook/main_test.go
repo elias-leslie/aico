@@ -369,7 +369,7 @@ func TestSessionStartGathersEachPart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.StartupBrief.Command = []string{briefStub, "pulse", "--start"}
-	t.Setenv("PATH", "/usr/bin:/bin") // no codex: its trust is reported unverified
+	t.Setenv("PATH", "/usr/bin:/bin")
 	out := sessionStart(cfg, "claude", "SessionStart", map[string]any{"hook_event_name": "SessionStart",
 		"session_id": "0f0e0d0c-0000-4000-8000-000000000009", "cwd": repo, "source": "startup"})
 	text := strings.Join(out.Context, "\n")
@@ -381,6 +381,109 @@ func TestSessionStartGathersEachPart(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("session start lacks %q:\n%s", want, text)
 		}
+	}
+	if strings.Contains(text, "Codex") {
+		t.Errorf("claude SessionStart must not probe Codex trust:\n%s", text)
+	}
+}
+
+// codex app-server is spawned only for codex SessionStart — never for Claude sessions or any SubagentStart.
+func TestPublicationStatusSkipsHotPathCodexSpawns(t *testing.T) {
+	repo := sandbox(t)
+	cfg, err := loadConfig("data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooksFile := filepath.Join(repo, "codex-hooks.json")
+	if err := os.WriteFile(hooksFile, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prePush := filepath.Join(repo, "pre-push")
+	if err := os.WriteFile(prePush, []byte(cfg.Publication.PrePushMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	claudeSettings := filepath.Join(repo, "claude-settings.json")
+	if err := os.WriteFile(claudeSettings, []byte(`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"aico-hook claude"}]}]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Publication.CodexHooks = hooksFile
+	cfg.Publication.PrePushHook = prePush
+	cfg.Publication.ClaudeSettings = claudeSettings
+	cfg.StartupBrief.Command = nil
+	cfg.Context.Command = nil
+
+	binDir := filepath.Join(repo, "bin")
+	if err := os.Mkdir(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "gitleaks"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(repo, "codex-spawned")
+	// Fake codex app-server that records every invocation and answers initialize + hooks/list.
+	fakeCodex := fmt.Sprintf(`#!/bin/sh
+echo invoked >> %q
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":1,"result":{"serverInfo":{"name":"fake"}}}\n'
+      ;;
+    *'"method":"hooks/list"'*)
+      printf '{"id":2,"result":{"data":[{"hooks":[{"command":"aico-hook codex","sourcePath":%q,"eventName":"PreToolUse","trustStatus":"%%s"}]}]}}\n' "${FAKE_TRUST:-trusted}"
+      ;;
+  esac
+done
+`, marker, hooksFile)
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fakeCodex), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+
+	basePayload := func(event string) map[string]any {
+		return map[string]any{"hook_event_name": event, "session_id": "0f0e0d0c-0000-4000-8000-000000000010",
+			"agent_id": "sub-1", "cwd": repo, "source": "startup"}
+	}
+
+	// 1. Claude SessionStart, Claude SubagentStart, and Codex SubagentStart must NEVER spawn codex.
+	for _, tc := range []struct{ tool, event string }{
+		{"claude", "SessionStart"},
+		{"claude", "SubagentStart"},
+		{"codex", "SubagentStart"},
+	} {
+		out := sessionStart(cfg, tc.tool, tc.event, basePayload(tc.event))
+		if _, err := os.Stat(marker); err == nil {
+			t.Fatalf("%s %s spawned codex app-server unexpectedly", tc.tool, tc.event)
+		}
+		if tc.event == "SubagentStart" && len(out.Context) != 0 {
+			t.Errorf("%s %s should skip publicationStatus, got %v", tc.tool, tc.event, out.Context)
+		}
+	}
+
+	// 2. Codex SessionStart still runs the Codex trust probe (silent when trusted, reports when pending).
+	t.Setenv("FAKE_TRUST", "trusted")
+	if out := sessionStart(cfg, "codex", "SessionStart", basePayload("SessionStart")); len(out.Context) != 0 {
+		t.Errorf("healthy codex SessionStart: want no warnings, got %v", out.Context)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("codex SessionStart did not invoke codex app-server: %v", err)
+	}
+
+	t.Setenv("FAKE_TRUST", "pending")
+	out := sessionStart(cfg, "codex", "SessionStart", basePayload("SessionStart"))
+	if text := strings.Join(out.Context, "\n"); !strings.Contains(text, "review pending for PreToolUse") {
+		t.Errorf("untrusted codex SessionStart: want pending review notice, got %q", text)
+	}
+
+	// 3. Codex SessionStart without codex on PATH reports trust unavailable (not Claude adapter).
+	t.Setenv("PATH", "/usr/bin:/bin")
+	cfg.Publication.ClaudeSettings = filepath.Join(repo, "missing-claude.json")
+	out = sessionStart(cfg, "codex", "SessionStart", basePayload("SessionStart"))
+	text := strings.Join(out.Context, "\n")
+	if !strings.Contains(text, "Codex trust unavailable") {
+		t.Errorf("codex SessionStart without codex: want trust unavailable, got %q", text)
+	}
+	if strings.Contains(text, "Claude publication adapter") {
+		t.Errorf("codex SessionStart should not report Claude adapter warning: %q", text)
 	}
 }
 

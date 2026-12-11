@@ -117,6 +117,14 @@ func TestAgyInstallKeepsOtherHooks(t *testing.T) {
 	if !strings.Contains(string(raw), "aico-hook agy PreToolUse") {
 		t.Fatalf("got %s", raw)
 	}
+	preGroup := doc["aico"]["PreToolUse"].([]any)[0].(map[string]any)
+	postGroup := doc["aico"]["PostToolUse"].([]any)[0].(map[string]any)
+	if preGroup["matcher"] != agyPreToolMatcher {
+		t.Errorf("PreToolUse matcher = %v, want %q", preGroup["matcher"], agyPreToolMatcher)
+	}
+	if postGroup["matcher"] != agyPostToolMatcher {
+		t.Errorf("PostToolUse matcher = %v, want %q", postGroup["matcher"], agyPostToolMatcher)
+	}
 }
 
 // With no folder agy works in its scratch folder, and the hook runs in its config folder.

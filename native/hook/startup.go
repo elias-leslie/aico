@@ -53,9 +53,9 @@ func sessionStart(cfg *Config, tool, event string, payload map[string]any) Out {
 			return append(h.SessionStart(), h.UnfinishedChildren()...)
 		})
 		run(1, func() []string { return startupBrief(cfg, payload) })
-	}
-	if tool != "pi" && tool != "agy" { // no command hooks of theirs to verify (as before: SummitFlow's startup check ran for Claude and Codex)
-		run(2, func() []string { return publicationStatus(cfg, payload) })
+		if tool != "pi" && tool != "agy" { // no command hooks of theirs to verify; SubagentStart inherits the parent session's check
+			run(2, func() []string { return publicationStatus(cfg, tool, payload) })
+		}
 	}
 	if tool != "agy" { // agy's context is the launch's own delivery, handed over by agyStart
 		run(3, func() []string { return deliverContext(cfg, tool, event, payload) })
@@ -114,27 +114,30 @@ func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 // ---------------------------------------------------------------- publication status
 
 // publicationStatus reports what keeps publication enforcement from being verified (silent when healthy):
-// Codex trust of this config's aico-hook entries, the git pre-push verifier, gitleaks, and the Claude adapter.
-func publicationStatus(cfg *Config, payload map[string]any) []string {
+// the active tool's hook enforcement (Codex trust only for Codex, Claude settings only for Claude),
+// plus the git pre-push verifier and gitleaks.
+func publicationStatus(cfg *Config, tool string, payload map[string]any) []string {
 	p := cfg.Publication
 	var out []string
-	cwd := str(payload["cwd"])
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
-	if hooks, err := codexHooks(cwd, p.TimeoutSeconds, expand(p.CodexHooks), p.HookMarker); errors.Is(err, errNoHooks) {
-		out = append(out, "Publication hooks: Codex does not run aico-hook; enforcement is not verified.")
-	} else if err != nil {
-		out = append(out, "Publication hooks: Codex trust unavailable; enforcement is not verified.")
-	} else {
-		var pending []string
-		for _, h := range hooks {
-			if t := str(h["trustStatus"]); t != "trusted" && t != "managed" {
-				pending = append(pending, str(h["eventName"]))
-			}
+	if tool == "codex" {
+		cwd := str(payload["cwd"])
+		if cwd == "" {
+			cwd, _ = os.Getwd()
 		}
-		if len(pending) > 0 {
-			out = append(out, "Publication hooks: review pending for "+strings.Join(pending, ", "))
+		if hooks, err := codexHooks(cwd, p.TimeoutSeconds, expand(p.CodexHooks), p.HookMarker); errors.Is(err, errNoHooks) {
+			out = append(out, "Publication hooks: Codex does not run aico-hook; enforcement is not verified.")
+		} else if err != nil {
+			out = append(out, "Publication hooks: Codex trust unavailable; enforcement is not verified.")
+		} else {
+			var pending []string
+			for _, h := range hooks {
+				if t := str(h["trustStatus"]); t != "trusted" && t != "managed" {
+					pending = append(pending, str(h["eventName"]))
+				}
+			}
+			if len(pending) > 0 {
+				out = append(out, "Publication hooks: review pending for "+strings.Join(pending, ", "))
+			}
 		}
 	}
 	if raw, err := os.ReadFile(expand(p.PrePushHook)); err != nil || !strings.Contains(string(raw), p.PrePushMarker) {
@@ -143,7 +146,7 @@ func publicationStatus(cfg *Config, payload map[string]any) []string {
 	if _, err := exec.LookPath("gitleaks"); err != nil {
 		out = append(out, "Outgoing secret scanner unavailable; publication fails closed.")
 	}
-	if !claudeGuarded(expand(p.ClaudeSettings), p.HookMarker) {
+	if tool == "claude" && !claudeGuarded(expand(p.ClaudeSettings), p.HookMarker) {
 		out = append(out, "Claude publication adapter: unavailable; enforcement is not verified.")
 	}
 	return out

@@ -2,6 +2,7 @@ package guard
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -74,6 +75,102 @@ func TestTmuxServerKillsAreDenied(t *testing.T) {
 		"systemctl --user show aico-tmux-server-abc.service", "systemctl --user stop tether@dev.service",
 		"systemctl --user stop zzv-proof.service", "tmux -S /tmp/zz/s kill-server",
 	} {
+		if res := r.Evaluate(bash(command)); res.Deny {
+			t.Errorf("%q: want allowed, got %+v", command, res)
+		}
+	}
+}
+
+// tmux -S chmods the path as its socket: /proc symlinks and existing/known directories are denied,
+// while dedicated socket file paths and subcommand -S flags (capture-pane -S) stay allowed.
+func TestTmuxSocketGuard(t *testing.T) {
+	r := loadRules(t)
+	tmp := t.TempDir()
+	existingDir := filepath.Join(tmp, "existing-dir")
+	if err := os.Mkdir(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkToDir := filepath.Join(tmp, "link-to-dir")
+	if err := os.Symlink(existingDir, linkToDir); err != nil {
+		t.Fatal(err)
+	}
+	linkToProc := filepath.Join(tmp, "link-to-proc")
+	if err := os.Symlink("/proc/999999/cwd", linkToProc); err != nil {
+		t.Fatal(err)
+	}
+	linkToProcSelf := filepath.Join(tmp, "link-to-proc-self")
+	if err := os.Symlink("/proc/self", linkToProcSelf); err != nil {
+		t.Fatal(err)
+	}
+	realSock := filepath.Join(tmp, "live.sock")
+	ln, err := net.Listen("unix", realSock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	denied := []string{
+		"tmux -S /proc/1234/cwd ls",
+		"tmux -S /proc/self/cwd list-sessions",
+		"tmux -S /proc/self/root ls",
+		"tmux -S /proc/$PID/cwd ls",
+		"tmux -S //proc/1234/cwd ls",
+		"tmux -S /tmp/../proc/1234/cwd ls",
+		"tmux -S /proc ls",
+		"tmux -S /home/kasadis ls",
+		"tmux -S /home/kasadis new-session -d",
+		"tmux -S ~ ls",
+		"tmux -S ~/ ls",
+		`tmux -S "$HOME" ls`,
+		`tmux -S "${HOME}" ls`,
+		`tmux -S "$PWD" ls`,
+		"tmux -S / ls",
+		"tmux -S /tmp ls",
+		"tmux -S . ls",
+		"tmux -S ./ ls",
+		"tmux -S .. ls",
+		"tmux -S /tmp/sub/. ls",
+		"tmux -S /tmp/sub/.. ls",
+		"tmux -S /tmp/not-a-socket/ ls",
+		"tmux -S " + existingDir + " ls",
+		"tmux -S" + existingDir + " ls",
+		"tmux -2uS " + existingDir + " ls",
+		"tmux -f /tmp/t.conf -S " + existingDir + " ls",
+		"tmux -S /tmp/good.sock -S " + existingDir + " ls",
+		"tmux -S " + linkToDir + " ls",
+		"tmux -S " + linkToProc + " ls",
+		"tmux -S " + filepath.Join(linkToProcSelf, "fd", "0") + " ls",
+		"/usr/bin/tmux -S /proc/1234/cwd ls",
+		"sudo tmux -S /home/kasadis ls",
+		"bash -c 'tmux -S /proc/1234/cwd ls'",
+		"cd /home && tmux -S kasadis ls",
+		"cd /proc/self && tmux -S cwd ls",
+		"ssh host 'tmux -S /proc/1/cwd ls'",
+		"ssh host 'tmux -S /root ls'",
+	}
+	for _, command := range denied {
+		res := r.Evaluate(bash(command))
+		if !res.Deny || !strings.Contains(res.Reason, "tmux -S") {
+			t.Errorf("%q: want tmux -S deny, got %+v", command, res)
+		}
+	}
+
+	allowed := []string{
+		"tmux -S /run/user/1000/tether/default/tmux.sock list-sessions",
+		"tmux -S /tmp/tether-test/sock new-session -d",
+		"tmux -S /home/kasadis/.local/state/tether/default/tmux/abcdef/server.sock ls",
+		"tmux -S " + realSock + " list-sessions",
+		"tmux -S " + filepath.Join(existingDir, "tmux.sock") + " new-session -d",
+		"tmux -f /tmp/tmux.conf -S /tmp/zz/s kill-server",
+		"tmux -S /tmp/tmux-1000/$s capture-pane -p -t aico-1",
+		`tmux -S "$TMUX_SOCK" list-sessions`,
+		`tmux -S "$PWD/tmux.sock" list-sessions`,
+		"tmux capture-pane -p -t leanA -S -40",
+		"tmux capture-pane -p -t leanA -S 0",
+		"tmux ls",
+		"tmux new -d",
+	}
+	for _, command := range allowed {
 		if res := r.Evaluate(bash(command)); res.Deny {
 			t.Errorf("%q: want allowed, got %+v", command, res)
 		}
