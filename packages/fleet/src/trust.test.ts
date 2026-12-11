@@ -2,7 +2,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import type { Stats } from 'node:fs'
 import { expect, it, vi } from 'vitest'
 import { publicKeyOf } from './identity'
-import { addApprovedPin, type Pin, PinCache, parsePins } from './trust'
+import { addApprovedPin, effectivePeerRole, type Pin, PinCache, parsePins } from './trust'
 
 const pin: Pin = {
   name: 'peer',
@@ -50,4 +50,29 @@ it('an empty pin file revokes trust, and never reads as no check', () => {
   const cache = new PinCache('test', () => parsePins(JSON.parse('')), stat)
   expect(() => cache.refresh()).toThrow()
   expect(cache.get()).toEqual([])
+})
+
+it('accepts collaborator role and constrains wan/peerHub pins to collaborator effectively', () => {
+  const collabPin: Pin = { ...pin, name: 'collab-nate', role: 'collaborator' }
+  expect(parsePins([collabPin])).toEqual([collabPin])
+  expect(
+    effectivePeerRole(collabPin, { machine: 'davion-sidarli', peers: [{ name: 'collab-nate' }] }),
+  ).toBe('collaborator')
+  // Legacy pin saved as 'full' for a wan/peerHub peer is downgraded to 'collaborator'.
+  expect(
+    effectivePeerRole(
+      { ...pin, name: 'collab-nate', role: 'full' },
+      {
+        machine: 'davion-sidarli',
+        peers: [{ name: 'collab-nate', wan: true, peerHub: true }],
+      },
+    ),
+  ).toBe('collaborator')
+  // Personal LAN full standby keeps full role.
+  expect(
+    effectivePeerRole(
+      { ...pin, name: 'aico', role: 'full' },
+      { machine: 'davion-sidarli', peers: [{ name: 'aico', personal: true }] },
+    ),
+  ).toBe('full')
 })

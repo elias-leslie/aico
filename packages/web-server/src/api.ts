@@ -2,6 +2,7 @@
 // shapes. Tether owns every session; this server keeps only which tab (pane)
 // shows each one, and each project's tab settings.
 
+import { posix } from 'node:path'
 import type { ChatSessions } from '@aico/agent'
 import { compatibleVersion, type TetherClient } from '@aico/tether-client'
 import { type Asks, registerAskRoutes } from './asks'
@@ -28,7 +29,7 @@ import { registerPaneFileRoutes } from './pane-files'
 import { registerRecoveryRoutes } from './recovery'
 import { byText, SHELL_MODE } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
-import { HttpError, listTools } from './tether'
+import { findSession, HttpError, listTools } from './tether'
 import { registerUploadRoutes, uploadTargets } from './uploads'
 import {
   canAccessHost,
@@ -312,11 +313,121 @@ export function buildApi(deps: ApiDeps): Router {
       // The destination resolves its own agent slugs, including after a wake.
       const agentMode =
         toolRef && toolRef !== SHELL_MODE && !host ? await requireTool(toolRef) : (toolRef ?? null)
+
+      let effectiveWorkingDir = workingDir
+      let authorizedProjectRoot: string | null = null
+      if (isCollaborator(ctx.user)) {
+        if (paneType === 'project' && projectId) {
+          let projects: { id: string; root?: string | null }[] = []
+          try {
+            projects = await tetherCall(() => tether.projects(false, host ?? undefined))
+          } catch (error) {
+            if (workingDir) throw error
+          }
+          const registered = projects.find(
+            (project) => project.id.toLowerCase() === projectId.toLowerCase(),
+          )
+          const registeredRoot = registered?.root
+            ? posix.normalize(registered.root).replace(/\/+$/, '') || '/'
+            : null
+          if (workingDir) {
+            const normalizedClient = posix.normalize(workingDir).replace(/\/+$/, '') || '/'
+            if (!registeredRoot || normalizedClient !== registeredRoot) {
+              throw new HttpError(
+                403,
+                'Collaborators cannot override the project working directory',
+              )
+            }
+          }
+          authorizedProjectRoot = registeredRoot
+          effectiveWorkingDir = registeredRoot
+        } else if (workingDir) {
+          throw new HttpError(403, 'Collaborators cannot specify a custom working directory')
+        }
+
+        if (continueFrom) {
+          const liveSource = await tetherCall(() => findSession(tether, continueFrom))
+          const sourceLink = store.getLink(continueFrom)
+          const sourcePane = sourceLink ? store.getPane(sourceLink.pane_id) : null
+          const sourceOwner = store.sessionOwner(continueFrom)
+          let sourceProjectId = liveSource?.projectId ?? sourcePane?.project_id ?? null
+          const sourceHost = liveSource?.host ?? null
+          if (!sourceProjectId) {
+            const historyPage = await tether
+              .history({ session: continueFrom, limit: 1 })
+              .catch(() => ({ items: [] }))
+            sourceProjectId = historyPage.items[0]?.project ?? null
+          }
+          if (!sourceProjectId) {
+            throw new HttpError(403, 'Cannot continue an inaccessible or unowned session')
+          }
+          requireSessionView(ctx.user, {
+            project_id: sourceProjectId,
+            host: sourceHost,
+            owner_email: sourceOwner?.email ?? null,
+          })
+          if (!projectId || sourceProjectId.toLowerCase() !== projectId.toLowerCase()) {
+            throw new HttpError(403, 'Cannot continue a session from a different project')
+          }
+        }
+
+        if (resumeId) {
+          let detail: Awaited<ReturnType<TetherClient['historySession']>> | null = null
+          const candidates = agentMode ? [`${agentMode}:${resumeId}`, resumeId] : [resumeId]
+          for (const candidate of candidates) {
+            try {
+              detail = await tether.historySession(candidate)
+              if (detail) break
+            } catch {
+              // Try next identifier form; fail closed below if none resolve.
+            }
+          }
+          if (!detail?.project) {
+            throw new HttpError(403, 'Cannot resume an unverified or inaccessible conversation')
+          }
+          requireProjectAccess(ctx.user, detail.project)
+          if (!projectId || detail.project.toLowerCase() !== projectId.toLowerCase()) {
+            throw new HttpError(403, 'Cannot resume a conversation from a different project')
+          }
+          if (detail.cwd && authorizedProjectRoot) {
+            const normalizedCwd = posix.normalize(detail.cwd).replace(/\/+$/, '') || '/'
+            if (
+              normalizedCwd !== authorizedProjectRoot &&
+              !normalizedCwd.startsWith(`${authorizedProjectRoot}/`)
+            ) {
+              throw new HttpError(
+                403,
+                'Cannot resume a conversation outside the authorized project',
+              )
+            }
+          }
+          const matchesResume = (id: string | null | undefined): boolean =>
+            Boolean(id && (id === resumeId || id === detail?.id || id.endsWith(`:${resumeId}`)))
+          let ownsConversation = false
+          for (const [sessionId, owner] of store.sessionOwners().entries()) {
+            if (!isOwnSession(ctx.user, owner.email)) continue
+            const page = await tether
+              .history({ session: sessionId, limit: 20 })
+              .catch(() => ({ items: [] }))
+            if (page.items.some((item) => matchesResume(item.id))) {
+              ownsConversation = true
+              break
+            }
+          }
+          if (!ownsConversation && sessionVisibilityFor(ctx.user, detail.project) !== 'join') {
+            throw new HttpError(
+              403,
+              'Cannot resume a conversation that is hidden or not owned by this collaborator',
+            )
+          }
+        }
+      }
+
       const created = await life.createPane({
         paneType,
         paneName,
         projectId,
-        workingDir,
+        workingDir: effectiveWorkingDir,
         agentMode,
         host,
         sessionName,

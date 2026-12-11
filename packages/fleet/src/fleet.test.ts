@@ -1,10 +1,11 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createConnection, createServer, type Server, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { requestExec } from './exec'
-import { Fleet } from './fleet'
+import { FLEET_PEER_HEADER, Fleet } from './fleet'
 import { loadIdentity } from './identity'
 import { LoginStore, labIdentity, loginMachine } from './logins'
 import { pushLoginGrants } from './logins-delivery'
@@ -129,12 +130,45 @@ describe('pinned TLS fleet peers', () => {
   it('authenticates once, multiplexes control and sync in both directions, and reconnects', async () => {
     const p = await pair()
     await echo(p.sb.controlSocket)
-    await echo(p.sa.syncSocket)
+    const syncSrv = createHttpServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          url: req.url,
+          authPeer: req.headers[FLEET_PEER_HEADER] ?? null,
+        }),
+      )
+    })
+    cleanup.push(() => new Promise<void>((resolve) => syncSrv.close(() => resolve())))
+    await new Promise<void>((resolve) => syncSrv.listen(p.sa.syncSocket, resolve))
     await p.fb.start()
     await p.fa.start()
     await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
     expect(await exchange(join(p.sa.peerRoot, 'peer-b/control.sock'), 'control')).toBe('control')
-    expect(await exchange(join(p.sb.peerRoot, 'peer-a/sync.sock'), 'sync')).toBe('sync')
+    const syncReply = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          socketPath: join(p.sb.peerRoot, 'peer-a/sync.sock'),
+          path: '/sync/hello?peer=peer-b',
+          method: 'GET',
+          headers: { [FLEET_PEER_HEADER]: 'spoofed-peer' },
+        },
+        (res) => {
+          let body = ''
+          res.on('data', (chunk) => {
+            body += chunk
+          })
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    expect(syncReply.status).toBe(200)
+    expect(JSON.parse(syncReply.body)).toEqual({
+      url: '/sync/hello?peer=peer-b',
+      authPeer: 'peer-b',
+    })
     expect(statSync(join(p.root, 'a/fleet-key.pem')).mode & 0o777).toBe(0o600)
     await p.fb.close()
     await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(false))
@@ -829,5 +863,125 @@ describe('link Status before and after the first power reading', () => {
     await vi.waitFor(() => expect(latest[0]?.state).toBe('warn'))
     // Its row doesn't turn late from the old contact time, so it can't reach the phone.
     expect(Date.parse(latest[0]?.next_run as string)).toBeGreaterThan(Date.now())
+  })
+})
+
+describe('collaborator fleet role isolation & authenticated sync forwarding', () => {
+  it('blocks exec, control, jobs, logins, and forwards for collaborator peers while allowing authenticated sync', async () => {
+    const p = await pair()
+    pushedLogins.mockClear()
+    p.setPins([
+      { name: p.a.name, publicKey: p.a.publicKey, role: 'collaborator' },
+      { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+    ])
+    await echo(p.sb.controlSocket)
+    const syncSrv = createHttpServer((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          url: req.url,
+          authPeer: req.headers[FLEET_PEER_HEADER] ?? null,
+        }),
+      )
+    })
+    cleanup.push(() => new Promise<void>((resolve) => syncSrv.close(() => resolve())))
+    await new Promise<void>((resolve) => syncSrv.listen(p.sb.syncSocket, resolve))
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fb.status()[0]?.connected).toBe(true))
+
+    // Collaborator connecting NEVER triggers automatic tool login push.
+    await new Promise<void>((resolve) => setTimeout(resolve, 60))
+    expect(pushedLogins).not.toHaveBeenCalled()
+
+    // Collaborator cannot open control, exec, jobs, or logins channels on full peer B.
+    for (const target of ['control', 'jobs', 'logins'] as const) {
+      await expect(
+        new Promise<void>((resolve, reject) => {
+          const sock = createConnection(join(p.sa.peerRoot, `peer-b/${target}.sock`))
+          sock.on('data', () => reject(new Error(`${target} should not return data`)))
+          sock.once('close', () => resolve())
+          sock.once('connect', () =>
+            sock.write(
+              target === 'logins'
+                ? JSON.stringify({
+                    operation: 'list',
+                    args: [],
+                    caller: { role: 'agent', machine: 'peer-a' },
+                  })
+                : 'probe',
+            ),
+          )
+        }),
+      ).resolves.toBeUndefined()
+    }
+    const execRes = await requestExec(
+      join(p.sa.peerRoot, 'peer-b/exec.sock'),
+      [process.execPath, '-e', 'console.log(1)'],
+      Buffer.alloc(0),
+    )
+    expect(execRes).toMatchObject({ ended: false, stdout: '' })
+
+    // pushLoginGrants refuses collaborator recipients even when invoked directly.
+    const pinsSpy = vi.spyOn(trust, 'readPins').mockReturnValue([
+      { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+      { name: p.a.name, publicKey: p.a.publicKey, role: 'collaborator' },
+    ])
+    try {
+      await expect(
+        pushLoginGrants(p.sb, p.a.name, { HOME: join(p.root, 'home-b') }),
+      ).rejects.toThrow(/Collaborator peers do not receive fleet login snapshots/)
+    } finally {
+      pinsSpy.mockRestore()
+    }
+
+    // Collaborator IS allowed on sync, and Fleet binds x-aico-fleet-peer to peer-a while stripping spoofed headers.
+    const syncReply = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest(
+        {
+          socketPath: join(p.sa.peerRoot, 'peer-b/sync.sock'),
+          path: '/sync/changes?set=web&since=0&limit=10&peer=peer-a',
+          method: 'GET',
+          headers: { [FLEET_PEER_HEADER]: 'aico' },
+        },
+        (res) => {
+          let body = ''
+          res.on('data', (chunk) => {
+            body += chunk
+          })
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }))
+        },
+      )
+      req.on('error', reject)
+      req.end()
+    })
+    expect(syncReply.status).toBe(200)
+    expect(JSON.parse(syncReply.body)).toEqual({
+      url: '/sync/changes?set=web&since=0&limit=10&peer=peer-a',
+      authPeer: 'peer-a',
+    })
+  })
+
+  it('also blocks exec and control for legacy full-pinned wan/peerHub collaborator peers', async () => {
+    const p = await pair()
+    const firstPeer = p.sb.peers[0]
+    expect(firstPeer).toBeDefined()
+    if (!firstPeer) throw new Error('expected initial peer')
+    p.sb.peers = [{ ...firstPeer, wan: true, peerHub: true }]
+    p.setPins([
+      { name: p.a.name, publicKey: p.a.publicKey, role: 'full' },
+      { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+    ])
+    await echo(p.sb.controlSocket)
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fb.status()[0]?.connected).toBe(true))
+
+    const execRes = await requestExec(
+      join(p.sa.peerRoot, 'peer-b/exec.sock'),
+      [process.execPath, '-e', 'console.log(1)'],
+      Buffer.alloc(0),
+    )
+    expect(execRes).toMatchObject({ ended: false, stdout: '' })
   })
 })

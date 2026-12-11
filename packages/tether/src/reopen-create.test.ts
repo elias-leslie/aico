@@ -5,10 +5,14 @@ import { join } from 'node:path'
 import { insertWidget } from '@aico/session-engine/catalog'
 import { resolvePaths, type TetherPaths } from '@aico/session-engine/paths'
 import { holdResume, launchingResume, withRootPrompt } from '@aico/session-engine/root-launch'
+import { listenPrivateSocket } from '@aico/shared/http'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { callSocket } from './client'
 import { type RunningDaemon, startDaemon } from './daemon'
 import { conversationHolder, rootOperations } from './lifecycle-api'
+import { ProjectProvider } from './projects'
+import { createTetherServer } from './server'
+import { History } from './sessions/history'
 
 // A valid create stops at linger_required: nothing is allocated, no tmux.
 vi.mock('@aico/session-engine/engine', async (importOriginal) => ({
@@ -80,6 +84,74 @@ describe('POST /v1/sessions resumeId', () => {
     expect(
       await create({ tool: 'claude-code', resumeId: conversation, projectRoot: join(dir, 'proj') }),
     ).toMatchObject({ status: 503, body: { error: 'reopen_unavailable' } })
+  })
+
+  it('refuses resuming a conversation recorded under a different project or checkout (#8)', async () => {
+    const otherRoot = join(dir, 'other-proj')
+    mkdirSync(otherRoot)
+    daemon.store.db
+      .prepare(
+        `INSERT INTO transcripts (id, tool, native_id, path, project, cwd, file_size, file_mtime, file_inode)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0)`,
+      )
+      .run(
+        `claude-code:${conversation}`,
+        'claude-code',
+        conversation,
+        join(otherRoot, `${conversation}.jsonl`),
+        'other-proj',
+        otherRoot,
+      )
+    const histSocket = join(dir, 'run', 'hist.sock')
+    const server = createTetherServer({
+      paths,
+      store: daemon.store,
+      events: daemon.events,
+      projects: new ProjectProvider({
+        registry: () => [],
+        localFile: paths.localProjectsFile,
+      }),
+      projectRoots: new Map([
+        ['proj', join(dir, 'proj')],
+        ['other-proj', otherRoot],
+      ]),
+      startedAt: Date.now(),
+      history: new History(daemon.store.db, { homes: [] }),
+    })
+    await listenPrivateSocket(server, histSocket)
+    try {
+      const createWithHistory = (extra: Record<string, unknown>) =>
+        callSocket(histSocket, 'POST', '/v1/sessions', { origin: 'cli', size, ...extra })
+
+      expect(
+        await createWithHistory({
+          tool: 'claude-code',
+          resumeId: conversation,
+          projectId: 'proj',
+          projectRoot: join(dir, 'proj'),
+        }),
+      ).toMatchObject({ status: 403, body: { error: 'resume_project_mismatch' } })
+
+      expect(
+        await createWithHistory({
+          tool: 'claude-code',
+          resumeId: conversation,
+          projectRoot: join(dir, 'proj'),
+        }),
+      ).toMatchObject({ status: 403, body: { error: 'resume_project_mismatch' } })
+
+      // Same checkout passes the project/checkout guard (reaches reopen_unavailable here).
+      expect(
+        await createWithHistory({
+          tool: 'claude-code',
+          resumeId: conversation,
+          projectId: 'other-proj',
+          projectRoot: otherRoot,
+        }),
+      ).toMatchObject({ status: 503, body: { error: 'reopen_unavailable' } })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })
 

@@ -10,6 +10,7 @@ import { Shows } from './shows'
 import { TerminalHub } from './terminal'
 import { FakeTether } from './testing'
 import { QUIET } from './testing-notices'
+import { UserDirectory } from './users'
 
 let tether: FakeTether
 let store: WebStore
@@ -841,6 +842,237 @@ describe('panes', () => {
     })
     expect(tether.sessions.size).toBe(0)
     expect((await call('DELETE', `/api/panes/${pane.id}`)).status).toBe(404)
+  })
+
+  it('authorizes continue_from and resume_id sources independently and derives collaborator project cwd server-side (#8)', async () => {
+    const collabTether = new FakeTether()
+    collabTether.projectList = [
+      { id: 'seeyousunday', name: 'SeeYouSunday', root: '/srv/workspaces/projects/seeyousunday' },
+      { id: 'private-proj', name: 'Private', root: '/srv/workspaces/projects/private-proj' },
+    ]
+    const collabStore = new WebStore(':memory:', { hostName: 'collab-kasadis-gem' })
+    const users = new UserDirectory({
+      users: [
+        { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
+        {
+          email: 'nate@gmail.com',
+          name: 'Nate',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-kasadis-gem'],
+            interactiveTerminals: true,
+            managePreviews: false,
+            linkPeerHub: true,
+            yourSessions: 'hidden',
+            yourSessionsByProject: {},
+          },
+        },
+      ],
+    })
+
+    // Seed sessions: hidden owner session in seeyousunday, owner session in private-proj, and Nate's own session in seeyousunday.
+    const ownerHidden = collabTether.add({
+      id: 'aaaa1111',
+      tool: 'claude',
+      projectId: 'seeyousunday',
+      projectRoot: '/srv/workspaces/projects/seeyousunday',
+      host: null,
+    })
+    collabStore.setSessionOwner(ownerHidden.id, 'owner@gmail.com', 'Owner')
+
+    const privateSess = collabTether.add({
+      id: 'bbbb2222',
+      tool: 'claude',
+      projectId: 'private-proj',
+      projectRoot: '/srv/workspaces/projects/private-proj',
+      host: null,
+    })
+    collabStore.setSessionOwner(privateSess.id, 'nate@gmail.com', 'Nate')
+
+    const nateOwn = collabTether.add({
+      id: 'cccc3333',
+      tool: 'claude',
+      projectId: 'seeyousunday',
+      projectRoot: '/srv/workspaces/projects/seeyousunday',
+      host: null,
+    })
+    collabStore.setSessionOwner(nateOwn.id, 'nate@gmail.com', 'Nate')
+
+    // Wire fake history for resume_id checks.
+    const ownerConv = '0b9a8f7e-1234-4cde-8abc-012345678901'
+    const privateConv = '0b9a8f7e-1234-4cde-8abc-012345678902'
+    const nateConv = '0b9a8f7e-1234-4cde-8abc-012345678903'
+    collabTether.historySession = async (id: string) => {
+      if (id === `claude:${ownerConv}` || id === ownerConv) {
+        return {
+          id: `claude:${ownerConv}`,
+          project: 'seeyousunday',
+          cwd: '/srv/workspaces/projects/seeyousunday',
+        } as never
+      }
+      if (id === `claude:${privateConv}` || id === privateConv) {
+        return {
+          id: `claude:${privateConv}`,
+          project: 'private-proj',
+          cwd: '/srv/workspaces/projects/private-proj',
+        } as never
+      }
+      if (id === `claude:${nateConv}` || id === nateConv) {
+        return {
+          id: `claude:${nateConv}`,
+          project: 'seeyousunday',
+          cwd: '/srv/workspaces/projects/seeyousunday',
+        } as never
+      }
+      throw new TetherError(404, 'unknown_session', {})
+    }
+    collabTether.history = async (opts: { session?: string } = {}) => {
+      if (opts.session === nateOwn.id) {
+        return { items: [{ id: `claude:${nateConv}`, project: 'seeyousunday' }] } as never
+      }
+      if (opts.session === ownerHidden.id) {
+        return { items: [{ id: `claude:${ownerConv}`, project: 'seeyousunday' }] } as never
+      }
+      return { items: [] } as never
+    }
+
+    const collabApi = buildApi({
+      tether: collabTether.client,
+      store: collabStore,
+      localHostName: 'collab-kasadis-gem',
+      uploads: {
+        dir: '/nonexistent/uploads',
+        remoteDir: '~/uploads',
+        maxBytes: 1024,
+        maxAgeMs: 1000,
+      },
+      shows: new Shows({ tether: collabTether.client }),
+      asks: new Asks({ tether: collabTether.client, publicHost: null, notices: QUIET }),
+    })
+    const collabHub = new TerminalHub({
+      tether: collabTether.client,
+      historyLines: 100,
+      touched: () => {},
+    })
+    const collabServer = createWebServer(
+      {
+        allowedHostnames: ['127.0.0.1', 'localhost', 'collab.example'],
+        allowedOrigins: ['https://collab.example'],
+      },
+      collabApi,
+      collabHub,
+      undefined,
+      {
+        verify: async () => ({
+          ok: true,
+          identity: { email: 'nate@gmail.com', viaCloudflare: true },
+        }),
+      } as never,
+      users,
+    )
+    await new Promise<void>((resolve) => collabServer.listen(0, '127.0.0.1', resolve))
+    const collabPort = (collabServer.address() as AddressInfo).port
+    const postPane = async (body: Record<string, unknown>) => {
+      const res = await fetch(`http://127.0.0.1:${collabPort}/api/panes`, {
+        method: 'POST',
+        headers: {
+          origin: 'https://collab.example',
+          'cf-ray': 'test-ray',
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      })
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> }
+    }
+
+    try {
+      // 1. Collaborator cannot override working_dir outside authorized project root.
+      const badDir = await postPane({
+        pane_type: 'project',
+        pane_name: 'Escape Attempt',
+        project_id: 'seeyousunday',
+        working_dir: '/srv/workspaces/projects/private-proj',
+        agent_tool_slug: 'claude',
+      })
+      expect(badDir.status).toBe(403)
+      expect(String(badDir.body.detail)).toContain('working directory')
+
+      // 2. Collaborator cannot continue from a hidden owner session even in an authorized project.
+      const hiddenCont = await postPane({
+        pane_type: 'project',
+        pane_name: 'Steal Owner Recap',
+        project_id: 'seeyousunday',
+        agent_tool_slug: 'claude',
+        continue_from: ownerHidden.id,
+      })
+      expect(hiddenCont.status).toBe(403)
+      expect(String(hiddenCont.body.detail)).toContain('hidden')
+
+      // 3. Collaborator cannot continue from a session in an unauthorized project.
+      const crossCont = await postPane({
+        pane_type: 'project',
+        pane_name: 'Cross Project Recap',
+        project_id: 'seeyousunday',
+        agent_tool_slug: 'claude',
+        continue_from: privateSess.id,
+      })
+      expect(crossCont.status).toBe(403)
+      expect(String(crossCont.body.detail)).toContain('private-proj')
+
+      // 4. Collaborator cannot resume a hidden owner conversation or a conversation from another project.
+      const hiddenResume = await postPane({
+        pane_type: 'project',
+        pane_name: 'Resume Hidden Owner',
+        project_id: 'seeyousunday',
+        agent_tool_slug: 'claude',
+        resume_id: ownerConv,
+      })
+      expect(hiddenResume.status).toBe(403)
+      expect(String(hiddenResume.body.detail)).toContain('hidden')
+
+      const crossResume = await postPane({
+        pane_type: 'project',
+        pane_name: 'Resume Private Project',
+        project_id: 'seeyousunday',
+        agent_tool_slug: 'claude',
+        resume_id: privateConv,
+      })
+      expect(crossResume.status).toBe(403)
+      expect(String(crossResume.body.detail)).toContain('private-proj')
+
+      // 5. Collaborator CAN continue and resume their OWN session in the authorized project, and cwd is derived server-side!
+      const okContinue = await postPane({
+        pane_type: 'project',
+        pane_name: 'Own Continue',
+        project_id: 'seeyousunday',
+        agent_tool_slug: 'claude',
+        continue_from: nateOwn.id,
+      })
+      expect(okContinue.status).toBe(200)
+      const createdPayloads = collabTether
+        .callsOf('request')
+        .filter(([m, p]) => m === 'POST' && p === '/v1/sessions')
+        .map(([, , b]) => b as Record<string, unknown>)
+      expect(createdPayloads.at(-1)).toMatchObject({
+        projectId: 'seeyousunday',
+        projectRoot: '/srv/workspaces/projects/seeyousunday',
+        continueFrom: nateOwn.id,
+      })
+
+      const okResume = await postPane({
+        pane_type: 'project',
+        pane_name: 'Own Resume',
+        project_id: 'seeyousunday',
+        agent_tool_slug: 'claude',
+        resume_id: nateConv,
+      })
+      expect(okResume.status).toBe(200)
+    } finally {
+      collabServer.closeAllConnections()
+      await new Promise<void>((resolve) => collabServer.close(() => resolve()))
+      collabStore.close()
+    }
   })
 })
 

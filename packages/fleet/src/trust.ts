@@ -4,10 +4,45 @@ import { lstatSync, readFileSync } from 'node:fs'
 import { writeFileDurable } from '@aico/shared/durable-file'
 import { enrollmentCode, publicKeyOf, validName } from './identity'
 
+export type FleetRole = 'full' | 'worker' | 'collaborator'
+
+/** Internal HTTP header bound by Fleet to the TLS-authenticated peer name on forwarded sync channels. */
+export const FLEET_PEER_HEADER = 'x-aico-fleet-peer'
+
 export interface Pin {
   name: string
   publicKey: string
-  role: 'full' | 'worker'
+  role: FleetRole
+}
+
+export interface PeerRoleContext {
+  machine: string
+  peers: readonly {
+    name: string
+    peerHub?: boolean
+    wan?: boolean
+    personal?: boolean
+  }[]
+}
+
+/**
+ * Effective authorization role for a pinned peer on this machine.
+ * Collaborator/WAN/peerHub peers (unless explicitly marked `personal: true`) are
+ * always constrained to `'collaborator'`, even if an older allowlist still says `'full'`.
+ */
+export function effectivePeerRole(
+  pin: Pin | undefined,
+  settings: PeerRoleContext,
+): FleetRole | undefined {
+  if (!pin) return undefined
+  if (pin.role === 'collaborator') return 'collaborator'
+  if (pin.name !== settings.machine) {
+    const peer = settings.peers.find((entry) => entry.name === pin.name)
+    if (peer && (peer.peerHub === true || peer.wan === true) && peer.personal !== true) {
+      return 'collaborator'
+    }
+  }
+  return pin.role
 }
 export interface Allowlist {
   pins: Pin[]
@@ -24,7 +59,7 @@ export function parsePins(value: unknown): Pin[] {
       typeof name !== 'string' ||
       !validName(name) ||
       typeof publicKey !== 'string' ||
-      (role !== 'full' && role !== 'worker')
+      (role !== 'full' && role !== 'worker' && role !== 'collaborator')
     )
       throw new Error('Invalid fleet pin or role')
     if (

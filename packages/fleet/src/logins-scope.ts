@@ -73,13 +73,15 @@ export function evaluateLoginScopeGaps(
     gaps.push({ kind: 'project', value: callerProject || '(none)' })
   }
 
+  const callerEmail = caller.userEmail?.trim().toLowerCase() || ''
+  if (caller.collaborator === true && !callerEmail) {
+    gaps.push({ kind: 'owner', value: '(unknown)' })
+  }
+
   if (entry.localOnly && entry.ownerEmail) {
     const ownerEmail = entry.ownerEmail.trim().toLowerCase()
-    const callerEmail = caller.userEmail?.trim().toLowerCase() || ''
     if (callerEmail && callerEmail !== ownerEmail) {
       gaps.push({ kind: 'owner', value: callerEmail })
-    } else if (!callerEmail && caller.collaborator === true) {
-      gaps.push({ kind: 'owner', value: '(unknown)' })
     }
   }
 
@@ -88,7 +90,10 @@ export function evaluateLoginScopeGaps(
 
 /** Plain-words refusal detail for a `project` or `owner` gap. */
 export function formatScopeGap(gap: LoginScopeGap, entry: LoginScopeTarget): string {
-  if (gap.kind === 'owner') return `owned by ${entry.ownerEmail ?? 'another user'}`
+  if (gap.kind === 'owner') {
+    if (gap.value === '(unknown)' && !entry.ownerEmail) return 'collaborator identity is unresolved'
+    return `owned by ${entry.ownerEmail ?? 'another user'}`
+  }
   const projects = normalizeLoginProjects(entry.projects)
   return projects.length > 0
     ? `project ${gap.value} is not allowed (scoped to ${projects.join(', ')})`

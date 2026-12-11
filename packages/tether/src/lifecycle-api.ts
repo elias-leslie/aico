@@ -798,6 +798,28 @@ function createSession(context: LifecycleApiContext): Handler {
         throw new HttpError(400, 'invalid_body', { field: 'blankSlate' })
       try {
         const old = getWidget(body.continueFrom)
+        if (!old) throw new HttpError(404, 'unknown_session')
+        const normalizeDir = (value: string) => value.replace(/\/+$/, '') || '/'
+        if (projectId) {
+          if (old.projectId && old.projectId !== projectId) {
+            throw new HttpError(403, 'continue_project_mismatch')
+          }
+          if (
+            !old.projectId &&
+            (!projectRoot ||
+              !old.projectRoot ||
+              normalizeDir(old.projectRoot) !== normalizeDir(projectRoot))
+          ) {
+            throw new HttpError(403, 'continue_project_mismatch')
+          }
+        }
+        if (
+          projectRoot &&
+          old.projectRoot &&
+          normalizeDir(old.projectRoot) !== normalizeDir(projectRoot)
+        ) {
+          throw new HttpError(403, 'continue_project_mismatch')
+        }
         const found = await continuation({
           history: context.history,
           from: body.continueFrom,
@@ -823,6 +845,24 @@ function createSession(context: LifecycleApiContext): Handler {
       if (!isResumeSessionId(getTui(tool.slug), body.resumeId))
         throw new HttpError(400, 'invalid_body', { field: 'resumeId' })
       if (!projectRoot) throw new HttpError(400, 'reopen_needs_project')
+      if (context.history) {
+        const hist =
+          context.history.find(`${tool.slug}:${body.resumeId}`) ??
+          context.history.find(body.resumeId)
+        if (hist && hist !== 'ambiguous') {
+          const normalizeDir = (value: string) => value.replace(/\/+$/, '') || '/'
+          if (projectId && hist.project && hist.project !== projectId) {
+            throw new HttpError(403, 'resume_project_mismatch')
+          }
+          if (hist.cwd) {
+            const normCwd = normalizeDir(hist.cwd)
+            const normRoot = normalizeDir(projectRoot)
+            if (normCwd !== normRoot && !normCwd.startsWith(`${normRoot}/`)) {
+              throw new HttpError(403, 'resume_project_mismatch')
+            }
+          }
+        }
+      }
       const holder = await conversationHolder(context, body.resumeId)
       if (holder) throw new HttpError(409, 'conversation_open', { session: holder })
       resumeId = body.resumeId

@@ -4,18 +4,23 @@
 import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { type FleetSettings, lanAddress, readSettings } from '@aico/fleet/settings'
-import { readPins } from '@aico/fleet/trust'
+import { type FleetRole, readPins } from '@aico/fleet/trust'
 import type { NotesStore } from '@aico/notes/db'
 import { syncPeers } from '@aico/tether-client'
 import type { WebConfig } from '../config'
 import type { WebStore } from '../db'
 import type { Router } from '../http'
+import { normalizeSlug } from '../previews'
+import { loadUsersConfig, resolvePermissions, type UsersConfig } from '../users'
 import {
+  createCollaboratorWebFilter,
+  isCollabSyncPeer,
   type PeerSyncPolicy,
   resolvePeerDatabases,
   SYNC_DATABASES,
   type SyncDatabase,
   type SyncHandle,
+  type SyncRowFilter,
 } from './engine'
 import { type LoopSyncPeer, SyncLoop } from './loop'
 import { unixPeer } from './peer'
@@ -50,7 +55,7 @@ export function buildSyncPeerPolicies(input: {
   localHostName: string
   fleetPeers: readonly FleetSettings['peers'][number][]
   hostsText?: string
-  pinRoles?: ReadonlyMap<string, 'full' | 'worker'>
+  pinRoles?: ReadonlyMap<string, FleetRole>
 }): Map<string, SyncDatabase[]> {
   const hostPeerHubs = input.hostsText ? peerHubNamesFromHosts(input.hostsText) : new Set<string>()
   const resolved = new Map<string, SyncDatabase[]>()
@@ -68,6 +73,68 @@ export function buildSyncPeerPolicies(input: {
     resolved.set(key, resolvePeerDatabases(policy, { localHostName: input.localHostName }))
   }
   return resolved
+}
+
+/**
+ * Resolve row-level filtering for a sync peer on `set`.
+ * - Mutually trusted personal LAN `'full'` owner hubs return `undefined` (full `web.db` sync).
+ * - Collaborator/WAN/peerHub peers receive a strict `SyncRowFilter` on `web` that excludes
+ *   billing tables (`time_entries`, `project_expenses`, `invoices`), strips `billing_*` columns
+ *   from `project_settings`, and restricts rows strictly to projects granted to that collaborator.
+ */
+export function resolvePeerRowFilter(input: {
+  peerName: string
+  set: SyncDatabase
+  localHostName: string
+  peerPolicy: PeerSyncPolicy | null | undefined
+  store: Pick<WebStore, 'listCollabInvites'>
+  usersConfig: UsersConfig | null
+}): SyncRowFilter | undefined {
+  if (input.set !== 'web') return undefined
+  const key = input.peerName.trim().toLowerCase()
+  if (!key) return createCollaboratorWebFilter({ allowedProjects: [] })
+  if (!input.peerPolicy) return createCollaboratorWebFilter({ allowedProjects: [] })
+  if (!isCollabSyncPeer(input.peerPolicy, input.localHostName)) return undefined
+
+  const invites = input.store.listCollabInvites()
+  const matchedInvite = invites.find((inv) => {
+    if (inv.status === 'revoked') return false
+    const enrolled = inv.enrolled_device ? `collab-${normalizeSlug(inv.enrolled_device, 28)}` : null
+    const slug = inv.device_slug ? `collab-${normalizeSlug(inv.device_slug, 28)}` : null
+    return enrolled === key || slug === key
+  })
+
+  if (matchedInvite) {
+    const email = matchedInvite.email.trim().toLowerCase()
+    const liveUser = input.usersConfig?.users.find((u) => u.email.toLowerCase() === email)
+    if (!liveUser) {
+      // Removed from users.json: fail closed with zero projects.
+      return createCollaboratorWebFilter({ allowedProjects: [], collaboratorEmail: email })
+    }
+    const perms = resolvePermissions(liveUser.role, liveUser.permissions)
+    return createCollaboratorWebFilter({
+      allowedProjects: perms.projects,
+      collaboratorEmail: liveUser.email,
+    })
+  }
+
+  // Symmetric collaborator hub joined via bundle (no outbound invites, single collaborator entry for remote owner).
+  if (invites.length === 0 && input.usersConfig) {
+    const collaborators = input.usersConfig.users.filter((u) => u.role === 'collaborator')
+    if (collaborators.length === 1) {
+      const remote = collaborators[0]
+      if (remote) {
+        const perms = resolvePermissions(remote.role, remote.permissions)
+        return createCollaboratorWebFilter({
+          allowedProjects: perms.projects,
+          collaboratorEmail: remote.email,
+        })
+      }
+    }
+  }
+
+  // Fail closed when collaborator project grants cannot be positively resolved.
+  return createCollaboratorWebFilter({ allowedProjects: [] })
 }
 
 /**
@@ -99,8 +166,8 @@ export function allowedDatabasesForPeer(
   return shared
 }
 
-function readPinRoles(allowlistPath: string): Map<string, 'full' | 'worker'> {
-  const roles = new Map<string, 'full' | 'worker'>()
+function readPinRoles(allowlistPath: string): Map<string, FleetRole> {
+  const roles = new Map<string, FleetRole>()
   try {
     for (const pin of readPins(allowlistPath)) {
       roles.set(pin.name.trim().toLowerCase(), pin.role)
@@ -114,26 +181,53 @@ function readPinRoles(allowlistPath: string): Map<string, 'full' | 'worker'> {
 function readLiveSyncPolicies(
   config: WebConfig,
   env: NodeJS.ProcessEnv = process.env,
-): { hostsText: string; policies: Map<string, SyncDatabase[]> } {
+): {
+  hostsText: string
+  policies: Map<string, SyncDatabase[]>
+  peerPolicies: Map<string, PeerSyncPolicy>
+  usersConfig: UsersConfig | null
+} {
   let hostsText = ''
   try {
     hostsText = readFileSync(config.sync.hostsFile, 'utf8')
   } catch {
     hostsText = ''
   }
+  let usersConfig: UsersConfig | null = null
+  try {
+    usersConfig = loadUsersConfig(config.usersFile)
+  } catch {
+    usersConfig = null
+  }
   try {
     const settings = readSettings(env, config.tetherSocket)
-    if (!settings) return { hostsText, policies: new Map() }
+    if (!settings) {
+      return { hostsText, policies: new Map(), peerPolicies: new Map(), usersConfig }
+    }
     const pinRoles = readPinRoles(settings.allowlist)
+    const hostPeerHubs = hostsText ? peerHubNamesFromHosts(hostsText) : new Set<string>()
+    const peerPolicies = new Map<string, PeerSyncPolicy>()
+    for (const peer of settings.peers) {
+      const key = peer.name.trim().toLowerCase()
+      if (!key) continue
+      peerPolicies.set(key, {
+        name: peer.name,
+        wan: peer.wan === true || !lanAddress(peer.endpoint.address),
+        peerHub: peer.peerHub === true || hostPeerHubs.has(key),
+        databases: peer.databases,
+        personal: peer.personal,
+        role: pinRoles.get(key),
+      })
+    }
     const policies = buildSyncPeerPolicies({
       localHostName: config.hostName,
       fleetPeers: settings.peers,
       hostsText,
       pinRoles,
     })
-    return { hostsText, policies }
+    return { hostsText, policies, peerPolicies, usersConfig }
   } catch {
-    return { hostsText, policies: new Map() }
+    return { hostsText, policies: new Map(), peerPolicies: new Map(), usersConfig }
   }
 }
 
@@ -157,14 +251,30 @@ export function startSync(options: {
     blobsDir,
     peers: (): LoopSyncPeer[] => {
       try {
-        const { hostsText, policies } = readLiveSyncPolicies(config, process.env)
+        const { hostsText, policies, peerPolicies, usersConfig } = readLiveSyncPolicies(
+          config,
+          process.env,
+        )
         if (!hostsText || policies.size === 0) return []
         return syncPeers(hostsText, process.env, process.getuid?.())
           .filter((peer) => policies.has(peer.name.toLowerCase()))
-          .map((peer) => ({
-            ...peer,
-            databases: policies.get(peer.name.toLowerCase()) ?? ['web'],
-          }))
+          .map((peer) => {
+            const key = peer.name.toLowerCase()
+            const peerPolicy = peerPolicies.get(key)
+            return {
+              ...peer,
+              databases: policies.get(key) ?? ['web'],
+              rowFilter: (set) =>
+                resolvePeerRowFilter({
+                  peerName: peer.name,
+                  set,
+                  localHostName: config.hostName,
+                  peerPolicy,
+                  store,
+                  usersConfig,
+                }),
+            }
+          })
       } catch {
         return []
       }
@@ -187,9 +297,21 @@ export function startSync(options: {
     blobsDir,
     now: Date.now,
     nudged: () => loop.nudged(),
+    requireAuthenticatedPeer: true,
     allowedDatabases: (peer) => {
       const { policies } = readLiveSyncPolicies(config, process.env)
       return allowedDatabasesForPeer(peer, policies, config.hostName)
+    },
+    rowFilter: (peer, set) => {
+      const { peerPolicies, usersConfig } = readLiveSyncPolicies(config, process.env)
+      return resolvePeerRowFilter({
+        peerName: peer,
+        set,
+        localHostName: config.hostName,
+        peerPolicy: peerPolicies.get(peer.trim().toLowerCase()),
+        store,
+        usersConfig,
+      })
     },
   })
   listenUnix(server, config.sync.socket).then(

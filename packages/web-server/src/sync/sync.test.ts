@@ -824,3 +824,117 @@ describe('random split brain', () => {
     },
   )
 })
+
+describe('monotonic invoice locks in SQLite sync (#13)', () => {
+  it('never unlocks, downgrades, mutates, or deletes invoiced time_entries or project_expenses even when a concurrent peer edit has a higher clock', async () => {
+    const a = host('workstation')
+    const b = host('gem')
+    const link = new Link()
+
+    const entry = a.web.createTimeEntry({
+      projectId: 'seeyousunday',
+      userEmail: 'owner@example.com',
+      userName: 'Owner',
+      startedAt: '2026-12-01T10:00:00.000Z',
+      endedAt: '2026-12-01T11:00:00.000Z',
+      rawMinutes: 60,
+      billableMinutes: 60,
+      status: 'approved',
+      source: 'manual',
+      note: 'Initial work',
+    })
+    const expense = a.web.createProjectExpense({
+      projectId: 'seeyousunday',
+      userEmail: 'owner@example.com',
+      userName: 'Owner',
+      incurredOn: '2026-12-01',
+      description: 'Cloud GPU',
+      amountCents: 2000,
+      status: 'approved',
+      note: 'Initial receipt',
+    })
+    await settle(a, b, link)
+
+    // Link drops. Hub A issues an invoice locking both rows at T+1m.
+    link.down()
+    a.clock.advance(MINUTE)
+    a.web.createInvoice(
+      {
+        id: 'inv-1',
+        number: 'INV-2026-001',
+        projectId: 'seeyousunday',
+        clientJson: '{"name":"Client"}',
+        rangeStart: '2026-12-01',
+        rangeEnd: '2026-12-31',
+        lineItemsJson: '[]',
+        subtotalCents: 12000,
+        totalMinutes: 60,
+        issuedBy: 'owner@example.com',
+        issuedAt: '2026-12-02T00:00:00.000Z',
+      },
+      [entry.id],
+      [expense.id],
+    )
+
+    // Offline peer B edits the approved time entry's note/minutes AND deletes the approved expense at T+5m (higher clock!).
+    b.clock.advance(5 * MINUTE)
+    b.web.updateTimeEntry(entry.id, {
+      note: 'Edited offline after invoice',
+      billableMinutes: 30,
+      status: 'draft',
+    })
+    b.web.deleteProjectExpense(expense.id)
+
+    // Reconnect and sync in BOTH orders (A pulls B's higher-clock mutable edit first, then B pulls A's invoice lock!).
+    link.up()
+    await pull(a, b, link)
+    expect(a.web.getTimeEntry(entry.id)).toMatchObject({
+      status: 'invoiced',
+      invoice_id: 'inv-1',
+      billable_minutes: 60,
+      note: 'Initial work',
+    })
+    expect(a.web.getProjectExpense(expense.id)).toMatchObject({
+      status: 'invoiced',
+      invoice_id: 'inv-1',
+      amount_cents: 2000,
+    })
+
+    await settle(a, b, link)
+    for (const h of [a, b]) {
+      expect(h.web.getTimeEntry(entry.id)).toMatchObject({
+        status: 'invoiced',
+        invoice_id: 'inv-1',
+        billable_minutes: 60,
+      })
+      expect(h.web.getProjectExpense(expense.id)).toMatchObject({
+        status: 'invoiced',
+        invoice_id: 'inv-1',
+        amount_cents: 2000,
+      })
+    }
+
+    // Even a conflicting remote invoice claim (`inv-2`) with a higher clock cannot overwrite a local `inv-1` lock!
+    const current = a.handles.web.db
+      .prepare('SELECT * FROM time_entries WHERE id = ?')
+      .get(entry.id) as Record<string, string | number | null>
+    const conflicting = applyPage(a.handles.web, [
+      {
+        table: 'time_entries',
+        row: {
+          ...current,
+          invoice_id: 'inv-2',
+          billable_minutes: 15,
+          sync_at: Number(current.sync_at) + 10 * MINUTE,
+          origin: 'rogue-hub',
+        },
+      },
+    ])
+    expect(conflicting.skipped).toBe(1)
+    expect(a.web.getTimeEntry(entry.id)).toMatchObject({
+      status: 'invoiced',
+      invoice_id: 'inv-1',
+      billable_minutes: 60,
+    })
+  })
+})

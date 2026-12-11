@@ -19,9 +19,38 @@
 //   page changes nothing and a page applied twice changes nothing.
 
 import { createHash, randomUUID } from 'node:crypto'
+import type { FleetRole } from '@aico/fleet/trust'
 import { baseOf } from '@aico/shared/hlc'
 import type { Database } from '@aico/store'
 import { DEFAULT_MAX_AHEAD_HOURS } from '../config'
+
+/** Web tables strictly reserved for mutually trusted full owner hubs (never replicated to/from collaborator peers). */
+const COLLAB_EXCLUDED_WEB_TABLES: ReadonlySet<string> = new Set([
+  'time_entries',
+  'project_expenses',
+  'invoices',
+  'notice_choices',
+  'session_seen',
+])
+
+/** Owner-only billing columns on `project_settings` stripped whenever replicating with collaborator peers. */
+const PROJECT_SETTINGS_BILLING_COLUMNS: ReadonlySet<string> = new Set([
+  'billing_enabled',
+  'billing_client',
+  'billing_role',
+  'billing_rates',
+  'billing_base_rate_cents',
+  'billing_discounts',
+  'billing_round_min',
+  'billing_idle_min',
+  'billing_retainer_cents',
+  'billing_retainer_label',
+  'billing_retainer_includes_hours',
+  'billing_retainer_hours',
+  'billing_retainer_rollover',
+  'billing_overage_rate_cents',
+  'billing_recurring_expenses',
+])
 
 export type SyncValue = string | number | null
 export type SyncRow = Record<string, SyncValue>
@@ -47,6 +76,26 @@ export interface SyncTable {
   localOnly?: string[]
   /** Two live rows with the same unique value are one thing made twice: the loser is also tombstoned. */
   dropDuplicate?: boolean
+  /**
+   * Monotonic invoice lock: once a live row reaches `status === 'invoiced'` with a non-empty
+   * `invoice_id`, that immutable claim takes precedence over mutable edits, downgrades, and
+   * deletions regardless of HLC clock ordering, and rejects conflicting invoice claims.
+   */
+  invoiceLock?: boolean
+  /** Once a live row exists (e.g. a frozen invoice snapshot), peers may never mutate or delete it. */
+  immutable?: boolean
+}
+
+export interface SyncRowFilterContext {
+  handle: SyncHandle
+  direction: 'serve' | 'apply'
+  batchPanes?: ReadonlyMap<string, string | null>
+  batchLinkPanes?: ReadonlyMap<string, string>
+}
+
+export interface SyncRowFilter {
+  allowTable(table: string): boolean
+  filterRow(table: string, row: SyncRow, context: SyncRowFilterContext): SyncRow | null
 }
 
 export interface ConflictRevision {
@@ -110,8 +159,8 @@ export interface PeerSyncPolicy {
   databases?: readonly SyncDatabase[]
   /** Explicitly marked personal LAN standby peer (eligible for all 3 DBs on LAN). */
   personal?: boolean
-  /** Fleet pin role when known (`'full'` personal LAN standby vs `'worker'`). */
-  role?: 'full' | 'worker'
+  /** Fleet pin role when known (`'full'` personal LAN standby vs `'worker'` vs `'collaborator'`). */
+  role?: FleetRole
 }
 
 function isSyncDatabase(value: unknown): value is SyncDatabase {
@@ -119,14 +168,106 @@ function isSyncDatabase(value: unknown): value is SyncDatabase {
 }
 
 /** True when `peer` or this hub is a collab/WAN peer that must NEVER sync personal `notes` or `notify`. */
-function isCollabSyncPeer(
-  peer: Pick<PeerSyncPolicy, 'name' | 'wan' | 'peerHub'>,
+export function isCollabSyncPeer(
+  peer: Pick<PeerSyncPolicy, 'name' | 'wan' | 'peerHub' | 'role'>,
   localHostName?: string,
 ): boolean {
-  if (peer.wan === true || peer.peerHub === true) return true
+  if (peer.role === 'collaborator' || peer.wan === true || peer.peerHub === true) return true
   if (peer.name.trim().toLowerCase().startsWith('collab-')) return true
   if (localHostName?.trim().toLowerCase().startsWith('collab-')) return true
   return false
+}
+
+/**
+ * Row-level web.db filter for collaborator peers (enforced on BOTH outbound serve and inbound apply):
+ * - Completely excludes private billing tables (`time_entries`, `project_expenses`, `invoices`)
+ *   and owner-personal tables (`notice_choices`, `session_seen`).
+ * - Strictly restricts project-bearing tables (`panes`, `session_links`, `project_settings`,
+ *   `previews`, `change_reviews`, `session_owners`, `user_session_seen`) to explicitly granted projects.
+ * - Strips all owner-only `billing_*` columns from `project_settings`.
+ */
+export function createCollaboratorWebFilter(options: {
+  allowedProjects: 'all' | readonly string[]
+  collaboratorEmail?: string | null
+}): SyncRowFilter {
+  const allowAll = options.allowedProjects === 'all'
+  const allowedSet =
+    options.allowedProjects === 'all'
+      ? null
+      : new Set(
+          options.allowedProjects.map((project) => project.trim().toLowerCase()).filter(Boolean),
+        )
+  const collabEmail = options.collaboratorEmail?.trim().toLowerCase() || null
+
+  const isProjectAllowed = (value: SyncValue | undefined): boolean => {
+    if (typeof value !== 'string') return false
+    const normalized = value.trim().toLowerCase()
+    if (!normalized) return false
+    return allowAll || Boolean(allowedSet?.has(normalized))
+  }
+
+  const paneProjectId = (paneId: string, context: SyncRowFilterContext): string | null => {
+    if (context.batchPanes?.has(paneId)) return context.batchPanes.get(paneId) ?? null
+    const row = context.handle.db
+      .prepare('SELECT project_id FROM panes WHERE id = ?')
+      .get(paneId) as { project_id?: SyncValue } | undefined
+    return typeof row?.project_id === 'string' ? row.project_id : null
+  }
+
+  const sessionProjectId = (sessionId: string, context: SyncRowFilterContext): string | null => {
+    const batchPane = context.batchLinkPanes?.get(sessionId)
+    if (batchPane) return paneProjectId(batchPane, context)
+    const row = context.handle.db
+      .prepare(
+        `SELECT p.project_id FROM session_links l
+         JOIN panes p ON p.id = l.pane_id
+         WHERE l.session_id = ?`,
+      )
+      .get(sessionId) as { project_id?: SyncValue } | undefined
+    return typeof row?.project_id === 'string' ? row.project_id : null
+  }
+
+  const allowTable = (table: string): boolean => !COLLAB_EXCLUDED_WEB_TABLES.has(table)
+
+  return {
+    allowTable,
+    filterRow(table, row, context) {
+      if (!allowTable(table)) return null
+      switch (table) {
+        case 'panes':
+        case 'previews':
+        case 'change_reviews':
+          return isProjectAllowed(row.project_id) ? row : null
+        case 'project_settings': {
+          if (!isProjectAllowed(row.project_id)) return null
+          const sanitized: SyncRow = {}
+          for (const [column, value] of Object.entries(row)) {
+            if (column.startsWith('billing_') || PROJECT_SETTINGS_BILLING_COLUMNS.has(column)) {
+              continue
+            }
+            sanitized[column] = value
+          }
+          return sanitized
+        }
+        case 'session_links': {
+          if (typeof row.pane_id !== 'string' || !row.pane_id) return null
+          return isProjectAllowed(paneProjectId(row.pane_id, context)) ? row : null
+        }
+        case 'session_owners': {
+          if (typeof row.session_id !== 'string' || !row.session_id) return null
+          return isProjectAllowed(sessionProjectId(row.session_id, context)) ? row : null
+        }
+        case 'user_session_seen': {
+          if (!collabEmail || typeof row.user_email !== 'string') return null
+          if (row.user_email.trim().toLowerCase() !== collabEmail) return null
+          if (typeof row.session_id !== 'string' || !row.session_id) return null
+          return isProjectAllowed(sessionProjectId(row.session_id, context)) ? row : null
+        }
+        default:
+          return null
+      }
+    },
+  }
 }
 
 /**
@@ -211,19 +352,83 @@ function nextSeq(handle: SyncHandle): number {
 // -- Serving changes ------------------------------------------------------------
 
 /** Rows with `seq` after `since`, oldest change first, at most `limit`. */
-export function changesSince(handle: SyncHandle, since: number, limit: number): ChangePage {
-  const found: { table: string; row: SyncRow }[] = []
-  for (const table of handle.tables) {
-    const rows = handle.db
-      .prepare(`SELECT * FROM ${table.name} WHERE seq > ? ORDER BY seq LIMIT ?`)
-      .all(since, limit + 1) as SyncRow[]
-    for (const row of rows) found.push({ table: table.name, row: { ...row } })
+export function changesSince(
+  handle: SyncHandle,
+  since: number,
+  limit: number,
+  rowFilter?: SyncRowFilter,
+): ChangePage {
+  if (!rowFilter) {
+    const found: { table: string; row: SyncRow }[] = []
+    for (const table of handle.tables) {
+      const rows = handle.db
+        .prepare(`SELECT * FROM ${table.name} WHERE seq > ? ORDER BY seq LIMIT ?`)
+        .all(since, limit + 1) as SyncRow[]
+      for (const row of rows) found.push({ table: table.name, row: { ...row } })
+    }
+    found.sort((a, b) => Number(a.row.seq) - Number(b.row.seq))
+    const rows = found.slice(0, limit)
+    const next = rows.length > 0 ? Number(rows[rows.length - 1]?.row.seq) : since
+    for (const entry of rows) delete entry.row.seq // the receiver numbers its own changes
+    return { db_id: handle.meta('db_id') ?? '', rows, next, more: found.length > limit }
   }
-  found.sort((a, b) => Number(a.row.seq) - Number(b.row.seq))
-  const rows = found.slice(0, limit)
-  const next = rows.length > 0 ? Number(rows[rows.length - 1]?.row.seq) : since
-  for (const entry of rows) delete entry.row.seq // the receiver numbers its own changes
-  return { db_id: handle.meta('db_id') ?? '', rows, next, more: found.length > limit }
+
+  // Filtered k-way merge scan: advances cursors cleanly past skipped rows without leaking or stalling.
+  const batchSize = Math.max(limit + 1, 250)
+  const cursors = handle.tables
+    .filter((table) => rowFilter.allowTable(table.name))
+    .map((table) => {
+      const stmt = handle.db.prepare(
+        `SELECT * FROM ${table.name} WHERE seq > ? ORDER BY seq LIMIT ?`,
+      )
+      const buffer = (stmt.all(since, batchSize) as SyncRow[]).map((row) => ({ ...row }))
+      return { table: table.name, stmt, buffer, index: 0, exhausted: buffer.length < batchSize }
+    })
+
+  const accepted: { table: string; row: SyncRow; seq: number }[] = []
+  let lastScannedSeq = since
+
+  for (;;) {
+    let best: (typeof cursors)[number] | null = null
+    let bestSeq = Number.POSITIVE_INFINITY
+    for (const cursor of cursors) {
+      if (cursor.index >= cursor.buffer.length && !cursor.exhausted) {
+        const last = cursor.buffer[cursor.buffer.length - 1]
+        const from = last ? Number(last.seq) : since
+        cursor.buffer = (cursor.stmt.all(from, batchSize) as SyncRow[]).map((row) => ({ ...row }))
+        cursor.index = 0
+        if (cursor.buffer.length < batchSize) cursor.exhausted = true
+      }
+      if (cursor.index < cursor.buffer.length) {
+        const seq = Number(cursor.buffer[cursor.index]?.seq)
+        if (seq < bestSeq) {
+          bestSeq = seq
+          best = cursor
+        }
+      }
+    }
+    if (!best) break
+    const raw = best.buffer[best.index++] as SyncRow
+    const seq = Number(raw.seq)
+    const filtered = rowFilter.filterRow(best.table, raw, { handle, direction: 'serve' })
+    if (filtered) {
+      accepted.push({ table: best.table, row: filtered, seq })
+      if (accepted.length > limit) break
+    }
+    lastScannedSeq = seq
+  }
+
+  const more = accepted.length > limit
+  const picked = accepted.slice(0, limit)
+  const next = more
+    ? (picked[picked.length - 1]?.seq ?? since)
+    : Math.max(lastScannedSeq, picked[picked.length - 1]?.seq ?? since)
+  const rows = picked.map(({ table, row }) => {
+    const copy = { ...row }
+    delete copy.seq
+    return { table, row: copy }
+  })
+  return { db_id: handle.meta('db_id') ?? '', rows, next, more }
 }
 
 /** A peer is told apart from a stranger only by the name it gives; the link is the authentication. */
@@ -261,7 +466,13 @@ export function serveHello(
  */
 export function serveChanges(
   handle: SyncHandle,
-  request: { since: number; limit: number; peer: string; allowedSets?: readonly SyncDatabase[] },
+  request: {
+    since: number
+    limit: number
+    peer: string
+    allowedSets?: readonly SyncDatabase[]
+    rowFilter?: SyncRowFilter
+  },
 ): ChangePage {
   if (request.allowedSets && !request.allowedSets.includes(handle.set as SyncDatabase)) {
     throw new SyncForbiddenError(
@@ -279,7 +490,7 @@ export function serveChanges(
     resetDbId(handle)
     return { db_id: handle.meta('db_id') ?? '', rows: [], next: 0, more: false }
   }
-  const page = changesSince(handle, since, limit)
+  const page = changesSince(handle, since, limit, request.rowFilter)
   if (request.peer) {
     const key = `served:${request.peer}`
     if (handle.meta(key) !== String(since)) handle.setMeta(key, String(since))
@@ -303,6 +514,8 @@ export interface ApplyOptions {
   maxAheadMs?: number
   /** Saved with the page, in the same transaction, so a half page never moves the cursor. */
   cursor?: { host: string; db_id: string; next: number }
+  /** Optional peer-scoped inbound row filter (drops disallowed tables/projects & strips private columns). */
+  rowFilter?: SyncRowFilter
 }
 
 export interface ApplyResult {
@@ -378,9 +591,57 @@ export function applyPage(
   handle.transaction(() => {
     const touched: { table: string; row: SyncRow }[] = []
     let highest = 0
+    const rowFilter = options.rowFilter
+    const batchPanes = rowFilter ? new Map<string, string | null>() : undefined
+    const batchLinkPanes = rowFilter ? new Map<string, string>() : undefined
+    if (rowFilter && batchPanes && batchLinkPanes) {
+      for (const { table, row } of entries) {
+        if (table.name === 'panes' && typeof row.id === 'string') {
+          const acceptedPane = rowFilter.filterRow('panes', row, { handle, direction: 'apply' })
+          if (acceptedPane) {
+            batchPanes.set(
+              row.id,
+              typeof acceptedPane.project_id === 'string' ? acceptedPane.project_id : null,
+            )
+          }
+        }
+      }
+      for (const { table, row } of entries) {
+        if (
+          table.name === 'session_links' &&
+          typeof row.session_id === 'string' &&
+          typeof row.pane_id === 'string'
+        ) {
+          const acceptedLink = rowFilter.filterRow('session_links', row, {
+            handle,
+            direction: 'apply',
+            batchPanes,
+          })
+          if (acceptedLink) batchLinkPanes.set(row.session_id, row.pane_id)
+        }
+      }
+    }
     for (const { table, row } of entries) {
-      if (!isMax(table)) highest = Math.max(highest, Number(row[clockOf(table)]))
-      const outcome = applyRow(handle, table, row, touched)
+      let effectiveRow: SyncRow = row
+      if (rowFilter) {
+        if (!rowFilter.allowTable(table.name)) {
+          result.skipped += 1
+          continue
+        }
+        const filtered = rowFilter.filterRow(table.name, row, {
+          handle,
+          direction: 'apply',
+          batchPanes,
+          batchLinkPanes,
+        })
+        if (!filtered) {
+          result.skipped += 1
+          continue
+        }
+        effectiveRow = filtered
+      }
+      if (!isMax(table)) highest = Math.max(highest, Number(effectiveRow[clockOf(table)]))
+      const outcome = applyRow(handle, table, effectiveRow, touched)
       if (outcome === 'skipped') result.skipped += 1
       else result.applied += 1
       if (outcome === 'conflict') result.conflicts += 1
@@ -400,6 +661,16 @@ export function applyPage(
 }
 
 type Outcome = 'applied' | 'skipped' | 'conflict'
+
+function isInvoicedRow(row: SyncRow | null | undefined): boolean {
+  if (!row) return false
+  return (
+    Number(row.deleted ?? 0) === 0 &&
+    row.status === 'invoiced' &&
+    typeof row.invoice_id === 'string' &&
+    row.invoice_id.trim().length > 0
+  )
+}
 
 function applyRow(
   handle: SyncHandle,
@@ -428,6 +699,29 @@ function applyRow(
   const clock = clockOf(table)
   if (Number(remote[clock]) === Number(local[clock]) && remote.origin === local.origin)
     return 'skipped' // identical
+  if (table.immutable) {
+    if (Number(local.deleted ?? 0) === 0) return 'skipped'
+    if (Number(remote.deleted ?? 0) === 0) {
+      write(handle, table, remote, touched, local)
+      return 'applied'
+    }
+  }
+  if (table.invoiceLock) {
+    const localLocked = isInvoicedRow(local)
+    const remoteLocked = isInvoicedRow(remote)
+    // Monotonic invoice lock: once invoiced, local row can never be downgraded, cleared,
+    // mutated, tombstoned, or reassigned to a conflicting invoice.
+    if (localLocked) return 'skipped'
+    // An immutable invoice claim always supersedes mutable draft/approved edits or deletions,
+    // even when a concurrent offline edit carries a higher clock.
+    if (remoteLocked) {
+      let conflict = false
+      if (local.origin === handle.hostName && remote.origin !== handle.hostName)
+        conflict = keepLoser(handle, table, local, remote)
+      write(handle, table, remote, touched, local)
+      return conflict ? 'conflict' : 'applied'
+    }
+  }
   if (descends(remote, local, clock)) {
     write(handle, table, remote, touched, local) // built on what we have
     return 'applied'
@@ -582,6 +876,8 @@ export interface PullOptions {
   maxAheadMs?: number
   /** When set, refuse to pull any handle whose `set` is outside this allowlist. */
   allowedSets?: readonly SyncDatabase[]
+  /** Optional inbound row filter enforced on every page pulled from this peer. */
+  rowFilter?: SyncRowFilter
 }
 
 /**
@@ -656,6 +952,7 @@ export async function pullSet(
       const applied = applyPage(handle, page.rows, {
         maxAheadMs: options.maxAheadMs,
         cursor: { host: hello.host, db_id: dbId, next: page.next },
+        ...(options.rowFilter ? { rowFilter: options.rowFilter } : {}),
       })
       if (applied.status === 'clock_ahead') {
         remember({ status: 'clock_ahead' })

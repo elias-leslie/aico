@@ -28,7 +28,10 @@ import type { FleetSettings } from './settings'
 
 const mocks = vi.hoisted(() => ({ exec: vi.fn(), pins: vi.fn() }))
 vi.mock('./logins-wire', () => ({ requestLoginWire: mocks.exec }))
-vi.mock('./trust', () => ({ readPins: mocks.pins }))
+vi.mock('./trust', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./trust')>()),
+  readPins: mocks.pins,
+}))
 let home: string, env: NodeJS.ProcessEnv, store: LoginStore
 const owner: LoginCaller = { owner: true, role: 'owner', machine: loginMachine() }
 const hunter: LoginCaller = { role: 'hunting', machine: loginMachine(), session: 'hunt-one' }

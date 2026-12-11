@@ -7,7 +7,10 @@ import { pushToolLogins, secretsDir, toolLoginsFile, writePrivate } from './secr
 import type { FleetSettings } from './settings'
 
 const mocks = vi.hoisted(() => ({ pins: vi.fn(), exec: vi.fn() }))
-vi.mock('./trust', () => ({ readPins: mocks.pins }))
+vi.mock('./trust', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./trust')>()),
+  readPins: mocks.pins,
+}))
 vi.mock('./logins-wire', () => ({ requestLoginWire: mocks.exec }))
 const dirs: string[] = []
 afterEach(() => {

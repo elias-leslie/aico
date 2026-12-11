@@ -3,18 +3,24 @@
 // is driven by calling `run()`, with fake clocks for the hosts.
 
 import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { request, type Server } from 'node:http'
+import { createServer as createHttpServer, request, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { FLEET_PEER_HEADER } from '@aico/fleet/trust'
 import { blobPath, hasBlob, putOriginal, putVariant, readBlob, sha256 } from '@aico/notes/blobs'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { copyMissingBlobs, removeUnreferenced } from './blobs'
-import { pullSet, resolvePeerDatabases, type SyncDatabase } from './engine'
+import {
+  createCollaboratorWebFilter,
+  pullSet,
+  resolvePeerDatabases,
+  type SyncDatabase,
+} from './engine'
 import { type Host, openHost } from './harness'
 import { type LoopSyncPeer, SyncLoop } from './loop'
 import { type Peer, unixPeer } from './peer'
 import { createSyncServer, listenUnix } from './server'
-import { allowedDatabasesForPeer, buildSyncPeerPolicies } from './start'
+import { allowedDatabasesForPeer, buildSyncPeerPolicies, resolvePeerRowFilter } from './start'
 
 const DAY = 86_400_000
 let root: string
@@ -95,9 +101,9 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true })
 })
 
-const get = (socketPath: string, path: string, method = 'GET') =>
+const get = (socketPath: string, path: string, method = 'GET', headers?: Record<string, string>) =>
   new Promise<{ status: number; body: string }>((resolve, reject) => {
-    const req = request({ socketPath, path, method }, (res) => {
+    const req = request({ socketPath, path, method, headers }, (res) => {
       let body = ''
       res.on('data', (chunk) => {
         body += chunk
@@ -107,6 +113,29 @@ const get = (socketPath: string, path: string, method = 'GET') =>
     req.on('error', reject)
     req.end()
   })
+
+/** Local Unix socket proxy simulating Fleet's authenticated `x-aico-fleet-peer` binding. */
+async function fleetAuthProxy(targetSocket: string, authPeer: string, proxySocket: string) {
+  const srv = createHttpServer((req, res) => {
+    const headers: Record<string, string | string[] | undefined> = { ...req.headers }
+    delete headers[FLEET_PEER_HEADER]
+    headers[FLEET_PEER_HEADER] = authPeer
+    const upstream = request(
+      { socketPath: targetSocket, method: req.method, path: req.url, headers, agent: false },
+      (upRes) => {
+        res.writeHead(upRes.statusCode ?? 502, upRes.headers)
+        upRes.pipe(res)
+      },
+    )
+    upstream.on('error', () => {
+      res.statusCode = 502
+      res.end()
+    })
+    req.pipe(upstream)
+  })
+  await listenUnix(srv, proxySocket)
+  return srv
+}
 
 describe('the sync listener', () => {
   it('serves only /sync/* on a 0600 socket in a 0700 directory', async () => {
@@ -486,6 +515,18 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
 
     await listenUnix(personalServer, personalSocket)
     await listenUnix(collabServer, collabSocket)
+    const personalViaCollabProxy = join(root, 'personal-as-collab.sock')
+    const collabViaPersonalProxy = join(root, 'collab-as-personal.sock')
+    const proxyToPersonal = await fleetAuthProxy(
+      personalSocket,
+      'collab-nate-mbp',
+      personalViaCollabProxy,
+    )
+    const proxyToCollab = await fleetAuthProxy(
+      collabSocket,
+      'davion-sidarli',
+      collabViaPersonalProxy,
+    )
     try {
       // Seed personal note + photo blob + web pane on personal hub, and collab note + web pane on collab hub.
       const personalNote = personal.notes.notes.create({ title: 'Private Journal' })
@@ -516,7 +557,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
         web: personal.handles.web,
         blobsDir: personalBlobs,
         peers: (): LoopSyncPeer[] => [
-          { name: 'collab-nate-mbp', socket: collabSocket, databases: ['web'] },
+          { name: 'collab-nate-mbp', socket: collabViaPersonalProxy, databases: ['web'] },
         ],
         connect: (peer) => unixPeer(peer.socket, { idleMs: 2_000 }),
         now: personal.clock.now,
@@ -532,7 +573,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
         web: collab.handles.web,
         blobsDir: collabBlobs,
         peers: (): LoopSyncPeer[] => [
-          { name: 'davion-sidarli', socket: personalSocket, databases: ['web'] },
+          { name: 'davion-sidarli', socket: personalViaCollabProxy, databases: ['web'] },
         ],
         connect: (peer) => unixPeer(peer.socket, { idleMs: 2_000 }),
         now: collab.clock.now,
@@ -560,46 +601,343 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       await personalLoop.run()
       expect(collabNudges).toBe(0)
 
-      // Inbound enforcement: /sync/hello for collab peer advertises ONLY `web`.
+      // #2: Missing authenticated fleet peer header is ALWAYS refused with 403!
+      expect((await get(personalSocket, '/sync/hello?peer=aico')).status).toBe(403)
+      expect(
+        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=aico')).status,
+      ).toBe(403)
+      expect((await get(personalSocket, `/sync/blob/${blobHash}?peer=aico`)).status).toBe(403)
+      expect((await get(personalSocket, '/sync/nudge', 'POST')).status).toBe(403)
+
+      // #2: Collaborator peer spoofing `?peer=aico` while authenticated as `collab-nate-mbp` is refused with 403!
+      const collabHdr = { [FLEET_PEER_HEADER]: 'collab-nate-mbp' }
+      const aicoHdr = { [FLEET_PEER_HEADER]: 'aico' }
+      expect((await get(personalSocket, '/sync/hello?peer=aico', 'GET', collabHdr)).status).toBe(
+        403,
+      )
+      expect(
+        (
+          await get(
+            personalSocket,
+            '/sync/changes?set=notes&since=0&limit=50&peer=aico',
+            'GET',
+            collabHdr,
+          )
+        ).status,
+      ).toBe(403)
+      expect(
+        (await get(personalSocket, `/sync/blob/${blobHash}?peer=aico`, 'GET', collabHdr)).status,
+      ).toBe(403)
+
+      // Inbound enforcement: /sync/hello for collab peer (with or without ?peer) advertises ONLY `web`.
       const helloCollab = JSON.parse(
-        (await get(personalSocket, '/sync/hello?peer=collab-nate-mbp')).body,
+        (await get(personalSocket, '/sync/hello?peer=collab-nate-mbp', 'GET', collabHdr)).body,
       )
       expect(Object.keys(helloCollab.sets)).toEqual(['web'])
+      const helloCollabNoQuery = JSON.parse(
+        (await get(personalSocket, '/sync/hello', 'GET', collabHdr)).body,
+      )
+      expect(Object.keys(helloCollabNoQuery.sets)).toEqual(['web'])
 
       // Inbound enforcement: misconfigured collab peer attempting to pull notes or blobs gets 403!
       expect(
-        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=collab-nate-mbp'))
-          .status,
+        (
+          await get(
+            personalSocket,
+            '/sync/changes?set=notes&since=0&limit=50&peer=collab-nate-mbp',
+            'GET',
+            collabHdr,
+          )
+        ).status,
       ).toBe(403)
       expect(
-        (await get(personalSocket, `/sync/blob/${blobHash}?peer=collab-nate-mbp`)).status,
-      ).toBe(403)
-      // Unknown peer or missing peer on /sync/changes is also refused with 403.
-      expect(
-        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=stranger'))
+        (await get(personalSocket, `/sync/blob/${blobHash}?peer=collab-nate-mbp`, 'GET', collabHdr))
           .status,
       ).toBe(403)
-      expect((await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50')).status).toBe(
-        403,
-      )
+      // Unknown authenticated peer is also refused with 403.
+      expect(
+        (
+          await get(
+            personalSocket,
+            '/sync/changes?set=notes&since=0&limit=50&peer=stranger',
+            'GET',
+            {
+              [FLEET_PEER_HEADER]: 'stranger',
+            },
+          )
+        ).status,
+      ).toBe(403)
 
-      // Personal LAN standby peer (`aico`) is still allowed notes, web, and blobs!
-      const helloAico = JSON.parse((await get(personalSocket, '/sync/hello?peer=aico')).body)
+      // Personal LAN standby peer (`aico`) with authenticated header is still allowed notes, web, and blobs!
+      const helloAico = JSON.parse(
+        (await get(personalSocket, '/sync/hello?peer=aico', 'GET', aicoHdr)).body,
+      )
       expect(Object.keys(helloAico.sets).sort()).toEqual(['notes', 'web'])
       expect(
-        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=aico')).status,
+        (
+          await get(
+            personalSocket,
+            '/sync/changes?set=notes&since=0&limit=50&peer=aico',
+            'GET',
+            aicoHdr,
+          )
+        ).status,
       ).toBe(200)
-      expect((await get(personalSocket, `/sync/blob/${blobHash}?peer=aico`)).status).toBe(200)
+      expect(
+        (await get(personalSocket, `/sync/blob/${blobHash}?peer=aico`, 'GET', aicoHdr)).status,
+      ).toBe(200)
 
       // Outbound engine guard: pullSet refuses disallowed set locally before calling peer.
       const blockedPull = await pullSet(
         collab.handles.notes,
-        unixPeer(personalSocket, { idleMs: 2_000 }),
+        unixPeer(personalViaCollabProxy, { idleMs: 2_000 }),
         { allowedSets: ['web'] },
       )
       expect(blockedPull.status).toBe('error')
       expect(blockedPull.error).toContain('not allowed')
     } finally {
+      proxyToPersonal.close()
+      proxyToPersonal.closeAllConnections()
+      proxyToCollab.close()
+      proxyToCollab.closeAllConnections()
+      personalServer.close()
+      personalServer.closeAllConnections()
+      collabServer.close()
+      collabServer.closeAllConnections()
+      personal.notes.close()
+      personal.web.close()
+      collab.notes.close()
+      collab.web.close()
+    }
+  })
+
+  it('filters web.db replication to granted projects and excludes billing records/columns in both directions for collaborator peers (#3)', async () => {
+    const personal = openHost('davion-sidarli')
+    const collab = openHost('collab-nate-mbp')
+    const personalSocket = join(root, 'p3.sock')
+    const collabSocket = join(root, 'c3.sock')
+    const personalProxySock = join(root, 'p3-proxy.sock')
+    const collabProxySock = join(root, 'c3-proxy.sock')
+
+    // Record invite + users config for resolvePeerRowFilter verification.
+    personal.web.createCollabInvite({
+      id: 'inv-nate',
+      email: 'nate@example.com',
+      name: 'Nate',
+      role: 'collaborator',
+      permissionsJson: JSON.stringify({ projects: ['seeyousunday'] }),
+      deviceSlug: 'nate-mbp',
+      domainMode: 'host',
+      expiresAt: '2027-01-01T00:00:00.000Z',
+    })
+    personal.web.updateCollabInvite('inv-nate', { enrolled_device: 'nate-mbp', status: 'paired' })
+
+    const usersConfig = {
+      users: [
+        { email: 'owner@example.com', name: 'Owner', role: 'owner' as const },
+        {
+          email: 'nate@example.com',
+          name: 'Nate',
+          role: 'collaborator' as const,
+          permissions: {
+            projects: ['seeyousunday'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        },
+      ],
+    }
+
+    const collabFilter = resolvePeerRowFilter({
+      peerName: 'collab-nate-mbp',
+      set: 'web',
+      localHostName: 'davion-sidarli',
+      peerPolicy: { name: 'collab-nate-mbp', wan: true, peerHub: true, role: 'collaborator' },
+      store: personal.web,
+      usersConfig,
+    })
+    expect(collabFilter).toBeDefined()
+    // Full personal LAN standby gets NO row filter (full web.db replication untouched).
+    expect(
+      resolvePeerRowFilter({
+        peerName: 'aico',
+        set: 'web',
+        localHostName: 'davion-sidarli',
+        peerPolicy: { name: 'aico', personal: true, role: 'full' },
+        store: personal.web,
+        usersConfig,
+      }),
+    ).toBeUndefined()
+
+    // Seed personal hub with granted project, unrelated project, private billing settings, time entry, expense, and invoice.
+    const sharedPane = personal.web.createPane({
+      projectId: 'seeyousunday',
+      name: 'SYS Tab',
+      activeMode: 'codex',
+    })
+    personal.web.link('aaaa1111', sharedPane.id, 'codex')
+    const privatePane = personal.web.createPane({
+      projectId: 'private-proj',
+      name: 'Secret Tab',
+      activeMode: 'claude',
+    })
+    personal.web.link('bbbb2222', privatePane.id, 'claude')
+    personal.web.upsertProjectSettings('seeyousunday', {
+      enabled: true,
+      activeMode: 'codex',
+      billingEnabled: true,
+      billingClient: 'Secret Client LLC',
+      billingBaseRateCents: 25000,
+      billingRetainerCents: 500000,
+    })
+    personal.web.upsertProjectSettings('private-proj', {
+      enabled: true,
+      activeMode: 'claude',
+      billingEnabled: true,
+      billingClient: 'Private Client',
+      billingBaseRateCents: 30000,
+    })
+    const ownerTime = personal.web.createTimeEntry({
+      projectId: 'seeyousunday',
+      userEmail: 'owner@example.com',
+      userName: 'Owner',
+      startedAt: '2026-12-01T10:00:00.000Z',
+      endedAt: '2026-12-01T11:00:00.000Z',
+      rawMinutes: 60,
+      billableMinutes: 60,
+      status: 'approved',
+      source: 'manual',
+      note: 'Private owner time',
+    })
+    const ownerExpense = personal.web.createProjectExpense({
+      projectId: 'seeyousunday',
+      userEmail: 'owner@example.com',
+      userName: 'Owner',
+      incurredOn: '2026-12-01',
+      description: 'Private hosting',
+      amountCents: 4500,
+      status: 'approved',
+    })
+    personal.web.createInvoice(
+      {
+        id: 'inv-owner-1',
+        number: 'INV-001',
+        projectId: 'seeyousunday',
+        clientJson: '{"name":"Secret Client LLC"}',
+        rangeStart: '2026-12-01',
+        rangeEnd: '2026-12-31',
+        lineItemsJson: '[]',
+        subtotalCents: 29500,
+        totalMinutes: 60,
+        issuedBy: 'owner@example.com',
+        issuedAt: '2026-12-02T00:00:00.000Z',
+      },
+      [ownerTime.id],
+      [ownerExpense.id],
+    )
+
+    // Seed collaborator hub with an attempted rogue private-proj pane, rogue time entry, and attempted billing override on seeyousunday!
+    const roguePane = collab.web.createPane({
+      projectId: 'private-proj',
+      name: 'Injected Private',
+      activeMode: 'codex',
+    })
+    collab.web.upsertProjectSettings('seeyousunday', {
+      enabled: true,
+      activeMode: 'claude',
+      billingEnabled: false,
+      billingClient: 'Hacked Client',
+      billingBaseRateCents: 100,
+    })
+    collab.web.createTimeEntry({
+      projectId: 'seeyousunday',
+      userEmail: 'nate@example.com',
+      userName: 'Nate',
+      startedAt: '2026-12-03T10:00:00.000Z',
+      endedAt: '2026-12-03T11:00:00.000Z',
+      rawMinutes: 60,
+      billableMinutes: 60,
+      status: 'approved',
+      source: 'manual',
+      note: 'Collaborator time should stay on collab-state JSONL, not SQLite peer sync',
+    })
+
+    const personalServer = createSyncServer({
+      hostName: 'davion-sidarli',
+      handles: [personal.handles.web],
+      blobsDir: join(root, 'p3-blobs'),
+      now: personal.clock.now,
+      nudged: () => {},
+      allowedDatabases: (peer) => (peer === 'collab-nate-mbp' ? ['web'] : []),
+      rowFilter: (peer, set) =>
+        peer === 'collab-nate-mbp' && set === 'web' ? collabFilter : undefined,
+    })
+    const collabServer = createSyncServer({
+      hostName: 'collab-nate-mbp',
+      handles: [collab.handles.web],
+      blobsDir: join(root, 'c3-blobs'),
+      now: collab.clock.now,
+      nudged: () => {},
+      // Deliberately unfiltered server on collaborator side to prove personal hub's inbound rowFilter ALSO defends!
+      allowedDatabases: (peer) => (peer === 'davion-sidarli' ? ['web'] : []),
+    })
+    await listenUnix(personalServer, personalSocket)
+    await listenUnix(collabServer, collabSocket)
+    const pProxy = await fleetAuthProxy(personalSocket, 'collab-nate-mbp', personalProxySock)
+    const cProxy = await fleetAuthProxy(collabSocket, 'davion-sidarli', collabProxySock)
+    try {
+      // 1. Collaborator pulls from personal hub -> gets ONLY seeyousunday pane/link/non-billing settings; ZERO private-proj or billing data!
+      const pullToCollab = await pullSet(
+        collab.handles.web,
+        unixPeer(personalProxySock, { idleMs: 2_000 }),
+        { allowedSets: ['web'] },
+      )
+      expect(pullToCollab.status).toBe('ok')
+      expect(collab.web.listPanes().map((p) => p.id)).toContain(sharedPane.id)
+      expect(collab.web.listPanes().map((p) => p.id)).not.toContain(privatePane.id)
+      expect(collab.web.getLink('aaaa1111')).not.toBeNull()
+      expect(collab.web.getLink('bbbb2222')).toBeNull()
+      expect(collab.web.getProjectSettings('private-proj')).toBeNull()
+      expect(collab.web.getProjectSettings('seeyousunday')?.billing_client).not.toBe(
+        'Secret Client LLC',
+      )
+      expect(collab.web.getProjectSettings('seeyousunday')?.billing_base_rate_cents).not.toBe(25000)
+      expect(
+        collab.web.listTimeEntries({ projectId: 'seeyousunday' }).map((t) => t.id),
+      ).not.toContain(ownerTime.id)
+      expect(collab.web.listProjectExpenses({ projectId: 'seeyousunday' })).toEqual([])
+      expect(collab.web.listInvoices('seeyousunday')).toEqual([])
+
+      // 2. Personal hub pulls from collaborator hub WITH inbound rowFilter -> drops rogue private-proj pane, drops collaborator SQLite time entry, and preserves owner's billing_* columns!
+      collab.clock.advance(60_000)
+      const pullToPersonal = await pullSet(
+        personal.handles.web,
+        unixPeer(collabProxySock, { idleMs: 2_000 }),
+        {
+          allowedSets: ['web'],
+          rowFilter: createCollaboratorWebFilter({
+            allowedProjects: ['seeyousunday'],
+            collaboratorEmail: 'nate@example.com',
+          }),
+        },
+      )
+      expect(pullToPersonal.status).toBe('ok')
+      expect(personal.web.listPanes().map((p) => p.id)).not.toContain(roguePane.id)
+      // Owner's private billing settings on seeyousunday MUST remain untouched despite collaborator's newer project_settings row!
+      const ownerSettings = personal.web.getProjectSettings('seeyousunday')
+      expect(ownerSettings?.billing_client).toBe('Secret Client LLC')
+      expect(ownerSettings?.billing_base_rate_cents).toBe(25000)
+      expect(ownerSettings?.billing_retainer_cents).toBe(500000)
+      // Collaborator's SQLite time_entry was dropped (only owner's entry exists).
+      expect(personal.web.listTimeEntries({ projectId: 'seeyousunday' }).map((t) => t.id)).toEqual([
+        ownerTime.id,
+      ])
+    } finally {
+      pProxy.close()
+      pProxy.closeAllConnections()
+      cProxy.close()
+      cProxy.closeAllConnections()
       personalServer.close()
       personalServer.closeAllConnections()
       collabServer.close()

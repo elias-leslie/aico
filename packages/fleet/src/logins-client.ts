@@ -7,13 +7,12 @@ import {
   LoginError,
   LoginStore,
   type LoginUnavailable,
-  loginMachine,
   loginPolicy,
 } from './logins'
 import { pushLoginGrants } from './logins-delivery'
 import { requestLoginWire } from './logins-wire'
 import { readSettings } from './settings'
-import { readPins } from './trust'
+import { effectivePeerRole, type FleetRole, readPins } from './trust'
 
 type Operation =
   | 'list'
@@ -58,7 +57,9 @@ export function loginPeers(env = process.env) {
   const pins = settings ? readPins(settings.allowlist) : []
   const peers =
     settings?.peers
-      .filter((peer) => pins.some((pin) => pin.name === peer.name && pin.role === 'full'))
+      .filter((peer) =>
+        pins.some((pin) => pin.name === peer.name && effectivePeerRole(pin, settings) === 'full'),
+      )
       .sort((a, b) => {
         const rank = (name: string) => {
           const index = loginPolicy.writePeerPreference.indexOf(name)
@@ -156,8 +157,7 @@ export async function loginRpc(input: string, env = process.env): Promise<string
   try {
     const request = JSON.parse(input) as LoginRequest
     if (
-      !request ||
-      !request.caller ||
+      !request?.caller ||
       typeof request.caller.role !== 'string' ||
       typeof request.caller.machine !== 'string' ||
       !Array.isArray(request.args)
@@ -174,23 +174,32 @@ export async function loginRpc(input: string, env = process.env): Promise<string
     const before = settings ? placements(store) : undefined
     // Read before the write, so a broken allowlist can't turn a saved change into an error.
     const fullPeers = new Set<string>()
+    const collaboratorPeers = new Set<string>()
     try {
       if (settings)
-        for (const pin of readPins(settings.allowlist))
-          if (pin.role === 'full') fullPeers.add(pin.name)
+        for (const pin of readPins(settings.allowlist)) {
+          const effective = effectivePeerRole(pin, settings)
+          if (effective === 'full') fullPeers.add(pin.name)
+          else if (effective === 'collaborator') collaboratorPeers.add(pin.name)
+        }
     } catch {
-      for (const peer of settings ? settings.peers : []) fullPeers.add(peer.name)
+      for (const peer of settings ? settings.peers : []) {
+        if ((peer.peerHub === true || peer.wan === true) && peer.personal !== true)
+          collaboratorPeers.add(peer.name)
+        else fullPeers.add(peer.name)
+      }
     }
     const result = perform(store, request)
     if (settings && before) {
+      const targetPeers = settings.peers.filter((peer) => !collaboratorPeers.has(peer.name))
       // Each snapshot also updates target assignments. Disconnected peers catch up on their next link.
       const deliveries = await Promise.allSettled(
-        settings.peers.map((peer) => pushLoginGrants(settings, peer.name, env)),
+        targetPeers.map((peer) => pushLoginGrants(settings, peer.name, env)),
       )
       const after = placements(store)
       // Only a machine this change goes to is waiting on it: a full peer gets every change, a
       // worker only the logins it holds (before or after) and session targets.
-      const waiting = settings.peers.flatMap((peer, i) =>
+      const waiting = targetPeers.flatMap((peer, i) =>
         deliveries[i]?.status === 'rejected' &&
         (request.operation === 'assign' ||
           changedOn(before, after, fullPeers.has(peer.name) ? null : peer.name))
@@ -345,12 +354,13 @@ export class LoginClient {
 export async function loginPeerRpc(
   input: string,
   peer: string,
-  role: 'full' | 'worker',
+  role: FleetRole,
   env: NodeJS.ProcessEnv,
   settings: import('./settings').FleetSettings,
   localFull?: boolean,
 ): Promise<string> {
   try {
+    if (role === 'collaborator') throw new LoginError('Collaborator peers cannot access hub logins')
     const request = JSON.parse(input) as LoginRequest & {
       snapshot?: import('./logins').LoginSnapshot
     }
@@ -366,12 +376,24 @@ export async function loginPeerRpc(
         throw new LoginError('Login snapshot does not match this peer role')
       request.snapshot.source = peer
       const changed = new LoginStore(env).mergeSnapshot(request.snapshot, settings.machine)
-      if (changed && full)
+      if (changed && full) {
+        let pins: import('./trust').Pin[] = []
+        try {
+          pins = readPins(settings.allowlist)
+        } catch {
+          pins = []
+        }
         await Promise.allSettled(
           settings.peers
-            .filter((other) => other.name !== peer)
+            .filter((other) => {
+              if (other.name === peer) return false
+              const pin = pins.find((entry) => entry.name === other.name)
+              if (pin) return effectivePeerRole(pin, settings) !== 'collaborator'
+              return !((other.peerHub === true || other.wan === true) && other.personal !== true)
+            })
             .map((other) => pushLoginGrants(settings, other.name, env)),
         )
+      }
       return JSON.stringify({ ok: true, value: true })
     }
     if (localFull === false) throw new LoginError('Only a full peer accepts login operations')

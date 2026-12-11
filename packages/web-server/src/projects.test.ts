@@ -1152,4 +1152,203 @@ describe('PATCH /api/projects/:id/roadmap (scoped --only ROADMAP.md commits)', (
     ).rejects.toMatchObject({ status: 422 })
     expect(readFileSync(join(dir, 'ROADMAP.md'), 'utf8')).toBe(beforeDisk)
   })
+
+  it('filters hidden sessions and asks by collaborator session visibility and host permissions in overview and detail (#7)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proj-visibility-'))
+    const registry = new Registry(openTasksDb(':memory:'))
+    registry.register({ id: 'seeyousunday', root: dir, name: 'SeeYouSunday' })
+    registry.register({ id: 'private-proj', root: dir, name: 'Private' })
+
+    const webStore = new WebStore(':memory:', { hostName: 'collab-kasadis-gem' })
+    webStore.setSessionOwner('1111aaaa', 'owner@gmail.com', 'Owner')
+    webStore.setSessionOwner('2222bbbb', 'nate@gmail.com', 'Nate')
+    webStore.setSessionOwner('3333cccc', 'nate@gmail.com', 'Nate')
+    webStore.setSessionOwner('4444dddd', 'owner@gmail.com', 'Owner')
+
+    const { p, status } = places(guests().source)
+    const sessions = [
+      {
+        id: '1111aaaa',
+        projectId: 'seeyousunday',
+        tool: 'claude-code',
+        status: 'running',
+        displayTitle: 'Owner Secret Session',
+        state: 'blocked',
+        host: 'collab-kasadis-gem',
+        asks: [{ id: 'ask000000001', blocking: true, question: 'Approve production key?' }],
+      },
+      {
+        id: '2222bbbb',
+        projectId: 'seeyousunday',
+        tool: 'codex',
+        status: 'running',
+        displayTitle: 'Nate Own Session',
+        state: 'working',
+        host: 'collab-kasadis-gem',
+        asks: [],
+      },
+      {
+        id: '3333cccc',
+        projectId: 'seeyousunday',
+        tool: 'codex',
+        status: 'running',
+        displayTitle: 'Nate On Disallowed Host',
+        state: 'blocked',
+        host: 'davion-sidarli',
+        asks: [{ id: 'ask000000002', blocking: true, question: 'Disallowed host ask' }],
+      },
+      {
+        id: '4444dddd',
+        projectId: 'private-proj',
+        tool: 'claude-code',
+        status: 'running',
+        displayTitle: 'Private Project Session',
+        state: 'working',
+        host: 'collab-kasadis-gem',
+        asks: [],
+      },
+    ]
+    const openAsks: Ask[] = [
+      {
+        id: 'ask000000001',
+        session: '1111aaaa',
+        requester: 'seeyousunday',
+        question: 'Approve production key?',
+        options: ['Yes', 'No'],
+        recommended: 0,
+        body: null,
+        command: null,
+        share: null,
+        wantsFiles: null,
+        files: [],
+        blocking: true,
+        state: 'open',
+        answer: null,
+        note: null,
+        delivery: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+        answeredAt: null,
+        host: 'collab-kasadis-gem',
+      },
+      {
+        id: 'ask000000002',
+        session: '3333cccc',
+        requester: 'seeyousunday',
+        question: 'Disallowed host ask',
+        options: ['Yes', 'No'],
+        recommended: 0,
+        body: null,
+        command: null,
+        share: null,
+        wantsFiles: null,
+        files: [],
+        blocking: true,
+        state: 'open',
+        answer: null,
+        note: null,
+        delivery: null,
+        createdAt: 1001,
+        updatedAt: 1001,
+        answeredAt: null,
+        host: 'davion-sidarli',
+      },
+      {
+        id: 'ask000000003',
+        session: null,
+        requester: 'seeyousunday',
+        question: 'Owner-only sessionless ask',
+        options: ['Yes', 'No'],
+        recommended: 0,
+        body: null,
+        command: null,
+        share: null,
+        wantsFiles: null,
+        files: [],
+        blocking: true,
+        state: 'open',
+        answer: null,
+        note: null,
+        delivery: null,
+        createdAt: 1002,
+        updatedAt: 1002,
+        answeredAt: null,
+      },
+    ]
+
+    const service = new ProjectsService({
+      registry,
+      status,
+      tether: { listSessions: async () => sessions as never },
+      asks: { list: async () => openAsks },
+      places: p,
+      store: webStore,
+      hostName: 'collab-kasadis-gem',
+      activityMs: 1000,
+    })
+
+    const hiddenCollab: RequestUser = {
+      email: 'nate@gmail.com',
+      name: 'Nate',
+      role: 'collaborator',
+      mode: 'cloudflare-access',
+      multiUser: true,
+      permissions: {
+        projects: ['seeyousunday'],
+        hosts: ['collab-kasadis-gem'],
+        interactiveTerminals: false,
+        managePreviews: false,
+        linkPeerHub: false,
+        yourSessions: 'hidden',
+        yourSessionsByProject: {},
+      },
+    }
+
+    // Collaborator with yourSessions='hidden' sees ONLY their own session on allowed host; owner session, disallowed-host session, and ALL hidden/sessionless asks are omitted!
+    const collabOverview = await service.overview(hiddenCollab)
+    expect(collabOverview.map((r) => r.id)).toEqual(['seeyousunday'])
+    expect(collabOverview[0]?.agents).toBe(1)
+    expect(collabOverview[0]?.waiting).toBeNull()
+
+    const collabDetail = await service.detail('seeyousunday', hiddenCollab)
+    expect(collabDetail.agents).toEqual([
+      { sessionId: '2222bbbb', title: 'Nate Own Session', blocked: false },
+    ])
+    expect(collabDetail.waiting).toBeNull()
+
+    // Collaborator with yourSessions='watch' on seeyousunday + allowed host sees both sessions on allowed host & owner's visible ask (still NOT disallowed-host session!).
+    const watchCollab: RequestUser = {
+      ...hiddenCollab,
+      permissions: { ...hiddenCollab.permissions, yourSessions: 'watch' },
+    }
+    const watchDetail = await service.detail('seeyousunday', watchCollab)
+    expect(watchDetail.agents.map((a) => a.sessionId).sort()).toEqual(['1111aaaa', '2222bbbb'])
+    expect(watchDetail.waiting).toEqual({
+      askId: 'ask000000001',
+      title: 'Approve production key?',
+    })
+
+    // Owner keeps full unfiltered view of all projects, sessions, and asks.
+    const ownerUser: RequestUser = {
+      email: 'owner@gmail.com',
+      name: 'Owner',
+      role: 'owner',
+      mode: 'local',
+      multiUser: true,
+      permissions: {
+        projects: 'all',
+        hosts: 'all',
+        interactiveTerminals: true,
+        managePreviews: true,
+        linkPeerHub: true,
+        yourSessions: 'join',
+      },
+    }
+    const ownerOverview = await service.overview(ownerUser)
+    expect(ownerOverview.map((r) => r.id).sort()).toEqual(['private-proj', 'seeyousunday'])
+    expect(ownerOverview.find((r) => r.id === 'seeyousunday')?.agents).toBe(3)
+    expect(ownerOverview.find((r) => r.id === 'seeyousunday')?.waiting?.askId).toBe('ask000000001')
+
+    webStore.close()
+  })
 })

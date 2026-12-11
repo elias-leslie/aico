@@ -81,7 +81,7 @@ type OnboardingVmMode = 'fresh_vm' | 'existing_vm' | 'direct'
 
 export interface HubFleetIdentity {
   name: string
-  role: 'full' | 'worker'
+  role: 'full' | 'worker' | 'collaborator'
   publicKey: string
   code?: string
 }
@@ -438,6 +438,7 @@ function pinFleetPeer(
   allowlistPath: string,
   name: string,
   publicKey: string,
+  role: 'collaborator' | 'full' | 'worker' = 'collaborator',
 ): { pinned: boolean; note: string } {
   try {
     const doc = readJsonOr<{
@@ -446,16 +447,79 @@ function pinFleetPeer(
     }>(allowlistPath, { pins: [] })
     const pins = Array.isArray(doc.pins) ? [...doc.pins] : []
     const idx = pins.findIndex((p) => p.name === name)
-    const entry = { name, publicKey, role: 'full' }
+    const entry = { name, publicKey, role }
     if (idx >= 0) pins[idx] = entry
     else pins.push(entry)
     writeJsonAtomic(allowlistPath, { ...doc, pins }, 0o644)
-    return { pinned: true, note: `Pinned ${name} in ${allowlistPath}` }
+    return { pinned: true, note: `Pinned ${name} (${role}) in ${allowlistPath}` }
   } catch (error) {
     return {
       pinned: false,
       note: `Could not write ${allowlistPath} directly (${(error as Error).message}); run tether fleet allow manually`,
     }
+  }
+}
+
+/**
+ * Migrate any existing collaborator-associated pins that were saved with role `'full'`
+ * down to `'collaborator'` so paired collaborator hubs never retain full fleet authority.
+ */
+export function reconcileCollaboratorPins(
+  allowlistPath: string,
+  fleetConfigPath: string,
+  store: Pick<WebStore, 'listCollabInvites'>,
+  localHostName: string,
+): { downgraded: string[] } {
+  try {
+    if (!existsSync(allowlistPath)) return { downgraded: [] }
+    const doc = readJsonOr<{
+      pins?: { name: string; publicKey: string; role: string }[]
+      usedAskIds?: string[]
+    }>(allowlistPath, {})
+    if (!Array.isArray(doc.pins) || doc.pins.length === 0) return { downgraded: [] }
+
+    const localLower = localHostName.trim().toLowerCase()
+    const collabPeers = new Set<string>()
+    for (const inv of store.listCollabInvites()) {
+      if (inv.enrolled_device) {
+        const peer = `collab-${normalizeSlug(inv.enrolled_device, 28)}`
+        if (peer !== localLower) collabPeers.add(peer)
+      }
+      if (inv.device_slug) {
+        const peer = `collab-${normalizeSlug(inv.device_slug, 28)}`
+        if (peer !== localLower) collabPeers.add(peer)
+      }
+    }
+    const fleetDoc = readJsonOr<{ peers?: unknown[] }>(fleetConfigPath, {})
+    if (Array.isArray(fleetDoc.peers)) {
+      for (const rawPeer of fleetDoc.peers) {
+        if (!rawPeer || typeof rawPeer !== 'object' || Array.isArray(rawPeer)) continue
+        const peer = rawPeer as Record<string, unknown>
+        const name = typeof peer.name === 'string' ? peer.name.trim().toLowerCase() : ''
+        if (!name || name === localLower || peer.personal === true) continue
+        if (peer.peerHub === true || peer.wan === true) collabPeers.add(name)
+      }
+    }
+    if (collabPeers.size === 0) return { downgraded: [] }
+
+    const downgraded: string[] = []
+    const nextPins = doc.pins.map((pin) => {
+      if (
+        pin &&
+        typeof pin.name === 'string' &&
+        collabPeers.has(pin.name.trim().toLowerCase()) &&
+        pin.role !== 'collaborator'
+      ) {
+        downgraded.push(pin.name)
+        return { ...pin, role: 'collaborator' }
+      }
+      return pin
+    })
+    if (downgraded.length === 0) return { downgraded: [] }
+    writeJsonAtomic(allowlistPath, { ...doc, pins: nextPins }, 0o644)
+    return { downgraded }
+  } catch {
+    return { downgraded: [] }
   }
 }
 
@@ -621,6 +685,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
   const fleetConfigPath = options.fleetConfigPath || join(home, '.config', 'aico', 'fleet.json')
   const defaultDomain = cloudflare.domain || baseDomainFromHost(publicHost) || 'summitflow.dev'
   const hubSlug = normalizeSlug(hostName.replace(/^collab-/i, ''), 28)
+  reconcileCollaboratorPins(allowlistPath, fleetConfigPath, store, hostName)
 
   const livePermissionsFor = (row: CollabInviteRow): UserPermissions => {
     const liveUser = users.list().find((u) => u.email.toLowerCase() === row.email.toLowerCase())
@@ -739,6 +804,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     'GET',
     '/api/collab',
     async () => {
+      reconcileCollaboratorPins(allowlistPath, fleetConfigPath, store, hostName)
       const hubIdentity = options.readHubIdentity ? await options.readHubIdentity() : null
       const nowMs = now()
       return {
@@ -1112,10 +1178,11 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(409, 'Collaborator has not enrolled a peer hub key yet')
       }
       const peerName = `collab-${normalizeSlug(row.enrolled_device, 28)}`
-      const pin = pinFleetPeer(allowlistPath, peerName, row.enrolled_public_key)
+      const pin = pinFleetPeer(allowlistPath, peerName, row.enrolled_public_key, 'collaborator')
       if (!pin.pinned) {
         throw new HttpError(500, pin.note)
       }
+      reconcileCollaboratorPins(allowlistPath, fleetConfigPath, store, hostName)
       const targetFleetHost =
         row.domain_mode === 'custom' && row.custom_domain
           ? `fleet-${normalizeSlug(row.enrolled_device, 28)}.${row.custom_domain}`

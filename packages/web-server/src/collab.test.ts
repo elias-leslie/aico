@@ -7,7 +7,7 @@ import { WebSocket } from 'ws'
 import { buildApi } from './api'
 import { Asks } from './asks'
 import { registerChangeRoutes } from './changes'
-import { registerCollabRoutes, upsertFleetWanPeer } from './collab'
+import { reconcileCollaboratorPins, registerCollabRoutes, upsertFleetWanPeer } from './collab'
 import { type CollabCloudflareClient, createCollabCloudflareClient } from './collab-cloudflare'
 import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
@@ -334,7 +334,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(pinsDoc.pins).toContainEqual({
       name: 'collab-nate-mbp',
       publicKey: NATE_PUBKEY,
-      role: 'full',
+      role: 'collaborator',
     })
     const fleetDoc = JSON.parse(readFileSync(fleetConfigPath, 'utf8')) as {
       peers: {
@@ -1376,6 +1376,67 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       localStore.close()
       localReg.db.close()
       rmSync(syncDir, { recursive: true, force: true })
+    }
+  })
+
+  it('migrates legacy collaborator pins saved as full down to collaborator without touching personal full peers (#1)', () => {
+    const migDir = mkdtempSync(join(tmpdir(), 'aico-pin-migrate-'))
+    const migStore = new WebStore(join(migDir, 'web.db'), { hostName: 'davion-sidarli' })
+    try {
+      const pinsPath = join(migDir, 'fleet-peers.json')
+      const fleetPath = join(migDir, 'fleet.json')
+      migStore.createCollabInvite({
+        id: 'inv-legacy',
+        email: 'nate@example.com',
+        name: 'Nate',
+        role: 'collaborator',
+        permissionsJson: JSON.stringify({ projects: ['seeyousunday'] }),
+        deviceSlug: 'nate-mbp',
+        domainMode: 'host',
+        expiresAt: '2027-01-01T00:00:00.000Z',
+      })
+      migStore.updateCollabInvite('inv-legacy', { enrolled_device: 'nate-mbp', status: 'paired' })
+      writeFileSync(
+        pinsPath,
+        JSON.stringify({
+          pins: [
+            { name: 'davion-sidarli', publicKey: TEST_PUBKEY, role: 'full' },
+            { name: 'aico', publicKey: TEST_PUBKEY, role: 'full' },
+            { name: 'collab-nate-mbp', publicKey: NATE_PUBKEY, role: 'full' },
+            { name: 'partner-wan-box', publicKey: NATE_PUBKEY, role: 'full' },
+          ],
+          usedAskIds: ['ask-1'],
+        }),
+      )
+      writeFileSync(
+        fleetPath,
+        JSON.stringify({
+          peers: [
+            { name: 'aico', endpoint: { address: '192.168.86.59', port: 7449 }, personal: true },
+            {
+              name: 'partner-wan-box',
+              endpoint: { address: '127.0.0.1', port: 17450 },
+              wan: true,
+              peerHub: true,
+            },
+          ],
+        }),
+      )
+
+      const res = reconcileCollaboratorPins(pinsPath, fleetPath, migStore, 'davion-sidarli')
+      expect(res.downgraded.sort()).toEqual(['collab-nate-mbp', 'partner-wan-box'])
+      const after = JSON.parse(readFileSync(pinsPath, 'utf8')) as {
+        pins: { name: string; role: string }[]
+        usedAskIds: string[]
+      }
+      expect(after.usedAskIds).toEqual(['ask-1'])
+      expect(after.pins.find((p) => p.name === 'davion-sidarli')?.role).toBe('full')
+      expect(after.pins.find((p) => p.name === 'aico')?.role).toBe('full')
+      expect(after.pins.find((p) => p.name === 'collab-nate-mbp')?.role).toBe('collaborator')
+      expect(after.pins.find((p) => p.name === 'partner-wan-box')?.role).toBe('collaborator')
+    } finally {
+      migStore.close()
+      rmSync(migDir, { recursive: true, force: true })
     }
   })
 })

@@ -13,6 +13,7 @@ import {
   purgeTombstones,
   type SyncDatabase,
   type SyncHandle,
+  type SyncRowFilter,
 } from './engine'
 import type { Peer } from './peer'
 
@@ -22,6 +23,8 @@ const LAST_MAINTENANCE = 'maintenance_at'
 export interface LoopSyncPeer extends SyncPeer {
   /** Databases allowed to sync with this peer (e.g. `['web']` for collab/WAN peers). */
   databases?: readonly SyncDatabase[]
+  /** Optional inbound row filter enforced on pages pulled from this peer. */
+  rowFilter?: (set: SyncDatabase) => SyncRowFilter | undefined
 }
 
 export interface LoopDeps {
@@ -206,9 +209,11 @@ export class SyncLoop {
     const { notes, maxAheadMs } = this.deps
     const results = []
     for (const handle of allowed) {
+      const rowFilter = peer.rowFilter?.(handle.set as SyncDatabase)
       const result = await pullSet(handle, link, {
         maxAheadMs,
         ...(peer.databases ? { allowedSets: peer.databases } : {}),
+        ...(rowFilter ? { rowFilter } : {}),
       })
       results.push(result)
       // Each applied row took one change number: not a local write.

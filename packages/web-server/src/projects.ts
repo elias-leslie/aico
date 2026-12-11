@@ -53,7 +53,13 @@ import { translate } from './pane-files'
 import { type Places, type PlaceView, POWER_ACTIONS, type PowerAction, runStateOf } from './places'
 import { SHELL_MODE } from './sessions'
 import { HttpError } from './tether'
-import { canAccessProject, type RequestUser, type UserDirectory } from './users'
+import {
+  canAccessHost,
+  canAccessProject,
+  canViewSession,
+  type RequestUser,
+  type UserDirectory,
+} from './users'
 
 const exec = promisify(execFile)
 const gitEnv: NodeJS.ProcessEnv = {
@@ -935,7 +941,8 @@ export interface ProjectsDeps {
   tether: Pick<TetherClient, 'listSessions'> & Partial<Pick<TetherClient, 'projects'>>
   asks: { list(): Promise<Ask[]> }
   places: Places
-  store?: Pick<WebStore, 'allProjectSettings' | 'getProjectSettings' | 'upsertProjectSettings'>
+  store?: Pick<WebStore, 'allProjectSettings' | 'getProjectSettings' | 'upsertProjectSettings'> &
+    Partial<Pick<WebStore, 'sessionOwners'>>
   users?: () => Pick<UserDirectory, 'enabled' | 'list'>
   hostName?: string
   git?: Git
@@ -971,7 +978,21 @@ export class ProjectsService {
     return value
   }
 
-  private async agents(): Promise<Map<string, AgentRow[]>> {
+  private canSeeSession(
+    user: RequestUser | undefined,
+    session: { id: string; projectId?: string | null; host?: string | null },
+    owners: Map<string, { email: string; name: string }> | undefined,
+  ): boolean {
+    if (!user?.multiUser || user.role === 'owner') return true
+    const ownerEmail = owners?.get(session.id)?.email ?? null
+    return (
+      canAccessProject(user, session.projectId ?? null) &&
+      canAccessHost(user, session.host ?? null, this.deps.hostName) &&
+      canViewSession(user, session.projectId ?? null, ownerEmail)
+    )
+  }
+
+  private async agents(user?: RequestUser): Promise<Map<string, AgentRow[]>> {
     const byProject = new Map<string, AgentRow[]>()
     let sessions: Awaited<ReturnType<TetherClient['listSessions']>> = []
     try {
@@ -979,8 +1000,11 @@ export class ProjectsService {
     } catch {
       return byProject
     }
+    const owners =
+      user?.multiUser && user.role !== 'owner' ? this.deps.store?.sessionOwners?.() : undefined
     for (const s of sessions) {
       if (!s.projectId || s.tool === SHELL_MODE || s.status !== 'running' || s.peer) continue
+      if (!this.canSeeSession(user, s, owners)) continue
       const rows = byProject.get(s.projectId) ?? []
       rows.push({
         sessionId: s.id,
@@ -992,29 +1016,42 @@ export class ProjectsService {
     return byProject
   }
 
-  /** Open asks per project: through the asking session's project, else the requester's name. */
+  /** Open asks per project: through the asking session's project, else the requester's name (filtered by user permissions). */
   private async waiting(
     projects: readonly string[],
+    user?: RequestUser,
   ): Promise<Map<string, { askId: string; title: string }>> {
     const waiting = new Map<string, { askId: string; title: string }>()
     let asks: Ask[] = []
-    let sessionProject = new Map<string, string>()
+    let sessions: Awaited<ReturnType<TetherClient['listSessions']>> = []
     try {
       asks = (await this.deps.asks.list()).filter((ask) => ask.state === 'open')
-      if (asks.length)
-        sessionProject = new Map(
-          (await this.deps.tether.listSessions())
-            .filter((s) => s.projectId)
-            .map((s) => [s.id, s.projectId as string]),
-        )
+      if (asks.length) sessions = await this.deps.tether.listSessions()
     } catch {
       // Without asks or sessions nothing is waiting that we can tie to a project.
     }
+    const isCollaborator = Boolean(user?.multiUser && user.role !== 'owner')
+    const owners = isCollaborator ? this.deps.store?.sessionOwners?.() : undefined
+    const sessionById = new Map(sessions.map((s) => [s.id, s]))
     const known = new Set(projects)
     // The blocking ones first, then oldest first: the one the owner should look at.
     asks.sort((a, b) => Number(b.blocking) - Number(a.blocking) || a.createdAt - b.createdAt)
     for (const ask of asks) {
-      const id = (ask.session && sessionProject.get(ask.session)) || ask.requester
+      if (isCollaborator) {
+        // Collaborators only see asks tied to a live session they are explicitly permitted to see.
+        if (!ask.session) continue
+        const session = sessionById.get(ask.session)
+        if (!session?.projectId) continue
+        if (!canAccessHost(user, ask.host ?? session.host ?? null, this.deps.hostName)) continue
+        if (!this.canSeeSession(user, session, owners)) continue
+        const id = session.projectId
+        if (known.has(id) && !waiting.has(id)) {
+          waiting.set(id, { askId: ask.id, title: ask.question })
+        }
+        continue
+      }
+      const sessionProject = ask.session ? sessionById.get(ask.session)?.projectId : undefined
+      const id = sessionProject || ask.requester
       if (id && known.has(id) && !waiting.has(id))
         waiting.set(id, { askId: ask.id, title: ask.question })
     }
@@ -1075,13 +1112,18 @@ export class ProjectsService {
     return { multiUser: dir.enabled, members }
   }
 
-  async overview(): Promise<OverviewRow[]> {
-    const projects = this.deps.registry.list({ all: true })
+  async overview(user?: RequestUser): Promise<OverviewRow[]> {
+    const projects = this.deps.registry
+      .list({ all: true })
+      .filter((project) => canAccessProject(user, project.id))
     const rows = this.deps.status.read().rows
     const settingsByProject = this.deps.store?.allProjectSettings()
     const [agents, waiting] = await Promise.all([
-      this.agents(),
-      this.waiting(projects.map((p) => p.id)),
+      this.agents(user),
+      this.waiting(
+        projects.map((p) => p.id),
+        user,
+      ),
     ])
     const result = await Promise.all(
       projects.map(async (project): Promise<OverviewRow> => {
@@ -1129,8 +1171,8 @@ export class ProjectsService {
     const activeRecurring = billing.recurringExpenses.filter((e) => e.active)
     const recurringExpensesCents = activeRecurring.reduce((sum, e) => sum + e.amountCents, 0)
     const [agents, waiting, lastActivity, roadmapEdited] = await Promise.all([
-      this.agents(),
-      this.waiting([id]),
+      this.agents(user),
+      this.waiting([id], user),
       this.lastActivity(project.root_path),
       roadmapEditedAt(this.git, project.root_path, roadmap),
     ])
@@ -1525,12 +1567,9 @@ const DEFAULT_TIMELINE = 40
 const MAX_TIMELINE = 100
 
 export function registerProjectRoutes(router: Router, service: ProjectsService): void {
-  router.on(
-    'GET',
-    '/api/projects/overview',
-    async (ctx) => (await service.overview()).filter((row) => canAccessProject(ctx.user, row.id)),
-    { collaborator: true },
-  )
+  router.on('GET', '/api/projects/overview', async (ctx) => service.overview(ctx.user), {
+    collaborator: true,
+  })
   router.on(
     'GET',
     '/api/projects/:id',

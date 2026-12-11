@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { type LoginCaller, LoginStore } from './logins'
+import { type LoginCaller, LoginStore, loginMachine } from './logins'
+import { loginCaller, runLogins } from './logins-cli'
 
 describe('Logins project, ownerEmail, and localOnly scoping', () => {
   let dir: string
@@ -199,5 +200,278 @@ describe('Logins project, ownerEmail, and localOnly scoping', () => {
     )
     expect(store.audit(owner).at(-1)?.detail).toContain('projects none')
     expect(store.audit(owner).at(-1)?.detail).not.toContain('projects all')
+  })
+
+  it('preserves projects, ownerEmail, and localOnly scope fields across credential rotation (#5)', () => {
+    store.set(
+      'claude-sub',
+      'sk-initial',
+      { kind: 'tool login', machines: ['kasadis-gem', 'peer-full'], roles: ['*'] },
+      owner,
+    )
+    store.setScope('claude-sub', owner, {
+      projects: ['seeyousunday'],
+      ownerEmail: 'owner@gmail.com',
+      localOnly: true,
+    })
+
+    // Rotate the secret value without passing scope fields (and even if someone attempts to clear them in metadata).
+    const rotated = store.set(
+      'claude-sub',
+      'sk-rotated-v2',
+      { localOnly: false, projects: ['other-proj'], ownerEmail: 'attacker@example.com' },
+      owner,
+      true,
+    )
+    expect(rotated.projects).toEqual(['seeyousunday'])
+    expect(rotated.ownerEmail).toBe('owner@gmail.com')
+    expect(rotated.localOnly).toBe(true)
+
+    // Still excluded from full replication snapshots after rotation!
+    expect(store.snapshot('peer-full', true).entries).toEqual([])
+    expect(store.value('claude-sub', owner, 'use').toString()).toBe('sk-rotated-v2')
+  })
+
+  it('revokes remote copies on full peers and workers when a login transitions to localOnly or narrows scope (#6)', () => {
+    const fullPeerDir = mkdtempSync(join(tmpdir(), 'aico-logins-full-'))
+    const workerDir = mkdtempSync(join(tmpdir(), 'aico-logins-worker-'))
+    const collabDir = mkdtempSync(join(tmpdir(), 'aico-logins-collab-'))
+    try {
+      let tick = Date.parse('2026-12-09T15:00:00.000Z')
+      const now = () => {
+        tick += 1000
+        return new Date(tick).toISOString()
+      }
+      const hub = new LoginStore(env, now, 'hub-primary')
+      const fullPeer = new LoginStore(
+        { ...process.env, AICO_DATA_DIR: fullPeerDir },
+        now,
+        'hub-standby',
+      )
+      const worker = new LoginStore({ ...process.env, AICO_DATA_DIR: workerDir }, now, 'worker-1')
+      const collabPeer = new LoginStore(
+        { ...process.env, AICO_DATA_DIR: collabDir },
+        now,
+        'collab-nate',
+      )
+
+      hub.set(
+        'shared-secret',
+        'val-1',
+        {
+          kind: 'API key',
+          machines: ['hub-primary', 'hub-standby', 'worker-1', 'collab-nate'],
+          roles: ['*'],
+        },
+        owner,
+      )
+      hub.setScope('shared-secret', owner, { projects: ['seeyousunday'] })
+
+      // Initial replication: full peer, worker, and project-scoped collaborator snapshot all receive it.
+      const initialFullSnap = hub.snapshot('hub-standby', true)
+      fullPeer.mergeSnapshot(initialFullSnap, 'hub-standby')
+      worker.mergeSnapshot(hub.snapshot('worker-1', false), 'worker-1')
+      collabPeer.mergeSnapshot(
+        hub.snapshot('collab-nate', true, {
+          collaborator: true,
+          allowedProjects: ['seeyousunday'],
+        }),
+        'collab-nate',
+      )
+      expect(fullPeer.list().map((e) => e.name)).toEqual(['shared-secret'])
+      expect(worker.list().map((e) => e.name)).toEqual(['shared-secret'])
+      expect(collabPeer.list().map((e) => e.name)).toEqual(['shared-secret'])
+
+      // Also create an independent localOnly login on hub-standby with a different name and verify
+      // same-name independent localOnly logins are not destroyed.
+      fullPeer.set(
+        'own-claude',
+        'standby-private',
+        { kind: 'tool login', machines: ['hub-standby'], roles: ['*'] },
+        owner,
+      )
+      fullPeer.setScope('own-claude', owner, { localOnly: true, ownerEmail: 'standby@gmail.com' })
+      hub.set(
+        'own-claude',
+        'primary-private',
+        { kind: 'tool login', machines: ['hub-primary'], roles: ['*'] },
+        owner,
+      )
+      hub.setScope('own-claude', owner, { localOnly: true, ownerEmail: 'primary@gmail.com' })
+
+      // Narrow project scope away from seeyousunday -> collaborator snapshot revokes it!
+      hub.setScope('shared-secret', owner, { projects: ['other-proj'] })
+      const narrowedCollabSnap = hub.snapshot('collab-nate', true, {
+        collaborator: true,
+        allowedProjects: ['seeyousunday'],
+      })
+      expect(narrowedCollabSnap.full).toBe(false)
+      expect(narrowedCollabSnap.entries).toEqual([])
+      collabPeer.mergeSnapshot(narrowedCollabSnap, 'collab-nate')
+      expect(collabPeer.list()).toEqual([])
+      expect(existsSync(join(collabPeer.folder, 'shared-secret'))).toBe(false)
+
+      // Transition shared-secret to localOnly: true -> BOTH full peer AND worker receive versioned revocations and delete it!
+      hub.setScope('shared-secret', owner, { localOnly: true })
+      const revokedFullSnap = hub.snapshot('hub-standby', true)
+      const revokedWorkerSnap = hub.snapshot('worker-1', false)
+      expect(revokedFullSnap.entries.map((e) => e.entry.name)).toEqual([])
+      expect(Object.keys(revokedFullSnap.revocations ?? {}).length).toBeGreaterThan(0)
+
+      fullPeer.mergeSnapshot(revokedFullSnap, 'hub-standby')
+      worker.mergeSnapshot(revokedWorkerSnap, 'worker-1')
+      expect(fullPeer.list().map((e) => e.name)).toEqual(['own-claude'])
+      expect(existsSync(join(fullPeer.folder, 'shared-secret'))).toBe(false)
+      expect(worker.list()).toEqual([])
+      expect(existsSync(join(worker.folder, 'shared-secret'))).toBe(false)
+
+      // Replaying the stale pre-localOnly snapshot cannot resurrect shared-secret!
+      fullPeer.mergeSnapshot(initialFullSnap, 'hub-standby')
+      expect(fullPeer.list().map((e) => e.name)).toEqual(['own-claude'])
+
+      // Turning localOnly back off with a newer revision re-enables replication cleanly.
+      hub.setScope('shared-secret', owner, { localOnly: false })
+      fullPeer.mergeSnapshot(hub.snapshot('hub-standby', true), 'hub-standby')
+      expect(
+        fullPeer
+          .list()
+          .map((e) => e.name)
+          .sort(),
+      ).toEqual(['own-claude', 'shared-secret'])
+    } finally {
+      rmSync(fullPeerDir, { recursive: true, force: true })
+      rmSync(workerDir, { recursive: true, force: true })
+      rmSync(collabDir, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves caller identity, project, and collaborator status from trusted session/env metadata and fails closed on unresolved collaborator identity (#4)', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'aico-logins-caller-'))
+    try {
+      const usersPath = join(home, '.config', 'aico', 'users.json')
+      mkdirSync(join(home, '.config', 'aico'), { recursive: true })
+      writeFileSync(
+        usersPath,
+        JSON.stringify({
+          users: [
+            { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
+            {
+              email: 'nate@gmail.com',
+              name: 'Nate',
+              role: 'collaborator',
+              permissions: { projects: ['seeyousunday'] },
+            },
+          ],
+        }),
+      )
+
+      const machine = loginMachine()
+      const cliEnv: NodeJS.ProcessEnv = {
+        HOME: home,
+        AICO_DATA_DIR: home,
+        AICO_USERS_CONFIG: usersPath,
+        AICO_WIDGET_ID: 'aico-widget-11223344',
+        ST_WORK_ROLE: 'developer',
+        AICO_USER_EMAIL: 'nate@gmail.com',
+        AICO_PROJECT_ID: 'seeyousunday',
+      }
+      const resolved = loginCaller(cliEnv)
+      expect(resolved).toMatchObject({
+        machine,
+        role: 'developer',
+        session: '11223344',
+        project: 'seeyousunday',
+        userEmail: 'nate@gmail.com',
+        collaborator: true,
+        owner: false,
+      })
+
+      // Trusted session metadata overrides spoofed env values and users.json rejects ungranted projects!
+      const spoofedResolved = loginCaller(
+        {
+          ...cliEnv,
+          AICO_USER_EMAIL: 'owner@gmail.com',
+          AICO_PROJECT_ID: 'private-proj',
+        },
+        () => ({ projectId: 'seeyousunday', ownerEmail: 'nate@gmail.com' }),
+      )
+      expect(spoofedResolved).toMatchObject({
+        project: 'seeyousunday',
+        userEmail: 'nate@gmail.com',
+        collaborator: true,
+        owner: false,
+      })
+      const ungrantedProjResolved = loginCaller({
+        ...cliEnv,
+        AICO_PROJECT_ID: 'private-proj',
+      })
+      expect(ungrantedProjResolved.collaborator).toBe(true)
+      expect(ungrantedProjResolved.project).toBeUndefined()
+
+      // Seed unscoped personal secret + project-scoped secret on this machine.
+      const cliStore = new LoginStore(cliEnv)
+      const localOwner: LoginCaller = { role: 'owner', machine, owner: true }
+      cliStore.set(
+        'personal-unscoped',
+        'secret-personal',
+        { kind: 'API key', machines: [machine], roles: ['*'] },
+        localOwner,
+      )
+      cliStore.set(
+        'sys-token',
+        'secret-sys',
+        { kind: 'API key', machines: [machine], roles: ['*'] },
+        localOwner,
+      )
+      cliStore.setScope('sys-token', localOwner, { projects: ['seeyousunday'] })
+
+      // Legitimate project-scoped collaborator agent succeeds on sys-token via runLogins, denied on personal-unscoped.
+      const okOut: string[] = []
+      const okCode = await runLogins(
+        ['run', '--with', 'sys-token=SYS_TOK', '--', '/bin/true'],
+        cliEnv,
+        {
+          out: (t) => okOut.push(t),
+          err: () => {},
+          execute: async (_cmd, childEnv) => (childEnv.SYS_TOK === 'secret-sys' ? 0 : 1),
+        },
+      )
+      expect(okCode).toBe(0)
+
+      const deniedPersonalErr: string[] = []
+      const deniedPersonalCode = await runLogins(
+        ['run', '--with', 'personal-unscoped=P', '--', '/bin/true'],
+        cliEnv,
+        {
+          out: () => {},
+          err: (t) => deniedPersonalErr.push(t),
+          execute: async () => 0,
+        },
+      )
+      expect(deniedPersonalCode).toBe(1)
+      expect(deniedPersonalErr.join('')).toContain('not scoped to any project')
+
+      // Unresolved collaborator identity (missing email on multi-user hub or AICO_COLLABORATOR=1 without email)
+      // fails closed on BOTH unscoped AND project-scoped credentials!
+      const unresolvedEnv: NodeJS.ProcessEnv = {
+        HOME: home,
+        AICO_DATA_DIR: home,
+        AICO_USERS_CONFIG: usersPath,
+        AICO_WIDGET_ID: 'deadbeef',
+        AICO_PROJECT_ID: 'seeyousunday',
+        ST_WORK_ROLE: 'developer',
+      }
+      const unresolvedCaller = loginCaller(unresolvedEnv)
+      expect(unresolvedCaller.collaborator).toBe(true)
+      expect(unresolvedCaller.userEmail).toBeUndefined()
+      expect(() => cliStore.value('sys-token', unresolvedCaller, 'use')).toThrow(
+        /collaborator identity is unresolved/,
+      )
+      expect(() => cliStore.value('personal-unscoped', unresolvedCaller, 'use')).toThrow(
+        /not scoped to any project/,
+      )
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })

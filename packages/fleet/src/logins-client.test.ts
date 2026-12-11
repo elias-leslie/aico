@@ -3,17 +3,19 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LoginStore, loginMachine } from './logins'
-import { LoginClient, loginRpc } from './logins-client'
+import { LoginClient, loginPeerRpc, loginRpc } from './logins-client'
 import { writePrivate } from './secret-files'
 import { fleetFile } from './settings'
 
 const mocks = vi.hoisted(() => ({ exec: vi.fn() }))
 vi.mock('./logins-wire', () => ({ requestLoginWire: mocks.exec }))
-vi.mock('./trust', () => ({
+vi.mock('./trust', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./trust')>()),
   readPins: (path: string) => [
     { name: loginMachine(), role: path === '/full-pins' ? 'full' : 'worker' },
     { name: 'full-peer', role: 'full' },
     { name: 'worker-peer', role: 'worker' },
+    { name: 'collab-peer', role: 'collaborator' },
   ],
 }))
 const dirs: string[] = []
@@ -128,4 +130,67 @@ it('names the offline machines a change is waiting for, and only those', async (
   expect(client.warning).toBe('')
   await client.edit('saved', { notes: 'n' }, owner)
   expect(client.warning).toBe("worker-peer is offline and gets this change when it's back")
+})
+
+it('refuses loginPeerRpc from collaborator peers and never broadcasts login snapshots to them', async () => {
+  const env = environment()
+  const config = JSON.parse((await import('node:fs')).readFileSync(fleetFile(env), 'utf8'))
+  config.allowlist = '/full-pins'
+  config.peers.push({
+    name: 'collab-peer',
+    endpoint: { address: '127.0.0.1', port: 11004 },
+    wan: true,
+    peerHub: true,
+  })
+  writePrivate(fleetFile(env), JSON.stringify(config))
+  mocks.exec.mockImplementation(async (socket: string) => {
+    if (socket.includes('/collab-peer/')) throw new Error('must never push to collaborator')
+    return JSON.stringify({ ok: true })
+  })
+  const client = new LoginClient(env)
+  await client.set('owner-key', 'fixture-private-value', {}, owner)
+  expect(client.warning).toBe('')
+  expect(mocks.exec.mock.calls.every(([sock]) => !String(sock).includes('/collab-peer/'))).toBe(
+    true,
+  )
+
+  const deniedRead = JSON.parse(
+    await loginPeerRpc(
+      JSON.stringify({
+        operation: 'list',
+        args: [],
+        caller: { role: 'agent', machine: 'collab-peer' },
+      }),
+      'collab-peer',
+      'collaborator',
+      env,
+      config,
+      true,
+    ),
+  ) as { ok: boolean; error?: string }
+  expect(deniedRead.ok).toBe(false)
+  expect(deniedRead.error).toContain('Collaborator peers')
+
+  const deniedSync = JSON.parse(
+    await loginPeerRpc(
+      JSON.stringify({
+        operation: 'sync',
+        snapshot: {
+          source: 'collab-peer',
+          full: true,
+          entries: [],
+          tombstones: {},
+          assignments: {},
+          audit: [],
+        },
+      }),
+      'collab-peer',
+      'collaborator',
+      env,
+      config,
+      true,
+    ),
+  ) as { ok: boolean; error?: string }
+  expect(deniedSync.ok).toBe(false)
+  expect(deniedSync.error).toContain('Collaborator peers')
 })

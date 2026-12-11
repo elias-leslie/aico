@@ -121,4 +121,43 @@ describe('POST /v1/sessions continueFrom', () => {
       body: { error: 'linger_required' },
     })
   })
+
+  it('refuses cross-project or cross-checkout continuation recaps with 403 (#8)', async () => {
+    mkdirSync(join(dir, 'other'))
+    insertWidget('0a1b2c3e', 'claude-code', 1_000, { origin: 'cli' })
+    setWidgetProject('0a1b2c3e', 'private-proj', join(dir, 'other'))
+    expect(
+      await create({
+        tool: 'codex',
+        projectId: 'seeyousunday',
+        projectRoot: join(dir, 'proj'),
+        continueFrom: '0a1b2c3e',
+      }),
+    ).toMatchObject({
+      status: 403,
+      body: { error: 'continue_project_mismatch' },
+    })
+    expect(
+      await create({
+        tool: 'codex',
+        projectRoot: join(dir, 'proj'),
+        continueFrom: '0a1b2c3e',
+      }),
+    ).toMatchObject({
+      status: 403,
+      body: { error: 'continue_project_mismatch' },
+    })
+    // Same project + checkout still succeeds up to linger_required.
+    expect(
+      await create({
+        tool: 'codex',
+        projectId: 'private-proj',
+        projectRoot: join(dir, 'other'),
+        continueFrom: '0a1b2c3e',
+      }),
+    ).toMatchObject({
+      status: 503,
+      body: { error: 'linger_required' },
+    })
+  })
 })

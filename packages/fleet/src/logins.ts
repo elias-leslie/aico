@@ -431,7 +431,11 @@ export class LoginStore {
     const gaps: LoginGap[] = []
     if (!entry.machines.includes(caller.machine))
       gaps.push({ kind: 'machine', value: caller.machine })
-    gaps.push(...evaluateLoginScopeGaps(entry, caller))
+    const scopeCaller =
+      toolRuntime && entry.tool && !caller.collaborator && !entry.projects?.length
+        ? { ...caller, project: undefined }
+        : caller
+    gaps.push(...evaluateLoginScopeGaps(entry, scopeCaller))
     const assigned =
       !!caller.session && !!index.assignments[caller.session]?.includes(entry.lab?.target || '')
     const named = entry.roles.includes(caller.role) && !entry.deniedRoles?.includes(caller.role)
@@ -765,6 +769,10 @@ export class LoginStore {
         : {}),
       ...(metadata.source || old?.source ? { source: metadata.source || old?.source } : {}),
       ...(metadata.lab || old?.lab ? { lab: metadata.lab || old?.lab } : {}),
+      // Scope restrictions are preserved across rotation and changed exclusively via setScope().
+      ...(old?.projects?.length ? { projects: [...old.projects] } : {}),
+      ...(old?.ownerEmail ? { ownerEmail: old.ownerEmail } : {}),
+      ...(old?.localOnly === true ? { localOnly: true } : {}),
     }
     if (entry.lab) {
       const p = labPayload(value.toString(), entry.lab.target, entry.lab.actor)
@@ -1219,40 +1227,57 @@ export class LoginStore {
       .map((entry) => structuredClone(entry))
   }
 
-  snapshot(machine: string, full: boolean): LoginSnapshot {
+  snapshot(
+    machine: string,
+    full: boolean,
+    options: { collaborator?: boolean; allowedProjects?: readonly string[] } = {},
+  ): LoginSnapshot {
     const index = this.read()
-    const entries = index.entries.filter(
-      (entry) =>
-        !policy.localFiles.includes(entry.file) &&
-        entry.localOnly !== true &&
-        (full || (!entry.verifierOnly && entry.machines.includes(machine))),
-    )
+    const effectiveFull = options.collaborator === true ? false : full
+    const allowedProjects =
+      options.allowedProjects !== undefined
+        ? new Set(
+            options.allowedProjects.map((project) => project.trim().toLowerCase()).filter(Boolean),
+          )
+        : null
+    const entries = index.entries.filter((entry) => {
+      if (policy.localFiles.includes(entry.file) || entry.localOnly === true) return false
+      if (options.collaborator === true) {
+        if (entry.verifierOnly || !entry.machines.includes(machine)) return false
+        const scoped = Array.isArray(entry.projects)
+          ? entry.projects.map((project) => project.trim().toLowerCase()).filter(Boolean)
+          : []
+        if (scoped.length === 0) return false
+        if (allowedProjects && !scoped.some((project) => allowedProjects.has(project))) return false
+        return true
+      }
+      return effectiveFull || (!entry.verifierOnly && entry.machines.includes(machine))
+    })
+    const includedNames = new Set(entries.map((entry) => entry.name))
     const targets = new Set(entries.flatMap((entry) => (entry.lab ? [entry.lab.target] : [])))
+    const revocations = Object.fromEntries([
+      ...index.entries
+        .filter((entry) => !includedNames.has(entry.name))
+        .map((entry) => [createHash('sha256').update(entry.name).digest('hex'), entry.revision]),
+      ...(effectiveFull
+        ? []
+        : Object.entries(index.tombstones || {}).map(([name, revision]) => [
+            createHash('sha256').update(name).digest('hex'),
+            revision,
+          ])),
+    ])
     return {
       source: this.node,
-      full,
+      full: effectiveFull,
       entries: entries
         .filter((entry) => existsSync(join(this.folder, entry.file)))
         .map((entry) => ({ entry, value: privateFile(join(this.folder, entry.file)).toString() })),
-      tombstones: full ? index.tombstones || {} : {},
-      revocations: full
-        ? {}
-        : Object.fromEntries([
-            ...index.entries
-              .filter((entry) => !entry.machines.includes(machine))
-              .map((entry) => [
-                createHash('sha256').update(entry.name).digest('hex'),
-                entry.revision,
-              ]),
-            ...Object.entries(index.tombstones || {}).map(([name, revision]) => [
-              createHash('sha256').update(name).digest('hex'),
-              revision,
-            ]),
-          ]),
+      tombstones: effectiveFull ? index.tombstones || {} : {},
+      revocations,
       assignments: Object.fromEntries(
         Object.entries(index.assignmentVersions || {}).map(([session, item]) => [
           session,
-          full
+          effectiveFull
             ? item
             : {
                 revision:
@@ -1269,7 +1294,7 @@ export class LoginStore {
         ]),
       ),
       audit: this.trim(
-        full
+        effectiveFull
           ? index.audit
           : index.audit.filter((event) => entries.some((entry) => entry.name === event.name)),
       ),
@@ -1375,19 +1400,23 @@ export class LoginStore {
           unlinkSync(join(this.env.HOME || '', entry.tool.authFile))
         index.entries = index.entries.filter((old) => old.name !== entry.name)
       }
-      if (!snapshot.full)
-        for (const [hash, revision] of Object.entries(snapshot.revocations || {})) {
-          if (!/^[a-f0-9]{64}$/.test(hash) || !version(revision))
-            throw new LoginError('Invalid replica revocation')
-          if (compareLoginRevision(revision, index.replicaRevocations[hash]) > 0) {
-            index.replicaRevocations[hash] = revision
-            changed = true
-          }
-          const old = index.entries.find(
-            (entry) => createHash('sha256').update(entry.name).digest('hex') === hash,
-          )
-          if (old && compareLoginRevision(revision, old.revision) >= 0) discard(old)
+      for (const [hash, revision] of Object.entries(snapshot.revocations || {})) {
+        if (!/^[a-f0-9]{64}$/.test(hash) || !version(revision))
+          throw new LoginError('Invalid replica revocation')
+        index.clock = Math.max(index.clock || 0, revision.time)
+        if (compareLoginRevision(revision, index.replicaRevocations[hash]) > 0) {
+          index.replicaRevocations[hash] = revision
+          changed = true
         }
+        const old = index.entries.find(
+          (entry) => createHash('sha256').update(entry.name).digest('hex') === hash,
+        )
+        // Revocations remove replicated copies when distribution narrows or a login becomes localOnly,
+        // without deleting an independent machine-local login owned by this machine itself.
+        if (old && old.localOnly !== true && compareLoginRevision(revision, old.revision) >= 0) {
+          discard(old)
+        }
+      }
       for (const [name, revision] of Object.entries(snapshot.tombstones)) {
         index.clock = Math.max(index.clock || 0, revision.time)
         const old = index.entries.find((entry) => entry.name === name)
@@ -1405,11 +1434,10 @@ export class LoginStore {
         index.clock = Math.max(index.clock || 0, entry.revision?.time || 0)
         if (
           compareLoginRevision(entry.revision, index.tombstones[entry.name]) <= 0 ||
-          (!snapshot.full &&
-            compareLoginRevision(
-              entry.revision,
-              index.replicaRevocations[createHash('sha256').update(entry.name).digest('hex')],
-            ) <= 0)
+          compareLoginRevision(
+            entry.revision,
+            index.replicaRevocations[createHash('sha256').update(entry.name).digest('hex')],
+          ) <= 0
         )
           continue
         if (compareLoginRevision(entry.revision, old?.revision) > 0) {

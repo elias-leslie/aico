@@ -1,4 +1,5 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs'
+import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import {
   createConnection,
   createServer as createUnixServer,
@@ -19,7 +20,9 @@ import { guestPower, POWER_UNREAD_OFF, peerStatusRow, withHostPower } from './po
 import { type PveRequest, pveRequest } from './proxmox'
 import { pushToolLogins } from './secrets'
 import { type FleetSettings, localAddress, readSettings } from './settings'
-import { type Pin, PinCache } from './trust'
+import { effectivePeerRole, FLEET_PEER_HEADER, type Pin, PinCache } from './trust'
+
+export { effectivePeerRole, FLEET_PEER_HEADER }
 
 export interface FleetOptions {
   settings: FleetSettings
@@ -197,8 +200,14 @@ export class Fleet {
           this.log(`${connection.peer}: connected`)
           if (this.options.settings.mode === 'worker') this.startForwards(connection)
           void this.report()
+          const peerRole = effectivePeerRole(
+            this.pins().find((pin) => pin.name === connection.peer),
+            this.options.settings,
+          )
           if (
-            this.pins().find((pin) => pin.name === this.options.settings.machine)?.role === 'full'
+            this.pins().find((pin) => pin.name === this.options.settings.machine)?.role ===
+              'full' &&
+            peerRole !== 'collaborator'
           ) {
             try {
               const current =
@@ -382,10 +391,16 @@ export class Fleet {
   private openLocal(channel: Duplex, request: OpenChannel, peer: string): void {
     const s = this.options.settings
     const pin = this.pins().find((entry) => entry.name === peer)
-    if (
-      !pin ||
-      (pin.role !== 'full' && !['sync', 'jobs', 'forwards', 'tcp'].includes(request.target))
-    ) {
+    const role = effectivePeerRole(pin, s)
+    const allowed =
+      role === 'full'
+        ? true
+        : role === 'worker'
+          ? ['sync', 'jobs', 'forwards', 'tcp'].includes(request.target)
+          : role === 'collaborator'
+            ? request.target === 'sync'
+            : false
+    if (!pin || !role || !allowed) {
       channel.destroy(new Error('Peer role does not allow this action'))
       return
     }
@@ -425,6 +440,10 @@ export class Fleet {
       channel.destroy(new Error('Unknown fleet target'))
       return
     }
+    if (request.target === 'sync') {
+      this.forwardSync(channel, peer, path)
+      return
+    }
     const forward = () => {
       const socket = createConnection({ path, allowHalfOpen: true })
       socket.on('error', (error) => channel.destroy(error))
@@ -444,7 +463,7 @@ export class Fleet {
             loginPeerRpc(
               input,
               peer,
-              pin.role,
+              role,
               this.options.env || process.env,
               s,
               this.pins().find((entry) => entry.name === s.machine)?.role === 'full',
@@ -454,6 +473,57 @@ export class Fleet {
         channel.resume()
       })
     } else forward()
+  }
+
+  /**
+   * Proxy HTTP/1.1 sync requests from `channel` to the local sync Unix socket, stripping any
+   * peer-supplied `x-aico-fleet-peer` header and binding the TLS-authenticated `peer` name.
+   */
+  private forwardSync(channel: Duplex, peer: string, syncSocket: string): void {
+    const proxy = createHttpServer((req, res) => {
+      const headers: Record<string, string | string[] | undefined> = {}
+      for (const [key, value] of Object.entries(req.headers)) {
+        if (key.toLowerCase() === FLEET_PEER_HEADER) continue
+        headers[key] = value
+      }
+      headers[FLEET_PEER_HEADER] = peer
+      const upstream = httpRequest(
+        {
+          socketPath: syncSocket,
+          method: req.method,
+          path: req.url,
+          headers,
+          agent: false,
+        },
+        (upstreamRes) => {
+          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers)
+          upstreamRes.pipe(res)
+        },
+      )
+      upstream.on('error', () => {
+        if (!res.headersSent) {
+          res.statusCode = 502
+          res.end()
+        } else res.destroy()
+      })
+      res.on('close', () => {
+        if (!res.writableEnded) upstream.destroy()
+      })
+      req.pipe(upstream)
+    })
+    proxy.on('clientError', (_error, sock) => {
+      sock.destroy()
+    })
+    const socketLike = channel as Duplex & {
+      setTimeout?: () => Duplex
+      setNoDelay?: () => Duplex
+      remoteAddress?: string
+    }
+    if (typeof socketLike.setTimeout !== 'function') socketLike.setTimeout = () => channel
+    if (typeof socketLike.setNoDelay !== 'function') socketLike.setNoDelay = () => channel
+    if (socketLike.remoteAddress === undefined) socketLike.remoteAddress = '127.0.0.1'
+    channel.once('close', () => proxy.close())
+    proxy.emit('connection', socketLike)
   }
 
   private lent(peer: string): number[] {

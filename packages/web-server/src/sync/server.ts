@@ -7,13 +7,15 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, unlinkSync } from 'node:fs
 import { readFile } from 'node:fs/promises'
 import { createServer, type Server } from 'node:http'
 import { dirname } from 'node:path'
+import { FLEET_PEER_HEADER } from '@aico/fleet/trust'
 import { type BlobVariant, blobPath, isBlobHash } from '@aico/notes/blobs'
-import { RAW, Router, sendJson } from '../http'
+import { RAW, type RequestContext, Router, sendJson } from '../http'
 import { HttpError } from '../tether'
 import {
   type SyncDatabase,
   SyncForbiddenError,
   type SyncHandle,
+  type SyncRowFilter,
   serveChanges,
   serveHello,
 } from './engine'
@@ -35,25 +37,55 @@ export interface SyncServerDeps {
    * requesting peer (fail-closed for collab/WAN and unknown peers).
    */
   allowedDatabases?: (peer: string) => readonly SyncDatabase[]
+  /**
+   * Optional per-peer row-level filter applied when serving `/sync/changes`
+   * (e.g. restricting collaborator peers to granted projects and excluding billing tables).
+   */
+  rowFilter?: (peer: string, set: SyncDatabase) => SyncRowFilter | undefined
+  /**
+   * Require Fleet's authenticated `x-aico-fleet-peer` header on every sync request and reject
+   * missing or `?peer=`-mismatched identities with 403. Defaults to `true` whenever
+   * `allowedDatabases` or `rowFilter` is configured.
+   */
+  requireAuthenticatedPeer?: boolean
 }
 
 const VARIANTS: Record<string, BlobVariant> = { thumb: 'thumb', preview: 'preview' }
 
 export function createSyncServer(deps: SyncServerDeps): Server {
   const router = new Router()
+  const requireAuth =
+    deps.requireAuthenticatedPeer ?? Boolean(deps.allowedDatabases || deps.rowFilter)
+
+  const authenticatedPeer = (ctx: RequestContext): string => {
+    const rawHeader = ctx.req.headers[FLEET_PEER_HEADER]
+    if (Array.isArray(rawHeader)) {
+      throw new HttpError(403, 'Multiple authenticated fleet peer headers are not allowed')
+    }
+    const authPeer = typeof rawHeader === 'string' ? rawHeader.trim() : ''
+    const queryPeer = ctx.query.get('peer')?.trim() ?? ''
+    if (requireAuth && !authPeer) {
+      throw new HttpError(403, 'Authenticated fleet peer identity is required')
+    }
+    if (authPeer && queryPeer && queryPeer.toLowerCase() !== authPeer.toLowerCase()) {
+      throw new HttpError(403, 'Sync peer query does not match authenticated fleet peer')
+    }
+    return authPeer || queryPeer
+  }
+
   const handleOf = (set: string | null): SyncHandle => {
     const handle = deps.handles.find((candidate) => candidate.set === set)
     if (!handle) throw new HttpError(400, 'Unknown set')
     return handle
   }
   router.on('GET', '/sync/hello', (ctx) => {
-    const peer = ctx.query.get('peer')?.trim() ?? ''
+    const peer = authenticatedPeer(ctx)
     const allowed = deps.allowedDatabases ? deps.allowedDatabases(peer) : undefined
     return serveHello(deps.handles, deps.hostName, deps.now(), deps.buildId, deps.standby, allowed)
   })
   router.on('GET', '/sync/changes', (ctx) => {
     const handle = handleOf(ctx.query.get('set'))
-    const peer = ctx.query.get('peer')?.trim() ?? ''
+    const peer = authenticatedPeer(ctx)
     let allowed: readonly SyncDatabase[] | undefined
     if (deps.allowedDatabases) {
       if (!peer) throw new HttpError(403, 'Sync peer name is required')
@@ -62,12 +94,14 @@ export function createSyncServer(deps: SyncServerDeps): Server {
         throw new HttpError(403, `Sync database "${handle.set}" is not allowed for peer ${peer}`)
       }
     }
+    const rowFilter = deps.rowFilter?.(peer, handle.set as SyncDatabase)
     try {
       return serveChanges(handle, {
         since: Number(ctx.query.get('since')),
         limit: Number(ctx.query.get('limit')),
         peer,
         ...(allowed ? { allowedSets: allowed } : {}),
+        ...(rowFilter ? { rowFilter } : {}),
       })
     } catch (error) {
       if (error instanceof SyncForbiddenError) throw new HttpError(403, error.message)
@@ -75,8 +109,8 @@ export function createSyncServer(deps: SyncServerDeps): Server {
     }
   })
   router.on('GET', '/sync/blob/:hash', async (ctx) => {
+    const peer = authenticatedPeer(ctx)
     if (deps.allowedDatabases) {
-      const peer = ctx.query.get('peer')?.trim() ?? ''
       if (!deps.allowedDatabases(peer).includes('notes')) {
         throw new HttpError(403, 'Blob sync is not allowed for this peer')
       }
@@ -97,7 +131,8 @@ export function createSyncServer(deps: SyncServerDeps): Server {
     ctx.res.end(bytes)
     return RAW
   })
-  router.on('POST', '/sync/nudge', () => {
+  router.on('POST', '/sync/nudge', (ctx) => {
+    authenticatedPeer(ctx)
     deps.nudged()
     return { ok: true }
   })

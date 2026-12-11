@@ -2,19 +2,23 @@ import { join } from 'node:path'
 import { LoginError, type LoginSnapshot, LoginStore } from './logins'
 import { requestLoginWire } from './logins-wire'
 import type { FleetSettings } from './settings'
-import { readPins } from './trust'
+import { effectivePeerRole, readPins } from './trust'
 
 export async function pushLoginGrants(settings: FleetSettings, machine: string, env = process.env) {
   const pins = readPins(settings.allowlist)
   const recipient = pins.find((pin) => pin.name === machine)
+  const recipientRole = effectivePeerRole(recipient, settings)
   if (
     pins.find((pin) => pin.name === settings.machine)?.role !== 'full' ||
     !recipient ||
+    !recipientRole ||
     !settings.peers.some((peer) => peer.name === machine)
   )
     throw new LoginError('Login delivery needs a full peer sender and approved machine')
+  if (recipientRole === 'collaborator')
+    throw new LoginError('Collaborator peers do not receive fleet login snapshots')
   const store = new LoginStore(env)
-  const snapshot = store.snapshot(machine, recipient.role === 'full')
+  const snapshot = store.snapshot(machine, recipientRole === 'full')
   const answer = JSON.parse(
     await requestLoginWire(
       join(settings.peerRoot, machine, 'logins.sock'),

@@ -172,8 +172,8 @@ export async function runFleet(
   }
   if (command === 'identity') {
     const role = rest[0]
-    if (role !== 'full' && role !== 'worker')
-      throw new Error('Usage: tether fleet identity full|worker')
+    if (role !== 'full' && role !== 'worker' && role !== 'collaborator')
+      throw new Error('Usage: tether fleet identity full|worker|collaborator')
     const identity = loadIdentity(aicoDataDir(), machineName(hostname()))
     io.out(
       JSON.stringify({

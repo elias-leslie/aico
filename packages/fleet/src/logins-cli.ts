@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { fstatSync, readFileSync } from 'node:fs'
-import { isAbsolute } from 'node:path'
+import { existsSync, fstatSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { isAbsolute, join } from 'node:path'
 import { probeLoginPage } from './login-probe'
 import {
   LOGIN_KINDS,
@@ -102,16 +103,113 @@ function commandUsage(command: string): string {
   return picked.length ? `${picked.join('\n')}\n` : `${LOGINS_USAGE}\n`
 }
 
-/** Recover only caller metadata when a harness filters its child environment. Never log /proc data. */
-export function loginCaller(env: NodeJS.ProcessEnv = process.env): LoginCaller {
-  let session = env.AICO_WIDGET_ID || env.AICO_SESSION_ID,
-    role = env.ST_WORK_ROLE
+interface UsersConfigEntry {
+  email: string
+  role: 'owner' | 'collaborator'
+  permissions?: { projects?: 'all' | string[] }
+}
+
+interface UsersConfigSummary {
+  malformed?: boolean
+  users: UsersConfigEntry[]
+}
+
+function readUsersConfigSummary(env: NodeJS.ProcessEnv): UsersConfigSummary | null {
+  const explicit = env.AICO_USERS_CONFIG?.trim()
+  const home = env.HOME?.trim() || (env === process.env ? homedir() : '')
+  const path = explicit || (home ? join(home, '.config', 'aico', 'users.json') : '')
+  if (!path || !existsSync(path)) return null
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { users?: unknown }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users)) {
+      return { malformed: true, users: [] }
+    }
+    const users: UsersConfigEntry[] = []
+    for (const raw of parsed.users) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+      const rec = raw as Record<string, unknown>
+      const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : ''
+      const role = rec.role === 'owner' || rec.role === 'collaborator' ? rec.role : null
+      if (!email || !role) continue
+      const perms =
+        rec.permissions && typeof rec.permissions === 'object' && !Array.isArray(rec.permissions)
+          ? (rec.permissions as { projects?: 'all' | string[] })
+          : undefined
+      users.push({ email, role, ...(perms ? { permissions: perms } : {}) })
+    }
+    return { users }
+  } catch {
+    return { malformed: true, users: [] }
+  }
+}
+
+export interface TrustedSessionMetadata {
+  projectId?: string
+  ownerEmail?: string
+  collaborator?: boolean
+}
+
+function isProjectAllowedForUser(user: UsersConfigEntry, project: string): boolean {
+  if (user.role === 'owner') return true
+  const granted = user.permissions?.projects
+  if (granted === 'all') return true
+  if (!Array.isArray(granted)) return false
+  const needle = project.trim().toLowerCase()
+  return granted.some((item) => typeof item === 'string' && item.trim().toLowerCase() === needle)
+}
+
+function parseBoolFlag(value: string | undefined): boolean {
+  const normalized = value?.trim().toLowerCase()
+  return normalized === '1' || normalized === 'true'
+}
+
+function envPair(pairs: readonly string[], key: string): string | undefined {
+  const prefix = `${key}=`
+  const hit = pairs.find((pair) => pair.startsWith(prefix))
+  return hit ? hit.slice(prefix.length) : undefined
+}
+
+/**
+ * Recover caller identity and scope metadata from trusted session/env sources.
+ * Never log /proc data.
+ */
+export function loginCaller(
+  env: NodeJS.ProcessEnv = process.env,
+  lookupSession?: (session: string, env: NodeJS.ProcessEnv) => TrustedSessionMetadata | null,
+): LoginCaller {
+  let session = (env.AICO_WIDGET_ID || env.AICO_SESSION_ID)?.replace(/^aico-widget-/, '') || ''
+  let role = env.ST_WORK_ROLE || ''
+  let envProject = env.AICO_PROJECT_ID || env.AICO_PROJECT || env.ST_PROJECT_ID || ''
+  let envEmail = env.AICO_USER_EMAIL || ''
+  let envCollab = env.AICO_COLLABORATOR || ''
+  const hadExplicitSession = Boolean(session)
   let pid = process.ppid
-  for (let depth = 0; depth < 32 && pid > 1 && (!session || !role); depth++) {
+  const needWalk =
+    !session || !role || (env === process.env && (!envProject || !envEmail || !envCollab))
+  for (let depth = 0; needWalk && depth < 32 && pid > 1; depth++) {
+    if (session && role && envProject && envEmail && envCollab) break
+    if (!hadExplicitSession && env !== process.env && session && role) break
     try {
       const pairs = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0')
-      session ||= pairs.find((p) => p.startsWith('AICO_WIDGET_ID='))?.slice(15)
-      role ||= pairs.find((p) => p.startsWith('ST_WORK_ROLE='))?.slice(13)
+      const ancSession = (
+        envPair(pairs, 'AICO_WIDGET_ID') || envPair(pairs, 'AICO_SESSION_ID')
+      )?.replace(/^aico-widget-/, '')
+      if (!session && ancSession) session = ancSession
+      // Never inherit metadata from an unrelated ancestor session (or parent harness in isolated env tests).
+      const sameSession = Boolean(session) && ancSession === session
+      const inheritScope = env === process.env || (hadExplicitSession && sameSession)
+      if (!hadExplicitSession || sameSession) {
+        role ||= envPair(pairs, 'ST_WORK_ROLE') || ''
+        if (inheritScope && (sameSession || !ancSession)) {
+          envProject ||=
+            envPair(pairs, 'AICO_PROJECT_ID') ||
+            envPair(pairs, 'AICO_PROJECT') ||
+            envPair(pairs, 'ST_PROJECT_ID') ||
+            ''
+          envEmail ||= envPair(pairs, 'AICO_USER_EMAIL') || ''
+          envCollab ||= envPair(pairs, 'AICO_COLLABORATOR') || ''
+        }
+      }
       const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
       pid = Number(
         stat
@@ -123,12 +221,61 @@ export function loginCaller(env: NodeJS.ProcessEnv = process.env): LoginCaller {
       break
     }
   }
-  session = session?.replace(/^aico-widget-/, '')
+
+  const machine = loginMachine()
+  const hostLower = (env.AICO_HOST_NAME || machine).trim().toLowerCase()
+  const usersState = readUsersConfigSummary(env)
+  const explicitCollab = parseBoolFlag(envCollab)
+  const multiUser = usersState !== null
+  const isCollabHost = hostLower.startsWith('collab-')
+  const sessionMeta =
+    session && lookupSession
+      ? lookupSession(session, env)
+      : session && (multiUser || isCollabHost || explicitCollab) && !envProject
+        ? tetherSessionMeta(session, env)
+        : null
+
+  let userEmail = (sessionMeta?.ownerEmail?.trim() || envEmail.trim()).toLowerCase() || undefined
+  let project = (sessionMeta?.projectId?.trim() || envProject.trim()).toLowerCase() || undefined
+
+  const matchedUser =
+    userEmail && usersState && !usersState.malformed
+      ? usersState.users.find((u) => u.email === userEmail)
+      : undefined
+  const isOwnerUser = Boolean(
+    matchedUser &&
+      matchedUser.role === 'owner' &&
+      !explicitCollab &&
+      sessionMeta?.collaborator !== true,
+  )
+  const collaborator =
+    explicitCollab ||
+    sessionMeta?.collaborator === true ||
+    matchedUser?.role === 'collaborator' ||
+    ((multiUser || isCollabHost) && Boolean(session || role) && !isOwnerUser)
+
+  if (collaborator) {
+    if (multiUser && (!matchedUser || usersState.malformed)) {
+      // Unrecognized email on a multi-user hub must fail closed as unresolved collaborator identity.
+      userEmail = undefined
+    }
+    if (
+      matchedUser?.role === 'collaborator' &&
+      project &&
+      !isProjectAllowedForUser(matchedUser, project)
+    ) {
+      project = undefined
+    }
+  }
+
   return {
-    machine: loginMachine(),
+    machine,
     role: role || 'agent',
     ...(session ? { session } : {}),
-    owner: !session && !role && !!process.stdin.isTTY,
+    ...(project ? { project } : {}),
+    ...(userEmail ? { userEmail } : {}),
+    ...(collaborator ? { collaborator: true } : {}),
+    owner: !session && !role && !collaborator && !!process.stdin.isTTY,
   }
 }
 async function secretInput(): Promise<string> {
@@ -191,20 +338,57 @@ export interface LoginsIo {
   probe(url: string): Promise<{ warning: string }>
   /** Whether Tether lists this session as a coordinator. */
   coordinates(session: string, env: NodeJS.ProcessEnv): boolean
+  /** Optional lookup for the session's trusted project id from Tether when env lacked it. */
+  sessionProject?(session: string, env: NodeJS.ProcessEnv): string | undefined
 }
-/** A hunter coordinator is often the session that started the hunt, listed as a coordinator by Tether
- * with some other work role. Unreadable means no: the refusal says who can do it. */
-function tetherCoordinates(session: string, env: NodeJS.ProcessEnv) {
+function tetherSessionRecord(
+  session: string,
+  env: NodeJS.ProcessEnv,
+): {
+  coordinator?: unknown
+  projectId?: unknown
+  ownerEmail?: unknown
+  userEmail?: unknown
+} | null {
   const answer = spawnSync('tether', ['--json', 'sessions', 'get', session], {
     env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   })
   try {
-    return JSON.parse(answer.stdout).coordinator === true
+    const parsed = JSON.parse(answer.stdout) as {
+      coordinator?: unknown
+      projectId?: unknown
+      ownerEmail?: unknown
+      userEmail?: unknown
+    }
+    return parsed && typeof parsed === 'object' ? parsed : null
   } catch {
-    return false
+    return null
   }
+}
+function tetherSessionMeta(session: string, env: NodeJS.ProcessEnv): TrustedSessionMetadata | null {
+  const rec = tetherSessionRecord(session, env)
+  if (!rec) return null
+  const projectId =
+    typeof rec.projectId === 'string' && rec.projectId.trim()
+      ? rec.projectId.trim().toLowerCase()
+      : undefined
+  const rawEmail = typeof rec.ownerEmail === 'string' ? rec.ownerEmail : rec.userEmail
+  const ownerEmail =
+    typeof rawEmail === 'string' && rawEmail.trim() ? rawEmail.trim().toLowerCase() : undefined
+  return projectId || ownerEmail ? { projectId, ownerEmail } : null
+}
+/** A hunter coordinator is often the session that started the hunt, listed as a coordinator by Tether
+ * with some other work role. Unreadable means no: the refusal says who can do it. */
+function tetherCoordinates(session: string, env: NodeJS.ProcessEnv) {
+  return tetherSessionRecord(session, env)?.coordinator === true
+}
+function tetherSessionProject(session: string, env: NodeJS.ProcessEnv): string | undefined {
+  const projectId = tetherSessionRecord(session, env)?.projectId
+  return typeof projectId === 'string' && projectId.trim()
+    ? projectId.trim().toLowerCase()
+    : undefined
 }
 /** Commands that do something only a coordinator may do. */
 const coordinatorWork = (command: string, rest: string[]) =>
@@ -273,6 +457,7 @@ function defaultIo(env: NodeJS.ProcessEnv): LoginsIo {
     input: secretInput,
     probe: probeLoginPage,
     coordinates: tetherCoordinates,
+    sessionProject: tetherSessionProject,
     outputSafe: () => {
       if (process.stdout.isTTY) return false
       const stat = fstatSync(1)
@@ -696,6 +881,19 @@ export async function runLogins(
     if (own.includes('--help') || own.includes('-h')) {
       io.out(commandUsage(command))
       return 0
+    }
+    if (io.caller.session && !io.caller.owner && !io.caller.project && io.sessionProject) {
+      const resolvedProject = io.sessionProject(io.caller.session, env)?.trim().toLowerCase()
+      if (resolvedProject) {
+        const usersState = readUsersConfigSummary(env)
+        const matched =
+          io.caller.userEmail && usersState && !usersState.malformed
+            ? usersState.users.find((u) => u.email === io.caller.userEmail?.toLowerCase())
+            : undefined
+        if (!matched || isProjectAllowedForUser(matched, resolvedProject)) {
+          io.caller = { ...io.caller, project: resolvedProject }
+        }
+      }
     }
     // Work role coordinator already qualifies; a restricted role never does.
     if (
