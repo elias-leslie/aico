@@ -152,7 +152,7 @@ describe('parseCodexRateLimits', () => {
 })
 
 describe('probeCodexRateLimits (mocked app-server JSON-RPC)', () => {
-  it('completes initialize -> initialized -> account/read + account/rateLimits/read even out of order', async () => {
+  it('reads quota and visible model choices together, retaining only routing fields', async () => {
     const fake = new FakeAppServer((msg, proc) => {
       if (msg.method === 'initialize') {
         proc.send({ jsonrpc: '2.0', id: 1, result: { userAgent: 'codex-cli' } })
@@ -164,6 +164,20 @@ describe('probeCodexRateLimits (mocked app-server JSON-RPC)', () => {
       } else if (msg.method === 'account/read') {
         proc.send({ jsonrpc: '2.0', method: 'account/updated', params: {} }) // server notification ignored
         proc.send({ jsonrpc: '2.0', id: 2, result: PRO_ACCOUNT_RESULT })
+      } else if (msg.method === 'model/list') {
+        const model = {
+          model: 'gpt-6.3-astra',
+          isDefault: true,
+          hidden: false,
+          supportedReasoningEfforts: [{ reasoningEffort: 'xhigh', description: 'Extra high' }],
+        }
+        proc.send({
+          id: msg.id,
+          result:
+            msg.id === 4
+              ? { data: [{ ...model, hidden: true, model: 'hidden' }], nextCursor: 'more' }
+              : { data: [model], nextCursor: null },
+        })
       }
     })
     let seenArgs: readonly string[] = []
@@ -184,6 +198,7 @@ describe('probeCodexRateLimits (mocked app-server JSON-RPC)', () => {
     expect(payload).toEqual({
       rateLimits: PRO_RATE_LIMITS_RESULT,
       account: PRO_ACCOUNT_RESULT,
+      models: [{ model: 'gpt-6.3-astra', isDefault: true, efforts: ['xhigh'] }],
     })
     expect(fake.killed).toBe(true)
     expect(fake.received.map((m) => m.method)).toEqual([
@@ -191,7 +206,20 @@ describe('probeCodexRateLimits (mocked app-server JSON-RPC)', () => {
       'initialized',
       'account/read',
       'account/rateLimits/read',
+      'model/list',
+      'model/list',
     ])
+    expect(fake.received.at(-1)?.params).toEqual({ cursor: 'more' })
+  })
+
+  it('keeps usable quota if the model list is unavailable', async () => {
+    const fake = new FakeAppServer((msg, proc) => {
+      if (msg.method === 'model/list') proc.send({ id: msg.id, error: { code: -32601 } })
+      else if (msg.id) proc.send({ id: msg.id, result: msg.id === 3 ? PRO_RATE_LIMITS_RESULT : {} })
+    })
+    expect(
+      await probeCodexRateLimits({ bin: '/fake/codex', home, env: {}, spawnFn: () => fake }),
+    ).toEqual({ rateLimits: PRO_RATE_LIMITS_RESULT, account: {} })
   })
 
   it('enforces bounded timeout, kills stalled child, and returns null when offline/hanging', async () => {
@@ -354,12 +382,17 @@ describe('collect() integration: live Pro probe + session-log fallback', () => {
       probeCodex: async () => ({
         rateLimits: PRO_RATE_LIMITS_RESULT,
         account: PRO_ACCOUNT_RESULT,
+        models: [{ model: 'gpt-6.3-astra', isDefault: true, efforts: ['xhigh'] }],
       }),
     })
 
     expect(done.failed).toEqual([])
     const nowIso = new Date(NOW).toISOString()
     const facts = loadFacts(db, plans, nowIso)
+    expect(facts.codex_models).toEqual([
+      { model: 'gpt-6.3-astra', isDefault: true, efforts: ['xhigh'] },
+    ])
+    expect(loadFacts(db, plans, new Date(NOW + HOUR).toISOString()).codex_models).toBeUndefined()
     expect(facts.readings).toEqual([
       {
         provider: 'codex',

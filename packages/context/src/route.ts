@@ -5,6 +5,7 @@
 // as Agent Hub's launch-defaults (policy v5), field for field, so `--json` matches.
 
 import {
+  agyPoolProviderForModel,
   type Credit,
   type Facts,
   optionUsage,
@@ -139,6 +140,7 @@ function launchRow(
   workRole: string | null,
   model: string | null,
   project: string | null,
+  choices: Facts['codex_models'],
 ): LaunchRow {
   const toolDef = policy.tools.find((entry) => entry.name === tool)
   const base: ToolEntry & { use?: boolean } = job.tools[tool] ??
@@ -148,9 +150,38 @@ function launchRow(
       use: false,
       why: `No ${tool} entry for this job.`,
     }
-  const row = withProjectDefault(base, project) as ToolEntry & {
+  let row = withProjectDefault(base, project) as ToolEntry & {
     use?: boolean
     project_default?: string
+  }
+  // Explicit selections, project overrides and special access programs stay pinned.
+  if (
+    tool === 'codex' &&
+    choices &&
+    row.follow_provider_default &&
+    !model &&
+    !row.project_default &&
+    !row.daybreak
+  ) {
+    const compatible = choices.filter(
+      (choice) => !row.effort || choice.efforts.includes(row.effort),
+    )
+    const recommended = compatible.find((choice) => choice.isDefault)
+    const entry = recommended && catalog.get(`codex/${recommended.model}`)
+    if (recommended && entry?.provider === 'codex' && !entry.discovered) {
+      row = {
+        ...row,
+        model: recommended.model,
+        why: 'The signed-in Codex account recommends this model.',
+      }
+    } else if (!compatible.some((choice) => choice.model === row.model)) {
+      row = {
+        ...row,
+        launchable: false,
+        use: false,
+        why: 'Codex lists no compatible default or fallback.',
+      }
+    }
   }
   const denied = denyReason(
     policy,
@@ -238,6 +269,7 @@ export function route(
         workRole,
         request.model ?? null,
         request.project ?? null,
+        facts?.codex_models,
       ),
     ),
   )
@@ -258,6 +290,7 @@ export function route(
 
 /** The subscription a tool/model draws on: a model id's prefix (none we track when not listed), else the tool's. */
 function usageProvider(policy: LaunchPolicy, tool: string, model: string | null): string | null {
+  if (model && (TOOL_ALIASES[tool] ?? tool) === 'antigravity') return agyPoolProviderForModel(model)
   const prefix = model?.includes('/') ? (model.split('/')[0] as string) : null
   if (prefix) return policy.usageProviders.includes(prefix) ? prefix : null
   return policy.tools.find((entry) => entry.name === tool)?.usageProvider ?? null

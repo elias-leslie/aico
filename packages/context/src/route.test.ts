@@ -83,6 +83,61 @@ const cases = readdirSync(join(DIR, 'route'))
   .map((name) => name.slice(0, -5))
 
 describe('route', () => {
+  it('follows the visible Codex default only for opted-in roles and compatible curated models', () => {
+    const scoped = structuredClone(policy)
+    const job = scoped.jobs.find((item) => item.name === 'operations')!
+    job.tools.codex = {
+      model: 'gpt-6.3-astra',
+      effort: 'xhigh',
+      follow_provider_default: true,
+      why: 'Operations',
+      projects: { fixed: { model: 'gpt-6.1-sol', effort: 'high', why: 'Project choice' } },
+    }
+    const facts: Facts = {
+      readings: [],
+      credits: {},
+      refusals: [],
+      codex_models: [
+        { model: 'gpt-6.2-sol', isDefault: true, efforts: ['xhigh'] },
+        { model: 'gpt-6.3-astra', isDefault: false, efforts: ['xhigh'] },
+      ],
+    }
+    const pick = (role = 'operations', project?: string) =>
+      route(scoped, catalog, { role, tool: 'codex', project }, facts).rows[0]
+    expect(pick()).toMatchObject({ model: 'gpt-6.2-sol', effort: 'xhigh', launchable: true })
+    expect(pick('operations', 'fixed')).toMatchObject({ model: 'gpt-6.1-sol', effort: 'high' })
+    expect(pick('implementation')?.model).toBe('gpt-6.1-sol')
+    facts.codex_models![0]!.efforts = ['medium']
+    expect(pick()?.model).toBe('gpt-6.3-astra')
+    facts.codex_models = [{ model: 'unknown-preview', isDefault: true, efforts: ['xhigh'] }]
+    expect(pick()).toMatchObject({ model: 'gpt-6.3-astra', launchable: false })
+    delete facts.codex_models
+    expect(pick()).toMatchObject({ model: 'gpt-6.3-astra', launchable: true })
+  })
+
+  it('charges Antigravity models to the pool that serves them', () => {
+    const now = '2026-12-11T19:40:00.000Z'
+    const facts: Facts = {
+      readings: ['antigravity', 'antigravity-3p'].map((provider, i) => ({
+        provider,
+        window_minutes: 300,
+        observed_at: now,
+        used_percent: i * 100,
+        resets_at: null,
+        source: 'agy',
+      })),
+      credits: {},
+      refusals: [],
+    }
+    const usage = (model: string) =>
+      route(policy, catalog, { role: 'operations', tool: 'agy', model }, facts, now).rows[0]?.usage
+    expect(usage('gemini-4-neon')).toMatchObject({ provider: 'antigravity', status: 'ok' })
+    expect(usage('claude-sonnet-5-5')).toMatchObject({
+      provider: 'antigravity-3p',
+      status: 'used_up',
+    })
+  })
+
   it.each(cases)('%s matches Agent Hub field for field', (name) => {
     const expected = JSON.parse(
       readFileSync(join(DIR, 'route', `${name}.json`), 'utf8'),

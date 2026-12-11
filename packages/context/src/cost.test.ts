@@ -74,6 +74,49 @@ afterEach(() => {
 })
 
 describe('context inventory and use', () => {
+  it.each([false, true])(
+    'upgrades the inherited operations default, preserving a pin (%s)',
+    (pinned) => {
+      const dir = mkdtempSync(join(tmpdir(), 'aico-operations-'))
+      const path = join(dir, 'context.db')
+      try {
+        const db = openContext(path)
+        putSetting(db, 'launch', { version: 5, about: '', usage_providers: [], work_roles: [] })
+        db.prepare(
+          'INSERT INTO launch_tools (name, label, default_row, position) VALUES (?, ?, ?, 0)',
+        ).run(
+          'codex',
+          'Codex',
+          JSON.stringify({ model: 'gpt-6.1-sol', effort: 'xhigh', daybreak: false }),
+        )
+        const tools = {
+          'claude-code': { model: 'sonnet' },
+          ...(pinned && { codex: { model: 'fixed' } }),
+        }
+        db.prepare(
+          'INSERT INTO roles (name, label, tools, context, position, updated_at) VALUES (?, ?, ?, ?, 0, ?)',
+        ).run('operations', 'Operations', JSON.stringify(tools), 'full', now.toISOString())
+        db.exec('PRAGMA user_version = 13')
+        db.close()
+        const upgraded = openContext(path)
+        try {
+          const policy = loadPolicy(upgraded)!
+          expect(policy.jobs[0]?.tools).toMatchObject({
+            'claude-code': { model: 'sonnet' },
+            codex: pinned
+              ? { model: 'fixed' }
+              : { model: 'gpt-6.3-astra', effort: 'xhigh', follow_provider_default: true },
+          })
+          expect(policy.tools[0]?.defaultRow?.model).toBe('gpt-6.1-sol')
+        } finally {
+          upgraded.close()
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    },
+  )
+
   it('upgrades a version-3 inventory opened before the role-context review fix', () => {
     const dir = mkdtempSync(join(tmpdir(), 'aico-context-v3-'))
     const path = join(dir, 'context.db')
@@ -86,7 +129,7 @@ describe('context inventory and use', () => {
       old.close()
       const upgraded = openContext(path)
       try {
-        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 13 })
+        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 14 })
         expect(
           upgraded
             .prepare("SELECT warn_tokens FROM context_budgets WHERE harness = 'agy' AND role = '*'")

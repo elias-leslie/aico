@@ -36,6 +36,13 @@ export interface Refusal {
   count: number
 }
 
+/** Only picker-visible choices from the signed-in Codex CLI. */
+export interface CodexChoice {
+  model: string
+  isDefault: boolean
+  efforts: string[]
+}
+
 export interface Facts {
   readings: Reading[]
   credits: Record<string, Credit>
@@ -43,6 +50,8 @@ export interface Facts {
   refusals: Refusal[]
   /** When the facts were last collected (ISO); routing says "as of" this. */
   collected_at?: string
+  /** Absent when the last usage pass couldn't get a complete, current list. */
+  codex_models?: CodexChoice[]
   /** Providers whose facts cannot be trusted now, by provider id, with the plain reason. */
   unreadable?: Record<string, string>
   /** Providers with no plan now, by provider id, with when it ended (facts.ts decides). */

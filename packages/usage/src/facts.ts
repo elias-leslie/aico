@@ -236,10 +236,12 @@ export function loadFacts(db: Database, plans: Plans, now: string): Facts {
   }
   const planEnded = endedPlans(db, plans, now)
   if (Object.keys(planEnded).length) facts.plan_ended = planEnded
-  const saved = getState<{ at: string; problems?: Record<string, string>; failed?: string[] }>(
-    db,
-    'collected',
-  )
+  const saved = getState<{
+    at: string
+    problems?: Record<string, string>
+    failed?: string[]
+    codex_models?: Facts['codex_models']
+  }>(db, 'collected')
   if (!saved) return facts
   facts.collected_at = saved.at
   // Stale facts, or a provider that failed on the last collection, are unknown to routing.
@@ -257,6 +259,8 @@ export function loadFacts(db: Database, plans: Plans, now: string): Facts {
     for (const poolId of poolProviderIds(provider)) unreadable[poolId] = reason
   }
   if (Object.keys(unreadable).length) facts.unreadable = unreadable
+  if (saved.codex_models && !unreadable.codex && !planEnded.codex)
+    facts.codex_models = saved.codex_models
   return facts
 }
 

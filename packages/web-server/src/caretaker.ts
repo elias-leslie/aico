@@ -1,6 +1,6 @@
 // `aico caretaker`: the agent nobody has to watch. When a Status problem outlasts self-healing, one
-// question to a good model (Antigravity first, the Gemini free tier when the subscription isn't
-// there), one action from a list kept as data, and one look to see whether it cleared.
+// question through eligible subscriptions, one action from a list kept as data, and one look to
+// see whether it cleared. Selected faults can also get a separate repair session.
 //
 // The leash is the shape, not a prompt: the model has no tools and answers with an action id; only
 // ids listed for that row do anything, and the command comes from data/caretaker.json, run without a
@@ -25,6 +25,7 @@ export interface CaretakerAction {
 
 export interface FixAgentPolicy {
   enabled: boolean
+  tools: string[]
   rows: string[]
   never_rows: string[]
   max_wakes_per_day: number
@@ -65,6 +66,8 @@ export interface FixAgentRequest {
 
 export interface FixAgentResult {
   woken: boolean
+  tool?: string
+  model?: string
   /** True when an existing fixing session for this fault is still running. */
   alreadyRunning?: boolean
   session?: string | null
@@ -134,7 +137,7 @@ export interface CaretakerDeps {
   /** The rows as a reader sees them. */
   rows(): Promise<ProblemRow[]>
   /** One question through the chain, or why nothing answered. */
-  ask(question: string): Promise<ModelAnswer | { failed: string }>
+  ask(question: string, project: string): Promise<ModelAnswer | { failed: string }>
   /** Runs a command from the policy, or a read-only evidence command; exit code and output. */
   run(argv: string[]): Promise<{ code: number; output: string }>
   notify(notice: Record<string, unknown>): Promise<void>
@@ -157,6 +160,10 @@ const glob = (pattern: string, text: string) =>
   new RegExp(`^${pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '.*')}$`).test(text)
 const matches = (patterns: readonly string[], text: string) =>
   patterns.some((pattern) => glob(pattern, text))
+
+function projectOf(row: ProblemRow): string {
+  return row.project || (row.id.startsWith('deploy:') ? row.id.slice('deploy:'.length) : 'aico')
+}
 
 /** The actions the model may name for this row. */
 export const actionsFor = (policy: Policy, rowId: string): CaretakerAction[] =>
@@ -270,7 +277,10 @@ export async function askChain(
   policy: Policy,
   text: string,
   via: {
-    sub(model: string, text: string): Promise<{ data?: unknown; text?: string; failed?: string }>
+    sub(
+      model: string,
+      text: string,
+    ): Promise<{ data?: unknown; text?: string; failed?: string; stop?: boolean }>
     free(model: string, text: string): Promise<string>
   },
   freeTierDrill = false,
@@ -281,6 +291,7 @@ export async function askChain(
     const answer = parseAnswer(out.data ?? out.text)
     if (answer) return { ...answer, model }
     failures.push(`${model}: ${out.failed ?? 'answer did not fit'}`)
+    if (out.stop) return { failed: failures.join('; ') }
   }
   for (const model of freeTierDrill ? policy.free_tier_models : []) {
     try {
@@ -474,8 +485,7 @@ export async function pass(
       })
       return false
     }
-    const project =
-      row.project || (row.id.startsWith('deploy:') ? row.id.slice('deploy:'.length) : 'aico')
+    const project = projectOf(row)
     const requestId = fixAgentRequestId(row.id, episode.at)
     let result: FixAgentResult
     try {
@@ -525,7 +535,8 @@ export async function pass(
     say({
       row: row.id,
       what: 'woke-agent',
-      text: `Woke fixing agent ${result.session ?? requestId} for ${project}: ${diagnosis}`,
+      model: result.model,
+      text: `Started ${result.tool ?? 'a fixing agent'} for ${project} (${result.session ?? requestId}). ${diagnosis}`,
     })
     return true
   }
@@ -622,7 +633,7 @@ export async function pass(
     state.calls += 1
     const logs = await evidence(policy, row, deps)
     const answer = await deps
-      .ask(question(policy, row, candidates, logs))
+      .ask(question(policy, row, candidates, logs), projectOf(row))
       .catch((error: Error) => ({ failed: error.message }))
     if ('failed' in answer) {
       state.askAfter = now + policy.no_model_wait_minutes * 60_000
@@ -636,6 +647,8 @@ export async function pass(
       return
     }
     const { diagnosis, model } = answer
+    state.said = state.said.filter((key) => key !== 'no-model')
+    delete state.askAfter
     say({ row: id, what: 'diagnosed', text: diagnosis, model })
     const episode: Episode = {
       at: now,

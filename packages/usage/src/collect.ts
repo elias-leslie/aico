@@ -127,14 +127,16 @@ export async function collect(db: Database, io: CollectIo): Promise<Collected> {
   // Live Codex app-server probe: reads account/rateLimits/read + account/read directly so plan
   // upgrades pick up fresh windows immediately without waiting for a session turn. Falls back
   // cleanly to the session-log readings above when Codex is unavailable or offline.
+  let codexModels: CodexLiveProbePayload['models']
   try {
-    await collectCodexLive(db, {
+    const live = await collectCodexLive(db, {
       home: io.home,
       env: io.env,
       now: io.now,
       minIntervalS: gap,
       probeCodex: io.probeCodex,
     })
+    codexModels = live.models
   } catch {
     // Clean fallback: session logs already supplied any readings on disk.
   }
@@ -220,6 +222,6 @@ export async function collect(db: Database, io: CollectIo): Promise<Collected> {
     new Date(io.now - config.lookback_days * 86400_000).toISOString(),
   )
   const at = new Date(io.now).toISOString()
-  putState(db, 'collected', { at, problems, failed })
+  putState(db, 'collected', { at, problems, failed, codex_models: codexModels })
   return { at, problems, failed }
 }

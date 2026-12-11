@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { jobEnv, type StatusRow } from '@aico/status'
@@ -6,8 +6,14 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { POLICY } from './caretaker'
 import { runCaretakerCli, shoppingMachinePower, wakeCaretakerFixAgent } from './caretaker-cli'
 
+const credentials = vi.hoisted(() => vi.fn(async () => [{ type: 'oauth' }]))
 vi.mock('@aico/agent', () => ({
   ask: async () => ({ outcome: { kind: 'done', text: 'ready' } }),
+  HARNESS: { providers: { codex: 'openai' } },
+  allowedModels: () => ({ getModel: (_provider: string, name: string) => name === 'gpt-6.1-sol' }),
+  PiAuthStore: class {
+    list = credentials
+  },
 }))
 vi.mock('@aico/video', () => ({
   generate: async () => ({ text: 'ready' }),
@@ -84,32 +90,153 @@ it('reports the caretaker and route-check deadlines from its scheduled interval'
   expect(rows[0]).not.toHaveProperty('next_run')
 })
 
-it('wakeCaretakerFixAgent dedupes live roots, routes models, and calls st aico create', async () => {
-  const io = {
-    out: () => {},
-    err: () => {},
-    baseUrl: 'http://local',
-    dataDir: '/tmp/data',
-    repoRoot: '/srv/workspaces/projects/aico',
-    env: {},
+it('clears an earlier model warning only after a successful diagnosis', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aico-caretaker-recovered-'))
+  dirs.push(dataDir)
+  const directory = join(dataDir, 'caretaker')
+  mkdirSync(directory)
+  const now = new Date()
+  const day = now.toISOString().slice(0, 10)
+  const saved = { day, said: ['no-model'], routesAt: now.getTime() }
+  writeFileSync(join(directory, 'state.json'), JSON.stringify(saved))
+  const rows: StatusRow[] = []
+  vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.body) rows.push(...JSON.parse(String(init.body)))
+    return Response.json({ rows: [] })
+  })
+  let log = ''
+  for (const what of ['no-model', 'diagnosed', 'woke-agent', 'no-model']) {
+    log += `${JSON.stringify({ at: now.toISOString(), what, text: what })}\n`
+    writeFileSync(join(directory, 'log.jsonl'), log)
+    expect(await runCaretakerCli(['run'], { ...io, dataDir })).toBe(0)
   }
-  const baseReq = {
-    requestId: 'caretaker-fix-deploy-myapp-1234',
-    row: {
-      id: 'deploy:myapp',
-      what: 'myapp deploy',
-      kind: 'service',
-      machine: 'ws',
-      project: 'myapp',
-      shown: 'failed',
-      meaning: 'HTTP 502',
-    },
-    project: 'myapp',
-    diagnosis: 'Crash on boot.',
-    logs: 'Error: boom',
-    workRole: 'operations',
-  }
+  expect(rows.map((row) => row.state)).toEqual(['warn', 'ok', 'ok', 'warn'])
+})
 
+const io = {
+  out: () => {},
+  err: () => {},
+  baseUrl: 'http://local',
+  dataDir: '/tmp/data',
+  repoRoot: '/srv/workspaces/projects/aico',
+  env: {},
+}
+const baseReq = {
+  requestId: 'caretaker-fix-deploy-myapp-1234',
+  row: {
+    id: 'deploy:myapp',
+    what: 'myapp deploy',
+    kind: 'service',
+    machine: 'ws',
+    project: 'myapp',
+    shown: 'failed',
+    meaning: 'HTTP 502',
+  },
+  project: 'myapp',
+  diagnosis: 'Crash on boot.',
+  logs: 'Error: boom',
+  workRole: 'operations',
+}
+
+function available(...slugs: string[]) {
+  vi.stubGlobal('fetch', async () =>
+    Response.json(
+      slugs.map((slug) => ({ slug, enabled: true, launchable: true, accepts_first_message: true })),
+    ),
+  )
+}
+
+const choice = (tool: string, model: string, status = 'ok') => ({
+  tool,
+  model,
+  use: true,
+  launchable: true,
+  allowed: true,
+  usage: { status },
+})
+
+it('previews the project routes without launching, ignoring ineligible and unrelated tools', async () => {
+  available('pi', 'agy', 'codex', 'claude-code')
+  const rows = [
+    choice('unrelated', 'unknown'),
+    choice('pi', 'opencode-go/deepseek-v4.1-flash'),
+    choice('claude-code', 'sonnet', 'no_plan'),
+    { ...choice('codex', 'gpt-6.3-astra'), effort: 'xhigh' },
+    choice('antigravity', 'gemini-4-neon'),
+  ]
+  const run = vi.fn(async (_argv: string[]) => ({ code: 0, output: JSON.stringify({ rows }) }))
+  let text = ''
+  const preview = {
+    ...io,
+    run,
+    out: (line: string) => {
+      text += line
+    },
+  }
+  expect(await runCaretakerCli(['routes', 'myapp'], preview)).toBe(0)
+  expect(run.mock.calls).toEqual([
+    [['st', 'models', 'route', '--role', 'operations', '--project', 'myapp', '--json']],
+  ])
+  expect(text).toContain('Diagnosis first tries gemini-4-neon')
+  expect(text).toContain('then codex/gpt-6.1-sol')
+  expect(text).toContain('Repair first uses codex gpt-6.3-astra xhigh')
+  expect(text).toContain('pi opencode-go/deepseek-v4.1-flash')
+  expect(text).not.toContain('sonnet')
+})
+
+it('keeps an API key out of diagnosis even when a Codex repair session is eligible', async () => {
+  available('codex')
+  credentials.mockResolvedValueOnce([{ type: 'api_key' }])
+  const rows = [choice('codex', 'gpt-6.3-astra')]
+  const out = vi.fn()
+  const run = async () => ({ code: 0, output: JSON.stringify({ rows }) })
+  expect(await runCaretakerCli(['routes'], { ...io, run, out })).toBe(0)
+  expect(out).toHaveBeenCalledWith('No eligible diagnosis model.\n')
+  expect(out).toHaveBeenCalledWith('Repair first uses codex gpt-6.3-astra.\n')
+})
+
+it('never launches the UI default on missing, disallowed, or unreadable routes', async () => {
+  vi.stubGlobal('fetch', async () => Response.json({ defaultSlug: 'codex' }))
+  for (const output of [
+    'invalid',
+    '{"rows":[]}',
+    JSON.stringify({ rows: [choice('codex', 'gpt-6.3-astra', 'unknown')] }),
+  ]) {
+    const run = vi.fn(async (_argv: string[]) => ({ code: 0, output }))
+    const result = await wakeCaretakerFixAgent(io, baseReq, run, [
+      { id: 'myapp', root: '/tmp/myapp' },
+    ])
+    expect(result.woken).toBe(false)
+    expect(run).toHaveBeenCalledTimes(1)
+  }
+})
+
+it('uses the eligible installed repair tool, skipping unavailable, disallowed and spent choices', async () => {
+  available('agy', 'pi', 'claude-code')
+  const rows = [
+    choice('codex', 'gpt-6.3-astra'),
+    { ...choice('claude-code', 'sonnet'), use: false },
+    choice('pi', 'opencode-go/example', 'on_credits'),
+    choice('antigravity', 'gemini-4-neon'),
+  ]
+  const launches: string[][] = []
+  const result = await wakeCaretakerFixAgent(
+    io,
+    baseReq,
+    async (argv) => {
+      if (argv[1] === 'models') return { code: 0, output: JSON.stringify({ rows }) }
+      launches.push(argv)
+      return { code: 0, output: '{"hostIdentity":"sess-gemini"}' }
+    },
+    [{ id: 'myapp', root: '/tmp/myapp' }],
+  )
+  expect(launches).toHaveLength(1)
+  expect(launches[0]).toEqual(expect.arrayContaining(['--tool', 'agy', '--model', 'gemini-4-neon']))
+  expect(result).toMatchObject({ woken: true, model: 'gemini-4-neon', session: 'sess-gemini' })
+})
+
+it('wakeCaretakerFixAgent dedupes live roots, routes models, and calls st aico create', async () => {
+  available('claude-code')
   // Live prior root -> deduped without launching a second agent.
   const liveCalls: string[][] = []
   const liveRes = await wakeCaretakerFixAgent(
@@ -163,7 +290,12 @@ it('wakeCaretakerFixAgent dedupes live roots, routes models, and calls st aico c
     },
     [{ id: 'myapp', root: '/srv/workspaces/projects/myapp' }],
   )
-  expect(woken).toEqual({ woken: true, session: 'sess-new-1' })
+  expect(woken).toEqual({
+    woken: true,
+    session: 'sess-new-1',
+    tool: 'claude-code',
+    model: 'claude-sonnet-4-6',
+  })
   expect(calls[1]?.slice(0, 4)).toEqual(['st', 'aico', 'create', 'caretaker-fix-deploy-myapp-1234'])
   expect(calls[1]).toContain('--tool')
   expect(calls[1]).toContain('claude-code')

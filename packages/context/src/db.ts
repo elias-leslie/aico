@@ -264,6 +264,14 @@ const MIGRATIONS = [
   // Default operator telemetry threshold for Antigravity (agy) context deliveries.
   `INSERT OR IGNORE INTO context_budgets (harness, role, warn_tokens, note, updated_at)
      VALUES ('agy', '*', 32000, 'Antigravity harness context warning threshold.', '2026-12-11T00:00:00Z');`,
+  // Only operations inherited from the old Sol default. Keep other roles and explicit pins intact.
+  `UPDATE roles SET tools = json_insert(roles.tools, '$.codex', json_set(t.default_row,
+       '$.model', 'gpt-6.3-astra', '$.follow_provider_default', json('true'),
+       '$.why', 'Use GPT-6.3 Astra when Codex has no compatible recommendation.'))
+     FROM launch_tools AS t
+     WHERE roles.name = 'operations' AND json_type(roles.tools, '$.codex') IS NULL
+       AND t.name = 'codex' AND json_extract(t.default_row, '$.model') = 'gpt-6.1-sol'
+       AND json_extract(t.default_row, '$.daybreak') = 0;`,
 ]
 
 /** The context DB file in a data directory. */

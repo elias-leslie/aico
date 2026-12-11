@@ -460,6 +460,20 @@ describe('caretaker question and answers', () => {
     })
   })
 
+  it('can move past an unavailable subscription but stops at a policy refusal', async () => {
+    const sub = vi
+      .fn()
+      .mockResolvedValueOnce({ failed: 'signed out' })
+      .mockResolvedValueOnce({ failed: 'refused', stop: true })
+      .mockResolvedValueOnce({ data: { diagnosis: 'not permitted', action: 'none' } })
+    const result = await askChain({ ...POLICY, models: ['first', 'second', 'third'] }, 'diagnose', {
+      sub,
+      free: vi.fn(),
+    })
+    expect(result).toEqual({ failed: 'first: signed out; second: refused' })
+    expect(sub).toHaveBeenCalledTimes(2)
+  })
+
   it('the shipped policy gives no action any way to delete, deploy, publish or send', () => {
     for (const action of POLICY.actions) {
       const words = action.argv.join(' ')

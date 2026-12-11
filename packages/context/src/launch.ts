@@ -16,6 +16,8 @@ export interface Alternate {
 export interface ToolEntry {
   model: string | null
   effort: string | null
+  /** Prefer a compatible, curated default from the signed-in tool. Model above is the fallback. */
+  follow_provider_default?: boolean
   daybreak?: boolean
   launchable?: boolean
   alternates?: Alternate[]

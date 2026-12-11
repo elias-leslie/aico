@@ -37,6 +37,7 @@ import {
   speedOf,
   startFile,
 } from './transcripts'
+import type { CodexChoice } from './windows'
 
 const CODEX_SOURCE = 'codex_session_log'
 const CODEX_APP_SERVER_SOURCE = 'codex_app_server'
@@ -404,6 +405,7 @@ export interface CodexLiveProbePayload {
   rateLimits: unknown
   /** Optional result object returned by `account/read` (fallback source for `planType`). */
   account?: unknown
+  models?: CodexChoice[]
 }
 
 export interface CodexProbeOptions {
@@ -432,6 +434,7 @@ export interface CodexLiveResult {
   status: 'ok' | 'unavailable' | 'fallback'
   readings: number
   planType: string | null
+  models?: CodexChoice[]
 }
 
 function isExecutable(path: string): boolean {
@@ -469,6 +472,18 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function stringOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function visibleChoices(data: unknown[]): CodexChoice[] {
+  return data.flatMap((item) => {
+    const row = asRecord(item)
+    const model = stringOrNull(row?.model)
+    if (!model || row?.hidden !== false || !Array.isArray(row.supportedReasoningEfforts)) return []
+    const efforts = row.supportedReasoningEfforts.flatMap(
+      (entry) => stringOrNull(asRecord(entry)?.reasoningEffort) ?? [],
+    )
+    return [{ model, isDefault: row.isDefault === true, efforts }]
+  })
 }
 
 function parseEpochMs(value: unknown): number | null {
@@ -579,12 +594,21 @@ export async function probeCodexRateLimits(
     let initialized = false
     let gotAccount = false
     let gotRateLimits = false
+    let gotModels = false
+    let pageId = 4
+    const models: CodexChoice[] = []
     let accountResult: unknown = null
     let rateLimitsResult: unknown = null
     let buffer = ''
 
     const currentPayload = (): CodexLiveProbePayload | null =>
-      rateLimitsResult !== null ? { rateLimits: rateLimitsResult, account: accountResult } : null
+      rateLimitsResult !== null
+        ? {
+            rateLimits: rateLimitsResult,
+            account: accountResult,
+            ...(gotModels && models.length ? { models } : {}),
+          }
+        : null
 
     const finish = (payload: CodexLiveProbePayload | null): void => {
       if (settled) return
@@ -613,7 +637,7 @@ export async function probeCodexRateLimits(
     }
 
     const maybeFinish = (): void => {
-      if (gotAccount && gotRateLimits) finish(currentPayload())
+      if (gotAccount && gotRateLimits && (gotModels || !rateLimitsResult)) finish(currentPayload())
     }
 
     const handleLine = (line: string): void => {
@@ -637,6 +661,7 @@ export async function probeCodexRateLimits(
           writeMessage({ jsonrpc: '2.0', method: 'initialized', params: {} })
           writeMessage({ jsonrpc: '2.0', id: 2, method: 'account/read', params: {} })
           writeMessage({ jsonrpc: '2.0', id: 3, method: 'account/rateLimits/read', params: {} })
+          writeMessage({ jsonrpc: '2.0', id: pageId, method: 'model/list', params: {} })
         }
         return
       }
@@ -649,6 +674,20 @@ export async function probeCodexRateLimits(
       if (msg.id === 3) {
         gotRateLimits = true
         rateLimitsResult = msg.error !== undefined ? null : (msg.result ?? null)
+        maybeFinish()
+      }
+      if (msg.id === pageId && !gotModels) {
+        const page = asRecord(msg.result)
+        if (!Array.isArray(page?.data)) models.length = 0
+        else {
+          models.push(...visibleChoices(page.data))
+          const cursor = stringOrNull(page.nextCursor)
+          if (cursor) {
+            writeMessage({ jsonrpc: '2.0', id: ++pageId, method: 'model/list', params: { cursor } })
+            return
+          }
+        }
+        gotModels = true
         maybeFinish()
       }
     }
@@ -729,5 +768,5 @@ export async function collectCodexLive(
     }
     return stored
   })
-  return { status: 'ok', readings, planType }
+  return { status: 'ok', readings, planType, models: payload.models }
 }
