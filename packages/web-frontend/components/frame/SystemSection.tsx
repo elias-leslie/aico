@@ -238,6 +238,7 @@ export function SystemSection({ popout = false }: { popout?: boolean }) {
     return (
       <GlancePopover
         title="System"
+        href="/status"
         head={{
           value:
             loud.length > 0

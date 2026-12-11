@@ -10,7 +10,7 @@ vi.mock('@/lib/hooks/use-media-query', () => ({
   useMediaQuery: () => true,
 }))
 
-describe('SideList collaborator scoping', () => {
+describe('SideList', () => {
   beforeEach(() => {
     resetAuthSessionForTest()
   })
@@ -20,7 +20,34 @@ describe('SideList collaborator scoping', () => {
     resetAuthSessionForTest()
   })
 
-  it('shows only Changes, Projects, and Workbench when /api/auth/session returns collaborator', async () => {
+  it('mirrors the owner footer and System children, merging Today and Recent into History', () => {
+    render(<SideList pathname="/history" query={new URLSearchParams()} />)
+
+    for (const label of [
+      'Projects',
+      'Changes',
+      'History',
+      'Usage',
+      'Status',
+      'Backups',
+      'Machines',
+      'Routines',
+    ]) {
+      expect(
+        screen.getByRole('link', { name: new RegExp(`^${label}`) }),
+      ).toBeVisible()
+    }
+    expect(screen.getByRole('button', { name: 'Notes' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Files' })).toBeVisible()
+    expect(screen.getByRole('link', { name: 'History' })).toHaveAttribute(
+      'aria-current',
+      'page',
+    )
+    expect(screen.queryByRole('link', { name: 'Today' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Recent' })).toBeNull()
+  })
+
+  it('shows only Projects, Changes, History, and Workbench for collaborators', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -52,19 +79,21 @@ describe('SideList collaborator scoping', () => {
       'page',
     )
     expect(screen.getByRole('link', { name: 'Projects' })).toBeVisible()
+    expect(screen.getByRole('link', { name: 'History' })).toBeVisible()
     expect(screen.getByRole('link', { name: 'Workbench' })).toBeVisible()
 
     for (const hidden of [
       'Status',
-      'Today',
-      'Recent',
-      'Quota',
       'Backups',
       'Machines',
+      'Routines',
+      'Usage',
+      'Today',
+      'Recent',
     ]) {
       expect(screen.queryByRole('link', { name: hidden })).toBeNull()
     }
     expect(screen.queryByRole('button', { name: 'Notes' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Captures' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Files' })).toBeNull()
   })
 })

@@ -200,4 +200,26 @@ describe('TouchTips', () => {
     act(() => vi.advanceTimersByTime(500))
     expect(tip()).toBeNull()
   })
+
+  it('suppresses TouchTips and Android native link contextmenu on action-menu rows', () => {
+    render(
+      <>
+        <TouchTips />
+        <div data-no-touch-tip="" data-action-menu="">
+          <a href="/projects" title="Open project" data-testid="row-link">
+            Aico
+          </a>
+        </div>
+      </>,
+    )
+    const link = screen.getByTestId('row-link')
+    pointer(link, 'pointerdown')
+    act(() => vi.advanceTimersByTime(500))
+    expect(tip()).toBeNull()
+
+    const ctx = new Event('contextmenu', { bubbles: true, cancelable: true })
+    link.dispatchEvent(ctx)
+    expect(ctx.defaultPrevented).toBe(true)
+    pointer(link, 'pointerup')
+  })
 })

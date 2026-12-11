@@ -1,0 +1,115 @@
+/* Unified Needs you top group in the sidebar.
+   Lantern tokens only; amber beacon marks waiting items. */
+
+.section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.headRow {
+  margin: 0;
+  font: inherit;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--mist);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-align: left;
+  transition:
+    background 0.15s var(--ease-arrival),
+    color 0.15s var(--ease-arrival);
+}
+
+.head:hover {
+  background: var(--wash);
+  color: var(--bone);
+}
+
+.head:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+
+.chevron {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  color: var(--mist);
+}
+
+.count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--beacon);
+  color: var(--ink);
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.statusValue {
+  margin-left: auto;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--mist);
+}
+
+.statusChip {
+  margin-left: auto;
+  min-height: 0;
+}
+
+.quiet {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 8px 4px;
+  color: var(--mist);
+  font-size: 12.5px;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sent {
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: rgb(var(--lantern-rgb) / 0.12);
+  font-size: 12.5px;
+}
+
+@media (max-width: 1023px) {
+  .head {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .head {
+    transition-duration: 0.01s;
+  }
+}

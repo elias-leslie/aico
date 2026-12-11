@@ -83,6 +83,25 @@
   gap: 8px;
   min-height: 28px;
 }
+.popLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 6px;
+  color: var(--bone);
+  text-decoration: none;
+  transition: color 0.15s var(--ease-arrival);
+}
+.popLink:hover {
+  color: var(--lantern);
+}
+.popLink:hover .label {
+  color: var(--lantern);
+}
+.popLink:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
 .body {
   min-width: 0;
 }

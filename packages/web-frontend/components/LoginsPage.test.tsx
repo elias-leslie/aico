@@ -13,7 +13,6 @@ vi.mock('@/lib/hooks/use-hosts', () => ({
     refetch: vi.fn(),
   }),
 }))
-vi.mock('./HostsSheet', () => ({ HostSignIn: () => null }))
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -182,6 +181,17 @@ const lists = (entries: unknown[]) =>
             : { entries, assignments: {}, revealSeconds: 30 },
     ),
   )
+it('links cleanly to Settings -> Providers instead of embedding ProviderSignInPanel', async () => {
+  vi.stubGlobal('fetch', lists([entry]))
+  render(<LoginsPage />)
+  await screen.findByText('scratch')
+  expect(screen.queryByTestId('provider-signin-panel')).toBeNull()
+  expect(screen.getByRole('link', { name: 'Open Providers' })).toHaveAttribute(
+    'href',
+    '/ai-providers',
+  )
+})
+
 it('shows masked dots and a count as a value is pasted, then Saved, N characters', async () => {
   const fetcher = lists([entry])
   vi.stubGlobal('fetch', fetcher)

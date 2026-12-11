@@ -211,4 +211,51 @@ describe('buildProjectTree', () => {
     })
     expect(tree.groups[0]?.name).toBe(NO_PROJECT_NAME)
   })
+
+  it('floats pinned sessions to the top of their project group while preserving order among the rest', () => {
+    const tree = buildProjectTree({
+      teams: teams(
+        [
+          slot('aa', 'First', 'aico'),
+          slot('bbb', 'Second', 'aico'),
+          slot('cccc', 'Third', 'aico'),
+        ],
+        {
+          aa: group('idle', NOW),
+          bbb: group('working', NOW),
+          cccc: group('idle', NOW),
+        },
+      ),
+      projects: [project('aico', 'Aico', null)],
+      pinned: new Set(['cccc']),
+    })
+    expect(tree.groups[0]?.teams.map((t) => t.item.entry.label)).toEqual([
+      'Third',
+      'First',
+      'Second',
+    ])
+  })
+
+  it('excludes blocked sessions already shown in Needs you without marking their project quiet', () => {
+    const builtTeams = teams(
+      [slot('aa', 'Blocked one', 'aico'), slot('bbb', 'Other', 'neri')],
+      {
+        aa: group('needs-you', NOW),
+        bbb: group('working', NOW),
+      },
+    )
+    const blockedPanelId = builtTeams[0]?.item.id ?? ''
+    const tree = buildProjectTree({
+      teams: builtTeams,
+      projects: [
+        project('aico', 'Aico', null),
+        project('neri', 'Neri', null),
+        project('docs', 'Docs', null),
+      ],
+      excludeIds: new Set([blockedPanelId]),
+    })
+    expect(tree.groups.map((g) => g.name)).toEqual(['Neri'])
+    // Aico still has a live session (surfaced in Needs you), so it must not drop into Quiet projects.
+    expect(tree.quiet?.map((q) => q.name)).toEqual(['Docs'])
+  })
 })

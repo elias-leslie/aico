@@ -34,16 +34,21 @@ function openPlace(
 export function SettingsMenu({
   frame,
   icon = false,
+  placement = 'beside',
+  buttonClassName,
 }: {
   frame: Frame | null
   icon?: boolean
+  /** Where the menu opens for `icon` mode: beside the Rail or above the Panel footer. */
+  placement?: 'above' | 'beside'
+  buttonClassName?: string
 }) {
   const { isCollaborator } = useAuthSession()
   const [open, setOpen] = useState(false)
   const button = useRef<HTMLButtonElement>(null)
   const menu = useRef<HTMLDivElement>(null)
   const close = useCallback(() => setOpen(false), [])
-  const beside = useBeside(button, open && icon)
+  const menuStyle = useBeside(button, open && icon, placement)
   const refs = useMemo(() => [button, menu], [])
   useClickOutside(refs, close, open)
   useEffect(() => {
@@ -58,7 +63,8 @@ export function SettingsMenu({
         ref={button}
         type="button"
         className={
-          icon ? 'lantern-icon-btn compact' : 'lantern-btn ghost small'
+          buttonClassName ??
+          (icon ? 'lantern-icon-btn compact' : 'lantern-btn ghost small')
         }
         aria-haspopup="menu"
         aria-expanded={open}
@@ -81,7 +87,14 @@ export function SettingsMenu({
           role="menu"
           aria-label="Settings"
           className={`lantern-sheet lantern-enter ${icon ? styles.settingsMenuBeside : styles.settingsMenu}`}
-          style={icon ? beside : undefined}
+          style={
+            icon
+              ? {
+                  ...menuStyle,
+                  ...(placement === 'above' ? { width: undefined } : {}),
+                }
+              : undefined
+          }
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.stopPropagation()

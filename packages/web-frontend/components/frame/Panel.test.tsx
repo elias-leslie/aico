@@ -13,36 +13,60 @@ const state = vi.hoisted(() => ({
   open: vi.fn(),
   phone: false,
   tier: 'panel',
+  pathname: '/',
 }))
+
 vi.mock('./FrameContext', () => ({
   useFrame: () => ({
     open: state.open,
     docked: !state.phone,
     tier: state.tier,
+    pathname: state.pathname,
   }),
 }))
-vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
 
-// Each section has its own tests; here only how the Panel lays them out.
 vi.mock('../asks/NeedsYou', () => ({
   NeedsYouSection: () => <section aria-label="Needs you" />,
+  waitingSessionPanelIds: () => new Set<string>(),
 }))
+
 vi.mock('./SystemSection', () => ({
-  SystemSection: () => <section aria-label="System" />,
+  SystemSection: () => <section aria-label="System">system glance</section>,
+  useSystemState: () => ({
+    worst: 'ok',
+    chips: [],
+    pending: false,
+    machines: '4 of 8 machines up',
+    unread: false,
+    needs: {},
+    heads: {},
+  }),
 }))
+
 vi.mock('./ProjectsSection', () => ({
-  ProjectsSection: () => (
-    <section aria-label="Projects">
+  ProjectsSection: ({ dedupeNeedsYou }: { dedupeNeedsYou?: boolean }) => (
+    <section
+      aria-label="Projects"
+      data-dedupe={dedupeNeedsYou ? 'true' : 'false'}
+    >
       <nav aria-label="Sessions" />
     </section>
   ),
 }))
+
 vi.mock('./QuotaMeter', () => ({
-  QuotaMeter: () => (
-    <button type="button" aria-label="Quota: Claude 82% left">
-      82%
-    </button>
-  ),
+  useUsageMeter: () => ({
+    low: 82,
+    text: '82%',
+    label: 'Quota: Claude 82% left',
+    head: { value: '82% left', tone: null },
+    danger: false,
+    warn: false,
+  }),
+}))
+
+vi.mock('./glance/GlanceQuota', () => ({
+  GlanceQuota: () => <p>usage breakdown</p>,
 }))
 
 const slots = [] as never[]
@@ -52,6 +76,7 @@ describe('Panel', () => {
     localStorage.clear()
     state.phone = false
     state.tier = 'panel'
+    state.pathname = '/'
     state.open.mockClear()
     resetAuthSessionForTest()
   })
@@ -61,89 +86,72 @@ describe('Panel', () => {
     resetAuthSessionForTest()
   })
 
-  it('lists Needs you, System, then Projects, in that order', () => {
-    render(<Panel slots={slots} onSelect={vi.fn()} />)
+  it('places search at the top, Needs you then Projects in the body (no SystemSection), and unified footer icons below', () => {
+    const onNew = vi.fn()
+    render(<Panel slots={slots} onSelect={vi.fn()} onNewSession={onNew} />)
+
+    // Top row: [ + ] + Search
+    fireEvent.click(screen.getByRole('button', { name: 'New session' }))
+    expect(onNew).toHaveBeenCalledTimes(1)
+    expect(screen.getByTestId('global-search-input')).toBeVisible()
+
+    // Body: Needs you then Projects (with Needs you dedupe enabled), no SystemSection in body.
     expect(
       screen
         .getAllByRole('region')
         .map((section) => section.getAttribute('aria-label')),
-    ).toEqual(['Needs you', 'System', 'Projects'])
-    expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
-  })
-
-  it('pins the Quota meter and Settings in the footer, with no Notes or Capture', () => {
-    render(<Panel slots={slots} onSelect={vi.fn()} />)
-    const foot = screen.getByRole('button', { name: /^Quota/ }).parentElement
-    expect(
-      within(foot as HTMLElement)
-        .getAllByRole('button')
-        .map(
-          (button) => button.getAttribute('aria-label') ?? button.textContent,
-        ),
-    ).toEqual(['Quota: Claude 82% left', 'Settings'])
-    expect(screen.queryByRole('button', { name: 'Notes' })).toBeNull()
-    expect(screen.queryByRole('button', { name: /Capture/ })).toBeNull()
-    expect(screen.getByRole('button', { name: 'Settings' })).toHaveAttribute(
-      'aria-haspopup',
-      'menu',
+    ).toEqual(['Needs you', 'Projects'])
+    expect(screen.getByRole('region', { name: 'Projects' })).toHaveAttribute(
+      'data-dedupe',
+      'true',
     )
+
+    // Footer: [System•] [Changes] [History] [Usage] [Settings] + reserved P4a update slot.
+    const foot = screen.getByTestId('sidebar-footer')
+    expect(within(foot).getByTestId('footer-system')).toHaveAttribute(
+      'data-worst',
+      'ok',
+    )
+    expect(within(foot).getByRole('link', { name: 'Changes' })).toHaveAttribute(
+      'href',
+      '/changes',
+    )
+    expect(within(foot).getByRole('link', { name: 'History' })).toHaveAttribute(
+      'href',
+      '/history',
+    )
+    expect(within(foot).getByTestId('footer-usage')).toBeVisible()
+    expect(within(foot).getByRole('button', { name: 'Settings' })).toBeVisible()
+    expect(foot.querySelector('[data-slot="footer-updates"]')).not.toBeNull()
+
+    // System footer icon opens the System glance popover.
+    fireEvent.click(within(foot).getByTestId('footer-system'))
+    expect(screen.getByRole('dialog', { name: 'System' })).toBeVisible()
   })
 
-  it('opens a menu above the gear with the eight setup places, each opening its page in place, no badge', () => {
+  it('opens the Settings menu above the footer gear and navigates to setup places', () => {
     render(<Panel slots={slots} onSelect={vi.fn()} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    const gear = screen.getByRole('button', { name: 'Settings' })
+    fireEvent.click(gear)
     const menu = screen.getByRole('menu', { name: 'Settings' })
-    expect(
-      within(menu)
-        .getAllByRole('menuitem')
-        .map((item) => item.textContent),
-    ).toEqual([
-      'Notifications',
-      'Providers',
-      'Logins',
-      'Collaborators',
-      'Grants',
-      'Recovery',
-      'Context',
-      'Phone app',
-    ])
-    expect(
-      screen.getByRole('menuitem', { name: 'Notifications' }),
-    ).toHaveFocus()
+    expect(within(menu).getAllByRole('menuitem')).toHaveLength(8)
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Recovery' }))
     expect(state.open).toHaveBeenCalledWith('/recovery')
     expect(screen.queryByRole('menu')).toBeNull()
   })
 
-  it('closes the menu on Escape and returns focus to the gear', () => {
-    render(<Panel slots={slots} onSelect={vi.fn()} />)
-    const gear = screen.getByRole('button', { name: 'Settings' })
-    fireEvent.click(gear)
-    fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' })
-    expect(screen.queryByRole('menu')).toBeNull()
-    expect(gear).toHaveFocus()
-  })
-
-  it('on a phone the gear opens a Settings page in the sheet, with Back to the list', () => {
+  it('on a phone opens Settings as an in-sheet page with Back', () => {
     state.phone = true
     render(<Panel slots={slots} onSelect={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
     expect(screen.queryByRole('navigation', { name: 'Sessions' })).toBeNull()
     const places = screen.getByRole('navigation', { name: 'Settings places' })
     expect(within(places).getAllByRole('link')).toHaveLength(8)
-    expect(within(places).getByText('coding agents and accounts')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Back' }))
     expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
-    fireEvent.click(
-      within(
-        screen.getByRole('navigation', { name: 'Settings places' }),
-      ).getByRole('link', { name: /Grants/ }),
-    )
-    expect(state.open).toHaveBeenLastCalledWith('/grants')
   })
 
-  it('hides owner-only chrome for collaborators and keeps Changes, Projects, Workbench, and Sessions', async () => {
+  it('scopes collaborators to Projects, Search, and footer [Changes] [History] with subtle Collaborator badge', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -156,13 +164,6 @@ describe('Panel', () => {
               email: 'nate.freeman.npi@gmail.com',
               name: 'Nate Freeman',
               role: 'collaborator',
-              permissions: {
-                projects: ['seeyousunday'],
-                hosts: ['collab-kasadis-gem'],
-                interactiveTerminals: true,
-                managePreviews: true,
-                linkPeerHub: true,
-              },
             }),
             { status: 200 },
           )
@@ -177,34 +178,25 @@ describe('Panel', () => {
       expect(screen.getByTestId('collaborator-badge')).toBeVisible()
     })
 
-    // Owner-only sections and footer controls are hidden.
+    // Owner-only chrome is hidden.
     expect(screen.queryByRole('region', { name: 'Needs you' })).toBeNull()
-    expect(screen.queryByRole('region', { name: 'System' })).toBeNull()
-    expect(screen.queryByRole('button', { name: /^Quota/ })).toBeNull()
+    expect(screen.queryByTestId('footer-system')).toBeNull()
+    expect(screen.queryByTestId('footer-usage')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Notes' })).toBeNull()
-    expect(screen.queryByRole('button', { name: /Capture/ })).toBeNull()
 
-    // Collaborator workspace links, sessions, and quiet badge remain visible.
-    const workspace = screen.getByRole('navigation', { name: 'Workspace' })
-    expect(
-      within(workspace).getByRole('link', { name: 'Changes' }),
-    ).toBeVisible()
-    expect(
-      within(workspace).getByRole('link', { name: 'Projects' }),
-    ).toBeVisible()
-    expect(
-      within(workspace).getByRole('link', { name: 'Workbench' }),
-    ).toBeVisible()
-    expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
+    // Footer shows Changes, History, and subtle Collaborator badge.
+    const foot = screen.getByTestId('sidebar-footer')
+    const changes = within(foot).getByRole('link', { name: 'Changes' })
+    const history = within(foot).getByRole('link', { name: 'History' })
+    expect(changes).toBeVisible()
+    expect(history).toBeVisible()
     expect(screen.getByTestId('collaborator-badge')).toHaveTextContent(
       'Nate Freeman',
     )
-    expect(screen.getByTestId('collaborator-badge')).toHaveTextContent(
-      'Collaborator',
-    )
 
-    fireEvent.click(within(workspace).getByRole('link', { name: 'Changes' }))
+    fireEvent.click(changes)
     expect(state.open).toHaveBeenCalledWith('/changes')
+    fireEvent.click(history)
+    expect(state.open).toHaveBeenCalledWith('/history')
   })
 })

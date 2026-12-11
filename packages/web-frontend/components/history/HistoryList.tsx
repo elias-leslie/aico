@@ -29,9 +29,12 @@ import { HistorySearchResults } from './HistorySearchResults'
 export function HistoryList({
   failedOnly = false,
   search = '',
+  embedded = false,
 }: {
   failedOnly?: boolean
   search?: string
+  /** Rendered under HistoryPage's heading and Today timeline. */
+  embedded?: boolean
 }) {
   const [tool, setTool] = useState('')
   const [onlyFailed, setOnlyFailed] = useState(failedOnly)
@@ -96,7 +99,11 @@ export function HistoryList({
   return (
     <>
       <header className="status-head">
-        <h1>Recent sessions</h1>
+        {embedded ? (
+          <h2 className="lantern-sec">Past sessions</h2>
+        ) : (
+          <h1>Recent sessions</h1>
+        )}
         <span className="sub">{sub}</span>
       </header>
       <div className="history-search">

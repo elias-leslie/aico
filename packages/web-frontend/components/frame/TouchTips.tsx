@@ -89,9 +89,16 @@ export function TouchTips() {
       event.stopPropagation()
     }
     // On plain text the menu stays: that's how Android selects it.
+    // On rows with an action sheet (or links inside them), suppress the browser/Android native menu
+    // without stopping propagation so desktop right-click handlers still receive the event.
     const onMenu = (event: Event) => {
-      if (held && (event.target as Element).closest?.(ACTS_ON_TAP))
+      const target = event.target instanceof Element ? event.target : null
+      if (!target) return
+      if (target.closest('[data-action-menu]')) {
         event.preventDefault()
+        return
+      }
+      if (held && target.closest(ACTS_ON_TAP)) event.preventDefault()
     }
     // Only a scroll that moves the tip's element: a chat following its output elsewhere doesn't.
     const onCancel = () => {

@@ -1,15 +1,12 @@
 'use client'
 
-import { Inbox } from 'lucide-react'
-import { type ReactNode, useMemo, useRef, useState } from 'react'
-import {
-  openNeedsYou,
-  useNeedsYouRequests,
-} from '@/lib/frame/needs-you-request'
+import { Check, ChevronDown, ChevronRight, Inbox } from 'lucide-react'
+import Link from 'next/link'
+import { useMemo, useRef, useState } from 'react'
+import { useNeedsYouRequests } from '@/lib/frame/needs-you-request'
 import { useServerReach } from '@/lib/frame/server-reach'
 import {
   type AttachedFile,
-  answeredAsks,
   askCounts,
   askCountsParts,
   type OwnerAsk,
@@ -19,24 +16,29 @@ import {
 } from '@/lib/hooks/use-asks'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useNeedsYouCounts } from '@/lib/hooks/use-needs-you'
-import { useSessionAttention } from '@/lib/hooks/use-session-attention'
+import {
+  type SessionAttention,
+  useSessionAttention,
+} from '@/lib/hooks/use-session-attention'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 import { at, plural } from '@/lib/status'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { useFrame } from '../frame/FrameContext'
-import { Disclosure } from '../frame/glance/Disclosure'
 import { GlancePopover } from '../frame/glance/GlancePopover'
 import type { GlanceHead } from '../frame/glance/glance-types'
 import { RailPopover, usePopoverClose } from '../frame/RailPopover'
 import { SessionRow } from '../frame/SessionRows'
-import { asTeamRow, sortSessionEntries } from '../frame/session-entries'
-import { AnsweredCard } from './AnsweredCard'
+import {
+  asTeamRow,
+  type SessionListEntry,
+  sortSessionEntries,
+} from '../frame/session-entries'
 import { ApprovalCard } from './ApprovalCard'
 import { AttachedFileView } from './AskAttached'
 import { AskCard } from './AskCard'
 import { AsksState, askTitle, Note, useSentNote } from './ask-shared'
+import styles from './NeedsYou.module.css'
 
-type Tab = 'asks' | 'approvals' | 'answered'
 type Slot = TerminalSlot | PaneSlot
 
 /** What the side's Needs you reads besides the asks: the sessions to open when one waits. */
@@ -46,7 +48,29 @@ interface WaitingSessions {
   onSelect: (slot: Slot) => void
 }
 
-/** The Rail's Needs you icon with its count: it opens the same section the side's list starts with, as a pop-out. */
+/** Sessions stopped for the owner with no open ask of their own (a question is listed as itself). */
+function waitingSessionEntries(
+  slots: Slot[],
+  attention: SessionAttention,
+): SessionListEntry[] {
+  return sortSessionEntries(slots, attention).filter(
+    (entry) =>
+      entry.state?.group === 'needs-you' &&
+      entry.asks.blocking + entry.asks.other === 0,
+  )
+}
+
+/** Panel ids of blocked sessions currently surfaced in Needs you (used to avoid duplicate rows in Projects). */
+export function waitingSessionPanelIds(
+  slots: Slot[],
+  attention: SessionAttention,
+): Set<string> {
+  return new Set(
+    waitingSessionEntries(slots, attention).map((entry) => entry.id),
+  )
+}
+
+/** The Rail's Needs you icon with its count: opens the unified top group as a pop-out. */
 export function NeedsYouLauncher(props: Partial<WaitingSessions>) {
   const { count, summary } = useNeedsYouCounts()
   return (
@@ -71,71 +95,17 @@ export function NeedsYouLauncher(props: Partial<WaitingSessions>) {
   )
 }
 
-/** Needs you as a page in the main area (Wide, Full or the phone's sheet):
- * every question, the grant requests, and what was answered. The side's own
- * Needs you section shows the same cards on top of the list. */
+/** Needs you as a standalone page (`/needs-you`): FIDO key taps first, then open asks inline.
+ * Answered asks now live in History (`/history?tab=answered`). */
 export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const frame = useFrame()
-  return (
-    <section
-      aria-labelledby="needs-you-page-title"
-      data-testid="needs-you-panel"
-      className="flex h-full min-h-0 flex-col"
-    >
-      <NeedsYouBody
-        focus={focus}
-        onOpenSession={() => {
-          if (frame && !frame.docked) frame.close()
-        }}
-        header={(summary) => (
-          <>
-            <h1
-              id="needs-you-page-title"
-              className="min-w-0 flex-1 truncate"
-              style={{ font: '500 18px/1.2 var(--font-display)' }}
-            >
-              Needs you
-            </h1>
-            <span
-              className="truncate text-[12px]"
-              style={{ color: 'var(--mist)' }}
-            >
-              {summary}
-            </span>
-          </>
-        )}
-      />
-    </section>
-  )
-}
-
-/** The header row, tabs and cards every Needs you shares. */
-function NeedsYouBody({
-  focus,
-  header,
-  onOpenSession,
-}: {
-  focus: string | null
-  /** The title row, given the "2 agent questions · 1 notice" line. */
-  header: (summary: string) => ReactNode
-  /** Called after a card opens its session (the phone closes the sheet). */
-  onOpenSession?: () => void
-}) {
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const { approvals, isLoading: approvalsLoading } = useApprovals()
   const unreachable = useServerReach().down && !known
   const now = Date.now()
-  const waiting = openAsks(asks)
-  const answered = answeredAsks(asks, now)
-  const focused = focus ? asks.find((ask) => ask.id === focus) : undefined
-  const [tab, setTab] = useState<Tab>(
-    focused && focused.state !== 'open' ? 'answered' : 'asks',
-  )
+  const waiting = orderFocused(openAsks(asks), focus)
   const taps = approvals?.taps ?? []
-  /** What the last Send said, until the owner moves on. */
   const [sent, setSent] = useSentNote()
-  /** An attached file open in the list's place; the list stays mounted
-   * (hidden) so a half-typed reply and the scroll survive the visit. */
   const [viewing, setViewing] = useState<{
     file: AttachedFile
     question: string
@@ -158,6 +128,7 @@ function NeedsYouBody({
   ).size
   const summary = known
     ? [
+        taps.length ? plural(taps.length, 'grant') : null,
         ...askCountsParts(askCounts(asks)),
         blockedSessions ? plural(blockedSessions, 'waiting session') : null,
       ]
@@ -166,9 +137,33 @@ function NeedsYouBody({
     : 'Not loaded yet'
 
   return (
-    <>
-      <div className="flex items-center gap-2 pt-3 pr-2 pb-1 pl-4">
-        {header(summary)}
+    <section
+      aria-labelledby="needs-you-page-title"
+      data-testid="needs-you-panel"
+      className="flex h-full min-h-0 flex-col"
+    >
+      <div className="flex items-center gap-2 pt-3 pr-3 pb-2 pl-4">
+        <h1
+          id="needs-you-page-title"
+          className="min-w-0 flex-1 truncate"
+          style={{ font: '500 18px/1.2 var(--font-display)' }}
+        >
+          Needs you
+        </h1>
+        <span className="truncate text-[12px]" style={{ color: 'var(--mist)' }}>
+          {summary}
+        </span>
+        <Link
+          href="/history?tab=answered"
+          className="lantern-btn ghost small"
+          onClick={(event) => {
+            if (!frame) return
+            event.preventDefault()
+            frame.open('/history?tab=answered')
+          }}
+        >
+          Answered
+        </Link>
       </div>
       {viewing && (
         <AttachedFileView
@@ -178,139 +173,74 @@ function NeedsYouBody({
         />
       )}
       <div
-        role="tablist"
-        aria-label="Needs you"
         hidden={viewing !== null}
-        className="flex flex-none gap-1 px-3 pb-2"
-        style={{ borderBottom: '1px solid var(--paper-veil)' }}
-      >
-        <TabButton id="asks" tab={tab} onSelect={setTab}>
-          Asks{waiting.length ? ` ${waiting.length}` : ''}
-        </TabButton>
-        <TabButton id="approvals" tab={tab} onSelect={setTab}>
-          Grants{taps.length ? ` ${taps.length}` : ''}
-        </TabButton>
-        <TabButton id="answered" tab={tab} onSelect={setTab}>
-          Answered
-        </TabButton>
-      </div>
-      <div
-        role="tabpanel"
-        hidden={viewing !== null}
-        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-3 pb-4"
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-2 pb-4"
       >
         <div className="mb-2.5 empty:hidden">
           <AsOfNote />
         </div>
-        {tab === 'approvals' ? (
-          approvalsLoading ? (
-            <Note>Checking grant requests…</Note>
-          ) : approvals?.state !== 'ok' ? (
+        {sent && (
+          <p role="status" className={`mb-2.5 ${styles.sent}`}>
+            {sent}{' '}
+            <Link
+              href="/history?tab=answered"
+              className="lantern-btn ghost small"
+              onClick={(event) => {
+                if (!frame) return
+                event.preventDefault()
+                frame.open('/history?tab=answered')
+              }}
+            >
+              See in History
+            </Link>
+          </p>
+        )}
+        {!approvalsLoading && approvals && approvals.state !== 'ok' && (
+          <Note>
+            Can’t read grant requests right now. Open the Aico tray on your
+            computer to see them.
+          </Note>
+        )}
+        <AsksState
+          unreachable={unreachable}
+          isLoading={isLoading}
+          isError={isError}
+          refetch={refetch}
+        >
+          {taps.length === 0 && waiting.length === 0 ? (
             <Note>
-              Can’t read grant requests right now. Open the Aico tray on your
-              computer to see them.
+              {sent
+                ? 'Nothing else waiting.'
+                : 'Nothing waiting for you. Check results are under Status.'}
             </Note>
-          ) : taps.length === 0 ? (
-            <Note>Nothing waiting for your security key.</Note>
           ) : (
-            <ul className="flex flex-col gap-2.5" aria-label="Grants">
+            <ul className="flex flex-col gap-2.5" aria-label="Needs you items">
               {taps.map((tap) => (
                 <ApprovalCard key={tap.id} tap={tap} />
               ))}
+              {waiting.map((ask) => (
+                <AskCard
+                  key={ask.id}
+                  ask={ask}
+                  now={now}
+                  onSent={setSent}
+                  onOpenSession={() => {
+                    if (frame && !frame.docked) frame.close()
+                  }}
+                  onOpenFile={openAttached(ask)}
+                />
+              ))}
             </ul>
-          )
-        ) : (
-          <AsksState
-            unreachable={unreachable}
-            isLoading={isLoading}
-            isError={isError}
-            refetch={refetch}
-          >
-            {tab === 'asks' ? (
-              <>
-                {sent && (
-                  <p
-                    role="status"
-                    className="mb-2.5 rounded-md px-2.5 py-2 text-[13px]"
-                    style={{
-                      backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)',
-                    }}
-                  >
-                    {sent}{' '}
-                    <button
-                      type="button"
-                      className="lantern-btn ghost small"
-                      onClick={() => setTab('answered')}
-                    >
-                      See Answered
-                    </button>
-                  </p>
-                )}
-                {waiting.length === 0 ? (
-                  <Note>
-                    {sent
-                      ? 'Nothing else waiting.'
-                      : 'Nothing waiting for you. Check results are under Status.'}
-                  </Note>
-                ) : (
-                  <ul className="flex flex-col gap-2.5" aria-label="Questions">
-                    {orderFocused(waiting, focus).map((ask) => (
-                      <AskCard
-                        key={ask.id}
-                        ask={ask}
-                        now={now}
-                        onSent={setSent}
-                        onOpenSession={onOpenSession}
-                        onOpenFile={openAttached(ask)}
-                      />
-                    ))}
-                  </ul>
-                )}
-              </>
-            ) : answered.length === 0 ? (
-              <Note>Nothing answered in the last day.</Note>
-            ) : (
-              <ul className="flex flex-col gap-2.5" aria-label="Answered">
-                {orderFocused(answered, focus).map((ask) => (
-                  <AnsweredCard key={ask.id} ask={ask} now={now} />
-                ))}
-              </ul>
-            )}
-          </AsksState>
-        )}
+          )}
+        </AsksState>
       </div>
-    </>
+    </section>
   )
 }
 
 function orderFocused(asks: OwnerAsk[], focus: string | null): OwnerAsk[] {
   const first = asks.find((ask) => ask.id === focus)
   return first ? [first, ...asks.filter((ask) => ask !== first)] : asks
-}
-
-function TabButton({
-  id,
-  tab,
-  onSelect,
-  children,
-}: {
-  id: Tab
-  tab: Tab
-  onSelect: (tab: Tab) => void
-  children: ReactNode
-}) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={tab === id}
-      className="lantern-btn ghost small"
-      aria-pressed={tab === id}
-      onClick={() => onSelect(id)}
-    >
-      {children}
-    </button>
-  )
 }
 
 /** While the server can't be reached the cards are its last copy: say as of
@@ -335,37 +265,9 @@ function AsOfNote() {
   )
 }
 
-/** The Waiting | Answered switch inside the section. */
-type Show = 'waiting' | 'answered'
-
-function SegmentButton({
-  id,
-  show,
-  onSelect,
-  children,
-}: {
-  id: Show
-  show: Show
-  onSelect: (show: Show) => void
-  children: ReactNode
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={show === id}
-      onClick={() => onSelect(id)}
-      data-testid={`needs-you-${id}`}
-    >
-      {children}
-    </button>
-  )
-}
-
-/** Needs you at the top of the side's list and in the rail's pop-out: the same
- * row as the other sections (chevron, label, one value), open to everything
- * that waits whenever something does, and to what was answered when it is
- * opened with nothing waiting. A push link or a session's own question opens
- * it on that question. */
+/** Needs you at the top of the unified sidebar list (and in the rail's pop-out):
+ * FIDO key taps first, then open asks and blocked sessions inline.
+ * Answered asks live in History instead of a tab here. */
 export function NeedsYouSection({
   popout = false,
   slots = [],
@@ -374,14 +276,8 @@ export function NeedsYouSection({
 }: { popout?: boolean } & Partial<WaitingSessions>) {
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const attention = useSessionAttention()
-  // Sessions stopped for the owner that carry no question of their own (a question is listed as itself).
   const waitingSessions = useMemo(
-    () =>
-      sortSessionEntries(slots, attention).filter(
-        (entry) =>
-          entry.state?.group === 'needs-you' &&
-          entry.asks.blocking + entry.asks.other === 0,
-      ),
+    () => waitingSessionEntries(slots, attention),
     [slots, attention],
   )
   const { approvals } = useApprovals()
@@ -390,27 +286,23 @@ export function NeedsYouSection({
   const closePopover = usePopoverClose()
   const ref = useRef<HTMLDivElement>(null)
   const [focus, setFocus] = useState<string | null>(null)
-  /** The section was asked for (the side's count): it flashes once, so a tap
-   * when it is already showing still answers. */
   const [called, setCalled] = useState(false)
-  /** What the owner chose; until then it follows what is there. */
   const [folded, setFolded] = useState<boolean | null>(null)
-  const [picked, setPicked] = useState<Show | null>(null)
   const [sent, setSent] = useSentNote()
   const now = Date.now()
   const waiting = orderFocused(openAsks(asks), focus)
-  const answered = orderFocused(answeredAsks(asks, now), focus)
   const taps = approvals?.taps ?? []
+
   useNeedsYouRequests((request) => {
     setFocus(request.focus)
     setFolded(false)
-    setPicked(null)
     setCalled(true)
     window.setTimeout(() => setCalled(false), 1400)
     window.requestAnimationFrame(() =>
       ref.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }),
     )
   })
+
   const total = waiting.length + taps.length + waitingSessions.length
   const problem = unreachable || isError
   const head: GlanceHead = problem
@@ -422,19 +314,15 @@ export function NeedsYouSection({
         : { value: 'Nothing waiting', tone: null }
   const open =
     popout || (folded === null ? total > 0 || problem || !!sent : !folded)
-  const show: Show = picked ?? 'waiting'
   const leave = () => {
     if (frame && !frame.docked) frame.close()
     closePopover?.()
   }
+
   const body = (
     <>
       {sent && (
-        <p
-          role="status"
-          className="rounded-md px-2.5 py-2 text-[13px]"
-          style={{ backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)' }}
-        >
+        <p role="status" className={styles.sent}>
           {sent}
         </p>
       )}
@@ -445,85 +333,113 @@ export function NeedsYouSection({
         isError={isError}
         refetch={refetch}
       >
-        <div role="group" aria-label="Show" className="lantern-seg self-start">
-          <SegmentButton id="waiting" show={show} onSelect={setPicked}>
-            Waiting{total ? ` ${total}` : ''}
-          </SegmentButton>
-          <SegmentButton id="answered" show={show} onSelect={setPicked}>
-            Answered
-          </SegmentButton>
-        </div>
-        {show === 'waiting' ? (
-          total === 0 ? (
-            <Note>
-              {sent ? 'Nothing else waiting.' : 'Nothing waiting for you.'}
-            </Note>
-          ) : (
-            <ul className="flex flex-col gap-2" aria-label="Questions">
-              {taps.map((tap) => (
-                <ApprovalCard key={tap.id} tap={tap} />
-              ))}
-              {waiting.map((ask) => (
-                <AskCard
-                  key={ask.id}
-                  ask={ask}
-                  now={now}
-                  compact
-                  onSent={setSent}
-                  onOpenSession={leave}
-                />
-              ))}
-              {waitingSessions.map((entry) => (
-                <li key={entry.id}>
-                  <SessionRow
-                    row={asTeamRow(entry)}
-                    showProject
-                    ctx={{
-                      currentId,
-                      severalHosts: false,
-                      onSelect: (slot) => {
-                        onSelect?.(slot)
-                        if (frame && !frame.docked) frame.close()
-                      },
-                    }}
-                  />
-                </li>
-              ))}
-            </ul>
-          )
-        ) : answered.length === 0 ? (
-          <Note>Nothing answered in the last day.</Note>
+        {total === 0 ? (
+          <div className={styles.quiet}>
+            <Check
+              className="h-3.5 w-3.5 flex-none"
+              strokeWidth={1.8}
+              aria-hidden="true"
+            />
+            <span>{sent ? 'Nothing else waiting.' : 'Nothing waiting'}</span>
+          </div>
         ) : (
-          <ul className="flex flex-col gap-2" aria-label="Answered">
-            {answered.map((ask) => (
-              <AnsweredCard key={ask.id} ask={ask} now={now} />
+          <ul className={styles.list} aria-label="Needs you items">
+            {taps.map((tap) => (
+              <ApprovalCard key={tap.id} tap={tap} />
+            ))}
+            {waiting.map((ask) => (
+              <AskCard
+                key={ask.id}
+                ask={ask}
+                now={now}
+                compact
+                onSent={setSent}
+                onOpenSession={leave}
+              />
+            ))}
+            {waitingSessions.map((entry) => (
+              <li key={entry.id}>
+                <SessionRow
+                  row={asTeamRow(entry)}
+                  showProject
+                  ctx={{
+                    currentId,
+                    severalHosts: false,
+                    onSelect: (slot) => {
+                      onSelect?.(slot)
+                      if (frame && !frame.docked) frame.close()
+                    },
+                  }}
+                />
+              </li>
             ))}
           </ul>
         )}
       </AsksState>
     </>
   )
-  return (
-    <div
-      ref={ref}
-      data-testid="needs-you-section"
-      data-called={called ? 'true' : undefined}
-      className="lantern-called"
-    >
-      {popout ? (
+
+  if (popout) {
+    return (
+      <div
+        ref={ref}
+        data-testid="needs-you-section"
+        data-called={called ? 'true' : undefined}
+        className="lantern-called"
+      >
         <GlancePopover title="Needs you" head={head}>
           <div className="flex flex-col gap-2 px-1.5 pt-1 pb-3">{body}</div>
         </GlancePopover>
-      ) : (
-        <Disclosure
-          title="Needs you"
-          head={head}
-          open={open}
-          onToggle={() => setFolded(open)}
+      </div>
+    )
+  }
+
+  const Chevron = open ? ChevronDown : ChevronRight
+  return (
+    <section
+      ref={ref}
+      aria-label="Needs you"
+      data-testid="needs-you-section"
+      data-called={called ? 'true' : undefined}
+      className={`lantern-called ${styles.section}`}
+    >
+      <h2 className={styles.headRow}>
+        <button
+          type="button"
+          className={styles.head}
+          aria-expanded={open}
+          onClick={() => setFolded(open)}
+          title="Only you can do these. Each one also reaches your phone."
         >
-          <div className="flex flex-col gap-2">{body}</div>
-        </Disclosure>
-      )}
-    </div>
+          <Chevron
+            className={styles.chevron}
+            strokeWidth={1.8}
+            aria-hidden="true"
+          />
+          <span>Needs you</span>
+          {total > 0 && <span className={styles.count}>{total}</span>}
+          {problem && (
+            <span className={`status-chip failed ${styles.statusChip}`}>
+              {head.value}
+            </span>
+          )}
+          {!problem && isLoading && !known && (
+            <span className={styles.statusValue}>{head.value}</span>
+          )}
+        </button>
+      </h2>
+      {open ? (
+        body
+      ) : total === 0 && !problem ? (
+        <div className={styles.quiet}>
+          <Check
+            className="h-3.5 w-3.5 flex-none"
+            strokeWidth={1.8}
+            aria-hidden="true"
+          />
+          <span>Nothing waiting</span>
+        </div>
+      ) : null}
+    </section>
   )
 }

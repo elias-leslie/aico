@@ -566,12 +566,86 @@ select {
 
 /* Coordinator teams: the lead row keeps room for its fold button; lanes
    sit indented under it on a quiet hairline. */
+.lantern-row-wrap {
+  position: relative;
+}
+
 .lantern-team {
   position: relative;
 }
 
+.lantern-row.with-actions {
+  padding-right: 36px;
+}
+
 .lantern-row.lead {
   padding-right: 44px;
+}
+
+.lantern-row.with-actions.lead {
+  padding-right: 72px;
+}
+
+.lantern-row-more {
+  position: absolute;
+  top: 10px;
+  right: 4px;
+}
+
+.lantern-row-more.with-fold {
+  right: 40px;
+}
+
+.lantern-row .when {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.lantern-pin-mark {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  color: var(--lantern);
+  opacity: 0.85;
+}
+
+.lantern-rename-input {
+  grid-column: 2 / 4;
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--lantern);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--bone);
+  font-size: 13.5px;
+  outline: none;
+}
+
+/* Interactive rows with a custom long-press action sheet suppress native touch callouts. */
+[data-action-menu] {
+  -webkit-touch-callout: none;
+}
+
+@media (max-width: 1023px), (hover: none) and (pointer: coarse) {
+  .lantern-row.with-actions {
+    padding-right: 50px;
+  }
+
+  .lantern-row.with-actions.lead {
+    padding-right: 92px;
+  }
+
+  .lantern-row-more {
+    top: 6px;
+    right: 2px;
+  }
+
+  .lantern-row-more.with-fold {
+    right: 44px;
+  }
 }
 
 .lantern-fold {

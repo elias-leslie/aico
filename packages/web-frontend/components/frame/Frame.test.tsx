@@ -272,6 +272,17 @@ describe('the left side on a desktop', () => {
     expect(screen.getByTestId('frame-side').style.width).toBe('360px')
   })
 
+  it('Alt+K requests global search while Ctrl+K is left untouched for the session', () => {
+    const onSearch = vi.fn()
+    window.addEventListener('aico:global-search', onSearch)
+    show()
+    fireEvent.keyDown(window, { ctrlKey: true, code: 'KeyK', key: 'k' })
+    expect(onSearch).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { altKey: true, code: 'KeyK', key: 'k' })
+    expect(onSearch).toHaveBeenCalledTimes(1)
+    window.removeEventListener('aico:global-search', onSearch)
+  })
+
   it('still works when the browser blocks storage', () => {
     vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
       throw new Error('blocked')

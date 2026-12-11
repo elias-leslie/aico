@@ -1,0 +1,108 @@
+/* Unified sidebar footer: compact icon toolbar in Panel and vertical stack in Rail.
+   Lantern tokens only; 44px touch targets on phone. */
+
+.footer {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+}
+
+.railFooter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.iconBtn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mist);
+  text-decoration: none;
+  transition:
+    background 0.16s var(--ease-arrival),
+    color 0.16s var(--ease-arrival);
+}
+
+.iconBtn:hover,
+.iconBtn[aria-expanded="true"] {
+  background: var(--paper-veil);
+  color: var(--bone);
+}
+
+.iconBtn[aria-current="page"] {
+  color: var(--lantern);
+}
+
+.iconBtn:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+
+.dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px var(--rim);
+}
+
+/* Reserved right-aligned anchor for P4a's provider CLI update icon ([↑]). */
+.updatesSlot {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+}
+
+.railFooter .updatesSlot {
+  margin-left: 0;
+}
+
+.collabBadge {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--mist);
+}
+
+.collabName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--bone);
+}
+
+@media (max-width: 1023px), (hover: none) and (pointer: coarse) {
+  .iconBtn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .dot {
+    top: 9px;
+    right: 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iconBtn {
+    transition-duration: 0.01s;
+  }
+}

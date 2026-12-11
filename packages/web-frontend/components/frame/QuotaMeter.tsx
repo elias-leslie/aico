@@ -11,7 +11,7 @@ const LOW_PERCENT = 15
 
 /** The lowest amount left among subscriptions that still have quota, as a few characters. One that is
  * used up is not a 0% to read past the others: it turns the meter's dot red and leads the tooltip. */
-function useMeter() {
+export function useUsageMeter() {
   const { report, loading, failed } = useUsage()
   const glances = quotaGlances(report)
   const head = useQuotaGlance()
@@ -108,7 +108,7 @@ function MeterIcon({ low, warn }: { low: number | null; warn: boolean }) {
  * breakdown. Beside the Settings gear in the Panel; the rail's own icon (`icon`) with the pop-out
  * beside the side. */
 export function QuotaMeter({ icon = false }: { icon?: boolean }) {
-  const meter = useMeter()
+  const meter = useUsageMeter()
   return (
     <RailPopover
       label={meter.label}

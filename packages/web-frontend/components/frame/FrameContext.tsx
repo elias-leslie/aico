@@ -16,6 +16,10 @@ import {
   takeAskFromUrl,
   useNeedsYouRequests,
 } from '@/lib/frame/needs-you-request'
+import {
+  isGlobalSearchKey,
+  requestGlobalSearch,
+} from '@/lib/frame/search-request'
 import { homeHref } from '@/lib/frame/shown-session'
 import {
   COMPACT_DEFAULT_TIER,
@@ -235,6 +239,31 @@ export function FrameProvider({
     const id = takeAskFromUrl()
     if (id) openNeedsYou(id)
   }, [])
+
+  // Alt+K opens/focuses global search anywhere (including inside a session), never hijacking Ctrl+K.
+  useEffect(() => {
+    const onSearchKey = (event: KeyboardEvent) => {
+      if (!isGlobalSearchKey(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!docked) {
+        if (onPage) router.push(homeHref())
+        setSheetOpen(true)
+        window.requestAnimationFrame(() => requestGlobalSearch())
+        return
+      }
+      if (tier === 'full') {
+        setFull(false)
+        setStored('panel')
+        if (onPage) router.push(homeHref())
+        window.requestAnimationFrame(() => requestGlobalSearch())
+        return
+      }
+      requestGlobalSearch()
+    }
+    window.addEventListener('keydown', onSearchKey, true)
+    return () => window.removeEventListener('keydown', onSearchKey, true)
+  }, [docked, onPage, router, setStored, tier])
 
   // The keys: Alt+1, Alt+2 and Alt+[ / Alt+] anywhere, even while typing in a
   // session (caught before the session sees them); Esc back to Panel from Full.

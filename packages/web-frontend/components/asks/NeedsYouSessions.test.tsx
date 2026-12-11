@@ -77,7 +77,7 @@ describe('Needs you with sessions', () => {
       <NeedsYouSection slots={[w, slot('x', 'Other')]} onSelect={onSelect} />,
     )
     const row = screen.getByRole('button', { name: /^Needs you/ })
-    expect(row).toHaveTextContent('1 waiting')
+    expect(row).toHaveTextContent('1')
     expect(row).toHaveAttribute('aria-expanded', 'true')
     const session = screen.getByTestId('project-session')
     expect(session.textContent).toContain('Disk merge')

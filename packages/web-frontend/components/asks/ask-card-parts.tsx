@@ -4,7 +4,7 @@ import { ago } from '@aico/shared/time'
 import { clsx } from 'clsx'
 import { Check, Copy } from 'lucide-react'
 import { useRouter } from 'next/navigation'
-import { useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import type { AskReply, AttachedFile, OwnerAsk } from '@/lib/hooks/use-asks'
 import { sessionHostLabel } from '@/lib/machines'
 import {
@@ -125,6 +125,7 @@ export function AskHead({
   compact,
   linkAway,
   onOpenFile,
+  metaAction,
 }: {
   ask: OwnerAsk
   asker: { name: string }
@@ -134,6 +135,7 @@ export function AskHead({
   /** A linked host that is down: this card is its last copy. */
   linkAway: boolean
   onOpenFile?: (file: AttachedFile) => void
+  metaAction?: ReactNode
 }) {
   // A notice from a program isn't an agent carrying on: it says nothing about urgency, and a
   // security alert must not read as No rush.
@@ -169,6 +171,7 @@ export function AskHead({
             {ago(ask.createdAt, now)}
             {ask.host ? ` · on ${sessionHostLabel(ask.host)}` : ''}
           </span>
+          {metaAction}
         </Meta>
       )}
       {linkAway && (
@@ -319,6 +322,7 @@ export function AskActions({
   waitTitle,
   onOpenSession,
   onSend,
+  showDismiss = true,
 }: {
   app: boolean
   hasOptions: boolean
@@ -336,6 +340,8 @@ export function AskActions({
   waitTitle: string | undefined
   onOpenSession?: () => void
   onSend: (answer: AskReply, said: string) => void
+  /** Inline Dismiss button; sidebar cards put Dismiss inside their action menu instead. */
+  showDismiss?: boolean
 }) {
   const router = useRouter()
   return (
@@ -418,18 +424,20 @@ export function AskActions({
           Not now
         </button>
       )}
-      <button
-        type="button"
-        className={app ? 'lantern-ask-later' : 'lantern-btn ghost small'}
-        disabled={busy}
-        onClick={() => onSend({ kind: 'dismiss' }, 'Dismissed')}
-        title={
-          waitTitle ??
-          'Clears this without answering, marking it done, or confirming anything'
-        }
-      >
-        Dismiss
-      </button>
+      {showDismiss && (
+        <button
+          type="button"
+          className={app ? 'lantern-ask-later' : 'lantern-btn ghost small'}
+          disabled={busy}
+          onClick={() => onSend({ kind: 'dismiss' }, 'Dismissed')}
+          title={
+            waitTitle ??
+            'Clears this without answering, marking it done, or confirming anything'
+          }
+        >
+          Dismiss
+        </button>
+      )}
     </div>
   )
 }

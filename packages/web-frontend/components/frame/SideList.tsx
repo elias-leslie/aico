@@ -3,13 +3,14 @@
 import { clsx } from 'clsx'
 import {
   Activity,
-  CalendarDays,
-  Clock,
   Database,
   Folder,
+  FolderOpen,
   Gauge,
   GitCompare,
+  History,
   PanelsTopLeft,
+  RefreshCw,
   Server,
   StickyNote,
 } from 'lucide-react'
@@ -36,15 +37,9 @@ interface Place {
 const onlyPath = (path: string) => (at: string, query: URLSearchParams) =>
   at === path && !query.get('q') && !query.get('kind')
 
-/** Where Full digs, in the mockup's order: the daily ones, then the rest. */
+/** Full-tier places mirroring the footer + System's children (Today + Recent merged into History). */
 const PLACES: readonly (readonly Place[])[] = [
   [
-    {
-      label: 'Status',
-      href: '/status',
-      icon: Activity,
-      match: onlyPath('/status'),
-    },
     {
       label: 'Projects',
       href: '/projects',
@@ -52,19 +47,19 @@ const PLACES: readonly (readonly Place[])[] = [
       match: (path) => path === '/projects',
     },
     {
-      label: 'Today',
-      href: '/today',
-      icon: CalendarDays,
-      match: (path) => path === '/today',
+      label: 'Changes',
+      href: '/changes',
+      icon: GitCompare,
+      match: (path) => path === '/changes',
     },
     {
-      label: 'Recent',
+      label: 'History',
       href: '/history',
-      icon: Clock,
-      match: (path) => path === '/history',
+      icon: History,
+      match: (path) => path === '/history' || path === '/today',
     },
     {
-      label: 'Quota',
+      label: 'Usage',
       href: '/quota',
       icon: Gauge,
       // The old address (/status?q=usage) still opens it.
@@ -73,6 +68,12 @@ const PLACES: readonly (readonly Place[])[] = [
     },
   ],
   [
+    {
+      label: 'Status',
+      href: '/status',
+      icon: Activity,
+      match: onlyPath('/status'),
+    },
     {
       label: 'Backups',
       href: '/backups',
@@ -87,10 +88,22 @@ const PLACES: readonly (readonly Place[])[] = [
         path === '/machines' ||
         (path === '/status' && query.get('kind') === 'machine'),
     },
+    {
+      label: 'Routines',
+      href: '/routines',
+      icon: RefreshCw,
+      match: (path) => path === '/routines',
+    },
   ],
 ]
 
 const COLLABORATOR_PLACES: readonly Place[] = [
+  {
+    label: 'Projects',
+    href: '/projects',
+    icon: Folder,
+    match: (path) => path === '/projects',
+  },
   {
     label: 'Changes',
     href: '/changes',
@@ -98,10 +111,10 @@ const COLLABORATOR_PLACES: readonly Place[] = [
     match: (path) => path === '/changes',
   },
   {
-    label: 'Projects',
-    href: '/projects',
-    icon: Folder,
-    match: (path) => path === '/projects',
+    label: 'History',
+    href: '/history',
+    icon: History,
+    match: (path) => path === '/history' || path === '/today',
   },
   {
     label: 'Workbench',
@@ -193,36 +206,36 @@ function OwnerSideList({
               </Link>
             )
           })}
-          {index === 1 && (
-            <button
-              type="button"
-              className={styles.sideItem}
-              onClick={() => openNotes()}
-              title={workbenchTip()}
-            >
-              <StickyNote className="h-4 w-4" strokeWidth={1.7} />
-              Notes
-            </button>
-          )}
-          {index === 1 && sideWindows && (
-            <button
-              type="button"
-              className={styles.sideItem}
-              onClick={() => openFilesWindow({ project: shownProject() })}
-              title={workbenchTip()}
-            >
-              <Folder className="h-4 w-4" strokeWidth={1.7} />
-              Files
-            </button>
-          )}
         </div>
       ))}
+      <div className={styles.sideGroup}>
+        <button
+          type="button"
+          className={styles.sideItem}
+          onClick={() => openNotes()}
+          title={workbenchTip()}
+        >
+          <StickyNote className="h-4 w-4" strokeWidth={1.7} />
+          Notes
+        </button>
+        {sideWindows && (
+          <button
+            type="button"
+            className={styles.sideItem}
+            onClick={() => openFilesWindow({ project: shownProject() })}
+            title={workbenchTip()}
+          >
+            <FolderOpen className="h-4 w-4" strokeWidth={1.7} />
+            Files
+          </button>
+        )}
+      </div>
     </nav>
   )
 }
 
-/** Full's side list: every place to dig, the chosen one marked. Notes opens
- * in its own window. Collaborators see only Changes, Projects, and Workbench. */
+/** Full's side list: mirrors the footer + System's children (Status, Backups, Machines,
+ * Routines, Projects, Changes, History, Usage, Notes, Files). Collaborators see their scoped places. */
 export function SideList({
   pathname,
   query,

@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { useHosts } from '@/lib/hooks/use-hosts'
 import {
@@ -18,7 +19,6 @@ import {
 import { AddLogin } from './AddLogin'
 import type { AccessChoices } from './LoginAccess'
 import { LoginRow } from './LoginRow'
-import { ProviderSignInPanel } from './ProviderSignIn'
 import {
   Find,
   Form,
@@ -197,7 +197,14 @@ export function LoginsPage() {
           }}
         />
       )}
-      <ProviderSignInPanel />
+      <Block title="Coding agents">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Quiet>Coding-agent sign-ins live in Settings → Providers.</Quiet>
+          <Link href="/ai-providers" className="lantern-btn small">
+            Open Providers
+          </Link>
+        </div>
+      </Block>
       {data && (
         <>
           {data.entries.length >= FIND_FROM && (

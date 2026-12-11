@@ -1,15 +1,26 @@
 'use client'
 
-import { TodayPage } from '@/components/today/TodayPage'
+import Link from 'next/link'
+import { useRouter } from 'next/navigation'
+import { useEffect } from 'react'
 
-/** /today: the day so far, one line of what changed and who worked when. */
-export default function TodayRoute() {
+/** /today merged into /history; redirect cleanly so old bookmarks never 404. */
+export default function TodayRedirectRoute() {
+  const router = useRouter()
+  useEffect(() => {
+    router.replace('/history')
+  }, [router])
   return (
-    <div
-      className="status-shell"
-      style={{ height: 'var(--terminal-viewport-height, 100dvh)' }}
-    >
-      <TodayPage />
-    </div>
+    <main className="status-page">
+      <div className="status">
+        <p className="status-muted" role="status">
+          Today is now part of{' '}
+          <Link href="/history" className="underline">
+            History
+          </Link>
+          .
+        </p>
+      </div>
+    </main>
   )
 }

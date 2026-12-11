@@ -1,0 +1,160 @@
+/* Shared right-click / long-press / overflow action menu and mobile action sheet.
+   Lantern tokens only; --ember reserved for destructive actions. */
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background: var(--scrim);
+  animation: fade 0.16s var(--ease-arrival);
+}
+
+.popover {
+  position: fixed;
+  z-index: 95;
+  min-width: 196px;
+  max-width: min(300px, calc(100vw - 16px));
+  padding: 5px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 11px;
+  color: var(--bone);
+}
+
+.sheet {
+  position: fixed;
+  left: 8px;
+  right: 8px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  z-index: 95;
+  max-height: min(76dvh, 520px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 16px;
+  color: var(--bone);
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 6px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mist);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.divider {
+  margin: 4px 6px;
+  border: 0;
+  border-top: 1px solid rgb(var(--glass-rgb) / 0.08);
+}
+
+.item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--bone);
+  font-size: 13px;
+  text-align: left;
+  transition: background 0.15s var(--ease-arrival);
+}
+
+.sheet .item {
+  min-height: 46px;
+  font-size: 14.5px;
+}
+
+.item:hover:not(:disabled),
+.item:focus-visible {
+  background: var(--paper-veil);
+}
+
+.item:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+
+.item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.item svg {
+  flex: none;
+  color: var(--mist);
+}
+
+.danger,
+.danger svg {
+  color: var(--ember);
+}
+
+.unavailable {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--mist);
+}
+
+.moreBtn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mist);
+  opacity: 0.65;
+  transition:
+    background 0.15s var(--ease-arrival),
+    color 0.15s var(--ease-arrival),
+    opacity 0.15s var(--ease-arrival);
+}
+
+.moreBtn:hover,
+.moreBtn:focus-visible,
+.moreBtn[aria-expanded="true"] {
+  background: var(--paper-veil);
+  color: var(--bone);
+  opacity: 1;
+}
+
+.moreBtn:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+
+@media (max-width: 1023px), (hover: none) and (pointer: coarse) {
+  .moreBtn {
+    width: 44px;
+    height: 44px;
+    opacity: 1;
+  }
+}
+
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrim,
+  .item,
+  .moreBtn {
+    animation: none;
+    transition-duration: 0.01s;
+  }
+}

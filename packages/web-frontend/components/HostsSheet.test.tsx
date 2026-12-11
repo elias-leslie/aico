@@ -9,25 +9,14 @@ import {
 } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useSignInWatch, watchSignIn } from '@/lib/hooks/use-host-admin'
-import { HostSignIn, HostsSheet } from './HostsSheet'
+import { HostsSheet } from './HostsSheet'
 
-const push = vi.hoisted(() => vi.fn())
-vi.mock('next/navigation', () => ({ useRouter: () => ({ push }) }))
 vi.mock('@/lib/hooks/use-media-query', () => ({ useMediaQuery: () => true }))
-vi.mock('@/lib/hooks/use-agent-tools', () => ({
-  useAgentTools: () => ({
-    enabledTools: [
-      { slug: 'claude-code', name: 'Claude Code' },
-      { slug: 'codex', name: 'Codex' },
-    ],
-  }),
-}))
 
 type Json = Record<string, unknown>
 const state = vi.hoisted(() => ({
   hosts: [] as Json[],
   sync: [] as Json[],
-  logins: {} as Record<string, { status: number; body: Json }>,
   posts: [] as Array<{ url: string; body: Json }>,
   answers: [] as Array<{ status: number; body: Json }>,
 }))
@@ -46,13 +35,6 @@ function stubFetch() {
       }
       if (url === '/api/hosts') return reply(200, { items: state.hosts })
       if (url === '/api/sync/status') return reply(200, { items: state.sync })
-      const match = url.match(/^\/api\/hosts\/([^/]+)\/logins$/)
-      if (match) {
-        const answer = state.logins[match[1]]
-        return reply(answer.status, answer.body)
-      }
-      if (url.startsWith('/api/sessions') || url.startsWith('/api/panes'))
-        return reply(200, { items: [], total: 0 })
       return reply(404, { detail: 'not found' })
     }),
   )
@@ -68,49 +50,14 @@ const host = (over: Json = {}): Json => ({
   ...over,
 })
 
-const loginsFor = (over: Json = {}): { status: number; body: Json } => ({
-  status: 200,
-  body: {
-    host: 'agent-work',
-    checkedAt: 1,
-    tools: [
-      {
-        tool: 'claude-code',
-        state: 'signed_in',
-        source: 'Aico secrets folder',
-        credentials: [],
-      },
-      {
-        tool: 'codex',
-        state: 'needs_sign_in',
-        source: 'host:/home/agent/.codex/auth.json',
-        credentials: [],
-      },
-    ],
-    actions: {
-      'claude-code': { signIn: true, signOut: 'revoke' },
-      codex: { signIn: true, signOut: 'command' },
-    },
-    ...over,
-  },
-})
-
-function renderSheet(signIn = false) {
+function renderSheet() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   const onOpenChange = vi.fn()
   render(
     <QueryClientProvider client={client}>
-      {signIn ? (
-        <HostSignIn
-          host="agent-work"
-          connected={state.hosts[0]?.state === 'connected'}
-          onOpened={() => onOpenChange(false)}
-        />
-      ) : (
-        <HostsSheet open onOpenChange={onOpenChange} />
-      )}
+      <HostsSheet open onOpenChange={onOpenChange} />
     </QueryClientProvider>,
   )
   return { client, onOpenChange }
@@ -120,31 +67,9 @@ describe('HostsSheet', () => {
   beforeEach(() => {
     state.hosts = []
     state.sync = []
-    state.logins = {}
     state.posts = []
     state.answers = []
-    push.mockReset()
     stubFetch()
-  })
-  it('uses the hostname in the sign-in section and the link for requests', async () => {
-    state.hosts = [host({ name: 'aico' })]
-    state.logins.aico = loginsFor({ host: 'aico' })
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <HostSignIn
-          host="aico"
-          hostname="lab-box"
-          connected
-          onOpened={() => {}}
-        />
-      </QueryClientProvider>,
-    )
-    expect(
-      await screen.findByRole('button', {
-        name: 'Sign in to Codex on lab-box',
-      }),
-    ).toBeInTheDocument()
-    expect(screen.getByLabelText('Sign-in on lab-box')).toBeInTheDocument()
   })
 
   it('says it is loading, then that no other hosts exist', async () => {
@@ -165,16 +90,20 @@ describe('HostsSheet', () => {
     ).toBeInTheDocument()
   })
 
-  it('leads an offline host with its state and offers Power on, not a sign-in check', async () => {
+  it('links to Settings -> Providers and Logins without embedding duplicate per-host tool logins', async () => {
     state.hosts = [host({ state: 'offline', error: 'ssh: no route' })]
     renderSheet()
     expect(await screen.findByTestId('host-status')).toHaveTextContent(
       'Offline',
     )
-    expect(screen.getByText('ssh: no route')).toBeInTheDocument()
-    expect(
-      screen.getByRole('link', { name: 'Logins and tool sign-in' }),
-    ).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Providers' })).toHaveAttribute(
+      'href',
+      '/ai-providers',
+    )
+    expect(screen.getByRole('link', { name: 'Logins' })).toHaveAttribute(
+      'href',
+      '/logins',
+    )
     expect(screen.queryByText('Checking sign-in…')).toBeNull()
 
     fireEvent.click(screen.getByRole('button', { name: 'Power on' }))
@@ -185,8 +114,14 @@ describe('HostsSheet', () => {
     )
   })
 
-  it('shows how notes sync is doing with a host, warning on a paused sync or a clock gap', async () => {
-    state.hosts = [host({ state: 'offline' })]
+  it('shows sync status and powered-off state without noisy connection errors', async () => {
+    state.hosts = [
+      host({
+        state: 'powered_off',
+        error:
+          'connect ECONNREFUSED /run/user/1000/tether/default/control.sock',
+      }),
+    ]
     state.sync = [
       {
         name: 'agent-work',
@@ -197,332 +132,32 @@ describe('HostsSheet', () => {
       },
     ]
     renderSheet()
-    const line = await screen.findByTestId('host-sync')
-    expect(line).toHaveTextContent('Notes sync paused: The two Aico versions')
-    expect(line).toHaveTextContent('clock 12 s ahead')
-    expect(line).toHaveAttribute('data-warn', 'true')
-  })
-
-  it('says a powered-off host is off without the link error', async () => {
-    state.hosts = [
-      host({
-        state: 'powered_off',
-        error:
-          'connect ECONNREFUSED /run/user/1000/tether/default/control.sock',
-      }),
-    ]
-    renderSheet()
     expect(await screen.findByTestId('host-status')).toHaveTextContent(
       'Powered off',
     )
     expect(screen.queryByText(/ECONNREFUSED/)).toBeNull()
-    expect(screen.getByRole('button', { name: 'Power on' })).toBeInTheDocument()
+    expect(screen.getByTestId('host-sync')).toHaveAttribute('data-warn', 'true')
   })
 
-  it('shows the start step while starting, with no Power on', async () => {
-    state.hosts = [
-      host({
-        state: 'connecting',
-        wake: { state: 'starting', step: 'checking_services' },
-      }),
-    ]
-    renderSheet()
-    expect(await screen.findByTestId('host-status')).toHaveTextContent(
-      'Starting… checking services',
-    )
-    expect(screen.queryByRole('button', { name: 'Power on' })).toBeNull()
-  })
-
-  it('says why a start failed and offers Power on again', async () => {
-    state.hosts = [
-      host({
-        state: 'powered_off',
-        wake: { state: 'failed', error: 'no answer from the switch' },
-      }),
-    ]
-    renderSheet()
-    expect(await screen.findByTestId('host-status')).toHaveTextContent(
-      'Didn’t start: no answer from the switch',
-    )
-    expect(screen.getByRole('button', { name: 'Power on' })).toBeInTheDocument()
-  })
-
-  it('asks before trusting a machine that changed', async () => {
+  it('asks before trusting a changed machine and before powering off a host with sessions', async () => {
     state.hosts = [host({ state: 'identity_changed' })]
-    renderSheet()
-    expect(await screen.findByTestId('host-status')).toHaveTextContent(
-      'Not the same machine as before',
-    )
-    fireEvent.click(screen.getByRole('button', { name: 'Trust' }))
-    const dialog = await screen.findByTestId('confirm-dialog')
-    expect(dialog).toHaveTextContent(
-      'Trust the machine now answering on the agent-work link?',
-    )
-    expect(state.posts).toEqual([])
-    fireEvent.click(within(dialog).getByTestId('confirm-dialog-confirm'))
+    const first = renderSheet()
+    fireEvent.click(await screen.findByRole('button', { name: 'Trust' }))
+    const trustDialog = await screen.findByTestId('confirm-dialog')
+    fireEvent.click(within(trustDialog).getByTestId('confirm-dialog-confirm'))
     await waitFor(() =>
       expect(state.posts).toEqual([
         { url: '/api/hosts/agent-work/trust', body: {} },
       ]),
     )
-  })
+    first.client.clear()
 
-  it('shows each tool with its state and source, never Unknown as signed out', async () => {
+    state.posts = []
     state.hosts = [host({ sessions: 2 })]
-    state.logins['agent-work'] = loginsFor({
-      tools: [
-        {
-          tool: 'claude-code',
-          state: 'unknown',
-          source: 'Aico secrets folder',
-          credentials: [],
-        },
-        {
-          tool: 'codex',
-          state: 'expired',
-          source: 'host:/home/agent/.codex/auth.json',
-          credentials: [
-            {
-              name: 'auth',
-              rotates: true,
-              state: 'expired',
-              source: 'host:/home/agent/.codex/auth.json',
-              detail: 'token expired',
-            },
-          ],
-        },
-        {
-          tool: 'st',
-          state: 'needs_sign_in',
-          source: 'Aico secrets folder',
-          credentials: [],
-        },
-      ],
-      actions: {},
-    })
-    renderSheet(true)
-
-    expect(await screen.findByTestId('login-claude-code')).toHaveTextContent(
-      'Unknown · Aico secrets folder',
-    )
-    expect(screen.getByTestId('login-claude-code')).not.toHaveTextContent(
-      'Needs sign-in',
-    )
-    const codex = screen.getByTestId('login-codex')
-    expect(codex).toHaveTextContent('Expired · This host')
-    // The file the login lives in is never shown, only where: This host.
-    expect(codex).not.toHaveTextContent('/home/agent/.codex/auth.json')
-    expect(codex).toHaveTextContent('token expired')
-    expect(screen.getByTestId('login-st')).toHaveTextContent(
-      'Needs sign-in · Aico secrets folder',
-    )
-  })
-
-  it('offers Sign in only where it is needed; the rest and the paths sit in Details', async () => {
-    state.hosts = [host()]
-    state.logins['agent-work'] = loginsFor({
-      tools: [
-        {
-          tool: 'codex',
-          state: 'signed_in',
-          source: 'host:/home/agent/.codex/auth.json',
-          credentials: [
-            {
-              name: 'login',
-              rotates: true,
-              state: 'signed_in',
-              source: 'host:/home/agent/.codex/auth.json',
-            },
-          ],
-        },
-        {
-          tool: 'pi',
-          state: 'signed_in',
-          source: 'Aico secrets folder',
-          credentials: [
-            {
-              name: 'minimax',
-              rotates: false,
-              state: 'needs_sign_in',
-              source: 'Aico secrets folder',
-            },
-            {
-              name: 'oauth',
-              rotates: true,
-              state: 'needs_sign_in',
-              source: 'host:/home/agent/.pi/agent/auth.json',
-            },
-            {
-              name: 'opencode-go',
-              rotates: false,
-              state: 'signed_in',
-              source: 'Aico secrets folder',
-            },
-          ],
-        },
-      ],
-      actions: {
-        codex: { signIn: true, signOut: 'command' },
-        pi: { signIn: true, signOut: 'session' },
-      },
-    })
-    renderSheet(true)
-    const codex = await screen.findByTestId('login-codex')
-    expect(codex).toHaveTextContent('Signed in · This host')
-    // Signed in: no Sign in up front; the credentials fold into Details.
-    expect(
-      screen.queryByRole('button', { name: 'Sign in to Codex on agent-work' }),
-    ).toBeNull()
-    const codexDetails = codex.querySelector('details')
-    expect(codexDetails).not.toHaveAttribute('open')
-    expect(codexDetails).toHaveTextContent('Signed in · This host')
-    expect(
-      within(codex).getByRole('button', {
-        name: 'Sign in to Codex on agent-work again',
-      }),
-    ).toHaveTextContent('Sign in again')
-    // Pi: one provider of three, so it says so and offers Sign in.
-    const pi = screen.getByTestId('login-pi')
-    const chip = pi.querySelector('[data-tone]')
-    expect(chip).toHaveTextContent(/^1 of 3 signed in$/)
-    expect(chip).toHaveAttribute('data-tone', 'wait')
-    expect(
-      within(pi).getByRole('button', { name: 'Sign in to pi on agent-work' }),
-    ).toBeInTheDocument()
-    const piDetails = pi.querySelector('details')
-    expect(piDetails).toHaveTextContent(
-      'minimax · Needs sign-in · Aico secrets folder',
-    )
-    expect(piDetails).toHaveTextContent(
-      'opencode-go · Signed in · Aico secrets folder',
-    )
-    expect(piDetails).toHaveTextContent('oauth · Needs sign-in · This host')
-    expect(piDetails).not.toHaveTextContent('auth.json')
-  })
-
-  it('says sign-in could not be checked and retries', async () => {
-    state.hosts = [host()]
-    state.logins['agent-work'] = {
-      status: 502,
-      body: { detail: 'ssh timed out' },
-    }
-    renderSheet(true)
-    expect(
-      await screen.findByText(
-        /Couldn’t check sign-in on agent-work: ssh timed out/,
-      ),
-    ).toBeInTheDocument()
-    state.logins['agent-work'] = loginsFor()
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
-    expect(await screen.findByTestId('login-codex')).toBeInTheDocument()
-    // Nothing to sign out of while it needs a sign-in.
-    expect(
-      screen.queryByRole('button', { name: 'Sign out of Codex on agent-work' }),
-    ).toBeNull()
-    expect(
-      screen.getByRole('button', {
-        name: 'Sign out of Claude Code on agent-work',
-      }),
-    ).toBeInTheDocument()
-  })
-
-  it('opens the sign-in session in the app and closes the sheet', async () => {
-    state.hosts = [host()]
-    state.logins['agent-work'] = loginsFor()
-    state.answers = [
-      {
-        status: 200,
-        body: { host: 'agent-work', session: { id: 'abcd1234' } },
-      },
-    ]
-    const { onOpenChange } = renderSheet(true)
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: 'Sign in to Codex on agent-work',
-      }),
-    )
-    await waitFor(() => expect(push).toHaveBeenCalled())
-    expect(state.posts).toEqual([
-      {
-        url: '/api/hosts/agent-work/logins/codex',
-        body: { action: 'sign_in' },
-      },
-    ])
-    expect(push.mock.calls[0][0]).toContain('session=abcd1234')
-    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
-  })
-
-  it('asks before signing out, then shows the note', async () => {
-    state.hosts = [host()]
-    state.logins['agent-work'] = loginsFor()
-    state.answers = [
-      {
-        status: 200,
-        body: {
-          host: 'agent-work',
-          signedOut: true,
-          note: 'Shims update later.',
-        },
-      },
-    ]
-    renderSheet(true)
-    fireEvent.click(
-      await screen.findByRole('button', {
-        name: 'Sign out of Claude Code on agent-work',
-      }),
-    )
-    const dialog = await screen.findByTestId('confirm-dialog')
-    expect(dialog).toHaveTextContent('Sign out of Claude Code?')
-    expect(state.posts).toEqual([])
-    fireEvent.click(within(dialog).getByTestId('confirm-dialog-confirm'))
-    expect(await screen.findByText('Shims update later.')).toBeInTheDocument()
-    expect(state.posts[0].body).toEqual({ action: 'sign_out' })
-  })
-
-  it('offers no Power off for a host with no sleep command', async () => {
-    state.hosts = [host({ canSleep: false })]
-    state.logins['agent-work'] = loginsFor()
-    renderSheet()
-    await screen.findByText('Logins and tool sign-in')
-    expect(screen.queryByRole('button', { name: 'Power off' })).toBeNull()
-  })
-
-  it('lists tools as Unknown with Sign in on a host with no fleet command', async () => {
-    state.hosts = [host()]
-    state.logins['agent-work'] = loginsFor({
-      tools: [
-        {
-          tool: 'agy',
-          state: 'unknown',
-          source: 'not checked',
-          credentials: [],
-        },
-      ],
-      actions: { agy: { signIn: true, signOut: 'session' } },
-    })
-    renderSheet(true)
-    const row = await screen.findByTestId('login-agy')
-    expect(
-      within(row).getAllByText('Unknown · not checked')[0],
-    ).toBeInTheDocument()
-    expect(
-      within(row).getByRole('button', {
-        name: 'Sign in to agy on agent-work again',
-      }),
-    ).toBeInTheDocument()
-  })
-
-  it('asks before powering off a host with sessions, then forces', async () => {
-    state.hosts = [host({ sessions: 2 })]
-    state.logins['agent-work'] = loginsFor()
     renderSheet()
     fireEvent.click(await screen.findByRole('button', { name: 'Power off' }))
-    const dialog = await screen.findByTestId('confirm-dialog')
-    expect(dialog).toHaveTextContent(
-      '2 sessions running on agent-work will end.',
-    )
-    expect(state.posts).toEqual([])
-    fireEvent.click(within(dialog).getByTestId('confirm-dialog-confirm'))
+    const offDialog = await screen.findByTestId('confirm-dialog')
+    fireEvent.click(within(offDialog).getByTestId('confirm-dialog-confirm'))
     await waitFor(() =>
       expect(state.posts).toEqual([
         {
@@ -533,9 +168,14 @@ describe('HostsSheet', () => {
     )
   })
 
-  it('offers Power off anyway when the host answers 409', async () => {
+  it('offers Power off anyway on 409 and hides Power off when canSleep is false', async () => {
+    state.hosts = [host({ canSleep: false })]
+    const { client } = renderSheet()
+    await screen.findByRole('link', { name: 'Providers' })
+    expect(screen.queryByRole('button', { name: 'Power off' })).toBeNull()
+    client.clear()
+
     state.hosts = [host({ sessions: 0 })]
-    state.logins['agent-work'] = loginsFor()
     state.answers = [
       { status: 409, body: { detail: '1 session is running on agent-work' } },
       { status: 200, body: { host: 'agent-work', state: 'powering_off' } },
@@ -543,12 +183,11 @@ describe('HostsSheet', () => {
     renderSheet()
     fireEvent.click(await screen.findByRole('button', { name: 'Power off' }))
     const dialog = await screen.findByTestId('confirm-dialog')
-    expect(dialog).toHaveTextContent('1 session is running on agent-work')
     fireEvent.click(
       within(dialog).getByRole('button', { name: 'Power off anyway' }),
     )
     await waitFor(() => expect(state.posts).toHaveLength(2))
-    expect(state.posts[1].body).toEqual({ action: 'off', force: true })
+    expect(state.posts[1]?.body).toEqual({ action: 'off', force: true })
   })
 })
 

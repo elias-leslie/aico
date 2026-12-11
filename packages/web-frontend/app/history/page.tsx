@@ -4,8 +4,9 @@ import { useSearchParams } from 'next/navigation'
 import { Suspense } from 'react'
 import { HistoryPage } from '@/components/history/HistoryPage'
 
-/** /history lists recent sessions; /history?session=<id> shows one session's transcript;
- * /history?standing=failed lists only the sessions that failed;
+/** /history shows today's timeline + recent sessions (and Answered asks via ?tab=answered);
+ * /history?session=<id> shows one session's transcript;
+ * /history?standing=failed lists only failed sessions;
  * /history?q=text opens with that text searched. */
 function offsetOf(value: string | null): number | null {
   const at = value === null || value === '' ? Number.NaN : Number(value)
@@ -14,12 +15,14 @@ function offsetOf(value: string | null): number | null {
 
 function History() {
   const params = useSearchParams()
+  const tab = params.get('tab') === 'answered' ? 'answered' : 'sessions'
   return (
     <HistoryPage
       session={params.get('session') ?? ''}
       at={offsetOf(params.get('at'))}
       search={params.get('q') ?? ''}
       failedOnly={params.get('standing') === 'failed'}
+      initialTab={tab}
     />
   )
 }

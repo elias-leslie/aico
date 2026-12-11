@@ -1,18 +1,60 @@
-/* The side's Projects: each project with its sessions under it, the quiet ones folded in one line.
-   Lantern tokens only; amber is the one accent, state lives in chips. */
+/* The side's Projects: linked heading to /projects, each project with its sessions under it,
+   the quiet ones folded in one line. Lantern tokens only; amber is the one accent. */
 .section {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
-.heading {
-  margin: 0 8px 4px;
+.headingRow {
+  margin: 0 2px 2px;
+  font: inherit;
+}
+.headingLink {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 2px 6px;
+  border-radius: 7px;
+  color: var(--mist);
+  text-decoration: none;
+  transition:
+    background 0.15s var(--ease-arrival),
+    color 0.15s var(--ease-arrival);
+}
+.headingLink:hover {
+  background: var(--wash);
+  color: var(--bone);
+}
+.headingLink:hover :global(.lantern-sec) {
+  color: var(--bone);
+}
+.headingLink:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+.headingChevron {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  opacity: 0.75;
 }
 .block {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+.headWrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: 8px;
+  transition: background 0.15s var(--ease-arrival);
+}
+.headWrap:hover {
+  background: var(--wash);
 }
 /* A project's header: chevron, name and its counts on one line. */
 .head {
@@ -20,17 +62,14 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 40px;
-  padding: 0 8px 0 6px;
+  min-height: 36px;
+  padding: 0 4px 0 6px;
   border-radius: 8px;
   color: var(--bone);
   font-size: 13.5px;
   font-weight: 500;
   text-align: left;
   transition: background 0.15s var(--ease-arrival);
-}
-.head:hover {
-  background: var(--wash);
 }
 .head:focus-visible {
   outline: 2px solid var(--lantern);
@@ -70,6 +109,9 @@
   font-weight: 400;
   font-size: 13px;
 }
+.fold:hover {
+  background: var(--wash);
+}
 .quiet {
   margin-top: 4px;
   border-top: 1px solid var(--line);
@@ -78,7 +120,7 @@
 .quietRow {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-height: 48px;
   padding: 4px 4px 4px 10px;
 }
@@ -106,11 +148,14 @@
   padding: 4px 0 8px;
 }
 @media (max-width: 1023px) {
+  .headingLink,
   .head {
     min-height: 44px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .headingLink,
+  .headWrap,
   .head {
     transition-duration: 0.01s;
   }

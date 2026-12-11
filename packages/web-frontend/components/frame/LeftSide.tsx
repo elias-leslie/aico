@@ -3,7 +3,13 @@
 import { clsx } from 'clsx'
 import { ArrowLeft, Plus, X } from 'lucide-react'
 import { useSearchParams } from 'next/navigation'
-import { type ReactNode, useRef, useState } from 'react'
+import {
+  createContext,
+  type ReactNode,
+  useContext,
+  useRef,
+  useState,
+} from 'react'
 import { useServerReach } from '@/lib/frame/server-reach'
 import {
   HANDLE_HELP,
@@ -33,6 +39,13 @@ interface LeftSideProps extends SideSlots {
   onNewSession?: () => void
   /** The session list is still loading (first read). */
   loading?: boolean
+}
+
+const SideNewSessionContext = createContext<(() => void) | null>(null)
+
+/** New session action provided by LeftSide to the Panel top bar ([ + ] next to Search). */
+export function useSideNewSession(): (() => void) | null {
+  return useContext(SideNewSessionContext)
 }
 
 /** The left side: one frame for the session list and every other page. It
@@ -162,8 +175,9 @@ function DockedSide({
       >
         <div className={clsx(styles.sideHead, styles.dockedHead)}>
           <SideToggle />
-          {tier === 'panel' && <NewSessionButton onClick={onNewSession} />}
-          {full && <NewSessionButton onClick={onNewSession} />}
+          {(full || slots.loading) && (
+            <NewSessionButton onClick={onNewSession} />
+          )}
           <span className={styles.spacer} />
           {full && (
             <button
@@ -178,7 +192,9 @@ function DockedSide({
             </button>
           )}
         </div>
-        <Body frame={frame} {...slots} />
+        <SideNewSessionContext.Provider value={onNewSession ?? null}>
+          <Body frame={frame} {...slots} />
+        </SideNewSessionContext.Provider>
         {!full && (
           <Handle
             tier={tier}
@@ -356,7 +372,7 @@ function SheetSide({
           </button>
         )}
         {!onPage && <span className={styles.sheetTitle}>Sessions</span>}
-        {!onPage && (
+        {!onPage && slots.loading && (
           <NewSessionButton
             onClick={
               onNewSession
@@ -389,7 +405,18 @@ function SheetSide({
         // which then opens over the session as before.
         frame.sheetOpen && (
           <div className={styles.col} data-stale={down ? 'true' : undefined}>
-            {slots.loading ? <Loading /> : slots.panel}
+            <SideNewSessionContext.Provider
+              value={
+                onNewSession
+                  ? () => {
+                      frame.setSheetOpen(false)
+                      onNewSession()
+                    }
+                  : null
+              }
+            >
+              {slots.loading ? <Loading /> : slots.panel}
+            </SideNewSessionContext.Provider>
           </div>
         )
       )}

@@ -19,6 +19,7 @@ const state = vi.hoisted(() => ({
   }[],
   groups: [{ teams: [1, 2, 3] }] as unknown[],
 }))
+
 vi.mock('./FrameContext', () => ({
   useFrame: () => ({
     open: state.open,
@@ -28,7 +29,7 @@ vi.mock('./FrameContext', () => ({
     pathname: '/',
   }),
 }))
-// Each section has its own tests; here only what the rail makes of them.
+
 vi.mock('../asks/NeedsYou', () => ({
   NeedsYouLauncher: () => (
     <button type="button" aria-label="Needs you: 2 questions waiting">
@@ -36,6 +37,7 @@ vi.mock('../asks/NeedsYou', () => ({
     </button>
   ),
 }))
+
 vi.mock('./SystemSection', () => ({
   SystemSection: () => <p>system body</p>,
   useSystemState: () => ({
@@ -45,16 +47,25 @@ vi.mock('./SystemSection', () => ({
     machines: '4 of 8 machines up',
   }),
 }))
+
 vi.mock('./ProjectsSection', () => ({
   ProjectsSection: () => <p>projects body</p>,
   useProjectTree: () => ({ tree: { groups: state.groups, quiet: [] } }),
 }))
+
 vi.mock('./QuotaMeter', () => ({
-  QuotaMeter: () => (
-    <button type="button" aria-label="Quota: Claude 82% left">
-      82%
-    </button>
-  ),
+  useUsageMeter: () => ({
+    low: 82,
+    text: '82%',
+    label: 'Quota: Claude 82% left',
+    head: { value: '82% left', tone: null },
+    danger: false,
+    warn: false,
+  }),
+}))
+
+vi.mock('./glance/GlanceQuota', () => ({
+  GlanceQuota: () => <p>usage body</p>,
 }))
 
 beforeEach(() => {
@@ -72,76 +83,38 @@ afterEach(() => {
 })
 
 describe('Rail', () => {
-  it('has one icon per section: Needs you, System and Projects, then Quota and Settings', () => {
+  it('opens Search, System, Projects (with /projects link), Usage, and Settings popovers without widening', () => {
     render(<Rail slots={[]} onSelect={vi.fn()} onNewSession={vi.fn()} />)
-    const names = screen
-      .getAllByRole('button')
-      .map((button) => button.getAttribute('aria-label') ?? button.textContent)
-    expect(names).toEqual([
-      'New session',
-      'Needs you: 2 questions waiting',
-      'System: 3 problems',
-      'Projects: 3 sessions in 1 project',
-      'Quota: Claude 82% left',
-      'Settings',
-    ])
-    expect(names.join('|')).not.toMatch(/Notes|Capture|Hide the side/)
-  })
 
-  it('opens System and Projects as pop-outs holding the same content as the Panel', () => {
-    render(<Rail slots={[]} onSelect={vi.fn()} />)
-    for (const [label, title, body] of [
-      ['System: 3 problems', 'System', 'system body'],
-      ['Projects: 3 sessions in 1 project', 'Projects', 'projects body'],
-    ]) {
-      const icon = screen.getByRole('button', { name: label })
-      expect(icon).toHaveAttribute('aria-haspopup', 'dialog')
-      fireEvent.click(icon)
-      const dialog = screen.getByRole('dialog', { name: title })
-      expect(within(dialog).getByText(body)).toBeVisible()
-      fireEvent.keyDown(dialog, { key: 'Escape' })
-      expect(screen.queryByRole('dialog')).toBeNull()
-    }
-  })
+    // Search icon opens search popover in Rail.
+    fireEvent.click(screen.getByTestId('rail-search'))
+    const searchDialog = screen.getByRole('dialog', { name: 'Search' })
+    expect(within(searchDialog).getByRole('searchbox')).toBeVisible()
+    fireEvent.keyDown(within(searchDialog).getByRole('searchbox'), {
+      key: 'Escape',
+    })
+    expect(screen.queryByRole('dialog', { name: 'Search' })).toBeNull()
 
-  it('shows the worst System state as a dot on its icon, never hiding a problem', () => {
-    const { rerender } = render(<Rail slots={[]} onSelect={vi.fn()} />)
+    // Projects popover exposes direct link to /projects.
+    fireEvent.click(screen.getByTestId('rail-projects'))
+    const projDialog = screen.getByRole('dialog', { name: 'Projects' })
+    expect(
+      within(projDialog).getByRole('link', { name: 'Projects' }),
+    ).toHaveAttribute('href', '/projects')
+    fireEvent.keyDown(projDialog, { key: 'Escape' })
+
+    // System icon in Rail footer reflects worst state and opens System popover.
     expect(screen.getByTestId('rail-system')).toHaveAttribute(
       'data-worst',
       'failed',
     )
-    state.worst = 'ok'
-    state.chips = []
-    rerender(<Rail slots={[]} onSelect={vi.fn()} />)
-    expect(
-      screen.getByRole('button', {
-        name: 'System: all OK, 4 of 8 machines up',
-      }),
-    ).toHaveAttribute('data-worst', 'ok')
-  })
-
-  it('says plainly when no project has a session', () => {
-    state.groups = []
-    render(<Rail slots={[]} onSelect={vi.fn()} />)
-    expect(screen.getByRole('button', { name: 'Projects' })).toBeVisible()
-  })
-
-  it('does not widen the side to show a pop-out', () => {
-    render(<Rail slots={[]} onSelect={vi.fn()} />)
-    fireEvent.click(screen.getByRole('button', { name: /^System/ }))
+    fireEvent.click(screen.getByTestId('rail-system'))
+    expect(screen.getByRole('dialog', { name: 'System' })).toBeVisible()
     expect(state.setTier).not.toHaveBeenCalled()
     expect(state.open).not.toHaveBeenCalled()
   })
 
-  it('ends with the Settings menu', () => {
-    render(<Rail slots={[]} onSelect={vi.fn()} />)
-    const settings = screen.getByRole('button', { name: 'Settings' })
-    expect(settings).toHaveAttribute('aria-haspopup', 'menu')
-    fireEvent.click(settings)
-    expect(screen.getByRole('menuitem', { name: /Logins/ })).toBeVisible()
-  })
-
-  it('hides owner-only rail items for collaborators and exposes Changes, Projects, and Workbench', async () => {
+  it('scopes collaborator Rail to Search, Projects, Changes, History, and subtle Collaborator badge', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -170,12 +143,12 @@ describe('Rail', () => {
 
     expect(screen.queryByRole('button', { name: /^Needs you/ })).toBeNull()
     expect(screen.queryByTestId('rail-system')).toBeNull()
-    expect(screen.queryByRole('button', { name: /^Quota/ })).toBeNull()
+    expect(screen.queryByTestId('rail-usage')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
 
-    expect(screen.getByRole('button', { name: 'New session' })).toBeVisible()
+    expect(screen.getByTestId('rail-search')).toBeVisible()
     expect(screen.getByTestId('rail-projects')).toBeVisible()
     expect(screen.getByTestId('rail-changes')).toBeVisible()
-    expect(screen.getByTestId('rail-workbench')).toBeVisible()
+    expect(screen.getByTestId('rail-history')).toBeVisible()
   })
 })

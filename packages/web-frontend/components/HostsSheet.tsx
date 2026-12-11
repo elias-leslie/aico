@@ -5,19 +5,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { clsx } from 'clsx'
 import Link from 'next/link'
 import { type ReactNode, useState } from 'react'
-import { useAgentTools } from '@/lib/hooks/use-agent-tools'
-import {
-  HostCallError,
-  type HostLogins,
-  type LoginState,
-  powerHost,
-  type ToolLogin,
-  toolAction,
-  trustHost,
-  useHostLogins,
-  useOpenSession,
-  watchSignIn,
-} from '@/lib/hooks/use-host-admin'
+import { HostCallError, powerHost, trustHost } from '@/lib/hooks/use-host-admin'
 import {
   type HostChoice,
   isStarting,
@@ -32,23 +20,13 @@ import {
 } from '@/lib/hooks/use-sync-status'
 import { plural } from '@/lib/status'
 import { ConfirmationDialog } from './ConfirmationDialog'
-import { credentialDisplayName, PROVIDER_STATE_LABELS } from './ProviderSignIn'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
-
-const LOGIN_LABELS: Record<LoginState, string> = PROVIDER_STATE_LABELS
 
 type Tone = 'good' | 'wait' | 'quiet'
 const TONE_COLOR: Record<Tone, string> = {
   good: 'var(--jade)',
   wait: 'var(--beacon)',
   quiet: 'var(--mist)',
-}
-const LOGIN_TONE: Record<LoginState, Tone> = {
-  signed_in: 'good',
-  needs_sign_in: 'wait',
-  expired: 'wait',
-  not_installed: 'quiet',
-  unknown: 'quiet',
 }
 
 /** The host's state, led by what the owner needs to know. */
@@ -110,49 +88,6 @@ function Chip({
       />
       <span className="min-w-0">{children}</span>
     </span>
-  )
-}
-
-function sourceLabel(source: string): { label: string } {
-  if (source.startsWith('host:')) return { label: 'This host' }
-  return { label: source }
-}
-
-/** How many of a tool's credentials are signed in, when that is some but not
- * all of them (Pi with one provider of three); null otherwise. */
-function partialSignIn(
-  tool: ToolLogin,
-): { ready: number; total: number } | null {
-  const total = tool.credentials.length
-  const ready = tool.credentials.filter(
-    (credential) => credential.state === 'signed_in',
-  ).length
-  return tool.state === 'signed_in' && total > 1 && ready < total
-    ? { ready, total }
-    : null
-}
-
-/** A tool's sign-in line: `Signed in · Aico secrets folder`, `1 of 3 signed in`, with
- * Unknown saying why. */
-function loginText(tool: ToolLogin): { text: string; tone: Tone } {
-  const partial = partialSignIn(tool)
-  if (partial)
-    return {
-      text: `${partial.ready} of ${partial.total} signed in`,
-      tone: 'wait',
-    }
-  return {
-    text: `${LOGIN_LABELS[tool.state]} · ${sourceLabel(tool.source).label}`,
-    tone: LOGIN_TONE[tool.state],
-  }
-}
-
-/** Whether the row offers Sign in up front: something there needs it. */
-function needsSignIn(tool: ToolLogin): boolean {
-  return (
-    tool.state === 'needs_sign_in' ||
-    tool.state === 'expired' ||
-    partialSignIn(tool) !== null
   )
 }
 
@@ -224,6 +159,7 @@ export function HostsSheet({
                     key={host.name}
                     host={host}
                     sync={syncing.find((peer) => peer.name === host.name)}
+                    onNavigate={() => onOpenChange(false)}
                   />
                 ))}
               </ul>
@@ -235,7 +171,15 @@ export function HostsSheet({
   )
 }
 
-function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
+function HostCard({
+  host,
+  sync,
+  onNavigate,
+}: {
+  host: HostChoice
+  sync?: PeerSync
+  onNavigate: () => void
+}) {
   const queryClient = useQueryClient()
   const status = hostStatus(host)
   const starting = isStarting(host)
@@ -405,11 +349,19 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
       {sync && <SyncState peer={sync} />}
 
       <div className="mt-3 flex flex-wrap gap-2">
-        <Link href="/ai-providers" className="lantern-btn ghost small">
-          AI providers
+        <Link
+          href="/ai-providers"
+          onClick={onNavigate}
+          className="lantern-btn ghost small"
+        >
+          Providers
         </Link>
-        <Link href="/logins" className="lantern-btn ghost small">
-          Logins and tool sign-in
+        <Link
+          href="/logins"
+          onClick={onNavigate}
+          className="lantern-btn ghost small"
+        >
+          Logins
         </Link>
       </div>
 
@@ -458,291 +410,6 @@ function SyncState({ peer }: { peer: PeerSync }) {
     >
       {line.text}
     </p>
-  )
-}
-
-export function HostSignIn({
-  host,
-  hostname = host,
-  connected,
-  onOpened,
-}: {
-  host: string
-  hostname?: string
-  connected: boolean
-  onOpened: () => void
-}) {
-  const queryClient = useQueryClient()
-  const logins = useHostLogins(host, connected)
-  const { enabledTools } = useAgentTools()
-  const openSession = useOpenSession()
-  const [busyTool, setBusyTool] = useState<string | null>(null)
-  const [signOutTool, setSignOutTool] = useState<string | null>(null)
-  const [toolError, setToolError] = useState<string | null>(null)
-  const [signOutError, setSignOutError] = useState<string | null>(null)
-  const [done, setDone] = useState<string | null>(null)
-
-  const toolName = (slug: string) =>
-    enabledTools.find((tool) => tool.slug === slug)?.name ?? slug
-
-  if (!connected) {
-    return (
-      <p className="mt-3 text-[12px]" style={{ color: 'var(--mist)' }}>
-        Sign-in can be checked once {hostname} is connected.
-      </p>
-    )
-  }
-
-  const run = async (tool: string, action: 'sign_in' | 'sign_out') => {
-    setBusyTool(tool)
-    setToolError(null)
-    setSignOutError(null)
-    setDone(null)
-    try {
-      const answer = await toolAction(host, tool, action)
-      if (answer.session) {
-        // The tool's own sign-in or sign-out runs in a session on the host.
-        watchSignIn(answer.session.id, host, queryClient)
-        setSignOutTool(null)
-        await openSession(answer.session.id)
-        onOpened()
-        return
-      }
-      setSignOutTool(null)
-      setDone(
-        answer.note ??
-          (answer.signedOut ? `Signed out of ${toolName(tool)}.` : null),
-      )
-      await logins.refetch()
-    } catch (failure) {
-      const message = messageOf(
-        failure,
-        action === 'sign_in'
-          ? `Couldn’t start sign-in on ${hostname}.`
-          : `Couldn’t sign out on ${hostname}.`,
-      )
-      if (action === 'sign_out') setSignOutError(message)
-      else setToolError(message)
-    } finally {
-      setBusyTool(null)
-    }
-  }
-
-  let body: ReactNode
-  if (logins.isLoading) {
-    body = <Note flush>Checking sign-in…</Note>
-  } else if (logins.isError || !logins.data) {
-    body = (
-      <p className="text-[13px] break-words">
-        Couldn’t check sign-in on {hostname}:{' '}
-        {logins.error instanceof Error
-          ? logins.error.message
-          : 'no answer from the host'}
-        . <LinkButton onClick={() => void logins.refetch()}>Retry</LinkButton>
-      </p>
-    )
-  } else {
-    body = (
-      <LoginRows
-        hostname={hostname}
-        data={logins.data}
-        busyTool={busyTool}
-        toolName={toolName}
-        onSignIn={(tool) => void run(tool, 'sign_in')}
-        onSignOut={(tool) => {
-          setSignOutError(null)
-          setSignOutTool(tool)
-        }}
-      />
-    )
-  }
-
-  return (
-    <section aria-label={`Sign-in on ${hostname}`} className="mt-3">
-      <div className="mb-1.5 flex items-center justify-between gap-2">
-        <h4 className="lantern-sec">Sign-in</h4>
-        <button
-          type="button"
-          className="lantern-btn small ghost"
-          disabled={logins.isFetching}
-          onClick={() => void logins.refetch()}
-        >
-          {logins.isFetching ? 'Checking…' : 'Refresh status'}
-        </button>
-      </div>
-      {body}
-      {toolError && (
-        <p role="alert" className="mt-2 text-[13px] break-words">
-          {toolError}
-        </p>
-      )}
-      {done && (
-        <p
-          role="status"
-          className="mt-2 text-[13px] break-words"
-          style={{ color: 'var(--mist)' }}
-        >
-          {done}
-        </p>
-      )}
-      <ConfirmationDialog
-        isOpen={signOutTool !== null}
-        title={`Sign out of ${signOutTool ? toolName(signOutTool) : ''}?`}
-        message={
-          logins.data?.actions[signOutTool ?? '']?.signOut === 'session'
-            ? `A session opens on ${hostname} to finish signing out of ${signOutTool ? toolName(signOutTool) : ''}.`
-            : `Sessions on ${hostname} will need to sign in to ${signOutTool ? toolName(signOutTool) : ''} again.`
-        }
-        confirmText="Sign out"
-        pendingText="Signing out…"
-        isPending={busyTool !== null && signOutTool !== null}
-        error={signOutError}
-        onConfirm={() => {
-          if (signOutTool) void run(signOutTool, 'sign_out')
-        }}
-        onCancel={() => {
-          setSignOutTool(null)
-          setSignOutError(null)
-        }}
-      />
-    </section>
-  )
-}
-
-function LoginRows({
-  hostname,
-  data,
-  busyTool,
-  toolName,
-  onSignIn,
-  onSignOut,
-}: {
-  hostname: string
-  data: HostLogins
-  busyTool: string | null
-  toolName: (slug: string) => string
-  onSignIn: (tool: string) => void
-  onSignOut: (tool: string) => void
-}) {
-  if (data.tools.length === 0) {
-    return <Note flush>No tools to sign in to on {hostname}.</Note>
-  }
-  return (
-    <ul className="flex flex-col gap-2">
-      {data.tools.map((tool) => {
-        const { text, tone } = loginText(tool)
-        const actions = data.actions[tool.tool]
-        const installed = tool.state !== 'not_installed'
-        // Nothing to sign out of while it needs a sign-in or is not installed; unknown may be signed in.
-        const canSignOut =
-          !!actions?.signOut && installed && tool.state !== 'needs_sign_in'
-        const signInFirst = !!actions?.signIn && installed && needsSignIn(tool)
-        const signInLater = !!actions?.signIn && installed && !signInFirst
-        const busy = busyTool === tool.tool
-        const name = toolName(tool.tool)
-        const signedInCredNames =
-          tool.tool === 'pi'
-            ? tool.credentials
-                .filter((c) => c.state === 'signed_in')
-                .map(credentialDisplayName)
-            : []
-        const credentials = tool.credentials.length
-          ? tool.credentials
-          : [{ name: '', state: tool.state, source: tool.source }]
-        return (
-          <li
-            key={tool.tool}
-            data-testid={`login-${tool.tool}`}
-            className="flex flex-wrap items-center gap-x-3 gap-y-1.5"
-          >
-            <span className="min-w-[7ch] text-[14px]">{name}</span>
-            <Chip tone={tone}>{text}</Chip>
-            {tool.account && (
-              <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
-                {tool.account}
-              </span>
-            )}
-            {signedInCredNames.length > 0 && (
-              <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
-                {signedInCredNames.join(', ')}
-              </span>
-            )}
-            {signInFirst && (
-              <button
-                type="button"
-                className="lantern-btn small ml-auto"
-                aria-label={`Sign in to ${name} on ${hostname}`}
-                disabled={busyTool !== null}
-                onClick={() => onSignIn(tool.tool)}
-              >
-                {busy ? 'Opening…' : 'Sign in'}
-              </button>
-            )}
-            <details className="basis-full text-[12px]">
-              <summary
-                className="w-fit cursor-pointer"
-                style={{ color: 'var(--mist)' }}
-              >
-                Details
-              </summary>
-              <ul className="mt-1.5 flex flex-col gap-1">
-                {credentials.map((credential) => {
-                  const source = sourceLabel(credential.source)
-                  const extra =
-                    'detail' in credential ? credential.detail : undefined
-                  return (
-                    <li
-                      key={credential.name || 'tool'}
-                      className="break-words"
-                      style={{ color: 'var(--mist)' }}
-                    >
-                      {[
-                        credential.name,
-                        LOGIN_LABELS[credential.state],
-                        source.label,
-                        extra,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </li>
-                  )
-                })}
-              </ul>
-              {(signInLater || canSignOut) && (
-                <span className="mt-2 flex flex-wrap gap-2">
-                  {signInLater && (
-                    <button
-                      type="button"
-                      className="lantern-btn small ghost"
-                      aria-label={`Sign in to ${name} on ${hostname} again`}
-                      disabled={busyTool !== null}
-                      onClick={() => onSignIn(tool.tool)}
-                    >
-                      {busy
-                        ? 'Opening…'
-                        : tool.state === 'signed_in'
-                          ? 'Sign in again'
-                          : 'Sign in'}
-                    </button>
-                  )}
-                  {canSignOut && (
-                    <button
-                      type="button"
-                      className="lantern-btn small ghost"
-                      aria-label={`Sign out of ${name} on ${hostname}`}
-                      disabled={busyTool !== null}
-                      onClick={() => onSignOut(tool.tool)}
-                    >
-                      Sign out
-                    </button>
-                  )}
-                </span>
-              )}
-            </details>
-          </li>
-        )
-      })}
-    </ul>
   )
 }
 

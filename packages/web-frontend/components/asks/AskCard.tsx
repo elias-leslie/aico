@@ -1,6 +1,7 @@
 'use client'
 
-import { useState } from 'react'
+import { X } from 'lucide-react'
+import { useCallback, useMemo, useState } from 'react'
 import { dropAskCaptureQueue } from '@/lib/capture-queue'
 import { useServerReach } from '@/lib/frame/server-reach'
 import {
@@ -12,6 +13,13 @@ import {
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 import { plural } from '@/lib/status'
+import {
+  type MenuAnchor,
+  RowActionButton,
+  type RowActionItem,
+  RowActionMenu,
+  useRowActionTrigger,
+} from '../frame/RowActionMenu'
 import { AskFilesBlock, addMoreText, useAskFiles } from './AskFiles'
 import {
   AskActions,
@@ -64,23 +72,26 @@ export function AskCard({
   const files = useAskFiles(ask)
   const wantsFiles = files.wants !== null
   // The card leaves the list once the answer is saved, so the drawer says it.
-  const send = (answer: AskReply, said: string) =>
-    reply
-      .mutateAsync({ id: ask.id, reply: answer })
-      .then(({ ask: saved }) => {
-        // Sent: the files are the agent's now, not a draft.
-        dropAskCaptureQueue(ask.id)
-        if (answer.kind === 'dismiss') {
-          onSent?.(`Dismissed “${asker.name}”.`)
-          return
-        }
-        onSent?.(
-          `${saved.delivery === 'wake' ? 'Sent to' : 'Saved for'} “${(saved.answerTo && nameOf(saved.answerTo)) || asker.name}”: ${said}${/[.!?]”?$/.test(said) ? '' : '.'}`,
-        )
-      })
-      .catch(() => {
-        // reply.error shows under the card; saved files stay saved.
-      })
+  const send = useCallback(
+    (answer: AskReply, said: string) =>
+      reply
+        .mutateAsync({ id: ask.id, reply: answer })
+        .then(({ ask: saved }) => {
+          // Sent: the files are the agent's now, not a draft.
+          dropAskCaptureQueue(ask.id)
+          if (answer.kind === 'dismiss') {
+            onSent?.(`Dismissed “${asker.name}”.`)
+            return
+          }
+          onSent?.(
+            `${saved.delivery === 'wake' ? 'Sent to' : 'Saved for'} “${(saved.answerTo && nameOf(saved.answerTo)) || asker.name}”: ${said}${/[.!?]”?$/.test(said) ? '' : '.'}`,
+          )
+        })
+        .catch(() => {
+          // reply.error shows under the card; saved files stay saved.
+        }),
+    [ask.id, asker.name, nameOf, onSent, reply],
+  )
   const noteText = note.trim()
   const said = choice !== null || noteText.length > 0
   // A linked host that is down cannot take the answer; this is its last copy.
@@ -124,12 +135,37 @@ export function AskCard({
     )
   }
 
+  const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
+  const openMenu = useCallback((anchor: MenuAnchor) => {
+    setMenuAnchor(anchor)
+  }, [])
+  const closeMenu = useCallback(() => setMenuAnchor(null), [])
+  const trigger = useRowActionTrigger(openMenu, !inSession)
+  const menuItems = useMemo<RowActionItem[]>(() => {
+    // P4d will insert "Snooze ▸" ahead of Dismiss in this exact menu.
+    return [
+      {
+        id: 'dismiss',
+        label: 'Dismiss',
+        icon: <X className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />,
+        disabled: reply.isPending || away,
+        title:
+          waitTitle ??
+          'Clears this without answering, marking it done, or confirming anything',
+        onSelect: () => {
+          void send({ kind: 'dismiss' }, 'Dismissed')
+        },
+      },
+    ]
+  }, [away, reply.isPending, send, waitTitle])
+
   const Item = inSession ? 'div' : 'li'
   return (
     <Item
       data-testid="ask-card"
       className={inSession ? undefined : 'lantern-ask'}
       data-blocking={ask.blocking ? 'true' : undefined}
+      {...(!inSession ? trigger : {})}
     >
       <AskHead
         ask={ask}
@@ -139,6 +175,16 @@ export function AskCard({
         compact={compact}
         linkAway={linkAway}
         onOpenFile={onOpenFile}
+        metaAction={
+          !inSession ? (
+            <RowActionButton
+              label={`Actions for ${asker.name}`}
+              expanded={menuAnchor !== null}
+              className="ml-auto"
+              onOpen={openMenu}
+            />
+          ) : undefined
+        }
       />
       {hasOptions && (
         <AskChoices ask={ask} choice={choice} onChoose={setChoice} />
@@ -177,6 +223,7 @@ export function AskCard({
         waitTitle={waitTitle}
         onOpenSession={onOpenSession}
         onSend={send}
+        showDismiss={inSession}
       />
       {reply.isError && (
         <p
@@ -186,6 +233,16 @@ export function AskCard({
         >
           {reply.error.message}
         </p>
+      )}
+      {!inSession && (
+        <RowActionMenu
+          open={menuAnchor !== null}
+          anchor={menuAnchor}
+          label={`Actions for ${asker.name}`}
+          title={asker.name}
+          items={menuItems}
+          onClose={closeMenu}
+        />
       )}
     </Item>
   )

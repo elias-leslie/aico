@@ -7,26 +7,12 @@
 .scroll {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 12px 12px 24px;
-}
-.glances {
-  display: flex;
-  flex-direction: column;
-  border-block: 1px solid var(--line);
-}
-/* The footer stays at the bottom however short the list is. */
-.foot {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-  padding: 6px 8px;
-  border-top: 1px solid var(--line);
+  padding: 6px 10px 20px;
 }
 .settingsWrap {
   position: relative;
@@ -102,55 +88,4 @@
   color: var(--mist);
   font-size: 12px;
   text-align: right;
-}
-
-/* Collaborator workspace shortcuts and quiet identity indicator. */
-.collabNav {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--line);
-}
-.collabLink {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  height: 34px;
-  padding: 0 8px;
-  border-radius: 8px;
-  color: var(--bone);
-  font-size: 13.5px;
-  text-decoration: none;
-  transition:
-    background 0.18s var(--ease-arrival),
-    color 0.18s var(--ease-arrival);
-}
-.collabLink:hover {
-  background: var(--wash);
-}
-.collabLink:focus-visible {
-  outline: 2px solid var(--lantern);
-  outline-offset: -2px;
-}
-.collabLink svg {
-  flex: none;
-  color: var(--mist);
-}
-.collabBadge {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-  padding: 2px 4px;
-  font-size: 12.5px;
-  color: var(--mist);
-}
-.collabName {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--bone);
 }

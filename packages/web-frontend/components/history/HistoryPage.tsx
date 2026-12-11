@@ -1,14 +1,58 @@
 'use client'
 
+import { useEffect, useState } from 'react'
+import { answeredAsks, useOwnerAsks } from '@/lib/hooks/use-asks'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
+import { useClock } from '@/lib/hooks/use-clock'
+import { HistoryAnswered } from './HistoryAnswered'
 import { HistoryList } from './HistoryList'
+import { HistoryToday } from './HistoryToday'
 import { HistoryTranscript } from './HistoryTranscript'
 
-/** Recent sessions, or one session's transcript when `session` names it. */
+type HistoryTab = 'sessions' | 'answered'
+
+function OwnerHistoryTabs({
+  tab,
+  onSelect,
+}: {
+  tab: HistoryTab
+  onSelect: (tab: HistoryTab) => void
+}) {
+  const { asks } = useOwnerAsks()
+  const now = useClock(60_000)
+  const answeredCount = answeredAsks(asks, now).length
+  return (
+    <div role="tablist" aria-label="History sections" className="lantern-seg">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === 'sessions'}
+        aria-pressed={tab === 'sessions'}
+        onClick={() => onSelect('sessions')}
+      >
+        Sessions
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={tab === 'answered'}
+        aria-pressed={tab === 'answered'}
+        onClick={() => onSelect('answered')}
+      >
+        Answered{answeredCount > 0 ? ` ${answeredCount}` : ''}
+      </button>
+    </div>
+  )
+}
+
+/** History: day timeline (Today) + past sessions, plus Answered asks moved out of Needs you;
+ * or one session's transcript when `session` names it. */
 export function HistoryPage({
   session = '',
   at = null,
   search = '',
   failedOnly = false,
+  initialTab = 'sessions',
 }: {
   session?: string
   /** A search hit's byte offset: the transcript opens on that message. */
@@ -16,14 +60,40 @@ export function HistoryPage({
   /** Text to search for when the list opens; on a session, the text marked in the message at `at`. */
   search?: string
   failedOnly?: boolean
+  initialTab?: HistoryTab
 }) {
+  const { isCollaborator } = useAuthSession()
+  const [tab, setTab] = useState<HistoryTab>(initialTab)
+  useEffect(() => setTab(initialTab), [initialTab])
+
+  if (session) {
+    return (
+      <main className="status-page history-page">
+        <div className="status">
+          <HistoryTranscript id={session} at={at} mark={search} />
+        </div>
+      </main>
+    )
+  }
+
+  const activeTab: HistoryTab = isCollaborator ? 'sessions' : tab
+
   return (
     <main className="status-page history-page">
       <div className="status">
-        {session ? (
-          <HistoryTranscript id={session} at={at} mark={search} />
+        <header className="status-head">
+          <h1>History</h1>
+          {!isCollaborator && (
+            <OwnerHistoryTabs tab={activeTab} onSelect={setTab} />
+          )}
+        </header>
+        {activeTab === 'answered' ? (
+          <HistoryAnswered />
         ) : (
-          <HistoryList failedOnly={failedOnly} search={search} />
+          <>
+            {!isCollaborator && !failedOnly && !search && <HistoryToday />}
+            <HistoryList failedOnly={failedOnly} search={search} embedded />
+          </>
         )}
       </div>
     </main>

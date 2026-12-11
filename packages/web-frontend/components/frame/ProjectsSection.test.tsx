@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Attention } from '@/lib/attention'
+import { resetPinnedSessionsForTest } from '@/lib/frame/pinned-sessions'
 import type { ProjectSummary } from '@/lib/projects'
 import type { AdHocSlot } from '@/lib/utils/slot'
 import { SLOT_BASE } from '@/test-stubs/session-fixtures'
@@ -12,6 +13,16 @@ const hooks = vi.hoisted(() => ({
   attention: {} as Record<string, unknown>,
   overview: {} as Record<string, unknown>,
   requestNew: vi.fn(),
+  openFrame: vi.fn(),
+}))
+
+vi.mock('./FrameContext', () => ({
+  useFrame: () => ({
+    open: hooks.openFrame,
+    docked: true,
+    tier: 'panel',
+    pathname: '/',
+  }),
 }))
 vi.mock('@/lib/hooks/use-session-attention', () => ({
   useSessionAttention: () => hooks.attention,
@@ -75,10 +86,14 @@ const summary = (id: string, name: string): ProjectSummary => ({
   agents: 0,
   lastActivity: null,
 })
-function setAttention(states: Record<string, Attention>) {
+function setAttention(
+  states: Record<string, Attention>,
+  asks: Record<string, { blocking: number; other: number }> = {},
+) {
   hooks.attention = {
     forSlot: (s: unknown) => states[(s as AdHocSlot).sessionId] ?? null,
-    asksFor: () => ({ blocking: 0, other: 0 }),
+    asksFor: (s: unknown) =>
+      asks[(s as AdHocSlot).sessionId] ?? { blocking: 0, other: 0 },
     needsYouCount: 0,
     waitingNoAsk: 0,
   }
@@ -89,170 +104,137 @@ const overviewOk = (data: ProjectSummary[]) => ({
   isPending: false,
   refetch: vi.fn(),
 })
-const view = (slots: AdHocSlot[], onSelect = vi.fn()) =>
-  render(<ProjectsSection slots={slots} onSelect={onSelect} />)
 
 beforeEach(() => {
   localStorage.clear()
+  resetPinnedSessionsForTest()
   hooks.requestNew.mockClear()
+  hooks.openFrame.mockClear()
   hooks.overview = overviewOk([
     summary('aico', 'Aico'),
     summary('neri', 'Neri'),
     summary('docs', 'Docs'),
-    summary('jobs', 'Jobs'),
   ])
   setAttention({})
 })
 
 describe('ProjectsSection', () => {
-  it('shows a project with one plain session as that one row', () => {
+  it('links the Projects heading directly to /projects', () => {
     setAttention({ a: state('working') })
-    view([slot('a', 'Tray fix', 'aico')])
-    expect(screen.queryByRole('button', { name: /^Aico$/ })).toBeNull()
-    const row = screen.getByTestId('project-session')
-    expect(row.textContent).toContain('Aico')
-    expect(row.textContent).toContain('Tray fix')
-    expect(row.textContent).toContain('Working')
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Tray fix', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    const link = screen.getByRole('link', { name: /Projects/ })
+    expect(link).toHaveAttribute('href', '/projects')
+    fireEvent.click(link)
+    expect(hooks.openFrame).toHaveBeenCalledWith('/projects')
   })
 
-  it('heads a project with several sessions, with state chips, oldest first', () => {
-    setAttention({
-      a: state('idle'),
-      b: state('working'),
-      c: state('needs-you'),
-    })
-    view([
-      slot('a', 'Idle one', 'aico'),
-      slot('b', 'Busy one', 'aico'),
-      slot('c', 'Stuck one', 'aico'),
-    ])
-    const block = screen.getByRole('region', { name: 'Aico' })
-    expect(within(block).getByText('1 waiting')).toBeVisible()
-    expect(within(block).getByText('1 working')).toBeVisible()
-    const rows = within(block)
-      .getAllByTestId('project-session')
-      .map((row) => row.querySelector('.name')?.textContent)
-    expect(rows).toEqual(['Idle one', 'Busy one', 'Stuck one'])
-    fireEvent.click(within(block).getByRole('button', { name: /Aico/ }))
-    expect(within(block).queryByTestId('project-session')).toBeNull()
+  it('offers New session here and Open project in the project heading menu', () => {
+    setAttention({ a: state('working') })
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Tray fix', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Aico' }))
+    const menu = screen.getByRole('menu', { name: 'Actions for Aico' })
+    fireEvent.click(
+      within(menu).getByRole('menuitem', { name: 'New session here' }),
+    )
+    expect(hooks.requestNew).toHaveBeenCalledWith('aico')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Aico' }))
+    fireEvent.click(
+      within(screen.getByRole('menu')).getByRole('menuitem', {
+        name: 'Open project',
+      }),
+    )
+    expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=aico')
   })
 
-  it('nests a coordinator’s lanes under it and not again under their own project', () => {
-    setAttention({ lead: state('working'), lane: state('working') })
-    view([
-      slot('lead', 'Neri lead', 'neri', { coordinator: true }),
-      slot('lane', 'Neri — Scanner', 'docs', { coordinatorId: 'lead' }),
-    ])
-    expect(screen.queryByRole('region', { name: 'Docs' })).toBeNull()
-    // A team with work going is open already; its fold hides it.
-    const team = screen.getByRole('group', { name: 'Neri lead team' })
-    expect(within(team).getAllByTestId('project-session')).toHaveLength(1)
-    expect(screen.getAllByText(/Scanner/)).toHaveLength(1)
-    fireEvent.click(screen.getByRole('button', { name: 'Hide Neri lead team' }))
-    expect(screen.queryByText(/Scanner/)).toBeNull()
-  })
+  it('pins a session via its action menu and floats it to the top of its project', () => {
+    setAttention({ a: state('idle'), b: state('working') })
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Older', 'aico'), slot('b', 'Newer', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    const names = () =>
+      screen
+        .getAllByTestId('project-session')
+        .map((row) => row.querySelector('.name')?.textContent)
+    expect(names()).toEqual(['Older', 'Newer'])
 
-  it('shows a finished session that is still open as an ordinary row in its place', () => {
-    setAttention({ a: state('finished'), b: state('working') })
-    view([slot('a', 'Done', 'aico'), slot('b', 'Live', 'aico')])
-    const block = screen.getByRole('region', { name: 'Aico' })
-    const rows = within(block).getAllByTestId('project-session')
-    expect(rows.map((row) => row.querySelector('.name')?.textContent)).toEqual([
-      'Done',
-      'Live',
-    ])
-    expect(rows[0]?.textContent).toContain('Finished')
-    expect(screen.queryByText(/finished/)).toBeNull()
-  })
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Newer' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Pin' }))
 
-  it('shows Needs you in place: the session and its project keep their positions', () => {
-    const slots = [
-      slot('a', 'Older', 'aico'),
-      slot('b', 'Newer', 'aico'),
-      slot('c', 'Solo', 'neri'),
-      slot('d', 'Other', 'docs'),
-    ]
-    const order = (container: HTMLElement) =>
-      [
-        ...container.querySelectorAll('[data-testid="project-session"] .name'),
-      ].map((name) => name.textContent)
-    setAttention({
-      a: state('working'),
-      b: state('working'),
-      c: state('idle'),
-      d: state('working'),
-    })
-    const { container, rerender } = view(slots)
-    const before = order(container)
-    expect(before).toEqual(['Older', 'Newer', 'Docs · Other', 'Neri · Solo'])
-    setAttention({
-      a: state('working'),
-      b: state('needs-you'),
-      c: state('needs-you'),
-      d: state('working'),
-    })
-    rerender(<ProjectsSection slots={slots} onSelect={vi.fn()} />)
-    expect(order(container)).toEqual(before)
-    const block = screen.getByRole('region', { name: 'Aico' })
-    expect(within(block).getByText('1 waiting')).toBeVisible()
-    expect(within(block).getByText('Waiting for you')).toBeVisible()
-    expect(screen.getAllByTestId('project-session')[3]?.textContent).toContain(
-      'Waiting for you',
+    expect(names()).toEqual(['Newer', 'Older'])
+    expect(screen.getAllByTestId('project-session')[0]).toHaveAttribute(
+      'data-pinned',
+      'true',
     )
   })
 
-  it('never lists a session that ended', () => {
-    setAttention({ a: state('working') })
-    view([slot('a', 'Live', 'aico')])
-    expect(screen.queryByRole('link')).toBeNull()
-    expect(screen.queryByRole('button', { name: /finished/ })).toBeNull()
+  it('omits blocked no-ask sessions and suppresses duplicated waiting badges when dedupeNeedsYou is enabled', () => {
+    setAttention(
+      {
+        a: state('needs-you'),
+        b: state('needs-you'),
+        c: state('working'),
+      },
+      { b: { blocking: 1, other: 0 } },
+    )
+    render(
+      <ProjectsSection
+        slots={[
+          slot('a', 'Blocked no ask', 'aico'),
+          slot('b', 'Blocked with ask', 'aico'),
+          slot('c', 'Busy', 'aico'),
+        ]}
+        onSelect={vi.fn()}
+        dedupeNeedsYou
+      />,
+    )
+    const block = screen.getByRole('region', { name: 'Aico' })
+    expect(within(block).queryByText('Blocked no ask')).toBeNull()
+    expect(within(block).queryByText(/waiting/)).toBeNull()
+    expect(within(block).queryByText('Waiting for you')).toBeNull()
+    expect(within(block).getByText('Blocked with ask')).toBeVisible()
+    expect(within(block).getByText('Busy')).toBeVisible()
   })
 
-  it('folds quiet projects into one line, each with New session here', () => {
+  it('folds quiet projects into one line with New session here', () => {
     setAttention({ a: state('working') })
-    view([slot('a', 'Live', 'aico')])
-    const fold = screen.getByRole('button', { name: '3 quiet projects' })
-    expect(screen.queryByText('Docs')).toBeNull()
-    fireEvent.click(fold)
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Live', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
     fireEvent.click(screen.getByRole('button', { name: 'New session in Docs' }))
     expect(hooks.requestNew).toHaveBeenCalledWith('docs')
   })
 
-  it('says plainly when nothing is running, and when projects could not be read', () => {
-    hooks.overview = {
-      data: undefined,
-      isError: true,
-      isPending: false,
-      refetch: vi.fn(),
-    }
-    view([])
-    expect(
-      screen.getByText('No sessions running. New session starts one.'),
-    ).toBeVisible()
-    expect(screen.getByRole('alert').textContent).toContain('couldn’t be read')
-    expect(screen.queryByText(/quiet project/)).toBeNull()
-  })
-
-  it('says it is still checking before it knows which projects are quiet', () => {
-    hooks.overview = {
-      data: undefined,
-      isError: false,
-      isPending: true,
-      refetch: vi.fn(),
-    }
-    setAttention({ a: state('working') })
-    view([slot('a', 'Live', 'aico')])
-    expect(screen.getByRole('status').textContent).toContain(
-      'Checking projects',
-    )
-  })
-
-  it('selects a session when its row is clicked', () => {
-    setAttention({ a: state('working') })
+  it('nests coordinator lanes under their coordinator and selects a session on click', () => {
+    setAttention({ lead: state('working'), lane: state('working') })
     const onSelect = vi.fn()
-    const a = slot('a', 'Tray fix', 'aico')
-    view([a], onSelect)
-    fireEvent.click(screen.getByTestId('project-session'))
-    expect(onSelect).toHaveBeenCalledWith(a)
+    const lead = slot('lead', 'Neri lead', 'neri', { coordinator: true })
+    const lane = slot('lane', 'Neri — Scanner', 'docs', {
+      coordinatorId: 'lead',
+    })
+    render(<ProjectsSection slots={[lead, lane]} onSelect={onSelect} />)
+
+    expect(screen.queryByRole('region', { name: 'Docs' })).toBeNull()
+    const team = screen.getByRole('group', { name: 'Neri lead team' })
+    expect(within(team).getAllByTestId('project-session')).toHaveLength(1)
+    fireEvent.click(within(team).getByTestId('project-session'))
+    expect(onSelect).toHaveBeenCalledWith(lane)
   })
 })

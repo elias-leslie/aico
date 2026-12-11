@@ -1,5 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api-fetch'
 import { HistoryPage } from './HistoryPage'
@@ -11,6 +17,18 @@ const api = vi.hoisted(() => ({
   calls: [] as string[],
   live: { items: [] } as unknown,
   sessions: { items: [] } as unknown,
+  asks: { asks: [] } as unknown,
+  digest: {
+    since: Date.now() - 3_600_000,
+    generatedAt: Date.now(),
+    finished: 0,
+    failed: 0,
+    stuck: { quiet: 0, waiting: 0 },
+    asks: 0,
+    problems: { count: 0, failed: 0 },
+    spend: null,
+    unavailable: [],
+  } as unknown,
   search: null as unknown,
   signals: [] as (AbortSignal | undefined)[],
   created: [] as unknown[],
@@ -30,6 +48,8 @@ vi.mock('@/lib/api-fetch', async () => {
       if (url.startsWith('/api/history/search'))
         api.signals.push(options?.signal ?? undefined)
       if (url === '/api/history/live') return api.live
+      if (url === '/api/asks') return api.asks
+      if (url.startsWith('/api/digest')) return api.digest
       if (url === '/api/agent-tools')
         return [
           {
@@ -144,6 +164,7 @@ beforeEach(() => {
   api.signals = []
   api.live = { items: [] }
   api.sessions = { items: [] }
+  api.asks = { asks: [] }
   api.search = null
   api.created = []
   api.push = []
@@ -242,9 +263,13 @@ describe('Recent and the running sessions', () => {
       ],
     }
     renderPage()
-    await screen.findByText('Coordinator lane')
-    await waitFor(() => expect(screen.getByText('Working')).toBeTruthy())
-    expect(screen.getAllByText('Finished')).toHaveLength(1)
+    await waitFor(() =>
+      expect(screen.getByTestId('history-rows')).toBeInTheDocument(),
+    )
+    const rows = within(screen.getByTestId('history-rows'))
+    await rows.findByText('Coordinator lane')
+    await waitFor(() => expect(rows.getByText('Working')).toBeTruthy())
+    expect(rows.getAllByText('Finished')).toHaveLength(1)
   })
 
   it('leaves smoke and scratch runs out until asked, and says how many are hidden', async () => {
@@ -286,9 +311,13 @@ describe('row names', () => {
       ],
     }
     renderPage()
-    expect(await screen.findByText('Fix quota')).toBeTruthy()
-    expect(screen.getByText(/^Codex · /)).toBeTruthy()
-    expect(screen.queryByText('aico')).toBeNull()
+    await waitFor(() =>
+      expect(screen.getByTestId('history-rows')).toBeInTheDocument(),
+    )
+    const rows = within(screen.getByTestId('history-rows'))
+    expect(await rows.findByText('Fix quota')).toBeTruthy()
+    expect(rows.getByText(/^Codex · /)).toBeTruthy()
+    expect(rows.queryByText('aico')).toBeNull()
   })
 
   it('lists only failed sessions when asked', async () => {
@@ -314,6 +343,39 @@ describe('row names', () => {
     expect(await screen.findAllByText(/broke/)).not.toHaveLength(0)
     expect(screen.queryByText(/demo/)).toBeNull()
     expect(screen.getByText('Failed')).toBeTruthy()
+  })
+  it('shows the Today timeline above past sessions and browses Answered asks moved out of Needs you', async () => {
+    api.list = { items: [session({ id: 'codex:today', project: 'aico' })] }
+    api.asks = {
+      asks: [
+        {
+          id: 'abcdef123456',
+          session: null,
+          requester: 'harness-trim',
+          question: 'Drop unused roles?',
+          options: ['Drop them', 'Keep'],
+          recommended: 0,
+          body: null,
+          command: null,
+          share: null,
+          blocking: true,
+          state: 'answered',
+          answer: 'Drop them',
+          note: null,
+          delivery: 'wake',
+          createdAt: Date.now() - 120_000,
+          updatedAt: Date.now() - 60_000,
+          answeredAt: Date.now() - 60_000,
+        },
+      ],
+    }
+    renderPage()
+    expect(screen.getByTestId('history-today')).toBeVisible()
+    expect(await screen.findByTestId('history-rows')).toBeVisible()
+
+    fireEvent.click(screen.getByRole('tab', { name: /^Answered/ }))
+    expect(await screen.findByTestId('history-answered')).toBeVisible()
+    expect(screen.getByText('Drop unused roles?')).toBeVisible()
   })
 })
 
@@ -559,8 +621,9 @@ describe('session titles', () => {
       ],
     }
     renderPage()
-    expect(await screen.findByText('Fix the quota page')).toBeTruthy()
-    expect(screen.getByText(/^Codex · /)).toBeTruthy()
+    const rows = within(await screen.findByTestId('history-rows'))
+    expect(await rows.findByText('Fix the quota page')).toBeTruthy()
+    expect(rows.getByText(/^Codex · /)).toBeTruthy()
   })
 })
 
