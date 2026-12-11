@@ -25,6 +25,8 @@ export const WEB_SYNC_TABLES: readonly SyncTable[] = [
   { name: 'user_session_seen', keys: ['user_email', 'session_id'], merge: { max: 'seen_at' } },
   { name: 'previews', keys: ['id'], clock: 'sync_at' },
   { name: 'change_reviews', keys: ['change_key'], clock: 'sync_at' },
+  { name: 'time_entries', keys: ['id'], clock: 'sync_at' },
+  { name: 'invoices', keys: ['id'], clock: 'sync_at' },
 ]
 
 // notify.db: the one notification list on every full Aico. Each machine's outbox stays its own;

@@ -71,6 +71,8 @@
                       "@aico/tasks/**",
                       "@aico/tether",
                       "@aico/tether/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -131,6 +133,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -189,6 +193,8 @@
                       "@aico/status/**",
                       "@aico/tether",
                       "@aico/tether/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -251,6 +257,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/video",
@@ -309,6 +317,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -367,6 +377,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -431,6 +443,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -493,6 +507,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -549,6 +565,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -609,6 +627,8 @@
                       "@aico/tasks/**",
                       "@aico/tether",
                       "@aico/tether/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -675,6 +695,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -737,6 +759,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -801,6 +825,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -859,6 +885,8 @@
                       "@aico/session-engine/**",
                       "@aico/tether",
                       "@aico/tether/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -923,6 +951,8 @@
                       "@aico/tasks/**",
                       "@aico/tether",
                       "@aico/tether/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -937,6 +967,74 @@
                       "@aico/webtools/**"
                     ],
                     "message": "@aico/tether-client (layer 3): import only @aico/shared (package.json aico.imports; depcruise is the gate)"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/time/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "warn",
+              "options": {
+                "paths": {
+                  "node:sqlite": "Only the store package imports node:sqlite."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "@aico/agent",
+                      "@aico/agent/**",
+                      "@aico/checks",
+                      "@aico/checks/**",
+                      "@aico/cli",
+                      "@aico/cli/**",
+                      "@aico/context",
+                      "@aico/context/**",
+                      "@aico/fleet",
+                      "@aico/fleet/**",
+                      "@aico/jobs",
+                      "@aico/jobs/**",
+                      "@aico/notes",
+                      "@aico/notes/**",
+                      "@aico/notify",
+                      "@aico/notify/**",
+                      "@aico/ops",
+                      "@aico/ops/**",
+                      "@aico/session-engine",
+                      "@aico/session-engine/**",
+                      "@aico/shared",
+                      "@aico/shared/**",
+                      "@aico/status",
+                      "@aico/status/**",
+                      "@aico/store",
+                      "@aico/store/**",
+                      "@aico/tasks",
+                      "@aico/tasks/**",
+                      "@aico/tether",
+                      "@aico/tether/**",
+                      "@aico/tether-client",
+                      "@aico/tether-client/**",
+                      "@aico/ui-kit",
+                      "@aico/ui-kit/**",
+                      "@aico/usage",
+                      "@aico/usage/**",
+                      "@aico/video",
+                      "@aico/video/**",
+                      "@aico/web-frontend",
+                      "@aico/web-frontend/**",
+                      "@aico/web-server",
+                      "@aico/web-server/**",
+                      "@aico/webtools",
+                      "@aico/webtools/**"
+                    ],
+                    "message": "@aico/time (layer 2): import only no other package (package.json aico.imports; depcruise is the gate)"
                   }
                 ]
               }
@@ -997,6 +1095,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/usage",
                       "@aico/usage/**",
                       "@aico/video",
@@ -1061,6 +1161,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/video",
@@ -1125,6 +1227,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
@@ -1178,7 +1282,7 @@
                       "@aico/web-frontend",
                       "@aico/web-frontend/**"
                     ],
-                    "message": "@aico/web-server (layer 5): import only @aico/shared, @aico/context, @aico/notify, @aico/status, @aico/tasks, @aico/usage, @aico/fleet, @aico/notes, @aico/tether-client, @aico/agent, @aico/webtools, @aico/video (package.json aico.imports; depcruise is the gate)"
+                    "message": "@aico/web-server (layer 5): import only @aico/shared, @aico/context, @aico/notify, @aico/status, @aico/tasks, @aico/usage, @aico/time, @aico/fleet, @aico/notes, @aico/tether-client, @aico/agent, @aico/webtools, @aico/video (package.json aico.imports; depcruise is the gate)"
                   }
                 ]
               }
@@ -1227,6 +1331,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",

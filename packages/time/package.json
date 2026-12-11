@@ -1,0 +1,21 @@
+{
+  "name": "@aico/time",
+  "version": "0.1.0",
+  "description": "Pure client time tracking domain logic: activity sessionization, unattended agent hours, and frozen-snapshot invoicing with peer watermark guards.",
+  "private": true,
+  "license": "Apache-2.0",
+  "aico": {
+    "layer": 2,
+    "imports": []
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run"
+  }
+}

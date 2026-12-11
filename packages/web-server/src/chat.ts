@@ -9,6 +9,18 @@ import { objectBody, optionalString, RAW, type Router, requiredString } from './
 import { HttpError } from './tether'
 
 const MAX_CHAT_STREAMS = 24
+
+type ChatActivityHook = (event: {
+  cwd: string
+  userEmail: string | null
+  sessionId: string
+}) => void
+const chatActivityHooks = new WeakMap<ChatSessions, ChatActivityHook>()
+
+/** Attach an optional raw-activity callback for chat sends on `chats` (P6 time tracking). */
+export function setChatActivityHook(chats: ChatSessions, hook: ChatActivityHook): void {
+  chatActivityHooks.set(chats, hook)
+}
 /** The session that started a chat, when it is another session (`codex:<id>` or a bare id): where its asks go. */
 export function chatStarter(chat: { startedBy: string | null } | undefined): string | null {
   const match = /^(?:[a-z][a-z0-9-]*:)?([0-9a-f]{8})$/.exec(chat?.startedBy ?? '')
@@ -60,6 +72,7 @@ export function registerChatRoutes(
   asks: Asks,
   tether: TetherClient,
   captures?: CaptureDeps,
+  onActivity?: (event: { cwd: string; userEmail: string | null; sessionId: string }) => void,
 ) {
   let streams = 0
   const handle = async <T>(work: () => T | Promise<T>): Promise<T> => {
@@ -114,14 +127,22 @@ export function registerChatRoutes(
   router.on('POST', '/api/chat', async (ctx) =>
     handle(async () => {
       const body = objectBody(await ctx.body())
-      return chats.start({
+      const cwd = requiredString(body, 'cwd', { max: 4096 })
+      const started = await chats.start({
         role: requiredString(body, 'role', { max: 100 }),
-        cwd: requiredString(body, 'cwd', { max: 4096 }),
+        cwd,
         message: message(body),
         attachments: chatAttachmentIds(body.attachments, captures),
         ...preferences(body),
         ...provenance(body),
       })
+      onActivity?.({ cwd, userEmail: ctx.user?.email ?? null, sessionId: started.id })
+      chatActivityHooks.get(chats)?.({
+        cwd,
+        userEmail: ctx.user?.email ?? null,
+        sessionId: started.id,
+      })
+      return started
     }),
   )
   router.on('GET', '/api/chat/:id', (ctx) =>
@@ -141,7 +162,18 @@ export function registerChatRoutes(
         effort,
         chatAttachmentIds(body.attachments, captures),
       )
-      return view(ctx.params.id)
+      const result = await view(ctx.params.id)
+      onActivity?.({
+        cwd: result.cwd,
+        userEmail: ctx.user?.email ?? null,
+        sessionId: ctx.params.id,
+      })
+      chatActivityHooks.get(chats)?.({
+        cwd: result.cwd,
+        userEmail: ctx.user?.email ?? null,
+        sessionId: ctx.params.id,
+      })
+      return result
     }),
   )
   router.on('POST', '/api/chat/:id/stop', (ctx) => handle(() => chats.stop(ctx.params.id)))

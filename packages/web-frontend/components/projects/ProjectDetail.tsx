@@ -1,6 +1,6 @@
 'use client'
 
-import { Clock, ExternalLink, Plus, Settings } from 'lucide-react'
+import { ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
 import { useState } from 'react'
 import { ChangesView } from '@/components/changes/ChangesView'
@@ -11,7 +11,6 @@ import { useProjectDetail } from '@/lib/hooks/use-projects'
 import {
   agentsText,
   type ProjectDetail as Detail,
-  formatHourlyRate,
   isBillingEnabled,
   type Place,
   type ProblemKind,
@@ -31,6 +30,7 @@ import { Popover } from './Popover'
 import { PowerSheet } from './PowerSheet'
 import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import styles from './ProjectsPage.module.css'
+import { ProjectTimeTab } from './ProjectTimeTab'
 import { Timeline } from './Timeline'
 
 function PlaceRow({
@@ -125,53 +125,6 @@ function Places({ project, now }: { project: Detail; now: number }) {
         />
       )}
     </>
-  )
-}
-
-function TimeStub({
-  project,
-  isOwner,
-  onOpenSettings,
-}: {
-  project: Detail
-  isOwner: boolean
-  onOpenSettings: () => void
-}) {
-  const billing = project.settings?.billing
-  const summary = project.billingSummary
-  const client = billing?.client ?? summary?.client ?? null
-  const rate =
-    typeof billing?.rates.default === 'number'
-      ? billing.rates.default
-      : (summary?.defaultRate ?? null)
-  const roundMin = billing?.roundMin ?? summary?.roundMin ?? 15
-  const idleMin = billing?.idleMin ?? summary?.idleMin ?? 5
-  const rateText = formatHourlyRate(rate)
-  const metaParts = [
-    client,
-    rateText || null,
-    `${roundMin} min round-up`,
-    `${idleMin} min idle`,
-  ].filter(Boolean)
-
-  return (
-    <section className={styles.timeStub} aria-label="Time">
-      <Clock size={22} aria-hidden="true" />
-      <p className={styles.timeTitle}>No time logged yet</p>
-      {metaParts.length > 0 && (
-        <p className={styles.timeMeta}>{metaParts.join(' · ')}</p>
-      )}
-      {isOwner && (
-        <button
-          type="button"
-          className="lantern-btn small"
-          onClick={onOpenSettings}
-        >
-          <Settings size={13} aria-hidden="true" />
-          Billing settings
-        </button>
-      )}
-    </section>
   )
 }
 
@@ -440,7 +393,7 @@ export function ProjectDetail({
             </div>
           )}
           {activeTab === 'time' && billingOn && (
-            <TimeStub
+            <ProjectTimeTab
               project={project}
               isOwner={isOwner}
               onOpenSettings={() => setSettingsOpen(true)}

@@ -121,6 +121,13 @@ export interface TerminalDeps {
    * Personal workstation hosts (`davion-sidarli`, `davion-gem`, `aico`) can never be enabled.
    */
   allowLocalInteractiveCollab?: boolean
+  /** Optional raw human-activity callback (P6 time tracking; no-ops unless billing is enabled). */
+  onActivity?(event: {
+    projectId: string | null
+    userEmail: string | null
+    kind: 'ws_input' | 'ws_visible'
+    sessionId: string
+  }): void
   /** The most history lines a seed carries (and the page's scrollback holds). */
   historyLines: number
   openLink?(
@@ -692,6 +699,14 @@ export class TerminalHub {
       link = current
       generation = target.generation
       this.deps.touched(sessionId)
+      if (!automated) {
+        this.deps.onActivity?.({
+          projectId: descriptor.projectId ?? null,
+          userEmail: user?.email ?? null,
+          kind: 'ws_visible',
+          sessionId,
+        })
+      }
       lastNotice = ''
       const attachedAt = Date.now()
       claim = createSizeClaim({
@@ -849,8 +864,17 @@ export class TerminalHub {
         if (readOnly) return
       }
       if (readOnly) {
-        if (control?.probe === true && ws.readyState === WebSocket.OPEN)
+        if (control?.probe === true && ws.readyState === WebSocket.OPEN) {
           ws.send(controlFrame({ __ctrl: true, pong: true, live: isCurrent() && link !== null }))
+          if (!automated) {
+            this.deps.onActivity?.({
+              projectId: descriptor.projectId ?? null,
+              userEmail: user?.email ?? null,
+              kind: 'ws_visible',
+              sessionId,
+            })
+          }
+        }
         if (control?.reconnect === true && !isCurrent()) {
           retries = 0
           void attach()
@@ -869,9 +893,27 @@ export class TerminalHub {
         return
       }
       // Before the live-link check: what's dropped below is what most needs keeping.
-      if (message.kind === 'data')
+      if (message.kind === 'data') {
         for (const sent of line?.feed(message.text) ?? []) remember(sent, 'sent')
-      else if (typeof control?.paste === 'string') line?.paste(control.paste)
+        if (!automated) {
+          this.deps.onActivity?.({
+            projectId: descriptor.projectId ?? null,
+            userEmail: user?.email ?? null,
+            kind: 'ws_input',
+            sessionId,
+          })
+        }
+      } else if (typeof control?.paste === 'string') {
+        line?.paste(control.paste)
+        if (!automated) {
+          this.deps.onActivity?.({
+            projectId: descriptor.projectId ?? null,
+            userEmail: user?.email ?? null,
+            kind: 'ws_input',
+            sessionId,
+          })
+        }
+      }
       if (automated && !mayClaim && control?.claim === true && isCurrent())
         return void recheck(control)
       // An automated browser sizes and claims only when that takes nothing
@@ -882,8 +924,17 @@ export class TerminalHub {
       if (sizing && control.claim === true) claimed = true
       // The page came back to the foreground and asks whether this socket
       // still carries frames: answer even while the host is away.
-      if (control?.probe === true && ws.readyState === WebSocket.OPEN)
+      if (control?.probe === true && ws.readyState === WebSocket.OPEN) {
         ws.send(controlFrame({ __ctrl: true, pong: true, live: isCurrent() && link !== null }))
+        if (!automated) {
+          this.deps.onActivity?.({
+            projectId: descriptor.projectId ?? null,
+            userEmail: user?.email ?? null,
+            kind: 'ws_visible',
+            sessionId,
+          })
+        }
+      }
       if (control?.reconnect === true && !isCurrent()) {
         // The page's Reconnect: try once more now.
         retries = 0

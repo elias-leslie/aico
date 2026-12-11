@@ -26,7 +26,7 @@ import { CanaryEvents, createCanaryServer, registerCanaryRoutes } from './canary
 import { CanaryPoller } from './canary-poll'
 import { CaptureRouter } from './capture-router'
 import { registerChangeRoutes } from './changes'
-import { chatStarter } from './chat'
+import { chatStarter, setChatActivityHook } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { CLI_COMMANDS, runCli } from './cli'
 import { type HubFleetIdentity, registerCollabRoutes } from './collab'
@@ -81,6 +81,7 @@ import {
 import { registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
 import { ThermalGuardDelivery } from './thermal-guard'
+import { registerTimeRoutes, TimeActivityRecorder } from './time'
 import { registerTrayRoutes } from './tray'
 import { registerUsageRoutes } from './usage-routes'
 import { loadUsersConfig, UserDirectory } from './users'
@@ -113,12 +114,25 @@ function serve(): void {
     status,
     tether,
   })
+  let registryRef: Registry | undefined
+  let usersRef: UserDirectory | undefined
+  const timeRecorder = new TimeActivityRecorder({
+    store,
+    registry: {
+      list: () => registryRef?.list() ?? [],
+      get: (id) => registryRef?.get(id) ?? null,
+    },
+    users: () => usersRef ?? new UserDirectory(null),
+  })
   const terminals = new TerminalHub({
     tether,
     historyLines: HISTORY_LINES,
     touched: (id) => store.touchLink(id),
     sessionOwner: (id) => store.sessionOwner(id),
     localHostName: config.hostName,
+    onActivity: (event) => {
+      timeRecorder.record(event)
+    },
   })
   const thermal = new ThermalGuardDelivery({
     machine,
@@ -141,6 +155,33 @@ function serve(): void {
         : null,
     answerUrl: `http://${config.host}:${config.port}`,
     snoozes: store,
+    onAnswered: (ask, user) => {
+      const resolveProject = async () => {
+        let projectId: string | null = null
+        if (ask.session) {
+          const link = store.getLink(ask.session)
+          const pane = link ? store.getPane(link.pane_id) : null
+          projectId = pane?.project_id ?? null
+          if (!projectId) {
+            const session = await tether.getSession(ask.session).catch(() => null)
+            projectId = session?.projectId ?? null
+          }
+        }
+        if (!projectId && ask.requester && registryRef?.get(ask.requester)) {
+          projectId = ask.requester
+        }
+        if (projectId) {
+          timeRecorder.record({
+            projectId,
+            userEmail: user?.email ?? null,
+            kind: 'ask_answered',
+            sessionId: ask.session,
+            ref: ask.id,
+          })
+        }
+      }
+      void resolveProject()
+    },
   })
   let chatsRef: ChatSessions | undefined
   const previews = new PreviewJobs(blobsDir, execRunner)
@@ -179,6 +220,12 @@ function serve(): void {
       readChatAttachments(ids, { store: notes, blobsDir, limits: config.captures }),
   })
   chatsRef = chats
+  setChatActivityHook(chats, ({ cwd, userEmail, sessionId }) => {
+    const projectId = timeRecorder.projectIdForPath(cwd)
+    if (projectId) {
+      timeRecorder.record({ projectId, userEmail, kind: 'chat_send', sessionId })
+    }
+  })
   asks.onChange = () => chats.changed()
   const background = new Background({
     tether,
@@ -298,6 +345,7 @@ function serve(): void {
     ? pveRequest(process.env, { timeoutMs: config.projects.pveTimeoutMs })
     : null
   const registry = new Registry(openTasksDb(tasksDbPathFromEnv(process.env)))
+  registryRef = registry
   registerProjectSetupRoutes(api, registry, tether, config.projects.root)
   const places = new Places({
     declared: () => registry.list().flatMap((project) => project.runtime),
@@ -351,6 +399,18 @@ function serve(): void {
     tether,
     collabStateSync,
     peersEnv: process.env.AICO_CHANGES_PEERS,
+    onActivity: (event) => {
+      timeRecorder.record(event)
+    },
+  })
+  registerTimeRoutes(api, {
+    store,
+    registry,
+    hostName: config.hostName,
+    tether,
+    users: () => usersRef ?? new UserDirectory(null),
+    collabStateSync,
+    recorder: timeRecorder,
   })
   const machines = new MachinesService(places, registry, tether)
   notify.hubFleet = () => hubMachines(machines.guests().items, status)
@@ -434,6 +494,7 @@ function serve(): void {
   app.register(api)
   registerExportRoutes(api, config, sync.loop)
   const users = new UserDirectory(loadUsersConfig(config.usersFile))
+  usersRef = users
   const execFileAsync = promisify(execFile)
   let cachedIdentity: HubFleetIdentity | null = null
   const readHubIdentity = async (): Promise<HubFleetIdentity | null> => {

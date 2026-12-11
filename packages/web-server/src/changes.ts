@@ -119,6 +119,13 @@ export interface ChangesDeps {
   fetchFn?: typeof fetch
   git?: GitRunner
   gh?: GhRunner
+  /** Optional raw human-activity callback for billing-enabled change reviews (P6). */
+  onActivity?(event: {
+    projectId: string
+    userEmail: string | null
+    kind: 'change_review'
+    ref?: string
+  }): void
   /** Optional path to `~/.config/aico/accounts.json` for per-project `GH_CONFIG_DIR` lookup. */
   accountsPath?: string
   /** Optional TTL in ms for read-only GitHub PR badge cache (default 60s). */
@@ -1327,6 +1334,12 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         note,
         updatedByEmail: ctx.user?.email ?? null,
         updatedByName: ctx.user?.name ?? null,
+      })
+      deps.onActivity?.({
+        projectId,
+        userEmail: ctx.user?.email ?? null,
+        kind: 'change_review',
+        ref: changeKey,
       })
 
       // Mirror commit review markers to Option 2 `aico-collab-state` best-effort

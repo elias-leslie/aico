@@ -114,6 +114,8 @@
                       "@aico/tether/**",
                       "@aico/tether-client",
                       "@aico/tether-client/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/usage",
                       "@aico/usage/**",
                       "@aico/video",

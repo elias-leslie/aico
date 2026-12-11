@@ -1,0 +1,565 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import type { Registry } from '@aico/tasks'
+import type { TetherClient } from '@aico/tether-client'
+import { afterEach, describe, expect, it } from 'vitest'
+import { CollabStateSync } from './collab-state-sync'
+import { WebStore } from './db'
+import { Router } from './http'
+import { applyPage, changesSince } from './sync/engine'
+import { registerTimeRoutes, TimeActivityRecorder } from './time'
+import { type RequestUser, resolvePermissions, UserDirectory } from './users'
+
+const tempDirs: string[] = []
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+
+async function invoke(
+  router: Router,
+  method: string,
+  path: string,
+  options: { body?: unknown; user?: RequestUser } = {},
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const rawBody = options.body !== undefined ? JSON.stringify(options.body) : ''
+  const req = Readable.from(rawBody ? [Buffer.from(rawBody, 'utf8')] : []) as IncomingMessage
+  req.method = method
+  req.url = path
+  req.headers = rawBody ? { 'content-type': 'application/json' } : {}
+
+  let status = 200
+  let out = ''
+  const headers: Record<string, string> = {}
+  const res = {
+    set statusCode(code: number) {
+      status = code
+    },
+    get statusCode() {
+      return status
+    },
+    setHeader(name: string, value: string | number) {
+      headers[name.toLowerCase()] = String(value)
+    },
+    end(chunk?: string | Buffer) {
+      if (chunk) out += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : chunk
+    },
+  } as unknown as ServerResponse
+
+  const url = new URL(path, 'http://localhost')
+  const handled = await router.handle(req, res, url, options.user)
+  if (!handled) return { status: 404, body: { detail: 'Not Found' } }
+  return { status, body: out ? (JSON.parse(out) as Record<string, unknown>) : {} }
+}
+
+const OWNER: RequestUser = {
+  email: 'kasadis@example.com',
+  name: 'Kasadis',
+  role: 'owner',
+  mode: 'cloudflare-access',
+  multiUser: true,
+  permissions: resolvePermissions('owner'),
+}
+
+const NATE: RequestUser = {
+  email: 'nate@example.com',
+  name: 'Nate Freeman',
+  role: 'collaborator',
+  mode: 'cloudflare-access',
+  multiUser: true,
+  permissions: resolvePermissions('collaborator', {
+    projects: ['seeyousunday'],
+    hosts: ['nate-mbp'],
+    viewChanges: true,
+    reviewChanges: true,
+  }),
+}
+
+function makeRegistry(): Pick<Registry, 'list' | 'get'> {
+  const items = [
+    { id: 'seeyousunday', name: 'See You Sunday', root_path: '/tmp/nonexistent-seeyousunday' },
+    { id: 'aico', name: 'Aico', root_path: '/tmp/nonexistent-aico' },
+    { id: 'secret-client', name: 'Secret Client', root_path: '/tmp/nonexistent-secret' },
+  ] as ReturnType<Registry['list']>
+  return {
+    list: () => items,
+    get: (id: string) => items.find((p) => p.id === id) ?? null,
+  }
+}
+
+function makeUsers(): UserDirectory {
+  return new UserDirectory({
+    users: [
+      { email: 'kasadis@example.com', name: 'Kasadis', role: 'owner' },
+      {
+        email: 'nate@example.com',
+        name: 'Nate Freeman',
+        role: 'collaborator',
+        permissions: NATE.permissions,
+      },
+    ],
+  })
+}
+
+describe('TimeActivityRecorder & time routes', () => {
+  it('records raw local activity ONLY when billing_enabled is true and sessionizes with project config', async () => {
+    let wall = Date.parse('2026-12-08T10:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => wall })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Mara Events',
+        billingRates: { default: 150, 'nate@example.com': 120 },
+        billingRoundMin: 10,
+        billingIdleMin: 8,
+      })
+      store.upsertProjectSettings('aico', { billingEnabled: false })
+
+      const registry = makeRegistry()
+      const users = makeUsers()
+      const recorder = new TimeActivityRecorder({
+        store,
+        registry,
+        users: () => users,
+        now: () => wall,
+        throttleMs: 30_000,
+      })
+
+      // Non-billing project records nothing.
+      expect(
+        recorder.record({
+          projectId: 'aico',
+          userEmail: OWNER.email,
+          kind: 'ws_input',
+          sessionId: 's1',
+        }),
+      ).toBe(false)
+      expect(store.listTimeActivity({ projectId: 'aico' })).toHaveLength(0)
+
+      // Billing-enabled project records and throttles rapid ws_input bursts.
+      expect(
+        recorder.record({
+          projectId: 'seeyousunday',
+          userEmail: OWNER.email,
+          kind: 'ws_input',
+          sessionId: 's1',
+        }),
+      ).toBe(true)
+      wall += 5_000 // within 30s throttle
+      expect(
+        recorder.record({
+          projectId: 'seeyousunday',
+          userEmail: OWNER.email,
+          kind: 'ws_input',
+          sessionId: 's1',
+        }),
+      ).toBe(false)
+      wall += 7 * 60_000 // 7m later (<= 8m idleMin) -> merges into same block
+      expect(
+        recorder.record({
+          projectId: 'seeyousunday',
+          userEmail: OWNER.email,
+          kind: 'change_review',
+          ref: 'seeyousunday:abc1234',
+        }),
+      ).toBe(true)
+
+      const tether = {
+        history: async () => ({
+          items: [
+            {
+              id: 'agent-1',
+              tool: 'codex',
+              parentId: null,
+              project: 'seeyousunday',
+              cwd: '/srv/workspaces/projects/seeyousunday',
+              model: 'gpt',
+              startedAt: Date.parse('2026-12-08T06:00:00.000Z'),
+              endedAt: Date.parse('2026-12-08T07:15:00.000Z'),
+              outcome: 'done',
+              tokens: { input: 10, cacheRead: 0, cacheWrite: 0, output: 10 },
+              toolCalls: 2,
+              filesWritten: 1,
+            },
+          ],
+          next: null,
+        }),
+      } as unknown as Pick<TetherClient, 'history'>
+
+      const router = new Router()
+      registerTimeRoutes(router, {
+        store,
+        registry,
+        hostName: 'kasadis-gem',
+        tether,
+        users: () => users,
+        now: () => wall,
+      })
+
+      const res = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect(res.status).toBe(200)
+      const entries = res.body.entries as Array<Record<string, unknown>>
+      expect(entries).toHaveLength(1)
+      expect(entries[0]).toMatchObject({
+        raw_minutes: 8,
+        billable_minutes: 10, // project billing_round_min = 10
+        effective_minutes: 10,
+        status: 'draft',
+        source: 'auto',
+      })
+      expect(entries[0].sources).toEqual(['ws_input', 'change_review'])
+
+      const agentHours = res.body.agent_hours as Array<Record<string, unknown>>
+      expect(agentHours).toHaveLength(1)
+      expect(agentHours[0]).toMatchObject({
+        day: '2026-12-08',
+        unattended_minutes: 75,
+        rounded_minutes: 80, // 75m rounded up to 10m increment
+        included: false,
+      })
+
+      // Non-billing project refuses GET /api/time/projects/aico.
+      const nonBilling = await invoke(router, 'GET', '/api/time/projects/aico', { user: OWNER })
+      expect(nonBilling.status).toBe(400)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('enforces collaborator isolation (own entries only, cannot edit others or invoiced, cannot issue invoices)', async () => {
+    const nowMs = Date.parse('2026-12-10T12:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Mara Events',
+        billingRates: { default: 150, 'nate@example.com': 120 },
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+      })
+      store.upsertProjectSettings('secret-client', { billingEnabled: true })
+
+      const ownerEntry = store.createTimeEntry({
+        projectId: 'seeyousunday',
+        userEmail: OWNER.email as string,
+        userName: OWNER.name,
+        startedAt: '2026-12-08T10:00:00.000Z',
+        endedAt: '2026-12-08T10:45:00.000Z',
+        rawMinutes: 45,
+        billableMinutes: 45,
+        source: 'manual',
+        note: 'Owner work',
+      })
+      const nateEntry = store.createTimeEntry({
+        projectId: 'seeyousunday',
+        userEmail: NATE.email as string,
+        userName: NATE.name,
+        startedAt: '2026-12-09T10:00:00.000Z',
+        endedAt: '2026-12-09T11:00:00.000Z',
+        rawMinutes: 60,
+        billableMinutes: 60,
+        source: 'manual',
+        note: 'Nate work',
+      })
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'kasadis-gem',
+        users: () => users,
+        now: () => nowMs,
+      })
+
+      // Collaborator sees ONLY their own entries even if attempting ?person=kasadis@example.com
+      const listAsNate = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13&person=kasadis@example.com',
+        { user: NATE },
+      )
+      expect(listAsNate.status).toBe(200)
+      const nateEntries = listAsNate.body.entries as Array<Record<string, unknown>>
+      expect(nateEntries.map((e) => e.id)).toEqual([nateEntry.id])
+
+      // Collaborator cannot access ungranted project
+      const deniedProj = await invoke(router, 'GET', '/api/time/projects/secret-client', {
+        user: NATE,
+      })
+      expect(deniedProj.status).toBe(403)
+
+      // Collaborator cannot create entry on behalf of another user
+      const spoofCreate = await invoke(router, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: NATE,
+        body: {
+          started_at: '2026-12-09T14:00:00.000Z',
+          raw_minutes: 30,
+          user_email: OWNER.email,
+        },
+      })
+      expect(spoofCreate.status).toBe(403)
+
+      // Collaborator CAN edit their own entry
+      const editOwn = await invoke(router, 'PATCH', `/api/time/entries/${nateEntry.id}`, {
+        user: NATE,
+        body: { adjustment_min: 15, note: 'Updated by Nate', status: 'approved' },
+      })
+      expect(editOwn.status).toBe(200)
+      expect(editOwn.body).toMatchObject({
+        effective_minutes: 75,
+        note: 'Updated by Nate',
+        status: 'approved',
+      })
+
+      // Collaborator CANNOT edit or delete owner's entry
+      const editOwner = await invoke(router, 'PATCH', `/api/time/entries/${ownerEntry.id}`, {
+        user: NATE,
+        body: { note: 'hijack' },
+      })
+      expect(editOwner.status).toBe(403)
+      const delOwner = await invoke(router, 'DELETE', `/api/time/entries/${ownerEntry.id}`, {
+        user: NATE,
+      })
+      expect(delOwner.status).toBe(403)
+
+      // Collaborator CANNOT list, preview, or issue invoices
+      expect(
+        (await invoke(router, 'GET', '/api/time/projects/seeyousunday/invoices', { user: NATE }))
+          .status,
+      ).toBe(403)
+      expect(
+        (
+          await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices/preview', {
+            user: NATE,
+            body: { range_start: '2026-12-07', range_end: '2026-12-13' },
+          })
+        ).status,
+      ).toBe(403)
+      expect(
+        (
+          await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
+            user: NATE,
+            body: { range_start: '2026-12-07', range_end: '2026-12-13' },
+          })
+        ).status,
+      ).toBe(403)
+
+      // Owner sees all entries on the project
+      const listAsOwner = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect((listAsOwner.body.entries as Array<Record<string, unknown>>).map((e) => e.id)).toEqual(
+        [ownerEntry.id, nateEntry.id],
+      )
+    } finally {
+      store.close()
+    }
+  })
+
+  it('enforces peer-watermark guard, mirrors to aico-collab-state, locks invoiced entries, and preserves frozen snapshot over HLC sync', async () => {
+    const dir = makeTempDir('aico-time-state-')
+    const bareRemote = join(dir, 'collab-state.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote])
+
+    const nowMs = Date.parse('2026-12-14T10:00:00.000Z')
+    const storeA = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
+    const storeB = new WebStore(':memory:', { hostName: 'nate-mbp', now: () => nowMs })
+    try {
+      storeA.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Mara Events',
+        billingRates: { default: 150, 'nate@example.com': 120 },
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+      })
+
+      const stateSync = new CollabStateSync({
+        dataDir: join(dir, 'hub-a'),
+        configPath: join(dir, 'hub-a-config.json'),
+        hostName: 'kasadis-gem',
+        store: storeA,
+        allowLocalRepo: true,
+        now: () => nowMs,
+      })
+      stateSync.updateConfig({ repoUrl: bareRemote, personId: 'kasadis' })
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store: storeA,
+        registry: makeRegistry(),
+        hostName: 'kasadis-gem',
+        users: () => users,
+        collabStateSync: stateSync,
+        now: () => nowMs,
+      })
+
+      // Owner logs & approves entry; mirrored to people/kasadis/time/2026-12.jsonl
+      const created = await invoke(router, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: OWNER,
+        body: {
+          started_at: '2026-12-08T10:00:00.000Z',
+          raw_minutes: 50, // rounds up to 60m
+          status: 'approved',
+          note: 'Stripe payment sheet',
+        },
+      })
+      expect(created.status).toBe(200)
+      expect(created.body.billable_minutes).toBe(60)
+      const ownerEntryId = String(created.body.id)
+
+      // Collaborator logs entry (watermark at Dec 10, BEFORE Dec 13 period end!)
+      await stateSync.appendTimeEntry(
+        {
+          id: 'nate-entry-1',
+          project_id: 'seeyousunday',
+          person_id: 'nate',
+          user_email: 'nate@example.com',
+          user_name: 'Nate Freeman',
+          started_at: '2026-12-09T15:00:00.000Z',
+          ended_at: '2026-12-09T16:00:00.000Z',
+          raw_minutes: 60,
+          billable_minutes: 60,
+          minutes: 60,
+          status: 'approved',
+          note: 'Hero polish',
+          source: 'auto',
+        },
+        { personId: 'nate' },
+      )
+      await stateSync.writeWatermark('nate', '2026-12-10T18:00:00.000Z')
+
+      // Attempt to issue invoice for Dec 7-13 -> REFUSED 409 peer_watermark_behind!
+      const blocked = await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: { range_start: '2026-12-07', range_end: '2026-12-13' },
+      })
+      expect(blocked.status).toBe(409)
+      expect(blocked.body.error).toBe('peer_watermark_behind')
+      expect(blocked.body.peers).toEqual([
+        expect.objectContaining({
+          email: 'nate@example.com',
+          synced_at: '2026-12-10T18:00:00.000Z',
+        }),
+      ])
+
+      // Collaborator advances watermark past period end (Dec 14) -> now issuing succeeds!
+      const wmRes = await invoke(router, 'POST', '/api/time/watermark', {
+        user: NATE,
+        body: { synced_at: '2026-12-14T00:10:00.000Z' },
+      })
+      expect(wmRes.status).toBe(200)
+
+      const issued = await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: { range_start: '2026-12-07', range_end: '2026-12-13' },
+      })
+      expect(issued.status).toBe(200)
+      const invoice = issued.body.invoice as Record<string, unknown>
+      expect(invoice.number).toBe('KASADIS-GEM-2026-001')
+      expect(invoice.total_minutes).toBe(120)
+      expect(invoice.subtotal_cents).toBe(27_000) // 1h * $150 + 1h * $120
+
+      // Frozen invoice written to aico-collab-state repo
+      const stateInvoices = stateSync.readInvoices('seeyousunday')
+      expect(stateInvoices.map((i) => i.id)).toContain('KASADIS-GEM-2026-001')
+      // Append-only JSONL mirrored
+      expect(
+        stateSync.readTimeEntries({ projectId: 'seeyousunday', personId: 'kasadis' }),
+      ).toHaveLength(1)
+
+      // Invoiced entries are now locked against edits & deletes (409)
+      const lockedPatch = await invoke(router, 'PATCH', `/api/time/entries/${ownerEntryId}`, {
+        user: OWNER,
+        body: { note: 'After invoice' },
+      })
+      expect(lockedPatch.status).toBe(409)
+
+      // HLC sync replicates time_entries & invoices to peer hubB; frozen invoice snapshot stays intact
+      applyPage(storeB.syncHandle(), changesSince(storeA.syncHandle(), 0, 200).rows)
+      const syncedInv = storeB.getInvoice('KASADIS-GEM-2026-001')
+      expect(syncedInv?.subtotal_cents).toBe(27_000)
+      expect(JSON.parse(syncedInv?.line_items_json ?? '[]')).toHaveLength(2)
+
+      // GET /api/time/invoices/:id returns the frozen invoice
+      const fetched = await invoke(router, 'GET', '/api/time/invoices/KASADIS-GEM-2026-001', {
+        user: OWNER,
+      })
+      expect(fetched.status).toBe(200)
+      expect((fetched.body.invoice as Record<string, unknown>).number).toBe('KASADIS-GEM-2026-001')
+    } finally {
+      storeA.close()
+      storeB.close()
+    }
+  })
+
+  it('serves GET /api/time/today scoped to billing-enabled projects and user permissions', async () => {
+    const nowMs = Date.parse('2026-12-08T16:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
+    try {
+      store.upsertProjectSettings('seeyousunday', { billingEnabled: true })
+      store.upsertProjectSettings('secret-client', { billingEnabled: true })
+      store.createTimeEntry({
+        projectId: 'seeyousunday',
+        userEmail: NATE.email as string,
+        userName: NATE.name,
+        startedAt: '2026-12-08T10:00:00.000Z',
+        endedAt: '2026-12-08T10:30:00.000Z',
+        rawMinutes: 30,
+        billableMinutes: 30,
+        source: 'auto',
+      })
+      store.createTimeEntry({
+        projectId: 'secret-client',
+        userEmail: OWNER.email as string,
+        userName: OWNER.name,
+        startedAt: '2026-12-08T11:00:00.000Z',
+        endedAt: '2026-12-08T12:00:00.000Z',
+        rawMinutes: 60,
+        billableMinutes: 60,
+        source: 'manual',
+      })
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'kasadis-gem',
+        users: () => users,
+        now: () => nowMs,
+      })
+
+      const ownerToday = await invoke(router, 'GET', '/api/time/today', { user: OWNER })
+      expect(ownerToday.status).toBe(200)
+      expect(ownerToday.body.total_minutes).toBe(90)
+
+      const nateToday = await invoke(router, 'GET', '/api/time/today', { user: NATE })
+      expect(nateToday.status).toBe(200)
+      expect(nateToday.body.total_minutes).toBe(30)
+      expect(
+        (nateToday.body.items as Array<Record<string, unknown>>).map((i) => i.project_id),
+      ).toEqual(['seeyousunday'])
+    } finally {
+      store.close()
+    }
+  })
+})

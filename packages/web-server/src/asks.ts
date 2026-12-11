@@ -17,6 +17,7 @@ import { tetherCall } from './lifecycle'
 import type { NotesStore } from './notes-db'
 import { type Notice, type NoticeSink, resolveNotice, sendNotice } from './notice'
 import { HttpError } from './tether'
+import type { RequestUser } from './users'
 
 /** Ids pushed already, so a replayed event never pushes twice. */
 const PUSHED_KEPT = 500
@@ -402,8 +403,15 @@ export class Asks {
       snoozes?: AskSnoozeStore
       /** Wall clock in ms (tests pass a fake). */
       now?: () => number
+      /** Optional callback invoked when an owner/user answers an ask (P6 activity hook). */
+      onAnswered?: (ask: Ask, user?: RequestUser) => void
     },
   ) {}
+
+  /** Notify optional activity observer when an ask is answered via HTTP. */
+  notifyAnswered(ask: Ask, user?: RequestUser): void {
+    this.options.onAnswered?.(ask, user)
+  }
 
   /** Asks the starting session was told about (or not yet failed to be): the owner never sees them. */
   routed(ask: Ask): boolean {
@@ -615,7 +623,11 @@ export class Asks {
   }
 }
 
-export function registerAskRoutes(router: Router, asks: Asks, answered?: (ask: Ask) => void): void {
+export function registerAskRoutes(
+  router: Router,
+  asks: Asks,
+  answered?: (ask: Ask, user?: RequestUser) => void,
+): void {
   router.on('GET', '/api/asks', async (ctx) => {
     const excludeSnoozed =
       ctx.query.get('excludeSnoozed') === '1' || ctx.query.get('excludeSnoozed') === 'true'
@@ -648,7 +660,8 @@ export function registerAskRoutes(router: Router, asks: Asks, answered?: (ask: A
     if (!Object.keys(reply).length)
       throw new HttpError(400, 'Pick a choice, write a note or add files')
     const ask = await asks.answer(ctx.params.askId, reply)
-    answered?.(ask)
+    asks.notifyAnswered?.(ask, ctx.user)
+    answered?.(ask, ctx.user)
     return { ask }
   })
 

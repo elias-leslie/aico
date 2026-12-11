@@ -385,4 +385,109 @@ describe('WebStore', () => {
       }
     })
   })
+
+  describe('time tracking tables (schema 10)', () => {
+    it('keeps time_activity local-only while syncing time_entries and frozen invoices across peers', () => {
+      const wall = 1_765_000_000_000
+      const hubA = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => wall })
+      const hubB = new WebStore(':memory:', { hostName: 'nate-mbp', now: () => wall })
+      try {
+        expect(WEB_SYNC_TABLES.some((t) => t.name === 'time_activity')).toBe(false)
+        expect(WEB_SYNC_TABLES.some((t) => t.name === 'time_entries')).toBe(true)
+        expect(WEB_SYNC_TABLES.some((t) => t.name === 'invoices')).toBe(true)
+
+        const seqBefore = hubA.meta('seq')
+        hubA.recordTimeActivity({
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          kind: 'ws_input',
+          at: wall,
+        })
+        // Local raw activity never bumps sync seq or replicates to peers.
+        expect(hubA.meta('seq')).toBe(seqBefore)
+        expect(changesSince(hubA.syncHandle(), 0, 100).rows).toEqual([])
+
+        // Synced time_entries & invoices replicate cleanly across hubs.
+        const entry = hubA.createTimeEntry({
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          userName: 'Kasadis',
+          startedAt: '2026-12-08T10:00:00.000Z',
+          endedAt: '2026-12-08T10:40:00.000Z',
+          rawMinutes: 40,
+          billableMinutes: 45,
+          source: 'auto',
+          note: 'Initial draft',
+        })
+        const frozenLines = JSON.stringify([
+          { entry_id: entry.id, minutes: 45, rate_cents: 15000, amount_cents: 11250 },
+        ])
+        hubA.createInvoice(
+          {
+            id: 'KASADIS-GEM-2026-001',
+            number: 'KASADIS-GEM-2026-001',
+            projectId: 'seeyousunday',
+            clientJson: JSON.stringify({ name: 'Mara Events' }),
+            rangeStart: '2026-12-07T00:00:00.000Z',
+            rangeEnd: '2026-12-13T23:59:59.999Z',
+            lineItemsJson: frozenLines,
+            subtotalCents: 11250,
+            totalMinutes: 45,
+            issuedBy: 'Kasadis',
+            issuedAt: '2026-12-14T00:00:00.000Z',
+            hubPrefix: 'KASADIS-GEM',
+            year: 2026,
+            seq: 1,
+          },
+          [entry.id],
+        )
+
+        // Invoiced entries cannot be modified or deleted.
+        expect(() => hubA.updateTimeEntry(entry.id, { note: 'tamper' })).toThrow(/Invoiced/)
+        expect(() => hubA.deleteTimeEntry(entry.id)).toThrow(/Invoiced/)
+        expect(hubA.nextInvoiceSequence('KASADIS-GEM', 2026)).toBe(2)
+
+        applyPage(hubB.syncHandle(), changesSince(hubA.syncHandle(), 0, 100).rows)
+        expect(hubB.listTimeActivity({ projectId: 'seeyousunday' })).toEqual([])
+        expect(hubB.getTimeEntry(entry.id)).toMatchObject({
+          status: 'invoiced',
+          invoice_id: 'KASADIS-GEM-2026-001',
+        })
+        expect(hubB.getInvoice('KASADIS-GEM-2026-001')?.line_items_json).toBe(frozenLines)
+      } finally {
+        hubA.close()
+        hubB.close()
+      }
+    })
+
+    it('migrates a schema 9 database to schema 10 cleanly', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'aico-web-v9-mig-'))
+      const path = join(dir, 'web.db')
+      try {
+        const first = new WebStore(path, { hostName: 'workstation' })
+        first.upsertProjectSettings('aico', { enabled: true, billingEnabled: true })
+        first.close()
+        const raw = new DatabaseSync(path)
+        raw.exec(
+          `DROP TABLE time_activity; DROP TABLE time_entries; DROP TABLE invoices;
+           UPDATE meta SET value = '9' WHERE key = 'schema_version'`,
+        )
+        raw.close()
+
+        const upgraded = new WebStore(path, { hostName: 'workstation' })
+        expect(upgraded.meta('schema_version')).toBe(String(SCHEMA_VERSION))
+        expect(upgraded.getProjectSettings('aico')?.billing_enabled).toBe(true)
+        expect(
+          upgraded.recordTimeActivity({
+            projectId: 'aico',
+            userEmail: 'owner@local',
+            kind: 'ws_input',
+          }).project_id,
+        ).toBe('aico')
+        upgraded.close()
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  })
 })

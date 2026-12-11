@@ -18,7 +18,7 @@ import { hostNameFrom } from './config'
 import { baseOf, type SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -151,6 +151,70 @@ const MIGRATIONS: Record<number, string> = {
         reminded_at INTEGER
       );
       CREATE INDEX IF NOT EXISTS snoozes_until ON snoozes (until);`,
+  // P6: local unsynced time_activity raw events + synced time_entries & frozen invoices.
+  9: `CREATE TABLE IF NOT EXISTS time_activity (
+        id         TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        user_email TEXT NOT NULL,
+        kind       TEXT NOT NULL,
+        at         INTEGER NOT NULL,
+        session_id TEXT,
+        ref        TEXT,
+        meta_json  TEXT
+      );
+      CREATE INDEX IF NOT EXISTS time_activity_proj_at ON time_activity (project_id, at);
+      CREATE INDEX IF NOT EXISTS time_activity_proj_user_at ON time_activity (project_id, user_email, at);
+      CREATE INDEX IF NOT EXISTS time_activity_proj_kind_ref ON time_activity (project_id, kind, ref);
+      CREATE TABLE IF NOT EXISTS time_entries (
+        id               TEXT PRIMARY KEY,
+        project_id       TEXT NOT NULL,
+        user_email       TEXT NOT NULL,
+        user_name        TEXT NOT NULL DEFAULT '',
+        started_at       TEXT NOT NULL,
+        ended_at         TEXT NOT NULL,
+        raw_minutes      INTEGER NOT NULL,
+        billable_minutes INTEGER NOT NULL,
+        adjustment_min   INTEGER NOT NULL DEFAULT 0,
+        billable         INTEGER NOT NULL DEFAULT 1 CHECK (billable IN (0, 1)),
+        status           TEXT NOT NULL DEFAULT 'draft',
+        source           TEXT NOT NULL DEFAULT 'auto',
+        source_ref       TEXT,
+        note             TEXT NOT NULL DEFAULT '',
+        invoice_id       TEXT,
+        created_at       TEXT NOT NULL,
+        updated_at       TEXT NOT NULL,
+        sync_at          INTEGER NOT NULL DEFAULT 0,
+        origin           TEXT    NOT NULL DEFAULT '',
+        prev             INTEGER,
+        prev_origin      TEXT,
+        deleted          INTEGER NOT NULL DEFAULT 0,
+        seq              INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS time_entries_seq ON time_entries (seq);
+      CREATE INDEX IF NOT EXISTS time_entries_proj_start ON time_entries (project_id, started_at);
+      CREATE INDEX IF NOT EXISTS time_entries_invoice ON time_entries (invoice_id);
+      CREATE INDEX IF NOT EXISTS time_entries_source_ref ON time_entries (project_id, user_email, source_ref);
+      CREATE TABLE IF NOT EXISTS invoices (
+        id              TEXT PRIMARY KEY,
+        number          TEXT NOT NULL,
+        project_id      TEXT NOT NULL,
+        client_json     TEXT NOT NULL,
+        range_start     TEXT NOT NULL,
+        range_end       TEXT NOT NULL,
+        line_items_json TEXT NOT NULL,
+        subtotal_cents  INTEGER NOT NULL,
+        total_minutes   INTEGER NOT NULL,
+        issued_by       TEXT NOT NULL,
+        issued_at       TEXT NOT NULL,
+        sync_at         INTEGER NOT NULL DEFAULT 0,
+        origin          TEXT    NOT NULL DEFAULT '',
+        prev            INTEGER,
+        prev_origin     TEXT,
+        deleted         INTEGER NOT NULL DEFAULT 0,
+        seq             INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS invoices_seq ON invoices (seq);
+      CREATE INDEX IF NOT EXISTS invoices_proj_issued ON invoices (project_id, issued_at);`,
 }
 
 /**
@@ -307,6 +371,54 @@ export interface SnoozeRow {
   until: number
   created_at: number
   reminded_at: number | null
+}
+
+export type TimeEntryStatus = 'draft' | 'approved' | 'invoiced'
+export type TimeEntrySource = 'auto' | 'agent' | 'manual'
+
+export interface TimeActivityRow {
+  id: string
+  project_id: string
+  user_email: string
+  kind: string
+  at: number
+  session_id: string | null
+  ref: string | null
+  meta_json: string | null
+}
+
+export interface TimeEntryRow {
+  id: string
+  project_id: string
+  user_email: string
+  user_name: string
+  started_at: string
+  ended_at: string
+  raw_minutes: number
+  billable_minutes: number
+  adjustment_min: number
+  billable: boolean
+  status: TimeEntryStatus
+  source: TimeEntrySource
+  source_ref: string | null
+  note: string
+  invoice_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface InvoiceRow {
+  id: string
+  number: string
+  project_id: string
+  client_json: string
+  range_start: string
+  range_end: string
+  line_items_json: string
+  subtotal_cents: number
+  total_minutes: number
+  issued_by: string
+  issued_at: string
 }
 
 // SQLite file plumbing shared with notes-db.ts: opening a private file, the `meta`
@@ -1359,5 +1471,511 @@ export class WebStore {
     this.db
       .prepare('UPDATE snoozes SET reminded_at = NULL WHERE ask_id = ? AND until = ?')
       .run(askId, until)
+  }
+
+  // -- Local raw time activity (hub-local, NEVER synced across peers) ---------
+
+  private activityFromRow(row: Row): TimeActivityRow {
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      user_email: String(row.user_email),
+      kind: String(row.kind),
+      at: Number(row.at),
+      session_id:
+        row.session_id === null || row.session_id === undefined ? null : String(row.session_id),
+      ref: row.ref === null || row.ref === undefined ? null : String(row.ref),
+      meta_json:
+        row.meta_json === null || row.meta_json === undefined ? null : String(row.meta_json),
+    }
+  }
+
+  /** Record one local raw human-activity event without touching sync state. */
+  recordTimeActivity(input: {
+    id?: string
+    projectId: string
+    userEmail: string
+    kind: string
+    at?: number
+    sessionId?: string | null
+    ref?: string | null
+    metaJson?: string | null
+    dedupeByRef?: boolean
+  }): TimeActivityRow {
+    const projectId = input.projectId.trim().toLowerCase()
+    const userEmail = input.userEmail.trim().toLowerCase()
+    const at = input.at ?? this.wall()
+    const ref = input.ref?.trim() || null
+    if (input.dedupeByRef && ref) {
+      const existing = this.db
+        .prepare(
+          `SELECT id, project_id, user_email, kind, at, session_id, ref, meta_json
+           FROM time_activity WHERE project_id = ? AND user_email = ? AND kind = ? AND ref = ? LIMIT 1`,
+        )
+        .get(projectId, userEmail, input.kind, ref) as Row | undefined
+      if (existing) return this.activityFromRow(existing)
+    }
+    const id = input.id?.trim() || randomUUID()
+    this.db
+      .prepare(
+        `INSERT INTO time_activity (id, project_id, user_email, kind, at, session_id, ref, meta_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        projectId,
+        userEmail,
+        input.kind,
+        Math.trunc(at),
+        input.sessionId ?? null,
+        ref,
+        input.metaJson ?? null,
+      )
+    return {
+      id,
+      project_id: projectId,
+      user_email: userEmail,
+      kind: input.kind,
+      at: Math.trunc(at),
+      session_id: input.sessionId ?? null,
+      ref,
+      meta_json: input.metaJson ?? null,
+    }
+  }
+
+  /** List local raw activity events for a project (optionally filtered by user and time window). */
+  listTimeActivity(filter: {
+    projectId: string
+    userEmail?: string
+    fromMs?: number
+    toMs?: number
+  }): TimeActivityRow[] {
+    const clauses: string[] = ['project_id = ?']
+    const values: Value[] = [filter.projectId.trim().toLowerCase()]
+    if (filter.userEmail) {
+      clauses.push('user_email = ?')
+      values.push(filter.userEmail.trim().toLowerCase())
+    }
+    if (filter.fromMs !== undefined) {
+      clauses.push('at >= ?')
+      values.push(Math.trunc(filter.fromMs))
+    }
+    if (filter.toMs !== undefined) {
+      clauses.push('at <= ?')
+      values.push(Math.trunc(filter.toMs))
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT id, project_id, user_email, kind, at, session_id, ref, meta_json
+         FROM time_activity WHERE ${clauses.join(' AND ')} ORDER BY at ASC, id ASC`,
+      )
+      .all(...values) as Row[]
+    return rows.map((row) => this.activityFromRow(row))
+  }
+
+  // -- Synced time entries & frozen invoices ----------------------------------
+
+  private timeEntryFromRow(row: Row): TimeEntryRow {
+    const status = String(row.status)
+    const source = String(row.source)
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      user_email: String(row.user_email),
+      user_name: String(row.user_name ?? ''),
+      started_at: String(row.started_at),
+      ended_at: String(row.ended_at),
+      raw_minutes: Number(row.raw_minutes),
+      billable_minutes: Number(row.billable_minutes),
+      adjustment_min: Number(row.adjustment_min ?? 0),
+      billable: Number(row.billable) === 1,
+      status:
+        status === 'approved' || status === 'invoiced' ? (status as TimeEntryStatus) : 'draft',
+      source: source === 'agent' || source === 'manual' ? (source as TimeEntrySource) : 'auto',
+      source_ref:
+        row.source_ref === null || row.source_ref === undefined ? null : String(row.source_ref),
+      note: String(row.note ?? ''),
+      invoice_id:
+        row.invoice_id === null || row.invoice_id === undefined ? null : String(row.invoice_id),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    }
+  }
+
+  getTimeEntry(id: string): TimeEntryRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM time_entries WHERE id = ? AND deleted = 0')
+      .get(id) as Row | undefined
+    return row ? this.timeEntryFromRow(row) : null
+  }
+
+  findTimeEntryBySourceRef(
+    projectId: string,
+    userEmail: string,
+    sourceRef: string,
+  ): TimeEntryRow | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM time_entries
+         WHERE project_id = ? AND user_email = ? AND source_ref = ? AND deleted = 0
+         LIMIT 1`,
+      )
+      .get(projectId.trim().toLowerCase(), userEmail.trim().toLowerCase(), sourceRef) as
+      | Row
+      | undefined
+    return row ? this.timeEntryFromRow(row) : null
+  }
+
+  listTimeEntries(
+    filter: {
+      projectId?: string
+      userEmail?: string
+      from?: string
+      to?: string
+      status?: TimeEntryStatus
+      billableOnly?: boolean
+    } = {},
+  ): TimeEntryRow[] {
+    const clauses: string[] = ['deleted = 0']
+    const values: Value[] = []
+    if (filter.projectId) {
+      clauses.push('project_id = ?')
+      values.push(filter.projectId.trim().toLowerCase())
+    }
+    if (filter.userEmail) {
+      clauses.push('user_email = ?')
+      values.push(filter.userEmail.trim().toLowerCase())
+    }
+    if (filter.from) {
+      clauses.push('ended_at >= ?')
+      values.push(filter.from)
+    }
+    if (filter.to) {
+      clauses.push('started_at <= ?')
+      values.push(filter.to)
+    }
+    if (filter.status) {
+      clauses.push('status = ?')
+      values.push(filter.status)
+    }
+    if (filter.billableOnly) {
+      clauses.push('billable = 1')
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM time_entries WHERE ${clauses.join(' AND ')} ORDER BY started_at ASC, id ASC`,
+      )
+      .all(...values) as Row[]
+    return rows.map((row) => this.timeEntryFromRow(row))
+  }
+
+  createTimeEntry(input: {
+    id?: string
+    projectId: string
+    userEmail: string
+    userName?: string
+    startedAt: string
+    endedAt: string
+    rawMinutes: number
+    billableMinutes: number
+    adjustmentMin?: number
+    billable?: boolean
+    status?: TimeEntryStatus
+    source: TimeEntrySource
+    sourceRef?: string | null
+    note?: string
+    invoiceId?: string | null
+  }): TimeEntryRow {
+    const id = input.id?.trim() || randomUUID()
+    const at = new Date(this.wall()).toISOString()
+    this.transaction(() => {
+      this.insertRow('time_entries', {
+        id,
+        project_id: input.projectId.trim().toLowerCase(),
+        user_email: input.userEmail.trim().toLowerCase(),
+        user_name: (input.userName ?? '').trim(),
+        started_at: input.startedAt,
+        ended_at: input.endedAt,
+        raw_minutes: Math.max(0, Math.round(input.rawMinutes)),
+        billable_minutes: Math.max(0, Math.round(input.billableMinutes)),
+        adjustment_min: Math.round(input.adjustmentMin ?? 0),
+        billable: input.billable === false ? 0 : 1,
+        status: input.status ?? 'draft',
+        source: input.source,
+        source_ref: input.sourceRef ?? null,
+        note: (input.note ?? '').trim().slice(0, 1000),
+        invoice_id: input.invoiceId ?? null,
+        created_at: at,
+        updated_at: at,
+      })
+    })
+    return this.getTimeEntry(id) as TimeEntryRow
+  }
+
+  /**
+   * Insert or update an auto-sessionized draft work block keyed by `sourceRef`.
+   * Approved or invoiced blocks are NEVER modified by re-sessionization, and a
+   * user's note, adjustment, or billable toggle on a draft block is preserved.
+   */
+  upsertAutoTimeEntry(input: {
+    projectId: string
+    userEmail: string
+    userName?: string
+    startedAt: string
+    endedAt: string
+    rawMinutes: number
+    billableMinutes: number
+    sourceRef: string
+  }): TimeEntryRow {
+    const projectId = input.projectId.trim().toLowerCase()
+    const userEmail = input.userEmail.trim().toLowerCase()
+    const existing = this.findTimeEntryBySourceRef(projectId, userEmail, input.sourceRef)
+    if (!existing) {
+      // Also check if an existing deleted tombstone holds this sourceRef so user-deleted drafts stay deleted.
+      const tombstoned = this.db
+        .prepare(
+          `SELECT id FROM time_entries
+           WHERE project_id = ? AND user_email = ? AND source_ref = ? AND deleted = 1
+           LIMIT 1`,
+        )
+        .get(projectId, userEmail, input.sourceRef) as Row | undefined
+      if (tombstoned) {
+        return {
+          id: String(tombstoned.id),
+          project_id: projectId,
+          user_email: userEmail,
+          user_name: input.userName ?? '',
+          started_at: input.startedAt,
+          ended_at: input.endedAt,
+          raw_minutes: input.rawMinutes,
+          billable_minutes: input.billableMinutes,
+          adjustment_min: 0,
+          billable: true,
+          status: 'draft',
+          source: 'auto',
+          source_ref: input.sourceRef,
+          note: '',
+          invoice_id: null,
+          created_at: new Date(this.wall()).toISOString(),
+          updated_at: new Date(this.wall()).toISOString(),
+        }
+      }
+      return this.createTimeEntry({
+        projectId,
+        userEmail,
+        userName: input.userName,
+        startedAt: input.startedAt,
+        endedAt: input.endedAt,
+        rawMinutes: input.rawMinutes,
+        billableMinutes: input.billableMinutes,
+        source: 'auto',
+        sourceRef: input.sourceRef,
+        status: 'draft',
+      })
+    }
+    if (existing.status !== 'draft' || existing.invoice_id !== null) {
+      return existing
+    }
+    const nextRaw = Math.max(existing.raw_minutes, Math.round(input.rawMinutes))
+    const nextBillable = Math.max(existing.billable_minutes, Math.round(input.billableMinutes))
+    const nextEnded = input.endedAt > existing.ended_at ? input.endedAt : existing.ended_at
+    if (
+      nextRaw === existing.raw_minutes &&
+      nextBillable === existing.billable_minutes &&
+      nextEnded === existing.ended_at
+    ) {
+      return existing
+    }
+    const at = new Date(this.wall()).toISOString()
+    this.transaction(() => {
+      if (
+        this.edit('time_entries', 'id', existing.id, {
+          ended_at: nextEnded,
+          raw_minutes: nextRaw,
+          billable_minutes: nextBillable,
+        })
+      ) {
+        this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, existing.id)
+      }
+    })
+    return this.getTimeEntry(existing.id) as TimeEntryRow
+  }
+
+  updateTimeEntry(
+    id: string,
+    patch: {
+      adjustmentMin?: number
+      billable?: boolean
+      note?: string
+      status?: 'draft' | 'approved'
+      startedAt?: string
+      endedAt?: string
+      rawMinutes?: number
+      billableMinutes?: number
+    },
+  ): TimeEntryRow | null {
+    return this.transaction(() => {
+      const existing = this.getTimeEntry(id)
+      if (!existing) return null
+      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+        throw new Error('Invoiced time entries cannot be modified')
+      }
+      const changes: Record<string, Value> = {}
+      if (patch.adjustmentMin !== undefined)
+        changes.adjustment_min = Math.round(patch.adjustmentMin)
+      if (patch.billable !== undefined) changes.billable = patch.billable ? 1 : 0
+      if (patch.note !== undefined) changes.note = patch.note.trim().slice(0, 1000)
+      if (patch.status !== undefined) changes.status = patch.status
+      if (patch.startedAt !== undefined) changes.started_at = patch.startedAt
+      if (patch.endedAt !== undefined) changes.ended_at = patch.endedAt
+      if (patch.rawMinutes !== undefined)
+        changes.raw_minutes = Math.max(0, Math.round(patch.rawMinutes))
+      if (patch.billableMinutes !== undefined)
+        changes.billable_minutes = Math.max(0, Math.round(patch.billableMinutes))
+      if (this.edit('time_entries', 'id', id, changes)) {
+        this.db
+          .prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?')
+          .run(new Date(this.wall()).toISOString(), id)
+      }
+      return this.getTimeEntry(id)
+    })
+  }
+
+  deleteTimeEntry(id: string): boolean {
+    return this.transaction(() => {
+      const existing = this.getTimeEntry(id)
+      if (!existing) return false
+      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+        throw new Error('Invoiced time entries cannot be deleted')
+      }
+      const changed = this.edit('time_entries', 'id', id, { deleted: 1 })
+      if (changed) {
+        this.db
+          .prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?')
+          .run(new Date(this.wall()).toISOString(), id)
+      }
+      return changed
+    })
+  }
+
+  private invoiceFromRow(row: Row): InvoiceRow {
+    return {
+      id: String(row.id),
+      number: String(row.number),
+      project_id: String(row.project_id),
+      client_json: String(row.client_json),
+      range_start: String(row.range_start),
+      range_end: String(row.range_end),
+      line_items_json: String(row.line_items_json),
+      subtotal_cents: Number(row.subtotal_cents),
+      total_minutes: Number(row.total_minutes),
+      issued_by: String(row.issued_by),
+      issued_at: String(row.issued_at),
+    }
+  }
+
+  listInvoices(projectId?: string): InvoiceRow[] {
+    const rows = projectId
+      ? (this.db
+          .prepare(
+            'SELECT * FROM invoices WHERE project_id = ? AND deleted = 0 ORDER BY issued_at DESC, id DESC',
+          )
+          .all(projectId.trim().toLowerCase()) as Row[])
+      : (this.db
+          .prepare('SELECT * FROM invoices WHERE deleted = 0 ORDER BY issued_at DESC, id DESC')
+          .all() as Row[])
+    return rows.map((row) => this.invoiceFromRow(row))
+  }
+
+  getInvoice(id: string): InvoiceRow | null {
+    const row = this.db.prepare('SELECT * FROM invoices WHERE id = ? AND deleted = 0').get(id) as
+      | Row
+      | undefined
+    return row ? this.invoiceFromRow(row) : null
+  }
+
+  /** Monotonic hub-scoped invoice sequence for `<HUB>-<YEAR>-NNN` (counts tombstones too so numbers never repeat). */
+  nextInvoiceSequence(hubPrefix: string, year: number): number {
+    const prefix = `${hubPrefix}-${year}-`
+    const rows = this.db
+      .prepare('SELECT number FROM invoices WHERE number LIKE ?')
+      .all(`${prefix}%`) as Row[]
+    let maxSeq = Number(this.meta(`invoice_seq:${hubPrefix}:${year}`) ?? 0)
+    if (!Number.isFinite(maxSeq) || maxSeq < 0) maxSeq = 0
+    for (const row of rows) {
+      const num = String(row.number)
+      if (!num.startsWith(prefix)) continue
+      const parsed = Number.parseInt(num.slice(prefix.length), 10)
+      if (Number.isInteger(parsed) && parsed > maxSeq) maxSeq = parsed
+    }
+    return maxSeq + 1
+  }
+
+  /**
+   * Atomically persist a frozen invoice row and mark every included entry `invoiced`.
+   * Refuses overwriting an existing invoice id or double-invoicing any entry.
+   */
+  createInvoice(
+    input: {
+      id: string
+      number: string
+      projectId: string
+      clientJson: string
+      rangeStart: string
+      rangeEnd: string
+      lineItemsJson: string
+      subtotalCents: number
+      totalMinutes: number
+      issuedBy: string
+      issuedAt: string
+      hubPrefix?: string
+      year?: number
+      seq?: number
+    },
+    entryIds: readonly string[],
+  ): InvoiceRow {
+    return this.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT id FROM invoices WHERE id = ? OR number = ?')
+        .get(input.id, input.number)
+      if (existing) {
+        throw new Error(`Invoice ${input.number} already exists and cannot be overwritten`)
+      }
+      for (const entryId of entryIds) {
+        const entry = this.getTimeEntry(entryId)
+        if (!entry) throw new Error(`Time entry ${entryId} not found`)
+        if (entry.status === 'invoiced' || entry.invoice_id !== null) {
+          throw new Error(`Time entry ${entryId} is already invoiced`)
+        }
+      }
+      this.insertRow('invoices', {
+        id: input.id,
+        number: input.number,
+        project_id: input.projectId.trim().toLowerCase(),
+        client_json: input.clientJson,
+        range_start: input.rangeStart,
+        range_end: input.rangeEnd,
+        line_items_json: input.lineItemsJson,
+        subtotal_cents: Math.round(input.subtotalCents),
+        total_minutes: Math.round(input.totalMinutes),
+        issued_by: input.issuedBy,
+        issued_at: input.issuedAt,
+      })
+      const at = new Date(this.wall()).toISOString()
+      for (const entryId of entryIds) {
+        if (
+          this.edit('time_entries', 'id', entryId, {
+            status: 'invoiced',
+            invoice_id: input.id,
+          })
+        ) {
+          this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, entryId)
+        }
+      }
+      if (input.hubPrefix && input.year && input.seq) {
+        this.setMeta(`invoice_seq:${input.hubPrefix}:${input.year}`, String(input.seq))
+      }
+      return this.getInvoice(input.id) as InvoiceRow
+    })
   }
 }

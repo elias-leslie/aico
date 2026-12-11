@@ -2,6 +2,7 @@
 
 import Link from 'next/link'
 import { useMemo } from 'react'
+import { formatDuration, formatTimeSpan } from '@/lib/api/time'
 import {
   digestParts,
   digestStart,
@@ -12,7 +13,10 @@ import {
 } from '@/lib/frame/digest'
 import { askCounts, useOwnerAsks } from '@/lib/hooks/use-asks'
 import { useClock } from '@/lib/hooks/use-clock'
+import { useTodayTime } from '@/lib/hooks/use-time'
 import { TodayTimeline } from '../today/TodayTimeline'
+
+const DAY_MS = 86_400_000
 
 /** Today's summary ("While you were away") and 24-hour session timeline at the top of History. */
 export function HistoryToday() {
@@ -21,6 +25,19 @@ export function HistoryToday() {
   const start = useMemo(() => digestStart(lastLook, Date.now()), [lastLook])
   const { digest, loading, failed, refetch } = useDigest(start)
   const { asks, isLoading: asksLoading, isError: asksFailed } = useOwnerAsks()
+  const { data: todayTime } = useTodayTime()
+  const billableBlocks = todayTime?.items ?? []
+  const billableDayStart =
+    todayTime?.day_start ||
+    (() => {
+      const d = new Date(now)
+      return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+    })()
+  const billablePct = (iso: string) => {
+    const ms = Date.parse(iso)
+    if (Number.isNaN(ms)) return 0
+    return Math.min(100, Math.max(0, ((ms - billableDayStart) / DAY_MS) * 100))
+  }
   const kinds = asksLoading || asksFailed ? undefined : askCounts(asks)
   const parts = digest ? digestParts(digest, kinds?.questions, kinds) : null
   const spend = digest ? spendText(digest) : null
@@ -75,6 +92,78 @@ export function HistoryToday() {
       </div>
       <div className="status-rows" style={{ padding: 12 }}>
         <TodayTimeline />
+        {billableBlocks.length > 0 && (
+          <div
+            data-testid="history-billable-overlay"
+            aria-label="Billable blocks today"
+            style={{
+              marginTop: 10,
+              paddingTop: 10,
+              borderTop: '1px solid rgb(var(--glass-rgb) / 0.07)',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 6,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 10,
+                fontSize: 12,
+                color: 'var(--mist)',
+              }}
+            >
+              <span style={{ width: 100, flex: 'none' }}>Billable</span>
+              <div
+                style={{
+                  position: 'relative',
+                  flex: 1,
+                  height: 18,
+                  borderRadius: 4,
+                  background: 'var(--paper)',
+                }}
+              >
+                {billableBlocks.map((block) => {
+                  const left = billablePct(block.started_at)
+                  const right = billablePct(block.ended_at)
+                  const width = Math.max(1.5, right - left)
+                  return (
+                    <Link
+                      key={block.id}
+                      href={`/projects?id=${encodeURIComponent(block.project_id)}&tab=time`}
+                      title={`${block.project_name} · ${formatDuration(block.effective_minutes)} (${formatTimeSpan(block.started_at, block.ended_at)}) · ${block.status}${block.note ? ` · ${block.note}` : ''}`}
+                      style={{
+                        position: 'absolute',
+                        left: `${left}%`,
+                        width: `max(6px, ${width}%)`,
+                        top: 3,
+                        height: 12,
+                        borderRadius: 3,
+                        background:
+                          block.status === 'approved' ||
+                          block.status === 'invoiced'
+                            ? 'var(--jade)'
+                            : 'var(--lantern)',
+                        opacity: 0.85,
+                      }}
+                    />
+                  )
+                })}
+              </div>
+              <span
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: 11.5,
+                  color: 'var(--bone)',
+                  flex: 'none',
+                }}
+              >
+                {formatDuration(todayTime?.total_minutes ?? 0)}
+              </span>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   )

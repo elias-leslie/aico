@@ -56,6 +56,8 @@
                       "@aico/status/**",
                       "@aico/store",
                       "@aico/store/**",
+                      "@aico/time",
+                      "@aico/time/**",
                       "@aico/ui-kit",
                       "@aico/ui-kit/**",
                       "@aico/usage",
