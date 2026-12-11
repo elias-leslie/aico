@@ -67,11 +67,15 @@ export function InvoiceSheet({
       setPreviewError(null)
       setIssueError(null)
       setIssueBehindPeers(null)
+      if (people.length > 1 && opts.emails.length === 0) {
+        setPreview({ ok: false, error: 'no_billable_entries' })
+        return
+      }
       try {
         const res = await previewMut.mutateAsync({
           range_start: opts.start,
           range_end: opts.end,
-          ...(opts.emails.length > 0 && opts.emails.length < people.length
+          ...(people.length > 1 && opts.emails.length < people.length
             ? { people: opts.emails }
             : {}),
           include_drafts: opts.drafts,
@@ -91,7 +95,11 @@ export function InvoiceSheet({
   useEffect(() => {
     panelRef.current?.focus()
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !issueMut.isPending) onClose()
+      if (event.key === 'Escape' && !issueMut.isPending) {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
@@ -125,10 +133,11 @@ export function InvoiceSheet({
   const handleIssue = async () => {
     setIssueError(null)
     setIssueBehindPeers(null)
+    if (people.length > 1 && selectedPeople.length === 0) return
     const res = await issueMut.mutateAsync({
       range_start: rangeStart,
       range_end: rangeEnd,
-      ...(selectedPeople.length > 0 && selectedPeople.length < people.length
+      ...(people.length > 1 && selectedPeople.length < people.length
         ? { people: selectedPeople }
         : {}),
       include_drafts: includeDrafts,
@@ -150,8 +159,11 @@ export function InvoiceSheet({
       ? preview.peers
       : null)
 
+  const noPeopleSelected = people.length > 1 && selectedPeople.length === 0
+
   const canIssue =
     !issued &&
+    !noPeopleSelected &&
     !previewMut.isPending &&
     !issueMut.isPending &&
     Boolean(preview?.ok) &&
@@ -320,7 +332,16 @@ export function InvoiceSheet({
                 <p className={styles.totalsMuted}>Checking entries and sync…</p>
               )}
 
-              {preview &&
+              {noPeopleSelected && (
+                <div className={styles.emptyBox}>
+                  <span>
+                    Select at least one person to include on this invoice.
+                  </span>
+                </div>
+              )}
+
+              {!noPeopleSelected &&
+                preview &&
                 !preview.ok &&
                 preview.error === 'no_billable_entries' && (
                   <div className={styles.emptyBox}>

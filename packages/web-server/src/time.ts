@@ -498,7 +498,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     }
   }
 
-  const mirrorEntryToStateRepo = async (entry: TimeEntryRow): Promise<void> => {
+  const mirrorEntryToStateRepo = async (
+    entry: TimeEntryRow,
+    options: { deleted?: boolean } = {},
+  ): Promise<void> => {
     if (!deps.collabStateSync || !isStateSyncConfigured()) return
     const personId = personIdForEmail(entry.user_email)
     const minutes = effectiveMinutes(entry)
@@ -519,6 +522,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       note: entry.note,
       source: entry.source,
       source_ref: entry.source_ref,
+      updated_at: entry.updated_at,
+      ...(options.deleted ? { deleted: true } : {}),
     }
     await deps.collabStateSync.appendTimeEntry(payload, { personId }).catch(() => {
       // Calm off: local DB entry is already saved.
@@ -541,7 +546,28 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
     for (const item of latestById.values()) {
-      const existing = deps.store.getTimeEntry(item.id)
+      const record = deps.store.getTimeEntryRecord(item.id)
+      const remoteDeleted = item.deleted === true || item.deleted === 1
+      const remoteUpdatedMs =
+        typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+
+      // Tombstoned rows stay deleted locally; never re-insert or resurrect them.
+      if (record?.deleted) continue
+
+      if (remoteDeleted) {
+        if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
+          const localUpdatedMs = Date.parse(record.row.updated_at)
+          if (
+            !Number.isNaN(remoteUpdatedMs) &&
+            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+          ) {
+            deps.store.deleteTimeEntry(record.row.id)
+          }
+        }
+        continue
+      }
+
+      const existing = record?.row ?? null
       const userEmail =
         typeof item.user_email === 'string' && item.user_email.trim()
           ? item.user_email.trim().toLowerCase()
@@ -593,17 +619,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           sourceRef: typeof item.source_ref === 'string' ? item.source_ref : null,
           note: typeof item.note === 'string' ? item.note : '',
         })
-      } else if (
-        existing.status !== 'invoiced' &&
-        status === 'approved' &&
-        existing.status === 'draft'
-      ) {
-        deps.store.updateTimeEntry(existing.id, {
-          status: 'approved',
-          adjustmentMin,
-          billable: item.billable !== false,
-          note: typeof item.note === 'string' ? item.note : existing.note,
-        })
+      } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
+        // Apply remote state only when strictly newer than the local row (never revert local edits).
+        const localUpdatedMs = Date.parse(existing.updated_at)
+        if (
+          !Number.isNaN(remoteUpdatedMs) &&
+          (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+        ) {
+          deps.store.updateTimeEntry(existing.id, {
+            status: status === 'approved' ? 'approved' : 'draft',
+            adjustmentMin,
+            billable: item.billable !== false,
+            note: typeof item.note === 'string' ? item.note : existing.note,
+          })
+        }
       }
     }
   }
@@ -1254,9 +1283,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
 
       const updated = deps.store.updateTimeEntry(existing.id, patch)
       if (!updated) throw new HttpError(404, 'Time entry not found')
-      if (updated.status === 'approved') {
-        await mirrorEntryToStateRepo(updated)
-      }
+      await mirrorEntryToStateRepo(updated)
       return formatEntry(updated, project.settings.billing_rates, new Map())
     },
     { collaborator: true },
@@ -1266,7 +1293,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
   router.on(
     'DELETE',
     '/api/time/entries/:entryId',
-    (ctx) => {
+    async (ctx) => {
       const entryId = ctx.params.entryId
       if (!ENTRY_ID_RE.test(entryId)) throw new HttpError(404, 'Time entry not found')
       const existing = deps.store.getTimeEntry(entryId)
@@ -1283,6 +1310,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
 
       deps.store.deleteTimeEntry(existing.id)
+      await mirrorEntryToStateRepo(
+        { ...existing, updated_at: new Date(now()).toISOString() },
+        { deleted: true },
+      )
       return { deleted: true, id: existing.id }
     },
     { collaborator: true },
@@ -1399,7 +1430,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         candidates = candidates.filter((e) => e.status === 'approved')
       }
     }
-    if (selectedPeople && selectedPeople.length > 0) {
+    if (selectedPeople !== null) {
       candidates = candidates.filter((e) => selectedPeople.includes(e.user_email.toLowerCase()))
     }
 

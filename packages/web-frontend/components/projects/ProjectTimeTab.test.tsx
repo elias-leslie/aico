@@ -403,11 +403,20 @@ describe('ProjectTimeTab', () => {
       within(dialog).getByRole('button', { name: 'Issue invoice' }),
     ).toBeDisabled()
 
-    // Collaborator syncs -> refresh check -> preview passes -> issue -> print!
+    // Unchecking every contributor keeps Issue disabled instead of silently billing everyone
+    fireEvent.click(within(dialog).getByLabelText('Kasadis'))
+    fireEvent.click(within(dialog).getByLabelText('Nate Freeman'))
+    expect(
+      await within(dialog).findByText(/Select at least one person/),
+    ).toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('button', { name: 'Issue invoice' }),
+    ).toBeDisabled()
+
+    // Collaborator syncs + contributors re-selected -> preview passes -> issue -> print!
     previewResponse = { ok: true, invoice: ISSUED_INVOICE }
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Refresh check' }),
-    )
+    fireEvent.click(within(dialog).getByLabelText('Kasadis'))
+    fireEvent.click(within(dialog).getByLabelText('Nate Freeman'))
     const issueBtn = within(dialog).getByRole('button', {
       name: 'Issue invoice',
     })

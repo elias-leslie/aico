@@ -562,4 +562,138 @@ describe('TimeActivityRecorder & time routes', () => {
       store.close()
     }
   })
+
+  it('keeps deleted and un-approved mirrored entries consistent across state-repo ingestion without 500s', async () => {
+    const dir = makeTempDir('aico-time-regressions-')
+    const bareRemote = join(dir, 'collab-state.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote])
+
+    let wall = Date.parse('2026-12-08T10:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => wall })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Mara Events',
+        billingRates: { default: 150 },
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+      })
+
+      const stateSync = new CollabStateSync({
+        dataDir: join(dir, 'hub-a'),
+        configPath: join(dir, 'hub-a-config.json'),
+        hostName: 'kasadis-gem',
+        store,
+        allowLocalRepo: true,
+        now: () => wall,
+      })
+      stateSync.updateConfig({ repoUrl: bareRemote, personId: 'kasadis' })
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'kasadis-gem',
+        users: () => users,
+        collabStateSync: stateSync,
+        now: () => wall,
+      })
+
+      // 1. Delete a mirrored entry -> subsequent GET & invoice preview return 200 (never 500) and stay deleted.
+      const toDelete = await invoke(router, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: OWNER,
+        body: {
+          started_at: '2026-12-08T09:00:00.000Z',
+          raw_minutes: 30,
+          status: 'draft',
+          note: 'Disposable entry',
+        },
+      })
+      expect(toDelete.status).toBe(200)
+      const deletedId = String(toDelete.body.id)
+
+      wall += 5_000
+      const delRes = await invoke(router, 'DELETE', `/api/time/entries/${deletedId}`, {
+        user: OWNER,
+      })
+      expect(delRes.status).toBe(200)
+
+      wall += 5_000
+      const afterDelGet = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect(afterDelGet.status).toBe(200)
+      expect(afterDelGet.body.entries).toEqual([])
+
+      // 2. Approve a mirrored entry, then un-approve back to draft + edit note -> stays draft after GET!
+      const created = await invoke(router, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: OWNER,
+        body: {
+          started_at: '2026-12-08T11:00:00.000Z',
+          raw_minutes: 45,
+          status: 'draft',
+          note: 'Initial note',
+        },
+      })
+      expect(created.status).toBe(200)
+      const entryId = String(created.body.id)
+
+      wall += 5_000
+      const approved = await invoke(router, 'PATCH', `/api/time/entries/${entryId}`, {
+        user: OWNER,
+        body: { status: 'approved' },
+      })
+      expect(approved.status).toBe(200)
+      expect(approved.body.status).toBe('approved')
+
+      wall += 5_000
+      const reverted = await invoke(router, 'PATCH', `/api/time/entries/${entryId}`, {
+        user: OWNER,
+        body: { status: 'draft', note: 'Back to draft for edit', adjustment_min: 15 },
+      })
+      expect(reverted.status).toBe(200)
+      expect(reverted.body.status).toBe('draft')
+
+      wall += 5_000
+      const afterRevertGet = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect(afterRevertGet.status).toBe(200)
+      const entries = afterRevertGet.body.entries as Array<Record<string, unknown>>
+      expect(entries).toHaveLength(1)
+      expect(entries[0]).toMatchObject({
+        id: entryId,
+        status: 'draft',
+        note: 'Back to draft for edit',
+        adjustment_min: 15,
+      })
+
+      // 3. Explicit empty people: [] returns no_billable_entries (never silently includes everyone).
+      const emptyPeople = await invoke(
+        router,
+        'POST',
+        '/api/time/projects/seeyousunday/invoices/preview',
+        {
+          user: OWNER,
+          body: {
+            range_start: '2026-12-07',
+            range_end: '2026-12-13',
+            people: [],
+            include_drafts: true,
+          },
+        },
+      )
+      expect(emptyPeople.status).toBe(200)
+      expect(emptyPeople.body).toEqual({ ok: false, error: 'no_billable_entries' })
+    } finally {
+      store.close()
+    }
+  })
 })

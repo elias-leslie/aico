@@ -1609,6 +1609,14 @@ export class WebStore {
     return row ? this.timeEntryFromRow(row) : null
   }
 
+  /** Lookup a time entry by id including tombstoned rows (`deleted = 1`). */
+  getTimeEntryRecord(id: string): { row: TimeEntryRow; deleted: boolean } | null {
+    const row = this.db.prepare('SELECT * FROM time_entries WHERE id = ?').get(id) as
+      | Row
+      | undefined
+    return row ? { row: this.timeEntryFromRow(row), deleted: Number(row.deleted) === 1 } : null
+  }
+
   findTimeEntryBySourceRef(
     projectId: string,
     userEmail: string,
