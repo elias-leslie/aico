@@ -22,6 +22,12 @@
       }
     },
     "healthAttempts": 15,
+    "watch": {
+      "checks": 4,
+      "intervalSeconds": 30,
+      "timeoutSeconds": 5,
+      "failThreshold": 2
+    },
     "jobEnv": [
       "PATH",
       "HOME",

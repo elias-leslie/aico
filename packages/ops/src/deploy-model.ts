@@ -48,6 +48,8 @@ export interface DeployDeps {
   sleep: (ms: number) => Promise<void>
   /** Posts the deploy's Status row (best effort). */
   report: (row: StatusRow, port: number) => Promise<void>
+  /** Starts the bounded post-deploy health watch (detached, best effort). */
+  startWatch?: (projectId: string, sha: string) => void
   /** The bundle a detached job re-runs. */
   self: string
   /** The link to the release whose ops bundle `aico deploy` runs (data/ops.json deploy.installedOps). */

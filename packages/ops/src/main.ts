@@ -16,6 +16,7 @@ import {
   parseDeployArgs,
   Refusal,
 } from './deploy'
+import { defaultWatchDeps, deployWatchCommand } from './deploy-watch'
 import { journalArgs, otherProjectLogs, parseLogsArgs, statusPointer } from './logs'
 import { plug, plugDeps } from './plug'
 import { power, powerDeps } from './power'
@@ -32,6 +33,7 @@ const USAGE = `Usage:
       only units whose package cone changed restart; Tether (tether@default, a manual worker) restarts too when
       its own code or the running daemon's API is behind the release; otherwise only when named
   aico deploy result|wait JOB [--timeout S]   a detached deploy's result (wait: until it ends)
+  aico deploy watch PROJECT [--sha REV] [--detach]   bounded post-deploy health watch writing deploy:PROJECT
   aico deploy boot-clean [--dry-run]   clear what a reboot or power cut left behind (aico-jobs runs it at start)
   aico logs UNIT|PROJECT [-n N] [--since 2h] [-l ERROR|WARN|INFO|DEBUG] [-f]
       a unit's journal, or every unit of any registered project, on the machine it runs on; a job
@@ -103,6 +105,7 @@ export async function main(argv: string[], env = process.env): Promise<number> {
       return 0
     }
     if (verb === 'deploy') {
+      if (rest[0] === 'watch') return await deployWatchCommand(rest.slice(1), defaultWatchDeps(env))
       const deps = defaultDeps(env)
       if (rest[0] === 'boot-clean')
         return await bootClean(deps, { dryRun: rest.includes('--dry-run') })

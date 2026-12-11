@@ -57,6 +57,7 @@ import {
   runningSha,
   touches,
 } from './deploy-model'
+import { queueDeployWatch } from './deploy-watch'
 import { expandHome, run as realRun, tail } from './sh'
 
 export * from './deploy-install'
@@ -422,6 +423,11 @@ export function defaultDeps(env: NodeJS.ProcessEnv = process.env): DeployDeps {
         await postStatusRows(base, [row], { timeoutMs: 3_000 })
       } catch {}
     },
+    startWatch: (projectId, sha) => {
+      try {
+        queueDeployWatch(projectId, sha, env, process.argv[1] ?? '', realRun)
+      } catch {}
+    },
     self: process.argv[1] ?? '',
     opsLink: expandHome(env.AICO_OPS_INSTALLED || ops.deploy.installedOps),
     processPaths: () => procPaths(),
@@ -785,6 +791,7 @@ class DeployRun {
         state: state === 'succeeded' ? 'ok' : refused ? 'warn' : 'failed',
         meaning: message.replace(/\n\s*/g, ' ').slice(0, 300),
         last_run: new Date().toISOString(),
+        actions: [{ kind: 'log', ref: `aico logs ${this.project.id}` }],
       },
       this.project.port,
     )
@@ -1018,6 +1025,7 @@ async function deployLocked(d: LockedDeploy): Promise<number> {
   const message = `Deployed ${sha.slice(0, 10)}: ${what} (${seconds} s)`
   deps.out(`[deploy] ${message}`)
   await run.finish('succeeded', message, restart)
+  if (restart.length || swaps.length) deps.startWatch?.(project.id, sha)
   return 0
 }
 

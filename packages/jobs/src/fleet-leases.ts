@@ -62,6 +62,8 @@ export function leaseCall(
     if (jobs.some((entry) => entry.kind === routine.kind && entry.source !== 'registered'))
       throw new Error(`There is already a built-in job '${routine.kind}' here`)
     store.addRoutine(routine)
+    if ((routine.lease_host ?? routine.host) === authority && store.get(routine.kind))
+      store.reschedule(routine.kind, nextRun(routine, now), now)
     return null
   }
   if (call.op === 'unregister') {

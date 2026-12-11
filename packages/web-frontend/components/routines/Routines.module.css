@@ -219,9 +219,85 @@
   margin: 0;
   overflow-wrap: anywhere;
 }
+.sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 420px;
+  padding: 20px;
+  border-radius: 12px;
+  color: var(--bone);
+}
+.sheetTitle {
+  margin: 0;
+  color: var(--bone);
+  font: 500 17px / 1.25 var(--font-display);
+}
+.sheetSub {
+  margin: -6px 0 0;
+  color: var(--mist);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.modeGroup {
+  display: flex;
+  gap: 8px;
+}
+.modeGroup :global(.lantern-btn[data-active="true"]) {
+  border-color: var(--lantern);
+  background: var(--term-accent-soft);
+  color: var(--lantern);
+}
+.fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.fieldRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--mist);
+  font-size: 12px;
+}
+.input {
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--paper);
+  color: var(--bone);
+  font-size: 13.5px;
+  transition: border-color 0.18s var(--ease-arrival);
+}
+.input:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 1px;
+  border-color: var(--lantern);
+}
+.sheetActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
 @media (max-width: 1023px) {
   .controls :global(.lantern-btn),
-  .note :global(.lantern-btn) {
+  .note :global(.lantern-btn),
+  .modeGroup :global(.lantern-btn),
+  .sheetActions :global(.lantern-btn),
+  .input {
     min-height: 44px;
+  }
+  .sheet {
+    max-width: none;
+    border-radius: 14px 14px 0 0;
   }
 }

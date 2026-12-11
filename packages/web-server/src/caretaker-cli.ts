@@ -22,6 +22,9 @@ import {
   type CaretakerEvent,
   type CaretakerState,
   emptyState,
+  type FixAgentRequest,
+  type FixAgentResult,
+  fixAgentPrompt,
   type ModelAnswer,
   POLICY,
   type Policy,
@@ -170,6 +173,137 @@ async function askModels(
   )
 }
 
+/**
+ * Wakes one bounded short-lived fixing agent via `st aico create` (Tether's idempotent root API),
+ * verifying first that any prior fixing session for the same fault has already ended.
+ */
+export async function wakeCaretakerFixAgent(
+  io: CaretakerIo,
+  request: FixAgentRequest,
+  run: (argv: string[], cwd?: string) => Promise<{ code: number; output: string }> = (argv, cwd) =>
+    runCommand(io, argv, cwd),
+  projects: { id: string; root: string }[] = registryProjects(io.env),
+): Promise<FixAgentResult> {
+  if (request.previousRequestId) {
+    const check = await run(['st', 'aico', 'root', 'status', request.previousRequestId])
+    if (check.code === 0) {
+      try {
+        const status = JSON.parse(check.output) as {
+          status?: unknown
+          agent?: unknown
+          sessionId?: unknown
+          hostIdentity?: unknown
+        }
+        if (status.status !== 'ended' && status.agent !== 'exited') {
+          const session =
+            typeof status.hostIdentity === 'string'
+              ? status.hostIdentity
+              : typeof status.sessionId === 'string'
+                ? status.sessionId
+                : request.previousRequestId
+          return { woken: false, alreadyRunning: true, session }
+        }
+      } catch {
+        // Unreadable status output: fall through and let Tether's idempotent requestId guard it.
+      }
+    }
+  }
+
+  const projectRoot =
+    projects.find((item) => item.id === request.project)?.root ||
+    (request.project === 'aico' ? io.repoRoot : '')
+  if (!projectRoot)
+    return { woken: false, reason: `project ${request.project} has no local root on this machine` }
+
+  let tool = ''
+  let model = ''
+  let effort = ''
+  const routed = await run([
+    'st',
+    'models',
+    'route',
+    '--role',
+    request.workRole,
+    '--project',
+    request.project,
+    '--json',
+  ])
+  if (routed.code === 0) {
+    try {
+      const payload = JSON.parse(routed.output) as {
+        rows?: Array<{
+          tool?: unknown
+          model?: unknown
+          effort?: unknown
+          use?: unknown
+          allowed?: unknown
+          launchable?: unknown
+          usage?: { status?: unknown }
+        }>
+      }
+      const candidates = (payload.rows ?? []).filter(
+        (entry) =>
+          typeof entry.tool === 'string' &&
+          typeof entry.model === 'string' &&
+          entry.allowed === true &&
+          entry.launchable === true &&
+          (entry.usage?.status === 'ok' ||
+            (entry.tool === 'antigravity' && entry.usage?.status === 'untracked')),
+      )
+      const picked = candidates.find((entry) => entry.use === true) ?? candidates[0]
+      if (picked) {
+        tool = picked.tool === 'antigravity' ? 'agy' : (picked.tool as string)
+        model = picked.model as string
+        if (typeof picked.effort === 'string') effort = picked.effort
+      }
+    } catch {}
+  }
+
+  if (!tool) {
+    try {
+      const response = await fetch(`${io.baseUrl}/api/agent-tools?availability=1`)
+      if (response.ok) {
+        const payload = (await response.json()) as { defaultSlug?: unknown }
+        if (typeof payload.defaultSlug === 'string' && payload.defaultSlug)
+          tool = payload.defaultSlug
+      }
+    } catch {}
+  }
+  if (!tool) return { woken: false, reason: 'no launchable agent tool available' }
+
+  const prompt = fixAgentPrompt(request)
+  const created = await run([
+    'st',
+    'aico',
+    'create',
+    request.requestId,
+    prompt,
+    '--tool',
+    tool,
+    ...(model ? ['--model', model] : []),
+    ...(effort ? ['--reasoning-effort', effort] : []),
+    '--work-role',
+    request.workRole,
+    '--project',
+    request.project,
+    '--project-root',
+    projectRoot,
+  ])
+  if (created.code !== 0) {
+    return {
+      woken: false,
+      reason: created.output.trim().slice(-300) || `st aico create exited ${created.code}`,
+    }
+  }
+  let session: string | null = null
+  try {
+    const parsed = JSON.parse(created.output) as { hostIdentity?: unknown; sessionId?: unknown }
+    if (typeof parsed.hostIdentity === 'string') session = parsed.hostIdentity
+    else if (typeof parsed.sessionId === 'string') session = parsed.sessionId
+  } catch {}
+  return { woken: true, session }
+}
+
 function deps(
   io: CaretakerIo,
   policy: Policy,
@@ -185,6 +319,7 @@ function deps(
     },
     ask: (text) => askModels(policy, io, text, skipSub),
     run: (argv) => runCommand(io, argv),
+    wakeFixAgent: (request) => wakeCaretakerFixAgent(io, request),
     notify: async (notice) => {
       const response = await fetch(`${io.baseUrl}/api/notices`, {
         method: 'POST',
@@ -331,6 +466,7 @@ async function drill(io: CaretakerIo, args: string[]): Promise<number> {
       {
         // Only the drill row: the real rows are the real pass's business.
         rows: async () => (await deps(io, policy).rows()).filter((row) => row.id === DRILL_ROW()),
+        wakeFixAgent: undefined,
       },
       args.includes('--free-tier'),
     )

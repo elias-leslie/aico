@@ -29,20 +29,46 @@
     "*/heartbeat/*",
     "check:*",
     "publish:*",
-    "deploy:*",
     "ominull.*"
   ],
   "serious": ["*/check-storage", "*/check-floor", "*/check-pve", "*/check-guests"],
+  "fix_agent": {
+    "enabled": true,
+    "rows": ["deploy:*", "jobs/*", "*/aico-*", "*/notify-outbox", "*/service-*"],
+    "never_rows": [
+      "*/backup/*",
+      "*/check-storage",
+      "*/check-floor",
+      "*/check-pve",
+      "*/check-guests",
+      "*/check-security",
+      "*/check-sudo",
+      "*/check-tripwire",
+      "*/check-ecc",
+      "*/check-backups",
+      "*/check-assets"
+    ],
+    "max_wakes_per_day": 4,
+    "cooldown_hours": 12,
+    "work_role": "operations"
+  },
   "evidence": [
     "^journalctl( --user)? -u [A-Za-z0-9@._-]+( -g [A-Za-z0-9_-]+)?( -n [0-9]+)?( --no-pager)?$",
-    "^aico routines log [A-Za-z0-9@._-]+$"
+    "^aico routines log [A-Za-z0-9@._-]+$",
+    "^aico logs [A-Za-z0-9@._-]+( -n [0-9]+)?$"
   ],
   "actions": [
     {
       "id": "heal-aico",
       "what": "Restart Aico's own services that are broken, onto the live release",
-      "rows": ["*/aico-web", "*/notify-outbox", "*/service-*"],
+      "rows": ["*/aico-web", "*/notify-outbox", "*/service-*", "deploy:aico"],
       "argv": ["aico", "service", "heal", "aico"]
+    },
+    {
+      "id": "heal-services",
+      "what": "Restart broken managed project services onto their live release",
+      "rows": ["deploy:*"],
+      "argv": ["st", "service", "heal"]
     },
     {
       "id": "backup-native",

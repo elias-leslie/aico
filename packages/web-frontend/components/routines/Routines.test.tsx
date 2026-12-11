@@ -9,6 +9,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Routine } from '@/lib/routines'
 import { RoutinesBody, useRoutinesHead } from './Routines'
+import { RoutinesPage } from './RoutinesPage'
 
 const routine = (over: Partial<Routine> = {}): Routine => ({
   kind: 'school-check',
@@ -35,10 +36,11 @@ let list: Routine[] | 'down'
 let logLines: string[] = []
 let statusRows: { kind: string; machine: string; shown: string }[] = []
 const posts: { url: string; body: unknown }[] = []
+const mutations: { method: string; url: string; body?: unknown }[] = []
 
 beforeEach(() => {
   list = [
-    routine(),
+    routine({ at: '19:00', tz: 'America/New_York' }),
     routine({
       kind: 'backups-guard',
       what: 'Backup storage read-only guard',
@@ -52,6 +54,7 @@ beforeEach(() => {
     routine({ kind: 'old', what: 'Old thing', paused: true, nextRun: null }),
   ]
   posts.length = 0
+  mutations.length = 0
   logLines = ['line one', 'line two']
   statusRows = []
   vi.stubGlobal(
@@ -66,6 +69,14 @@ beforeEach(() => {
               : { message: 'done' },
           ),
         )
+      }
+      if (init?.method === 'PATCH' || init?.method === 'DELETE') {
+        mutations.push({
+          method: init.method,
+          url,
+          ...(init.body ? { body: JSON.parse(String(init.body)) } : {}),
+        })
+        return new Response(JSON.stringify({ message: 'updated' }))
       }
       if (url.endsWith('/api/status'))
         return new Response(JSON.stringify({ machine: 'ws', rows: statusRows }))
@@ -507,6 +518,49 @@ describe('Routines', () => {
       expect(screen.getByTestId('head').textContent).toBe(
         '3 routines · 1 failed · 1 paused',
       ),
+    )
+  })
+
+  it('edits schedule and removes registered routines while keeping built-in routines read-only', async () => {
+    view(<RoutinesPage />)
+    const builtIn = await screen.findByTestId('routine-backups-guard')
+    expect(
+      within(builtIn).queryByRole('button', { name: /Edit schedule/ }),
+    ).toBeNull()
+    expect(within(builtIn).queryByRole('button', { name: /Remove/ })).toBeNull()
+
+    const school = screen.getByTestId('routine-school-check')
+    fireEvent.click(school.querySelector('button') as HTMLElement)
+
+    fireEvent.click(
+      within(school).getByRole('button', { name: /Edit schedule/ }),
+    )
+    const sheet = await screen.findByTestId('schedule-sheet-school-check')
+    fireEvent.click(within(sheet).getByRole('radio', { name: 'Interval' }))
+    fireEvent.change(within(sheet).getByLabelText(/Every \(minutes/), {
+      target: { value: '20' },
+    })
+    fireEvent.click(
+      within(sheet).getByRole('button', { name: /Save schedule/ }),
+    )
+
+    await waitFor(() =>
+      expect(mutations).toContainEqual({
+        method: 'PATCH',
+        url: '/api/routines/school-check',
+        body: { every_min: 20 },
+      }),
+    )
+
+    fireEvent.click(within(school).getByRole('button', { name: /Remove/ }))
+    const dialog = await screen.findByTestId('confirm-dialog')
+    fireEvent.click(within(dialog).getByTestId('confirm-dialog-confirm'))
+
+    await waitFor(() =>
+      expect(mutations).toContainEqual({
+        method: 'DELETE',
+        url: '/api/routines/school-check',
+      }),
     )
   })
 })

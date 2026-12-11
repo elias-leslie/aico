@@ -1,23 +1,28 @@
 'use client'
 
 import {
+  CalendarClock,
   ChevronDown,
   ChevronRight,
   Clock,
   Pause,
   Play,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
 import { useState } from 'react'
+import { ConfirmationDialog } from '@/components/ConfirmationDialog'
 import {
   type RoutineAction,
   readRoutineLog,
+  useDeleteRoutine,
   useRoutineAction,
   useRoutines,
 } from '@/lib/hooks/use-routines'
 import { machineLabel } from '@/lib/machine-name'
 import {
   chipOf,
+  chipTip,
   clockSkip,
   groupRoutines,
   headOf,
@@ -31,6 +36,7 @@ import {
 } from '@/lib/routines'
 import { plural } from '@/lib/status'
 import styles from './Routines.module.css'
+import { ScheduleEditSheet } from './ScheduleEditSheet'
 
 /** A machine with this many routines and nothing to look at starts folded. */
 const FOLD_FROM = 10
@@ -151,6 +157,9 @@ function Row({ routine }: { routine: Routine }) {
     routine.lastState === 'failed' && !routine.paused,
   )
   const { act, pending, error, failedFor, done } = useRoutineAction()
+  const remove = useDeleteRoutine()
+  const [editOpen, setEditOpen] = useState(false)
+  const [confirmRemove, setConfirmRemove] = useState(false)
   const [log, setLog] = useState<{ text: string; bad: boolean } | null>(null)
   const [reading, setReading] = useState(false)
   const { chip, word } = chipOf(routine)
@@ -158,7 +167,8 @@ function Row({ routine }: { routine: Routine }) {
   const Chevron = open ? ChevronDown : ChevronRight
   const mine = (action: RoutineAction) =>
     pending?.kind === routine.kind && pending.action === action
-  const busy = pending?.kind === routine.kind
+  const busy = pending?.kind === routine.kind || remove.isPending
+  const registered = routine.source === 'registered'
   const asked =
     done?.kind === routine.kind && done.action === 'run'
       ? 'Asked it to run. It starts within a few seconds.'
@@ -193,7 +203,9 @@ function Row({ routine }: { routine: Routine }) {
         onClick={() => setOpen((now) => !now)}
       >
         <span className={styles.top}>
-          <span className={`status-chip ${chip}`}>{word}</span>
+          <span className={`status-chip ${chip}`} title={chipTip(routine)}>
+            {word}
+          </span>
           <span className={styles.name} title={routine.what}>
             {routine.what}
           </span>
@@ -302,8 +314,70 @@ function Row({ routine }: { routine: Routine }) {
             >
               {reading ? 'Reading…' : 'Show log'}
             </button>
+            {registered && (
+              <>
+                <button
+                  type="button"
+                  className="lantern-btn small ghost"
+                  disabled={busy || !!routine.unreadable}
+                  title={routine.unreadable ? OUT_OF_REACH : undefined}
+                  onClick={() => setEditOpen(true)}
+                >
+                  <CalendarClock
+                    className="h-3.5 w-3.5"
+                    strokeWidth={1.7}
+                    aria-hidden="true"
+                  />
+                  Edit schedule
+                </button>
+                <button
+                  type="button"
+                  className="lantern-btn small danger"
+                  disabled={busy}
+                  onClick={() => {
+                    remove.reset()
+                    setConfirmRemove(true)
+                  }}
+                >
+                  <Trash2
+                    className="h-3.5 w-3.5"
+                    strokeWidth={1.7}
+                    aria-hidden="true"
+                  />
+                  Remove
+                </button>
+              </>
+            )}
           </div>
         </div>
+      )}
+      {registered && (
+        <>
+          {editOpen && (
+            <ScheduleEditSheet
+              routine={routine}
+              open
+              onClose={() => setEditOpen(false)}
+            />
+          )}
+          <ConfirmationDialog
+            isOpen={confirmRemove}
+            title={`Remove ${routine.what}?`}
+            message={`Stops scheduling ${routine.kind} and removes its Status row. Its command and files stay untouched.`}
+            confirmText="Remove"
+            pendingText="Removing…"
+            variant="danger"
+            isPending={remove.isPending}
+            error={remove.isError ? remove.error.message : null}
+            onCancel={() => setConfirmRemove(false)}
+            onConfirm={() => {
+              void remove
+                .mutateAsync(routine.kind)
+                .then(() => setConfirmRemove(false))
+                .catch(() => {})
+            }}
+          />
+        </>
       )}
     </li>
   )
@@ -361,7 +435,11 @@ function Group({ group }: { group: RoutineGroup }) {
 /** Every scheduled routine, grouped by the machine it runs on, failed ones first: schedule and next run, the last result in a chip
  * with detail when a row opens, Run now, Pause or Resume, and the last output. Built-in jobs and
  * the ones projects register (aico routines add) sit in this one list. */
-export function RoutinesBody() {
+export function RoutinesBody({
+  showRefresh = true,
+}: {
+  showRefresh?: boolean
+} = {}) {
   const { routines, loading, failed, stale, error, refetch, refreshing } =
     useRoutines()
   if (loading)
@@ -394,19 +472,21 @@ export function RoutinesBody() {
           ))}
         </div>
       )}
-      <button
-        type="button"
-        className="lantern-btn small"
-        disabled={refreshing}
-        onClick={() => refetch()}
-      >
-        <RefreshCw
-          className="h-3.5 w-3.5"
-          strokeWidth={1.7}
-          aria-hidden="true"
-        />
-        {refreshing ? 'Refreshing…' : 'Refresh'}
-      </button>
+      {showRefresh && (
+        <button
+          type="button"
+          className="lantern-btn small"
+          disabled={refreshing}
+          onClick={() => refetch()}
+        >
+          <RefreshCw
+            className="h-3.5 w-3.5"
+            strokeWidth={1.7}
+            aria-hidden="true"
+          />
+          {refreshing ? 'Refreshing…' : 'Refresh'}
+        </button>
+      )}
     </div>
   )
 }

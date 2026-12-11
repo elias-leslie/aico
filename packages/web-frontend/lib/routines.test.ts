@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   chipOf,
+  chipTip,
   clockSkip,
   groupRoutines,
   headOf,
@@ -206,5 +207,14 @@ describe('routines of a machine that is off', () => {
     expect(headOf(list).tone).toBe('failed')
     const ws = groupRoutines(list).find((g) => g.host === 'ws')
     expect(ws).toMatchObject({ unknown: 0, off: 1, attention: false })
+    expect(chipTip(list[0] as Routine)).toContain('off')
+    expect(
+      chipTip({
+        ...unread,
+        unreadable: undefined,
+        lastState: 'failed',
+        lastMeaning: 'boom',
+      }),
+    ).toBe('boom')
   })
 })

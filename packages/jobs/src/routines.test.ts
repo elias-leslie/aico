@@ -7,8 +7,8 @@ import { whereOf } from './act'
 import { leaseCall } from './fleet-leases'
 import { type JobDef, nextRun } from './jobs'
 import { JobStore } from './leases'
-import { loadJobs, newRoutine, readEither } from './routines'
-import { parseAdd, type RoutineView, routinesCommand } from './routines-cli'
+import { loadJobs, newRoutine, readEither, updateRoutineSchedule } from './routines'
+import { parseAdd, parseEdit, type RoutineView, routinesCommand } from './routines-cli'
 import { Runner } from './runner'
 
 const scratch = () => mkdtempSync(join(tmpdir(), 'routines-'))
@@ -740,5 +740,213 @@ describe('routines log for a job the other machine holds the lease for', () => {
     const t = setup({ ranOn: 'other', holderUp: true, peerLog: new Error('refused') })
     expect(await t.run()).toBe(1)
     expect(t.errors.join('')).toContain('other is not reachable')
+  })
+})
+
+describe('editing a registered routine schedule', () => {
+  it('updates timed and interval schedules and rejects invalid combinations', () => {
+    const timed = newRoutine(
+      {
+        kind: 'school-check',
+        project: 'school',
+        what: 'Check',
+        at: '19:00',
+        command: ['/bin/true'],
+      },
+      'ws',
+      new Set(),
+      100,
+    )
+    const weekly = updateRoutineSchedule(timed, { at: '07:30', on: 'mon', tz: 'UTC' })
+    expect(weekly).toMatchObject({ at: '07:30', on: 'mon', tz: 'UTC' })
+    expect(weekly.every_min).toBeUndefined()
+
+    const dailyAgain = updateRoutineSchedule(weekly, { on: null })
+    expect(dailyAgain.at).toBe('07:30')
+    expect(dailyAgain.on).toBeUndefined()
+    expect(dailyAgain.tz).toBe('UTC')
+
+    const interval = updateRoutineSchedule(weekly, { every_min: 15 })
+    expect(interval.every_min).toBe(15)
+    expect(interval.at).toBeUndefined()
+    expect(interval.on).toBeUndefined()
+    expect(interval.tz).toBeUndefined()
+
+    const backToTimed = updateRoutineSchedule(interval, { at: '06:00', tz: 'America/New_York' })
+    expect(backToTimed).toMatchObject({ at: '06:00', tz: 'America/New_York' })
+    expect(backToTimed.every_min).toBeUndefined()
+
+    expect(() => updateRoutineSchedule(timed, {})).toThrow('schedule change')
+    expect(() => updateRoutineSchedule(timed, { at: '08:00', every_min: 10 })).toThrow(
+      'exactly one',
+    )
+    expect(() => updateRoutineSchedule(timed, { every_min: 10, on: 'mon' })).toThrow(
+      'only apply with --at',
+    )
+    expect(() => updateRoutineSchedule(interval, { on: 'mon' })).toThrow('need --at')
+    expect(() => updateRoutineSchedule(timed, { at: '25:99' })).toThrow('.at')
+    expect(() => updateRoutineSchedule(timed, { tz: 'Mars/Olympus' })).toThrow('.tz')
+  })
+
+  it('edits registered routines via CLI, reschedules idle jobs, and refuses built-in and systemd timers', async () => {
+    const h = harness()
+    expect(await h.run('add', ...ADD, '--at', '19:00', '--command', 'true')).toBe(0)
+    h.store.ensure('school-check', h.clock.now + 10_000_000)
+
+    expect(parseEdit(['school-check', '--at', '08:15', '--on', 'mon', '--tz', 'UTC'])).toEqual({
+      kind: 'school-check',
+      patch: { at: '08:15', on: 'mon', tz: 'UTC' },
+    })
+
+    expect(await h.run('edit', 'school-check', '--at', '08:15', '--on', 'mon', '--tz', 'UTC')).toBe(
+      0,
+    )
+    expect(h.store.getRoutine('school-check')).toMatchObject({
+      at: '08:15',
+      on: 'mon',
+      tz: 'UTC',
+    })
+    expect(h.lines.at(-1)).toContain('every Monday at 08:15')
+
+    // Clearing the day rule via --no-on switches back to daily and updates next_run.
+    const beforeNext = h.store.get('school-check')?.nextRun
+    expect(await h.run('edit', 'school-check', '--no-on')).toBe(0)
+    expect(h.store.getRoutine('school-check')?.on).toBeUndefined()
+    expect(h.store.get('school-check')?.nextRun).not.toBe(beforeNext)
+
+    // Switching to interval drops at/on/tz.
+    expect(await h.run('edit', 'school-check', '--every', '20')).toBe(0)
+    expect(h.store.getRoutine('school-check')).toMatchObject({ every_min: 20 })
+    expect(h.store.getRoutine('school-check')?.at).toBeUndefined()
+
+    // Built-in job and unknown kind are refused with exit 2.
+    expect(await h.run('edit', 'export', '--at', '04:00')).toBe(2)
+    expect(h.errors.at(-1)).toContain('is built in')
+    expect(await h.run('edit', 'nope', '--every', '5')).toBe(2)
+    expect(h.errors.at(-1)).toContain("no routine 'nope'")
+
+    // Systemd timer is refused as read-only.
+    const errLines: string[] = []
+    const timerCode = await routinesCommand(
+      ['edit', 'host-steward-heartbeat@aico', '--every', '10'],
+      {
+        jobs: loadJobs(h.file, h.store),
+        store: h.store,
+        machine: 'ws',
+        env: {},
+        dataDir: h.dir,
+        timers: {
+          hosts: { aico: { tz: 'UTC' } },
+          timers: [
+            {
+              unit: 'host-steward-heartbeat.timer',
+              host: 'aico',
+              scope: 'system',
+              project: 'aico',
+              what: 'Heartbeat',
+              schedule: 'every 5 minutes',
+            },
+          ],
+        },
+        postRows: async () => {},
+        removeRow: async () => {},
+      },
+      () => {},
+      (l) => errLines.push(l),
+    )
+    expect(timerCode).toBe(2)
+    expect(errLines.join('')).toContain('is a systemd timer')
+  })
+
+  it('syncs routine schedule edits to peer workers and rolls back on peer failure', async () => {
+    const dir = scratch()
+    const store = new JobStore(':memory:')
+    const peerStore = new JobStore(':memory:')
+    const file = jobsFile(dir)
+    const either = { home: 'ws', lease_host: 'gem', workers: ['ws', 'gem'], tz: 'UTC' }
+    const existing = newRoutine(
+      {
+        kind: 'school-check',
+        project: 'school',
+        what: 'Check',
+        at: '19:00',
+        hosts: 'either',
+        command: ['/bin/true'],
+      },
+      'ws',
+      new Set(),
+      100,
+      either,
+    )
+    store.addRoutine(existing)
+    peerStore.addRoutine(existing)
+    peerStore.ensure('school-check', 9_999_999_999_999)
+
+    let failPeer = false
+    const code = await routinesCommand(
+      ['edit', 'school-check', '--every', '30'],
+      {
+        jobs: loadJobs(file, store),
+        store,
+        machine: 'ws',
+        env: {},
+        dataDir: dir,
+        either,
+        peer: () => ({
+          register: async (routine) => {
+            if (failPeer) throw new Error('peer down')
+            leaseCall(
+              peerStore,
+              loadJobs(file, peerStore),
+              'gem',
+              {
+                op: 'register',
+                kind: routine.kind,
+                routine,
+              },
+              'ws',
+              1_000_000,
+            )
+          },
+          unregister: async () => true,
+          log: async () => null,
+          get: async (kind) => peerStore.get(kind),
+        }),
+        postRows: async () => {},
+        removeRow: async () => {},
+        now: () => 1_000_000,
+      },
+      () => {},
+      () => {},
+    )
+    expect(code).toBe(0)
+    expect(peerStore.getRoutine('school-check')?.every_min).toBe(30)
+    expect(peerStore.get('school-check')?.nextRun).toBe(1_000_000 + 30 * 60_000)
+
+    failPeer = true
+    const failedCode = await routinesCommand(
+      ['edit', 'school-check', '--every', '45'],
+      {
+        jobs: loadJobs(file, store),
+        store,
+        machine: 'ws',
+        env: {},
+        dataDir: dir,
+        either,
+        peer: () => ({
+          register: async () => {
+            throw new Error('peer down')
+          },
+          unregister: async () => true,
+          log: async () => null,
+        }),
+        postRows: async () => {},
+        removeRow: async () => {},
+      },
+      () => {},
+      () => {},
+    )
+    expect(failedCode).toBe(1)
+    expect(store.getRoutine('school-check')?.every_min).toBe(30)
   })
 })

@@ -180,3 +180,35 @@ def test_wait_prints_one_summary_line_in_compact_mode(monkeypatch, tmp_path):
     assert result.output.splitlines() == [
         f"JOB:fixture|example|failed|exit=1|commit=abcdef123456|deploy=failed|log={log}", "  ok", "  boom",
     ]
+
+
+def test_post_deploy_watch_and_failure_helpers(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.delenv("AICO_SKIP_DEPLOY_WATCH", raising=False)
+    monkeypatch.setattr(service_ops.subprocess, "run", fake_run)
+    monkeypatch.setattr(service_ops.registry, "aico_binary", lambda: "/bin/aico")
+
+    assert service_ops.start_post_deploy_watch("seeyousunday", "abc1234567890") is True
+    assert calls[-1] == ["/bin/aico", "deploy", "watch", "seeyousunday", "--detach", "--sha", "abc1234567890"]
+
+    assert service_ops.report_deploy_failure("seeyousunday", "abc1234567890", "Restart health failed") is True
+    assert calls[-1] == [
+        "/bin/aico",
+        "deploy",
+        "watch",
+        "seeyousunday",
+        "--failed",
+        "--meaning",
+        "Restart health failed",
+        "--sha",
+        "abc1234567890",
+    ]
+
+    monkeypatch.setenv("AICO_SKIP_DEPLOY_WATCH", "1")
+    assert service_ops.start_post_deploy_watch("seeyousunday", "abc1234567890") is False
+    assert service_ops.report_deploy_failure("seeyousunday", "abc1234567890", "x") is False

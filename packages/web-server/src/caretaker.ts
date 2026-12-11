@@ -23,7 +23,19 @@ export interface CaretakerAction {
   verify_minutes?: number
 }
 
-export type Policy = typeof policyData & { actions: CaretakerAction[] }
+export interface FixAgentPolicy {
+  enabled: boolean
+  rows: string[]
+  never_rows: string[]
+  max_wakes_per_day: number
+  cooldown_hours: number
+  work_role: string
+}
+
+export type Policy = typeof policyData & {
+  actions: CaretakerAction[]
+  fix_agent?: FixAgentPolicy
+}
 export const POLICY = policyData as Policy
 
 export interface ProblemRow {
@@ -32,9 +44,31 @@ export interface ProblemRow {
   kind: string
   machine: string
   shown: string
+  project?: string
   machine_off?: true
   meaning?: string
   actions?: Action[]
+}
+
+export interface FixAgentRequest {
+  /** Deterministic idempotent request id for this fault episode (dedupes on Tether too). */
+  requestId: string
+  row: ProblemRow
+  project: string
+  diagnosis: string
+  attemptedAction?: string
+  logs: string
+  workRole: string
+  /** Earlier request id for this row so the launcher can verify it is not still running. */
+  previousRequestId?: string
+}
+
+export interface FixAgentResult {
+  woken: boolean
+  /** True when an existing fixing session for this fault is still running. */
+  alreadyRunning?: boolean
+  session?: string | null
+  reason?: string
 }
 
 interface Episode {
@@ -43,6 +77,7 @@ interface Episode {
   verifyAt: number
   /** waiting: the action ran, its look is due. done: nothing more this round. */
   stage: 'waiting' | 'done'
+  diagnosis?: string
   noticeKey?: string
   /** A notice that couldn't be sent yet: the next pass tries it again. */
   owed?: string
@@ -50,6 +85,12 @@ interface Episode {
   untried?: true
   /** The row went well since its one attempt: if it comes back, the owner hears again. */
   cleared?: true
+  /** Short-lived fixing agent already woken for this fault episode (never duplicated). */
+  fixAgent?: {
+    requestId: string
+    at: number
+    session?: string | null
+  }
 }
 
 export interface CaretakerState {
@@ -59,6 +100,9 @@ export interface CaretakerState {
   day: string
   actions: number
   calls: number
+  fixWakes?: number
+  /** Last fixing-agent wake per row id, guarding against duplicate wakes across episodes. */
+  fixCooldowns?: Record<string, { at: number; requestId: string }>
   /** Things said once a day (limit reached, no model answering). */
   said: string[]
   /** When the routes were last checked (routeCheck). */
@@ -73,6 +117,8 @@ export const emptyState = (): CaretakerState => ({
   day: '',
   actions: 0,
   calls: 0,
+  fixWakes: 0,
+  fixCooldowns: {},
   said: [],
 })
 
@@ -93,6 +139,8 @@ export interface CaretakerDeps {
   run(argv: string[]): Promise<{ code: number; output: string }>
   notify(notice: Record<string, unknown>): Promise<void>
   resolve(key: string, text: string): Promise<void>
+  /** Wake a short-lived fixing agent for a persistent fault outside the narrow allowlist. */
+  wakeFixAgent?(request: FixAgentRequest): Promise<FixAgentResult>
   log(event: CaretakerEvent): void
 }
 
@@ -126,6 +174,45 @@ function isProblem(policy: Policy, row: ProblemRow): boolean {
 /** Whether the owner hears about this row from us when the action didn't clear it. */
 function isSerious(policy: Policy, row: ProblemRow): boolean {
   return majorOf(row, new Map()) === 'outage' || matches(policy.serious, row.id)
+}
+
+/** True when a persistent fault may wake a short-lived fixing agent (never for owner-only boundaries). */
+export function canWakeFixAgent(policy: Policy, row: ProblemRow): boolean {
+  const cfg = policy.fix_agent
+  if (!cfg?.enabled || row.machine_off) return false
+  if (row.actions?.some((action) => action.owner_only === true)) return false
+  if (matches(cfg.never_rows, row.id)) return false
+  return matches(cfg.rows, row.id)
+}
+
+/** Bounded prompt for a short-lived fixing agent woken by caretaker. */
+export function fixAgentPrompt(
+  request: Pick<FixAgentRequest, 'row' | 'project' | 'diagnosis' | 'attemptedAction' | 'logs'>,
+): string {
+  const { row, project, diagnosis, attemptedAction, logs } = request
+  const tried = attemptedAction
+    ? `Caretaker already tried allowlisted action "${attemptedAction}", which did not clear the fault.`
+    : 'No narrow caretaker allowlist action could clear this fault.'
+  const excerpt = maskSecrets(logs || '(no logs available)').slice(-700)
+  return maskSecrets(
+    [
+      `Short-lived fault repair for project ${project} (Status row ${row.id}).`,
+      `Row: ${row.what} (${row.kind} on ${row.machine}, state: ${row.shown}).`,
+      row.meaning ? `Meaning: ${row.meaning}` : '',
+      `Caretaker diagnosis: ${diagnosis}`,
+      tried,
+      `Logs:\n${excerpt}`,
+      'Investigate the root cause, fix and verify it, and end when resolved. Do not stay running to monitor. If fixing requires owner-only authority (credentials/tokens/passwords, deleting durable data or backups, or money/billing), stop and file one tether ask instead.',
+    ]
+      .filter(Boolean)
+      .join('\n'),
+  ).slice(0, 1800)
+}
+
+/** Deterministic idempotent request id for a fixing-agent wake (dedupes on Tether too). */
+function fixAgentRequestId(rowId: string, episodeAt: number): string {
+  const slug = rowId.replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 64)
+  return `caretaker-fix-${slug}-${episodeAt}`.slice(0, 100)
 }
 
 /** The notice rules refuse anything that looks like an unfilled template, and a model or a log can write `{x}`. */
@@ -296,7 +383,8 @@ export async function pass(
 ): Promise<void> {
   const now = deps.now()
   const today = iso(now).slice(0, 10)
-  if (state.day !== today) Object.assign(state, { day: today, actions: 0, calls: 0, said: [] })
+  if (state.day !== today)
+    Object.assign(state, { day: today, actions: 0, calls: 0, fixWakes: 0, said: [] })
   const say = (event: Omit<CaretakerEvent, 'at'>) => {
     try {
       deps.log({ at: iso(deps.now()), ...event })
@@ -354,6 +442,94 @@ export async function pass(
     await tell(row, quiet, `${row.meaning ?? row.what} ${why}`)
   }
 
+  /**
+   * For a persistent failure outside caretaker's narrow allowlist, wake one bounded short-lived
+   * fixing agent (rate-limited, per-fault deduped, never for owner-only boundaries).
+   * Returns true when a fixing agent is handling it (so caretaker does not also page the phone).
+   */
+  const maybeWakeFixAgent = async (
+    row: ProblemRow,
+    episode: Episode,
+    diagnosis: string,
+    logs: string,
+    attemptedAction?: string,
+  ): Promise<boolean> => {
+    const cfg = policy.fix_agent
+    if (!deps.wakeFixAgent || !cfg || !canWakeFixAgent(policy, row)) return false
+    if (episode.fixAgent) return true
+    const cooldown = state.fixCooldowns?.[row.id]
+    if (cooldown && now - cooldown.at < cfg.cooldown_hours * 3600_000) {
+      sayOnce(`fix-cooldown:${row.id}`, {
+        row: row.id,
+        what: 'fix-cooldown',
+        text: `Fixing agent already woken for ${row.id} within the last ${cfg.cooldown_hours}h; not spawning another.`,
+      })
+      return false
+    }
+    if ((state.fixWakes ?? 0) >= cfg.max_wakes_per_day) {
+      sayOnce('limit:fix-wakes', {
+        row: row.id,
+        what: 'limit',
+        text: 'Daily limit on fixing-agent wakes reached.',
+      })
+      return false
+    }
+    const project =
+      row.project || (row.id.startsWith('deploy:') ? row.id.slice('deploy:'.length) : 'aico')
+    const requestId = fixAgentRequestId(row.id, episode.at)
+    let result: FixAgentResult
+    try {
+      result = await deps.wakeFixAgent({
+        requestId,
+        row,
+        project,
+        diagnosis,
+        ...(attemptedAction ? { attemptedAction } : {}),
+        logs,
+        workRole: cfg.work_role,
+        ...(cooldown?.requestId ? { previousRequestId: cooldown.requestId } : {}),
+      })
+    } catch (error) {
+      say({
+        row: row.id,
+        what: 'wake-failed',
+        text: `Could not wake fixing agent: ${maskSecrets((error as Error).message).slice(0, 200)}`,
+      })
+      return false
+    }
+    if (result.alreadyRunning) {
+      episode.fixAgent = {
+        requestId: cooldown?.requestId ?? requestId,
+        at: now,
+        session: result.session ?? null,
+      }
+      say({
+        row: row.id,
+        what: 'fix-active',
+        text: `Fixing agent ${result.session ?? cooldown?.requestId ?? requestId} is already active for this fault.`,
+      })
+      return true
+    }
+    if (!result.woken) {
+      say({
+        row: row.id,
+        what: 'wake-failed',
+        text: `Could not wake fixing agent: ${result.reason ?? 'unavailable'}`,
+      })
+      return false
+    }
+    state.fixWakes = (state.fixWakes ?? 0) + 1
+    state.fixCooldowns ??= {}
+    state.fixCooldowns[row.id] = { at: now, requestId }
+    episode.fixAgent = { requestId, at: now, session: result.session ?? null }
+    say({
+      row: row.id,
+      what: 'woke-agent',
+      text: `Woke fixing agent ${result.session ?? requestId} for ${project}: ${diagnosis}`,
+    })
+    return true
+  }
+
   // Earlier actions: cleared, or still bad once their look is due.
   for (const [id, episode] of Object.entries(state.episodes)) {
     const row = bad.get(id)
@@ -397,11 +573,21 @@ export async function pass(
       episode.stage = 'done'
       const text = `${episode.action} did not clear it; stopping here.`
       say({ row: id, what: 'stayed', text })
-      await tell(
+      const logs =
+        deps.wakeFixAgent && canWakeFixAgent(policy, row) ? await evidence(policy, row, deps) : ''
+      const woken = await maybeWakeFixAgent(
         row,
         episode,
-        `${row.meaning ?? row.what} Caretaker tried ${episode.action}; it did not help.`,
+        episode.diagnosis ?? row.meaning ?? row.what,
+        logs,
+        episode.action,
       )
+      if (!woken)
+        await tell(
+          row,
+          episode,
+          `${row.meaning ?? row.what} Caretaker tried ${episode.action}; it did not help.`,
+        )
     }
   }
 
@@ -412,7 +598,8 @@ export async function pass(
     if (now - (state.seen[id] as number) < policy.settle_minutes * 60_000) return
     const candidates = actionsFor(policy, id)
     const serious = isSerious(policy, row)
-    if (!candidates.length && !serious) {
+    const wakeable = Boolean(deps.wakeFixAgent && canWakeFixAgent(policy, row))
+    if (!candidates.length && !serious && !wakeable) {
       sayOnce(`skip:${id}`, { row: id, what: 'skipped', text: 'Nothing on the list for this row.' })
       return
     }
@@ -455,6 +642,7 @@ export async function pass(
       action: answer.action,
       verifyAt: now,
       stage: 'done',
+      diagnosis,
       ...(earlier?.noticeKey && { noticeKey: earlier.noticeKey }),
     }
     state.episodes[id] = episode
@@ -467,7 +655,8 @@ export async function pass(
           text: `Refused "${answer.action}": not on the list for this row.`,
           model,
         })
-      await tell(row, episode, `${row.meaning ?? row.what} ${diagnosis}`)
+      const woken = await maybeWakeFixAgent(row, episode, diagnosis, logs)
+      if (!woken) await tell(row, episode, `${row.meaning ?? row.what} ${diagnosis}`)
       return
     }
     state.actions += 1
@@ -481,7 +670,9 @@ export async function pass(
         what: 'stayed',
         text: `${chosen.id} failed: ${maskSecrets(output).slice(-300)}`,
       })
-      await tell(row, episode, `${row.meaning ?? row.what} ${chosen.id} failed. ${diagnosis}`)
+      const woken = await maybeWakeFixAgent(row, episode, diagnosis, logs, chosen.id)
+      if (!woken)
+        await tell(row, episode, `${row.meaning ?? row.what} ${chosen.id} failed. ${diagnosis}`)
       return
     }
     episode.stage = 'waiting'

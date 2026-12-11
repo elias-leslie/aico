@@ -97,3 +97,52 @@ export function readRoutineLog(kind: string): Promise<RoutineLog> {
     'Couldn’t read the log',
   )
 }
+
+export interface RoutineSchedulePatch {
+  at?: string
+  on?: string | null
+  every_min?: number
+  tz?: string | null
+}
+
+/** PATCH /api/routines/:kind: update the schedule of a registered routine. */
+export function useUpdateRoutine() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      kind,
+      patch,
+    }: {
+      kind: string
+      patch: RoutineSchedulePatch
+    }) =>
+      apiFetch<{ message: string }>(
+        `/api/routines/${encodeURIComponent(kind)}`,
+        {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(patch),
+        },
+        'Couldn’t update the schedule',
+      ),
+    onSettled: async () => {
+      await client.invalidateQueries({ queryKey: ROUTINES_QUERY_KEY })
+    },
+  })
+}
+
+/** DELETE /api/routines/:kind: remove a registered routine. */
+export function useDeleteRoutine() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (kind: string) =>
+      apiFetch<{ message: string }>(
+        `/api/routines/${encodeURIComponent(kind)}`,
+        { method: 'DELETE' },
+        'Couldn’t remove the routine',
+      ),
+    onSettled: async () => {
+      await client.invalidateQueries({ queryKey: ROUTINES_QUERY_KEY })
+    },
+  })
+}

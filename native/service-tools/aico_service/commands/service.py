@@ -551,6 +551,11 @@ def rebuild(
                         else "not_applicable"
                     ),
                 )
+                service_ops.report_deploy_failure(
+                    services.project_id,
+                    release.source.source_commit,
+                    f"Deploy of {release.source.source_commit[:10]} failed restart health ({errors} error(s))",
+                )
                 print(f"[service] rebuild completed with {errors} error(s)")
                 raise typer.Exit(1)
             service_references = service_ops.release_references_for_services(
@@ -573,6 +578,7 @@ def rebuild(
                 f"[service] deployment_receipt={result['artifact']} "
                 f"deployment_id={result['deployment_id']}"
             )
+            service_ops.start_post_deploy_watch(services.project_id, release.source.source_commit)
             print(f"[service] rebuild complete ({int(time.time() - start_time)}s)")
     except (service_ops.ServiceError, service_release.ReleaseError) as exc:
         if release is not None:

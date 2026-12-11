@@ -12,7 +12,7 @@ const DEFAULT_LEASE_S = 300
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,99}$/
 
 /** A routine as a job definition: it runs on the machine it was registered on. */
-function routineJob(routine: Routine, either: EitherHosts | null): JobDef {
+export function routineJob(routine: Routine, either: EitherHosts | null): JobDef {
   // Registered before zones were stored: an either-host routine reads `at` in the pair's zone.
   const tz = routine.tz ?? (routine.lease_host === either?.lease_host ? either?.tz : undefined)
   return {
@@ -171,5 +171,94 @@ export function newRoutine(
     scope: job.scope ?? 'user',
     lease_s,
     created_at: now,
+  }
+}
+
+export interface SchedulePatch {
+  at?: string
+  /** null or '' clears the day rule (runs daily). */
+  on?: string | null
+  every_min?: number
+  /** null or '' resets to this machine's local zone. */
+  tz?: string | null
+}
+
+/**
+ * Applies a schedule update to an existing registered routine, validated with jobs.json's own
+ * rules so the scheduler will never reject it. Throws a sentence naming the bad field.
+ */
+export function updateRoutineSchedule(existing: Routine, patch: SchedulePatch): Routine {
+  const hasAny =
+    patch.at !== undefined ||
+    patch.on !== undefined ||
+    patch.every_min !== undefined ||
+    patch.tz !== undefined
+  if (!hasAny) throw new Error('give a schedule change: --at, --on, --tz or --every')
+  if (patch.at !== undefined && patch.every_min !== undefined)
+    throw new Error('give exactly one schedule: --at HH:MM (daily) or --every MINUTES')
+
+  let scheduleFields: { at?: string; on?: string; every_min?: number; tz?: string }
+  if (patch.every_min !== undefined) {
+    if (
+      (patch.on !== undefined && patch.on !== null && patch.on !== '') ||
+      (patch.tz !== undefined && patch.tz !== null && patch.tz !== '')
+    )
+      throw new Error('--on and --tz only apply with --at')
+    scheduleFields = { every_min: patch.every_min }
+  } else {
+    const at = patch.at ?? existing.at
+    if (at === undefined)
+      throw new Error('--on and --tz need --at HH:MM (this routine currently uses an interval)')
+    const on =
+      patch.on === null || patch.on === ''
+        ? undefined
+        : patch.on !== undefined
+          ? patch.on
+          : existing.on
+    const tz =
+      patch.tz === null || patch.tz === ''
+        ? localZone()
+        : patch.tz !== undefined
+          ? patch.tz
+          : (existing.tz ?? localZone())
+    scheduleFields = {
+      at,
+      ...(on !== undefined ? { on } : {}),
+      tz,
+    }
+  }
+
+  const [job] = parseJobs({
+    jobs: [
+      {
+        kind: existing.kind,
+        what: existing.what,
+        project: existing.project,
+        home: existing.host,
+        ...scheduleFields,
+        run: existing.post !== undefined ? { post: existing.post } : { command: existing.command },
+        lease_s: existing.lease_s,
+        scope: existing.scope,
+      },
+    ],
+  }) as [JobDef]
+
+  return {
+    kind: existing.kind,
+    project: existing.project,
+    what: existing.what,
+    host: existing.host,
+    ...(job.at !== undefined ? { at: job.at } : {}),
+    ...(job.on !== undefined ? { on: job.on } : {}),
+    ...(job.every_min !== undefined ? { every_min: job.every_min } : {}),
+    ...(job.tz !== undefined ? { tz: job.tz } : {}),
+    ...(existing.command !== undefined ? { command: existing.command } : {}),
+    ...(existing.post !== undefined ? { post: existing.post } : {}),
+    ...(existing.cwd !== undefined ? { cwd: existing.cwd } : {}),
+    ...(existing.lease_host !== undefined ? { lease_host: existing.lease_host } : {}),
+    ...(existing.workers !== undefined ? { workers: existing.workers } : {}),
+    scope: existing.scope,
+    lease_s: existing.lease_s,
+    created_at: existing.created_at,
   }
 }

@@ -4,7 +4,11 @@ import {
   askChain,
   type CaretakerDeps,
   type CaretakerEvent,
+  canWakeFixAgent,
   emptyState,
+  type FixAgentRequest,
+  type FixAgentResult,
+  fixAgentPrompt,
   POLICY,
   type Policy,
   type ProblemRow,
@@ -498,5 +502,143 @@ describe('caretaker with no model', () => {
     await h.go()
     expect(h.notices.length).toBe(1)
     expect(h.notices[0]).toMatchObject({ interrupt: 'needs-you' })
+  })
+})
+
+describe('caretaker deploy handling and short-lived fixing-agent wake', () => {
+  const deployRow: ProblemRow = {
+    id: 'deploy:seeyousunday',
+    what: 'seeyousunday deploy',
+    kind: 'service',
+    machine: 'ws',
+    project: 'seeyousunday',
+    shown: 'failed',
+    meaning: 'Post-deploy health failed: http://127.0.0.1:4100/health answered 502.',
+    actions: [{ kind: 'log', ref: 'aico logs seeyousunday' }],
+  }
+
+  it('shipped policy watches deploy:* rows with auto heal actions and no owner-approval gate', () => {
+    expect(POLICY.ignore).not.toContain('deploy:*')
+    expect(actionsFor(POLICY, 'deploy:aico').map((a) => a.id)).toContain('heal-aico')
+    expect(actionsFor(POLICY, 'deploy:seeyousunday').map((a) => a.id)).toContain('heal-services')
+    // No approval: owner gate on allowlisted actions.
+    for (const action of POLICY.actions) {
+      expect(action).not.toHaveProperty('approval')
+    }
+  })
+
+  it('auto-runs allowlisted heal on deploy:* and wakes one fixing agent if verify fails', async () => {
+    const wakes: FixAgentRequest[] = []
+    const h = harness([deployRow], () => ({
+      diagnosis: 'Service crashed after deploy; restarting once.',
+      action: 'heal-services',
+    }))
+    h.deps.wakeFixAgent = async (req): Promise<FixAgentResult> => {
+      wakes.push(req)
+      return { woken: true, session: 'fix-sess-1' }
+    }
+    const runPass = () => pass(POLICY, h.state, h.deps)
+
+    await runPass() // noticed
+    h.advance(POLICY.settle_minutes)
+    await runPass() // reads aico logs, diagnoses, auto-runs st service heal
+    expect(h.ran).toContainEqual(['aico', 'logs', 'seeyousunday'])
+    expect(h.ran).toContainEqual(['st', 'service', 'heal'])
+    expect(wakes).toHaveLength(0)
+
+    // Still failed after verify window -> wakes one short-lived fixing agent instead of paging phone.
+    h.advance(POLICY.verify_minutes)
+    await runPass()
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]).toMatchObject({
+      project: 'seeyousunday',
+      attemptedAction: 'heal-services',
+      workRole: 'operations',
+    })
+    expect(whats(h.events)).toContain('woke-agent')
+    expect(h.notices).toHaveLength(0)
+
+    // Subsequent passes never spawn duplicate fixing agents for the same fault.
+    h.advance(10)
+    await runPass()
+    h.advance(10)
+    await runPass()
+    expect(wakes).toHaveLength(1)
+  })
+
+  it('wakes a fixing agent directly when model picks none for a code regression', async () => {
+    const wakes: FixAgentRequest[] = []
+    const h = harness([deployRow], () => ({
+      diagnosis: 'TypeError in new migration on startup; restart cannot fix it.',
+      action: 'none',
+    }))
+    h.deps.wakeFixAgent = async (req) => {
+      wakes.push(req)
+      return { woken: true, session: 'fix-sess-2' }
+    }
+    await pass(POLICY, h.state, h.deps)
+    h.advance(POLICY.settle_minutes)
+    await pass(POLICY, h.state, h.deps)
+    expect(wakes).toHaveLength(1)
+    expect(wakes[0]?.attemptedAction).toBeUndefined()
+    expect(h.notices).toHaveLength(0)
+    expect(fixAgentPrompt(wakes[0] as FixAgentRequest)).toContain('Do not stay running to monitor')
+  })
+
+  it('enforces cooldown and daily cap and falls back to owner notice when wake fails or is capped', async () => {
+    const wakes: FixAgentRequest[] = []
+    const h = harness([deployRow], () => ({ diagnosis: 'Broken build.', action: 'none' }))
+    h.state.day = new Date(1_000_000 * MIN + POLICY.settle_minutes * MIN).toISOString().slice(0, 10)
+    h.state.fixWakes = POLICY.fix_agent?.max_wakes_per_day ?? 4
+    h.deps.wakeFixAgent = async (req) => {
+      wakes.push(req)
+      return { woken: true, session: 'should-not-happen' }
+    }
+    await pass(POLICY, h.state, h.deps)
+    h.advance(POLICY.settle_minutes)
+    await pass(POLICY, h.state, h.deps)
+    expect(wakes).toHaveLength(0)
+    expect(whats(h.events)).toContain('limit')
+    // Serious outage row still alerts the owner when daily fixing-agent budget is spent.
+    expect(h.notices).toHaveLength(1)
+  })
+
+  it('dedupes when a prior fixing session is still running', async () => {
+    const h = harness([deployRow], () => ({ diagnosis: 'Broken config.', action: 'none' }))
+    h.deps.wakeFixAgent = async () => ({ woken: false, alreadyRunning: true, session: 'live-1' })
+    await pass(POLICY, h.state, h.deps)
+    h.advance(POLICY.settle_minutes)
+    await pass(POLICY, h.state, h.deps)
+    expect(whats(h.events)).toContain('fix-active')
+    expect(h.state.fixWakes).toBe(0)
+    expect(h.notices).toHaveLength(0)
+  })
+
+  it('never wakes a fixing agent for owner-only actions, backups, storage checks, or off machines', async () => {
+    const ownerOnlyDeploy: ProblemRow = {
+      ...deployRow,
+      actions: [{ kind: 'run', ref: 'aico logins fix', owner_only: true }],
+    }
+    expect(canWakeFixAgent(POLICY, ownerOnlyDeploy)).toBe(false)
+    expect(canWakeFixAgent(POLICY, { ...deployRow, machine_off: true })).toBe(false)
+    expect(canWakeFixAgent(POLICY, { ...job, id: 'ws/backup/native/aico', kind: 'backup' })).toBe(
+      false,
+    )
+    expect(canWakeFixAgent(POLICY, { ...job, id: 'ws/check-storage', kind: 'check' })).toBe(false)
+
+    const wakes: FixAgentRequest[] = []
+    const h = harness([ownerOnlyDeploy], () => ({
+      diagnosis: 'Missing API token.',
+      action: 'none',
+    }))
+    h.deps.wakeFixAgent = async (req) => {
+      wakes.push(req)
+      return { woken: true, session: 'never' }
+    }
+    await pass(POLICY, h.state, h.deps)
+    h.advance(POLICY.settle_minutes)
+    await pass(POLICY, h.state, h.deps)
+    expect(wakes).toHaveLength(0)
+    expect(h.notices).toHaveLength(1)
   })
 })

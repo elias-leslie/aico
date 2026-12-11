@@ -7,9 +7,16 @@ import { join } from 'node:path'
 import { peerDir } from '@aico/fleet/hosts'
 import type { StatusRow } from '@aico/status'
 import { LOG_LINES, remoteAuthority } from './fleet-leases'
-import { clippedMeaning, type JobDef, resumeAt, runTime, schedule } from './jobs'
+import { clippedMeaning, type JobDef, nextRun, resumeAt, runTime, schedule } from './jobs'
 import type { JobState, JobStore } from './leases'
-import { type EitherHosts, newRoutine, type RoutineInput } from './routines'
+import {
+  type EitherHosts,
+  newRoutine,
+  type RoutineInput,
+  routineJob,
+  type SchedulePatch,
+  updateRoutineSchedule,
+} from './routines'
 import { jobRow, type LeaseAuthority } from './runner'
 import {
   controlTimer,
@@ -27,6 +34,8 @@ const ROUTINES_USAGE = `Usage: aico routines <command>
   add --project P --kind K --what "..." (--at HH:MM [--on DAY] | --every MINUTES)
       (--post /aico/path | --command ARGV...) [--cwd DIR] [--hosts either|this] [--scope user|system] [--lease SECONDS]
                      register a routine; --command takes the rest of the line, so it goes last
+  edit KIND (--at HH:MM [--on DAY|--no-on] [--tz ZONE] | --every MINUTES)
+                     update the schedule of a registered routine (built-in & systemd timers are read-only)
   remove KIND        unregister a routine you added (built-in ones live in jobs.json)
   pause KIND         stop its scheduled runs (Run now still works)
   resume KIND        schedule it again
@@ -288,7 +297,38 @@ export function parseAdd(args: readonly string[]): RoutineInput {
   }
 }
 
-/** run, pause, resume, log and remove on a systemd timer row. */
+/** Flags of `edit`, parsed: KIND followed by schedule flags (--at, --on, --no-on, --tz, --no-tz, --every). */
+export function parseEdit(args: readonly string[]): { kind: string; patch: SchedulePatch } {
+  const [kind, ...rest] = args
+  if (!kind || kind.startsWith('-')) throw new Error('give the routine kind to edit')
+  const patch: SchedulePatch = {}
+  for (let i = 0; i < rest.length; i++) {
+    const flag = rest[i] as string
+    if (flag === '--no-on') {
+      patch.on = null
+      continue
+    }
+    if (flag === '--no-tz') {
+      patch.tz = null
+      continue
+    }
+    if (!flag.startsWith('--')) throw new Error(`unexpected '${flag}'`)
+    const value = rest[i + 1]
+    if (value === undefined) throw new Error(`${flag} needs a value`)
+    i++
+    if (flag === '--at') patch.at = value
+    else if (flag === '--on') patch.on = value
+    else if (flag === '--tz') patch.tz = value
+    else if (flag === '--every') {
+      const every = Number(value)
+      if (!Number.isInteger(every)) throw new Error('--every needs whole minutes')
+      patch.every_min = every
+    } else throw new Error(`unknown option ${flag}`)
+  }
+  return { kind, patch }
+}
+
+/** run, pause, resume, log, edit and remove on a systemd timer row. */
 async function timerCommand(
   verb: string,
   timer: TimerDef,
@@ -298,9 +338,9 @@ async function timerCommand(
   err: (line: string) => void,
 ): Promise<number> {
   const kind = timerKind(timer)
-  if (verb === 'remove') {
+  if (verb === 'remove' || verb === 'edit') {
     err(
-      `aico routines remove: ${kind} is a systemd timer listed in packages/jobs/data/systemd-timers.json; pause it instead`,
+      `aico routines ${verb}: ${kind} is a systemd timer listed in packages/jobs/data/systemd-timers.json; pause it instead`,
     )
     return 2
   }
@@ -407,6 +447,73 @@ export async function routinesCommand(
       `Registered ${routine.kind} (${routine.project}): ${schedule(routine)} on ${(routine.workers ?? [routine.host]).join(' or ')}. ` +
         `The scheduler picks it up within seconds; aico routines run ${routine.kind} tries it now.`,
     )
+    return 0
+  }
+  if (verb === 'edit') {
+    let parsed: { kind: string; patch: SchedulePatch }
+    try {
+      parsed = parseEdit(args)
+    } catch (error) {
+      err(`aico routines edit: ${(error as Error).message}`)
+      return 2
+    }
+    const timer = ctx.timers?.timers.find((candidate) => timerKind(candidate) === parsed.kind)
+    if (timer && ctx.timers) return timerCommand(verb, timer, ctx.timers, ctx, out, err)
+    const job = ctx.jobs.find((candidate) => candidate.kind === parsed.kind)
+    if (!job) {
+      err(
+        `aico routines edit: no routine '${parsed.kind}' (aico routines list shows them: ${[...ctx.jobs.map((j) => j.kind), ...(ctx.timers?.timers.map(timerKind) ?? [])].join(', ')})`,
+      )
+      return 2
+    }
+    if (job.source !== 'registered') {
+      err(
+        `aico routines edit: ${job.kind} is built in (packages/jobs/data/jobs.json); pause it instead`,
+      )
+      return 2
+    }
+    const existing = ctx.store.getRoutine(job.kind)
+    if (!existing) {
+      err(`aico routines edit: ${job.kind} is not registered on ${ctx.machine}`)
+      return 2
+    }
+    let updated: ReturnType<typeof updateRoutineSchedule>
+    try {
+      updated = updateRoutineSchedule(existing, parsed.patch)
+    } catch (error) {
+      err(`aico routines edit: ${(error as Error).message}`)
+      return 2
+    }
+    const others = (updated.workers ?? []).filter((name) => name !== ctx.machine)
+    const sent: string[] = []
+    try {
+      for (const name of others) {
+        await peerOf(name, ctx).register(updated)
+        sent.push(name)
+      }
+    } catch (error) {
+      for (const name of sent)
+        await peerOf(name, ctx)
+          .register(existing)
+          .catch(() => {})
+      err(
+        `aico routines edit: could not update it on ${others.find((name) => !sent.includes(name))} ` +
+          `(${(error as Error).message}); nothing was changed. Try again when that machine is online.`,
+      )
+      return 1
+    }
+    ctx.store.addRoutine(updated)
+    const updatedJob = routineJob(updated, ctx.either ?? null)
+    const at = now()
+    if ((updatedJob.lease_host ?? updatedJob.home) === ctx.machine)
+      ctx.store.reschedule(updated.kind, nextRun(updatedJob, at), at)
+    try {
+      const state = await stateOf(updatedJob, ctx)
+      if (state) await ctx.postRows([jobRow(updatedJob, state, at)])
+    } catch {
+      // The scheduler refreshes the Status row at its next tick; the schedule itself is already saved.
+    }
+    out(`Updated ${updated.kind}: ${schedule(updated)}${updated.tz ? ` (${updated.tz})` : ''}.`)
     return 0
   }
   const kind = args[0]

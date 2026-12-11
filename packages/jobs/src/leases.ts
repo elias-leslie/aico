@@ -159,6 +159,27 @@ function state(row: Raw): JobState {
   }
 }
 
+function routineFromRow(row: Raw): Routine {
+  return {
+    kind: row.kind as string,
+    project: row.project as string,
+    what: row.what as string,
+    host: row.host as string,
+    ...(row.at !== null ? { at: row.at as string } : {}),
+    ...(row.every_min !== null ? { every_min: row.every_min as number } : {}),
+    ...(row.command !== null ? { command: JSON.parse(row.command as string) as string[] } : {}),
+    ...(row.post !== null ? { post: row.post as string } : {}),
+    ...(row.cwd !== null ? { cwd: row.cwd as string } : {}),
+    ...(row.lease_host !== null ? { lease_host: row.lease_host as string } : {}),
+    ...(row.workers !== null ? { workers: JSON.parse(row.workers as string) as string[] } : {}),
+    ...(row.tz !== null ? { tz: row.tz as string } : {}),
+    ...(row.on_day !== null ? { on: row.on_day as string } : {}),
+    scope: row.scope as Routine['scope'],
+    lease_s: row.lease_s as number,
+    created_at: row.created_at as number,
+  }
+}
+
 export class JobStore {
   private readonly db: Database
 
@@ -365,9 +386,28 @@ export class JobStore {
     )
   }
 
+  /** Moves an idle, unpaused job's next due time after a schedule edit; false when not found or busy/paused. */
+  reschedule(kind: string, nextRun: number, now = Date.now()): boolean {
+    return (
+      this.db
+        .prepare(
+          `UPDATE jobs SET next_run = ?
+           WHERE kind = ? AND paused = 0 AND (lease_id IS NULL OR lease_expires <= ?)`,
+        )
+        .run(nextRun, kind, now).changes > 0
+    )
+  }
+
   /** Forgets a job's state (its routine was removed). */
   forget(kind: string): void {
     this.db.prepare('DELETE FROM jobs WHERE kind = ?').run(kind)
+  }
+
+  getRoutine(kind: string): Routine | null {
+    const row = this.db.prepare('SELECT * FROM routines WHERE kind = ?').get(kind) as
+      | Raw
+      | undefined
+    return row ? routineFromRow(row) : null
   }
 
   addRoutine(routine: Routine): void {
@@ -404,24 +444,9 @@ export class JobStore {
   }
 
   routines(): Routine[] {
-    return (this.db.prepare('SELECT * FROM routines ORDER BY kind').all() as Raw[]).map((row) => ({
-      kind: row.kind as string,
-      project: row.project as string,
-      what: row.what as string,
-      host: row.host as string,
-      ...(row.at !== null ? { at: row.at as string } : {}),
-      ...(row.every_min !== null ? { every_min: row.every_min as number } : {}),
-      ...(row.command !== null ? { command: JSON.parse(row.command as string) as string[] } : {}),
-      ...(row.post !== null ? { post: row.post as string } : {}),
-      ...(row.cwd !== null ? { cwd: row.cwd as string } : {}),
-      ...(row.lease_host !== null ? { lease_host: row.lease_host as string } : {}),
-      ...(row.workers !== null ? { workers: JSON.parse(row.workers as string) as string[] } : {}),
-      ...(row.tz !== null ? { tz: row.tz as string } : {}),
-      ...(row.on_day !== null ? { on: row.on_day as string } : {}),
-      scope: row.scope as Routine['scope'],
-      lease_s: row.lease_s as number,
-      created_at: row.created_at as number,
-    }))
+    return (this.db.prepare('SELECT * FROM routines ORDER BY kind').all() as Raw[]).map(
+      routineFromRow,
+    )
   }
 
   close(): void {

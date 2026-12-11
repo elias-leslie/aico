@@ -21,6 +21,8 @@ export interface Routine {
   /** With a time of day: the day it runs on (mon, 1st-sat, day-15); absent: daily. */
   on?: string
   at?: string
+  /** Interval in minutes when not scheduled by time of day. */
+  every_min?: number
   scope: 'user' | 'system'
   command?: string[]
   post?: string
@@ -58,6 +60,25 @@ export function chipOf(routine: Routine): { chip: RoutineChip; word: string } {
   if (routine.lastState === 'warn') return { chip: 'warn', word: 'Warning' }
   if (routine.lastState === 'ok') return { chip: 'ok', word: 'OK' }
   return { chip: 'off', word: 'Not run yet' }
+}
+
+/** Plain-words explanation for the row's status chip tooltip. */
+export function chipTip(routine: Routine): string {
+  if (routine.machineOff)
+    return `${machineLabel(routine.home)} is off; scheduled runs resume when it is back.`
+  if (routine.unreadable)
+    return `Could not reach ${machineLabel(routine.home)}: ${routine.unreadable}`
+  if (routine.running) return 'Running now.'
+  if (routine.paused) return 'Scheduled runs are paused; Run now still works.'
+  if (routine.lastState === 'failed')
+    return routine.lastMeaning || 'Last run exited with an error.'
+  if (routine.lastState === 'warn')
+    return routine.lastMeaning || 'Last run reported a warning.'
+  if (routine.lastState === 'ok')
+    return routine.lastMeaning || 'Last run finished without error.'
+  return routine.started
+    ? 'Scheduled, waiting for its first run.'
+    : 'Registered, waiting for the scheduler.'
 }
 
 const viewerZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone

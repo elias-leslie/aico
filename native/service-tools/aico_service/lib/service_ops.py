@@ -1697,3 +1697,31 @@ def queue_detached(
         details = write_details(get_repo_root(), f"service-detached-{job_id}", output)
         print(f"[service] details:{display_path(get_repo_root(), details)}|hint:{summary_hint(output)}")
     return result.returncode
+
+
+def start_post_deploy_watch(project_id: str, sha: str) -> bool:
+    """Queue a bounded post-deploy health watch that writes the `deploy:<project>` Status row."""
+    if os.environ.get("AICO_SKIP_DEPLOY_WATCH") == "1":
+        return False
+    cmd = [registry.aico_binary(), "deploy", "watch", project_id, "--detach"]
+    if sha:
+        cmd.extend(["--sha", sha])
+    try:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False, timeout=10)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def report_deploy_failure(project_id: str, sha: str, meaning: str) -> bool:
+    """Best-effort report of a failed deploy onto the `deploy:<project>` Status row."""
+    if os.environ.get("AICO_SKIP_DEPLOY_WATCH") == "1":
+        return False
+    cmd = [registry.aico_binary(), "deploy", "watch", project_id, "--failed", "--meaning", meaning[:300]]
+    if sha:
+        cmd.extend(["--sha", sha])
+    try:
+        result = subprocess.run(cmd, text=True, capture_output=True, check=False, timeout=10)
+        return result.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
