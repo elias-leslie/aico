@@ -9,6 +9,7 @@
 import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
+import { shellQuote } from '@aico/shared/shell-quote'
 import {
   piProviderLabel,
   type ToolAccountProfile,
@@ -89,10 +90,6 @@ const PROVIDER_CONFIG_ENV: Readonly<Record<string, string>> = {
   agy: 'ANTIGRAVITY_DATA_DIR',
   antigravity: 'ANTIGRAVITY_DATA_DIR',
   pi: 'PI_CODING_AGENT_DIR',
-}
-
-function shellQuote(word: string): string {
-  return `'${word.replace(/'/g, `'\\''`)}'`
 }
 
 function record(value: unknown): Record<string, unknown> | null {

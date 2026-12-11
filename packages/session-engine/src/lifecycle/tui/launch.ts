@@ -1,3 +1,4 @@
+import { shellQuoteMinimal as shellQuote } from '@aico/shared/shell-quote'
 import {
   AGENT_OOM_SCORE_ADJ,
   isExecutableFile,
@@ -17,6 +18,7 @@ export {
   PANE_SUPERVISOR_PY,
   PYTHON_SUPERVISOR_CANDIDATES,
   probePaneSupervisorPython,
+  shellQuote,
 }
 
 const BASE_TUI_ENV = {
@@ -32,10 +34,6 @@ export function paneGatePath(base: NodeJS.ProcessEnv = process.env): string {
 /** PATH used to resolve a TUI command after its declarative env is applied. */
 export function effectiveTuiPath(spec: TuiSpec, base: NodeJS.ProcessEnv = process.env): string {
   return spec.env?.PATH ?? paneGatePath(base)
-}
-
-export function shellQuote(value: string): string {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`
 }
 
 /** Set in the pane's fallback shell to the agent's exit status. */

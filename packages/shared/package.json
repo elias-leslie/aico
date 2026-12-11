@@ -20,6 +20,7 @@
     "./http": "./src/http.ts",
     "./project-name": "./src/project-name.ts",
     "./secrets": "./src/secrets.ts",
+    "./shell-quote": "./src/shell-quote.ts",
     "./status-order": "./src/status-order.ts",
     "./backup-count": "./src/backup-count.ts",
     "./suggest": "./src/suggest.ts",

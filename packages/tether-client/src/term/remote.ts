@@ -17,9 +17,7 @@ const SOCKET_TAIL = '/tether/[a-z0-9_-]+/tmux/[0-9a-f]{32}/server\\.sock$'
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
 /** One argument for a POSIX shell, single-quoted. */
-export function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`
-}
+export { shellQuote } from '@aico/shared/shell-quote'
 
 export interface RemoteHost {
   host: string

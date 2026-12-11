@@ -25,6 +25,9 @@
   "scripts": {
     "test": "vitest run"
   },
+  "dependencies": {
+    "@aico/shared": "0.1.0"
+  },
   "devDependencies": {
     "@xterm/headless": "6.0.0"
   }

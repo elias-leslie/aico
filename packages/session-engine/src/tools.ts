@@ -1,6 +1,7 @@
 // Merged agent-tool registry: the declarative TUI specs that came from the retired
 // Aico desktop app, reconciled with the old web backend's agent_tools rows.
 
+import { SAFE_SHELL_WORD_RE, shellQuoteMinimal } from '@aico/shared/shell-quote'
 import { ADAPTERS } from './lifecycle/tui/registry'
 import { CONTEXT_HOOKS } from './schema'
 import type { AgentTool, ContextHook, ToolSeed } from './tool-types'
@@ -32,7 +33,6 @@ export const DEFAULT_TOOLS: readonly ToolSeed[] = [
 ].sort((a, b) => a.displayOrder - b.displayOrder)
 
 export const SLUG_RE = /^[a-z0-9_-]{1,50}$/
-const SAFE_WORD_RE = /^[A-Za-z0-9_@%+=:,./-]+$/
 const MAX_ARGV = 32
 const MAX_ARG_BYTES = 512
 
@@ -52,7 +52,7 @@ export function parseCommand(command: string): string[] {
     .trim()
     .split(/[ \t]+/)
     .filter(Boolean)
-  if (words.some((word) => !SAFE_WORD_RE.test(word))) {
+  if (words.some((word) => !SAFE_SHELL_WORD_RE.test(word))) {
     throw new ToolValidationError('invalid_command')
   }
   return validateArgv(words)
@@ -74,12 +74,8 @@ export function validateArgv(argv: unknown): string[] {
   return argv as string[]
 }
 
-function shellQuote(value: string): string {
-  return SAFE_WORD_RE.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`
-}
-
 export function formatCommand(argv: readonly string[]): string {
-  return argv.map(shellQuote).join(' ')
+  return argv.map(shellQuoteMinimal).join(' ')
 }
 
 export function isContextHook(value: unknown): value is ContextHook {

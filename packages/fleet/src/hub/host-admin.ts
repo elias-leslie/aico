@@ -127,9 +127,7 @@ export interface HostAdminDeps {
   setTimer?: (fn: () => void, ms: number) => unknown
 }
 
-export function shellQuote(word: string): string {
-  return `'${word.replace(/'/g, `'\\''`)}'`
-}
+export { shellQuote } from '@aico/shared/shell-quote'
 
 /** Run one shell line on the host through the link's ControlMaster, in a login
  * shell so the host's own PATH (codex, claude) applies. */
