@@ -46,9 +46,12 @@ function makeItemId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${rand}`
 }
 
-function centsToInput(cents: number | null | undefined): string {
-  if (typeof cents !== 'number' || !Number.isFinite(cents) || cents <= 0)
-    return ''
+function centsToInput(
+  cents: number | null | undefined,
+  options: { allowZero?: boolean } = {},
+): string {
+  if (typeof cents !== 'number' || !Number.isFinite(cents)) return ''
+  if (options.allowZero ? cents < 0 : cents <= 0) return ''
   const dollars = cents / 100
   return Number.isInteger(dollars) ? String(dollars) : dollars.toFixed(2)
 }
@@ -133,7 +136,7 @@ export function ProjectSettingsSheet({
     initial?.billing.retainerRollover ?? false,
   )
   const [billingOverageRate, setBillingOverageRate] = useState(() =>
-    centsToInput(initial?.billing.overageRateCents),
+    centsToInput(initial?.billing.overageRateCents, { allowZero: true }),
   )
 
   const [recurringExpenses, setRecurringExpenses] = useState<
@@ -978,7 +981,7 @@ export function ProjectSettingsSheet({
                         className={timeStyles.readoutBox}
                         data-testid="effective-rate-readout"
                       >
-                        {liveEffectiveRateCents > 0
+                        {parsedBaseRateCents > 0 || parsedFallbackRateCents > 0
                           ? `${formatMoney(liveEffectiveRateCents)}/h`
                           : '—'}
                       </div>

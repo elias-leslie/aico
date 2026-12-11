@@ -195,18 +195,21 @@ export function InvoiceView({
                 </span>
               </div>
             ))}
-            {rateBreakdown && rateBreakdown.effective_rate_cents > 0 && (
-              <div className={styles.invoiceRateEffective}>
-                <span>Effective hourly rate</span>
-                <span className={styles.numCol}>
-                  {formatMoney(
-                    rateBreakdown.effective_rate_cents,
-                    invoice.currency,
-                  )}
-                  /h
-                </span>
-              </div>
-            )}
+            {rateBreakdown &&
+              (rateBreakdown.effective_rate_cents > 0 ||
+                rateBreakdown.base_rate_cents !== null ||
+                rateBreakdown.rate_discounts.length > 0) && (
+                <div className={styles.invoiceRateEffective}>
+                  <span>Effective hourly rate</span>
+                  <span className={styles.numCol}>
+                    {formatMoney(
+                      rateBreakdown.effective_rate_cents,
+                      invoice.currency,
+                    )}
+                    /h
+                  </span>
+                </div>
+              )}
           </section>
         )}
 

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { openPrivateDb } from '@aico/store'
 import { describe, expect, it } from 'vitest'
-import { SCHEMA_VERSION, WebStore } from './db'
+import { BillingConflictError, deterministicAutoEntryId, SCHEMA_VERSION, WebStore } from './db'
 import { applyPage, changesSince } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
@@ -691,6 +691,177 @@ describe('WebStore', () => {
         upgraded.close()
       } finally {
         rmSync(dir, { recursive: true, force: true })
+      }
+    })
+
+    it('generates deterministic auto-entry IDs that converge across independent hubs including tombstones (#22)', () => {
+      let wall = Date.parse('2026-12-08T10:00:00.000Z')
+      const hubA = new WebStore(':memory:', { hostName: 'hub-a', now: () => wall })
+      const hubB = new WebStore(':memory:', { hostName: 'hub-b', now: () => wall })
+      try {
+        const ref = 'seeyousunday:kasadis@example.com:2026-12-08T09:00:00.000Z'
+        const expectedId = deterministicAutoEntryId('seeyousunday', 'kasadis@example.com', ref)
+        const a = hubA.upsertAutoTimeEntry({
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          userName: 'Kasadis',
+          startedAt: '2026-12-08T09:00:00.000Z',
+          endedAt: '2026-12-08T09:20:00.000Z',
+          rawMinutes: 20,
+          billableMinutes: 30,
+          sourceRef: ref,
+        })
+        const b = hubB.upsertAutoTimeEntry({
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          userName: 'Kasadis',
+          startedAt: '2026-12-08T09:00:00.000Z',
+          endedAt: '2026-12-08T09:20:00.000Z',
+          rawMinutes: 20,
+          billableMinutes: 30,
+          sourceRef: ref,
+        })
+        expect(a.id).toBe(expectedId)
+        expect(b.id).toBe(expectedId)
+
+        // Syncing hubA <-> hubB converges cleanly on ONE row (never duplicate UUID rows).
+        applyPage(hubB.syncHandle(), changesSince(hubA.syncHandle(), 0, 100).rows)
+        expect(hubB.listTimeEntries({ projectId: 'seeyousunday' })).toHaveLength(1)
+
+        // Deleting on hubA propagates tombstone to hubB and subsequent upsert does not resurrect it.
+        wall += 5_000
+        hubA.deleteTimeEntry(a.id)
+        applyPage(hubB.syncHandle(), changesSince(hubA.syncHandle(), 0, 100).rows)
+        expect(hubB.listTimeEntries({ projectId: 'seeyousunday' })).toHaveLength(0)
+
+        const afterResessionize = hubB.upsertAutoTimeEntryWithStatus({
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          startedAt: '2026-12-08T09:00:00.000Z',
+          endedAt: '2026-12-08T09:20:00.000Z',
+          rawMinutes: 20,
+          billableMinutes: 30,
+          sourceRef: ref,
+        })
+        expect(afterResessionize.tombstoned).toBe(true)
+        expect(hubB.listTimeEntries({ projectId: 'seeyousunday' })).toHaveLength(0)
+      } finally {
+        hubA.close()
+        hubB.close()
+      }
+    })
+
+    it('expands contiguous time_activity across boundaries, reconciles overlapping drafts, preserves timestamps, and enforces unique monthly invoice claims (#14, #20, #21)', () => {
+      const wall = Date.parse('2026-12-08T12:00:00.000Z')
+      const store = new WebStore(':memory:', { hostName: 'hub-a', now: () => wall })
+      try {
+        // Record continuous 20-minute session crossing UTC midnight (23:45..00:05, events every 3 min).
+        const startMs = Date.parse('2026-12-07T23:45:00.000Z')
+        for (const offsetMin of [0, 3, 6, 9, 12, 15, 18, 20]) {
+          store.recordTimeActivity({
+            projectId: 'seeyousunday',
+            userEmail: 'kasadis@example.com',
+            kind: 'ws_input',
+            at: startMs + offsetMin * 60_000,
+          })
+        }
+
+        // Query Dec 8 (00:00..23:59:59) with 5m idle gap -> expands backward to 23:45!
+        const expanded = store.listContiguousTimeActivity({
+          projectId: 'seeyousunday',
+          fromMs: Date.parse('2026-12-08T00:00:00.000Z'),
+          toMs: Date.parse('2026-12-08T23:59:59.999Z'),
+          idleGapMs: 5 * 60_000,
+        })
+        expect(expanded).toHaveLength(8)
+        expect(new Date(expanded[0].at).toISOString()).toBe('2026-12-07T23:45:00.000Z')
+        expect(new Date(expanded[expanded.length - 1].at).toISOString()).toBe(
+          '2026-12-08T00:05:00.000Z',
+        )
+
+        // Preserves source updatedAt timestamps when provided (#20).
+        const imported = store.createTimeEntry({
+          id: 'imported-1',
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          startedAt: '2026-12-08T09:00:00.000Z',
+          endedAt: '2026-12-08T10:00:00.000Z',
+          rawMinutes: 60,
+          billableMinutes: 60,
+          source: 'manual',
+          createdAt: '2026-12-08T10:00:00.000Z',
+          updatedAt: '2026-12-08T10:00:00.000Z',
+        })
+        expect(imported.updated_at).toBe('2026-12-08T10:00:00.000Z')
+
+        // Enforces atomic unique monthly retainer and recurring claims inside createInvoice (#14).
+        store.createInvoice(
+          {
+            id: 'HUB-2026-001',
+            number: 'HUB-2026-001',
+            projectId: 'seeyousunday',
+            clientJson: JSON.stringify({ name: 'Mara' }),
+            rangeStart: '2026-12-01T00:00:00.000Z',
+            rangeEnd: '2026-12-07T23:59:59.999Z',
+            lineItemsJson: '[]',
+            retainerCents: 300_000,
+            retainerJson: JSON.stringify({
+              label: 'Monthly retainer',
+              amount_cents: 300_000,
+              includes_hours: true,
+              billing_months: ['2026-12'],
+            }),
+            expensesJson: JSON.stringify([
+              {
+                id: 'recurring:codex',
+                kind: 'recurring',
+                recurring_template_id: 'codex',
+                billing_month: '2026-12',
+                amount_cents: 20_000,
+              },
+            ]),
+            metaJson: JSON.stringify({
+              retainer_months: ['2026-12'],
+              recurring_expense_months: { codex: ['2026-12'] },
+            }),
+            subtotalCents: 320_000,
+            totalMinutes: 0,
+            issuedBy: 'Kasadis',
+            issuedAt: '2026-12-08T00:00:00.000Z',
+          },
+          [],
+          [],
+        )
+
+        expect(() =>
+          store.createInvoice(
+            {
+              id: 'HUB-2026-002',
+              number: 'HUB-2026-002',
+              projectId: 'seeyousunday',
+              clientJson: JSON.stringify({ name: 'Mara' }),
+              rangeStart: '2026-12-08T00:00:00.000Z',
+              rangeEnd: '2026-12-14T23:59:59.999Z',
+              lineItemsJson: '[]',
+              retainerCents: 300_000,
+              retainerJson: JSON.stringify({
+                label: 'Monthly retainer',
+                amount_cents: 300_000,
+                includes_hours: true,
+                billing_months: ['2026-12'],
+              }),
+              metaJson: JSON.stringify({ retainer_months: ['2026-12'] }),
+              subtotalCents: 300_000,
+              totalMinutes: 0,
+              issuedBy: 'Kasadis',
+              issuedAt: '2026-12-15T00:00:00.000Z',
+            },
+            [],
+            [],
+          ),
+        ).toThrow(BillingConflictError)
+      } finally {
+        store.close()
       }
     })
   })

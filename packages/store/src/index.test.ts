@@ -174,4 +174,45 @@ describe('openPrivateDb, meta helpers and transactor', () => {
     expect(() => writeMeta(ro, 'seq', '5')).toThrow()
     ro.close()
   })
+
+  it('preserves transaction rollback protection after a failed BEGIN IMMEDIATE (#25)', () => {
+    const path = join(tempDir(), 'busy-begin.db')
+    const holder = openDatabase(path, [V1])
+    const db = openDatabase(path, [V1])
+    try {
+      db.exec('PRAGMA busy_timeout = 0')
+      const run = transactor(db)
+      const insert = db.prepare('INSERT INTO t (id) VALUES (?)')
+
+      // Hold a write lock on another connection so BEGIN IMMEDIATE fails with SQLITE_BUSY.
+      holder.exec('BEGIN IMMEDIATE')
+      expect(() =>
+        run(() => {
+          insert.run('should-never-run')
+        }),
+      ).toThrow()
+      holder.exec('ROLLBACK')
+
+      // Subsequent throwing transaction MUST still open a real transaction and roll back its insert.
+      expect(() =>
+        run(() => {
+          insert.run('rolled-back')
+          throw new Error('boom')
+        }),
+      ).toThrow('boom')
+
+      expect(db.isTransaction).toBe(false)
+      expect(db.prepare('SELECT id FROM t').all()).toEqual([])
+
+      // And a normal transaction afterwards still commits cleanly.
+      run(() => {
+        insert.run('committed')
+      })
+      expect(db.prepare('SELECT id FROM t').all()).toEqual([{ id: 'committed' }])
+    } finally {
+      if (holder.isTransaction) holder.exec('ROLLBACK')
+      holder.close()
+      db.close()
+    }
+  })
 })

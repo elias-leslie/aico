@@ -8,12 +8,13 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  InvoicePreviewResult,
-  InvoiceSnapshot,
-  ProjectExpenseView,
-  ProjectTimeResponse,
-  TimeEntryView,
+import {
+  type InvoicePreviewResult,
+  type InvoiceSnapshot,
+  type ProjectExpenseView,
+  type ProjectTimeResponse,
+  type TimeEntryView,
+  weekRange,
 } from '@/lib/api/time'
 import type { ProjectDetail } from '@/lib/projects'
 import { ProjectSettingsSheet } from './ProjectSettingsSheet'
@@ -158,6 +159,7 @@ const ISSUED_INVOICE: InvoiceSnapshot = {
 
 let timeState: ProjectTimeResponse
 let expensesState: ProjectExpenseView[]
+let invoicesState: InvoiceSnapshot[]
 let previewResponse: InvoicePreviewResult
 let previewCalls: Record<string, unknown>[]
 let postedEntries: Record<string, unknown>[]
@@ -170,6 +172,7 @@ let patchedSettings: Record<string, unknown>[]
 
 beforeEach(() => {
   expensesState = []
+  invoicesState = []
   previewCalls = []
   postedEntries = []
   postedExpenses = []
@@ -334,7 +337,10 @@ beforeEach(() => {
         path === '/api/time/projects/seeyousunday/invoices' &&
         method === 'GET'
       ) {
-        return Response.json({ project_id: 'seeyousunday', invoices: [] })
+        return Response.json({
+          project_id: 'seeyousunday',
+          invoices: invoicesState,
+        })
       }
       if (
         path === '/api/time/projects/seeyousunday/invoices/preview' &&
@@ -865,6 +871,152 @@ describe('ProjectTimeTab', () => {
           }),
         ],
       },
+    })
+  })
+
+  it('preserves explicit $0 free overage in ProjectSettingsSheet when saving unrelated settings (#18)', async () => {
+    const zeroOverageProject: ProjectDetail = {
+      ...PROJECT,
+      settings: {
+        ...PROJECT.settings!,
+        billing: {
+          ...PROJECT.settings!.billing,
+          retainerCents: 300_000,
+          overageRateCents: 0,
+        },
+      },
+    }
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ProjectSettingsSheet project={zeroOverageProject} onClose={vi.fn()} />
+      </QueryClientProvider>,
+    )
+
+    const dialog = screen.getByRole('dialog', { name: 'Project settings' })
+    const overageInput = within(dialog).getByLabelText(
+      'Overage hourly rate',
+    ) as HTMLInputElement
+    expect(overageInput.value).toBe('0')
+
+    // Change an unrelated field (Client) and save -> overageRateCents MUST NOT be cleared to null!
+    fireEvent.change(within(dialog).getByLabelText('Client'), {
+      target: { value: 'Mara Events Updated' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(patchedSettings).toHaveLength(1)
+    })
+    expect(patchedSettings[0]).toEqual({
+      billing: { client: 'Mara Events Updated' },
+    })
+  })
+
+  it('omits unset overageRateCents when toggling discounts, sends explicit roleTitle: null when cleared, and defaults already-billed monthly retainer/recurring unchecked (#14, #17, #29)', async () => {
+    const currentWeek = weekRange(0)
+    invoicesState = [
+      {
+        ...ISSUED_INVOICE,
+        id: 'KG-2026-PREV',
+        number: 'KG-2026-PREV',
+        range_start: `${currentWeek.fromDate}T00:00:00.000Z`,
+        range_end: `${currentWeek.toDate}T23:59:59.999Z`,
+        retainer_line: {
+          label: 'Monthly retainer',
+          amount_cents: 300_000,
+          includes_hours: true,
+        },
+        retainer_cents: 300_000,
+        expense_lines: [
+          {
+            id: 'recurring:codex',
+            kind: 'recurring',
+            date: null,
+            description: 'Codex Pro subscription',
+            category: 'AI',
+            note: '',
+            amount_cents: 20_000,
+            expense_id: null,
+            recurring_template_id: 'codex',
+            user_email: null,
+            user_name: null,
+          },
+        ],
+      },
+    ]
+
+    timeState = {
+      ...timeState,
+      billing: {
+        ...timeState.billing,
+        role: 'Director of Engineering',
+        base_rate_cents: 12_500,
+        effective_rate_cents: 12_500,
+        discounts: [
+          {
+            id: 'd25',
+            label: 'Partner discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: false,
+          },
+        ],
+        retainer_cents: 300_000,
+        retainer_label: 'Monthly retainer',
+        retainer_includes_hours: true,
+        overage_rate_cents: null,
+        recurring_expenses: [
+          {
+            id: 'codex',
+            description: 'Codex Pro subscription',
+            amountCents: 20_000,
+            active: true,
+          },
+          {
+            id: 'gemini',
+            description: 'Gemini subscription',
+            amountCents: 20_000,
+            active: true,
+          },
+        ],
+      },
+    }
+
+    renderTab(true)
+    await screen.findByText(/KG-2026-PREV/)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Create invoice' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Create invoice' })
+
+    // Already-billed monthly retainer & codex default UNCHECKED; unbilled gemini defaults CHECKED (#14).
+    const retainerCb = within(dialog).getByLabelText(/Monthly retainer/)
+    const codexCb = within(dialog).getByLabelText(/Codex Pro subscription/)
+    const geminiCb = within(dialog).getByLabelText(/Gemini subscription/)
+    expect(retainerCb).not.toBeChecked()
+    expect(codexCb).not.toBeChecked()
+    expect(geminiCb).toBeChecked()
+
+    // Check retainer + toggle Partner discount -> overageRateCents stays OMITTED so server uses dynamic effective rate (#17).
+    fireEvent.click(retainerCb)
+    const overageInput = within(dialog).getByLabelText(
+      'Invoice overage rate',
+    ) as HTMLInputElement
+    expect(overageInput.value).toBe('')
+    fireEvent.click(within(dialog).getByLabelText(/Partner discount/))
+
+    // Clear prefilled role title -> sends explicit roleTitle: null (#29).
+    const roleInput = within(dialog).getByLabelText('Role / title on invoice')
+    fireEvent.change(roleInput, { target: { value: '' } })
+
+    await waitFor(() => {
+      const last = previewCalls.at(-1)
+      expect(last).toBeDefined()
+      expect(last?.includeRetainer).toBe(true)
+      expect(last?.discountIds).toEqual(['d25'])
+      expect('overageRateCents' in (last ?? {})).toBe(false)
+      expect(last?.roleTitle).toBeNull()
     })
   })
 })

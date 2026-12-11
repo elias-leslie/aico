@@ -25,6 +25,32 @@ import {
 } from './types'
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
+const MONTH_ONLY_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/
+
+/**
+ * Enumerate every distinct UTC calendar month (`YYYY-MM`) touched by `[startRaw, endRaw]`.
+ */
+export function calendarMonthsInRange(startRaw: string, endRaw: string): string[] {
+  const start = normalizeRangeBound(startRaw, 'start')
+  const end = normalizeRangeBound(endRaw, 'end')
+  if (!start || !end || end.ms < start.ms) return []
+  const dStart = new Date(start.ms)
+  const dEnd = new Date(end.ms)
+  let year = dStart.getUTCFullYear()
+  let month = dStart.getUTCMonth()
+  const endYear = dEnd.getUTCFullYear()
+  const endMonth = dEnd.getUTCMonth()
+  const months: string[] = []
+  while (year < endYear || (year === endYear && month <= endMonth)) {
+    months.push(`${year}-${String(month + 1).padStart(2, '0')}`)
+    month += 1
+    if (month >= 12) {
+      month = 0
+      year += 1
+    }
+  }
+  return months
+}
 
 /** Normalize a hub identifier into a collision-free invoice prefix (e.g. `KG` or `KASADIS-GEM`). */
 export function formatHubPrefix(hubId: string): string {
@@ -97,12 +123,10 @@ function normalizeWatermarks(input: WatermarkInput | undefined): PeerWatermark[]
 function peerMatchesEmail(peer: PeerWatermark, email: string): boolean {
   const target = email.trim().toLowerCase()
   if (!target) return false
-  if (peer.email && peer.email.toLowerCase() === target) return true
-  if (peer.id === target) return true
-  const local = target.split('@')[0]
-  if (local && peer.id === local) return true
-  const slug = target.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '')
-  return Boolean(slug && peer.id === slug)
+  if (peer.email) {
+    return peer.email.trim().toLowerCase() === target
+  }
+  return peer.id.trim().toLowerCase() === target
 }
 
 /**
@@ -213,7 +237,7 @@ export function computeRetainerPeriod(input: RetainerPeriodInput): RetainerPerio
   const effectiveRateCents =
     typeof input.effectiveRateCents === 'number' &&
     Number.isFinite(input.effectiveRateCents) &&
-    input.effectiveRateCents > 0
+    input.effectiveRateCents >= 0
       ? Math.round(input.effectiveRateCents)
       : 0
 
@@ -225,7 +249,7 @@ export function computeRetainerPeriod(input: RetainerPeriodInput): RetainerPerio
   ) {
     includedMinutes = Math.round(input.retainerHours * 60)
   } else if (retainerCents > 0 && effectiveRateCents > 0) {
-    includedMinutes = Math.round((retainerCents / effectiveRateCents) * 60)
+    includedMinutes = Math.round((retainerCents * 60) / effectiveRateCents)
   }
 
   const rollover = input.retainerRollover === true
@@ -272,7 +296,7 @@ export function computeRetainerPeriod(input: RetainerPeriodInput): RetainerPerio
   const expiredMinutes = rollover ? 0 : remainingMinutes
   const overageMinutes = Math.max(0, usedMinutes - availableMinutes)
   const rawOverageCents =
-    overageMinutes > 0 ? Math.round((overageMinutes / 60) * overageRateCents) : 0
+    overageMinutes > 0 ? Math.round((overageMinutes * overageRateCents) / 60) : 0
   const billOverage = input.billOverage !== false
   const overageWaived = overageMinutes > 0 && !billOverage
   const overageCents = overageWaived ? 0 : rawOverageCents
@@ -311,7 +335,7 @@ function resolveHourlyRateCents(
   if (
     typeof fallbackDefaultCents === 'number' &&
     Number.isFinite(fallbackDefaultCents) &&
-    fallbackDefaultCents > 0
+    fallbackDefaultCents >= 0
   ) {
     return Math.round(fallbackDefaultCents)
   }
@@ -436,26 +460,86 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     }
   }
 
+  const rangeMonths = calendarMonthsInRange(start.iso, end.iso)
+  const normalizeMonths = (raw: readonly string[] | undefined): string[] => {
+    if (!raw) return rangeMonths
+    const valid = [...new Set(raw.map((m) => m.trim()).filter((m) => MONTH_ONLY_RE.test(m)))]
+    return valid.sort()
+  }
+
   let retainerLine: InvoiceRetainerLine | null = null
+  let retainerMonths: string[] = []
   if (
     input.retainer &&
     typeof input.retainer.amountCents === 'number' &&
     Number.isFinite(input.retainer.amountCents)
   ) {
-    const amountCents = Math.round(input.retainer.amountCents)
-    if (amountCents > 0) {
+    const monthlyAmountCents = Math.round(input.retainer.amountCents)
+    const months = normalizeMonths(input.retainer.billingMonths)
+    if (monthlyAmountCents > 0 && months.length > 0) {
+      retainerMonths = months
+      const baseLabel = input.retainer.label?.trim() || DEFAULT_RETAINER_LABEL
+      const label =
+        months.length > 1 ? `${baseLabel} (${months[0]} – ${months[months.length - 1]})` : baseLabel
       retainerLine = {
-        label: input.retainer.label?.trim() || DEFAULT_RETAINER_LABEL,
-        amount_cents: amountCents,
+        label,
+        amount_cents: monthlyAmountCents * months.length,
         includes_hours: input.retainer.includesHours !== false,
+        billing_months: months,
       }
     }
   }
 
   const alreadyInvoicedExpenses: string[] = []
   const recurringLines: InvoiceExpenseLine[] = []
+  const recurringExpenseMonths: Record<string, string[]> = {}
   const seenRecurringIds = new Set<string>()
   const oneOffExpenses: { expense: ProjectExpense; date: string }[] = []
+
+  const pushRecurringLines = (
+    tplId: string,
+    description: string,
+    category: string | null,
+    note: string,
+    amountCents: number,
+  ) => {
+    const months = normalizeMonths(input.recurringBillingMonths?.[tplId])
+    if (months.length === 0) return
+    recurringExpenseMonths[tplId] = months
+    if (months.length === 1) {
+      recurringLines.push({
+        id: `recurring:${tplId}`,
+        kind: 'recurring',
+        date: null,
+        billing_month: months[0],
+        description,
+        category,
+        note,
+        amount_cents: amountCents,
+        expense_id: null,
+        recurring_template_id: tplId,
+        user_email: null,
+        user_name: null,
+      })
+      return
+    }
+    for (const month of months) {
+      recurringLines.push({
+        id: `recurring:${tplId}:${month}`,
+        kind: 'recurring',
+        date: month,
+        billing_month: month,
+        description: `${description} (${month})`,
+        category,
+        note,
+        amount_cents: amountCents,
+        expense_id: null,
+        recurring_template_id: tplId,
+        user_email: null,
+        user_name: null,
+      })
+    }
+  }
 
   for (const tpl of input.recurringExpenses ?? []) {
     if (!tpl.active) continue
@@ -464,19 +548,13 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     const tplId = tpl.id.trim()
     if (!tplId || seenRecurringIds.has(tplId)) continue
     seenRecurringIds.add(tplId)
-    recurringLines.push({
-      id: `recurring:${tplId}`,
-      kind: 'recurring',
-      date: null,
-      description: tpl.description.trim() || 'Monthly expense',
-      category: tpl.category?.trim() || null,
-      note: '',
-      amount_cents: amountCents,
-      expense_id: null,
-      recurring_template_id: tplId,
-      user_email: null,
-      user_name: null,
-    })
+    pushRecurringLines(
+      tplId,
+      tpl.description.trim() || 'Monthly expense',
+      tpl.category?.trim() || null,
+      '',
+      amountCents,
+    )
   }
 
   for (const item of input.expenses ?? []) {
@@ -510,19 +588,13 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
       const tplId = item.id.trim()
       if (!tplId || seenRecurringIds.has(tplId)) continue
       seenRecurringIds.add(tplId)
-      recurringLines.push({
-        id: `recurring:${tplId}`,
-        kind: 'recurring',
-        date: null,
-        description: item.description.trim() || 'Monthly expense',
-        category: item.category?.trim() || null,
-        note: item.note?.trim() || '',
-        amount_cents: amountCents,
-        expense_id: null,
-        recurring_template_id: tplId,
-        user_email: null,
-        user_name: null,
-      })
+      pushRecurringLines(
+        tplId,
+        item.description.trim() || 'Monthly expense',
+        item.category?.trim() || null,
+        item.note?.trim() || '',
+        amountCents,
+      )
     }
   }
 
@@ -637,7 +709,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
       email,
       effectiveRateInfo.effective_rate_cents,
     )
-    const amountCents = hoursIncludedInRetainer ? 0 : Math.round((minutes / 60) * rateCents)
+    const amountCents = hoursIncludedInRetainer ? 0 : Math.round((minutes * rateCents) / 60)
 
     const item: InvoiceLineItem = {
       entry_id: entry.id,
@@ -679,47 +751,71 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
 
   let retainerSummary: InvoiceRetainerSummary | null = null
   if (retainerLine && input.retainer) {
-    const billOverage = input.billOverage ?? input.retainer.billOverage ?? true
-    const period = computeRetainerPeriod({
-      retainerCents: retainerLine.amount_cents,
-      retainerHours: input.retainer.retainerHours,
-      effectiveRateCents: effectiveRateInfo.effective_rate_cents,
-      overageRateCents: input.retainer.overageRateCents,
-      retainerRollover: input.retainer.retainerRollover,
-      priorCarryoverMinutes: input.retainer.priorCarryoverMinutes,
-      billableMinutes: hoursIncludedInRetainer ? totalMinutes : 0,
-      billOverage,
-    })
-    retainerLine = {
-      ...retainerLine,
-      ...(period.includedMinutes > 0 ? { included_minutes: period.includedMinutes } : {}),
-      ...(input.retainer.retainerRollover !== undefined
-        ? { rollover: input.retainer.retainerRollover === true }
-        : {}),
-      ...(period.overageRateCents > 0 ? { overage_rate_cents: period.overageRateCents } : {}),
-    }
-    retainerSummary = {
-      label: retainerLine.label,
-      amount_cents: retainerLine.amount_cents,
-      includes_hours: retainerLine.includes_hours,
-      rollover: input.retainer.retainerRollover === true,
-      included_minutes: period.includedMinutes,
-      carryover_minutes: period.carryoverMinutes,
-      available_minutes: period.availableMinutes,
-      used_minutes: hoursIncludedInRetainer ? period.usedMinutes : 0,
-      remaining_minutes: hoursIncludedInRetainer
-        ? period.remainingMinutes
-        : period.availableMinutes,
-      expired_minutes: hoursIncludedInRetainer
-        ? period.expiredMinutes
-        : input.retainer.retainerRollover === true
-          ? 0
-          : period.availableMinutes,
-      overage_minutes: hoursIncludedInRetainer ? period.overageMinutes : 0,
-      overage_rate_cents: period.overageRateCents,
-      overage_cents: hoursIncludedInRetainer ? period.overageCents : 0,
-      overage_waived: hoursIncludedInRetainer ? period.overageWaived : false,
-      waived_overage_cents: hoursIncludedInRetainer ? period.waivedOverageCents : 0,
+    if (hoursIncludedInRetainer) {
+      const billOverage = input.billOverage ?? input.retainer.billOverage ?? true
+      const monthCount = Math.max(1, retainerMonths.length)
+      const scaledRetainerHours =
+        typeof input.retainer.retainerHours === 'number' &&
+        Number.isFinite(input.retainer.retainerHours) &&
+        input.retainer.retainerHours > 0
+          ? input.retainer.retainerHours * monthCount
+          : input.retainer.retainerHours
+      const period = computeRetainerPeriod({
+        retainerCents: retainerLine.amount_cents,
+        retainerHours: scaledRetainerHours,
+        effectiveRateCents: effectiveRateInfo.effective_rate_cents,
+        overageRateCents: input.retainer.overageRateCents,
+        retainerRollover: input.retainer.retainerRollover,
+        priorCarryoverMinutes: input.retainer.priorCarryoverMinutes,
+        billableMinutes: totalMinutes,
+        billOverage,
+      })
+      retainerLine = {
+        ...retainerLine,
+        ...(period.includedMinutes > 0 ? { included_minutes: period.includedMinutes } : {}),
+        ...(input.retainer.retainerRollover !== undefined
+          ? { rollover: input.retainer.retainerRollover === true }
+          : {}),
+        ...(period.overageRateCents > 0 || input.retainer.overageRateCents === 0
+          ? { overage_rate_cents: period.overageRateCents }
+          : {}),
+      }
+      retainerSummary = {
+        label: retainerLine.label,
+        amount_cents: retainerLine.amount_cents,
+        includes_hours: true,
+        rollover: input.retainer.retainerRollover === true,
+        included_minutes: period.includedMinutes,
+        carryover_minutes: period.carryoverMinutes,
+        available_minutes: period.availableMinutes,
+        used_minutes: period.usedMinutes,
+        remaining_minutes: period.remainingMinutes,
+        expired_minutes: period.expiredMinutes,
+        overage_minutes: period.overageMinutes,
+        overage_rate_cents: period.overageRateCents,
+        overage_cents: period.overageCents,
+        overage_waived: period.overageWaived,
+        waived_overage_cents: period.waivedOverageCents,
+      }
+    } else {
+      // Add-on retainer (labor billed separately): never accrues or consumes hour allowance / rollover.
+      retainerSummary = {
+        label: retainerLine.label,
+        amount_cents: retainerLine.amount_cents,
+        includes_hours: false,
+        rollover: false,
+        included_minutes: 0,
+        carryover_minutes: 0,
+        available_minutes: 0,
+        used_minutes: 0,
+        remaining_minutes: 0,
+        expired_minutes: 0,
+        overage_minutes: 0,
+        overage_rate_cents: 0,
+        overage_cents: 0,
+        overage_waived: false,
+        waived_overage_cents: 0,
+      }
     }
   }
 
@@ -732,14 +828,17 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
 
   const discountLines: InvoiceDiscountLine[] = []
   let discountCents = 0
+  let remainingSubtotal = subtotalCents
   for (const d of input.discounts ?? []) {
     if (!d.active) continue
     if (d.kind !== 'percent' && d.kind !== 'fixed_cents') continue
     if (typeof d.amount !== 'number' || !Number.isFinite(d.amount) || d.amount <= 0) continue
-    const applied =
+    if (remainingSubtotal <= 0) break
+    const rawApplied =
       d.kind === 'percent'
         ? Math.round((subtotalCents * Math.min(100, d.amount)) / 100)
         : Math.round(d.amount)
+    const applied = Math.min(remainingSubtotal, rawApplied)
     if (applied <= 0) continue
     discountLines.push({
       id: d.id,
@@ -749,8 +848,9 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
       discount_cents: applied,
     })
     discountCents += applied
+    remainingSubtotal -= applied
   }
-  const totalCents = Math.max(0, subtotalCents - discountCents)
+  const totalCents = remainingSubtotal
 
   const clientSnapshot = normalizeClient(input.client, input.project.name)
   const byPerson: InvoicePersonSummary[] = [...byPersonMap.values()].sort((a, b) =>
@@ -771,6 +871,10 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     rate_breakdown: rateBreakdown,
     retainer_line: retainerLine,
     retainer_summary: retainerSummary,
+    ...(retainerMonths.length > 0 ? { retainer_months: retainerMonths } : {}),
+    ...(Object.keys(recurringExpenseMonths).length > 0
+      ? { recurring_expense_months: recurringExpenseMonths }
+      : {}),
     line_items: lineItems,
     labor_lines: lineItems.map((item) => ({ ...item })),
     expense_lines: expenseLines,
@@ -793,9 +897,14 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
   const retainerJson = retainerLine ? JSON.stringify(retainerLine) : null
   const expensesJson = JSON.stringify(expenseLines)
   const metaJson = JSON.stringify({
+    hub_id: snapshot.hub_id,
+    project_name: snapshot.project_name,
+    currency: snapshot.currency,
     role_title: roleTitle,
     rate_breakdown: rateBreakdown,
     retainer_summary: retainerSummary,
+    retainer_months: retainerMonths,
+    recurring_expense_months: recurringExpenseMonths,
     discount_lines: discountLines,
     watermarks_checked: { ...watermarkCheck.checked },
   })

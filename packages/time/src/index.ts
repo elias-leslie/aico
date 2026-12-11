@@ -1,6 +1,7 @@
 export { summarizeAgentHours } from './agent-hours'
 export {
   buildInvoiceSnapshot,
+  calendarMonthsInRange,
   checkPeriodWatermarks,
   computeEffectiveHourlyRate,
   computeRetainerPeriod,

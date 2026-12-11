@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -431,7 +431,6 @@ describe('TimeActivityRecorder & time routes', () => {
         {
           id: 'nate-entry-1',
           project_id: 'seeyousunday',
-          person_id: 'nate',
           user_email: 'nate@example.com',
           user_name: 'Nate Freeman',
           started_at: '2026-12-09T15:00:00.000Z',
@@ -442,10 +441,11 @@ describe('TimeActivityRecorder & time routes', () => {
           status: 'approved',
           note: 'Hero polish',
           source: 'auto',
+          updated_at: '2026-12-09T16:00:00.000Z',
         },
-        { personId: 'nate' },
+        { personId: 'nate@example.com' },
       )
-      await stateSync.writeWatermark('nate', '2026-12-10T18:00:00.000Z')
+      await stateSync.writeWatermark('nate@example.com', '2026-12-10T18:00:00.000Z')
 
       // Attempt to issue invoice for Dec 7-13 -> REFUSED 409 peer_watermark_behind!
       const blocked = await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
@@ -481,10 +481,17 @@ describe('TimeActivityRecorder & time routes', () => {
       // Frozen invoice written to aico-collab-state repo
       const stateInvoices = stateSync.readInvoices('seeyousunday')
       expect(stateInvoices.map((i) => i.id)).toContain('KASADIS-GEM-2026-001')
-      // Append-only JSONL mirrored
-      expect(
-        stateSync.readTimeEntries({ projectId: 'seeyousunday', personId: 'kasadis' }),
-      ).toHaveLength(1)
+      // Append-only JSONL mirrored (and locked entry mirrored as invoiced!)
+      const mirroredOwner = stateSync.readTimeEntries({
+        projectId: 'seeyousunday',
+        personId: 'kasadis@example.com',
+      })
+      expect(mirroredOwner).toHaveLength(1)
+      expect(mirroredOwner[0]).toMatchObject({
+        id: ownerEntryId,
+        status: 'invoiced',
+        invoice_id: 'KASADIS-GEM-2026-001',
+      })
 
       // Invoiced entries are now locked against edits & deletes (409)
       const lockedPatch = await invoke(router, 'PATCH', `/api/time/entries/${ownerEntryId}`, {
@@ -875,7 +882,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       // Verify expense mirroring & peer ingestion via aico-collab-state (people/<id>/expenses/YYYY-MM.jsonl)
       expect(
-        stateSync.readExpenses({ projectId: 'seeyousunday', personId: 'kasadis' }),
+        stateSync.readExpenses({ projectId: 'seeyousunday', personId: 'kasadis@example.com' }),
       ).toHaveLength(1)
       await stateSync.appendExpense(
         {
@@ -1029,6 +1036,696 @@ describe('TimeActivityRecorder & time routes', () => {
         expenses_cents: 40_000,
         total_cents: 340_000,
       })
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps unowned historical agent sessions owner-only and shows collaborators only positively owned sessions (#9)', async () => {
+    const nowMs = Date.parse('2026-12-08T18:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
+    try {
+      store.upsertProjectSettings('seeyousunday', { billingEnabled: true })
+      // Only 'nate-session' has positive ownership for Nate; 'unowned-legacy' has NO owner record,
+      // and 'owner-session' belongs to Owner.
+      store.setSessionOwner('nate-session', NATE.email as string, NATE.name)
+      store.setSessionOwner('owner-session', OWNER.email as string, OWNER.name)
+
+      const tether = {
+        history: async () => ({
+          items: [
+            {
+              id: 'unowned-legacy',
+              tool: 'codex',
+              parentId: null,
+              project: 'seeyousunday',
+              cwd: '/srv/workspaces/projects/seeyousunday',
+              model: 'gpt',
+              startedAt: Date.parse('2026-12-08T01:00:00.000Z'),
+              endedAt: Date.parse('2026-12-08T02:00:00.000Z'),
+              outcome: 'done',
+              tokens: { input: 10, cacheRead: 0, cacheWrite: 0, output: 10 },
+              toolCalls: 1,
+              filesWritten: 1,
+            },
+            {
+              id: 'owner-session',
+              tool: 'claude',
+              parentId: null,
+              project: 'seeyousunday',
+              cwd: '/srv/workspaces/projects/seeyousunday',
+              model: 'opus',
+              startedAt: Date.parse('2026-12-08T03:00:00.000Z'),
+              endedAt: Date.parse('2026-12-08T04:00:00.000Z'),
+              outcome: 'done',
+              tokens: { input: 10, cacheRead: 0, cacheWrite: 0, output: 10 },
+              toolCalls: 1,
+              filesWritten: 1,
+            },
+            {
+              id: 'nate-session',
+              tool: 'codex',
+              parentId: null,
+              project: 'seeyousunday',
+              cwd: '/srv/workspaces/projects/seeyousunday',
+              model: 'gpt',
+              startedAt: Date.parse('2026-12-08T05:00:00.000Z'),
+              endedAt: Date.parse('2026-12-08T05:45:00.000Z'),
+              outcome: 'done',
+              tokens: { input: 10, cacheRead: 0, cacheWrite: 0, output: 10 },
+              toolCalls: 1,
+              filesWritten: 1,
+            },
+          ],
+          next: null,
+        }),
+      } as unknown as Pick<TetherClient, 'history'>
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'kasadis-gem',
+        tether,
+        users: () => users,
+        now: () => nowMs,
+      })
+
+      const asNate = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: NATE },
+      )
+      expect(asNate.status).toBe(200)
+      const nateAgent = asNate.body.agent_hours as Array<Record<string, unknown>>
+      expect(nateAgent).toHaveLength(1)
+      expect(nateAgent[0]).toMatchObject({
+        user_email: 'nate@example.com',
+        unattended_minutes: 45,
+        session_ids: ['nate-session'],
+      })
+
+      const asOwner = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect(asOwner.status).toBe(200)
+      const ownerAgent = asOwner.body.agent_hours as Array<Record<string, unknown>>
+      const ownerRow = ownerAgent.find((a) => a.user_email === OWNER.email)
+      expect(ownerRow?.session_ids).toEqual(['owner-session', 'unowned-legacy'])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('prevents repeat billing on a second hub after Git-mirrored invoices, preserves source timestamps, and handles delayed edits/tombstones (#12, #19, #20)', async () => {
+    const dir = makeTempDir('aico-two-hub-billing-')
+    const bareRemote = join(dir, 'collab-state.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote])
+
+    let clockA = Date.parse('2026-12-08T10:00:00.000Z')
+    let clockB = Date.parse('2026-12-08T11:00:00.000Z') // Hub B ingests 1 hour later!
+    const storeA = new WebStore(':memory:', { hostName: 'hub-a', now: () => clockA })
+    const storeB = new WebStore(':memory:', { hostName: 'hub-b', now: () => clockB })
+    try {
+      for (const s of [storeA, storeB]) {
+        s.upsertProjectSettings('seeyousunday', {
+          billingEnabled: true,
+          billingClient: 'Mara Events',
+          billingRates: { default: 100 },
+          billingRoundMin: 15,
+          billingIdleMin: 5,
+        })
+      }
+
+      const syncA = new CollabStateSync({
+        dataDir: join(dir, 'hub-a'),
+        configPath: join(dir, 'hub-a.json'),
+        hostName: 'hub-a',
+        allowLocalRepo: true,
+        now: () => clockA,
+      })
+      syncA.updateConfig({ repoUrl: bareRemote, personId: 'kasadis' })
+
+      const syncB = new CollabStateSync({
+        dataDir: join(dir, 'hub-b'),
+        configPath: join(dir, 'hub-b.json'),
+        hostName: 'hub-b',
+        allowLocalRepo: true,
+        now: () => clockB,
+      })
+      syncB.updateConfig({ repoUrl: bareRemote, personId: 'kasadis' })
+
+      const users = makeUsers()
+      const routerA = new Router()
+      registerTimeRoutes(routerA, {
+        store: storeA,
+        registry: makeRegistry(),
+        hostName: 'hub-a',
+        users: () => users,
+        collabStateSync: syncA,
+        now: () => clockA,
+      })
+      const routerB = new Router()
+      registerTimeRoutes(routerB, {
+        store: storeB,
+        registry: makeRegistry(),
+        hostName: 'hub-b',
+        users: () => users,
+        collabStateSync: syncB,
+        now: () => clockB,
+      })
+
+      // 1. Hub A creates an entry + expense at 10:00 and a second entry that will be edited at 10:30.
+      const e1Res = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: OWNER,
+        body: {
+          started_at: '2026-12-08T09:00:00.000Z',
+          raw_minutes: 60,
+          status: 'approved',
+          note: 'Billable hour',
+        },
+      })
+      const e1Id = String(e1Res.body.id)
+
+      const e2Res = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: OWNER,
+        body: {
+          started_at: '2026-12-08T10:00:00.000Z',
+          raw_minutes: 30,
+          status: 'approved',
+          note: 'Will be unapproved at 10:30',
+        },
+      })
+      const e2Id = String(e2Res.body.id)
+
+      const exp1Res = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/expenses', {
+        user: OWNER,
+        body: {
+          incurred_on: '2026-12-08',
+          description: 'Hosting',
+          amount_cents: 2_000,
+          status: 'approved',
+        },
+      })
+      const exp1Id = String(exp1Res.body.id)
+
+      // Hub B pulls & ingests at 11:00 -> must preserve 10:00 source updated_at (NOT overwrite with 11:00!).
+      await syncB.syncNow()
+      await invoke(
+        routerB,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect(storeB.getTimeEntry(e2Id)?.updated_at).toBe('2026-12-08T10:00:00.000Z')
+      expect(storeB.getProjectExpense(exp1Id)?.updated_at).toBe('2026-12-08T10:00:00.000Z')
+
+      // Hub A unapproves e2 at 10:30 (earlier than Hub B's 11:00 ingestion clock, newer than 10:00 source!).
+      clockA = Date.parse('2026-12-08T10:30:00.000Z')
+      await invoke(routerA, 'PATCH', `/api/time/entries/${e2Id}`, {
+        user: OWNER,
+        body: { status: 'draft', note: 'Reverted at 10:30' },
+      })
+      await syncB.syncNow()
+      await invoke(
+        routerB,
+        'GET',
+        '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-13',
+        { user: OWNER },
+      )
+      expect(storeB.getTimeEntry(e2Id)).toMatchObject({
+        status: 'draft',
+        note: 'Reverted at 10:30',
+        updated_at: '2026-12-08T10:30:00.000Z',
+      })
+
+      // 2. Hub A issues an invoice billing e1 ($100) and exp1 ($20), mirroring BOTH locked locks + snapshot.
+      clockA = Date.parse('2026-12-08T12:00:00.000Z')
+      const invA = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-12-07',
+          range_end: '2026-12-13',
+          people: [OWNER.email],
+          entry_ids: [e1Id],
+          expenseIds: [exp1Id],
+        },
+      })
+      expect(invA.status).toBe(200)
+
+      // Hub B syncs -> e1 and exp1 MUST be permanently locked (cannot edit, delete, or re-bill!).
+      clockB = Date.parse('2026-12-08T12:05:00.000Z')
+      await syncB.syncNow()
+
+      expect(
+        (
+          await invoke(routerB, 'PATCH', `/api/time/entries/${e1Id}`, {
+            user: OWNER,
+            body: { note: 'Tamper on Hub B' },
+          })
+        ).status,
+      ).toBe(409)
+      expect(
+        (await invoke(routerB, 'DELETE', `/api/time/entries/${e1Id}`, { user: OWNER })).status,
+      ).toBe(409)
+      expect(
+        (
+          await invoke(routerB, 'PATCH', `/api/time/expenses/${exp1Id}`, {
+            user: OWNER,
+            body: { description: 'Tamper expense on Hub B' },
+          })
+        ).status,
+      ).toBe(409)
+      expect(
+        (await invoke(routerB, 'DELETE', `/api/time/expenses/${exp1Id}`, { user: OWNER })).status,
+      ).toBe(409)
+
+      // Hub B attempting to re-bill e1 or exp1 MUST be refused with 409!
+      const rebillEntry = await invoke(
+        routerB,
+        'POST',
+        '/api/time/projects/seeyousunday/invoices',
+        {
+          user: OWNER,
+          body: {
+            range_start: '2026-12-07',
+            range_end: '2026-12-13',
+            people: [OWNER.email],
+            entry_ids: [e1Id],
+          },
+        },
+      )
+      expect(rebillEntry.status).toBe(409)
+      expect(rebillEntry.body.error).toBe('entries_already_invoiced')
+
+      const rebillExp = await invoke(routerB, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-12-07',
+          range_end: '2026-12-13',
+          includeTimeEntries: false,
+          expenseIds: [exp1Id],
+        },
+      })
+      expect(rebillExp.status).toBe(409)
+      expect(rebillExp.body.error).toBe('expenses_already_invoiced')
+
+      // Auto-selection on Hub B without explicit IDs also excludes e1 cleanly (no_billable_entries).
+      const autoRebill = await invoke(routerB, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-12-07',
+          range_end: '2026-12-13',
+          people: [OWNER.email],
+        },
+      })
+      expect(autoRebill.status).toBe(422)
+      expect(autoRebill.body.error).toBe('no_billable_entries')
+
+      // 2b. Even if ONLY the mirrored invoice snapshot exists on Hub B (no locked JSONL rows yet),
+      //     reconcileProjectInvoiceLocks locks local rows matching snapshot IDs against edit/delete/rebill (#12)!
+      const snapOnlyEntry = storeB.createTimeEntry({
+        id: 'snap-only-entry',
+        projectId: 'seeyousunday',
+        userEmail: OWNER.email as string,
+        userName: OWNER.name,
+        startedAt: '2026-12-09T10:00:00.000Z',
+        endedAt: '2026-12-09T11:00:00.000Z',
+        rawMinutes: 60,
+        billableMinutes: 60,
+        status: 'approved',
+        source: 'manual',
+        note: 'Snapshot-locked entry',
+      })
+      const snapOnlyExp = storeB.createProjectExpense({
+        id: 'snap-only-exp',
+        projectId: 'seeyousunday',
+        userEmail: OWNER.email as string,
+        userName: OWNER.name,
+        incurredOn: '2026-12-09',
+        description: 'Snapshot-locked expense',
+        amountCents: 3_000,
+        status: 'approved',
+      })
+      await syncA.writeInvoice('seeyousunday', 'HUB-A-2026-999', {
+        id: 'HUB-A-2026-999',
+        number: 'HUB-A-2026-999',
+        project_id: 'seeyousunday',
+        project_name: 'See You Sunday',
+        issued_at: '2026-12-10T00:00:00.000Z',
+        range_start: '2026-12-07T00:00:00.000Z',
+        range_end: '2026-12-13T23:59:59.999Z',
+        line_items: [{ entry_id: snapOnlyEntry.id, amount_cents: 10_000, minutes: 60 }],
+        expense_lines: [
+          { id: snapOnlyExp.id, kind: 'expense', expense_id: snapOnlyExp.id, amount_cents: 3_000 },
+        ],
+      })
+      await syncB.syncNow()
+
+      expect(
+        (
+          await invoke(routerB, 'PATCH', `/api/time/entries/${snapOnlyEntry.id}`, {
+            user: OWNER,
+            body: { note: 'Tamper snapshot locked' },
+          })
+        ).status,
+      ).toBe(409)
+      expect(
+        (
+          await invoke(routerB, 'DELETE', `/api/time/expenses/${snapOnlyExp.id}`, {
+            user: OWNER,
+          })
+        ).status,
+      ).toBe(409)
+      const rebillSnap = await invoke(routerB, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-12-07',
+          range_end: '2026-12-13',
+          people: [OWNER.email],
+          entry_ids: [snapOnlyEntry.id],
+          expenseIds: [snapOnlyExp.id],
+        },
+      })
+      expect(rebillSnap.status).toBe(409)
+
+      // 3. Moving an expense date earlier and deleting it on Hub A never resurrects on Hub B (#19).
+      clockA = Date.parse('2026-01-20T10:00:00.000Z')
+      const movedExpRes = await invoke(
+        routerA,
+        'POST',
+        '/api/time/projects/seeyousunday/expenses',
+        {
+          user: OWNER,
+          body: {
+            incurred_on: '2026-01-20',
+            description: 'Moved then deleted',
+            amount_cents: 1_200,
+          },
+        },
+      )
+      const movedId = String(movedExpRes.body.id)
+      clockA = Date.parse('2026-01-20T10:05:00.000Z')
+      await invoke(routerA, 'PATCH', `/api/time/expenses/${movedId}`, {
+        user: OWNER,
+        body: { incurred_on: '2026-01-10' },
+      })
+      clockA = Date.parse('2026-01-20T10:10:00.000Z')
+      await invoke(routerA, 'DELETE', `/api/time/expenses/${movedId}`, { user: OWNER })
+
+      await syncB.syncNow()
+      const listB = await invoke(routerB, 'GET', '/api/time/projects/seeyousunday/expenses', {
+        user: OWNER,
+      })
+      expect(
+        (listB.body.expenses as Array<Record<string, unknown>>).map((e) => e.id),
+      ).not.toContain(movedId)
+    } finally {
+      storeA.close()
+      storeB.close()
+    }
+  })
+
+  it('prevents repeat monthly retainer & recurring claims, bills multi-month ranges cleanly, skips add-on rollover, and supports clearing roleTitle (#14, #16, #26, #29)', async () => {
+    const nowMs = Date.parse('2026-12-15T12:00:00.000Z')
+    const storeA = new WebStore(':memory:', { hostName: 'origin-hub', now: () => nowMs })
+    const storeB = new WebStore(':memory:', { hostName: 'replica-hub', now: () => nowMs })
+    try {
+      storeA.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Mara Events',
+        billingRole: 'Director of Engineering',
+        billingRates: { default: 100 },
+        billingRetainerCents: 100_000,
+        billingRetainerLabel: 'Monthly retainer',
+        billingRetainerIncludesHours: false, // Add-on retainer first!
+        billingRetainerRollover: true,
+        billingRecurringExpenses: [
+          { id: 'codex', description: 'Codex Pro', amountCents: 20_000, active: true },
+        ],
+      })
+
+      let projectDisplayName = 'Original Project Name'
+      const reg = {
+        list: () => [{ id: 'seeyousunday', name: projectDisplayName, root_path: null }],
+        get: (id: string) =>
+          id === 'seeyousunday'
+            ? { id: 'seeyousunday', name: projectDisplayName, root_path: null }
+            : null,
+      } as unknown as Pick<Registry, 'list' | 'get'>
+
+      const users = makeUsers()
+      const routerA = new Router()
+      registerTimeRoutes(routerA, {
+        store: storeA,
+        registry: reg,
+        hostName: 'origin-hub',
+        users: () => users,
+        now: () => nowMs,
+      })
+
+      // 1. Add-on retainer for 2026-10 with explicit roleTitle: null (cleared!) + codex subscription.
+      const octRes = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-10-01',
+          range_end: '2026-10-07',
+          includeTimeEntries: false,
+          includeRetainer: true,
+          retainerIncludesHours: false,
+          retainerRollover: true,
+          recurringExpenseIds: ['codex'],
+          roleTitle: null,
+        },
+      })
+      expect(octRes.status).toBe(200)
+      const octInv = octRes.body.invoice as Record<string, unknown>
+      expect(octInv.role_title).toBeUndefined()
+      expect(octInv.retainer_summary).toMatchObject({
+        includes_hours: false,
+        included_minutes: 0,
+        remaining_minutes: 0,
+        rollover: false,
+      })
+
+      // 2. Trying to bill the retainer OR codex AGAIN in week 2 of 2026-10 MUST return 409!
+      const dupRetainer = await invoke(
+        routerA,
+        'POST',
+        '/api/time/projects/seeyousunday/invoices',
+        {
+          user: OWNER,
+          body: {
+            range_start: '2026-10-08',
+            range_end: '2026-10-14',
+            includeTimeEntries: false,
+            includeRetainer: true,
+          },
+        },
+      )
+      expect(dupRetainer.status).toBe(409)
+      expect(dupRetainer.body.error).toBe('retainer_already_invoiced')
+
+      const dupRecurring = await invoke(
+        routerA,
+        'POST',
+        '/api/time/projects/seeyousunday/invoices',
+        {
+          user: OWNER,
+          body: {
+            range_start: '2026-10-08',
+            range_end: '2026-10-14',
+            includeTimeEntries: false,
+            recurringExpenseIds: ['codex'],
+          },
+        },
+      )
+      expect(dupRecurring.status).toBe(409)
+      expect(dupRecurring.body.error).toBe('recurring_expense_already_invoiced')
+
+      // 3. Multi-month range 2026-11-01..2026-12-31 bills TWO months cleanly and inherits NO rollover from Oct add-on (#14, #16)!
+      const multiRes = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-11-01',
+          range_end: '2026-12-31',
+          includeTimeEntries: false,
+          includeRetainer: true,
+          retainerIncludesHours: true,
+          retainerRollover: true,
+          recurringExpenseIds: ['codex'],
+          // roleTitle omitted -> inherits project default 'Director of Engineering'
+        },
+      })
+      expect(multiRes.status).toBe(200)
+      const multiInv = multiRes.body.invoice as Record<string, unknown>
+      expect(multiInv.role_title).toBe('Director of Engineering')
+      expect(multiInv.retainer_cents).toBe(200_000)
+      expect(multiInv.expenses_cents).toBe(40_000)
+      expect(multiInv.retainer_summary).toMatchObject({
+        includes_hours: true,
+        carryover_minutes: 0, // Zero unearned rollover from Oct add-on!
+      })
+
+      // 4. Replicate invoice to replica-hub and rename project -> reopened snapshot preserves origin-hub & Original Project Name (#26)!
+      applyPage(storeB.syncHandle(), changesSince(storeA.syncHandle(), 0, 200).rows)
+      projectDisplayName = 'Renamed Client Project'
+      const routerB = new Router()
+      registerTimeRoutes(routerB, {
+        store: storeB,
+        registry: reg,
+        hostName: 'replica-hub',
+        users: () => users,
+        now: () => nowMs,
+      })
+      const reopened = await invoke(routerB, 'GET', `/api/time/invoices/${String(multiInv.id)}`, {
+        user: OWNER,
+      })
+      expect(reopened.status).toBe(200)
+      expect(reopened.body.invoice).toMatchObject({
+        hub_id: 'origin-hub',
+        project_name: 'Original Project Name',
+      })
+    } finally {
+      storeA.close()
+      storeB.close()
+    }
+  })
+
+  it('prevents overlapping boundary duplicate blocks, materializes full invoice range commits without opening Time tab, and rejects future watermarks (#21, #23, #24)', async () => {
+    const dir = makeTempDir('aico-materialize-boundary-')
+    const projectRepo = join(dir, 'project-repo')
+    const bareState = join(dir, 'collab-state.git')
+    execFileSync('git', ['init', '-b', 'main', projectRepo])
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareState])
+
+    // Create two git commits in two different weeks of Nov 2026.
+    execFileSync('git', ['-C', projectRepo, 'config', 'user.name', 'Kasadis'])
+    execFileSync('git', ['-C', projectRepo, 'config', 'user.email', 'kasadis@example.com'])
+    writeFileSync(join(projectRepo, 'a.txt'), 'week 1\n')
+    execFileSync('git', ['-C', projectRepo, 'add', 'a.txt'])
+    execFileSync('git', ['-C', projectRepo, 'commit', '-m', 'week 1 work'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: '2026-11-03T10:00:00Z',
+        GIT_COMMITTER_DATE: '2026-11-03T10:00:00Z',
+      },
+    })
+    writeFileSync(join(projectRepo, 'b.txt'), 'week 4\n')
+    execFileSync('git', ['-C', projectRepo, 'add', 'b.txt'])
+    execFileSync('git', ['-C', projectRepo, 'commit', '-m', 'week 4 work'], {
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: '2026-11-25T15:00:00Z',
+        GIT_COMMITTER_DATE: '2026-11-25T15:00:00Z',
+      },
+    })
+
+    const nowMs = Date.parse('2026-12-09T12:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Mara Events',
+        billingRates: { default: 100 },
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+      })
+
+      const stateSync = new CollabStateSync({
+        dataDir: join(dir, 'hub-a'),
+        configPath: join(dir, 'hub-a.json'),
+        hostName: 'kasadis-gem',
+        allowLocalRepo: true,
+        now: () => nowMs,
+      })
+      stateSync.updateConfig({ repoUrl: bareState, personId: 'kasadis' })
+
+      const reg = {
+        list: () => [{ id: 'seeyousunday', name: 'See You Sunday', root_path: projectRepo }],
+        get: (id: string) =>
+          id === 'seeyousunday'
+            ? { id: 'seeyousunday', name: 'See You Sunday', root_path: projectRepo }
+            : null,
+      } as unknown as Pick<Registry, 'list' | 'get'>
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store,
+        registry: reg,
+        hostName: 'kasadis-gem',
+        users: () => users,
+        collabStateSync: stateSync,
+        now: () => nowMs,
+      })
+
+      // 1. Without EVER opening the Time tab, invoice preview & issuance MUST scan git commits
+      //    and materialize automatic blocks for the FULL Nov 1..30 range and mirror them to collab-state (#23)!
+      const preview = await invoke(
+        router,
+        'POST',
+        '/api/time/projects/seeyousunday/invoices/preview',
+        {
+          user: OWNER,
+          body: {
+            range_start: '2026-11-01',
+            range_end: '2026-11-30',
+            people: [OWNER.email],
+            include_drafts: true,
+          },
+        },
+      )
+      expect(preview.status).toBe(200)
+      expect(preview.body.ok).toBe(true)
+      const previewInv = preview.body.invoice as Record<string, unknown>
+      expect(previewInv.line_items as unknown[]).toHaveLength(2)
+      expect(previewInv.total_minutes).toBe(30) // two 15m rounded commit blocks
+      expect(
+        stateSync.readTimeEntries({ projectId: 'seeyousunday', month: '2026-11' }),
+      ).toHaveLength(2)
+
+      // 2. Continuous 20-minute session crossing UTC midnight (Dec 7 23:45 .. Dec 8 00:05) queried
+      //    across Dec 8 then Dec 7 MUST produce ONE canonical 30m block (never two overlapping totaling 45m!) (#21).
+      const startMs = Date.parse('2026-12-07T23:45:00.000Z')
+      for (const offsetMin of [0, 3, 6, 9, 12, 15, 18, 20]) {
+        store.recordTimeActivity({
+          projectId: 'seeyousunday',
+          userEmail: OWNER.email as string,
+          kind: 'ws_input',
+          at: startMs + offsetMin * 60_000,
+        })
+      }
+      await invoke(router, 'GET', '/api/time/projects/seeyousunday?from=2026-12-08&to=2026-12-08', {
+        user: OWNER,
+      })
+      await invoke(router, 'GET', '/api/time/projects/seeyousunday?from=2026-12-07&to=2026-12-07', {
+        user: OWNER,
+      })
+      const decEntries = store.listTimeEntries({
+        projectId: 'seeyousunday',
+        from: '2026-12-07T00:00:00.000Z',
+        to: '2026-12-08T23:59:59.999Z',
+      })
+      expect(decEntries).toHaveLength(1)
+      expect(decEntries[0]).toMatchObject({
+        started_at: '2026-12-07T23:45:00.000Z',
+        ended_at: '2026-12-08T00:05:00.000Z',
+        raw_minutes: 20,
+        billable_minutes: 30,
+      })
+
+      // 3. Watermark endpoint rejects future timestamps (> now + 5m) with 422 (#24).
+      const futureWm = await invoke(router, 'POST', '/api/time/watermark', {
+        user: NATE,
+        body: { synced_at: new Date(nowMs + 10 * 60_000).toISOString() },
+      })
+      expect(futureWm.status).toBe(422)
     } finally {
       store.close()
     }

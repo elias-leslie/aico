@@ -23,6 +23,153 @@ import {
 import { InvoiceView } from './InvoiceView'
 import styles from './ProjectTimeTab.module.css'
 
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
+const MONTH_ONLY_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/
+
+function calendarMonthsBetween(startRaw: string, endRaw: string): string[] {
+  const parseBound = (raw: string, bound: 'start' | 'end'): number => {
+    const trimmed = raw.trim()
+    if (!trimmed) return Number.NaN
+    const iso = DATE_ONLY_RE.test(trimmed)
+      ? `${trimmed}${bound === 'start' ? 'T00:00:00.000Z' : 'T23:59:59.999Z'}`
+      : trimmed
+    return Date.parse(iso)
+  }
+  const startMs = parseBound(startRaw, 'start')
+  const endMs = parseBound(endRaw, 'end')
+  if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs < startMs) return []
+  const dStart = new Date(startMs)
+  const dEnd = new Date(endMs)
+  let year = dStart.getUTCFullYear()
+  let month = dStart.getUTCMonth()
+  const endYear = dEnd.getUTCFullYear()
+  const endMonth = dEnd.getUTCMonth()
+  const months: string[] = []
+  while (year < endYear || (year === endYear && month <= endMonth)) {
+    months.push(`${year}-${String(month + 1).padStart(2, '0')}`)
+    month += 1
+    if (month >= 12) {
+      month = 0
+      year += 1
+    }
+  }
+  return months
+}
+
+function billedClaimsFromInvoices(invoices: readonly InvoiceSnapshot[]): {
+  retainerMonths: Set<string>
+  recurringMonths: Map<string, Set<string>>
+} {
+  const retainerMonths = new Set<string>()
+  const recurringMonths = new Map<string, Set<string>>()
+
+  const addRecurring = (tplId: string, month: string) => {
+    const cleanId = tplId.trim()
+    const cleanMonth = month.trim()
+    if (!cleanId || !MONTH_ONLY_RE.test(cleanMonth)) return
+    let set = recurringMonths.get(cleanId)
+    if (!set) {
+      set = new Set<string>()
+      recurringMonths.set(cleanId, set)
+    }
+    set.add(cleanMonth)
+  }
+
+  for (const inv of invoices) {
+    const extended = inv as InvoiceSnapshot & {
+      retainer_months?: readonly string[]
+      recurring_expense_months?: Readonly<Record<string, readonly string[]>>
+    }
+    const fallbackMonths = calendarMonthsBetween(inv.range_start, inv.range_end)
+
+    const lineMonths = (
+      inv.retainer_line as
+        | (NonNullable<InvoiceSnapshot['retainer_line']> & {
+            billing_months?: readonly string[]
+          })
+        | null
+        | undefined
+    )?.billing_months
+
+    if (
+      Array.isArray(extended.retainer_months) &&
+      extended.retainer_months.length > 0
+    ) {
+      for (const m of extended.retainer_months) {
+        if (MONTH_ONLY_RE.test(m.trim())) retainerMonths.add(m.trim())
+      }
+    } else if (Array.isArray(lineMonths) && lineMonths.length > 0) {
+      for (const m of lineMonths) {
+        if (MONTH_ONLY_RE.test(m.trim())) retainerMonths.add(m.trim())
+      }
+    } else if (inv.retainer_line || (inv.retainer_cents ?? 0) > 0) {
+      for (const m of fallbackMonths) retainerMonths.add(m)
+    }
+
+    if (extended.recurring_expense_months) {
+      for (const [tplId, months] of Object.entries(
+        extended.recurring_expense_months,
+      )) {
+        for (const m of months) addRecurring(tplId, m)
+      }
+    }
+    for (const rawLine of inv.expense_lines ?? []) {
+      const tplId = rawLine.recurring_template_id
+      if (rawLine.kind !== 'recurring' || !tplId) continue
+      const line = rawLine as typeof rawLine & { billing_month?: string | null }
+      const explicitMonth =
+        line.billing_month && MONTH_ONLY_RE.test(line.billing_month)
+          ? line.billing_month
+          : line.date && MONTH_ONLY_RE.test(line.date)
+            ? line.date
+            : null
+      if (explicitMonth) {
+        addRecurring(tplId, explicitMonth)
+      } else if (!recurringMonths.has(tplId)) {
+        for (const m of fallbackMonths) {
+          addRecurring(tplId, m)
+        }
+      }
+    }
+  }
+
+  return { retainerMonths, recurringMonths }
+}
+
+function formatCentsPlaceholder(cents: number): string {
+  const d = cents / 100
+  return Number.isInteger(d) ? String(d) : d.toFixed(2)
+}
+
+function previewFailureMessage(
+  preview: InvoicePreviewResult | null,
+): string | null {
+  if (!preview || preview.ok) return null
+  if (
+    preview.error === 'peer_watermark_behind' ||
+    preview.error === 'no_billable_entries'
+  ) {
+    return null
+  }
+  const withDetail = preview as { error: string; detail?: string }
+  if (typeof withDetail.detail === 'string' && withDetail.detail.trim()) {
+    return withDetail.detail
+  }
+  if (preview.error === 'expenses_already_invoiced') {
+    return 'One or more selected expenses are already invoiced.'
+  }
+  if (preview.error === 'entries_already_invoiced') {
+    return 'One or more selected time entries are already invoiced.'
+  }
+  if (withDetail.error === 'retainer_already_invoiced') {
+    return 'The monthly retainer for this period has already been invoiced.'
+  }
+  if (withDetail.error === 'recurring_expense_already_invoiced') {
+    return 'One or more selected recurring expenses have already been invoiced for this period.'
+  }
+  return 'Couldn’t preview invoice.'
+}
+
 /**
  * Slide-over sheet for creating & previewing a new frozen-snapshot invoice
  * (retainer, overage/waiver, discounts, recurring subscriptions, one-off expenses,
@@ -44,6 +191,7 @@ export function InvoiceSheet({
   initialStart,
   initialEnd,
   people,
+  existingInvoices = [],
   existingInvoice = null,
   onClose,
 }: {
@@ -62,9 +210,19 @@ export function InvoiceSheet({
   initialStart: string
   initialEnd: string
   people: readonly TimePerson[]
+  existingInvoices?: readonly InvoiceSnapshot[]
   existingInvoice?: InvoiceSnapshot | null
   onClose: () => void
 }) {
+  const billedClaims = useMemo(
+    () => billedClaimsFromInvoices(existingInvoices),
+    [existingInvoices],
+  )
+  const initialRangeMonths = useMemo(
+    () => calendarMonthsBetween(initialStart, initialEnd),
+    [initialStart, initialEnd],
+  )
+
   const [rangeStart, setRangeStart] = useState(initialStart)
   const [rangeEnd, setRangeEnd] = useState(initialEnd)
   const [selectedPeople, setSelectedPeople] = useState<string[]>(() =>
@@ -76,26 +234,32 @@ export function InvoiceSheet({
   const [roleTitle, setRoleTitle] = useState(defaultRoleTitle ?? '')
 
   const hasRetainer = retainerCents > 0
-  const [includeRetainer, setIncludeRetainer] = useState(hasRetainer)
+  const [includeRetainer, setIncludeRetainer] = useState(() => {
+    if (!hasRetainer) return false
+    if (initialRangeMonths.length === 0) return true
+    return initialRangeMonths.some((m) => !billedClaims.retainerMonths.has(m))
+  })
   const [retainerIncludesHours, setRetainerIncludesHours] = useState(
     defaultRetainerIncludesHours,
   )
   const [billOverage, setBillOverage] = useState(true)
-  const [overageRateDollars, setOverageRateDollars] = useState(() => {
-    const cents =
-      defaultOverageRateCents !== null && defaultOverageRateCents !== undefined
-        ? defaultOverageRateCents
-        : effectiveRateCents
-    if (cents <= 0) return ''
-    const d = cents / 100
-    return Number.isInteger(d) ? String(d) : d.toFixed(2)
-  })
+  // Leave overage rate override unset ('') until the user explicitly edits it so
+  // toggling rate discounts dynamically updates the fallback effective overage rate.
+  const [overageRateDollars, setOverageRateDollars] = useState('')
 
   const [selectedDiscountIds, setSelectedDiscountIds] = useState<string[]>(() =>
     discounts.filter((d) => d.active).map((d) => d.id),
   )
   const [selectedRecurringIds, setSelectedRecurringIds] = useState<string[]>(
-    () => recurringExpenses.filter((r) => r.active).map((r) => r.id),
+    () =>
+      recurringExpenses
+        .filter((r) => {
+          if (!r.active) return false
+          if (initialRangeMonths.length === 0) return true
+          const claimed = billedClaims.recurringMonths.get(r.id)
+          return initialRangeMonths.some((m) => !claimed?.has(m))
+        })
+        .map((r) => r.id),
   )
   const [deselectedExpenseIds, setDeselectedExpenseIds] = useState<Set<string>>(
     () => new Set(),
@@ -183,13 +347,18 @@ export function InvoiceSheet({
       ...(selectedExpenseIds.length > 0
         ? { expenseIds: selectedExpenseIds }
         : {}),
-      ...(roleTitle.trim() ? { roleTitle: roleTitle.trim() } : {}),
+      ...(roleTitle.trim()
+        ? { roleTitle: roleTitle.trim() }
+        : defaultRoleTitle
+          ? { roleTitle: null }
+          : {}),
       client: { name: clientName.trim() || projectName },
     }
   }, [
     billOverage,
     clientName,
     defaultRetainerRollover,
+    defaultRoleTitle,
     discounts.length,
     hasRetainer,
     includeDrafts,
@@ -293,6 +462,14 @@ export function InvoiceSheet({
       ? preview.peers
       : null)
 
+  const currentRangeMonths = useMemo(
+    () => calendarMonthsBetween(rangeStart, rangeEnd),
+    [rangeStart, rangeEnd],
+  )
+  const retainerAlreadyBilledForRange =
+    currentRangeMonths.length > 0 &&
+    currentRangeMonths.every((m) => billedClaims.retainerMonths.has(m))
+
   const previewRetainerSummary = preview?.ok
     ? (preview.invoice.retainer_summary ?? null)
     : null
@@ -301,8 +478,22 @@ export function InvoiceSheet({
     previewRetainerSummary?.overage_rate_cents ?? effectiveRateCents
   const previewRawOverageCents =
     previewOverageMinutes > 0
-      ? Math.round((previewOverageMinutes / 60) * previewOverageRateCents)
+      ? Math.round((previewOverageMinutes * previewOverageRateCents) / 60)
       : 0
+  const overagePlaceholder = (() => {
+    if (
+      defaultOverageRateCents !== null &&
+      defaultOverageRateCents !== undefined
+    ) {
+      return `${formatCentsPlaceholder(defaultOverageRateCents)} (default)`
+    }
+    const fallbackCents =
+      preview?.ok && preview.invoice.rate_breakdown
+        ? preview.invoice.rate_breakdown.effective_rate_cents
+        : effectiveRateCents
+    return `${formatCentsPlaceholder(fallbackCents)} (effective)`
+  })()
+  const previewFailureText = previewFailureMessage(preview)
 
   const canIssue =
     !issued &&
@@ -406,6 +597,12 @@ export function InvoiceSheet({
                       />
                       {retainerLabel || 'Monthly retainer'} (
                       {formatMoney(retainerCents)})
+                      {retainerAlreadyBilledForRange && (
+                        <span className={styles.totalsMuted}>
+                          {' '}
+                          · already invoiced for {currentRangeMonths.join(', ')}
+                        </span>
+                      )}
                     </label>
                     {includeRetainer && (
                       <>
@@ -448,6 +645,7 @@ export function InvoiceSheet({
                                 className={styles.input}
                                 style={{ maxWidth: 110 }}
                                 aria-label="Invoice overage rate"
+                                placeholder={overagePlaceholder}
                                 value={overageRateDollars}
                                 onChange={(e) =>
                                   setOverageRateDollars(e.target.value)
@@ -516,16 +714,31 @@ export function InvoiceSheet({
                       Recurring monthly expenses
                     </span>
                     <div className={styles.invoiceCheckList}>
-                      {recurringExpenses.map((item) => (
-                        <label key={item.id} className={styles.checkLabel}>
-                          <input
-                            type="checkbox"
-                            checked={selectedRecurringIds.includes(item.id)}
-                            onChange={() => toggleRecurring(item.id)}
-                          />
-                          {item.description} ({formatMoney(item.amountCents)})
-                        </label>
-                      ))}
+                      {recurringExpenses.map((item) => {
+                        const claimed = billedClaims.recurringMonths.get(
+                          item.id,
+                        )
+                        const alreadyBilled =
+                          currentRangeMonths.length > 0 &&
+                          currentRangeMonths.every((m) => claimed?.has(m))
+                        return (
+                          <label key={item.id} className={styles.checkLabel}>
+                            <input
+                              type="checkbox"
+                              checked={selectedRecurringIds.includes(item.id)}
+                              onChange={() => toggleRecurring(item.id)}
+                            />
+                            {item.description} ({formatMoney(item.amountCents)})
+                            {alreadyBilled && (
+                              <span className={styles.totalsMuted}>
+                                {' '}
+                                · already invoiced for{' '}
+                                {currentRangeMonths.join(', ')}
+                              </span>
+                            )}
+                          </label>
+                        )
+                      })}
                     </div>
                   </div>
                 )}
@@ -677,17 +890,9 @@ export function InvoiceSheet({
                   </div>
                 )}
 
-              {preview &&
-                !preview.ok &&
-                preview.error === 'expenses_already_invoiced' && (
-                  <p className={styles.errorText} role="alert">
-                    One or more selected expenses are already invoiced.
-                  </p>
-                )}
-
-              {preview && !preview.ok && preview.error === 'invalid_range' && (
+              {previewFailureText && (
                 <p className={styles.errorText} role="alert">
-                  {preview.detail}
+                  {previewFailureText}
                 </p>
               )}
 

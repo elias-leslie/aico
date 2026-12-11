@@ -625,8 +625,8 @@ export function ProjectTimeTab({
       rawDefaultRate !== null ? Math.round(rawDefaultRate * 100) : 0,
       discounts,
     )
-  const displayRate =
-    effectiveRateCents > 0 ? effectiveRateCents / 100 : rawDefaultRate
+  const hasConfiguredRate = baseRateCents > 0 || rawDefaultRate !== null
+  const displayRate = hasConfiguredRate ? effectiveRateCents / 100 : null
   const roundMin =
     timeQuery.data?.billing.round_min ??
     billing?.roundMin ??
@@ -814,7 +814,7 @@ export function ProjectTimeTab({
               {formatMoney(activeRecurringCents)}/mo subscriptions
             </span>
           )}
-          {baseRateCents > 0 && effectiveRateCents > 0 && (
+          {baseRateCents > 0 && (
             <>
               <span>·</span>
               <span>
@@ -1418,6 +1418,7 @@ export function ProjectTimeTab({
           initialStart={week.fromDate}
           initialEnd={week.toDate}
           people={people}
+          existingInvoices={invoices}
           existingInvoice={
             invoiceSheetMode.kind === 'view' ? invoiceSheetMode.invoice : null
           }

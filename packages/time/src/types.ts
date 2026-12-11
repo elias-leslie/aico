@@ -268,6 +268,7 @@ export interface InvoiceRetainerLine {
   readonly included_minutes?: number
   readonly rollover?: boolean
   readonly overage_rate_cents?: number
+  readonly billing_months?: readonly string[]
 }
 
 export interface InvoiceRateBreakdown {
@@ -308,6 +309,7 @@ export interface InvoiceExpenseLine {
   readonly id: string
   readonly kind: 'recurring' | 'expense'
   readonly date: string | null
+  readonly billing_month?: string | null
   readonly description: string
   readonly category: string | null
   readonly note: string
@@ -341,6 +343,8 @@ export interface InvoiceSnapshot {
   readonly rate_breakdown: InvoiceRateBreakdown | null
   readonly retainer_line: InvoiceRetainerLine | null
   readonly retainer_summary: InvoiceRetainerSummary | null
+  readonly retainer_months?: readonly string[]
+  readonly recurring_expense_months?: Readonly<Record<string, readonly string[]>>
   readonly line_items: readonly InvoiceLineItem[]
   readonly labor_lines: readonly InvoiceLineItem[]
   readonly expense_lines: readonly InvoiceExpenseLine[]
@@ -368,6 +372,8 @@ export interface InvoiceRetainerInput {
   overageRateCents?: number | null
   priorCarryoverMinutes?: number
   billOverage?: boolean
+  /** Distinct UTC calendar months (`YYYY-MM`) claimed for this retainer on this invoice. */
+  billingMonths?: readonly string[]
 }
 
 export interface InvoiceRecurringExpenseInput {
@@ -402,6 +408,8 @@ export interface BuildInvoiceInput {
   billOverage?: boolean
   /** Optional selected recurring monthly expense templates included for this period. */
   recurringExpenses?: readonly RecurringExpenseTemplate[]
+  /** Optional explicit calendar months (`YYYY-MM`) claimed per recurring template ID. */
+  recurringBillingMonths?: Readonly<Record<string, readonly string[]>>
   /** Optional selected recurring or one-off `ProjectExpense` items included on this invoice. */
   expenses?: readonly InvoiceExpenseInput[]
   /** Latest known sync watermarks for contributing collaborators / peers. */
@@ -443,6 +451,19 @@ export type BuildInvoiceResult =
       readonly ok: false
       readonly error: 'expenses_already_invoiced'
       readonly expense_ids: readonly string[]
+    }
+  | {
+      readonly ok: false
+      readonly error: 'retainer_already_invoiced'
+      readonly months: readonly string[]
+      readonly detail: string
+    }
+  | {
+      readonly ok: false
+      readonly error: 'recurring_expense_already_invoiced'
+      readonly template_ids: readonly string[]
+      readonly months: readonly string[]
+      readonly detail: string
     }
   | {
       readonly ok: false

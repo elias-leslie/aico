@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -310,5 +318,278 @@ describe('Option 2 Private aico-collab-state Syncer', () => {
     expect(recovered.state).toBe('synced')
     expect(recovered.pendingPush).toBe(false)
     expect(recovered.lastPushAt).toBeTruthy()
+  })
+
+  it('restricts HTTPS repo validation to https://github.com and scopes PAT extraHeader strictly to that origin (#11)', async () => {
+    // Reject arbitrary HTTPS hosts, lookalike hostnames, custom ports, and queries/fragments
+    expect(() => validateStateRepoUrl('https://evil.example/org/repo.git')).toThrow(/github\.com/i)
+    expect(() => validateStateRepoUrl('https://github.com.evil.com/org/repo.git')).toThrow(
+      /github\.com/i,
+    )
+    expect(() => validateStateRepoUrl('https://github.com:8443/org/repo.git')).toThrow(
+      /github\.com/i,
+    )
+    expect(() => validateStateRepoUrl('https://github.com/org/repo.git?foo=1')).toThrow(/query/i)
+    expect(() => validateStateRepoUrl('https://github.com/only-owner')).toThrow(/owner and repo/i)
+    expect(() => validateStateRepoUrl('https://github.com/org/a/b')).toThrow(/owner and repo/i)
+    expect(validateStateRepoUrl('https://github.com/elias-leslie/aico-collab-state.git')).toBe(
+      'https://github.com/elias-leslie/aico-collab-state.git',
+    )
+
+    // Verify Git auth header key is strictly scoped to http.https://github.com/.extraHeader (NEVER unscoped http.extraheader).
+    const logFile = join(root, 'git-env.log')
+    const fakeGit = join(root, 'fake-git.sh')
+    writeFileSync(
+      fakeGit,
+      `#!/usr/bin/env bash
+if [[ "$*" == *"fetch"* ]]; then
+  printf 'COUNT=%s|KEY0=%s|VAL0=%s\\n' "\${GIT_CONFIG_COUNT:-}" "\${GIT_CONFIG_KEY_0:-}" "\${GIT_CONFIG_VALUE_0:-}" >> "${logFile}"
+  exit 1
+fi
+exec git "$@"
+`,
+      { mode: 0o755 },
+    )
+    chmodSync(fakeGit, 0o755)
+
+    const syncer = new CollabStateSync({
+      dataDir: join(root, 'hub-auth-scope'),
+      configPath: join(root, 'hub-auth-scope.json'),
+      hostName: 'collab-kasadis-gem',
+      gitBin: fakeGit,
+      secrets: memorySecrets({ 'aico-collab-state-pat': 'ghp_testtoken12345' }),
+    })
+    syncer.updateConfig({ repoUrl: 'https://github.com/elias-leslie/aico-collab-state.git' })
+    await syncer.syncNow()
+
+    const captured = readFileSync(logFile, 'utf8')
+    expect(captured).toContain(
+      'COUNT=1|KEY0=http.https://github.com/.extraHeader|VAL0=AUTHORIZATION: basic ',
+    )
+    expect(captured).not.toContain('KEY0=http.extraheader')
+  })
+
+  it('isolates checkouts per (repoUrl, branch) and never pushes previous repo history when switching repos (#10)', async () => {
+    const repoA = join(root, 'repo-a.git')
+    const repoB = join(root, 'repo-b.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', repoA], { stdio: 'pipe' })
+    execFileSync('git', ['init', '--bare', '-b', 'main', repoB], { stdio: 'pipe' })
+
+    const hub = new CollabStateSync({
+      dataDir: join(root, 'hub-switch'),
+      configPath: join(root, 'hub-switch.json'),
+      hostName: 'collab-kasadis-gem',
+      allowLocalRepo: true,
+      secrets: memorySecrets(),
+    })
+
+    // Write sensitive billing entry to Repo A (even with an unpushed local commit pending!).
+    hub.updateConfig({ repoUrl: repoA, branch: 'main', personId: 'kasadis' })
+    const dirA = hub.getRepoDir()
+    await hub.appendTimeEntry(
+      {
+        id: 'secret-a-1',
+        project_id: 'client-a',
+        started_at: '2026-12-01T10:00:00.000Z',
+        minutes: 60,
+        note: 'Confidential Client A billing',
+      },
+      { push: false },
+    )
+    expect(hub.status().pendingPush).toBe(true)
+
+    // Switch to brand-new empty Repo B -> must use isolated checkout and NEVER push Repo A history!
+    hub.updateConfig({ repoUrl: repoB, branch: 'main', personId: 'kasadis' })
+    const dirB = hub.getRepoDir()
+    expect(dirB).not.toBe(dirA)
+    expect(hub.status().pendingPush).toBe(false)
+
+    const statusB = await hub.syncNow()
+    expect(statusB.state).toBe('synced')
+    expect(hub.readTimeEntries()).toEqual([])
+
+    // Verify bare Repo B has ZERO refs / ZERO commits leaked from Repo A!
+    const refsB = execFileSync('git', ['--git-dir', repoB, 'for-each-ref'], {
+      encoding: 'utf8',
+    }).trim()
+    expect(refsB).toBe('')
+
+    // Switching branches on Repo A also uses an isolated checkout directory.
+    hub.updateConfig({ repoUrl: repoA, branch: 'staging' })
+    expect(hub.getRepoDir()).not.toBe(dirA)
+    expect(hub.getRepoDir()).not.toBe(dirB)
+
+    // Switching repos while a syncNow() is actively in-flight serializes cleanly and never leaks A into C.
+    const repoC = join(root, 'repo-c.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', repoC], { stdio: 'pipe' })
+    const slowGit = join(root, 'slow-git.sh')
+    writeFileSync(
+      slowGit,
+      `#!/usr/bin/env bash
+if [[ "$*" == *"fetch"* ]]; then
+  sleep 0.15
+fi
+exec git "$@"
+`,
+      { mode: 0o755 },
+    )
+    chmodSync(slowGit, 0o755)
+    const hubRace = new CollabStateSync({
+      dataDir: join(root, 'hub-race'),
+      configPath: join(root, 'hub-race.json'),
+      hostName: 'collab-kasadis-gem',
+      gitBin: slowGit,
+      allowLocalRepo: true,
+      secrets: memorySecrets(),
+    })
+    hubRace.updateConfig({ repoUrl: repoA, branch: 'main', personId: 'kasadis' })
+    await hubRace.appendTimeEntry(
+      {
+        id: 'race-a-1',
+        project_id: 'client-a',
+        started_at: '2026-12-01T10:00:00.000Z',
+        minutes: 30,
+      },
+      { push: false },
+    )
+    const inFlightSync = hubRace.syncNow()
+    // Switch config to empty repoC while repoA sync is mid-fetch!
+    hubRace.updateConfig({ repoUrl: repoC, branch: 'main', personId: 'kasadis' })
+    const nextSync = hubRace.syncNow()
+    await Promise.all([inFlightSync, nextSync])
+
+    const refsC = execFileSync('git', ['--git-dir', repoC, 'for-each-ref'], {
+      encoding: 'utf8',
+    }).trim()
+    expect(refsC).toBe('')
+  })
+
+  it('resolves expense revisions by monotonic updated_at (tombstones winning ties) before date sorting (#19)', async () => {
+    const hub = new CollabStateSync({
+      dataDir: join(root, 'hub-exp-order'),
+      configPath: join(root, 'hub-exp-order.json'),
+      hostName: 'collab-kasadis-gem',
+      allowLocalRepo: true,
+      secrets: memorySecrets(),
+    })
+    hub.updateConfig({ repoUrl: bareRepo, personId: 'kasadis' })
+
+    // Create on Jan 20, move earlier to Jan 10, then delete at Jan 10 (and even same-timestamp tie!).
+    await hub.appendExpense(
+      {
+        id: 'exp-move-del',
+        project_id: 'seeyousunday',
+        user_email: 'kasadis@example.com',
+        incurred_on: '2026-01-20',
+        description: 'Moved expense',
+        amount_cents: 2_500,
+        status: 'draft',
+        updated_at: '2026-01-20T10:00:00.000Z',
+      },
+      { push: false },
+    )
+    await hub.appendExpense(
+      {
+        id: 'exp-move-del',
+        project_id: 'seeyousunday',
+        user_email: 'kasadis@example.com',
+        incurred_on: '2026-01-10',
+        description: 'Moved expense',
+        amount_cents: 2_500,
+        status: 'draft',
+        updated_at: '2026-01-20T10:05:00.000Z',
+      },
+      { push: false },
+    )
+    await hub.appendExpense(
+      {
+        id: 'exp-move-del',
+        project_id: 'seeyousunday',
+        user_email: 'kasadis@example.com',
+        incurred_on: '2026-01-10',
+        description: 'Moved expense',
+        amount_cents: 2_500,
+        status: 'draft',
+        deleted: true,
+        updated_at: '2026-01-20T10:05:00.000Z', // Tie with live edit -> tombstone wins!
+      },
+      { push: false },
+    )
+
+    // Cross-month move (Feb 05 -> Jan 15 -> deleted) also stays deleted.
+    await hub.appendExpense(
+      {
+        id: 'exp-cross-month',
+        project_id: 'seeyousunday',
+        user_email: 'kasadis@example.com',
+        incurred_on: '2026-02-05',
+        description: 'Cross-month expense',
+        amount_cents: 4_000,
+        status: 'draft',
+        updated_at: '2026-02-05T10:00:00.000Z',
+      },
+      { push: false },
+    )
+    await hub.appendExpense(
+      {
+        id: 'exp-cross-month',
+        project_id: 'seeyousunday',
+        user_email: 'kasadis@example.com',
+        incurred_on: '2026-01-15',
+        description: 'Cross-month expense',
+        amount_cents: 4_000,
+        status: 'draft',
+        deleted: true,
+        updated_at: '2026-02-05T10:10:00.000Z',
+      },
+      { push: false },
+    )
+
+    const resolved = hub.readExpenses({ projectId: 'seeyousunday' })
+    expect(resolved).toHaveLength(2)
+    expect(resolved.every((e) => e.deleted === true)).toBe(true)
+  })
+
+  it('never advances billing watermarks on review/mockup writes or unpublished offline billing commits (#24)', async () => {
+    const hub = new CollabStateSync({
+      dataDir: join(root, 'hub-wm'),
+      configPath: join(root, 'hub-wm.json'),
+      hostName: 'collab-kasadis-gem',
+      allowLocalRepo: true,
+      secrets: memorySecrets(),
+    })
+    hub.updateConfig({ repoUrl: bareRepo, personId: 'kasadis' })
+
+    // 1. Review and mockup writes MUST NOT create or advance billing watermarks.
+    await hub.writeReview({
+      projectId: 'seeyousunday',
+      sha: '1122334455667788',
+      status: 'reviewed',
+      note: 'Looks good',
+    })
+    await hub.writeMockupAsset('seeyousunday', 'hero.html', '<p>Hi</p>')
+    expect(hub.readWatermarks()).toEqual({})
+
+    // 2. Unpublished local billing entry (push: false or remote offline) MUST NOT advance watermark.
+    const parked = `${bareRepo}.offline`
+    renameSync(bareRepo, parked)
+    await hub.appendTimeEntry({
+      id: 'offline-t-1',
+      project_id: 'seeyousunday',
+      user_email: 'kasadis@example.com',
+      started_at: '2026-12-10T10:00:00.000Z',
+      minutes: 30,
+      note: 'Offline entry',
+    })
+    expect(hub.status().state).toBe('stale')
+    expect(hub.readWatermarks()).toEqual({})
+
+    // 3. Once remote is back and syncNow publishes the billing commit, watermark advances!
+    renameSync(parked, bareRepo)
+    const synced = await hub.syncNow()
+    expect(synced.state).toBe('synced')
+    const wms = Object.values(hub.readWatermarks())
+    expect(wms).toHaveLength(1)
+    expect(wms[0]?.email).toBe('kasadis@example.com')
   })
 })

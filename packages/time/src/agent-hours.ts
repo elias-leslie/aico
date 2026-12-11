@@ -112,8 +112,10 @@ export function summarizeAgentHours(
 
   for (const transcript of transcripts) {
     if (!transcript || transcript.test === true) continue
-    const projectId = transcript.project_id.trim().toLowerCase()
-    const userEmail = transcript.user_email.trim().toLowerCase()
+    const projectId =
+      typeof transcript.project_id === 'string' ? transcript.project_id.trim().toLowerCase() : ''
+    const userEmail =
+      typeof transcript.user_email === 'string' ? transcript.user_email.trim().toLowerCase() : ''
     const start = parseTimestampMs(transcript.started_at)
     const end = parseTimestampMs(transcript.ended_at)
     if (!projectId || !userEmail || start === null || end === null || end <= start) continue

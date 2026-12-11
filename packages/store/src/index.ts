@@ -128,9 +128,16 @@ export function writeMeta(db: Database, key: string, value: string): void {
 export function transactor(db: Database): <T>(work: () => T) => T {
   let depth = 0
   return (work) => {
-    if (depth > 0) return work()
-    depth += 1
+    if (depth > 0) {
+      depth += 1
+      try {
+        return work()
+      } finally {
+        depth -= 1
+      }
+    }
     db.exec('BEGIN IMMEDIATE')
+    depth = 1
     try {
       const result = work()
       db.exec('COMMIT')

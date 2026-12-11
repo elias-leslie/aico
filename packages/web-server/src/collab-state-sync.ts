@@ -20,6 +20,7 @@
 //   trigger phone alerts.
 
 import { execFile, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   existsSync,
   mkdirSync,
@@ -116,12 +117,18 @@ export interface SyncedTimeEntry {
   id: string
   project_id: string
   person_id?: string
+  user_email?: string
+  user_name?: string
   /** YYYY-MM-DD or ISO timestamp (used to bucket into YYYY-MM.jsonl). */
   started_at: string
   ended_at?: string | null
   minutes: number
+  status?: string
+  invoice_id?: string | null
   note?: string
   source?: string
+  updated_at?: string
+  deleted?: boolean | number
   unattended_agent_minutes?: number
   included_agent_minutes?: number
   [key: string]: unknown
@@ -151,6 +158,7 @@ export interface SyncedProjectExpense {
 export interface SyncedWatermark {
   schema_version: 1
   person_id: string
+  email?: string | null
   host: string
   synced_at: string
 }
@@ -202,6 +210,9 @@ function defaultConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   return join(base, 'aico', 'collab-state-sync.json')
 }
 
+const APPROVED_GITHUB_ORIGIN = 'https://github.com/'
+const GITHUB_REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
+
 export function normalizePersonId(raw: string): string {
   const cleaned = raw
     .trim()
@@ -211,6 +222,44 @@ export function normalizePersonId(raw: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 63)
   return cleaned && PERSON_ID_RE.test(cleaned) ? cleaned : 'hub'
+}
+
+/**
+ * Derive a deterministic, collision-free `person_id` / watermark key from a full
+ * normalized email address so users sharing an email local-part never collide.
+ */
+export function personIdForEmail(email: string): string {
+  const normalized = email.trim().toLowerCase()
+  if (!normalized) return 'hub'
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 16)
+  const slug = normalized
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 44)
+  const candidate = slug ? `${slug}-${hash}` : `user-${hash}`
+  return PERSON_ID_RE.test(candidate) ? candidate : `user-${hash}`
+}
+
+function checkoutDirSlug(repoUrl: string | null, branch: string): string {
+  const normalizedUrl = repoUrl?.trim() || 'local'
+  const normalizedBranch = branch.trim() || DEFAULT_STATE_BRANCH
+  const digest = createHash('sha256')
+    .update(`${normalizedUrl}\0${normalizedBranch}`)
+    .digest('hex')
+    .slice(0, 24)
+  return `repo-${digest}`
+}
+
+function isApprovedGithubHttps(url: string | null): boolean {
+  if (!url || !/^https:\/\//i.test(url)) return false
+  try {
+    const parsed = new URL(url)
+    return (
+      parsed.protocol === 'https:' && parsed.hostname.toLowerCase() === 'github.com' && !parsed.port
+    )
+  } catch {
+    return false
+  }
 }
 
 export function validateStateRepoUrl(
@@ -228,7 +277,7 @@ export function validateStateRepoUrl(
     try {
       parsed = new URL(trimmed)
     } catch {
-      throw new Error('State repository URL must be a valid https:// URL')
+      throw new Error('State repository URL must be a valid https://github.com/ URL')
     }
     if (parsed.protocol !== 'https:') {
       throw new Error('State repository URL must use https://')
@@ -238,17 +287,30 @@ export function validateStateRepoUrl(
         'Do not embed credentials in the state repository URL; store the PAT in Aico Logins instead',
       )
     }
-    if (!parsed.hostname || parsed.pathname === '/' || parsed.pathname.length < 2) {
-      throw new Error('State repository URL must include owner and repository path')
+    if (parsed.hostname.toLowerCase() !== 'github.com' || parsed.port) {
+      throw new Error('State repository URL must use the approved https://github.com origin')
     }
-    return trimmed.replace(/\/+$/, '')
+    if (parsed.search || parsed.hash) {
+      throw new Error('State repository URL cannot contain query parameters or fragments')
+    }
+    const cleanPath = parsed.pathname.replace(/^\/+|\/+$/g, '')
+    const segments = cleanPath.split('/').filter(Boolean)
+    if (
+      segments.length !== 2 ||
+      segments.some((seg) => seg === '.' || seg === '..' || !GITHUB_REPO_SEGMENT_RE.test(seg))
+    ) {
+      throw new Error(
+        'State repository URL must include owner and repository path (https://github.com/<owner>/<repo>)',
+      )
+    }
+    return `https://github.com/${segments[0]}/${segments[1]}`
   }
   if (options.allowLocalRepo) {
     if (trimmed.startsWith('file://')) return trimmed
     if (trimmed.startsWith('/')) return resolve(trimmed)
   }
   throw new Error(
-    'State repository URL must be an https:// GitHub repository URL without embedded credentials',
+    'State repository URL must be an https://github.com/<owner>/<repo> repository URL without embedded credentials',
   )
 }
 
@@ -313,6 +375,54 @@ function sanitizeGitError(error: unknown): string {
 
 function isRemoteHttps(url: string | null): boolean {
   return Boolean(url && /^https:\/\//i.test(url))
+}
+
+interface RevisionComparable {
+  status?: string
+  invoice_id?: string | null
+  updated_at?: string
+  deleted?: boolean | number
+}
+
+function isInvoicedRevision(item: RevisionComparable): boolean {
+  return (
+    item.status === 'invoiced' ||
+    (typeof item.invoice_id === 'string' && item.invoice_id.trim().length > 0)
+  )
+}
+
+function isDeletedRevision(item: RevisionComparable): boolean {
+  return item.deleted === true || item.deleted === 1
+}
+
+function revisionTimestampMs(item: RevisionComparable): number {
+  if (typeof item.updated_at !== 'string') return Number.NEGATIVE_INFINITY
+  const parsed = Date.parse(item.updated_at)
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed
+}
+
+/**
+ * Determine whether `candidate` supersedes `current` for the same logical record ID.
+ * - Immutable `invoiced` locks always beat non-invoiced revisions (and tombstones).
+ * - Newer monotonic `updated_at` timestamps win.
+ * - On equal timestamps, tombstones (`deleted`) win ties; otherwise later append order wins.
+ */
+function shouldReplaceRevision<T extends RevisionComparable>(current: T, candidate: T): boolean {
+  const curInv = isInvoicedRevision(current)
+  const candInv = isInvoicedRevision(candidate)
+  if (curInv && !candInv) return false
+  if (candInv && !curInv) return true
+
+  const curMs = revisionTimestampMs(current)
+  const candMs = revisionTimestampMs(candidate)
+  if (candMs > curMs) return true
+  if (candMs < curMs) return false
+
+  const curDel = isDeletedRevision(current)
+  const candDel = isDeletedRevision(candidate)
+  if (candDel && !curDel) return true
+  if (curDel && !candDel) return false
+  return true
 }
 
 function defaultConfig(hostName: string): CollabStateSyncConfig {
@@ -412,9 +522,15 @@ function runAgeWithStdin(ageBin: string, args: string[], stdinText: string): Pro
   })
 }
 
+interface RepoTargetSnapshot {
+  readonly version: number
+  readonly config: CollabStateSyncConfig
+  readonly repoDir: string
+}
+
 export class CollabStateSync {
   private readonly configPath: string
-  private readonly repoDir: string
+  private readonly repoBaseDir: string
   private readonly hostName: string
   private readonly store?: WebStore
   private readonly secrets: CollabStateSecretProvider
@@ -425,20 +541,27 @@ export class CollabStateSync {
   private readonly now: () => number
 
   private config: CollabStateSyncConfig
+  private configVersion = 0
+  private activeRepoDir: string
   private state: CollabStateSyncState = 'unconfigured'
   private lastSyncAt: string | null = null
   private lastPullAt: string | null = null
   private lastPushAt: string | null = null
   private pendingPush = false
   private detail = 'Not configured · local only'
-  private inFlight: Promise<CollabStateSyncStatus> | null = null
+  private inFlight: { version: number; promise: Promise<CollabStateSyncStatus> } | null = null
+  private opQueue: Promise<unknown> = Promise.resolve()
+  private readonly pendingBillingWatermarks = new Map<
+    string,
+    Map<string, { personId: string; email: string | null }>
+  >()
   private timer: ReturnType<typeof setInterval> | null = null
 
   constructor(options: CollabStateSyncOptions) {
     this.env = options.env ?? process.env
     this.hostName = options.hostName
     this.configPath = options.configPath ?? defaultConfigPath(this.env)
-    this.repoDir = options.repoDir ?? join(options.dataDir, 'collab-state-repo')
+    this.repoBaseDir = options.repoDir ?? join(options.dataDir, 'collab-state-repos')
     this.store = options.store
     this.secrets = options.secrets ?? defaultSecretsProvider(this.env)
     this.gitBin = options.gitBin ?? 'git'
@@ -448,14 +571,40 @@ export class CollabStateSync {
     this.config = loadCollabStateSyncConfig(this.configPath, this.hostName, {
       allowLocalRepo: this.allowLocalRepo,
     })
+    this.activeRepoDir = this.resolveRepoDir(this.config.repoUrl, this.config.branch)
     if (this.config.repoUrl) {
       this.state = 'off'
       this.detail = 'Configured · waiting for next sync'
     }
   }
 
+  private resolveRepoDir(repoUrl: string | null, branch: string): string {
+    return join(this.repoBaseDir, checkoutDirSlug(repoUrl, branch))
+  }
+
+  private snapshotTarget(): RepoTargetSnapshot {
+    const config: CollabStateSyncConfig = {
+      ...this.config,
+      ageRecipients: [...this.config.ageRecipients],
+    }
+    return {
+      version: this.configVersion,
+      config,
+      repoDir: this.activeRepoDir,
+    }
+  }
+
+  private enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.opQueue.then(work, work)
+    this.opQueue = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    return run
+  }
+
   getRepoDir(): string {
-    return this.repoDir
+    return this.activeRepoDir
   }
 
   updateConfig(patch: CollabStateSyncConfigPatch): CollabStateSyncStatus {
@@ -521,18 +670,29 @@ export class CollabStateSync {
       next.ageRecipients = cleaned
     }
 
-    const repoChanged = next.repoUrl !== this.config.repoUrl
+    const targetChanged = next.repoUrl !== this.config.repoUrl || next.branch !== this.config.branch
+    this.configVersion += 1
     this.config = next
     writeJsonAtomic(this.configPath, this.config, 0o600)
 
     if (!this.config.repoUrl) {
+      this.activeRepoDir = this.resolveRepoDir(null, this.config.branch)
       this.state = 'unconfigured'
       this.pendingPush = false
+      this.lastSyncAt = null
+      this.lastPullAt = null
+      this.lastPushAt = null
       this.detail = 'Not configured · local only'
-    } else if (repoChanged) {
+    } else if (targetChanged) {
+      // Isolate each (repoUrl, branch) in its own checkout directory so switching
+      // repositories or branches can NEVER push the previous repository's history.
+      this.activeRepoDir = this.resolveRepoDir(this.config.repoUrl, this.config.branch)
       this.state = 'off'
+      this.pendingPush = false
+      this.lastSyncAt = null
+      this.lastPullAt = null
+      this.lastPushAt = null
       this.detail = 'Configured · waiting for next sync'
-      this.syncRemoteOriginUrl()
     }
 
     if (this.timer) {
@@ -590,17 +750,20 @@ export class CollabStateSync {
     this.timer = null
   }
 
-  private gitEnv(withAuth: boolean): NodeJS.ProcessEnv {
+  private gitEnv(
+    withAuth: boolean,
+    config: Pick<CollabStateSyncConfig, 'repoUrl' | 'patLoginName'> = this.config,
+  ): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = {
       ...this.env,
       GIT_TERMINAL_PROMPT: '0',
     }
-    if (withAuth && isRemoteHttps(this.config.repoUrl)) {
-      const pat = this.secrets.readSecret(this.config.patLoginName)
+    if (withAuth && isApprovedGithubHttps(config.repoUrl)) {
+      const pat = this.secrets.readSecret(config.patLoginName)
       if (pat) {
         const basic = Buffer.from(`x-access-token:${pat}`, 'utf8').toString('base64')
         env.GIT_CONFIG_COUNT = '1'
-        env.GIT_CONFIG_KEY_0 = 'http.extraheader'
+        env.GIT_CONFIG_KEY_0 = `http.${APPROVED_GITHUB_ORIGIN}.extraHeader`
         env.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basic}`
       }
     }
@@ -609,76 +772,110 @@ export class CollabStateSync {
 
   private async git(
     args: string[],
-    options: { cwd?: string; withAuth?: boolean; timeoutMs?: number } = {},
+    options: {
+      cwd?: string
+      withAuth?: boolean
+      timeoutMs?: number
+      config?: Pick<CollabStateSyncConfig, 'repoUrl' | 'patLoginName'>
+    } = {},
   ): Promise<string> {
-    const cwd = options.cwd ?? this.repoDir
+    const cwd = options.cwd ?? this.activeRepoDir
     const { stdout } = await execFileAsync(this.gitBin, ['-C', cwd, ...args], {
-      env: this.gitEnv(options.withAuth === true),
+      env: this.gitEnv(options.withAuth === true, options.config),
       timeout: options.timeoutMs ?? 20_000,
       maxBuffer: 8 << 20,
     })
     return stdout
   }
 
-  private syncRemoteOriginUrl(): void {
-    if (!this.config.repoUrl || !existsSync(join(this.repoDir, '.git'))) return
-    void this.git(['remote', 'set-url', 'origin', this.config.repoUrl]).catch(() => {
-      void this.git(['remote', 'add', 'origin', this.config.repoUrl as string]).catch(() => {})
-    })
-  }
-
-  private async ensureLocalRepo(): Promise<void> {
-    mkdirSync(this.repoDir, { recursive: true })
-    if (!existsSync(join(this.repoDir, '.git'))) {
-      await this.git(['init', '-b', this.config.branch], { cwd: this.repoDir })
+  private async ensureLocalRepo(target: RepoTargetSnapshot): Promise<void> {
+    const { repoDir, config } = target
+    mkdirSync(repoDir, { recursive: true })
+    if (!existsSync(join(repoDir, '.git'))) {
+      await this.git(['init', '-b', config.branch], { cwd: repoDir, config })
     }
-    await this.git(['config', 'user.name', `Aico (${this.config.personId})`])
-    await this.git(['config', 'user.email', `${this.config.personId}@aico.local`])
-    if (this.config.repoUrl) {
+    await this.git(['config', 'user.name', `Aico (${config.personId})`], { cwd: repoDir, config })
+    await this.git(['config', 'user.email', `${config.personId}@aico.local`], {
+      cwd: repoDir,
+      config,
+    })
+    if (config.repoUrl) {
       let existingOrigin = ''
       try {
-        existingOrigin = (await this.git(['remote', 'get-url', 'origin'])).trim()
+        existingOrigin = (
+          await this.git(['remote', 'get-url', 'origin'], { cwd: repoDir, config })
+        ).trim()
       } catch {
         existingOrigin = ''
       }
       if (!existingOrigin) {
-        await this.git(['remote', 'add', 'origin', this.config.repoUrl])
-      } else if (existingOrigin !== this.config.repoUrl) {
-        await this.git(['remote', 'set-url', 'origin', this.config.repoUrl])
+        await this.git(['remote', 'add', 'origin', config.repoUrl], { cwd: repoDir, config })
+      } else if (existingOrigin !== config.repoUrl) {
+        throw new Error(
+          `Isolated checkout origin mismatch (${existingOrigin} !== ${config.repoUrl}); refusing cross-repository push`,
+        )
       }
     }
   }
 
-  private async hasHeadCommit(): Promise<boolean> {
+  private async hasHeadCommit(target: RepoTargetSnapshot): Promise<boolean> {
     try {
-      await this.git(['rev-parse', '--verify', 'HEAD'])
+      await this.git(['rev-parse', '--verify', 'HEAD'], {
+        cwd: target.repoDir,
+        config: target.config,
+      })
       return true
     } catch {
       return false
     }
   }
 
-  private async hasPendingPush(): Promise<boolean> {
-    if (!(await this.hasHeadCommit())) return false
+  private async hasPendingPush(target: RepoTargetSnapshot): Promise<boolean> {
+    if (!(await this.hasHeadCommit(target))) return false
     try {
       const ahead = (
-        await this.git(['rev-list', '--count', `origin/${this.config.branch}..HEAD`])
+        await this.git(['rev-list', '--count', `origin/${target.config.branch}..HEAD`], {
+          cwd: target.repoDir,
+          config: target.config,
+        })
       ).trim()
       return Number(ahead) > 0
     } catch {
-      // Remote tracking branch doesn't exist yet, so our local commits are pending push.
+      // Remote tracking branch doesn't exist yet, so our local commits for this isolated repo are pending push.
       return true
     }
   }
 
-  private async stageAndCommit(relPaths: string[], message: string): Promise<boolean> {
-    await this.ensureLocalRepo()
-    await this.git(['add', '--', ...relPaths])
-    const status = (await this.git(['status', '--porcelain=v1'])).trim()
+  private async stageAndCommit(
+    target: RepoTargetSnapshot,
+    relPaths: string[],
+    message: string,
+  ): Promise<boolean> {
+    await this.ensureLocalRepo(target)
+    await this.git(['add', '--', ...relPaths], { cwd: target.repoDir, config: target.config })
+    const status = (
+      await this.git(['status', '--porcelain=v1'], { cwd: target.repoDir, config: target.config })
+    ).trim()
     if (!status) return false
-    await this.git(['commit', '-m', message])
-    this.pendingPush = true
+    await this.git(['commit', '-m', message], { cwd: target.repoDir, config: target.config })
+    if (this.configVersion === target.version) {
+      this.pendingPush = true
+    }
     return true
+  }
+
+  private queuePendingBillingWatermark(
+    repoDir: string,
+    personId: string,
+    email?: string | null,
+  ): void {
+    let bucket = this.pendingBillingWatermarks.get(repoDir)
+    if (!bucket) {
+      bucket = new Map()
+      this.pendingBillingWatermarks.set(repoDir, bucket)
+    }
+    const normalizedEmail = email?.trim().toLowerCase() || null
+    bucket.set(personId, { personId, email: normalizedEmail })
   }
 
   /**
@@ -687,36 +884,61 @@ export class CollabStateSync {
    * never raises phone/tray alerts.
    */
   async syncNow(): Promise<CollabStateSyncStatus> {
-    if (this.inFlight) return this.inFlight
-    this.inFlight = this.runSyncCycle().finally(() => {
-      this.inFlight = null
+    const currentVersion = this.configVersion
+    if (this.inFlight && this.inFlight.version === currentVersion) {
+      return this.inFlight.promise
+    }
+    const promise = this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      return this.runSyncCycle(target)
+    }).finally(() => {
+      if (this.inFlight?.promise === promise) {
+        this.inFlight = null
+      }
     })
-    return this.inFlight
+    this.inFlight = { version: currentVersion, promise }
+    return promise
   }
 
-  private async runSyncCycle(): Promise<CollabStateSyncStatus> {
-    if (!this.config.repoUrl) {
-      this.state = 'unconfigured'
-      this.pendingPush = false
-      this.detail = 'Not configured · local only'
+  private async runSyncCycle(target: RepoTargetSnapshot): Promise<CollabStateSyncStatus> {
+    const { config, repoDir, version } = target
+    const isCurrent = () => this.configVersion === version
+
+    if (!config.repoUrl) {
+      if (isCurrent()) {
+        this.state = 'unconfigured'
+        this.pendingPush = false
+        this.detail = 'Not configured · local only'
+      }
       return this.status()
     }
 
-    if (isRemoteHttps(this.config.repoUrl) && !this.secrets.hasSecret(this.config.patLoginName)) {
-      this.state = this.pendingPush ? 'stale' : 'off'
-      this.detail = `Waiting for ${this.config.patLoginName} in Logins · local state kept`
+    if (isRemoteHttps(config.repoUrl) && !isApprovedGithubHttps(config.repoUrl)) {
+      if (isCurrent()) {
+        this.state = 'off'
+        this.detail = 'Blocked · state repository must use https://github.com'
+      }
+      return this.status()
+    }
+
+    if (isRemoteHttps(config.repoUrl) && !this.secrets.hasSecret(config.patLoginName)) {
+      if (isCurrent()) {
+        this.state = this.pendingPush ? 'stale' : 'off'
+        this.detail = `Waiting for ${config.patLoginName} in Logins · local state kept`
+      }
       return this.status()
     }
 
     try {
-      await this.ensureLocalRepo()
-      const branch = this.config.branch
+      await this.ensureLocalRepo(target)
+      if (!isCurrent()) return this.status()
+      const branch = config.branch
 
       // 1. Fetch remote state branch (tolerates a brand-new empty remote repo).
       let remoteHasBranch = false
       try {
-        await this.git(['fetch', 'origin', branch], { withAuth: true })
-        await this.git(['rev-parse', '--verify', `origin/${branch}`])
+        await this.git(['fetch', 'origin', branch], { cwd: repoDir, config, withAuth: true })
+        await this.git(['rev-parse', '--verify', `origin/${branch}`], { cwd: repoDir, config })
         remoteHasBranch = true
       } catch (err) {
         const msg = sanitizeGitError(err)
@@ -727,52 +949,90 @@ export class CollabStateSync {
         }
       }
 
+      if (!isCurrent()) return this.status()
       const nowIso = new Date(this.now()).toISOString()
       this.lastPullAt = nowIso
 
       // 2. Integrate remote commits cleanly without merge commits.
-      const localHasHead = await this.hasHeadCommit()
+      const localHasHead = await this.hasHeadCommit(target)
       if (remoteHasBranch) {
         if (!localHasHead) {
-          await this.git(['checkout', '-B', branch, `origin/${branch}`])
+          await this.git(['checkout', '-B', branch, `origin/${branch}`], { cwd: repoDir, config })
         } else {
           try {
-            await this.git(['rebase', `origin/${branch}`])
+            await this.git(['rebase', `origin/${branch}`], { cwd: repoDir, config })
           } catch (rebaseErr) {
-            await this.git(['rebase', '--abort']).catch(() => {})
-            this.pendingPush = await this.hasPendingPush()
-            this.state = 'stale'
-            this.detail = `Sync paused (rebase needed): ${sanitizeGitError(rebaseErr)}`
+            await this.git(['rebase', '--abort'], { cwd: repoDir, config }).catch(() => {})
+            if (isCurrent()) {
+              this.pendingPush = await this.hasPendingPush(target)
+              this.state = 'stale'
+              this.detail = `Sync paused (rebase needed): ${sanitizeGitError(rebaseErr)}`
+            }
             return this.status()
           }
         }
       }
 
+      if (!isCurrent()) return this.status()
+
       // 3. Push any local commits to origin/<branch> (never touching any project repo).
-      const pending = await this.hasPendingPush()
+      const pending = await this.hasPendingPush(target)
       if (pending) {
+        if (!isCurrent()) return this.status()
         await this.git(['push', '-u', 'origin', `HEAD:refs/heads/${branch}`], {
+          cwd: repoDir,
+          config,
           withAuth: true,
         })
-        this.lastPushAt = new Date(this.now()).toISOString()
+        if (isCurrent()) {
+          this.lastPushAt = new Date(this.now()).toISOString()
+        }
       }
 
-      this.pendingPush = false
-      this.lastSyncAt = new Date(this.now()).toISOString()
-      this.state = 'synced'
-      this.detail = 'Synced'
+      // 4. Advance billing watermarks ONLY after the corresponding billing commits have
+      //    been published to the remote repository (never on reviews/mockups or offline commits).
+      const pendingWms = this.pendingBillingWatermarks.get(repoDir)
+      if (pendingWms && pendingWms.size > 0 && isCurrent()) {
+        const wmPaths: string[] = []
+        const wmAt = new Date(this.now()).toISOString()
+        for (const item of pendingWms.values()) {
+          wmPaths.push(this.writeWatermarkFile(repoDir, item.personId, wmAt, item.email))
+        }
+        const committed = await this.stageAndCommit(
+          target,
+          wmPaths,
+          `watermark(billing): published ${wmPaths.length} billing watermark(s)`,
+        )
+        if (committed && isCurrent()) {
+          await this.git(['push', '-u', 'origin', `HEAD:refs/heads/${branch}`], {
+            cwd: repoDir,
+            config,
+            withAuth: true,
+          })
+          this.lastPushAt = new Date(this.now()).toISOString()
+        }
+        pendingWms.clear()
+      }
 
-      if (this.store) {
-        this.ingestReviewsIntoStore(this.store)
+      if (isCurrent()) {
+        this.pendingPush = false
+        this.lastSyncAt = new Date(this.now()).toISOString()
+        this.state = 'synced'
+        this.detail = 'Synced'
+        if (this.store) {
+          this.ingestReviewsIntoStore(this.store)
+        }
       }
       return this.status()
     } catch (err) {
       // Off is just off: offline remote or transient network outage stays calm.
-      this.pendingPush = await this.hasPendingPush().catch(() => this.pendingPush)
-      this.state = this.pendingPush ? 'stale' : 'off'
-      this.detail = this.pendingPush
-        ? `Offline · local updates queued (${sanitizeGitError(err)})`
-        : `Off · showing last synced state (${sanitizeGitError(err)})`
+      if (isCurrent()) {
+        this.pendingPush = await this.hasPendingPush(target).catch(() => this.pendingPush)
+        this.state = this.pendingPush ? 'stale' : 'off'
+        this.detail = this.pendingPush
+          ? `Offline · local updates queued (${sanitizeGitError(err)})`
+          : `Off · showing last synced state (${sanitizeGitError(err)})`
+      }
       return this.status()
     }
   }
@@ -810,24 +1070,27 @@ export class CollabStateSync {
       updated_at: updatedAt,
     }
 
-    await this.ensureLocalRepo()
-    const relReview = join('reviews', projectId, sha, `${personId}.json`)
-    const relWatermark = this.writeWatermarkFile(personId, updatedAt)
-    writeJsonAtomic(join(this.repoDir, relReview), record, 0o644)
-    await this.stageAndCommit(
-      [relReview, relWatermark],
-      `review(${projectId}): ${personId} marked ${sha.slice(0, 7)} ${record.status}`,
-    )
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const relReview = join('reviews', projectId, sha, `${personId}.json`)
+      writeJsonAtomic(join(target.repoDir, relReview), record, 0o644)
+      await this.stageAndCommit(
+        target,
+        [relReview],
+        `review(${projectId}): ${personId} marked ${sha.slice(0, 7)} ${record.status}`,
+      )
 
-    if (input.push !== false && this.config.repoUrl) {
-      await this.syncNow()
-    }
-    return record
+      if (input.push !== false && target.config.repoUrl && this.configVersion === target.version) {
+        await this.runSyncCycle(target)
+      }
+      return record
+    })
   }
 
   /** Read all synced reviews from `reviews/<project>/<sha>/<person>.json`, choosing freshest per change. */
   readReviews(): Map<string, ChangeReviewRow> {
-    const reviewsRoot = join(this.repoDir, 'reviews')
+    const reviewsRoot = join(this.activeRepoDir, 'reviews')
     const out = new Map<string, ChangeReviewRow>()
     if (!existsSync(reviewsRoot)) return out
 
@@ -907,34 +1170,64 @@ export class CollabStateSync {
 
   // -- 2. Time entries & watermarks: people/<id>/time/YYYY-MM.jsonl -----------
 
-  private writeWatermarkFile(personId: string, syncedAt: string): string {
+  private writeWatermarkFile(
+    repoDir: string,
+    personId: string,
+    syncedAt: string,
+    email?: string | null,
+  ): string {
     const rel = join('watermarks', `${personId}.json`)
     const record: SyncedWatermark = {
       schema_version: 1,
       person_id: personId,
+      ...(email ? { email: email.trim().toLowerCase() } : {}),
       host: this.hostName,
       synced_at: syncedAt,
     }
-    writeJsonAtomic(join(this.repoDir, rel), record, 0o644)
+    writeJsonAtomic(join(repoDir, rel), record, 0o644)
     return rel
   }
 
   async writeWatermark(
     personId?: string,
     syncedAt?: string,
-    push = true,
+    pushOrOptions: boolean | { push?: boolean; email?: string | null } = true,
   ): Promise<SyncedWatermark> {
-    const id = personId ? normalizePersonId(personId) : this.config.personId
+    const push = typeof pushOrOptions === 'boolean' ? pushOrOptions : pushOrOptions.push !== false
+    const rawId = personId?.trim() || ''
+    const inferredEmail =
+      typeof pushOrOptions === 'object' && pushOrOptions.email
+        ? pushOrOptions.email.trim().toLowerCase()
+        : rawId.includes('@')
+          ? rawId.toLowerCase()
+          : null
+    const id = rawId
+      ? rawId.includes('@')
+        ? personIdForEmail(rawId)
+        : normalizePersonId(rawId)
+      : this.config.personId
     const at = syncedAt ?? new Date(this.now()).toISOString()
-    await this.ensureLocalRepo()
-    const rel = this.writeWatermarkFile(id, at)
-    await this.stageAndCommit([rel], `watermark(${id}): ${at}`)
-    if (push && this.config.repoUrl) await this.syncNow()
-    return { schema_version: 1, person_id: id, host: this.hostName, synced_at: at }
+
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const rel = this.writeWatermarkFile(target.repoDir, id, at, inferredEmail)
+      await this.stageAndCommit(target, [rel], `watermark(${id}): ${at}`)
+      if (push && target.config.repoUrl && this.configVersion === target.version) {
+        await this.runSyncCycle(target)
+      }
+      return {
+        schema_version: 1,
+        person_id: id,
+        ...(inferredEmail ? { email: inferredEmail } : {}),
+        host: this.hostName,
+        synced_at: at,
+      }
+    })
   }
 
   readWatermarks(): Record<string, SyncedWatermark> {
-    const dir = join(this.repoDir, 'watermarks')
+    const dir = join(this.activeRepoDir, 'watermarks')
     const out: Record<string, SyncedWatermark> = {}
     if (!existsSync(dir)) return out
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -951,6 +1244,9 @@ export class CollabStateSync {
           out[parsed.person_id] = {
             schema_version: 1,
             person_id: parsed.person_id,
+            ...(typeof parsed.email === 'string' && parsed.email.trim()
+              ? { email: parsed.email.trim().toLowerCase() }
+              : {}),
             host: typeof parsed.host === 'string' ? parsed.host : parsed.person_id,
             synced_at: parsed.synced_at,
           }
@@ -966,11 +1262,21 @@ export class CollabStateSync {
     entry: SyncedTimeEntry,
     options: { personId?: string; push?: boolean } = {},
   ): Promise<{ month: string; path: string; entry: SyncedTimeEntry }> {
+    const rawEmail =
+      typeof entry.user_email === 'string' && entry.user_email.trim()
+        ? entry.user_email.trim().toLowerCase()
+        : null
     const personId = options.personId
-      ? normalizePersonId(options.personId)
+      ? options.personId.includes('@')
+        ? personIdForEmail(options.personId)
+        : normalizePersonId(options.personId)
       : entry.person_id
-        ? normalizePersonId(entry.person_id)
-        : this.config.personId
+        ? entry.person_id.includes('@')
+          ? personIdForEmail(entry.person_id)
+          : normalizePersonId(entry.person_id)
+        : rawEmail
+          ? personIdForEmail(rawEmail)
+          : this.config.personId
     const projectId = entry.project_id.trim().toLowerCase()
     if (!PROJECT_ID_RE.test(projectId)) throw new Error(`Invalid project id "${projectId}"`)
     const month = entry.started_at.slice(0, 7)
@@ -986,46 +1292,64 @@ export class CollabStateSync {
       project_id: projectId,
       person_id: personId,
     }
-    await this.ensureLocalRepo()
-    const relTime = join('people', personId, 'time', `${month}.jsonl`)
-    const fullPath = join(this.repoDir, relTime)
-    mkdirSync(dirname(fullPath), { recursive: true })
-    const existing = existsSync(fullPath) ? readFileSync(fullPath, 'utf8') : ''
-    const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing
-    writeBufferAtomic(fullPath, `${prefix}${JSON.stringify(normalized)}\n`, 0o644)
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const relTime = join('people', personId, 'time', `${month}.jsonl`)
+      const fullPath = join(target.repoDir, relTime)
+      mkdirSync(dirname(fullPath), { recursive: true })
+      const existing = existsSync(fullPath) ? readFileSync(fullPath, 'utf8') : ''
+      const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing
+      writeBufferAtomic(fullPath, `${prefix}${JSON.stringify(normalized)}\n`, 0o644)
 
-    const nowIso = new Date(this.now()).toISOString()
-    const relWatermark = this.writeWatermarkFile(personId, nowIso)
-    await this.stageAndCommit(
-      [relTime, relWatermark],
-      `time(${personId}): append ${projectId} ${month}`,
-    )
-    if (options.push !== false && this.config.repoUrl) {
-      await this.syncNow()
-    }
-    return { month, path: relTime, entry: normalized }
+      await this.stageAndCommit(
+        target,
+        [relTime],
+        `time(${personId}): append ${projectId} ${month}`,
+      )
+      // Queue billing watermark to advance ONLY once this commit is published to the remote.
+      this.queuePendingBillingWatermark(target.repoDir, personId, rawEmail)
+      if (
+        options.push !== false &&
+        target.config.repoUrl &&
+        this.configVersion === target.version
+      ) {
+        await this.runSyncCycle(target)
+      }
+      return { month, path: relTime, entry: normalized }
+    })
   }
 
   readTimeEntries(
     filter: { personId?: string; projectId?: string; month?: string } = {},
   ): SyncedTimeEntry[] {
-    const peopleDir = join(this.repoDir, 'people')
+    const peopleDir = join(this.activeRepoDir, 'people')
     if (!existsSync(peopleDir)) return []
-    const wantPerson = filter.personId ? normalizePersonId(filter.personId) : null
+    const wantPerson = filter.personId
+      ? filter.personId.includes('@')
+        ? personIdForEmail(filter.personId)
+        : normalizePersonId(filter.personId)
+      : null
     const wantProject = filter.projectId ? filter.projectId.trim().toLowerCase() : null
     const wantMonth = filter.month?.trim() || null
-    const entries: SyncedTimeEntry[] = []
+    const latestById = new Map<string, SyncedTimeEntry>()
+    const anonymous: SyncedTimeEntry[] = []
 
-    for (const personEntry of readdirSync(peopleDir, { withFileTypes: true })) {
+    const personEntries = readdirSync(peopleDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )
+    for (const personEntry of personEntries) {
       if (!personEntry.isDirectory() || !PERSON_ID_RE.test(personEntry.name)) continue
       if (wantPerson && personEntry.name !== wantPerson) continue
       const timeDir = join(peopleDir, personEntry.name, 'time')
       if (!existsSync(timeDir)) continue
-      for (const fileEntry of readdirSync(timeDir, { withFileTypes: true })) {
+      const fileEntries = readdirSync(timeDir, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )
+      for (const fileEntry of fileEntries) {
         if (!fileEntry.isFile() || !fileEntry.name.endsWith('.jsonl')) continue
         const month = fileEntry.name.slice(0, -'.jsonl'.length)
         if (!MONTH_RE.test(month)) continue
-        if (wantMonth && month !== wantMonth) continue
         const raw = readFileSync(join(timeDir, fileEntry.name), 'utf8')
         for (const line of raw.split('\n')) {
           const trimmed = line.trim()
@@ -1036,25 +1360,49 @@ export class CollabStateSync {
               continue
             }
             if (wantProject && parsed.project_id.toLowerCase() !== wantProject) continue
-            entries.push({ ...parsed, person_id: parsed.person_id ?? personEntry.name })
+            const candidate: SyncedTimeEntry = {
+              ...parsed,
+              person_id: parsed.person_id ?? personEntry.name,
+            }
+            if (typeof candidate.id === 'string' && candidate.id.trim()) {
+              const prev = latestById.get(candidate.id)
+              if (!prev || shouldReplaceRevision(prev, candidate)) {
+                latestById.set(candidate.id, candidate)
+              }
+            } else {
+              anonymous.push(candidate)
+            }
           } catch {
             // Skip malformed JSONL line.
           }
         }
       }
     }
-    return entries.sort((a, b) => a.started_at.localeCompare(b.started_at))
+    const resolved = [...latestById.values(), ...anonymous].filter((entry) =>
+      wantMonth ? entry.started_at.slice(0, 7) === wantMonth : true,
+    )
+    return resolved.sort((a, b) => a.started_at.localeCompare(b.started_at))
   }
 
   async appendExpense(
     expense: SyncedProjectExpense,
     options: { personId?: string; push?: boolean } = {},
   ): Promise<{ month: string; path: string; expense: SyncedProjectExpense }> {
+    const rawEmail =
+      typeof expense.user_email === 'string' && expense.user_email.trim()
+        ? expense.user_email.trim().toLowerCase()
+        : null
     const personId = options.personId
-      ? normalizePersonId(options.personId)
+      ? options.personId.includes('@')
+        ? personIdForEmail(options.personId)
+        : normalizePersonId(options.personId)
       : expense.person_id
-        ? normalizePersonId(expense.person_id)
-        : this.config.personId
+        ? expense.person_id.includes('@')
+          ? personIdForEmail(expense.person_id)
+          : normalizePersonId(expense.person_id)
+        : rawEmail
+          ? personIdForEmail(rawEmail)
+          : this.config.personId
     const projectId = expense.project_id.trim().toLowerCase()
     if (!PROJECT_ID_RE.test(projectId)) throw new Error(`Invalid project id "${projectId}"`)
     const month = expense.incurred_on.slice(0, 7)
@@ -1070,46 +1418,63 @@ export class CollabStateSync {
       project_id: projectId,
       person_id: personId,
     }
-    await this.ensureLocalRepo()
-    const relExpenses = join('people', personId, 'expenses', `${month}.jsonl`)
-    const fullPath = join(this.repoDir, relExpenses)
-    mkdirSync(dirname(fullPath), { recursive: true })
-    const existing = existsSync(fullPath) ? readFileSync(fullPath, 'utf8') : ''
-    const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing
-    writeBufferAtomic(fullPath, `${prefix}${JSON.stringify(normalized)}\n`, 0o644)
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const relExpenses = join('people', personId, 'expenses', `${month}.jsonl`)
+      const fullPath = join(target.repoDir, relExpenses)
+      mkdirSync(dirname(fullPath), { recursive: true })
+      const existing = existsSync(fullPath) ? readFileSync(fullPath, 'utf8') : ''
+      const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing
+      writeBufferAtomic(fullPath, `${prefix}${JSON.stringify(normalized)}\n`, 0o644)
 
-    const nowIso = new Date(this.now()).toISOString()
-    const relWatermark = this.writeWatermarkFile(personId, nowIso)
-    await this.stageAndCommit(
-      [relExpenses, relWatermark],
-      `expense(${personId}): append ${projectId} ${month}`,
-    )
-    if (options.push !== false && this.config.repoUrl) {
-      await this.syncNow()
-    }
-    return { month, path: relExpenses, expense: normalized }
+      await this.stageAndCommit(
+        target,
+        [relExpenses],
+        `expense(${personId}): append ${projectId} ${month}`,
+      )
+      this.queuePendingBillingWatermark(target.repoDir, personId, rawEmail)
+      if (
+        options.push !== false &&
+        target.config.repoUrl &&
+        this.configVersion === target.version
+      ) {
+        await this.runSyncCycle(target)
+      }
+      return { month, path: relExpenses, expense: normalized }
+    })
   }
 
   readExpenses(
     filter: { personId?: string; projectId?: string; month?: string } = {},
   ): SyncedProjectExpense[] {
-    const peopleDir = join(this.repoDir, 'people')
+    const peopleDir = join(this.activeRepoDir, 'people')
     if (!existsSync(peopleDir)) return []
-    const wantPerson = filter.personId ? normalizePersonId(filter.personId) : null
+    const wantPerson = filter.personId
+      ? filter.personId.includes('@')
+        ? personIdForEmail(filter.personId)
+        : normalizePersonId(filter.personId)
+      : null
     const wantProject = filter.projectId ? filter.projectId.trim().toLowerCase() : null
     const wantMonth = filter.month?.trim() || null
-    const expenses: SyncedProjectExpense[] = []
+    const latestById = new Map<string, SyncedProjectExpense>()
+    const anonymous: SyncedProjectExpense[] = []
 
-    for (const personEntry of readdirSync(peopleDir, { withFileTypes: true })) {
+    const personEntries = readdirSync(peopleDir, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )
+    for (const personEntry of personEntries) {
       if (!personEntry.isDirectory() || !PERSON_ID_RE.test(personEntry.name)) continue
       if (wantPerson && personEntry.name !== wantPerson) continue
       const expDir = join(peopleDir, personEntry.name, 'expenses')
       if (!existsSync(expDir)) continue
-      for (const fileEntry of readdirSync(expDir, { withFileTypes: true })) {
+      const fileEntries = readdirSync(expDir, { withFileTypes: true }).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      )
+      for (const fileEntry of fileEntries) {
         if (!fileEntry.isFile() || !fileEntry.name.endsWith('.jsonl')) continue
         const month = fileEntry.name.slice(0, -'.jsonl'.length)
         if (!MONTH_RE.test(month)) continue
-        if (wantMonth && month !== wantMonth) continue
         const raw = readFileSync(join(expDir, fileEntry.name), 'utf8')
         for (const line of raw.split('\n')) {
           const trimmed = line.trim()
@@ -1125,14 +1490,28 @@ export class CollabStateSync {
               continue
             }
             if (wantProject && parsed.project_id.toLowerCase() !== wantProject) continue
-            expenses.push({ ...parsed, person_id: parsed.person_id ?? personEntry.name })
+            const candidate: SyncedProjectExpense = {
+              ...parsed,
+              person_id: parsed.person_id ?? personEntry.name,
+            }
+            if (typeof candidate.id === 'string' && candidate.id.trim()) {
+              const prev = latestById.get(candidate.id)
+              if (!prev || shouldReplaceRevision(prev, candidate)) {
+                latestById.set(candidate.id, candidate)
+              }
+            } else {
+              anonymous.push(candidate)
+            }
           } catch {
             // Skip malformed JSONL line.
           }
         }
       }
     }
-    return expenses.sort((a, b) => a.incurred_on.localeCompare(b.incurred_on))
+    const resolved = [...latestById.values(), ...anonymous].filter((expense) =>
+      wantMonth ? expense.incurred_on.slice(0, 7) === wantMonth : true,
+    )
+    return resolved.sort((a, b) => a.incurred_on.localeCompare(b.incurred_on))
   }
 
   // -- 3. Frozen snapshot invoices: invoices/<project>/<id>.json --------------
@@ -1148,30 +1527,37 @@ export class CollabStateSync {
     if (!PROJECT_ID_RE.test(projectId)) throw new Error(`Invalid project id "${projectId}"`)
     if (!INVOICE_ID_RE.test(invoiceId)) throw new Error(`Invalid invoice id "${invoiceId}"`)
 
-    await this.ensureLocalRepo()
-    const relPath = join('invoices', projectId, `${invoiceId}.json`)
-    const fullPath = join(this.repoDir, relPath)
-    if (existsSync(fullPath)) {
-      throw new Error(
-        `Issued invoice ${projectId}/${invoiceId} is frozen and cannot be overwritten`,
-      )
-    }
-    const frozen: SyncedInvoiceSnapshot = {
-      schema_version: 1,
-      ...snapshot,
-      id: invoiceId,
-      project_id: projectId,
-    }
-    writeJsonAtomic(fullPath, frozen, 0o644)
-    await this.stageAndCommit([relPath], `invoice(${projectId}): issue ${invoiceId}`)
-    if (options.push !== false && this.config.repoUrl) {
-      await this.syncNow()
-    }
-    return { path: relPath, snapshot: frozen }
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const relPath = join('invoices', projectId, `${invoiceId}.json`)
+      const fullPath = join(target.repoDir, relPath)
+      if (existsSync(fullPath)) {
+        throw new Error(
+          `Issued invoice ${projectId}/${invoiceId} is frozen and cannot be overwritten`,
+        )
+      }
+      const frozen: SyncedInvoiceSnapshot = {
+        schema_version: 1,
+        ...snapshot,
+        id: invoiceId,
+        project_id: projectId,
+      }
+      writeJsonAtomic(fullPath, frozen, 0o644)
+      await this.stageAndCommit(target, [relPath], `invoice(${projectId}): issue ${invoiceId}`)
+      if (
+        options.push !== false &&
+        target.config.repoUrl &&
+        this.configVersion === target.version
+      ) {
+        await this.runSyncCycle(target)
+      }
+      return { path: relPath, snapshot: frozen }
+    })
   }
 
   readInvoices(projectIdFilter?: string): SyncedInvoiceSnapshot[] {
-    const root = join(this.repoDir, 'invoices')
+    const root = join(this.activeRepoDir, 'invoices')
     if (!existsSync(root)) return []
     const wantProject = projectIdFilter ? projectIdFilter.trim().toLowerCase() : null
     const out: SyncedInvoiceSnapshot[] = []
@@ -1220,26 +1606,33 @@ export class CollabStateSync {
       )
     }
 
-    await this.ensureLocalRepo()
-    const relPath = join('mockups', projectId, filename)
-    const fullPath = join(this.repoDir, relPath)
-    writeBufferAtomic(fullPath, buf, 0o644)
-    await this.stageAndCommit([relPath], `mockup(${projectId}): update ${filename}`)
-    if (options.push !== false && this.config.repoUrl) {
-      await this.syncNow()
-    }
-    return {
-      project_id: projectId,
-      filename,
-      relative_path: relPath,
-      ext,
-      bytes: buf.byteLength,
-      updated_at: new Date(this.now()).toISOString(),
-    }
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const relPath = join('mockups', projectId, filename)
+      const fullPath = join(target.repoDir, relPath)
+      writeBufferAtomic(fullPath, buf, 0o644)
+      await this.stageAndCommit(target, [relPath], `mockup(${projectId}): update ${filename}`)
+      if (
+        options.push !== false &&
+        target.config.repoUrl &&
+        this.configVersion === target.version
+      ) {
+        await this.runSyncCycle(target)
+      }
+      return {
+        project_id: projectId,
+        filename,
+        relative_path: relPath,
+        ext,
+        bytes: buf.byteLength,
+        updated_at: new Date(this.now()).toISOString(),
+      }
+    })
   }
 
   listMockups(projectIdFilter?: string): SyncedMockupAsset[] {
-    const root = join(this.repoDir, 'mockups')
+    const root = join(this.activeRepoDir, 'mockups')
     if (!existsSync(root)) return []
     const wantProject = projectIdFilter ? projectIdFilter.trim().toLowerCase() : null
     const out: SyncedMockupAsset[] = []
@@ -1293,14 +1686,21 @@ export class CollabStateSync {
       throw new Error('age encryption did not return an armored ciphertext payload')
     }
 
-    await this.ensureLocalRepo()
-    const relPath = join('secrets', `${projectId}.env.age`)
-    writeBufferAtomic(join(this.repoDir, relPath), ciphertext, 0o644)
-    await this.stageAndCommit([relPath], `secrets(${projectId}): update encrypted .env`)
-    if (options.push !== false && this.config.repoUrl) {
-      await this.syncNow()
-    }
-    return { path: relPath, recipients: recipients.length }
+    return this.enqueue(async () => {
+      const target = this.snapshotTarget()
+      await this.ensureLocalRepo(target)
+      const relPath = join('secrets', `${projectId}.env.age`)
+      writeBufferAtomic(join(target.repoDir, relPath), ciphertext, 0o644)
+      await this.stageAndCommit(target, [relPath], `secrets(${projectId}): update encrypted .env`)
+      if (
+        options.push !== false &&
+        target.config.repoUrl &&
+        this.configVersion === target.version
+      ) {
+        await this.runSyncCycle(target)
+      }
+      return { path: relPath, recipients: recipients.length }
+    })
   }
 
   async decryptProjectEnv(
@@ -1309,7 +1709,7 @@ export class CollabStateSync {
   ): Promise<string> {
     const projectId = projectIdRaw.trim().toLowerCase()
     if (!PROJECT_ID_RE.test(projectId)) throw new Error(`Invalid project id "${projectId}"`)
-    const encryptedPath = join(this.repoDir, 'secrets', `${projectId}.env.age`)
+    const encryptedPath = join(this.activeRepoDir, 'secrets', `${projectId}.env.age`)
     if (!existsSync(encryptedPath)) {
       throw new Error(`No encrypted .env found for project ${projectId}`)
     }

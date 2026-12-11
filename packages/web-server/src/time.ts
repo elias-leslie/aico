@@ -23,6 +23,7 @@ import {
   type AgentTranscript,
   type BillingDiscount,
   buildInvoiceSnapshot,
+  calendarMonthsInRange,
   computeEffectiveHourlyRate,
   computeRetainerPeriod,
   DEFAULT_RETAINER_LABEL,
@@ -49,13 +50,14 @@ import {
 } from '@aico/time'
 import {
   type CollabStateSync,
-  normalizePersonId,
+  personIdForEmail,
   type SyncedInvoiceSnapshot,
   type SyncedProjectExpense,
   type SyncedTimeEntry,
   type SyncedWatermark,
 } from './collab-state-sync'
 import {
+  BillingConflictError,
   DEFAULT_BILLING_IDLE_MIN,
   DEFAULT_BILLING_ROUND_MIN,
   type InvoiceRow,
@@ -77,7 +79,13 @@ import {
 } from './http'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
-import { canAccessProject, type RequestUser, type UserDirectory } from './users'
+import {
+  canAccessProject,
+  canViewSession,
+  isOwnSession,
+  type RequestUser,
+  type UserDirectory,
+} from './users'
 
 const execFileAsync = promisify(execFile)
 
@@ -283,30 +291,21 @@ function currentUserIdentity(
   return { email: 'owner@local', name: user?.name?.trim() || 'Owner' }
 }
 
-function personIdForEmail(email: string): string {
-  const normalized = email.trim().toLowerCase()
-  const local = normalized.split('@')[0]
-  return normalizePersonId(local || normalized)
-}
+const MAX_WATERMARK_FUTURE_SKEW_MS = 5 * 60_000
 
 function findWatermarkForUser(
   watermarks: Record<string, SyncedWatermark>,
   email: string,
-  name?: string | null,
 ): SyncedWatermark | null {
   const lower = email.trim().toLowerCase()
-  const local = lower.split('@')[0] ?? ''
-  const candidates = [
-    normalizePersonId(lower),
-    ...(local ? [normalizePersonId(local)] : []),
-    ...(name ? [normalizePersonId(name)] : []),
-  ]
-  for (const id of candidates) {
-    if (watermarks[id]) return watermarks[id]
-  }
+  if (!lower) return null
+  const key = personIdForEmail(lower)
+  if (watermarks[key]) return watermarks[key]
+  if (watermarks[lower]) return watermarks[lower]
   for (const wm of Object.values(watermarks)) {
-    const pid = wm.person_id.toLowerCase()
-    if (pid === lower || (local && pid === local)) return wm
+    if (wm.email && wm.email.trim().toLowerCase() === lower) return wm
+    const pid = wm.person_id.trim().toLowerCase()
+    if (pid === lower || pid === key) return wm
   }
   return null
 }
@@ -329,7 +328,7 @@ function resolveRateCents(
   if (
     typeof fallbackDefaultCents === 'number' &&
     Number.isFinite(fallbackDefaultCents) &&
-    fallbackDefaultCents > 0
+    fallbackDefaultCents >= 0
   ) {
     return Math.round(fallbackDefaultCents)
   }
@@ -497,14 +496,28 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     }
   }
 
+  let frozenHubId = hubId
+  let frozenProjectName = projectName
+  let frozenCurrency = 'USD'
   let roleTitle: string | null = null
   let rateBreakdown: InvoiceRateBreakdown | null = null
   let retainerSummary: InvoiceRetainerSummary | null = null
+  let retainerMonths: string[] | undefined
+  let recurringExpenseMonths: Record<string, string[]> | undefined
   let discountLines: InvoiceDiscountLine[] = []
   let watermarksChecked: Record<string, string> = {}
   if (row.meta_json) {
     try {
       const meta = JSON.parse(row.meta_json) as Record<string, unknown>
+      if (typeof meta.hub_id === 'string' && meta.hub_id.trim()) {
+        frozenHubId = meta.hub_id.trim()
+      }
+      if (typeof meta.project_name === 'string' && meta.project_name.trim()) {
+        frozenProjectName = meta.project_name.trim()
+      }
+      if (typeof meta.currency === 'string' && meta.currency.trim()) {
+        frozenCurrency = meta.currency.trim().toUpperCase()
+      }
       if (typeof meta.role_title === 'string' && meta.role_title.trim()) {
         roleTitle = meta.role_title.trim()
       }
@@ -513,6 +526,30 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
       }
       if (meta.retainer_summary && typeof meta.retainer_summary === 'object') {
         retainerSummary = meta.retainer_summary as InvoiceRetainerSummary
+      }
+      if (Array.isArray(meta.retainer_months)) {
+        const cleaned = meta.retainer_months.filter(
+          (m): m is string => typeof m === 'string' && MONTH_ONLY_RE.test(m.trim()),
+        )
+        if (cleaned.length > 0) retainerMonths = cleaned
+      }
+      if (
+        meta.recurring_expense_months &&
+        typeof meta.recurring_expense_months === 'object' &&
+        !Array.isArray(meta.recurring_expense_months)
+      ) {
+        const mapped: Record<string, string[]> = {}
+        for (const [tplId, months] of Object.entries(
+          meta.recurring_expense_months as Record<string, unknown>,
+        )) {
+          if (Array.isArray(months)) {
+            const cleaned = months.filter(
+              (m): m is string => typeof m === 'string' && MONTH_ONLY_RE.test(m.trim()),
+            )
+            if (cleaned.length > 0) mapped[tplId] = cleaned
+          }
+        }
+        if (Object.keys(mapped).length > 0) recurringExpenseMonths = mapped
       }
       if (Array.isArray(meta.discount_lines)) {
         discountLines = meta.discount_lines as InvoiceDiscountLine[]
@@ -561,9 +598,9 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     schema_version: 1,
     id: row.id,
     number: row.number,
-    hub_id: hubId,
+    hub_id: frozenHubId,
     project_id: row.project_id,
-    project_name: projectName,
+    project_name: frozenProjectName,
     ...(roleTitle ? { role_title: roleTitle } : {}),
     client,
     range_start: row.range_start,
@@ -571,6 +608,8 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     rate_breakdown: rateBreakdown,
     retainer_line: retainerLine,
     retainer_summary: retainerSummary,
+    ...(retainerMonths ? { retainer_months: retainerMonths } : {}),
+    ...(recurringExpenseMonths ? { recurring_expense_months: recurringExpenseMonths } : {}),
     line_items: lineItems,
     labor_lines: lineItems,
     expense_lines: expenseLines,
@@ -583,7 +622,7 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     subtotal_cents: row.subtotal_cents,
     discount_cents: row.discount_cents,
     total_cents: row.total_cents,
-    currency: 'USD',
+    currency: frozenCurrency,
     issued_by: row.issued_by,
     issued_at: row.issued_at,
     watermarks_checked: watermarksChecked,
@@ -615,6 +654,12 @@ function parseSyncedInvoice(
         : Math.max(0, subtotalCents - discountCents)
     return {
       ...(existing as InvoiceSnapshot),
+      hub_id:
+        typeof existing.hub_id === 'string' && existing.hub_id.trim() ? existing.hub_id : hubId,
+      project_name:
+        typeof existing.project_name === 'string' && existing.project_name.trim()
+          ? existing.project_name
+          : projectName,
       rate_breakdown: existing.rate_breakdown ?? null,
       retainer_line: existing.retainer_line ?? null,
       retainer_summary: existing.retainer_summary ?? null,
@@ -713,6 +758,106 @@ function toTimeEntryRecord(row: TimeEntryRow): TimeEntryRecord {
   }
 }
 
+function extractSnapshotMonthlyClaims(inv: InvoiceSnapshot): {
+  retainerMonths: string[]
+  recurringMonths: Map<string, Set<string>>
+} {
+  const fallbackMonths = calendarMonthsInRange(inv.range_start, inv.range_end)
+  const retainerSet = new Set<string>()
+  const recurringMonths = new Map<string, Set<string>>()
+
+  const addRecurring = (tplId: string, month: string) => {
+    const cleanId = tplId.trim()
+    const cleanMonth = month.trim()
+    if (!cleanId || !MONTH_ONLY_RE.test(cleanMonth)) return
+    let set = recurringMonths.get(cleanId)
+    if (!set) {
+      set = new Set<string>()
+      recurringMonths.set(cleanId, set)
+    }
+    set.add(cleanMonth)
+  }
+
+  if (Array.isArray(inv.retainer_months) && inv.retainer_months.length > 0) {
+    for (const m of inv.retainer_months) {
+      if (MONTH_ONLY_RE.test(m.trim())) retainerSet.add(m.trim())
+    }
+  } else if (
+    Array.isArray(inv.retainer_line?.billing_months) &&
+    inv.retainer_line.billing_months.length > 0
+  ) {
+    for (const m of inv.retainer_line.billing_months) {
+      if (MONTH_ONLY_RE.test(m.trim())) retainerSet.add(m.trim())
+    }
+  } else if (inv.retainer_line !== null || inv.retainer_cents > 0) {
+    for (const m of fallbackMonths) retainerSet.add(m)
+  }
+
+  if (inv.recurring_expense_months) {
+    for (const [tplId, months] of Object.entries(inv.recurring_expense_months)) {
+      for (const m of months) addRecurring(tplId, m)
+    }
+  }
+  for (const line of inv.expense_lines ?? []) {
+    if (line.kind !== 'recurring' || !line.recurring_template_id) continue
+    const explicitMonth =
+      line.billing_month && MONTH_ONLY_RE.test(line.billing_month)
+        ? line.billing_month
+        : line.date && MONTH_ONLY_RE.test(line.date)
+          ? line.date
+          : null
+    if (explicitMonth) {
+      addRecurring(line.recurring_template_id, explicitMonth)
+    } else if (!recurringMonths.has(line.recurring_template_id)) {
+      for (const m of fallbackMonths) addRecurring(line.recurring_template_id, m)
+    }
+  }
+
+  return { retainerMonths: [...retainerSet].sort(), recurringMonths }
+}
+
+function isSyncedInvoiced(item: { status?: string; invoice_id?: string | null }): boolean {
+  return (
+    item.status === 'invoiced' ||
+    (typeof item.invoice_id === 'string' && item.invoice_id.trim().length > 0)
+  )
+}
+
+function isSyncedDeleted(item: { deleted?: boolean | number }): boolean {
+  return item.deleted === true || item.deleted === 1
+}
+
+function syncedUpdatedMs(item: { updated_at?: string }): number {
+  if (typeof item.updated_at !== 'string') return Number.NEGATIVE_INFINITY
+  const parsed = Date.parse(item.updated_at)
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed
+}
+
+function shouldReplaceSyncedRecord<
+  T extends {
+    status?: string
+    invoice_id?: string | null
+    updated_at?: string
+    deleted?: boolean | number
+  },
+>(current: T, candidate: T): boolean {
+  const curInv = isSyncedInvoiced(current)
+  const candInv = isSyncedInvoiced(candidate)
+  if (curInv && !candInv) return false
+  if (candInv && !curInv) return true
+
+  const curMs = syncedUpdatedMs(current)
+  const candMs = syncedUpdatedMs(candidate)
+  if (candMs > curMs) return true
+  if (candMs < curMs) return false
+
+  const curDel = isSyncedDeleted(current)
+  const candDel = isSyncedDeleted(candidate)
+  if (candDel && !curDel) return true
+  if (curDel && !candDel) return false
+  return true
+}
+
 export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
   const now = deps.now ?? Date.now
   const git = deps.git ?? defaultGit
@@ -745,6 +890,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       adjustment_min: entry.adjustment_min,
       billable: entry.billable,
       status: entry.status,
+      invoice_id: entry.invoice_id,
       minutes,
       note: entry.note,
       source: entry.source,
@@ -794,28 +940,50 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     } catch {
       return
     }
+    // Resolve per-ID revisions by monotonic updated_at (invoiced wins over mutable, tombstones win ties).
     const latestById = new Map<string, SyncedProjectExpense>()
     for (const item of synced) {
       if (item.id && typeof item.id === 'string') {
-        latestById.set(item.id, item)
+        const prev = latestById.get(item.id)
+        if (!prev || shouldReplaceSyncedRecord(prev, item)) {
+          latestById.set(item.id, item)
+        }
       }
     }
     for (const item of latestById.values()) {
       const record = deps.store.getProjectExpenseRecord(item.id)
-      const remoteDeleted = item.deleted === true || item.deleted === 1
+      const remoteDeleted = isSyncedDeleted(item)
       const remoteUpdatedMs =
         typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+      const incurredOn =
+        typeof item.incurred_on === 'string' && DATE_ONLY_RE.test(item.incurred_on.slice(0, 10))
+          ? item.incurred_on.slice(0, 10)
+          : new Date(now()).toISOString().slice(0, 10)
+      const sourceUpdatedAt = !Number.isNaN(remoteUpdatedMs)
+        ? new Date(remoteUpdatedMs).toISOString()
+        : `${incurredOn}T00:00:00.000Z`
+      const remoteInvoiceId =
+        typeof item.invoice_id === 'string' && item.invoice_id.trim()
+          ? item.invoice_id.trim()
+          : null
+      const remoteInvoiced = item.status === 'invoiced' || remoteInvoiceId !== null
 
-      if (record?.deleted) continue
+      if (record?.deleted) {
+        // An immutable invoiced lock restores & permanently locks a row even if deleted offline.
+        if (remoteInvoiced && remoteInvoiceId) {
+          deps.store.lockProjectExpenseFromInvoice(record.row.id, remoteInvoiceId, sourceUpdatedAt)
+        }
+        continue
+      }
 
-      if (remoteDeleted) {
+      if (remoteDeleted && !remoteInvoiced) {
         if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
           const localUpdatedMs = Date.parse(record.row.updated_at)
           if (
             !Number.isNaN(remoteUpdatedMs) &&
-            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs >= localUpdatedMs)
           ) {
-            deps.store.deleteProjectExpense(record.row.id)
+            deps.store.deleteProjectExpense(record.row.id, { updatedAt: sourceUpdatedAt })
           }
         }
         continue
@@ -837,16 +1005,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           ? Math.max(1, Math.round(item.amount_cents))
           : 0
       if (amountCents <= 0) continue
-      const status: ExpenseStatus =
-        item.status === 'approved' || item.status === 'invoiced' ? item.status : 'draft'
+      const status: ExpenseStatus = remoteInvoiced
+        ? 'invoiced'
+        : item.status === 'approved'
+          ? 'approved'
+          : 'draft'
       const description =
         typeof item.description === 'string' && item.description.trim()
           ? item.description.trim()
           : 'Expense'
-      const incurredOn =
-        typeof item.incurred_on === 'string' && DATE_ONLY_RE.test(item.incurred_on.slice(0, 10))
-          ? item.incurred_on.slice(0, 10)
-          : new Date(now()).toISOString().slice(0, 10)
 
       if (!existing) {
         deps.store.createProjectExpense({
@@ -861,15 +1028,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           billable: item.billable !== false,
           status,
           note: typeof item.note === 'string' ? item.note : '',
-          invoiceId: typeof item.invoice_id === 'string' ? item.invoice_id : null,
+          invoiceId: remoteInvoiceId,
           recurringTemplateId:
             typeof item.recurring_template_id === 'string' ? item.recurring_template_id : null,
+          createdAt: sourceUpdatedAt,
+          updatedAt: sourceUpdatedAt,
         })
       } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
         const localUpdatedMs = Date.parse(existing.updated_at)
         if (
-          !Number.isNaN(remoteUpdatedMs) &&
-          (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+          remoteInvoiced ||
+          (!Number.isNaN(remoteUpdatedMs) &&
+            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs))
         ) {
           deps.store.updateProjectExpense(existing.id, {
             incurredOn,
@@ -877,8 +1047,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             category: typeof item.category === 'string' ? item.category : null,
             amountCents,
             billable: item.billable !== false,
-            status: status === 'approved' ? 'approved' : 'draft',
+            status,
+            invoiceId: remoteInvoiced ? remoteInvoiceId : existing.invoice_id,
             note: typeof item.note === 'string' ? item.note : existing.note,
+            updatedAt: sourceUpdatedAt,
           })
         }
       }
@@ -893,36 +1065,37 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     } catch {
       return
     }
-    // Keep latest record per entry id (append-only JSONL may contain later updates for same id).
+    // Resolve per-ID revisions by monotonic updated_at (invoiced wins over mutable, tombstones win ties).
     const latestById = new Map<string, SyncedTimeEntry>()
     for (const item of synced) {
       if (item.id && typeof item.id === 'string') {
-        latestById.set(item.id, item)
+        const prev = latestById.get(item.id)
+        if (!prev || shouldReplaceSyncedRecord(prev, item)) {
+          latestById.set(item.id, item)
+        }
       }
     }
     for (const item of latestById.values()) {
       const record = deps.store.getTimeEntryRecord(item.id)
-      const remoteDeleted = item.deleted === true || item.deleted === 1
+      const remoteDeleted = isSyncedDeleted(item)
       const remoteUpdatedMs =
         typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+      const startedMs = Date.parse(item.started_at)
+      const fallbackUpdatedAt =
+        typeof item.ended_at === 'string' && !Number.isNaN(Date.parse(item.ended_at))
+          ? new Date(Date.parse(item.ended_at)).toISOString()
+          : !Number.isNaN(startedMs)
+            ? new Date(startedMs).toISOString()
+            : new Date(now()).toISOString()
+      const sourceUpdatedAt = !Number.isNaN(remoteUpdatedMs)
+        ? new Date(remoteUpdatedMs).toISOString()
+        : fallbackUpdatedAt
+      const remoteInvoiceId =
+        typeof item.invoice_id === 'string' && item.invoice_id.trim()
+          ? item.invoice_id.trim()
+          : null
+      const remoteInvoiced = item.status === 'invoiced' || remoteInvoiceId !== null
 
-      // Tombstoned rows stay deleted locally; never re-insert or resurrect them.
-      if (record?.deleted) continue
-
-      if (remoteDeleted) {
-        if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
-          const localUpdatedMs = Date.parse(record.row.updated_at)
-          if (
-            !Number.isNaN(remoteUpdatedMs) &&
-            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
-          ) {
-            deps.store.deleteTimeEntry(record.row.id)
-          }
-        }
-        continue
-      }
-
-      const existing = record?.row ?? null
       const userEmail =
         typeof item.user_email === 'string' && item.user_email.trim()
           ? item.user_email.trim().toLowerCase()
@@ -933,6 +1106,41 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         typeof item.user_name === 'string' && item.user_name.trim()
           ? item.user_name.trim()
           : item.person_id || userEmail
+
+      if (record?.deleted) {
+        if (remoteInvoiced && remoteInvoiceId) {
+          deps.store.lockTimeEntryFromInvoice(record.row.id, remoteInvoiceId, sourceUpdatedAt)
+        }
+        continue
+      }
+
+      if (remoteDeleted && !remoteInvoiced) {
+        if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
+          const localUpdatedMs = Date.parse(record.row.updated_at)
+          if (
+            !Number.isNaN(remoteUpdatedMs) &&
+            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs >= localUpdatedMs)
+          ) {
+            deps.store.deleteTimeEntry(record.row.id, { updatedAt: sourceUpdatedAt })
+          }
+        } else if (!record && typeof item.source_ref === 'string' && item.source_ref.trim()) {
+          // Record tombstone locally so auto-sessionization does not recreate a peer-deleted auto block.
+          deps.store.recordRemoteTimeEntryTombstone({
+            id: item.id,
+            projectId,
+            userEmail,
+            userName,
+            startedAt: item.started_at,
+            endedAt: typeof item.ended_at === 'string' ? item.ended_at : item.started_at,
+            source: item.source === 'agent' || item.source === 'manual' ? item.source : 'auto',
+            sourceRef: item.source_ref,
+            updatedAt: sourceUpdatedAt,
+          })
+        }
+        continue
+      }
+
+      const existing = record?.row ?? null
       const rawMinutes =
         typeof item.raw_minutes === 'number' && Number.isFinite(item.raw_minutes)
           ? Math.max(0, Math.round(item.raw_minutes))
@@ -945,13 +1153,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         typeof item.adjustment_min === 'number' && Number.isFinite(item.adjustment_min)
           ? Math.round(item.adjustment_min)
           : 0
-      const status: TimeEntryStatus =
-        item.status === 'approved' || item.status === 'invoiced' ? item.status : 'draft'
+      const status: TimeEntryStatus = remoteInvoiced
+        ? 'invoiced'
+        : item.status === 'approved'
+          ? 'approved'
+          : 'draft'
       const source: TimeEntrySource =
         item.source === 'agent' || item.source === 'manual' ? item.source : 'auto'
 
       if (!existing) {
-        const startedMs = Date.parse(item.started_at)
         const endedAt =
           typeof item.ended_at === 'string' && item.ended_at.trim()
             ? item.ended_at
@@ -973,19 +1183,25 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           source,
           sourceRef: typeof item.source_ref === 'string' ? item.source_ref : null,
           note: typeof item.note === 'string' ? item.note : '',
+          invoiceId: remoteInvoiceId,
+          createdAt: sourceUpdatedAt,
+          updatedAt: sourceUpdatedAt,
         })
       } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
-        // Apply remote state only when strictly newer than the local row (never revert local edits).
+        // Apply remote state when invoiced lock arrives OR remote revision is strictly newer.
         const localUpdatedMs = Date.parse(existing.updated_at)
         if (
-          !Number.isNaN(remoteUpdatedMs) &&
-          (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+          remoteInvoiced ||
+          (!Number.isNaN(remoteUpdatedMs) &&
+            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs))
         ) {
           deps.store.updateTimeEntry(existing.id, {
-            status: status === 'approved' ? 'approved' : 'draft',
+            status,
+            invoiceId: remoteInvoiced ? remoteInvoiceId : existing.invoice_id,
             adjustmentMin,
             billable: item.billable !== false,
             note: typeof item.note === 'string' ? item.note : existing.note,
+            updatedAt: sourceUpdatedAt,
           })
         }
       }
@@ -997,17 +1213,23 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     rootPath: string | null | undefined,
     fromIso: string,
     toIso: string,
+    padMin = 60,
   ): Promise<void> => {
     if (!rootPath || !existsSync(rootPath)) return
+    const padMs = Math.max(60, padMin) * 60_000
+    const fromMs = Date.parse(fromIso)
+    const toMs = Date.parse(toIso)
+    const sinceIso = Number.isNaN(fromMs) ? fromIso : new Date(fromMs - padMs).toISOString()
+    const untilIso = Number.isNaN(toMs) ? toIso : new Date(toMs + padMs).toISOString()
     let out = ''
     try {
       out = await git(rootPath, [
         'log',
-        `--since=${fromIso}`,
-        `--until=${toIso}`,
+        `--since=${sinceIso}`,
+        `--until=${untilIso}`,
         '--format=%H%x1f%ae%x1f%at',
         '-n',
-        '200',
+        '2000',
       ])
     } catch {
       return
@@ -1070,7 +1292,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             u.permissions.projects.some((p) => p.toLowerCase() === projectId))
         if (!hasProject) continue
         const email = u.email.trim().toLowerCase()
-        const wm = findWatermarkForUser(watermarks, email, u.name)
+        const wm = findWatermarkForUser(watermarks, email)
         byEmail.set(email, {
           email,
           name: u.name,
@@ -1080,7 +1302,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
     if (!byEmail.has(currentUser.email)) {
-      const wm = findWatermarkForUser(watermarks, currentUser.email, currentUser.name)
+      const wm = findWatermarkForUser(watermarks, currentUser.email)
       byEmail.set(currentUser.email, {
         email: currentUser.email,
         name: currentUser.name,
@@ -1091,7 +1313,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     for (const entry of entries) {
       const email = entry.user_email.trim().toLowerCase()
       if (!byEmail.has(email)) {
-        const wm = findWatermarkForUser(watermarks, email, entry.user_name)
+        const wm = findWatermarkForUser(watermarks, email)
         byEmail.set(email, {
           email,
           name: entry.user_name || email,
@@ -1114,15 +1336,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     fromMs: number,
     toMs: number,
     usersByEmail: ReadonlyMap<string, string>,
-  ): Map<string, WorkBlock> => {
+  ): {
+    blocksByRef: Map<string, WorkBlock>
+    changedEntries: TimeEntryRow[]
+    supersededEntries: TimeEntryRow[]
+  } => {
     const idleMin = settings.billing_idle_min || DEFAULT_BILLING_IDLE_MIN
     const roundMin = settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN
-    // Widen query slightly on either side by idleMin so boundary events merge cleanly.
-    const padMs = idleMin * 60_000
-    const rawRows = deps.store.listTimeActivity({
+    // Expand raw activity query backward/forward to actual inactivity boundaries so
+    // continuous sessions crossing the window edge never truncate into duplicate blocks.
+    const rawRows = deps.store.listContiguousTimeActivity({
       projectId,
-      fromMs: fromMs - padMs,
-      toMs: toMs + padMs,
+      fromMs,
+      toMs,
+      idleGapMs: idleMin * 60_000,
     })
     const events: ActivityEvent[] = rawRows.map((row) => ({
       id: row.id,
@@ -1134,10 +1361,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       ref: row.ref,
     }))
     const blocks = sessionizeActivity(events, { idleMin, roundMin })
-    const byRef = new Map<string, WorkBlock>()
+    const blocksByRef = new Map<string, WorkBlock>()
+    const changedEntries: TimeEntryRow[] = []
+    const supersededEntries: TimeEntryRow[] = []
     for (const block of blocks) {
-      byRef.set(block.key, block)
-      deps.store.upsertAutoTimeEntry({
+      blocksByRef.set(block.key, block)
+      const blockStartMs = Date.parse(block.started_at)
+      const blockEndMs = Date.parse(block.ended_at)
+      if (!Number.isNaN(blockStartMs) && !Number.isNaN(blockEndMs)) {
+        if (blockEndMs < fromMs || blockStartMs > toMs) continue
+      }
+      const res = deps.store.upsertAutoTimeEntryWithStatus({
         projectId: block.project_id,
         userEmail: block.user_email,
         userName: usersByEmail.get(block.user_email) ?? block.user_email,
@@ -1147,8 +1381,40 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         billableMinutes: block.billable_minutes,
         sourceRef: block.key,
       })
+      if (res.changed && !res.tombstoned) {
+        changedEntries.push(res.entry)
+      }
+      for (const stale of res.superseded) {
+        supersededEntries.push(stale)
+      }
     }
-    return byRef
+    return { blocksByRef, changedEntries, supersededEntries }
+  }
+
+  const materializeProjectRange = async (
+    project: { id: string; rootPath: string | null; settings: ProjectSettings },
+    fromIso: string,
+    toIso: string,
+    fromMs: number,
+    toMs: number,
+    usersByEmail: ReadonlyMap<string, string>,
+  ): Promise<Map<string, WorkBlock>> => {
+    const idleMin = project.settings.billing_idle_min || DEFAULT_BILLING_IDLE_MIN
+    await scanProjectCommits(project.id, project.rootPath, fromIso, toIso, idleMin)
+    const { blocksByRef, changedEntries, supersededEntries } = sessionizeProjectRange(
+      project.id,
+      project.settings,
+      fromMs,
+      toMs,
+      usersByEmail,
+    )
+    for (const entry of changedEntries) {
+      await mirrorEntryToStateRepo(entry)
+    }
+    for (const stale of supersededEntries) {
+      await mirrorEntryToStateRepo(stale, { deleted: true })
+    }
+    return blocksByRef
   }
 
   const formatEntry = (
@@ -1159,7 +1425,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
   ): TimeEntryView => {
     const mins = effectiveMinutes(entry)
     const rateCents = resolveRateCents(rates, entry.user_email, fallbackDefaultCents)
-    const amountCents = entry.billable ? Math.round((mins / 60) * rateCents) : 0
+    const amountCents = entry.billable ? Math.round((mins * rateCents) / 60) : 0
     const sources = entry.source_ref ? (blocksByRef.get(entry.source_ref)?.sources ?? []) : []
     return {
       ...entry,
@@ -1185,6 +1451,43 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     return [...byId.values()].sort((a, b) => b.issued_at.localeCompare(a.issued_at))
   }
 
+  /**
+   * Reconcile ALL immutable invoice snapshots (local DB + mirrored `aico-collab-state`)
+   * so any `entry_id` or `expense_id` referenced in an immutable invoice snapshot is
+   * permanently locked as `invoiced` and can never be edited, deleted, or re-billed.
+   */
+  const reconcileProjectInvoiceLocks = (
+    projectId: string,
+    projectName?: string,
+  ): {
+    invoices: InvoiceSnapshot[]
+    invoicedEntryIds: Map<string, string>
+    invoicedExpenseIds: Map<string, string>
+  } => {
+    const invoices = listAllProjectInvoices(projectId, projectName ?? projectId)
+    const invoicedEntryIds = new Map<string, string>()
+    const invoicedExpenseIds = new Map<string, string>()
+
+    for (const inv of invoices) {
+      for (const line of inv.line_items ?? []) {
+        if (typeof line.entry_id === 'string' && line.entry_id.trim()) {
+          const entryId = line.entry_id.trim()
+          if (!invoicedEntryIds.has(entryId)) invoicedEntryIds.set(entryId, inv.id)
+          deps.store.lockTimeEntryFromInvoice(entryId, inv.id, inv.issued_at)
+        }
+      }
+      for (const exp of inv.expense_lines ?? []) {
+        if (typeof exp.expense_id === 'string' && exp.expense_id.trim()) {
+          const expenseId = exp.expense_id.trim()
+          if (!invoicedExpenseIds.has(expenseId)) invoicedExpenseIds.set(expenseId, inv.id)
+          deps.store.lockProjectExpenseFromInvoice(expenseId, inv.id, inv.issued_at)
+        }
+      }
+    }
+
+    return { invoices, invoicedEntryIds, invoicedExpenseIds }
+  }
+
   const findPriorCarryoverMinutes = (
     projectId: string,
     projectName: string,
@@ -1197,12 +1500,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     const prior = listAllProjectInvoices(projectId, projectName)
       .filter((inv) => {
         const endMs = Date.parse(inv.range_end)
-        return !Number.isNaN(endMs) && endMs < beforeMs && inv.retainer_summary !== null
+        return (
+          !Number.isNaN(endMs) &&
+          endMs < beforeMs &&
+          inv.retainer_summary !== null &&
+          inv.retainer_summary.includes_hours === true
+        )
       })
       .sort(
         (a, b) => b.range_end.localeCompare(a.range_end) || b.issued_at.localeCompare(a.issued_at),
       )[0]
-    if (!prior?.retainer_summary?.rollover) return 0
+    if (!prior?.retainer_summary?.includes_hours || !prior.retainer_summary.rollover) return 0
     return Math.max(0, Math.round(prior.retainer_summary.remaining_minutes))
   }
 
@@ -1221,6 +1529,28 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       billableOnly: true,
     })
     const billableMinutes = entries.reduce((sum, entry) => sum + effectiveMinutes(entry), 0)
+    if (!project.settings.billing_retainer_includes_hours) {
+      return {
+        month: bounds.month,
+        period_start: bounds.fromDate,
+        period_end: bounds.toDate,
+        retainer_cents: retainerCents,
+        retainer_label: project.settings.billing_retainer_label || DEFAULT_RETAINER_LABEL,
+        includes_hours: false,
+        rollover: false,
+        base_rate_cents: rate.base_rate_cents,
+        effective_rate_cents: rate.effective_rate_cents,
+        included_minutes: 0,
+        carryover_minutes: 0,
+        available_minutes: 0,
+        used_minutes: billableMinutes,
+        remaining_minutes: 0,
+        expired_minutes: 0,
+        overage_minutes: 0,
+        overage_rate_cents: 0,
+        overage_cents: 0,
+      }
+    }
     const priorCarryoverMinutes = findPriorCarryoverMinutes(
       project.id,
       project.name,
@@ -1242,7 +1572,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       period_end: bounds.toDate,
       retainer_cents: retainerCents,
       retainer_label: project.settings.billing_retainer_label || DEFAULT_RETAINER_LABEL,
-      includes_hours: project.settings.billing_retainer_includes_hours,
+      includes_hours: true,
       rollover: project.settings.billing_retainer_rollover,
       base_rate_cents: rate.base_rate_cents,
       effective_rate_cents: rate.effective_rate_cents,
@@ -1264,9 +1594,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     toMs: number,
     humanEntries: readonly TimeEntryRow[],
     roundMin: number,
-    defaultEmail: string,
+    user: RequestUser | undefined,
   ): Promise<AgentDaySummary[]> => {
     if (!deps.tether) return []
+    const collab = isCollaborator(user)
+    const hubOwnerEmail = !collab
+      ? (deps
+          .users?.()
+          .list()
+          .find((u) => u.role === 'owner')
+          ?.email?.trim()
+          .toLowerCase() ?? currentUserIdentity(user, deps.users?.()).email)
+      : null
     try {
       const page = await deps.tether.history({ project: projectId, limit: 150 })
       const owners = deps.store.sessionOwners()
@@ -1276,10 +1615,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         if (typeof item.startedAt !== 'number' || typeof item.endedAt !== 'number') continue
         if (item.endedAt < fromMs || item.startedAt > toMs) continue
         const sessionOwner = owners.get(item.id)
+        const positiveOwnerEmail = sessionOwner?.email?.trim().toLowerCase() || null
+        if (collab) {
+          // Unattributed / historical sessions are strictly owner-only; collaborators see ONLY
+          // sessions positively owned by them and visible under their permissions.
+          if (!positiveOwnerEmail) continue
+          if (!isOwnSession(user, positiveOwnerEmail)) continue
+          if (!canViewSession(user, projectId, positiveOwnerEmail)) continue
+        }
+        const attributedEmail = positiveOwnerEmail ?? hubOwnerEmail
+        if (!attributedEmail) continue
         transcripts.push({
           id: item.id,
           project_id: projectId,
-          user_email: sessionOwner?.email?.toLowerCase() ?? defaultEmail,
+          user_email: attributedEmail,
           started_at: Math.max(item.startedAt, fromMs),
           ended_at: Math.min(item.endedAt, toMs),
           tool: item.tool,
@@ -1344,7 +1693,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
 
     const peers: PeerWatermark[] = []
     for (const { email, name } of requiredByEmail.values()) {
-      const wm = findWatermarkForUser(synced, email, name)
+      const wm = findWatermarkForUser(synced, email)
       peers.push({
         id: wm?.person_id ?? personIdForEmail(email),
         email,
@@ -1393,7 +1742,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       for (const [projectId, settings] of deps.store.allProjectSettings()) {
         if (!settings.billing_enabled) continue
         if (!canAccessProject(ctx.user, projectId)) continue
-        sessionizeProjectRange(projectId, settings, dayStartMs, dayEndMs, usersByEmail)
+        const { changedEntries, supersededEntries } = sessionizeProjectRange(
+          projectId,
+          settings,
+          dayStartMs,
+          dayEndMs,
+          usersByEmail,
+        )
+        for (const entry of changedEntries) void mirrorEntryToStateRepo(entry)
+        for (const stale of supersededEntries) void mirrorEntryToStateRepo(stale, { deleted: true })
         const projectName = deps.registry.get(projectId)?.name ?? projectId
         const entries = deps.store.listTimeEntries({
           projectId,
@@ -1458,16 +1815,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const shouldRefresh = ctx.query.get('refresh') !== '0'
       let blocksByRef = new Map<string, WorkBlock>()
       if (shouldRefresh) {
-        await scanProjectCommits(project.id, project.rootPath, fromIso, toIso)
-        blocksByRef = sessionizeProjectRange(
-          project.id,
-          project.settings,
+        blocksByRef = await materializeProjectRange(
+          project,
+          fromIso,
+          toIso,
           fromMs,
           toMs,
           usersByEmail,
         )
         ingestStateRepoEntries(project.id, roundMin)
         ingestStateRepoExpenses(project.id)
+        reconcileProjectInvoiceLocks(project.id, project.name)
       }
 
       const requestedPerson = ctx.query.get('person')?.trim().toLowerCase() || null
@@ -1519,7 +1877,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         toMs,
         allInRange,
         roundMin,
-        me.email,
+        ctx.user,
       )
       const filteredAgentHours = effectivePerson
         ? rawAgentHours.filter((a) => a.user_email.toLowerCase() === effectivePerson)
@@ -1681,6 +2039,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const me = currentUserIdentity(ctx.user, deps.users?.())
       if (ctx.query.get('refresh') !== '0') {
         ingestStateRepoExpenses(project.id)
+        reconcileProjectInvoiceLocks(project.id, project.name)
       }
       const fromRaw = ctx.query.get('from')?.trim() || undefined
       const toRaw = ctx.query.get('to')?.trim() || undefined
@@ -1804,13 +2163,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const existing = deps.store.getProjectExpense(expenseId)
       if (!existing) throw new HttpError(404, 'Expense not found')
 
-      requireBillingProject(ctx.user, existing.project_id)
+      const project = requireBillingProject(ctx.user, existing.project_id)
       const collab = isCollaborator(ctx.user)
       const me = currentUserIdentity(ctx.user, deps.users?.())
       if (collab && existing.user_email.toLowerCase() !== me.email) {
         throw new HttpError(403, 'Collaborators can only edit their own expenses')
       }
-      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+      const { invoicedExpenseIds } = reconcileProjectInvoiceLocks(project.id, project.name)
+      if (
+        existing.status === 'invoiced' ||
+        existing.invoice_id !== null ||
+        invoicedExpenseIds.has(existing.id)
+      ) {
         throw new HttpError(409, 'Invoiced expenses cannot be modified')
       }
 
@@ -1879,13 +2243,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const existing = deps.store.getProjectExpense(expenseId)
       if (!existing) throw new HttpError(404, 'Expense not found')
 
-      requireBillingProject(ctx.user, existing.project_id)
+      const project = requireBillingProject(ctx.user, existing.project_id)
       const collab = isCollaborator(ctx.user)
       const me = currentUserIdentity(ctx.user, deps.users?.())
       if (collab && existing.user_email.toLowerCase() !== me.email) {
         throw new HttpError(403, 'Collaborators can only delete their own expenses')
       }
-      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+      const { invoicedExpenseIds } = reconcileProjectInvoiceLocks(project.id, project.name)
+      if (
+        existing.status === 'invoiced' ||
+        existing.invoice_id !== null ||
+        invoicedExpenseIds.has(existing.id)
+      ) {
         throw new HttpError(409, 'Invoiced expenses cannot be deleted')
       }
 
@@ -2031,7 +2400,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       if (collab && existing.user_email.toLowerCase() !== me.email) {
         throw new HttpError(403, 'Collaborators can only edit their own time entries')
       }
-      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+      const { invoicedEntryIds } = reconcileProjectInvoiceLocks(project.id, project.name)
+      if (
+        existing.status === 'invoiced' ||
+        existing.invoice_id !== null ||
+        invoicedEntryIds.has(existing.id)
+      ) {
         throw new HttpError(409, 'Invoiced time entries cannot be modified')
       }
 
@@ -2083,13 +2457,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const existing = deps.store.getTimeEntry(entryId)
       if (!existing) throw new HttpError(404, 'Time entry not found')
 
-      requireBillingProject(ctx.user, existing.project_id)
+      const project = requireBillingProject(ctx.user, existing.project_id)
       const collab = isCollaborator(ctx.user)
       const me = currentUserIdentity(ctx.user, deps.users?.())
       if (collab && existing.user_email.toLowerCase() !== me.email) {
         throw new HttpError(403, 'Collaborators can only delete their own time entries')
       }
-      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+      const { invoicedEntryIds } = reconcileProjectInvoiceLocks(project.id, project.name)
+      if (
+        existing.status === 'invoiced' ||
+        existing.invoice_id !== null ||
+        invoicedEntryIds.has(existing.id)
+      ) {
         throw new HttpError(409, 'Invoiced time entries cannot be deleted')
       }
 
@@ -2112,13 +2491,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const body = objectBody(await ctx.body())
       const syncedAt =
         optionalString(body, 'synced_at', { max: 64 }) ?? new Date(now()).toISOString()
-      if (Number.isNaN(Date.parse(syncedAt))) {
+      const syncedMs = Date.parse(syncedAt)
+      if (Number.isNaN(syncedMs)) {
         throw new HttpError(422, 'synced_at must be a valid ISO timestamp')
       }
-      if (!deps.collabStateSync || !isStateSyncConfigured()) {
-        return { configured: false, person_id: personIdForEmail(me.email), synced_at: syncedAt }
+      if (syncedMs > now() + MAX_WATERMARK_FUTURE_SKEW_MS) {
+        throw new HttpError(422, 'synced_at cannot be in the future')
       }
-      const wm = await deps.collabStateSync.writeWatermark(personIdForEmail(me.email), syncedAt)
+      const personKey = personIdForEmail(me.email)
+      if (!deps.collabStateSync || !isStateSyncConfigured()) {
+        return { configured: false, person_id: personKey, email: me.email, synced_at: syncedAt }
+      }
+      const wm = await deps.collabStateSync.writeWatermark(personKey, syncedAt, {
+        email: me.email,
+      })
       return { configured: true, ...wm }
     },
     { collaborator: true },
@@ -2163,8 +2549,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     { ownerOnly: true },
   )
 
-  const prepareInvoiceInput = (
-    project: { id: string; name: string; settings: ProjectSettings },
+  const prepareInvoiceInput = async (
+    project: { id: string; name: string; rootPath: string | null; settings: ProjectSettings },
     body: Record<string, unknown>,
     user: RequestUser | undefined,
   ) => {
@@ -2202,9 +2588,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     }
     const billOverage = billOverageRaw !== false
 
-    const overageRateRaw = body.overageRateCents ?? body.overage_rate_cents
+    const hasOverageRate = 'overageRateCents' in body || 'overage_rate_cents' in body
+    const overageRateRaw =
+      'overageRateCents' in body ? body.overageRateCents : body.overage_rate_cents
     let overageRateCents: number | null = project.settings.billing_overage_rate_cents
-    if (overageRateRaw !== undefined) {
+    if (hasOverageRate && overageRateRaw !== undefined) {
       if (overageRateRaw === null) {
         overageRateCents = null
       } else if (
@@ -2219,9 +2607,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
 
-    const retainerHoursRaw = body.retainerHours ?? body.retainer_hours
+    const hasRetainerHours = 'retainerHours' in body || 'retainer_hours' in body
+    const retainerHoursRaw = 'retainerHours' in body ? body.retainerHours : body.retainer_hours
     let retainerHours: number | null = project.settings.billing_retainer_hours
-    if (retainerHoursRaw !== undefined) {
+    if (hasRetainerHours && retainerHoursRaw !== undefined) {
       if (retainerHoursRaw === null) {
         retainerHours = null
       } else if (
@@ -2236,9 +2625,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
 
-    const roleTitleRaw = body.roleTitle ?? body.role_title
+    const hasRoleTitle = 'roleTitle' in body || 'role_title' in body
+    const roleTitleRaw = 'roleTitle' in body ? body.roleTitle : body.role_title
     const roleTitle =
-      roleTitleRaw === undefined
+      !hasRoleTitle || roleTitleRaw === undefined
         ? project.settings.billing_role
         : roleTitleRaw === null
           ? null
@@ -2284,11 +2674,28 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
 
+    const me = currentUserIdentity(user, deps.users?.())
+    const usersByEmail = new Map<string, string>()
+    for (const u of deps.users?.().list() ?? []) {
+      usersByEmail.set(u.email.trim().toLowerCase(), u.name)
+    }
+    usersByEmail.set(me.email, me.name)
+
+    const { fromIso, toIso, fromMs, toMs } = normalizeDateRange(rangeStart, rangeEnd, now())
     const roundMin = project.settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN
+
+    // Materialize automatic blocks (including git commit scan) for the full invoice range
+    // during BOTH preview and issuance, and mirror newly materialized entries to collab-state.
+    if (includeTimeEntries) {
+      await materializeProjectRange(project, fromIso, toIso, fromMs, toMs, usersByEmail)
+    }
     ingestStateRepoEntries(project.id, roundMin)
     ingestStateRepoExpenses(project.id)
-
-    const { fromIso, toIso } = normalizeDateRange(rangeStart, rangeEnd, now())
+    const {
+      invoices: existingInvoices,
+      invoicedEntryIds,
+      invoicedExpenseIds,
+    } = reconcileProjectInvoiceLocks(project.id, project.name)
 
     const expenseIdsRaw = body.expenseIds ?? body.expense_ids
     const selectedExpenses: ProjectExpenseRow[] = []
@@ -2334,7 +2741,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       if (explicitIds) {
         candidates = candidates.filter((e) => explicitIds.has(e.id))
       } else {
-        candidates = candidates.filter((e) => e.status !== 'invoiced' && e.invoice_id === null)
+        candidates = candidates.filter(
+          (e) => e.status !== 'invoiced' && e.invoice_id === null && !invoicedEntryIds.has(e.id),
+        )
         if (!includeDrafts) {
           candidates = candidates.filter((e) => e.status === 'approved')
         }
@@ -2344,7 +2753,90 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
 
-    const me = currentUserIdentity(user, deps.users?.())
+    // Check monthly retainer & recurring subscription claims against all existing invoices
+    // (local DB + mirrored `aico-collab-state`) to prevent double-billing and compute multi-month claims.
+    const rangeMonths = calendarMonthsInRange(fromIso, toIso)
+    const claimedRetainerMonths = new Map<string, string>()
+    const claimedRecurringMonths = new Map<string, Map<string, string>>()
+    for (const inv of existingInvoices) {
+      const claims = extractSnapshotMonthlyClaims(inv)
+      for (const m of claims.retainerMonths) {
+        if (!claimedRetainerMonths.has(m)) claimedRetainerMonths.set(m, inv.number)
+      }
+      for (const [tplId, months] of claims.recurringMonths) {
+        let map = claimedRecurringMonths.get(tplId)
+        if (!map) {
+          map = new Map<string, string>()
+          claimedRecurringMonths.set(tplId, map)
+        }
+        for (const m of months) {
+          if (!map.has(m)) map.set(m, inv.number)
+        }
+      }
+    }
+
+    const hubPrefix = formatHubPrefix(deps.hostName)
+    const year = new Date(Date.parse(toIso)).getUTCFullYear()
+    const seq = deps.store.nextInvoiceSequence(hubPrefix, year)
+
+    const retainerCents = includeRetainer ? project.settings.billing_retainer_cents : 0
+    let retainerBillingMonths: string[] | undefined
+    if (includeRetainer && retainerCents > 0) {
+      const unbilled = rangeMonths.filter((m) => !claimedRetainerMonths.has(m))
+      if (unbilled.length === 0) {
+        const existingNumbers = [
+          ...new Set(
+            rangeMonths
+              .map((m) => claimedRetainerMonths.get(m))
+              .filter((n): n is string => Boolean(n)),
+          ),
+        ]
+        return {
+          result: {
+            ok: false as const,
+            error: 'retainer_already_invoiced' as const,
+            months: rangeMonths,
+            detail: `Monthly retainer for ${rangeMonths.join(', ')} is already invoiced${existingNumbers.length > 0 ? ` (${existingNumbers.join(', ')})` : ''}`,
+          },
+          hubPrefix,
+          year,
+          seq,
+          selectedExpenses,
+        }
+      }
+      retainerBillingMonths = unbilled
+    }
+
+    const recurringBillingMonths: Record<string, string[]> = {}
+    const duplicateRecurringTemplates: string[] = []
+    const duplicateRecurringMonths = new Set<string>()
+    for (const tpl of selectedRecurring) {
+      const claimed = claimedRecurringMonths.get(tpl.id)
+      const unbilled = rangeMonths.filter((m) => !claimed?.has(m))
+      if (unbilled.length === 0) {
+        duplicateRecurringTemplates.push(tpl.id)
+        for (const m of rangeMonths) duplicateRecurringMonths.add(m)
+      } else {
+        recurringBillingMonths[tpl.id] = unbilled
+      }
+    }
+    if (duplicateRecurringTemplates.length > 0) {
+      const dupMonths = [...duplicateRecurringMonths].sort()
+      return {
+        result: {
+          ok: false as const,
+          error: 'recurring_expense_already_invoiced' as const,
+          template_ids: duplicateRecurringTemplates,
+          months: dupMonths,
+          detail: `Recurring expense(s) ${duplicateRecurringTemplates.join(', ')} for ${dupMonths.join(', ')} already invoiced`,
+        },
+        hubPrefix,
+        year,
+        seq,
+        selectedExpenses,
+      }
+    }
+
     const watermarks = gatherInvoiceWatermarks(
       project.id,
       me.email,
@@ -2353,9 +2845,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       selectedExpenses,
       includeTimeEntries,
     )
-    const hubPrefix = formatHubPrefix(deps.hostName)
-    const year = new Date(Date.parse(toIso)).getUTCFullYear()
-    const seq = deps.store.nextInvoiceSequence(hubPrefix, year)
 
     let client: string | InvoiceClientSnapshot | null = project.settings.billing_client
     if (body.client && typeof body.client === 'object' && !Array.isArray(body.client)) {
@@ -2379,7 +2868,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         ? Math.round(priorCarryoverRaw)
         : findPriorCarryoverMinutes(project.id, project.name, fromIso, retainerRollover)
 
-    const retainerCents = includeRetainer ? project.settings.billing_retainer_cents : 0
     const retainerInput =
       includeRetainer && retainerCents > 0
         ? {
@@ -2391,8 +2879,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             overageRateCents,
             priorCarryoverMinutes,
             billOverage,
+            billingMonths: retainerBillingMonths,
           }
         : null
+
+    // Ensure entries/expenses locked by mirrored snapshots carry invoiced status into buildInvoiceSnapshot.
+    const reconciledCandidates = candidates.map((e) => {
+      const invId = invoicedEntryIds.get(e.id)
+      return invId ? { ...e, status: 'invoiced' as const, invoice_id: invId } : e
+    })
+    const reconciledExpenses = selectedExpenses.map((e) => {
+      const invId = invoicedExpenseIds.get(e.id)
+      return invId ? { ...e, status: 'invoiced' as const, invoice_id: invId } : e
+    })
 
     const result = buildInvoiceSnapshot({
       hubId: deps.hostName,
@@ -2401,14 +2900,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       client,
       roleTitle,
       range: { start: rangeStart, end: rangeEnd },
-      entries: candidates.map(toTimeEntryRecord),
+      entries: reconciledCandidates.map(toTimeEntryRecord),
       rates: project.settings.billing_rates,
       baseRateCents: project.settings.billing_base_rate_cents || null,
       discounts,
       retainer: retainerInput,
       billOverage,
       recurringExpenses: selectedRecurring,
-      expenses: selectedExpenses.map(toProjectExpense),
+      recurringBillingMonths,
+      expenses: reconciledExpenses.map(toProjectExpense),
       watermarks,
       issuerEmail: me.email,
       issuedBy: me.name,
@@ -2425,7 +2925,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     async (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
-      const { result } = prepareInvoiceInput(project, body, ctx.user)
+      const { result } = await prepareInvoiceInput(project, body, ctx.user)
       if (!result.ok) {
         return result
       }
@@ -2441,7 +2941,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     async (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
-      const { result, hubPrefix, year, seq } = prepareInvoiceInput(project, body, ctx.user)
+      const { result, hubPrefix, year, seq } = await prepareInvoiceInput(project, body, ctx.user)
 
       if (!result.ok) {
         if (result.error === 'peer_watermark_behind') {
@@ -2467,6 +2967,23 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             error: 'expenses_already_invoiced',
             detail: 'One or more selected expenses are already invoiced',
             expense_ids: result.expense_ids,
+          })
+          return RAW
+        }
+        if (result.error === 'retainer_already_invoiced') {
+          sendJson(ctx.res, 409, {
+            error: 'retainer_already_invoiced',
+            detail: result.detail,
+            months: result.months,
+          })
+          return RAW
+        }
+        if (result.error === 'recurring_expense_already_invoiced') {
+          sendJson(ctx.res, 409, {
+            error: 'recurring_expense_already_invoiced',
+            detail: result.detail,
+            template_ids: result.template_ids,
+            months: result.months,
           })
           return RAW
         }
@@ -2518,9 +3035,25 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           expenseIds,
         )
       } catch (error) {
+        if (error instanceof BillingConflictError) {
+          sendJson(ctx.res, 409, {
+            error: error.code,
+            detail: error.message,
+            ...(error.details.entryIds ? { entry_ids: error.details.entryIds } : {}),
+            ...(error.details.expenseIds ? { expense_ids: error.details.expenseIds } : {}),
+            ...(error.details.months ? { months: error.details.months } : {}),
+            ...(error.details.templateIds ? { template_ids: error.details.templateIds } : {}),
+          })
+          return RAW
+        }
         throw new HttpError(409, (error as Error).message)
       }
 
+      // Mirror BOTH locked time entries AND locked project expenses alongside the frozen invoice.
+      for (const entryId of entryIds) {
+        const lockedEntry = deps.store.getTimeEntry(entryId)
+        if (lockedEntry) await mirrorEntryToStateRepo(lockedEntry)
+      }
       for (const expId of expenseIds) {
         const lockedExp = deps.store.getProjectExpense(expId)
         if (lockedExp) await mirrorExpenseToStateRepo(lockedExp)

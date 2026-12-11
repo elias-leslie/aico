@@ -415,7 +415,7 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
       entries: invoiced,
       rates: { default: 150 },
       issuerEmail: 'kasadis@example.com',
-      watermarks: { nate: '2026-12-14T00:00:00.000Z' },
+      watermarks: { 'nate@example.com': '2026-12-14T00:00:00.000Z' },
     })
     expect(dup).toEqual({
       ok: false,
@@ -522,7 +522,7 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
       expenses: oneOff,
       issuerEmail: 'kasadis@example.com',
       issuedBy: 'Kasadis',
-      watermarks: { nate: '2027-01-01T00:00:00.000Z' },
+      watermarks: { 'nate@example.com': '2027-01-01T00:00:00.000Z' },
       now: '2027-01-01T01:00:00.000Z',
     })
 
@@ -572,7 +572,7 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
         includesHours: false,
       },
       issuerEmail: 'kasadis@example.com',
-      watermarks: { nate: '2027-01-01T00:00:00.000Z' },
+      watermarks: { 'nate@example.com': '2027-01-01T00:00:00.000Z' },
     })
     expect(plusHours.ok).toBe(true)
     if (!plusHours.ok) throw new Error('Expected ok')
@@ -896,5 +896,242 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     expect(waivedInv.invoice.expenses_cents).toBe(40_000)
     expect(waivedInv.invoice.subtotal_cents).toBe(340_000) // Retainer + expenses only
     expect(waivedInv.invoice.total_cents).toBe(340_000)
+  })
+
+  it('keeps fully discounted $0/hr effective rate at $0 instead of reverting to default (#15)', () => {
+    const entry: TimeEntryRecord = {
+      id: 'e-free',
+      project_id: 'seeyousunday',
+      user_email: 'kasadis@example.com',
+      user_name: 'Kasadis',
+      started_at: '2026-12-08T10:00:00.000Z',
+      ended_at: '2026-12-08T11:00:00.000Z',
+      raw_minutes: 60,
+      billable_minutes: 60,
+      adjustment_min: 0,
+      billable: true,
+      status: 'approved',
+      source: 'manual',
+      source_ref: null,
+      note: 'Pro bono hour',
+      invoice_id: null,
+    }
+    const built = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 30,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: [entry],
+      rates: { default: 100 },
+      discounts: [
+        { id: 'full', label: '100% rate credit', kind: 'rate_cents', amount: 10_000, active: true },
+      ],
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error('Expected ok')
+    expect(built.invoice.rate_breakdown?.effective_rate_cents).toBe(0)
+    expect(built.invoice.line_items[0].rate_cents).toBe(0)
+    expect(built.invoice.line_items[0].amount_cents).toBe(0)
+    expect(built.invoice.labor_cents).toBe(0)
+    expect(built.invoice.total_cents).toBe(0)
+  })
+
+  it('accrues zero unused allowance or rollover hours for add-on retainers with includesHours=false (#16)', () => {
+    const built = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 31,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: [],
+      rates: { default: 100 },
+      retainer: {
+        label: 'Advisory add-on',
+        amountCents: 100_000,
+        includesHours: false,
+        retainerRollover: true,
+      },
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error('Expected ok')
+    expect(built.invoice.retainer_summary).toMatchObject({
+      includes_hours: false,
+      rollover: false,
+      included_minutes: 0,
+      carryover_minutes: 0,
+      available_minutes: 0,
+      used_minutes: 0,
+      remaining_minutes: 0,
+      expired_minutes: 0,
+      overage_minutes: 0,
+    })
+    expect(built.invoice.retainer_line?.included_minutes).toBeUndefined()
+  })
+
+  it('calculates multi-month retainers and recurring expenses per distinct calendar month (#14)', () => {
+    const built = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 32,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-10-01', end: '2026-11-30' },
+      entries: [],
+      rates: { default: 125 },
+      retainer: {
+        label: 'Monthly retainer',
+        amountCents: 300_000,
+        includesHours: true,
+        retainerHours: 24,
+      },
+      recurringExpenses: [
+        { id: 'codex', description: 'Codex Pro', amountCents: 20_000, active: true },
+      ],
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error('Expected ok')
+    expect(built.invoice.retainer_months).toEqual(['2026-10', '2026-11'])
+    expect(built.invoice.retainer_cents).toBe(600_000)
+    expect(built.invoice.retainer_summary?.included_minutes).toBe(48 * 60)
+    expect(built.invoice.recurring_expense_months).toEqual({ codex: ['2026-10', '2026-11'] })
+    expect(built.invoice.expense_lines).toHaveLength(2)
+    expect(built.invoice.expense_lines.map((l) => l.billing_month)).toEqual(['2026-10', '2026-11'])
+    expect(built.invoice.expenses_cents).toBe(40_000)
+    expect(built.invoice.total_cents).toBe(640_000)
+  })
+
+  it('requires exact full-email watermark matches so users sharing an email local part never collide (#24)', () => {
+    const entry: TimeEntryRecord = {
+      id: 'e-alice-b',
+      project_id: 'seeyousunday',
+      user_email: 'alice@client.test',
+      user_name: 'Alice Client',
+      started_at: '2026-12-08T10:00:00.000Z',
+      ended_at: '2026-12-08T11:00:00.000Z',
+      raw_minutes: 60,
+      billable_minutes: 60,
+      adjustment_min: 0,
+      billable: true,
+      status: 'approved',
+      source: 'manual',
+      source_ref: null,
+      note: 'Client work',
+      invoice_id: null,
+    }
+    // Watermark for alice@other.test (same local-part "alice") MUST NOT satisfy alice@client.test,
+    // and issuer alice@company.test MUST NOT skip collaborator alice@client.test!
+    const blocked = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 33,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-07', end: '2026-12-13' },
+      entries: [entry],
+      rates: { default: 100 },
+      issuerEmail: 'alice@company.test',
+      watermarks: [
+        { id: 'alice', email: 'alice@other.test', synced_at: '2026-12-14T00:00:00.000Z' },
+        { id: 'alice', email: 'alice@client.test', synced_at: '2026-12-10T00:00:00.000Z' },
+      ],
+    })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok && blocked.error === 'peer_watermark_behind') {
+      expect(blocked.peers.map((p) => p.email)).toContain('alice@client.test')
+    } else {
+      throw new Error('Expected peer_watermark_behind for alice@client.test')
+    }
+  })
+
+  it('multiplies integer minutes by integer cents before dividing by 60 (22 min @ 10005 cents/hr -> 3669 cents) (#27)', () => {
+    const laborEntry: TimeEntryRecord = {
+      id: 'e-round',
+      project_id: 'seeyousunday',
+      user_email: 'kasadis@example.com',
+      user_name: 'Kasadis',
+      started_at: '2026-12-08T10:00:00.000Z',
+      ended_at: '2026-12-08T10:22:00.000Z',
+      raw_minutes: 22,
+      billable_minutes: 22,
+      adjustment_min: 0,
+      billable: true,
+      status: 'approved',
+      source: 'manual',
+      source_ref: null,
+      note: 'Precision test',
+      invoice_id: null,
+    }
+    const laborInv = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 34,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: [laborEntry],
+      rates: { default: 100.05 },
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(laborInv.ok).toBe(true)
+    if (!laborInv.ok) throw new Error('Expected ok')
+    expect(laborInv.invoice.line_items[0].amount_cents).toBe(3669)
+    expect(laborInv.invoice.labor_cents).toBe(3669)
+
+    // Same exact boundary for billed and waived overage!
+    const billedOverage = computeRetainerPeriod({
+      retainerCents: 100_000,
+      retainerHours: 1,
+      overageRateCents: 10_005,
+      billableMinutes: 60 + 22,
+      billOverage: true,
+    })
+    expect(billedOverage.overageMinutes).toBe(22)
+    expect(billedOverage.overageCents).toBe(3669)
+
+    const waivedOverage = computeRetainerPeriod({
+      retainerCents: 100_000,
+      retainerHours: 1,
+      overageRateCents: 10_005,
+      billableMinutes: 60 + 22,
+      billOverage: false,
+    })
+    expect(waivedOverage.overageCents).toBe(0)
+    expect(waivedOverage.waivedOverageCents).toBe(3669)
+  })
+
+  it('caps sequential invoice discounts at remaining subtotal and persists frozen hub/project metadata (#26, #28)', () => {
+    const built = buildInvoiceSnapshot({
+      hubId: 'origin-hub-1',
+      seq: 35,
+      project: { id: 'seeyousunday', name: 'Original Project Name' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: [],
+      rates: {},
+      retainer: { amountCents: 10_000, includesHours: false },
+      discounts: [
+        { id: 'fix80', label: 'Flat $80 credit', kind: 'fixed_cents', amount: 8_000, active: true },
+        { id: 'pct50', label: '50% credit', kind: 'percent', amount: 50, active: true },
+        { id: 'extra', label: 'Overflow credit', kind: 'fixed_cents', amount: 1_000, active: true },
+      ],
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error('Expected ok')
+    expect(built.invoice.subtotal_cents).toBe(10_000)
+    expect(built.invoice.discount_lines.map((d) => d.discount_cents)).toEqual([8_000, 2_000])
+    expect(built.invoice.discount_cents).toBe(10_000)
+    expect(built.invoice.total_cents).toBe(0)
+    const sumLines = built.invoice.discount_lines.reduce((s, d) => s + d.discount_cents, 0)
+    expect(sumLines).toBe(built.invoice.discount_cents)
+    expect(built.invoice.subtotal_cents - built.invoice.total_cents).toBe(
+      built.invoice.discount_cents,
+    )
+
+    // Frozen metadata persists hub_id and project_name (#26)
+    const meta = JSON.parse(built.meta_json) as Record<string, unknown>
+    expect(meta.hub_id).toBe('origin-hub-1')
+    expect(meta.project_name).toBe('Original Project Name')
   })
 })

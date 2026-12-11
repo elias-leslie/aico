@@ -9,13 +9,175 @@
 // filter out, and `session_seen` carries `seq` (it merges by max). Nothing is
 // deleted physically except by tombstone cleanup (sync/engine.ts).
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { baseOf, metaClock } from '@aico/shared/hlc'
 import { type Database, openPrivateDb, readMeta, transactor, writeMeta } from '@aico/store'
-import type { BillingDiscount, ExpenseStatus, RecurringExpenseTemplate } from '@aico/time'
+import {
+  type BillingDiscount,
+  calendarMonthsInRange,
+  type ExpenseStatus,
+  type RecurringExpenseTemplate,
+} from '@aico/time'
 import { hostNameFrom } from './config'
 import type { SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
+
+export function deterministicAutoEntryId(
+  projectId: string,
+  userEmail: string,
+  sourceRef: string,
+): string {
+  const digest = createHash('sha256')
+    .update(
+      `${projectId.trim().toLowerCase()}\0${userEmail.trim().toLowerCase()}\0${sourceRef.trim()}`,
+    )
+    .digest('hex')
+    .slice(0, 24)
+  return `auto-${digest}`
+}
+
+export class BillingConflictError extends Error {
+  constructor(
+    public readonly code:
+      | 'entries_already_invoiced'
+      | 'expenses_already_invoiced'
+      | 'retainer_already_invoiced'
+      | 'recurring_expense_already_invoiced',
+    message: string,
+    public readonly details: {
+      entryIds?: string[]
+      expenseIds?: string[]
+      months?: string[]
+      templateIds?: string[]
+    } = {},
+  ) {
+    super(message)
+    this.name = 'BillingConflictError'
+  }
+}
+
+export interface AutoUpsertResult {
+  entry: TimeEntryRow
+  changed: boolean
+  tombstoned: boolean
+  superseded: TimeEntryRow[]
+}
+
+/** Extract claimed retainer months and per-template recurring months from an InvoiceRow. */
+function extractInvoiceMonthlyClaims(row: {
+  range_start: string
+  range_end: string
+  retainer_cents: number
+  retainer_json: string | null
+  expenses_json: string
+  meta_json: string | null
+}): {
+  retainerMonths: string[]
+  recurringMonths: Map<string, Set<string>>
+} {
+  const fallbackMonths = calendarMonthsInRange(row.range_start, row.range_end)
+  const retainerMonthSet = new Set<string>()
+  const recurringMonths = new Map<string, Set<string>>()
+
+  const addRecurring = (tplId: string, month: string) => {
+    const cleanId = tplId.trim()
+    const cleanMonth = month.trim()
+    if (!cleanId || !/^\d{4}-(?:0[1-9]|1[0-2])$/.test(cleanMonth)) return
+    let set = recurringMonths.get(cleanId)
+    if (!set) {
+      set = new Set<string>()
+      recurringMonths.set(cleanId, set)
+    }
+    set.add(cleanMonth)
+  }
+
+  let hasExplicitRetainerMonths = false
+  if (row.meta_json) {
+    try {
+      const meta = JSON.parse(row.meta_json) as Record<string, unknown>
+      if (Array.isArray(meta.retainer_months)) {
+        for (const m of meta.retainer_months) {
+          if (typeof m === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(m.trim())) {
+            retainerMonthSet.add(m.trim())
+            hasExplicitRetainerMonths = true
+          }
+        }
+      }
+      if (
+        meta.recurring_expense_months &&
+        typeof meta.recurring_expense_months === 'object' &&
+        !Array.isArray(meta.recurring_expense_months)
+      ) {
+        for (const [tplId, months] of Object.entries(
+          meta.recurring_expense_months as Record<string, unknown>,
+        )) {
+          if (Array.isArray(months)) {
+            for (const m of months) {
+              if (typeof m === 'string') addRecurring(tplId, m)
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed meta_json.
+    }
+  }
+
+  if (!hasExplicitRetainerMonths && row.retainer_json) {
+    try {
+      const ret = JSON.parse(row.retainer_json) as Record<string, unknown>
+      if (Array.isArray(ret.billing_months)) {
+        for (const m of ret.billing_months) {
+          if (typeof m === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(m.trim())) {
+            retainerMonthSet.add(m.trim())
+            hasExplicitRetainerMonths = true
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed retainer_json.
+    }
+  }
+
+  if (!hasExplicitRetainerMonths && (row.retainer_cents > 0 || row.retainer_json !== null)) {
+    for (const m of fallbackMonths) retainerMonthSet.add(m)
+  }
+
+  if (row.expenses_json) {
+    try {
+      const lines = JSON.parse(row.expenses_json) as unknown
+      if (Array.isArray(lines)) {
+        for (const rawLine of lines) {
+          if (!rawLine || typeof rawLine !== 'object') continue
+          const line = rawLine as Record<string, unknown>
+          if (line.kind !== 'recurring') continue
+          const tplId =
+            typeof line.recurring_template_id === 'string' ? line.recurring_template_id.trim() : ''
+          if (!tplId) continue
+          const explicitMonth =
+            typeof line.billing_month === 'string' &&
+            /^\d{4}-(?:0[1-9]|1[0-2])$/.test(line.billing_month.trim())
+              ? line.billing_month.trim()
+              : typeof line.date === 'string' && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(line.date.trim())
+                ? line.date.trim()
+                : null
+          if (explicitMonth) {
+            addRecurring(tplId, explicitMonth)
+          } else if (!recurringMonths.has(tplId)) {
+            for (const m of fallbackMonths) addRecurring(tplId, m)
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed expenses_json.
+    }
+  }
+
+  return {
+    retainerMonths: [...retainerMonthSet].sort(),
+    recurringMonths,
+  }
+}
 
 export const SCHEMA_VERSION = 11
 
@@ -1758,6 +1920,129 @@ export class WebStore {
     return rows.map((row) => this.activityFromRow(row))
   }
 
+  /**
+   * Query raw `time_activity` events covering `[fromMs, toMs]` and expand backward/forward
+   * per user until an actual inactivity gap (`> idleGapMs`) is found (bounded by `maxExpandMs`,
+   * default 24h on each side) so continuous sessions crossing the window edge are never truncated
+   * into overlapping duplicate draft blocks.
+   */
+  listContiguousTimeActivity(filter: {
+    projectId: string
+    fromMs: number
+    toMs: number
+    idleGapMs: number
+    maxExpandMs?: number
+  }): TimeActivityRow[] {
+    const projectId = filter.projectId.trim().toLowerCase()
+    const idleGapMs = Math.max(60_000, Math.trunc(filter.idleGapMs))
+    const maxExpandMs = Math.max(idleGapMs, Math.trunc(filter.maxExpandMs ?? 24 * 60 * 60_000))
+    const chunkMs = Math.max(idleGapMs * 12, 60 * 60_000)
+
+    let cursorFrom = Math.trunc(filter.fromMs) - idleGapMs
+    let cursorTo = Math.trunc(filter.toMs) + idleGapMs
+    const minLimit = Math.trunc(filter.fromMs) - maxExpandMs
+    const maxLimit = Math.trunc(filter.toMs) + maxExpandMs
+
+    const byId = new Map<string, TimeActivityRow>()
+    const earliestByUser = new Map<string, number>()
+    const latestByUser = new Map<string, number>()
+
+    const absorb = (rows: TimeActivityRow[]) => {
+      for (const row of rows) {
+        if (!byId.has(row.id)) byId.set(row.id, row)
+        const user = row.user_email.toLowerCase()
+        const prevMin = earliestByUser.get(user)
+        if (prevMin === undefined || row.at < prevMin) earliestByUser.set(user, row.at)
+        const prevMax = latestByUser.get(user)
+        if (prevMax === undefined || row.at > prevMax) latestByUser.set(user, row.at)
+      }
+    }
+
+    absorb(this.listTimeActivity({ projectId, fromMs: cursorFrom, toMs: cursorTo }))
+
+    // Expand backward until no user has an event within `idleGapMs` of the left boundary.
+    while (cursorFrom > minLimit) {
+      const boundaryUsers = new Set<string>()
+      for (const [user, minAt] of earliestByUser) {
+        if (minAt - cursorFrom <= idleGapMs) boundaryUsers.add(user)
+      }
+      if (boundaryUsers.size === 0) break
+      const nextFrom = Math.max(minLimit, cursorFrom - chunkMs)
+      const chunk = this.listTimeActivity({ projectId, fromMs: nextFrom, toMs: cursorFrom - 1 })
+      if (chunk.length === 0) break
+      // Walk chunk in reverse chronological order per boundary user to connect continuous chains.
+      let connectedAny = false
+      const byUser = new Map<string, TimeActivityRow[]>()
+      for (const row of chunk) {
+        const user = row.user_email.toLowerCase()
+        if (!boundaryUsers.has(user)) continue
+        let list = byUser.get(user)
+        if (!list) {
+          list = []
+          byUser.set(user, list)
+        }
+        list.push(row)
+      }
+      for (const [user, list] of byUser) {
+        let anchor = earliestByUser.get(user) as number
+        for (let i = list.length - 1; i >= 0; i -= 1) {
+          const row = list[i]
+          if (anchor - row.at <= idleGapMs) {
+            if (!byId.has(row.id)) byId.set(row.id, row)
+            anchor = row.at
+            earliestByUser.set(user, anchor)
+            connectedAny = true
+          } else {
+            break
+          }
+        }
+      }
+      cursorFrom = nextFrom
+      if (!connectedAny) break
+    }
+
+    // Expand forward until no user has an event within `idleGapMs` of the right boundary.
+    while (cursorTo < maxLimit) {
+      const boundaryUsers = new Set<string>()
+      for (const [user, maxAt] of latestByUser) {
+        if (cursorTo - maxAt <= idleGapMs) boundaryUsers.add(user)
+      }
+      if (boundaryUsers.size === 0) break
+      const nextTo = Math.min(maxLimit, cursorTo + chunkMs)
+      const chunk = this.listTimeActivity({ projectId, fromMs: cursorTo + 1, toMs: nextTo })
+      if (chunk.length === 0) break
+      let connectedAny = false
+      const byUser = new Map<string, TimeActivityRow[]>()
+      for (const row of chunk) {
+        const user = row.user_email.toLowerCase()
+        if (!boundaryUsers.has(user)) continue
+        let list = byUser.get(user)
+        if (!list) {
+          list = []
+          byUser.set(user, list)
+        }
+        list.push(row)
+      }
+      for (const [user, list] of byUser) {
+        let anchor = latestByUser.get(user) as number
+        for (const row of list) {
+          if (row.at - anchor <= idleGapMs) {
+            if (!byId.has(row.id)) byId.set(row.id, row)
+            anchor = row.at
+            latestByUser.set(user, anchor)
+            connectedAny = true
+          } else {
+            break
+          }
+        }
+      }
+      cursorTo = nextTo
+      if (!connectedAny) break
+    }
+
+    return [...byId.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+  }
+
   // -- Synced time entries & frozen invoices ----------------------------------
 
   private timeEntryFromRow(row: Row): TimeEntryRow {
@@ -1878,14 +2163,25 @@ export class WebStore {
     sourceRef?: string | null
     note?: string
     invoiceId?: string | null
+    createdAt?: string
+    updatedAt?: string
   }): TimeEntryRow {
-    const id = input.id?.trim() || randomUUID()
-    const at = new Date(this.wall()).toISOString()
+    const projectId = input.projectId.trim().toLowerCase()
+    const userEmail = input.userEmail.trim().toLowerCase()
+    const sourceRef = input.sourceRef?.trim() || null
+    const id =
+      input.id?.trim() ||
+      (input.source === 'auto' && sourceRef
+        ? deterministicAutoEntryId(projectId, userEmail, sourceRef)
+        : randomUUID())
+    const nowIso = new Date(this.wall()).toISOString()
+    const createdAt = input.createdAt?.trim() || nowIso
+    const updatedAt = input.updatedAt?.trim() || createdAt
     this.transaction(() => {
       this.insertRow('time_entries', {
         id,
-        project_id: input.projectId.trim().toLowerCase(),
-        user_email: input.userEmail.trim().toLowerCase(),
+        project_id: projectId,
+        user_email: userEmail,
         user_name: (input.userName ?? '').trim(),
         started_at: input.startedAt,
         ended_at: input.endedAt,
@@ -1895,14 +2191,167 @@ export class WebStore {
         billable: input.billable === false ? 0 : 1,
         status: input.status ?? 'draft',
         source: input.source,
-        source_ref: input.sourceRef ?? null,
+        source_ref: sourceRef,
         note: (input.note ?? '').trim().slice(0, 1000),
         invoice_id: input.invoiceId ?? null,
-        created_at: at,
-        updated_at: at,
+        created_at: createdAt,
+        updated_at: updatedAt,
       })
     })
     return this.getTimeEntry(id) as TimeEntryRow
+  }
+
+  /**
+   * Insert or update an auto-sessionized draft work block with a deterministic ID derived from
+   * `(projectId, userEmail, sourceRef)`.
+   * - Approved or invoiced blocks are NEVER modified by re-sessionization.
+   * - Overlapping stale auto-drafts subsumed by the canonical block are tombstoned cleanly
+   *   (carrying forward any user note), and overlapping invoiced/approved auto blocks are never duplicated.
+   */
+  upsertAutoTimeEntryWithStatus(input: {
+    projectId: string
+    userEmail: string
+    userName?: string
+    startedAt: string
+    endedAt: string
+    rawMinutes: number
+    billableMinutes: number
+    sourceRef: string
+  }): AutoUpsertResult {
+    return this.transaction(() => {
+      const projectId = input.projectId.trim().toLowerCase()
+      const userEmail = input.userEmail.trim().toLowerCase()
+      const sourceRef = input.sourceRef.trim()
+      const deterministicId = deterministicAutoEntryId(projectId, userEmail, sourceRef)
+
+      const byRef = this.findTimeEntryBySourceRef(projectId, userEmail, sourceRef)
+      const byIdRec = this.getTimeEntryRecord(deterministicId)
+      const existing = byRef ?? (byIdRec && !byIdRec.deleted ? byIdRec.row : null)
+
+      if (!existing) {
+        // Respect existing tombstones (either by deterministic id or by source_ref).
+        const tombstoned =
+          (byIdRec?.deleted ? byIdRec.row : null) ??
+          (() => {
+            const row = this.db
+              .prepare(
+                `SELECT * FROM time_entries
+                 WHERE project_id = ? AND user_email = ? AND source_ref = ? AND deleted = 1
+                 LIMIT 1`,
+              )
+              .get(projectId, userEmail, sourceRef) as Row | undefined
+            return row ? this.timeEntryFromRow(row) : null
+          })()
+        if (tombstoned) {
+          return {
+            entry: tombstoned,
+            changed: false,
+            tombstoned: true,
+            superseded: [],
+          }
+        }
+      }
+
+      const targetId = existing?.id ?? deterministicId
+      const overlappingRows = (
+        this.db
+          .prepare(
+            `SELECT * FROM time_entries
+             WHERE project_id = ? AND user_email = ? AND source = 'auto' AND deleted = 0
+               AND started_at <= ? AND ended_at >= ? AND id != ?`,
+          )
+          .all(projectId, userEmail, input.endedAt, input.startedAt, targetId) as Row[]
+      ).map((r) => this.timeEntryFromRow(r))
+
+      const lockedOverlap = overlappingRows.find(
+        (r) => r.status !== 'draft' || r.invoice_id !== null,
+      )
+      if (!existing && lockedOverlap) {
+        // An overlapping auto block is already approved or invoiced; never create duplicate billable work.
+        return {
+          entry: lockedOverlap,
+          changed: false,
+          tombstoned: false,
+          superseded: [],
+        }
+      }
+
+      if (existing && (existing.status !== 'draft' || existing.invoice_id !== null)) {
+        return {
+          entry: existing,
+          changed: false,
+          tombstoned: false,
+          superseded: [],
+        }
+      }
+
+      // Tombstone any overlapping stale auto-drafts subsumed by this canonical block.
+      const superseded: TimeEntryRow[] = []
+      let inheritedNote = ''
+      let inheritedAdj = 0
+      const at = new Date(this.wall()).toISOString()
+      for (const stale of overlappingRows) {
+        if (stale.status !== 'draft' || stale.invoice_id !== null) continue
+        if (!inheritedNote && stale.note.trim()) inheritedNote = stale.note.trim()
+        if (inheritedAdj === 0 && stale.adjustment_min !== 0) inheritedAdj = stale.adjustment_min
+        if (this.edit('time_entries', 'id', stale.id, { deleted: 1 })) {
+          this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, stale.id)
+          superseded.push({ ...stale, updated_at: at })
+        }
+      }
+
+      if (!existing) {
+        const created = this.createTimeEntry({
+          id: deterministicId,
+          projectId,
+          userEmail,
+          userName: input.userName,
+          startedAt: input.startedAt,
+          endedAt: input.endedAt,
+          rawMinutes: input.rawMinutes,
+          billableMinutes: input.billableMinutes,
+          adjustmentMin: inheritedAdj,
+          source: 'auto',
+          sourceRef,
+          note: inheritedNote,
+          status: 'draft',
+        })
+        return { entry: created, changed: true, tombstoned: false, superseded }
+      }
+
+      const nextRaw = Math.max(existing.raw_minutes, Math.round(input.rawMinutes))
+      const nextBillable = Math.max(existing.billable_minutes, Math.round(input.billableMinutes))
+      const nextEnded = input.endedAt > existing.ended_at ? input.endedAt : existing.ended_at
+      const nextStarted =
+        input.startedAt < existing.started_at ? input.startedAt : existing.started_at
+      const nextNote = existing.note.trim() ? existing.note : inheritedNote
+      if (
+        nextRaw === existing.raw_minutes &&
+        nextBillable === existing.billable_minutes &&
+        nextEnded === existing.ended_at &&
+        nextStarted === existing.started_at &&
+        nextNote === existing.note
+      ) {
+        return { entry: existing, changed: false, tombstoned: false, superseded }
+      }
+      if (
+        this.edit('time_entries', 'id', existing.id, {
+          started_at: nextStarted,
+          ended_at: nextEnded,
+          raw_minutes: nextRaw,
+          billable_minutes: nextBillable,
+          note: nextNote,
+        })
+      ) {
+        this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, existing.id)
+      }
+      return {
+        entry: this.getTimeEntry(existing.id) as TimeEntryRow,
+        changed: true,
+        tombstoned: false,
+        superseded,
+      }
+    })
   }
 
   /**
@@ -1920,78 +2369,7 @@ export class WebStore {
     billableMinutes: number
     sourceRef: string
   }): TimeEntryRow {
-    const projectId = input.projectId.trim().toLowerCase()
-    const userEmail = input.userEmail.trim().toLowerCase()
-    const existing = this.findTimeEntryBySourceRef(projectId, userEmail, input.sourceRef)
-    if (!existing) {
-      // Also check if an existing deleted tombstone holds this sourceRef so user-deleted drafts stay deleted.
-      const tombstoned = this.db
-        .prepare(
-          `SELECT id FROM time_entries
-           WHERE project_id = ? AND user_email = ? AND source_ref = ? AND deleted = 1
-           LIMIT 1`,
-        )
-        .get(projectId, userEmail, input.sourceRef) as Row | undefined
-      if (tombstoned) {
-        return {
-          id: String(tombstoned.id),
-          project_id: projectId,
-          user_email: userEmail,
-          user_name: input.userName ?? '',
-          started_at: input.startedAt,
-          ended_at: input.endedAt,
-          raw_minutes: input.rawMinutes,
-          billable_minutes: input.billableMinutes,
-          adjustment_min: 0,
-          billable: true,
-          status: 'draft',
-          source: 'auto',
-          source_ref: input.sourceRef,
-          note: '',
-          invoice_id: null,
-          created_at: new Date(this.wall()).toISOString(),
-          updated_at: new Date(this.wall()).toISOString(),
-        }
-      }
-      return this.createTimeEntry({
-        projectId,
-        userEmail,
-        userName: input.userName,
-        startedAt: input.startedAt,
-        endedAt: input.endedAt,
-        rawMinutes: input.rawMinutes,
-        billableMinutes: input.billableMinutes,
-        source: 'auto',
-        sourceRef: input.sourceRef,
-        status: 'draft',
-      })
-    }
-    if (existing.status !== 'draft' || existing.invoice_id !== null) {
-      return existing
-    }
-    const nextRaw = Math.max(existing.raw_minutes, Math.round(input.rawMinutes))
-    const nextBillable = Math.max(existing.billable_minutes, Math.round(input.billableMinutes))
-    const nextEnded = input.endedAt > existing.ended_at ? input.endedAt : existing.ended_at
-    if (
-      nextRaw === existing.raw_minutes &&
-      nextBillable === existing.billable_minutes &&
-      nextEnded === existing.ended_at
-    ) {
-      return existing
-    }
-    const at = new Date(this.wall()).toISOString()
-    this.transaction(() => {
-      if (
-        this.edit('time_entries', 'id', existing.id, {
-          ended_at: nextEnded,
-          raw_minutes: nextRaw,
-          billable_minutes: nextBillable,
-        })
-      ) {
-        this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, existing.id)
-      }
-    })
-    return this.getTimeEntry(existing.id) as TimeEntryRow
+    return this.upsertAutoTimeEntryWithStatus(input).entry
   }
 
   updateTimeEntry(
@@ -2000,11 +2378,13 @@ export class WebStore {
       adjustmentMin?: number
       billable?: boolean
       note?: string
-      status?: 'draft' | 'approved'
+      status?: TimeEntryStatus
+      invoiceId?: string | null
       startedAt?: string
       endedAt?: string
       rawMinutes?: number
       billableMinutes?: number
+      updatedAt?: string
     },
   ): TimeEntryRow | null {
     return this.transaction(() => {
@@ -2019,22 +2399,53 @@ export class WebStore {
       if (patch.billable !== undefined) changes.billable = patch.billable ? 1 : 0
       if (patch.note !== undefined) changes.note = patch.note.trim().slice(0, 1000)
       if (patch.status !== undefined) changes.status = patch.status
+      if (patch.invoiceId !== undefined) changes.invoice_id = patch.invoiceId
       if (patch.startedAt !== undefined) changes.started_at = patch.startedAt
       if (patch.endedAt !== undefined) changes.ended_at = patch.endedAt
       if (patch.rawMinutes !== undefined)
         changes.raw_minutes = Math.max(0, Math.round(patch.rawMinutes))
       if (patch.billableMinutes !== undefined)
         changes.billable_minutes = Math.max(0, Math.round(patch.billableMinutes))
+      const nextUpdatedAt = patch.updatedAt?.trim() || new Date(this.wall()).toISOString()
       if (this.edit('time_entries', 'id', id, changes)) {
         this.db
           .prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?')
-          .run(new Date(this.wall()).toISOString(), id)
+          .run(nextUpdatedAt, id)
+      } else if (patch.updatedAt?.trim()) {
+        const incomingMs = Date.parse(nextUpdatedAt)
+        const existingMs = Date.parse(existing.updated_at)
+        if (!Number.isNaN(incomingMs) && (Number.isNaN(existingMs) || incomingMs > existingMs)) {
+          this.db
+            .prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?')
+            .run(nextUpdatedAt, id)
+        }
       }
       return this.getTimeEntry(id)
     })
   }
 
-  deleteTimeEntry(id: string): boolean {
+  /** Reconcile a time entry against an immutable invoice snapshot (restoring if tombstoned and locking as invoiced). */
+  lockTimeEntryFromInvoice(id: string, invoiceId: string, updatedAt?: string): boolean {
+    return this.transaction(() => {
+      const rec = this.getTimeEntryRecord(id)
+      if (!rec) return false
+      if (!rec.deleted && rec.row.status === 'invoiced' && rec.row.invoice_id === invoiceId) {
+        return false
+      }
+      const at = updatedAt?.trim() || new Date(this.wall()).toISOString()
+      const changed = this.edit('time_entries', 'id', id, {
+        deleted: 0,
+        status: 'invoiced',
+        invoice_id: invoiceId,
+      })
+      if (changed) {
+        this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, id)
+      }
+      return changed
+    })
+  }
+
+  deleteTimeEntry(id: string, options: { updatedAt?: string } = {}): boolean {
     return this.transaction(() => {
       const existing = this.getTimeEntry(id)
       if (!existing) return false
@@ -2045,9 +2456,57 @@ export class WebStore {
       if (changed) {
         this.db
           .prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?')
-          .run(new Date(this.wall()).toISOString(), id)
+          .run(options.updatedAt?.trim() || new Date(this.wall()).toISOString(), id)
       }
       return changed
+    })
+  }
+
+  /** Record a tombstoned time entry learned from a remote mirror so local auto-sessionization will not recreate it. */
+  recordRemoteTimeEntryTombstone(input: {
+    id: string
+    projectId: string
+    userEmail: string
+    userName?: string
+    startedAt: string
+    endedAt?: string
+    source?: TimeEntrySource
+    sourceRef?: string | null
+    updatedAt?: string
+  }): void {
+    this.transaction(() => {
+      const existing = this.getTimeEntryRecord(input.id)
+      if (existing) return
+      const at = input.updatedAt?.trim() || new Date(this.wall()).toISOString()
+      const stamp = this.stamp()
+      const fields: Record<string, Value> = {
+        id: input.id,
+        project_id: input.projectId.trim().toLowerCase(),
+        user_email: input.userEmail.trim().toLowerCase(),
+        user_name: (input.userName ?? '').trim(),
+        started_at: input.startedAt,
+        ended_at: input.endedAt ?? input.startedAt,
+        raw_minutes: 0,
+        billable_minutes: 0,
+        adjustment_min: 0,
+        billable: 0,
+        status: 'draft',
+        source: input.source ?? 'auto',
+        source_ref: input.sourceRef?.trim() || null,
+        note: '',
+        invoice_id: null,
+        created_at: at,
+        updated_at: at,
+        ...stamp,
+        prev: null,
+        deleted: 1,
+      }
+      const names = Object.keys(fields)
+      this.db
+        .prepare(
+          `INSERT INTO time_entries (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`,
+        )
+        .run(...names.map((n) => fields[n] as Value))
     })
   }
 
@@ -2150,9 +2609,13 @@ export class WebStore {
     note?: string
     invoiceId?: string | null
     recurringTemplateId?: string | null
+    createdAt?: string
+    updatedAt?: string
   }): ProjectExpenseRow {
     const id = input.id?.trim() || randomUUID()
-    const at = new Date(this.wall()).toISOString()
+    const nowIso = new Date(this.wall()).toISOString()
+    const createdAt = input.createdAt?.trim() || nowIso
+    const updatedAt = input.updatedAt?.trim() || createdAt
     this.transaction(() => {
       this.insertRow('project_expenses', {
         id,
@@ -2168,8 +2631,8 @@ export class WebStore {
         note: (input.note ?? '').trim().slice(0, 1000),
         invoice_id: input.invoiceId ?? null,
         recurring_template_id: input.recurringTemplateId?.trim() || null,
-        created_at: at,
-        updated_at: at,
+        created_at: createdAt,
+        updated_at: updatedAt,
       })
     })
     return this.getProjectExpense(id) as ProjectExpenseRow
@@ -2183,8 +2646,10 @@ export class WebStore {
       category?: string | null
       amountCents?: number
       billable?: boolean
-      status?: 'draft' | 'approved'
+      status?: ExpenseStatus
+      invoiceId?: string | null
       note?: string
+      updatedAt?: string
     },
   ): ProjectExpenseRow | null {
     return this.transaction(() => {
@@ -2204,17 +2669,48 @@ export class WebStore {
         changes.amount_cents = Math.max(1, Math.round(patch.amountCents))
       if (patch.billable !== undefined) changes.billable = patch.billable ? 1 : 0
       if (patch.status !== undefined) changes.status = patch.status
+      if (patch.invoiceId !== undefined) changes.invoice_id = patch.invoiceId
       if (patch.note !== undefined) changes.note = patch.note.trim().slice(0, 1000)
+      const nextUpdatedAt = patch.updatedAt?.trim() || new Date(this.wall()).toISOString()
       if (this.edit('project_expenses', 'id', id, changes)) {
         this.db
           .prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?')
-          .run(new Date(this.wall()).toISOString(), id)
+          .run(nextUpdatedAt, id)
+      } else if (patch.updatedAt?.trim()) {
+        const incomingMs = Date.parse(nextUpdatedAt)
+        const existingMs = Date.parse(existing.updated_at)
+        if (!Number.isNaN(incomingMs) && (Number.isNaN(existingMs) || incomingMs > existingMs)) {
+          this.db
+            .prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?')
+            .run(nextUpdatedAt, id)
+        }
       }
       return this.getProjectExpense(id)
     })
   }
 
-  deleteProjectExpense(id: string): boolean {
+  /** Reconcile a project expense against an immutable invoice snapshot (restoring if tombstoned and locking as invoiced). */
+  lockProjectExpenseFromInvoice(id: string, invoiceId: string, updatedAt?: string): boolean {
+    return this.transaction(() => {
+      const rec = this.getProjectExpenseRecord(id)
+      if (!rec) return false
+      if (!rec.deleted && rec.row.status === 'invoiced' && rec.row.invoice_id === invoiceId) {
+        return false
+      }
+      const at = updatedAt?.trim() || new Date(this.wall()).toISOString()
+      const changed = this.edit('project_expenses', 'id', id, {
+        deleted: 0,
+        status: 'invoiced',
+        invoice_id: invoiceId,
+      })
+      if (changed) {
+        this.db.prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?').run(at, id)
+      }
+      return changed
+    })
+  }
+
+  deleteProjectExpense(id: string, options: { updatedAt?: string } = {}): boolean {
     return this.transaction(() => {
       const existing = this.getProjectExpense(id)
       if (!existing) return false
@@ -2225,7 +2721,7 @@ export class WebStore {
       if (changed) {
         this.db
           .prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?')
-          .run(new Date(this.wall()).toISOString(), id)
+          .run(options.updatedAt?.trim() || new Date(this.wall()).toISOString(), id)
       }
       return changed
     })
@@ -2348,25 +2844,155 @@ export class WebStore {
     expenseIds: readonly string[] = [],
   ): InvoiceRow {
     return this.transaction(() => {
+      const projectId = input.projectId.trim().toLowerCase()
       const existing = this.db
         .prepare('SELECT id FROM invoices WHERE id = ? OR number = ?')
         .get(input.id, input.number)
       if (existing) {
         throw new Error(`Invoice ${input.number} already exists and cannot be overwritten`)
       }
+
+      // Atomically verify against ALL existing non-deleted project invoices inside this write
+      // transaction so neither entries, expenses, monthly retainers, nor recurring subscriptions
+      // can ever be double-billed.
+      const existingInvoices = this.listInvoices(projectId)
+      const claimedEntryIds = new Set<string>()
+      const claimedExpenseIds = new Set<string>()
+      const claimedRetainerMonths = new Map<string, string>()
+      const claimedRecurringMonths = new Map<string, Map<string, string>>()
+
+      for (const inv of existingInvoices) {
+        try {
+          const lines = JSON.parse(inv.line_items_json) as unknown
+          if (Array.isArray(lines)) {
+            for (const line of lines) {
+              if (
+                line &&
+                typeof line === 'object' &&
+                typeof (line as { entry_id?: unknown }).entry_id === 'string'
+              ) {
+                claimedEntryIds.add((line as { entry_id: string }).entry_id)
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed legacy JSON.
+        }
+        try {
+          const exps = JSON.parse(inv.expenses_json) as unknown
+          if (Array.isArray(exps)) {
+            for (const exp of exps) {
+              if (
+                exp &&
+                typeof exp === 'object' &&
+                typeof (exp as { expense_id?: unknown }).expense_id === 'string'
+              ) {
+                const eid = (exp as { expense_id: string }).expense_id.trim()
+                if (eid) claimedExpenseIds.add(eid)
+              }
+            }
+          }
+        } catch {
+          // Ignore malformed legacy JSON.
+        }
+        const claims = extractInvoiceMonthlyClaims(inv)
+        for (const m of claims.retainerMonths) {
+          if (!claimedRetainerMonths.has(m)) claimedRetainerMonths.set(m, inv.number)
+        }
+        for (const [tplId, months] of claims.recurringMonths) {
+          let map = claimedRecurringMonths.get(tplId)
+          if (!map) {
+            map = new Map<string, string>()
+            claimedRecurringMonths.set(tplId, map)
+          }
+          for (const m of months) {
+            if (!map.has(m)) map.set(m, inv.number)
+          }
+        }
+      }
+
+      const incomingClaims = extractInvoiceMonthlyClaims({
+        range_start: input.rangeStart,
+        range_end: input.rangeEnd,
+        retainer_cents: Math.max(0, Math.round(input.retainerCents ?? 0)),
+        retainer_json: input.retainerJson ?? null,
+        expenses_json: input.expensesJson ?? '[]',
+        meta_json: input.metaJson ?? null,
+      })
+
+      const duplicateRetainerMonths = incomingClaims.retainerMonths.filter((m) =>
+        claimedRetainerMonths.has(m),
+      )
+      if (duplicateRetainerMonths.length > 0) {
+        const firstInv = claimedRetainerMonths.get(duplicateRetainerMonths[0])
+        throw new BillingConflictError(
+          'retainer_already_invoiced',
+          `Monthly retainer for ${duplicateRetainerMonths.join(', ')} is already invoiced${firstInv ? ` (${firstInv})` : ''}`,
+          { months: duplicateRetainerMonths },
+        )
+      }
+
+      const duplicateRecurringTemplates: string[] = []
+      const duplicateRecurringMonths = new Set<string>()
+      for (const [tplId, months] of incomingClaims.recurringMonths) {
+        const claimed = claimedRecurringMonths.get(tplId)
+        if (!claimed) continue
+        for (const m of months) {
+          if (claimed.has(m)) {
+            if (!duplicateRecurringTemplates.includes(tplId)) {
+              duplicateRecurringTemplates.push(tplId)
+            }
+            duplicateRecurringMonths.add(m)
+          }
+        }
+      }
+      if (duplicateRecurringTemplates.length > 0) {
+        const months = [...duplicateRecurringMonths].sort()
+        throw new BillingConflictError(
+          'recurring_expense_already_invoiced',
+          `Recurring expense(s) ${duplicateRecurringTemplates.join(', ')} for ${months.join(', ')} already invoiced`,
+          { templateIds: duplicateRecurringTemplates, months },
+        )
+      }
+
+      const dupEntryIds: string[] = []
       for (const entryId of entryIds) {
         const entry = this.getTimeEntry(entryId)
         if (!entry) throw new Error(`Time entry ${entryId} not found`)
-        if (entry.status === 'invoiced' || entry.invoice_id !== null) {
-          throw new Error(`Time entry ${entryId} is already invoiced`)
+        if (
+          entry.status === 'invoiced' ||
+          entry.invoice_id !== null ||
+          claimedEntryIds.has(entryId)
+        ) {
+          dupEntryIds.push(entryId)
         }
       }
+      if (dupEntryIds.length > 0) {
+        throw new BillingConflictError(
+          'entries_already_invoiced',
+          `Time entry ${dupEntryIds[0]} is already invoiced`,
+          { entryIds: dupEntryIds },
+        )
+      }
+
+      const dupExpenseIds: string[] = []
       for (const expenseId of expenseIds) {
         const expense = this.getProjectExpense(expenseId)
         if (!expense) throw new Error(`Expense ${expenseId} not found`)
-        if (expense.status === 'invoiced' || expense.invoice_id !== null) {
-          throw new Error(`Expense ${expenseId} is already invoiced`)
+        if (
+          expense.status === 'invoiced' ||
+          expense.invoice_id !== null ||
+          claimedExpenseIds.has(expenseId)
+        ) {
+          dupExpenseIds.push(expenseId)
         }
+      }
+      if (dupExpenseIds.length > 0) {
+        throw new BillingConflictError(
+          'expenses_already_invoiced',
+          `Expense ${dupExpenseIds[0]} is already invoiced`,
+          { expenseIds: dupExpenseIds },
+        )
       }
       const retainerCents = Math.max(0, Math.round(input.retainerCents ?? 0))
       const expensesCents = Math.max(0, Math.round(input.expensesCents ?? 0))
