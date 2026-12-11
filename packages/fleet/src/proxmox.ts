@@ -7,6 +7,7 @@ import { request } from 'node:https'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
+import { aicoDataDir } from '@aico/shared/data-dir'
 import data from '../data/proxmox.json' with { type: 'json' }
 import { loginMachine } from './logins'
 import { loginCaller } from './logins-cli'
@@ -36,6 +37,8 @@ export type PveRequest = (
 
 /** Seams for tests; the defaults read Logins, the pinned CA and node:https. */
 export interface PveTransport {
+  /** The parsed CLI operation. Other Proxmox consumers keep the normal login scope. */
+  vmOperation?: { op: string; vmid?: string; args: Record<string, unknown> }
   credential?: () => Promise<PveCredential>
   ca?: () => Buffer
   request?: typeof request
@@ -51,6 +54,53 @@ export function pveLoginName(machine = loginMachine()): string {
 const caFile = () =>
   data.caBundle.startsWith('~/') ? join(homedir(), data.caBundle.slice(2)) : data.caBundle
 
+/** A ceiling on the scheduled reaper's rights. Bugout still decides which guests are eligible. */
+function reaperOperation({ op, vmid, args }: NonNullable<PveTransport['vmOperation']>): boolean {
+  const { guests, storage } = data.reaper
+  if (op === 'observe')
+    return (
+      args.storage === storage &&
+      Array.isArray(args.ids) &&
+      args.ids.length > 0 &&
+      args.ids.every((id) => guests.some((guest) => guest.id === id))
+    )
+  const guest = guests.find((item) => item.id === vmid)
+  return (
+    op === 'reset' &&
+    !!guest?.snapshot &&
+    guest.snapshot === args.snapshot &&
+    guest.name === args.name
+  )
+}
+
+/** ST derives a project from cwd even for a local service. Only the live scheduler unit
+ * may use its machine login for the approved operation. A copied job environment is insufficient. */
+function pveCaller(env: NodeJS.ProcessEnv, operation: PveTransport['vmOperation']) {
+  const caller = loginCaller(env)
+  const rule = data.reaper
+  if (
+    !operation ||
+    env.AICO_JOB_KIND !== rule.kind ||
+    !env.AICO_JOB_RUN_ID ||
+    caller.machine !== rule.machine ||
+    caller.project !== rule.project ||
+    caller.session ||
+    caller.collaborator ||
+    caller.owner ||
+    caller.role !== 'agent' ||
+    pveLoginName() !== rule.login ||
+    !reaperOperation(operation)
+  )
+    return caller
+  const unit = `/aico-job-${rule.kind}.service`
+  const cgroup = readFileSync('/proc/self/cgroup', 'utf8')
+  if (!cgroup.split('\n').some((line) => line.startsWith('0::/') && line.endsWith(unit)))
+    return caller
+  const run = join(aicoDataDir(env), 'job-runs', `${rule.kind}.run`)
+  if (readFileSync(run, 'utf8').trim() !== env.AICO_JOB_RUN_ID) return caller
+  return { ...caller, project: undefined }
+}
+
 /**
  * One request function. The token is read from Logins once and reused for
  * `credentialMinutes`, or until Proxmox answers 401 (a rotated token), which refetches and retries once.
@@ -65,7 +115,11 @@ export function pveRequest(
       ? await transport.credential()
       : (JSON.parse(
           (
-            await new LoginClient(env).value(pveLoginName(), loginCaller(env), 'VM operation')
+            await new LoginClient(env).value(
+              pveLoginName(),
+              pveCaller(env, transport.vmOperation),
+              'VM operation',
+            )
           ).toString(),
         ) as PveCredential)
   const credential = async (): Promise<PveCredential> => {

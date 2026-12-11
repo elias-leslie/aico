@@ -167,11 +167,10 @@ async function resetGuest(
 }
 
 /** A direct PVE API operation. Proxmox continues to enforce the scoped token's pool rights. */
-export function routeOp(
-  env: NodeJS.ProcessEnv = process.env,
-  call: PveRequest = pveRequest(env),
-): VmOp {
+export function routeOp(env: NodeJS.ProcessEnv = process.env, request?: PveRequest): VmOp {
   return async (op, vmid, args = {}) => {
+    // Keep the cached login local to one parsed operation.
+    const call = request ?? pveRequest(env, { vmOperation: { op, vmid, args } })
     const guests = guestRows(await call('GET', '/cluster/resources?type=vm'))
     if (op === 'list_vms') return guests
     if (op === 'observe')

@@ -6,5 +6,22 @@
   "taskSeconds": 900,
   "login": "proxmox-vm",
   "machineLogins": { "aico": "proxmox-ct190" },
+  "reaper": {
+    "kind": "bugout-lab-guest-reaper",
+    "machine": "davion-sidarli",
+    "project": "bugout",
+    "login": "proxmox-vm",
+    "storage": "local-lvm",
+    "guests": [
+      { "id": "120" },
+      { "id": "121", "name": "neri-gitlab", "snapshot": "clean-neri-gitlab" },
+      { "id": "123", "name": "neri-wordpress-core", "snapshot": "clean-neri-wordpress-core" },
+      {
+        "id": "124",
+        "name": "neri-woocommerce-multisite",
+        "snapshot": "clean-woocommerce-multisite"
+      }
+    ]
+  },
   "credentialMinutes": 10
 }
