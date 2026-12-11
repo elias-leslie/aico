@@ -56,7 +56,14 @@ import { WebSocket } from 'ws'
 import type { SessionOwner } from './db'
 import { InputLine, type TakenLine } from './input-line'
 import { findSession } from './tether'
-import { canAccessHost, canAccessProject, type RequestUser } from './users'
+import {
+  canAccessHost,
+  canAccessProject,
+  canCollaboratorInteractOnHost,
+  isOwnSession,
+  type RequestUser,
+  sessionVisibilityFor,
+} from './users'
 
 export const TERMINAL_PATH = /^\/ws\/([^/]+)$/
 /** The close code the page treats as "this session is gone" (no reconnect). */
@@ -109,6 +116,11 @@ export interface TerminalDeps {
   sessionOwner?(sessionId: string): SessionOwner | null
   /** This hub's own host name (used for collaborator host allowlist checks on local sessions). */
   localHostName?: string
+  /**
+   * Explicitly override whether local sessions on this hub allow interactive collaborator shells.
+   * Personal workstation hosts (`davion-sidarli`, `davion-gem`, `aico`) can never be enabled.
+   */
+  allowLocalInteractiveCollab?: boolean
   /** The most history lines a seed carries (and the page's scrollback holds). */
   historyLines: number
   openLink?(
@@ -380,19 +392,6 @@ export class TerminalHub {
     let automated = isAutomatedViewer(req.headers['user-agent'])
     const requestedMode = new URL(req.url ?? '/', 'http://localhost').searchParams.get('mode')
     const owner = this.deps.sessionOwner?.(sessionId) ?? null
-    const canInteract = user?.permissions?.interactiveTerminals ?? true
-    let readOnly = !canInteract
-      ? true
-      : requestedMode === 'watch'
-        ? true
-        : requestedMode === 'join'
-          ? false
-          : Boolean(
-              user?.multiUser &&
-                user.email &&
-                owner?.email &&
-                owner.email.toLowerCase() !== user.email.toLowerCase(),
-            )
     const dead = (message: string) =>
       ws.close(SESSION_DEAD_CODE, JSON.stringify({ error: 'session_dead', message }))
     if (!SESSION_ID.test(sessionId)) return dead('Invalid session id')
@@ -464,29 +463,71 @@ export class TerminalHub {
       )
       return
     }
-    if (
-      !canAccessHost(
-        user,
-        typeof descriptor.host === 'string' ? descriptor.host : null,
-        this.deps.localHostName,
-      )
-    ) {
+    const sessionHost = typeof descriptor.host === 'string' ? descriptor.host : null
+    if (!canAccessHost(user, sessionHost, this.deps.localHostName)) {
       ws.close(
         ACCESS_DENIED_CODE,
         JSON.stringify({ error: 'session_dead', message: 'Access to this host is not granted' }),
       )
       return
     }
+    const isCollab = Boolean(user?.multiUser && user.role !== 'owner')
+    const ownSession = isOwnSession(user, owner?.email)
+    const visibility = sessionVisibilityFor(user, descriptor.projectId)
+    if (isCollab && !ownSession && visibility === 'hidden') {
+      ws.close(
+        ACCESS_DENIED_CODE,
+        JSON.stringify({
+          error: 'session_dead',
+          reason: 'session_hidden',
+          message: 'Owner sessions are hidden for this collaborator',
+        }),
+      )
+      return
+    }
+    const hostAllowsInteractive = canCollaboratorInteractOnHost(user, sessionHost, {
+      localHostName: this.deps.localHostName,
+      allowLocalInteractiveCollab: this.deps.allowLocalInteractiveCollab,
+    })
+    // OS boundary invariant: interactive join is strictly refused on personal workstation
+    // hosts (e.g. davion-sidarli) and hubs not enabled for interactive collab shells.
+    if (isCollab && requestedMode === 'join' && !hostAllowsInteractive) {
+      ws.close(
+        ACCESS_DENIED_CODE,
+        JSON.stringify({
+          error: 'session_dead',
+          reason: 'personal_host',
+          message: 'Interactive join is not allowed on this personal host',
+        }),
+      )
+      return
+    }
+    const canInteract = !isCollab
+      ? true
+      : user?.permissions?.interactiveTerminals === true &&
+        hostAllowsInteractive &&
+        (ownSession || visibility === 'join')
+    const otherOwnersSession = Boolean(
+      user?.multiUser && user.email && (owner?.email ? !ownSession : isCollab),
+    )
+    let readOnly = !canInteract
+      ? true
+      : requestedMode === 'watch'
+        ? true
+        : requestedMode === 'join'
+          ? false
+          : otherOwnersSession
     ws.send(
       controlFrame({ __ctrl: true, transport: 'control', history_lines: this.deps.historyLines }),
     )
-    const sendAccessMode = () => {
+    const sendAccessMode = (joinRefused?: 'personal_host' | 'not_allowed') => {
       if (ws.readyState !== WebSocket.OPEN) return
       ws.send(
         controlFrame({
           __ctrl: true,
           access_mode: readOnly ? 'watch' : 'interactive',
           ...(owner ? { session_owner: owner } : {}),
+          ...(joinRefused ? { join_refused: joinRefused } : {}),
         }),
       )
     }
@@ -803,7 +844,7 @@ export class TerminalHub {
           mayClaim = !automated && !readOnly
           sendAccessMode()
         } else if (!canInteract && control.interactive) {
-          sendAccessMode()
+          sendAccessMode(!hostAllowsInteractive ? 'personal_host' : 'not_allowed')
         }
         if (readOnly) return
       }

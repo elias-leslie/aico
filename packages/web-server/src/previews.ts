@@ -187,7 +187,11 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
     'POST',
     '/api/previews',
     async (ctx) => {
-      if (ctx.user?.permissions?.managePreviews === false) {
+      if (
+        ctx.user?.multiUser &&
+        ctx.user.role !== 'owner' &&
+        ctx.user.permissions?.managePreviews !== true
+      ) {
         throw new HttpError(403, 'You do not have permission to manage previews on this hub')
       }
       const body = objectBody(await ctx.body())
@@ -264,7 +268,11 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
     'DELETE',
     '/api/previews/:id',
     async (ctx) => {
-      if (ctx.user?.permissions?.managePreviews === false) {
+      if (
+        ctx.user?.multiUser &&
+        ctx.user.role !== 'owner' &&
+        ctx.user.permissions?.managePreviews !== true
+      ) {
         throw new HttpError(403, 'You do not have permission to manage previews on this hub')
       }
       const existing = store.listPreviews().find((p) => p.id === ctx.params.id)

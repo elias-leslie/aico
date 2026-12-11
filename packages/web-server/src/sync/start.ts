@@ -3,20 +3,138 @@
 
 import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
-import { readSettings } from '@aico/fleet/settings'
+import { type FleetSettings, lanAddress, readSettings } from '@aico/fleet/settings'
+import { readPins } from '@aico/fleet/trust'
 import { syncPeers } from '@aico/tether-client'
 import type { WebConfig } from '../config'
 import type { WebStore } from '../db'
 import type { Router } from '../http'
 import type { NotesStore } from '../notes-db'
-import type { SyncHandle } from './engine'
-import { SyncLoop } from './loop'
+import {
+  type PeerSyncPolicy,
+  resolvePeerDatabases,
+  SYNC_DATABASES,
+  type SyncDatabase,
+  type SyncHandle,
+} from './engine'
+import { type LoopSyncPeer, SyncLoop } from './loop'
 import { unixPeer } from './peer'
 import { createSyncServer, listenUnix } from './server'
 
 export interface Sync {
   loop: SyncLoop
   stop(): void
+}
+
+/** Extract `peerHub: true` host names from hosts.json text so sync treats them as collab peers. */
+function peerHubNamesFromHosts(text: string): Set<string> {
+  const names = new Set<string>()
+  try {
+    const parsed: unknown = JSON.parse(text)
+    if (!Array.isArray(parsed)) return names
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      if (rec.peerHub === true && typeof rec.name === 'string' && rec.name.trim()) {
+        names.add(rec.name.trim().toLowerCase())
+      }
+    }
+  } catch {
+    // Unparseable hosts.json leaves no extra peerHub markers.
+  }
+  return names
+}
+
+/** Build the resolved per-peer database allowlist map from fleet settings, hosts.json, and pins. */
+export function buildSyncPeerPolicies(input: {
+  localHostName: string
+  fleetPeers: readonly FleetSettings['peers'][number][]
+  hostsText?: string
+  pinRoles?: ReadonlyMap<string, 'full' | 'worker'>
+}): Map<string, SyncDatabase[]> {
+  const hostPeerHubs = input.hostsText ? peerHubNamesFromHosts(input.hostsText) : new Set<string>()
+  const resolved = new Map<string, SyncDatabase[]>()
+  for (const peer of input.fleetPeers) {
+    const key = peer.name.trim().toLowerCase()
+    if (!key) continue
+    const policy: PeerSyncPolicy = {
+      name: peer.name,
+      wan: peer.wan === true || !lanAddress(peer.endpoint.address),
+      peerHub: peer.peerHub === true || hostPeerHubs.has(key),
+      databases: peer.databases,
+      personal: peer.personal,
+      role: input.pinRoles?.get(key),
+    }
+    resolved.set(key, resolvePeerDatabases(policy, { localHostName: input.localHostName }))
+  }
+  return resolved
+}
+
+/**
+ * Resolve inbound allowed databases for `peerName` against the configured peer policy map.
+ *
+ * - Named peer present in `policies`: its resolved database list (collab/WAN peers are always `['web']`).
+ * - Unknown named peer: `[]` (fail closed).
+ * - Unnamed request (`''`, e.g. legacy `/sync/hello` without `?peer=`): intersection of all
+ *   configured peers' allowed sets (so any hub with a collab/WAN peer NEVER exposes `notes`
+ *   or `notify` to an unnamed request, while personal-LAN-only hubs keep rolling-upgrade compat).
+ */
+export function allowedDatabasesForPeer(
+  peerName: string,
+  policies: ReadonlyMap<string, readonly SyncDatabase[]>,
+  localHostName: string,
+): SyncDatabase[] {
+  const key = peerName.trim().toLowerCase()
+  const isCollabHub = localHostName.trim().toLowerCase().startsWith('collab-')
+  if (key) {
+    const allowed = policies.get(key)
+    if (!allowed) return []
+    return isCollabHub ? allowed.filter((db) => db === 'web') : [...allowed]
+  }
+  if (policies.size === 0) return []
+  let shared: SyncDatabase[] = isCollabHub ? ['web'] : [...SYNC_DATABASES]
+  for (const allowed of policies.values()) {
+    shared = shared.filter((db) => allowed.includes(db))
+  }
+  return shared
+}
+
+function readPinRoles(allowlistPath: string): Map<string, 'full' | 'worker'> {
+  const roles = new Map<string, 'full' | 'worker'>()
+  try {
+    for (const pin of readPins(allowlistPath)) {
+      roles.set(pin.name.trim().toLowerCase(), pin.role)
+    }
+  } catch {
+    // Missing or unreadable allowlist leaves no pin roles (defaults fail-closed to ['web']).
+  }
+  return roles
+}
+
+function readLiveSyncPolicies(
+  config: WebConfig,
+  env: NodeJS.ProcessEnv = process.env,
+): { hostsText: string; policies: Map<string, SyncDatabase[]> } {
+  let hostsText = ''
+  try {
+    hostsText = readFileSync(config.sync.hostsFile, 'utf8')
+  } catch {
+    hostsText = ''
+  }
+  try {
+    const settings = readSettings(env, config.tetherSocket)
+    if (!settings) return { hostsText, policies: new Map() }
+    const pinRoles = readPinRoles(settings.allowlist)
+    const policies = buildSyncPeerPolicies({
+      localHostName: config.hostName,
+      fleetPeers: settings.peers,
+      hostsText,
+      pinRoles,
+    })
+    return { hostsText, policies }
+  } catch {
+    return { hostsText, policies: new Map() }
+  }
 }
 
 export function startSync(options: {
@@ -37,16 +155,16 @@ export function startSync(options: {
     web: store.syncHandle(),
     ...(notify ? { notify } : {}),
     blobsDir,
-    peers: () => {
+    peers: (): LoopSyncPeer[] => {
       try {
-        const configured = new Set(
-          readSettings(process.env, config.tetherSocket)?.peers.map((peer) => peer.name) ?? [],
-        )
-        return syncPeers(
-          readFileSync(config.sync.hostsFile, 'utf8'),
-          process.env,
-          process.getuid?.(),
-        ).filter((peer) => configured.has(peer.name))
+        const { hostsText, policies } = readLiveSyncPolicies(config, process.env)
+        if (!hostsText || policies.size === 0) return []
+        return syncPeers(hostsText, process.env, process.getuid?.())
+          .filter((peer) => policies.has(peer.name.toLowerCase()))
+          .map((peer) => ({
+            ...peer,
+            databases: policies.get(peer.name.toLowerCase()) ?? ['web'],
+          }))
       } catch {
         return []
       }
@@ -69,6 +187,10 @@ export function startSync(options: {
     blobsDir,
     now: Date.now,
     nudged: () => loop.nudged(),
+    allowedDatabases: (peer) => {
+      const { policies } = readLiveSyncPolicies(config, process.env)
+      return allowedDatabasesForPeer(peer, policies, config.hostName)
+    },
   })
   listenUnix(server, config.sync.socket).then(
     () => log(`listening on ${config.sync.socket}`),

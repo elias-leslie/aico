@@ -96,11 +96,14 @@ const result = (passed: boolean, lane: CheckSummary['lane'] = 'full'): CheckSumm
 })
 function repo() {
   const root = mkdtempSync(join(tmpdir(), 'aico-publish-'))
-  roots.push(root)
+  const bare = mkdtempSync(join(tmpdir(), 'aico-publish-github.com-'))
+  roots.push(root, bare)
+  git(bare, 'init', '-q', '--bare', '-b', 'main')
   git(root, 'init', '-q', '-b', 'main')
   git(root, 'config', 'user.email', 'test@example.invalid')
   git(root, 'config', 'user.name', 'Test')
   git(root, 'remote', 'add', 'origin', 'git@github.com:example/example.git')
+  git(root, 'config', `url.${bare}.insteadOf`, 'git@github.com:example/example.git')
   writeFileSync(
     join(root, '.st-check.toml'),
     `[native]\nlegacy_tools = []\n[native.tools]\nnode = ${JSON.stringify(process.execPath)}\n[[native.stages]]\nid = "types"\nkind = "check"\ncoverage = "full"\nquick = true\nargv = ["node", "-e", "process.exit(0)"]\n`,
@@ -700,5 +703,140 @@ describe('a history the scan refused', () => {
     })
     expect(row).toMatchObject({ state: 'failed', security_log: '/l/example.log' })
     expect(refusalLog).toHaveBeenCalledOnce()
+  })
+})
+
+describe('checked-main remote divergence guard', () => {
+  function repoWithBareRemote() {
+    const root = mkdtempSync(join(tmpdir(), 'aico-div-local-'))
+    const bare = mkdtempSync(join(tmpdir(), 'aico-div-github.com-'))
+    const peer = mkdtempSync(join(tmpdir(), 'aico-div-peer-'))
+    roots.push(root, bare, peer)
+    git(bare, 'init', '-q', '--bare', '-b', 'main')
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'config', 'user.email', 'owner@example.invalid')
+    git(root, 'config', 'user.name', 'Owner')
+    git(root, 'remote', 'add', 'origin', 'git@github.com:example/collab.git')
+    git(root, 'config', `url.${bare}.insteadOf`, 'git@github.com:example/collab.git')
+    writeFileSync(join(root, 'app.ts'), 'export const v = 1\n')
+    git(root, 'add', '.')
+    git(root, 'commit', '-qm', 'initial')
+    git(root, 'push', '-q', '-u', 'origin', 'main')
+
+    git(peer, 'clone', '-q', '-b', 'main', bare, '.')
+    git(peer, 'config', 'user.email', 'nate@example.invalid')
+    git(peer, 'config', 'user.name', 'Nate')
+    return { root, bare, peer }
+  }
+
+  it('allows strict fast-forward descendants and equal tips after fetching origin/main', async () => {
+    const { root } = repoWithBareRemote()
+    const baseSha = git(root, 'rev-parse', 'HEAD')
+    recordLocalCheck(root, baseSha, result(true))
+    const deliver = deliverOk()
+
+    // Equal to origin/main is allowed cleanly.
+    const [same] = await publishRepos([project(root)], { deliver })
+    expect(same).toMatchObject({ state: 'ok', pushed: true, sha: baseSha })
+    expect(deliver).toHaveBeenCalledTimes(1)
+
+    // Strict fast-forward commit ahead of origin/main is allowed.
+    const nextSha = commitFile(root, 'app.ts', 'export const v = 2\n')
+    recordLocalCheck(root, nextSha, result(true))
+    const [ff] = await publishRepos([project(root)], { deliver })
+    expect(ff).toMatchObject({ state: 'ok', pushed: true, sha: nextSha })
+    expect(deliver).toHaveBeenCalledTimes(2)
+  })
+
+  it('refuses cleanly when remote main has diverged (collaborator pushed concurrently) with actionable rebase message naming remote SHA', async () => {
+    const { root, peer } = repoWithBareRemote()
+
+    // Collaborator commits and pushes to origin/main while owner works locally.
+    const remoteSha = commitFile(peer, 'nate.ts', 'export const nate = true\n')
+    git(peer, 'push', '-q', 'origin', 'main')
+
+    const localSha = commitFile(root, 'owner.ts', 'export const owner = true\n')
+    recordLocalCheck(root, localSha, result(true))
+
+    const deliver = deliverOk()
+    const rows: StatusRow[] = []
+    const [res] = await publishRepos([project(root)], {
+      deliver,
+      post: async (row) => {
+        rows.push(row)
+      },
+    })
+
+    expect(deliver).not.toHaveBeenCalled()
+    expect(res).toMatchObject({
+      state: 'failed',
+      publication_complete: false,
+      pushed: false,
+      reason: 'remote_diverged',
+      sha: localSha,
+      remote_sha: remoteSha,
+    })
+    expect(res.divergence_note).toContain(remoteSha.slice(0, 12))
+    expect(res.divergence_note).toContain('git fetch origin && git rebase origin/main')
+    expect(rows.at(-1)).toMatchObject({ state: 'failed' })
+    expect(rows.at(-1)?.meaning).toContain(remoteSha.slice(0, 12))
+    expect(rows.at(-1)?.meaning).toContain('git fetch origin && git rebase origin/main')
+  })
+
+  it('refuses cleanly when local main is strictly behind origin/main', async () => {
+    const { root, peer } = repoWithBareRemote()
+    const localSha = git(root, 'rev-parse', 'HEAD')
+    recordLocalCheck(root, localSha, result(true))
+
+    const remoteSha = commitFile(peer, 'ahead.ts', 'export const ahead = 1\n')
+    git(peer, 'push', '-q', 'origin', 'main')
+
+    const deliver = deliverOk()
+    const [res] = await publishRepos([project(root)], { deliver })
+    expect(deliver).not.toHaveBeenCalled()
+    expect(res).toMatchObject({
+      state: 'failed',
+      reason: 'remote_diverged',
+      remote_sha: remoteSha,
+    })
+    expect(res.divergence_note).toContain('ahead')
+    expect(res.divergence_note).toContain(remoteSha.slice(0, 12))
+    expect(res.divergence_note).toContain('git fetch origin && git rebase origin/main')
+  })
+
+  it('refuses cleanly when remote fetch fails (never pushes blind), and still reports divergence if cached origin/main already diverged', async () => {
+    const { root, peer } = repoWithBareRemote()
+    const localSha = commitFile(root, 'local.ts', 'export const local = 1\n')
+    recordLocalCheck(root, localSha, result(true))
+
+    // Unreachable remote with non-diverged cached origin/main -> remote_fetch_failed.
+    const deliver = deliverOk()
+    const [fetchFail] = await publishRepos([project(root)], {
+      deliver,
+      fetchRemote: async () => ({ status: 'fetch_failed', detail: 'could not resolve host' }),
+    })
+    expect(deliver).not.toHaveBeenCalled()
+    expect(fetchFail).toMatchObject({
+      state: 'failed',
+      reason: 'remote_fetch_failed',
+      pushed: false,
+    })
+    expect(publicationRow(fetchFail).meaning).toContain('Could not fetch origin/main')
+
+    // Once origin/main is fetched and known diverged, even an offline fetch reports remote_diverged!
+    const remoteSha = commitFile(peer, 'remote.ts', 'export const remote = 1\n')
+    git(peer, 'push', '-q', 'origin', 'main')
+    git(root, 'fetch', '-q', 'origin', 'main')
+
+    const [cachedDiv] = await publishRepos([project(root)], {
+      deliver,
+      fetchRemote: async () => ({ status: 'fetch_failed', detail: 'offline' }),
+    })
+    expect(deliver).not.toHaveBeenCalled()
+    expect(cachedDiv).toMatchObject({
+      state: 'failed',
+      reason: 'remote_diverged',
+      remote_sha: remoteSha,
+    })
   })
 })

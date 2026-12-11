@@ -1,9 +1,9 @@
 // A nightly pass over registered repos. Only checked main commits leave this machine;
 // each repo writes Status directly, with no owner ask and no GitHub Actions wait.
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { appendFileSync, createWriteStream, existsSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { parseArgs } from 'node:util'
+import { parseArgs, promisify } from 'node:util'
 import { aicoDataDir } from '@aico/shared/data-dir'
 import {
   jobSchedule,
@@ -62,7 +62,20 @@ export interface Publication extends Delivery {
   acceptance_note?: string
   /** Where a refused scan's findings were written. */
   security_log?: string
+  /** Remote branch tip SHA when `remote_diverged` refused the push. */
+  remote_sha?: string
+  /** Actionable note explaining remote divergence or fetch failure. */
+  divergence_note?: string
 }
+export interface RemoteFetchResult {
+  status: 'fetched' | 'no_remote_branch' | 'fetch_failed'
+  remoteSha?: string
+  detail?: string
+}
+type DivergenceCheck =
+  | { status: 'ok'; remote: string; remoteSha?: string }
+  | { status: 'diverged'; remote: string; remoteSha: string; behindOnly: boolean; message: string }
+  | { status: 'fetch_failed'; remote: string; message: string }
 /** One acceptance run for a source: whether it passed and where its output is. */
 export interface AcceptanceRun {
   passed: boolean
@@ -78,6 +91,12 @@ export interface PublishOptions {
   authorizedWorkflows?: string[]
   excludedProjects?: readonly string[]
   deliver?: (root: string, sha: string, authorized: string[]) => Promise<Delivery>
+  /** Fetches the remote default branch before pushing to verify strict fast-forward ancestry. */
+  fetchRemote?: (
+    root: string,
+    remote: string,
+    branch: 'main' | 'master',
+  ) => Promise<RemoteFetchResult> | RemoteFetchResult
   /** Runs the missing acceptance for a source with no whole-tree check at main. Unset: never runs. */
   acceptance?: (root: string, sha: string, projectId: string) => Promise<AcceptanceRun>
   /** Most acceptances one pass starts (default: the policy's maxPerRun). */
@@ -156,7 +175,13 @@ export function publicationRow(result: Publication, now = new Date()): StatusRow
               ? `Acceptance could not start${source}: ${result.acceptance_note ?? 'environment not prepared'}. Log: ${result.acceptance_log}.`
               : result.reason === 'local_check_failed'
                 ? `Local check failed${source}: ${result.failed.join(', ') || 'check'}. Owning agent: fix it and check again.`
-                : `Publication failed${source}: ${result.reason.replaceAll('_', ' ')}. Owning agent: inspect the publish log.`
+                : result.reason === 'remote_diverged'
+                  ? (result.divergence_note ??
+                    `Remote ${result.branch ?? 'main'} has diverged${result.remote_sha ? ` at ${result.remote_sha.slice(0, 12)}` : ''}. Run git fetch && git rebase, re-run checks, and publish again.`)
+                  : result.reason === 'remote_fetch_failed'
+                    ? (result.divergence_note ??
+                      `Could not fetch remote ${result.branch ?? 'main'} before publishing${source} to verify fast-forward ancestry. Check network/remote access and try again.`)
+                    : `Publication failed${source}: ${result.reason.replaceAll('_', ' ')}. Owning agent: inspect the publish log.`
   return {
     id: `publish:${result.project}`,
     what: `${result.project} GitHub publication`,
@@ -244,6 +269,147 @@ function deliver(root: string, sha: string, authorized: string[]): Promise<Deliv
       }
     })
   })
+}
+
+const execFileAsync = promisify(execFile)
+const REMOTE_FETCH_TIMEOUT_MS = 20_000
+const FULL_SHA = /^[0-9a-f]{40}$/
+
+/** Choose the GitHub remote name (prefers `origin` when it points to github.com). */
+function githubRemote(root: string): string {
+  const lines = git(root, ['remote', '-v']).split('\n')
+  let first: string | null = null
+  for (const line of lines) {
+    const match = /^(\S+)\s+(\S+)\s+\((fetch|push)\)/.exec(line.trim())
+    if (!match) continue
+    const [, name, url] = match
+    if (!/github\.com/i.test(url)) continue
+    if (name === 'origin') return 'origin'
+    first ??= name
+  }
+  return first ?? 'origin'
+}
+
+function resolveCommit(root: string, rev: string): string | null {
+  try {
+    const out = git(root, ['rev-parse', '--verify', '--quiet', `${rev}^{commit}`]).trim()
+    return FULL_SHA.test(out) ? out : null
+  } catch {
+    return null
+  }
+}
+
+function sanitizeGitFailure(raw: string): string {
+  const first =
+    raw
+      .split('\n')
+      .map((line) => line.trim())
+      .find(Boolean) ?? 'git fetch failed'
+  return first.replace(/:\/\/[^/\s@]+@/g, '://***@').slice(0, 180)
+}
+
+function divergenceMessage(
+  remote: string,
+  branch: 'main' | 'master',
+  localSha: string,
+  remoteSha: string,
+  behindOnly: boolean,
+): string {
+  const localShort = localSha.slice(0, 12)
+  const remoteShort = remoteSha.slice(0, 12)
+  if (behindOnly) {
+    return `Remote ${remote}/${branch} is ahead at ${remoteShort} (${localShort} is behind). Run \`git fetch ${remote} && git rebase ${remote}/${branch}\`, re-run checks, and publish again.`
+  }
+  return `Remote ${remote}/${branch} has diverged at ${remoteShort} (${localShort} is not a fast-forward descendant). Run \`git fetch ${remote} && git rebase ${remote}/${branch}\`, re-run checks, and publish again.`
+}
+
+/** Fetch `<remote> <branch>` non-interactively and return the fetched remote tip SHA. */
+async function fetchRemoteBranch(
+  root: string,
+  remote: string,
+  branch: 'main' | 'master',
+): Promise<RemoteFetchResult> {
+  try {
+    await execFileAsync(
+      'git',
+      ['fetch', '--no-tags', '--', remote, `refs/heads/${branch}:refs/remotes/${remote}/${branch}`],
+      {
+        cwd: root,
+        timeout: REMOTE_FETCH_TIMEOUT_MS,
+        maxBuffer: 4 << 20,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: '0',
+          GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND ?? 'ssh -o BatchMode=yes',
+        },
+      },
+    )
+  } catch (error) {
+    const err = error as { stderr?: string | Buffer; message?: string }
+    const stderr =
+      typeof err.stderr === 'string'
+        ? err.stderr
+        : Buffer.isBuffer(err.stderr)
+          ? err.stderr.toString('utf8')
+          : ''
+    if (/couldn't find remote ref|no such ref|remote ref does not exist/i.test(stderr)) {
+      return { status: 'no_remote_branch' }
+    }
+    return { status: 'fetch_failed', detail: sanitizeGitFailure(stderr || err.message || '') }
+  }
+  const remoteSha = resolveCommit(root, `refs/remotes/${remote}/${branch}`)
+  return remoteSha ? { status: 'fetched', remoteSha } : { status: 'no_remote_branch' }
+}
+
+/**
+ * Verify that `sha` is a strict fast-forward descendant of `<remote>/<branch>` (or equal to it).
+ * Fetches `<remote> <branch>` first so concurrent pushes (e.g. from a collaborator) are detected
+ * cleanly before delivery.
+ */
+async function checkRemoteDivergence(
+  root: string,
+  branch: 'main' | 'master',
+  sha: string,
+  options: { remote?: string; fetchRemote?: PublishOptions['fetchRemote'] } = {},
+): Promise<DivergenceCheck> {
+  const remote = options.remote ?? githubRemote(root)
+  const fetched = await (options.fetchRemote ?? fetchRemoteBranch)(root, remote, branch)
+  if (fetched.status === 'no_remote_branch') return { status: 'ok', remote }
+  if (fetched.status === 'fetch_failed') {
+    const cachedSha = resolveCommit(root, `refs/remotes/${remote}/${branch}`)
+    if (
+      cachedSha &&
+      cachedSha !== sha &&
+      !gitOk(root, ['merge-base', '--is-ancestor', cachedSha, sha])
+    ) {
+      const behindOnly = gitOk(root, ['merge-base', '--is-ancestor', sha, cachedSha])
+      return {
+        status: 'diverged',
+        remote,
+        remoteSha: cachedSha,
+        behindOnly,
+        message: divergenceMessage(remote, branch, sha, cachedSha, behindOnly),
+      }
+    }
+    return {
+      status: 'fetch_failed',
+      remote,
+      message: `Could not fetch ${remote}/${branch} before publishing (${fetched.detail || 'fetch failed'}). Check network/remote access and try again.`,
+    }
+  }
+  const remoteSha = fetched.remoteSha ?? resolveCommit(root, `refs/remotes/${remote}/${branch}`)
+  if (!remoteSha) return { status: 'ok', remote }
+  if (remoteSha === sha || gitOk(root, ['merge-base', '--is-ancestor', remoteSha, sha])) {
+    return { status: 'ok', remote, remoteSha }
+  }
+  const behindOnly = gitOk(root, ['merge-base', '--is-ancestor', sha, remoteSha])
+  return {
+    status: 'diverged',
+    remote,
+    remoteSha,
+    behindOnly,
+    message: divergenceMessage(remote, branch, sha, remoteSha, behindOnly),
+  }
 }
 
 /** The repo's one default branch: main, or master when that is the only one of the two. */
@@ -340,31 +506,109 @@ export async function publishRepos(
               }
             }
             if (result.reason === 'checked_main') {
-              if (options.dryRun) result.state = 'ok'
-              else {
-                if (accepted) recordCarried(root, sha, accepted)
-                const delivery = await (options.deliver ?? deliver)(
-                  root,
-                  sha,
-                  options.authorizedWorkflows ?? [],
-                )
-                result = {
-                  ...result,
-                  ...delivery,
-                  state: delivery.publication_complete ? 'ok' : 'failed',
-                }
-                if (delivery.reason === REFUSED && options.refusalLog)
-                  try {
-                    result.security_log = options.refusalLog(result)
-                  } catch {
-                    // Status and the command's output still carry the reason and where.
+              if (options.dryRun) {
+                if (options.fetchRemote) {
+                  const guard = await checkRemoteDivergence(root, branch, sha, {
+                    fetchRemote: options.fetchRemote,
+                  })
+                  if (guard.status === 'diverged') {
+                    result = {
+                      ...result,
+                      state: 'failed',
+                      publication_complete: false,
+                      pushed: false,
+                      reason: 'remote_diverged',
+                      remote_sha: guard.remoteSha,
+                      divergence_note: guard.message,
+                    }
+                  } else if (guard.status === 'fetch_failed') {
+                    result = {
+                      ...result,
+                      state: 'failed',
+                      publication_complete: false,
+                      pushed: false,
+                      reason: 'remote_fetch_failed',
+                      divergence_note: guard.message,
+                    }
+                  } else {
+                    result.state = 'ok'
                   }
-                if (
-                  ['no_existing_upstream', 'unsafe_remote_route', 'no_github_remote'].includes(
-                    delivery.reason,
+                } else {
+                  const remote = githubRemote(root)
+                  const cachedSha = resolveCommit(root, `refs/remotes/${remote}/${branch}`)
+                  if (
+                    cachedSha &&
+                    cachedSha !== sha &&
+                    !gitOk(root, ['merge-base', '--is-ancestor', cachedSha, sha])
+                  ) {
+                    const behindOnly = gitOk(root, ['merge-base', '--is-ancestor', sha, cachedSha])
+                    result = {
+                      ...result,
+                      state: 'failed',
+                      publication_complete: false,
+                      pushed: false,
+                      reason: 'remote_diverged',
+                      remote_sha: cachedSha,
+                      divergence_note: divergenceMessage(
+                        remote,
+                        branch,
+                        sha,
+                        cachedSha,
+                        behindOnly,
+                      ),
+                    }
+                  } else {
+                    result.state = 'ok'
+                  }
+                }
+              } else {
+                const guard = await checkRemoteDivergence(root, branch, sha, {
+                  fetchRemote: options.fetchRemote,
+                })
+                if (guard.status === 'diverged') {
+                  result = {
+                    ...result,
+                    state: 'failed',
+                    publication_complete: false,
+                    pushed: false,
+                    reason: 'remote_diverged',
+                    remote_sha: guard.remoteSha,
+                    divergence_note: guard.message,
+                  }
+                } else if (guard.status === 'fetch_failed') {
+                  result = {
+                    ...result,
+                    state: 'failed',
+                    publication_complete: false,
+                    pushed: false,
+                    reason: 'remote_fetch_failed',
+                    divergence_note: guard.message,
+                  }
+                } else {
+                  if (accepted) recordCarried(root, sha, accepted)
+                  const delivery = await (options.deliver ?? deliver)(
+                    root,
+                    sha,
+                    options.authorizedWorkflows ?? [],
                   )
-                )
-                  result.state = 'skip'
+                  result = {
+                    ...result,
+                    ...delivery,
+                    state: delivery.publication_complete ? 'ok' : 'failed',
+                  }
+                  if (delivery.reason === REFUSED && options.refusalLog)
+                    try {
+                      result.security_log = options.refusalLog(result)
+                    } catch {
+                      // Status and the command's output still carry the reason and where.
+                    }
+                  if (
+                    ['no_existing_upstream', 'unsafe_remote_route', 'no_github_remote'].includes(
+                      delivery.reason,
+                    )
+                  )
+                    result.state = 'skip'
+                }
               }
             }
           }
@@ -575,7 +819,12 @@ export async function publishCli(argv: string[], env = process.env): Promise<num
       console.log(
         `${result.project}: ${result.reason}${result.sha ? ` (${result.sha.slice(0, 12)})` : ''}${result.status_unposted ? '; Status not updated' : ''}`,
       )
-      if (result.reason === REFUSED) console.log(`  ${publicationRow(result).meaning}`)
+      if (
+        result.reason === REFUSED ||
+        result.reason === 'remote_diverged' ||
+        result.reason === 'remote_fetch_failed'
+      )
+        console.log(`  ${publicationRow(result).meaning}`)
     }
     console.log(
       `Publication: ${results.filter((r) => r.pushed).length} pushed; ${results.filter((r) => r.state === 'failed').length} failed.`,

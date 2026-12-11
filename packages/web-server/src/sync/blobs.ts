@@ -32,7 +32,7 @@ export async function copyMissingBlobs(
 ): Promise<BlobCopy> {
   const result: BlobCopy = { fetched: 0, mismatched: [], absent: 0 }
   for (const hash of missingBlobs(handle, (found) => hasBlob(blobsDir, found))) {
-    const original = await peer.blob(hash, 'original')
+    const original = await peer.blob(hash, 'original', handle.hostName)
     if (!original) {
       result.absent += 1
       continue
@@ -44,7 +44,7 @@ export async function copyMissingBlobs(
     }
     const variants: [Exclude<BlobVariant, 'original'>, Buffer][] = []
     for (const variant of VARIANTS) {
-      const bytes = await peer.blob(hash, variant)
+      const bytes = await peer.blob(hash, variant, handle.hostName)
       if (bytes) variants.push([variant, bytes])
     }
     for (const [variant, bytes] of variants) await putVariant(blobsDir, hash, variant, bytes)

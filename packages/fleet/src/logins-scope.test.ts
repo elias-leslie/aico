@@ -131,4 +131,73 @@ describe('Logins project, ownerEmail, and localOnly scoping', () => {
       rmSync(peerDir, { recursive: true, force: true })
     }
   })
+
+  it('fails closed: unscoped personal logins (no projects list) grant zero projects to collaborators and project-scoped callers while preserving owner/personal-hub access', () => {
+    store.set(
+      'personal-bank-key',
+      'sk-personal-only',
+      { kind: 'API key', machines: ['kasadis-gem'], roles: ['*'] },
+      owner,
+    )
+    store.set(
+      'sys-shared-key',
+      'sk-sys-shared',
+      { kind: 'API key', machines: ['kasadis-gem'], roles: ['*'] },
+      owner,
+    )
+    store.setScope('sys-shared-key', owner, { projects: ['seeyousunday'] })
+
+    const collabInProject: LoginCaller = {
+      role: 'developer',
+      machine: 'kasadis-gem',
+      project: 'seeyousunday',
+      userEmail: 'nate@gmail.com',
+      collaborator: true,
+    }
+    const collabNoProject: LoginCaller = {
+      role: 'developer',
+      machine: 'kasadis-gem',
+      userEmail: 'nate@gmail.com',
+      collaborator: true,
+    }
+    const personalLocalAgent: LoginCaller = {
+      role: 'developer',
+      machine: 'kasadis-gem',
+    }
+
+    // Owner and owner's own personal-hub local agent keep unrestricted access to unscoped personal logins.
+    expect(store.value('personal-bank-key', owner, 'use').toString()).toBe('sk-personal-only')
+    expect(store.value('personal-bank-key', personalLocalAgent, 'use').toString()).toBe(
+      'sk-personal-only',
+    )
+
+    // Project-scoped caller AND collaborators are strictly refused on unscoped personal logins!
+    expect(() => store.value('personal-bank-key', sysAgent, 'use')).toThrow(
+      /not scoped to any project/,
+    )
+    expect(() => store.value('personal-bank-key', collabInProject, 'use')).toThrow(
+      /not scoped to any project/,
+    )
+    expect(() => store.value('personal-bank-key', collabNoProject, 'use')).toThrow(
+      /not scoped to any project/,
+    )
+
+    // list(), catalog(), and forProject() never leak unscoped personal logins to collaborators or project-scoped callers.
+    expect(store.list(collabInProject).map((e) => e.name)).toEqual(['sys-shared-key'])
+    expect(store.catalog(collabInProject).map((e) => e.name)).toEqual(['sys-shared-key'])
+    expect(store.list(collabNoProject)).toEqual([])
+    expect(store.catalog(collabNoProject)).toEqual([])
+    expect(store.forProject('seeyousunday', collabInProject).map((e) => e.name)).toEqual([
+      'sys-shared-key',
+    ])
+    expect(store.forProject('seeyousunday', owner).map((e) => e.name)).toEqual(['sys-shared-key'])
+
+    // Clearing projects scope revokes project/collaborator access immediately and logs "projects none".
+    store.setScope('sys-shared-key', owner, { projects: [] })
+    expect(() => store.value('sys-shared-key', collabInProject, 'use')).toThrow(
+      /not scoped to any project/,
+    )
+    expect(store.audit(owner).at(-1)?.detail).toContain('projects none')
+    expect(store.audit(owner).at(-1)?.detail).not.toContain('projects all')
+  })
 })

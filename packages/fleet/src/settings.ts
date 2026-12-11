@@ -4,6 +4,9 @@ import { homedir, hostname, networkInterfaces } from 'node:os'
 import { join } from 'node:path'
 import { machineName } from './identity'
 
+export const FLEET_SYNC_DATABASES = ['web', 'notes', 'notify'] as const
+export type FleetSyncDatabase = (typeof FLEET_SYNC_DATABASES)[number]
+
 export interface Endpoint {
   address: string
   port: number
@@ -20,6 +23,12 @@ export interface FleetSettings {
     hardware?: string
     /** Explicit WAN peer (e.g. Cloudflare TCP tunnel hostname or Tailnet CGNAT IP); still pinned by Ed25519 TLS. */
     wan?: boolean
+    /** Independent collaborator hub (symmetric peer-to-peer federation). */
+    peerHub?: boolean
+    /** Explicit personal LAN standby peer (eligible for full 3-DB sync on LAN). */
+    personal?: boolean
+    /** Explicit sync database allowlist ('web' | 'notes' | 'notify'). Collab/WAN peers are always capped to ['web']. */
+    databases?: FleetSyncDatabase[]
   }[]
   /** Optional label for the physical computer this machine runs on. Peers with the same label
    * share a computer (a VM beside this one, say); containers need none, they share this kernel. */
@@ -142,6 +151,26 @@ export function readSettings(env: NodeJS.ProcessEnv, controlSocket: string): Fle
     )
   )
     throw new Error('Fleet hardware labels must be short lower-case names')
+  if (
+    value.peers.some(
+      (peer) =>
+        (peer.peerHub !== undefined && typeof peer.peerHub !== 'boolean') ||
+        (peer.personal !== undefined && typeof peer.personal !== 'boolean'),
+    )
+  )
+    throw new Error('Fleet peer peerHub and personal flags must be true or false')
+  if (
+    value.peers.some(
+      (peer) =>
+        peer.databases !== undefined &&
+        (!Array.isArray(peer.databases) ||
+          peer.databases.some(
+            (db) =>
+              typeof db !== 'string' || !(FLEET_SYNC_DATABASES as readonly string[]).includes(db),
+          )),
+    )
+  )
+    throw new Error('Fleet peer databases must be a list of web, notes, or notify')
   if (
     value.peers.some(
       (peer) =>

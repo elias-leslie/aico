@@ -1,7 +1,8 @@
 import { mkdtempSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
+import { machineName } from './identity'
 import { lanAddress, readSettings, wanAddress } from './settings'
 
 function settingsWith(listen: { address: string; port: number }) {
@@ -32,4 +33,68 @@ it('accepts explicit wan peer addresses while keeping LAN-only defaults strict',
   expect(wanAddress('192.0.2.1')).toBe(false)
   expect(wanAddress('not a host')).toBe(false)
   expect(wanAddress('UPPER.example.com')).toBe(false)
+})
+
+it('validates peer sync database allowlists and peerHub/personal flags in fleet.json', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-settings-db-'))
+  const file = join(dir, 'fleet.json')
+  const base = {
+    machine: machineName(hostname()),
+    stateDir: dir,
+    allowlist: join(dir, 'pins.json'),
+    listen: { address: '127.0.0.1', port: 7449 },
+    syncSocket: join(dir, 'sync.sock'),
+    peerRoot: join(dir, 'aico', 'fleet'),
+    retryMinMs: 1000,
+    retryMaxMs: 5000,
+    deadMs: 10000,
+    statusMs: 5000,
+    statusUrl: 'http://127.0.0.1:3002/api/status/rows',
+  }
+  const write = (peers: unknown[]) => writeFileSync(file, JSON.stringify({ ...base, peers }))
+  write([
+    {
+      name: 'collab-nate',
+      endpoint: { address: '127.0.0.1', port: 17449 },
+      wan: true,
+      peerHub: true,
+      databases: ['web'],
+    },
+    {
+      name: 'aico',
+      endpoint: { address: '127.0.0.1', port: 7450 },
+      personal: true,
+      databases: ['web', 'notes', 'notify'],
+    },
+  ])
+  const parsed = readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock')
+  expect(parsed?.peers[0]?.databases).toEqual(['web'])
+  expect(parsed?.peers[0]?.peerHub).toBe(true)
+  expect(parsed?.peers[1]?.personal).toBe(true)
+  expect(parsed?.peers[1]?.databases).toEqual(['web', 'notes', 'notify'])
+
+  write([
+    {
+      name: 'collab-nate',
+      endpoint: { address: '127.0.0.1', port: 17449 },
+      wan: true,
+      peerHub: true,
+      databases: ['bogus'],
+    },
+  ])
+  expect(() =>
+    readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock'),
+  ).toThrow(/databases must be a list of web, notes, or notify/)
+
+  write([
+    {
+      name: 'collab-nate',
+      endpoint: { address: '127.0.0.1', port: 17449 },
+      wan: true,
+      peerHub: 'yes',
+    },
+  ])
+  expect(() =>
+    readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock'),
+  ).toThrow(/peerHub and personal flags/)
 })

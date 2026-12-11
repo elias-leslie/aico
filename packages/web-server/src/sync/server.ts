@@ -10,7 +10,13 @@ import { dirname } from 'node:path'
 import { type BlobVariant, blobPath, isBlobHash } from '@aico/notes/blobs'
 import { RAW, Router, sendJson } from '../http'
 import { HttpError } from '../tether'
-import { type SyncHandle, serveChanges, serveHello } from './engine'
+import {
+  type SyncDatabase,
+  SyncForbiddenError,
+  type SyncHandle,
+  serveChanges,
+  serveHello,
+} from './engine'
 
 export interface SyncServerDeps {
   hostName: string
@@ -23,6 +29,12 @@ export interface SyncServerDeps {
   now(): number
   /** The peer wrote something: pull soon. */
   nudged(): void
+  /**
+   * Optional per-peer inbound database allowlist. When provided, `/sync/hello`,
+   * `/sync/changes`, and `/sync/blob/:hash` refuse any database not allowed for the
+   * requesting peer (fail-closed for collab/WAN and unknown peers).
+   */
+  allowedDatabases?: (peer: string) => readonly SyncDatabase[]
 }
 
 const VARIANTS: Record<string, BlobVariant> = { thumb: 'thumb', preview: 'preview' }
@@ -34,17 +46,41 @@ export function createSyncServer(deps: SyncServerDeps): Server {
     if (!handle) throw new HttpError(400, 'Unknown set')
     return handle
   }
-  router.on('GET', '/sync/hello', () =>
-    serveHello(deps.handles, deps.hostName, deps.now(), deps.buildId, deps.standby),
-  )
-  router.on('GET', '/sync/changes', (ctx) =>
-    serveChanges(handleOf(ctx.query.get('set')), {
-      since: Number(ctx.query.get('since')),
-      limit: Number(ctx.query.get('limit')),
-      peer: ctx.query.get('peer') ?? '',
-    }),
-  )
+  router.on('GET', '/sync/hello', (ctx) => {
+    const peer = ctx.query.get('peer')?.trim() ?? ''
+    const allowed = deps.allowedDatabases ? deps.allowedDatabases(peer) : undefined
+    return serveHello(deps.handles, deps.hostName, deps.now(), deps.buildId, deps.standby, allowed)
+  })
+  router.on('GET', '/sync/changes', (ctx) => {
+    const handle = handleOf(ctx.query.get('set'))
+    const peer = ctx.query.get('peer')?.trim() ?? ''
+    let allowed: readonly SyncDatabase[] | undefined
+    if (deps.allowedDatabases) {
+      if (!peer) throw new HttpError(403, 'Sync peer name is required')
+      allowed = deps.allowedDatabases(peer)
+      if (!allowed.includes(handle.set as SyncDatabase)) {
+        throw new HttpError(403, `Sync database "${handle.set}" is not allowed for peer ${peer}`)
+      }
+    }
+    try {
+      return serveChanges(handle, {
+        since: Number(ctx.query.get('since')),
+        limit: Number(ctx.query.get('limit')),
+        peer,
+        ...(allowed ? { allowedSets: allowed } : {}),
+      })
+    } catch (error) {
+      if (error instanceof SyncForbiddenError) throw new HttpError(403, error.message)
+      throw error
+    }
+  })
   router.on('GET', '/sync/blob/:hash', async (ctx) => {
+    if (deps.allowedDatabases) {
+      const peer = ctx.query.get('peer')?.trim() ?? ''
+      if (!deps.allowedDatabases(peer).includes('notes')) {
+        throw new HttpError(403, 'Blob sync is not allowed for this peer')
+      }
+    }
     const hash = ctx.params.hash
     const v = ctx.query.get('v')
     if (!isBlobHash(hash) || (v !== null && !VARIANTS[v])) throw new HttpError(400, 'Bad blob')

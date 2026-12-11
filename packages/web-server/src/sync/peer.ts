@@ -8,7 +8,7 @@ import type { ChangePage, Hello, PeerTransport } from './engine'
 
 export interface Peer extends PeerTransport {
   /** The bytes, or null when the peer does not have that file. */
-  blob(hash: string, variant: BlobVariant): Promise<Buffer | null>
+  blob(hash: string, variant: BlobVariant, peer?: string): Promise<Buffer | null>
   /** Tells the peer we wrote, so it pulls now. */
   nudge(): Promise<void>
 }
@@ -35,14 +35,18 @@ export function unixPeer(socketPath: string, options: { idleMs: number }): Peer 
     return JSON.parse(body.toString('utf8')) as T
   }
   return {
-    hello: () => json<Hello>('GET', '/sync/hello'),
+    hello: (peer?: string) =>
+      json<Hello>('GET', peer ? `/sync/hello?${new URLSearchParams({ peer })}` : '/sync/hello'),
     changes: ({ set, since, limit, peer }) =>
       json<ChangePage>(
         'GET',
         `/sync/changes?${new URLSearchParams({ set, since: String(since), limit: String(limit), peer })}`,
       ),
-    async blob(hash, variant) {
-      const suffix = variant === 'original' ? '' : `?v=${variant}`
+    async blob(hash, variant, peer) {
+      const params = new URLSearchParams()
+      if (variant !== 'original') params.set('v', variant)
+      if (peer) params.set('peer', peer)
+      const suffix = params.size ? `?${params}` : ''
       const { status, body } = await call('GET', `/sync/blob/${hash}${suffix}`)
       if (status === 404) return null
       if (status !== 200) throw new PeerError(`The peer answered ${status} to a blob`)

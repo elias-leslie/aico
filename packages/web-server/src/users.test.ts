@@ -315,7 +315,13 @@ describe('AccessVerifier.verify and UserDirectory', () => {
       )
       const loaded = loadUsersConfig(file)
       expect(loaded?.users[0]?.permissions?.hosts).toBe('all')
-      expect(loaded?.users[1]?.permissions?.hosts).toBe('all')
+      expect(loaded?.users[1]?.permissions?.hosts).toEqual([])
+      expect(loaded?.users[1]?.permissions?.interactiveTerminals).toBe(false)
+      expect(loaded?.users[1]?.permissions?.managePreviews).toBe(false)
+      expect(loaded?.users[1]?.permissions?.linkPeerHub).toBe(false)
+      expect(loaded?.users[1]?.permissions?.viewChanges).toBe(false)
+      expect(loaded?.users[1]?.permissions?.reviewChanges).toBe(false)
+      expect(loaded?.users[1]?.permissions?.yourSessions).toBe('hidden')
       expect(loaded?.users[2]?.permissions?.hosts).toEqual(['collab-kasadis-gem'])
 
       const badHost = join(dir, 'bad-host.json')
@@ -340,13 +346,13 @@ describe('AccessVerifier.verify and UserDirectory', () => {
       const legacyRes = dirUsers.resolve({ viaCloudflare: true, email: 'legacy@gmail.com' })
       const pinnedRes = dirUsers.resolve({ viaCloudflare: true, email: 'pinned@gmail.com' })
       expect(ownerRes.ok && ownerRes.user.permissions.hosts).toBe('all')
-      expect(legacyRes.ok && legacyRes.user.permissions.hosts).toBe('all')
+      expect(legacyRes.ok && legacyRes.user.permissions.hosts).toEqual([])
       expect(pinnedRes.ok && pinnedRes.user.permissions.hosts).toEqual(['collab-kasadis-gem'])
 
       if (!ownerRes.ok || !legacyRes.ok || !pinnedRes.ok) throw new Error('expected ok')
       expect(canAccessHost(undefined, 'davion-sidarli', 'davion-sidarli')).toBe(true)
       expect(canAccessHost(ownerRes.user, 'davion-sidarli', 'davion-sidarli')).toBe(true)
-      expect(canAccessHost(legacyRes.user, null, 'davion-sidarli')).toBe(true)
+      expect(canAccessHost(legacyRes.user, null, 'davion-sidarli')).toBe(false)
       expect(canAccessHost(pinnedRes.user, null, 'davion-sidarli')).toBe(false)
       expect(canAccessHost(pinnedRes.user, 'davion-sidarli', 'davion-sidarli')).toBe(false)
       expect(canAccessHost(pinnedRes.user, 'aico', 'davion-sidarli')).toBe(false)
@@ -355,7 +361,17 @@ describe('AccessVerifier.verify and UserDirectory', () => {
       expect(canAccessHost(pinnedRes.user, null, undefined)).toBe(false)
 
       expect(resolvePermissions('owner', { hosts: ['collab-only'] }).hosts).toBe('all')
-      expect(resolvePermissions('collaborator', undefined).hosts).toBe('all')
+      expect(resolvePermissions('collaborator', undefined)).toEqual({
+        projects: [],
+        hosts: [],
+        interactiveTerminals: false,
+        managePreviews: false,
+        linkPeerHub: false,
+        viewChanges: false,
+        reviewChanges: false,
+        yourSessions: 'hidden',
+        yourSessionsByProject: {},
+      })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -386,6 +402,7 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       store,
       asks,
       shows,
+      localHostName: 'collab-gem',
       uploads: { dir: tmpdir(), remoteDir: '~/uploads', maxBytes: 1024, maxAgeMs: 60_000 },
     })
     api.on('POST', '/api/admin-only', () => ({ ok: true }), { ownerOnly: true })
@@ -395,13 +412,29 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       historyLines: 200,
       touched: () => {},
       sessionOwner: (id) => store.sessionOwner(id),
+      localHostName: 'collab-gem',
       openLink: () => linkState.link,
     })
 
     const users = new UserDirectory({
       users: [
         { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
-        { email: 'partner@gmail.com', name: 'Partner', role: 'collaborator' },
+        {
+          email: 'partner@gmail.com',
+          name: 'Partner',
+          role: 'collaborator',
+          permissions: {
+            projects: 'all',
+            hosts: ['collab-gem'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+            viewChanges: true,
+            reviewChanges: true,
+            yourSessions: 'join',
+          },
+        },
+        { email: 'unconfigured@gmail.com', name: 'Unconfigured', role: 'collaborator' },
       ],
     })
 
@@ -423,6 +456,7 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
   })
 
   afterEach(async () => {
+    server.closeAllConnections?.()
     await new Promise<void>((resolve) => server.close(() => resolve()))
     store.close()
   })
@@ -477,12 +511,41 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
       role: 'collaborator',
       permissions: {
         projects: 'all',
-        hosts: 'all',
+        hosts: ['collab-gem'],
         interactiveTerminals: true,
         managePreviews: true,
         linkPeerHub: true,
+        viewChanges: true,
+        reviewChanges: true,
+        yourSessions: 'join',
+        yourSessionsByProject: {},
       },
     })
+
+    // Collaborator with no permissions block fails closed (gets nothing).
+    const unconfiguredJwt = jwt({ email: 'unconfigured@gmail.com' })
+    const authUnconfigured = await httpRequest(
+      port,
+      'GET',
+      '/api/auth/session',
+      edgeHeaders(unconfiguredJwt),
+    )
+    expect(authUnconfigured.status).toBe(200)
+    expect(authUnconfigured.json.permissions).toEqual({
+      projects: [],
+      hosts: [],
+      interactiveTerminals: false,
+      managePreviews: false,
+      linkPeerHub: false,
+      viewChanges: false,
+      reviewChanges: false,
+      yourSessions: 'hidden',
+      yourSessionsByProject: {},
+    })
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/deadbeef', edgeHeaders(unconfiguredJwt)))
+        .status,
+    ).toBe(403)
 
     const refused = await httpRequest(port, 'GET', '/api/auth/session', edgeHeaders(strangerJwt))
     expect(refused.status).toBe(403)
@@ -686,6 +749,9 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
             interactiveTerminals: true,
             managePreviews: true,
             linkPeerHub: true,
+            viewChanges: true,
+            reviewChanges: true,
+            yourSessions: 'join',
           },
         },
         {
@@ -698,6 +764,9 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
             interactiveTerminals: true,
             managePreviews: true,
             linkPeerHub: true,
+            viewChanges: true,
+            reviewChanges: true,
+            yourSessions: 'join',
           },
         },
       ],
@@ -904,5 +973,356 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
     await new Promise((resolve) => setTimeout(resolve, 80))
     expect(parseControlFrames(allowedFrames).some((f) => f.transport === 'control')).toBe(true)
     allowedWs.close()
+  })
+})
+
+describe('Directional yourSessions visibility and davion-sidarli OS boundary invariant', () => {
+  let server: Server
+  let port: number
+  let store: WebStore
+  let tether: FakeTether
+  let links: ReturnType<typeof fakeLink>[]
+  let openSockets: WebSocket[]
+
+  beforeEach(async () => {
+    links = []
+    openSockets = []
+    store = new WebStore(':memory:', { hostName: 'davion-sidarli' })
+    tether = new FakeTether()
+    tether.sessions.set(
+      '1111aaaa',
+      descriptor({
+        id: '1111aaaa',
+        projectId: 'seeyousunday',
+        label: 'owner-local-sys',
+        tool: 'claude-code',
+        host: null,
+      }),
+    )
+    store.setSessionOwner('1111aaaa', 'owner@gmail.com', 'Owner')
+    const pLocal = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'Owner Local',
+      activeMode: 'claude-code',
+    })
+    store.link('1111aaaa', pLocal.id, 'claude-code')
+
+    tether.sessions.set(
+      '2222bbbb',
+      descriptor({
+        id: '2222bbbb',
+        projectId: 'seeyousunday',
+        label: 'owner-collab-sys',
+        tool: 'claude-code',
+        host: 'collab-kasadis-gem',
+      }),
+    )
+    store.setSessionOwner('2222bbbb', 'owner@gmail.com', 'Owner')
+    const pCollabOwner = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'Owner Collab',
+      activeMode: 'claude-code',
+    })
+    store.link('2222bbbb', pCollabOwner.id, 'claude-code')
+
+    tether.sessions.set(
+      '3333cccc',
+      descriptor({
+        id: '3333cccc',
+        projectId: 'seeyousunday',
+        label: 'nate-own-collab',
+        tool: 'claude-code',
+        host: 'collab-kasadis-gem',
+      }),
+    )
+    store.setSessionOwner('3333cccc', 'hidden@gmail.com', 'HiddenNate')
+    const pOwn = store.createPane({
+      projectId: 'seeyousunday',
+      name: 'Nate Own',
+      activeMode: 'claude-code',
+    })
+    store.link('3333cccc', pOwn.id, 'claude-code')
+
+    tether.sessions.set(
+      '4444dddd',
+      descriptor({
+        id: '4444dddd',
+        projectId: 'other-proj',
+        label: 'owner-other-proj',
+        tool: 'claude-code',
+        host: 'collab-kasadis-gem',
+      }),
+    )
+    store.setSessionOwner('4444dddd', 'owner@gmail.com', 'Owner')
+
+    const asks = new Asks({ tether: tether.client, publicHost: null, notices: QUIET })
+    const shows = new Shows({ tether: tether.client })
+    const api = buildApi({
+      tether: tether.client,
+      store,
+      asks,
+      shows,
+      localHostName: 'davion-sidarli',
+      uploads: { dir: tmpdir(), remoteDir: '~/uploads', maxBytes: 1024, maxAgeMs: 60_000 },
+    })
+    const terminals = new TerminalHub({
+      tether: tether.client,
+      historyLines: 200,
+      touched: () => {},
+      sessionOwner: (id) => store.sessionOwner(id),
+      localHostName: 'davion-sidarli',
+      openLink: () => {
+        const created = fakeLink()
+        links.push(created)
+        return created.link
+      },
+    })
+
+    const users = new UserDirectory({
+      users: [
+        { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
+        {
+          email: 'hidden@gmail.com',
+          name: 'HiddenNate',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday', 'other-proj'],
+            hosts: ['davion-sidarli', 'collab-kasadis-gem'],
+            interactiveTerminals: true,
+            managePreviews: false,
+            linkPeerHub: false,
+            yourSessions: 'hidden',
+          },
+        },
+        {
+          email: 'watcher@gmail.com',
+          name: 'WatcherNate',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday', 'other-proj'],
+            hosts: ['davion-sidarli', 'collab-kasadis-gem'],
+            interactiveTerminals: true,
+            managePreviews: false,
+            linkPeerHub: false,
+            yourSessions: 'hidden',
+            yourSessionsByProject: { seeyousunday: 'watch' },
+          },
+        },
+        {
+          email: 'joiner@gmail.com',
+          name: 'JoinerNate',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday', 'other-proj'],
+            hosts: ['davion-sidarli', 'collab-kasadis-gem'],
+            interactiveTerminals: true,
+            managePreviews: false,
+            linkPeerHub: false,
+            yourSessions: 'hidden',
+            yourSessionsByProject: { seeyousunday: 'join' },
+          },
+        },
+      ],
+    })
+
+    server = createWebServer(
+      {
+        allowedHostnames: ['127.0.0.1', 'collab.example'],
+        allowedOrigins: ['https://collab.example'],
+        phoneHosts: [],
+        access: accessConfig,
+      },
+      api,
+      terminals,
+      undefined,
+      makeVerifier(),
+      users,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    port = (server.address() as AddressInfo).port
+  })
+
+  afterEach(async () => {
+    for (const ws of openSockets) ws.terminate()
+    server.closeAllConnections?.()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+    store.close()
+  })
+
+  it('hides owner sessions when yourSessions is hidden while keeping collaborator own sessions visible', async () => {
+    const hiddenJwt = jwt({ email: 'hidden@gmail.com' })
+    const sessions = await httpRequest(port, 'GET', '/api/sessions', edgeHeaders(hiddenJwt))
+    expect(sessions.status).toBe(200)
+    expect((sessions.json.items as { id: string }[]).map((s) => s.id)).toEqual(['3333cccc'])
+
+    const panes = await httpRequest(port, 'GET', '/api/panes', edgeHeaders(hiddenJwt))
+    expect(panes.status).toBe(200)
+    expect(
+      (panes.json.items as { sessions: { id: string }[] }[]).flatMap((p) =>
+        p.sessions.map((s) => s.id),
+      ),
+    ).toEqual(['3333cccc'])
+
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/1111aaaa', edgeHeaders(hiddenJwt))).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/2222bbbb', edgeHeaders(hiddenJwt))).status,
+    ).toBe(403)
+    // File browser and uploads also refuse hidden owner sessions.
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/2222bbbb/files/tree', edgeHeaders(hiddenJwt)))
+        .status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'POST', '/api/files?session_id=2222bbbb', edgeHeaders(hiddenJwt)))
+        .status,
+    ).toBe(403)
+
+    const wsClosed = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/2222bbbb`, {
+        headers: { ...edgeHeaders(hiddenJwt), origin: 'https://collab.example' },
+      })
+      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }))
+      ws.once('error', reject)
+    })
+    expect(wsClosed.code).toBe(4003)
+    expect(wsClosed.reason).toContain('session_hidden')
+  })
+
+  it('enforces per-project yourSessionsByProject watch-only mode and refuses join/mutation', async () => {
+    const watcherJwt = jwt({ email: 'watcher@gmail.com' })
+    const sessions = await httpRequest(port, 'GET', '/api/sessions', edgeHeaders(watcherJwt))
+    expect(sessions.status).toBe(200)
+    // seeyousunday is watch (visible), other-proj inherits hidden (not leaked!).
+    expect((sessions.json.items as { id: string }[]).map((s) => s.id).sort()).toEqual([
+      '1111aaaa',
+      '2222bbbb',
+      '3333cccc',
+    ])
+    expect(
+      (await httpRequest(port, 'GET', '/api/sessions/4444dddd', edgeHeaders(watcherJwt))).status,
+    ).toBe(403)
+
+    // Mutating or uploading to owner's watch-only session is refused with 403.
+    expect(
+      (
+        await httpRequest(port, 'PATCH', '/api/sessions/2222bbbb', edgeHeaders(watcherJwt), {
+          name: 'nope',
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'POST', '/api/sessions/2222bbbb/reset', edgeHeaders(watcherJwt)))
+        .status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'POST', '/api/files?session_id=2222bbbb', edgeHeaders(watcherJwt)))
+        .status,
+    ).toBe(403)
+
+    // Watch socket on davion-sidarli stays read-only and refuses interactive: true.
+    const frames: Buffer[] = []
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/1111aaaa`, {
+      headers: { ...edgeHeaders(watcherJwt), origin: 'https://collab.example' },
+    })
+    openSockets.push(ws)
+    ws.on('message', (data) => {
+      frames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+    })
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', resolve)
+      ws.once('error', reject)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    ws.send(JSON.stringify({ __ctrl: true, interactive: true }))
+    ws.send('sudo id\n')
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const ctrl = parseControlFrames(frames)
+    expect(ctrl.some((f) => f.access_mode === 'interactive')).toBe(false)
+    expect(ctrl.some((f) => f.join_refused === 'personal_host')).toBe(true)
+    expect(links.flatMap((l) => l.written)).toEqual([])
+    ws.close()
+  })
+
+  it('enforces davion-sidarli OS boundary: refuses interactive join/spawn even when yourSessions is join, while allowing join on collab-kasadis-gem', async () => {
+    const joinerJwt = jwt({ email: 'joiner@gmail.com' })
+
+    // Cannot spawn a new pane on personal workstation davion-sidarli.
+    const spawnLocal = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(joinerJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Personal Shell Attempt',
+      agent_tool_slug: 'shell',
+      host: 'davion-sidarli',
+    })
+    expect(spawnLocal.status).toBe(403)
+    expect(String(spawnLocal.json.detail)).toContain('personal host')
+
+    // Cannot mutate, reset, or upload to local davion-sidarli session even with yourSessions: 'join'.
+    expect(
+      (await httpRequest(port, 'POST', '/api/sessions/1111aaaa/reset', edgeHeaders(joinerJwt)))
+        .status,
+    ).toBe(403)
+    expect(
+      (await httpRequest(port, 'POST', '/api/files?session_id=1111aaaa', edgeHeaders(joinerJwt)))
+        .status,
+    ).toBe(403)
+
+    // Explicit ?mode=join WebSocket on davion-sidarli is closed with 4003 (personal_host).
+    const refusedJoin = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/1111aaaa?mode=join`, {
+        headers: { ...edgeHeaders(joinerJwt), origin: 'https://collab.example' },
+      })
+      ws.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }))
+      ws.once('error', reject)
+    })
+    expect(refusedJoin.code).toBe(4003)
+    expect(refusedJoin.reason).toContain('personal_host')
+
+    // Default attach to davion-sidarli refuses interactive escalation and drops input.
+    const localFrames: Buffer[] = []
+    const localWs = new WebSocket(`ws://127.0.0.1:${port}/ws/1111aaaa`, {
+      headers: { ...edgeHeaders(joinerJwt), origin: 'https://collab.example' },
+    })
+    openSockets.push(localWs)
+    localWs.on('message', (data) => {
+      localFrames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+    })
+    await new Promise<void>((resolve, reject) => {
+      localWs.once('open', resolve)
+      localWs.once('error', reject)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    localWs.send(JSON.stringify({ __ctrl: true, interactive: true }))
+    localWs.send('cat ~/.ssh/id_ed25519\n')
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(parseControlFrames(localFrames).some((f) => f.access_mode === 'interactive')).toBe(false)
+    expect(parseControlFrames(localFrames).some((f) => f.join_refused === 'personal_host')).toBe(
+      true,
+    )
+    expect(links.flatMap((l) => l.written)).toEqual([])
+    localWs.close()
+
+    // Same collaborator CAN interactively join on dedicated collab host collab-kasadis-gem.
+    const collabFrames: Buffer[] = []
+    const collabWs = new WebSocket(`ws://127.0.0.1:${port}/ws/2222bbbb`, {
+      headers: { ...edgeHeaders(joinerJwt), origin: 'https://collab.example' },
+    })
+    openSockets.push(collabWs)
+    collabWs.on('message', (data) => {
+      collabFrames.push(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer))
+    })
+    await new Promise<void>((resolve, reject) => {
+      collabWs.once('open', resolve)
+      collabWs.once('error', reject)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    collabWs.send(JSON.stringify({ __ctrl: true, interactive: true }))
+    collabWs.send('echo ok\n')
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(parseControlFrames(collabFrames).some((f) => f.access_mode === 'interactive')).toBe(true)
+    expect(links.flatMap((l) => l.written)).toEqual(['echo ok\n'])
+    collabWs.close()
   })
 })

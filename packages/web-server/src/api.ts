@@ -30,7 +30,15 @@ import { byText, SHELL_MODE } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
 import { HttpError, listTools } from './tether'
 import { registerUploadRoutes, uploadTargets } from './uploads'
-import { canAccessHost, canAccessProject, type RequestUser } from './users'
+import {
+  canAccessHost,
+  canAccessProject,
+  canCollaboratorInteractOnHost,
+  canViewSession,
+  isOwnSession,
+  type RequestUser,
+  sessionVisibilityFor,
+} from './users'
 
 export interface ApiDeps {
   tether: TetherClient
@@ -47,6 +55,11 @@ export interface ApiDeps {
   defaultSize?: { cols: number; rows: number }
   /** This hub's own host name (used for collaborator host allowlist checks on local sessions). */
   localHostName?: string
+  /**
+   * Explicitly override whether local sessions on this hub allow interactive collaborator shells.
+   * Personal workstation hosts (`davion-sidarli`, `davion-gem`, `aico`) can never be enabled.
+   */
+  allowLocalInteractiveCollab?: boolean
 }
 
 const SLUG = /^[a-z0-9_-]+$/
@@ -60,7 +73,7 @@ const RESUME_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/
 
 export function buildApi(deps: ApiDeps): Router {
   const life = createLifecycle(deps)
-  const { tether, store, localHostName } = deps
+  const { tether, store, localHostName, allowLocalInteractiveCollab } = deps
   const {
     listSessions,
     getSession,
@@ -126,6 +139,59 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
+  const requireInteractiveHost = (
+    user: RequestUser | undefined,
+    host: string | null | undefined,
+  ) => {
+    if (
+      !canCollaboratorInteractOnHost(user, host, {
+        localHostName,
+        allowLocalInteractiveCollab,
+      })
+    ) {
+      const target = host?.trim() || localHostName?.trim() || 'this host'
+      throw new HttpError(
+        403,
+        `Interactive collaborator access is not allowed on personal host ${target}`,
+      )
+    }
+  }
+
+  const canSeeSession = (
+    user: RequestUser | undefined,
+    session: { project_id: string | null; host: string | null; owner_email?: string | null },
+  ): boolean =>
+    canAccessProject(user, session.project_id) &&
+    canAccessHost(user, session.host, localHostName) &&
+    canViewSession(user, session.project_id, session.owner_email)
+
+  const requireSessionView = (
+    user: RequestUser | undefined,
+    session: { project_id: string | null; host: string | null; owner_email?: string | null },
+  ) => {
+    requireProjectAccess(user, session.project_id)
+    requireHostAccess(user, session.host)
+    if (!canViewSession(user, session.project_id, session.owner_email)) {
+      throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
+    }
+  }
+
+  const requireSessionInteract = (
+    user: RequestUser | undefined,
+    session: { project_id: string | null; host: string | null; owner_email?: string | null },
+  ) => {
+    requireInteractive(user)
+    requireSessionView(user, session)
+    requireInteractiveHost(user, session.host)
+    if (
+      isCollaborator(user) &&
+      !isOwnSession(user, session.owner_email) &&
+      sessionVisibilityFor(user, session.project_id) !== 'join'
+    ) {
+      throw new HttpError(403, 'Owner sessions are watch-only for this collaborator')
+    }
+  }
+
   const requirePaneHostAccess = (user: RequestUser | undefined, pane: PaneView) => {
     if (pane.sessions.length === 0) {
       requireHostAccess(user, null)
@@ -136,15 +202,35 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
+  const requirePaneView = (user: RequestUser | undefined, pane: PaneView) => {
+    requireProjectAccess(user, pane.project_id)
+    requirePaneHostAccess(user, pane)
+    for (const session of pane.sessions) {
+      if (!canViewSession(user, session.project_id, session.owner_email)) {
+        throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
+      }
+    }
+  }
+
+  const requirePaneInteract = (user: RequestUser | undefined, pane: PaneView) => {
+    requireInteractive(user)
+    requirePaneView(user, pane)
+    if (pane.sessions.length === 0) {
+      requireInteractiveHost(user, null)
+      return
+    }
+    for (const session of pane.sessions) {
+      requireSessionInteract(user, session)
+    }
+  }
+
   router.on(
     'GET',
     '/api/panes',
     async (ctx) => {
       const allKnown = await sessionsById(seenEmail(ctx.user))
       const known = new Map(
-        [...allKnown.entries()].filter(([, session]) =>
-          canAccessHost(ctx.user, session.host, localHostName),
-        ),
+        [...allKnown.entries()].filter(([, session]) => canSeeSession(ctx.user, session)),
       )
       const items = store
         .listPanes()
@@ -191,6 +277,7 @@ export function buildApi(deps: ApiDeps): Router {
         }
       }
       requireHostAccess(ctx.user, targetHost)
+      requireInteractiveHost(ctx.user, targetHost)
       const host =
         targetHost && localHostName && targetHost.toLowerCase() === localHostName.toLowerCase()
           ? null
@@ -252,8 +339,7 @@ export function buildApi(deps: ApiDeps): Router {
     '/api/panes/:paneId',
     async (ctx) => {
       const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
-      requireProjectAccess(ctx.user, pane.project_id)
-      requirePaneHostAccess(ctx.user, pane)
+      requirePaneView(ctx.user, pane)
       return paneResponse(pane, order)
     },
     { collaborator: true },
@@ -269,8 +355,7 @@ export function buildApi(deps: ApiDeps): Router {
       const name = optionalString(body, 'pane_name', { max: 255 })
       const activeMode = optionalString(body, 'active_mode', { max: 100, pattern: SLUG })
       let { pane } = await paneById(id)
-      requireProjectAccess(ctx.user, pane.project_id)
-      requirePaneHostAccess(ctx.user, pane)
+      requirePaneInteract(ctx.user, pane)
       if (activeMode !== undefined) {
         if (!pane.project_id && activeMode !== SHELL_MODE)
           throw new HttpError(400, 'Ad-hoc panes only support shell mode')
@@ -279,13 +364,16 @@ export function buildApi(deps: ApiDeps): Router {
           pane.project_id &&
           !pane.sessions.some((session) => session.mode === SHELL_MODE)
         ) {
-          await newSession({
+          const created = await newSession({
             paneId: id,
             mode: SHELL_MODE,
             projectId: pane.project_id,
             workingDir: pane.sessions[0]?.working_dir ?? null,
             host: pane.sessions[0]?.host ?? null,
           })
+          if (ctx.user?.multiUser && ctx.user.email) {
+            store.setSessionOwner(created.id, ctx.user.email, ctx.user.name)
+          }
           pane = (await paneById(id)).pane
         }
         if (pane.project_id && !pane.sessions.some((session) => session.mode === activeMode))
@@ -309,7 +397,7 @@ export function buildApi(deps: ApiDeps): Router {
       requireProjectAccess(ctx.user, pane.project_id)
       if (isCollaborator(ctx.user)) {
         const { pane: view } = await paneById(id, false)
-        requirePaneHostAccess(ctx.user, view)
+        requirePaneInteract(ctx.user, view)
       }
       for (const link of store.linksForPane(id)) await endSession(link.session_id)
       store.deletePane(id)
@@ -327,8 +415,7 @@ export function buildApi(deps: ApiDeps): Router {
       const body = objectBody(await ctx.body())
       const ref = requiredString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
       const { pane } = await paneById(id, false)
-      requireProjectAccess(ctx.user, pane.project_id)
-      requirePaneHostAccess(ctx.user, pane)
+      requirePaneInteract(ctx.user, pane)
       if (!pane.project_id) throw new HttpError(400, 'Only project panes support agent tools')
       const slug = await requireTool(ref)
       const agent = pane.sessions.find((session) => session.mode !== SHELL_MODE)
@@ -345,7 +432,7 @@ export function buildApi(deps: ApiDeps): Router {
         const shown = pane.sessions.find((session) => session.mode === pane.active_mode) ?? shell
         const keep = shown ? (shown.task ?? (shown.name !== shown.id ? shown.name : null)) : null
         if (agent) await endSession(agent.id)
-        await newSession({
+        const created = await newSession({
           paneId: id,
           mode: slug,
           projectId: pane.project_id,
@@ -353,6 +440,9 @@ export function buildApi(deps: ApiDeps): Router {
           host: shell?.host ?? agent?.host ?? null,
           name: keep,
         })
+        if (ctx.user?.multiUser && ctx.user.email) {
+          store.setSessionOwner(created.id, ctx.user.email, ctx.user.name)
+        }
       }
       store.updatePane(id, { activeMode: slug })
       const { pane: view, order } = await paneById(id, false)
@@ -371,11 +461,7 @@ export function buildApi(deps: ApiDeps): Router {
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
       const items = [
-        ...(await listSessions(email)).filter(
-          (session) =>
-            canAccessProject(ctx.user, session.project_id) &&
-            canAccessHost(ctx.user, session.host, localHostName),
-        ),
+        ...(await listSessions(email)).filter((session) => canSeeSession(ctx.user, session)),
       ] as unknown[]
       if (deps.chats && !isCollaborator(ctx.user)) {
         // Only open chats are listed; each summary is built once, with the asks read once.
@@ -406,8 +492,7 @@ export function buildApi(deps: ApiDeps): Router {
         )
       }
       const session = await getSession(ctx.params.sessionId, email)
-      requireProjectAccess(ctx.user, session.project_id)
-      requireHostAccess(ctx.user, session.host)
+      requireSessionView(ctx.user, session)
       return session
     },
     { collaborator: true },
@@ -462,8 +547,7 @@ export function buildApi(deps: ApiDeps): Router {
         )
       }
       const session = await getSession(id)
-      requireProjectAccess(ctx.user, session.project_id)
-      requireHostAccess(ctx.user, session.host)
+      requireSessionInteract(ctx.user, session)
       if (displayOrder !== undefined && session.pane_id) store.updateLink(id, { displayOrder })
       if (name !== undefined)
         await tetherCall(
@@ -500,8 +584,7 @@ export function buildApi(deps: ApiDeps): Router {
       }
       if (isCollaborator(ctx.user)) {
         const session = await getSession(id)
-        requireProjectAccess(ctx.user, session.project_id)
-        requireHostAccess(ctx.user, session.host)
+        requireSessionInteract(ctx.user, session)
       }
       const link = store.getLink(id)
       // "End, keep check-in": its check-ins outlive the session (Tether starts a new one then).
@@ -530,8 +613,7 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       requireInteractive(ctx.user)
       const session = await getSession(ctx.params.sessionId)
-      requireProjectAccess(ctx.user, session.project_id)
-      requireHostAccess(ctx.user, session.host)
+      requireSessionInteract(ctx.user, session)
       return respawn(session)
     },
     { collaborator: true },
@@ -564,8 +646,7 @@ export function buildApi(deps: ApiDeps): Router {
     '/api/sessions/:sessionId/agent-state',
     async (ctx) => {
       const session = await getSession(ctx.params.sessionId)
-      requireProjectAccess(ctx.user, session.project_id)
-      requireHostAccess(ctx.user, session.host)
+      requireSessionView(ctx.user, session)
       return {
         session_id: session.id,
         agent_state: session.agent_state,
@@ -581,8 +662,7 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       requireInteractive(ctx.user)
       const session = await getSession(ctx.params.sessionId)
-      requireProjectAccess(ctx.user, session.project_id)
-      requireHostAccess(ctx.user, session.host)
+      requireSessionInteract(ctx.user, session)
       const result = await life.startAgent(session)
       return {
         session_id: session.id,
@@ -704,8 +784,9 @@ export function buildApi(deps: ApiDeps): Router {
   registerUploadRoutes(
     router,
     deps.uploads,
-    uploadTargets(life, tether, localHostName),
+    uploadTargets(life, tether, localHostName, allowLocalInteractiveCollab),
     localHostName,
+    allowLocalInteractiveCollab,
   )
   if (deps.captures) {
     registerCaptureRoutes(router, deps.captures)

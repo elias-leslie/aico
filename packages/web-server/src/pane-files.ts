@@ -20,7 +20,7 @@ import type { RequestContext, Router } from './http'
 import type { Lifecycle } from './lifecycle'
 import { SHELL_MODE, type WebSession } from './sessions'
 import { HttpError, toHttpError } from './tether'
-import { canAccessHost, canAccessProject, type RequestUser } from './users'
+import { canAccessHost, canAccessProject, canViewSession, type RequestUser } from './users'
 
 const SESSION_ID = /^[0-9a-f]{8}$/
 const UUID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i
@@ -85,6 +85,9 @@ async function paneFolder(
         const target = session.host?.trim() || localHostName?.trim() || 'this host'
         throw new HttpError(403, `Access to host ${target} is not granted`)
       }
+      if (!canViewSession(user, session.project_id, session.owner_email)) {
+        throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
+      }
     }
   }
   const withDir = pane.sessions.filter((session) => session.working_dir)
@@ -115,6 +118,9 @@ async function sessionFolder(
   if (!canAccessHost(user, session.host, localHostName)) {
     const target = session.host?.trim() || localHostName?.trim() || 'this host'
     throw new HttpError(403, `Access to host ${target} is not granted`)
+  }
+  if (!canViewSession(user, session.project_id, session.owner_email)) {
+    throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
   }
   return folderOf(session, 'Session')
 }

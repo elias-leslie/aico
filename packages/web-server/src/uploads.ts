@@ -20,7 +20,15 @@ import type { UploadConfig } from './config'
 import { RAW, type Router, sendJson } from './http'
 import { type Lifecycle, tetherCall } from './lifecycle'
 import { HttpError } from './tether'
-import { canAccessHost, canAccessProject, type RequestUser } from './users'
+import {
+  canAccessHost,
+  canAccessProject,
+  canCollaboratorInteractOnHost,
+  canViewSession,
+  isOwnSession,
+  type RequestUser,
+  sessionVisibilityFor,
+} from './users'
 
 const ALLOWED_MIME_TYPES = [
   'image/png',
@@ -172,6 +180,7 @@ export function uploadTargets(
   life: Pick<Lifecycle, 'getSession'>,
   tether: TetherClient,
   localHostName?: string,
+  allowLocalInteractiveCollab?: boolean,
 ): UploadTargets {
   return {
     async checkAccess(sessionId, user) {
@@ -187,6 +196,29 @@ export function uploadTargets(
       if (!canAccessHost(user, session.host, localHostName)) {
         const target = session.host?.trim() || localHostName?.trim() || 'this host'
         throw new HttpError(403, `Access to host ${target} is not granted`)
+      }
+      if (!canViewSession(user, session.project_id, session.owner_email)) {
+        throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
+      }
+      if (
+        !canCollaboratorInteractOnHost(user, session.host, {
+          localHostName,
+          allowLocalInteractiveCollab,
+        })
+      ) {
+        const target = session.host?.trim() || localHostName?.trim() || 'this host'
+        throw new HttpError(
+          403,
+          `Interactive collaborator access is not allowed on personal host ${target}`,
+        )
+      }
+      if (
+        user?.multiUser &&
+        user.role !== 'owner' &&
+        !isOwnSession(user, session.owner_email) &&
+        sessionVisibilityFor(user, session.project_id) !== 'join'
+      ) {
+        throw new HttpError(403, 'Owner sessions are watch-only for this collaborator')
       }
     },
     async hostOf(sessionId) {
@@ -216,6 +248,7 @@ export function registerUploadRoutes(
   config: UploadConfig,
   targets?: UploadTargets,
   localHostName?: string,
+  allowLocalInteractiveCollab?: boolean,
 ): void {
   const limiter = new RateLimiter()
 
@@ -229,18 +262,30 @@ export function registerUploadRoutes(
     async (ctx) => {
       const sessionId = ctx.query.get('session_id')
       if (ctx.user?.multiUser && ctx.user.role !== 'owner') {
-        if (!ctx.user.permissions.interactiveTerminals) {
+        if (ctx.user.permissions?.interactiveTerminals !== true) {
           throw new HttpError(403, 'Interactive terminal access is not granted on this hub')
         }
         if (sessionId && targets?.checkAccess) {
           await targets.checkAccess(sessionId, ctx.user)
         } else if (!sessionId) {
-          if (ctx.user.permissions.projects !== 'all') {
+          if (ctx.user.permissions?.projects !== 'all') {
             throw new HttpError(403, 'session_id is required when project access is restricted')
           }
           if (!canAccessHost(ctx.user, null, localHostName)) {
             const target = localHostName?.trim() || 'this host'
             throw new HttpError(403, `Access to host ${target} is not granted`)
+          }
+          if (
+            !canCollaboratorInteractOnHost(ctx.user, null, {
+              localHostName,
+              allowLocalInteractiveCollab,
+            })
+          ) {
+            const target = localHostName?.trim() || 'this host'
+            throw new HttpError(
+              403,
+              `Interactive collaborator access is not allowed on personal host ${target}`,
+            )
           }
         }
       }

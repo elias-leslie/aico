@@ -254,10 +254,27 @@ describe('Collab invites, permissions & peer onboarding', () => {
       cloudflare: { tunnelToken: string }
       peerName: string
       remoteHub: { publicKey: string }
+      users: { users: { email: string; role: string; permissions?: Record<string, unknown> }[] }
     }
     expect(bundle.peerName).toBe('collab-nate-mbp')
     expect(bundle.cloudflare.tunnelToken).toBe('token-for-tun-nate-mbp')
     expect(bundle.remoteHub.publicKey).toBe(TEST_PUBKEY)
+    // Peer bundle writes explicit least-privilege collaborator permissions (never omitted/fail-open).
+    const remoteOwnerEntry = bundle.users.users.find((u) => u.email === 'eliasleslie@gmail.com')
+    expect(remoteOwnerEntry).toMatchObject({
+      role: 'collaborator',
+      permissions: {
+        projects: ['seeyousunday'],
+        hosts: ['collab-nate-mbp'],
+        interactiveTerminals: false,
+        managePreviews: false,
+        linkPeerHub: false,
+        viewChanges: true,
+        reviewChanges: true,
+        yourSessions: 'hidden',
+        yourSessionsByProject: {},
+      },
+    })
 
     // 5. Nate's agent outputs aico-peer:... and Nate submits it to enroll.
     const pairingPayload = Buffer.from(
@@ -425,9 +442,12 @@ describe('Collab invites, permissions & peer onboarding', () => {
         role: 'collaborator',
         permissions: {
           projects: ['seeyousunday'],
+          hosts: ['collab-kasadis-gem'],
           interactiveTerminals: true,
           managePreviews: true,
           linkPeerHub: false,
+          viewChanges: true,
+          reviewChanges: true,
         },
       }),
     })
@@ -548,15 +568,47 @@ describe('Collab invites, permissions & peer onboarding', () => {
           interactiveTerminals: boolean
           managePreviews: boolean
           linkPeerHub: boolean
+          viewChanges: boolean
+          reviewChanges: boolean
+          yourSessions: string
+          yourSessionsByProject: Record<string, string>
         }
       }
     }
     expect(patchedJson.user.permissions).toEqual({
       projects: ['seeyousunday'],
-      hosts: 'all',
+      hosts: [],
       interactiveTerminals: false,
       managePreviews: true,
       linkPeerHub: false,
+      viewChanges: false,
+      reviewChanges: false,
+      yourSessions: 'hidden',
+      yourSessionsByProject: {},
+    })
+
+    // Partial PATCH updates yourSessions, yourSessionsByProject, viewChanges, reviewChanges cleanly.
+    const visPatched = await req(`/api/collab/users/${encodeURIComponent('live@example.com')}`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        permissions: {
+          viewChanges: true,
+          reviewChanges: true,
+          yourSessions: 'watch',
+          yourSessionsByProject: { seeyousunday: 'join' },
+        },
+      }),
+    })
+    expect(visPatched.status).toBe(200)
+    const visPatchedBody = (await visPatched.json()) as {
+      user: { permissions: Record<string, unknown> }
+    }
+    expect(visPatchedBody.user.permissions).toMatchObject({
+      projects: ['seeyousunday'],
+      viewChanges: true,
+      reviewChanges: true,
+      yourSessions: 'watch',
+      yourSessionsByProject: { seeyousunday: 'join' },
     })
 
     // Live permissions immediately apply to /api/invites/:id and block /bundle and /enroll.
@@ -657,7 +709,12 @@ describe('Collab invites, permissions & peer onboarding', () => {
     // GET /api/collab returns availableHosts with collab/peerHub hosts and excludes davion-sidarli/aico/agent-work.
     const overviewRes = await req('/api/collab')
     expect(overviewRes.status).toBe(200)
-    const overview = (await overviewRes.json()) as { availableHosts: string[] }
+    const overview = (await overviewRes.json()) as {
+      availableHosts: string[]
+      hub: { personalHost: boolean; interactiveCollabAllowed: boolean }
+    }
+    expect(overview.hub.personalHost).toBe(false)
+    expect(overview.hub.interactiveCollabAllowed).toBe(true)
     expect(overview.availableHosts).toEqual([
       'collab-extra',
       'collab-kasadis-gem',
@@ -667,6 +724,66 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(overview.availableHosts).not.toContain('davion-sidarli')
     expect(overview.availableHosts).not.toContain('aico')
     expect(overview.availableHosts).not.toContain('agent-work')
+  })
+
+  it('gives omitted-permissions invites explicit least-privilege defaults while failing closed on corrupt stored permissions', async () => {
+    const createRes = await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({
+        email: 'defaults@example.com',
+        name: 'Defaults User',
+      }),
+    })
+    expect(createRes.status).toBe(200)
+    const created = (await createRes.json()) as {
+      invite: { id: string; permissions: Record<string, unknown> }
+    }
+    expect(created.invite.permissions).toEqual({
+      projects: [],
+      hosts: [],
+      interactiveTerminals: false,
+      managePreviews: false,
+      linkPeerHub: true,
+      viewChanges: true,
+      reviewChanges: true,
+      yourSessions: 'hidden',
+      yourSessionsByProject: {},
+    })
+
+    // Corrupt stored invite permissions_json (for a user not in live users.json) fails closed.
+    store.createCollabInvite({
+      id: 'corrupt-invite-id',
+      email: 'corrupt@example.com',
+      name: 'Corrupt',
+      role: 'collaborator',
+      permissionsJson: '{not valid json',
+      deviceSlug: 'corrupt-dev',
+      domainMode: 'host',
+      peerHostname: null,
+      fleetHostname: null,
+      previewHostname: null,
+      tunnelId: null,
+      accessAppId: null,
+      accessAud: null,
+      createdByEmail: 'eliasleslie@gmail.com',
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    })
+    const overviewRes = await req('/api/collab')
+    const overview = (await overviewRes.json()) as {
+      invites: { id: string; permissions: Record<string, unknown> }[]
+    }
+    const corrupt = overview.invites.find((inv) => inv.id === 'corrupt-invite-id')
+    expect(corrupt?.permissions).toEqual({
+      projects: [],
+      hosts: [],
+      interactiveTerminals: false,
+      managePreviews: false,
+      linkPeerHub: false,
+      viewChanges: false,
+      reviewChanges: false,
+      yourSessions: 'hidden',
+      yourSessionsByProject: {},
+    })
   })
 
   it('allocates deterministic local forwarder ports (17449+) with tunnelHostname in upsertFleetWanPeer', () => {
@@ -718,6 +835,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
         endpoint: { address: '127.0.0.1', port: 17449 },
         wan: true,
         peerHub: true,
+        databases: ['web'],
         tunnelHostname: 'fleet-nate-mbp.summitflow.dev',
       },
       {
@@ -725,6 +843,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
         endpoint: { address: '127.0.0.1', port: 17450 },
         wan: true,
         peerHub: true,
+        databases: ['web'],
         tunnelHostname: 'fleet-alex-vm.summitflow.dev',
       },
     ])
@@ -925,6 +1044,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       store,
       asks,
       shows,
+      localHostName: 'collab-gem',
       uploads: { dir, remoteDir: '~/uploads', maxBytes: 1024, maxAgeMs: 60_000 },
     })
     registerProjectRoutes(
@@ -943,6 +1063,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       tether: tether.client,
       historyLines: 100,
       touched: () => {},
+      localHostName: 'collab-gem',
     })
 
     let currentEmail = 'scoped@example.com'
@@ -955,9 +1076,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           role: 'collaborator',
           permissions: {
             projects: ['seeyousunday'],
+            hosts: ['collab-gem'],
             interactiveTerminals: true,
             managePreviews: true,
             linkPeerHub: false,
+            yourSessions: 'join',
           },
         },
         {
@@ -966,9 +1089,11 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           role: 'collaborator',
           permissions: {
             projects: ['seeyousunday'],
+            hosts: ['collab-gem'],
             interactiveTerminals: false,
             managePreviews: false,
             linkPeerHub: false,
+            yourSessions: 'watch',
           },
         },
       ],

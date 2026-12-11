@@ -25,8 +25,13 @@ import { objectBody, optionalString, RAW, type Router, requiredString, sendJson 
 import { baseDomainFromHost, normalizeSlug } from './previews'
 import { HttpError } from './tether'
 import {
+  isPersonalWorkstationHost,
+  isSessionVisibility,
+  PERSONAL_WORKSTATION_HOSTS,
   type RequestUser,
+  type ResolvedUserPermissions,
   resolvePermissions,
+  type SessionVisibility,
   saveUsersConfig,
   type UserDirectory,
   type UserPermissions,
@@ -43,7 +48,23 @@ const ED25519_PUB_PATTERN = /^[A-Za-z0-9+/=]{40,120}$/
 const INVITE_TTL_MS = 14 * 24 * 60 * 60 * 1000
 const WAN_FORWARDER_PORT_MIN = 17449
 const WAN_FORWARDER_PORT_MAX = 17499
-const PERSONAL_PRIMARY_HOSTS = new Set(['davion-sidarli', 'aico', 'davion-gem'])
+
+/**
+ * Explicit least-privilege defaults applied when an owner creates a new collaborator invite
+ * without passing an explicit `permissions` object. Omitted/corrupt stored records always
+ * fail closed via `resolvePermissions` (`false` / `'hidden'` / `[]`).
+ */
+const DEFAULT_COLLAB_INVITE_PERMISSIONS: ResolvedUserPermissions = Object.freeze({
+  projects: [],
+  hosts: [],
+  interactiveTerminals: false,
+  managePreviews: false,
+  linkPeerHub: true,
+  viewChanges: true,
+  reviewChanges: true,
+  yourSessions: 'hidden',
+  yourSessionsByProject: Object.freeze({}),
+})
 
 type OnboardingOs = 'macos' | 'linux' | 'windows'
 type OnboardingVmMode = 'fresh_vm' | 'existing_vm' | 'direct'
@@ -101,7 +122,7 @@ interface CollabInviteView {
   updatedAt: string
 }
 
-function parseInvitePermissions(row: CollabInviteRow): UserPermissions {
+function parseInvitePermissions(row: CollabInviteRow): ResolvedUserPermissions {
   try {
     return resolvePermissions(
       row.role,
@@ -115,14 +136,14 @@ function parseInvitePermissions(row: CollabInviteRow): UserPermissions {
 function parsePermissionsInput(
   role: UserRole,
   raw: unknown,
-  base?: UserPermissions,
-): UserPermissions {
+  base?: ResolvedUserPermissions,
+): ResolvedUserPermissions {
   if (role === 'owner' || raw === undefined || raw === null) return resolvePermissions(role, base)
   if (typeof raw !== 'object' || Array.isArray(raw)) {
     throw new HttpError(422, 'permissions must be an object')
   }
   const obj = raw as Record<string, unknown>
-  let projects: 'all' | string[] = base ? base.projects : 'all'
+  let projects: 'all' | string[] = base ? base.projects : []
   if (obj.projects !== undefined) {
     if (obj.projects === 'all') {
       projects = 'all'
@@ -139,7 +160,7 @@ function parsePermissionsInput(
       }
     }
   }
-  let hosts: 'all' | string[] = base?.hosts ?? 'all'
+  let hosts: 'all' | string[] = base ? base.hosts : []
   if (obj.hosts !== undefined) {
     if (obj.hosts === 'all') {
       hosts = 'all'
@@ -156,11 +177,54 @@ function parsePermissionsInput(
       }
     }
   }
-  const flag = (key: 'interactiveTerminals' | 'managePreviews' | 'linkPeerHub'): boolean => {
+  const flag = (
+    key:
+      | 'interactiveTerminals'
+      | 'managePreviews'
+      | 'linkPeerHub'
+      | 'viewChanges'
+      | 'reviewChanges',
+  ): boolean => {
     const val = obj[key]
-    if (val === undefined) return base ? base[key] : true
+    if (val === undefined) return base ? base[key] : false
     if (typeof val !== 'boolean') throw new HttpError(422, `permissions.${key} must be boolean`)
     return val
+  }
+  let yourSessions: SessionVisibility = base ? base.yourSessions : 'hidden'
+  if (obj.yourSessions !== undefined) {
+    if (!isSessionVisibility(obj.yourSessions)) {
+      throw new HttpError(422, 'permissions.yourSessions must be "hidden", "watch", or "join"')
+    }
+    yourSessions = obj.yourSessions
+  }
+  let yourSessionsByProject: Record<string, SessionVisibility> = base
+    ? { ...base.yourSessionsByProject }
+    : {}
+  if (obj.yourSessionsByProject !== undefined) {
+    if (
+      !obj.yourSessionsByProject ||
+      typeof obj.yourSessionsByProject !== 'object' ||
+      Array.isArray(obj.yourSessionsByProject)
+    ) {
+      throw new HttpError(422, 'permissions.yourSessionsByProject must be an object')
+    }
+    yourSessionsByProject = {}
+    for (const [proj, vis] of Object.entries(
+      obj.yourSessionsByProject as Record<string, unknown>,
+    )) {
+      const normalized = proj.trim().toLowerCase()
+      if (!PROJECT_ID_PATTERN.test(normalized)) {
+        throw new HttpError(422, `Invalid project id "${proj}" in yourSessionsByProject`)
+      }
+      if (vis === null) continue
+      if (!isSessionVisibility(vis)) {
+        throw new HttpError(
+          422,
+          `permissions.yourSessionsByProject.${proj} must be "hidden", "watch", or "join"`,
+        )
+      }
+      yourSessionsByProject[normalized] = vis
+    }
   }
   return resolvePermissions(role, {
     projects,
@@ -168,6 +232,10 @@ function parsePermissionsInput(
     interactiveTerminals: flag('interactiveTerminals'),
     managePreviews: flag('managePreviews'),
     linkPeerHub: flag('linkPeerHub'),
+    viewChanges: flag('viewChanges'),
+    reviewChanges: flag('reviewChanges'),
+    yourSessions,
+    yourSessionsByProject,
   })
 }
 
@@ -489,6 +557,7 @@ export function upsertFleetWanPeer(
       endpoint: { address: '127.0.0.1', port: localPort },
       wan: true,
       peerHub: true,
+      databases: ['web'] as const,
       tunnelHostname: fleetHostname,
     }
     const idx = peers.findIndex((p) => p.name === peerName)
@@ -558,7 +627,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     const hosts = new Set<string>()
     const localLower = hostName.trim().toLowerCase()
     const isExcludedPrimary = (candidate: string) =>
-      PERSONAL_PRIMARY_HOSTS.has(candidate) ||
+      PERSONAL_WORKSTATION_HOSTS.has(candidate) ||
       (!localLower.startsWith('collab-') && candidate === localLower)
 
     if (localLower.startsWith('collab-') && HOST_NAME_PATTERN.test(localLower)) {
@@ -646,6 +715,10 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           domain: defaultDomain,
           fleetHostname: hubFleetHostname(publicHost, hostName),
           identity: hubIdentity,
+          personalHost: isPersonalWorkstationHost(hostName),
+          interactiveCollabAllowed:
+            !isPersonalWorkstationHost(hostName) &&
+            hostName.trim().toLowerCase().startsWith('collab-'),
         },
         cloudflare: {
           configured: cloudflare.configured,
@@ -675,7 +748,10 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(422, 'role must be "owner" or "collaborator"')
       }
       const role: UserRole = rawRole
-      const permissions = parsePermissionsInput(role, body.permissions)
+      const permissions =
+        role === 'collaborator' && body.permissions === undefined
+          ? resolvePermissions('collaborator', DEFAULT_COLLAB_INVITE_PERMISSIONS)
+          : parsePermissionsInput(role, body.permissions)
       const rawDevice = optionalString(body, 'deviceSlug', { max: 40 }) || null
       const deviceSlug = rawDevice ? suggestDeviceSlug(name, rawDevice) : suggestDeviceSlug(name)
       const rawDomainMode = optionalString(body, 'domainMode') ?? 'host'
@@ -807,11 +883,14 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         const ownerCount = currentUsers.filter((u) => u.role === 'owner').length
         if (ownerCount <= 1) throw new HttpError(409, 'Cannot demote the last owner')
       }
-      const existingPermissions = resolvePermissions(current.role, current.permissions)
+      const existingPermissions =
+        current.role === 'collaborator'
+          ? resolvePermissions(current.role, current.permissions)
+          : undefined
       const nextPermissions =
         body.permissions !== undefined
           ? parsePermissionsInput(nextRole, body.permissions, existingPermissions)
-          : resolvePermissions(nextRole, current.permissions)
+          : resolvePermissions(nextRole, existingPermissions)
       const updated: UserRecord =
         nextRole === 'owner'
           ? { email: current.email, name: nextName, role: nextRole }
@@ -1199,7 +1278,22 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         { email: invite.email, name: invite.name, role: 'owner' },
         ...owners
           .filter((o) => o.email.toLowerCase() !== invite.email.toLowerCase())
-          .map((o) => ({ email: o.email, name: o.name, role: 'collaborator' as const })),
+          .map((o) => ({
+            email: o.email,
+            name: o.name,
+            role: 'collaborator' as const,
+            permissions: resolvePermissions('collaborator', {
+              projects: invite.permissions.projects,
+              hosts: [peerName],
+              interactiveTerminals: false,
+              managePreviews: false,
+              linkPeerHub: false,
+              viewChanges: true,
+              reviewChanges: true,
+              yourSessions: 'hidden',
+              yourSessionsByProject: {},
+            }),
+          })),
       ]
 
       const bundle = {

@@ -63,7 +63,12 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
     rmSync(repoDir, { recursive: true, force: true })
   })
 
-  const invoke = async (method: string, path: string, body?: unknown) => {
+  const invoke = async (
+    method: string,
+    path: string,
+    body?: unknown,
+    permsOverride?: Record<string, unknown>,
+  ) => {
     const payload = body === undefined ? '' : JSON.stringify(body)
     let status = 200
     let text = ''
@@ -92,9 +97,13 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       multiUser: true,
       permissions: {
         projects: 'all',
+        hosts: 'all',
         interactiveTerminals: true,
         managePreviews: true,
         linkPeerHub: true,
+        viewChanges: true,
+        reviewChanges: true,
+        ...(permsOverride ?? {}),
       },
     })
     return { status, json: text ? JSON.parse(text) : {} }
@@ -173,6 +182,57 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
     const reviewOnly = await invoke('GET', '/api/changes?state=review')
     expect(reviewOnly.json.items).toHaveLength(1)
     expect(reviewOnly.json.items[0].change_key).toBe(commitKey)
+  })
+
+  it('enforces explicit viewChanges and reviewChanges flags fail-closed for collaborators', async () => {
+    // Collaborator without viewChanges is refused across read & fetch endpoints.
+    const noView = { viewChanges: false, reviewChanges: false }
+    expect((await invoke('GET', '/api/changes', undefined, noView)).status).toBe(403)
+    expect(
+      (await invoke('GET', '/api/changes/diff?project=seeyousunday&ref=wip', undefined, noView))
+        .status,
+    ).toBe(403)
+    expect((await invoke('POST', '/api/changes/fetch', {}, noView)).status).toBe(403)
+
+    // Omitted viewChanges/reviewChanges also fail closed.
+    const omitted = { viewChanges: undefined, reviewChanges: undefined }
+    expect((await invoke('GET', '/api/changes', undefined, omitted)).status).toBe(403)
+    expect(
+      (
+        await invoke(
+          'POST',
+          '/api/changes/review',
+          {
+            change_key: 'seeyousunday:wip:kasadis-gem:main',
+            project_id: 'seeyousunday',
+            status: 'reviewed',
+          },
+          omitted,
+        )
+      ).status,
+    ).toBe(403)
+
+    // viewChanges: true with reviewChanges: false permits reading changes/diffs, refuses reviews.
+    const readOnly = { viewChanges: true, reviewChanges: false }
+    expect((await invoke('GET', '/api/changes', undefined, readOnly)).status).toBe(200)
+    expect(
+      (await invoke('GET', '/api/changes/diff?project=seeyousunday&ref=wip', undefined, readOnly))
+        .status,
+    ).toBe(200)
+    expect(
+      (
+        await invoke(
+          'POST',
+          '/api/changes/review',
+          {
+            change_key: 'seeyousunday:wip:kasadis-gem:main',
+            project_id: 'seeyousunday',
+            status: 'reviewed',
+          },
+          readOnly,
+        )
+      ).status,
+    ).toBe(403)
   })
 
   it('parses AICO_CHANGES_PEERS from JSON array and comma-separated host=url pairs', () => {
@@ -322,9 +382,12 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       path: string,
       perms: Record<string, unknown> = {
         projects: ['seeyousunday'],
+        hosts: 'all',
         interactiveTerminals: true,
         managePreviews: true,
         linkPeerHub: true,
+        viewChanges: true,
+        reviewChanges: true,
       },
     ) => {
       let status = 200
@@ -394,6 +457,8 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       interactiveTerminals: true,
       managePreviews: true,
       linkPeerHub: true,
+      viewChanges: true,
+      reviewChanges: true,
     })
     expect(hostRestricted.status).toBe(200)
     expect(
@@ -493,9 +558,12 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
             multiUser: true,
             permissions: {
               projects: ['seeyousunday', 'localonly', 'broken'],
+              hosts: 'all',
               interactiveTerminals: true,
               managePreviews: true,
               linkPeerHub: true,
+              viewChanges: true,
+              reviewChanges: true,
             },
           },
         )

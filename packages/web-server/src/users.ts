@@ -11,6 +11,19 @@ import type { AccessIdentity } from './access'
 
 export type UserRole = 'owner' | 'collaborator'
 
+export type SessionVisibility = 'hidden' | 'watch' | 'join'
+
+/**
+ * Personal/primary hosts where local shells run as the hub owner with access to
+ * personal data (home, notes.db, notify.db, Logins, sudo). Collaborators may NEVER
+ * interactively join, spawn, or mutate sessions on these hosts (OS boundary invariant).
+ */
+export const PERSONAL_WORKSTATION_HOSTS: ReadonlySet<string> = new Set([
+  'davion-sidarli',
+  'davion-gem',
+  'aico',
+])
+
 export interface UserPermissions {
   /** 'all' = current and future projects; string[] = allowlisted project IDs only. */
   projects: 'all' | string[]
@@ -22,9 +35,37 @@ export interface UserPermissions {
   managePreviews: boolean
   /** Allow pairing/connecting their own peer hub. */
   linkPeerHub: boolean
+  /** Allow reading `/api/changes`, `/api/changes/diff`, and `/api/changes/fetch`. */
+  viewChanges?: boolean
+  /** Allow writing review markers via `POST /api/changes/review`. */
+  reviewChanges?: boolean
+  /** Default visibility of hub-owner sessions on this hub (`'hidden'` by default). */
+  yourSessions?: SessionVisibility
+  /** Per-project visibility overrides for `yourSessions`, keyed by lowercase project id. */
+  yourSessionsByProject?: Record<string, SessionVisibility>
 }
 
-export type ResolvedUserPermissions = UserPermissions & { hosts: 'all' | string[] }
+export interface ResolvedUserPermissions {
+  projects: 'all' | string[]
+  hosts: 'all' | string[]
+  interactiveTerminals: boolean
+  managePreviews: boolean
+  linkPeerHub: boolean
+  viewChanges: boolean
+  reviewChanges: boolean
+  yourSessions: SessionVisibility
+  yourSessionsByProject: Record<string, SessionVisibility>
+}
+
+export interface InteractiveHostBoundary {
+  localHostName?: string
+  /**
+   * Explicitly mark whether local sessions on this hub allow interactive collaborator
+   * shells. Personal workstation hosts (`PERSONAL_WORKSTATION_HOSTS`) can never be enabled.
+   * When omitted, only dedicated collab hubs (`collab-*`) allow local interactive collab.
+   */
+  allowLocalInteractiveCollab?: boolean
+}
 
 export interface UserRecord {
   email: string
@@ -54,42 +95,85 @@ const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/
 const HOST_NAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
 
+export function isSessionVisibility(value: unknown): value is SessionVisibility {
+  return value === 'hidden' || value === 'watch' || value === 'join'
+}
+
 const FULL_PERMISSIONS: ResolvedUserPermissions = Object.freeze({
   projects: 'all',
   hosts: 'all',
   interactiveTerminals: true,
   managePreviews: true,
   linkPeerHub: true,
+  viewChanges: true,
+  reviewChanges: true,
+  yourSessions: 'join',
+  yourSessionsByProject: Object.freeze({}),
 })
 
-/** Normalize optional user permissions with full-access defaults for owners and backward-compatible defaults. */
+function emptyCollaboratorPermissions(): ResolvedUserPermissions {
+  return {
+    projects: [],
+    hosts: [],
+    interactiveTerminals: false,
+    managePreviews: false,
+    linkPeerHub: false,
+    viewChanges: false,
+    reviewChanges: false,
+    yourSessions: 'hidden',
+    yourSessionsByProject: {},
+  }
+}
+
+function normalizeVisibilityMap(raw: unknown): Record<string, SessionVisibility> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, SessionVisibility> = {}
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const normalized = key.trim().toLowerCase()
+    if (!normalized || !PROJECT_ID_PATTERN.test(normalized)) continue
+    if (isSessionVisibility(value)) out[normalized] = value
+  }
+  return out
+}
+
+/**
+ * Normalize user permissions. Owners always receive full permissions. Collaborators
+ * fail closed: missing permission blocks or omitted flags grant nothing (`[]`, `false`,
+ * `'hidden'`).
+ */
 export function resolvePermissions(
   role: UserRole,
   raw?: Partial<UserPermissions> | null,
 ): ResolvedUserPermissions {
-  if (role === 'owner' || !raw) {
+  if (role === 'owner') {
     return {
-      projects: 'all',
-      hosts: 'all',
-      interactiveTerminals: true,
-      managePreviews: true,
-      linkPeerHub: true,
+      ...FULL_PERMISSIONS,
+      yourSessionsByProject: {},
     }
   }
+  if (!raw) return emptyCollaboratorPermissions()
   const projects =
-    raw.projects === 'all' || raw.projects === undefined
+    raw.projects === 'all'
       ? 'all'
-      : [...new Set(raw.projects.map((p) => p.trim().toLowerCase()).filter(Boolean))]
+      : Array.isArray(raw.projects)
+        ? [...new Set(raw.projects.map((p) => p.trim().toLowerCase()).filter(Boolean))]
+        : []
   const hosts =
-    raw.hosts === 'all' || raw.hosts === undefined
+    raw.hosts === 'all'
       ? 'all'
-      : [...new Set(raw.hosts.map((h) => h.trim().toLowerCase()).filter(Boolean))]
+      : Array.isArray(raw.hosts)
+        ? [...new Set(raw.hosts.map((h) => h.trim().toLowerCase()).filter(Boolean))]
+        : []
   return {
     projects,
     hosts,
-    interactiveTerminals: raw.interactiveTerminals ?? true,
-    managePreviews: raw.managePreviews ?? true,
-    linkPeerHub: raw.linkPeerHub ?? true,
+    interactiveTerminals: raw.interactiveTerminals === true,
+    managePreviews: raw.managePreviews === true,
+    linkPeerHub: raw.linkPeerHub === true,
+    viewChanges: raw.viewChanges === true,
+    reviewChanges: raw.reviewChanges === true,
+    yourSessions: isSessionVisibility(raw.yourSessions) ? raw.yourSessions : 'hidden',
+    yourSessionsByProject: normalizeVisibilityMap(raw.yourSessionsByProject),
   }
 }
 
@@ -98,8 +182,10 @@ export function canAccessProject(
   user: RequestUser | undefined,
   projectId: string | null | undefined,
 ): boolean {
-  if (!user?.multiUser || user.role === 'owner' || !user.permissions) return true
+  if (!user?.multiUser || user.role === 'owner') return true
+  if (!user.permissions) return false
   if (user.permissions.projects === 'all') return true
+  if (!Array.isArray(user.permissions.projects)) return false
   if (!projectId) return false
   const needle = projectId.trim().toLowerCase()
   if (!needle) return false
@@ -112,11 +198,103 @@ export function canAccessHost(
   host: string | null | undefined,
   localHostName?: string,
 ): boolean {
-  if (!user || !user.multiUser || user.role === 'owner' || !user.permissions) return true
-  if (user.permissions.hosts === undefined || user.permissions.hosts === 'all') return true
+  if (!user?.multiUser || user.role === 'owner') return true
+  if (!user.permissions) return false
+  if (user.permissions.hosts === 'all') return true
+  if (!Array.isArray(user.permissions.hosts)) return false
   const effective = (host?.trim() || localHostName?.trim() || '').toLowerCase()
   if (!effective) return false
   return user.permissions.hosts.some((h) => h.toLowerCase() === effective)
+}
+
+/** True when `host` (or `localHostName` when local) is a personal workstation/primary infrastructure host. */
+export function isPersonalWorkstationHost(
+  host: string | null | undefined,
+  localHostName?: string,
+): boolean {
+  const effective = (host?.trim() || localHostName?.trim() || '').toLowerCase()
+  return Boolean(effective && PERSONAL_WORKSTATION_HOSTS.has(effective))
+}
+
+/**
+ * OS boundary invariant: collaborators may never interactively join, spawn, or mutate
+ * sessions on personal workstation/primary hosts (e.g. `davion-sidarli`, `davion-gem`,
+ * `aico`) or on local hubs not enabled for interactive collab shells.
+ */
+export function canCollaboratorInteractOnHost(
+  user: RequestUser | undefined,
+  host: string | null | undefined,
+  boundary: InteractiveHostBoundary = {},
+): boolean {
+  if (!user?.multiUser || user.role === 'owner') return true
+  const trimmedHost = host?.trim().toLowerCase() || ''
+  const trimmedLocal = boundary.localHostName?.trim().toLowerCase() || ''
+  const effective = trimmedHost || trimmedLocal
+  if (effective && PERSONAL_WORKSTATION_HOSTS.has(effective)) return false
+  const isLocal = !trimmedHost || (Boolean(trimmedLocal) && trimmedHost === trimmedLocal)
+  if (isLocal) {
+    if (boundary.allowLocalInteractiveCollab === false) return false
+    if (boundary.allowLocalInteractiveCollab === true) return true
+    return Boolean(trimmedLocal?.startsWith('collab-'))
+  }
+  return true
+}
+
+/** Effective directional visibility of hub-owner sessions for `user` on `projectId`. */
+export function sessionVisibilityFor(
+  user: RequestUser | undefined,
+  projectId: string | null | undefined,
+): SessionVisibility {
+  if (!user?.multiUser || user.role === 'owner') return 'join'
+  if (!user.permissions) return 'hidden'
+  if (projectId) {
+    const key = projectId.trim().toLowerCase()
+    const override = user.permissions.yourSessionsByProject?.[key]
+    if (isSessionVisibility(override)) return override
+  }
+  return isSessionVisibility(user.permissions.yourSessions)
+    ? user.permissions.yourSessions
+    : 'hidden'
+}
+
+/** True when `sessionOwnerEmail` matches `user.email`. */
+export function isOwnSession(
+  user: RequestUser | undefined,
+  sessionOwnerEmail: string | null | undefined,
+): boolean {
+  return Boolean(
+    user?.email &&
+      sessionOwnerEmail &&
+      user.email.trim().toLowerCase() === sessionOwnerEmail.trim().toLowerCase(),
+  )
+}
+
+/**
+ * True when `user` may see a session (in lists, direct GET, or WS attach).
+ * Collaborators always see their own sessions (within granted project/host);
+ * owner/other sessions require `yourSessions !== 'hidden'` for that project.
+ */
+export function canViewSession(
+  user: RequestUser | undefined,
+  projectId: string | null | undefined,
+  sessionOwnerEmail: string | null | undefined,
+): boolean {
+  if (!user?.multiUser || user.role === 'owner') return true
+  if (!canAccessProject(user, projectId)) return false
+  if (isOwnSession(user, sessionOwnerEmail)) return true
+  return sessionVisibilityFor(user, projectId) !== 'hidden'
+}
+
+/** True when `user` may read `/api/changes`, `/api/changes/diff`, and `/api/changes/fetch`. */
+export function canViewChanges(user: RequestUser | undefined): boolean {
+  if (!user?.multiUser || user.role === 'owner') return true
+  return user.permissions?.viewChanges === true
+}
+
+/** True when `user` may write review markers via `POST /api/changes/review`. */
+export function canReviewChanges(user: RequestUser | undefined): boolean {
+  if (!user?.multiUser || user.role === 'owner') return true
+  return user.permissions?.reviewChanges === true
 }
 
 function parsePermissions(
@@ -129,8 +307,10 @@ function parsePermissions(
   if (typeof raw !== 'object' || Array.isArray(raw))
     throw new Error(`${path}: user ${email} permissions must be an object`)
   const obj = raw as Record<string, unknown>
-  let projects: 'all' | string[] = 'all'
-  if (obj.projects !== undefined && obj.projects !== 'all') {
+  let projects: 'all' | string[] = []
+  if (obj.projects === 'all') {
+    projects = 'all'
+  } else if (obj.projects !== undefined) {
     if (!Array.isArray(obj.projects))
       throw new Error(`${path}: user ${email} permissions.projects must be "all" or string[]`)
     projects = []
@@ -140,8 +320,10 @@ function parsePermissions(
       projects.push(item.trim().toLowerCase())
     }
   }
-  let hosts: 'all' | string[] = 'all'
-  if (obj.hosts !== undefined && obj.hosts !== 'all') {
+  let hosts: 'all' | string[] = []
+  if (obj.hosts === 'all') {
+    hosts = 'all'
+  } else if (obj.hosts !== undefined) {
     if (!Array.isArray(obj.hosts))
       throw new Error(`${path}: user ${email} permissions.hosts must be "all" or string[]`)
     hosts = []
@@ -151,19 +333,58 @@ function parsePermissions(
       hosts.push(item.trim().toLowerCase())
     }
   }
-  const boolOrDefault = (key: string): boolean => {
+  const boolOrFalse = (key: string): boolean => {
     const val = obj[key]
-    if (val === undefined) return true
+    if (val === undefined) return false
     if (typeof val !== 'boolean')
       throw new Error(`${path}: user ${email} permissions.${key} must be boolean`)
     return val
   }
+  let yourSessions: SessionVisibility = 'hidden'
+  if (obj.yourSessions !== undefined) {
+    if (!isSessionVisibility(obj.yourSessions)) {
+      throw new Error(
+        `${path}: user ${email} permissions.yourSessions must be "hidden", "watch", or "join"`,
+      )
+    }
+    yourSessions = obj.yourSessions
+  }
+  const yourSessionsByProject: Record<string, SessionVisibility> = {}
+  if (obj.yourSessionsByProject !== undefined) {
+    if (
+      !obj.yourSessionsByProject ||
+      typeof obj.yourSessionsByProject !== 'object' ||
+      Array.isArray(obj.yourSessionsByProject)
+    ) {
+      throw new Error(`${path}: user ${email} permissions.yourSessionsByProject must be an object`)
+    }
+    for (const [proj, vis] of Object.entries(
+      obj.yourSessionsByProject as Record<string, unknown>,
+    )) {
+      const normalized = proj.trim().toLowerCase()
+      if (!PROJECT_ID_PATTERN.test(normalized)) {
+        throw new Error(
+          `${path}: user ${email} permissions.yourSessionsByProject has invalid project id "${proj}"`,
+        )
+      }
+      if (!isSessionVisibility(vis)) {
+        throw new Error(
+          `${path}: user ${email} permissions.yourSessionsByProject.${proj} must be "hidden", "watch", or "join"`,
+        )
+      }
+      yourSessionsByProject[normalized] = vis
+    }
+  }
   return resolvePermissions(role, {
     projects,
     hosts,
-    interactiveTerminals: boolOrDefault('interactiveTerminals'),
-    managePreviews: boolOrDefault('managePreviews'),
-    linkPeerHub: boolOrDefault('linkPeerHub'),
+    interactiveTerminals: boolOrFalse('interactiveTerminals'),
+    managePreviews: boolOrFalse('managePreviews'),
+    linkPeerHub: boolOrFalse('linkPeerHub'),
+    viewChanges: boolOrFalse('viewChanges'),
+    reviewChanges: boolOrFalse('reviewChanges'),
+    yourSessions,
+    yourSessionsByProject,
   })
 }
 

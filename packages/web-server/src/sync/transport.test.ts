@@ -9,10 +9,12 @@ import { join } from 'node:path'
 import { blobPath, hasBlob, putOriginal, putVariant, readBlob, sha256 } from '@aico/notes/blobs'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { copyMissingBlobs, removeUnreferenced } from './blobs'
+import { pullSet, resolvePeerDatabases, type SyncDatabase } from './engine'
 import { type Host, openHost } from './harness'
-import { SyncLoop } from './loop'
+import { type LoopSyncPeer, SyncLoop } from './loop'
 import { type Peer, unixPeer } from './peer'
 import { createSyncServer, listenUnix } from './server'
+import { allowedDatabasesForPeer, buildSyncPeerPolicies } from './start'
 
 const DAY = 86_400_000
 let root: string
@@ -363,5 +365,249 @@ describe('daily cleanup', () => {
       a.blobs,
     )
     expect(copy).toEqual({ fetched: 0, mismatched: [], absent: 1 })
+  })
+})
+
+describe('web-only collab peer sync filter (outbound + inbound)', () => {
+  it('resolves collab/WAN peers strictly to web only while allowing explicit personal LAN peers all 3 DBs', () => {
+    // Collab/WAN peers ALWAYS cap to ['web'], even if misconfigured with notes/notify or personal/full.
+    expect(resolvePeerDatabases({ name: 'collab-nate-mbp', wan: true, peerHub: true })).toEqual([
+      'web',
+    ])
+    expect(
+      resolvePeerDatabases({
+        name: 'collab-nate-mbp',
+        wan: true,
+        peerHub: true,
+        personal: true,
+        role: 'full',
+        databases: ['web', 'notes', 'notify'],
+      }),
+    ).toEqual(['web'])
+    expect(resolvePeerDatabases({ name: 'partner-box', wan: true })).toEqual(['web'])
+    expect(resolvePeerDatabases({ name: 'partner-box', peerHub: true })).toEqual(['web'])
+    expect(resolvePeerDatabases({ name: 'collab-kasadis-gem', role: 'full' })).toEqual(['web'])
+
+    // A collab hub NEVER syncs notes/notify with any peer.
+    expect(
+      resolvePeerDatabases(
+        { name: 'aico', personal: true, role: 'full', databases: ['web', 'notes', 'notify'] },
+        { localHostName: 'collab-kasadis-gem' },
+      ),
+    ).toEqual(['web'])
+
+    // Personal LAN standby peers keep all 3 DBs when explicitly personal/full or configured.
+    expect(
+      resolvePeerDatabases({ name: 'aico', personal: true }, { localHostName: 'davion-sidarli' }),
+    ).toEqual(['web', 'notes', 'notify'])
+    expect(
+      resolvePeerDatabases({ name: 'aico', role: 'full' }, { localHostName: 'davion-sidarli' }),
+    ).toEqual(['web', 'notes', 'notify'])
+    expect(
+      resolvePeerDatabases(
+        { name: 'aico', databases: ['web', 'notes'] },
+        { localHostName: 'davion-sidarli' },
+      ),
+    ).toEqual(['web', 'notes'])
+
+    // Unclassified LAN peer fails closed to ['web']; unknown/null peer gets [].
+    expect(
+      resolvePeerDatabases({ name: 'random-box' }, { localHostName: 'davion-sidarli' }),
+    ).toEqual(['web'])
+    expect(resolvePeerDatabases(null)).toEqual([])
+
+    // buildSyncPeerPolicies also detects peerHub: true from hosts.json and non-LAN endpoints.
+    const policies = buildSyncPeerPolicies({
+      localHostName: 'davion-sidarli',
+      hostsText: JSON.stringify([{ name: 'nate-peer', peerHub: true }]),
+      pinRoles: new Map([
+        ['aico', 'full'],
+        ['nate-peer', 'full'],
+      ]),
+      fleetPeers: [
+        { name: 'aico', endpoint: { address: '192.168.86.59', port: 7449 } },
+        { name: 'nate-peer', endpoint: { address: '192.168.86.99', port: 7449 } },
+        {
+          name: 'collab-remote',
+          endpoint: { address: '127.0.0.1', port: 17449 },
+          wan: true,
+          databases: ['web', 'notes', 'notify'],
+        },
+      ],
+    })
+    expect(policies.get('aico')).toEqual(['web', 'notes', 'notify'])
+    expect(policies.get('nate-peer')).toEqual(['web'])
+    expect(policies.get('collab-remote')).toEqual(['web'])
+
+    // Inbound policy helper: named peers get their scope, unknown peers get [], unnamed gets intersection.
+    expect(allowedDatabasesForPeer('aico', policies, 'davion-sidarli')).toEqual([
+      'web',
+      'notes',
+      'notify',
+    ])
+    expect(allowedDatabasesForPeer('collab-remote', policies, 'davion-sidarli')).toEqual(['web'])
+    expect(allowedDatabasesForPeer('stranger', policies, 'davion-sidarli')).toEqual([])
+    expect(allowedDatabasesForPeer('', policies, 'davion-sidarli')).toEqual(['web'])
+  })
+
+  it('enforces web-only sync on both outbound pull and inbound serve, blocking notes/notify/blobs from collab peers', async () => {
+    const personal = openHost('davion-sidarli')
+    const collab = openHost('collab-nate-mbp')
+    const personalBlobs = join(root, 'personal-blobs')
+    const collabBlobs = join(root, 'collab-blobs')
+    const personalSocket = join(root, 'personal.sock')
+    const collabSocket = join(root, 'collab.sock')
+
+    const personalPolicies = new Map<string, SyncDatabase[]>([
+      ['collab-nate-mbp', ['web']],
+      ['aico', ['web', 'notes', 'notify']],
+    ])
+    const collabPolicies = new Map<string, SyncDatabase[]>([['davion-sidarli', ['web']]])
+
+    let collabNudges = 0
+    const personalServer = createSyncServer({
+      hostName: 'davion-sidarli',
+      handles: [personal.handles.notes, personal.handles.web],
+      blobsDir: personalBlobs,
+      now: personal.clock.now,
+      nudged: () => {},
+      allowedDatabases: (peer) => allowedDatabasesForPeer(peer, personalPolicies, 'davion-sidarli'),
+    })
+    const collabServer = createSyncServer({
+      hostName: 'collab-nate-mbp',
+      handles: [collab.handles.notes, collab.handles.web],
+      blobsDir: collabBlobs,
+      now: collab.clock.now,
+      nudged: () => {
+        collabNudges += 1
+      },
+      allowedDatabases: (peer) => allowedDatabasesForPeer(peer, collabPolicies, 'collab-nate-mbp'),
+    })
+
+    await listenUnix(personalServer, personalSocket)
+    await listenUnix(collabServer, collabSocket)
+    try {
+      // Seed personal note + photo blob + web pane on personal hub, and collab note + web pane on collab hub.
+      const personalNote = personal.notes.notes.create({ title: 'Private Journal' })
+      const personalPane = personal.web.createPane({
+        projectId: 'seeyousunday',
+        name: 'Shared Tab',
+        activeMode: 'codex',
+      })
+      const blobHash = await putOriginal(personalBlobs, Buffer.from('private-receipt-image'))
+      personal.notes.insertCapture({
+        clientId: 'priv-cap',
+        kind: 'image',
+        name: 'receipt.jpg',
+        mime: 'image/jpeg',
+        size: 21,
+        hash: blobHash,
+      })
+
+      const collabNote = collab.notes.notes.create({ title: 'Nate Private Note' })
+      const collabPane = collab.web.createPane({
+        projectId: 'seeyousunday',
+        name: 'Nate Tab',
+        activeMode: 'claude-code',
+      })
+
+      const personalLoop = new SyncLoop({
+        notes: personal.handles.notes,
+        web: personal.handles.web,
+        blobsDir: personalBlobs,
+        peers: (): LoopSyncPeer[] => [
+          { name: 'collab-nate-mbp', socket: collabSocket, databases: ['web'] },
+        ],
+        connect: (peer) => unixPeer(peer.socket, { idleMs: 2_000 }),
+        now: personal.clock.now,
+        tombstoneMs: 180 * DAY,
+        maxAheadMs: DAY,
+        blobGraceMs: 7 * DAY,
+        intervalMs: 60_000,
+        watchMs: 1_000,
+        log: () => {},
+      })
+      const collabLoop = new SyncLoop({
+        notes: collab.handles.notes,
+        web: collab.handles.web,
+        blobsDir: collabBlobs,
+        peers: (): LoopSyncPeer[] => [
+          { name: 'davion-sidarli', socket: personalSocket, databases: ['web'] },
+        ],
+        connect: (peer) => unixPeer(peer.socket, { idleMs: 2_000 }),
+        now: collab.clock.now,
+        tombstoneMs: 180 * DAY,
+        maxAheadMs: DAY,
+        blobGraceMs: 7 * DAY,
+        intervalMs: 60_000,
+        watchMs: 1_000,
+        log: () => {},
+      })
+
+      // Sync both directions: ONLY web rows cross; personal notes & blobs NEVER cross!
+      await personalLoop.run()
+      await collabLoop.run()
+      expect(collab.web.listPanes().map((p) => p.id)).toContain(personalPane.id)
+      expect(personal.web.listPanes().map((p) => p.id)).toContain(collabPane.id)
+      expect(collab.notes.notes.getNote(personalNote.id)).toBeNull()
+      expect(personal.notes.notes.getNote(collabNote.id)).toBeNull()
+      expect(hasBlob(collabBlobs, blobHash)).toBe(false)
+
+      // Writing a personal note does NOT nudge the web-only collab peer.
+      collabNudges = 0
+      personal.notes.notes.create({ title: 'Another Private Note' })
+      personalLoop.watch()
+      await personalLoop.run()
+      expect(collabNudges).toBe(0)
+
+      // Inbound enforcement: /sync/hello for collab peer advertises ONLY `web`.
+      const helloCollab = JSON.parse(
+        (await get(personalSocket, '/sync/hello?peer=collab-nate-mbp')).body,
+      )
+      expect(Object.keys(helloCollab.sets)).toEqual(['web'])
+
+      // Inbound enforcement: misconfigured collab peer attempting to pull notes or blobs gets 403!
+      expect(
+        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=collab-nate-mbp'))
+          .status,
+      ).toBe(403)
+      expect(
+        (await get(personalSocket, `/sync/blob/${blobHash}?peer=collab-nate-mbp`)).status,
+      ).toBe(403)
+      // Unknown peer or missing peer on /sync/changes is also refused with 403.
+      expect(
+        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=stranger'))
+          .status,
+      ).toBe(403)
+      expect((await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50')).status).toBe(
+        403,
+      )
+
+      // Personal LAN standby peer (`aico`) is still allowed notes, web, and blobs!
+      const helloAico = JSON.parse((await get(personalSocket, '/sync/hello?peer=aico')).body)
+      expect(Object.keys(helloAico.sets).sort()).toEqual(['notes', 'web'])
+      expect(
+        (await get(personalSocket, '/sync/changes?set=notes&since=0&limit=50&peer=aico')).status,
+      ).toBe(200)
+      expect((await get(personalSocket, `/sync/blob/${blobHash}?peer=aico`)).status).toBe(200)
+
+      // Outbound engine guard: pullSet refuses disallowed set locally before calling peer.
+      const blockedPull = await pullSet(
+        collab.handles.notes,
+        unixPeer(personalSocket, { idleMs: 2_000 }),
+        { allowedSets: ['web'] },
+      )
+      expect(blockedPull.status).toBe('error')
+      expect(blockedPull.error).toContain('not allowed')
+    } finally {
+      personalServer.close()
+      personalServer.closeAllConnections()
+      collabServer.close()
+      collabServer.closeAllConnections()
+      personal.notes.close()
+      personal.web.close()
+      collab.notes.close()
+      collab.web.close()
+    }
   })
 })

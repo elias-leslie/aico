@@ -7,11 +7,22 @@
 
 import type { SyncPeer } from '@aico/tether-client'
 import { copyMissingBlobs, removeUnreferenced } from './blobs'
-import { type PullStatus, pullSet, purgeTombstones, type SyncHandle } from './engine'
+import {
+  type PullStatus,
+  pullSet,
+  purgeTombstones,
+  type SyncDatabase,
+  type SyncHandle,
+} from './engine'
 import type { Peer } from './peer'
 
 const DAY_MS = 86_400_000
 const LAST_MAINTENANCE = 'maintenance_at'
+
+export interface LoopSyncPeer extends SyncPeer {
+  /** Databases allowed to sync with this peer (e.g. `['web']` for collab/WAN peers). */
+  databases?: readonly SyncDatabase[]
+}
 
 export interface LoopDeps {
   notes: SyncHandle
@@ -20,8 +31,8 @@ export interface LoopDeps {
   notify?: SyncHandle
   blobsDir: string
   /** The peers that have a sync socket, read fresh so a hosts.json edit applies. */
-  peers(): SyncPeer[]
-  connect(peer: SyncPeer): Peer
+  peers(): LoopSyncPeer[]
+  connect(peer: LoopSyncPeer): Peer
   now(): number
   tombstoneMs: number
   maxAheadMs: number
@@ -50,6 +61,8 @@ export interface PeerStatus {
   buildMismatch: boolean
   /** The peer says it stands in for a primary. */
   standby?: boolean
+  /** Databases allowed for this peer when explicitly scoped. */
+  databases?: SyncDatabase[]
 }
 
 const PAUSED: Partial<Record<PullStatus, string>> = {
@@ -62,6 +75,7 @@ export class SyncLoop {
   private running: Promise<void> | null = null
   private again = false
   private dirty = false
+  private dirtySets = new Set<string>()
   private timers: NodeJS.Timeout[] = []
   /** The `seq` of each file as far as this host's own pulls explain it. */
   private known: Record<string, number>
@@ -75,18 +89,28 @@ export class SyncLoop {
     return notify ? [notes, web, notify] : [notes, web]
   }
 
+  private handlesFor(peer: LoopSyncPeer): SyncHandle[] {
+    const all = this.sets()
+    if (!peer.databases) return all
+    return all.filter((handle) => peer.databases?.includes(handle.set as SyncDatabase))
+  }
+
   private seqs(): Record<string, number> {
     return Object.fromEntries(
       this.sets().map((handle) => [handle.set, Number(handle.meta('seq') ?? 0)]),
     )
   }
 
-  /** Notices writes that did not come from a pull, and tells the peers. */
+  /** Notices writes that did not come from a pull, and tells the peers allowed to sync those sets. */
   watch(): void {
     const now = this.seqs()
-    if (this.sets().every(({ set }) => now[set] === this.known[set])) return
+    const changed = this.sets()
+      .filter(({ set }) => now[set] !== this.known[set])
+      .map(({ set }) => set)
+    if (changed.length === 0) return
     this.known = now
-    this.localWrite()
+    for (const set of changed) this.dirtySets.add(set)
+    this.localWrite(false)
   }
 
   start(): void {
@@ -111,8 +135,8 @@ export class SyncLoop {
   }
 
   /** This host wrote: tell the peers, then pull. */
-  localWrite(): void {
-    this.dirty = true
+  localWrite(allSets = true): void {
+    if (allSets) this.dirty = true
     queueMicrotask(() => void this.run())
   }
 
@@ -155,13 +179,18 @@ export class SyncLoop {
 
   private async pass(): Promise<void> {
     const peers = this.deps.peers()
-    const tell = this.dirty
+    const tellAll = this.dirty
+    const tellSets = new Set(this.dirtySets)
     this.dirty = false
+    this.dirtySets.clear()
     for (const peer of peers) {
+      const allowed = this.handlesFor(peer)
+      if (allowed.length === 0) continue
       const link = this.deps.connect(peer)
-      if (tell) await link.nudge().catch(() => {}) // down: it pulls on its own tick
+      const shouldNudge = tellAll || allowed.some((handle) => tellSets.has(handle.set))
+      if (shouldNudge) await link.nudge().catch(() => {}) // down: it pulls on its own tick
       try {
-        await this.pull(peer, link)
+        await this.pull(peer, link, allowed)
       } catch (error) {
         this.deps.log(`${peer.name}: ${(error as Error).message}`)
       }
@@ -169,11 +198,18 @@ export class SyncLoop {
     await this.maintain(peers)
   }
 
-  private async pull(peer: SyncPeer, link: Peer): Promise<void> {
+  private async pull(
+    peer: LoopSyncPeer,
+    link: Peer,
+    allowed: readonly SyncHandle[],
+  ): Promise<void> {
     const { notes, maxAheadMs } = this.deps
     const results = []
-    for (const handle of this.sets()) {
-      const result = await pullSet(handle, link, { maxAheadMs })
+    for (const handle of allowed) {
+      const result = await pullSet(handle, link, {
+        maxAheadMs,
+        ...(peer.databases ? { allowedSets: peer.databases } : {}),
+      })
       results.push(result)
       // Each applied row took one change number: not a local write.
       this.known[handle.set] = (this.known[handle.set] ?? 0) + result.applied
@@ -207,13 +243,14 @@ export class SyncLoop {
       reason,
       buildMismatch,
       standby: results.some((result) => result.standby) || (before?.standby ?? false),
+      ...(peer.databases ? { databases: [...peer.databases] } : {}),
     })
     // A peer that is down is skipped quietly; say only when something changes.
     if (state !== 'down' && state !== before?.state)
       this.deps.log(`${peer.name}: sync ${state}${reason ? ` (${reason})` : ''}`)
     const applied = results.reduce((sum, result) => sum + result.applied, 0)
     if (applied > 0) this.deps.log(`${peer.name}: pulled ${applied} change(s)`)
-    if (state === 'ok') {
+    if (state === 'ok' && allowed.some((handle) => handle.set === 'notes')) {
       const copy = await copyMissingBlobs(notes, link, this.deps.blobsDir, this.deps.log).catch(
         (error) => {
           this.deps.log(`${peer.name}: blob copy stopped: ${(error as Error).message}`)
@@ -225,15 +262,18 @@ export class SyncLoop {
   }
 
   /** Once a day: tombstones every peer has pulled past, and blobs nothing names. */
-  private async maintain(peers: SyncPeer[]): Promise<void> {
+  private async maintain(peers: LoopSyncPeer[]): Promise<void> {
     const { notes, web, now } = this.deps
     const last = Number(notes.meta(LAST_MAINTENANCE) ?? 0)
     if (now() - last < DAY_MS) return
     // The peers' names for themselves are what they ask with; fall back to the registry name.
-    const names = peers.map((peer) => this.statuses.get(peer.name)?.host ?? peer.name)
-    const removed = [notes, web].map((handle) =>
-      purgeTombstones(handle, { retentionMs: this.deps.tombstoneMs, peers: names }),
-    )
+    // Only wait on peers that are actually allowed to pull each database.
+    const removed = [notes, web].map((handle) => {
+      const names = peers
+        .filter((peer) => this.handlesFor(peer).some((allowed) => allowed.set === handle.set))
+        .map((peer) => this.statuses.get(peer.name)?.host ?? peer.name)
+      return purgeTombstones(handle, { retentionMs: this.deps.tombstoneMs, peers: names })
+    })
     const blobs = await removeUnreferenced(this.deps.blobsDir, [notes, web], {
       graceMs: this.deps.blobGraceMs,
       now: now(),

@@ -15,7 +15,7 @@ import type { ChangeReviewRow, ChangeReviewStatus, PreviewRow, WebStore } from '
 import { objectBody, optionalString, type Router, requiredString } from './http'
 import { stripTrailers } from './projects'
 import { HttpError } from './tether'
-import { canAccessProject, type RequestUser } from './users'
+import { canAccessHost, canAccessProject, canReviewChanges, canViewChanges } from './users'
 
 const execFileAsync = promisify(execFile)
 
@@ -150,16 +150,6 @@ function normalizePeers(peers: readonly ChangesPeer[], localHost: string): Chang
     out.push(entry)
   }
   return out
-}
-
-function canAccessHost(user: RequestUser | undefined, host: string | null | undefined): boolean {
-  if (user?.role !== 'collaborator' || !user.permissions) return true
-  const hosts = (user.permissions as { hosts?: 'all' | string[] }).hosts
-  if (!hosts || hosts === 'all' || !Array.isArray(hosts)) return true
-  if (!host) return false
-  const needle = host.trim().toLowerCase()
-  if (!needle) return false
-  return hosts.some((h) => h.trim().toLowerCase() === needle)
 }
 
 function freshestReview(
@@ -490,6 +480,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
     'GET',
     '/api/changes',
     async (ctx) => {
+      if (!canViewChanges(ctx.user)) {
+        throw new HttpError(403, 'Changes feed access is not granted on this hub')
+      }
       const projectFilter = ctx.query.get('project')?.trim().toLowerCase() || null
       const authorFilter = ctx.query.get('author')?.trim().toLowerCase() || null
       const hostFilter = ctx.query.get('host')?.trim().toLowerCase() || null
@@ -507,7 +500,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const previews = deps.store.listPreviews()
       const reviews = deps.store.listChangeReviews()
 
-      const allowedLocal = canAccessHost(ctx.user, deps.host)
+      const allowedLocal = canAccessHost(ctx.user, deps.host, deps.host)
       const projects = allowedLocal
         ? deps.registry
             .list()
@@ -532,7 +525,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
 
       const allowedPeers = localOnly
         ? []
-        : peers.filter((peer) => canAccessHost(ctx.user, peer.host))
+        : peers.filter((peer) => canAccessHost(ctx.user, peer.host, deps.host))
       const offlinePeers: string[] = []
       const peerFilterProjects: string[] = []
       const peerFilterHosts: string[] = []
@@ -563,7 +556,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
           }
           if (Array.isArray(payload.filters?.hosts)) {
             for (const h of payload.filters.hosts) {
-              if (typeof h === 'string' && canAccessHost(ctx.user, h)) {
+              if (typeof h === 'string' && canAccessHost(ctx.user, h, deps.host)) {
                 peerFilterHosts.push(h)
               }
             }
@@ -573,7 +566,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
             if (!isChangeItem(raw)) continue
             const itemHost = raw.host?.trim() || peer.host
             if (!canAccessProject(ctx.user, raw.project_id)) continue
-            if (!canAccessHost(ctx.user, itemHost)) continue
+            if (!canAccessHost(ctx.user, itemHost, deps.host)) continue
             let changeKey = raw.change_key
             if (
               raw.kind === 'wip' &&
@@ -673,6 +666,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
     'GET',
     '/api/changes/diff',
     async (ctx) => {
+      if (!canViewChanges(ctx.user)) {
+        throw new HttpError(403, 'Changes feed access is not granted on this hub')
+      }
       const projectId = ctx.query.get('project')?.trim() ?? ''
       const ref = ctx.query.get('ref')?.trim() ?? ''
       const requestedWorktree = ctx.query.get('worktree')?.trim() || null
@@ -685,7 +681,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         throw new HttpError(422, 'ref must be "wip" or a commit SHA')
 
       const targetHost = requestedHost || deps.host
-      if (!canAccessHost(ctx.user, targetHost)) {
+      if (!canAccessHost(ctx.user, targetHost, deps.host)) {
         throw new HttpError(403, `Access to host ${targetHost} is not granted`)
       }
 
@@ -779,6 +775,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
     'POST',
     '/api/changes/fetch',
     async (ctx) => {
+      if (!canViewChanges(ctx.user)) {
+        throw new HttpError(403, 'Changes feed access is not granted on this hub')
+      }
       const body = objectBody(await ctx.body())
       const projectId = optionalString(body, 'project_id', { max: 80, pattern: PROJECT_ID })
 
@@ -787,7 +786,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         if (!canAccessProject(ctx.user, projectId)) {
           throw new HttpError(403, `Access to project ${projectId} is not granted`)
         }
-        if (!canAccessHost(ctx.user, deps.host)) {
+        if (!canAccessHost(ctx.user, deps.host, deps.host)) {
           throw new HttpError(403, `Access to host ${deps.host} is not granted`)
         }
         const project = deps.registry.get(projectId)
@@ -801,7 +800,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         }
         targets = [{ id: project.id, root_path: project.root_path }]
       } else {
-        if (!canAccessHost(ctx.user, deps.host)) {
+        if (!canAccessHost(ctx.user, deps.host, deps.host)) {
           return { fetched: [], failed: [] }
         }
         targets = deps.registry
@@ -853,6 +852,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
     'POST',
     '/api/changes/review',
     async (ctx) => {
+      if (!canReviewChanges(ctx.user)) {
+        throw new HttpError(403, 'Changes review permission is not granted on this hub')
+      }
       const body = objectBody(await ctx.body())
       const changeKey = requiredString(body, 'change_key', { max: 180, pattern: CHANGE_KEY })
       const projectId = requiredString(body, 'project_id', { max: 80, pattern: PROJECT_ID })

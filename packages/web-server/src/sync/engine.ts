@@ -97,12 +97,75 @@ export interface Hello {
   standby?: boolean
 }
 
+export const SYNC_DATABASES = ['web', 'notes', 'notify'] as const
+export type SyncDatabase = (typeof SYNC_DATABASES)[number]
+const FULL_SYNC_DATABASES: readonly SyncDatabase[] = ['web', 'notes', 'notify']
+
+export interface PeerSyncPolicy {
+  name: string
+  wan?: boolean
+  peerHub?: boolean
+  /** Explicit per-peer database allowlist. Collab/WAN peers can never exceed `['web']`. */
+  databases?: readonly SyncDatabase[]
+  /** Explicitly marked personal LAN standby peer (eligible for all 3 DBs on LAN). */
+  personal?: boolean
+  /** Fleet pin role when known (`'full'` personal LAN standby vs `'worker'`). */
+  role?: 'full' | 'worker'
+}
+
+function isSyncDatabase(value: unknown): value is SyncDatabase {
+  return value === 'web' || value === 'notes' || value === 'notify'
+}
+
+/** True when `peer` or this hub is a collab/WAN peer that must NEVER sync personal `notes` or `notify`. */
+function isCollabSyncPeer(
+  peer: Pick<PeerSyncPolicy, 'name' | 'wan' | 'peerHub'>,
+  localHostName?: string,
+): boolean {
+  if (peer.wan === true || peer.peerHub === true) return true
+  if (peer.name.trim().toLowerCase().startsWith('collab-')) return true
+  if (localHostName?.trim().toLowerCase().startsWith('collab-')) return true
+  return false
+}
+
+/**
+ * Resolve which sync databases a peer may exchange (enforced on both outbound pull and inbound serve).
+ *
+ * Rules (fail-closed):
+ * - Unknown/null peer -> `[]` (zero access).
+ * - Collab/WAN peers (`wan: true`, `peerHub: true`, `collab-*`, or local hub `collab-*`)
+ *   are ALWAYS capped to `['web']` ONLY — never `notes` or `notify`, even if misconfigured.
+ * - Personal LAN peers (non-WAN, non-`peerHub`, non-`collab-*` on a non-`collab-*` hub):
+ *   - Explicit `databases` allowlist is respected as-is (validated subset of `SYNC_DATABASES`).
+ *   - Explicitly configured personal/full peers (`personal: true` or pinned `role: 'full'`)
+ *     may sync all 3 (`['web', 'notes', 'notify']`).
+ *   - Any other unclassified LAN peer defaults fail-closed to `['web']`.
+ */
+export function resolvePeerDatabases(
+  peer: PeerSyncPolicy | null | undefined,
+  options: { localHostName?: string } = {},
+): SyncDatabase[] {
+  if (!peer) return []
+  const explicit =
+    peer.databases !== undefined
+      ? [...new Set(peer.databases.filter((db): db is SyncDatabase => isSyncDatabase(db)))]
+      : undefined
+  if (isCollabSyncPeer(peer, options.localHostName)) {
+    if (explicit !== undefined) return explicit.filter((db) => db === 'web')
+    return ['web']
+  }
+  if (explicit !== undefined) return explicit
+  if (peer.personal === true || peer.role === 'full') return [...FULL_SYNC_DATABASES]
+  return ['web']
+}
+
 export interface PeerTransport {
-  hello(): Promise<Hello>
+  hello(peer?: string): Promise<Hello>
   changes(request: { set: string; since: number; limit: number; peer: string }): Promise<ChangePage>
 }
 
 export class SyncError extends Error {}
+export class SyncForbiddenError extends SyncError {}
 
 const DEFAULT_PAGE_LIMIT = 500
 const MAX_AHEAD_MS = DEFAULT_MAX_AHEAD_HOURS * 3_600_000
@@ -169,14 +232,17 @@ export function serveHello(
   now: number,
   buildId?: string,
   standby = false,
+  allowedSets?: readonly SyncDatabase[],
 ): Hello {
   const sets: Hello['sets'] = {}
-  for (const handle of handles)
+  for (const handle of handles) {
+    if (allowedSets && !allowedSets.includes(handle.set as SyncDatabase)) continue
     sets[handle.set] = {
       db_id: handle.meta('db_id') ?? '',
       schema_version: handle.schemaVersion(),
       seq: Number(handle.meta('seq') ?? 0),
     }
+  }
   return {
     host,
     now,
@@ -194,8 +260,13 @@ export function serveHello(
  */
 export function serveChanges(
   handle: SyncHandle,
-  request: { since: number; limit: number; peer: string },
+  request: { since: number; limit: number; peer: string; allowedSets?: readonly SyncDatabase[] },
 ): ChangePage {
+  if (request.allowedSets && !request.allowedSets.includes(handle.set as SyncDatabase)) {
+    throw new SyncForbiddenError(
+      `Sync database "${handle.set}" is not allowed for peer ${request.peer || '(unknown)'}`,
+    )
+  }
   const since = Math.max(0, Math.trunc(request.since) || 0)
   const limit = Math.min(Math.max(Math.trunc(request.limit) || DEFAULT_PAGE_LIMIT, 1), 2000)
   const seq = Number(handle.meta('seq') ?? 0)
@@ -519,6 +590,8 @@ export interface PullResult {
 export interface PullOptions {
   limit?: number
   maxAheadMs?: number
+  /** When set, refuse to pull any handle whose `set` is outside this allowlist. */
+  allowedSets?: readonly SyncDatabase[]
 }
 
 /**
@@ -531,11 +604,18 @@ export async function pullSet(
   options: PullOptions = {},
 ): Promise<PullResult> {
   const result: PullResult = { status: 'ok', applied: 0, pages: 0, skewMs: null }
+  if (options.allowedSets && !options.allowedSets.includes(handle.set as SyncDatabase)) {
+    return {
+      ...result,
+      status: 'error',
+      error: `Sync database "${handle.set}" is not allowed for this peer`,
+    }
+  }
   const limit = options.limit ?? DEFAULT_PAGE_LIMIT
   let hello: Hello
   const started = handle.now()
   try {
-    hello = await transport.hello()
+    hello = await transport.hello(handle.hostName)
   } catch (error) {
     return { ...result, status: 'unreachable', error: String((error as Error).message ?? error) }
   }
