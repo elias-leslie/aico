@@ -11,14 +11,18 @@ export function HistoryAnswered() {
   const answered = answeredAsks(asks, now)
 
   return (
-    <section aria-label="Answered asks" data-testid="history-answered">
+    <section
+      aria-label="Answered questions & notices"
+      data-testid="history-answered"
+    >
+      <h2 className="lantern-sec">Answered questions &amp; notices</h2>
       {isLoading ? (
         <p className="status-muted" role="status">
-          Loading answered asks…
+          Loading answered questions and notices…
         </p>
       ) : isError ? (
         <div className="status-notice bad" role="alert">
-          <p>Couldn’t load answered asks.</p>
+          <p>Couldn’t load answered questions and notices.</p>
           <button
             type="button"
             className="lantern-btn small"

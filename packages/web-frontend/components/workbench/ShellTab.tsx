@@ -10,6 +10,7 @@ import {
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
 import { sessionHostLabel } from '@/lib/machines'
 import type { ActiveSession } from '@/lib/utils/slot'
+import { HelpTip } from '../ui/HelpTip'
 
 export interface ShellTabProps {
   /** Active session when mounted inside the docked Workbench. */
@@ -129,7 +130,7 @@ export function ShellTab({
       }}
     >
       <div
-        className="flex flex-none items-center gap-2 px-3 py-1.5 text-xs"
+        className="flex flex-none flex-wrap items-center gap-2 px-3 py-1.5 text-xs"
         style={{
           backgroundColor: 'var(--rim)',
           borderBottom: '1px solid rgb(var(--glass-rgb) / 0.06)',
@@ -146,6 +147,7 @@ export function ShellTab({
           {[hostLabel, session?.workingDir].filter(Boolean).join(' · ') ||
             'Shell'}
         </span>
+        <HelpTip label="About Shell">Use this session’s command line.</HelpTip>
         {disconnected && (
           <button
             type="button"

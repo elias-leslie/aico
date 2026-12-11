@@ -389,6 +389,26 @@ function renderTab(isOwner = true) {
 }
 
 describe('ProjectTimeTab', () => {
+  it('only shows an empty invoice history after a successful check', async () => {
+    const server = globalThis.fetch
+    let failed = true
+    vi.stubGlobal(
+      'fetch',
+      async (url: RequestInfo | URL, options?: RequestInit) => {
+        if (failed && String(url).endsWith('/invoices'))
+          return new Response('', { status: 503 })
+        return server(url, options)
+      },
+    )
+    renderTab()
+    expect(screen.getByText('Checking invoices…')).toBeVisible()
+    expect(await screen.findByText(/Couldn’t load invoices/)).toBeVisible()
+    expect(screen.queryByText(/No invoices issued/)).toBeNull()
+    failed = false
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('No invoices issued yet.')).toBeVisible()
+  })
+
   it('supports inline adjustments, approval, manual time entry, 1-click agent inclusion, and locks invoiced entries', async () => {
     renderTab(true)
 

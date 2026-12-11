@@ -15,27 +15,22 @@ function trimSlash(path: string | null | undefined): string {
   return path ? path.replace(/\/+$/, '') : ''
 }
 
-/** Pick the WIP checkout item that best matches the active session. */
-function pickSessionWipChange(
+function matchCheckout(
   items: readonly ChangeItem[],
-  session: Pick<ActiveSession, 'projectId' | 'host' | 'workingDir'>,
-): ChangeItem | null {
-  const wip = items.filter(
+  project: string,
+  host: string | undefined,
+  folder: string | null,
+) {
+  const dir = trimSlash(folder)
+  if (!host || !dir) return null
+  const matches = items.filter(
     (item) =>
       item.kind === 'wip' &&
-      (!session.projectId || item.project_id === session.projectId),
+      item.project_id === project &&
+      item.host === host &&
+      trimSlash(item.worktree_path) === dir,
   )
-  if (wip.length === 0) return null
-  const dir = trimSlash(session.workingDir)
-  if (dir) {
-    const byPath = wip.find((item) => trimSlash(item.worktree_path) === dir)
-    if (byPath) return byPath
-  }
-  if (session.host) {
-    const byHost = wip.find((item) => item.host === session.host)
-    if (byHost) return byHost
-  }
-  return wip[0] ?? null
+  return matches.length === 1 ? matches[0] : null
 }
 
 /**
@@ -47,20 +42,35 @@ function pickSessionWipChange(
 export function WhereChip({
   session,
   isMobile = false,
+  viewChanges = true,
   onOpenChanges,
 }: {
   session: ActiveSession
   isMobile?: boolean
+  viewChanges?: boolean
   onOpenChanges?: (scope: WorkbenchChangesScope) => void
 }) {
-  const [wip, setWip] = useState<ChangeItem | null>(null)
+  const [result, setResult] = useState<{
+    key: string
+    host?: string
+    item: ChangeItem | null
+  } | null>(null)
   const projectId = session.projectId
   const host = session.host ?? null
   const workingDir = session.workingDir ?? null
 
+  const key = JSON.stringify([
+    session.sessionId,
+    projectId,
+    host,
+    workingDir,
+    viewChanges,
+  ])
+  const current = result?.key === key ? result : null
+  const wip = current?.item
   useEffect(() => {
-    if (!projectId || typeof globalThis.fetch !== 'function') {
-      setWip(null)
+    setResult(null)
+    if (!viewChanges || !projectId || typeof globalThis.fetch !== 'function') {
       return
     }
     let alive = true
@@ -69,6 +79,7 @@ export function WhereChip({
     const load = async () => {
       controller?.abort()
       controller = new AbortController()
+      const { signal } = controller
       try {
         const response = await fetchChanges(
           {
@@ -77,18 +88,17 @@ export function WhereChip({
             state: 'wip',
             limit: 20,
           },
-          controller.signal,
+          signal,
         )
-        if (!alive) return
-        setWip(
-          pickSessionWipChange(response.items, {
-            projectId,
-            host: host ?? undefined,
-            workingDir,
-          }),
-        )
+        if (!alive || signal.aborted) return
+        const machine = host || response.localHost
+        setResult({
+          key,
+          host: machine,
+          item: matchCheckout(response.items, projectId, machine, workingDir),
+        })
       } catch {
-        // Offline, 403, or aborted: keep the host chip calm without raising noise.
+        if (alive && !signal.aborted) setResult(null)
       }
     }
 
@@ -102,20 +112,24 @@ export function WhereChip({
       controller?.abort()
       window.clearInterval(timer)
     }
-  }, [projectId, host, workingDir])
+  }, [projectId, host, workingDir, key, viewChanges])
 
   // Ad-hoc local sessions with no project have no checkout context to show.
   if (!projectId && !host) return null
 
-  const hostLabel = sessionHostLabel(host ?? wip?.host ?? null)
+  const hostLabel = sessionHostLabel(host ?? current?.host ?? null)
   const branch = wip?.branch ?? null
   const hasDiff = Boolean(wip && (wip.insertions > 0 || wip.deletions > 0))
-  const labelText = [hostLabel, branch].filter(Boolean).join(' · ')
-  const tip = onOpenChanges
-    ? hasDiff && wip
-      ? `${labelText} (+${wip.insertions} −${wip.deletions}) · open Changes in Workbench`
-      : `${labelText} · open Changes in Workbench`
-    : labelText
+  const labelText = branch ? `${hostLabel} · ${branch}` : `On ${hostLabel}`
+  const tip = [
+    `Runs on ${hostLabel}.`,
+    branch && `Branch ${branch}.`,
+    wip && `${wip.insertions} lines added, ${wip.deletions} removed.`,
+    onOpenChanges &&
+      (branch ? 'Open Changes.' : 'Open Changes. Choose branch.'),
+  ]
+    .filter(Boolean)
+    .join(' ')
 
   const content = (
     <>
@@ -159,7 +173,7 @@ export function WhereChip({
       onClick={() =>
         onOpenChanges({
           project: projectId,
-          host,
+          host: host ?? current?.host ?? null,
           branch,
         })
       }

@@ -4,6 +4,7 @@ import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { fromPane } from '@/lib/utils/slot'
 import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import { UnifiedTerminalHeaderContent } from './UnifiedTerminalHeaderContent'
+import { WhereChip } from './WhereChip'
 
 vi.mock('@/lib/hooks/use-agent-tools', () => ({
   useAgentTools: () => ({ enabledTools: [], agentTools: [], isLoading: false }),
@@ -61,6 +62,44 @@ afterEach(() => {
 })
 
 describe('Slim session header', () => {
+  it('discards the previous checkout and never guesses another folder or host', async () => {
+    const row = {
+      kind: 'wip',
+      project_id: 'aico',
+      host: 'studio',
+      worktree_path: '/work',
+      branch: 'first',
+      insertions: 7,
+      deletions: 1,
+    }
+    const open = vi.fn()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          items: [row, { ...row, host: 'peer', worktree_path: '/other' }],
+        }),
+      ),
+    )
+    const session = { ...projectSession, host: 'studio', workingDir: '/work/' }
+    const view = render(<WhereChip session={session} onOpenChanges={open} />)
+    expect(await screen.findByText('studio · first')).toBeVisible()
+    view.rerender(
+      <WhereChip
+        session={{ ...session, sessionId: 'other', workingDir: '/other' }}
+        onOpenChanges={open}
+      />,
+    )
+    const button = screen.getByRole('button', { name: /Choose branch/ })
+    expect(button.textContent).toBe('On studio')
+    fireEvent.click(button)
+    expect(open).toHaveBeenCalledWith({
+      project: 'aico',
+      host: 'studio',
+      branch: null,
+    })
+  })
+
   it('shows state badge, name, context fill, read-only where chip, preview slot, Workbench toggle, and menu without decluttered buttons', async () => {
     vi.stubGlobal(
       'fetch',
@@ -69,6 +108,7 @@ describe('Slim session header', () => {
         if (url.startsWith('/api/changes')) {
           return new Response(
             JSON.stringify({
+              localHost: 'davion-sidarli',
               items: [
                 {
                   change_key: 'aico:wip:davion-sidarli:feat/dock',
@@ -138,10 +178,13 @@ describe('Slim session header', () => {
       expect(where).toHaveTextContent('+48')
       expect(where).toHaveTextContent('−12')
     })
+    expect(where).toHaveAccessibleName(
+      /Runs on davion-sidarli. Branch feat\/dock. 48 lines added, 12 removed. Open Changes./,
+    )
     fireEvent.click(where)
     expect(onOpenChanges).toHaveBeenCalledWith({
       project: 'aico',
-      host: null,
+      host: 'davion-sidarli',
       branch: 'feat/dock',
     })
 

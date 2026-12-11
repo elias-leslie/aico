@@ -148,8 +148,8 @@ function lastLine(routine: Routine): string {
 
 const SOURCE_WORDS: Record<Routine['source'], string> = {
   'built-in': 'Built in',
-  registered: 'Registered',
-  systemd: 'Systemd timer, read only',
+  registered: 'Added routine',
+  systemd: 'System schedule · read only (systemd)',
 }
 
 function Row({ routine }: { routine: Routine }) {
@@ -234,7 +234,10 @@ function Row({ routine }: { routine: Routine }) {
             <span className={styles.tag} title="The project that owns it">
               {routine.project}
             </span>{' '}
-            {SOURCE_WORDS[routine.source]} · runs on {hostsText(routine)}
+            {registered && routine.project
+              ? 'Project routine'
+              : SOURCE_WORDS[routine.source]}{' '}
+            · runs on {hostsText(routine)}
           </p>
           {routine.source === 'systemd' ? (
             <p className={styles.cmd}>{routine.command?.join(' ')}</p>
@@ -259,6 +262,7 @@ function Row({ routine }: { routine: Routine }) {
               {error}
             </p>
           )}
+          <p className={styles.line}>Pause skips scheduled starts.</p>
           <div className={styles.controls}>
             <button
               type="button"

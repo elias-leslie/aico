@@ -24,6 +24,7 @@ export interface HostChoice {
   wake?: HostWake | null
   /** Aico has a way to power it off; null or absent: not known, so offered. */
   canSleep?: boolean | null
+  canWake?: boolean
 }
 
 export interface HostWake {

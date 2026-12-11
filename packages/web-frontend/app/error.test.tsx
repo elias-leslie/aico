@@ -20,7 +20,7 @@ describe('global error page', () => {
     )
 
     expect(
-      screen.getByText(`An unexpected error interrupted ${PRODUCT_NAME}.`, {
+      screen.getByText(`${PRODUCT_NAME} couldn’t show this page. Try again.`, {
         exact: false,
       }),
     ).toBeInTheDocument()
@@ -29,9 +29,7 @@ describe('global error page', () => {
     ).not.toBeInTheDocument()
     expect(screen.getByText(/Reference: digest-123/i)).toBeInTheDocument()
 
-    fireEvent.click(
-      screen.getByRole('button', { name: `Reload ${PRODUCT_NAME}` }),
-    )
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(reset).toHaveBeenCalledTimes(1)
   })
 })

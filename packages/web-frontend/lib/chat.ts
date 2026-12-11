@@ -110,3 +110,15 @@ export const CHAT_STATE: Record<string, string> = {
   swapped: 'Stopped by a model swap',
 }
 export const newChat = () => window.dispatchEvent(new Event('aico:new-chat'))
+
+export const EFFORTS = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+export const effortLabel = (value: string) =>
+  value === 'xhigh' ? 'Extra high' : value || 'Role default'

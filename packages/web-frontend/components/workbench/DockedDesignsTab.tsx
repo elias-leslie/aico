@@ -124,6 +124,11 @@ function DesignReview({
         }}
         aria-label={`Note for ${design.title}`}
       />
+      {pending && (
+        <p className={styles.meta}>
+          Saves your choice and note for this design.
+        </p>
+      )}
       <div className={styles.actions}>
         {pending && (
           <>
@@ -141,7 +146,7 @@ function DesignReview({
               disabled={working !== null}
               onClick={() => void act('select')}
             >
-              {working === 'select' ? 'Sending…' : 'Use this one'}
+              {working === 'select' ? 'Saving…' : 'Choose this design'}
             </button>
           </>
         )}
@@ -235,6 +240,7 @@ export function DockedDesignsTab({
           ) : (
             <div className={styles.layout}>
               <div className={styles.list} data-open={!!selected}>
+                <p className={styles.meta}>All projects you can access</p>
                 {groups.map((group) => (
                   <section
                     key={group.project}

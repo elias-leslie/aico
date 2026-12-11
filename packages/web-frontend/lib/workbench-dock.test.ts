@@ -32,6 +32,15 @@ function memoryStorage(): StorageLike {
 }
 
 describe('workbench tab grouping and role/viewport filtering', () => {
+  it('drops Changes from restored tabs and defaults without View changes', () => {
+    const access = { isCollaborator: true, viewChanges: false }
+    expect(visibleWorkbenchTabs(access).map((t) => t.id)).toEqual([
+      'preview',
+      'designs',
+    ])
+    expect(resolveWorkbenchTab('changes', access)).toBe('preview')
+    expect(defaultWorkbenchTab(access)).toBe('preview')
+  })
   it('groups session-scoped Files · Changes · Preview · Shell apart from global Designs · Notes for desktop owners', () => {
     const grouped = groupedWorkbenchTabs({
       isCollaborator: false,
@@ -64,29 +73,57 @@ describe('workbench tab grouping and role/viewport filtering', () => {
 
   it('limits collaborators to Changes, Preview, and Designs (hiding Files, Shell, and Notes)', () => {
     for (const isPhone of [false, true]) {
-      const visible = visibleWorkbenchTabs({ isCollaborator: true, isPhone })
+      const visible = visibleWorkbenchTabs({
+        isCollaborator: true,
+        viewChanges: true,
+        isPhone,
+      })
       expect(visible.map((t) => t.id)).toEqual([
         'changes',
         'preview',
         'designs',
       ])
-      expect(defaultWorkbenchTab({ isCollaborator: true, isPhone })).toBe(
-        'changes',
-      )
       expect(
-        resolveWorkbenchTab('files', { isCollaborator: true, isPhone }),
+        defaultWorkbenchTab({
+          isCollaborator: true,
+          viewChanges: true,
+          isPhone,
+        }),
       ).toBe('changes')
       expect(
-        resolveWorkbenchTab('shell', { isCollaborator: true, isPhone }),
+        resolveWorkbenchTab('files', {
+          isCollaborator: true,
+          viewChanges: true,
+          isPhone,
+        }),
       ).toBe('changes')
       expect(
-        resolveWorkbenchTab('notes', { isCollaborator: true, isPhone }),
+        resolveWorkbenchTab('shell', {
+          isCollaborator: true,
+          viewChanges: true,
+          isPhone,
+        }),
       ).toBe('changes')
       expect(
-        resolveWorkbenchTab('preview', { isCollaborator: true, isPhone }),
+        resolveWorkbenchTab('notes', {
+          isCollaborator: true,
+          viewChanges: true,
+          isPhone,
+        }),
+      ).toBe('changes')
+      expect(
+        resolveWorkbenchTab('preview', {
+          isCollaborator: true,
+          viewChanges: true,
+          isPhone,
+        }),
       ).toBe('preview')
       expect(
-        resolveWorkbenchTab('designs', { isCollaborator: true, isPhone }),
+        resolveWorkbenchTab('designs', {
+          isCollaborator: true,
+          viewChanges: true,
+          isPhone,
+        }),
       ).toBe('designs')
     }
   })
@@ -126,7 +163,11 @@ describe('workbench-dock persistence and sizing', () => {
     })
     // Collaborators reading a session previously saved on shell resolve to changes.
     expect(
-      readSessionDockState('s2', { isCollaborator: true }, storage).tab,
+      readSessionDockState(
+        's2',
+        { isCollaborator: true, viewChanges: true },
+        storage,
+      ).tab,
     ).toBe('changes')
 
     storage.setItem(WORKBENCH_DOCK_STORAGE_KEY, '{not-json')

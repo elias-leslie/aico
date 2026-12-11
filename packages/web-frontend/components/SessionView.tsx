@@ -121,7 +121,8 @@ export function SessionView({
 }: SessionViewProps) {
   const frame = useFrame()
   const router = useRouter()
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions } = useAuthSession()
+  const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const [refreshVersion, setRefreshVersion] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
   const [findFocusNonce, setFindFocusNonce] = useState(0)
@@ -133,6 +134,7 @@ export function SessionView({
   const canDock = frame ? frame.docked : !isMobile
   const dock = useWorkbenchDock(sessionKey, {
     isCollaborator,
+    viewChanges,
     isPhone: !canDock,
   })
   // A sign-in session shows the link its tool printed as one tappable link.
@@ -178,6 +180,7 @@ export function SessionView({
     ) => {
       const targetTab = resolveWorkbenchTab(tab, {
         isCollaborator,
+        viewChanges,
         isPhone: true,
       })
       const filesReq = options?.filesRequest
@@ -192,7 +195,14 @@ export function SessionView({
       })
       router.push(href)
     },
-    [isCollaborator, router, session?.host, session?.projectId, sessionId],
+    [
+      viewChanges,
+      isCollaborator,
+      router,
+      session?.host,
+      session?.projectId,
+      sessionId,
+    ],
   )
 
   // Shares and clicked paths open in Workbench -> Files (docked on desktop, full-screen on phone).
@@ -221,32 +231,51 @@ export function SessionView({
   const handleToggleWorkbench = useCallback(() => {
     if (canDock) {
       toggleDockedWorkbench(sessionKey, {
-        filter: { isCollaborator, isPhone: false },
+        filter: { isCollaborator, viewChanges, isPhone: false },
       })
       return
     }
     openPhoneWorkbench(dock.tab)
-  }, [canDock, dock.tab, isCollaborator, openPhoneWorkbench, sessionKey])
+  }, [
+    canDock,
+    dock.tab,
+    viewChanges,
+    isCollaborator,
+    openPhoneWorkbench,
+    sessionKey,
+  ])
 
   const handleOpenChanges = useCallback(
     (scope: WorkbenchChangesScope) => {
       if (canDock) {
         openDockedWorkbench(sessionKey, 'changes', {
-          changesScope: scope,
-          filter: { isCollaborator, isPhone: false },
+          changesScope: {
+            ...scope,
+            workingDir: session?.workingDir,
+            sessionHost: session?.host ?? null,
+          },
+          filter: { isCollaborator, viewChanges, isPhone: false },
         })
         return
       }
       openPhoneWorkbench('changes', { changesScope: scope })
     },
-    [canDock, isCollaborator, openPhoneWorkbench, sessionKey],
+    [
+      canDock,
+      viewChanges,
+      isCollaborator,
+      openPhoneWorkbench,
+      sessionKey,
+      session?.workingDir,
+      session?.host,
+    ],
   )
 
   const handleOpenPreview = useCallback(
     (projectId: string) => {
       if (canDock) {
         openDockedWorkbench(sessionKey, 'preview', {
-          filter: { isCollaborator, isPhone: false },
+          filter: { isCollaborator, viewChanges, isPhone: false },
         })
         return
       }
@@ -254,7 +283,14 @@ export function SessionView({
         changesScope: { project: projectId, host: session?.host ?? null },
       })
     },
-    [canDock, isCollaborator, openPhoneWorkbench, session?.host, sessionKey],
+    [
+      canDock,
+      viewChanges,
+      isCollaborator,
+      openPhoneWorkbench,
+      session?.host,
+      sessionKey,
+    ],
   )
 
   // ModeToggle <-> Shell focus rule: on desktop, when Workbench is open on Shell,

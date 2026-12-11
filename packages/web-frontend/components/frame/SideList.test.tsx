@@ -27,7 +27,7 @@ describe('SideList', () => {
       'Projects',
       'Changes',
       'History',
-      'Usage',
+      'Usage & limits',
       'Status',
       'Backups',
       'Machines',
@@ -60,6 +60,7 @@ describe('SideList', () => {
               email: 'nate.freeman.npi@gmail.com',
               name: 'Nate Freeman',
               role: 'collaborator',
+              permissions: { viewChanges: true },
             }),
             { status: 200 },
           )
@@ -87,7 +88,7 @@ describe('SideList', () => {
       'Backups',
       'Machines',
       'Routines',
-      'Usage',
+      'Usage & limits',
       'Today',
       'Recent',
     ]) {

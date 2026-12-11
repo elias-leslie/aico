@@ -66,7 +66,9 @@ describe('Quota page copy', () => {
     expect(
       screen.getByText('Weekly used up until Nov 8, 7:00 PM EST'),
     ).toBeInTheDocument()
-    expect(screen.getByText('left')).toBeInTheDocument()
+    expect(
+      screen.getByText('The bar shows how much you have left.'),
+    ).toBeInTheDocument()
   })
 
   it('says what running on credits means for today', () => {

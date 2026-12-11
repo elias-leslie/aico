@@ -106,7 +106,7 @@ export function ActionButtons({
           (going
             ? 'It’s running; the row updates when it reports'
             : button.kind === 'hosts'
-              ? `Open ${machineLabel(row.machine)} in Hosts`
+              ? `Open ${machineLabel(row.machine)} in Session hosts`
               : button.kind === 'look'
                 ? 'Start a session to look into it'
                 : button.kind === 'resume'
@@ -245,7 +245,7 @@ export function StatusRowItem({
       {open && (
         <div className="more">
           <dl>
-            <dt>Row</dt>
+            <dt>{row.kind === 'check' ? 'Check ID' : 'Item ID'}</dt>
             <dd className="mono">{row.id}</dd>
             <dt>Last run</dt>
             <dd>{at(row.last_run ? Date.parse(row.last_run) : null, now)}</dd>

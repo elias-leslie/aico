@@ -401,6 +401,7 @@ export class Hub {
       wake: peer.wake,
       apiVersion: peer.apiVersion,
       update: peer.update,
+      canWake: Boolean(peer.entry.wake),
       canSleep: peer.entry.sleep !== null,
       ...(peer.entry.peerHub ? { peerHub: true } : {}),
     }))

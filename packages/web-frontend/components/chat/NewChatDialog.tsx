@@ -5,7 +5,8 @@ import { X } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
-import { type ChatOptions, chatCall } from '@/lib/chat'
+import { type ChatOptions, chatCall, EFFORTS, effortLabel } from '@/lib/chat'
+import { HelpTip } from '../ui/HelpTip'
 import './chat.css'
 export function NewChatDialog({ onClose }: { onClose: () => void }) {
   const router = useRouter()
@@ -126,7 +127,8 @@ export function NewChatDialog({ onClose }: { onClose: () => void }) {
               </div>
             )}
             <fieldset>
-              <legend>Role</legend>
+              <legend>Work role</legend>
+              <p className="chat-muted">What should the agent do?</p>
               <div className="chat-roles">
                 {roles.map((r) => (
                   <label key={r.role}>
@@ -149,45 +151,53 @@ export function NewChatDialog({ onClose }: { onClose: () => void }) {
                 ))}
               </div>
             </fieldset>
-            <label>
-              Model
-              <select
-                value={chosenModel}
-                onChange={(e) => setModel(e.target.value)}
-              >
-                {chain.map((m, i) => (
-                  <option key={m.id} value={m.id}>
-                    {m.id}
-                    {m.effort ? `, ${m.effort}` : ''}
-                    {i === 0 ? ' (from routing)' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
+            <details>
+              <summary>
+                Model &amp; effort · {chosenModel || 'Role default'} ·{' '}
+                {effortLabel(
+                  effort ||
+                    chain.find((m) => m.id === chosenModel)?.effort ||
+                    '',
+                )}
+              </summary>
+              <label>
+                Model
+                <select
+                  value={chosenModel}
+                  onChange={(e) => setModel(e.target.value)}
+                >
+                  {chain.map((m, i) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
+                      {m.effort ? `, ${effortLabel(m.effort)}` : ''}
+                      {i === 0 ? ' (Role default)' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label>
+                Reasoning effort
+                <select
+                  value={effort}
+                  onChange={(e) => setEffort(e.target.value)}
+                >
+                  <option value="">Role default</option>
+                  {EFFORTS.map((value) => (
+                    <option key={value} value={value}>
+                      {effortLabel(value)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <HelpTip label="About reasoning effort">
+                How much thinking to request from the model. Extra high uses{' '}
+                <code>xhigh</code>.
+              </HelpTip>
+            </details>
             <p className="chat-muted">
-              The role’s order: {chain.map((m) => m.id).join(' → ') || '—'}. If
-              a model can’t answer, the next one takes the whole chat.
+              Fallback order · {chain.map((m) => m.id).join(' → ') || '—'}. If a
+              model can’t answer, the next one takes the whole chat.
             </p>
-            <label>
-              Effort
-              <select
-                value={effort}
-                onChange={(e) => setEffort(e.target.value)}
-              >
-                <option value="">From routing</option>
-                {[
-                  'off',
-                  'minimal',
-                  'low',
-                  'medium',
-                  'high',
-                  'xhigh',
-                  'max',
-                ].map((value) => (
-                  <option key={value}>{value}</option>
-                ))}
-              </select>
-            </label>
             <label>
               Message
               <textarea

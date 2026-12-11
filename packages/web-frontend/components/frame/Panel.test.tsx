@@ -164,6 +164,7 @@ describe('Panel', () => {
               email: 'nate.freeman.npi@gmail.com',
               name: 'Nate Freeman',
               role: 'collaborator',
+              permissions: { viewChanges: true },
             }),
             { status: 200 },
           )

@@ -89,6 +89,7 @@ interface ChangeItem {
   kind: 'wip' | 'commit'
   project_id: string
   project_name: string
+  mergeMode?: 'changes' | 'pr'
   host: string
   branch: string | null
   worktree_path: string | null
@@ -883,11 +884,11 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const reviews = mergeReviewsMap(deps.store.listChangeReviews(), syncedReviews)
 
       const allowedLocal = canAccessHost(ctx.user, deps.host, deps.host)
-      const projects = allowedLocal
-        ? deps.registry
-            .list()
-            .filter((p) => p.retired_at === null && p.root_path && canAccessProject(ctx.user, p.id))
-        : []
+      const accessible = deps.registry
+        .list()
+        .filter((p) => p.retired_at === null && canAccessProject(ctx.user, p.id))
+      const mergeModes = new Map(accessible.map((p) => [p.id, p.merge_mode]))
+      const projects = allowedLocal ? accessible.filter((p) => p.root_path) : []
       const projectRootById = new Map<string, string>()
       for (const p of projects) {
         if (p.root_path) projectRootById.set(p.id, p.root_path)
@@ -1094,7 +1095,10 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       ].sort()
       const filterAuthors = [
         ...new Set([
-          ...allCollected.map((i) => i.author_email || i.author_name).filter(Boolean),
+          ...allCollected
+            .filter((i) => i.kind === 'commit')
+            .map((i) => i.author_email || i.author_name)
+            .filter(Boolean),
           ...peerFilterAuthors,
         ]),
       ].sort()
@@ -1103,7 +1107,11 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       ].sort()
 
       return {
-        items: filtered,
+        ...(allowedLocal ? { localHost: deps.host } : {}),
+        items: filtered.map((item) => ({
+          ...item,
+          mergeMode: mergeModes.get(item.project_id) ?? item.mergeMode,
+        })),
         total: filtered.length,
         filters: {
           projects: filterProjects,

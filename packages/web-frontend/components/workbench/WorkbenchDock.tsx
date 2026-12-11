@@ -60,11 +60,17 @@ export function WorkbenchDock({
   onSwitchMainMode,
 }: WorkbenchDockProps) {
   const frame = useFrame()
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions } = useAuthSession()
+  const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const sessionKey = workbenchSessionKey(session)
-  const dock = useWorkbenchDock(sessionKey, { isCollaborator, isPhone: false })
+  const dock = useWorkbenchDock(sessionKey, {
+    isCollaborator,
+    viewChanges,
+    isPhone: false,
+  })
   const { session: sessionTabs, global: globalTabs } = groupedWorkbenchTabs({
     isCollaborator,
+    viewChanges,
     isPhone: false,
   })
   const hasTabs = sessionTabs.length > 0 || globalTabs.length > 0
@@ -155,12 +161,20 @@ export function WorkbenchDock({
       ? session.companions.find((companion) => companion.mode === 'shell')
       : undefined
 
+  const requested = dock.changesScope
+  const checkout =
+    requested &&
+    requested.project === session?.projectId &&
+    requested.workingDir === session?.workingDir &&
+    requested.sessionHost === (session?.host ?? null)
+      ? requested
+      : null
   const handlePopOut = () => {
     const params: Record<string, string | null | undefined> = {
       project: session?.projectId ?? null,
       session: session?.sessionId ?? null,
-      host: session?.host ?? null,
-      branch: dock.changesScope?.branch ?? null,
+      host: checkout?.host ?? session?.host ?? null,
+      branch: checkout?.branch ?? null,
       shell: dock.tab === 'shell' ? shellCompanion?.sessionId : null,
     }
     if (openWorkbench(dock.tab, params)) {
@@ -195,6 +209,7 @@ export function WorkbenchDock({
           setPopupBlocked(false)
           setDockedWorkbenchTab(sessionKey, entry.id, {
             isCollaborator,
+            viewChanges,
             isPhone: false,
           })
         }}
@@ -220,11 +235,9 @@ export function WorkbenchDock({
       case 'changes':
         return (
           <ChangesView
-            scopeProject={
-              dock.changesScope?.project ?? session?.projectId ?? ''
-            }
-            scopeHost={dock.changesScope?.host ?? session?.host ?? ''}
-            scopeBranch={dock.changesScope?.branch ?? ''}
+            scopeProject={checkout?.project ?? session?.projectId ?? ''}
+            scopeHost={checkout?.host ?? session?.host ?? ''}
+            scopeBranch={checkout?.branch ?? ''}
             showAllChangesLink
             onOpenAllChanges={frame ? (href) => frame.open(href) : undefined}
           />

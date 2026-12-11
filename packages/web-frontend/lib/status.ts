@@ -302,7 +302,7 @@ export type ButtonKind =
   | 'resume'
   | 'open'
 export const ACTION_LABEL: Record<ButtonKind, string> = {
-  look: 'Look into it',
+  look: 'Investigate with an agent',
   run: 'Run now',
   log: 'Log',
   detail: 'Detail',

@@ -158,6 +158,7 @@ export function NewSessionDialog({
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
   const [kind, setKind] = useState<'agent' | 'shell'>('agent')
   const [pickedToolSlug, setPickedToolSlug] = useState<string | null>(null)
+  const [allModels, setAllModels] = useState(false)
   const [pickedModelId, setPickedModelId] = useState<string | null>(null)
   const [pickedHost, setPickedHost] = useState<string | null>(null)
   const [name, setName] = useState('')
@@ -298,6 +299,7 @@ export function NewSessionDialog({
     setPickedProjectId(null)
     setKind('agent')
     setPickedToolSlug(null)
+    setAllModels(false)
     setPickedModelId(null)
     setPickedHost(null)
     setName('')
@@ -512,7 +514,20 @@ export function NewSessionDialog({
                 </div>
               )}
               {away && (
-                <Note>{`${targetHostname} is off or out of reach. Starting a session there turns it on first.`}</Note>
+                <Note>
+                  {targetHostname}{' '}
+                  {selectedHost?.state === 'powered_off'
+                    ? 'is off.'
+                    : selectedHost?.state === 'connecting'
+                      ? 'is connecting.'
+                      : selectedHost?.state === 'identity_changed'
+                        ? 'has changed identity.'
+                        : 'is unreachable.'}{' '}
+                  {selectedHost?.canWake &&
+                    (selectedHost.state === 'powered_off' ||
+                      selectedHost.state === 'offline') &&
+                    `Will try to start ${targetHostname}.`}
+                </Note>
               )}
               {creating ? null : isLoading && !preparedProject ? (
                 <Note>Loading projects…</Note>
@@ -627,6 +642,8 @@ export function NewSessionDialog({
                         onClick={() => {
                           if (candidate.name === pickedHost) return
                           setPickedHost(candidate.name)
+                          setAllModels(false)
+                          setPickedModelId(null)
                           setPickedToolSlug(null)
                           setStartError(null)
                         }}
@@ -685,6 +702,10 @@ export function NewSessionDialog({
                       </button>
                     ))}
                   </fieldset>
+                  <Note>
+                    Agent follows your instructions. In Shell, you enter
+                    commands yourself.
+                  </Note>
                   {kind === 'agent' && tools.length > 0 && (
                     <fieldset
                       aria-label="Agent"
@@ -698,6 +719,7 @@ export function NewSessionDialog({
                         checkAvailability={hostConnected}
                         onPick={(slug) => {
                           setPickedToolSlug(slug)
+                          setAllModels(false)
                           setPickedModelId(null)
                         }}
                       />
@@ -713,6 +735,18 @@ export function NewSessionDialog({
                         style={{ color: 'var(--mist)' }}
                       >
                         <span>Model</span>
+                        {toolModels.length > 8 && (
+                          <button
+                            className="lantern-btn small"
+                            type="button"
+                            aria-expanded={allModels}
+                            onClick={() => setAllModels((v) => !v)}
+                          >
+                            {allModels
+                              ? 'Show fewer'
+                              : `All models (${toolModels.length})`}
+                          </button>
+                        )}
                         {toolModels.some((m) => m.isNew) && (
                           <span
                             className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
@@ -746,44 +780,49 @@ export function NewSessionDialog({
                           }
                           onClick={() => setPickedModelId(null)}
                         >
-                          Default
+                          Agent default
                         </button>
-                        {toolModels.slice(0, 8).map((m) => {
-                          const selected = activeModelId === m.id
-                          return (
-                            <button
-                              key={m.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={selected}
-                              data-testid={`new-session-model-${m.id}`}
-                              className="lantern-btn small"
-                              style={
-                                selected
-                                  ? {
-                                      borderColor: 'var(--lantern)',
-                                      color: 'var(--bone)',
-                                    }
-                                  : undefined
-                              }
-                              onClick={() => setPickedModelId(m.id)}
-                            >
-                              <span>{m.name}</span>
-                              {m.isNew && (
-                                <span
-                                  className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                                  style={{
-                                    backgroundColor: 'var(--beacon-tint)',
-                                    color: 'var(--lantern)',
-                                  }}
-                                  data-testid={`model-new-badge-${m.id}`}
-                                >
-                                  new
-                                </span>
-                              )}
-                            </button>
+                        {toolModels
+                          .filter(
+                            (m, i) =>
+                              allModels || i < 8 || m.id === activeModelId,
                           )
-                        })}
+                          .map((m) => {
+                            const selected = activeModelId === m.id
+                            return (
+                              <button
+                                key={m.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                data-testid={`new-session-model-${m.id}`}
+                                className="lantern-btn small"
+                                style={
+                                  selected
+                                    ? {
+                                        borderColor: 'var(--lantern)',
+                                        color: 'var(--bone)',
+                                      }
+                                    : undefined
+                                }
+                                onClick={() => setPickedModelId(m.id)}
+                              >
+                                <span>{m.name}</span>
+                                {m.isNew && (
+                                  <span
+                                    className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                    style={{
+                                      backgroundColor: 'var(--beacon-tint)',
+                                      color: 'var(--lantern)',
+                                    }}
+                                    data-testid={`model-new-badge-${m.id}`}
+                                  >
+                                    new
+                                  </span>
+                                )}
+                              </button>
+                            )
+                          })}
                       </div>
                     </div>
                   )}

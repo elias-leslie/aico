@@ -36,7 +36,7 @@ import { Actions, Form, Quiet, Row, Switch } from './settings/kit'
 import kit from './settings/kit.module.css'
 
 const HUNTERS_TIP =
-  'Hunters a coordinator gives this site can use this account. Off: closed to them, whatever they are given.'
+  'Hunters assigned this site can use this account. Off: closed to them even when assigned.'
 
 export function LoginRow({
   entry,
@@ -119,7 +119,7 @@ export function LoginRow({
             <span
               className={kit.huntersOk}
               role="img"
-              aria-label="Hunters OK"
+              aria-label="Allow assigned hunters"
               title={HUNTERS_TIP}
             >
               <Crosshair strokeWidth={1.7} aria-hidden="true" />
@@ -131,14 +131,22 @@ export function LoginRow({
       chipText={entry.state}
       chipTitle={STATE_TIP[entry.state]}
     >
+      <small>
+        {entry.projects?.length
+          ? `Projects · ${entry.projects.join(', ')}`
+          : 'Personal login'}
+        {entry.ownerEmail && ` · Owner ${entry.ownerEmail}`}
+        {entry.localOnly && ' · Local only'}
+      </small>
       {entry.lab?.username && <small>Username: {entry.lab.username}</small>}
       {entry.lab?.login_url && <small>Login page: {entry.lab.login_url}</small>}
       {check}
       {entry.notes && <p>{entry.notes}</p>}
       {entry.lab && <small>Last used: {when(entry.lastUsed)}</small>}
+      {account && <small>{HUNTERS_TIP}</small>}
       {account && (
         <Switch
-          label="Hunters OK"
+          label="Allow assigned hunters"
           title={HUNTERS_TIP}
           showLabel
           checked={entry.lab?.huntersOk === true}

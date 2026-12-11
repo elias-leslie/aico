@@ -177,6 +177,7 @@ export interface HostInfo {
   wake: HostWake | null
   /** hosts.json has a `sleep` command, so Aico can power the host off; absent from an older Tether. */
   canSleep?: boolean
+  canWake?: boolean
 }
 
 export interface HostWake {

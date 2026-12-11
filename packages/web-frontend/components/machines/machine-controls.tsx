@@ -283,14 +283,19 @@ export function PowerButtons({
             </>
           )}
           {canForceOff && (
-            <button
-              type="button"
-              className={`${size} danger`}
-              title="Cut it off without a clean shutdown"
-              onClick={() => ask('stop')}
-            >
-              Force off
-            </button>
+            <>
+              <span className="text-xs">
+                Force off skips a clean shutdown. Unsaved work may be lost.
+              </span>
+              <button
+                type="button"
+                className={`${size} danger`}
+                title="Cut it off without a clean shutdown"
+                onClick={() => ask('stop')}
+              >
+                Force off
+              </button>
+            </>
           )}
           {working && progress && (
             <button type="button" className={size} disabled>
@@ -364,12 +369,14 @@ export function AutostartSwitch({
   return (
     <div className={mine.autostart}>
       {guest.autostart === null ? (
-        <p className={lineClass}>Autostart: Proxmox didn’t say.</p>
+        <p className={lineClass}>Start when Proxmox starts · Unknown.</p>
       ) : (
         <>
           <Switch
             label={
-              controls.busy === 'autostart' ? 'Saving autostart…' : 'Autostart'
+              controls.busy === 'autostart'
+                ? 'Saving autostart…'
+                : 'Start when Proxmox starts'
             }
             title="Autostart: starts when the Proxmox host boots"
             showLabel

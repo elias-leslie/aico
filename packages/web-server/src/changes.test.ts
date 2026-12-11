@@ -55,7 +55,13 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
     })
 
     const projects = [
-      { id: 'seeyousunday', name: 'SeeYouSunday', root_path: repoDir, retired_at: null },
+      {
+        id: 'seeyousunday',
+        name: 'SeeYouSunday',
+        root_path: repoDir,
+        retired_at: null,
+        merge_mode: 'pr',
+      },
     ]
     router = new Router()
     registerChangeRoutes(router, {
@@ -140,6 +146,9 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
     const all = await invoke('GET', '/api/changes?project=seeyousunday')
     expect(all.status).toBe(200)
     expect(all.json.items.length).toBe(2)
+    expect(all.json.localHost).toBe('kasadis-gem')
+    expect(all.json.items[0].mergeMode).toBe('pr')
+    expect(all.json.filters.authors).not.toContain('kasadis-gem')
     expect(all.json.items[0]).toMatchObject({
       kind: 'wip',
       project_id: 'seeyousunday',

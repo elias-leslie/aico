@@ -59,7 +59,7 @@ const PLACES: readonly (readonly Place[])[] = [
       match: (path) => path === '/history' || path === '/today',
     },
     {
-      label: 'Usage',
+      label: 'Usage & limits',
       href: '/quota',
       icon: Gauge,
       // The old address (/status?q=usage) still opens it.
@@ -125,11 +125,13 @@ const COLLABORATOR_PLACES: readonly Place[] = [
 ]
 
 function CollaboratorSideList({
+  viewChanges,
   pathname,
   query,
 }: {
   pathname: string
   query: URLSearchParams
+  viewChanges: boolean
 }) {
   return (
     <nav
@@ -139,6 +141,7 @@ function CollaboratorSideList({
     >
       <div className={styles.sideGroup}>
         {COLLABORATOR_PLACES.map((place) => {
+          if (place.href === '/changes' && !viewChanges) return null
           const Icon = place.icon
           const current = place.match(pathname, query)
           return (
@@ -243,9 +246,15 @@ export function SideList({
   pathname: string
   query: URLSearchParams
 }) {
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions } = useAuthSession()
   if (isCollaborator) {
-    return <CollaboratorSideList pathname={pathname} query={query} />
+    return (
+      <CollaboratorSideList
+        viewChanges={permissions?.viewChanges === true}
+        pathname={pathname}
+        query={query}
+      />
+    )
   }
   return <OwnerSideList pathname={pathname} query={query} />
 }

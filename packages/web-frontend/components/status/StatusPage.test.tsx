@@ -182,7 +182,7 @@ describe('StatusPage', () => {
   it('filters by a rollup chip and offers to clear when nothing matches', async () => {
     show()
     await screen.findByText('Nightly backup')
-    fireEvent.change(screen.getByLabelText('Search rows'), {
+    fireEvent.change(screen.getByLabelText('Search status'), {
       target: { value: 'nothing like it' },
     })
     expect(screen.getByText('Nothing matches')).toBeVisible()

@@ -232,7 +232,7 @@ export async function applyAccess(
   return failed
 }
 
-/** Machines and roles to tick, plus "Same access as" to copy another login's. */
+/** Machines and roles to tick, plus "Copy access from" to copy another login's. */
 export function AccessChecklist({
   choices,
   value,
@@ -249,7 +249,7 @@ export function AccessChecklist({
   lab?: boolean
   /** An account login: "All roles" opens it too (other lab logins need a named role or session). */
   account?: boolean
-  /** The login being edited, left out of "Same access as". */
+  /** The login being edited, left out of "Copy access from". */
   exclude?: string
   disabled?: boolean
 }) {
@@ -292,7 +292,7 @@ export function AccessChecklist({
   return (
     <>
       <label>
-        Same access as
+        Copy access from
         <select
           value={copied}
           disabled={disabled}
@@ -308,6 +308,7 @@ export function AccessChecklist({
             ))}
         </select>
       </label>
+      <Quiet>Copies these choices once.</Quiet>
       <fieldset disabled={disabled}>
         <legend>Machines</legend>
         {choices.hostsStatus === 'loading' && (
@@ -339,7 +340,12 @@ export function AccessChecklist({
         </div>
       </fieldset>
       <fieldset disabled={disabled}>
-        <legend>{lab ? 'Used by' : 'Roles'}</legend>
+        <legend>{lab ? 'Roles and sessions' : 'Roles'}</legend>
+        <Quiet>
+          {allRoles
+            ? 'Explicit roles still apply if All roles is turned off.'
+            : 'For non-account lab logins, name a role or session explicitly.'}
+        </Quiet>
         {choices.registeredFailed && (
           <Quiet role="alert">Roles could not load.</Quiet>
         )}
@@ -396,7 +402,7 @@ export function AccessChecklist({
                   <span
                     className={kit.named}
                     role="img"
-                    aria-label="Named"
+                    aria-label="Explicit role"
                     title="Named on this login. It still counts if All roles is turned off, and a lab login needs it."
                   />
                 )}
@@ -425,7 +431,7 @@ export function AccessChecklist({
                   role="img"
                   aria-label="Session"
                 />
-                {s.label}
+                Session · {s.label}
               </label>
             ))}
         </div>

@@ -86,9 +86,9 @@ export function GrantsPage() {
   const uses = data?.uses ?? []
 
   return (
-    <section aria-label="Grants">
+    <section aria-label="Agent access requests">
       <SectionHead
-        title="Grants"
+        title="Agent access requests"
         sub={
           query.isPending
             ? 'Loading grants…'

@@ -4,6 +4,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -127,6 +128,7 @@ let routes: Record<
 beforeEach(() => {
   resetAuthSessionForTest()
   routes = {
+    '/api/auth/session': () => Response.json({ enabled: false }),
     '/api/projects/overview': () => Response.json(OVERVIEW),
     '/api/projects/portfolio': () => Response.json(DETAIL),
     '/api/projects/portfolio/timeline': () => Response.json(TIMELINE),
@@ -661,9 +663,9 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
 
       fireEvent.click(screen.getByRole('tab', { name: 'Changes' }))
       expect(
-        await screen.findByRole('link', { name: 'All changes' }),
+        await screen.findByRole('link', { name: /All changes for Portfolio/i }),
       ).toHaveAttribute('href', '/changes?project=portfolio')
-      expect(changesUrl).toContain('project=portfolio')
+      await waitFor(() => expect(changesUrl).toContain('project=portfolio'))
     } finally {
       window.removeEventListener('aico:new-session', onNewSession)
     }

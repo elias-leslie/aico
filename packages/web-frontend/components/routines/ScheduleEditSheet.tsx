@@ -248,11 +248,12 @@ export function ScheduleEditSheet({
                   >
                     <option value="daily">Every day</option>
                     <option value="weekly">Weekly</option>
-                    <option value="nth">Nth weekday of month</option>
+                    <option value="nth">Weekday each month</option>
                     <option value="month">Day of month</option>
                   </select>
                 </label>
 
+                {dayKind === 'nth' && <p>For example, the second Tuesday.</p>}
                 {(dayKind === 'weekly' || dayKind === 'nth') && (
                   <div className={styles.fieldRow}>
                     {dayKind === 'nth' && (

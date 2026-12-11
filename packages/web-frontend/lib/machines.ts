@@ -201,8 +201,8 @@ export function autostartHint(guest: MachineGuest): string {
 
 /** Said once at the top of the page, not on every row. */
 export const MACHINES_LEGEND = [
-  'Autostart: starts the machine when the Proxmox host boots.',
-  'Runs sessions: you can start sessions on it.',
+  'Start when Proxmox starts · Autostart.',
+  'Session hosts are machines where sessions can run.',
   'Always on, On demand, Parked: where the project registry says it should be.',
 ]
 

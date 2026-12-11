@@ -217,8 +217,8 @@ export function MachinesPage() {
         {!loading && !bothFailed && proxmox.failure && (
           <div className={styles.notice} role="status">
             <p>
-              Couldn’t read Proxmox, so autostart isn’t shown and only the
-              machines that run sessions can be powered. {proxmox.failure}
+              Couldn’t read Proxmox. Startup settings are unavailable and only
+              the machines that run sessions can be powered. {proxmox.failure}
             </p>
             <button
               type="button"

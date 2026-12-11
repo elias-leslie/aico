@@ -67,13 +67,13 @@ describe('QuotaMeter', () => {
     const meter = screen.getByTestId('quota-meter')
     expect(meter.textContent).toBe('69% left')
     expect(meter.getAttribute('aria-label')).toMatch(
-      /^Quota: OpenCode Go used up/,
+      /^Usage & limits · OpenCode Go used up/,
     )
     expect(screen.getByTestId('quota-danger')).toBeInTheDocument()
     fireEvent.click(meter)
-    expect(screen.getByRole('dialog', { name: 'Quota' }).textContent).toContain(
-      'OpenCode Go',
-    )
+    expect(
+      screen.getByRole('dialog', { name: 'Usage & limits' }).textContent,
+    ).toContain('OpenCode Go')
   })
 
   it('has no danger dot while every subscription has quota', () => {
@@ -93,14 +93,14 @@ describe('QuotaMeter', () => {
     const meter = screen.getByTestId('quota-meter')
     expect(meter).toHaveAttribute('aria-haspopup', 'dialog')
     fireEvent.click(meter)
-    expect(screen.getByRole('dialog', { name: 'Quota' })).toBeVisible()
+    expect(screen.getByRole('dialog', { name: 'Usage & limits' })).toBeVisible()
   })
 
   it('names itself for the rail icon too', () => {
     view(true)
     expect(
       screen.getByTestId('quota-meter').getAttribute('aria-label'),
-    ).toMatch(/^Quota: /)
+    ).toMatch(/^Usage & limits · /)
   })
 
   it('says it is checking, failed or empty rather than showing zero', () => {
@@ -112,7 +112,7 @@ describe('QuotaMeter', () => {
     view()
     expect(screen.getByTestId('quota-meter')).toHaveAttribute(
       'aria-label',
-      'Quota: couldn’t be read',
+      'Usage & limits · couldn’t be read',
     )
   })
 

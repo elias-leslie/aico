@@ -96,7 +96,7 @@ describe('HostsSheet', () => {
     expect(await screen.findByTestId('host-status')).toHaveTextContent(
       'Offline',
     )
-    expect(screen.getByRole('link', { name: 'Providers' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'AI providers' })).toHaveAttribute(
       'href',
       '/ai-providers',
     )
@@ -171,7 +171,7 @@ describe('HostsSheet', () => {
   it('offers Power off anyway on 409 and hides Power off when canSleep is false', async () => {
     state.hosts = [host({ canSleep: false })]
     const { client } = renderSheet()
-    await screen.findByRole('link', { name: 'Providers' })
+    await screen.findByRole('link', { name: 'AI providers' })
     expect(screen.queryByRole('button', { name: 'Power off' })).toBeNull()
     client.clear()
 

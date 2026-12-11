@@ -75,7 +75,8 @@ function TerminalContentBody({
   }, [])
   const frame = useFrame()
   const router = useRouter()
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions } = useAuthSession()
+  const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const shown = getShownSession(activeSessions, activeSessionId)
   // A deep link or a session picked from the sheet shows that session.
   const setSheetOpen = frame?.setSheetOpen
@@ -113,11 +114,15 @@ function TerminalContentBody({
           : (session.projectId ?? session.projectKey ?? null)
       if (canDock) {
         openDockedWorkbench(key, undefined, {
-          filter: { isCollaborator, isPhone: false },
+          filter: { isCollaborator, viewChanges, isPhone: false },
         })
         return
       }
-      const tab = defaultWorkbenchTab({ isCollaborator, isPhone: true })
+      const tab = defaultWorkbenchTab({
+        isCollaborator,
+        viewChanges,
+        isPhone: true,
+      })
       router.push(
         workbenchHref(tab, {
           session: sid,
@@ -126,7 +131,7 @@ function TerminalContentBody({
         }),
       )
     },
-    [canDock, isCollaborator, router, select],
+    [canDock, viewChanges, isCollaborator, router, select],
   )
 
   const currentId = shown?.id

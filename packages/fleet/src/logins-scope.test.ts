@@ -345,6 +345,64 @@ describe('Logins project, ownerEmail, and localOnly scoping', () => {
     }
   })
 
+  it('keeps a personal agent’s project without treating it as a collaborator or an owner', () => {
+    const path = join(dir, 'users.json')
+    const local = {
+      AICO_USERS_CONFIG: path,
+      AICO_HOST_NAME: 'davion-sidarli',
+      AICO_SESSION_ID: 'deadbeef',
+      ST_WORK_ROLE: 'developer',
+      AICO_PROJECT_ID: 'aico',
+    }
+    const guest = { email: 'guest@example.org', role: 'collaborator' }
+    const config = (permissions: object) =>
+      writeFileSync(
+        path,
+        JSON.stringify({
+          users: [
+            { email: 'owner@example.org', role: 'owner' },
+            { ...guest, permissions },
+          ],
+        }),
+      )
+    expect(loginCaller(local, () => null).collaborator).toBe(true)
+    config({ hosts: ['collab-dev'] })
+    const caller = loginCaller(local, () => null)
+    const access = { machines: [caller.machine], roles: ['developer'] }
+    store.set('proxmox', 'fixture', access, owner)
+    expect(store.value('proxmox', caller).toString()).toBe('fixture')
+    expect(caller).toMatchObject({ owner: false, project: 'aico', personalOwnerAgent: true })
+    expect(store.forProject('aico', caller)).toEqual([])
+    expect(store.list({ ...caller, role: 'other' })).toEqual([])
+    expect(store.list({ ...caller, machine: 'other' })).toEqual([])
+    expect(store.list({ ...caller, collaborator: true })).toEqual([])
+    for (const blocked of [
+      loginCaller({ ...local, AICO_COLLABORATOR: '1' }, () => null),
+      loginCaller({ ...local, AICO_USER_EMAIL: guest.email }, () => null),
+      loginCaller(local, () => ({ collaborator: true })),
+      loginCaller({ ...local, AICO_HOST_NAME: 'collab-dev' }, () => null),
+    ])
+      expect(store.list(blocked)).toEqual([])
+    for (const permissions of [
+      { hosts: ['DAVION-SIDARLI'] },
+      { executionHosts: ['davion-sidarli'] },
+      { hosts: 'all' },
+      { hosts: 42 },
+    ]) {
+      config(permissions)
+      const unknown = loginCaller({ ...local, AICO_USER_EMAIL: 'owner@example.org' }, () => null)
+      expect(unknown.collaborator).toBe(true)
+      expect(store.list(unknown)).toEqual([])
+      expect(store.list(loginCaller(local, () => ({ ownerEmail: guest.email })))).toEqual([])
+    }
+    store.setScope('proxmox', owner, { localOnly: true, ownerEmail: 'owner@example.org' })
+    expect(store.list(caller)).toEqual([])
+    expect(store.list({ ...caller, userEmail: 'owner@example.org' })).toHaveLength(1)
+    expect(store.list({ ...caller, userEmail: 'other@example.org' })).toEqual([])
+    store.setScope('proxmox', owner, { projects: ['seeyousunday'], localOnly: false })
+    expect(store.list(caller)).toEqual([])
+  })
+
   it('resolves caller identity, project, and collaborator status from trusted session/env metadata and fails closed on unresolved collaborator identity (#4)', async () => {
     const home = mkdtempSync(join(tmpdir(), 'aico-logins-caller-'))
     try {

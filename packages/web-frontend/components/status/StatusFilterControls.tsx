@@ -114,8 +114,8 @@ export function SearchField({
       <Search className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
       <input
         type="search"
-        placeholder="Search rows"
-        aria-label="Search rows"
+        placeholder="Search status"
+        aria-label="Search status"
         value={value}
         // biome-ignore lint/a11y/noAutofocus: the phone's search opens to type in it
         autoFocus={autoFocus}

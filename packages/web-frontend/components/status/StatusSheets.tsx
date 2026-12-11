@@ -193,7 +193,7 @@ export function LookSheet({
     <StatusSheet
       open
       onOpenChange={(open) => !open && onClose()}
-      title="Look into it"
+      title="Investigate with an agent"
       place={place}
       testId="status-look"
       foot={
@@ -213,7 +213,7 @@ export function LookSheet({
       }
     >
       <p className="status-sheet-lead">
-        Starts a session in <b>{project}</b>, with this as its first message:
+        Starts a session in <b>{project}</b>.
       </p>
       <textarea
         aria-label="First message"
@@ -221,7 +221,7 @@ export function LookSheet({
         onChange={(event) => setMessage(event.target.value)}
       />
       <p className="status-sheet-note">
-        The message names this row. You can change it first.
+        You can edit this first message before starting.
       </p>
       {error && (
         <p

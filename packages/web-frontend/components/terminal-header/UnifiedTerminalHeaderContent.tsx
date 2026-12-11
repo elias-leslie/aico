@@ -54,7 +54,8 @@ export const UnifiedTerminalHeaderContent = memo(
     connectionStatus,
   }: UnifiedTerminalHeaderProps) {
     const { enabledTools } = useAgentTools()
-    const { isCollaborator } = useAuthSession()
+    const { isCollaborator, permissions } = useAuthSession()
+    const viewChanges = !isCollaborator || permissions?.viewChanges === true
     const { renamePane } = useTerminalPanes()
     const { update: updateSession } = useTerminalSessions()
     const { items: captureItems } = useCaptureQueue()
@@ -65,10 +66,11 @@ export const UnifiedTerminalHeaderContent = memo(
     const canRename = target !== null
     const captureWaiting = captureQueueLeft(captureItems)
     const hasWorkbenchTabs =
-      visibleWorkbenchTabs({ isCollaborator, isPhone: isMobile }).length > 0
+      visibleWorkbenchTabs({ isCollaborator, viewChanges, isPhone: isMobile })
+        .length > 0
     const wbTip = workbenchOpen
       ? 'Hide Workbench'
-      : workbenchTip({ isCollaborator, isPhone: isMobile })
+      : workbenchTip({ isCollaborator, viewChanges, isPhone: isMobile })
 
     const handleRename = useCallback(
       (newName: string) => {
@@ -144,7 +146,11 @@ export const UnifiedTerminalHeaderContent = memo(
           />
 
           {!isMobile && showWhere && (
-            <WhereChip session={session} onOpenChanges={onOpenChanges} />
+            <WhereChip
+              session={session}
+              onOpenChanges={viewChanges ? onOpenChanges : undefined}
+              viewChanges={viewChanges}
+            />
           )}
 
           <div className="min-w-1 flex-1" />
@@ -225,7 +231,8 @@ export const UnifiedTerminalHeaderContent = memo(
               <WhereChip
                 session={session}
                 isMobile
-                onOpenChanges={onOpenChanges}
+                onOpenChanges={viewChanges ? onOpenChanges : undefined}
+                viewChanges={viewChanges}
               />
             )}
             <span data-slot="header-preview" className="contents">

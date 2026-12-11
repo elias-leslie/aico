@@ -48,7 +48,7 @@ function SnoozedAskRow({
         title={waitTitle ?? `Bring back “${title}” now`}
         onClick={onWake}
       >
-        Wake
+        Bring back now
       </button>
     </li>
   )

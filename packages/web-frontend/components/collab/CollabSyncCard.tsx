@@ -60,6 +60,12 @@ export function CollabSyncCard({ status, onUpdated }: CollabSyncCardProps) {
 
   const badge = syncChip(status.state)
   const isOk = status.state === 'synced'
+  const attention =
+    error ||
+    (status.configured &&
+      !isOk &&
+      (status.pendingPush ||
+        (status.repoUrl?.startsWith('https:') && !status.patConfigured)))
 
   const handleSave = async (event: FormEvent) => {
     event.preventDefault()
@@ -103,10 +109,16 @@ export function CollabSyncCard({ status, onUpdated }: CollabSyncCardProps) {
             className={styles.syncTitleIcon}
             aria-hidden="true"
           />
-          Async state sync (aico-collab-state)
+          Sync between hubs
         </span>
         <span className={`status-chip ${badge.chip}`} title={status.detail}>
-          {badge.label}
+          {attention
+            ? 'Sync needs attention'
+            : !status.configured
+              ? 'Local only'
+              : status.lastSyncAt
+                ? `Last synced ${formatShortTime(status.lastSyncAt)}`
+                : badge.label}
         </span>
 
         <div className={styles.syncHeadActions}>
@@ -124,6 +136,7 @@ export function CollabSyncCard({ status, onUpdated }: CollabSyncCardProps) {
           <button
             type="button"
             className="lantern-btn small"
+            aria-expanded={editing}
             onClick={() => setEditing((v) => !v)}
           >
             <Settings2 size={13} aria-hidden="true" />
@@ -132,42 +145,51 @@ export function CollabSyncCard({ status, onUpdated }: CollabSyncCardProps) {
         </div>
       </div>
 
-      <div className={styles.syncMeta}>
-        <span>
-          <span
-            className={`${styles.syncDot} ${isOk ? styles.syncDotOk : styles.syncDotOff}`}
-            aria-hidden="true"
-          />
-          {status.configured ? (
-            <span className={styles.syncMono}>{status.repoUrl}</span>
-          ) : (
-            <span>No private state repo configured · local only</span>
+      <Quiet>
+        A separate private repository can share reviews, time, expenses,
+        invoices, designs and encrypted project secrets.
+      </Quiet>
+      {editing && (
+        <div className={styles.syncMeta}>
+          <span>
+            <span
+              className={`${styles.syncDot} ${isOk ? styles.syncDotOk : styles.syncDotOff}`}
+              aria-hidden="true"
+            />
+            {status.configured ? (
+              <span className={styles.syncMono}>{status.repoUrl}</span>
+            ) : (
+              <span>No private state repo configured · local only</span>
+            )}
+          </span>
+          {status.configured && (
+            <>
+              <span>
+                Branch: <span className={styles.syncMono}>{status.branch}</span>
+              </span>
+              <span>Last sync: {formatShortTime(status.lastSyncAt)}</span>
+              <span>
+                <KeyRound
+                  size={12}
+                  className={styles.keyIcon}
+                  aria-hidden="true"
+                />
+                {status.patConfigured
+                  ? `PAT ready (${status.patLoginName})`
+                  : `Store PAT "${status.patLoginName}" in Logins`}
+              </span>
+            </>
           )}
-        </span>
-        {status.configured && (
-          <>
-            <span>
-              Branch: <span className={styles.syncMono}>{status.branch}</span>
-            </span>
-            <span>Last sync: {formatShortTime(status.lastSyncAt)}</span>
-            <span>
-              <KeyRound
-                size={12}
-                className={styles.keyIcon}
-                aria-hidden="true"
-              />
-              {status.patConfigured
-                ? `PAT ready (${status.patLoginName})`
-                : `Store PAT "${status.patLoginName}" in Logins`}
-            </span>
-          </>
-        )}
-      </div>
+        </div>
+      )}
 
       {status.configured && status.state !== 'synced' && (
         <Quiet role="status">{status.detail}</Quiet>
       )}
 
+      {attention && status.lastSyncAt && (
+        <Quiet>Last synced {formatShortTime(status.lastSyncAt)}</Quiet>
+      )}
       {error && <Notice failed>{error}</Notice>}
 
       {editing && (
@@ -192,7 +214,7 @@ export function CollabSyncCard({ status, onUpdated }: CollabSyncCardProps) {
               />
             </label>
             <label>
-              <span>Person folder id</span>
+              <span>Your sync folder ID</span>
               <input
                 type="text"
                 value={personId}
@@ -201,7 +223,7 @@ export function CollabSyncCard({ status, onUpdated }: CollabSyncCardProps) {
               />
             </label>
             <label className={styles.fullSpan}>
-              <span>Aico Logins PAT entry name (value stays in Logins)</span>
+              <span>Token saved in Logins (PAT) · enter the login name</span>
               <input
                 type="text"
                 value={patLoginName}

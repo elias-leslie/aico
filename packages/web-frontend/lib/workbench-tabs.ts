@@ -26,6 +26,7 @@ export type WorkbenchTab = WorkbenchTabEntry['id']
 
 export interface WorkbenchTabFilterOptions {
   isCollaborator?: boolean
+  viewChanges?: boolean
   isPhone?: boolean
 }
 
@@ -38,6 +39,8 @@ export function visibleWorkbenchTabs(
 ): WorkbenchTabEntry[] {
   const { isCollaborator = false, isPhone = false } = options
   return WORKBENCH_TABS.filter((tab) => {
+    if (tab.id === 'changes' && isCollaborator && !options.viewChanges)
+      return false
     if (isCollaborator && !tab.collaborator) return false
     if (isPhone && 'hideOnPhone' in tab && tab.hideOnPhone) return false
     return true

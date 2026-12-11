@@ -20,7 +20,7 @@ function statusBadge(status: DiffFile['status']): string | null {
     case 'renamed':
       return 'renamed'
     case 'untracked':
-      return 'untracked'
+      return 'New file · name only'
     default:
       return null
   }
@@ -30,20 +30,15 @@ export function DiffViewer({ diff, truncated = false }: DiffViewerProps) {
   const files = useMemo(() => parseUnifiedDiff(diff), [diff])
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
 
-  if (files.length === 0) {
-    return (
-      <div className={styles.diffWrap}>
-        <p className={styles.quiet}>(empty diff)</p>
-      </div>
-    )
-  }
-
   const toggleFile = (key: string) => {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }))
   }
 
   return (
     <div className={styles.diffWrap}>
+      {files.length === 0 && (
+        <p className={styles.quiet}>No line changes to show.</p>
+      )}
       {files.map((file) => {
         const key = `${file.path}:${file.oldPath ?? ''}:${file.status}`
         const isClosed = collapsed[key] === true
@@ -96,10 +91,10 @@ export function DiffViewer({ diff, truncated = false }: DiffViewerProps) {
                   <p className={styles.diffNotice}>Binary file changed.</p>
                 ) : file.status === 'untracked' ? (
                   <p className={styles.diffNotice}>
-                    Untracked file in the working tree.
+                    Git isn’t tracking this file yet.
                   </p>
                 ) : file.hunks.length === 0 ? (
-                  <p className={styles.diffNotice}>No line changes.</p>
+                  <p className={styles.diffNotice}>No line changes to show.</p>
                 ) : (
                   <table className={styles.diffTable}>
                     <tbody>
@@ -117,7 +112,10 @@ export function DiffViewer({ diff, truncated = false }: DiffViewerProps) {
         )
       })}
       {truncated && (
-        <p className={styles.quiet}>Diff capped at 128 KB for quick review.</p>
+        <p className={styles.quiet}>
+          Only part of this diff is shown (128 KB limit). Review the full change
+          in the project.
+        </p>
       )}
     </div>
   )

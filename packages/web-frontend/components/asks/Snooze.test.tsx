@@ -205,7 +205,7 @@ describe('Local ask-only snooze UI', () => {
     expect(within(row).getByTestId('snoozed-remaining')).toHaveTextContent('1h')
 
     // 1-tap Wake -> DELETE /api/snoozes/:askId and ask returns to active Needs you.
-    fireEvent.click(within(row).getByRole('button', { name: 'Wake' }))
+    fireEvent.click(within(row).getByRole('button', { name: 'Bring back now' }))
     await screen.findByTestId('ask-card')
     expect(
       calls.find(

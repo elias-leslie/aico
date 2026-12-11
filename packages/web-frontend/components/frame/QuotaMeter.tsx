@@ -54,12 +54,12 @@ export function useUsageMeter() {
               : '?'
   const label =
     glances.length > 0
-      ? `Quota: ${quotaLine([...usedUp, ...glances.filter((glance) => !usedUp.includes(glance))])}`
+      ? `Usage & limits · ${quotaLine([...usedUp, ...glances.filter((glance) => !usedUp.includes(glance))])}`
       : loading
-        ? 'Quota: checking'
+        ? 'Usage & limits · checking'
         : failed
-          ? 'Quota: couldn’t be read'
-          : 'Quota: no reports yet'
+          ? 'Usage & limits · couldn’t be read'
+          : 'Usage & limits · no reports yet'
   return {
     low,
     text,
@@ -112,7 +112,7 @@ export function QuotaMeter({ icon = false }: { icon?: boolean }) {
   return (
     <RailPopover
       label={meter.label}
-      panelLabel="Quota"
+      panelLabel="Usage & limits"
       placement={icon ? 'beside' : 'above'}
       className={
         icon
@@ -150,7 +150,7 @@ export function QuotaMeter({ icon = false }: { icon?: boolean }) {
         </>
       }
     >
-      <GlancePopover title="Quota" head={meter.head}>
+      <GlancePopover title="Usage & limits" head={meter.head}>
         <GlanceQuota />
       </GlancePopover>
     </RailPopover>

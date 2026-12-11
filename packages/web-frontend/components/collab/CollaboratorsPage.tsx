@@ -1,7 +1,7 @@
 'use client'
 
 import { Check, Copy, Plus, RefreshCw, Shield, ShieldCheck } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   approveCollabPeer,
   type CollabInvite,
@@ -25,6 +25,7 @@ import {
   SectionHead,
 } from '../settings/kit'
 import kit from '../settings/kit.module.css'
+import { HelpTip } from '../ui/HelpTip'
 import { CollaboratorRow } from './CollaboratorRow'
 import styles from './CollaboratorsPage.module.css'
 import { CollabSyncCard } from './CollabSyncCard'
@@ -52,7 +53,7 @@ function inviteChip(status: CollabInvite['status']): {
     case 'setup':
       return { chip: 'running', label: 'setting up' }
     case 'revoked':
-      return { chip: 'off', label: 'revoked' }
+      return { chip: 'off', label: 'link canceled' }
     default:
       return { chip: 'late', label: 'pending' }
   }
@@ -60,6 +61,11 @@ function inviteChip(status: CollabInvite['status']): {
 
 export function CollaboratorsPage() {
   const [data, setData] = useState<CollabOverview | null>(null)
+  const [loadError, setLoadError] = useState('')
+  const [checking, setChecking] = useState(true)
+  const [asOf, setAsOf] = useState('')
+  const request = useRef(0)
+  const [saved, setSaved] = useState<Record<string, string>>({})
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -68,12 +74,19 @@ export function CollaboratorsPage() {
   const [lastCreatedUrl, setLastCreatedUrl] = useState<string | null>(null)
 
   const load = useCallback(async () => {
+    const id = ++request.current
+    setChecking(true)
+    setLoadError('')
     try {
       const overview = await fetchCollabOverview()
+      if (request.current !== id) return
       setData(overview)
-      setError('')
+      setAsOf(new Date().toLocaleTimeString())
     } catch (err) {
-      setError((err as Error).message || 'Could not load collaborators')
+      if (request.current === id)
+        setLoadError((err as Error).message || 'Unable to reach this hub')
+    } finally {
+      if (request.current === id) setChecking(false)
     }
   }, [])
 
@@ -93,7 +106,9 @@ export function CollaboratorsPage() {
 
   const handleInviteCreated = async (res: CreateInviteResult) => {
     setLastCreatedUrl(res.inviteUrl)
-    setMessage(`Invite ready for ${res.invite.name}. ${res.cloudflare.detail}.`)
+    setMessage(
+      `Access granted on this hub for ${res.invite.name}. Setup link ready.${res.cloudflare?.detail ? ` Cloudflare · ${res.cloudflare.detail}` : ''}`,
+    )
     setShowInviteForm(false)
     await load()
   }
@@ -107,10 +122,21 @@ export function CollaboratorsPage() {
     setMessage('')
     setLastCreatedUrl(null)
     try {
-      await updateCollabUser(user.email, { permissions: nextPermissions })
-      setMessage(`Updated permissions for ${user.name}.`)
-      await load()
+      const { user: updated } = await updateCollabUser(user.email, {
+        permissions: nextPermissions,
+      })
+      setData(
+        (prev) =>
+          prev && {
+            ...prev,
+            users: prev.users.map((u) =>
+              u.email === user.email ? updated : u,
+            ),
+          },
+      )
+      setSaved((prev) => ({ ...prev, [user.email]: 'Saved' }))
     } catch (err) {
+      setSaved((prev) => ({ ...prev, [user.email]: "Couldn't save" }))
       setError((err as Error).message || 'Could not update permissions')
     } finally {
       setBusyKey(null)
@@ -155,7 +181,9 @@ export function CollaboratorsPage() {
     setLastCreatedUrl(null)
     try {
       await cancelCollabInvite(invite.id)
-      setMessage(`Canceled invite for ${invite.email}.`)
+      setMessage(
+        `Canceled setup link for ${invite.email}. Browser access is unchanged.`,
+      )
       await load()
     } catch (err) {
       setError((err as Error).message || 'Could not cancel invite')
@@ -193,6 +221,7 @@ export function CollaboratorsPage() {
         <button
           type="button"
           className="lantern-btn small"
+          disabled={checking || !!busyKey}
           onClick={() => void load()}
         >
           <RefreshCw size={14} aria-hidden="true" />
@@ -201,6 +230,7 @@ export function CollaboratorsPage() {
         <button
           type="button"
           className="lantern-btn primary small"
+          disabled={!data || checking || !!loadError || !!busyKey}
           onClick={() => setShowInviteForm((v) => !v)}
         >
           <Plus size={14} aria-hidden="true" />
@@ -212,10 +242,35 @@ export function CollaboratorsPage() {
         <Shield size={15} className={styles.directionIcon} aria-hidden="true" />
         <span>
           <strong>Controls what collaborators see on this hub.</strong> What you
-          see on a collaborator’s hub is configured on theirs.
+          see on a collaborator’s hub is configured on theirs.{' '}
+          <HelpTip label="What is a hub?">
+            A hub is an Aico workspace with its own access rules.
+          </HelpTip>
         </span>
       </div>
 
+      {checking && (
+        <Quiet>
+          {data ? 'Refreshing collaborators…' : 'Loading collaborators…'}
+        </Quiet>
+      )}
+      {loadError && (
+        <Notice
+          failed
+          actions={
+            <button
+              type="button"
+              className="lantern-btn small"
+              onClick={() => void load()}
+            >
+              Retry
+            </button>
+          }
+        >
+          Couldn’t load collaborators. {loadError}{' '}
+          {data && `Showing saved details from ${asOf}.`}
+        </Notice>
+      )}
       {error && <Notice failed>{error}</Notice>}
 
       {message && (
@@ -246,122 +301,61 @@ export function CollaboratorsPage() {
         </Notice>
       )}
 
-      <CollabSyncCard
-        status={data?.collabStateSync}
-        onUpdated={handleStateSyncUpdated}
-      />
-
-      {showInviteForm && (
-        <InviteForm
-          data={data}
-          personalHost={personalHost}
-          busy={busyKey === 'create-invite'}
-          onBusyChange={(b) => setBusyKey(b ? 'create-invite' : null)}
-          onCreated={handleInviteCreated}
-          onError={setError}
-          onClose={() => setShowInviteForm(false)}
-        />
-      )}
-
-      {pendingApprovals.length > 0 && (
-        <Group
-          title="Waiting for peer approval"
-          count={pendingApprovals.length}
-        >
-          {pendingApprovals.map((inv) => (
-            <Row
-              key={inv.id}
-              name={`${inv.name} · collab-${inv.enrolledDevice ?? inv.deviceSlug ?? 'peer'}`}
-              meta={`${inv.email} · ${inv.enrolledOs ?? 'linux'} · fingerprint ${inv.enrolledCode ?? 'ready'}`}
-              chip="warn"
-              chipText="approve peer"
-              defaultOpen
-            >
-              <Quiet>
-                Public Ed25519 key: <code>{inv.enrolledPublicKey}</code>
-              </Quiet>
-              <Actions>
-                <button
-                  type="button"
-                  className="lantern-btn primary small"
-                  disabled={busyKey === `approve:${inv.id}`}
-                  onClick={() => void handleApprovePeer(inv)}
-                >
-                  <ShieldCheck size={14} aria-hidden="true" />
-                  {busyKey === `approve:${inv.id}`
-                    ? 'Pairing…'
-                    : 'Approve & pair hub'}
-                </button>
-              </Actions>
-            </Row>
-          ))}
-        </Group>
-      )}
-
-      <Group title="People" count={data?.users.length ?? 0}>
-        {!data ? (
-          <Quiet>Loading collaborators…</Quiet>
-        ) : data.users.length === 0 ? (
-          <Quiet>
-            Single-owner mode active. Create an invite to enable multi-user
-            access on this hub.
-          </Quiet>
-        ) : (
-          data.users.map((user) => (
-            <CollaboratorRow
-              key={user.email}
-              user={user}
+      {data && (
+        <>
+          {showInviteForm && (
+            <InviteForm
               data={data}
               personalHost={personalHost}
-              ownerCount={ownerCount}
-              busyKey={busyKey}
-              onUpdate={handleUpdateUser}
-              onRevoke={handleRevokeUser}
+              busy={!!busyKey || checking || !!loadError}
+              onBusyChange={(b) => setBusyKey(b ? 'create-invite' : null)}
+              onCreated={handleInviteCreated}
+              onError={setError}
+              onClose={() => setShowInviteForm(false)}
             />
-          ))
-        )}
-      </Group>
+          )}
 
-      <Group title="Invites" count={data?.invites.length ?? 0}>
-        {(data?.invites ?? []).length === 0 ? (
-          <Quiet>No invites sent yet.</Quiet>
-        ) : (
-          (data?.invites ?? []).map((inv) => {
-            const state = inviteChip(inv.status)
-            return (
-              <Row
-                key={inv.id}
-                name={`${inv.name} (${inv.email})`}
-                meta={
-                  inv.peerHostname
-                    ? `${inv.peerHostname} · ${inv.domainMode === 'custom' ? 'custom domain' : 'managed domain'}`
-                    : 'browser access'
-                }
-                chip={state.chip}
-                chipText={state.label}
-              >
-                <Quiet>
-                  Invite link: <code>{inv.inviteUrl}</code>
-                </Quiet>
-                <Actions>
-                  <button
-                    type="button"
-                    className="lantern-btn small"
-                    onClick={() => void copyText(inv.id, inv.inviteUrl)}
-                  >
-                    {copiedId === inv.id ? (
-                      <>
-                        <Check size={14} aria-hidden="true" />
-                        Copied
-                      </>
-                    ) : (
-                      <>
-                        <Copy size={14} aria-hidden="true" />
-                        Copy invite link
-                      </>
-                    )}
-                  </button>
-                  {inv.status === 'enrolled' && (
+          <Group title="People" count={data.users.length}>
+            {data.users.length === 0 ? (
+              <Quiet>
+                Single-owner mode active. Create an invite to enable multi-user
+                access on this hub.
+              </Quiet>
+            ) : (
+              data.users.map((user) => (
+                <CollaboratorRow
+                  key={user.email}
+                  user={user}
+                  data={data}
+                  personalHost={personalHost}
+                  ownerCount={ownerCount}
+                  busyKey={busyKey}
+                  saveStatus={saved[user.email]}
+                  onUpdate={handleUpdateUser}
+                  onRevoke={handleRevokeUser}
+                />
+              ))
+            )}
+          </Group>
+
+          {pendingApprovals.length > 0 && (
+            <Group
+              title="Waiting for peer approval"
+              count={pendingApprovals.length}
+            >
+              {pendingApprovals.map((inv) => (
+                <Row
+                  key={inv.id}
+                  name={`${inv.name} · collab-${inv.enrolledDevice ?? inv.deviceSlug ?? 'peer'}`}
+                  meta={`${inv.email} · ${inv.enrolledOs ?? 'OS unknown'} · fingerprint ${inv.enrolledCode ?? 'unavailable'}`}
+                  chip="warn"
+                  chipText="approve peer"
+                  defaultOpen
+                >
+                  <Quiet>
+                    Public Ed25519 key: <code>{inv.enrolledPublicKey}</code>
+                  </Quiet>
+                  <Actions>
                     <button
                       type="button"
                       className="lantern-btn primary small"
@@ -369,25 +363,89 @@ export function CollaboratorsPage() {
                       onClick={() => void handleApprovePeer(inv)}
                     >
                       <ShieldCheck size={14} aria-hidden="true" />
-                      Approve & pair
+                      {busyKey === `approve:${inv.id}`
+                        ? 'Pairing…'
+                        : `Approve ${inv.name}’s computer`}
                     </button>
-                  )}
-                  {inv.status !== 'revoked' && (
-                    <button
-                      type="button"
-                      className="lantern-btn small"
-                      disabled={busyKey === `cancel:${inv.id}`}
-                      onClick={() => void handleCancelInvite(inv)}
-                    >
-                      Cancel invite
-                    </button>
-                  )}
-                </Actions>
-              </Row>
-            )
-          })
-        )}
-      </Group>
+                  </Actions>
+                </Row>
+              ))}
+            </Group>
+          )}
+
+          <Group title="Invites" count={data.invites.length}>
+            {data.invites.length === 0 ? (
+              <Quiet>No invites sent yet.</Quiet>
+            ) : (
+              data.invites.map((inv) => {
+                const state = inviteChip(inv.status)
+                return (
+                  <Row
+                    key={inv.id}
+                    name={`${inv.name} (${inv.email})`}
+                    meta={
+                      inv.peerHostname
+                        ? `${inv.peerHostname} · ${inv.domainMode === 'custom' ? 'custom domain' : 'managed domain'}`
+                        : 'browser access'
+                    }
+                    chip={state.chip}
+                    chipText={
+                      inv.expired && inv.status === 'pending'
+                        ? 'link expired'
+                        : state.label
+                    }
+                  >
+                    <Quiet>
+                      {inv.expired ? 'Expired setup link' : 'Setup link'} ·{' '}
+                      <code>{inv.inviteUrl}</code>
+                    </Quiet>
+                    {inv.status !== 'revoked' && (
+                      <Quiet>
+                        Canceling the setup link keeps browser access. To remove
+                        access, use People → Revoke access.
+                      </Quiet>
+                    )}
+                    <Actions>
+                      <button
+                        type="button"
+                        className="lantern-btn small"
+                        disabled={inv.status === 'revoked' || inv.expired}
+                        onClick={() => void copyText(inv.id, inv.inviteUrl)}
+                      >
+                        {copiedId === inv.id ? (
+                          <>
+                            <Check size={14} aria-hidden="true" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={14} aria-hidden="true" />
+                            Copy invite link
+                          </>
+                        )}
+                      </button>
+                      {inv.status !== 'revoked' && (
+                        <button
+                          type="button"
+                          className="lantern-btn small"
+                          disabled={busyKey === `cancel:${inv.id}`}
+                          onClick={() => void handleCancelInvite(inv)}
+                        >
+                          Cancel setup link
+                        </button>
+                      )}
+                    </Actions>
+                  </Row>
+                )
+              })
+            )}
+          </Group>
+          <CollabSyncCard
+            status={data?.collabStateSync}
+            onUpdated={handleStateSyncUpdated}
+          />
+        </>
+      )}
     </div>
   )
 }

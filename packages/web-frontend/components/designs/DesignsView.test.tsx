@@ -291,7 +291,7 @@ describe('Designs tab', () => {
       }),
     )
     fireEvent.change(note, { target: { value: 'Ship this spacing' } })
-    fireEvent.click(screen.getByRole('button', { name: 'Use this one' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose this design' }))
     expect(await screen.findByText('Choice saved.')).toBeVisible()
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/mockups/0123456789ab/select?project=aico',
@@ -300,7 +300,9 @@ describe('Designs tab', () => {
         body: JSON.stringify({ note: 'Ship this spacing' }),
       }),
     )
-    expect(screen.queryByRole('button', { name: 'Use this one' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Choose this design' }),
+    ).toBeNull()
     expect(screen.getByText('Selected')).toBeVisible()
     expect(screen.getByText('Not selected')).toBeVisible()
   })
@@ -311,13 +313,15 @@ describe('Designs tab', () => {
       vi.fn(async () => json({ detail: 'The session is unavailable' }, 503)),
     )
     mount()
-    fireEvent.click(await screen.findByRole('button', { name: 'Use this one' }))
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Choose this design' }),
+    )
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'The session is unavailable',
     )
     await waitFor(() =>
       expect(
-        screen.getByRole('button', { name: 'Use this one' }),
+        screen.getByRole('button', { name: 'Choose this design' }),
       ).not.toBeDisabled(),
     )
     expect(screen.getByText('Pending')).toBeVisible()
@@ -367,7 +371,9 @@ describe('Designs tab', () => {
     ).toHaveTextContent('nate-mbp is off')
     expect(screen.getByTitle('Design: Compact layout')).toBeVisible()
     expect(screen.getByText('Reviewed on owner hub')).toBeVisible()
-    expect(screen.queryByRole('button', { name: 'Use this one' })).toBeNull()
+    expect(
+      screen.queryByRole('button', { name: 'Choose this design' }),
+    ).toBeNull()
     expect(screen.queryByRole('button', { name: 'Save note' })).toBeNull()
   })
 })

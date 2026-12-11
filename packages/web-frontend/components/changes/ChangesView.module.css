@@ -14,7 +14,17 @@
   font-family: var(--font-ui);
 }
 
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-basis: 100%;
+  min-width: 0;
+}
 .toolbar {
+  max-height: 55%;
+  overflow: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -25,6 +35,7 @@
 }
 
 .select {
+  max-width: 100%;
   height: 28px;
   padding: 0 10px;
   border: 1px solid rgb(var(--glass-rgb) / 0.1);
@@ -103,6 +114,8 @@
 }
 
 .toolbarActions {
+  flex-wrap: wrap;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -110,16 +123,18 @@
 }
 
 .allLink {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  height: 28px;
+  min-height: 28px;
   padding: 0 8px;
   border-radius: 7px;
   color: var(--lantern);
   font-size: 12px;
   text-decoration: none;
-  white-space: nowrap;
+  white-space: normal;
 }
 
 .allLink:hover {
@@ -330,6 +345,7 @@
 }
 
 .card {
+  overflow-wrap: anywhere;
   padding: 12px 14px;
   border: 1px solid var(--frame-edge);
   border-radius: 12px;
@@ -354,17 +370,18 @@
 }
 
 .chip {
+  overflow-wrap: anywhere;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 18px;
+  min-height: 18px;
   padding: 0 7px;
   border-radius: 999px;
   background: var(--paper);
   color: var(--mist);
   font-size: 10.5px;
   font-weight: 600;
-  white-space: nowrap;
 }
 
 .chipBone {
@@ -397,7 +414,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 18px;
+  min-height: 18px;
   padding: 0 7px;
   border-radius: 999px;
   background: var(--paper);

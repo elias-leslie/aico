@@ -4,10 +4,6 @@ import { AlertTriangle, RefreshCw } from 'lucide-react'
 import { useEffect } from 'react'
 import { PRODUCT_NAME } from '@/lib/project-branding'
 
-function getDisplayMessage(productName: string): string {
-  return `An unexpected error interrupted ${productName}. Reload to restore your session.`
-}
-
 // biome-ignore lint/suspicious/noShadowRestrictedNames: Next.js App Router convention requires this export name
 export default function Error({
   error,
@@ -47,17 +43,8 @@ export default function Error({
           className="mb-2"
           style={{ font: '450 17px/1.25 var(--font-display)' }}
         >
-          {PRODUCT_NAME} encountered an error
+          {PRODUCT_NAME} couldn’t show this page. Try again.
         </h1>
-        <p
-          className="text-sm leading-relaxed"
-          style={{
-            color: 'var(--term-text-muted)',
-            fontFamily: 'var(--font-mono)',
-          }}
-        >
-          {getDisplayMessage(PRODUCT_NAME)}
-        </p>
         {error.digest ? (
           <p
             className="mt-2 text-xs"
@@ -72,7 +59,7 @@ export default function Error({
       </div>
       <button type="button" onClick={reset} className="lantern-btn primary">
         <RefreshCw className="w-4 h-4" />
-        Reload {PRODUCT_NAME}
+        Try again
       </button>
     </div>
   )

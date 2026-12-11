@@ -144,7 +144,7 @@ export function HistoryList({
             aria-pressed="true"
             onClick={() => setOnlyFailed(false)}
           >
-            Failed only · Show all
+            Showing failed sessions · Show all
           </button>
         )}
         {(searching ? searchTests : tests) > 0 && (

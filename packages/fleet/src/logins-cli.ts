@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, fstatSync, readFileSync } from 'node:fs'
+import { fstatSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { probeLoginPage } from './login-probe'
@@ -107,6 +107,7 @@ interface UsersConfigEntry {
   email: string
   role: 'owner' | 'collaborator'
   permissions?: { projects?: 'all' | string[] }
+  executionHosts: string[] | 'all'
 }
 
 interface UsersConfigSummary {
@@ -118,7 +119,7 @@ function readUsersConfigSummary(env: NodeJS.ProcessEnv): UsersConfigSummary | nu
   const explicit = env.AICO_USERS_CONFIG?.trim()
   const home = env.HOME?.trim() || (env === process.env ? homedir() : '')
   const path = explicit || (home ? join(home, '.config', 'aico', 'users.json') : '')
-  if (!path || !existsSync(path)) return null
+  if (!path) return null
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8')) as { users?: unknown }
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users)) {
@@ -126,19 +127,43 @@ function readUsersConfigSummary(env: NodeJS.ProcessEnv): UsersConfigSummary | nu
     }
     const users: UsersConfigEntry[] = []
     for (const raw of parsed.users) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return { malformed: true, users: [] }
       const rec = raw as Record<string, unknown>
       const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : ''
       const role = rec.role === 'owner' || rec.role === 'collaborator' ? rec.role : null
-      if (!email || !role) continue
+      if (!email || !role || users.some((u) => u.email === email))
+        return { malformed: true, users: [] }
       const perms =
         rec.permissions && typeof rec.permissions === 'object' && !Array.isArray(rec.permissions)
-          ? (rec.permissions as { projects?: 'all' | string[] })
+          ? (rec.permissions as {
+              projects?: 'all' | string[]
+              hosts?: unknown
+              executionHosts?: unknown
+            })
           : undefined
-      users.push({ email, role, ...(perms ? { permissions: perms } : {}) })
+      // The hub stores machine grants under permissions.hosts. A legacy
+      // collaborator with no host information cannot establish a personal hub.
+      const grants = [rec.hosts, rec.executionHosts, perms?.hosts, perms?.executionHosts].filter(
+        (v) => v !== undefined,
+      )
+      const executionHosts: string[] = []
+      for (const grant of grants) {
+        if (grant === 'all') continue
+        if (!Array.isArray(grant) || grant.some((h) => typeof h !== 'string' || !h.trim()))
+          return { malformed: true, users: [] }
+        executionHosts.push(...grant.map((h) => h.trim().toLowerCase()))
+      }
+      users.push({
+        email,
+        role,
+        executionHosts: !grants.length || grants.includes('all') ? 'all' : executionHosts,
+        ...(perms ? { permissions: perms } : {}),
+      })
     }
     return { users }
-  } catch {
+  } catch (error) {
+    if (!explicit && (error as NodeJS.ErrnoException).code === 'ENOENT') return null
     return { malformed: true, users: [] }
   }
 }
@@ -227,13 +252,20 @@ export function loginCaller(
   const usersState = readUsersConfigSummary(env)
   const explicitCollab = parseBoolFlag(envCollab)
   const multiUser = usersState !== null
-  const isCollabHost = hostLower.startsWith('collab-')
+  const hosts = new Set([hostLower, machine.trim().toLowerCase()])
+  const sharedHost =
+    usersState?.malformed ||
+    [...hosts].some((host) => host.startsWith('collab-')) ||
+    usersState?.users.some(
+      (u) =>
+        u.role === 'collaborator' &&
+        (u.executionHosts === 'all' || u.executionHosts.some((host) => hosts.has(host))),
+    )
+  const agent = Boolean(session || role)
   const sessionMeta =
-    session && lookupSession
-      ? lookupSession(session, env)
-      : session && (multiUser || isCollabHost || explicitCollab) && !envProject
-        ? tetherSessionMeta(session, env)
-        : null
+    session && (lookupSession || sharedHost || explicitCollab || multiUser)
+      ? (lookupSession ?? tetherSessionMeta)(session, env)
+      : null
 
   let userEmail = (sessionMeta?.ownerEmail?.trim() || envEmail.trim()).toLowerCase() || undefined
   let project = (sessionMeta?.projectId?.trim() || envProject.trim()).toLowerCase() || undefined
@@ -242,20 +274,20 @@ export function loginCaller(
     userEmail && usersState && !usersState.malformed
       ? usersState.users.find((u) => u.email === userEmail)
       : undefined
-  const isOwnerUser = Boolean(
-    matchedUser &&
-      matchedUser.role === 'owner' &&
-      !explicitCollab &&
-      sessionMeta?.collaborator !== true,
-  )
+  const unresolvedOwner =
+    matchedUser?.role !== 'owner' || (session && !sessionMeta?.ownerEmail?.trim())
   const collaborator =
     explicitCollab ||
     sessionMeta?.collaborator === true ||
     matchedUser?.role === 'collaborator' ||
-    ((multiUser || isCollabHost) && Boolean(session || role) && !isOwnerUser)
+    (multiUser && !!userEmail && !matchedUser) ||
+    (sharedHost && agent && unresolvedOwner)
 
   if (collaborator) {
-    if (multiUser && (!matchedUser || usersState.malformed)) {
+    if (
+      (multiUser && (!matchedUser || usersState.malformed)) ||
+      (sharedHost && !sessionMeta?.ownerEmail && matchedUser?.role !== 'collaborator')
+    ) {
       // Unrecognized email on a multi-user hub must fail closed as unresolved collaborator identity.
       userEmail = undefined
     }
@@ -275,6 +307,7 @@ export function loginCaller(
     ...(project ? { project } : {}),
     ...(userEmail ? { userEmail } : {}),
     ...(collaborator ? { collaborator: true } : {}),
+    ...(agent && !sharedHost && !collaborator ? { personalOwnerAgent: true } : {}),
     owner: !session && !role && !collaborator && !!process.stdin.isTTY,
   }
 }
@@ -348,6 +381,7 @@ function tetherSessionRecord(
   coordinator?: unknown
   projectId?: unknown
   ownerEmail?: unknown
+  collaborator?: unknown
   userEmail?: unknown
 } | null {
   const answer = spawnSync('tether', ['--json', 'sessions', 'get', session], {
@@ -360,6 +394,7 @@ function tetherSessionRecord(
       coordinator?: unknown
       projectId?: unknown
       ownerEmail?: unknown
+      collaborator?: unknown
       userEmail?: unknown
     }
     return parsed && typeof parsed === 'object' ? parsed : null
@@ -377,7 +412,7 @@ function tetherSessionMeta(session: string, env: NodeJS.ProcessEnv): TrustedSess
   const rawEmail = typeof rec.ownerEmail === 'string' ? rec.ownerEmail : rec.userEmail
   const ownerEmail =
     typeof rawEmail === 'string' && rawEmail.trim() ? rawEmail.trim().toLowerCase() : undefined
-  return projectId || ownerEmail ? { projectId, ownerEmail } : null
+  return { projectId, ownerEmail, collaborator: rec.collaborator === true }
 }
 /** A hunter coordinator is often the session that started the hunt, listed as a coordinator by Tether
  * with some other work role. Unreadable means no: the refusal says who can do it. */

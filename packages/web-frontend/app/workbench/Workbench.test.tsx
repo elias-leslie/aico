@@ -104,6 +104,7 @@ describe('Workbench', () => {
             JSON.stringify({
               enabled: true,
               role: 'collaborator',
+              permissions: { viewChanges: true },
               name: 'Nate Freeman',
               email: 'nate@example.com',
             }),

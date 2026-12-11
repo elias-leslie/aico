@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import Link from 'next/link'
-import { type FormEvent, useCallback, useEffect, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import { useFrame } from '@/components/frame/FrameContext'
 import {
   type ChangeDiffResponse,
@@ -27,6 +27,8 @@ import {
   saveChangeReview,
   triggerChangesFetch,
 } from '@/lib/api/changes'
+import { retryAuthSession, useAuthSession } from '@/lib/hooks/use-auth-session'
+import { HelpTip } from '../ui/HelpTip'
 import styles from './ChangesView.module.css'
 import { DiffViewer } from './DiffViewer'
 
@@ -35,10 +37,10 @@ const STATE_OPTIONS: {
   label: string
 }[] = [
   { id: 'all', label: 'All' },
-  { id: 'wip', label: 'WIP' },
+  { id: 'wip', label: 'Uncommitted' },
   { id: 'review', label: 'Needs review' },
   { id: 'reviewed', label: 'Reviewed' },
-  { id: 'committed', label: 'Committed' },
+  { id: 'committed', label: 'Commits' },
 ]
 
 const WINDOW_OPTIONS: {
@@ -73,16 +75,52 @@ function prChecksClass(checks: ChangePrInfo['checks']): string {
   }
 }
 
-function prChecksTitle(pr: ChangePrInfo): string {
-  const stateLabel =
-    pr.checks === 'pass'
-      ? 'checks passed'
-      : pr.checks === 'fail'
-        ? 'checks failed'
-        : pr.checks === 'pending'
-          ? 'checks running'
-          : 'checks status unavailable'
-  return `PR #${pr.number} (${pr.state}) · ${stateLabel} · read-only`
+const checksLabel = {
+  pass: 'Checks passed',
+  fail: 'Checks failed',
+  pending: 'Checks pending',
+  unknown: 'Checks unknown',
+} as const
+
+function InlineEdits({
+  item,
+  cache,
+}: {
+  item: ChangeItem
+  cache: Map<string, ChangeDiffResponse>
+}) {
+  const key = item.change_key
+  const ref = item.kind === 'wip' ? 'wip' : item.sha
+  const path = item.kind === 'wip' ? item.worktree_path : undefined
+  const [diff, setDiff] = useState(() => cache.get(key))
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (!ref || diff) return
+    let active = true
+    void fetchChangeDiff(item.project_id, ref, path, item.host)
+      .then((result) => {
+        if (!active) return
+        if (ref !== 'wip') cache.set(key, result)
+        setDiff(result)
+      })
+      .catch((err) => {
+        if (active) setError(err.message || 'Could not load edits')
+      })
+    return () => {
+      active = false
+    }
+  }, [cache, diff, key, ref, path, item.host, item.project_id])
+  if (error || !ref)
+    return (
+      <p className={styles.errorBanner} role="alert">
+        {error || 'Missing commit ID.'}
+      </p>
+    )
+  return diff ? (
+    <DiffViewer {...diff} />
+  ) : (
+    <p className={styles.quiet}>Loading edits…</p>
+  )
 }
 
 export interface ChangesViewProps {
@@ -103,14 +141,44 @@ interface PendingReviewDraft {
   note: string
 }
 
-export function ChangesView({
+export function ChangesView(props: ChangesViewProps) {
+  const { isCollaborator, permissions, status } = useAuthSession()
+  if (status === 'checking')
+    return <p className={styles.quiet}>Checking access…</p>
+  if (status === 'failed')
+    return (
+      <p role="alert" className={styles.errorBanner}>
+        Couldn’t check access.{' '}
+        <button type="button" className={styles.btn} onClick={retryAuthSession}>
+          Retry
+        </button>
+      </p>
+    )
+  if (isCollaborator && !permissions?.viewChanges)
+    return <p className={styles.quiet}>Ask the owner for View changes.</p>
+  return (
+    <ChangesList
+      key={JSON.stringify([
+        props.scopeProject,
+        props.scopeHost,
+        props.scopeBranch,
+        props.initialProject,
+      ])}
+      {...props}
+      canReview={!isCollaborator || !!permissions?.reviewChanges}
+    />
+  )
+}
+
+function ChangesList({
+  canReview,
   initialProject = '',
   scopeProject,
   scopeHost,
   scopeBranch,
   showAllChangesLink = false,
   onOpenAllChanges,
-}: ChangesViewProps) {
+}: ChangesViewProps & { canReview: boolean }) {
   const frame = useFrame()
   const [project, setProject] = useState(scopeProject ?? initialProject)
   const [author, setAuthor] = useState('')
@@ -120,53 +188,52 @@ export function ChangesView({
     useState<NonNullable<ChangesQuery['state']>>('all')
   const [windowFilter, setWindowFilter] =
     useState<NonNullable<ChangesQuery['window']>>('7d')
-  const [data, setData] = useState<ChangesResponse | null>(null)
+  const [data, setData] = useState<
+    (ChangesResponse & { version: number }) | null
+  >(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [fetchingGit, setFetchingGit] = useState(false)
   const [fetchError, setFetchError] = useState<string | null>(null)
 
   const [openKey, setOpenKey] = useState<string | null>(null)
-  const [diffs, setDiffs] = useState<Record<string, ChangeDiffResponse>>({})
-  const [diffLoading, setDiffLoading] = useState<string | null>(null)
-  const [diffError, setDiffError] = useState<Record<string, string>>({})
+  const [cache] = useState(() => new Map<string, ChangeDiffResponse>())
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [savedKey, setSavedKey] = useState<string | null>(null)
+  const [version, refresh] = useState(0)
   const [savingKey, setSavingKey] = useState<string | null>(null)
   const [reviewError, setReviewError] = useState<string | null>(null)
   const [draft, setDraft] = useState<PendingReviewDraft | null>(null)
 
-  // Keep docked scope in sync when switching active sessions or checkouts.
+  const reload = () => refresh((n) => n + 1)
   useEffect(() => {
-    if (scopeProject !== undefined) setProject(scopeProject ?? '')
-  }, [scopeProject])
-  useEffect(() => {
-    if (scopeHost !== undefined) setHost(scopeHost ?? '')
-  }, [scopeHost])
-  useEffect(() => {
-    if (scopeBranch !== undefined) setBranchFilter(scopeBranch ?? '')
-  }, [scopeBranch])
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const result = await fetchChanges({
-        project: project || undefined,
-        author: author || undefined,
-        host: host || undefined,
-        state: stateFilter,
-        window: windowFilter,
-      })
-      setData(result)
-    } catch (err) {
-      setError((err as Error).message || 'Could not load changes')
-    } finally {
-      setLoading(false)
+    const request = new AbortController()
+    const load = async () => {
+      setSavedKey(null)
+      setLoading(true)
+      setError(null)
+      try {
+        const result = await fetchChanges(
+          {
+            project: project || undefined,
+            author: author || undefined,
+            host: host || undefined,
+            state: stateFilter,
+            window: windowFilter,
+          },
+          request.signal,
+        )
+        if (!request.signal.aborted) setData({ ...result, version })
+      } catch (err) {
+        if (!request.signal.aborted)
+          setError((err as Error).message || 'Could not load changes')
+      } finally {
+        if (!request.signal.aborted) setLoading(false)
+      }
     }
-  }, [project, author, host, stateFilter, windowFilter])
-
-  useEffect(() => {
     void load()
-  }, [load])
+    return () => request.abort()
+  }, [project, author, host, stateFilter, windowFilter, version])
 
   const handleFetchGit = async () => {
     setFetchingGit(true)
@@ -175,47 +242,14 @@ export function ChangesView({
       const result = await triggerChangesFetch(project || undefined)
       if (result.failed.length > 0) {
         setFetchError(
-          `Fetch failed for ${result.failed.map((f) => f.project_id).join(', ')}`,
+          `Fetch failed for ${result.failed.map((f) => `${f.project_id} (${f.error})`).join(', ')}`,
         )
       }
-      await load()
+      reload()
     } catch (err) {
       setFetchError((err as Error).message || 'Could not fetch git')
     } finally {
       setFetchingGit(false)
-    }
-  }
-
-  const toggleDiff = async (item: ChangeItem) => {
-    const key = item.change_key
-    if (openKey === key) {
-      setOpenKey(null)
-      return
-    }
-    setOpenKey(key)
-    if (diffs[key]) return
-    setDiffLoading(key)
-    setDiffError((prev) => {
-      const next = { ...prev }
-      delete next[key]
-      return next
-    })
-    try {
-      const ref = item.kind === 'wip' ? 'wip' : (item.sha ?? 'wip')
-      const res = await fetchChangeDiff(
-        item.project_id,
-        ref,
-        item.kind === 'wip' ? item.worktree_path : undefined,
-        item.host,
-      )
-      setDiffs((prev) => ({ ...prev, [key]: res }))
-    } catch (err) {
-      setDiffError((prev) => ({
-        ...prev,
-        [key]: (err as Error).message || 'Could not load diff',
-      }))
-    } finally {
-      setDiffLoading((cur) => (cur === key ? null : cur))
     }
   }
 
@@ -242,6 +276,7 @@ export function ChangesView({
         status,
         note: note.trim(),
       })
+      setSavedKey(item.change_key)
       setData((prev) =>
         prev
           ? {
@@ -277,19 +312,24 @@ export function ChangesView({
   const hosts = data?.filters.hosts ?? []
   const offlinePeers = data?.offlinePeers ?? []
   const offlineSet = new Set(offlinePeers.map((h) => h.toLowerCase()))
-  const allHosts = [...new Set([...hosts, ...offlinePeers])].sort()
+  const allHosts = [
+    ...new Set([...hosts, ...(host ? [host] : []), ...offlinePeers]),
+  ].sort()
 
-  const hasActiveFilters = Boolean(
-    project ||
-      author ||
-      host ||
-      branchFilter ||
-      stateFilter !== 'all' ||
-      windowFilter !== '7d',
-  )
-
+  const extraFilters = [
+    author,
+    host,
+    windowFilter !== '7d' && windowFilter,
+    ['reviewed', 'committed'].includes(stateFilter) &&
+      STATE_OPTIONS.find((opt) => opt.id === stateFilter)?.label,
+  ].filter(Boolean)
+  const branches = [
+    ...new Set(rawItems.flatMap((item) => (item.branch ? [item.branch] : []))),
+  ]
+  const projectName =
+    rawItems.find((item) => item.project_id === project)?.project_name ??
+    project
   const clearFilters = () => {
-    setProject('')
     setAuthor('')
     setHost('')
     setBranchFilter('')
@@ -311,66 +351,34 @@ export function ChangesView({
           id="changes-project-filter"
           aria-label="Project"
           value={project}
-          onChange={(e) => setProject(e.target.value)}
+          onChange={(e) => {
+            setHost('')
+            setProject(e.target.value)
+            setBranchFilter('')
+          }}
           className={`${styles.select} ${project ? styles.selectActive : ''}`}
         >
           <option value="">All projects</option>
-          {projects.map((id) => (
-            <option key={id} value={id}>
-              {id}
-            </option>
-          ))}
+          {[...new Set([...projects, ...(project ? [project] : [])])].map(
+            (id) => (
+              <option key={id} value={id}>
+                {id}
+              </option>
+            ),
+          )}
         </select>
-
-        <label className={styles.srOnly} htmlFor="changes-author-filter">
-          Author
-        </label>
-        <select
-          id="changes-author-filter"
-          aria-label="Author"
-          value={author}
-          onChange={(e) => setAuthor(e.target.value)}
-          className={`${styles.select} ${author ? styles.selectActive : ''}`}
-        >
-          <option value="">Everyone</option>
-          {authors.map((name) => (
-            <option key={name} value={name}>
-              {name}
-            </option>
-          ))}
-        </select>
-
-        {allHosts.length > 1 && (
-          <>
-            <label className={styles.srOnly} htmlFor="changes-host-filter">
-              Host
-            </label>
-            <select
-              id="changes-host-filter"
-              aria-label="Host"
-              value={host}
-              onChange={(e) => setHost(e.target.value)}
-              className={`${styles.select} ${host ? styles.selectActive : ''}`}
-            >
-              <option value="">All hosts</option>
-              {allHosts.map((name) => (
-                <option key={name} value={name}>
-                  {name}
-                </option>
-              ))}
-            </select>
-          </>
-        )}
 
         <div className={styles.seg} role="group" aria-label="Change state">
-          {STATE_OPTIONS.map((opt) => {
+          {STATE_OPTIONS.filter(
+            (opt) => opt.id === 'review' || opt.id === 'wip',
+          ).map((opt) => {
             const active = stateFilter === opt.id
             return (
               <button
                 key={opt.id}
                 type="button"
                 aria-pressed={active}
-                onClick={() => setStateFilter(opt.id)}
+                onClick={() => setStateFilter(active ? 'all' : opt.id)}
                 className={`${styles.segBtn} ${active ? styles.segBtnActive : ''}`}
               >
                 {opt.label}
@@ -379,23 +387,141 @@ export function ChangesView({
           })}
         </div>
 
-        <div className={styles.seg} role="group" aria-label="Time window">
-          {WINDOW_OPTIONS.map((opt) => {
-            const active = windowFilter === opt.id
-            return (
-              <button
-                key={opt.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() => setWindowFilter(opt.id)}
-                className={`${styles.segBtn} ${active ? styles.segBtnActive : ''}`}
-              >
-                {opt.label}
-              </button>
-            )
-          })}
-        </div>
+        <HelpTip label="About Git changes">
+          A commit is a saved snapshot. A branch is a named line of work. A
+          worktree is a separate folder for working on a branch. Live edits
+          appear in every date range.
+        </HelpTip>
+        <button
+          className={styles.btn}
+          type="button"
+          aria-expanded={filtersOpen}
+          onClick={() => setFiltersOpen((v) => !v)}
+        >
+          Filters ({extraFilters.length})
+        </button>
+        {!filtersOpen && extraFilters.length > 0 && (
+          <span className={styles.quiet}>{extraFilters.join(' · ')}</span>
+        )}
+        {filtersOpen && (
+          <div className={styles.filters}>
+            <label className={styles.srOnly} htmlFor="changes-author-filter">
+              Author
+            </label>
+            <select
+              id="changes-author-filter"
+              aria-label="Author"
+              value={author}
+              onChange={(e) => setAuthor(e.target.value)}
+              className={`${styles.select} ${author ? styles.selectActive : ''}`}
+            >
+              <option value="">Everyone</option>
+              {authors.map((name) => (
+                <option key={name} value={name}>
+                  {name}
+                </option>
+              ))}
+            </select>
 
+            {(allHosts.length > 0 || host) && (
+              <>
+                <label className={styles.srOnly} htmlFor="changes-host-filter">
+                  Machine
+                </label>
+                <select
+                  id="changes-host-filter"
+                  aria-label="Machine"
+                  value={host}
+                  onChange={(e) => setHost(e.target.value)}
+                  className={`${styles.select} ${host ? styles.selectActive : ''}`}
+                >
+                  <option value="">All machines</option>
+                  {allHosts.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+
+            <select
+              className={styles.select}
+              aria-label="Change state"
+              value={stateFilter}
+              onChange={(e) =>
+                setStateFilter(e.target.value as typeof stateFilter)
+              }
+            >
+              {STATE_OPTIONS.map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+            <div className={styles.seg} role="group" aria-label="Time window">
+              {WINDOW_OPTIONS.map((opt) => {
+                const active = windowFilter === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setWindowFilter(opt.id)}
+                    className={`${styles.segBtn} ${active ? styles.segBtnActive : ''}`}
+                  >
+                    {opt.label}
+                  </button>
+                )
+              })}
+            </div>
+
+            {allHosts.length > 1 && (
+              <div className={styles.hostBar} aria-label="Host filter pills">
+                {allHosts.map((h) => {
+                  const isOff = offlineSet.has(h.toLowerCase())
+                  const selected = host.toLowerCase() === h.toLowerCase()
+                  return (
+                    <button
+                      key={h}
+                      type="button"
+                      aria-pressed={selected}
+                      title={
+                        isOff
+                          ? `${h} is unreachable`
+                          : `${h} · filter changes on this host`
+                      }
+                      onClick={() => setHost(selected ? '' : h)}
+                      className={`${styles.hostPill} ${selected ? styles.hostPillSelected : ''} ${isOff ? styles.hostPillOff : ''}`}
+                    >
+                      <span
+                        className={`${styles.powerDot} ${isOff ? styles.powerDotOff : ''}`}
+                        aria-hidden="true"
+                      />
+                      <span>{h}</span>
+                      {isOff && (
+                        <span className={styles.offTag}>unreachable</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
+        {!branchFilter && (scopeProject || branches.length > 1) && (
+          <select
+            className={styles.select}
+            aria-label="Choose branch"
+            value=""
+            onChange={(e) => setBranchFilter(e.target.value)}
+          >
+            <option value="">Choose branch</option>
+            {branches.map((branch) => (
+              <option key={branch}>{branch}</option>
+            ))}
+          </select>
+        )}
         {branchFilter && (
           <button
             type="button"
@@ -408,14 +534,14 @@ export function ChangesView({
           </button>
         )}
 
-        {hasActiveFilters && !scopeProject && (
+        {(extraFilters.length > 0 || branchFilter || stateFilter !== 'all') && (
           <button
             type="button"
             onClick={clearFilters}
             className={`${styles.btn} ${styles.btnGhost}`}
           >
             <X size={12} aria-hidden="true" />
-            Clear
+            Clear filters
           </button>
         )}
 
@@ -430,7 +556,7 @@ export function ChangesView({
               }}
               className={styles.allLink}
             >
-              All changes
+              {project ? `All changes for ${projectName}` : 'All changes'}
               <ChevronRight size={14} aria-hidden="true" />
             </Link>
           )}
@@ -438,57 +564,37 @@ export function ChangesView({
             type="button"
             disabled={fetchingGit}
             onClick={() => void handleFetchGit()}
-            aria-label="Fetch git"
             className={styles.btn}
           >
             <Download size={13} aria-hidden="true" />
-            {fetchingGit ? 'Fetching…' : 'Fetch'}
+            {fetchingGit
+              ? 'Fetching…'
+              : project
+                ? 'Fetch updates'
+                : 'Fetch all projects'}
           </button>
 
-          <button
-            type="button"
-            onClick={() => void load()}
-            aria-label="Refresh changes"
-            className={styles.btn}
-          >
+          <button type="button" onClick={reload} className={styles.btn}>
             <RefreshCw size={13} aria-hidden="true" />
-            Refresh
+            Refresh list
           </button>
+          <HelpTip label="About fetching and refreshing">
+            Fetch checks remote branches for{' '}
+            {project || 'all accessible local projects'} on this hub with{' '}
+            <code>git fetch --all --prune</code>. It leaves your working files
+            alone. Refresh reads the list again.
+          </HelpTip>
         </div>
       </div>
 
       <div className={styles.scrollArea}>
         <div className={styles.inner}>
-          {allHosts.length > 1 && (
-            <div className={styles.hostBar} aria-label="Host filter pills">
-              {allHosts.map((h) => {
-                const isOff = offlineSet.has(h.toLowerCase())
-                const selected = host.toLowerCase() === h.toLowerCase()
-                return (
-                  <button
-                    key={h}
-                    type="button"
-                    aria-pressed={selected}
-                    title={
-                      isOff
-                        ? `${h} is off · showing synced reviews and last pushed git state`
-                        : `${h} · filter changes on this host`
-                    }
-                    onClick={() => setHost(selected ? '' : h)}
-                    className={`${styles.hostPill} ${selected ? styles.hostPillSelected : ''} ${isOff ? styles.hostPillOff : ''}`}
-                  >
-                    <span
-                      className={`${styles.powerDot} ${isOff ? styles.powerDotOff : ''}`}
-                      aria-hidden="true"
-                    />
-                    <span>{h}</span>
-                    {isOff && <span className={styles.offTag}>off</span>}
-                  </button>
-                )
-              })}
-            </div>
+          {!canReview && (
+            <p className={styles.quiet}>
+              You can view changes. Ask the owner for Review changes to save a
+              review.
+            </p>
           )}
-
           {offlinePeers.length > 0 && (
             <div className={styles.offlineBanner} role="status">
               <span
@@ -496,9 +602,10 @@ export function ChangesView({
                 aria-hidden="true"
               />
               <span>
-                {offlinePeers.join(', ')}{' '}
-                {offlinePeers.length === 1 ? 'is' : 'are'} off · showing synced
-                reviews and last pushed git state
+                Can’t reach {offlinePeers.join(', ')}.{' '}
+                {offlinePeers.length === 1 ? 'Its' : 'Their'} latest local edits
+                may be missing.{' '}
+                {items.some((i) => i.review) && 'Showing saved reviews.'}
               </span>
             </div>
           )}
@@ -529,14 +636,21 @@ export function ChangesView({
             </div>
           )}
 
-          {loading && !data && <p className={styles.quiet}>Loading changes…</p>}
+          {loading && (
+            <p className={styles.quiet}>
+              {data ? 'Refreshing changes…' : 'Loading changes…'}
+            </p>
+          )}
 
           {error && (
             <div className={styles.errorBanner} role="alert">
-              <span>{error}</span>
+              <span>
+                {error}
+                {data && ' · Showing the previous list.'}
+              </span>
               <button
                 type="button"
-                onClick={() => void load()}
+                onClick={reload}
                 className={`${styles.btn} ${styles.btnAmber}`}
               >
                 Retry
@@ -567,10 +681,11 @@ export function ChangesView({
           <ul className={styles.list}>
             {items.map((item) => {
               const isOpen = openKey === item.change_key
-              const diff = diffs[item.change_key]
+              const live = item.kind === 'wip'
               const reviewStatus = item.review?.status ?? 'none'
               const isHostOff = offlineSet.has(item.host.toLowerCase())
-              const isDrafting = draft?.changeKey === item.change_key
+              const isDrafting =
+                canReview && draft?.changeKey === item.change_key
               const sessionHref = item.session_id
                 ? `/?session=${encodeURIComponent(item.session_id)}`
                 : null
@@ -592,46 +707,57 @@ export function ChangesView({
                     <span
                       className={styles.hostMeta}
                       title={
-                        isHostOff
-                          ? `${item.host} is off · showing last synced state`
-                          : item.host
+                        isHostOff ? `${item.host} is unreachable` : item.host
                       }
                     >
                       <span
                         className={`${styles.powerDot} ${isHostOff ? styles.powerDotOff : ''}`}
                         aria-hidden="true"
                       />
-                      <span>{item.host}</span>
-                      {isHostOff && <span className={styles.offTag}>off</span>}
+                      <span>
+                        {live
+                          ? `On ${item.host} · checked ${new Date(item.at).toLocaleTimeString()}`
+                          : item.host}
+                      </span>
+                      {isHostOff && (
+                        <span className={styles.offTag}>unreachable</span>
+                      )}
                     </span>
                     {item.kind === 'wip' && (
                       <span
                         className={`${styles.chip} ${styles.chipBeacon}`}
                         title="Uncommitted work in the working tree"
                       >
-                        WIP
+                        Uncommitted
                       </span>
                     )}
                     {reviewStatus === 'needs_review' && (
                       <span className={`${styles.chip} ${styles.chipBeacon}`}>
-                        Review
+                        Needs review
                       </span>
                     )}
                     {reviewStatus === 'reviewed' && (
                       <span className={`${styles.chip} ${styles.chipJade}`}>
-                        Reviewed
+                        {live
+                          ? 'Reviewed earlier · live edits may have changed'
+                          : 'Reviewed'}
                       </span>
                     )}
-                    {item.pr && (
+                    {savedKey === item.change_key && (
+                      <span role="status">Saved on this hub</span>
+                    )}
+                    {item.pr?.url && (
                       <a
                         href={item.pr.url}
                         target="_blank"
                         rel="noopener noreferrer"
                         className={styles.prBadge}
-                        title={prChecksTitle(item.pr)}
+                        title={`Open pull request on GitHub · ${item.pr.state}`}
                       >
                         <GitPullRequest size={11} aria-hidden="true" />
-                        <span>PR #{item.pr.number}</span>
+                        <span>
+                          PR #{item.pr.number} · {checksLabel[item.pr.checks]} ↗
+                        </span>
                         <span
                           className={`${styles.prDot} ${prChecksClass(item.pr.checks)}`}
                           aria-hidden="true"
@@ -641,14 +767,22 @@ export function ChangesView({
                     <span className={styles.stat}>
                       <span className={styles.addStat}>+{item.insertions}</span>{' '}
                       <span className={styles.delStat}>−{item.deletions}</span>{' '}
-                      · {shortTime(item.at)}
+                      {!live && ` · ${shortTime(item.at)}`}
                     </span>
                   </div>
 
                   <p className={styles.subject}>{item.subject}</p>
 
+                  {(item.worktree_path || item.sha) && (
+                    <details className={styles.quiet}>
+                      <summary>Details</summary>
+                      <code>{item.worktree_path}</code> <code>{item.sha}</code>
+                    </details>
+                  )}
                   <div className={styles.cardFooter}>
-                    <span className={styles.author}>{item.author_name}</span>
+                    {!live && (
+                      <span className={styles.author}>{item.author_name}</span>
+                    )}
                     {item.sha && (
                       <span className={styles.sha}>{item.sha.slice(0, 7)}</span>
                     )}
@@ -660,9 +794,16 @@ export function ChangesView({
                         className={styles.actionLink}
                       >
                         <Globe size={12} aria-hidden="true" />
-                        <span>Preview</span>
+                        <span>Branch preview</span>
                         <ExternalLink size={11} aria-hidden="true" />
                       </a>
+                    )}
+                    {item.preview_url && (
+                      <HelpTip label="About this branch preview">
+                        This shows the current preview for{' '}
+                        {item.branch || 'this branch'}. It may differ from this
+                        commit.
+                      </HelpTip>
                     )}
                     {sessionHref && (
                       <Link
@@ -688,48 +829,76 @@ export function ChangesView({
                       <button
                         type="button"
                         aria-expanded={isOpen}
-                        onClick={() => void toggleDiff(item)}
+                        onClick={() =>
+                          setOpenKey(isOpen ? null : item.change_key)
+                        }
                         className={styles.btn}
                       >
                         <FileDiff size={13} aria-hidden="true" />
-                        {isOpen ? 'Hide diff' : 'Diff'}
+                        {isOpen ? 'Hide edits' : 'View edits'}
                       </button>
 
-                      {reviewStatus === 'needs_review' ? (
-                        <button
-                          type="button"
-                          disabled={savingKey === item.change_key}
-                          onClick={() => startReviewNote(item, 'reviewed')}
-                          className={`${styles.btn} ${styles.btnJade}`}
-                        >
-                          <Check size={13} aria-hidden="true" />
-                          Mark reviewed
-                        </button>
-                      ) : reviewStatus === 'reviewed' ? (
-                        <button
-                          type="button"
-                          disabled={savingKey === item.change_key}
-                          title="Reviewed · click to ask for another look"
-                          onClick={() => startReviewNote(item, 'needs_review')}
-                          className={`${styles.btn} ${styles.btnGhost}`}
-                        >
-                          <Check
-                            size={13}
-                            className={styles.addStat}
-                            aria-hidden="true"
-                          />
-                          Reviewed
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={savingKey === item.change_key}
-                          onClick={() => startReviewNote(item, 'needs_review')}
-                          className={`${styles.btn} ${styles.btnLantern}`}
-                        >
-                          Request review
-                        </button>
-                      )}
+                      <HelpTip label="About edits">
+                        A diff compares changed lines. + means lines added and −
+                        means lines removed.
+                      </HelpTip>
+                      {item.mergeMode === 'pr' &&
+                        (item.pr?.url && item.pr.state === 'open' ? (
+                          <a
+                            href={item.pr.url}
+                            className={styles.actionLink}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            Open pull request ↗
+                          </a>
+                        ) : (
+                          <span className={styles.quiet}>
+                            No open GitHub pull request found for this branch.
+                            {canReview && ' You can still review in Aico.'}
+                          </span>
+                        ))}
+                      {canReview &&
+                        !isDrafting &&
+                        (reviewStatus === 'needs_review' ? (
+                          <button
+                            type="button"
+                            disabled={savingKey === item.change_key}
+                            onClick={() => startReviewNote(item, 'reviewed')}
+                            className={`${styles.btn} ${styles.btnJade}`}
+                          >
+                            <Check size={13} aria-hidden="true" />
+                            Save review
+                          </button>
+                        ) : reviewStatus === 'reviewed' ? (
+                          <button
+                            type="button"
+                            disabled={savingKey === item.change_key}
+                            title="Reviewed · click to ask for another look"
+                            onClick={() =>
+                              startReviewNote(item, 'needs_review')
+                            }
+                            className={`${styles.btn} ${styles.btnGhost}`}
+                          >
+                            <Check
+                              size={13}
+                              className={styles.addStat}
+                              aria-hidden="true"
+                            />
+                            Ask again
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={savingKey === item.change_key}
+                            onClick={() =>
+                              startReviewNote(item, 'needs_review')
+                            }
+                            className={`${styles.btn} ${styles.btnLantern}`}
+                          >
+                            Ask for review
+                          </button>
+                        ))}
                     </div>
                   </div>
 
@@ -756,6 +925,11 @@ export function ChangesView({
                       className={styles.noteForm}
                       onSubmit={(e) => handleDraftSubmit(e, item)}
                     >
+                      <p className={styles.quiet}>
+                        {draft.status === 'reviewed'
+                          ? 'Reviewing leaves the code unchanged.'
+                          : 'This flags the change in Aico. Share the link if you want a specific person to look.'}
+                      </p>
                       <input
                         type="text"
                         aria-label="Review note"
@@ -785,7 +959,7 @@ export function ChangesView({
                           ? 'Saving…'
                           : draft.status === 'reviewed'
                             ? 'Save review'
-                            : 'Send request'}
+                            : 'Mark as needing review'}
                       </button>
                       <button
                         type="button"
@@ -797,25 +971,15 @@ export function ChangesView({
                     </form>
                   )}
 
-                  {isOpen && (
-                    <div>
-                      {diffLoading === item.change_key && (
-                        <p className={styles.quiet}>Loading diff…</p>
-                      )}
-                      {diffError[item.change_key] && (
-                        <div className={styles.errorBanner} role="alert">
-                          <span>{diffError[item.change_key]}</span>
-                        </div>
-                      )}
-                      {diff && (
-                        <DiffViewer
-                          diff={diff.diff}
-                          truncated={diff.truncated}
-                          bytes={diff.bytes}
-                        />
-                      )}
-                    </div>
-                  )}
+                  {isOpen &&
+                    (!live ||
+                      (data?.version === version && !loading && !error)) && (
+                      <InlineEdits
+                        key={live ? data?.version : item.change_key}
+                        item={item}
+                        cache={cache}
+                      />
+                    )}
                 </li>
               )
             })}

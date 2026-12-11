@@ -26,6 +26,7 @@ export interface ChangeItem {
   kind: 'wip' | 'commit'
   project_id: string
   project_name: string
+  mergeMode?: 'changes' | 'pr'
   host: string
   branch: string | null
   worktree_path: string | null
@@ -53,6 +54,7 @@ export interface ChangesResponse {
     authors: string[]
     hosts: string[]
   }
+  localHost?: string
   offlinePeers?: string[]
 }
 

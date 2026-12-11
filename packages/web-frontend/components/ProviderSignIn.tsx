@@ -263,8 +263,8 @@ export function ProviderSignInPanel({
     >
       {standalone ? (
         <SectionHead
-          title="AI Providers"
-          sub="Sign in and check coding agents across this computer and your connected machines."
+          title="AI providers"
+          sub="Sign in to coding tools on a machine."
         >
           <button
             type="button"

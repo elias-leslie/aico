@@ -1062,7 +1062,13 @@ export function ProjectTimeTab({
             </div>
           )}
 
-          {timeQuery.isError && !data && (
+          {data && (timeQuery.isError || timeQuery.isFetching) && (
+            <p role="status">
+              Showing time from{' '}
+              {new Date(timeQuery.dataUpdatedAt).toLocaleString()}.
+            </p>
+          )}
+          {timeQuery.isError && (
             <div className={styles.emptyBox} role="alert">
               <span>Couldn’t load time entries.</span>
               <button
@@ -1075,7 +1081,7 @@ export function ProjectTimeTab({
             </div>
           )}
 
-          {data && entries.length === 0 && (
+          {data && !timeQuery.isError && entries.length === 0 && (
             <div className={styles.emptyBox}>
               <Clock size={20} aria-hidden="true" />
               <span>No time logged in this week yet.</span>
@@ -1273,7 +1279,9 @@ export function ProjectTimeTab({
               </div>
             )}
 
-            {expenses.length === 0 &&
+            {data &&
+              !timeQuery.isError &&
+              expenses.length === 0 &&
               (!isOwner || recurringExpenses.length === 0) && (
                 <div className={styles.emptyBox}>
                   <span>No expenses logged in this week yet.</span>
@@ -1324,7 +1332,13 @@ export function ProjectTimeTab({
               <Bot size={15} aria-hidden="true" />
               Unattended agent time
             </h3>
-            {agentHours.length === 0 ? (
+            {!data || (timeQuery.isError && !agentHours.length) ? (
+              <span className={styles.agentMeta}>
+                {timeQuery.isError
+                  ? 'Couldn’t load agent time.'
+                  : 'Checking agent time…'}
+              </span>
+            ) : agentHours.length === 0 ? (
               <span className={styles.agentMeta}>
                 No unattended agent runs in this week.
               </span>
@@ -1380,9 +1394,33 @@ export function ProjectTimeTab({
                 <FileText size={15} aria-hidden="true" />
                 Issued invoices
               </h3>
-              {invoices.length === 0 ? (
+              {invoicesQuery.isFetching && (
+                <span role="status">Checking invoices…</span>
+              )}
+              {invoicesQuery.isError && (
+                <div role="alert">
+                  Couldn’t load invoices ·{' '}
+                  <button
+                    type="button"
+                    className="lantern-btn small"
+                    onClick={() => void invoicesQuery.refetch()}
+                  >
+                    Retry
+                  </button>
+                </div>
+              )}
+              {invoicesQuery.data &&
+                (invoicesQuery.isError || invoicesQuery.isFetching) && (
+                  <span className={styles.agentMeta}>
+                    Showing invoices from{' '}
+                    {new Date(invoicesQuery.dataUpdatedAt).toLocaleString()}.
+                  </span>
+                )}
+              {invoicesQuery.isSuccess &&
+              !invoicesQuery.isFetching &&
+              invoices.length === 0 ? (
                 <span className={styles.agentMeta}>
-                  No invoices issued for this project yet.
+                  No invoices issued yet.
                 </span>
               ) : (
                 invoices.map((inv) => (

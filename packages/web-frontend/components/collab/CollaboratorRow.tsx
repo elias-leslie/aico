@@ -17,7 +17,7 @@ const VISIBILITY_OPTIONS: { id: SessionVisibility; label: string }[] = [
 ]
 
 function summarizePermissions(user: CollabUser): string {
-  if (user.role === 'owner') return 'Owner · full hub access'
+  if (user.role === 'owner') return 'Full hub administration'
   const proj =
     user.permissions.projects === 'all'
       ? 'all projects'
@@ -47,6 +47,7 @@ export interface CollaboratorRowProps {
   data: CollabOverview
   personalHost: boolean
   ownerCount: number
+  saveStatus?: string
   busyKey: string | null
   onUpdate: (user: CollabUser, next: UserPermissions) => Promise<void>
   onRevoke: (user: CollabUser) => Promise<void>
@@ -58,10 +59,11 @@ export function CollaboratorRow({
   personalHost,
   ownerCount,
   busyKey,
+  saveStatus,
   onUpdate,
   onRevoke,
 }: CollaboratorRowProps) {
-  const userBusy = busyKey === `user:${user.email}`
+  const userBusy = !!busyKey
   const revokeBusy = busyKey === `revoke:${user.email}`
   const hubName = data.hub.name
   const defaultVis: SessionVisibility =
@@ -76,35 +78,49 @@ export function CollaboratorRow({
 
   const updateProjectVisibility = (
     projectId: string,
-    vis: SessionVisibility,
+    vis: SessionVisibility | null,
   ) => {
-    const nextMap: Record<string, SessionVisibility> = {
-      ...byProject,
-      [projectId]: vis,
-    }
+    const nextMap = { ...byProject }
+    const key = projectId.toLowerCase()
+    if (vis) nextMap[key] = vis
+    else delete nextMap[key]
     void onUpdate(user, {
       ...user.permissions,
       yourSessionsByProject: nextMap,
     })
   }
 
+  const defaultLabel = VISIBILITY_OPTIONS.find(
+    (opt) => opt.id === defaultVis,
+  )?.label
+  const constrained = personalHost
+    ? 'This personal computer blocks shared input.'
+    : !user.permissions.interactiveTerminals ||
+        data.hub.interactiveCollabAllowed === false
+      ? 'Watching only. Input is off on this hub.'
+      : null
   return (
     <Row
       name={user.name}
-      meta={`${user.email} · ${summarizePermissions(user)}`}
+      meta={
+        <>
+          {user.email} · {summarizePermissions(user)}{' '}
+          <span role="status">
+            {busyKey === `user:${user.email}` ? 'Saving…' : saveStatus}
+          </span>
+        </>
+      }
       chip={user.role === 'owner' ? 'ok' : 'running'}
       chipText={user.role}
     >
       {user.role === 'collaborator' ? (
         <div className={styles.stack}>
           <p className={styles.blockHint}>
-            Controls what {user.name} sees on <strong>{hubName}</strong>. What
-            you see on their hub is configured there.
+            {user.name}’s access to other people’s sessions on this hub
           </p>
-
           <div className={styles.sectionBlock}>
             <div className={styles.blockLabel}>
-              <span>Your sessions (default)</span>
+              <span>Default for other people’s sessions</span>
               {personalHost && (
                 <span className={styles.lockBadge} title={joinLockReason}>
                   <Lock size={11} aria-hidden="true" />
@@ -112,6 +128,13 @@ export function CollaboratorRow({
                 </span>
               )}
             </div>
+            <Quiet>
+              Hidden · Can’t see them. Watch · Can read along. Join · Can type
+              when input is allowed.
+            </Quiet>
+            {defaultVis === 'join' && constrained && (
+              <Quiet>{constrained}</Quiet>
+            )}
             <div
               className={styles.seg}
               role="radiogroup"
@@ -144,6 +167,9 @@ export function CollaboratorRow({
             </div>
           </div>
 
+          {user.permissions.reviewChanges && !user.permissions.viewChanges && (
+            <Quiet>Review changes needs View changes.</Quiet>
+          )}
           <div className={styles.switches}>
             <Switch
               label="View changes"
@@ -182,7 +208,7 @@ export function CollaboratorRow({
               }
             />
             <Switch
-              label="Interactive sessions"
+              label="Allow session input"
               title={
                 personalHost
                   ? `Locked on personal workstation ${hubName} (OS boundary)`
@@ -202,7 +228,7 @@ export function CollaboratorRow({
               }
             />
             <Switch
-              label="Link peer hub"
+              label="Connect their own computer"
               showLabel
               checked={user.permissions.linkPeerHub}
               busy={userBusy}
@@ -266,18 +292,42 @@ export function CollaboratorRow({
             )}
 
             {grantedProjectList.length > 0 && (
-              <div className={styles.projectVisList}>
-                <div className={styles.blockHint}>
-                  Per-project visibility of your sessions:
-                </div>
+              <details className={styles.projectVisList}>
+                <summary>
+                  Project exceptions (
+                  {
+                    grantedProjectList.filter(
+                      (p) => byProject[p.id.toLowerCase()],
+                    ).length
+                  }
+                  )
+                </summary>
                 {grantedProjectList.map((project) => {
                   const effectiveVis: SessionVisibility =
                     byProject[project.id.toLowerCase()] ?? defaultVis
                   return (
                     <div key={project.id} className={styles.projectVisRow}>
                       <span className={styles.projectVisName}>
-                        {project.name}
+                        {project.name} ·{' '}
+                        {byProject[project.id.toLowerCase()]
+                          ? 'Exception'
+                          : `Default (${defaultLabel})`}
                       </span>
+                      {byProject[project.id.toLowerCase()] && (
+                        <button
+                          type="button"
+                          className="lantern-btn small"
+                          disabled={userBusy}
+                          onClick={() =>
+                            updateProjectVisibility(project.id, null)
+                          }
+                        >
+                          Use default ({defaultLabel})
+                        </button>
+                      )}
+                      {effectiveVis === 'join' && constrained && (
+                        <Quiet>{constrained}</Quiet>
+                      )}
                       <div
                         className={styles.seg}
                         role="radiogroup"
@@ -310,12 +360,14 @@ export function CollaboratorRow({
                     </div>
                   )
                 })}
-              </div>
+              </details>
             )}
           </div>
 
           <div className={styles.sectionBlock}>
-            <div className={styles.blockLabel}>Allowed execution hosts</div>
+            <div className={styles.blockLabel}>
+              Machines where {user.name} can run sessions
+            </div>
             <p className={styles.blockHint}>
               Collaborators can only run sessions on selected collab VMs — never
               on your personal workstation.

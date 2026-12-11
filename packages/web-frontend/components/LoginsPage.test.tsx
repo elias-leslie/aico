@@ -186,10 +186,9 @@ it('links cleanly to Settings -> Providers instead of embedding ProviderSignInPa
   render(<LoginsPage />)
   await screen.findByText('scratch')
   expect(screen.queryByTestId('provider-signin-panel')).toBeNull()
-  expect(screen.getByRole('link', { name: 'Open Providers' })).toHaveAttribute(
-    'href',
-    '/ai-providers',
-  )
+  expect(
+    screen.getByRole('link', { name: 'Open AI providers' }),
+  ).toHaveAttribute('href', '/ai-providers')
 })
 
 it('shows masked dots and a count as a value is pasted, then Saved, N characters', async () => {
@@ -320,7 +319,7 @@ it('copies another login access with one choice and saves only the difference', 
   expect(screen.getByLabelText('review')).not.toBeChecked()
   expect(screen.getByLabelText('coordinator')).toBeChecked()
   expect(screen.getByRole('button', { name: 'Save access' })).toBeDisabled()
-  fireEvent.change(screen.getByLabelText('Same access as'), {
+  fireEvent.change(screen.getByLabelText('Copy access from'), {
     target: { value: 'focus-pcsb' },
   })
   expect(screen.getByLabelText('neri')).toBeChecked()
@@ -452,14 +451,14 @@ it('copies a lab login named roles and session assignments, and saves both', asy
   await screen.findAllByText('canvas-pcsb')
   fireEvent.click(screen.getByRole('button', { name: /canvas-pcsb/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Access' }))
-  expect(screen.getByLabelText('School session')).not.toBeChecked()
-  fireEvent.change(screen.getByLabelText('Same access as'), {
+  expect(screen.getByLabelText('Session · School session')).not.toBeChecked()
+  fireEvent.change(screen.getByLabelText('Copy access from'), {
     target: { value: '_lab_focus-pcsb--default' },
   })
   expect(screen.getByLabelText('All roles')).toBeChecked()
   expect(screen.getByLabelText('school-check')).toBeChecked()
-  expect(screen.getByRole('img', { name: 'Named' })).toBeInTheDocument()
-  expect(screen.getByLabelText('School session')).toBeChecked()
+  expect(screen.getByRole('img', { name: 'Explicit role' })).toBeInTheDocument()
+  expect(screen.getByLabelText('Session · School session')).toBeChecked()
   fireEvent.click(screen.getByRole('button', { name: 'Save access' }))
   await screen.findByText('Access saved.')
   const sent = fetcher.mock.calls
@@ -522,7 +521,7 @@ const openSchool = async () => {
   fireEvent.click(await screen.findByRole('button', { name: /school/ }))
   fireEvent.click(screen.getByRole('button', { name: 'Access' }))
 }
-it('lists roles and sessions together under Used by, with All roles for an account login', async () => {
+it('lists roles and sessions together under Roles and sessions, with All roles for an account login', async () => {
   vi.stubGlobal(
     'fetch',
     schoolApi({}, [
@@ -543,7 +542,7 @@ it('lists roles and sessions together under Used by, with All roles for an accou
   )
   render(<LoginsPage />)
   await openSchool()
-  const usedBy = screen.getByRole('group', { name: 'Used by' })
+  const usedBy = screen.getByRole('group', { name: 'Roles and sessions' })
   expect(usedBy).toHaveTextContent('All roles')
   expect(usedBy).toHaveTextContent('review')
   expect(usedBy).toHaveTextContent('Dadbot')
@@ -611,7 +610,7 @@ it('a lab login that is not an account shows no All roles and ticks only named r
   )
   render(<LoginsPage />)
   await openSchool()
-  const usedBy = screen.getByRole('group', { name: 'Used by' })
+  const usedBy = screen.getByRole('group', { name: 'Roles and sessions' })
   expect(usedBy).not.toHaveTextContent('All roles')
   expect(screen.getByRole('checkbox', { name: 'review' })).toBeChecked()
   expect(
@@ -794,18 +793,24 @@ it('marks an account login hunters OK from its row, and shows the badge', async 
   vi.stubGlobal('fetch', fetcher)
   render(<LoginsPage />)
   fireEvent.click(await screen.findByRole('button', { name: /focus-pcsb/ }))
-  expect(screen.queryByRole('img', { name: 'Hunters OK' })).toBeNull()
-  const toggle = screen.getByRole('switch', { name: 'Hunters OK' })
+  expect(
+    screen.queryByRole('img', { name: 'Allow assigned hunters' }),
+  ).toBeNull()
+  const toggle = screen.getByRole('switch', { name: 'Allow assigned hunters' })
   expect(toggle).not.toBeChecked()
   fireEvent.click(toggle)
   expect(
-    await screen.findByRole('img', { name: 'Hunters OK' }),
+    await screen.findByRole('img', { name: 'Allow assigned hunters' }),
   ).toHaveAttribute('title', expect.stringContaining('Off: closed to them'))
-  expect(screen.getByRole('switch', { name: 'Hunters OK' })).toBeChecked()
+  expect(
+    screen.getByRole('switch', { name: 'Allow assigned hunters' }),
+  ).toBeChecked()
   expect(
     fetcher.mock.calls.find(([path]) => path.endsWith('/hunters-ok'))?.[0],
   ).toBe('/api/logins/_lab_focus-pcsb--default/hunters-ok')
   // A login that is not an account takes no mark.
   fireEvent.click(screen.getByRole('button', { name: /scratch/ }))
-  expect(screen.getAllByRole('switch', { name: 'Hunters OK' })).toHaveLength(1)
+  expect(
+    screen.getAllByRole('switch', { name: 'Allow assigned hunters' }),
+  ).toHaveLength(1)
 })

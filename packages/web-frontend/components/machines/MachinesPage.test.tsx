@@ -428,7 +428,7 @@ describe('MachinesPage', () => {
       renderPage()
       const toggle = within(
         screen.getByTestId('machine-ominull-hub'),
-      ).getByRole('switch', { name: 'Autostart' })
+      ).getByRole('switch', { name: 'Start when Proxmox starts' })
       expect(toggle).not.toBeChecked()
       fireEvent.click(toggle)
       await vi.waitFor(() =>
@@ -440,7 +440,7 @@ describe('MachinesPage', () => {
       withGuests(guest({ autostart: null }))
       renderPage()
       expect(
-        screen.getByText(/Autostart: Proxmox didn’t say/),
+        screen.getByText(/Start when Proxmox starts · Unknown/),
       ).toBeInTheDocument()
       expect(screen.queryByRole('switch')).toBeNull()
     })

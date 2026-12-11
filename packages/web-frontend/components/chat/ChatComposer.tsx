@@ -2,9 +2,9 @@
 import { Plus, Send, Square } from 'lucide-react'
 import type { RefObject } from 'react'
 import type { ChatView } from '@/lib/chat'
+import { EFFORTS, effortLabel } from '@/lib/chat'
+import { HelpTip } from '../ui/HelpTip'
 import { ChatAttachmentRows, type useChatAttachments } from './ChatAttachments'
-
-const EFFORTS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /** The message box with Send (Queue message while the chat is writing), Stop, the model and the effort. */
 export function ChatComposer({
@@ -126,19 +126,25 @@ export function ChatComposer({
             </select>
           </label>
           <label>
-            Effort{' '}
+            Reasoning effort{' '}
             <select
-              aria-label="Effort"
+              aria-label="Reasoning effort"
               value={effort ?? chat.effort ?? ''}
               disabled={working}
               onChange={(e) => onEffort(e.target.value)}
             >
-              <option value="">From routing</option>
+              <option value="">Role default</option>
               {EFFORTS.map((value) => (
-                <option key={value}>{value}</option>
+                <option key={value} value={value}>
+                  {effortLabel(value)}
+                </option>
               ))}
             </select>
           </label>
+          <HelpTip label="About reasoning effort">
+            How much thinking to request from the model. Extra high uses{' '}
+            <code>xhigh</code>.
+          </HelpTip>
           <span>
             {files.blocked ? (
               files.uploading ? (

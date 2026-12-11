@@ -37,7 +37,8 @@ const SPLIT_LABEL = 'Open in new window'
 function Workbench() {
   const router = useRouter()
   const params = useSearchParams()
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions } = useAuthSession()
+  const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const solo = useSoloTab()
   const split = useSplitTabs()
   const desktop = useMediaQuery('(pointer: fine)')
@@ -48,7 +49,7 @@ function Workbench() {
   // In a window of the Workbench's own there is no session to go back to, and it is desktop even when narrow.
   const own = inWorkbenchWindow()
   const isPhone = !own && (!desktop || narrowPhone)
-  const filter = { isCollaborator, isPhone }
+  const filter = { isCollaborator, viewChanges, isPhone }
 
   const visible = visibleWorkbenchTabs(filter)
   const grouped = groupedWorkbenchTabs(filter)

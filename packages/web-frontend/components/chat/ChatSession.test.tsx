@@ -273,10 +273,15 @@ describe('desktop chat', () => {
   })
   it('shows the saved effort and can explicitly return to routing', async () => {
     const { fetcher } = show(view({ effort: 'off' }))
-    expect(screen.getByRole('combobox', { name: 'Effort' })).toHaveValue('off')
-    fireEvent.change(screen.getByRole('combobox', { name: 'Effort' }), {
-      target: { value: '' },
-    })
+    expect(
+      screen.getByRole('combobox', { name: 'Reasoning effort' }),
+    ).toHaveValue('off')
+    fireEvent.change(
+      screen.getByRole('combobox', { name: 'Reasoning effort' }),
+      {
+        target: { value: '' },
+      },
+    )
     fireEvent.change(screen.getByRole('textbox', { name: 'Message' }), {
       target: { value: 'Use routing' },
     })
@@ -335,9 +340,12 @@ describe('desktop chat', () => {
   })
   it('queues a message without disabled model/effort preferences after an effort choice', async () => {
     const { client, fetcher } = show(view())
-    fireEvent.change(screen.getByRole('combobox', { name: 'Effort' }), {
-      target: { value: 'high' },
-    })
+    fireEvent.change(
+      screen.getByRole('combobox', { name: 'Reasoning effort' }),
+      {
+        target: { value: 'high' },
+      },
+    )
     act(() =>
       client.setQueryData(
         ['aico-chat', '0123abcd'],

@@ -75,7 +75,7 @@ function UsageFooterButton({ rail }: { rail: boolean }) {
   return (
     <RailPopover
       label={meter.label}
-      panelLabel="Usage"
+      panelLabel="Usage & limits"
       placement={rail ? 'beside' : 'above'}
       className={styles.iconBtn}
       extra={{ 'data-testid': rail ? 'rail-usage' : 'footer-usage' }}
@@ -97,7 +97,7 @@ function UsageFooterButton({ rail }: { rail: boolean }) {
         </>
       }
     >
-      <GlancePopover title="Usage" head={meter.head} href="/quota">
+      <GlancePopover title="Usage & limits" head={meter.head} href="/quota">
         <GlanceQuota />
       </GlancePopover>
     </RailPopover>
@@ -138,21 +138,23 @@ export function SidebarFooter({
         className={rail ? styles.railFooter : styles.footer}
         data-testid={rail ? 'rail-footer' : 'sidebar-footer'}
       >
-        <Link
-          href="/changes"
-          className={styles.iconBtn}
-          aria-label="Changes"
-          title="Changes"
-          aria-current={changesCurrent ? 'page' : undefined}
-          data-testid={rail ? 'rail-changes' : 'footer-changes'}
-          onClick={(event) => openHref(event, '/changes')}
-        >
-          <GitCompare
-            className="h-[18px] w-[18px]"
-            strokeWidth={1.7}
-            aria-hidden="true"
-          />
-        </Link>
+        {auth.permissions?.viewChanges && (
+          <Link
+            href="/changes"
+            className={styles.iconBtn}
+            aria-label="Changes"
+            title="Changes"
+            aria-current={changesCurrent ? 'page' : undefined}
+            data-testid={rail ? 'rail-changes' : 'footer-changes'}
+            onClick={(event) => openHref(event, '/changes')}
+          >
+            <GitCompare
+              className="h-[18px] w-[18px]"
+              strokeWidth={1.7}
+              aria-hidden="true"
+            />
+          </Link>
+        )}
         <Link
           href="/history"
           className={styles.iconBtn}

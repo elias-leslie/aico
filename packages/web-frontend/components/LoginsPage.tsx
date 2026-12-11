@@ -145,10 +145,7 @@ export function LoginsPage() {
       onPointerDownCapture={() => message && setMessage('')}
       onKeyDownCapture={() => message && setMessage('')}
     >
-      <SectionHead
-        title="Logins"
-        sub="Saved logins for you and your agents. Choose which machines, roles and lab targets may use them."
-      >
+      <SectionHead title="Logins" sub="Saved accounts and who can use them.">
         <button
           type="button"
           className="lantern-btn small"
@@ -199,9 +196,9 @@ export function LoginsPage() {
       )}
       <Block title="Coding agents">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <Quiet>Coding-agent sign-ins live in Settings → Providers.</Quiet>
+          <Quiet>Coding-agent sign-ins live in Settings → AI providers.</Quiet>
           <Link href="/ai-providers" className="lantern-btn small">
-            Open Providers
+            Open AI providers
           </Link>
         </div>
       </Block>

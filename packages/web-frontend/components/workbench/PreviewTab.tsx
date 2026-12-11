@@ -24,6 +24,7 @@ import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { usePreviews } from '@/lib/hooks/use-previews'
 import { inWorkbenchWindow } from '@/lib/workbench'
+import { HelpTip } from '../ui/HelpTip'
 import styles from './PreviewTab.module.css'
 
 const PREVIEW_SANDBOX =
@@ -49,7 +50,7 @@ export interface PreviewTabProps {
  *   URL display, Open in new tab, and desktop Viewport Presets (`Phone 390`,
  *   `Tablet 820`, `Desktop fill`, `Rotate` — hidden on phone).
  * - On owner (non-collaborator) hubs only, surfaces a subtle new-tab
- *   "Open agent browser" link when a personal agent browser URL is configured
+ *   "Watch agent browser" link when a personal agent browser URL is configured
  *   (never embedded in an iframe, never shown to collaborators).
  */
 export function PreviewTab({
@@ -151,7 +152,7 @@ export function PreviewTab({
         strokeWidth={1.7}
         aria-hidden="true"
       />
-      Open agent browser
+      Watch agent browser
     </a>
   ) : null
 
@@ -201,7 +202,7 @@ export function PreviewTab({
           <Globe className="h-5 w-5" strokeWidth={1.6} aria-hidden="true" />
           <p className="m-0">
             {scopeProject
-              ? `No live previews for ${scopeProject} yet.`
+              ? `No live preview for ${scopeProject}. Ask the agent to start and register one, then refresh.`
               : 'No live previews right now.'}
           </p>
           <div className={styles.stateActions}>
@@ -310,7 +311,7 @@ export function PreviewTab({
               >
                 <div
                   role="group"
-                  aria-label="Viewport size"
+                  aria-label="Preview size"
                   className={styles.segment}
                 >
                   {PREVIEW_VIEWPORT_PRESETS.map((entry) => {
@@ -337,13 +338,13 @@ export function PreviewTab({
                 <button
                   type="button"
                   className={styles.iconBtn}
-                  aria-label="Rotate viewport"
+                  aria-label="Rotate preview"
                   aria-pressed={dims.rotatable && rotated}
                   disabled={!dims.rotatable}
                   data-testid="preview-rotate"
                   title={
                     dims.rotatable
-                      ? `Rotate viewport (${dims.width} × ${dims.height})`
+                      ? `Rotate preview (${dims.width} × ${dims.height})`
                       : 'Choose Phone 390 or Tablet 820 to rotate'
                   }
                   onClick={() => setRotated((value) => !value)}
@@ -353,6 +354,12 @@ export function PreviewTab({
               </div>
             )}
 
+            {!isPhone && (
+              <HelpTip label="About preview size">
+                Phone and Tablet change the frame size. They don’t test a real
+                device.
+              </HelpTip>
+            )}
             <a
               href={selected.url}
               target="_blank"

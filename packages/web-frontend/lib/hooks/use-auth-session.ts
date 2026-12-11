@@ -4,6 +4,7 @@ import { useEffect, useSyncExternalStore } from 'react'
 import type { UserPermissions, UserRole } from '@/lib/api/collab'
 
 export interface AuthSession {
+  status: 'checking' | 'ready' | 'failed'
   role: UserRole
   isCollaborator: boolean
   multiUser: boolean
@@ -22,6 +23,7 @@ interface AuthSessionResponse {
 }
 
 const DEFAULT_SESSION: AuthSession = Object.freeze({
+  status: 'checking',
   role: 'owner',
   isCollaborator: false,
   multiUser: false,
@@ -70,6 +72,7 @@ function samePermissions(
 
 function sameSession(a: AuthSession, b: AuthSession): boolean {
   return (
+    a.status === b.status &&
     a.role === b.role &&
     a.isCollaborator === b.isCollaborator &&
     a.multiUser === b.multiUser &&
@@ -80,7 +83,8 @@ function sameSession(a: AuthSession, b: AuthSession): boolean {
 }
 
 function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
-  if (!raw || typeof raw !== 'object') return DEFAULT_SESSION
+  if (!raw || typeof raw !== 'object' || (raw.enabled && !raw.role))
+    throw new Error('Missing session identity')
   const role: UserRole = raw.role === 'collaborator' ? 'collaborator' : 'owner'
   const multiUser = Boolean(
     raw.enabled ?? raw.multiUser ?? role === 'collaborator',
@@ -91,6 +95,7 @@ function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
     typeof raw.email === 'string' && raw.email.trim() ? raw.email.trim() : null
   const permissions = raw.permissions ?? null
   return {
+    status: 'ready',
     role,
     isCollaborator: role === 'collaborator',
     multiUser,
@@ -115,11 +120,7 @@ function loadAuthSession(): void {
       const res = await fetchFn('/api/auth/session', {
         credentials: 'include',
       })
-      if (!res?.ok) {
-        failedFetch = fetchFn
-        failedAt = Date.now()
-        return
-      }
+      if (!res?.ok) throw new Error('Session unavailable')
       const data = (await res.json()) as AuthSessionResponse
       const next = parseAuthSession(data)
       loadedFetch = fetchFn
@@ -131,6 +132,8 @@ function loadAuthSession(): void {
     } catch {
       failedFetch = fetchFn
       failedAt = Date.now()
+      currentSession = { ...currentSession, status: 'failed' }
+      emit()
     } finally {
       if (inFlightFetch === fetchFn) {
         inFlight = null
@@ -166,4 +169,11 @@ export function useAuthSession(): AuthSession {
     loadAuthSession()
   }, [])
   return session
+}
+
+export function retryAuthSession() {
+  failedFetch = null
+  currentSession = { ...currentSession, status: 'checking' }
+  emit()
+  loadAuthSession()
 }

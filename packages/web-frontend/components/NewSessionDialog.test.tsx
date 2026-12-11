@@ -50,6 +50,7 @@ const hostState = vi.hoisted(() => ({
     hostname?: string
     state: string
     wake?: unknown
+    canWake?: boolean
   }>,
   isLoading: false,
   isError: false,
@@ -454,14 +455,25 @@ describe('NewSessionDialog', () => {
     expect(screen.getByRole('button', { name: /^Start/ })).toBeDisabled()
   })
 
+  it('does not promise to wake an unreachable host without a wake command', () => {
+    hostState.hosts = [{ name: 'agent-work', state: 'offline', canWake: false }]
+    renderDialog('neri')
+    fireEvent.click(screen.getByRole('button', { name: /^agent-work/ }))
+    expect(screen.getByText(/agent-work is unreachable/)).toBeVisible()
+    expect(screen.queryByText(/Will try to start/)).toBeNull()
+  })
+
   it("starts on a host that is off in this computer's projects, which turns it on", () => {
-    hostState.hosts = [{ name: 'agent-work', state: 'powered_off' }]
+    hostState.hosts = [
+      { name: 'agent-work', state: 'powered_off', canWake: true },
+    ]
     delete hostProjects.lists['agent-work']
     hostProjects.failures['agent-work'] =
       'agent-work is offline (not reachable)'
     const { onStart } = renderDialog('neri')
     fireEvent.click(screen.getByRole('button', { name: /^agent-work/ }))
-    expect(screen.getByText(/agent-work is off or out of reach/)).toBeTruthy()
+    expect(screen.getByText(/Will try to start agent-work/)).toBeVisible()
+    expect(screen.getByText(/agent-work is off/)).toBeTruthy()
     expect(
       screen.getByText('Agents will be checked when this host connects.'),
     ).toBeVisible()
@@ -746,6 +758,14 @@ describe('NewSessionDialog', () => {
           return Response.json({
             updatedAt: '2026-12-11T00:00:00.000Z',
             models: [
+              ...Array.from({ length: 7 }, (_, i) => ({
+                id: `claude-alt-${i}`,
+                name: `Alternative ${i}`,
+                provider: 'claude',
+                family: 'claude',
+                aliases: [],
+                isNew: false,
+              })),
               {
                 id: 'claude-sonnet-5-5',
                 name: 'Claude Sonnet 5.5',
@@ -775,6 +795,9 @@ describe('NewSessionDialog', () => {
     const onStart = vi.fn()
     renderDialog('aico', onStart)
 
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'All models (9)' }),
+    )
     const modelBtn = await screen.findByTestId(
       'new-session-model-claude-discovered-6',
     )

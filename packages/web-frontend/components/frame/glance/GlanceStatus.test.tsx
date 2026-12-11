@@ -156,7 +156,7 @@ describe('GlanceStatus', () => {
     expect(screen.queryByText('Fine job')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /1 healthy/ }))
     expect(screen.getByText('Fine job')).toBeVisible()
-    fireEvent.change(screen.getByRole('searchbox', { name: 'Search rows' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search status' }), {
       target: { value: 'nothing like it' },
     })
     expect(screen.getByText('Nothing matches.')).toBeVisible()

@@ -250,7 +250,7 @@ describe('Routines', () => {
     // A failed row opens by itself and wears the failed chip, like any routine.
     expect(timer.textContent).toContain('Failed')
     expect(timer.textContent).toContain(
-      'Systemd timer, read only · runs on Standby',
+      'System schedule · read only (systemd) · runs on Standby',
     )
     expect(timer.textContent).toContain('host-steward-heartbeat.timer')
     const names = Array.from(timer.querySelectorAll('button')).map(

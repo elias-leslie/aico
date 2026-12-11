@@ -53,7 +53,10 @@ export function useSystemState(): SystemState {
     if (status.problems === null)
       chips.push({ text: 'Status unreadable', tone: 'failed' })
     else if (status.problems > 0)
-      chips.push({ text: status.value ?? '', tone: status.tone ?? 'warn' })
+      chips.push({
+        text: `Status ${status.value ?? status.problems}`,
+        tone: status.tone ?? 'warn',
+      })
   }
   if (backups.value !== PENDING && backups.tone && backups.tone !== 'ok')
     chips.push({

@@ -94,6 +94,7 @@ export function registerHostRoutes(
         sessions: host.sessions ?? 0,
         error: host.error ?? null,
         wake: host.wake ?? null,
+        ...(host.canWake === undefined ? {} : { canWake: host.canWake }),
         ...(host.canSleep === undefined ? {} : { canSleep: host.canSleep }),
       })),
     }

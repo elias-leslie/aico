@@ -85,6 +85,7 @@ export interface LoginCaller {
   userEmail?: string
   /** True when the caller is a collaborator (fail-closed on unscoped personal logins). */
   collaborator?: boolean
+  personalOwnerAgent?: boolean
   owner?: boolean
   /** Tether lists this session as a coordinator, whatever work role it was started with. */
   coordinator?: boolean

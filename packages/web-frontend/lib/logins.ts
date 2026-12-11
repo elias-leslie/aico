@@ -28,6 +28,9 @@ export interface Entry {
   kind: Kind
   notes: string
   state: string
+  ownerEmail?: string
+  projects?: string[]
+  localOnly?: boolean
   machines: string[]
   roles: string[]
   deniedRoles?: string[]

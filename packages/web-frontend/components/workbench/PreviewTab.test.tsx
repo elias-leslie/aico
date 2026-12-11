@@ -221,7 +221,7 @@ describe('PreviewTab', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }))
     expect(await screen.findByTestId('preview-empty')).toHaveTextContent(
-      'No live previews for aico yet.',
+      'No live preview for aico. Ask the agent to start and register one, then refresh.',
     )
     // Agent browser link remains reachable for owners even with zero live previews.
     expect(screen.getByTestId('preview-agent-browser-link')).toHaveAttribute(

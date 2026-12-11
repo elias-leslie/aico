@@ -25,7 +25,7 @@ function PopOut() {
           className="text-[12px]"
           style={{ color: 'var(--beacon)' }}
         >
-          Pop-up blocked
+          Allow pop-ups for Aico, then try opening Notes again.
         </span>
       )}
       <button

@@ -125,12 +125,12 @@ export function HostsSheet({
           style={{ color: 'var(--bone)' }}
         >
           {isMobile && <SheetHandle />}
-          <SheetTitleBar title="Hosts" />
+          <SheetTitleBar title="Session hosts" />
           <p
             className="px-[18px] pb-2 text-[12.5px]"
             style={{ color: 'var(--mist)' }}
           >
-            Where sessions can run. Every machine is on{' '}
+            Machines where sessions can run. Every machine is on{' '}
             <Link
               href="/machines"
               onClick={() => onOpenChange(false)}
@@ -354,7 +354,7 @@ function HostCard({
           onClick={onNavigate}
           className="lantern-btn ghost small"
         >
-          Providers
+          AI providers
         </Link>
         <Link
           href="/logins"

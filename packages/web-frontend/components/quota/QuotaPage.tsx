@@ -36,9 +36,9 @@ export function QuotaPage() {
   const old = collectedMs !== null && now - collectedMs > COLLECTION_OLD_MS
 
   return (
-    <main className={styles.page} aria-label="Quota">
+    <main className={styles.page} aria-label="Usage & limits">
       <header className={styles.head}>
-        <h1>Quota</h1>
+        <h1>Usage &amp; limits</h1>
         {collectedMs !== null && (
           <span className={styles.muted}>Read {ago(collectedMs, now)}</span>
         )}
@@ -82,11 +82,11 @@ export function QuotaPage() {
         <p className={styles.legend}>
           <span>
             <i />
-            left
+            The bar shows how much you have left.
           </span>
           <span>
             <i className={styles.legendTick} />
-            how far into the window
+            The mark shows how much of this period has passed.
           </span>
         </p>
       )}
@@ -155,7 +155,7 @@ function ProviderCard({
       : provider.status === 'no_plan'
         ? { tone: 'unknown', label: 'No plan' }
         : provider.status === 'unknown'
-          ? { tone: 'unknown', label: 'Unknown' }
+          ? { tone: 'unknown', label: 'Limit unknown' }
           : provider.allowance
             ? provider.allowance.active
               ? { tone: 'ok', label: 'Bonus pool' }
@@ -235,7 +235,7 @@ function PoolSection({ pool }: { pool: UsagePool }) {
     pool.status === 'used_up'
       ? { tone: 'warn', label: 'Used up' }
       : pool.status === 'unknown'
-        ? { tone: 'unknown', label: 'Unknown' }
+        ? { tone: 'unknown', label: 'Limit unknown' }
         : null
   return (
     <div className={styles.pool}>
@@ -319,19 +319,20 @@ function ActivitySummary({ activity }: { activity: UsageActivity }) {
 }
 
 function WindowRow({ window }: { window: UsageWindow }) {
-  const unknown = window.state === 'unknown'
-  const used = window.state === 'used_up'
-  const left = used ? 0 : (window.left_percent ?? 0)
+  const left = window.state === 'used_up' ? 0 : window.left_percent
+  const unknown = window.state === 'unknown' || left == null
   const gone = windowGone(window)
   return (
     <li>
-      <span className={styles.windowText}>{sentence(window.text)}</span>
+      <span className={styles.windowText}>
+        {unknown ? `${window.label} · Limit unknown` : sentence(window.text)}
+      </span>
       <div
         className={`${styles.bar}${unknown ? ` ${styles.unknown}` : ''}`}
         role="img"
         aria-label={
           unknown
-            ? `${window.label}: unknown`
+            ? `${window.label} · Limit unknown`
             : `${window.label}: ${left}% left${gone === null ? '' : `, ${Math.round(gone * 100)}% of the way through the window`}`
         }
       >

@@ -30,6 +30,8 @@ export interface WorkbenchDockState {
 }
 
 export interface WorkbenchChangesScope {
+  workingDir?: string | null
+  sessionHost?: string | null
   project?: string | null
   host?: string | null
   branch?: string | null
@@ -327,7 +329,7 @@ function snapshotKey(
   sessionKey: string,
   options?: WorkbenchTabFilterOptions,
 ): string {
-  return `${sessionKey || DEFAULT_SESSION_KEY}|${options?.isCollaborator ? 'c' : 'o'}|${options?.isPhone ? 'p' : 'd'}`
+  return `${sessionKey || DEFAULT_SESSION_KEY}|${options?.isCollaborator ? 'c' : 'o'}|${options?.viewChanges ? 'v' : '-'}|${options?.isPhone ? 'p' : 'd'}`
 }
 
 export function getWorkbenchDockState(
@@ -446,11 +448,9 @@ export function useWorkbenchDock(
   sessionKey: string,
   options: WorkbenchTabFilterOptions = {},
 ): WorkbenchDockSnapshot {
-  const isCollaborator = Boolean(options.isCollaborator)
-  const isPhone = Boolean(options.isPhone)
   return useSyncExternalStore(
     subscribe,
-    () => getWorkbenchDockState(sessionKey, { isCollaborator, isPhone }),
+    () => getWorkbenchDockState(sessionKey, options),
     () => SERVER_SNAPSHOT,
   )
 }

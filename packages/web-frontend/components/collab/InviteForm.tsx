@@ -1,7 +1,7 @@
 'use client'
 
 import { Lock } from 'lucide-react'
-import { type FormEvent, useEffect, useRef, useState } from 'react'
+import { type FormEvent, useState } from 'react'
 import {
   type CollabOverview,
   type CreateInviteResult,
@@ -37,7 +37,7 @@ function defaultCollabHosts(availableHosts?: string[]): string[] {
 }
 
 export interface InviteFormProps {
-  data: CollabOverview | null
+  data: CollabOverview
   personalHost: boolean
   busy: boolean
   onBusyChange: (busy: boolean) => void
@@ -64,9 +64,10 @@ export function InviteForm({
     'selected',
   )
   const [selectedProjects, setSelectedProjects] = useState<string[]>([])
-  const [selectedHosts, setSelectedHosts] = useState<string[]>([])
+  const [selectedHosts, setSelectedHosts] = useState(() =>
+    defaultCollabHosts(data.availableHosts),
+  )
   const [includeCustomSlugHost, setIncludeCustomSlugHost] = useState(true)
-  const hostsTouchedRef = useRef(false)
 
   // Fail-closed defaults matching P5a: yourSessions defaults to 'hidden'.
   const [yourSessions, setYourSessions] = useState<SessionVisibility>('hidden')
@@ -74,26 +75,21 @@ export function InviteForm({
   const [reviewChanges, setReviewChanges] = useState(true)
   const [managePreviews, setManagePreviews] = useState(false)
   const [interactiveTerminals, setInteractiveTerminals] = useState(false)
-  const [linkPeerHub, setLinkPeerHub] = useState(true)
+  const [linkPeerHub, setLinkPeerHub] = useState(false)
+  const existing = data.users.find(
+    (u) => u.email.toLowerCase() === email.trim().toLowerCase(),
+  )
 
-  useEffect(() => {
-    if (!data) return
-    setSelectedProjects((prev) =>
-      prev.length > 0 ? prev : data.projects.map((p) => p.id),
-    )
-    setSelectedHosts((prev) =>
-      hostsTouchedRef.current || prev.length > 0
-        ? prev
-        : defaultCollabHosts(data.availableHosts),
-    )
-  }, [data])
-
-  const availableHosts = data?.availableHosts ?? []
+  const replacingLastOwner =
+    existing?.role === 'owner' &&
+    role !== 'owner' &&
+    data.users.filter((user) => user.role === 'owner').length === 1
+  const availableHosts = data.availableHosts ?? []
   const customSlugHost =
     role === 'collaborator' && linkPeerHub ? peerHostFromSlug(deviceSlug) : null
   const showCustomSlugHost =
     customSlugHost !== null && !availableHosts.includes(customSlugHost)
-  const hubName = data?.hub.name ?? 'this hub'
+  const hubName = data.hub.name
 
   const toggleProject = (id: string) => {
     setSelectedProjects((prev) =>
@@ -102,7 +98,6 @@ export function InviteForm({
   }
 
   const toggleHost = (host: string) => {
-    hostsTouchedRef.current = true
     setSelectedHosts((prev) =>
       prev.includes(host) ? prev.filter((h) => h !== host) : [...prev, host],
     )
@@ -110,6 +105,7 @@ export function InviteForm({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
+    if (replacingLastOwner || busy) return
     onBusyChange(true)
     onError('')
     try {
@@ -138,7 +134,7 @@ export function InviteForm({
             }
           : {
               projects: projectScope === 'all' ? 'all' : selectedProjects,
-              hosts: allowedHosts,
+              hosts: linkPeerHub ? allowedHosts : [],
               interactiveTerminals: personalHost ? false : interactiveTerminals,
               managePreviews,
               linkPeerHub,
@@ -159,12 +155,6 @@ export function InviteForm({
           role === 'collaborator' && linkPeerHub ? domainMode : 'host',
         permissions,
       })
-      setName('')
-      setEmail('')
-      setDeviceSlug('')
-      hostsTouchedRef.current = false
-      setIncludeCustomSlugHost(true)
-      setSelectedHosts(defaultCollabHosts(data?.availableHosts))
       await onCreated(res)
     } catch (err) {
       onError((err as Error).message || 'Could not create invite')
@@ -223,19 +213,25 @@ export function InviteForm({
               </select>
             </label>
 
+            <Switch
+              label="Connect their own computer"
+              showLabel
+              checked={linkPeerHub}
+              onChange={setLinkPeerHub}
+            />
             {linkPeerHub && (
               <>
                 <label>
-                  <span>Device slug (optional)</span>
+                  <span>Computer name</span>
                   <input
                     type="text"
                     value={deviceSlug}
-                    placeholder="nate-mbp"
+                    placeholder="Short name, for example nate-mbp"
                     onChange={(e) => setDeviceSlug(e.target.value)}
                   />
                 </label>
                 <label>
-                  <span>Peer hub domain</span>
+                  <span>Address for their Aico</span>
                   <select
                     value={domainMode}
                     onChange={(e) =>
@@ -243,7 +239,7 @@ export function InviteForm({
                     }
                   >
                     <option value="host">
-                      Use {data?.hub.domain ?? 'summitflow.dev'} (zero setup)
+                      Use {data.hub.domain} (zero setup)
                     </option>
                     <option value="custom">
                       Collaborator brings own domain / tunnel
@@ -255,12 +251,23 @@ export function InviteForm({
 
             {projectScope === 'selected' && (
               <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
-                <Quiet>Choose which projects they can see and work on:</Quiet>
+                <Quiet>
+                  Choose which projects they can see and work on.{' '}
+                  <button
+                    type="button"
+                    className="lantern-btn small"
+                    onClick={() =>
+                      setSelectedProjects(data.projects.map((p) => p.id) ?? [])
+                    }
+                  >
+                    Select all current
+                  </button>
+                </Quiet>
                 <div className={styles.pillRow}>
-                  {(data?.projects ?? []).length === 0 ? (
+                  {data.projects.length === 0 ? (
                     <Quiet>No projects registered yet.</Quiet>
                   ) : (
-                    (data?.projects ?? []).map((project) => (
+                    data.projects.map((project) => (
                       <label key={project.id} className={styles.checkPill}>
                         <input
                           type="checkbox"
@@ -275,48 +282,58 @@ export function InviteForm({
               </div>
             )}
 
-            <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
-              <div className={styles.blockLabel}>Allowed execution hosts</div>
-              <p className={styles.blockHint}>
-                Collaborators can only run sessions on selected collab VMs —
-                never on your personal workstation.
-              </p>
-              <div className={styles.pillRow}>
-                {availableHosts.length === 0 && !showCustomSlugHost ? (
-                  <Quiet>
-                    No collab VMs registered yet. Enter a device slug above to
-                    include their paired VM.
-                  </Quiet>
-                ) : (
-                  <>
-                    {availableHosts.map((host) => (
-                      <label key={host} className={styles.checkPill}>
-                        <input
-                          type="checkbox"
-                          checked={selectedHosts.includes(host)}
-                          onChange={() => toggleHost(host)}
-                        />
-                        <span>{host}</span>
-                      </label>
-                    ))}
-                    {showCustomSlugHost && customSlugHost && (
-                      <label key={customSlugHost} className={styles.checkPill}>
-                        <input
-                          type="checkbox"
-                          checked={includeCustomSlugHost}
-                          onChange={() => setIncludeCustomSlugHost((v) => !v)}
-                        />
-                        <span>{customSlugHost}</span>
-                      </label>
-                    )}
-                  </>
-                )}
+            {linkPeerHub && (
+              <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
+                <div className={styles.blockLabel}>
+                  Machines where {name.trim() || 'they'} can run sessions
+                </div>
+                <p className={styles.blockHint}>
+                  Collaborators can only run sessions on selected collab VMs —
+                  never on your personal workstation.
+                </p>
+                <div className={styles.pillRow}>
+                  {availableHosts.length === 0 && !showCustomSlugHost ? (
+                    <Quiet>
+                      No collab VMs registered yet. Enter a computer name above
+                      to include their paired VM.
+                    </Quiet>
+                  ) : (
+                    <>
+                      {availableHosts.map((host) => (
+                        <label key={host} className={styles.checkPill}>
+                          <input
+                            type="checkbox"
+                            checked={selectedHosts.includes(host)}
+                            onChange={() => toggleHost(host)}
+                          />
+                          <span>{host}</span>
+                        </label>
+                      ))}
+                      {showCustomSlugHost && customSlugHost && (
+                        <label
+                          key={customSlugHost}
+                          className={styles.checkPill}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={includeCustomSlugHost}
+                            onChange={() => setIncludeCustomSlugHost((v) => !v)}
+                          />
+                          <span>{customSlugHost}</span>
+                        </label>
+                      )}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
+            )}
 
             <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
               <div className={styles.blockLabel}>
-                <span>Your sessions on {hubName}</span>
+                <span>
+                  {name.trim() || 'This person'}’s access to other people’s
+                  sessions on this hub
+                </span>
                 {personalHost && (
                   <span
                     className={styles.lockBadge}
@@ -327,6 +344,13 @@ export function InviteForm({
                   </span>
                 )}
               </div>
+              <Quiet>
+                Hidden · Can’t see them. Watch · Can read along. Join · Can type
+                when input is allowed.
+              </Quiet>
+              {yourSessions === 'join' && !interactiveTerminals && (
+                <Quiet>Watching only. Input is off on this hub.</Quiet>
+              )}
               <div
                 className={styles.seg}
                 role="radiogroup"
@@ -378,7 +402,7 @@ export function InviteForm({
                 onChange={setManagePreviews}
               />
               <Switch
-                label="Interactive sessions on this hub"
+                label="Allow session input"
                 title={
                   personalHost
                     ? `Disabled on personal workstation ${hubName} (OS boundary)`
@@ -389,24 +413,39 @@ export function InviteForm({
                 disabled={personalHost}
                 onChange={setInteractiveTerminals}
               />
-              <Switch
-                label="Connect their own peer hub"
-                showLabel
-                checked={linkPeerHub}
-                onChange={setLinkPeerHub}
-              />
             </div>
           </>
         )}
 
         <div className={styles.fullSpan}>
+          {role === 'owner' && <strong>Full hub administration</strong>}
+          {role === 'collaborator' && !viewChanges && reviewChanges && (
+            <Quiet>Review changes needs View changes.</Quiet>
+          )}
+          {replacingLastOwner && (
+            <p role="alert">Keep the last owner as Owner.</p>
+          )}
+          {existing && (
+            <p role="alert">
+              This replaces all existing permissions for {existing.name} (
+              {existing.role}), including project exceptions.
+            </p>
+          )}
+          <p>
+            This grants access on this hub now. Share the link to help them get
+            started.
+          </p>
           <Actions>
             <button
               type="submit"
               className="lantern-btn primary small"
-              disabled={busy}
+              disabled={busy || replacingLastOwner}
             >
-              {busy ? 'Creating invite…' : 'Create invite link'}
+              {busy
+                ? 'Creating invite…'
+                : existing
+                  ? 'Update access & create link'
+                  : 'Grant access & create link'}
             </button>
             <button
               type="button"

@@ -242,7 +242,11 @@ export function ProjectDetail({
 
   const project: Detail | undefined = query.data
   const billingOn = project ? isBillingEnabled(project) : false
-  const activeTab: ProjectTab = resolveProjectTab(requestedTab, billingOn)
+  const viewChanges = isOwner || auth.permissions?.viewChanges === true
+  const activeTab: ProjectTab = resolveProjectTab(
+    !viewChanges && requestedTab === 'changes' ? null : requestedTab,
+    billingOn,
+  )
   const canStartSession =
     Boolean(project) &&
     !project?.archived &&
@@ -412,17 +416,19 @@ export function ProjectDetail({
             >
               Roadmap
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === 'changes'}
-              className={
-                activeTab === 'changes' ? styles.subtabActive : undefined
-              }
-              onClick={() => setRequestedTab('changes')}
-            >
-              Changes
-            </button>
+            {viewChanges && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'changes'}
+                className={
+                  activeTab === 'changes' ? styles.subtabActive : undefined
+                }
+                onClick={() => setRequestedTab('changes')}
+              >
+                Changes
+              </button>
+            )}
             {billingOn && (
               <button
                 type="button"
@@ -455,7 +461,7 @@ export function ProjectDetail({
                   className="lantern-btn ghost small"
                 >
                   <ExternalLink size={12} aria-hidden="true" />
-                  All changes
+                  All changes for {project.name}
                 </Link>
               </div>
             </div>

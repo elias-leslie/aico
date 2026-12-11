@@ -161,6 +161,20 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
   }
 
   const { invite, hub, projects } = detail
+  const grants = invite.permissions
+  const hasHost = grants.hosts === 'all' || Boolean(grants.hosts?.length)
+  const sharing = projects.map(
+    (p) =>
+      grants.yourSessionsByProject?.[p.id.toLowerCase()] ??
+      grants.yourSessions ??
+      'hidden',
+  )
+  const access =
+    !hasHost || !sharing.some((v) => v !== 'hidden')
+      ? 'No sessions shared with you yet.'
+      : grants.interactiveTerminals && sharing.includes('join')
+        ? 'You can type in sessions shared for input'
+        : 'You can watch shared sessions'
 
   return (
     <div className={kit.page}>
@@ -168,16 +182,18 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
         title={`Welcome, ${invite.name}`}
         sub={
           invite.status === 'revoked'
-            ? `Invite revoked on ${hub.name} (${invite.email})`
-            : `${hub.url} is your single workspace for sessions, projects, and changes (${invite.email})`
+            ? `Setup link canceled on ${hub.name} (${invite.email})`
+            : `${hub.url} is your shared workspace (${invite.email})`
         }
       >
         {invite.status !== 'revoked' && (
           <>
-            <a href="/changes" className="lantern-btn primary small">
-              <ExternalLink size={14} aria-hidden="true" />
-              Open Changes
-            </a>
+            {grants.viewChanges && (
+              <a href="/changes" className="lantern-btn primary small">
+                <ExternalLink size={14} aria-hidden="true" />
+                Open Changes
+              </a>
+            )}
             <a href="/workbench" className="lantern-btn small">
               <Terminal size={14} aria-hidden="true" />
               Open Workbench
@@ -191,80 +207,68 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
 
       {invite.status === 'revoked' ? (
         <Notice failed>
-          This invite has been revoked. Contact the hub owner if you still need
-          access.
+          This setup link was canceled. Ask the owner about browser access.
         </Notice>
       ) : invite.expired ? (
         <Notice failed>
-          This invite has expired. Ask the hub owner for a fresh invite link to
-          set up a peer hub.
+          This link has expired. Ask the owner for a new link to connect a
+          computer.
         </Notice>
       ) : null}
 
       {invite.status !== 'revoked' && (
-        <Group title="Your browser access is active now">
+        <Group title="Shared projects">
           <Row
-            name="Shared hub"
-            meta={`${hub.url} — use this single workspace in any browser for projects, sessions, and changes`}
-            chip="ok"
-            chipText="active"
-          />
-          <Row
-            name="Projects"
-            meta={
-              invite.permissions.projects === 'all'
-                ? 'All current and future projects on this hub'
-                : projects.length > 0
-                  ? projects.map((p) => p.name).join(', ')
-                  : 'No projects assigned yet'
+            name={
+              projects.length
+                ? projects.map((p) => p.name).join(', ')
+                : 'Waiting for project access'
             }
-            chip="ok"
-            chipText="ready"
+            meta={
+              grants.projects === 'all'
+                ? 'All current and future projects on this hub'
+                : undefined
+            }
           />
+          <Row name="Session access" meta={access} />
           <Row
-            name="Capabilities"
+            name="Other access"
             meta={[
-              invite.permissions.interactiveTerminals
-                ? 'Interactive terminals'
-                : 'Watch-only terminals',
-              invite.permissions.managePreviews
-                ? 'Manage previews'
-                : 'View previews',
-              invite.permissions.linkPeerHub
-                ? 'Can connect peer hub'
-                : 'Browser-only',
-            ].join(' · ')}
+              grants.viewChanges &&
+                (grants.reviewChanges
+                  ? 'View and review changes'
+                  : 'View changes'),
+              grants.managePreviews ? 'Manage previews' : 'View previews',
+              grants.linkPeerHub ? 'Connect a computer' : 'Browser only',
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           />
         </Group>
       )}
 
+      {invite.status === 'paired' ? (
+        <Notice>
+          Your peer hub (<code>collab-{invite.enrolledDevice}</code>) is paired
+          with {hub.name}.
+        </Notice>
+      ) : invite.status === 'enrolled' ? (
+        <Notice>
+          Pairing key submitted (fingerprint{' '}
+          <code>{invite.enrolledCode ?? 'unavailable'}</code>). Waiting for the
+          owner to approve this computer.
+        </Notice>
+      ) : null}
+
       {invite.permissions.linkPeerHub &&
         invite.status !== 'revoked' &&
         !invite.expired && (
-          <section className={kit.group} aria-label="Connect your own machine">
-            <h3 className="lantern-sec">
-              Connect your own machine (optional — local offline capability &
-              local previews)
-            </h3>
+          <details className={kit.group}>
+            <summary>Connect my computer</summary>
             <Quiet>
-              Everything works right here at {hub.url} in one place. Connecting
-              your own machine adds local offline capability and local previews
-              alongside this hub.
+              Connecting a computer adds local offline capability and local
+              previews alongside this hub.
             </Quiet>
-
-            {invite.status === 'paired' ? (
-              <Notice>
-                Your peer hub (<code>collab-{invite.enrolledDevice}</code>) is
-                paired with {hub.name}.
-              </Notice>
-            ) : invite.status === 'enrolled' ? (
-              <Notice>
-                Pairing key submitted (fingerprint{' '}
-                <code>{invite.enrolledCode ?? 'verified'}</code>). Waiting for
-                the hub owner to click Approve & Pair.
-              </Notice>
-            ) : null}
-
             <Form onSubmit={(e) => void handleGenerate(e)}>
               <label>
                 <span>Your display name</span>
@@ -461,7 +465,7 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                 </Form>
               </div>
             )}
-          </section>
+          </details>
         )}
     </div>
   )

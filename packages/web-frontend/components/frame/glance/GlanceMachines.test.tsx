@@ -219,7 +219,7 @@ describe('GlanceMachines', () => {
     render_()
     const toggle = within(
       screen.getByTestId('glance-machine-ominull-hub'),
-    ).getByRole('switch', { name: 'Autostart' })
+    ).getByRole('switch', { name: 'Start when Proxmox starts' })
     expect(toggle).not.toBeChecked()
     fireEvent.click(toggle)
     await vi.waitFor(() =>

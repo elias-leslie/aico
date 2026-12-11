@@ -59,7 +59,9 @@ describe('Notes page', () => {
     vi.spyOn(window, 'open').mockReturnValue(null)
     render(<NotesPage />)
     fireEvent.click(screen.getByTestId('notes-pop-out'))
-    expect(screen.getByRole('alert').textContent).toBe('Pop-up blocked')
+    expect(screen.getByRole('alert').textContent).toBe(
+      'Allow pop-ups for Aico, then try opening Notes again.',
+    )
     expect(nav.push).not.toHaveBeenCalled()
   })
 })

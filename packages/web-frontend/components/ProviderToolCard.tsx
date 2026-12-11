@@ -340,10 +340,10 @@ export function ProviderToolCard({
               type="button"
               className="lantern-btn small"
               disabled={busyKey !== null}
-              aria-label={`Push saved Claude Code login to ${hostLabel}`}
+              aria-label={`Send saved Claude Code login to ${hostLabel}`}
               onClick={() => onStartSignIn('claude-code')}
             >
-              Push saved login
+              Send saved Claude Code login to {hostLabel}
             </button>
           )}
 
@@ -518,7 +518,7 @@ export function ProviderToolCard({
                     type="button"
                     className="lantern-btn small"
                     disabled={busyKey !== null}
-                    aria-label={`Sign in profile ${profile.label}`}
+                    aria-label={`Sign in as ${profile.label}`}
                     onClick={() =>
                       onStartSignIn(
                         tool.tool,
@@ -527,7 +527,7 @@ export function ProviderToolCard({
                       )
                     }
                   >
-                    Sign in profile
+                    Sign in as {profile.label}
                   </button>
                 </div>
               )}

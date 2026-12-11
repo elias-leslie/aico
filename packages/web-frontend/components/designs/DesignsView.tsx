@@ -129,6 +129,11 @@ function Review({
         }}
         aria-label={`Note for ${design.title}`}
       />
+      {pending && (
+        <p className={styles.meta}>
+          Saves your choice and note for this design.
+        </p>
+      )}
       <div className={styles.actions}>
         {pending && (
           <>
@@ -146,7 +151,7 @@ function Review({
               disabled={working !== null}
               onClick={() => void act('select')}
             >
-              {working === 'select' ? 'Sending…' : 'Use this one'}
+              {working === 'select' ? 'Saving…' : 'Choose this design'}
             </button>
           </>
         )}
@@ -262,6 +267,7 @@ export function DesignsView() {
                     {nameOf(project)} has no designs yet.
                   </p>
                 )}
+                <p className={styles.meta}>All projects you can access</p>
                 {groups.map((group) => (
                   <section
                     key={group.project}

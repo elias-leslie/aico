@@ -27,15 +27,15 @@ export const SETTINGS_PLACES: readonly SettingsPlace[] = [
     icon: Bell,
   },
   {
-    label: 'Providers',
+    label: 'AI providers',
     href: '/ai-providers',
-    hint: 'coding agents and accounts',
+    hint: 'Sign in to coding tools on a machine.',
     icon: Cpu,
   },
   {
     label: 'Logins',
     href: '/logins',
-    hint: 'saved logins and access',
+    hint: 'Saved accounts and who can use them.',
     icon: UserRound,
   },
   {
@@ -45,7 +45,7 @@ export const SETTINGS_PLACES: readonly SettingsPlace[] = [
     icon: Users,
   },
   {
-    label: 'Grants',
+    label: 'Agent access requests',
     href: '/grants',
     hint: 'access requests and history',
     icon: KeyRound,

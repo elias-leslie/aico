@@ -18,6 +18,7 @@ export interface LoginScopeCaller {
   project?: string
   userEmail?: string
   collaborator?: boolean
+  personalOwnerAgent?: boolean
   owner?: boolean
 }
 
@@ -52,8 +53,8 @@ export function matchesProjectScope(entry: LoginScopeTarget, project: string): b
  * - `caller.owner === true` always bypasses scope gaps on their own hub.
  * - If `entry.projects` is non-empty, non-owner callers must supply a matching `caller.project`.
  * - If `entry.projects` is omitted/empty, collaborators (`caller.collaborator === true`) and
- *   project-scoped callers (`caller.project` set) are denied (fail closed: zero projects).
- * - Personal-hub local agents (`!caller.collaborator && !caller.project`) may still access
+ *   project queries are denied (fail closed: zero projects).
+ * - Personal-hub local agents (even with an active project) may still access
  *   unscoped logins on their own hub unless blocked by `localOnly` + `ownerEmail`.
  */
 export function evaluateLoginScopeGaps(
@@ -69,7 +70,7 @@ export function evaluateLoginScopeGaps(
     if (!callerProject || !projects.includes(callerProject)) {
       gaps.push({ kind: 'project', value: callerProject || '(none)' })
     }
-  } else if (caller.collaborator === true || callerProject !== '') {
+  } else if (caller.collaborator === true || (callerProject !== '' && !caller.personalOwnerAgent)) {
     gaps.push({ kind: 'project', value: callerProject || '(none)' })
   }
 
@@ -80,8 +81,8 @@ export function evaluateLoginScopeGaps(
 
   if (entry.localOnly && entry.ownerEmail) {
     const ownerEmail = entry.ownerEmail.trim().toLowerCase()
-    if (callerEmail && callerEmail !== ownerEmail) {
-      gaps.push({ kind: 'owner', value: callerEmail })
+    if ((callerEmail || caller.personalOwnerAgent) && callerEmail !== ownerEmail) {
+      gaps.push({ kind: 'owner', value: callerEmail || '(unknown)' })
     }
   }
 

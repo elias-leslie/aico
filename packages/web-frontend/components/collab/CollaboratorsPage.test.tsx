@@ -73,6 +73,7 @@ const overviewMock = {
       role: 'collaborator' as const,
       permissions: {
         projects: ['seeyousunday'],
+        viewChanges: true,
         interactiveTerminals: true,
         managePreviews: true,
         linkPeerHub: true,
@@ -111,6 +112,20 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     cleanup()
   })
 
+  it('shows a load failure without inventing empty invitations or counts and retries', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('', { status: 503 }))
+      .mockResolvedValueOnce(Response.json(overviewMock))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<CollaboratorsPage />)
+    expect(await screen.findByText(/Couldn’t load collaborators/)).toBeVisible()
+    expect(
+      screen.queryByText(/Loading collaborators|No invites sent/),
+    ).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('Elias')).toBeVisible()
+  })
   it('renders pending peer approvals, approves a peer, and opens the invite form', async () => {
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -142,7 +157,9 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(await screen.findByText(/Waiting for peer approval/i)).toBeTruthy()
     expect(screen.getByText(/ABCD-1234-EF56/i)).toBeTruthy()
 
-    fireEvent.click(screen.getByRole('button', { name: /Approve & pair hub/i }))
+    fireEvent.click(
+      screen.getByRole('button', { name: /Approve Nate Freeman’s computer/i }),
+    )
     await waitFor(() => {
       expect(screen.getByText(/Paired collab-nate-mbp/i)).toBeTruthy()
     })
@@ -153,22 +170,36 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(screen.getByLabelText(/Gmail address/i)).toBeTruthy()
     expect(screen.getByText(/SeeYouSunday/i)).toBeTruthy()
 
-    // Device slug & domain mode hide when role switches to owner or linkPeerHub turns off.
-    expect(screen.getByLabelText(/Device slug/i)).toBeTruthy()
-    expect(screen.getByLabelText(/Peer hub domain/i)).toBeTruthy()
+    expect(screen.getByLabelText('SeeYouSunday')).not.toBeChecked()
+    fireEvent.click(screen.getByText('Select all current'))
+    expect(screen.getByLabelText('SeeYouSunday')).toBeChecked()
+    expect(screen.queryByLabelText(/Computer name/i)).toBeNull()
     fireEvent.click(
-      screen.getByRole('switch', { name: /Connect their own peer hub/i }),
+      screen.getByRole('switch', { name: /Connect their own computer/i }),
     )
-    expect(screen.queryByLabelText(/Device slug/i)).toBeNull()
-    expect(screen.queryByLabelText(/Peer hub domain/i)).toBeNull()
+    fireEvent.change(screen.getByLabelText(/Gmail address/), {
+      target: { value: overviewMock.users[0].email.toUpperCase() },
+    })
+    expect(screen.getByText(/replaces all existing permissions/)).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Update access & create link' }),
+    ).toBeDisabled()
+    // Computer name & domain mode hide when role switches to owner or linkPeerHub turns off.
+    expect(screen.getByLabelText(/Computer name/i)).toBeTruthy()
+    expect(screen.getByLabelText(/Address for their Aico/i)).toBeTruthy()
     fireEvent.click(
-      screen.getByRole('switch', { name: /Connect their own peer hub/i }),
+      screen.getByRole('switch', { name: /Connect their own computer/i }),
+    )
+    expect(screen.queryByLabelText(/Computer name/i)).toBeNull()
+    expect(screen.queryByLabelText(/Address for their Aico/i)).toBeNull()
+    fireEvent.click(
+      screen.getByRole('switch', { name: /Connect their own computer/i }),
     )
     fireEvent.change(screen.getByLabelText(/^Role$/i), {
       target: { value: 'owner' },
     })
-    expect(screen.queryByLabelText(/Device slug/i)).toBeNull()
-    expect(screen.queryByLabelText(/Peer hub domain/i)).toBeNull()
+    expect(screen.queryByLabelText(/Computer name/i)).toBeNull()
+    expect(screen.queryByLabelText(/Address for their Aico/i)).toBeNull()
   })
 
   it('edits per-project checkboxes on an existing collaborator and clears lastCreatedUrl on non-invite actions', async () => {
@@ -297,6 +328,9 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     fireEvent.click(
       screen.getByRole('button', { name: /Invite collaborator/i }),
     )
+    fireEvent.click(
+      screen.getByRole('switch', { name: /Connect their own computer/i }),
+    )
     expect(
       screen.getByText(/never on your personal workstation/i),
     ).toBeVisible()
@@ -318,7 +352,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     fireEvent.change(screen.getByLabelText(/Gmail address/i), {
       target: { value: 'alex@gmail.com' },
     })
-    fireEvent.change(screen.getByLabelText(/Device slug/i), {
+    fireEvent.change(screen.getByLabelText(/Computer name/i), {
       target: { value: 'alex-air' },
     })
     const customBox = screen.getByLabelText(
@@ -326,7 +360,9 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     ) as HTMLInputElement
     expect(customBox.checked).toBe(true)
 
-    fireEvent.click(screen.getByRole('button', { name: /Create invite link/i }))
+    fireEvent.click(
+      screen.getByRole('button', { name: /Grant access & create link/i }),
+    )
     await waitFor(() => {
       expect(inviteBodies).toHaveLength(1)
     })
@@ -441,16 +477,14 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     render(<InviteJoinPage inviteId="inv-1" />)
 
     expect(await screen.findByText(/Welcome, Nate Freeman/i)).toBeTruthy()
-    expect(
-      screen.getByText(
-        /is your single workspace for sessions, projects, and changes/i,
-      ),
-    ).toBeTruthy()
+    expect(screen.getByText(/is your shared workspace/i)).toBeTruthy()
     expect(
       screen.getByText(/adds local offline capability and local previews/i),
     ).toBeTruthy()
     expect(screen.getByRole('link', { name: /Open Changes/i })).toBeTruthy()
 
+    expect(screen.getByText(/No sessions shared with you yet/)).toBeVisible()
+    fireEvent.click(screen.getByText('Connect my computer'))
     // Changing dropdown locally to 'host' must NOT show Download button until saved!
     expect(
       screen.queryByRole('link', { name: /Download join bundle/i }),
@@ -474,7 +508,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     cleanup()
     render(<InviteJoinPage inviteId="inv-revoked" />)
     expect(
-      await screen.findByText(/This invite has been revoked/i),
+      await screen.findByText(/This setup link was canceled/i),
     ).toBeTruthy()
     expect(
       screen.queryByRole('button', { name: /Generate setup instructions/i }),
@@ -483,7 +517,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     // Expired notice
     cleanup()
     render(<InviteJoinPage inviteId="inv-expired" />)
-    expect(await screen.findByText(/This invite has expired/i)).toBeTruthy()
+    expect(await screen.findByText(/This link has expired/i)).toBeTruthy()
     expect(
       screen.queryByRole('button', { name: /Generate setup instructions/i }),
     ).toBeNull()
@@ -532,7 +566,12 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
         if (url.startsWith('/api/collab/users/') && init?.method === 'PATCH') {
           patchBodies.push(JSON.parse(String(init.body)))
           return new Response(
-            JSON.stringify({ user: personalOverview.users[1] }),
+            JSON.stringify({
+              user: {
+                ...personalOverview.users[1],
+                ...JSON.parse(String(init.body)),
+              },
+            }),
             { status: 200 },
           )
         }
@@ -590,6 +629,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     const defaultGroup = screen.getByRole('radiogroup', {
       name: /Your sessions visibility for Nate Freeman/i,
     })
+    fireEvent.click(screen.getByText(/Project exceptions \(0\)/))
     const joinButtons = screen.getAllByRole('radio', { name: /Join/i })
     expect(joinButtons.length).toBeGreaterThanOrEqual(2)
     for (const btn of joinButtons) {
@@ -633,6 +673,13 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       permissions: { reviewChanges: true },
     })
 
+    fireEvent.click(await screen.findByText('Use default (Watch)'))
+    await waitFor(() =>
+      expect(patchBodies[3]).toMatchObject({
+        permissions: { yourSessionsByProject: {} },
+      }),
+    )
+    expect(await screen.findByText('Saved')).toBeTruthy()
     // Configure aico-collab-state sync card and trigger Sync now.
     fireEvent.click(screen.getByRole('button', { name: /Configure/i }))
     fireEvent.change(screen.getByLabelText(/Private state repository URL/i), {
