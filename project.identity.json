@@ -51,7 +51,8 @@
         "packages/usage",
         "vendor",
         "package-lock.json",
-        "native/host-steward/aico-root-watch.py"
+        "native/host-steward/aico-root-watch.py",
+        "native/host-steward/aico_cli"
       ]
     }
   },
