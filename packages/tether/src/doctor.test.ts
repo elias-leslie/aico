@@ -5,6 +5,7 @@ import {
   checkLinger,
   checkNode,
   checkPaneOomPolicy,
+  checkPaneSupervisor,
   checkSocket,
   checkSystemd,
   parsePaneUnits,
@@ -61,5 +62,10 @@ describe('doctor checks', () => {
     expect(checkPaneOomPolicy(panes.slice(0, 1)).status).toBe('ok')
     expect(checkPaneOomPolicy([]).status).toBe('ok')
     expect(checkPaneOomPolicy(null).status).toBe('warn')
+  })
+
+  it('reports python3 pane supervisor availability', () => {
+    expect(checkPaneSupervisor('/usr/bin/python3')).toMatchObject({ status: 'ok' })
+    expect(checkPaneSupervisor(null).status).toBe('warn')
   })
 })

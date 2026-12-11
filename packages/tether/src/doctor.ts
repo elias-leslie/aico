@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { TetherPaths } from '@aico/session-engine/paths'
+import { probePaneSupervisorPython } from '@aico/session-engine/tui/launch'
 import { callSocket } from './client'
 
 export type CheckStatus = 'ok' | 'warn' | 'fail'
@@ -249,6 +250,17 @@ function readPaneUnits(): PaneUnit[] | null {
   return shown === null ? null : parsePaneUnits(shown)
 }
 
+export function checkPaneSupervisor(pythonPath: string | null): Check {
+  if (pythonPath) {
+    return { name: 'pane-supervisor', status: 'ok', detail: `python3 supervisor (${pythonPath})` }
+  }
+  return {
+    name: 'pane-supervisor',
+    status: 'warn',
+    detail: 'python3 not found; Ctrl+Z may pause agents on this host until python3 is installed',
+  }
+}
+
 export async function runDoctor(paths: TetherPaths): Promise<Check[]> {
   const uid = process.getuid?.() ?? -1
   const linger = run('loginctl', ['show-user', String(uid), '--property=Linger', '--value'])
@@ -264,6 +276,7 @@ export async function runDoctor(paths: TetherPaths): Promise<Check[]> {
       ? { name: 'tmux', status: 'ok', detail: (run('/usr/bin/tmux', ['-V']) ?? '').trim() }
       : { name: 'tmux', status: 'fail', detail: '/usr/bin/tmux not found' },
     checkPaneOomPolicy(readPaneUnits()),
+    checkPaneSupervisor(probePaneSupervisorPython()),
     checkEnabledInstances(readEnabledInstances()),
     checkSocket(stat(paths.socketDir), stat(paths.socket), uid),
   ]

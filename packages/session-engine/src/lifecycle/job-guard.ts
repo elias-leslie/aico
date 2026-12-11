@@ -27,13 +27,14 @@
  * alive. On red the guard only reads /proc and /sys.
  */
 
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import {
   appendFileSync,
   chmodSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -41,6 +42,7 @@ import {
 import { basename, dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { GIB, type KillOrder, type MemoryPolicy } from '../memory-policy'
+import { isLegacySupervisorArgv, isPythonSupervisorArgv } from './tui/launch'
 
 const TICK_MS = 5_000
 const GROWTH_WINDOW = 12 // ticks (60 s) used to rank pane growth
@@ -123,14 +125,20 @@ export function isAgentProcess(comm: string, argv: string[], names: ReadonlySet<
 }
 
 /**
- * Find a pane's root shell and agents. An agent is a registry tool the root
- * shell started, or an agent child of an agent in that agent's process group
- * (codex-real under codex). Codex tools run in their own process groups, so a
- * `codex exec` tool stays a tool. With no root shell every agent process is
- * protected: sparing a tool beats killing the agent.
- * The pane supervisor (tui/launch.ts) runs its agent inside an async subshell,
- * a bash in the root's process group: that subshell is a runner, protected like
- * the root, and the agent under it is an agent.
+ * Find a pane's root shell/supervisor and agents. An agent is a registry tool
+ * the pane root started, or an agent child of an agent in that agent's process
+ * group (codex-real under codex). Codex tools run in their own process groups,
+ * so a `codex exec` tool stays a tool. With no root process every agent process
+ * is protected: sparing a tool beats killing the agent.
+ *
+ * Supports both supervisor layouts during rollout:
+ * - Python supervisor (`python3` root -> agent in its own pgid): the agent is
+ *   a direct child of root (`children(root.pid).filter(agentOf)`). A brief
+ *   `bash -c` child leading its own pgid with an agent under it is also
+ *   recognized as a runner.
+ * - Legacy bash supervisor (`bash` root -> async subshell in `root.pgid` ->
+ *   agent): that subshell is a runner, protected like the root, and the agent
+ *   under it is an agent.
  * `agentOf(p, seed)`: seed is true for a direct child of the root (or a
  * process whose parent is outside the pane).
  */
@@ -153,7 +161,7 @@ function makePane(
     ? children(root.pid).filter(
         (p) =>
           p.comm === 'bash' &&
-          p.pgid === root.pgid &&
+          (p.pgid === root.pgid || (root.comm === 'python3' && p.pgid === p.pid)) &&
           !agentOf(p, true) &&
           children(p.pid).some((c) => agentOf(c, true)),
       )
@@ -433,6 +441,132 @@ function killIfSame(procRoot: string, pid: number, starttime: number): boolean {
   }
 }
 
+/** SIGCONT bit in Linux `/proc/<pid>/status` SigCgt hex mask (signal 18 -> bit 17). */
+const SIGCONT_BIT = 1n << 17n
+const PTS_TTY_RE = /^\/dev\/pts\/\d+$/
+const LEGACY_WEDGE_TICKS = 2
+
+export function parseCookedTtyFlags(sttyOutput: string): boolean {
+  const tokens = new Set(sttyOutput.trim().split(/\s+/))
+  return tokens.has('isig') && tokens.has('icanon') && tokens.has('echo')
+}
+
+function defaultReadTtyCooked(ttyPath: string): boolean {
+  if (!PTS_TTY_RE.test(ttyPath)) return false
+  try {
+    const out = execFileSync('/usr/bin/stty', ['-F', ttyPath, '-a'], {
+      encoding: 'utf8',
+      timeout: 1_000,
+    })
+    return parseCookedTtyFlags(out)
+  } catch {
+    return false
+  }
+}
+
+/** True when a process on a legacy bash supervisor matches the exact orphaned-pgrp
+ * SIGTSTP wedge signature: running/sleeping (never T/stopped), catching SIGCONT,
+ * and attached to a cooked-mode pty (`isig`, `icanon`, `echo`). */
+export function isWedgedLegacyAgent(
+  procRoot: string,
+  pid: number,
+  readTtyCooked: (ttyPath: string) => boolean = defaultReadTtyCooked,
+): boolean {
+  let state = ''
+  let sigCgt = 0n
+  try {
+    for (const line of readFileSync(join(procRoot, String(pid), 'status'), 'utf8').split('\n')) {
+      if (line.startsWith('State:')) {
+        state = line.slice(6).trim()[0] ?? ''
+      } else if (line.startsWith('SigCgt:')) {
+        const hex = line.slice(7).trim()
+        if (/^[0-9a-fA-F]+$/.test(hex)) sigCgt = BigInt(`0x${hex}`)
+      }
+    }
+  } catch {
+    return false
+  }
+  if ((state !== 'S' && state !== 'R') || (sigCgt & SIGCONT_BIT) === 0n) return false
+  let ttyPath: string
+  try {
+    ttyPath = readlinkSync(join(procRoot, String(pid), 'fd', '0'))
+  } catch {
+    return false
+  }
+  if (!PTS_TTY_RE.test(ttyPath)) return false
+  return readTtyCooked(ttyPath)
+}
+
+function sendContIfSame(
+  procRoot: string,
+  pid: number,
+  starttime: number,
+  target: number,
+  signalFn: (t: number, sig: NodeJS.Signals) => void = (t, s) => process.kill(t, s),
+): boolean {
+  const st = readStat(procRoot, pid)
+  if (!st || st.starttime !== starttime) return false
+  try {
+    signalFn(target, 'SIGCONT')
+    return true
+  } catch {
+    if (target < 0) {
+      try {
+        signalFn(pid, 'SIGCONT')
+        return true
+      } catch {
+        return false
+      }
+    }
+    return false
+  }
+}
+
+export interface UnpausePaneResult {
+  unpaused: number[]
+  layout: 'python' | 'legacy' | 'other'
+}
+
+/** Send SIGCONT to the agent process(es) inside one exact pane cgroup.
+ * - New layout (agent leads its own pgid != root pgid): signals `-agentPgid`.
+ * - Legacy layout (agent shares root pgid): signals `agentPid` only, never the
+ *   supervisor's process group. */
+export function unpausePaneAgents(
+  scopeDir: string,
+  agentNames: ReadonlySet<string>,
+  options: {
+    procRoot?: string
+    signal?: (target: number, sig: NodeJS.Signals) => void
+  } = {},
+): UnpausePaneResult {
+  const procRoot = options.procRoot ?? '/proc'
+  const signalFn = options.signal ?? ((t, s) => process.kill(t, s))
+  const scope = basename(scopeDir)
+  const procs = new Map<number, Proc>()
+  for (const pid of cgroupPids(scopeDir)) {
+    const p = readProc(procRoot, pid, scope)
+    if (p) procs.set(pid, p)
+  }
+  const agentOf = (p: Proc): boolean =>
+    agentNames.has(p.comm) || isAgentProcess(p.comm, argvOf(procRoot, p.pid), agentNames)
+  const pane = makePane(scope, procs, agentOf, (pid) => commOf(procRoot, pid))
+  const root = pane.root !== null ? (pane.procs.get(pane.root) ?? null) : null
+  let layout: UnpausePaneResult['layout'] = 'other'
+  if (root) {
+    const rootArgv = argvOf(procRoot, root.pid)
+    if (isPythonSupervisorArgv(rootArgv)) layout = 'python'
+    else if (isLegacySupervisorArgv(rootArgv)) layout = 'legacy'
+  }
+  const unpaused: number[] = []
+  for (const pid of pane.agents) {
+    const p = pane.procs.get(pid)
+    if (!p) continue
+    const target = root && p.pgid === p.pid && p.pgid !== root.pgid ? -p.pgid : p.pid
+    if (sendContIfSame(procRoot, p.pid, p.starttime, target, signalFn)) unpaused.push(p.pid)
+  }
+  return { unpaused, layout }
+}
+
 function setAdj(procRoot: string, p: Proc, value: number): boolean {
   const st = readStat(procRoot, p.pid)
   if (!st || st.starttime !== p.starttime) return false
@@ -552,6 +686,10 @@ export interface JobGuardOptions {
   /** Pane scope -> Tether session id, for records. */
   sessionOf?: () => Map<string, string>
   kill?: (procRoot: string, pid: number, starttime: number) => boolean
+  /** Override for tests: send SIGCONT to a verified legacy wedged agent. */
+  unpause?: (procRoot: string, pid: number, starttime: number) => boolean
+  /** Override for tests: check whether a pts device is in cooked mode. */
+  readTtyCooked?: (ttyPath: string) => boolean
   caps?: PaneCapHost
   /** Proofs: read, warn about, re-adjust, cap and kill nothing outside these panes. */
   onlyScopes?: Iterable<string>
@@ -563,6 +701,8 @@ export class JobGuard {
   private readonly app: string
   private readonly only: Set<string> | null
   private readonly kill: (procRoot: string, pid: number, starttime: number) => boolean
+  private readonly unpause: (procRoot: string, pid: number, starttime: number) => boolean
+  private readonly readTtyCooked: (ttyPath: string) => boolean
   private readonly caps: PaneCapHost
   private readonly log: (message: string) => void
   state: HostState | null = null
@@ -573,6 +713,7 @@ export class JobGuard {
   private agentCache = new Map<string, boolean>()
   private cmdCache = new Map<number, { starttime: number; cmd: string | null }>()
   private policyCache = new Map<string, string | null>()
+  private legacyWedgeHits = new Map<string, number>()
   private capping: Promise<void> = Promise.resolve()
   private timer: NodeJS.Timeout | null = null
   /** Previous cap, set when the owner changes it: panes still at it move. */
@@ -587,6 +728,9 @@ export class JobGuard {
     )
     this.only = options.onlyScopes ? new Set(options.onlyScopes) : null
     this.kill = options.kill ?? killIfSame
+    this.unpause =
+      options.unpause ?? ((root, pid, starttime) => sendContIfSame(root, pid, starttime, pid))
+    this.readTtyCooked = options.readTtyCooked ?? defaultReadTtyCooked
     this.caps = options.caps ?? systemdPaneCapHost
     this.log = options.log ?? ((m) => console.log(`[tether:memory-guard] ${m}`))
   }
@@ -636,7 +780,7 @@ export class JobGuard {
     if (cached !== undefined) return cached
     let verdict: boolean
     const names = this.options.agentNames()
-    if (names.has(p.comm)) verdict = true
+    if (names.has(p.comm) || WRAPPED_AGENT_BINS.has(p.comm)) verdict = true
     else if (this.state === 'red' && !seed)
       return false // asked again once memory is not critical
     else verdict = isAgentProcess(p.comm, argvOf(this.procRoot, p.pid), names)
@@ -748,7 +892,10 @@ export class JobGuard {
     let candidate: Job | null = null
     if (this.state === 'red') candidate = this.actRed(now, policy, panes, jobs)
     else this.sweepCaps(policy, panes)
-    if (this.state !== 'red') this.primeCmdlines(panes, jobs)
+    if (this.state !== 'red') {
+      this.primeCmdlines(panes, jobs)
+      this.recoverWedgedLegacy(panes)
+    }
     const doc = this.heartbeat(now, policy, candidate)
     try {
       writeAtomic(this.options.heartbeatPath, doc)
@@ -756,6 +903,40 @@ export class JobGuard {
       this.log(`could not write the heartbeat: ${(error as Error).message}`)
     }
     return doc
+  }
+
+  /** Legacy bash supervisors leave the agent in an orphaned process group, so
+   * Ctrl+Z wedges the agent in S/R state waiting on SIGCONT with a cooked tty.
+   * When that exact signature holds for two consecutive ticks on a legacy pane,
+   * send SIGCONT to the agent pid alone. New-layout panes handle Ctrl+Z in the
+   * Python supervisor and are never auto-resumed here (so deliberate SIGSTOP is
+   * preserved). */
+  private recoverWedgedLegacy(panes: Map<string, Pane>): void {
+    const activeKeys = new Set<string>()
+    for (const pane of panes.values()) {
+      if (!this.allowed(pane.scope) || pane.root === null) continue
+      const rootArgv = argvOf(this.procRoot, pane.root)
+      if (!isLegacySupervisorArgv(rootArgv)) continue
+      for (const pid of pane.agents) {
+        const p = pane.procs.get(pid)
+        if (!p) continue
+        const key = `${p.pid}:${p.starttime}`
+        if (!isWedgedLegacyAgent(this.procRoot, p.pid, this.readTtyCooked)) continue
+        activeKeys.add(key)
+        const hits = (this.legacyWedgeHits.get(key) ?? 0) + 1
+        if (hits >= LEGACY_WEDGE_TICKS) {
+          this.legacyWedgeHits.delete(key)
+          if (this.unpause(this.procRoot, p.pid, p.starttime)) {
+            this.log(`unpaused wedged legacy agent pid=${p.pid} comm=${p.comm} scope=${pane.scope}`)
+          }
+        } else {
+          this.legacyWedgeHits.set(key, hits)
+        }
+      }
+    }
+    for (const key of this.legacyWedgeHits.keys()) {
+      if (!activeKeys.has(key)) this.legacyWedgeHits.delete(key)
+    }
   }
 
   private restoreAdj(panes: Map<string, Pane>, jobs: Job[]): void {

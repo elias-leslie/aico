@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -13,7 +21,9 @@ import {
   type Pane,
   type PaneCapHost,
   type Proc,
+  parseCookedTtyFlags,
   parseHostState,
+  unpausePaneAgents,
 } from './job-guard'
 
 const AGENT_NAMES = new Set(['claude', 'codex', 'pi'])
@@ -351,6 +361,172 @@ describe('JobGuard', () => {
     expect(killed).toEqual([103])
     expect(readFileSync(join(proc, '102', 'oom_score_adj'), 'utf8')).toBe('100')
     expect(readFileSync(join(proc, '103', 'oom_score_adj'), 'utf8')).toBe('200')
+  })
+
+  it('protects agents under the python supervisor (own pgid + codex-real) and keeps MCP children as jobs', () => {
+    paneFiles(A)
+    mkdirSync(join(proc, '1'), { recursive: true })
+    writeFileSync(join(proc, '1', 'comm'), 'tmux: server\n')
+    addProc(A, {
+      pid: 100,
+      ppid: 1,
+      pgid: 100,
+      sid: 100,
+      comm: 'python3',
+      argv: ['/usr/bin/python3', '-SI', '-c', 'exec("...")'],
+      bytes: 3 * MIB,
+      adj: 100,
+    })
+    addProc(A, {
+      pid: 101,
+      ppid: 100,
+      pgid: 101,
+      sid: 100,
+      comm: 'codex',
+      bytes: 2 * GIB,
+      adj: 100,
+    })
+    addProc(A, {
+      pid: 102,
+      ppid: 101,
+      pgid: 101,
+      sid: 100,
+      comm: 'codex-real',
+      bytes: 3 * GIB,
+      adj: 100,
+    })
+    addProc(A, {
+      pid: 103,
+      ppid: 102,
+      pgid: 103,
+      sid: 100,
+      comm: 'node',
+      bytes: 2 * GIB,
+      adj: 100,
+    })
+    const { g, killed } = guard()
+    setState('red', T0)
+    g.tick(T0)
+    setState('red', T0 + 60_000)
+    g.tick(T0 + 60_000)
+    expect(killed).toEqual([103])
+    expect(readFileSync(join(proc, '101', 'oom_score_adj'), 'utf8').trim()).toBe('100')
+    expect(readFileSync(join(proc, '102', 'oom_score_adj'), 'utf8').trim()).toBe('100')
+    expect(readFileSync(join(proc, '103', 'oom_score_adj'), 'utf8').trim()).toBe('200')
+  })
+
+  it('unpauses agent process group on python layout and agent pid only on legacy layout', () => {
+    paneFiles(A)
+    paneFiles(B)
+    mkdirSync(join(proc, '1'), { recursive: true })
+    writeFileSync(join(proc, '1', 'comm'), 'tmux: server\n')
+    // Python supervisor layout in pane A
+    addProc(A, {
+      pid: 100,
+      ppid: 1,
+      pgid: 100,
+      sid: 100,
+      comm: 'python3',
+      argv: ['/usr/bin/python3', '-SI', '-c', 'exec("...")'],
+      bytes: 3 * MIB,
+    })
+    addProc(A, { pid: 101, ppid: 100, pgid: 101, sid: 100, comm: 'claude', bytes: 100 * MIB })
+    // Legacy bash supervisor layout in pane B
+    addProc(B, {
+      pid: 200,
+      ppid: 1,
+      pgid: 200,
+      sid: 200,
+      comm: 'bash',
+      argv: ['/bin/bash', '--noprofile', '--norc', '-c', 'script'],
+      bytes: 4 * MIB,
+    })
+    addProc(B, { pid: 201, ppid: 200, pgid: 200, sid: 200, comm: 'bash', bytes: 4 * MIB })
+    addProc(B, { pid: 202, ppid: 201, pgid: 200, sid: 200, comm: 'claude', bytes: 100 * MIB })
+
+    const sentA: Array<[number, NodeJS.Signals]> = []
+    const resA = unpausePaneAgents(join(app, A), AGENT_NAMES, {
+      procRoot: proc,
+      signal: (t, s) => sentA.push([t, s]),
+    })
+    expect(resA).toEqual({ unpaused: [101], layout: 'python' })
+    expect(sentA).toEqual([[-101, 'SIGCONT']])
+
+    const sentB: Array<[number, NodeJS.Signals]> = []
+    const resB = unpausePaneAgents(join(app, B), AGENT_NAMES, {
+      procRoot: proc,
+      signal: (t, s) => sentB.push([t, s]),
+    })
+    expect(resB).toEqual({ unpaused: [202], layout: 'legacy' })
+    expect(sentB).toEqual([[202, 'SIGCONT']])
+  })
+
+  it('auto-unpauses a wedged legacy agent after two consecutive ticks and ignores T-stopped or python-layout panes', () => {
+    expect(parseCookedTtyFlags('isig icanon iexten echo echoe')).toBe(true)
+    expect(parseCookedTtyFlags('-isig -icanon -iexten -echo echoe')).toBe(false)
+
+    paneFiles(A)
+    paneFiles(B)
+    mkdirSync(join(proc, '1'), { recursive: true })
+    writeFileSync(join(proc, '1', 'comm'), 'tmux: server\n')
+    // Legacy pane A with wedged claude (S, SigCgt has SIGCONT bit 17, cooked /dev/pts/9)
+    addProc(A, {
+      pid: 100,
+      ppid: 1,
+      pgid: 100,
+      sid: 100,
+      comm: 'bash',
+      argv: ['/bin/bash', '--noprofile', '--norc', '-c', 'legacy'],
+      bytes: 4 * MIB,
+    })
+    addProc(A, { pid: 101, ppid: 100, pgid: 100, sid: 100, comm: 'claude', bytes: 100 * MIB })
+    writeFileSync(
+      join(proc, '101', 'status'),
+      'Name:\tclaude\nState:\tS (sleeping)\nSigCgt:\t0000000000020000\nRssAnon:\t102400 kB\nVmSwap:\t0 kB\n',
+    )
+    mkdirSync(join(proc, '101', 'fd'), { recursive: true })
+    symlinkSync('/dev/pts/9', join(proc, '101', 'fd', '0'))
+
+    // Python pane B with T-stopped claude (must NOT be auto-resumed)
+    addProc(B, {
+      pid: 200,
+      ppid: 1,
+      pgid: 200,
+      sid: 200,
+      comm: 'python3',
+      argv: ['/usr/bin/python3', '-SI', '-c', 'exec("...")'],
+      bytes: 3 * MIB,
+    })
+    addProc(B, { pid: 201, ppid: 200, pgid: 201, sid: 200, comm: 'claude', bytes: 100 * MIB })
+    writeFileSync(
+      join(proc, '201', 'status'),
+      'Name:\tclaude\nState:\tT (stopped)\nSigCgt:\t0000000000020000\nRssAnon:\t102400 kB\nVmSwap:\t0 kB\n',
+    )
+    mkdirSync(join(proc, '201', 'fd'), { recursive: true })
+    symlinkSync('/dev/pts/10', join(proc, '201', 'fd', '0'))
+
+    const unpaused: number[] = []
+    const g = new JobGuard({
+      uid: UID,
+      procRoot: proc,
+      cgroupRoot: join(dir, 'sys'),
+      admissionPath: admission,
+      eventsPath: events,
+      heartbeatPath: heartbeat,
+      policy: () => DEFAULT_MEMORY_POLICY,
+      agentNames: () => AGENT_NAMES,
+      unpause: (_root, pid) => {
+        unpaused.push(pid)
+        return true
+      },
+      readTtyCooked: () => true,
+      log: () => {},
+    })
+    setState('green', T0)
+    g.tick(T0)
+    expect(unpaused).toEqual([])
+    g.tick(T0 + 5_000)
+    expect(unpaused).toEqual([101])
   })
 
   it('moves a pane root and agent that kept the tmux server oom_score_adj back up', () => {

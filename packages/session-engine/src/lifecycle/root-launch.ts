@@ -188,8 +188,8 @@ export function relaunchLine(widgetId: string, tool: TuiSpec): string | null {
   const options = Boolean(tool.modelSelection && getLaunchOptions(widgetId))
   if (!options && !fresh) return line
   const selection = options ? selectionFlags(tool) : ''
-  if (!fresh) return `set --; ${selection}${cleanEnvironment(tool)} ${line} "$@"`
-  return `set --; ${selection}${chooseSession(false)}${cleanEnvironment(tool)} ${AGENT_SESSION_ENV}="$${AGENT_SESSION_ENV}" ${line} "$@" ${fresh.join(' ')} "$${AGENT_SESSION_ENV}"`
+  if (!fresh) return `set --; ${selection}exec ${cleanEnvironment(tool)} ${line} "$@"`
+  return `set --; ${selection}${chooseSession(false)}exec ${cleanEnvironment(tool)} ${AGENT_SESSION_ENV}="$${AGENT_SESSION_ENV}" ${line} "$@" ${fresh.join(' ')} "$${AGENT_SESSION_ENV}"`
 }
 
 export function initialLaunchLine(widgetId: string, tool: TuiSpec): string | null {
@@ -208,12 +208,14 @@ export function initialLaunchLine(widgetId: string, tool: TuiSpec): string | nul
   const chosen = fresh ? chooseSession(true) : ''
   const agentEnv = fresh ? ` ${AGENT_SESSION_ENV}="$${AGENT_SESSION_ENV}"` : ''
   const selected = `${line} "$@"`
-  const initial = `${clean}${agentEnv} ${selected}${fresh ? ` ${fresh.join(' ')} "$${AGENT_SESSION_ENV}"` : ''}`
+  const initial = `exec ${clean}${agentEnv} ${selected}${fresh ? ` ${fresh.join(' ')} "$${AGENT_SESSION_ENV}"` : ''}`
   const resume = resumeLaunchLine(tool)
   const promptFlag = (tool.resume?.promptArguments ?? ['--']).join(' ')
   const resumed = resume
-    ? `${clean}${agentEnv} ${selected} ${tool.resume?.arguments.join(' ')} "$AICO_ROOT_RESUME_SESSION_ID" ${promptFlag} "$AICO_ROOT_INITIAL_PROMPT"`
+    ? `exec ${clean}${agentEnv} ${selected} ${tool.resume?.arguments.join(' ')} "$AICO_ROOT_RESUME_SESSION_ID" ${promptFlag} "$AICO_ROOT_INITIAL_PROMPT"`
     : 'exit 64'
   const launch = `if [ -n "$AICO_ROOT_RESUME_SESSION_ID" ]; then ${resumed}; else ${initial} ${promptFlag} "$AICO_ROOT_INITIAL_PROMPT"; fi`
-  return `if [ "$AICO_ROOT_INITIAL_LAUNCH" = 1 ]; then set --; ${selection}${projectTrust}${chosen}${launch}; else ${relaunchLine(widgetId, tool)}; fi`
+  const relaunch = relaunchLine(widgetId, tool)
+  const fallback = relaunch === line ? `exec ${relaunch}` : relaunch
+  return `if [ "$AICO_ROOT_INITIAL_LAUNCH" = 1 ]; then set --; ${selection}${projectTrust}${chosen}${launch}; else ${fallback}; fi`
 }

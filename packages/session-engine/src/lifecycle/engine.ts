@@ -87,6 +87,7 @@ import {
 } from './catalog'
 import { displayTitle } from './display'
 import { sessionLaunchLine } from './entries'
+import { type UnpausePaneResult, unpausePaneAgents } from './job-guard'
 import {
   CoalescedLifecycleIntent,
   decideManagedGateRecovery,
@@ -193,9 +194,13 @@ import { detectTuiFromProcessTree, parseProcessTable } from './tui/detect'
 import {
   type AgentExitMarker,
   effectiveTuiPath,
+  isExecutableFile,
+  isLegacySupervisorArgv,
+  isPythonSupervisorArgv,
   paneCommand,
   paneGatePath,
   parseAgentExitMarker,
+  probePaneSupervisorPython,
 } from './tui/launch'
 import { agentProcessNames, getTui, listTuis } from './tui/registry'
 import type { ContextStatus, TuiSpec } from './tui/spec'
@@ -487,6 +492,42 @@ async function serializeTmuxServerAllocation<T>(operation: () => Promise<T>): Pr
 /** Where pane supervisors record each agent's fate (crash recovery reads it). */
 function supervisorExitDir(): string | null {
   return config ? agentExitMarkerDir(config.paths) : null
+}
+
+let supervisorPythonCache: string | null | undefined
+let loggedMissingSupervisorPython = false
+
+/** Resolved system python3 for the pane supervisor, memoized after the first
+ * probe and re-checked for executability on each launch. Returns null when
+ * python3 is unavailable so launches fall back to the legacy bash supervisor. */
+function resolveSupervisorPython(): string | null {
+  if (supervisorPythonCache !== undefined) {
+    if (supervisorPythonCache === null || isExecutableFile(supervisorPythonCache)) {
+      return supervisorPythonCache
+    }
+    supervisorPythonCache = undefined
+  }
+  supervisorPythonCache = probePaneSupervisorPython()
+  if (supervisorPythonCache === null && !loggedMissingSupervisorPython) {
+    loggedMissingSupervisorPython = true
+    console.warn(
+      '[tether:lifecycle] python3 unavailable; falling back to legacy bash pane supervisor (Ctrl+Z may pause agents until python3 is installed)',
+    )
+  }
+  return supervisorPythonCache
+}
+
+function paneSupervisorKind(pid: number | null): 'python' | 'legacy' | 'shell' | null {
+  if (pid === null) return null
+  try {
+    const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean)
+    if (argv.length === 0) return null
+    if (isPythonSupervisorArgv(argv)) return 'python'
+    if (isLegacySupervisorArgv(argv)) return 'legacy'
+    return 'shell'
+  } catch {
+    return null
+  }
 }
 
 /** What the pane supervisor last recorded for the session's agent, or null
@@ -1874,7 +1915,7 @@ async function recoverInterruptedManagedPane(
         TMUX_BIN,
         runInPaneTargetArgs(
           tmuxPaneTargetForWidget(row.id),
-          paneCommand(line, supervisorExitDir()),
+          paneCommand(line, supervisorExitDir(), resolveSupervisorPython()),
         ),
         {
           env: terminalClientEnv(),
@@ -1936,6 +1977,35 @@ async function accountedScopeResources(
   } catch {
     return null
   }
+}
+
+export interface UnpauseSessionResult {
+  ok: boolean
+  unpaused: number[]
+  layout?: UnpausePaneResult['layout']
+  reason?: string
+}
+
+/** Send SIGCONT to the agent process(es) inside a verified managed pane scope.
+ * Never signals outside the session's exact owned pane cgroup. */
+export async function unpauseSession(widgetId: string): Promise<UnpauseSessionResult> {
+  const row = getWidget(widgetId)
+  if (!row?.scopeUnit || !isOwnedPaneScope(row.scopeUnit)) {
+    return { ok: false, unpaused: [], reason: 'managed pane scope unavailable' }
+  }
+  const pane = await verifiedCurrentManagedPane(row)
+  if (!pane) return { ok: false, unpaused: [], reason: 'pane is not live' }
+  const identity = await scopeIdentity(row.scopeUnit)
+  const uid = process.getuid?.() ?? -1
+  if (
+    !identity ||
+    !isOwnedPaneControlGroup(row.scopeUnit, identity.controlGroup, uid) ||
+    !processInControlGroup(pane.pid, identity.controlGroup)
+  ) {
+    return { ok: false, unpaused: [], reason: 'pane containment could not be verified' }
+  }
+  const result = unpausePaneAgents(`/sys/fs/cgroup${identity.controlGroup}`, agentProcessNames())
+  return { ok: true, ...result }
 }
 
 export async function sessionDiagnostics(widgetId: string): Promise<Record<string, unknown>> {
@@ -2054,9 +2124,14 @@ export async function sessionDiagnostics(widgetId: string): Promise<Record<strin
   }
   const admission = agentAdmissionReasons.get(row.id)
   if (admission) warnings.push(admission)
+  if (resolveSupervisorPython() === null) {
+    warnings.push('Ctrl+Z will pause agents on this host until python3 is installed.')
+  }
+  const supervisor = paneSupervisorKind(pane.pid)
 
   return {
     capturedAt: new Date().toISOString(),
+    supervisor,
     ownership: {
       owner: 'aico',
       workloadClass: 'durable-session',
@@ -2392,7 +2467,7 @@ async function ensureOwnedInternalSession(widgetId: string, size: PtySize): Prom
       TMUX_BIN,
       runInPaneTargetArgs(
         tmuxPaneTargetForWidget(widgetId),
-        paneCommand(line, supervisorExitDir()),
+        paneCommand(line, supervisorExitDir(), resolveSupervisorPython()),
       ),
       {
         env: terminalClientEnv(),
@@ -2756,7 +2831,7 @@ export async function respawnAndRelaunch(
           TMUX_BIN,
           runInPaneTargetArgs(
             tmuxPaneTargetForWidget(widgetId),
-            paneCommand(line, supervisorExitDir()),
+            paneCommand(line, supervisorExitDir(), resolveSupervisorPython()),
           ),
           { env: terminalClientEnv(), timeout: TMUX_QUERY_TIMEOUT_MS },
         )

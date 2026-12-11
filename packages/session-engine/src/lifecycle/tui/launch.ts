@@ -1,4 +1,23 @@
+import {
+  AGENT_OOM_SCORE_ADJ,
+  isExecutableFile,
+  isLegacySupervisorArgv,
+  isPythonSupervisorArgv,
+  PANE_SUPERVISOR_PY,
+  PYTHON_SUPERVISOR_CANDIDATES,
+  probePaneSupervisorPython,
+} from './pane-supervisor'
 import type { TuiSpec } from './spec'
+
+export {
+  AGENT_OOM_SCORE_ADJ,
+  isExecutableFile,
+  isLegacySupervisorArgv,
+  isPythonSupervisorArgv,
+  PANE_SUPERVISOR_PY,
+  PYTHON_SUPERVISOR_CANDIDATES,
+  probePaneSupervisorPython,
+}
 
 const BASE_TUI_ENV = {
   COLORTERM: 'truecolor',
@@ -18,14 +37,6 @@ export function effectiveTuiPath(spec: TuiSpec, base: NodeJS.ProcessEnv = proces
 export function shellQuote(value: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`
 }
-
-/** Agents run at OOM score adjust 100 while the pane's other processes keep
- * the inherited 200 (Tether's memory guard re-raises their children), so under
- * a pane cap the kernel kills a large tool before the agent unless the agent
- * is itself far larger. The pane supervisor sets it on itself before starting
- * the agent and restores it for the fallback shell; a failed write is
- * ignored, so the agent still starts at the inherited value. */
-const AGENT_OOM_SCORE_ADJ = 100
 
 /** Set in the pane's fallback shell to the agent's exit status. */
 export const AGENT_EXIT_ENV = 'TETHER_AGENT_EXIT'
@@ -110,8 +121,19 @@ export function resumeLaunchLine(spec: TuiSpec): string | null {
  * verified. `null` replaces the no-RC gate with the user's real interactive
  * shell. A TUI is followed by that same shell so exiting the agent leaves a
  * usable prompt rather than a dead pane.
+ *
+ * When `pythonPath` is given, the supervisor runs as a single-line Python
+ * process (`exec <python> -SI -c …`) that puts the agent in its own foreground
+ * process group (`setpgid` + `tcsetpgrp`) and automatically resumes terminal
+ * job-control stops (`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) with `SIGCONT` while
+ * leaving deliberate `SIGSTOP` freezes and ptraced processes alone. Without
+ * `pythonPath`, it falls back to the legacy bash supervisor.
  */
-export function paneCommand(line: string | null, agentExitDir: string | null = null): string {
+export function paneCommand(
+  line: string | null,
+  agentExitDir: string | null = null,
+  pythonPath: string | null = null,
+): string {
   const interactiveShell = `exec "\${SHELL:-/bin/bash}"`
   // `runInPaneArgs` types this line into the already-contained no-RC gate. Clear
   // the typed launcher from both the visible grid and scrollback before the TUI
@@ -121,6 +143,11 @@ export function paneCommand(line: string | null, agentExitDir: string | null = n
   // history, so clearing history first left it there.
   const clearTypedLauncher = "printf '\\033[H\\033[2J\\033[3J'"
   if (line === null) return `${clearTypedLauncher}; ${interactiveShell}`
+  if (pythonPath) {
+    const code = shellQuote(`exec(${JSON.stringify(PANE_SUPERVISOR_PY)})`)
+    return `exec ${shellQuote(pythonPath)} -SI -c ${code} ${shellQuote(agentExitDir ?? '')} "\${LC_CTYPE+set:$LC_CTYPE}" ${shellQuote(line)}`
+  }
+  // Legacy bash fallback (hosts without python3, or callers passing null):
   // Replace the no-RC gate itself with a small supervisor shell. Leaving the
   // gate as the pane root while the TUI ran as its child made every healthy
   // workload indistinguishable from a contaminated pre-launch gate during
@@ -147,16 +174,17 @@ export function paneCommand(line: string | null, agentExitDir: string | null = n
   // leader (this shell) only, and only that leader's death used to hang up
   // the agent. Bash runs a trap only once a foreground child exits, so the
   // agent runs as an async child the shell `wait`s on (a trap interrupts
-  // `wait`). The HUP and TERM traps pass the signal on to the pane's process
-  // group as the kernel would (to the agent alone when this shell leads no
-  // group), wait for the agent, then record `signal NAME`
-  // and exit. The shell ignores INT and QUIT while the agent runs (a ^C is
-  // the agent's); the agent gets them back, with the terminal as stdin. The
-  // shell starts ignoring them only after forking the agent: from bash 5.3 an
-  // async subshell's `trap -` cannot undo a disposition its parent ignored.
+  // `wait`). The HUP and TERM traps pass the signal (plus CONT, in case the
+  // agent was stopped) on to the pane's process group as the kernel would (to
+  // the agent alone when this shell leads no group), wait for the agent, then
+  // record `signal NAME` and exit. The shell ignores INT and QUIT while the
+  // agent runs (a ^C is the agent's); the agent gets them back, with the
+  // terminal as stdin. The shell starts ignoring them only after forking the
+  // agent: from bash 5.3 an async subshell's `trap -` cannot undo a
+  // disposition its parent ignored.
   const dir = shellQuote(agentExitDir)
   const markStart = `tether_cg=; tether_mark=; { while read -r tether_l; do case $tether_l in 0::*) tether_cg=\${tether_l#0::} ;; esac; done </proc/self/cgroup; } 2>/dev/null; [ -n "\${tether_cg##*/}" ] && tether_mark=${dir}/\${tether_cg##*/} && { printf 'started\\n' >"$tether_mark"; } 2>/dev/null`
-  const stop = `tether_stop() { trap '' "$1"; kill -"$1" -$$ 2>/dev/null || kill -"$1" "$tether_pid" 2>/dev/null; wait; [ -n "$tether_mark" ] && { printf 'signal %s\\n' "$1" >"$tether_mark"; } 2>/dev/null; exit "$2"; }; trap 'tether_stop HUP 129' HUP; trap 'tether_stop TERM 143' TERM`
+  const stop = `tether_stop() { trap '' "$1"; kill -"$1" -$$ 2>/dev/null || kill -"$1" "$tether_pid" 2>/dev/null; kill -CONT -$$ 2>/dev/null || kill -CONT "$tether_pid" 2>/dev/null; wait; [ -n "$tether_mark" ] && { printf 'signal %s\\n' "$1" >"$tether_mark"; } 2>/dev/null; exit "$2"; }; trap 'tether_stop HUP 129' HUP; trap 'tether_stop TERM 143' TERM`
   const run = `( trap - INT QUIT; ${line} ) <&0 & tether_pid=$!; trap '' INT QUIT; wait "$tether_pid"; export ${AGENT_EXIT_ENV}=$?`
   const markEnd = `{ [ -n "$tether_mark" ] && printf 'exit %s\\n' "$${AGENT_EXIT_ENV}" >"$tether_mark"; } 2>/dev/null; trap - HUP TERM INT QUIT`
   const supervisorScript = `${clearTypedLauncher}; ${lowerOomScore}; ${markStart}; ${stop}; ${run}; ${markEnd}; ${restoreOomScore}; ${interactiveShell}`

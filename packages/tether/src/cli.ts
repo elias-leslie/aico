@@ -87,7 +87,7 @@ The instance defaults to $TETHER_INSTANCE or "default". tether COMMAND --help sh
 const OVERVIEW = `Usage: tether [--instance NAME] [--json] <command>   tether COMMAND --help shows one command
 
 Sessions
-  sessions list|get|create|end|attach|diagnostics   live sessions; create starts one
+  sessions list|get|create|end|attach|diagnostics|unpause   live sessions; create starts one
   roots list|show             coordinator sessions started from a request
   history list|show|events    what past sessions of Claude Code, Codex and Pi said and did
   recovery status|resume      crash recoveries: waiting, recovered or held
@@ -549,6 +549,15 @@ export async function main(argv: string[], io: Io = consoleIo): Promise<number> 
           )
           return sessionRefusal(io, json, rest[0], found)
         }
+        if (sub === 'unpause' && rest[0]) {
+          const found = await callSocket(
+            paths.socket,
+            'POST',
+            `/v1/sessions/${encodeURIComponent(rest[0])}/unpause`,
+            {},
+          )
+          return sessionRefusal(io, json, rest[0], found)
+        }
         if (sub === 'attach' && rest[0]) {
           const path = `/v1/sessions/${encodeURIComponent(rest[0])}/attach`
           if (json || rest.includes('--print')) return api(io, paths, json, 'GET', path)
@@ -834,7 +843,7 @@ export async function main(argv: string[], io: Io = consoleIo): Promise<number> 
 
 /** Subcommands of the commands that have them. */
 const SUBCOMMANDS: Record<string, string[]> = {
-  sessions: ['list', 'get', 'create', 'new', 'attach', 'end', 'diagnostics'],
+  sessions: ['list', 'get', 'create', 'new', 'attach', 'end', 'diagnostics', 'unpause'],
   reboot: ['prepare', 'status'],
   recovery: ['status', 'resume'],
   roots: ['list', 'show'],
@@ -847,6 +856,7 @@ const NEEDS: Record<string, string> = {
   'sessions attach': 'a session id (tether sessions list shows them)',
   'sessions end': 'a session id (tether sessions list shows them)',
   'sessions diagnostics': 'a session id (tether sessions list shows them)',
+  'sessions unpause': 'a session id (tether sessions list shows them)',
   'recovery resume': 'a session id (tether recovery status lists them)',
   'roots show': 'a request id (tether roots lists them)',
 }

@@ -279,6 +279,16 @@ describe('paneCommand', () => {
       `exec /bin/bash --noprofile --norc -c 'printf '\\''\\033[H\\033[2J\\033[3J'\\''; { read -r tether_adj </proc/self/oom_score_adj && echo 100 >/proc/self/oom_score_adj; } 2>/dev/null; env -u NO_COLOR claude; export TETHER_AGENT_EXIT=$?; { [ -n "$tether_adj" ] && echo "$tether_adj" >/proc/self/oom_score_adj; } 2>/dev/null; exec "\${SHELL:-/bin/bash}"'`,
     )
   })
+
+  it('builds a single-line python supervisor command when pythonPath is provided', () => {
+    const cmd = paneCommand('env -u NO_COLOR claude', '/run/user/1000/exits', '/usr/bin/python3')
+    expect(cmd).toMatch(/^exec \/usr\/bin\/python3 -SI -c /)
+    expect(cmd).toContain('"/run/user/1000/exits"'.slice(1, -1))
+    expect(cmd).toContain(`"\${LC_CTYPE+set:$LC_CTYPE}"`)
+    expect(cmd).toContain("'env -u NO_COLOR claude'")
+    expect(cmd).not.toMatch(/[\r\n]/)
+    expect(Buffer.byteLength(cmd, 'utf8')).toBeLessThan(8_192)
+  })
 })
 
 describe('managed pane launcher PATH', () => {

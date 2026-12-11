@@ -78,6 +78,7 @@ import {
   switchProject,
   tmuxPaneTargetForWidget,
   tmuxTargetForWidget,
+  unpauseSession,
   verifySessionStatus,
   whenReady,
 } from '@aico/session-engine/engine'
@@ -1266,6 +1267,23 @@ function registerSessionStateRoutes(router: Router, context: LifecycleApiContext
       if (spec) await probeContext(row.id, spec)
       const latest = requireSession(row.id)
       sendJson(res, 200, { generation: generationOf(latest), contextHook: contextHookOf(latest) })
+    })
+    .add('POST', '/v1/sessions/:id/unpause', async (_req, res, params) => {
+      const row = requireSession(params.id)
+      if (isNeverAllocatedWidget(row)) throw new HttpError(409, 'workload_unavailable')
+      const result = await unpauseSession(row.id)
+      if (!result.ok) {
+        throw new HttpError(
+          409,
+          'workload_unavailable',
+          result.reason ? { reason: result.reason } : undefined,
+        )
+      }
+      sendJson(res, 200, {
+        generation: generationOf(row),
+        unpaused: result.unpaused,
+        layout: result.layout,
+      })
     })
 }
 
