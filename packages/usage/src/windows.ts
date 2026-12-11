@@ -161,6 +161,9 @@ export function lastToReset(windows: Window[]): Window | null {
     )
 }
 
+/** Balances below this round to "0 credits left" and cannot meaningfully carry usage. */
+const MIN_USABLE_CREDITS = 0.5
+
 export function optionUsage(
   provider: string | null,
   windows: Record<string, Window[]>,
@@ -170,10 +173,11 @@ export function optionUsage(
   if (provider === null)
     return { provider: null, status: 'untracked', windows: [], credits: null, unknown_windows: [] }
   const credit = credits[provider]
+  const usableCredits = Boolean(credit && credit.balance >= MIN_USABLE_CREDITS)
   // Credits still buy use without a plan; either way the last windows say nothing any more.
   const ended = planEnded[provider]
   const own = ended ? [] : (windows[provider] ?? [])
-  if (ended && !(credit && credit.balance > 0))
+  if (ended && !usableCredits)
     return {
       provider,
       status: 'no_plan',
@@ -185,7 +189,7 @@ export function optionUsage(
   const usedUp = own.filter((window) => window.state === 'used_up')
   let status: Usage['status']
   if (ended) status = 'on_credits'
-  else if (usedUp.length) status = credit && credit.balance > 0 ? 'on_credits' : 'used_up'
+  else if (usedUp.length) status = usableCredits ? 'on_credits' : 'used_up'
   else if (own.some((window) => window.state === 'ok'))
     status = own.some((window) => window.state === 'unknown') ? 'partly_unknown' : 'ok'
   else status = 'unknown'
@@ -196,7 +200,7 @@ export function optionUsage(
       lastToReset(usedUp) ??
       own.find((window) => window.window_minutes === 10080 && window.state === 'ok')
     const resetIn = ref ? ref.resets_in_seconds : null
-    const empty = credit.balance <= 0
+    const empty = !usableCredits
     const days = empty
       ? 0
       : credit.pace_per_day_7d > 0

@@ -4,7 +4,15 @@
 
 import config from '../data/usage.json' with { type: 'json' }
 import { type Database, getState, putState } from './db'
-import { creditFacts, type Lot, localDay, type Plans, planEndedAt } from './plans'
+import {
+  creditFacts,
+  currentPlan,
+  type Lot,
+  localDay,
+  type Plan,
+  type Plans,
+  planEndedAt,
+} from './plans'
 import { PROVIDERS, poolProviderIds } from './providers'
 import { type Credit, type Facts, micros, type Reading, type Refusal } from './windows'
 
@@ -19,14 +27,66 @@ interface ReadingRow {
   used_percent: number
   resets_at: string | null
   source: string
+  plan_type: string | null
 }
 
-/** The newest reading of each provider window within the lookback; ties go to the higher use. */
-export function latestReadings(db: Database, now: string): Reading[] {
+/** Resolve the active plan for a reading's provider key (direct, base account provider, or owning pool parent). */
+function activePlanFor(plans: readonly Plan[], providerKey: string, now: string): Plan | undefined {
+  const direct = currentPlan(plans as Plan[], providerKey, now)
+  if (direct) return direct
+  const colon = providerKey.indexOf(':')
+  const base = colon < 0 ? providerKey : providerKey.slice(0, colon)
+  if (base !== providerKey) {
+    const basePlan = currentPlan(plans as Plan[], base, now)
+    if (basePlan) return basePlan
+  }
+  const parent = PROVIDERS.find((entry) => entry.pools?.some((pool) => pool.id === base))
+  return parent ? currentPlan(plans as Plan[], parent.id, now) : undefined
+}
+
+/**
+ * The newest reading of each provider window within the lookback; ties go to the higher use.
+ * Respects plan boundaries: readings recorded before `currentPlan.effective_from` (when `plans`
+ * are supplied) and readings carrying a prior `plan_type` once a newer plan type has been seen
+ * are ignored so plan changes drop stale windows immediately.
+ */
+export function latestReadings(db: Database, now: string, plans?: Plans): Reading[] {
   const since = micros(now) - LOOKBACK_DAYS * 86400 * 1e6
-  const best = new Map<string, ReadingRow>()
+  const activePlans = new Map<string, Plan | undefined>()
+  const planFor = (provider: string): Plan | undefined => {
+    if (!plans?.plans.length) return undefined
+    if (!activePlans.has(provider))
+      activePlans.set(provider, activePlanFor(plans.plans, provider, now))
+    return activePlans.get(provider)
+  }
+
+  const eligible: ReadingRow[] = []
+  const latestPlanByProvider = new Map<string, { observedAt: number; planType: string }>()
   for (const row of db.prepare('SELECT * FROM readings').all() as unknown as ReadingRow[]) {
-    if (micros(row.observed_at) < since) continue
+    const observedAt = micros(row.observed_at)
+    if (observedAt < since) continue
+    const active = planFor(row.provider)
+    if (active && observedAt < micros(active.effective_from)) continue
+    eligible.push(row)
+    if (row.plan_type) {
+      const normalized = row.plan_type.toLowerCase()
+      const prev = latestPlanByProvider.get(row.provider)
+      const activeMatch = active ? normalized === active.plan.toLowerCase() : false
+      const prevActiveMatch = prev && active ? prev.planType === active.plan.toLowerCase() : false
+      if (
+        !prev ||
+        observedAt > prev.observedAt ||
+        (observedAt === prev.observedAt && activeMatch && !prevActiveMatch)
+      ) {
+        latestPlanByProvider.set(row.provider, { observedAt, planType: normalized })
+      }
+    }
+  }
+
+  const best = new Map<string, ReadingRow>()
+  for (const row of eligible) {
+    const latestPlan = latestPlanByProvider.get(row.provider)
+    if (latestPlan && row.plan_type && row.plan_type.toLowerCase() !== latestPlan.planType) continue
     const key = `${row.provider}\n${row.window_minutes}`
     const current = best.get(key)
     const newer =
@@ -170,7 +230,7 @@ function endedPlans(db: Database, plans: Plans, now: string): Record<string, str
 /** Everything routing and the spend rows need, as of `now`. */
 export function loadFacts(db: Database, plans: Plans, now: string): Facts {
   const facts: Facts = {
-    readings: latestReadings(db, now),
+    readings: latestReadings(db, now, plans),
     credits: creditsOf(db, plans, now),
     refusals: recentRefusals(db),
   }

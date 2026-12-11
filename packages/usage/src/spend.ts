@@ -59,20 +59,24 @@ const day = (at: Date | number | string) =>
     day: 'numeric',
   })
 
+/** Balances below 0.5 round to "0 credits left" and must not claim a runway or expiry. */
+const NEGLIGIBLE_CREDITS = 0.5
+
 /** The balance and how long it lasts, as a date against the reset: "runs out about Nov 9, before
  * the Nov 11 reset", "lasts past the Nov 11 reset". `now` is when the facts were read. */
 export function creditText(
   credit: NonNullable<Usage['credits']>,
   now: string | number = Date.now(),
 ): string {
+  if (credit.balance < NEGLIGIBLE_CREDITS) return '0 credits left'
   let text = `${count(credit.balance)} credits left`
   const nowMs = typeof now === 'string' ? micros(now) / 1000 : now
   const reset = credit.reset_at ? ` ${day(credit.reset_at)} reset` : ' reset'
-  if (credit.lasts_past_reset === false && credit.lasts_days !== null && credit.balance > 0)
+  if (credit.lasts_past_reset === false && credit.lasts_days !== null)
     text += `, runs out about ${day(nowMs + credit.lasts_days * 86_400_000)}, before the${reset}`
   else if (credit.lasts_past_reset === true && credit.reset_at)
     text += `, lasts past the ${day(credit.reset_at)} reset at the recent pace`
-  else if (credit.lasts_days !== null && credit.balance > 0)
+  else if (credit.lasts_days !== null)
     text += ` (about ${credit.lasts_days} days at the recent pace)`
   if (credit.earliest_expiry) text += `, the earliest expire ${when(credit.earliest_expiry)}`
   return text
@@ -80,9 +84,10 @@ export function creditText(
 
 /** The credits in the answer: the balance and whether it carries to the reset at the recent pace. */
 function creditAnswer(credit: NonNullable<Usage['credits']>, now: string | number): string {
+  if (credit.balance < NEGLIGIBLE_CREDITS) return '0 credits left'
   const balance = `${count(credit.balance)} credits left`
   if (credit.lasts_past_reset === true) return `${balance}, enough at the recent pace`
-  if (credit.lasts_past_reset === false && credit.lasts_days !== null && credit.balance > 0) {
+  if (credit.lasts_past_reset === false && credit.lasts_days !== null) {
     const nowMs = typeof now === 'string' ? micros(now) / 1000 : now
     return `${balance}, not enough at the recent pace (runs out about ${day(nowMs + credit.lasts_days * 86_400_000)})`
   }

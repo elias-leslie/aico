@@ -253,6 +253,33 @@
       "max_output_tokens": 128000
     },
     {
+      "id": "codex/gpt-6.2-astra",
+      "name": "GPT-6.2 Astra",
+      "provider": "codex",
+      "family": "gpt",
+      "aliases": ["codex-6.2-astra", "gpt-6.2-astra"],
+      "context_window": 272000,
+      "max_output_tokens": 128000
+    },
+    {
+      "id": "codex/gpt-6.2-sol",
+      "name": "GPT-6.2 Sol",
+      "provider": "codex",
+      "family": "gpt",
+      "aliases": ["codex-6.2-sol", "gpt-6.2-sol"],
+      "context_window": 500000,
+      "max_output_tokens": 128000
+    },
+    {
+      "id": "codex/gpt-6.3-astra",
+      "name": "GPT-6.3 Astra",
+      "provider": "codex",
+      "family": "gpt",
+      "aliases": ["codex-6.3-astra", "gpt-6.3-astra"],
+      "context_window": 272000,
+      "max_output_tokens": 128000
+    },
+    {
       "id": "gemini-2.5-flash",
       "name": "Gemini 2.5 Flash",
       "provider": "gemini",

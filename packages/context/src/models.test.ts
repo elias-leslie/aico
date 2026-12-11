@@ -184,4 +184,41 @@ describe('models.discovered.json overlay', () => {
     expect(JSON.stringify(overlayRoute)).not.toContain('claude-experimental-99')
     expect(JSON.stringify(overlayRoute)).not.toContain('gpt-99-untested')
   })
+
+  it('registers Codex GPT-6.3 Astra and GPT-6.2 models with expected aliases and context windows', () => {
+    const catalog = new Catalog(MODELS, { overlayPath: null })
+
+    const astra63 = catalog.get('codex/gpt-6.3-astra')
+    expect(astra63).toMatchObject({
+      id: 'codex/gpt-6.3-astra',
+      provider: 'codex',
+      family: 'gpt',
+      context_window: 272000,
+      max_output_tokens: 128000,
+    })
+    expect(catalog.resolve('codex-6.3-astra')).toBe('codex/gpt-6.3-astra')
+    expect(catalog.resolve('gpt-6.3-astra')).toBe('codex/gpt-6.3-astra')
+
+    const sol62 = catalog.get('codex/gpt-6.2-sol')
+    expect(sol62).toMatchObject({
+      id: 'codex/gpt-6.2-sol',
+      provider: 'codex',
+      family: 'gpt',
+      context_window: 500000,
+      max_output_tokens: 128000,
+    })
+    expect(catalog.resolve('codex-6.2-sol')).toBe('codex/gpt-6.2-sol')
+    expect(catalog.resolve('gpt-6.2-sol')).toBe('codex/gpt-6.2-sol')
+
+    const astra62 = catalog.get('codex/gpt-6.2-astra')
+    expect(astra62).toMatchObject({
+      id: 'codex/gpt-6.2-astra',
+      provider: 'codex',
+      family: 'gpt',
+      context_window: 272000,
+      max_output_tokens: 128000,
+    })
+    expect(catalog.resolve('codex-6.2-astra')).toBe('codex/gpt-6.2-astra')
+    expect(catalog.resolve('gpt-6.2-astra')).toBe('codex/gpt-6.2-astra')
+  })
 })

@@ -15,8 +15,9 @@
 // A file in a home or working directory marked private contributes numbers only: its cursor
 // is keyed by a hash of its path, and neither its working directory nor its id is kept.
 
-import { existsSync, readdirSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { spawn } from 'node:child_process'
+import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
 import { transaction } from '@aico/store'
 import config from '../data/usage.json' with { type: 'json' }
 import { type Database, getState, putState } from './db'
@@ -38,6 +39,9 @@ import {
 } from './transcripts'
 
 const CODEX_SOURCE = 'codex_session_log'
+const CODEX_APP_SERVER_SOURCE = 'codex_app_server'
+const DEFAULT_PROBE_TIMEOUT_MS = 5_000
+const MAX_PROBE_BUFFER_BYTES = 2 * 1024 * 1024
 
 interface FileState {
   cwd?: string
@@ -376,4 +380,354 @@ function hidePrivateCursors(
     put.run(key, cursor.offset, JSON.stringify(hidden))
     saved.set(key, { offset: cursor.offset, state: JSON.stringify(hidden) })
   }
+}
+
+// --- Live Codex app-server rate-limit probe --------------------------------------
+
+export interface CodexAppServerProcess {
+  stdin: NodeJS.WritableStream | null
+  stdout: NodeJS.ReadableStream | null
+  stderr: NodeJS.ReadableStream | null
+  kill(signal?: NodeJS.Signals | number): boolean
+  on(event: 'error', listener: (error: Error) => void): this
+  on(event: 'close', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
+}
+
+export type CodexSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: { stdio: ['pipe', 'pipe', 'pipe']; env: NodeJS.ProcessEnv },
+) => CodexAppServerProcess
+
+export interface CodexLiveProbePayload {
+  /** Result object returned by `account/rateLimits/read`. */
+  rateLimits: unknown
+  /** Optional result object returned by `account/read` (fallback source for `planType`). */
+  account?: unknown
+}
+
+export interface CodexProbeOptions {
+  /** Explicit path to the `codex` executable (defaults to `findCodexBinary(env, home)`). */
+  bin?: string
+  home: string
+  env: NodeJS.ProcessEnv
+  /** Bounded probe timeout in milliseconds (default 5000). */
+  timeoutMs?: number
+  /** Optional test seam replacing `node:child_process.spawn`. */
+  spawnFn?: CodexSpawnFn
+}
+
+export interface CodexLiveOptions {
+  home: string
+  env: NodeJS.ProcessEnv
+  /** Epoch ms for stored `observed_at`. */
+  now: number
+  minIntervalS: number
+  timeoutMs?: number
+  /** Optional test seam returning a probed payload (null when Codex is unavailable). */
+  probeCodex?: () => Promise<CodexLiveProbePayload | null>
+}
+
+export interface CodexLiveResult {
+  status: 'ok' | 'unavailable' | 'fallback'
+  readings: number
+  planType: string | null
+}
+
+function isExecutable(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Locate the `codex` binary from `AICO_CODEX_BIN`, `PATH`, `<home>/.codex/bin/codex`, or `<home>/.local/bin/codex`. */
+export function findCodexBinary(env: NodeJS.ProcessEnv, home: string): string | null {
+  const override = env.AICO_CODEX_BIN?.trim()
+  if (override) return existsSync(override) && isExecutable(override) ? override : null
+  const pathDirs = (env.PATH ?? '').split(delimiter).filter(Boolean)
+  for (const dir of pathDirs) {
+    const candidate = join(dir, 'codex')
+    if (existsSync(candidate) && isExecutable(candidate)) return candidate
+  }
+  for (const candidate of [
+    join(home, '.codex', 'bin', 'codex'),
+    join(home, '.local', 'bin', 'codex'),
+  ]) {
+    if (existsSync(candidate) && isExecutable(candidate)) return candidate
+  }
+  return null
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+function parseEpochMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value > 1e12 ? value : value * 1000
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value.trim())
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+/**
+ * Parse `account/rateLimits/read` (plus optional `account/read`) results from `codex app-server`
+ * into standard `ReadingEvent`s (`source: 'codex_app_server'`). Supports both camelCase
+ * (`windowDurationMins`, `usedPercent`, `resetsAt`, `planType`) and snake_case field names.
+ */
+export function parseCodexRateLimits(
+  payload: CodexLiveProbePayload | null | undefined,
+  observedAtMs: number,
+): { events: ReadingEvent[]; planType: string | null } {
+  if (!payload) return { events: [], planType: null }
+  const account = asRecord(payload.account)
+  const nestedAccount = asRecord(account?.account)
+  const accountPlanType =
+    stringOrNull(nestedAccount?.planType) ??
+    stringOrNull(nestedAccount?.plan_type) ??
+    stringOrNull(account?.planType) ??
+    stringOrNull(account?.plan_type)
+
+  const raw = asRecord(payload.rateLimits)
+  const byLimitId = asRecord(raw?.rateLimitsByLimitId)
+  const snapshot =
+    asRecord(raw?.rateLimits) ??
+    asRecord(byLimitId?.codex) ??
+    (raw && ('primary' in raw || 'secondary' in raw) ? raw : null)
+
+  const planType =
+    stringOrNull(snapshot?.planType) ?? stringOrNull(snapshot?.plan_type) ?? accountPlanType
+
+  const events: ReadingEvent[] = []
+  if (snapshot) {
+    for (const slot of ['primary', 'secondary'] as const) {
+      const win = asRecord(snapshot[slot])
+      if (!win) continue
+      const minutes =
+        typeof win.windowDurationMins === 'number'
+          ? win.windowDurationMins
+          : typeof win.window_minutes === 'number'
+            ? win.window_minutes
+            : Number.NaN
+      const used =
+        typeof win.usedPercent === 'number'
+          ? win.usedPercent
+          : typeof win.used_percent === 'number'
+            ? win.used_percent
+            : Number.NaN
+      if (!Number.isInteger(minutes) || minutes <= 0 || !Number.isFinite(used)) continue
+      events.push({
+        provider: 'codex',
+        window_minutes: minutes,
+        observedAt: observedAtMs,
+        used_percent: Math.min(100, Math.max(0, used)),
+        resetsAt: parseEpochMs(win.resetsAt ?? win.resets_at ?? null),
+        source: CODEX_APP_SERVER_SOURCE,
+        plan_type: planType,
+      })
+    }
+  }
+  return { events, planType }
+}
+
+/**
+ * Query live rate limits (`account/rateLimits/read`) and account plan (`account/read`) from
+ * `codex app-server --stdio` over JSON-RPC with a bounded timeout. Returns `null` when Codex
+ * is unavailable, offline, times out, or returns an error.
+ */
+export async function probeCodexRateLimits(
+  options: CodexProbeOptions,
+): Promise<CodexLiveProbePayload | null> {
+  const bin = options.bin ?? findCodexBinary(options.env, options.home)
+  if (!bin) return null
+  const timeoutMs = Math.max(10, options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS)
+  const spawnImpl: CodexSpawnFn =
+    options.spawnFn ?? ((command, args, spawnOptions) => spawn(command, args, spawnOptions))
+  const env: NodeJS.ProcessEnv = { ...options.env, HOME: options.env.HOME ?? options.home }
+
+  let child: CodexAppServerProcess
+  try {
+    child = spawnImpl(bin, ['app-server', '--stdio'], { stdio: ['pipe', 'pipe', 'pipe'], env })
+  } catch {
+    return null
+  }
+  if (!child.stdin || !child.stdout) {
+    try {
+      child.kill()
+    } catch {
+      // ignore
+    }
+    return null
+  }
+  const stdin = child.stdin
+  const stdout = child.stdout
+
+  return new Promise<CodexLiveProbePayload | null>((resolve) => {
+    let settled = false
+    let initialized = false
+    let gotAccount = false
+    let gotRateLimits = false
+    let accountResult: unknown = null
+    let rateLimitsResult: unknown = null
+    let buffer = ''
+
+    const currentPayload = (): CodexLiveProbePayload | null =>
+      rateLimitsResult !== null ? { rateLimits: rateLimitsResult, account: accountResult } : null
+
+    const finish = (payload: CodexLiveProbePayload | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      try {
+        stdin.end()
+      } catch {
+        // ignore
+      }
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      resolve(payload)
+    }
+
+    const writeMessage = (message: Record<string, unknown>): void => {
+      if (settled) return
+      try {
+        stdin.write(`${JSON.stringify(message)}\n`)
+      } catch {
+        finish(currentPayload())
+      }
+    }
+
+    const maybeFinish = (): void => {
+      if (gotAccount && gotRateLimits) finish(currentPayload())
+    }
+
+    const handleLine = (line: string): void => {
+      const trimmed = line.trim()
+      if (!trimmed) return
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(trimmed)
+      } catch {
+        return
+      }
+      const msg = asRecord(parsed)
+      if (!msg || typeof msg.id !== 'number') return
+      if (msg.id === 1) {
+        if (msg.error !== undefined) {
+          finish(null)
+          return
+        }
+        if (!initialized) {
+          initialized = true
+          writeMessage({ jsonrpc: '2.0', method: 'initialized', params: {} })
+          writeMessage({ jsonrpc: '2.0', id: 2, method: 'account/read', params: {} })
+          writeMessage({ jsonrpc: '2.0', id: 3, method: 'account/rateLimits/read', params: {} })
+        }
+        return
+      }
+      if (msg.id === 2) {
+        gotAccount = true
+        accountResult = msg.error !== undefined ? null : (msg.result ?? null)
+        maybeFinish()
+        return
+      }
+      if (msg.id === 3) {
+        gotRateLimits = true
+        rateLimitsResult = msg.error !== undefined ? null : (msg.result ?? null)
+        maybeFinish()
+      }
+    }
+
+    const timer = setTimeout(() => finish(currentPayload()), timeoutMs)
+    stdin.on('error', () => {
+      // Avoid unhandled EPIPE when the child exits before stdin drains.
+    })
+    child.stderr?.on('data', () => {
+      // Drain stderr so the child cannot block on a full pipe buffer.
+    })
+    stdout.on('data', (chunk: Buffer | string) => {
+      if (settled) return
+      buffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+      if (buffer.length > MAX_PROBE_BUFFER_BYTES) {
+        finish(currentPayload())
+        return
+      }
+      for (;;) {
+        const nl = buffer.indexOf('\n')
+        if (nl < 0) break
+        const line = buffer.slice(0, nl)
+        buffer = buffer.slice(nl + 1)
+        handleLine(line)
+        if (settled) return
+      }
+    })
+    child.on('error', () => finish(null))
+    child.on('close', () => {
+      if (!settled && buffer.trim()) handleLine(buffer)
+      finish(currentPayload())
+    })
+
+    writeMessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { clientInfo: { name: 'aico-usage', version: '1.0.0' } },
+    })
+  })
+}
+
+/**
+ * Probe live Codex quota via `codex app-server --stdio` and store any returned window readings.
+ * Never throws on unavailable/offline Codex so callers fall back cleanly to session logs.
+ */
+export async function collectCodexLive(
+  db: Database,
+  options: CodexLiveOptions,
+): Promise<CodexLiveResult> {
+  let payload: CodexLiveProbePayload | null = null
+  if (options.probeCodex) {
+    try {
+      payload = await options.probeCodex()
+    } catch {
+      return { status: 'fallback', readings: 0, planType: null }
+    }
+    if (!payload) return { status: 'unavailable', readings: 0, planType: null }
+  } else {
+    const bin = findCodexBinary(options.env, options.home)
+    if (!bin) return { status: 'unavailable', readings: 0, planType: null }
+    payload = await probeCodexRateLimits({
+      bin,
+      home: options.home,
+      env: options.env,
+      timeoutMs: options.timeoutMs,
+    })
+    if (!payload) return { status: 'fallback', readings: 0, planType: null }
+  }
+
+  const { events, planType } = parseCodexRateLimits(payload, options.now)
+  if (!events.length) return { status: 'fallback', readings: 0, planType }
+
+  const readings = transaction(db, () => {
+    let stored = 0
+    for (const event of events) {
+      if (storeReading(db, event, options.minIntervalS)) stored += 1
+    }
+    return stored
+  })
+  return { status: 'ok', readings, planType }
 }

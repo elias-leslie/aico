@@ -29,8 +29,29 @@ it('says credits last past the reset', () => {
   )
 })
 
-it('does not promise a runway for an empty balance', () => {
+it('does not promise a runway for an empty or negligible balance that rounds to 0', () => {
   expect(creditText(credit({ balance: 0, lasts_days: 0 }), NOW)).toBe('0 credits left')
+  expect(
+    creditText(
+      credit({
+        balance: 0.1,
+        lasts_days: 0,
+        lasts_past_reset: false,
+        earliest_expiry: '2026-12-31T23:59:59.000Z',
+      }),
+      NOW,
+    ),
+  ).toBe('0 credits left')
+  expect(
+    creditText(
+      credit({
+        balance: 0.4,
+        lasts_days: null,
+        lasts_past_reset: true,
+      }),
+      NOW,
+    ),
+  ).toBe('0 credits left')
 })
 
 it('an unreadable window says it was not reported this time, with when it was last known', () => {

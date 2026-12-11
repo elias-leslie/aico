@@ -39,20 +39,29 @@ export function storeReading(db: Database, event: ReadingEvent, minIntervalS: nu
   if (prev) {
     const prevResets = prev.resets_at ? micros(prev.resets_at) / 1000 : 0
     const prevAt = micros(prev.observed_at) / 1000
-    // A reading that names no reset takes the reset of the open window on record.
-    if (resets === null && prevResets > event.observedAt) resets = prevResets
-    if (resets !== null && resets < prevResets - 60_000) return false
-    const same =
-      (resets !== null && Math.abs(resets - prevResets) <= 60_000) ||
-      (resets === null && prev.resets_at === null)
-    if (
-      same &&
-      used <= prev.used_percent &&
-      event.plan_type === prev.plan_type &&
-      event.observedAt - prevAt < minIntervalS * 1000
-    )
-      return false
-    if (resets !== null && same && used < prev.used_percent) used = prev.used_percent
+    // A newer reading under a different plan starts a fresh window cycle rather than
+    // being treated as stale against the previous plan's reset time or high-water mark.
+    const planChanged =
+      event.plan_type !== null &&
+      prev.plan_type !== null &&
+      event.plan_type.toLowerCase() !== prev.plan_type.toLowerCase() &&
+      event.observedAt > prevAt
+    if (!planChanged) {
+      // A reading that names no reset takes the reset of the open window on record.
+      if (resets === null && prevResets > event.observedAt) resets = prevResets
+      if (resets !== null && resets < prevResets - 60_000) return false
+      const same =
+        (resets !== null && Math.abs(resets - prevResets) <= 60_000) ||
+        (resets === null && prev.resets_at === null)
+      if (
+        same &&
+        used <= prev.used_percent &&
+        event.plan_type === prev.plan_type &&
+        event.observedAt - prevAt < minIntervalS * 1000
+      )
+        return false
+      if (resets !== null && same && used < prev.used_percent) used = prev.used_percent
+    }
   }
   db.prepare(
     'INSERT OR IGNORE INTO readings (provider, window_minutes, observed_at, used_percent, resets_at, source, plan_type) VALUES (?, ?, ?, ?, ?, ?, ?)',

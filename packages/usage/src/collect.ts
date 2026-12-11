@@ -8,7 +8,7 @@ import { collectAgyCli } from './agy'
 import { collectAgyTranscripts } from './agy-transcripts'
 import { collectClaude, statuslinePaths } from './claude'
 import { collectClaudeTranscripts } from './claude-transcripts'
-import { collectCodex } from './codex'
+import { type CodexLiveProbePayload, collectCodex, collectCodexLive } from './codex'
 import { type Database, getState, putState } from './db'
 import { notePlanUse } from './facts'
 import { nativeHomes, privateMatcher } from './homes'
@@ -27,6 +27,8 @@ export interface CollectIo {
   plans: Plans
   /** Optional test seam returning raw `agy usage --json` output (null when unavailable). */
   runAgyUsage?: () => Promise<string | null>
+  /** Optional test seam returning live Codex `app-server` probe payload (null when unavailable). */
+  probeCodex?: () => Promise<CodexLiveProbePayload | null>
 }
 
 export interface Collected {
@@ -120,6 +122,21 @@ export async function collect(db: Database, io: CollectIo): Promise<Collected> {
   } catch {
     // The message could carry a file path; say only what failed.
     fail('codex', new Error("Codex's session logs could not be read"))
+  }
+
+  // Live Codex app-server probe: reads account/rateLimits/read + account/read directly so plan
+  // upgrades pick up fresh windows immediately without waiting for a session turn. Falls back
+  // cleanly to the session-log readings above when Codex is unavailable or offline.
+  try {
+    await collectCodexLive(db, {
+      home: io.home,
+      env: io.env,
+      now: io.now,
+      minIntervalS: gap,
+      probeCodex: io.probeCodex,
+    })
+  } catch {
+    // Clean fallback: session logs already supplied any readings on disk.
   }
 
   try {
