@@ -837,7 +837,7 @@
   .configBox,
   .watermarkWarn,
   .invoiceBar,
-  [data-no-print="true"] {
+  :global([data-no-print="true"]) {
     display: none !important;
   }
 
