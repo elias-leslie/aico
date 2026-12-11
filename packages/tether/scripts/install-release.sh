@@ -7,10 +7,25 @@
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-# A source checkout keeps the root-watch script in native/host-steward; an
-# installed release (what a hub sends to a host) has it under scripts/.
+# A source checkout keeps the root-watch script and its aico_cli package in
+# native/host-steward; an installed release (what a hub sends to a host) has
+# the single self-contained zipapp already built under scripts/.
 root_watch="$repo/scripts/aico-root-watch.py"
-[ -f "$root_watch" ] || root_watch="$repo/../../native/host-steward/aico-root-watch.py"
+root_watch_tmp=""
+cleanup_root_watch() {
+  [ -z "$root_watch_tmp" ] || rm -f "$root_watch_tmp"
+}
+trap cleanup_root_watch EXIT
+if [ ! -f "$root_watch" ]; then
+  steward_dir="$repo/../../native/host-steward"
+  if [ -f "$steward_dir/aico_cli/bundle.py" ]; then
+    root_watch_tmp="$(mktemp "${TMPDIR:-/tmp}/aico-root-watch.XXXXXX")"
+    python3 "$steward_dir/aico_cli/bundle.py" "$steward_dir" "$root_watch_tmp"
+    root_watch="$root_watch_tmp"
+  else
+    root_watch="$steward_dir/aico-root-watch.py"
+  fi
+fi
 lib_dir="${TETHER_LIB_DIR:-$HOME/.local/lib/tether}"
 
 install_copy() {
