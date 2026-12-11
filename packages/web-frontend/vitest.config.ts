@@ -18,6 +18,9 @@ export default defineConfig({
   },
   test: {
     name: 'web-frontend',
+    // Default to jsdom for .test.tsx and DOM/hook tests; pure logic .test.ts files opt into
+    // `// @vitest-environment node` (Vitest 4 removed environmentMatchGlobs, and root
+    // vitest.config.ts extends this file as a single project).
     environment: 'jsdom',
     // Threads share one process per worker: a quarter of the system time of forked jsdom workers.
     pool: 'threads',

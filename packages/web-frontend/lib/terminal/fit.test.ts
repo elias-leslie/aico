@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import { MIN_FIT_COLS, MIN_FIT_ROWS } from '../constants/terminal'
 import { fitTerminal, usableDimensions } from './fit'

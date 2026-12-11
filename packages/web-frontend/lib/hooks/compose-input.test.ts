@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it, vi } from 'vitest'
 import type { TerminalHandle } from '@/components/terminal.types'
 import { commitComposeInput } from './compose-input'

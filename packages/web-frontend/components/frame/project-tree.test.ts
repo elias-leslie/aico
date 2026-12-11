@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { Attention } from '@/lib/attention'
 import type { ProjectSummary } from '@/lib/projects'

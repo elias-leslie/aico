@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { Attention } from '../attention'
 import { askText, NO_ASKS, rowState } from './triage'

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import type { HostChoice } from './hooks/use-hosts'
 import type { MachineGuest } from './hooks/use-machine-guests'

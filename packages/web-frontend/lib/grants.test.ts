@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest'
 import { grantsLine, grantUseLine, splitGrants, statement } from './grants'
 
