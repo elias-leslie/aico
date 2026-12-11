@@ -316,12 +316,14 @@ export function ProjectsSection({
   slots,
   currentId,
   onSelect,
+  onOpenWorkbench,
   bare = false,
   dedupeNeedsYou = false,
 }: {
   slots: Slot[]
   currentId?: string
   onSelect: (slot: Slot) => void
+  onOpenWorkbench?: (slot: Slot) => void
   /** Without its heading: a pop-out names it already. */
   bare?: boolean
   /** Exclude blocked sessions already shown in Needs you directly above. */
@@ -333,6 +335,7 @@ export function ProjectsSection({
   const ctx: RowsContext = {
     currentId,
     onSelect,
+    onOpenWorkbench,
     severalHosts: slots.some((slot) => slot.host),
     dedupeNeedsYou,
   }

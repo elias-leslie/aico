@@ -181,6 +181,24 @@ describe('ProjectsSection', () => {
     )
   })
 
+  it('offers Open in Workbench in a session row action menu when wired', () => {
+    setAttention({ a: state('working') })
+    const rowSlot = slot('a', 'Dock work', 'aico')
+    const onOpenWorkbench = vi.fn()
+    render(
+      <ProjectsSection
+        slots={[rowSlot]}
+        onSelect={vi.fn()}
+        onOpenWorkbench={onOpenWorkbench}
+      />,
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for Dock work' }),
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Open in Workbench' }))
+    expect(onOpenWorkbench).toHaveBeenCalledWith(rowSlot)
+  })
+
   it('omits blocked no-ask sessions and suppresses duplicated waiting badges when dedupeNeedsYou is enabled', () => {
     setAttention(
       {

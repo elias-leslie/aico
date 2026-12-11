@@ -1,6 +1,13 @@
 'use client'
 
-import { Download, ExternalLink, FileDiff, RefreshCw } from 'lucide-react'
+import {
+  ChevronRight,
+  Download,
+  ExternalLink,
+  FileDiff,
+  RefreshCw,
+} from 'lucide-react'
+import Link from 'next/link'
 import { useCallback, useEffect, useState } from 'react'
 import {
   type ChangeDiffResponse,
@@ -45,11 +52,27 @@ function shortTime(iso: string): string {
 
 export interface ChangesViewProps {
   initialProject?: string
+  /** Optional session/checkout scope when docked beside a session. */
+  scopeProject?: string | null
+  scopeHost?: string | null
+  scopeBranch?: string | null
+  /** Show a subtle "All changes ›" link to /changes (used inside the docked Workbench). */
+  showAllChangesLink?: boolean
+  /** Optional navigation handler for "All changes ›" (e.g. FrameContext.open). */
+  onOpenAllChanges?: (href: string) => void
 }
 
-export function ChangesView({ initialProject = '' }: ChangesViewProps) {
-  const [project, setProject] = useState(initialProject)
-  const [host, setHost] = useState('')
+export function ChangesView({
+  initialProject = '',
+  scopeProject,
+  scopeHost,
+  scopeBranch,
+  showAllChangesLink = false,
+  onOpenAllChanges,
+}: ChangesViewProps) {
+  const [project, setProject] = useState(scopeProject ?? initialProject)
+  const [host, setHost] = useState(scopeHost ?? '')
+  const [branchFilter, setBranchFilter] = useState(scopeBranch ?? '')
   const [stateFilter, setStateFilter] =
     useState<NonNullable<ChangesQuery['state']>>('all')
   const [windowFilter, setWindowFilter] =
@@ -65,6 +88,17 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
   const [diffLoading, setDiffLoading] = useState<string | null>(null)
   const [diffError, setDiffError] = useState<Record<string, string>>({})
   const [savingKey, setSavingKey] = useState<string | null>(null)
+
+  // Keep docked scope in sync when switching active sessions or checkouts.
+  useEffect(() => {
+    if (scopeProject !== undefined) setProject(scopeProject ?? '')
+  }, [scopeProject])
+  useEffect(() => {
+    if (scopeHost !== undefined) setHost(scopeHost ?? '')
+  }, [scopeHost])
+  useEffect(() => {
+    if (scopeBranch !== undefined) setBranchFilter(scopeBranch ?? '')
+  }, [scopeBranch])
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -164,9 +198,15 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
     }
   }
 
-  const items = data?.items ?? []
+  const rawItems = data?.items ?? []
+  const items = branchFilter
+    ? rawItems.filter((item) => item.branch === branchFilter)
+    : rawItems
   const projects = data?.filters.projects ?? []
   const hosts = data?.filters.hosts ?? []
+  const allChangesHref = project
+    ? `/changes?project=${encodeURIComponent(project)}`
+    : '/changes'
 
   return (
     <div
@@ -283,7 +323,38 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
           })}
         </div>
 
+        {branchFilter && (
+          <button
+            type="button"
+            onClick={() => setBranchFilter('')}
+            title="Show all branches"
+            className="inline-flex items-center gap-1 rounded px-2 py-1 font-mono text-xs"
+            style={{
+              backgroundColor: 'var(--beacon-tint)',
+              color: 'var(--lantern)',
+              border: '1px solid var(--frame-edge)',
+            }}
+          >
+            {branchFilter} ×
+          </button>
+        )}
+
         <div className="ml-auto flex items-center gap-1.5">
+          {showAllChangesLink && (
+            <Link
+              href={allChangesHref}
+              onClick={(event) => {
+                if (!onOpenAllChanges) return
+                event.preventDefault()
+                onOpenAllChanges(allChangesHref)
+              }}
+              className="inline-flex items-center gap-0.5 rounded px-2 py-1 text-xs"
+              style={{ color: 'var(--lantern)' }}
+            >
+              All changes
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Link>
+          )}
           <button
             type="button"
             disabled={fetchingGit}
@@ -363,9 +434,25 @@ export function ChangesView({ initialProject = '' }: ChangesViewProps) {
         )}
 
         {!loading && !error && items.length === 0 && (
-          <p className="text-xs" style={{ color: 'var(--mist)' }}>
-            No changes match these filters.
-          </p>
+          <div
+            className="flex flex-wrap items-center gap-2 text-xs"
+            style={{ color: 'var(--mist)' }}
+          >
+            <p>
+              {branchFilter && rawItems.length > 0
+                ? `No changes on ${branchFilter} in this window.`
+                : 'No changes match these filters.'}
+            </p>
+            {branchFilter && rawItems.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setBranchFilter('')}
+                className="lantern-btn small"
+              >
+                Show all branches ({rawItems.length})
+              </button>
+            )}
+          </div>
         )}
 
         <ul className="space-y-2">

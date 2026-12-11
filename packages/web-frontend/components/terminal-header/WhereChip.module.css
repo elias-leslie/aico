@@ -1,0 +1,63 @@
+/* Read-only where chip in the slim session header (host · branch · +N −M).
+   Lantern tokens only (packages/ui-kit/src/tokens.css). */
+
+.where {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  max-width: 100%;
+  padding: 0 9px;
+  border-radius: 7px;
+  background: var(--ink);
+  border: 1px solid rgb(var(--glass-rgb) / 0.08);
+  font: 11.5px / 1 var(--font-mono);
+  color: var(--mist);
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  transition:
+    border-color 0.18s var(--ease-arrival),
+    color 0.18s var(--ease-arrival);
+}
+
+button.where {
+  cursor: pointer;
+}
+
+button.where:hover {
+  border-color: var(--frame-edge);
+  color: var(--bone);
+}
+
+button.where:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+
+.where.mobile {
+  height: 36px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.add {
+  color: var(--jade);
+}
+
+.del {
+  color: var(--ember);
+}

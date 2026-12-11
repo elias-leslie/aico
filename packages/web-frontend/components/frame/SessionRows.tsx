@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   ExternalLink,
+  PanelsTopLeft,
   Pencil,
   Pin,
   PinOff,
@@ -74,6 +75,7 @@ const JSON_HEADERS = { 'Content-Type': 'application/json' }
 export interface RowsContext {
   currentId?: string
   onSelect: (slot: TerminalSlot | PaneSlot) => void
+  onOpenWorkbench?: (slot: TerminalSlot | PaneSlot) => void
   /** Sessions run in more than one place, so where one runs is worth saying. */
   severalHosts: boolean
   /** Needs you is shown above this list, so sessions with open blocking asks stay calm here. */
@@ -307,6 +309,25 @@ export function SessionRow({
           closePopover?.()
         },
       },
+      ...(ctx.onOpenWorkbench
+        ? [
+            {
+              id: 'open-workbench',
+              label: 'Open in Workbench',
+              icon: (
+                <PanelsTopLeft
+                  className="h-4 w-4"
+                  strokeWidth={1.7}
+                  aria-hidden="true"
+                />
+              ),
+              onSelect: () => {
+                ctx.onOpenWorkbench?.(slot)
+                closePopover?.()
+              },
+            },
+          ]
+        : []),
       {
         id: 'pin',
         label: isPinned ? 'Unpin' : 'Pin',

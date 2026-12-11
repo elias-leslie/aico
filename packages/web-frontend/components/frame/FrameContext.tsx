@@ -38,6 +38,12 @@ import {
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useLocalStorageState } from '@/lib/hooks/use-local-storage-state'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
+import {
+  isOutputFindKey,
+  requestOutputFind,
+  shouldAutoFoldPanel,
+  subscribeWorkbenchDockOpen,
+} from '@/lib/workbench-dock'
 import { settingsPlaceAt } from './settings-places'
 
 /** The left side sits beside the session: any window this wide, and a desktop
@@ -239,6 +245,34 @@ export function FrameProvider({
     const id = takeAskFromUrl()
     if (id) openNeedsYou(id)
   }, [])
+
+  // Opening the docked Workbench below 1600px folds the left Panel to the 64px Rail
+  // so the active session retains usable width.
+  const autoFoldState = useRef({ docked, tier, setTier })
+  autoFoldState.current = { docked, tier, setTier }
+  useEffect(() => {
+    return subscribeWorkbenchDockOpen(() => {
+      const current = autoFoldState.current
+      if (
+        shouldAutoFoldPanel(window.innerWidth, current.docked, current.tier)
+      ) {
+        current.setTier('rail')
+      }
+    })
+  }, [])
+
+  // Alt+F opens/focuses the floating output find bar, never hijacking Ctrl+F (which goes to PTY).
+  useEffect(() => {
+    const onFindKey = (event: KeyboardEvent) => {
+      if (!isOutputFindKey(event)) return
+      if (tier === 'full' || dialogOpen()) return
+      event.preventDefault()
+      event.stopPropagation()
+      requestOutputFind()
+    }
+    window.addEventListener('keydown', onFindKey, true)
+    return () => window.removeEventListener('keydown', onFindKey, true)
+  }, [tier])
 
   // Alt+K opens/focuses global search anywhere (including inside a session), never hijacking Ctrl+K.
   useEffect(() => {

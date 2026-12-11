@@ -1,0 +1,171 @@
+/* Docked Workbench panel beside the active session on desktop.
+   Uses Lantern tokens only (packages/ui-kit/src/tokens.css). */
+
+.dock {
+  position: relative;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  background: var(--rim);
+  border-left: 1px solid var(--frame-edge);
+  transition: width 0.2s var(--ease-arrival);
+}
+
+.dock.dragging {
+  transition: none;
+}
+
+.handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -5px;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 6;
+  touch-action: none;
+}
+
+.handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.18s var(--ease-arrival);
+}
+
+.handle:hover::after,
+.handle:focus-visible::after,
+.dragging .handle::after {
+  background: rgb(var(--lantern-rgb) / 0.42);
+}
+
+.handle:focus-visible {
+  outline: none;
+}
+
+.grip {
+  position: absolute;
+  top: 50%;
+  left: 1px;
+  width: 8px;
+  height: 36px;
+  margin-top: -18px;
+  border-radius: 4px;
+  background: var(--rim);
+  border: 1px solid rgb(var(--glass-rgb) / 0.12);
+}
+
+.grip::before {
+  content: "";
+  position: absolute;
+  top: 10px;
+  left: 2px;
+  width: 2px;
+  height: 14px;
+  border-left: 1px solid var(--mist);
+  border-right: 1px solid var(--mist);
+  opacity: 0.6;
+}
+
+.tabBar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 46px;
+  padding: 0 6px 0 8px;
+  border-bottom: 1px solid rgb(var(--glass-rgb) / 0.06);
+  background: var(--rim);
+}
+
+.tabList {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabList::-webkit-scrollbar {
+  display: none;
+}
+
+.tab {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--mist);
+  font-size: 12.5px;
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background 0.18s var(--ease-arrival),
+    color 0.18s var(--ease-arrival);
+}
+
+.tab:hover {
+  background: var(--paper);
+  color: var(--bone);
+}
+
+.tab[aria-selected="true"] {
+  background: var(--paper-veil);
+  color: var(--bone);
+}
+
+.tab[aria-selected="true"] .tabIcon {
+  color: var(--lantern);
+}
+
+.tab:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+
+.vsep {
+  width: 1px;
+  height: 18px;
+  margin: 0 5px;
+  background: rgb(var(--glass-rgb) / 0.12);
+  flex: none;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.blocked {
+  font-size: 11.5px;
+  color: var(--beacon);
+  padding: 0 6px;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dock {
+    transition-duration: 0.01s;
+  }
+}

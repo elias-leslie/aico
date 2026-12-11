@@ -23,11 +23,13 @@ export function Panel({
   currentId,
   onSelect,
   onNewSession,
+  onOpenWorkbench,
 }: {
   slots: Array<TerminalSlot | PaneSlot>
   currentId?: string
   onSelect: (slot: TerminalSlot | PaneSlot) => void
   onNewSession?: () => void
+  onOpenWorkbench?: (slot: TerminalSlot | PaneSlot) => void
 }) {
   const frame = useFrame()
   const auth = useAuthSession()
@@ -63,6 +65,7 @@ export function Panel({
           slots={slots}
           currentId={currentId}
           onSelect={onSelect}
+          onOpenWorkbench={onOpenWorkbench}
           dedupeNeedsYou={!auth.isCollaborator}
         />
       </div>

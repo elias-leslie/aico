@@ -1,0 +1,339 @@
+'use client'
+
+import { clsx } from 'clsx'
+import { ExternalLink, X } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { ChangesView } from '@/components/changes/ChangesView'
+import { useFrame } from '@/components/frame/FrameContext'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
+import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
+import type { ActiveSession } from '@/lib/utils/slot'
+import {
+  groupedWorkbenchTabs,
+  openWorkbench,
+  type WorkbenchTab,
+} from '@/lib/workbench'
+import {
+  clampDockWidth,
+  closeDockedWorkbench,
+  notifyWorkbenchDockOpen,
+  setDockedWorkbenchTab,
+  setDockedWorkbenchWidth,
+  useWorkbenchDock,
+  WORKBENCH_DEFAULT_WIDTH,
+  WORKBENCH_MAX_WIDTH,
+  WORKBENCH_MIN_WIDTH,
+  workbenchSessionKey,
+} from '@/lib/workbench-dock'
+import { DockedDesignsTab } from './DockedDesignsTab'
+import { DockedNotesTab } from './DockedNotesTab'
+import { DockedFilesTab } from './FilesTab'
+import { ShellTab } from './ShellTab'
+import { TAB_VIEWS } from './tab-views'
+import styles from './WorkbenchDock.module.css'
+
+const KEY_STEP = 40
+
+export interface WorkbenchDockProps {
+  session: ActiveSession | null
+  allSessions?: readonly ActiveSession[]
+  fontSize?: TerminalFontSize
+  /** True while a Full-tier page covers the session and dock underneath. */
+  inert?: boolean
+  onInsertPath?: (path: string) => void
+  onSwitchMainMode?: (mode: string) => void
+}
+
+/**
+ * Resizable right-side docked Workbench beside the active session on desktop.
+ * Session-scoped tabs (`Files · Changes · Shell`) are separated by a thin
+ * vertical divider from global tabs (`Designs · Notes`). Collaborators see
+ * `Changes · Designs` only (and `Preview` in P3).
+ */
+export function WorkbenchDock({
+  session,
+  allSessions = [],
+  fontSize = 14,
+  inert = false,
+  onInsertPath,
+  onSwitchMainMode,
+}: WorkbenchDockProps) {
+  const frame = useFrame()
+  const { isCollaborator } = useAuthSession()
+  const sessionKey = workbenchSessionKey(session)
+  const dock = useWorkbenchDock(sessionKey, { isCollaborator, isPhone: false })
+  const { session: sessionTabs, global: globalTabs } = groupedWorkbenchTabs({
+    isCollaborator,
+    isPhone: false,
+  })
+  const hasTabs = sessionTabs.length > 0 || globalTabs.length > 0
+
+  const rootRef = useRef<HTMLElement>(null)
+  const dragRef = useRef<{
+    x: number
+    start: number
+    container: number
+  } | null>(null)
+  const lastDragWidth = useRef(0)
+  const [dragWidth, setDragWidth] = useState<number | null>(null)
+  const [popupBlocked, setPopupBlocked] = useState(false)
+
+  // If a session restores with the dock open on a <1600px viewport, fold Panel -> Rail once.
+  const visible = dock.open && hasTabs
+  useEffect(() => {
+    if (!visible) return
+    notifyWorkbenchDockOpen()
+  }, [visible])
+
+  // Clear pop-up notice when hiding the dock.
+  useEffect(() => {
+    if (!visible) setPopupBlocked(false)
+  }, [visible])
+
+  if (!visible) return null
+
+  const containerWidth = () =>
+    rootRef.current?.parentElement?.getBoundingClientRect().width ||
+    (typeof window !== 'undefined' ? window.innerWidth : 1440)
+
+  const shownWidth = dragWidth ?? dock.width
+  const shellCompanion =
+    session && session.mode !== 'shell'
+      ? session.companions.find((companion) => companion.mode === 'shell')
+      : undefined
+
+  const handlePopOut = () => {
+    const params: Record<string, string | null | undefined> = {
+      project: session?.projectId ?? null,
+      session: session?.sessionId ?? null,
+      host: session?.host ?? null,
+      branch: dock.changesScope?.branch ?? null,
+      shell: dock.tab === 'shell' ? shellCompanion?.sessionId : null,
+    }
+    if (openWorkbench(dock.tab, params)) {
+      setPopupBlocked(false)
+      closeDockedWorkbench(sessionKey)
+    } else {
+      setPopupBlocked(true)
+    }
+  }
+
+  const sessionName = (prefix: string) => {
+    const match = allSessions.find((candidate) =>
+      candidate.sessionId?.startsWith(prefix),
+    )
+    return match ? match.title : null
+  }
+
+  const renderTabButton = (entry: { id: WorkbenchTab; label: string }) => {
+    const Icon = TAB_VIEWS[entry.id].icon
+    const active = dock.tab === entry.id
+    return (
+      <button
+        key={entry.id}
+        type="button"
+        role="tab"
+        id={`workbench-dock-tab-${entry.id}`}
+        aria-selected={active}
+        aria-controls="workbench-dock-panel"
+        data-testid={`workbench-dock-tab-${entry.id}`}
+        className={styles.tab}
+        onClick={() => {
+          setPopupBlocked(false)
+          setDockedWorkbenchTab(sessionKey, entry.id, {
+            isCollaborator,
+            isPhone: false,
+          })
+        }}
+      >
+        <Icon
+          className={clsx('h-3.5 w-3.5', styles.tabIcon)}
+          strokeWidth={1.7}
+        />
+        {entry.label}
+      </button>
+    )
+  }
+
+  const renderBody = () => {
+    switch (dock.tab) {
+      case 'files':
+        return (
+          <DockedFilesTab
+            session={session}
+            request={dock.filesRequest}
+            requestNonce={dock.filesRequestNonce}
+            onInsertPath={onInsertPath}
+            sessionName={sessionName}
+          />
+        )
+      case 'changes':
+        return (
+          <ChangesView
+            scopeProject={
+              dock.changesScope?.project ?? session?.projectId ?? ''
+            }
+            scopeHost={dock.changesScope?.host ?? session?.host ?? ''}
+            scopeBranch={dock.changesScope?.branch ?? ''}
+            showAllChangesLink
+            onOpenAllChanges={frame ? (href) => frame.open(href) : undefined}
+          />
+        )
+      case 'shell':
+        return (
+          <ShellTab
+            session={session}
+            fontSize={fontSize}
+            focusNonce={dock.shellFocusNonce}
+            onSwitchMainMode={onSwitchMainMode}
+          />
+        )
+      case 'designs':
+        return <DockedDesignsTab preferProject={session?.projectId ?? null} />
+      case 'notes':
+        return <DockedNotesTab defaultProject={session?.projectId ?? null} />
+    }
+  }
+
+  return (
+    <aside
+      ref={rootRef}
+      aria-label="Workbench"
+      data-testid="workbench-dock"
+      data-tab={dock.tab}
+      inert={inert}
+      className={clsx(styles.dock, dragWidth !== null && styles.dragging)}
+      style={{ width: shownWidth }}
+    >
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Workbench"
+        aria-valuenow={shownWidth}
+        aria-valuemin={WORKBENCH_MIN_WIDTH}
+        aria-valuemax={WORKBENCH_MAX_WIDTH}
+        tabIndex={0}
+        title="Drag to resize Workbench; double-click to reset width"
+        className={styles.handle}
+        data-testid="workbench-dock-handle"
+        onPointerDown={(event) => {
+          if (event.button !== 0) return
+          event.preventDefault()
+          event.currentTarget.setPointerCapture?.(event.pointerId)
+          const start =
+            rootRef.current?.getBoundingClientRect().width || dock.width
+          const total = containerWidth()
+          dragRef.current = { x: event.clientX, start, container: total }
+          lastDragWidth.current = start
+        }}
+        onPointerMove={(event) => {
+          const drag = dragRef.current
+          if (!drag) return
+          // Left edge of a right-side dock: moving left widens, moving right narrows.
+          const next = clampDockWidth(
+            drag.start + (drag.x - event.clientX),
+            drag.container,
+          )
+          lastDragWidth.current = next
+          setDragWidth(next)
+        }}
+        onPointerUp={() => {
+          const drag = dragRef.current
+          dragRef.current = null
+          setDragWidth(null)
+          if (drag && lastDragWidth.current !== drag.start) {
+            setDockedWorkbenchWidth(
+              sessionKey,
+              lastDragWidth.current,
+              drag.container,
+            )
+          }
+        }}
+        onPointerCancel={() => {
+          dragRef.current = null
+          setDragWidth(null)
+        }}
+        onDoubleClick={() =>
+          setDockedWorkbenchWidth(
+            sessionKey,
+            WORKBENCH_DEFAULT_WIDTH,
+            containerWidth(),
+          )
+        }
+        onKeyDown={(event) => {
+          const total = containerWidth()
+          if (event.key === 'ArrowLeft') {
+            setDockedWorkbenchWidth(sessionKey, dock.width + KEY_STEP, total)
+          } else if (event.key === 'ArrowRight') {
+            setDockedWorkbenchWidth(sessionKey, dock.width - KEY_STEP, total)
+          } else if (event.key === 'Home') {
+            setDockedWorkbenchWidth(sessionKey, WORKBENCH_MIN_WIDTH, total)
+          } else if (event.key === 'End') {
+            setDockedWorkbenchWidth(sessionKey, WORKBENCH_MAX_WIDTH, total)
+          } else {
+            return
+          }
+          event.preventDefault()
+        }}
+      >
+        <span className={styles.grip} aria-hidden="true" />
+      </div>
+
+      <div className={styles.tabBar}>
+        <div role="tablist" aria-label="Workbench" className={styles.tabList}>
+          <span className="contents" data-workbench-group="session">
+            {sessionTabs.map(renderTabButton)}
+          </span>
+          {sessionTabs.length > 0 && globalTabs.length > 0 && (
+            <span
+              className={styles.vsep}
+              aria-hidden="true"
+              data-testid="workbench-group-divider"
+            />
+          )}
+          <span className="contents" data-workbench-group="global">
+            {globalTabs.map(renderTabButton)}
+          </span>
+        </div>
+
+        {popupBlocked && (
+          <span role="alert" className={styles.blocked}>
+            Pop-up blocked
+          </span>
+        )}
+
+        <div className={styles.actions}>
+          <button
+            type="button"
+            className="lantern-icon-btn compact"
+            aria-label="Pop out Workbench"
+            title="Pop out Workbench"
+            data-testid="workbench-dock-popout"
+            onClick={handlePopOut}
+          >
+            <ExternalLink className="h-4 w-4" strokeWidth={1.7} />
+          </button>
+          <button
+            type="button"
+            className="lantern-icon-btn compact"
+            aria-label="Hide Workbench"
+            title="Hide Workbench"
+            data-testid="workbench-dock-close"
+            onClick={() => closeDockedWorkbench(sessionKey)}
+          >
+            <X className="h-4 w-4" strokeWidth={1.7} />
+          </button>
+        </div>
+      </div>
+
+      <div
+        role="tabpanel"
+        id="workbench-dock-panel"
+        aria-labelledby={`workbench-dock-tab-${dock.tab}`}
+        className={styles.body}
+      >
+        {renderBody()}
+      </div>
+    </aside>
+  )
+}

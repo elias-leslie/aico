@@ -14,6 +14,8 @@ interface HeaderNameDisplayProps {
   onRename?: (newName: string) => void
   isEditing?: boolean
   onEditingChange?: (editing: boolean) => void
+  /** Hide the inline host chip when the header's WhereChip already displays it. */
+  hideHostBadge?: boolean
 }
 
 export const HeaderNameDisplay = memo(function HeaderNameDisplay({
@@ -23,6 +25,7 @@ export const HeaderNameDisplay = memo(function HeaderNameDisplay({
   onRename,
   isEditing = false,
   onEditingChange,
+  hideHostBadge = false,
 }: HeaderNameDisplayProps) {
   const name = session.title
   // The rail already marks coordinators and their lanes, and its width leaves the title little room.
@@ -102,7 +105,9 @@ export const HeaderNameDisplay = memo(function HeaderNameDisplay({
       {!railShowing && (
         <CoordinatorBadge badge={session.badge} dot={isMobile} />
       )}
-      <HostBadge host={session.host} state={session.hostState} />
+      {!hideHostBadge && (
+        <HostBadge host={session.host} state={session.hostState} />
+      )}
       <span
         className="flex min-w-0 max-w-[320px] items-center overflow-hidden px-1.5 py-0.5"
         style={{

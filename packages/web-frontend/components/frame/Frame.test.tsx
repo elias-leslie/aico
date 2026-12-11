@@ -19,6 +19,10 @@ import {
   PANEL_WIDTH_STORAGE_KEY,
   TIER_STORAGE_KEY,
 } from '@/lib/frame/tiers'
+import {
+  openDockedWorkbench,
+  resetWorkbenchDockForTest,
+} from '@/lib/workbench-dock'
 import { FrameProvider, useFrame } from './FrameContext'
 import { LeftSide } from './LeftSide'
 
@@ -91,6 +95,7 @@ const alt = (code: string) =>
 
 beforeEach(() => {
   window.localStorage.clear()
+  resetWorkbenchDockForTest()
   nav.pathname = '/'
   nav.docked = true
   nav.roomy = true
@@ -99,6 +104,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   resetServerReachForTest()
+  resetWorkbenchDockForTest()
 })
 
 describe('the left side on a desktop', () => {
@@ -281,6 +287,44 @@ describe('the left side on a desktop', () => {
     fireEvent.keyDown(window, { altKey: true, code: 'KeyK', key: 'k' })
     expect(onSearch).toHaveBeenCalledTimes(1)
     window.removeEventListener('aico:global-search', onSearch)
+  })
+
+  it('Alt+F requests floating output find while Ctrl+F is left untouched for the session', () => {
+    const onFind = vi.fn()
+    window.addEventListener('aico:output-find', onFind)
+    show()
+    fireEvent.keyDown(window, { ctrlKey: true, code: 'KeyF', key: 'f' })
+    expect(onFind).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { altKey: true, code: 'KeyF', key: 'f' })
+    expect(onFind).toHaveBeenCalledTimes(1)
+    window.removeEventListener('aico:output-find', onFind)
+  })
+
+  it('auto-folds Panel to Rail when the docked Workbench opens under 1600px, and keeps Panel at 1600px+', () => {
+    const originalWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      value: 1440,
+    })
+    show()
+    expect(tier()).toBe('panel')
+    act(() => openDockedWorkbench('s1', 'files'))
+    expect(tier()).toBe('rail')
+
+    // Expanding back at >=1600px stays on Panel when opening Workbench on another session.
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      value: 1920,
+    })
+    alt('Digit2')
+    expect(tier()).toBe('panel')
+    act(() => openDockedWorkbench('s2', 'changes'))
+    expect(tier()).toBe('panel')
+
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      value: originalWidth,
+    })
   })
 
   it('still works when the browser blocks storage', () => {

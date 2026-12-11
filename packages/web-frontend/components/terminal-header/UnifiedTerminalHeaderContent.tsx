@@ -1,28 +1,36 @@
 'use client'
 
 import { clsx } from 'clsx'
-import { Folder, StickyNote } from 'lucide-react'
+import { PanelsTopLeft } from 'lucide-react'
 import { memo, useCallback, useState } from 'react'
+import { captureQueueLeft, useCaptureQueue } from '@/lib/capture-queue'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useTerminalPanes } from '@/lib/hooks/use-terminal-panes'
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { renameTarget } from '@/lib/utils/slot'
-import { openNotes, workbenchTip } from '@/lib/workbench'
-import { CaptureLauncher } from '../capture/CaptureLauncher'
-import { useFrame } from '../frame/FrameContext'
+import { visibleWorkbenchTabs, workbenchTip } from '@/lib/workbench'
+import { CaptureSheet } from '../capture/CaptureSheet'
 import { SideEdgeButton } from '../frame/SideEdgeButton'
 import { ModeToggle } from '../ModeToggle'
 import { PaneOverflowMenu } from '../PaneOverflowMenu'
 import { ContextFillBadge } from './ContextFillBadge'
-import { HeaderIconButton } from './HeaderIconButton'
 import { HeaderNameDisplay } from './HeaderNameDisplay'
-import { PaneSearchControl } from './PaneSearchControl'
 import { PaneStatusBadge } from './PaneStatusBadge'
 import type { UnifiedTerminalHeaderProps } from './types'
+import { WhereChip } from './WhereChip'
 
 const CHECK_IN_SHELL_NOTE =
   'Only agent sessions can check in later. A shell can’t report back on its own.'
 
+/**
+ * Slim session header:
+ * - Desktop: [ModeToggle?] [state badge] [name] [context fill] [where chip] …… [P3 preview slot] [Workbench toggle] [⋯]
+ * - Phone:   [≡] [ModeToggle?] [state dot] [name] …… [Workbench] [⋯] + slim checkout sub-strip
+ * Standalone Files, Notes, Capture, and the always-open 260px search box are removed:
+ * Files & Notes live 1 tap inside Workbench, Capture moves into `⋯` (desktop) and
+ * the typing bar (phone), and Find in output opens via Alt+F or `⋯`.
+ */
 export const UnifiedTerminalHeaderContent = memo(
   function UnifiedTerminalHeaderContent({
     session,
@@ -32,28 +40,33 @@ export const UnifiedTerminalHeaderContent = memo(
     onReset,
     onCloseSession,
     onRefresh,
-    onFiles,
     onUpload,
+    onOpenFind,
+    onToggleWorkbench,
+    workbenchOpen = false,
+    onOpenChanges,
+    previewSlot,
     onModeSwitch,
     isModeSwitching = false,
     isMobile = false,
     connectionStatus,
-    searchAlwaysOpen = false,
-    onSearch,
-    onClearSearch,
   }: UnifiedTerminalHeaderProps) {
     const { enabledTools } = useAgentTools()
+    const { isCollaborator } = useAuthSession()
     const { renamePane } = useTerminalPanes()
     const { update: updateSession } = useTerminalSessions()
+    const { items: captureItems } = useCaptureQueue()
     const [isRenaming, setIsRenaming] = useState(false)
-    // The title only where no list shows this session's row beside it: Rail,
-    // a hidden side, a phone. Rename still opens the name field.
-    const frame = useFrame()
-    const listShowsRow = !!frame?.docked && frame.tier === 'panel'
+    const [captureOpen, setCaptureOpen] = useState(false)
+
     const target = renameTarget(session)
     const canRename = target !== null
-    // Notes opens on the session's project; a session in no project opens All.
-    const notesProject = session.projectId
+    const captureWaiting = captureQueueLeft(captureItems)
+    const hasWorkbenchTabs =
+      visibleWorkbenchTabs({ isCollaborator, isPhone: isMobile }).length > 0
+    const wbTip = workbenchOpen
+      ? 'Hide Workbench'
+      : workbenchTip({ isCollaborator, isPhone: isMobile })
 
     const handleRename = useCallback(
       (newName: string) => {
@@ -64,132 +77,153 @@ export const UnifiedTerminalHeaderContent = memo(
       },
       [renamePane, target, updateSession],
     )
+
+    const showWhere = Boolean(session.projectId || session.host)
     const hasSessionActions =
+      !!onOpenFind ||
+      !isCollaborator ||
       !!onUpload ||
       !!onFontSizeChange ||
       !!onRefresh ||
       !!onReset ||
       !!onCloseSession ||
-      isMobile ||
       canRename
 
     return (
-      <div
-        data-testid={`terminal-header-${session.id}`}
-        className={clsx(
-          '@container relative flex h-12 flex-shrink-0 items-center gap-1',
-          isMobile ? 'pr-1 pl-1.5' : 'pr-1.5 pl-2.5',
-        )}
-      >
-        <SideEdgeButton />
-
-        {/* The session's tool mark; switches shell <-> agent on a project */}
-        {session.canSwitchMode && onModeSwitch && (
-          <ModeToggle
-            value={session.mode}
-            onChange={onModeSwitch}
-            disabled={isModeSwitching}
-            isLoading={isModeSwitching}
-            isMobile={isMobile}
-            agentTools={enabledTools}
-          />
-        )}
-
+      <>
         <div
+          data-testid={`terminal-header-${session.id}`}
           className={clsx(
-            'flex min-w-0 flex-[0_1_auto] items-center',
-            listShowsRow && !isRenaming && 'hidden',
+            '@container relative flex h-12 flex-shrink-0 items-center gap-1.5',
+            isMobile ? 'pr-1 pl-1.5' : 'pr-1.5 pl-2.5',
           )}
         >
-          <HeaderNameDisplay
-            session={session}
-            isActive={isActive}
-            isMobile={isMobile}
-            onRename={canRename ? handleRename : undefined}
-            isEditing={isRenaming}
-            onEditingChange={setIsRenaming}
-          />
-        </div>
+          <SideEdgeButton />
 
-        <PaneStatusBadge status={connectionStatus} compact={isMobile} />
-        <ContextFillBadge
-          sessionId={session.sessionId || null}
-          mode={session.mode}
-        />
-
-        <div className="min-w-1 flex-1" />
-
-        <div className="flex flex-none items-center gap-0.5">
-          {onSearch && onClearSearch && (
-            <PaneSearchControl
-              onSearch={onSearch}
-              onClearSearch={onClearSearch}
+          {/* The session's tool mark; switches shell <-> agent on a project */}
+          {session.canSwitchMode && onModeSwitch && (
+            <ModeToggle
+              value={session.mode}
+              onChange={onModeSwitch}
+              disabled={isModeSwitching}
+              isLoading={isModeSwitching}
               isMobile={isMobile}
-              alwaysOpen={searchAlwaysOpen}
+              agentTools={enabledTools}
             />
           )}
 
-          {/* Notes opens on this session's project. Icon only under 760px; on a phone it is in the session menu, where the bar has no room for another 44px target. */}
-          {!isMobile && (
-            <button
-              type="button"
-              onClick={() => openNotes(notesProject)}
-              title={workbenchTip()}
-              aria-label="Notes"
-              data-testid="header-notes"
-              className="lantern-btn ghost"
-              style={{ height: 34, padding: '0 10px' }}
-            >
-              <StickyNote className="h-4 w-4" strokeWidth={1.7} />
-              <span className="hidden @min-[760px]:inline">Notes</span>
-            </button>
-          )}
-          <CaptureLauncher variant={isMobile ? 'touch' : 'bar'} />
+          <PaneStatusBadge status={connectionStatus} compact={isMobile} />
 
-          {/* Icon only on a phone and when the session view is under 760px, so the bar fits. */}
-          {onFiles &&
-            (isMobile ? (
-              <HeaderIconButton
-                icon={
-                  <Folder className="h-[18px] w-[18px]" strokeWidth={1.7} />
-                }
-                onClick={onFiles}
-                tooltip="Files"
-                isMobile={isMobile}
-              />
-            ) : (
+          <div className="flex min-w-0 flex-[0_1_auto] items-center">
+            <HeaderNameDisplay
+              session={session}
+              isActive={isActive}
+              isMobile={isMobile}
+              onRename={canRename ? handleRename : undefined}
+              isEditing={isRenaming}
+              onEditingChange={setIsRenaming}
+              hideHostBadge={showWhere && !session.hostState}
+            />
+          </div>
+
+          <ContextFillBadge
+            sessionId={session.sessionId || null}
+            mode={session.mode}
+          />
+
+          {!isMobile && showWhere && (
+            <WhereChip session={session} onOpenChanges={onOpenChanges} />
+          )}
+
+          <div className="min-w-1 flex-1" />
+
+          <div className="flex flex-none items-center gap-1">
+            {/* Reserved slot before Workbench toggle for P3's Preview pill. */}
+            {!isMobile && (
+              <span data-slot="header-preview" className="contents">
+                {previewSlot}
+              </span>
+            )}
+
+            {onToggleWorkbench && hasWorkbenchTabs && (
               <button
                 type="button"
-                onClick={onFiles}
-                title={workbenchTip()}
-                aria-label="Files"
-                className="lantern-btn ghost"
-                style={{ height: 34, padding: '0 10px' }}
+                onClick={onToggleWorkbench}
+                data-testid="header-workbench-toggle"
+                aria-label={
+                  isMobile
+                    ? 'Workbench'
+                    : workbenchOpen
+                      ? 'Hide Workbench'
+                      : 'Show Workbench'
+                }
+                aria-pressed={!isMobile ? workbenchOpen : undefined}
+                title={wbTip}
+                className={clsx('lantern-icon-btn', !isMobile && 'compact')}
+                style={
+                  !isMobile && workbenchOpen
+                    ? {
+                        color: 'var(--lantern)',
+                        backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)',
+                      }
+                    : undefined
+                }
               >
-                <Folder className="h-4 w-4" strokeWidth={1.7} />
-                <span className="hidden @min-[760px]:inline">Files</span>
+                <PanelsTopLeft
+                  className="h-[18px] w-[18px]"
+                  strokeWidth={1.7}
+                />
               </button>
-            ))}
+            )}
 
-          {hasSessionActions && (
-            <PaneOverflowMenu
-              onRename={canRename ? () => setIsRenaming(true) : undefined}
-              checkInSessionId={session.sessionId || null}
-              checkInUnavailable={
-                session.mode === 'shell' ? CHECK_IN_SHELL_NOTE : undefined
-              }
-              onCloseSession={onCloseSession}
-              onRefresh={onRefresh}
-              onReset={onReset}
-              onUpload={onUpload}
-              onNotes={isMobile ? () => openNotes(notesProject) : undefined}
-              fontSize={fontSize}
-              onFontSizeChange={onFontSizeChange}
-              isMobile={isMobile}
-            />
-          )}
+            {hasSessionActions && (
+              <PaneOverflowMenu
+                onFind={onOpenFind}
+                onCapture={
+                  !isCollaborator ? () => setCaptureOpen(true) : undefined
+                }
+                captureWaiting={captureWaiting}
+                onRename={canRename ? () => setIsRenaming(true) : undefined}
+                checkInSessionId={session.sessionId || null}
+                checkInUnavailable={
+                  session.mode === 'shell' ? CHECK_IN_SHELL_NOTE : undefined
+                }
+                onCloseSession={onCloseSession}
+                onRefresh={onRefresh}
+                onReset={onReset}
+                onUpload={onUpload}
+                fontSize={fontSize}
+                onFontSizeChange={onFontSizeChange}
+                isMobile={isMobile}
+              />
+            )}
+          </div>
         </div>
-      </div>
+
+        {/* Phone sub-strip for checkout where chip + P3 Preview pill */}
+        {isMobile && (showWhere || previewSlot) && (
+          <div
+            data-testid="mobile-session-strip"
+            className="flex flex-none items-center gap-1.5 overflow-x-auto px-2 pb-1.5"
+            style={{
+              borderBottom: '1px solid rgb(var(--glass-rgb) / 0.06)',
+            }}
+          >
+            {showWhere && (
+              <WhereChip
+                session={session}
+                isMobile
+                onOpenChanges={onOpenChanges}
+              />
+            )}
+            <span data-slot="header-preview" className="contents">
+              {previewSlot}
+            </span>
+          </div>
+        )}
+
+        {captureOpen && <CaptureSheet open onOpenChange={setCaptureOpen} />}
+      </>
     )
   },
 )

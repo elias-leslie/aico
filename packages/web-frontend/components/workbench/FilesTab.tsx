@@ -7,9 +7,14 @@ import {
 } from 'next/navigation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { FilesPanel } from '@/components/files/FilesPanel'
-import type { FilePlace, ProjectSource } from '@/lib/api/pane-files'
+import {
+  type FilePlace,
+  type ProjectSource,
+  sourceKey,
+} from '@/lib/api/pane-files'
 import type { FilesRequest } from '@/lib/files-opener'
 import { useProjectSettings } from '@/lib/hooks/use-project-settings'
+import { type ActiveSession, filesSourceFor } from '@/lib/utils/slot'
 import { workbenchHref } from '@/lib/workbench'
 
 /**
@@ -46,9 +51,11 @@ export function FilesTab() {
   const { projects, isLoading } = useProjectSettings()
   const found = projects.find((entry) => entry.id === project)
   const root = found?.root_path ?? null
-  // Without a project, the folder of a session, when the link names one.
+  // Root to the session's folder when there is no local project root (or no project).
   const source: ProjectSource | null =
-    !project && session ? { kind: 'session', sessionId: session } : null
+    session && (!project || (!isLoading && !root))
+      ? { kind: 'session', sessionId: session }
+      : null
   const waiting = !!project && !start.path && !start.shared && isLoading
 
   const request = useMemo<FilesRequest | null>(() => {
@@ -70,7 +77,7 @@ export function FilesTab() {
       wrote.current = placeOf(!folder, folder)
       const href = workbenchHref('files', {
         project,
-        session: project ? null : session,
+        session,
         path: folder,
         view: folder ? null : 'shared',
       })
@@ -82,7 +89,7 @@ export function FilesTab() {
   )
 
   if (waiting) return <p className="files-state">Finding {project}’s folder</p>
-  if (project && !isLoading && !root && !start.path && !start.shared)
+  if (project && !isLoading && !root && !source && !start.path && !start.shared)
     return (
       <>
         <p className="files-note">
@@ -97,6 +104,58 @@ export function FilesTab() {
       request={request}
       extraPlaces={places}
       onLocate={onLocate}
+    />
+  )
+}
+
+/**
+ * Session-scoped Files inside the docked Workbench: roots directly to the
+ * active session's container/working folder without rewriting the browser URL.
+ */
+export function DockedFilesTab({
+  session,
+  request,
+  requestNonce,
+  onInsertPath,
+  sessionName,
+}: {
+  session: ActiveSession | null
+  request: FilesRequest | null
+  requestNonce: number
+  onInsertPath?: (path: string) => void
+  sessionName?: (prefix: string) => string | null
+}) {
+  const source: ProjectSource | null = session ? filesSourceFor(session) : null
+  // Clone request whenever requestNonce changes so re-clicking the same path re-opens it.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: nonce intentionally forces refresh
+  const activeRequest = useMemo<FilesRequest | null>(
+    () => (request ? { ...request } : null),
+    [request, requestNonce],
+  )
+  const extraPlaces = useMemo<FilePlace[] | undefined>(() => {
+    if (!session?.workingDir || session.host) return undefined
+    return [
+      {
+        id: 'session-cwd',
+        label: session.projectLabel ?? session.projectId ?? 'Session',
+        path: session.workingDir,
+      },
+    ]
+  }, [
+    session?.host,
+    session?.projectId,
+    session?.projectLabel,
+    session?.workingDir,
+  ])
+
+  return (
+    <FilesPanel
+      key={source ? sourceKey(source) : 'global'}
+      project={source}
+      request={activeRequest}
+      extraPlaces={extraPlaces}
+      onInsertPath={onInsertPath}
+      sessionName={sessionName}
     />
   )
 }

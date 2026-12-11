@@ -1,23 +1,30 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { WorkbenchScreen as WorkbenchPage } from './Workbench'
 
 const nav = vi.hoisted(() => ({
   replace: vi.fn(),
   params: new URLSearchParams(),
+  desktop: true,
+  narrowPhone: false,
 }))
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ replace: nav.replace, push: vi.fn() }),
   useSearchParams: () => nav.params,
 }))
-vi.mock('@/lib/hooks/use-media-query', () => ({ useMediaQuery: () => true }))
+vi.mock('@/lib/hooks/use-media-query', () => ({
+  useMediaQuery: (query: string) =>
+    query.includes('max-width: 559px') ? nav.narrowPhone : nav.desktop,
+}))
 vi.mock('@/lib/frame/shown-project', () => ({ shownProject: () => null }))
 vi.mock('@/components/workbench/tab-views', () => ({
   TAB_VIEWS: {
-    notes: { icon: () => null, Content: () => <p>The notes view</p> },
     files: { icon: () => null, Content: () => <p>The files view</p> },
-    designs: { icon: () => null, Content: () => <p>The designs view</p> },
     changes: { icon: () => null, Content: () => <p>The changes view</p> },
+    shell: { icon: () => null, Content: () => <p>The shell view</p> },
+    designs: { icon: () => null, Content: () => <p>The designs view</p> },
+    notes: { icon: () => null, Content: () => <p>The notes view</p> },
   },
 }))
 
@@ -26,15 +33,30 @@ const popup = () => ({ focus: vi.fn() }) as unknown as Window
 beforeEach(() => {
   nav.replace.mockReset()
   nav.params = new URLSearchParams()
+  nav.desktop = true
+  nav.narrowPhone = false
   window.name = ''
   localStorage.clear()
+  resetAuthSessionForTest()
 })
-afterEach(() => vi.restoreAllMocks())
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  resetAuthSessionForTest()
+})
 
 describe('Workbench', () => {
-  it('shows the tab the address names, and moves between tabs keeping the project', () => {
+  it('shows the tab the address names, separates session and global tabs, and moves between tabs keeping project', () => {
     nav.params = new URLSearchParams('tab=files&project=aico&path=/tmp')
     render(<WorkbenchPage />)
+    expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
+      'Files',
+      'Changes',
+      'Shell',
+      'Designs',
+      'Notes',
+    ])
+    expect(screen.getByTestId('workbench-group-divider')).toBeVisible()
     expect(screen.getByRole('tab', { name: 'Files' })).toHaveAttribute(
       'aria-selected',
       'true',
@@ -46,9 +68,60 @@ describe('Workbench', () => {
     )
   })
 
-  it('opens on the first tab when the address names none', () => {
+  it('opens on the first allowed tab when the address names none', () => {
     render(<WorkbenchPage />)
-    expect(screen.getByText('The notes view')).toBeVisible()
+    expect(screen.getByText('The files view')).toBeVisible()
+  })
+
+  it('hides Shell on phone and links Back to the active session', () => {
+    nav.desktop = false
+    nav.narrowPhone = true
+    nav.params = new URLSearchParams('tab=shell&session=sess-42&project=aico')
+    render(<WorkbenchPage />)
+    expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
+      'Files',
+      'Changes',
+      'Designs',
+      'Notes',
+    ])
+    expect(screen.queryByRole('tab', { name: 'Shell' })).toBeNull()
+    expect(screen.getByText('The files view')).toBeVisible()
+    expect(screen.getByTestId('workbench-back')).toHaveAttribute(
+      'href',
+      '/?session=sess-42',
+    )
+  })
+
+  it('restricts collaborators to Changes and Designs even if a disallowed tab is in the URL', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/session') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              role: 'collaborator',
+              name: 'Nate Freeman',
+              email: 'nate@example.com',
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }),
+    )
+    nav.params = new URLSearchParams('tab=files&project=seeyousunday')
+    render(<WorkbenchPage />)
+    await waitFor(() => {
+      expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
+        'Changes',
+        'Designs',
+      ])
+    })
+    expect(screen.getByText('The changes view')).toBeVisible()
+    expect(screen.queryByRole('tab', { name: 'Files' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: 'Shell' })).toBeNull()
+    expect(screen.queryByRole('tab', { name: 'Notes' })).toBeNull()
   })
 
   it('splits a tab into a window of its own, carrying its place, and moves on to another', () => {
@@ -62,7 +135,7 @@ describe('Workbench', () => {
       expect.stringContaining('popup'),
     )
     expect(nav.replace).toHaveBeenCalledWith(
-      '/workbench?tab=notes&project=aico',
+      '/workbench?tab=changes&project=aico',
     )
   })
 
@@ -99,7 +172,7 @@ describe('Workbench', () => {
     expect(screen.getAllByRole('tab')).toHaveLength(1)
     expect(screen.getByText('The files view')).toBeVisible()
     expect(screen.queryByTestId('workbench-split-files')).toBeNull()
-    expect(screen.queryByRole('link', { name: 'Back to sessions' })).toBeNull()
+    expect(screen.queryByRole('link', { name: /Back to session/ })).toBeNull()
     expect(localStorage.getItem('aico-workbench-split:files')).not.toBeNull()
     act(() => unmount())
     expect(localStorage.getItem('aico-workbench-split:files')).toBeNull()

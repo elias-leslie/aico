@@ -205,4 +205,76 @@ describe('ChangesView', () => {
       ).toBeGreaterThan(countBefore)
     })
   })
+
+  it('scopes to session project/branch and offers an All changes link when docked', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          items: [
+            {
+              change_key: 'aico:wip:local:feat/dock',
+              kind: 'wip',
+              project_id: 'aico',
+              project_name: 'Aico',
+              host: 'davion-sidarli',
+              branch: 'feat/dock',
+              worktree_path: '/srv/workspaces/projects/aico',
+              sha: null,
+              subject: 'Dock changes',
+              author_name: 'Kasadis',
+              author_email: null,
+              at: new Date().toISOString(),
+              files_changed: 1,
+              insertions: 10,
+              deletions: 2,
+              files: ['a.ts'],
+              preview_url: null,
+              review: null,
+            },
+            {
+              change_key: 'aico:commit:local:other',
+              kind: 'commit',
+              project_id: 'aico',
+              project_name: 'Aico',
+              host: 'davion-sidarli',
+              branch: 'other-branch',
+              worktree_path: '/srv/workspaces/projects/aico',
+              sha: 'abc1234',
+              subject: 'Unrelated branch commit',
+              author_name: 'Kasadis',
+              author_email: null,
+              at: new Date().toISOString(),
+              files_changed: 1,
+              insertions: 3,
+              deletions: 1,
+              files: ['b.ts'],
+              preview_url: null,
+              review: null,
+            },
+          ],
+          total: 2,
+          filters: { projects: ['aico'], authors: [], hosts: [] },
+        }),
+        { status: 200 },
+      ),
+    )
+
+    const onOpenAllChanges = vi.fn()
+    render(
+      <ChangesView
+        scopeProject="aico"
+        scopeBranch="feat/dock"
+        showAllChangesLink
+        onOpenAllChanges={onOpenAllChanges}
+      />,
+    )
+
+    expect(await screen.findByText('Dock changes')).toBeVisible()
+    expect(screen.queryByText('Unrelated branch commit')).toBeNull()
+
+    const allLink = screen.getByRole('link', { name: /All changes/ })
+    expect(allLink).toHaveAttribute('href', '/changes?project=aico')
+    fireEvent.click(allLink)
+    expect(onOpenAllChanges).toHaveBeenCalledWith('/changes?project=aico')
+  })
 })

@@ -5,17 +5,20 @@ import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { Suspense, useState } from 'react'
 import { TAB_VIEWS } from '@/components/workbench/tab-views'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import {
+  groupedWorkbenchTabs,
   inWorkbenchWindow,
   openWorkbench,
   readTab,
+  resolveWorkbenchTab,
   splitOff,
   tabLabel,
   useHoldSplit,
   useSoloTab,
   useSplitTabs,
-  WORKBENCH_TABS,
+  visibleWorkbenchTabs,
   WORKBENCH_TITLE,
   type WorkbenchTab,
   workbenchHref,
@@ -23,47 +26,118 @@ import {
 
 const SPLIT_LABEL = 'Open in new window'
 
-/** The Workbench: tabs of things to keep beside the sessions (Notes, Files), in a window of
- * their own. A tab can move to a window of its own, to snap one on each side of Aico; the
- * window it left says so and brings it forward. Each tab keeps its place in the address. */
+/**
+ * Full-screen / popped-out Workbench:
+ * - On phone (<560px or coarse pointer), shows full-screen Workbench with a
+ *   back-to-session button and hides the Shell tab (ModeToggle covers it).
+ * - On desktop pop-out windows, supports splitting individual tabs into their own windows.
+ * - Session-scoped tabs (`Files · Changes · Shell`) are separated by a vertical
+ *   divider from global tabs (`Designs · Notes`); collaborators see `Changes · Designs` only.
+ */
 function Workbench() {
   const router = useRouter()
   const params = useSearchParams()
+  const { isCollaborator } = useAuthSession()
   const solo = useSoloTab()
   const split = useSplitTabs()
   const desktop = useMediaQuery('(pointer: fine)')
+  const narrowPhone = useMediaQuery('(max-width: 559px)')
   const [blocked, setBlocked] = useState(false)
   useHoldSplit(solo)
 
-  const wanted = readTab(params.get('tab'))
-  const tab: WorkbenchTab = solo ?? wanted ?? WORKBENCH_TABS[0].id
-  const tabs = solo
-    ? WORKBENCH_TABS.filter((entry) => entry.id === solo)
-    : WORKBENCH_TABS
-  const apart = !solo && split.includes(tab)
-  const { Content } = TAB_VIEWS[tab]
-  // In a window of the Workbench's own there is no session to go back to.
+  // In a window of the Workbench's own there is no session to go back to, and it is desktop even when narrow.
   const own = inWorkbenchWindow()
+  const isPhone = !own && (!desktop || narrowPhone)
+  const filter = { isCollaborator, isPhone }
+
+  const visible = visibleWorkbenchTabs(filter)
+  const grouped = groupedWorkbenchTabs(filter)
+  const wanted = readTab(params.get('tab'))
+  const soloAllowed =
+    solo && visible.some((entry) => entry.id === solo) ? solo : null
+  const tab: WorkbenchTab = soloAllowed ?? resolveWorkbenchTab(wanted, filter)
+
+  const sessionTabs = soloAllowed
+    ? grouped.session.filter((entry) => entry.id === soloAllowed)
+    : grouped.session
+  const globalTabs = soloAllowed
+    ? grouped.global.filter((entry) => entry.id === soloAllowed)
+    : grouped.global
+
+  const apart = !soloAllowed && split.includes(tab)
+  const { Content } = TAB_VIEWS[tab]
+
+  const sessionParam = params.get('session')
+  const backHref = sessionParam
+    ? `/?session=${encodeURIComponent(sessionParam)}`
+    : '/'
+  const backLabel = sessionParam ? 'Back to session' : 'Back to sessions'
+
+  const keepParams = {
+    project: params.get('project'),
+    session: sessionParam,
+    host: params.get('host'),
+    branch: params.get('branch'),
+    shell: params.get('shell'),
+  }
 
   const goTo = (next: WorkbenchTab) =>
-    router.replace(workbenchHref(next, { project: params.get('project') }))
+    router.replace(workbenchHref(next, keepParams))
+
   const moveOut = (from: WorkbenchTab) => {
-    if (
-      !splitOff(
-        from,
-        from === tab ? params : { project: params.get('project') },
-      )
-    ) {
+    if (!splitOff(from, from === tab ? params : keepParams)) {
       setBlocked(true)
       return
     }
     setBlocked(false)
     if (from === tab) TAB_VIEWS[from].onSplit?.(params)
     // The tab left stays shown until its window has said it is there; then move to one that is here.
-    const rest = WORKBENCH_TABS.find(
+    const rest = visible.find(
       (entry) => entry.id !== from && !split.includes(entry.id),
     )
     if (from === tab && rest) goTo(rest.id)
+  }
+
+  const renderTab = (entry: { id: WorkbenchTab; label: string }) => {
+    const Icon = TAB_VIEWS[entry.id].icon
+    const active = entry.id === tab
+    const apartTab = !soloAllowed && split.includes(entry.id)
+    return (
+      <div key={entry.id} className="flex flex-none items-center">
+        <button
+          type="button"
+          role="tab"
+          id={`workbench-tab-${entry.id}`}
+          aria-selected={active}
+          aria-controls="workbench-panel"
+          data-testid={`workbench-tab-${entry.id}`}
+          className="lantern-btn ghost"
+          style={{
+            height: isPhone ? 44 : 34,
+            padding: isPhone ? '0 12px' : '0 10px',
+            color: active ? 'var(--lantern)' : undefined,
+            boxShadow: active ? 'inset 0 -2px 0 var(--lantern)' : undefined,
+            borderRadius: 0,
+          }}
+          onClick={() => goTo(entry.id)}
+        >
+          <Icon className="h-4 w-4" strokeWidth={1.7} />
+          {entry.label}
+        </button>
+        {desktop && !isPhone && !soloAllowed && !apartTab && (
+          <button
+            type="button"
+            className="lantern-icon-btn compact"
+            aria-label={`${SPLIT_LABEL}: ${entry.label}`}
+            title={`${SPLIT_LABEL}: ${entry.label}`}
+            data-testid={`workbench-split-${entry.id}`}
+            onClick={() => moveOut(entry.id)}
+          >
+            <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.7} />
+          </button>
+        )}
+      </div>
+    )
   }
 
   return (
@@ -72,13 +146,17 @@ function Workbench() {
       style={{ color: 'var(--bone)' }}
     >
       <h1 className="sr-only">{WORKBENCH_TITLE}</h1>
-      <div className="flex flex-none items-center gap-1 px-2 pt-2 pb-1">
+      <div
+        className="flex flex-none items-center gap-1 px-2 pt-2 pb-1"
+        style={{ borderBottom: '1px solid rgb(var(--glass-rgb) / 0.06)' }}
+      >
         {!own && (
           <Link
-            href="/"
+            href={backHref}
             className="lantern-icon-btn"
-            aria-label="Back to sessions"
-            title="Back to sessions"
+            aria-label={backLabel}
+            title={backLabel}
+            data-testid="workbench-back"
           >
             <ArrowLeft className="h-[18px] w-[18px]" strokeWidth={1.7} />
           </Link>
@@ -86,51 +164,18 @@ function Workbench() {
         <div
           role="tablist"
           aria-label="Workbench"
-          className="flex min-w-0 flex-1 items-center gap-1"
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         >
-          {tabs.map((entry) => {
-            const Icon = TAB_VIEWS[entry.id].icon
-            const active = entry.id === tab
-            const apartTab = !solo && split.includes(entry.id)
-            return (
-              <div key={entry.id} className="flex items-center">
-                <button
-                  type="button"
-                  role="tab"
-                  id={`workbench-tab-${entry.id}`}
-                  aria-selected={active}
-                  aria-controls="workbench-panel"
-                  data-testid={`workbench-tab-${entry.id}`}
-                  className="lantern-btn ghost"
-                  style={{
-                    height: 34,
-                    padding: '0 10px',
-                    color: active ? 'var(--lantern)' : undefined,
-                    boxShadow: active
-                      ? 'inset 0 -2px 0 var(--lantern)'
-                      : undefined,
-                    borderRadius: 0,
-                  }}
-                  onClick={() => goTo(entry.id)}
-                >
-                  <Icon className="h-4 w-4" strokeWidth={1.7} />
-                  {entry.label}
-                </button>
-                {desktop && !solo && !apartTab && (
-                  <button
-                    type="button"
-                    className="lantern-icon-btn compact"
-                    aria-label={`${SPLIT_LABEL}: ${entry.label}`}
-                    title={`${SPLIT_LABEL}: ${entry.label}`}
-                    data-testid={`workbench-split-${entry.id}`}
-                    onClick={() => moveOut(entry.id)}
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.7} />
-                  </button>
-                )}
-              </div>
-            )
-          })}
+          {sessionTabs.map(renderTab)}
+          {sessionTabs.length > 0 && globalTabs.length > 0 && (
+            <span
+              aria-hidden="true"
+              data-testid="workbench-group-divider"
+              className="mx-1 h-[18px] w-px flex-none"
+              style={{ backgroundColor: 'rgb(var(--glass-rgb) / 0.12)' }}
+            />
+          )}
+          {globalTabs.map(renderTab)}
         </div>
         {blocked && (
           <span

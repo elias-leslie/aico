@@ -1,9 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { PaneSearchControl } from './PaneSearchControl'
+import { OutputFindBar } from './PaneSearchControl'
 
-describe('PaneSearchControl', () => {
-  it('opens inline search and runs a reset search on input changes', () => {
+describe('OutputFindBar', () => {
+  it('renders nothing while closed and runs a reset search when opened', () => {
     const onSearch = vi.fn().mockReturnValue({
       query: 'alpha',
       totalMatches: 3,
@@ -11,10 +11,25 @@ describe('PaneSearchControl', () => {
       found: true,
     })
 
-    render(<PaneSearchControl onSearch={onSearch} onClearSearch={vi.fn()} />)
+    const { rerender } = render(
+      <OutputFindBar
+        isOpen={false}
+        onClose={vi.fn()}
+        onSearch={onSearch}
+        onClearSearch={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('output-find-bar')).toBeNull()
 
-    fireEvent.click(screen.getByTitle('Search output'))
-    fireEvent.change(screen.getByTestId('pane-search-input'), {
+    rerender(
+      <OutputFindBar
+        isOpen
+        onClose={vi.fn()}
+        onSearch={onSearch}
+        onClearSearch={vi.fn()}
+      />,
+    )
+    fireEvent.change(screen.getByTestId('output-find-input'), {
       target: { value: 'alpha' },
     })
 
@@ -22,10 +37,10 @@ describe('PaneSearchControl', () => {
       direction: 'next',
       reset: true,
     })
-    expect(screen.getByText('1/3')).toBeInTheDocument()
+    expect(screen.getByTestId('output-find-count')).toHaveTextContent('1/3')
   })
 
-  it('navigates between matches and clears when closed', () => {
+  it('steps through matches via Enter/Shift+Enter and clears + closes on Escape', () => {
     const onSearch = vi
       .fn()
       .mockReturnValueOnce({
@@ -40,51 +55,40 @@ describe('PaneSearchControl', () => {
         activeIndex: 1,
         found: true,
       })
+      .mockReturnValueOnce({
+        query: 'alpha',
+        totalMatches: 3,
+        activeIndex: 0,
+        found: true,
+      })
     const onClearSearch = vi.fn()
+    const onClose = vi.fn()
 
     render(
-      <PaneSearchControl onSearch={onSearch} onClearSearch={onClearSearch} />,
+      <OutputFindBar
+        isOpen
+        onClose={onClose}
+        onSearch={onSearch}
+        onClearSearch={onClearSearch}
+      />,
     )
 
-    fireEvent.click(screen.getByTitle('Search output'))
-    fireEvent.change(screen.getByTestId('pane-search-input'), {
-      target: { value: 'alpha' },
-    })
-    fireEvent.click(screen.getByTitle('Next match'))
-    fireEvent.click(screen.getByTitle('Close search'))
-
+    const input = screen.getByTestId('output-find-input')
+    fireEvent.change(input, { target: { value: 'alpha' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
     expect(onSearch).toHaveBeenLastCalledWith('alpha', {
       direction: 'next',
       reset: false,
     })
-    expect(onClearSearch).toHaveBeenCalledTimes(1)
-  })
 
-  it('stays a field when always open; Escape clears instead of closing', () => {
-    const onSearch = vi.fn().mockReturnValue({
-      query: 'alpha',
-      totalMatches: 2,
-      activeIndex: 0,
-      found: true,
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true })
+    expect(onSearch).toHaveBeenLastCalledWith('alpha', {
+      direction: 'previous',
+      reset: false,
     })
-    const onClearSearch = vi.fn()
-    render(
-      <PaneSearchControl
-        onSearch={onSearch}
-        onClearSearch={onClearSearch}
-        alwaysOpen
-      />,
-    )
-    const input = screen.getByTestId('pane-search-input')
-    expect(screen.queryByRole('button', { name: 'Next match' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Close search' })).toBeNull()
-
-    fireEvent.change(input, { target: { value: 'alpha' } })
-    expect(screen.getByText('1/2')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Next match' })).toBeVisible()
 
     fireEvent.keyDown(input, { key: 'Escape' })
-    expect(onClearSearch).toHaveBeenCalled()
-    expect(screen.getByTestId('pane-search-input')).toHaveValue('')
+    expect(onClearSearch).toHaveBeenCalledTimes(1)
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 })

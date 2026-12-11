@@ -64,6 +64,27 @@ describe('PaneOverflowMenu', () => {
     expect(screen.queryByTestId('pane-overflow-menu-items')).toBeNull()
   })
 
+  it('offers Find in output and Capture actions when provided', () => {
+    const onFind = vi.fn()
+    const onCapture = vi.fn()
+    render(
+      <PaneOverflowMenu
+        onFind={onFind}
+        onCapture={onCapture}
+        captureWaiting={2}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Session menu' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Find in output' }))
+    expect(onFind).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Session menu' }))
+    fireEvent.click(
+      screen.getByRole('menuitem', { name: 'Capture (2 waiting)' }),
+    )
+    expect(onCapture).toHaveBeenCalledTimes(1)
+  })
+
   it('invokes the selected action and closes the menu', () => {
     const onUpload = vi.fn()
 

@@ -1,9 +1,14 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openFiles } from '@/lib/files-opener'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
 import { type ActiveSession, fromPane, fromSession } from '@/lib/utils/slot'
+import {
+  getWorkbenchDockState,
+  openDockedWorkbench,
+  resetWorkbenchDockForTest,
+} from '@/lib/workbench-dock'
 import {
   OWN_TMUX_CAN,
   ROOT_CAN,
@@ -81,12 +86,26 @@ const terminalProps = vi.hoisted(
 )
 const headerProps = vi.hoisted(() => [] as Array<Record<string, unknown>>)
 
+const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }))
+vi.mock('next/navigation', () => ({
+  useRouter: () => router,
+  usePathname: () => '/',
+  useSearchParams: () => new URLSearchParams(),
+}))
+
 const sizeHolderHooks = vi.hoisted(() => ({
   change: null as ((holder: string | null) => void) | null,
   hostChange: null as
     | ((away: { host: string; state: string } | null) => void)
     | null,
   claimSize: vi.fn(),
+  search: vi.fn(() => ({
+    query: '',
+    totalMatches: 2,
+    activeIndex: 0,
+    found: true,
+  })),
+  clearSearch: vi.fn(),
 }))
 
 vi.mock('@/lib/frame/live', async (importOriginal) => ({
@@ -122,6 +141,8 @@ vi.mock('@/components/Terminal', async () => {
     ) {
       useImperativeHandle(ref, () => ({
         claimSize: sizeHolderHooks.claimSize,
+        search: sizeHolderHooks.search,
+        clearSearch: sizeHolderHooks.clearSearch,
       }))
       terminalProps.push({ sessionId, sessionMode, isVisible })
       sizeHolderHooks.change = onSizeHolderChange ?? null
@@ -131,29 +152,18 @@ vi.mock('@/components/Terminal', async () => {
   }
 })
 
-vi.mock('@/components/terminal-header', () => ({
-  UnifiedTerminalHeaderContent: (props: Record<string, unknown>) => {
-    headerProps.push(props)
-    const active = props.session as ActiveSession
-    return <div data-testid={`terminal-header-${active.id}`} />
-  },
-}))
-
-const workbench = vi.hoisted(() => ({
-  openFilesWindow: vi.fn((_options: Record<string, unknown>) => false),
-}))
-vi.mock('@/lib/workbench', async (original) => ({
-  ...(await original<typeof import('@/lib/workbench')>()),
-  openFilesWindow: workbench.openFilesWindow,
-}))
-
-const filesProps = vi.hoisted(() => [] as Array<Record<string, unknown>>)
-vi.mock('@/components/files/FilesDialog', () => ({
-  FilesDialog: (props: Record<string, unknown>) => {
-    filesProps.push(props)
-    return null
-  },
-}))
+vi.mock('@/components/terminal-header', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/terminal-header')>()
+  return {
+    ...actual,
+    UnifiedTerminalHeaderContent: (props: Record<string, unknown>) => {
+      headerProps.push(props)
+      const active = props.session as ActiveSession
+      return <div data-testid={`terminal-header-${active.id}`} />
+    },
+  }
+})
 
 vi.mock('./KeptCheckIns', () => ({ KeptCheckIns: () => null }))
 vi.mock('./ContinueNotice', () => ({ ContinueNotice: () => null }))
@@ -193,6 +203,17 @@ function headersFor(
 }
 
 describe('SessionView', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    resetWorkbenchDockForTest()
+    router.push.mockClear()
+    sizeHolderHooks.search.mockClear()
+    sizeHolderHooks.clearSearch.mockClear()
+  })
+
+  afterEach(() => {
+    resetWorkbenchDockForTest()
+  })
   it('shows size-holder state while connected and claims size via Use here', () => {
     const statuses = new Map([['session-1', 'connected' as const]])
     renderView({ sessions: [ownSession('1')], terminalStatuses: statuses })
@@ -306,67 +327,106 @@ describe('SessionView', () => {
     expect(onReset).toHaveBeenCalledWith(list[0])
   })
 
-  it('opens Files via Workbench first and falls back to FilesDialog with the right source', () => {
+  it('routes openFiles and Workbench toggle to the docked Workbench on desktop and full-screen /workbench on phone', () => {
     const free = fromSession(
       session('ab12cd34', { mode: 'pi', project_id: 'aico' }),
       { as: 'project', place: 'free' },
     )
-    filesProps.length = 0
-    workbench.openFilesWindow.mockReturnValueOnce(true)
     const { unmount } = renderView({
       sessions: [free],
       activeSessionId: 'ab12cd34',
     })
-    const onFiles = headerProps[headerProps.length - 1]?.onFiles as
-      | (() => void)
-      | undefined
-    onFiles?.()
-    expect(workbench.openFilesWindow).toHaveBeenLastCalledWith(
-      expect.objectContaining({ project: 'aico', session: 'ab12cd34' }),
-    )
-    expect(filesProps).toHaveLength(0)
-
-    workbench.openFilesWindow.mockReturnValueOnce(true)
     act(() => {
       openFiles({ kind: 'path', path: '/tmp/out.txt' })
     })
-    expect(workbench.openFilesWindow).toHaveBeenLastCalledWith(
-      expect.objectContaining({ path: '/tmp/out.txt' }),
-    )
+    expect(getWorkbenchDockState('ab12cd34')).toMatchObject({
+      open: true,
+      tab: 'files',
+      filesRequest: { kind: 'path', path: '/tmp/out.txt' },
+    })
     unmount()
 
-    // Fallback when Workbench window cannot open: FilesDialog gets pane vs session source.
-    const sources = [fromPane(projectPane('pane-1')), free].map((active) => {
-      filesProps.length = 0
-      const view = renderView({
-        sessions: [active],
-        activeSessionId: active.sessionId,
-      })
-      const openFilesAction = headerProps[headerProps.length - 1]?.onFiles as
-        | (() => void)
-        | undefined
-      act(() => openFilesAction?.())
-      const source = filesProps[filesProps.length - 1]?.project
-      view.unmount()
-      return source
+    renderView({
+      sessions: [free],
+      activeSessionId: 'ab12cd34',
+      isMobile: true,
     })
-    expect(sources).toEqual([
-      { kind: 'pane', paneId: 'pane-1' },
-      { kind: 'session', sessionId: 'ab12cd34' },
-    ])
+    const toggle = headerProps[headerProps.length - 1]?.onToggleWorkbench as
+      | (() => void)
+      | undefined
+    act(() => toggle?.())
+    expect(router.push).toHaveBeenCalledWith(
+      '/workbench?tab=files&session=ab12cd34&project=aico',
+    )
+  })
+
+  it('opens the floating output find bar on Alt+F while leaving Ctrl+F untouched for the session', () => {
+    renderView({ sessions: [ownSession('1')], activeSessionId: 'session-1' })
+    expect(screen.queryByTestId('output-find-bar')).toBeNull()
+
+    fireEvent.keyDown(window, { ctrlKey: true, code: 'KeyF', key: 'f' })
+    expect(screen.queryByTestId('output-find-bar')).toBeNull()
+
+    fireEvent.keyDown(window, { altKey: true, code: 'KeyF', key: 'f' })
+    expect(screen.getByTestId('output-find-bar')).toBeVisible()
+
+    const input = screen.getByTestId('output-find-input')
+    fireEvent.change(input, { target: { value: 'hello' } })
+    expect(sizeHolderHooks.search).toHaveBeenCalledWith('hello', {
+      direction: 'next',
+      reset: true,
+    })
+
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByTestId('output-find-bar')).toBeNull()
+    expect(sizeHolderHooks.clearSearch).toHaveBeenCalled()
+  })
+
+  it('focuses the docked Shell tab instead of mounting a competing shell when ModeToggle picks shell on desktop', () => {
+    const paneWithShell = fromPane({
+      ...projectPane('pane-1', { id: 'sess-agent', mode: 'claude-code' }),
+      active_mode: 'claude-code',
+      sessions: [
+        session('sess-agent', { mode: 'claude-code' }),
+        session('sess-shell', { mode: 'shell' }),
+      ],
+    })
+    const onModeSwitch = vi.fn()
+    renderView({
+      sessions: [paneWithShell],
+      activeSessionId: 'sess-agent',
+      onModeSwitch,
+    })
+
+    // Workbench open on Shell: selecting shell focuses the docked Shell tab, never calls onModeSwitch.
+    act(() => openDockedWorkbench('sess-agent', 'shell'))
+    const beforeNonce = getWorkbenchDockState('sess-agent').shellFocusNonce
+    const headerModeSwitch = headerProps[headerProps.length - 1]
+      ?.onModeSwitch as (mode: string) => void
+    act(() => headerModeSwitch('shell'))
+    expect(onModeSwitch).not.toHaveBeenCalled()
+    expect(getWorkbenchDockState('sess-agent').shellFocusNonce).toBeGreaterThan(
+      beforeNonce,
+    )
+
+    // Workbench on another tab: ModeToggle works as before.
+    act(() => openDockedWorkbench('sess-agent', 'files'))
+    const nextHeaderSwitch = headerProps[headerProps.length - 1]
+      ?.onModeSwitch as (mode: string) => void
+    act(() => nextHeaderSwitch('shell'))
+    expect(onModeSwitch).toHaveBeenCalledWith(paneWithShell, 'shell')
   })
 
   it('opens Files on Home and Shared when no session is open', () => {
-    filesProps.length = 0
     renderView({ sessions: [], activeSessionId: null })
-    expect(filesProps).toHaveLength(0)
     act(() => {
       expect(openFiles({ kind: 'shared' })).toBe(true)
     })
-    const props = filesProps[filesProps.length - 1]
-    expect(props?.project).toBeNull()
-    expect(props?.request).toEqual({ kind: 'shared' })
-    expect(props?.onInsertPath).toBeUndefined()
+    expect(getWorkbenchDockState('__default__')).toMatchObject({
+      open: true,
+      tab: 'files',
+      filesRequest: { kind: 'shared' },
+    })
   })
 
   it('routes upload to the active session and offers redraw', () => {

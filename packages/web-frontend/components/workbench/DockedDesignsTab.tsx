@@ -1,0 +1,309 @@
+'use client'
+
+import { ago } from '@aico/shared/time'
+import {
+  Code2,
+  ExternalLink,
+  FileText,
+  GitBranch,
+  Image as ImageIcon,
+  Shapes,
+} from 'lucide-react'
+import { type ComponentType, useEffect, useMemo, useState } from 'react'
+import styles from '@/components/designs/Designs.module.css'
+import { OfflineBanner, ReadOnlyScope } from '@/components/ReadOnly'
+import { RenderedView } from '@/components/render/RenderedView'
+import {
+  chooseDesign,
+  type Design,
+  designFrameUrl,
+  saveDesignNote,
+} from '@/lib/api/designs'
+import { useDesigns } from '@/lib/hooks/use-designs'
+import { useNoteProjects } from '@/lib/hooks/use-note-projects'
+import { KIND_LABEL, type RenderKind } from '@/lib/render'
+import { shortWhen } from '@/lib/short-when'
+
+const ICONS: Record<
+  RenderKind,
+  ComponentType<{ className?: string; strokeWidth?: number }>
+> = {
+  html: Code2,
+  svg: Shapes,
+  image: ImageIcon,
+  pdf: FileText,
+  markdown: FileText,
+  mermaid: GitBranch,
+}
+
+const STATE_LABEL: Record<Design['state'], string> = {
+  pending: 'Pending',
+  selected: 'Selected',
+  passed: 'Not selected',
+}
+
+interface Group {
+  project: string
+  designs: Design[]
+  latest: string
+}
+
+function groupByProject(designs: Design[], first: string | null): Group[] {
+  const groups = new Map<string, Group>()
+  for (const design of designs) {
+    const group = groups.get(design.project) ?? {
+      project: design.project,
+      designs: [],
+      latest: design.updatedAt,
+    }
+    group.designs.push(design)
+    if (design.updatedAt > group.latest) group.latest = design.updatedAt
+    groups.set(design.project, group)
+  }
+  for (const group of groups.values())
+    group.designs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  return [...groups.values()].sort((a, b) =>
+    a.project === first
+      ? -1
+      : b.project === first
+        ? 1
+        : b.latest.localeCompare(a.latest),
+  )
+}
+
+function DesignReview({
+  design,
+  changed,
+}: {
+  design: Design
+  changed: (design: Design) => void
+}) {
+  const [note, setNote] = useState(design.note)
+  const [working, setWorking] = useState<'save' | 'select' | null>(null)
+  const [error, setError] = useState('')
+  const [message, setMessage] = useState('')
+  useEffect(() => {
+    setNote(design.note)
+  }, [design.note])
+  const pending = design.state === 'pending'
+  const act = async (action: 'save' | 'select') => {
+    setWorking(action)
+    setError('')
+    setMessage('')
+    try {
+      changed(
+        await (action === 'select' ? chooseDesign : saveDesignNote)(
+          design,
+          note,
+        ),
+      )
+      setMessage(action === 'select' ? 'Choice saved.' : 'Note saved.')
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'The change could not be saved',
+      )
+    } finally {
+      setWorking(null)
+    }
+  }
+  return (
+    <div className={styles.review}>
+      <label htmlFor={`dock-design-note-${design.id}`}>Note</label>
+      <textarea
+        id={`dock-design-note-${design.id}`}
+        value={note}
+        maxLength={1000}
+        rows={2}
+        disabled={!pending || working !== null}
+        onChange={(event) => {
+          setNote(event.target.value)
+          setMessage('')
+        }}
+        aria-label={`Note for ${design.title}`}
+      />
+      <div className={styles.actions}>
+        {pending && (
+          <>
+            <button
+              type="button"
+              className="lantern-btn small"
+              disabled={working !== null || note === design.note}
+              onClick={() => void act('save')}
+            >
+              {working === 'save' ? 'Saving…' : 'Save note'}
+            </button>
+            <button
+              type="button"
+              className="lantern-btn small primary"
+              disabled={working !== null}
+              onClick={() => void act('select')}
+            >
+              {working === 'select' ? 'Sending…' : 'Use this one'}
+            </button>
+          </>
+        )}
+        {message && <p role="status">{message}</p>}
+      </div>
+      {error && (
+        <p role="alert" className={styles.error}>
+          {error}
+        </p>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Global Designs inside the docked Workbench: selects designs in local state
+ * so browsing designs beside a session never navigates away from the session.
+ */
+export function DockedDesignsTab({
+  preferProject = null,
+}: {
+  preferProject?: string | null
+}) {
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const state = useDesigns()
+  const { nameOf } = useNoteProjects()
+  const { designs } = state
+  const groups = useMemo(
+    () => groupByProject(designs, preferProject),
+    [designs, preferProject],
+  )
+  const found = selectedId
+    ? designs.find((design) => design.id === selectedId)
+    : undefined
+  const selected = found ?? groups[0]?.designs[0] ?? null
+
+  const stateLine = state.isLoading ? (
+    <p className="files-state">Loading designs</p>
+  ) : state.isError ? (
+    <div className="files-state">
+      <p>Couldn’t load designs{state.error ? `: ${state.error}` : ''}.</p>
+      <button
+        type="button"
+        className="lantern-btn small mt-3"
+        onClick={state.refetch}
+      >
+        Try again
+      </button>
+    </div>
+  ) : null
+
+  return (
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <OfflineBanner />
+      <ReadOnlyScope>
+        {state.isStale && (
+          <p
+            role="status"
+            className="files-note"
+            style={{ color: 'var(--beacon)' }}
+          >
+            Couldn’t refresh. This is the list from{' '}
+            {ago(state.updatedAt, Date.now())}.{' '}
+            <button
+              type="button"
+              className="lantern-btn small"
+              onClick={state.refetch}
+            >
+              Try again
+            </button>
+          </p>
+        )}
+        {stateLine ??
+          (designs.length === 0 ? (
+            <p className="files-state" data-testid="designs-empty">
+              No designs yet. Designs an agent adds show up here as it makes
+              them.
+            </p>
+          ) : (
+            <div className={styles.layout}>
+              <div className={styles.list} data-open={!!selected}>
+                {groups.map((group) => (
+                  <section
+                    key={group.project}
+                    className={styles.group}
+                    aria-label={nameOf(group.project)}
+                  >
+                    <h2 className="lantern-sec">
+                      {nameOf(group.project)}
+                      <span className="n">{group.designs.length}</span>
+                    </h2>
+                    <ul>
+                      {group.designs.map((design) => {
+                        const Icon = ICONS[design.kind]
+                        return (
+                          <li key={design.id}>
+                            <button
+                              type="button"
+                              className="lantern-file-row"
+                              aria-current={selected?.id === design.id}
+                              title={`${KIND_LABEL[design.kind]}, updated ${shortWhen(design.updatedAt)}`}
+                              onClick={() => setSelectedId(design.id)}
+                            >
+                              <Icon
+                                className="h-[18px] w-[18px]"
+                                strokeWidth={1.7}
+                              />
+                              <span className="n">{design.title}</span>
+                              <span
+                                className="lantern-chip"
+                                data-tone={
+                                  design.state === 'pending'
+                                    ? 'wait'
+                                    : undefined
+                                }
+                              >
+                                {STATE_LABEL[design.state]}
+                              </span>
+                            </button>
+                          </li>
+                        )
+                      })}
+                    </ul>
+                  </section>
+                ))}
+              </div>
+              {selected && (
+                <section className={styles.viewer} aria-label={selected.title}>
+                  <div className={styles.head}>
+                    <h2 title={selected.title}>{selected.title}</h2>
+                    <a
+                      href={selected.viewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="lantern-btn small"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      {selected.kind === 'pdf' || selected.kind === 'image'
+                        ? 'Open file'
+                        : 'Open page'}
+                    </a>
+                    <p className={styles.meta}>
+                      {nameOf(selected.project)} · {KIND_LABEL[selected.kind]} ·
+                      updated {shortWhen(selected.updatedAt)}
+                    </p>
+                  </div>
+                  <RenderedView
+                    key={`dock-frame-${selected.id}`}
+                    kind={selected.kind}
+                    src={designFrameUrl(selected)}
+                    title={`Design: ${selected.title}`}
+                    className={styles.frame}
+                  />
+                  <DesignReview
+                    key={`dock-review-${selected.id}`}
+                    design={selected}
+                    changed={state.replace}
+                  />
+                </section>
+              )}
+            </div>
+          ))}
+      </ReadOnlyScope>
+    </div>
+  )
+}

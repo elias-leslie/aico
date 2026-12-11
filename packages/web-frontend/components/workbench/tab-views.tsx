@@ -1,6 +1,13 @@
 'use client'
 
-import { Folder, GitCompare, Palette, StickyNote } from 'lucide-react'
+import {
+  Folder,
+  GitCompare,
+  Palette,
+  SquareTerminal,
+  StickyNote,
+} from 'lucide-react'
+import { useSearchParams } from 'next/navigation'
 import type { ComponentType } from 'react'
 import { ChangesView } from '@/components/changes/ChangesView'
 import { DesignsView } from '@/components/designs/DesignsView'
@@ -8,6 +15,7 @@ import { handOffNote } from '@/components/notes/NoteEditor'
 import { NotesView } from '@/components/notes/NotesView'
 import type { WorkbenchTab } from '@/lib/workbench'
 import { FilesTab } from './FilesTab'
+import { ShellTab } from './ShellTab'
 
 interface TabView {
   icon: ComponentType<{ className?: string; strokeWidth?: number }>
@@ -16,8 +24,29 @@ interface TabView {
   onSplit?: (params: URLSearchParams) => void
 }
 
+function StandaloneChangesTab() {
+  const params = useSearchParams()
+  const project = params.get('project') ?? ''
+  const host = params.get('host')
+  const branch = params.get('branch')
+  return (
+    <ChangesView
+      initialProject={project}
+      scopeProject={project || undefined}
+      scopeHost={host || undefined}
+      scopeBranch={branch || undefined}
+      showAllChangesLink={Boolean(project || branch || host)}
+    />
+  )
+}
+
 /** What each tab of the Workbench shows. A tab missing here is a type error. */
 export const TAB_VIEWS: Record<WorkbenchTab, TabView> = {
+  files: { icon: Folder, Content: FilesTab },
+  changes: { icon: GitCompare, Content: StandaloneChangesTab },
+  // P3 slot: preview: { icon: Globe, Content: PreviewTab },
+  shell: { icon: SquareTerminal, Content: ShellTab },
+  designs: { icon: Palette, Content: DesignsView },
   notes: {
     icon: StickyNote,
     Content: () => <NotesView base="/workbench?tab=notes" />,
@@ -27,7 +56,4 @@ export const TAB_VIEWS: Record<WorkbenchTab, TabView> = {
       if (id) handOffNote(id)
     },
   },
-  files: { icon: Folder, Content: FilesTab },
-  designs: { icon: Palette, Content: DesignsView },
-  changes: { icon: GitCompare, Content: ChangesView },
 }

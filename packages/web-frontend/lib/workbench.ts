@@ -13,8 +13,12 @@ import {
 } from './workbench-tabs'
 
 export {
+  defaultWorkbenchTab,
+  groupedWorkbenchTabs,
   readTab,
+  resolveWorkbenchTab,
   tabLabel,
+  visibleWorkbenchTabs,
   WORKBENCH_TABS,
   WORKBENCH_TITLE,
   type WorkbenchTab,

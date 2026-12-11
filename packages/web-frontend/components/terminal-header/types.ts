@@ -1,10 +1,8 @@
-import type {
-  ConnectionStatus,
-  TerminalSearchOptions,
-  TerminalSearchResult,
-} from '@/components/terminal.types'
+import type { ReactNode } from 'react'
+import type { ConnectionStatus } from '@/components/terminal.types'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
 import type { ActiveSession } from '@/lib/utils/slot'
+import type { WorkbenchChangesScope } from '@/lib/workbench-dock'
 import type { TerminalMode } from '../ModeToggle'
 
 export interface UnifiedTerminalHeaderProps {
@@ -16,26 +14,21 @@ export interface UnifiedTerminalHeaderProps {
   onReset?: () => void
   onCloseSession?: () => void
   onRefresh?: () => void
-  onFiles?: () => void
   onUpload?: () => void
+  /** Open the floating output find bar (Alt+F or menu). */
+  onOpenFind?: () => void
+  /** Toggle docked Workbench (desktop) or open full-screen /workbench (phone). */
+  onToggleWorkbench?: () => void
+  /** Whether the docked Workbench is currently open for this session. */
+  workbenchOpen?: boolean
+  /** Open Workbench -> Changes scoped to the session checkout from the where chip. */
+  onOpenChanges?: (scope: WorkbenchChangesScope) => void
+  /** Reserved slot before Workbench toggle for P3's Preview pill. */
+  previewSlot?: ReactNode
   /** Callback for mode switch (shell <-> agent) - only for project sessions */
   onModeSwitch?: (mode: TerminalMode) => void | Promise<void>
   /** Whether mode switch is in progress */
   isModeSwitching?: boolean
   isMobile?: boolean
   connectionStatus?: ConnectionStatus
-  /** Desktop with the session list beside it: search stays open */
-  searchAlwaysOpen?: boolean
-  onSearch?: (
-    query: string,
-    options?: TerminalSearchOptions,
-  ) => TerminalSearchResult
-  onClearSearch?: () => void
-}
-
-export interface IconButtonProps {
-  icon: React.ReactNode
-  onClick: () => void
-  tooltip: string
-  isMobile?: boolean
 }

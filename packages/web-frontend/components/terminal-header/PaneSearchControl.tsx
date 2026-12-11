@@ -7,18 +7,18 @@ import type {
   TerminalSearchOptions,
   TerminalSearchResult,
 } from '@/components/terminal.types'
-import { HeaderIconButton } from './HeaderIconButton'
 
-interface PaneSearchControlProps {
+export interface OutputFindBarProps {
+  isOpen: boolean
+  onClose: () => void
   onSearch: (
     query: string,
     options?: TerminalSearchOptions,
   ) => TerminalSearchResult
   onClearSearch: () => void
   isMobile?: boolean
-  /** A field in the bar, not an icon (desktop with the session list beside
-   * the session). Escape clears it instead of closing it. */
-  alwaysOpen?: boolean
+  /** Incremented when Alt+F is pressed while already open to refocus the field. */
+  focusNonce?: number
 }
 
 const EMPTY_RESULT: TerminalSearchResult = {
@@ -28,28 +28,40 @@ const EMPTY_RESULT: TerminalSearchResult = {
   found: false,
 }
 
-export function PaneSearchControl({
+/**
+ * Floating top-right output find bar opened via Alt+F (never Ctrl+F, which
+ * belongs to the session) or `⋯ -> Find in output`. Works identically on
+ * desktop and phone with 44px phone touch targets.
+ */
+export function OutputFindBar({
+  isOpen,
+  onClose,
   onSearch,
   onClearSearch,
   isMobile = false,
-  alwaysOpen = false,
-}: PaneSearchControlProps) {
-  const [opened, setIsOpen] = useState(false)
-  const isOpen = alwaysOpen || opened
+  focusNonce = 0,
+}: OutputFindBarProps) {
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<TerminalSearchResult>(EMPTY_RESULT)
   const inputRef = useRef<HTMLInputElement>(null)
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focusNonce intentionally re-focuses when already open
   useEffect(() => {
-    if (!opened) return
-    requestAnimationFrame(() => inputRef.current?.focus())
-  }, [opened])
+    if (!isOpen) return
+    const frame = window.requestAnimationFrame(() => {
+      inputRef.current?.focus()
+      inputRef.current?.select()
+    })
+    return () => window.cancelAnimationFrame(frame)
+  }, [isOpen, focusNonce])
 
-  const closeSearch = () => {
-    setIsOpen(false)
+  if (!isOpen) return null
+
+  const closeFind = () => {
     setQuery('')
     setResult(EMPTY_RESULT)
     onClearSearch()
+    onClose()
   }
 
   const runSearch = (nextQuery: string, options?: TerminalSearchOptions) => {
@@ -65,67 +77,68 @@ export function PaneSearchControl({
     runSearch(query, { direction, reset: false })
   }
 
-  if (!isOpen) {
-    return (
-      <HeaderIconButton
-        icon={<Search className="h-[18px] w-[18px]" strokeWidth={1.7} />}
-        onClick={() => setIsOpen(true)}
-        tooltip="Search output"
-        isMobile={isMobile}
-      />
-    )
-  }
+  const navButton = isMobile
+    ? 'lantern-icon-btn disabled:cursor-not-allowed disabled:opacity-40'
+    : 'lantern-icon-btn h-7! w-7! disabled:cursor-not-allowed disabled:opacity-40'
 
-  const navButton =
-    'lantern-icon-btn h-7! w-7! disabled:cursor-not-allowed disabled:opacity-40'
-
-  const field = (
+  return (
     <div
-      data-testid="pane-search-control"
+      role="search"
+      aria-label="Find in output"
+      data-testid="output-find-bar"
       className={clsx(
-        'lantern-field h-[34px]! gap-1! pr-0.5! pl-2.5!',
-        isMobile
-          ? 'w-full'
-          : alwaysOpen
-            ? 'w-[260px] min-w-[150px] shrink'
-            : 'w-[300px]',
+        'lantern-sheet lantern-enter absolute top-2 z-20 rounded-xl p-1',
+        isMobile ? 'inset-x-2' : 'right-2 w-[min(340px,calc(100%-16px))]',
       )}
-      style={
-        query.trim() && !result.found
-          ? { borderColor: 'var(--ember)' }
-          : undefined
-      }
+      style={{
+        border:
+          query.trim() && !result.found
+            ? '1px solid var(--ember)'
+            : '1px solid var(--frame-edge)',
+      }}
     >
-      <Search className="h-4 w-4 flex-shrink-0" strokeWidth={1.7} />
-      <input
-        ref={inputRef}
-        data-testid="pane-search-input"
-        aria-label="Search output"
-        value={query}
-        onChange={(event) => {
-          const nextQuery = event.target.value
-          setQuery(nextQuery)
-          runSearch(nextQuery, { direction: 'next', reset: true })
-        }}
-        onKeyDown={(event) => {
-          if (event.key === 'Enter') {
-            event.preventDefault()
-            navigate(event.shiftKey ? 'previous' : 'next')
-          } else if (event.key === 'Escape') {
-            event.preventDefault()
-            closeSearch()
-            if (alwaysOpen) inputRef.current?.blur()
-          }
-          event.stopPropagation()
-        }}
-        placeholder="Search output"
-        className="text-[13px]"
-        spellCheck={false}
-        autoComplete="off"
-      />
-      {(!alwaysOpen || query.trim()) && (
-        <>
+      <div
+        className={clsx(
+          'flex items-center gap-1 pl-2',
+          isMobile ? 'min-h-11' : 'h-8',
+        )}
+      >
+        <Search
+          className="h-4 w-4 flex-none"
+          strokeWidth={1.7}
+          style={{ color: 'var(--mist)' }}
+          aria-hidden="true"
+        />
+        <input
+          ref={inputRef}
+          type="text"
+          data-testid="output-find-input"
+          aria-label="Find in output"
+          value={query}
+          onChange={(event) => {
+            const nextQuery = event.target.value
+            setQuery(nextQuery)
+            runSearch(nextQuery, { direction: 'next', reset: true })
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault()
+              navigate(event.shiftKey ? 'previous' : 'next')
+            } else if (event.key === 'Escape') {
+              event.preventDefault()
+              closeFind()
+            }
+            event.stopPropagation()
+          }}
+          placeholder="Find in output"
+          className="min-w-0 flex-1 bg-transparent text-[13px] outline-none"
+          style={{ color: 'var(--bone)' }}
+          spellCheck={false}
+          autoComplete="off"
+        />
+        {query.trim() && (
           <span
+            data-testid="output-find-count"
             className="px-1 text-[11px]"
             style={{
               color: result.found ? 'var(--lantern)' : 'var(--mist)',
@@ -136,50 +149,37 @@ export function PaneSearchControl({
               ? `${result.activeIndex + 1}/${result.totalMatches}`
               : '0'}
           </span>
-          <button
-            type="button"
-            onClick={() => navigate('previous')}
-            className={navButton}
-            title="Previous match"
-            aria-label="Previous match"
-            disabled={!query.trim()}
-          >
-            <ChevronUp className="h-3.5 w-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => navigate('next')}
-            className={navButton}
-            title="Next match"
-            aria-label="Next match"
-            disabled={!query.trim()}
-          >
-            <ChevronDown className="h-3.5 w-3.5" />
-          </button>
-        </>
-      )}
-      {!alwaysOpen && (
+        )}
         <button
           type="button"
-          onClick={closeSearch}
+          onClick={() => navigate('previous')}
           className={navButton}
-          title="Close search"
-          aria-label="Close search"
+          title="Previous match"
+          aria-label="Previous match"
+          disabled={!query.trim()}
         >
-          <X className="h-3.5 w-3.5" />
+          <ChevronUp className="h-4 w-4" strokeWidth={1.7} />
         </button>
-      )}
-    </div>
-  )
-
-  // A phone header has no room beside the name: the open field takes the row.
-  if (!isMobile) return field
-  return (
-    <div
-      className="absolute inset-0 z-10 flex items-center px-1.5"
-      style={{ backgroundColor: 'var(--rim)' }}
-    >
-      {field}
+        <button
+          type="button"
+          onClick={() => navigate('next')}
+          className={navButton}
+          title="Next match"
+          aria-label="Next match"
+          disabled={!query.trim()}
+        >
+          <ChevronDown className="h-4 w-4" strokeWidth={1.7} />
+        </button>
+        <button
+          type="button"
+          onClick={closeFind}
+          className={navButton}
+          title="Close find"
+          aria-label="Close find"
+        >
+          <X className="h-4 w-4" strokeWidth={1.7} />
+        </button>
+      </div>
     </div>
   )
 }

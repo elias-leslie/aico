@@ -1,12 +1,23 @@
+'use client'
+
 import { clsx } from 'clsx'
-import { useEffect, useRef } from 'react'
+import { useRouter } from 'next/navigation'
+import { useCallback, useEffect, useRef } from 'react'
 import { publishShownSession } from '@/lib/frame/shown-session'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
   type ActiveSession,
   getShownSession,
+  getSlotPanelId,
+  getSlotSessionId,
   type SessionRef,
 } from '@/lib/utils/slot'
-import { sharedLinkTarget } from '@/lib/workbench'
+import {
+  defaultWorkbenchTab,
+  sharedLinkTarget,
+  workbenchHref,
+} from '@/lib/workbench'
+import { openDockedWorkbench } from '@/lib/workbench-dock'
 import { SessionAsk } from './asks/SessionAsk'
 import { useFrame } from './frame/FrameContext'
 import { LeftSide } from './frame/LeftSide'
@@ -15,12 +26,13 @@ import { Rail } from './frame/Rail'
 import { TerminalFileSection } from './terminal-content/TerminalFileSection'
 import { TerminalMobileSection } from './terminal-content/TerminalMobileSection'
 import type { TerminalContentProps } from './terminal-content/types'
+import { WorkbenchDock } from './workbench/WorkbenchDock'
 
 export type { TerminalContentProps }
 
 /**
- * Renders the session content area with navigation frame, file upload,
- * active session ask, and phone native typing bar.
+ * Renders the session content area with navigation frame, docked desktop Workbench,
+ * file upload, active session ask, and phone native typing bar.
  */
 export function TerminalContent(props: TerminalContentProps) {
   return <TerminalContentBody {...props} />
@@ -62,6 +74,8 @@ function TerminalContentBody({
     if (target) window.location.replace(target)
   }, [])
   const frame = useFrame()
+  const router = useRouter()
+  const { isCollaborator } = useAuthSession()
   const shown = getShownSession(activeSessions, activeSessionId)
   // A deep link or a session picked from the sheet shows that session.
   const setSheetOpen = frame?.setSheetOpen
@@ -77,12 +91,44 @@ function TerminalContentBody({
     setSheetOpen?.(false)
   }, [activeSessionId])
   useShownSessionPublisher(shown)
-  const atFull = frame?.docked === true && frame.tier === 'full'
-  const select = (session: SessionRef) => {
-    onSwitchSession(session)
-    if (frame && !frame.docked) frame.setSheetOpen(false)
-    else if (atFull) frame?.setTier('panel')
-  }
+  const canDock = frame?.docked === true
+  const atFull = canDock && frame.tier === 'full'
+  const select = useCallback(
+    (session: SessionRef) => {
+      onSwitchSession(session)
+      if (frame && !frame.docked) frame.setSheetOpen(false)
+      else if (atFull) frame?.setTier('panel')
+    },
+    [atFull, frame, onSwitchSession],
+  )
+
+  const openSessionInWorkbench = useCallback(
+    (session: SessionRef) => {
+      select(session)
+      const sid = getSlotSessionId(session)
+      const key = sid || getSlotPanelId(session)
+      const project =
+        session.type === 'project'
+          ? session.projectId
+          : (session.projectId ?? session.projectKey ?? null)
+      if (canDock) {
+        openDockedWorkbench(key, undefined, {
+          filter: { isCollaborator, isPhone: false },
+        })
+        return
+      }
+      const tab = defaultWorkbenchTab({ isCollaborator, isPhone: true })
+      router.push(
+        workbenchHref(tab, {
+          session: sid,
+          project,
+          host: session.host ?? null,
+        }),
+      )
+    },
+    [canDock, isCollaborator, router, select],
+  )
+
   const currentId = shown?.id
   // A chat has no terminal to type keys into.
   const chatShown = shown?.chat === true
@@ -109,6 +155,7 @@ function TerminalContentBody({
             slots={activeSessions}
             currentId={currentId}
             onSelect={select}
+            onOpenWorkbench={openSessionInWorkbench}
           />
         }
       />
@@ -155,7 +202,7 @@ function TerminalContentBody({
           className="order-3 flex-none"
         />
 
-        {/* Phone typing and key row, while a session is open */}
+        {/* Phone typing, key row, and Capture/Upload triggers while a session is open */}
         {!chatShown && shown && (
           <TerminalMobileSection
             sessions={sessions}
@@ -163,10 +210,29 @@ function TerminalContentBody({
             handleKeyboardInput={handleKeyboardInput}
             handleKeyboardPaste={handleKeyboardPaste}
             handleFileSelect={handleFileSelect}
+            onUploadClick={() =>
+              handleUploadClick(shown.sessionId ?? undefined)
+            }
             isMobile={isMobile}
           />
         )}
       </div>
+
+      {/* Desktop right-side docked Workbench beside the active session */}
+      {canDock && (
+        <WorkbenchDock
+          session={shown ?? null}
+          allSessions={activeSessions}
+          fontSize={fontSize}
+          inert={atFull}
+          onInsertPath={
+            shown?.sessionId && !chatShown ? handleKeyboardPaste : undefined
+          }
+          onSwitchMainMode={
+            shown ? (mode) => onModeSwitch(shown, mode) : undefined
+          }
+        />
+      )}
     </div>
   )
 }

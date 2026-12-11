@@ -1,10 +1,11 @@
 'use client'
 
+import { useRouter } from 'next/navigation'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { ContinueNotice } from '@/components/ContinueNotice'
 import { ChatSession } from '@/components/chat/ChatSession'
 import { EmptySessionState } from '@/components/EmptySessionState'
-import { FilesDialog } from '@/components/files/FilesDialog'
+import { useFrame } from '@/components/frame/FrameContext'
 import type { TerminalMode } from '@/components/ModeToggle'
 import { TerminalComponent, type TerminalHandle } from '@/components/Terminal'
 import {
@@ -21,10 +22,13 @@ import type {
   ConnectionStatus,
   HostAway,
 } from '@/components/terminal.types'
-import { UnifiedTerminalHeaderContent as UnifiedTerminalHeader } from '@/components/terminal-header'
-import type { ProjectSource } from '@/lib/api/pane-files'
+import {
+  OutputFindBar,
+  UnifiedTerminalHeaderContent as UnifiedTerminalHeader,
+} from '@/components/terminal-header'
 import { type FilesRequest, setFilesOpener } from '@/lib/files-opener'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
   powerHost,
   signInToolOf,
@@ -33,11 +37,25 @@ import {
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
 import {
   type ActiveSession,
-  filesSourceFor,
   getShownSession,
   type SessionRef,
 } from '@/lib/utils/slot'
-import { openFilesWindow } from '@/lib/workbench'
+import {
+  resolveWorkbenchTab,
+  type WorkbenchTab,
+  workbenchHref,
+} from '@/lib/workbench'
+import {
+  focusWorkbenchShell,
+  isOutputFindKey,
+  openDockedWorkbench,
+  resolveModeSwitchAction,
+  toggleDockedWorkbench,
+  useOutputFindRequests,
+  useWorkbenchDock,
+  type WorkbenchChangesScope,
+  workbenchSessionKey,
+} from '@/lib/workbench-dock'
 
 /** How long "Now sized for this window" stays after Use here. */
 const SIZE_CLAIMED_MS = 6000
@@ -79,8 +97,8 @@ export interface SessionViewProps {
 }
 
 /**
- * One session at a time: its bar (switcher, mode, search, files, menu) over
- * its live view.
+ * One session at a time: its slim header (state badge, name, context fill,
+ * where chip, Workbench toggle, menu) over its live view and floating Alt+F find bar.
  */
 export function SessionView({
   sessions,
@@ -101,49 +119,150 @@ export function SessionView({
   isModeSwitching,
   onChatBack,
 }: SessionViewProps) {
+  const frame = useFrame()
+  const router = useRouter()
+  const { isCollaborator } = useAuthSession()
   const [refreshVersion, setRefreshVersion] = useState(0)
-  // Files is open, on what it was asked to show.
-  const [files, setFiles] = useState<{ request: FilesRequest | null } | null>(
-    null,
-  )
+  const [findOpen, setFindOpen] = useState(false)
+  const [findFocusNonce, setFindFocusNonce] = useState(0)
   const handleRef = useRef<TerminalHandle | null>(null)
   const session = getShownSession(sessions, activeSessionId)
   const sessionId = session?.sessionId || null
+  const sessionKey = workbenchSessionKey(session)
+  // Desktop docks the Workbench beside the session; phone (<560px / coarse) navigates full-screen.
+  const canDock = frame ? frame.docked : !isMobile
+  const dock = useWorkbenchDock(sessionKey, {
+    isCollaborator,
+    isPhone: !canDock,
+  })
   // A sign-in session shows the link its tool printed as one tappable link.
   const signInTool = session
     ? signInToolOf(session.task ?? session.title)
     : null
-  // Its container's folder, or (a standalone session) its own.
-  const project: ProjectSource | null = session ? filesSourceFor(session) : null
-  // Shares and clicked paths open in this view's Files.
-  // With no session open they open on Home and Shared.
-  // Files opens in the Workbench window; where that can't be (a phone, a blocked window,
-  // a session on another host, whose files are not here) it opens in this view.
-  const showFiles = (request: FilesRequest | null) => {
-    const remote = !!session?.host
-    const opened =
-      !remote &&
-      openFilesWindow({
-        project: session?.projectId ?? null,
-        session: sessionId,
-        path: request?.kind === 'path' ? request.path : undefined,
-        shared:
-          request?.kind === 'shared' ? (request.showId ?? true) : undefined,
+  const chat = session?.chat === true
+
+  // Close the floating find bar when switching sessions.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset when session changes
+  useEffect(() => {
+    setFindOpen(false)
+  }, [sessionId])
+
+  const openFind = useCallback(() => {
+    if (!sessionId || chat) return
+    setFindOpen(true)
+    setFindFocusNonce((count) => count + 1)
+  }, [chat, sessionId])
+
+  useOutputFindRequests(openFind)
+
+  // Fallback Alt+F listener when SessionView renders outside FrameProvider (e.g. unit tests).
+  useEffect(() => {
+    if (frame) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !isOutputFindKey(event)) return
+      event.preventDefault()
+      event.stopPropagation()
+      openFind()
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [frame, openFind])
+
+  const openPhoneWorkbench = useCallback(
+    (
+      tab?: WorkbenchTab,
+      options?: {
+        filesRequest?: FilesRequest | null
+        changesScope?: WorkbenchChangesScope | null
+      },
+    ) => {
+      const targetTab = resolveWorkbenchTab(tab, {
+        isCollaborator,
+        isPhone: true,
       })
-    if (!opened) setFiles({ request })
-  }
+      const filesReq = options?.filesRequest
+      const href = workbenchHref(targetTab, {
+        session: sessionId,
+        project: options?.changesScope?.project ?? session?.projectId ?? null,
+        host: options?.changesScope?.host ?? session?.host ?? null,
+        branch: options?.changesScope?.branch ?? null,
+        path: filesReq?.kind === 'path' ? filesReq.path : undefined,
+        view: filesReq?.kind === 'shared' ? 'shared' : undefined,
+        show: filesReq?.kind === 'shared' ? filesReq.showId : undefined,
+      })
+      router.push(href)
+    },
+    [isCollaborator, router, session?.host, session?.projectId, sessionId],
+  )
+
+  // Shares and clicked paths open in Workbench -> Files (docked on desktop, full-screen on phone).
+  const showFiles = useCallback(
+    (request: FilesRequest | null) => {
+      if (isCollaborator) return
+      if (canDock) {
+        openDockedWorkbench(sessionKey, 'files', {
+          filesRequest: request,
+          filter: { isCollaborator: false, isPhone: false },
+        })
+        return
+      }
+      openPhoneWorkbench('files', { filesRequest: request })
+    },
+    [canDock, isCollaborator, openPhoneWorkbench, sessionKey],
+  )
+
   const showFilesRef = useRef(showFiles)
   showFilesRef.current = showFiles
   useEffect(() => {
     setFilesOpener((request) => showFilesRef.current(request))
     return () => setFilesOpener(null)
   }, [])
-  const sessionName = (prefix: string) => {
-    const match = sessions.find((candidate) =>
-      candidate.sessionId?.startsWith(prefix),
-    )
-    return match ? match.title : null
-  }
+
+  const handleToggleWorkbench = useCallback(() => {
+    if (canDock) {
+      toggleDockedWorkbench(sessionKey, {
+        filter: { isCollaborator, isPhone: false },
+      })
+      return
+    }
+    openPhoneWorkbench(dock.tab)
+  }, [canDock, dock.tab, isCollaborator, openPhoneWorkbench, sessionKey])
+
+  const handleOpenChanges = useCallback(
+    (scope: WorkbenchChangesScope) => {
+      if (canDock) {
+        openDockedWorkbench(sessionKey, 'changes', {
+          changesScope: scope,
+          filter: { isCollaborator, isPhone: false },
+        })
+        return
+      }
+      openPhoneWorkbench('changes', { changesScope: scope })
+    },
+    [canDock, isCollaborator, openPhoneWorkbench, sessionKey],
+  )
+
+  // ModeToggle <-> Shell focus rule: on desktop, when Workbench is open on Shell,
+  // choosing `shell` focuses the docked Shell tab instead of mounting a duplicate view.
+  const handleModeSwitch = useCallback(
+    (mode: TerminalMode) => {
+      if (!session) return
+      const action = resolveModeSwitchAction({
+        targetMode: mode,
+        canDock,
+        dockOpen: dock.open,
+        dockTab: dock.tab,
+        session,
+      })
+      if (action.kind === 'focus-workbench-shell') {
+        focusWorkbenchShell(sessionKey)
+        return
+      }
+      return onModeSwitch?.(session, mode)
+    },
+    [canDock, dock.open, dock.tab, onModeSwitch, session, sessionKey],
+  )
+
   const status = sessionId ? terminalStatuses?.get(sessionId) : undefined
   // Which view (session and redraw) has shown live output.
   const termKey = `${sessionId}:${refreshVersion}`
@@ -195,39 +314,20 @@ export function SessionView({
     }
   }, [])
 
-  // One Files dialog for the session on screen, or, with none, for Home and Shared.
-  const filesDialog = files && (
-    <FilesDialog
-      isOpen={true}
-      project={sessionId ? project : null}
-      request={files.request}
-      onClose={() => setFiles(null)}
-      onInsertPath={
-        sessionId ? (path) => handleRef.current?.pasteInput(path) : undefined
-      }
-      sessionName={sessionName}
-    />
-  )
-
   if (!session) {
     return (
-      <>
-        <EmptySessionState
-          slots={sessions}
-          onOpen={onSwitch}
-          onNewSession={onNewSession}
-          onFiles={() => showFiles(null)}
-        />
-        {filesDialog}
-      </>
+      <EmptySessionState
+        slots={sessions}
+        onOpen={onSwitch}
+        onNewSession={onNewSession}
+        onFiles={isCollaborator ? undefined : () => showFiles(null)}
+      />
     )
   }
 
   if (session.chat && sessionId)
     return <ChatSession key={sessionId} id={sessionId} onBack={onChatBack} />
 
-  // A chat has no PTY to refit, search or type keys into.
-  const chat = session.chat === true
   const awayHere =
     !chat && hostAway?.key === termKey && status === 'connected'
       ? hostAway
@@ -290,18 +390,18 @@ export function SessionView({
               : undefined
           }
           onRefresh={chat ? undefined : refresh}
-          onFiles={sessionId && !chat ? () => showFiles(null) : undefined}
           onUpload={
             onUpload && !chat
               ? () => onUpload(sessionId ?? undefined)
               : undefined
           }
-          onModeSwitch={
-            onModeSwitch ? (mode) => onModeSwitch(session, mode) : undefined
-          }
+          onOpenFind={sessionId && !chat ? openFind : undefined}
+          onToggleWorkbench={handleToggleWorkbench}
+          workbenchOpen={canDock && dock.open}
+          onOpenChanges={handleOpenChanges}
+          onModeSwitch={onModeSwitch ? handleModeSwitch : undefined}
           isModeSwitching={isModeSwitching}
           isMobile={isMobile}
-          searchAlwaysOpen={!isMobile}
           connectionStatus={
             chat
               ? undefined
@@ -310,22 +410,6 @@ export function SessionView({
                   ? 'connecting'
                   : 'disconnected'
                 : status
-          }
-          onSearch={
-            sessionId && !chat
-              ? (query, options) =>
-                  handleRef.current?.search(query, options) ?? {
-                    query,
-                    totalMatches: 0,
-                    activeIndex: -1,
-                    found: false,
-                  }
-              : undefined
-          }
-          onClearSearch={
-            sessionId && !chat
-              ? () => handleRef.current?.clearSearch()
-              : undefined
           }
         />
 
@@ -353,6 +437,23 @@ export function SessionView({
             boxShadow: 'inset 0 0 0 1px var(--frame-edge)',
           }}
         >
+          {sessionId && !chat && (
+            <OutputFindBar
+              isOpen={findOpen}
+              focusNonce={findFocusNonce}
+              onClose={() => setFindOpen(false)}
+              isMobile={isMobile}
+              onSearch={(query, options) =>
+                handleRef.current?.search(query, options) ?? {
+                  query,
+                  totalMatches: 0,
+                  activeIndex: -1,
+                  found: false,
+                }
+              }
+              onClearSearch={() => handleRef.current?.clearSearch()}
+            />
+          )}
           {sessionId && chat && <ChatSession key={sessionId} id={sessionId} />}
           {sessionId && !chat && (
             <TerminalComponent
@@ -395,7 +496,6 @@ export function SessionView({
             />
           )}
         </div>
-        {filesDialog}
       </div>
     </div>
   )

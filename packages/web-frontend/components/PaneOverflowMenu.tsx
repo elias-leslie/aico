@@ -1,12 +1,14 @@
 'use client'
 
 import {
+  Camera,
   Clock,
   MoreHorizontal,
   Paperclip,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Search,
   Square,
   StickyNote,
   Type,
@@ -21,11 +23,14 @@ import { CheckInPanel } from './CheckInPanel'
 import { MenuItemButton } from './MenuItemButton'
 
 export interface PaneOverflowMenuProps {
+  onFind?: () => void
+  onCapture?: () => void
+  captureWaiting?: number
   onCloseSession?: () => void
   onRefresh?: () => void
   onReset?: () => void
   onUpload?: () => void
-  /** Notes on this session's project: in the menu on a phone, where the bar has no room for its icon. */
+  /** Notes on this session's project: optional when not already in Workbench. */
   onNotes?: () => void
   onRename?: () => void
   /** The session "Check in later" sets check-ins on; hidden without it. */
@@ -46,6 +51,9 @@ const ICON = 'h-[18px] w-[18px]'
  * actions, and End session last.
  */
 export function PaneOverflowMenu({
+  onFind,
+  onCapture,
+  captureWaiting = 0,
   onCloseSession,
   onRefresh,
   onReset,
@@ -128,12 +136,34 @@ export function PaneOverflowMenu({
             />
           ) : (
             <>
+              {onFind && (
+                <MenuItemButton
+                  icon={<Search className={ICON} strokeWidth={1.7} />}
+                  label="Find in output"
+                  onClick={run(onFind)}
+                  isMobile={isMobile}
+                  title={isMobile ? 'Find in output' : 'Find in output · Alt+F'}
+                />
+              )}
               {onNotes && (
                 <MenuItemButton
                   icon={<StickyNote className={ICON} strokeWidth={1.7} />}
                   label="Notes"
                   onClick={run(onNotes)}
                   isMobile={isMobile}
+                />
+              )}
+              {onCapture && (
+                <MenuItemButton
+                  icon={<Camera className={ICON} strokeWidth={1.7} />}
+                  label={
+                    captureWaiting > 0
+                      ? `Capture (${captureWaiting} waiting)`
+                      : 'Capture'
+                  }
+                  onClick={run(onCapture)}
+                  isMobile={isMobile}
+                  title="Capture: take a photo or send files"
                 />
               )}
               {onUpload && (
@@ -228,7 +258,11 @@ export function PaneOverflowMenu({
               )}
               {onCloseSession && (
                 <>
-                  {(onUpload || onFontSizeChange || hasSessionActions) && (
+                  {(onFind ||
+                    onCapture ||
+                    onUpload ||
+                    onFontSizeChange ||
+                    hasSessionActions) && (
                     <hr
                       className="mx-1.5 my-1 border-0 border-t"
                       style={{ borderColor: 'rgb(var(--glass-rgb) / 0.06)' }}
