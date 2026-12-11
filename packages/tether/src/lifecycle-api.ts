@@ -139,6 +139,7 @@ import { listsModel } from '@aico/session-engine/tui/models'
 import {
   ADAPTERS,
   adapterOf,
+  agentProcessNames,
   getTui,
   isRootCreateTool,
   supportsInstructions,
@@ -1315,11 +1316,14 @@ function registerTerminalReadRoutes(router: Router, context: LifecycleApiContext
       }
       await reconcileWidgetTool(row.id)
       const latest = requireSession(row.id)
+      const suppressSuspendCommands =
+        latest.tool === 'shell' ? [] : [...new Set([...agentProcessNames(), 'codex-real'])]
       sendJson(res, 200, {
         generation: generationOf(latest),
         argv: attachArgv(tmuxTargetForWidget(latest.id)),
         env: ATTACH_ENV,
         unset: ATTACH_UNSET,
+        suppressSuspendCommands,
       })
     })
     .add('GET', '/v1/sessions/:id/capture', async (_req, res, params, query) => {

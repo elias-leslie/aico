@@ -281,6 +281,10 @@ export interface AttachAnswer {
   host?: string | null
   /** How to reach that host through its link (the hub's hosts.json entry). */
   fleet?: { alias: string; control: string; stateDir?: string }
+  /** Foreground command names of managed agent TUIs for which Ctrl+Z should be
+   * suppressed on the viewer link (preventing suspend/resume transcript
+   * duplication while keeping Ctrl+Z working in shells and editors). */
+  suppressSuspendCommands?: string[]
 }
 
 export interface TetherTool {
@@ -389,6 +393,11 @@ export function parseAttachAnswer(body: unknown): AttachAnswer {
     !Object.values(value.env).every((item) => typeof item === 'string')
   )
     throw new TetherUnavailable('Tether returned an invalid attach target')
+  const suppress =
+    Array.isArray(value.suppressSuspendCommands) &&
+    value.suppressSuspendCommands.every((item) => typeof item === 'string')
+      ? value.suppressSuspendCommands
+      : undefined
   // `host` and `ssh` pass through untouched; the remote attach validates them.
   return {
     generation: value.generation,
@@ -396,6 +405,7 @@ export function parseAttachAnswer(body: unknown): AttachAnswer {
     env: value.env,
     ...(value.host !== undefined ? { host: value.host } : {}),
     ...(value.fleet !== undefined ? { fleet: value.fleet } : {}),
+    ...(suppress !== undefined ? { suppressSuspendCommands: suppress } : {}),
   }
 }
 

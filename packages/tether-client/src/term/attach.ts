@@ -18,6 +18,7 @@ const TARGET = /^[$%@]?[A-Za-z0-9_.:][A-Za-z0-9_.:-]{0,63}$/
 /** The only variables the client sees (Tether sets exactly these today). */
 const ENV_KEYS = ['TERM', 'COLORTERM', 'CLICOLOR'] as const
 const ENV_VALUE = /^[A-Za-z0-9._-]{1,32}$/
+const COMMAND_NAME = /^[A-Za-z0-9._-]{1,64}$/
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -75,6 +76,8 @@ export interface AttachTarget {
   host: string | null
   /** The client's whole environment (allowlisted keys), not overrides. */
   env: Record<string, string>
+  /** Managed agent foreground commands whose Ctrl+Z should be suppressed. */
+  suppressSuspendCommands?: string[]
 }
 
 /** Validate an attach answer before it is ever executed. Only the socket and
@@ -89,7 +92,14 @@ export function ownAttachTarget(
   try {
     const own = attachFromTether(answer, env)
     if (host !== undefined && own.host !== host) throw new Error('attach answer for another host')
-    return { generation: answer.generation, argv: own.argv, env: own.env, host: own.host }
+    const suppress = answer.suppressSuspendCommands?.filter((name) => COMMAND_NAME.test(name))
+    return {
+      generation: answer.generation,
+      argv: own.argv,
+      env: own.env,
+      host: own.host,
+      ...(suppress && suppress.length > 0 ? { suppressSuspendCommands: suppress } : {}),
+    }
   } catch {
     throw new TetherUnavailable('Tether returned an invalid attach target')
   }

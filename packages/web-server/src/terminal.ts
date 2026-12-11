@@ -123,6 +123,7 @@ export interface TerminalDeps {
 
 export interface LinkOptions {
   historyLines: number
+  suppressSuspendCommands?: readonly string[]
   onReseed(report: ReseedReport): void
 }
 
@@ -630,6 +631,7 @@ export class TerminalHub {
 
       const current = this.openLink(target.argv, attachEnvironment(target), size, {
         historyLines,
+        suppressSuspendCommands: target.suppressSuspendCommands,
         onReseed: (report) => {
           console.log(
             reseedLogLine(sessionId, report, ws.extensions.includes('permessage-deflate')),

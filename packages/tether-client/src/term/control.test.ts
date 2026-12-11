@@ -360,6 +360,77 @@ describe('ControlTerminal input', () => {
     await flush()
     expect(tmux.sent.at(-1)).toBe('send-keys -t %5 -H 61 62')
   })
+
+  it('suppresses Ctrl+Z only when a managed agent command is foreground, preserving shells and editors', async () => {
+    const { term, tmux } = link(
+      { cols: 80, rows: 24 },
+      { suppressSuspendCommands: ['agy', 'claude'] },
+    )
+    tmux.reply([], [flagsLine()], [], [], [])
+    await flush()
+    tmux.sent.length = 0
+
+    // Normal input skips pane_current_command check entirely.
+    term.write('hi')
+    await flush()
+    expect(tmux.sent).toEqual(['send-keys -t %5 -H 68 69'])
+    tmux.reply([])
+    tmux.sent.length = 0
+
+    // Ctrl+Z while foreground is agy -> dropped, and queued input stays ordered after it.
+    term.write('\x1a')
+    term.write('x')
+    await flush()
+    expect(tmux.sent).toEqual(["display-message -p -t %5 '#{pane_current_command}'"])
+    tmux.reply(['agy'])
+    await flush()
+    await flush()
+    expect(tmux.sent).toEqual([
+      "display-message -p -t %5 '#{pane_current_command}'",
+      'send-keys -t %5 -H 78',
+    ])
+    tmux.reply([])
+    tmux.sent.length = 0
+
+    // Kitty CSI-u and modifyOtherKeys Ctrl+Z while foreground is claude -> stripped cleanly.
+    term.write(`a${ESC}[122;5ub${ESC}[27;5;122~c`)
+    await flush()
+    tmux.reply(['claude'])
+    await flush()
+    await flush()
+    expect(tmux.sent.at(-1)).toBe('send-keys -t %5 -H 61 62 63')
+    tmux.reply([])
+    tmux.sent.length = 0
+
+    // Ctrl+Z while foreground is bash or vim -> forwarded untouched.
+    term.write('\x1a')
+    await flush()
+    tmux.reply(['bash'])
+    await flush()
+    await flush()
+    expect(tmux.sent.at(-1)).toBe('send-keys -t %5 -H 1a')
+    tmux.reply([])
+    tmux.sent.length = 0
+
+    term.write('\x1a')
+    await flush()
+    tmux.reply(['vim'])
+    await flush()
+    await flush()
+    expect(tmux.sent.at(-1)).toBe('send-keys -t %5 -H 1a')
+    tmux.reply([])
+  })
+
+  it('forwards Ctrl+Z directly without querying tmux when suppressSuspendCommands is empty', async () => {
+    const { term, tmux } = link()
+    tmux.reply([], [flagsLine()], [], [], [])
+    await flush()
+    tmux.sent.length = 0
+
+    term.write('\x1a')
+    await flush()
+    expect(tmux.sent).toEqual(['send-keys -t %5 -H 1a'])
+  })
 })
 
 describe('ControlTerminal credit', () => {

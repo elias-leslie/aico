@@ -108,6 +108,18 @@ const INPUT_HOLD_MAX_MS = 3000
 const FRAME_HOLD_MS = 10
 const HIDE_CURSOR = '\x1b[?25l'
 const SHOW_CURSOR = '\x1b[?25h'
+/** Ctrl+Z sequences sent by terminal emulators: Kitty CSI-u, xterm modifyOtherKeys, and ASCII SUB. */
+const CTRL_Z_SEQUENCES = ['\x1b[122;5u', '\x1b[27;5;122~', '\x1a'] as const
+
+export function containsSuspendKey(data: string): boolean {
+  return CTRL_Z_SEQUENCES.some((seq) => data.includes(seq))
+}
+
+export function stripSuspendKeys(data: string): string {
+  let out = data
+  for (const seq of CTRL_Z_SEQUENCES) out = out.split(seq).join('')
+  return out
+}
 
 type Phase = 'starting' | 'seeding' | 'live' | 'closed'
 
@@ -156,6 +168,10 @@ export interface ControlTerminalOptions {
    * as fast as it comes and never reports delivery.
    */
   creditBytes?: number
+  /** Foreground command names of managed agent TUIs for which Ctrl+Z should be
+   * dropped rather than sent to the pane (checked live against tmux's
+   * `pane_current_command`, so shells and editors keep normal job control). */
+  suppressSuspendCommands?: readonly string[]
   onReseed?(report: ReseedReport): void
   /** Starts the control client; tests pass a fake. */
   spawn?(argv: string[], env: NodeJS.ProcessEnv): ChildProcessWithoutNullStreams
@@ -195,6 +211,9 @@ export class ControlTerminal implements TerminalLink {
   private stalled = false
   /** windowState() calls waiting on tmux; answered null if the link closes first. */
   private readonly sizeQueries = new Set<(state: WindowState | null) => void>()
+  /** paneCurrentCommand() calls waiting on tmux; answered null if the link closes first. */
+  private readonly commandQueries = new Set<(command: string | null) => void>()
+  private readonly suppressSuspend: ReadonlySet<string>
   /** Live output from the current stdout read, emitted as one piece. */
   private pendingOutput = ''
   private frameTimer: NodeJS.Timeout | undefined
@@ -216,6 +235,7 @@ export class ControlTerminal implements TerminalLink {
     this.cols = size?.cols ?? 0
     this.rows = size?.rows ?? 0
     this.historyLines = Math.max(0, Math.trunc(options.historyLines))
+    this.suppressSuspend = new Set(options.suppressSuspendCommands ?? [])
     const argv = controlArgv(attachArgv)
     this.child = (options.spawn ?? spawnPiped)(argv, env)
     this.protocol = new ControlProtocol({
@@ -301,9 +321,39 @@ export class ControlTerminal implements TerminalLink {
 
   write(data: string): void {
     this.lastInputAt = Date.now()
+    if (this.suppressSuspend.size > 0 && containsSuspendKey(data)) {
+      this.inputChain = this.inputChain.then(async () => {
+        if (!this.paneId || this.closed) return
+        const command = await this.paneCurrentCommand()
+        const payload = command && this.suppressSuspend.has(command) ? stripSuspendKeys(data) : data
+        if (payload && this.paneId && !this.closed) {
+          this.send(inputCommands(this.paneId, Buffer.from(payload, 'utf8')))
+        }
+      })
+      return
+    }
     const bytes = Buffer.from(data, 'utf8')
     this.inputChain = this.inputChain.then(() => {
       if (this.paneId) this.send(inputCommands(this.paneId, bytes))
+    })
+  }
+
+  private paneCurrentCommand(): Promise<string | null> {
+    if (this.phase === 'closed' || !this.child.stdin.writable || !this.paneId)
+      return Promise.resolve(null)
+    return new Promise((resolve) => {
+      const answer = (command: string | null) => {
+        this.commandQueries.delete(answer)
+        resolve(command)
+      }
+      this.commandQueries.add(answer)
+      this.sendList(
+        [`display-message -p -t ${this.paneId} '#{pane_current_command}'`],
+        ([block]) => {
+          const command = block.error ? '' : (block.lines[0] ?? '').trim()
+          answer(command || null)
+        },
+      )
     })
   }
 
@@ -470,6 +520,7 @@ export class ControlTerminal implements TerminalLink {
     if (this.frameTimer) clearTimeout(this.frameTimer)
     this.markReady()
     this.answerSizeQueries()
+    this.answerCommandQueries()
     try {
       this.child.stdin.end()
       this.child.kill()
@@ -561,6 +612,10 @@ export class ControlTerminal implements TerminalLink {
     for (const answer of [...this.sizeQueries]) answer(null)
   }
 
+  private answerCommandQueries(): void {
+    for (const answer of [...this.commandQueries]) answer(null)
+  }
+
   private finish(): void {
     if (this.exited) return
     this.exited = true
@@ -569,6 +624,7 @@ export class ControlTerminal implements TerminalLink {
     if (this.reseedTimer) clearTimeout(this.reseedTimer)
     this.markReady()
     this.answerSizeQueries()
+    this.answerCommandQueries()
     for (const listener of this.exitListeners) listener()
   }
 }

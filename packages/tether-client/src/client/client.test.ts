@@ -96,6 +96,10 @@ describe('attach answer', () => {
 
   it("keeps Tether's argv and environment as sent, for the caller to check", () => {
     expect(parseAttachAnswer({ ...answer, unset: ['TMUX'] })).toEqual(answer)
+    expect(parseAttachAnswer({ ...answer, suppressSuspendCommands: ['agy', 'claude'] })).toEqual({
+      ...answer,
+      suppressSuspendCommands: ['agy', 'claude'],
+    })
   })
 
   it('refuses an answer of the wrong shape', () => {
