@@ -7,6 +7,7 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetProviderUpdatesForTest } from '@/lib/hooks/use-provider-updates'
 import { ProviderSignInPanel } from './ProviderSignIn'
 
 const hostFixtures = vi.hoisted(() => ({
@@ -160,10 +161,12 @@ describe('ProviderSignInPanel', () => {
       { name: 'agent-work', state: 'powered_off', sessions: 0 },
     ]
     hostFixtures.refetch.mockClear()
+    resetProviderUpdatesForTest()
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    resetProviderUpdatesForTest()
   })
 
   it('renders local workstation providers, named Pi credentials, profiles, and honest badges with zero banned copy', async () => {
@@ -392,5 +395,103 @@ describe('ProviderSignInPanel', () => {
     expect(await screen.findByTestId('signin-device-code')).toHaveTextContent(
       'WXYZ-98765',
     )
+  })
+
+  it('shows installed versions, models + new badges, and per-tool Update button opening the confirm sheet', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = String(input)
+        if (url === '/api/hosts/local/logins') return Response.json(localLogins)
+        if (url === '/api/provider-updates') {
+          return Response.json({
+            checkedAt: 1000,
+            checking: false,
+            behindCount: 1,
+            hosts: [
+              {
+                host: 'local',
+                hostname: 'davion-sidarli',
+                owned: true,
+                online: true,
+                state: 'connected',
+                rawState: 'connected',
+                liveSessions: 2,
+                tools: [
+                  {
+                    host: 'local',
+                    hostname: 'davion-sidarli',
+                    tool: 'claude-code',
+                    name: 'Claude Code',
+                    installedVersion: '2.1.345',
+                    latestVersion: '2.1.350',
+                    behind: true,
+                    liveSessions: 2,
+                    installPath: '/home/k/.local/bin/claude',
+                    updateCommand: ['claude', 'update'],
+                    inPlaceNpm: false,
+                    warnInPlaceNpm: false,
+                    latestPackage: '@anthropic-ai/claude-code',
+                    configSource: 'discovered',
+                    canUpdate: true,
+                    hostOnline: true,
+                    hostState: 'connected',
+                  },
+                ],
+              },
+            ],
+            activeRun: null,
+            lastRun: null,
+            models: {
+              total: 2,
+              discoveredCount: 1,
+              newCount: 1,
+              byProvider: {},
+            },
+          })
+        }
+        if (url === '/api/models') {
+          return Response.json({
+            updatedAt: '2026-12-11T00:00:00.000Z',
+            models: [
+              {
+                id: 'claude-sonnet-5-5',
+                name: 'Claude Sonnet 5.5',
+                provider: 'claude',
+                family: 'claude-sonnet',
+                aliases: ['sonnet'],
+                isNew: false,
+              },
+              {
+                id: 'claude-preview-6',
+                name: 'Claude Preview 6',
+                provider: 'claude',
+                family: 'claude-preview',
+                aliases: [],
+                discovered: true,
+                firstSeenAt: '2026-12-10T00:00:00.000Z',
+                discoveredBy: 'claude-code',
+                isNew: true,
+              },
+            ],
+          })
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    render(<ProviderSignInPanel standalone />)
+    expect(
+      await screen.findByTestId('provider-version-claude-code'),
+    ).toHaveTextContent('2.1.345 → 2.1.350')
+    expect(screen.getByTestId('provider-models-claude-code')).toHaveTextContent(
+      '2 models',
+    )
+    expect(
+      screen.getByTestId('provider-models-new-claude-code'),
+    ).toHaveTextContent('+1 new')
+
+    fireEvent.click(screen.getByTestId('provider-update-claude-code'))
+    expect(await screen.findByTestId('update-confirm-sheet')).toBeVisible()
   })
 })

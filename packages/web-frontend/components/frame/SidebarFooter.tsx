@@ -18,6 +18,7 @@ import { useUsageMeter } from './QuotaMeter'
 import { RailPopover } from './RailPopover'
 import { SettingsMenu } from './Settings'
 import styles from './SidebarFooter.module.css'
+import { SidebarUpdateIndicator } from './SidebarUpdateIndicator'
 import { SystemSection, useSystemState } from './SystemSection'
 
 const SYSTEM_DOT: Record<'ok' | 'warn' | 'failed' | 'pending', string> = {
@@ -254,12 +255,10 @@ export function SidebarFooter({
           buttonClassName={styles.iconBtn}
         />
       )}
-      {/* Reserved right-aligned slot for P4a's provider CLI update icon ([↑]). */}
-      <span
-        className={styles.updatesSlot}
-        data-slot="footer-updates"
-        aria-hidden="true"
-      />
+      {/* Right-aligned owner-only slot for P4a's provider CLI update icon ([↑]). */}
+      <span className={styles.updatesSlot} data-slot="footer-updates">
+        <SidebarUpdateIndicator rail={rail} />
+      </span>
     </nav>
   )
 }

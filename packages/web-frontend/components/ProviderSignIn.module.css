@@ -129,6 +129,49 @@
   color: var(--bone);
 }
 
+.versionChip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgb(var(--ink-rgb) / 0.55);
+  color: var(--mist);
+  font: 500 11px / 1 var(--font-mono);
+  white-space: nowrap;
+}
+
+.versionBehind {
+  border-color: rgb(var(--lantern-rgb) / 0.45);
+  background: var(--beacon-tint);
+  color: var(--lantern);
+}
+
+.modelsBadge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--paper);
+  color: var(--mist);
+  font: 500 11px / 1 var(--font-ui);
+  white-space: nowrap;
+}
+
+.newBadge {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--beacon-tint);
+  color: var(--lantern);
+  font: 600 10px / 1 var(--font-ui);
+}
+
 .cardMeta {
   color: var(--mist);
   font-size: 12px;

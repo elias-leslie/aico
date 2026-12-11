@@ -56,6 +56,7 @@ import { Places } from './places'
 import { baseDomainFromHost, registerPreviewRoutes } from './previews'
 import { registerProjectSetupRoutes } from './project-setup'
 import { ProjectsService, registerProjectRoutes } from './projects'
+import { registerProviderUpdateRoutes } from './provider-updates'
 import { registerRoutineRoutes } from './routines'
 import { createWebServer } from './server'
 import { createServiceAppsServer } from './service-apps'
@@ -340,6 +341,11 @@ function serve(): void {
   registerCanaryRoutes(api, notify.notifier, canaryFolder, canaryEvents, canaryPoller)
   registerBackupRoutes(api)
   registerRoutineRoutes(api)
+  registerProviderUpdateRoutes(api, {
+    tether,
+    dataDir: config.dataDir,
+    localHostName: config.hostName,
+  })
   registerUsageRoutes(api, {
     dataDir: config.dataDir,
     projects: () => registry.list().map((project) => ({ id: project.id, name: project.name })),

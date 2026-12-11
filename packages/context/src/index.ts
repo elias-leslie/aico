@@ -45,7 +45,24 @@ export {
   type Memory,
   searchMemories,
 } from './memory'
-export { Catalog, MODELS, type Model } from './models'
+export {
+  Catalog,
+  type CatalogModel,
+  type CatalogOptions,
+  DISCOVERED_MODELS_FILENAME,
+  type DiscoveredModelEntry,
+  type DiscoveredModelInput,
+  type DiscoveredModelsFile,
+  discoveredModelsPath,
+  isModelNew,
+  MODELS,
+  type Model,
+  mergeDiscoveredModels,
+  NEW_MODEL_BADGE_DAYS,
+  NEW_MODEL_BADGE_MS,
+  readDiscoveredModels,
+  writeDiscoveredModels,
+} from './models'
 export { getPrompt, listPrompts, type Prompt } from './prompts'
 export {
   applyReplica,

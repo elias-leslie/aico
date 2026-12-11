@@ -13,6 +13,7 @@ import {
   WifiOff,
 } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
+import { modelsForTool } from '@/lib/api/provider-updates'
 import {
   pickerGlance,
   pickerSuffix,
@@ -40,6 +41,7 @@ import {
   newProjectFirstMessage,
   useProjectSetup,
 } from '@/lib/hooks/use-project-setup'
+import { useModelCatalog } from '@/lib/hooks/use-provider-updates'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { AgentIcon, getAgentColor } from './AgentIcon'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
@@ -71,6 +73,7 @@ interface NewSessionDialogProps {
     host?: string,
     name?: string,
     firstMessage?: string,
+    model?: string,
   ) => void | Promise<void>
   /** The agent of the newest session, for a device that hasn't started one. */
   recentAgentSlug?: string | null
@@ -160,6 +163,7 @@ export function NewSessionDialog({
   const [pickedProjectId, setPickedProjectId] = useState<string | null>(null)
   const [kind, setKind] = useState<'agent' | 'shell'>('agent')
   const [pickedToolSlug, setPickedToolSlug] = useState<string | null>(null)
+  const [pickedModelId, setPickedModelId] = useState<string | null>(null)
   const [pickedHost, setPickedHost] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [firstMessage, setFirstMessage] = useState('')
@@ -201,6 +205,7 @@ export function NewSessionDialog({
     selectableTools.find((t) => t.is_default) ?? selectableTools[0]
   // Usage describes the local sign-in.
   const glances = quotaGlances(useUsage(isOpen && !host).report)
+  const modelCatalog = useModelCatalog(isOpen)
 
   // The pick, else the agent this device started last, else the newest
   // session's, else the registry's default; past one with no plan to the next
@@ -223,6 +228,13 @@ export function NewSessionDialog({
       : undefined
   const toolIsLastUsed =
     !!tool && !pickedToolSlug && tool.slug === rememberedTool?.slug
+  const toolModels = useMemo(
+    () => (tool ? modelsForTool(modelCatalog.models, tool.slug) : []),
+    [modelCatalog.models, tool],
+  )
+  const activeModelId = toolModels.some((m) => m.id === pickedModelId)
+    ? pickedModelId
+    : null
   const setup = useProjectSetup(isOpen && !host)
   const creating = newProjectName !== null
   const newProjectId = projectIdForName(newProjectName ?? '')
@@ -280,6 +292,7 @@ export function NewSessionDialog({
     setPickedProjectId(null)
     setKind('agent')
     setPickedToolSlug(null)
+    setPickedModelId(null)
     setPickedHost(null)
     setName('')
     setFirstMessage('')
@@ -320,13 +333,15 @@ export function NewSessionDialog({
         : tool
           ? firstMessage.trim()
           : ''
-      const extra: [string?, string?, string?] = message
-        ? [host, named || undefined, message]
-        : named
-          ? [host, named]
-          : host
-            ? [host]
-            : []
+      const extra: [string?, string?, string?, string?] = activeModelId
+        ? [host, named || undefined, message || undefined, activeModelId]
+        : message
+          ? [host, named || undefined, message]
+          : named
+            ? [host, named]
+            : host
+              ? [host]
+              : []
       const started = onStart(
         target.id,
         away ? null : target.root_path,
@@ -500,9 +515,96 @@ export function NewSessionDialog({
                       picked={tool?.slug}
                       hostname={targetHostname}
                       checkAvailability={hostConnected}
-                      onPick={setPickedToolSlug}
+                      onPick={(slug) => {
+                        setPickedToolSlug(slug)
+                        setPickedModelId(null)
+                      }}
                     />
                   </fieldset>
+                )}
+                {kind === 'agent' && tool && toolModels.length > 0 && (
+                  <div
+                    className="mt-2.5"
+                    data-testid="new-session-model-picker"
+                  >
+                    <div
+                      className="mb-1 flex items-center gap-2 text-xs"
+                      style={{ color: 'var(--mist)' }}
+                    >
+                      <span>Model</span>
+                      {toolModels.some((m) => m.isNew) && (
+                        <span
+                          className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                          style={{
+                            backgroundColor: 'var(--beacon-tint)',
+                            color: 'var(--lantern)',
+                          }}
+                          data-testid="new-session-model-has-new"
+                        >
+                          new available
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      role="radiogroup"
+                      aria-label="Model"
+                      className="flex flex-wrap gap-1.5"
+                    >
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={activeModelId === null}
+                        className="lantern-btn small"
+                        style={
+                          activeModelId === null
+                            ? {
+                                borderColor: 'var(--lantern)',
+                                color: 'var(--bone)',
+                              }
+                            : undefined
+                        }
+                        onClick={() => setPickedModelId(null)}
+                      >
+                        Default
+                      </button>
+                      {toolModels.slice(0, 8).map((m) => {
+                        const selected = activeModelId === m.id
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={selected}
+                            data-testid={`new-session-model-${m.id}`}
+                            className="lantern-btn small"
+                            style={
+                              selected
+                                ? {
+                                    borderColor: 'var(--lantern)',
+                                    color: 'var(--bone)',
+                                  }
+                                : undefined
+                            }
+                            onClick={() => setPickedModelId(m.id)}
+                          >
+                            <span>{m.name}</span>
+                            {m.isNew && (
+                              <span
+                                className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                style={{
+                                  backgroundColor: 'var(--beacon-tint)',
+                                  color: 'var(--lantern)',
+                                }}
+                                data-testid={`model-new-badge-${m.id}`}
+                              >
+                                new
+                              </span>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
                 )}
                 {kind === 'agent' &&
                   (catalogue.isLoading ||

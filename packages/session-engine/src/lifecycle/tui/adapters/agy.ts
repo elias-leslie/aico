@@ -372,6 +372,7 @@ export const agy: TuiAdapter = {
       workspace: ['--add-dir'],
     },
     modelSelection: { model: ['--model'], reasoningEffort: { arguments: ['--effort'] } },
+    versionArgs: ['--version'],
   },
   capabilities: {
     root: true,

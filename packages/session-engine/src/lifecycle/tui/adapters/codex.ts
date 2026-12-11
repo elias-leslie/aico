@@ -638,6 +638,7 @@ export const codex: TuiAdapter = {
       reasoningEffort: { arguments: ['-c'], key: 'model_reasoning_effort' },
       daybreak: { arguments: ['-c'], key: 'daybreak' },
     },
+    versionArgs: ['--version'],
   },
   capabilities: {
     root: true,

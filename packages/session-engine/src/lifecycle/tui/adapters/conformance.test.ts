@@ -227,6 +227,10 @@ describe.each(ADAPTERS.map((adapter) => [adapter.id, adapter] as const))(
       }
       for (const event of [...adapter.hooks.rideAlong, ...adapter.hooks.stateReports])
         expect(event).toMatch(/^[A-Z][A-Za-z]+$/)
+      if (adapter.spec.versionArgs !== undefined) {
+        expect(adapter.spec.versionArgs.length).toBeGreaterThan(0)
+        for (const arg of adapter.spec.versionArgs) expect(arg).toMatch(/^--?[A-Za-z0-9-]+$/)
+      }
     })
 
     it('reads model events as plain data, or has no model watch', () => {

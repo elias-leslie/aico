@@ -398,6 +398,19 @@ describe('agent tools API', () => {
     expect((await call('GET', '/v1/tools/claude')).body).toMatchObject({ slug: 'claude-code' })
     expect((await call('GET', '/v1/tools/opencode')).status).toBe(404)
 
+    const versions = await call('GET', '/v1/tool-versions')
+    expect(versions.status).toBe(200)
+    expect(versions.body).toMatchObject({
+      hostname: expect.any(String),
+      checkedAt: expect.any(Number),
+      items: expect.arrayContaining([
+        expect.objectContaining({
+          slug: 'claude-code',
+          updateConfig: expect.objectContaining({ inPlaceNpm: expect.any(Boolean) }),
+        }),
+      ]),
+    })
+
     const created = await call('POST', '/v1/tools', {
       slug: 'aider',
       name: 'Aider',

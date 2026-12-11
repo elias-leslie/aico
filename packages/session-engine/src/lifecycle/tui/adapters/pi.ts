@@ -306,6 +306,7 @@ export const pi: TuiAdapter = {
       listModels: ['--list-models'],
       daybreak: { environment: true, model: 'openai/gpt-6-sol' },
     },
+    versionArgs: ['--version'],
   },
   capabilities: {
     root: true,

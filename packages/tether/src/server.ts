@@ -57,6 +57,7 @@ import {
 import { registerHistoryRoutes } from './sessions/api'
 import type { History } from './sessions/history'
 import { registerShowRoute } from './show'
+import { probeHostToolVersions } from './tool-versions'
 import { VERSION } from './version'
 import { registerSeenRoute, type WaitingNotices } from './waiting'
 
@@ -363,17 +364,61 @@ function buildRouter(context: ServerContext): Router {
       const enabledOnly = query.get('enabled') === '1' || query.get('enabled') === 'true'
       const tools = store.listTools({ enabledOnly })
       const probe = query.get('availability') === '1'
+      const versions = probe && query.get('versions') === '1'
+      const probedVersions = versions
+        ? new Map(
+            (
+              await probeHostToolVersions(tools, {
+                hostname: machineIdentity().name,
+                includeModels: query.get('models') === '1',
+                now,
+              })
+            ).items.map((item) => [item.slug, item]),
+          )
+        : null
       sendJson(res, 200, {
         items: probe
           ? await Promise.all(
-              tools.map(async (tool) => ({
-                ...toolJson(tool),
-                launchable: tool.enabled ? await launcherAvailable(toolSpec(tool)) : null,
-              })),
+              tools.map(async (tool) => {
+                const versionInfo = probedVersions?.get(tool.slug)
+                return {
+                  ...toolJson(tool),
+                  launchable:
+                    versionInfo !== undefined
+                      ? versionInfo.launchable
+                      : tool.enabled
+                        ? await launcherAvailable(toolSpec(tool))
+                        : null,
+                  ...(versionInfo
+                    ? {
+                        installedVersion: versionInfo.installedVersion,
+                        rawVersion: versionInfo.rawVersion,
+                        installPath: versionInfo.installPath,
+                        resolvedPath: versionInfo.resolvedPath,
+                        updateConfig: versionInfo.updateConfig,
+                        ...(versionInfo.discoveredModels
+                          ? { discoveredModels: versionInfo.discoveredModels }
+                          : {}),
+                      }
+                    : {}),
+                }
+              }),
             )
           : tools.map(toolJson),
         defaultSlug: store.defaultTool()?.slug ?? null,
       })
+    })
+    .add('GET', '/v1/tool-versions', async (_req, res, _params, query) => {
+      const host = query.get('host')
+      if (host) return requireHub(context).query(res, host, withoutHost('/v1/tool-versions', query))
+      const enabledOnly = query.get('enabled') === '1' || query.get('enabled') === 'true'
+      const tools = store.listTools({ enabledOnly })
+      const snapshot = await probeHostToolVersions(tools, {
+        hostname: machineIdentity().name,
+        includeModels: query.get('models') === '1',
+        now,
+      })
+      sendJson(res, 200, snapshot)
     })
     .add('GET', '/v1/tools/:ref', (_req, res, params) => {
       const tool = store.resolveTool(params.ref ?? '')

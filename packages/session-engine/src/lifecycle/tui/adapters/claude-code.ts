@@ -725,6 +725,7 @@ export const claudeCode: TuiAdapter = {
         values: ['low', 'medium', 'high', 'xhigh', 'max'],
       },
     },
+    versionArgs: ['--version'],
   },
   capabilities: {
     root: true,

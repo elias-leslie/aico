@@ -141,4 +141,7 @@ export interface TuiSpec {
      * first two columns are provider and model, under a `provider` header. */
     listModels?: string[]
   }
+  /** Fixed CLI flags that print the tool's installed version string (e.g. `['--version']`).
+   * Pure CLI probe metadata only — never host-specific install paths or update commands. */
+  versionArgs?: string[]
 }

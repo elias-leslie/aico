@@ -7,7 +7,8 @@ import {
   within,
 } from '@testing-library/react'
 import type { ComponentProps } from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetProviderUpdatesForTest } from '@/lib/hooks/use-provider-updates'
 import { NewSessionDialog } from './NewSessionDialog'
 
 type Start = ComponentProps<typeof NewSessionDialog>['onStart']
@@ -718,4 +719,73 @@ describe('NewSessionDialog', () => {
     expect(projectState.refetch).toHaveBeenCalled()
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled()
   })
+
+  it('lists discovered overlay models with a 7-day new badge and allows selecting them', async () => {
+    resetProviderUpdatesForTest()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/models') {
+          return Response.json({
+            updatedAt: '2026-12-11T00:00:00.000Z',
+            models: [
+              {
+                id: 'claude-sonnet-5-5',
+                name: 'Claude Sonnet 5.5',
+                provider: 'claude',
+                family: 'claude-sonnet',
+                aliases: ['sonnet'],
+                isNew: false,
+              },
+              {
+                id: 'claude-discovered-6',
+                name: 'Claude Discovered 6',
+                provider: 'claude',
+                family: 'claude-discovered',
+                aliases: [],
+                discovered: true,
+                firstSeenAt: '2026-12-10T00:00:00.000Z',
+                discoveredBy: 'claude-code',
+                isNew: true,
+              },
+            ],
+          })
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const onStart = vi.fn()
+    renderDialog('aico', onStart)
+
+    const modelBtn = await screen.findByTestId(
+      'new-session-model-claude-discovered-6',
+    )
+    expect(
+      screen.getByTestId('model-new-badge-claude-discovered-6'),
+    ).toHaveTextContent('new')
+    expect(screen.queryByTestId('model-new-badge-claude-sonnet-5-5')).toBeNull()
+
+    fireEvent.click(modelBtn)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Aico' }),
+    )
+
+    await waitFor(() => {
+      expect(onStart).toHaveBeenCalledWith(
+        'aico',
+        '/srv/aico',
+        'claude-code',
+        undefined,
+        undefined,
+        undefined,
+        'claude-discovered-6',
+      )
+    })
+  })
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  resetProviderUpdatesForTest()
 })

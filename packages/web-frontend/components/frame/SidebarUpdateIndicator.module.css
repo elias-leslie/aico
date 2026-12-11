@@ -1,0 +1,103 @@
+/* Sidebar footer ↑ update indicator: mist + small amber dot, progress ring while
+   running, calm jade clear on success, sticky ember ring on failure/unchanged. */
+
+.btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mist);
+  cursor: pointer;
+  transition:
+    background 0.16s var(--ease-arrival),
+    color 0.16s var(--ease-arrival);
+}
+
+.btn:hover,
+.btn[aria-expanded="true"] {
+  background: var(--paper-veil);
+  color: var(--bone);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: -2px;
+}
+
+.dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lantern);
+  box-shadow: 0 0 0 2px var(--rim);
+}
+
+.ring {
+  position: absolute;
+  inset: 3px;
+  width: calc(100% - 6px);
+  height: calc(100% - 6px);
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.ringTrack {
+  fill: none;
+  stroke: rgb(var(--glass-rgb) / 0.12);
+  stroke-width: 2;
+}
+
+.ringProgress {
+  fill: none;
+  stroke: var(--lantern);
+  stroke-width: 2;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.2s var(--ease-arrival);
+}
+
+.ringSuccess {
+  fill: none;
+  stroke: var(--jade);
+  stroke-width: 2;
+}
+
+.ringEmber {
+  fill: none;
+  stroke: var(--ember);
+  stroke-width: 2;
+}
+
+.iconSuccess {
+  color: var(--jade);
+}
+
+.iconEmber {
+  color: var(--ember);
+}
+
+@media (max-width: 1023px), (hover: none) and (pointer: coarse) {
+  .btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .dot {
+    top: 9px;
+    right: 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .btn,
+  .ringProgress {
+    transition-duration: 0.01s;
+  }
+}

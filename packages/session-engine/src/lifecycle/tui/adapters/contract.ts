@@ -143,7 +143,7 @@ export interface TuiAdapter {
     /** Arguments the launch adds when the stored command lacks them. */
     ensureArgs: string[]
   }
-  /** Fields of the TuiSpec this tool declares (resume, flags, input line). */
+  /** Fields of the TuiSpec this tool declares (resume, flags, input line, probe metadata). */
   spec: Pick<
     TuiSpec,
     | 'resume'
@@ -152,6 +152,7 @@ export interface TuiAdapter {
     | 'modelSelection'
     | 'inputLine'
     | 'blankSlateNative'
+    | 'versionArgs'
   >
   capabilities: Capabilities
   /** Entry API version that first took this tool in `POST /v1/roots` `entry`; null: never. */

@@ -1,0 +1,397 @@
+'use client'
+
+import { useCallback, useEffect, useSyncExternalStore } from 'react'
+import {
+  type CatalogModelItem,
+  checkProviderUpdates,
+  computeVersionFingerprint,
+  DISMISSED_FINGERPRINT_KEY,
+  deriveIndicatorState,
+  fetchModelCatalog,
+  fetchProviderUpdates,
+  type ProviderUpdateRun,
+  type ProviderUpdatesSnapshot,
+  runProviderUpdates,
+  streamProviderUpdateLog,
+  UPDATE_SUCCESS_CLEAR_MS,
+  type UpdateIndicatorState,
+  type UpdateTargetSelection,
+} from '@/lib/api/provider-updates'
+
+interface ProviderUpdatesStoreState {
+  status: ProviderUpdatesSnapshot | null
+  isLoading: boolean
+  isChecking: boolean
+  error: string | null
+  activeRun: ProviderUpdateRun | null
+  lastRun: ProviderUpdateRun | null
+  logLines: string[]
+  successVisible: boolean
+  dismissedFingerprint: string | null
+}
+
+const EMPTY_STATE: ProviderUpdatesStoreState = {
+  status: null,
+  isLoading: false,
+  isChecking: false,
+  error: null,
+  activeRun: null,
+  lastRun: null,
+  logLines: [],
+  successVisible: false,
+  dismissedFingerprint: null,
+}
+
+const POLL_INTERVAL_MS = 10 * 60 * 1000
+const RETRY_COOLDOWN_MS = 30_000
+
+let storeState: ProviderUpdatesStoreState = EMPTY_STATE
+let loadedFetch: typeof fetch | null = null
+let inFlightFetch: typeof fetch | null = null
+let failedFetch: typeof fetch | null = null
+let failedAt = 0
+let activeStreamRunId: string | null = null
+let stopActiveStream: (() => void) | null = null
+let successTimer: ReturnType<typeof setTimeout> | null = null
+const listeners = new Set<() => void>()
+
+function emit(): void {
+  for (const listener of listeners) listener()
+}
+
+function setState(patch: Partial<ProviderUpdatesStoreState>): void {
+  storeState = { ...storeState, ...patch }
+  emit()
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+function getSnapshot(): ProviderUpdatesStoreState {
+  return storeState
+}
+
+function getServerSnapshot(): ProviderUpdatesStoreState {
+  return EMPTY_STATE
+}
+
+function readStoredDismissed(): string | null {
+  try {
+    return typeof localStorage !== 'undefined'
+      ? localStorage.getItem(DISMISSED_FINGERPRINT_KEY)
+      : null
+  } catch {
+    return null
+  }
+}
+
+function writeStoredDismissed(value: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    if (value === null) localStorage.removeItem(DISMISSED_FINGERPRINT_KEY)
+    else localStorage.setItem(DISMISSED_FINGERPRINT_KEY, value)
+  } catch {
+    // Ignore storage errors (private browsing).
+  }
+}
+
+function clearSuccessTimer(): void {
+  if (successTimer) {
+    clearTimeout(successTimer)
+    successTimer = null
+  }
+}
+
+function attachStream(runId: string): void {
+  if (activeStreamRunId === runId && stopActiveStream) return
+  stopActiveStream?.()
+  activeStreamRunId = runId
+  stopActiveStream = streamProviderUpdateLog(runId, {
+    onLog: (line) => {
+      setState({ logLines: [...storeState.logLines, line] })
+    },
+    onProgress: (run) => {
+      setState({ activeRun: run, lastRun: run })
+    },
+    onDone: (run) => {
+      activeStreamRunId = null
+      stopActiveStream = null
+      const succeeded = run.outcome === 'updated'
+      setState({
+        activeRun: null,
+        lastRun: run,
+        successVisible: succeeded,
+      })
+      clearSuccessTimer()
+      if (succeeded) {
+        successTimer = setTimeout(() => {
+          successTimer = null
+          setState({ successVisible: false })
+        }, UPDATE_SUCCESS_CLEAR_MS)
+      }
+      void refreshSnapshot()
+    },
+    onError: () => {
+      activeStreamRunId = null
+      stopActiveStream = null
+      void refreshSnapshot()
+    },
+  })
+}
+
+async function refreshSnapshot(): Promise<ProviderUpdatesSnapshot | null> {
+  if (typeof globalThis.fetch !== 'function') return null
+  try {
+    const snap = await fetchProviderUpdates()
+    loadedFetch = globalThis.fetch
+    failedFetch = null
+    const dismissed = storeState.dismissedFingerprint ?? readStoredDismissed()
+    setState({
+      status: snap,
+      isLoading: false,
+      isChecking: snap.checking,
+      error: null,
+      activeRun: snap.activeRun,
+      lastRun: snap.lastRun ?? storeState.lastRun,
+      dismissedFingerprint: dismissed,
+    })
+    if (snap.activeRun && snap.activeRun.status === 'running') {
+      attachStream(snap.activeRun.runId)
+    }
+    return snap
+  } catch (failure) {
+    failedFetch = globalThis.fetch
+    failedAt = Date.now()
+    setState({
+      isLoading: false,
+      error:
+        failure instanceof Error ? failure.message : 'Couldn’t check updates',
+    })
+    return null
+  }
+}
+
+function ensureLoaded(): void {
+  if (typeof globalThis.fetch !== 'function') return
+  const fetchFn = globalThis.fetch
+  if (loadedFetch === fetchFn || inFlightFetch === fetchFn) return
+  if (failedFetch === fetchFn && Date.now() - failedAt < RETRY_COOLDOWN_MS) {
+    return
+  }
+  inFlightFetch = fetchFn
+  setState({
+    isLoading: storeState.status === null,
+    dismissedFingerprint:
+      storeState.dismissedFingerprint ?? readStoredDismissed(),
+  })
+  void refreshSnapshot().finally(() => {
+    if (inFlightFetch === fetchFn) inFlightFetch = null
+  })
+}
+
+export function resetProviderUpdatesForTest(): void {
+  stopActiveStream?.()
+  stopActiveStream = null
+  activeStreamRunId = null
+  clearSuccessTimer()
+  storeState = EMPTY_STATE
+  loadedFetch = null
+  inFlightFetch = null
+  failedFetch = null
+  failedAt = 0
+  modelState = EMPTY_MODEL_STATE
+  modelLoadedFetch = null
+  modelInFlightFetch = null
+  emit()
+  emitModels()
+}
+
+export interface UseProviderUpdatesResult {
+  status: ProviderUpdatesSnapshot | null
+  isLoading: boolean
+  isChecking: boolean
+  error: string | null
+  activeRun: ProviderUpdateRun | null
+  lastRun: ProviderUpdateRun | null
+  logLines: string[]
+  indicator: UpdateIndicatorState
+  checkNow: () => Promise<void>
+  startUpdate: (targets?: UpdateTargetSelection[]) => Promise<void>
+  retryFailed: () => Promise<void>
+  dismissAttention: () => void
+}
+
+export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
+  const snap = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
+
+  useEffect(() => {
+    if (!enabled) return
+    ensureLoaded()
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') void refreshSnapshot()
+    }, POLL_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [enabled])
+
+  const checkNow = useCallback(async () => {
+    setState({ isChecking: true, error: null })
+    try {
+      const next = await checkProviderUpdates()
+      loadedFetch = globalThis.fetch
+      setState({
+        status: next,
+        isChecking: false,
+        error: null,
+        activeRun: next.activeRun,
+        lastRun: next.lastRun ?? storeState.lastRun,
+      })
+    } catch (failure) {
+      setState({
+        isChecking: false,
+        error:
+          failure instanceof Error ? failure.message : 'Couldn’t check updates',
+      })
+    }
+  }, [])
+
+  const startUpdate = useCallback(async (targets?: UpdateTargetSelection[]) => {
+    clearSuccessTimer()
+    setState({ error: null, logLines: [], successVisible: false })
+    try {
+      const { runId, run } = await runProviderUpdates(targets)
+      setState({ activeRun: run, lastRun: run })
+      attachStream(runId)
+    } catch (failure) {
+      setState({
+        error:
+          failure instanceof Error
+            ? failure.message
+            : 'Couldn’t start tool update',
+      })
+    }
+  }, [])
+
+  const retryFailed = useCallback(async () => {
+    const failed = storeState.lastRun?.targets
+      .filter((t) => t.outcome === 'failed' || t.outcome === 'unchanged')
+      .map((t) => ({ host: t.host, tool: t.tool }))
+    writeStoredDismissed(null)
+    setState({ dismissedFingerprint: null })
+    await startUpdate(failed && failed.length > 0 ? failed : undefined)
+  }, [startUpdate])
+
+  const dismissAttention = useCallback(() => {
+    const fp = computeVersionFingerprint(storeState.status)
+    const key =
+      fp || (storeState.lastRun ? `${storeState.lastRun.runId}:` : 'dismissed')
+    writeStoredDismissed(key)
+    setState({ dismissedFingerprint: key })
+  }, [])
+
+  const indicator: UpdateIndicatorState = enabled
+    ? deriveIndicatorState({
+        status: snap.status,
+        activeRun: snap.activeRun,
+        lastRun: snap.lastRun,
+        successVisible: snap.successVisible,
+        dismissedFingerprint: snap.dismissedFingerprint,
+      })
+    : { kind: 'hidden' }
+
+  return {
+    status: enabled ? snap.status : null,
+    isLoading: enabled && snap.isLoading,
+    isChecking: enabled && snap.isChecking,
+    error: enabled ? snap.error : null,
+    activeRun: enabled ? snap.activeRun : null,
+    lastRun: enabled ? snap.lastRun : null,
+    logLines: enabled ? snap.logLines : [],
+    indicator,
+    checkNow,
+    startUpdate,
+    retryFailed,
+    dismissAttention,
+  }
+}
+
+// -- Merged model catalog hook (models.json + models.discovered.json) --------
+
+interface ModelCatalogStoreState {
+  models: CatalogModelItem[]
+  updatedAt: string | null
+  isLoading: boolean
+}
+
+const EMPTY_MODEL_STATE: ModelCatalogStoreState = {
+  models: [],
+  updatedAt: null,
+  isLoading: false,
+}
+
+let modelState: ModelCatalogStoreState = EMPTY_MODEL_STATE
+let modelLoadedFetch: typeof fetch | null = null
+let modelInFlightFetch: typeof fetch | null = null
+const modelListeners = new Set<() => void>()
+
+function emitModels(): void {
+  for (const listener of modelListeners) listener()
+}
+
+function subscribeModels(listener: () => void): () => void {
+  modelListeners.add(listener)
+  return () => {
+    modelListeners.delete(listener)
+  }
+}
+
+function getModelSnapshot(): ModelCatalogStoreState {
+  return modelState
+}
+
+function getModelServerSnapshot(): ModelCatalogStoreState {
+  return EMPTY_MODEL_STATE
+}
+
+function ensureModelsLoaded(): void {
+  if (typeof globalThis.fetch !== 'function') return
+  const fetchFn = globalThis.fetch
+  if (modelLoadedFetch === fetchFn || modelInFlightFetch === fetchFn) return
+  modelInFlightFetch = fetchFn
+  modelState = { ...modelState, isLoading: true }
+  emitModels()
+  void fetchModelCatalog()
+    .then((res) => {
+      if (modelInFlightFetch !== fetchFn) return
+      modelLoadedFetch = fetchFn
+      modelState = {
+        models: Array.isArray(res?.models) ? res.models : [],
+        updatedAt: res?.updatedAt ?? null,
+        isLoading: false,
+      }
+      emitModels()
+    })
+    .catch(() => {
+      if (modelInFlightFetch !== fetchFn) return
+      modelState = { ...modelState, isLoading: false }
+      emitModels()
+    })
+    .finally(() => {
+      if (modelInFlightFetch === fetchFn) modelInFlightFetch = null
+    })
+}
+
+export function useModelCatalog(enabled = true): ModelCatalogStoreState {
+  const snap = useSyncExternalStore(
+    subscribeModels,
+    getModelSnapshot,
+    getModelServerSnapshot,
+  )
+  useEffect(() => {
+    if (enabled) ensureModelsLoaded()
+  }, [enabled])
+  return enabled ? snap : EMPTY_MODEL_STATE
+}
