@@ -21,6 +21,325 @@
   font-weight: 600;
 }
 
+.metaRole {
+  color: var(--bone);
+  opacity: 0.85;
+}
+
+/* Settings drawer billing helpers (reused by ProjectSettingsSheet) */
+.billingStack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  margin-top: 10px;
+}
+
+.spanFull {
+  grid-column: 1 / -1;
+}
+
+.readoutBox {
+  display: flex;
+  align-items: center;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid rgb(var(--glass-rgb) / 0.08);
+  border-radius: 7px;
+  background: rgb(var(--glass-rgb) / 0.03);
+  color: var(--lantern);
+  font: 600 12.5px var(--font-mono);
+}
+
+.subSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid rgb(var(--glass-rgb) / 0.07);
+}
+
+/* Compact summary strip & monthly retainer burn card */
+.summaryStrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 8px 12px;
+  border: 1px solid rgb(var(--glass-rgb) / 0.08);
+  border-radius: 10px;
+  background: var(--rim);
+  font-size: 12px;
+  color: var(--mist);
+}
+
+.summaryHighlight {
+  color: var(--bone);
+  font: 600 12px var(--font-mono);
+}
+
+.retainerCard {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--frame-edge);
+  border-radius: 11px;
+  background: var(--rim);
+}
+
+.retainerHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px 12px;
+}
+
+.retainerTitle {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--bone);
+}
+
+.retainerStats {
+  font: 600 12px var(--font-mono);
+  color: var(--bone);
+}
+
+.retainerOverText {
+  color: var(--ember);
+}
+
+.retainerBar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgb(var(--glass-rgb) / 0.08);
+  overflow: hidden;
+}
+
+.retainerBarFill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--lantern);
+  transition: width 0.2s var(--ease-arrival);
+}
+
+.retainerBarOver {
+  background: var(--ember);
+}
+
+.retainerMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  color: var(--mist);
+  font-size: 11.5px;
+}
+
+/* Expenses & subscriptions section inside ProjectTimeTab */
+.expensesSection {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid rgb(var(--glass-rgb) / 0.08);
+}
+
+.sectionHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sectionTitle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--bone);
+}
+
+.sectionTitle svg {
+  color: var(--lantern);
+}
+
+.recurringBox {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid rgb(var(--glass-rgb) / 0.08);
+  border-radius: 10px;
+  background: var(--ink);
+}
+
+.recurringRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 12.5px;
+}
+
+.recurringDesc {
+  color: var(--bone);
+  font-weight: 500;
+}
+
+.recurringAmt {
+  margin-left: auto;
+  font: 600 12px var(--font-mono);
+  color: var(--bone);
+}
+
+.expenseRow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid rgb(var(--glass-rgb) / 0.07);
+  border-radius: 10px;
+  background: var(--rim);
+}
+
+.expenseRow[data-billable="false"] {
+  opacity: 0.72;
+}
+
+.expenseMain {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr) auto auto;
+  gap: 10px;
+  align-items: center;
+}
+
+.expenseDescCell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.expenseDesc {
+  color: var(--bone);
+  font-weight: 500;
+}
+
+.expenseNote {
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.expenseAmt {
+  font: 600 12.5px var(--font-mono);
+  color: var(--bone);
+  white-space: nowrap;
+}
+
+/* InvoiceSheet configuration sections */
+.invoiceConfigSection {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid rgb(var(--glass-rgb) / 0.07);
+}
+
+.invoiceCheckList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.invoiceRadioGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-left: 20px;
+}
+
+.invoiceInlineRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-left: 20px;
+}
+
+.invoiceWaivedNote {
+  color: var(--lantern);
+  font-size: 12px;
+  padding-left: 20px;
+}
+
+/* InvoiceView grouped sections */
+.invoiceRateBox {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid rgb(var(--glass-rgb) / 0.09);
+  border-radius: 8px;
+  background: rgb(var(--glass-rgb) / 0.025);
+  font-size: 12px;
+}
+
+.invoiceRateRole {
+  font-weight: 600;
+  color: var(--bone);
+}
+
+.invoiceRateLine {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--mist);
+}
+
+.invoiceRateEffective {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: 1px solid rgb(var(--glass-rgb) / 0.08);
+  font-weight: 600;
+  color: var(--bone);
+}
+
+.invoiceSectionHead {
+  margin: 0 0 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--mist);
+}
+
+.invoiceWaivedTag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--beacon-tint);
+  color: var(--lantern);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.invoiceDiscountAmt {
+  color: var(--jade);
+}
+
 .toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -788,12 +1107,22 @@
     grid-column: 1 / -1;
   }
 
+  .expenseMain {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+  }
+
+  .expenseDescCell {
+    grid-column: 1 / -1;
+  }
+
   .segBtn,
   .navBtn,
   .personPill,
   .miniBtn,
   .input,
-  .noteInput {
+  .noteInput,
+  .checkLabel {
     min-height: 44px;
   }
 
@@ -863,7 +1192,9 @@
 
   .invoiceHeading,
   .partyName,
-  .totalGrand {
+  .totalGrand,
+  .invoiceRateRole,
+  .invoiceRateEffective {
     color: #111111;
   }
 
@@ -871,10 +1202,27 @@
     color: #111111;
   }
 
+  .invoiceRateBox {
+    background: #fafafa;
+    border-color: #d4d4d8;
+  }
+
+  .invoiceWaivedTag {
+    background: #f4f4f5;
+    color: #27272a;
+    border: 1px solid #d4d4d8;
+  }
+
+  .invoiceDiscountAmt {
+    color: #111111;
+  }
+
   .invoiceMeta,
   .partyLabel,
   .partyDetail,
   .invoiceTable th,
+  .invoiceSectionHead,
+  .invoiceRateLine,
   .totalRow,
   .invoiceFootnote {
     color: #52525b;
@@ -883,6 +1231,7 @@
   .invoiceTop,
   .invoiceTable th,
   .invoiceTable td,
+  .invoiceRateEffective,
   .totalGrand,
   .invoiceFootnote {
     border-color: #d4d4d8;

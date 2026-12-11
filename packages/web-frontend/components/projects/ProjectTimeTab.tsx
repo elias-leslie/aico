@@ -14,6 +14,7 @@ import {
   Minus,
   Pencil,
   Plus,
+  Receipt,
   Settings,
   Trash2,
 } from 'lucide-react'
@@ -21,20 +22,26 @@ import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import {
   type ActivityEventKind,
   type AgentHoursDay,
+  computeEffectiveRateCents,
   formatDayShort,
   formatDuration,
+  formatHoursDecimal,
   formatMoney,
   formatTimeSpan,
   type InvoiceSnapshot,
+  type ProjectExpenseView,
   personInitials,
   type TimeEntryView,
   weekRange,
 } from '@/lib/api/time'
 import {
+  useCreateProjectExpense,
   useCreateTimeEntry,
+  useDeleteProjectExpense,
   useDeleteTimeEntry,
   useProjectInvoices,
   useProjectTime,
+  useUpdateProjectExpense,
   useUpdateTimeEntry,
 } from '@/lib/hooks/use-time'
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
@@ -284,6 +291,255 @@ function EntryRow({
   )
 }
 
+function ExpenseRow({
+  expense,
+  showPerson,
+  canEdit,
+  busy,
+  onSave,
+  onToggleBillable,
+  onToggleApprove,
+  onDelete,
+}: {
+  expense: ProjectExpenseView
+  showPerson: boolean
+  canEdit: boolean
+  busy: boolean
+  onSave: (patch: {
+    incurred_on: string
+    description: string
+    amount_cents: number
+    category: string | null
+    note: string
+  }) => void
+  onToggleBillable: () => void
+  onToggleApprove: () => void
+  onDelete: () => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [editDate, setEditDate] = useState(expense.incurred_on)
+  const [editDesc, setEditDesc] = useState(expense.description)
+  const [editAmount, setEditAmount] = useState(
+    String(expense.amount_cents / 100),
+  )
+  const [editCategory, setEditCategory] = useState(expense.category ?? '')
+  const [editNote, setEditNote] = useState(expense.note)
+  const [editError, setEditError] = useState<string | null>(null)
+
+  const locked = expense.status === 'invoiced' || expense.invoice_id !== null
+  const editable = canEdit && !locked
+  const statusClass =
+    expense.status === 'approved'
+      ? `${styles.chip} ${styles.chipApproved}`
+      : expense.status === 'invoiced'
+        ? `${styles.chip} ${styles.chipInvoiced}`
+        : styles.chip
+
+  const handleSave = (e: FormEvent) => {
+    e.preventDefault()
+    setEditError(null)
+    const desc = editDesc.trim()
+    if (!desc) {
+      setEditError('Description is required.')
+      return
+    }
+    const amt = Number(editAmount.trim())
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setEditError('Enter a positive amount.')
+      return
+    }
+    onSave({
+      incurred_on: editDate,
+      description: desc,
+      amount_cents: Math.round(amt * 100),
+      category: editCategory.trim() || null,
+      note: editNote.trim(),
+    })
+    setEditing(false)
+  }
+
+  return (
+    <div
+      className={styles.expenseRow}
+      data-billable={expense.billable ? 'true' : 'false'}
+      data-testid={`project-expense-${expense.id}`}
+    >
+      {editing && editable ? (
+        <form
+          className={styles.addForm}
+          onSubmit={handleSave}
+          aria-label="Edit expense"
+        >
+          <div className={styles.addGrid}>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>Date</span>
+              <input
+                type="date"
+                className={styles.input}
+                value={editDate}
+                onChange={(e) => setEditDate(e.target.value)}
+                required
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>Description</span>
+              <input
+                type="text"
+                className={styles.input}
+                value={editDesc}
+                maxLength={200}
+                onChange={(e) => setEditDesc(e.target.value)}
+                required
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>Amount ($)</span>
+              <input
+                type="number"
+                min="0.01"
+                step="0.01"
+                className={styles.input}
+                value={editAmount}
+                onChange={(e) => setEditAmount(e.target.value)}
+                required
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>Category</span>
+              <input
+                type="text"
+                className={styles.input}
+                value={editCategory}
+                maxLength={60}
+                onChange={(e) => setEditCategory(e.target.value)}
+              />
+            </label>
+            <label className={styles.field}>
+              <span className={styles.fieldLabel}>Note</span>
+              <input
+                type="text"
+                className={styles.input}
+                value={editNote}
+                maxLength={1000}
+                onChange={(e) => setEditNote(e.target.value)}
+              />
+            </label>
+          </div>
+          {editError && (
+            <p className={styles.errorText} role="alert">
+              {editError}
+            </p>
+          )}
+          <div className={styles.addFoot}>
+            <span className={styles.spacer} />
+            <button
+              type="button"
+              className="lantern-btn small ghost"
+              onClick={() => setEditing(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="lantern-btn small primary"
+              disabled={busy}
+            >
+              Save
+            </button>
+          </div>
+        </form>
+      ) : (
+        <>
+          <div className={styles.expenseMain}>
+            <span className={styles.entryDate}>
+              {formatDayShort(expense.incurred_on)}
+            </span>
+            <div className={styles.expenseDescCell}>
+              {showPerson && (
+                <span
+                  className={styles.avatar}
+                  title={expense.user_name || expense.user_email}
+                >
+                  {personInitials(expense.user_name || expense.user_email)}
+                </span>
+              )}
+              <span className={styles.expenseDesc}>{expense.description}</span>
+              {expense.category && (
+                <span className={styles.chip}>{expense.category}</span>
+              )}
+              {expense.note && (
+                <span className={styles.expenseNote}>{expense.note}</span>
+              )}
+            </div>
+            <span className={statusClass}>{expense.status}</span>
+            <span className={styles.expenseAmt}>
+              {expense.billable
+                ? formatMoney(expense.amount_cents)
+                : 'Non-billable'}
+            </span>
+          </div>
+
+          <div className={styles.entryControls}>
+            {editable && (
+              <>
+                <button
+                  type="button"
+                  className={styles.miniBtn}
+                  onClick={() => {
+                    setEditDate(expense.incurred_on)
+                    setEditDesc(expense.description)
+                    setEditAmount(String(expense.amount_cents / 100))
+                    setEditCategory(expense.category ?? '')
+                    setEditNote(expense.note)
+                    setEditError(null)
+                    setEditing(true)
+                  }}
+                  disabled={busy}
+                >
+                  <Pencil size={11} aria-hidden="true" />
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.miniBtn} ${expense.billable ? styles.miniBtnActive : ''}`}
+                  aria-pressed={expense.billable}
+                  onClick={onToggleBillable}
+                  disabled={busy}
+                >
+                  {expense.billable ? 'Billable' : 'Non-billable'}
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.miniBtn} ${expense.status === 'approved' ? styles.miniBtnActive : ''}`}
+                  onClick={onToggleApprove}
+                  disabled={busy}
+                >
+                  <Check size={12} aria-hidden="true" />
+                  {expense.status === 'approved' ? 'Approved' : 'Approve'}
+                </button>
+                <button
+                  type="button"
+                  className={`${styles.miniBtn} ${styles.miniBtnDanger}`}
+                  onClick={onDelete}
+                  disabled={busy}
+                  aria-label={`Delete ${expense.description}`}
+                >
+                  <Trash2 size={12} aria-hidden="true" />
+                </button>
+              </>
+            )}
+            {locked && (
+              <span className={styles.totalsMuted}>
+                Invoiced{expense.invoice_id ? ` · ${expense.invoice_id}` : ''}
+              </span>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 /**
  * Project Time tab: week work blocks, unattended agent hours inclusion,
  * manual time logging, collaborator isolation, and owner invoicing.
@@ -308,6 +564,18 @@ export function ProjectTimeTab({
   const [manualNote, setManualNote] = useState('')
   const [manualBillable, setManualBillable] = useState(true)
   const [manualError, setManualError] = useState<string | null>(null)
+
+  const [addingExpense, setAddingExpense] = useState(false)
+  const [expDate, setExpDate] = useState(() =>
+    new Date().toISOString().slice(0, 10),
+  )
+  const [expDesc, setExpDesc] = useState('')
+  const [expAmount, setExpAmount] = useState('')
+  const [expCategory, setExpCategory] = useState('')
+  const [expNote, setExpNote] = useState('')
+  const [expBillable, setExpBillable] = useState(true)
+  const [expError, setExpError] = useState<string | null>(null)
+
   const [invoiceSheetMode, setInvoiceSheetMode] = useState<
     null | { kind: 'create' } | { kind: 'view'; invoice: InvoiceSnapshot }
   >(null)
@@ -323,17 +591,42 @@ export function ProjectTimeTab({
   const createMut = useCreateTimeEntry(project.id)
   const updateMut = useUpdateTimeEntry(project.id)
   const deleteMut = useDeleteTimeEntry(project.id)
+  const createExpMut = useCreateProjectExpense(project.id)
+  const updateExpMut = useUpdateProjectExpense(project.id)
+  const deleteExpMut = useDeleteProjectExpense(project.id)
 
   const billing = project.settings?.billing
   const summary = project.billingSummary
   const client =
     timeQuery.data?.billing.client ?? billing?.client ?? summary?.client ?? null
-  const defaultRate =
+  const billingRole =
+    timeQuery.data?.billing.role ??
+    billing?.billingRole ??
+    summary?.billingRole ??
+    null
+  const baseRateCents =
+    timeQuery.data?.billing.base_rate_cents ??
+    billing?.baseRateCents ??
+    summary?.baseRateCents ??
+    0
+  const discounts =
+    timeQuery.data?.billing.discounts ?? billing?.discounts ?? []
+  const rawDefaultRate =
     typeof timeQuery.data?.billing.rates.default === 'number'
       ? timeQuery.data.billing.rates.default
       : typeof billing?.rates.default === 'number'
         ? billing.rates.default
         : (summary?.defaultRate ?? null)
+  const effectiveRateCents =
+    timeQuery.data?.billing.effective_rate_cents ??
+    summary?.effectiveRateCents ??
+    computeEffectiveRateCents(
+      baseRateCents,
+      rawDefaultRate !== null ? Math.round(rawDefaultRate * 100) : 0,
+      discounts,
+    )
+  const displayRate =
+    effectiveRateCents > 0 ? effectiveRateCents / 100 : rawDefaultRate
   const roundMin =
     timeQuery.data?.billing.round_min ??
     billing?.roundMin ??
@@ -344,10 +637,44 @@ export function ProjectTimeTab({
     billing?.idleMin ??
     summary?.idleMin ??
     5
-  const rateText = formatHourlyRate(defaultRate)
+  const retainerCents =
+    timeQuery.data?.billing.retainer_cents ??
+    billing?.retainerCents ??
+    summary?.retainerCents ??
+    0
+  const retainerLabel =
+    timeQuery.data?.billing.retainer_label ??
+    billing?.retainerLabel ??
+    summary?.retainerLabel ??
+    null
+  const retainerIncludesHours =
+    timeQuery.data?.billing.retainer_includes_hours ??
+    billing?.retainerIncludesHours ??
+    summary?.retainerIncludesHours ??
+    true
+  const retainerRollover =
+    timeQuery.data?.billing.retainer_rollover ??
+    billing?.retainerRollover ??
+    summary?.retainerRollover ??
+    false
+  const overageRateCents =
+    timeQuery.data?.billing.overage_rate_cents ??
+    billing?.overageRateCents ??
+    summary?.overageRateCents ??
+    null
+  const recurringExpenses =
+    timeQuery.data?.billing.recurring_expenses ??
+    billing?.recurringExpenses ??
+    []
+  const activeRecurringCents = recurringExpenses
+    .filter((r) => r.active)
+    .reduce((sum, r) => sum + r.amountCents, 0)
+  const rateText = formatHourlyRate(displayRate)
 
   const data = timeQuery.data
   const entries = data?.entries ?? []
+  const expenses = data?.expenses ?? []
+  const retainerBurn = data?.retainer_burn ?? null
   const agentHours = data?.agent_hours ?? []
   const people = data?.people ?? []
   const invoices = invoicesQuery.data?.invoices ?? []
@@ -396,12 +723,65 @@ export function ProjectTimeTab({
     })
   }
 
-  const busy = createMut.isPending || updateMut.isPending || deleteMut.isPending
+  const handleExpenseSubmit = async (e: FormEvent) => {
+    e.preventDefault()
+    setExpError(null)
+    const description = expDesc.trim()
+    if (!description) {
+      setExpError('Enter a description.')
+      return
+    }
+    const amt = Number(expAmount.trim())
+    if (!Number.isFinite(amt) || amt <= 0) {
+      setExpError('Enter a positive amount.')
+      return
+    }
+    if (!expDate || Number.isNaN(Date.parse(`${expDate}T00:00:00Z`))) {
+      setExpError('Enter a valid date.')
+      return
+    }
+    try {
+      await createExpMut.mutateAsync({
+        incurred_on: expDate,
+        description,
+        amount_cents: Math.round(amt * 100),
+        category: expCategory.trim() || null,
+        note: expNote.trim(),
+        billable: expBillable,
+      })
+      setExpDesc('')
+      setExpAmount('')
+      setExpCategory('')
+      setExpNote('')
+      setAddingExpense(false)
+    } catch (err) {
+      setExpError(err instanceof Error ? err.message : 'Couldn’t save expense')
+    }
+  }
+
+  const busy =
+    createMut.isPending ||
+    updateMut.isPending ||
+    deleteMut.isPending ||
+    createExpMut.isPending ||
+    updateExpMut.isPending ||
+    deleteExpMut.isPending
+
+  const burnPct =
+    retainerBurn && retainerBurn.available_minutes > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (retainerBurn.used_minutes / retainerBurn.available_minutes) * 100,
+          ),
+        )
+      : 0
 
   return (
     <section className={styles.wrap} aria-label="Time">
       <div className={styles.metaBar}>
         {client && <span className={styles.metaClient}>{client}</span>}
+        {billingRole && <span className={styles.metaRole}>{billingRole}</span>}
         {rateText && <span>{rateText}</span>}
         <span>{roundMin} min round-up</span>
         <span>{idleMin} min idle</span>
@@ -416,6 +796,66 @@ export function ProjectTimeTab({
           </button>
         )}
       </div>
+
+      {isOwner && (retainerCents > 0 || activeRecurringCents > 0) && (
+        <div
+          className={styles.summaryStrip}
+          data-testid="retainer-summary-strip"
+        >
+          {retainerCents > 0 && (
+            <span className={styles.summaryHighlight}>
+              {formatMoney(retainerCents)}/mo{' '}
+              {(retainerLabel || 'retainer').toLowerCase()}
+            </span>
+          )}
+          {retainerCents > 0 && activeRecurringCents > 0 && <span>·</span>}
+          {activeRecurringCents > 0 && (
+            <span className={styles.summaryHighlight}>
+              {formatMoney(activeRecurringCents)}/mo subscriptions
+            </span>
+          )}
+          {baseRateCents > 0 && effectiveRateCents > 0 && (
+            <>
+              <span>·</span>
+              <span>
+                {formatMoney(baseRateCents)}/h base →{' '}
+                {formatMoney(effectiveRateCents)}/h effective
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {isOwner && retainerBurn && retainerBurn.available_minutes > 0 && (
+        <div className={styles.retainerCard} data-testid="retainer-burn-card">
+          <div className={styles.retainerHead}>
+            <span className={styles.retainerTitle}>
+              {retainerBurn.retainer_label} ({retainerBurn.month})
+            </span>
+            <span
+              className={`${styles.retainerStats} ${retainerBurn.overage_minutes > 0 ? styles.retainerOverText : ''}`}
+            >
+              {retainerBurn.overage_minutes > 0
+                ? `${formatHoursDecimal(retainerBurn.used_minutes)} / ${formatHoursDecimal(retainerBurn.available_minutes)} · ${formatHoursDecimal(retainerBurn.overage_minutes)} overage @ ${formatMoney(retainerBurn.overage_rate_cents)}/h (${formatMoney(retainerBurn.overage_cents)})`
+                : `${formatHoursDecimal(retainerBurn.used_minutes)} / ${formatHoursDecimal(retainerBurn.available_minutes)} used · ${formatHoursDecimal(retainerBurn.remaining_minutes)} remaining ${retainerBurn.rollover ? '(rolls over)' : '(no rollover)'}`}
+            </span>
+          </div>
+          <div className={styles.retainerBar} aria-hidden="true">
+            <div
+              className={`${styles.retainerBarFill} ${retainerBurn.overage_minutes > 0 ? styles.retainerBarOver : ''}`}
+              style={{ width: `${burnPct}%` }}
+            />
+          </div>
+          {retainerBurn.carryover_minutes > 0 && (
+            <div className={styles.retainerMeta}>
+              <span>
+                Includes {formatHoursDecimal(retainerBurn.carryover_minutes)}{' '}
+                rolled over from prior period
+              </span>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className={styles.toolbar}>
         <div className={styles.seg} role="group" aria-label="Week range">
@@ -677,6 +1117,198 @@ export function ProjectTimeTab({
               />
             )
           })}
+
+          <section
+            className={styles.expensesSection}
+            aria-label="Expenses and subscriptions"
+          >
+            <div className={styles.sectionHead}>
+              <h3 className={styles.sectionTitle}>
+                <Receipt size={15} aria-hidden="true" />
+                Expenses &amp; subscriptions
+              </h3>
+              <button
+                type="button"
+                className="lantern-btn small"
+                onClick={() => {
+                  setExpDate(week.fromDate)
+                  setAddingExpense((v) => !v)
+                }}
+              >
+                <Plus size={13} aria-hidden="true" />
+                Add expense
+              </button>
+            </div>
+
+            {addingExpense && (
+              <form
+                className={styles.addForm}
+                onSubmit={(e) => void handleExpenseSubmit(e)}
+                aria-label="Add project expense"
+              >
+                <div className={styles.addGrid}>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>Date</span>
+                    <input
+                      type="date"
+                      className={styles.input}
+                      value={expDate}
+                      onChange={(e) => setExpDate(e.target.value)}
+                      required
+                    />
+                  </label>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>Description</span>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      value={expDesc}
+                      maxLength={200}
+                      onChange={(e) => setExpDesc(e.target.value)}
+                      placeholder="Domain renewal, hosting, asset…"
+                      required
+                    />
+                  </label>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>Amount ($)</span>
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      className={styles.input}
+                      value={expAmount}
+                      onChange={(e) => setExpAmount(e.target.value)}
+                      placeholder="200"
+                      required
+                    />
+                  </label>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>
+                      Category (optional)
+                    </span>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      value={expCategory}
+                      maxLength={60}
+                      onChange={(e) => setExpCategory(e.target.value)}
+                      placeholder="AI, Infra, Software…"
+                    />
+                  </label>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>Note</span>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      value={expNote}
+                      maxLength={1000}
+                      onChange={(e) => setExpNote(e.target.value)}
+                      placeholder="Optional receipt or note"
+                    />
+                  </label>
+                </div>
+                {expError && (
+                  <p className={styles.errorText} role="alert">
+                    {expError}
+                  </p>
+                )}
+                <div className={styles.addFoot}>
+                  <label className={styles.checkLabel}>
+                    <input
+                      type="checkbox"
+                      checked={expBillable}
+                      onChange={(e) => setExpBillable(e.target.checked)}
+                    />
+                    Billable
+                  </label>
+                  <span className={styles.spacer} />
+                  <button
+                    type="button"
+                    className="lantern-btn small ghost"
+                    onClick={() => setAddingExpense(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="lantern-btn small primary"
+                    disabled={createExpMut.isPending}
+                  >
+                    {createExpMut.isPending ? 'Saving…' : 'Save expense'}
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {isOwner && recurringExpenses.length > 0 && (
+              <div
+                className={styles.recurringBox}
+                data-testid="recurring-expenses-list"
+              >
+                {recurringExpenses.map((item) => (
+                  <div key={item.id} className={styles.recurringRow}>
+                    <span className={styles.recurringDesc}>
+                      {item.description}
+                    </span>
+                    {item.category && (
+                      <span className={styles.chip}>{item.category}</span>
+                    )}
+                    <span
+                      className={`${styles.chip} ${item.active ? styles.chipApproved : ''}`}
+                    >
+                      {item.active ? 'monthly' : 'paused'}
+                    </span>
+                    <span className={styles.recurringAmt}>
+                      {formatMoney(item.amountCents)}/mo
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {expenses.length === 0 &&
+              (!isOwner || recurringExpenses.length === 0) && (
+                <div className={styles.emptyBox}>
+                  <span>No expenses logged in this week yet.</span>
+                </div>
+              )}
+
+            {expenses.map((expense) => {
+              const canEditExp =
+                isOwner || expense.user_email.toLowerCase() === currentEmail
+              return (
+                <ExpenseRow
+                  key={expense.id}
+                  expense={expense}
+                  showPerson={showPerson}
+                  canEdit={canEditExp}
+                  busy={busy}
+                  onSave={(patch) =>
+                    void updateExpMut.mutateAsync({
+                      expenseId: expense.id,
+                      patch,
+                    })
+                  }
+                  onToggleBillable={() =>
+                    void updateExpMut.mutateAsync({
+                      expenseId: expense.id,
+                      patch: { billable: !expense.billable },
+                    })
+                  }
+                  onToggleApprove={() =>
+                    void updateExpMut.mutateAsync({
+                      expenseId: expense.id,
+                      patch: {
+                        status:
+                          expense.status === 'approved' ? 'draft' : 'approved',
+                      },
+                    })
+                  }
+                  onDelete={() => void deleteExpMut.mutateAsync(expense.id)}
+                />
+              )
+            })}
+          </section>
         </div>
 
         <aside className={styles.sideCol} aria-label="Agent time and invoices">
@@ -743,8 +1375,13 @@ export function ProjectTimeTab({
                     <div className={styles.agentInfo}>
                       <span className={styles.agentDay}>{inv.number}</span>
                       <span className={styles.agentMeta}>
-                        {formatDuration(inv.total_minutes)} ·{' '}
-                        {formatMoney(inv.subtotal_cents, inv.currency)}
+                        {inv.total_minutes > 0
+                          ? `${formatDuration(inv.total_minutes)} · `
+                          : ''}
+                        {formatMoney(
+                          inv.total_cents ?? inv.subtotal_cents,
+                          inv.currency,
+                        )}
                       </span>
                     </div>
                     <button
@@ -769,6 +1406,15 @@ export function ProjectTimeTab({
           projectId={project.id}
           projectName={project.name}
           defaultClient={client}
+          defaultRoleTitle={billingRole}
+          effectiveRateCents={effectiveRateCents}
+          discounts={discounts}
+          retainerCents={retainerCents}
+          retainerLabel={retainerLabel}
+          defaultRetainerIncludesHours={retainerIncludesHours}
+          defaultRetainerRollover={retainerRollover}
+          defaultOverageRateCents={overageRateCents}
+          recurringExpenses={recurringExpenses}
           initialStart={week.fromDate}
           initialEnd={week.toDate}
           people={people}

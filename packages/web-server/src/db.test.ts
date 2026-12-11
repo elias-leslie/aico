@@ -235,9 +235,19 @@ describe('WebStore', () => {
         active_mode: 'claude',
         billing_enabled: false,
         billing_client: null,
+        billing_role: null,
         billing_rates: {},
+        billing_base_rate_cents: 0,
+        billing_discounts: [],
         billing_round_min: 15,
         billing_idle_min: 5,
+        billing_retainer_cents: 0,
+        billing_retainer_label: null,
+        billing_retainer_includes_hours: true,
+        billing_retainer_hours: null,
+        billing_retainer_rollover: false,
+        billing_overage_rate_cents: null,
+        billing_recurring_expenses: [],
       })
       expect(store.seenAt().get('s1')).toBe(1_700_000_000_000)
 
@@ -484,6 +494,200 @@ describe('WebStore', () => {
             kind: 'ws_input',
           }).project_id,
         ).toBe('aico')
+        upgraded.close()
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  })
+
+  describe('retainer, discounts & project_expenses (schema 11)', () => {
+    it('syncs retainer settings, discounts, role, recurring expenses, project_expenses, and locks invoiced expenses', () => {
+      const wall = 1_765_500_000_000
+      const hubA = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => wall })
+      const hubB = new WebStore(':memory:', { hostName: 'nate-mbp', now: () => wall })
+      try {
+        expect(WEB_SYNC_TABLES.some((t) => t.name === 'project_expenses')).toBe(true)
+
+        const updated = hubA.upsertProjectSettings('seeyousunday', {
+          billingEnabled: true,
+          billingClient: 'See You Sunday',
+          billingRole: 'Director of Engineering, Security, and Architecture',
+          billingBaseRateCents: 17_500,
+          billingDiscounts: [
+            {
+              id: 'np',
+              label: 'Non-profit discount',
+              kind: 'rate_cents',
+              amount: 2_500,
+              active: true,
+            },
+            {
+              id: 'ret',
+              label: 'Retainer discount',
+              kind: 'rate_cents',
+              amount: 2_500,
+              active: true,
+            },
+          ],
+          billingRetainerCents: 300_000,
+          billingRetainerLabel: 'Monthly retainer',
+          billingRetainerIncludesHours: true,
+          billingRetainerHours: 24,
+          billingRetainerRollover: false,
+          billingOverageRateCents: 12_500,
+          billingRecurringExpenses: [
+            {
+              id: 'codex',
+              description: 'Codex Pro subscription',
+              amountCents: 20_000,
+              category: 'AI',
+              active: true,
+            },
+            {
+              id: 'gemini',
+              description: 'Gemini subscription',
+              amountCents: 20_000,
+              category: 'AI',
+              active: true,
+            },
+          ],
+        })
+        expect(updated).toMatchObject({
+          billing_role: 'Director of Engineering, Security, and Architecture',
+          billing_base_rate_cents: 17_500,
+          billing_retainer_cents: 300_000,
+          billing_retainer_hours: 24,
+          billing_retainer_rollover: false,
+          billing_overage_rate_cents: 12_500,
+        })
+        expect(updated.billing_discounts).toHaveLength(2)
+        expect(updated.billing_recurring_expenses).toHaveLength(2)
+
+        const exp = hubA.createProjectExpense({
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          userName: 'Kasadis',
+          incurredOn: '2026-12-10',
+          description: 'Domain renewal',
+          category: 'Infra',
+          amountCents: 1_500,
+          note: 'Annual renewal',
+        })
+        expect(exp).toMatchObject({
+          project_id: 'seeyousunday',
+          amount_cents: 1_500,
+          status: 'draft',
+          billable: true,
+          invoice_id: null,
+        })
+
+        const edited = hubA.updateProjectExpense(exp.id, {
+          status: 'approved',
+          amountCents: 1_800,
+        })
+        expect(edited?.status).toBe('approved')
+        expect(edited?.amount_cents).toBe(1_800)
+
+        hubA.createInvoice(
+          {
+            id: 'KASADIS-GEM-2026-010',
+            number: 'KASADIS-GEM-2026-010',
+            projectId: 'seeyousunday',
+            clientJson: JSON.stringify({ name: 'See You Sunday' }),
+            rangeStart: '2026-12-01T00:00:00.000Z',
+            rangeEnd: '2026-12-31T23:59:59.999Z',
+            lineItemsJson: '[]',
+            retainerCents: 300_000,
+            laborCents: 0,
+            expensesCents: 41_800,
+            discountCents: 0,
+            totalCents: 341_800,
+            retainerJson: JSON.stringify({
+              label: 'Monthly retainer',
+              amount_cents: 300_000,
+              includes_hours: true,
+            }),
+            expensesJson: JSON.stringify([{ id: exp.id, amount_cents: 1_800 }]),
+            metaJson: JSON.stringify({
+              role_title: 'Director of Engineering, Security, and Architecture',
+            }),
+            subtotalCents: 341_800,
+            totalMinutes: 0,
+            issuedBy: 'Kasadis',
+            issuedAt: '2027-01-01T00:00:00.000Z',
+            hubPrefix: 'KASADIS-GEM',
+            year: 2026,
+            seq: 10,
+          },
+          [],
+          [exp.id],
+        )
+
+        // Invoiced expense is locked against edits & deletes.
+        expect(() => hubA.updateProjectExpense(exp.id, { note: 'tamper' })).toThrow(/Invoiced/)
+        expect(() => hubA.deleteProjectExpense(exp.id)).toThrow(/Invoiced/)
+
+        // HLC sync replicates settings, project_expenses, and extended invoices cleanly to peer.
+        applyPage(hubB.syncHandle(), changesSince(hubA.syncHandle(), 0, 200).rows)
+        expect(hubB.getProjectSettings('seeyousunday')).toMatchObject({
+          billing_role: 'Director of Engineering, Security, and Architecture',
+          billing_base_rate_cents: 17_500,
+          billing_retainer_cents: 300_000,
+        })
+        expect(hubB.getProjectExpense(exp.id)).toMatchObject({
+          status: 'invoiced',
+          invoice_id: 'KASADIS-GEM-2026-010',
+          amount_cents: 1_800,
+        })
+        expect(hubB.getInvoice('KASADIS-GEM-2026-010')).toMatchObject({
+          retainer_cents: 300_000,
+          expenses_cents: 41_800,
+          total_cents: 341_800,
+        })
+      } finally {
+        hubA.close()
+        hubB.close()
+      }
+    })
+
+    it('migrates a schema 10 database to schema 11 idempotently without losing rows', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'aico-web-v10-mig-'))
+      const path = join(dir, 'web.db')
+      try {
+        const first = new WebStore(path, { hostName: 'workstation' })
+        first.upsertProjectSettings('seeyousunday', {
+          enabled: true,
+          billingEnabled: true,
+          billingClient: 'See You Sunday',
+        })
+        first.close()
+
+        // Simulate rewinding schema_version to 10 (table & columns already exist -> idempotent!)
+        const raw = openPrivateDb(path)
+        raw.exec(
+          `DROP TABLE project_expenses; UPDATE meta SET value = '10' WHERE key = 'schema_version'`,
+        )
+        raw.close()
+
+        const upgraded = new WebStore(path, { hostName: 'workstation' })
+        expect(upgraded.meta('schema_version')).toBe(String(SCHEMA_VERSION))
+        expect(upgraded.getProjectSettings('seeyousunday')).toMatchObject({
+          billing_enabled: true,
+          billing_client: 'See You Sunday',
+          billing_retainer_cents: 0,
+          billing_retainer_includes_hours: true,
+          billing_retainer_rollover: false,
+        })
+        expect(
+          upgraded.createProjectExpense({
+            projectId: 'seeyousunday',
+            userEmail: 'owner@local',
+            incurredOn: '2026-12-10',
+            description: 'Hosting',
+            amountCents: 2_500,
+          }).description,
+        ).toBe('Hosting')
         upgraded.close()
       } finally {
         rmSync(dir, { recursive: true, force: true })

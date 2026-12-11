@@ -1,6 +1,9 @@
 // Client API & formatting helpers for P6 Client Time Tracking & PDF Invoicing.
 
 import { apiFetch } from '@/lib/api-fetch'
+import type { BillingDiscount, RecurringExpenseTemplate } from '@/lib/projects'
+
+export type { BillingDiscount, RecurringExpenseTemplate }
 
 export type ActivityEventKind =
   | 'ws_input'
@@ -12,6 +15,46 @@ export type ActivityEventKind =
 
 export type TimeEntryStatus = 'draft' | 'approved' | 'invoiced'
 export type TimeEntrySource = 'auto' | 'agent' | 'manual'
+export type ExpenseStatus = 'draft' | 'approved' | 'invoiced'
+
+export interface ProjectExpenseView {
+  id: string
+  project_id: string
+  user_email: string
+  user_name: string
+  incurred_on: string
+  description: string
+  category: string | null
+  amount_cents: number
+  billable: boolean
+  status: ExpenseStatus
+  note: string
+  invoice_id: string | null
+  recurring_template_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface RetainerBurnSummary {
+  month: string
+  period_start: string
+  period_end: string
+  retainer_cents: number
+  retainer_label: string
+  includes_hours: boolean
+  rollover: boolean
+  base_rate_cents: number | null
+  effective_rate_cents: number
+  included_minutes: number
+  carryover_minutes: number
+  available_minutes: number
+  used_minutes: number
+  remaining_minutes: number
+  expired_minutes: number
+  overage_minutes: number
+  overage_rate_cents: number
+  overage_cents: number
+}
 
 export interface TimeEntryView {
   id: string
@@ -65,16 +108,29 @@ export interface ProjectTimeResponse {
   billing: {
     enabled: boolean
     client: string | null
+    role?: string | null
     rates: Record<string, number>
+    base_rate_cents?: number
+    effective_rate_cents?: number
+    discounts?: BillingDiscount[]
     round_min: number
     idle_min: number
+    retainer_cents?: number
+    retainer_label?: string | null
+    retainer_includes_hours?: boolean
+    retainer_hours?: number | null
+    retainer_rollover?: boolean
+    overage_rate_cents?: number | null
+    recurring_expenses?: RecurringExpenseTemplate[]
   }
   range: { from: string; to: string }
   is_owner: boolean
   current_user: { email: string; name: string }
   people: TimePerson[]
   entries: TimeEntryView[]
+  expenses?: ProjectExpenseView[]
   agent_hours: AgentHoursDay[]
+  retainer_burn?: RetainerBurnSummary | null
   totals: {
     billable_minutes: number
     draft_minutes: number
@@ -82,6 +138,7 @@ export interface ProjectTimeResponse {
     invoiced_minutes: number
     unattended_agent_minutes: number
     billable_cents: number
+    expenses_cents?: number
   }
   watermarks: Record<
     string,
@@ -140,6 +197,69 @@ export interface InvoiceLineItem {
   minutes: number
   rate_cents: number
   amount_cents: number
+  included_in_retainer?: boolean
+}
+
+export interface RateDiscountApplied {
+  id: string
+  label: string
+  amount_cents: number
+}
+
+export interface InvoiceRateBreakdown {
+  role_title: string | null
+  base_rate_cents: number | null
+  effective_rate_cents: number
+  rate_discounts: RateDiscountApplied[]
+}
+
+export interface InvoiceRetainerLine {
+  label: string
+  amount_cents: number
+  includes_hours: boolean
+  included_minutes?: number
+  rollover?: boolean
+  overage_rate_cents?: number
+}
+
+export interface InvoiceRetainerSummary {
+  label: string
+  amount_cents: number
+  includes_hours: boolean
+  rollover: boolean
+  included_minutes: number
+  carryover_minutes: number
+  available_minutes: number
+  used_minutes: number
+  remaining_minutes: number
+  expired_minutes: number
+  overage_minutes: number
+  overage_rate_cents: number
+  overage_cents: number
+  overage_waived: boolean
+  waived_overage_cents: number
+}
+
+export interface InvoiceExpenseLine {
+  id: string
+  kind: 'recurring' | 'expense'
+  date: string | null
+  description: string
+  category: string | null
+  note: string
+  amount_cents: number
+  expense_id: string | null
+  recurring_template_id: string | null
+  user_email: string | null
+  user_name: string | null
+}
+
+export interface InvoiceDiscountLine {
+  id: string
+  label: string
+  kind: 'percent' | 'fixed_cents'
+  amount: number
+  discount_cents: number
 }
 
 export interface InvoicePersonSummary {
@@ -158,13 +278,25 @@ export interface InvoiceSnapshot {
   hub_id: string
   project_id: string
   project_name: string
+  role_title?: string | null
   client: InvoiceClientSnapshot
   range_start: string
   range_end: string
+  rate_breakdown?: InvoiceRateBreakdown | null
+  retainer_line?: InvoiceRetainerLine | null
+  retainer_summary?: InvoiceRetainerSummary | null
   line_items: InvoiceLineItem[]
+  labor_lines?: InvoiceLineItem[]
+  expense_lines?: InvoiceExpenseLine[]
+  discount_lines?: InvoiceDiscountLine[]
   by_person: InvoicePersonSummary[]
   total_minutes: number
+  retainer_cents?: number
+  labor_cents?: number
+  expenses_cents?: number
   subtotal_cents: number
+  discount_cents?: number
+  total_cents?: number
   currency: string
   issued_by: string
   issued_at: string
@@ -180,6 +312,7 @@ export type InvoicePreviewResult =
       peers: BehindPeer[]
     }
   | { ok: false; error: 'entries_already_invoiced'; entry_ids: string[] }
+  | { ok: false; error: 'expenses_already_invoiced'; expense_ids: string[] }
   | { ok: false; error: 'no_billable_entries' }
   | { ok: false; error: 'invalid_range'; detail: string }
 
@@ -192,7 +325,35 @@ export type InvoiceIssueResult =
       range_end?: string
       peers?: BehindPeer[]
       entry_ids?: string[]
+      expense_ids?: string[]
     }
+
+export interface CreateProjectExpenseInput {
+  incurred_on: string
+  description: string
+  amount_cents: number
+  category?: string | null
+  billable?: boolean
+  status?: 'draft' | 'approved'
+  note?: string
+  recurring_template_id?: string | null
+}
+
+export interface UpdateProjectExpensePatch {
+  incurred_on?: string
+  description?: string
+  amount_cents?: number
+  category?: string | null
+  billable?: boolean
+  status?: 'draft' | 'approved'
+  note?: string
+}
+
+export interface ProjectExpensesResponse {
+  project_id: string
+  recurring_expenses: RecurringExpenseTemplate[]
+  expenses: ProjectExpenseView[]
+}
 
 export interface CreateTimeEntryInput {
   started_at: string
@@ -221,6 +382,18 @@ export interface InvoiceRequestInput {
   people?: string[]
   entry_ids?: string[]
   include_drafts?: boolean
+  includeTimeEntries?: boolean
+  includeRetainer?: boolean
+  retainerIncludesHours?: boolean
+  retainerRollover?: boolean
+  retainerHours?: number | null
+  overageRateCents?: number | null
+  billOverage?: boolean
+  roleTitle?: string | null
+  discountIds?: string[]
+  discounts?: BillingDiscount[]
+  recurringExpenseIds?: string[]
+  expenseIds?: string[]
   client?: Partial<InvoiceClientSnapshot>
 }
 
@@ -231,6 +404,30 @@ export function formatDuration(minutes: number): string {
   const hours = Math.floor(safe / 60)
   const mins = safe % 60
   return `${hours}h ${String(mins).padStart(2, '0')}m`
+}
+
+export function formatHoursDecimal(minutes: number): string {
+  const safe = Math.max(0, minutes)
+  const hours = safe / 60
+  const rounded = Math.round(hours * 100) / 100
+  return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(rounded * 10 === Math.round(rounded * 10) ? 1 : 2)}h`
+}
+
+export function computeEffectiveRateCents(
+  baseRateCents: number | null | undefined,
+  fallbackRateCents: number | null | undefined,
+  discounts?: readonly BillingDiscount[] | null,
+): number {
+  const rateDiscount = (discounts ?? [])
+    .filter((d) => d.active && d.kind === 'rate_cents' && d.amount > 0)
+    .reduce((sum, d) => sum + Math.round(d.amount), 0)
+  const base =
+    typeof baseRateCents === 'number' && baseRateCents > 0
+      ? Math.round(baseRateCents)
+      : typeof fallbackRateCents === 'number' && fallbackRateCents > 0
+        ? Math.round(fallbackRateCents)
+        : 0
+  return Math.max(0, base - rateDiscount)
 }
 
 export function formatMoney(cents: number, currency = 'USD'): string {
@@ -390,6 +587,68 @@ export function deleteTimeEntry(
   )
 }
 
+export function fetchProjectExpenses(
+  projectId: string,
+  options: {
+    from?: string
+    to?: string
+    person?: string
+    status?: ExpenseStatus
+  } = {},
+): Promise<ProjectExpensesResponse> {
+  const params = new URLSearchParams()
+  if (options.from) params.set('from', options.from)
+  if (options.to) params.set('to', options.to)
+  if (options.person) params.set('person', options.person)
+  if (options.status) params.set('status', options.status)
+  const qs = params.toString()
+  return apiFetch<ProjectExpensesResponse>(
+    `/api/time/projects/${encodeURIComponent(projectId)}/expenses${qs ? `?${qs}` : ''}`,
+    undefined,
+    'Couldn’t load project expenses',
+  )
+}
+
+export function createProjectExpense(
+  projectId: string,
+  input: CreateProjectExpenseInput,
+): Promise<ProjectExpenseView> {
+  return apiFetch<ProjectExpenseView>(
+    `/api/time/projects/${encodeURIComponent(projectId)}/expenses`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+    'Couldn’t add expense',
+  )
+}
+
+export function updateProjectExpense(
+  expenseId: string,
+  patch: UpdateProjectExpensePatch,
+): Promise<ProjectExpenseView> {
+  return apiFetch<ProjectExpenseView>(
+    `/api/time/expenses/${encodeURIComponent(expenseId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Couldn’t update expense',
+  )
+}
+
+export function deleteProjectExpense(
+  expenseId: string,
+): Promise<{ deleted: boolean; id: string }> {
+  return apiFetch<{ deleted: boolean; id: string }>(
+    `/api/time/expenses/${encodeURIComponent(expenseId)}`,
+    { method: 'DELETE' },
+    'Couldn’t delete expense',
+  )
+}
+
 const EMPTY_TODAY: TodayTimeResponse = {
   day_start: 0,
   day_end: 0,
@@ -481,6 +740,9 @@ export async function issueInvoice(
         : undefined,
       entry_ids: Array.isArray(payload.entry_ids)
         ? (payload.entry_ids as string[])
+        : undefined,
+      expense_ids: Array.isArray(payload.expense_ids)
+        ? (payload.expense_ids as string[])
         : undefined,
     }
   }

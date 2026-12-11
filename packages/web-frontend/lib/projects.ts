@@ -83,19 +83,58 @@ export interface RegistryPlace {
   ssh?: string
 }
 
+export type BillingDiscountKind = 'rate_cents' | 'percent' | 'fixed_cents'
+
+export interface BillingDiscount {
+  id: string
+  label: string
+  kind: BillingDiscountKind
+  amount: number
+  active: boolean
+}
+
+export interface RecurringExpenseTemplate {
+  id: string
+  description: string
+  amountCents: number
+  category?: string
+  active: boolean
+}
+
 export interface ProjectBillingConfig {
   enabled: boolean
   client: string | null
+  billingRole?: string | null
   rates: Record<string, number>
+  baseRateCents?: number
+  discounts?: BillingDiscount[]
   roundMin: number
   idleMin: number
+  retainerCents?: number
+  retainerLabel?: string | null
+  retainerIncludesHours?: boolean
+  retainerHours?: number | null
+  retainerRollover?: boolean
+  overageRateCents?: number | null
+  recurringExpenses?: RecurringExpenseTemplate[]
 }
 
 export interface ProjectBillingSummary {
   client: string | null
+  billingRole?: string | null
   roundMin: number
   idleMin: number
   defaultRate: number | null
+  baseRateCents?: number
+  effectiveRateCents?: number
+  retainerCents?: number
+  retainerLabel?: string | null
+  retainerIncludesHours?: boolean
+  retainerHours?: number | null
+  retainerRollover?: boolean
+  overageRateCents?: number | null
+  recurringExpensesCount?: number
+  recurringExpensesCents?: number
 }
 
 export interface ProjectSettingsData {

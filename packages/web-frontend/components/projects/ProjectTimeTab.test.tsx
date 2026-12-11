@@ -11,10 +11,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   InvoicePreviewResult,
   InvoiceSnapshot,
+  ProjectExpenseView,
   ProjectTimeResponse,
   TimeEntryView,
 } from '@/lib/api/time'
 import type { ProjectDetail } from '@/lib/projects'
+import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import { ProjectTimeTab } from './ProjectTimeTab'
 
 vi.mock('next/link', () => ({
@@ -155,15 +157,27 @@ const ISSUED_INVOICE: InvoiceSnapshot = {
 }
 
 let timeState: ProjectTimeResponse
+let expensesState: ProjectExpenseView[]
 let previewResponse: InvoicePreviewResult
+let previewCalls: Record<string, unknown>[]
 let postedEntries: Record<string, unknown>[]
+let postedExpenses: Record<string, unknown>[]
 let patchedEntries: { id: string; body: Record<string, unknown> }[]
+let patchedExpenses: { id: string; body: Record<string, unknown> }[]
+let deletedExpenses: string[]
 let issuedCalls: Record<string, unknown>[]
+let patchedSettings: Record<string, unknown>[]
 
 beforeEach(() => {
+  expensesState = []
+  previewCalls = []
   postedEntries = []
+  postedExpenses = []
   patchedEntries = []
+  patchedExpenses = []
+  deletedExpenses = []
   issuedCalls = []
+  patchedSettings = []
   previewResponse = { ok: true, invoice: ISSUED_INVOICE }
   timeState = {
     project_id: 'seeyousunday',
@@ -261,6 +275,62 @@ beforeEach(() => {
         return Response.json({ ...INITIAL_ENTRIES[0], ...body })
       }
       if (
+        path === '/api/time/projects/seeyousunday/expenses' &&
+        method === 'GET'
+      ) {
+        return Response.json({
+          project_id: 'seeyousunday',
+          recurring_expenses: timeState.billing.recurring_expenses ?? [],
+          expenses: expensesState,
+        })
+      }
+      if (
+        path === '/api/time/projects/seeyousunday/expenses' &&
+        method === 'POST'
+      ) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        postedExpenses.push(body)
+        const created: ProjectExpenseView = {
+          id: `exp-${postedExpenses.length}`,
+          project_id: 'seeyousunday',
+          user_email: 'kasadis@example.com',
+          user_name: 'Kasadis',
+          incurred_on: String(body.incurred_on ?? '2026-12-08'),
+          description: String(body.description ?? ''),
+          category: typeof body.category === 'string' ? body.category : null,
+          amount_cents: Number(body.amount_cents ?? 0),
+          billable: body.billable !== false,
+          status: 'draft',
+          note: String(body.note ?? ''),
+          invoice_id: null,
+          recurring_template_id: null,
+          created_at: '2026-12-08T12:00:00.000Z',
+          updated_at: '2026-12-08T12:00:00.000Z',
+        }
+        expensesState = [...expensesState, created]
+        timeState = { ...timeState, expenses: expensesState }
+        return Response.json(created)
+      }
+      if (path.startsWith('/api/time/expenses/') && method === 'PATCH') {
+        const id = path.slice('/api/time/expenses/'.length)
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        patchedExpenses.push({ id, body })
+        expensesState = expensesState.map((e) =>
+          e.id === id ? ({ ...e, ...body } as ProjectExpenseView) : e,
+        )
+        timeState = { ...timeState, expenses: expensesState }
+        return Response.json(
+          expensesState.find((e) => e.id === id) ?? { id, ...body },
+        )
+      }
+      if (path.startsWith('/api/time/expenses/') && method === 'DELETE') {
+        const id = path.slice('/api/time/expenses/'.length)
+        deletedExpenses.push(id)
+        expensesState = expensesState.filter((e) => e.id !== id)
+        timeState = { ...timeState, expenses: expensesState }
+        return Response.json({ deleted: true, id })
+      }
+      if (
         path === '/api/time/projects/seeyousunday/invoices' &&
         method === 'GET'
       ) {
@@ -270,6 +340,8 @@ beforeEach(() => {
         path === '/api/time/projects/seeyousunday/invoices/preview' &&
         method === 'POST'
       ) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        previewCalls.push(body)
         return Response.json(previewResponse)
       }
       if (
@@ -279,6 +351,11 @@ beforeEach(() => {
         const body = JSON.parse(String(init?.body)) as Record<string, unknown>
         issuedCalls.push(body)
         return Response.json({ invoice: ISSUED_INVOICE })
+      }
+      if (path === '/api/projects/seeyousunday' && method === 'PATCH') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        patchedSettings.push(body)
+        return Response.json(PROJECT)
       }
       return new Response('{}', { status: 404 })
     }),
@@ -454,5 +531,340 @@ describe('ProjectTimeTab', () => {
     expect(screen.queryByRole('button', { name: 'Create invoice' })).toBeNull()
     expect(screen.queryByRole('group', { name: 'Filter by person' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Add time' })).toBeInTheDocument()
+  })
+
+  it('displays retainer burn, role, recurring subscriptions, one-off expense CRUD, and invoice overage waiver flow', async () => {
+    const expOne: ProjectExpenseView = {
+      id: 'exp-domain',
+      project_id: 'seeyousunday',
+      user_email: 'kasadis@example.com',
+      user_name: 'Kasadis',
+      incurred_on: '2026-12-08',
+      description: 'Domain renewal',
+      category: 'Infra',
+      amount_cents: 1_500,
+      billable: true,
+      status: 'draft',
+      note: 'seeyousunday.com',
+      invoice_id: null,
+      recurring_template_id: null,
+      created_at: '2026-12-08T12:00:00.000Z',
+      updated_at: '2026-12-08T12:00:00.000Z',
+    }
+    expensesState = [expOne]
+
+    timeState = {
+      ...timeState,
+      billing: {
+        ...timeState.billing,
+        role: 'Director of Engineering, Security, and Architecture',
+        base_rate_cents: 17_500,
+        effective_rate_cents: 12_500,
+        discounts: [
+          {
+            id: 'np',
+            label: 'Non-profit discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: true,
+          },
+          {
+            id: 'ret',
+            label: 'Retainer discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: true,
+          },
+        ],
+        retainer_cents: 300_000,
+        retainer_label: 'Monthly retainer',
+        retainer_includes_hours: true,
+        retainer_rollover: false,
+        overage_rate_cents: 12_500,
+        recurring_expenses: [
+          {
+            id: 'codex',
+            description: 'Codex Pro subscription',
+            amountCents: 20_000,
+            category: 'AI',
+            active: true,
+          },
+          {
+            id: 'gemini',
+            description: 'Gemini subscription',
+            amountCents: 20_000,
+            category: 'AI',
+            active: true,
+          },
+        ],
+      },
+      expenses: expensesState,
+      retainer_burn: {
+        month: '2026-12',
+        period_start: '2026-12-01',
+        period_end: '2026-12-31',
+        retainer_cents: 300_000,
+        retainer_label: 'Monthly retainer',
+        includes_hours: true,
+        rollover: false,
+        base_rate_cents: 17_500,
+        effective_rate_cents: 12_500,
+        included_minutes: 1440,
+        carryover_minutes: 0,
+        available_minutes: 1440,
+        used_minutes: 1650,
+        remaining_minutes: 0,
+        expired_minutes: 0,
+        overage_minutes: 210,
+        overage_rate_cents: 12_500,
+        overage_cents: 43_750,
+      },
+    }
+
+    const richInvoice: InvoiceSnapshot = {
+      ...ISSUED_INVOICE,
+      role_title: 'Director of Engineering, Security, and Architecture',
+      rate_breakdown: {
+        role_title: 'Director of Engineering, Security, and Architecture',
+        base_rate_cents: 17_500,
+        effective_rate_cents: 12_500,
+        rate_discounts: [
+          { id: 'np', label: 'Non-profit discount', amount_cents: 2_500 },
+          { id: 'ret', label: 'Retainer discount', amount_cents: 2_500 },
+        ],
+      },
+      retainer_line: {
+        label: 'Monthly retainer',
+        amount_cents: 300_000,
+        includes_hours: true,
+        included_minutes: 1440,
+        rollover: false,
+        overage_rate_cents: 12_500,
+      },
+      retainer_summary: {
+        label: 'Monthly retainer',
+        amount_cents: 300_000,
+        includes_hours: true,
+        rollover: false,
+        included_minutes: 1440,
+        carryover_minutes: 0,
+        available_minutes: 1440,
+        used_minutes: 1650,
+        remaining_minutes: 0,
+        expired_minutes: 0,
+        overage_minutes: 210,
+        overage_rate_cents: 12_500,
+        overage_cents: 43_750,
+        overage_waived: false,
+        waived_overage_cents: 0,
+      },
+      expense_lines: [
+        {
+          id: 'recurring:codex',
+          kind: 'recurring',
+          date: null,
+          description: 'Codex Pro subscription',
+          category: 'AI',
+          note: '',
+          amount_cents: 20_000,
+          expense_id: null,
+          recurring_template_id: 'codex',
+          user_email: null,
+          user_name: null,
+        },
+        {
+          id: 'recurring:gemini',
+          kind: 'recurring',
+          date: null,
+          description: 'Gemini subscription',
+          category: 'AI',
+          note: '',
+          amount_cents: 20_000,
+          expense_id: null,
+          recurring_template_id: 'gemini',
+          user_email: null,
+          user_name: null,
+        },
+      ],
+      discount_lines: [],
+      retainer_cents: 300_000,
+      labor_cents: 43_750,
+      expenses_cents: 40_000,
+      subtotal_cents: 383_750,
+      discount_cents: 0,
+      total_cents: 383_750,
+    }
+    previewResponse = { ok: true, invoice: richInvoice }
+
+    renderTab(true)
+
+    // Summary strip, role title, retainer burn card (overage!), and recurring subscriptions render
+    expect(
+      await screen.findByText(
+        /Director of Engineering, Security, and Architecture/,
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByTestId('retainer-summary-strip')).toHaveTextContent(
+      /\$3,000\.00\/mo monthly retainer.*\$400\.00\/mo subscriptions/,
+    )
+    expect(screen.getByTestId('retainer-burn-card')).toHaveTextContent(
+      /27\.5h \/ 24h · 3\.5h overage @ \$125\.00\/h \(\$437\.50\)/,
+    )
+    expect(screen.getByTestId('recurring-expenses-list')).toHaveTextContent(
+      /Codex Pro subscription.*Gemini subscription/,
+    )
+
+    // Add a new one-off expense & approve existing one-off expense
+    const expRow = screen.getByTestId('project-expense-exp-domain')
+    fireEvent.click(within(expRow).getByRole('button', { name: 'Approve' }))
+    await waitFor(() => {
+      expect(patchedExpenses).toContainEqual({
+        id: 'exp-domain',
+        body: { status: 'approved' },
+      })
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add expense' }))
+    const expForm = screen.getByRole('form', { name: 'Add project expense' })
+    fireEvent.change(within(expForm).getByLabelText('Description'), {
+      target: { value: 'Cloudflare Pro' },
+    })
+    fireEvent.change(within(expForm).getByLabelText('Amount ($)'), {
+      target: { value: '20' },
+    })
+    fireEvent.submit(expForm)
+    await waitFor(() => {
+      expect(postedExpenses).toContainEqual(
+        expect.objectContaining({
+          description: 'Cloudflare Pro',
+          amount_cents: 2_000,
+        }),
+      )
+    })
+
+    // Open Create invoice sheet -> verify Rate Breakdown, Retainer, Subscriptions, and Overage waiver checkbox
+    fireEvent.click(screen.getByRole('button', { name: 'Create invoice' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Create invoice' })
+    expect(
+      await within(dialog).findByText(
+        /Role: Director of Engineering, Security, and Architecture/,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(dialog).getByText(/Effective hourly rate/),
+    ).toBeInTheDocument()
+
+    // Unchecking "Bill overage" displays complimentary notice and requests billOverage: false
+    const overageCheckbox = within(dialog).getByLabelText(/Bill overage/)
+    expect(overageCheckbox).toBeChecked()
+    fireEvent.click(overageCheckbox)
+    expect(
+      within(dialog).getByText(/Overage waived — complimentary \(\$0\.00\)/),
+    ).toBeInTheDocument()
+    await waitFor(() => {
+      expect(previewCalls.at(-1)).toMatchObject({
+        includeRetainer: true,
+        billOverage: false,
+        recurringExpenseIds: ['codex', 'gemini'],
+      })
+    })
+  })
+
+  it('ProjectSettingsSheet edits role, standard rate, discounts with live effective rate, retainer, and recurring subscriptions', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryDelay: 0 } },
+    })
+    const onClose = vi.fn()
+    render(
+      <QueryClientProvider client={client}>
+        <ProjectSettingsSheet project={PROJECT} onClose={onClose} />
+      </QueryClientProvider>,
+    )
+
+    const dialog = screen.getByRole('dialog', { name: 'Project settings' })
+    fireEvent.change(within(dialog).getByLabelText('Role / title on project'), {
+      target: {
+        value: 'Director of Engineering, Security, and Architecture',
+      },
+    })
+    fireEvent.change(within(dialog).getByLabelText('Standard hourly rate'), {
+      target: { value: '175' },
+    })
+
+    // Add two $25/hr rate discounts -> live effective rate reads $125.00/h
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Add discount' }),
+    )
+    fireEvent.change(within(dialog).getByLabelText('New discount label'), {
+      target: { value: 'Non-profit discount' },
+    })
+    fireEvent.change(within(dialog).getByLabelText('New discount amount'), {
+      target: { value: '25' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }))
+
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Add discount' }),
+    )
+    fireEvent.change(within(dialog).getByLabelText('New discount label'), {
+      target: { value: 'Retainer discount' },
+    })
+    fireEvent.change(within(dialog).getByLabelText('New discount amount'), {
+      target: { value: '25' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }))
+
+    expect(
+      within(dialog).getByTestId('effective-rate-readout'),
+    ).toHaveTextContent('$125.00/h')
+
+    // Set $3,000 monthly retainer + add $200 Codex Pro subscription
+    fireEvent.change(within(dialog).getByLabelText('Monthly retainer'), {
+      target: { value: '3000' },
+    })
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Add subscription' }),
+    )
+    fireEvent.change(
+      within(dialog).getByLabelText('New subscription description'),
+      { target: { value: 'Codex Pro subscription' } },
+    )
+    fireEvent.change(within(dialog).getByLabelText('New subscription amount'), {
+      target: { value: '200' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }))
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => {
+      expect(patchedSettings).toHaveLength(1)
+    })
+    expect(patchedSettings[0]).toMatchObject({
+      billing: {
+        billingRole: 'Director of Engineering, Security, and Architecture',
+        baseRateCents: 17_500,
+        retainerCents: 300_000,
+        discounts: [
+          expect.objectContaining({
+            label: 'Non-profit discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: true,
+          }),
+          expect.objectContaining({
+            label: 'Retainer discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: true,
+          }),
+        ],
+        recurringExpenses: [
+          expect.objectContaining({
+            description: 'Codex Pro subscription',
+            amountCents: 20_000,
+            active: true,
+          }),
+        ],
+      },
+    })
   })
 })

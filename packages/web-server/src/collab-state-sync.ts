@@ -8,6 +8,7 @@
 // Layout inside the state repository:
 //   reviews/<project>/<sha>/<person>.json   review markers & notes (out of client repos)
 //   people/<person>/time/YYYY-MM.jsonl      append-only per-person time entries
+//   people/<person>/expenses/YYYY-MM.jsonl  append-only per-person project expenses
 //   watermarks/<person>.json                per-person sync timestamp (for billing period close)
 //   invoices/<project>/<id>.json            frozen snapshot invoices (immutable once written)
 //   mockups/<project>/<name>.{html,svg,png} shared mockups (PNGs size-capped, latest-only)
@@ -123,6 +124,27 @@ export interface SyncedTimeEntry {
   source?: string
   unattended_agent_minutes?: number
   included_agent_minutes?: number
+  [key: string]: unknown
+}
+
+export interface SyncedProjectExpense {
+  id: string
+  project_id: string
+  person_id?: string
+  user_email?: string
+  user_name?: string
+  /** YYYY-MM-DD calendar date (used to bucket into YYYY-MM.jsonl). */
+  incurred_on: string
+  description: string
+  category?: string | null
+  amount_cents: number
+  billable?: boolean
+  status?: string
+  note?: string
+  invoice_id?: string | null
+  recurring_template_id?: string | null
+  updated_at?: string
+  deleted?: boolean | number
   [key: string]: unknown
 }
 
@@ -1022,6 +1044,95 @@ export class CollabStateSync {
       }
     }
     return entries.sort((a, b) => a.started_at.localeCompare(b.started_at))
+  }
+
+  async appendExpense(
+    expense: SyncedProjectExpense,
+    options: { personId?: string; push?: boolean } = {},
+  ): Promise<{ month: string; path: string; expense: SyncedProjectExpense }> {
+    const personId = options.personId
+      ? normalizePersonId(options.personId)
+      : expense.person_id
+        ? normalizePersonId(expense.person_id)
+        : this.config.personId
+    const projectId = expense.project_id.trim().toLowerCase()
+    if (!PROJECT_ID_RE.test(projectId)) throw new Error(`Invalid project id "${projectId}"`)
+    const month = expense.incurred_on.slice(0, 7)
+    if (!MONTH_RE.test(month)) {
+      throw new Error(`Invalid incurred_on "${expense.incurred_on}" (expected YYYY-MM-DD date)`)
+    }
+    if (!Number.isFinite(expense.amount_cents) || expense.amount_cents < 0) {
+      throw new Error('Expense amount_cents must be a non-negative number')
+    }
+
+    const normalized: SyncedProjectExpense = {
+      ...expense,
+      project_id: projectId,
+      person_id: personId,
+    }
+    await this.ensureLocalRepo()
+    const relExpenses = join('people', personId, 'expenses', `${month}.jsonl`)
+    const fullPath = join(this.repoDir, relExpenses)
+    mkdirSync(dirname(fullPath), { recursive: true })
+    const existing = existsSync(fullPath) ? readFileSync(fullPath, 'utf8') : ''
+    const prefix = existing && !existing.endsWith('\n') ? `${existing}\n` : existing
+    writeBufferAtomic(fullPath, `${prefix}${JSON.stringify(normalized)}\n`, 0o644)
+
+    const nowIso = new Date(this.now()).toISOString()
+    const relWatermark = this.writeWatermarkFile(personId, nowIso)
+    await this.stageAndCommit(
+      [relExpenses, relWatermark],
+      `expense(${personId}): append ${projectId} ${month}`,
+    )
+    if (options.push !== false && this.config.repoUrl) {
+      await this.syncNow()
+    }
+    return { month, path: relExpenses, expense: normalized }
+  }
+
+  readExpenses(
+    filter: { personId?: string; projectId?: string; month?: string } = {},
+  ): SyncedProjectExpense[] {
+    const peopleDir = join(this.repoDir, 'people')
+    if (!existsSync(peopleDir)) return []
+    const wantPerson = filter.personId ? normalizePersonId(filter.personId) : null
+    const wantProject = filter.projectId ? filter.projectId.trim().toLowerCase() : null
+    const wantMonth = filter.month?.trim() || null
+    const expenses: SyncedProjectExpense[] = []
+
+    for (const personEntry of readdirSync(peopleDir, { withFileTypes: true })) {
+      if (!personEntry.isDirectory() || !PERSON_ID_RE.test(personEntry.name)) continue
+      if (wantPerson && personEntry.name !== wantPerson) continue
+      const expDir = join(peopleDir, personEntry.name, 'expenses')
+      if (!existsSync(expDir)) continue
+      for (const fileEntry of readdirSync(expDir, { withFileTypes: true })) {
+        if (!fileEntry.isFile() || !fileEntry.name.endsWith('.jsonl')) continue
+        const month = fileEntry.name.slice(0, -'.jsonl'.length)
+        if (!MONTH_RE.test(month)) continue
+        if (wantMonth && month !== wantMonth) continue
+        const raw = readFileSync(join(expDir, fileEntry.name), 'utf8')
+        for (const line of raw.split('\n')) {
+          const trimmed = line.trim()
+          if (!trimmed) continue
+          try {
+            const parsed = JSON.parse(trimmed) as SyncedProjectExpense
+            if (
+              !parsed ||
+              typeof parsed !== 'object' ||
+              typeof parsed.project_id !== 'string' ||
+              typeof parsed.incurred_on !== 'string'
+            ) {
+              continue
+            }
+            if (wantProject && parsed.project_id.toLowerCase() !== wantProject) continue
+            expenses.push({ ...parsed, person_id: parsed.person_id ?? personEntry.name })
+          } catch {
+            // Skip malformed JSONL line.
+          }
+        }
+      }
+    }
+    return expenses.sort((a, b) => a.incurred_on.localeCompare(b.incurred_on))
   }
 
   // -- 3. Frozen snapshot invoices: invoices/<project>/<id>.json --------------

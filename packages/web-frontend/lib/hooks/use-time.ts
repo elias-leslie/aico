@@ -2,17 +2,24 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  type CreateProjectExpenseInput,
   type CreateTimeEntryInput,
+  createProjectExpense,
   createTimeEntry,
+  deleteProjectExpense,
   deleteTimeEntry,
+  type ExpenseStatus,
   fetchInvoice,
+  fetchProjectExpenses,
   fetchProjectInvoices,
   fetchProjectTime,
   fetchTodayTime,
   type InvoiceRequestInput,
   issueInvoice,
   previewInvoice,
+  type UpdateProjectExpensePatch,
   type UpdateTimeEntryPatch,
+  updateProjectExpense,
   updateTimeEntry,
 } from '@/lib/api/time'
 
@@ -86,6 +93,90 @@ export function useDeleteTimeEntry(projectId: string) {
   })
 }
 
+export function useProjectExpenses(
+  projectId: string,
+  options: {
+    from?: string
+    to?: string
+    person?: string
+    status?: ExpenseStatus
+    enabled?: boolean
+  } = {},
+) {
+  return useQuery({
+    queryKey: [
+      'time',
+      'expenses',
+      projectId,
+      options.from ?? '',
+      options.to ?? '',
+      options.person ?? '',
+      options.status ?? '',
+    ],
+    queryFn: () =>
+      fetchProjectExpenses(projectId, {
+        from: options.from,
+        to: options.to,
+        person: options.person,
+        status: options.status,
+      }),
+    enabled: options.enabled !== false && Boolean(projectId),
+    retry: 1,
+  })
+}
+
+export function useCreateProjectExpense(projectId: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (input: CreateProjectExpenseInput) =>
+      createProjectExpense(projectId, input),
+    onSuccess: () => {
+      void client.invalidateQueries({
+        queryKey: ['time', 'project', projectId],
+      })
+      void client.invalidateQueries({
+        queryKey: ['time', 'expenses', projectId],
+      })
+    },
+  })
+}
+
+export function useUpdateProjectExpense(projectId: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      expenseId,
+      patch,
+    }: {
+      expenseId: string
+      patch: UpdateProjectExpensePatch
+    }) => updateProjectExpense(expenseId, patch),
+    onSuccess: () => {
+      void client.invalidateQueries({
+        queryKey: ['time', 'project', projectId],
+      })
+      void client.invalidateQueries({
+        queryKey: ['time', 'expenses', projectId],
+      })
+    },
+  })
+}
+
+export function useDeleteProjectExpense(projectId: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (expenseId: string) => deleteProjectExpense(expenseId),
+    onSuccess: () => {
+      void client.invalidateQueries({
+        queryKey: ['time', 'project', projectId],
+      })
+      void client.invalidateQueries({
+        queryKey: ['time', 'expenses', projectId],
+      })
+    },
+  })
+}
+
 export function useProjectInvoices(projectId: string, enabled = true) {
   return useQuery({
     queryKey: ['time', 'invoices', projectId],
@@ -119,6 +210,9 @@ export function useIssueInvoice(projectId: string) {
       if (res.ok) {
         void client.invalidateQueries({
           queryKey: ['time', 'project', projectId],
+        })
+        void client.invalidateQueries({
+          queryKey: ['time', 'expenses', projectId],
         })
         void client.invalidateQueries({
           queryKey: ['time', 'invoices', projectId],

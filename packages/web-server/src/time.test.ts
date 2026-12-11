@@ -696,4 +696,341 @@ describe('TimeActivityRecorder & time routes', () => {
       store.close()
     }
   })
+
+  it('tracks expenses with collaborator isolation, mirrors tombstones, computes monthly retainer burn, and invoices retainer + overage/waiver + subscriptions + one-off expenses', async () => {
+    const dir = makeTempDir('aico-retainer-expenses-')
+    const bareRemote = join(dir, 'collab-state.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote])
+
+    let wall = Date.parse('2026-12-15T12:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => wall })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'See You Sunday',
+        billingRole: 'Director of Engineering, Security, and Architecture',
+        billingBaseRateCents: 17_500,
+        billingDiscounts: [
+          {
+            id: 'np',
+            label: 'Non-profit discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: true,
+          },
+          {
+            id: 'ret',
+            label: 'Retainer discount',
+            kind: 'rate_cents',
+            amount: 2_500,
+            active: true,
+          },
+        ],
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+        billingRetainerCents: 300_000,
+        billingRetainerLabel: 'Monthly retainer',
+        billingRetainerIncludesHours: true,
+        billingRetainerRollover: false,
+        billingOverageRateCents: 12_500,
+        billingRecurringExpenses: [
+          {
+            id: 'codex',
+            description: 'Codex Pro subscription',
+            amountCents: 20_000,
+            category: 'AI',
+            active: true,
+          },
+          {
+            id: 'gemini',
+            description: 'Gemini subscription',
+            amountCents: 20_000,
+            category: 'AI',
+            active: true,
+          },
+        ],
+      })
+
+      const stateSync = new CollabStateSync({
+        dataDir: join(dir, 'hub-a'),
+        configPath: join(dir, 'hub-a-config.json'),
+        hostName: 'kasadis-gem',
+        store,
+        allowLocalRepo: true,
+        now: () => wall,
+      })
+      stateSync.updateConfig({ repoUrl: bareRemote, personId: 'kasadis' })
+
+      const router = new Router()
+      const users = makeUsers()
+      registerTimeRoutes(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'kasadis-gem',
+        users: () => users,
+        collabStateSync: stateSync,
+        now: () => wall,
+      })
+
+      // Owner logs 27.5h of approved work in Dec 2026 (24h covered by retainer + 3.5h overage)
+      store.createTimeEntry({
+        projectId: 'seeyousunday',
+        userEmail: OWNER.email as string,
+        userName: OWNER.name,
+        startedAt: '2026-12-05T10:00:00.000Z',
+        endedAt: '2026-12-05T18:00:00.000Z',
+        rawMinutes: 1650,
+        billableMinutes: 1650,
+        status: 'approved',
+        source: 'manual',
+        note: 'Core architecture & security',
+      })
+
+      // Owner creates an expense; Collaborator creates their own expense
+      const ownerExp = await invoke(router, 'POST', '/api/time/projects/seeyousunday/expenses', {
+        user: OWNER,
+        body: {
+          incurred_on: '2026-12-10',
+          description: 'Domain renewal',
+          category: 'Infra',
+          amount_cents: 1_500,
+          status: 'approved',
+          note: 'Annual renewal',
+        },
+      })
+      expect(ownerExp.status).toBe(200)
+      const ownerExpId = String(ownerExp.body.id)
+
+      const nateExp = await invoke(router, 'POST', '/api/time/projects/seeyousunday/expenses', {
+        user: NATE,
+        body: {
+          incurred_on: '2026-12-11',
+          description: 'Stock photography',
+          amount_cents: 4_500,
+        },
+      })
+      expect(nateExp.status).toBe(200)
+      const nateExpId = String(nateExp.body.id)
+
+      // Collaborator isolation: Nate sees ONLY his own expense, cannot edit/delete owner's or spoof user_email
+      const nateList = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday/expenses?person=kasadis@example.com',
+        { user: NATE },
+      )
+      expect(nateList.status).toBe(200)
+      expect((nateList.body.expenses as Array<Record<string, unknown>>).map((e) => e.id)).toEqual([
+        nateExpId,
+      ])
+      expect(nateList.body.recurring_expenses).toEqual([])
+
+      expect(
+        (
+          await invoke(router, 'POST', '/api/time/projects/seeyousunday/expenses', {
+            user: NATE,
+            body: {
+              incurred_on: '2026-12-11',
+              description: 'Spoofed',
+              amount_cents: 1_000,
+              user_email: OWNER.email,
+            },
+          })
+        ).status,
+      ).toBe(403)
+      expect(
+        (
+          await invoke(router, 'PATCH', `/api/time/expenses/${ownerExpId}`, {
+            user: NATE,
+            body: { description: 'Hijack' },
+          })
+        ).status,
+      ).toBe(403)
+      expect(
+        (await invoke(router, 'DELETE', `/api/time/expenses/${ownerExpId}`, { user: NATE })).status,
+      ).toBe(403)
+
+      // Collaborator CAN edit and delete their own non-invoiced expense (tombstone mirrored safely!)
+      wall += 5_000
+      const nateEdit = await invoke(router, 'PATCH', `/api/time/expenses/${nateExpId}`, {
+        user: NATE,
+        body: { amount_cents: 5_000, status: 'approved' },
+      })
+      expect(nateEdit.status).toBe(200)
+      expect(nateEdit.body.amount_cents).toBe(5_000)
+
+      wall += 5_000
+      const nateDel = await invoke(router, 'DELETE', `/api/time/expenses/${nateExpId}`, {
+        user: NATE,
+      })
+      expect(nateDel.status).toBe(200)
+
+      // After refresh/re-ingest, deleted expense stays deleted (tombstone-safe)
+      const afterDel = await invoke(router, 'GET', '/api/time/projects/seeyousunday/expenses', {
+        user: OWNER,
+      })
+      expect((afterDel.body.expenses as Array<Record<string, unknown>>).map((e) => e.id)).toEqual([
+        ownerExpId,
+      ])
+
+      // Verify expense mirroring & peer ingestion via aico-collab-state (people/<id>/expenses/YYYY-MM.jsonl)
+      expect(
+        stateSync.readExpenses({ projectId: 'seeyousunday', personId: 'kasadis' }),
+      ).toHaveLength(1)
+      await stateSync.appendExpense(
+        {
+          id: 'peer-exp-1',
+          project_id: 'seeyousunday',
+          person_id: 'nate',
+          user_email: 'nate@example.com',
+          user_name: 'Nate Freeman',
+          incurred_on: '2026-12-12',
+          description: 'Test device cable',
+          amount_cents: 1_900,
+          billable: true,
+          status: 'approved',
+          updated_at: new Date(wall).toISOString(),
+        },
+        { personId: 'nate' },
+      )
+      const withPeerExp = await invoke(router, 'GET', '/api/time/projects/seeyousunday/expenses', {
+        user: OWNER,
+      })
+      expect(
+        (withPeerExp.body.expenses as Array<Record<string, unknown>>).map((e) => e.id),
+      ).toContain('peer-exp-1')
+
+      // GET /api/time/projects/:projectId/summary reports exact monthly retainer burn & overage!
+      const summaryRes = await invoke(
+        router,
+        'GET',
+        '/api/time/projects/seeyousunday/summary?month=2026-12',
+        { user: OWNER },
+      )
+      expect(summaryRes.status).toBe(200)
+      expect(summaryRes.body.role_title).toBe('Director of Engineering, Security, and Architecture')
+      expect(summaryRes.body.rate_breakdown).toMatchObject({
+        base_rate_cents: 17_500,
+        effective_rate_cents: 12_500,
+      })
+      expect(summaryRes.body.retainer_burn).toMatchObject({
+        month: '2026-12',
+        included_minutes: 1440,
+        used_minutes: 1650,
+        overage_minutes: 210,
+        overage_rate_cents: 12_500,
+        overage_cents: 43_750,
+      })
+
+      // Preview with waived overage (billOverage: false) -> $3,000 retainer + $400 subs + $15 domain = $3,415.00
+      const waivedPreview = await invoke(
+        router,
+        'POST',
+        '/api/time/projects/seeyousunday/invoices/preview',
+        {
+          user: OWNER,
+          body: {
+            range_start: '2026-12-01',
+            range_end: '2026-12-31',
+            people: [OWNER.email],
+            includeRetainer: true,
+            retainerIncludesHours: true,
+            billOverage: false,
+            recurringExpenseIds: ['codex', 'gemini'],
+            expenseIds: [ownerExpId],
+          },
+        },
+      )
+      expect(waivedPreview.status).toBe(200)
+      expect(waivedPreview.body.ok).toBe(true)
+      const waivedInv = waivedPreview.body.invoice as Record<string, unknown>
+      expect(waivedInv).toMatchObject({
+        role_title: 'Director of Engineering, Security, and Architecture',
+        retainer_cents: 300_000,
+        labor_cents: 0,
+        expenses_cents: 41_500,
+        subtotal_cents: 341_500,
+        total_cents: 341_500,
+      })
+      expect(waivedInv.retainer_summary).toMatchObject({
+        overage_minutes: 210,
+        overage_waived: true,
+        waived_overage_cents: 43_750,
+        overage_cents: 0,
+      })
+
+      // Issue with billed overage (billOverage: true) -> $3,000 + $437.50 + $415 = $3,852.50, locks expense!
+      const issuedRes = await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2026-12-01',
+          range_end: '2026-12-31',
+          people: [OWNER.email],
+          includeRetainer: true,
+          retainerIncludesHours: true,
+          billOverage: true,
+          recurringExpenseIds: ['codex', 'gemini'],
+          expenseIds: [ownerExpId],
+        },
+      })
+      expect(issuedRes.status).toBe(200)
+      const issuedInv = issuedRes.body.invoice as Record<string, unknown>
+      expect(issuedInv).toMatchObject({
+        retainer_cents: 300_000,
+        labor_cents: 43_750,
+        expenses_cents: 41_500,
+        subtotal_cents: 385_250,
+        total_cents: 385_250,
+      })
+
+      // Included one-off expense is now locked as invoiced -> PATCH & DELETE return 409!
+      expect(
+        (
+          await invoke(router, 'PATCH', `/api/time/expenses/${ownerExpId}`, {
+            user: OWNER,
+            body: { description: 'Tamper' },
+          })
+        ).status,
+      ).toBe(409)
+      expect(
+        (await invoke(router, 'DELETE', `/api/time/expenses/${ownerExpId}`, { user: OWNER }))
+          .status,
+      ).toBe(409)
+
+      // Reloading invoice from DB preserves role_title, rate_breakdown, retainer_summary, and expense_lines!
+      const reloaded = await invoke(router, 'GET', `/api/time/invoices/${String(issuedInv.id)}`, {
+        user: OWNER,
+      })
+      expect(reloaded.status).toBe(200)
+      expect(reloaded.body.invoice).toMatchObject({
+        role_title: 'Director of Engineering, Security, and Architecture',
+        retainer_cents: 300_000,
+        labor_cents: 43_750,
+        expenses_cents: 41_500,
+        total_cents: 385_250,
+      })
+
+      // Retainer + subscriptions invoice with ZERO time entries (includeTimeEntries: false) succeeds cleanly!
+      const nextMonth = await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
+        user: OWNER,
+        body: {
+          range_start: '2027-01-01',
+          range_end: '2027-01-31',
+          includeTimeEntries: false,
+          includeRetainer: true,
+          recurringExpenseIds: ['codex', 'gemini'],
+        },
+      })
+      expect(nextMonth.status).toBe(200)
+      expect(nextMonth.body.invoice).toMatchObject({
+        total_minutes: 0,
+        retainer_cents: 300_000,
+        labor_cents: 0,
+        expenses_cents: 40_000,
+        total_cents: 340_000,
+      })
+    } finally {
+      store.close()
+    }
+  })
 })

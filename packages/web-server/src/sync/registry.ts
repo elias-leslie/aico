@@ -18,6 +18,7 @@ export const WEB_SYNC_TABLES: readonly SyncTable[] = [
   { name: 'previews', keys: ['id'], clock: 'sync_at' },
   { name: 'change_reviews', keys: ['change_key'], clock: 'sync_at' },
   { name: 'time_entries', keys: ['id'], clock: 'sync_at' },
+  { name: 'project_expenses', keys: ['id'], clock: 'sync_at' },
   { name: 'invoices', keys: ['id'], clock: 'sync_at' },
 ]
 

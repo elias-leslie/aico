@@ -858,6 +858,102 @@ describe('PATCH /api/projects/:id (Project Settings)', () => {
       expect(badRes.status).toBe(422)
       expect(store.getProjectSettings('one')?.billing_round_min).toBe(15)
 
+      // Saves retainer, role, base rate, discounts, rollover, overage rate, and recurring subscriptions cleanly.
+      const retainerRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          billing: {
+            billingRole: 'Director of Engineering, Security, and Architecture',
+            baseRateCents: 17_500,
+            discounts: [
+              {
+                id: 'np',
+                label: 'Non-profit discount',
+                kind: 'rate_cents',
+                amount: 2_500,
+                active: true,
+              },
+              {
+                id: 'ret',
+                label: 'Retainer discount',
+                kind: 'rate_cents',
+                amount: 2_500,
+                active: true,
+              },
+            ],
+            retainerCents: 300_000,
+            retainerLabel: 'Monthly retainer',
+            retainerIncludesHours: true,
+            retainerHours: 24,
+            retainerRollover: false,
+            overageRateCents: 12_500,
+            recurringExpenses: [
+              {
+                id: 'codex',
+                description: 'Codex Pro subscription',
+                amountCents: 20_000,
+                category: 'AI',
+                active: true,
+              },
+              {
+                id: 'gemini',
+                description: 'Gemini subscription',
+                amountCents: 20_000,
+                category: 'AI',
+                active: true,
+              },
+            ],
+          },
+        }),
+      })
+      expect(retainerRes.status).toBe(200)
+      const retainerUpdated = await readJson<DetailPayload>(retainerRes)
+      expect(retainerUpdated.settings?.billing).toMatchObject({
+        billingRole: 'Director of Engineering, Security, and Architecture',
+        baseRateCents: 17_500,
+        retainerCents: 300_000,
+        retainerLabel: 'Monthly retainer',
+        retainerIncludesHours: true,
+        retainerHours: 24,
+        retainerRollover: false,
+        overageRateCents: 12_500,
+      })
+      expect(store.getProjectSettings('one')).toMatchObject({
+        billing_role: 'Director of Engineering, Security, and Architecture',
+        billing_base_rate_cents: 17_500,
+        billing_retainer_cents: 300_000,
+        billing_retainer_hours: 24,
+        billing_retainer_rollover: false,
+        billing_overage_rate_cents: 12_500,
+      })
+
+      // Rejects malformed recurring expenses / discounts without mutating stored config.
+      const badExpRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          billing: {
+            recurringExpenses: [
+              { id: 'bad', description: 'Zero cost', amountCents: 0, active: true },
+            ],
+          },
+        }),
+      })
+      expect(badExpRes.status).toBe(422)
+      const badDiscRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          billing: {
+            discounts: [
+              { id: 'over', label: 'Too big', kind: 'percent', amount: 150, active: true },
+            ],
+          },
+        }),
+      })
+      expect(badDiscRes.status).toBe(422)
+
       // Collaborator GET sees billingEnabled (for Time tab) but never owner settings/collaborators,
       // and collaborator PATCH is refused with 403 owner_required.
       currentUser = COLLAB_USER

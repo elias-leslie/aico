@@ -1,27 +1,46 @@
 'use client'
 
 import { AlertTriangle, FileText, RefreshCw, X } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   type BehindPeer,
+  type BillingDiscount,
   formatDateLong,
+  formatHoursDecimal,
+  formatMoney,
   formatSyncTimestamp,
   type InvoicePreviewResult,
+  type InvoiceRequestInput,
   type InvoiceSnapshot,
+  type RecurringExpenseTemplate,
   type TimePerson,
 } from '@/lib/api/time'
-import { useIssueInvoice, usePreviewInvoice } from '@/lib/hooks/use-time'
+import {
+  useIssueInvoice,
+  usePreviewInvoice,
+  useProjectExpenses,
+} from '@/lib/hooks/use-time'
 import { InvoiceView } from './InvoiceView'
 import styles from './ProjectTimeTab.module.css'
 
 /**
  * Slide-over sheet for creating & previewing a new frozen-snapshot invoice
- * (with peer watermark validation) or viewing/printing an already-issued invoice.
+ * (retainer, overage/waiver, discounts, recurring subscriptions, one-off expenses,
+ * and time entries with peer watermark validation) or viewing/printing an issued invoice.
  */
 export function InvoiceSheet({
   projectId,
   projectName,
   defaultClient,
+  defaultRoleTitle = null,
+  effectiveRateCents = 0,
+  discounts = [],
+  retainerCents = 0,
+  retainerLabel = null,
+  defaultRetainerIncludesHours = true,
+  defaultRetainerRollover = false,
+  defaultOverageRateCents = null,
+  recurringExpenses = [],
   initialStart,
   initialEnd,
   people,
@@ -31,6 +50,15 @@ export function InvoiceSheet({
   projectId: string
   projectName: string
   defaultClient: string | null
+  defaultRoleTitle?: string | null
+  effectiveRateCents?: number
+  discounts?: readonly BillingDiscount[]
+  retainerCents?: number
+  retainerLabel?: string | null
+  defaultRetainerIncludesHours?: boolean
+  defaultRetainerRollover?: boolean
+  defaultOverageRateCents?: number | null
+  recurringExpenses?: readonly RecurringExpenseTemplate[]
   initialStart: string
   initialEnd: string
   people: readonly TimePerson[]
@@ -42,8 +70,37 @@ export function InvoiceSheet({
   const [selectedPeople, setSelectedPeople] = useState<string[]>(() =>
     people.map((p) => p.email),
   )
+  const [includeTimeEntries, setIncludeTimeEntries] = useState(true)
   const [includeDrafts, setIncludeDrafts] = useState(true)
   const [clientName, setClientName] = useState(defaultClient ?? projectName)
+  const [roleTitle, setRoleTitle] = useState(defaultRoleTitle ?? '')
+
+  const hasRetainer = retainerCents > 0
+  const [includeRetainer, setIncludeRetainer] = useState(hasRetainer)
+  const [retainerIncludesHours, setRetainerIncludesHours] = useState(
+    defaultRetainerIncludesHours,
+  )
+  const [billOverage, setBillOverage] = useState(true)
+  const [overageRateDollars, setOverageRateDollars] = useState(() => {
+    const cents =
+      defaultOverageRateCents !== null && defaultOverageRateCents !== undefined
+        ? defaultOverageRateCents
+        : effectiveRateCents
+    if (cents <= 0) return ''
+    const d = cents / 100
+    return Number.isInteger(d) ? String(d) : d.toFixed(2)
+  })
+
+  const [selectedDiscountIds, setSelectedDiscountIds] = useState<string[]>(() =>
+    discounts.filter((d) => d.active).map((d) => d.id),
+  )
+  const [selectedRecurringIds, setSelectedRecurringIds] = useState<string[]>(
+    () => recurringExpenses.filter((r) => r.active).map((r) => r.id),
+  )
+  const [deselectedExpenseIds, setDeselectedExpenseIds] = useState<Set<string>>(
+    () => new Set(),
+  )
+
   const [preview, setPreview] = useState<InvoicePreviewResult | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [issued, setIssued] = useState<InvoiceSnapshot | null>(existingInvoice)
@@ -52,45 +109,123 @@ export function InvoiceSheet({
     null,
   )
 
+  const expensesQuery = useProjectExpenses(projectId, {
+    from: rangeStart,
+    to: rangeEnd,
+    enabled: !issued,
+  })
+  const eligibleOneOffExpenses = useMemo(
+    () =>
+      (expensesQuery.data?.expenses ?? []).filter(
+        (exp) =>
+          exp.billable && exp.status !== 'invoiced' && exp.invoice_id === null,
+      ),
+    [expensesQuery.data?.expenses],
+  )
+  const selectedExpenseIds = useMemo(
+    () =>
+      eligibleOneOffExpenses
+        .filter((exp) => !deselectedExpenseIds.has(exp.id))
+        .map((exp) => exp.id),
+    [eligibleOneOffExpenses, deselectedExpenseIds],
+  )
+
   const previewMut = usePreviewInvoice(projectId)
   const issueMut = useIssueInvoice(projectId)
   const panelRef = useRef<HTMLDivElement>(null)
 
-  const runPreview = useCallback(
-    async (opts: {
-      start: string
-      end: string
-      emails: string[]
-      drafts: boolean
-      client: string
-    }) => {
-      setPreviewError(null)
-      setIssueError(null)
-      setIssueBehindPeers(null)
-      if (people.length > 1 && opts.emails.length === 0) {
-        setPreview({ ok: false, error: 'no_billable_entries' })
-        return
-      }
-      try {
-        const res = await previewMut.mutateAsync({
-          range_start: opts.start,
-          range_end: opts.end,
-          ...(people.length > 1 && opts.emails.length < people.length
-            ? { people: opts.emails }
-            : {}),
-          include_drafts: opts.drafts,
-          client: { name: opts.client.trim() || projectName },
-        })
-        setPreview(res)
-      } catch (err) {
-        setPreview(null)
-        setPreviewError(
-          err instanceof Error ? err.message : 'Couldn’t preview invoice',
-        )
-      }
-    },
-    [people.length, previewMut.mutateAsync, projectName],
-  )
+  const hasNonTimeItems =
+    (hasRetainer && includeRetainer) ||
+    selectedRecurringIds.length > 0 ||
+    selectedExpenseIds.length > 0
+
+  const noPeopleSelected =
+    includeTimeEntries &&
+    people.length > 1 &&
+    selectedPeople.length === 0 &&
+    !hasNonTimeItems
+
+  const buildPayload = useCallback((): InvoiceRequestInput => {
+    const parsedOverage = overageRateDollars.trim()
+      ? Number(overageRateDollars.trim())
+      : Number.NaN
+    const overageCents =
+      Number.isFinite(parsedOverage) && parsedOverage >= 0
+        ? Math.round(parsedOverage * 100)
+        : undefined
+    const effectiveIncludeTime =
+      includeTimeEntries && !(people.length > 1 && selectedPeople.length === 0)
+
+    return {
+      range_start: rangeStart,
+      range_end: rangeEnd,
+      ...(effectiveIncludeTime
+        ? people.length > 1 && selectedPeople.length < people.length
+          ? { people: selectedPeople }
+          : {}
+        : { includeTimeEntries: false, people: [] }),
+      include_drafts: includeDrafts,
+      ...(hasRetainer && includeRetainer
+        ? {
+            includeRetainer: true,
+            retainerIncludesHours,
+            retainerRollover: defaultRetainerRollover,
+            billOverage,
+            ...(overageCents !== undefined
+              ? { overageRateCents: overageCents }
+              : {}),
+          }
+        : {}),
+      ...(discounts.length > 0 ? { discountIds: selectedDiscountIds } : {}),
+      ...(selectedRecurringIds.length > 0
+        ? { recurringExpenseIds: selectedRecurringIds }
+        : {}),
+      ...(selectedExpenseIds.length > 0
+        ? { expenseIds: selectedExpenseIds }
+        : {}),
+      ...(roleTitle.trim() ? { roleTitle: roleTitle.trim() } : {}),
+      client: { name: clientName.trim() || projectName },
+    }
+  }, [
+    billOverage,
+    clientName,
+    defaultRetainerRollover,
+    discounts.length,
+    hasRetainer,
+    includeDrafts,
+    includeRetainer,
+    includeTimeEntries,
+    overageRateDollars,
+    people.length,
+    projectName,
+    rangeEnd,
+    rangeStart,
+    retainerIncludesHours,
+    roleTitle,
+    selectedDiscountIds,
+    selectedExpenseIds,
+    selectedPeople,
+    selectedRecurringIds,
+  ])
+
+  const runPreview = useCallback(async () => {
+    setPreviewError(null)
+    setIssueError(null)
+    setIssueBehindPeers(null)
+    if (noPeopleSelected) {
+      setPreview({ ok: false, error: 'no_billable_entries' })
+      return
+    }
+    try {
+      const res = await previewMut.mutateAsync(buildPayload())
+      setPreview(res)
+    } catch (err) {
+      setPreview(null)
+      setPreviewError(
+        err instanceof Error ? err.message : 'Couldn’t preview invoice',
+      )
+    }
+  }, [buildPayload, noPeopleSelected, previewMut.mutateAsync])
 
   useEffect(() => {
     panelRef.current?.focus()
@@ -107,22 +242,8 @@ export function InvoiceSheet({
 
   useEffect(() => {
     if (issued) return
-    void runPreview({
-      start: rangeStart,
-      end: rangeEnd,
-      emails: selectedPeople,
-      drafts: includeDrafts,
-      client: clientName,
-    })
-  }, [
-    issued,
-    rangeStart,
-    rangeEnd,
-    selectedPeople,
-    includeDrafts,
-    clientName,
-    runPreview,
-  ])
+    void runPreview()
+  }, [issued, runPreview])
 
   const togglePerson = (email: string) => {
     setSelectedPeople((prev) =>
@@ -130,19 +251,32 @@ export function InvoiceSheet({
     )
   }
 
+  const toggleDiscount = (id: string) => {
+    setSelectedDiscountIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    )
+  }
+
+  const toggleRecurring = (id: string) => {
+    setSelectedRecurringIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    )
+  }
+
+  const toggleExpense = (id: string) => {
+    setDeselectedExpenseIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
   const handleIssue = async () => {
     setIssueError(null)
     setIssueBehindPeers(null)
-    if (people.length > 1 && selectedPeople.length === 0) return
-    const res = await issueMut.mutateAsync({
-      range_start: rangeStart,
-      range_end: rangeEnd,
-      ...(people.length > 1 && selectedPeople.length < people.length
-        ? { people: selectedPeople }
-        : {}),
-      include_drafts: includeDrafts,
-      client: { name: clientName.trim() || projectName },
-    })
+    if (noPeopleSelected) return
+    const res = await issueMut.mutateAsync(buildPayload())
     if (res.ok) {
       setIssued(res.invoice)
       return
@@ -159,7 +293,16 @@ export function InvoiceSheet({
       ? preview.peers
       : null)
 
-  const noPeopleSelected = people.length > 1 && selectedPeople.length === 0
+  const previewRetainerSummary = preview?.ok
+    ? (preview.invoice.retainer_summary ?? null)
+    : null
+  const previewOverageMinutes = previewRetainerSummary?.overage_minutes ?? 0
+  const previewOverageRateCents =
+    previewRetainerSummary?.overage_rate_cents ?? effectiveRateCents
+  const previewRawOverageCents =
+    previewOverageMinutes > 0
+      ? Math.round((previewOverageMinutes / 60) * previewOverageRateCents)
+      : 0
 
   const canIssue =
     !issued &&
@@ -237,57 +380,239 @@ export function InvoiceSheet({
                   </label>
                 </div>
 
-                {people.length > 1 && (
-                  <div className={styles.field}>
-                    <span className={styles.fieldLabel}>People included</span>
-                    <div className={styles.peopleBar}>
-                      {people.map((person) => {
-                        const checked = selectedPeople.includes(person.email)
-                        return (
-                          <label
-                            key={person.email}
-                            className={styles.checkLabel}
-                          >
+                {(defaultRoleTitle || roleTitle) && (
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>
+                      Role / title on invoice
+                    </span>
+                    <input
+                      type="text"
+                      className={styles.input}
+                      value={roleTitle}
+                      maxLength={160}
+                      onChange={(e) => setRoleTitle(e.target.value)}
+                      placeholder="Role / title"
+                    />
+                  </label>
+                )}
+
+                {hasRetainer && (
+                  <div className={styles.invoiceConfigSection}>
+                    <label className={styles.checkLabel}>
+                      <input
+                        type="checkbox"
+                        checked={includeRetainer}
+                        onChange={(e) => setIncludeRetainer(e.target.checked)}
+                      />
+                      {retainerLabel || 'Monthly retainer'} (
+                      {formatMoney(retainerCents)})
+                    </label>
+                    {includeRetainer && (
+                      <>
+                        <div
+                          className={styles.invoiceRadioGroup}
+                          role="radiogroup"
+                          aria-label="Retainer hour billing"
+                        >
+                          <label className={styles.checkLabel}>
                             <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => togglePerson(person.email)}
+                              type="radio"
+                              name="retainer-hours-mode"
+                              checked={retainerIncludesHours}
+                              onChange={() => setRetainerIncludesHours(true)}
                             />
-                            {person.name}
+                            Tracked hours included in retainer ($0 extra, shown
+                            as work log)
                           </label>
-                        )
-                      })}
+                          <label className={styles.checkLabel}>
+                            <input
+                              type="radio"
+                              name="retainer-hours-mode"
+                              checked={!retainerIncludesHours}
+                              onChange={() => setRetainerIncludesHours(false)}
+                            />
+                            Bill hours in addition to retainer
+                          </label>
+                        </div>
+
+                        {retainerIncludesHours && (
+                          <div className={styles.invoiceInlineRow}>
+                            <label className={styles.field}>
+                              <span className={styles.fieldLabel}>
+                                Overage rate ($/h)
+                              </span>
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                className={styles.input}
+                                style={{ maxWidth: 110 }}
+                                aria-label="Invoice overage rate"
+                                value={overageRateDollars}
+                                onChange={(e) =>
+                                  setOverageRateDollars(e.target.value)
+                                }
+                              />
+                            </label>
+                          </div>
+                        )}
+
+                        {retainerIncludesHours && previewOverageMinutes > 0 && (
+                          <>
+                            <div className={styles.invoiceInlineRow}>
+                              <label className={styles.checkLabel}>
+                                <input
+                                  type="checkbox"
+                                  checked={billOverage}
+                                  onChange={(e) =>
+                                    setBillOverage(e.target.checked)
+                                  }
+                                />
+                                Bill overage (
+                                {formatHoursDecimal(previewOverageMinutes)} @{' '}
+                                {formatMoney(previewOverageRateCents)}/h ={' '}
+                                {formatMoney(previewRawOverageCents)})
+                              </label>
+                            </div>
+                            {!billOverage && (
+                              <span className={styles.invoiceWaivedNote}>
+                                Overage waived — complimentary ($0.00)
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {discounts.length > 0 && (
+                  <div className={styles.invoiceConfigSection}>
+                    <span className={styles.fieldLabel}>Discounts</span>
+                    <div className={styles.invoiceCheckList}>
+                      {discounts.map((disc) => (
+                        <label key={disc.id} className={styles.checkLabel}>
+                          <input
+                            type="checkbox"
+                            checked={selectedDiscountIds.includes(disc.id)}
+                            onChange={() => toggleDiscount(disc.id)}
+                          />
+                          {disc.label} (
+                          {disc.kind === 'percent'
+                            ? `−${disc.amount}%`
+                            : disc.kind === 'rate_cents'
+                              ? `−${formatMoney(disc.amount)}/h`
+                              : `−${formatMoney(disc.amount)}`}
+                          )
+                        </label>
+                      ))}
                     </div>
                   </div>
                 )}
 
-                <div className={styles.addFoot}>
-                  <label className={styles.checkLabel}>
-                    <input
-                      type="checkbox"
-                      checked={includeDrafts}
-                      onChange={(e) => setIncludeDrafts(e.target.checked)}
-                    />
-                    Include draft entries
-                  </label>
-                  <span className={styles.spacer} />
-                  <button
-                    type="button"
-                    className="lantern-btn small ghost"
-                    onClick={() =>
-                      void runPreview({
-                        start: rangeStart,
-                        end: rangeEnd,
-                        emails: selectedPeople,
-                        drafts: includeDrafts,
-                        client: clientName,
-                      })
-                    }
-                    disabled={previewMut.isPending}
-                  >
-                    <RefreshCw size={12} aria-hidden="true" />
-                    Refresh check
-                  </button>
+                {recurringExpenses.length > 0 && (
+                  <div className={styles.invoiceConfigSection}>
+                    <span className={styles.fieldLabel}>
+                      Recurring monthly expenses
+                    </span>
+                    <div className={styles.invoiceCheckList}>
+                      {recurringExpenses.map((item) => (
+                        <label key={item.id} className={styles.checkLabel}>
+                          <input
+                            type="checkbox"
+                            checked={selectedRecurringIds.includes(item.id)}
+                            onChange={() => toggleRecurring(item.id)}
+                          />
+                          {item.description} ({formatMoney(item.amountCents)})
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {eligibleOneOffExpenses.length > 0 && (
+                  <div className={styles.invoiceConfigSection}>
+                    <span className={styles.fieldLabel}>
+                      One-off expenses in range
+                    </span>
+                    <div className={styles.invoiceCheckList}>
+                      {eligibleOneOffExpenses.map((exp) => (
+                        <label key={exp.id} className={styles.checkLabel}>
+                          <input
+                            type="checkbox"
+                            checked={!deselectedExpenseIds.has(exp.id)}
+                            onChange={() => toggleExpense(exp.id)}
+                          />
+                          {exp.incurred_on} · {exp.description} (
+                          {formatMoney(exp.amount_cents)})
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className={styles.invoiceConfigSection}>
+                  {(hasRetainer ||
+                    recurringExpenses.length > 0 ||
+                    eligibleOneOffExpenses.length > 0) && (
+                    <label className={styles.checkLabel}>
+                      <input
+                        type="checkbox"
+                        checked={includeTimeEntries}
+                        onChange={(e) =>
+                          setIncludeTimeEntries(e.target.checked)
+                        }
+                      />
+                      Include time entries
+                    </label>
+                  )}
+
+                  {includeTimeEntries && people.length > 1 && (
+                    <div className={styles.field}>
+                      <span className={styles.fieldLabel}>People included</span>
+                      <div className={styles.peopleBar}>
+                        {people.map((person) => {
+                          const checked = selectedPeople.includes(person.email)
+                          return (
+                            <label
+                              key={person.email}
+                              className={styles.checkLabel}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => togglePerson(person.email)}
+                              />
+                              {person.name}
+                            </label>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className={styles.addFoot}>
+                    {includeTimeEntries && (
+                      <label className={styles.checkLabel}>
+                        <input
+                          type="checkbox"
+                          checked={includeDrafts}
+                          onChange={(e) => setIncludeDrafts(e.target.checked)}
+                        />
+                        Include draft entries
+                      </label>
+                    )}
+                    <span className={styles.spacer} />
+                    <button
+                      type="button"
+                      className="lantern-btn small ghost"
+                      onClick={() => void runPreview()}
+                      disabled={previewMut.isPending}
+                    >
+                      <RefreshCw size={12} aria-hidden="true" />
+                      Refresh check
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -345,8 +670,19 @@ export function InvoiceSheet({
                 !preview.ok &&
                 preview.error === 'no_billable_entries' && (
                   <div className={styles.emptyBox}>
-                    <span>No billable entries found in this period.</span>
+                    <span>
+                      No billable time entries, retainer, or expenses selected
+                      in this period.
+                    </span>
                   </div>
+                )}
+
+              {preview &&
+                !preview.ok &&
+                preview.error === 'expenses_already_invoiced' && (
+                  <p className={styles.errorText} role="alert">
+                    One or more selected expenses are already invoiced.
+                  </p>
                 )}
 
               {preview && !preview.ok && preview.error === 'invalid_range' && (

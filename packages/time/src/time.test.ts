@@ -2,10 +2,15 @@ import { describe, expect, it } from 'vitest'
 import {
   type ActivityEvent,
   type AgentTranscript,
+  type BillingDiscount,
   buildInvoiceSnapshot,
   checkPeriodWatermarks,
+  computeEffectiveHourlyRate,
+  computeRetainerPeriod,
   effectiveMinutes,
   formatInvoiceNumber,
+  type ProjectExpense,
+  type RecurringExpenseTemplate,
   roundUpMinutes,
   sessionizeActivity,
   summarizeAgentHours,
@@ -434,5 +439,462 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
       { id: 'nate', email: 'nate@example.com', synced_at: '2026-12-13T23:59:59.999Z' },
     ])
     expect(exactBoundary.ok).toBe(true)
+  })
+
+  it('supports monthly retainers covering tracked hours ($0 work log) plus recurring subscriptions and one-off expenses', () => {
+    const recurring: RecurringExpenseTemplate[] = [
+      {
+        id: 'codex',
+        description: 'Codex Pro subscription',
+        amountCents: 20_000,
+        category: 'AI',
+        active: true,
+      },
+      {
+        id: 'gemini',
+        description: 'Gemini subscription',
+        amountCents: 20_000,
+        category: 'AI',
+        active: true,
+      },
+      {
+        id: 'paused',
+        description: 'Paused tool',
+        amountCents: 5_000,
+        active: false,
+      },
+    ]
+    const oneOff: ProjectExpense[] = [
+      {
+        id: 'exp-1',
+        projectId: 'seeyousunday',
+        userEmail: 'kasadis@example.com',
+        userName: 'Kasadis',
+        incurredOn: '2026-12-10',
+        description: 'Domain renewal',
+        category: 'Infra',
+        amountCents: 1_500,
+        billable: true,
+        status: 'approved',
+        note: 'seeyousunday.com annual renewal',
+        invoiceId: null,
+      },
+      {
+        id: 'exp-nonbillable',
+        projectId: 'seeyousunday',
+        userEmail: 'kasadis@example.com',
+        incurredOn: '2026-12-10',
+        description: 'Internal coffee',
+        amountCents: 500,
+        billable: false,
+        status: 'approved',
+        note: '',
+        invoiceId: null,
+      },
+      {
+        id: 'exp-outside-range',
+        projectId: 'seeyousunday',
+        userEmail: 'kasadis@example.com',
+        incurredOn: '2026-11-28',
+        description: 'Prior month expense',
+        amountCents: 9_900,
+        billable: true,
+        status: 'approved',
+        note: '',
+        invoiceId: null,
+      },
+    ]
+
+    const built = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 10,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: sampleEntries(),
+      rates: { default: 150, 'nate@example.com': 120 },
+      retainer: {
+        label: 'Monthly retainer',
+        amountCents: 300_000,
+        includesHours: true,
+      },
+      recurringExpenses: recurring,
+      expenses: oneOff,
+      issuerEmail: 'kasadis@example.com',
+      issuedBy: 'Kasadis',
+      watermarks: { nate: '2027-01-01T00:00:00.000Z' },
+      now: '2027-01-01T01:00:00.000Z',
+    })
+
+    expect(built.ok).toBe(true)
+    if (!built.ok) throw new Error('Expected ok invoice')
+
+    // Tracked hours remain itemized as work log at $0 extra; retainer + 2 active subscriptions + 1 one-off
+    expect(built.invoice.retainer_line).toMatchObject({
+      label: 'Monthly retainer',
+      amount_cents: 300_000,
+      includes_hours: true,
+      included_minutes: 1200, // $3,000 / $150/hr = 20h
+    })
+    expect(built.invoice.total_minutes).toBe(150)
+    expect(built.invoice.line_items).toHaveLength(2)
+    expect(built.invoice.labor_lines).toHaveLength(2)
+    expect(built.invoice.line_items[0].amount_cents).toBe(0)
+    expect(built.invoice.line_items[0].included_in_retainer).toBe(true)
+    expect(built.invoice.retainer_cents).toBe(300_000)
+    expect(built.invoice.labor_cents).toBe(0)
+    expect(built.invoice.expenses_cents).toBe(41_500) // $200 + $200 + $15
+    expect(built.invoice.subtotal_cents).toBe(341_500) // $3,415.00
+    expect(built.invoice.expense_lines.map((l) => l.description)).toEqual([
+      'Codex Pro subscription',
+      'Gemini subscription',
+      'Domain renewal',
+    ])
+    expect(Object.isFrozen(built.invoice.retainer_line)).toBe(true)
+    expect(Object.isFrozen(built.invoice.expense_lines)).toBe(true)
+    expect(Object.isFrozen(built.invoice.expense_lines[0])).toBe(true)
+    expect(JSON.parse(built.retainer_json ?? 'null')).toEqual(built.invoice.retainer_line)
+    expect(JSON.parse(built.expenses_json)).toHaveLength(3)
+  })
+
+  it('bills hours on top of retainer when includesHours is false, and allows retainer/expenses-only invoices with zero time entries', () => {
+    const plusHours = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 11,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: sampleEntries(),
+      rates: { default: 150, 'nate@example.com': 120 },
+      retainer: {
+        label: 'Base monthly retainer',
+        amountCents: 300_000,
+        includesHours: false,
+      },
+      issuerEmail: 'kasadis@example.com',
+      watermarks: { nate: '2027-01-01T00:00:00.000Z' },
+    })
+    expect(plusHours.ok).toBe(true)
+    if (!plusHours.ok) throw new Error('Expected ok')
+    expect(plusHours.invoice.retainer_cents).toBe(300_000)
+    expect(plusHours.invoice.labor_cents).toBe(34_500)
+    expect(plusHours.invoice.subtotal_cents).toBe(334_500)
+
+    // Retainer + subscriptions with ZERO time entries succeeds!
+    const retainerOnly = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 12,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: [],
+      rates: {},
+      retainer: { amountCents: 300_000, includesHours: true },
+      expenses: [
+        { kind: 'recurring', id: 'codex', description: 'Codex Pro', amountCents: 20_000 },
+        { kind: 'recurring', id: 'gemini', description: 'Gemini', amountCents: 20_000 },
+      ],
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(retainerOnly.ok).toBe(true)
+    if (!retainerOnly.ok) throw new Error('Expected retainer-only ok')
+    expect(retainerOnly.invoice.line_items).toEqual([])
+    expect(retainerOnly.invoice.total_minutes).toBe(0)
+    expect(retainerOnly.invoice.retainer_cents).toBe(300_000)
+    expect(retainerOnly.invoice.expenses_cents).toBe(40_000)
+    expect(retainerOnly.invoice.subtotal_cents).toBe(340_000)
+
+    // Rejects already-invoiced expenses
+    const dupExpense = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 13,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'Mara Events',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: [],
+      rates: {},
+      expenses: [
+        {
+          id: 'exp-locked',
+          projectId: 'seeyousunday',
+          userEmail: 'kasadis@example.com',
+          incurredOn: '2026-12-10',
+          description: 'Already billed',
+          amountCents: 5_000,
+          billable: true,
+          status: 'invoiced',
+          note: '',
+          invoiceId: 'KG-2026-001',
+        },
+      ],
+      issuerEmail: 'kasadis@example.com',
+    })
+    expect(dupExpense).toEqual({
+      ok: false,
+      error: 'expenses_already_invoiced',
+      expense_ids: ['exp-locked'],
+    })
+  })
+
+  it('implements SeeYouSunday rate discounts, 24h retainer cap, no-rollover expiry, overage billing, rollover carryover, invoice discounts, and role title', () => {
+    const rateDiscounts: BillingDiscount[] = [
+      {
+        id: 'nonprofit',
+        label: 'Non-profit discount',
+        kind: 'rate_cents',
+        amount: 2_500,
+        active: true,
+      },
+      {
+        id: 'retainer-rate',
+        label: 'Retainer discount',
+        kind: 'rate_cents',
+        amount: 2_500,
+        active: true,
+      },
+      {
+        id: 'inactive-rate',
+        label: 'Inactive discount',
+        kind: 'rate_cents',
+        amount: 1_000,
+        active: false,
+      },
+    ]
+
+    // Going rate $175/hr - $25/hr non-profit - $25/hr retainer = $125/hr effective
+    const rate = computeEffectiveHourlyRate(17_500, 0, rateDiscounts)
+    expect(rate).toEqual({
+      base_rate_cents: 17_500,
+      effective_rate_cents: 12_500,
+      total_rate_discount_cents: 5_000,
+      rate_discounts: [
+        { id: 'nonprofit', label: 'Non-profit discount', amount_cents: 2_500 },
+        { id: 'retainer-rate', label: 'Retainer discount', amount_cents: 2_500 },
+      ],
+    })
+
+    // Under-cap: $3,000 / $125 = 24h included; 18h worked -> 6h expired (no rollover), $0 overage
+    const underCapPeriod = computeRetainerPeriod({
+      retainerCents: 300_000,
+      effectiveRateCents: rate.effective_rate_cents,
+      retainerRollover: false,
+      billableMinutes: 18 * 60,
+    })
+    expect(underCapPeriod).toEqual({
+      includedMinutes: 24 * 60,
+      carryoverMinutes: 0,
+      availableMinutes: 24 * 60,
+      usedMinutes: 18 * 60,
+      remainingMinutes: 6 * 60,
+      expiredMinutes: 6 * 60,
+      overageMinutes: 0,
+      overageRateCents: 12_500,
+      overageCents: 0,
+      overageWaived: false,
+      waivedOverageCents: 0,
+    })
+
+    // Over-cap: 27.5h worked -> 3.5h overage @ $125/hr = $437.50
+    const overCapDefault = computeRetainerPeriod({
+      retainerCents: 300_000,
+      effectiveRateCents: rate.effective_rate_cents,
+      retainerRollover: false,
+      billableMinutes: 27.5 * 60,
+    })
+    expect(overCapDefault).toEqual({
+      includedMinutes: 1440,
+      carryoverMinutes: 0,
+      availableMinutes: 1440,
+      usedMinutes: 1650,
+      remainingMinutes: 0,
+      expiredMinutes: 0,
+      overageMinutes: 210,
+      overageRateCents: 12_500,
+      overageCents: 43_750,
+      overageWaived: false,
+      waivedOverageCents: 0,
+    })
+
+    // Over-cap with higher overage rate ($175/hr) -> 3.5h @ $175/hr = $612.50
+    const overCapHigher = computeRetainerPeriod({
+      retainerCents: 300_000,
+      effectiveRateCents: rate.effective_rate_cents,
+      overageRateCents: 17_500,
+      retainerRollover: false,
+      billableMinutes: 27.5 * 60,
+    })
+    expect(overCapHigher.overageMinutes).toBe(210)
+    expect(overCapHigher.overageRateCents).toBe(17_500)
+    expect(overCapHigher.overageCents).toBe(61_250)
+
+    // Rollover enabled: 6h unused carries over, giving 30h next month -> 27.5h has 0 overage & 2.5h remaining
+    const rolloverMonth1 = computeRetainerPeriod({
+      retainerCents: 300_000,
+      effectiveRateCents: 12_500,
+      retainerRollover: true,
+      billableMinutes: 18 * 60,
+    })
+    expect(rolloverMonth1.remainingMinutes).toBe(360)
+    expect(rolloverMonth1.expiredMinutes).toBe(0)
+
+    const rolloverMonth2 = computeRetainerPeriod({
+      retainerCents: 300_000,
+      effectiveRateCents: 12_500,
+      retainerRollover: true,
+      priorCarryoverMinutes: rolloverMonth1.remainingMinutes,
+      billableMinutes: 27.5 * 60,
+    })
+    expect(rolloverMonth2.carryoverMinutes).toBe(360)
+    expect(rolloverMonth2.availableMinutes).toBe(1800)
+    expect(rolloverMonth2.overageMinutes).toBe(0)
+    expect(rolloverMonth2.remainingMinutes).toBe(150)
+
+    const makeHoursEntries = (totalMins: number): TimeEntryRecord[] => [
+      {
+        id: `e-${totalMins}`,
+        project_id: 'seeyousunday',
+        user_email: 'kasadis@example.com',
+        user_name: 'Kasadis',
+        started_at: '2026-12-05T10:00:00.000Z',
+        ended_at: '2026-12-05T18:00:00.000Z',
+        raw_minutes: totalMins,
+        billable_minutes: totalMins,
+        adjustment_min: 0,
+        billable: true,
+        status: 'approved',
+        source: 'auto',
+        source_ref: null,
+        note: 'Engineering & architecture work',
+        invoice_id: null,
+      },
+    ]
+
+    const subscriptions: RecurringExpenseTemplate[] = [
+      { id: 'codex', description: 'Codex Pro subscription', amountCents: 20_000, active: true },
+      { id: 'gemini', description: 'Gemini subscription', amountCents: 20_000, active: true },
+    ]
+
+    // Full SeeYouSunday invoice: 27.5h worked (3.5h overage @ $125 = $437.50) + $3,000 retainer + $400 subs
+    // Subtotal = $3,837.50 (383750 cents), minus 10% loyalty discount ($383.75) and $50 flat credit = $3,403.75
+    const fullDiscounts: BillingDiscount[] = [
+      ...rateDiscounts,
+      { id: 'pct10', label: 'Year-end 10% credit', kind: 'percent', amount: 10, active: true },
+      {
+        id: 'flat50',
+        label: 'Onboarding credit',
+        kind: 'fixed_cents',
+        amount: 5_000,
+        active: true,
+      },
+    ]
+
+    const inv = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 20,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'See You Sunday',
+      roleTitle: 'Director of Engineering, Security, and Architecture',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: makeHoursEntries(27.5 * 60),
+      rates: {},
+      baseRateCents: 17_500,
+      discounts: fullDiscounts,
+      retainer: {
+        label: 'Monthly retainer',
+        amountCents: 300_000,
+        includesHours: true,
+        retainerRollover: false,
+      },
+      recurringExpenses: subscriptions,
+      issuerEmail: 'kasadis@example.com',
+      issuedBy: 'Kasadis',
+      now: '2027-01-01T00:00:00.000Z',
+    })
+
+    expect(inv.ok).toBe(true)
+    if (!inv.ok) throw new Error('Expected ok SeeYouSunday invoice')
+    expect(inv.invoice.role_title).toBe('Director of Engineering, Security, and Architecture')
+    expect(inv.invoice.rate_breakdown).toEqual({
+      role_title: 'Director of Engineering, Security, and Architecture',
+      base_rate_cents: 17_500,
+      effective_rate_cents: 12_500,
+      rate_discounts: [
+        { id: 'nonprofit', label: 'Non-profit discount', amount_cents: 2_500 },
+        { id: 'retainer-rate', label: 'Retainer discount', amount_cents: 2_500 },
+      ],
+    })
+    expect(inv.invoice.retainer_summary).toMatchObject({
+      included_minutes: 1440,
+      used_minutes: 1650,
+      remaining_minutes: 0,
+      expired_minutes: 0,
+      overage_minutes: 210,
+      overage_rate_cents: 12_500,
+      overage_cents: 43_750,
+    })
+    expect(inv.invoice.retainer_cents).toBe(300_000)
+    expect(inv.invoice.labor_cents).toBe(43_750)
+    expect(inv.invoice.expenses_cents).toBe(40_000)
+    expect(inv.invoice.subtotal_cents).toBe(383_750)
+    expect(inv.invoice.discount_lines).toEqual([
+      {
+        id: 'pct10',
+        label: 'Year-end 10% credit',
+        kind: 'percent',
+        amount: 10,
+        discount_cents: 38_375,
+      },
+      {
+        id: 'flat50',
+        label: 'Onboarding credit',
+        kind: 'fixed_cents',
+        amount: 5_000,
+        discount_cents: 5_000,
+      },
+    ])
+    expect(inv.invoice.discount_cents).toBe(43_375)
+    expect(inv.invoice.total_cents).toBe(340_375)
+    expect(Object.isFrozen(inv.invoice.rate_breakdown)).toBe(true)
+    expect(Object.isFrozen(inv.invoice.retainer_summary)).toBe(true)
+    expect(Object.isFrozen(inv.invoice.discount_lines)).toBe(true)
+
+    // Waived overage (billOverage: false): overageCents = 0, overage_waived = true, preserves overage_minutes & waived_overage_cents
+    const waivedInv = buildInvoiceSnapshot({
+      hubId: 'KG',
+      seq: 21,
+      project: { id: 'seeyousunday', name: 'See You Sunday' },
+      client: 'See You Sunday',
+      roleTitle: 'Director of Engineering, Security, and Architecture',
+      range: { start: '2026-12-01', end: '2026-12-31' },
+      entries: makeHoursEntries(27.5 * 60),
+      rates: {},
+      baseRateCents: 17_500,
+      discounts: rateDiscounts,
+      retainer: {
+        label: 'Monthly retainer',
+        amountCents: 300_000,
+        includesHours: true,
+        retainerRollover: false,
+      },
+      billOverage: false,
+      recurringExpenses: subscriptions,
+      issuerEmail: 'kasadis@example.com',
+      issuedBy: 'Kasadis',
+      now: '2027-01-01T00:00:00.000Z',
+    })
+    expect(waivedInv.ok).toBe(true)
+    if (!waivedInv.ok) throw new Error('Expected ok waived overage invoice')
+    expect(waivedInv.invoice.retainer_summary).toMatchObject({
+      overage_minutes: 210,
+      overage_rate_cents: 12_500,
+      overage_cents: 0,
+      overage_waived: true,
+      waived_overage_cents: 43_750,
+    })
+    expect(waivedInv.invoice.labor_cents).toBe(0)
+    expect(waivedInv.invoice.retainer_cents).toBe(300_000)
+    expect(waivedInv.invoice.expenses_cents).toBe(40_000)
+    expect(waivedInv.invoice.subtotal_cents).toBe(340_000) // Retainer + expenses only
+    expect(waivedInv.invoice.total_cents).toBe(340_000)
   })
 })

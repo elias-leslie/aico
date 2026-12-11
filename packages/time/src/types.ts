@@ -1,5 +1,6 @@
 export const DEFAULT_IDLE_MIN = 5
 export const DEFAULT_ROUND_MIN = 15
+export const DEFAULT_RETAINER_LABEL = 'Monthly retainer'
 
 export const ACTIVITY_EVENT_KINDS = [
   'ws_input',
@@ -14,6 +15,99 @@ export type ActivityEventKind = (typeof ACTIVITY_EVENT_KINDS)[number]
 
 export type TimeEntryStatus = 'draft' | 'approved' | 'invoiced'
 export type TimeEntrySource = 'auto' | 'agent' | 'manual'
+export type ExpenseStatus = 'draft' | 'approved' | 'invoiced'
+export type BillingDiscountKind = 'rate_cents' | 'percent' | 'fixed_cents'
+
+export interface BillingDiscount {
+  id: string
+  label: string
+  kind: BillingDiscountKind
+  /** Cents for `rate_cents` and `fixed_cents`; percentage points (`0..100`) for `percent`. */
+  amount: number
+  active: boolean
+}
+
+export interface RecurringExpenseTemplate {
+  id: string
+  description: string
+  amountCents: number
+  category?: string
+  active: boolean
+}
+
+export interface ProjectBillingConfig {
+  enabled: boolean
+  client: string | null
+  billingRole?: string | null
+  rates: Record<string, number>
+  baseRateCents?: number
+  discounts?: BillingDiscount[]
+  roundMin: number
+  idleMin: number
+  retainerCents?: number
+  retainerLabel?: string | null
+  retainerIncludesHours?: boolean
+  retainerHours?: number | null
+  retainerRollover?: boolean
+  overageRateCents?: number | null
+  recurringExpenses?: RecurringExpenseTemplate[]
+}
+
+export interface RateDiscountApplied {
+  readonly id: string
+  readonly label: string
+  readonly amount_cents: number
+}
+
+export interface EffectiveRateBreakdown {
+  readonly base_rate_cents: number | null
+  readonly effective_rate_cents: number
+  readonly rate_discounts: readonly RateDiscountApplied[]
+  readonly total_rate_discount_cents: number
+}
+
+export interface RetainerPeriodInput {
+  retainerCents: number
+  retainerHours?: number | null
+  effectiveRateCents?: number | null
+  overageRateCents?: number | null
+  retainerRollover?: boolean
+  priorCarryoverMinutes?: number
+  billableMinutes: number
+  /** When false, overage hours are recorded as waived/complimentary ($0 billed). Defaults to true. */
+  billOverage?: boolean
+}
+
+export interface RetainerPeriodResult {
+  readonly includedMinutes: number
+  readonly carryoverMinutes: number
+  readonly availableMinutes: number
+  readonly usedMinutes: number
+  readonly remainingMinutes: number
+  readonly expiredMinutes: number
+  readonly overageMinutes: number
+  readonly overageRateCents: number
+  readonly overageCents: number
+  readonly overageWaived: boolean
+  readonly waivedOverageCents: number
+}
+
+export interface ProjectExpense {
+  id: string
+  projectId: string
+  userEmail: string
+  userName?: string | null
+  /** UTC calendar date `YYYY-MM-DD`. */
+  incurredOn: string
+  description: string
+  category?: string | null
+  amountCents: number
+  billable: boolean
+  status: ExpenseStatus
+  note: string
+  invoiceId: string | null
+  recurringTemplateId?: string | null
+}
 
 export interface ActivityEvent {
   id?: string
@@ -164,6 +258,64 @@ export interface InvoiceLineItem {
   readonly minutes: number
   readonly rate_cents: number
   readonly amount_cents: number
+  readonly included_in_retainer?: boolean
+}
+
+export interface InvoiceRetainerLine {
+  readonly label: string
+  readonly amount_cents: number
+  readonly includes_hours: boolean
+  readonly included_minutes?: number
+  readonly rollover?: boolean
+  readonly overage_rate_cents?: number
+}
+
+export interface InvoiceRateBreakdown {
+  readonly role_title: string | null
+  readonly base_rate_cents: number | null
+  readonly effective_rate_cents: number
+  readonly rate_discounts: readonly RateDiscountApplied[]
+}
+
+export interface InvoiceRetainerSummary {
+  readonly label: string
+  readonly amount_cents: number
+  readonly includes_hours: boolean
+  readonly rollover: boolean
+  readonly included_minutes: number
+  readonly carryover_minutes: number
+  readonly available_minutes: number
+  readonly used_minutes: number
+  readonly remaining_minutes: number
+  readonly expired_minutes: number
+  readonly overage_minutes: number
+  readonly overage_rate_cents: number
+  readonly overage_cents: number
+  readonly overage_waived: boolean
+  readonly waived_overage_cents: number
+}
+
+export interface InvoiceDiscountLine {
+  readonly id: string
+  readonly label: string
+  readonly kind: 'percent' | 'fixed_cents'
+  /** Percentage points (`0..100`) for `percent`, cents for `fixed_cents`. */
+  readonly amount: number
+  readonly discount_cents: number
+}
+
+export interface InvoiceExpenseLine {
+  readonly id: string
+  readonly kind: 'recurring' | 'expense'
+  readonly date: string | null
+  readonly description: string
+  readonly category: string | null
+  readonly note: string
+  readonly amount_cents: number
+  readonly expense_id: string | null
+  readonly recurring_template_id: string | null
+  readonly user_email: string | null
+  readonly user_name: string | null
 }
 
 export interface InvoicePersonSummary {
@@ -182,18 +334,52 @@ export interface InvoiceSnapshot {
   readonly hub_id: string
   readonly project_id: string
   readonly project_name: string
+  readonly role_title?: string | null
   readonly client: Readonly<InvoiceClientSnapshot>
   readonly range_start: string
   readonly range_end: string
+  readonly rate_breakdown: InvoiceRateBreakdown | null
+  readonly retainer_line: InvoiceRetainerLine | null
+  readonly retainer_summary: InvoiceRetainerSummary | null
   readonly line_items: readonly InvoiceLineItem[]
+  readonly labor_lines: readonly InvoiceLineItem[]
+  readonly expense_lines: readonly InvoiceExpenseLine[]
+  readonly discount_lines: readonly InvoiceDiscountLine[]
   readonly by_person: readonly InvoicePersonSummary[]
   readonly total_minutes: number
+  readonly retainer_cents: number
+  readonly labor_cents: number
+  readonly expenses_cents: number
   readonly subtotal_cents: number
+  readonly discount_cents: number
+  readonly total_cents: number
   readonly currency: string
   readonly issued_by: string
   readonly issued_at: string
   readonly watermarks_checked: Readonly<Record<string, string>>
 }
+
+export interface InvoiceRetainerInput {
+  label?: string | null
+  amountCents: number
+  includesHours?: boolean
+  retainerHours?: number | null
+  retainerRollover?: boolean
+  overageRateCents?: number | null
+  priorCarryoverMinutes?: number
+  billOverage?: boolean
+}
+
+export interface InvoiceRecurringExpenseInput {
+  kind: 'recurring'
+  id: string
+  description: string
+  amountCents: number
+  category?: string | null
+  note?: string
+}
+
+export type InvoiceExpenseInput = ProjectExpense | InvoiceRecurringExpenseInput
 
 export interface BuildInvoiceInput {
   hubId: string
@@ -204,6 +390,20 @@ export interface BuildInvoiceInput {
   entries: readonly TimeEntryRecord[]
   /** Hourly rates in major currency units (e.g. dollars/hour), keyed by email or `'default'`. */
   rates: Readonly<Record<string, number>>
+  /** Optional role / title on the project (e.g. "Director of Engineering, Security, and Architecture"). */
+  roleTitle?: string | null
+  /** Optional standard / going hourly rate in cents (e.g. `17500` for `$175/hr`). */
+  baseRateCents?: number | null
+  /** Optional active rate discounts and invoice-level discounts. */
+  discounts?: readonly BillingDiscount[]
+  /** Optional monthly retainer line included on this invoice. */
+  retainer?: InvoiceRetainerInput | null
+  /** Whether overage hours beyond the retainer cap are billed (default `true`; `false` waives/comps overage). */
+  billOverage?: boolean
+  /** Optional selected recurring monthly expense templates included for this period. */
+  recurringExpenses?: readonly RecurringExpenseTemplate[]
+  /** Optional selected recurring or one-off `ProjectExpense` items included on this invoice. */
+  expenses?: readonly InvoiceExpenseInput[]
   /** Latest known sync watermarks for contributing collaborators / peers. */
   watermarks?: WatermarkInput
   /** Email of the hub owner issuing the invoice (exempt from remote-peer watermark checks). */
@@ -223,6 +423,9 @@ export type BuildInvoiceResult =
       readonly ok: true
       readonly invoice: InvoiceSnapshot
       readonly line_items_json: string
+      readonly retainer_json: string | null
+      readonly expenses_json: string
+      readonly meta_json: string
       readonly client_json: string
     }
   | {
@@ -235,6 +438,11 @@ export type BuildInvoiceResult =
       readonly ok: false
       readonly error: 'entries_already_invoiced'
       readonly entry_ids: readonly string[]
+    }
+  | {
+      readonly ok: false
+      readonly error: 'expenses_already_invoiced'
+      readonly expense_ids: readonly string[]
     }
   | {
       readonly ok: false

@@ -21,14 +21,26 @@ import {
   type ActivityEventKind,
   type AgentDaySummary,
   type AgentTranscript,
+  type BillingDiscount,
   buildInvoiceSnapshot,
+  computeEffectiveHourlyRate,
+  computeRetainerPeriod,
+  DEFAULT_RETAINER_LABEL,
+  type ExpenseStatus,
   effectiveMinutes,
   formatHubPrefix,
   type InvoiceClientSnapshot,
+  type InvoiceDiscountLine,
+  type InvoiceExpenseLine,
   type InvoiceLineItem,
   type InvoicePersonSummary,
+  type InvoiceRateBreakdown,
+  type InvoiceRetainerLine,
+  type InvoiceRetainerSummary,
   type InvoiceSnapshot,
   type PeerWatermark,
+  type ProjectExpense,
+  type RecurringExpenseTemplate,
   roundUpMinutes,
   sessionizeActivity,
   summarizeAgentHours,
@@ -39,6 +51,7 @@ import {
   type CollabStateSync,
   normalizePersonId,
   type SyncedInvoiceSnapshot,
+  type SyncedProjectExpense,
   type SyncedTimeEntry,
   type SyncedWatermark,
 } from './collab-state-sync'
@@ -46,6 +59,7 @@ import {
   DEFAULT_BILLING_IDLE_MIN,
   DEFAULT_BILLING_ROUND_MIN,
   type InvoiceRow,
+  type ProjectExpenseRow,
   type ProjectSettings,
   type TimeEntryRow,
   type TimeEntrySource,
@@ -71,6 +85,8 @@ const PROJECT_ID_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/
 const ENTRY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 const INVOICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
+const MONTH_ONLY_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/
+const MAX_EXPENSE_CENTS = 100_000_000
 const WS_THROTTLE_MS = 30_000
 const GIT_COMMIT_SCAN_TIMEOUT_MS = 3_000
 const DAY_MS = 86_400_000
@@ -203,6 +219,8 @@ export interface TimeRoutesDeps {
     | 'status'
     | 'appendTimeEntry'
     | 'readTimeEntries'
+    | 'appendExpense'
+    | 'readExpenses'
     | 'writeWatermark'
     | 'readWatermarks'
     | 'writeInvoice'
@@ -293,7 +311,11 @@ function findWatermarkForUser(
   return null
 }
 
-function resolveRateCents(rates: Record<string, number>, userEmail: string): number {
+function resolveRateCents(
+  rates: Record<string, number>,
+  userEmail: string,
+  fallbackDefaultCents?: number,
+): number {
   const email = userEmail.trim().toLowerCase()
   const local = email.split('@')[0] ?? ''
   const lookup = new Map<string, number>()
@@ -302,8 +324,92 @@ function resolveRateCents(rates: Record<string, number>, userEmail: string): num
       lookup.set(k.trim().toLowerCase(), v)
     }
   }
-  const dollars = lookup.get(email) ?? lookup.get(local) ?? lookup.get('default') ?? 0
+  const specific = lookup.get(email) ?? lookup.get(local)
+  if (specific !== undefined) return Math.round(specific * 100)
+  if (
+    typeof fallbackDefaultCents === 'number' &&
+    Number.isFinite(fallbackDefaultCents) &&
+    fallbackDefaultCents > 0
+  ) {
+    return Math.round(fallbackDefaultCents)
+  }
+  const dollars = lookup.get('default') ?? 0
   return Math.round(dollars * 100)
+}
+
+function monthBoundsUtc(monthRaw: string): {
+  month: string
+  fromIso: string
+  toIso: string
+  fromDate: string
+  toDate: string
+} {
+  const month = monthRaw.slice(0, 7)
+  const [yStr, mStr] = month.split('-')
+  const year = Number(yStr)
+  const monthIndex = Number(mStr) - 1
+  const startMs = Date.UTC(year, monthIndex, 1, 0, 0, 0, 0)
+  const endMs = Date.UTC(year, monthIndex + 1, 0, 23, 59, 59, 999)
+  return {
+    month,
+    fromIso: new Date(startMs).toISOString(),
+    toIso: new Date(endMs).toISOString(),
+    fromDate: new Date(startMs).toISOString().slice(0, 10),
+    toDate: new Date(endMs).toISOString().slice(0, 10),
+  }
+}
+
+function projectEffectiveRate(settings: ProjectSettings) {
+  const defaultDollars = settings.billing_rates.default
+  const defaultCents =
+    typeof defaultDollars === 'number' && Number.isFinite(defaultDollars) && defaultDollars >= 0
+      ? Math.round(defaultDollars * 100)
+      : 0
+  return computeEffectiveHourlyRate(
+    settings.billing_base_rate_cents,
+    defaultCents,
+    settings.billing_discounts,
+  )
+}
+
+function parseDiscountsOverride(raw: unknown): BillingDiscount[] {
+  if (!Array.isArray(raw)) throw new HttpError(422, 'discounts must be an array')
+  if (raw.length > 50) throw new HttpError(422, 'discounts has too many entries')
+  const out: BillingDiscount[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new HttpError(422, 'discounts items must be objects')
+    }
+    const rec = item as Record<string, unknown>
+    const id =
+      typeof rec.id === 'string' && rec.id.trim()
+        ? rec.id.trim().slice(0, 80)
+        : `d-${out.length + 1}`
+    const label = typeof rec.label === 'string' ? rec.label.trim().slice(0, 120) : ''
+    const kind = rec.kind
+    if (!label) throw new HttpError(422, 'discount label is required')
+    if (kind !== 'rate_cents' && kind !== 'percent' && kind !== 'fixed_cents') {
+      throw new HttpError(422, 'discount kind must be rate_cents, percent, or fixed_cents')
+    }
+    const amount = rec.amount
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) {
+      throw new HttpError(422, 'discount amount must be a non-negative number')
+    }
+    if (kind === 'percent' && amount > 100) {
+      throw new HttpError(422, 'percent discount amount must be 0 to 100')
+    }
+    if (kind !== 'percent' && (!Number.isInteger(amount) || amount > MAX_EXPENSE_CENTS)) {
+      throw new HttpError(422, 'cents discount amount must be a valid integer')
+    }
+    out.push({
+      id,
+      label,
+      kind,
+      amount: kind === 'percent' ? Math.round(amount * 100) / 100 : amount,
+      active: rec.active !== false,
+    })
+  }
+  return out
 }
 
 function normalizeDateRange(
@@ -369,6 +475,56 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     lineItems = []
   }
 
+  let retainerLine: InvoiceRetainerLine | null = null
+  if (row.retainer_json) {
+    try {
+      const parsed = JSON.parse(row.retainer_json) as InvoiceRetainerLine
+      if (parsed && typeof parsed === 'object' && typeof parsed.amount_cents === 'number') {
+        retainerLine = parsed
+      }
+    } catch {
+      retainerLine = null
+    }
+  }
+
+  let expenseLines: InvoiceExpenseLine[] = []
+  if (row.expenses_json) {
+    try {
+      const parsed = JSON.parse(row.expenses_json) as unknown
+      if (Array.isArray(parsed)) expenseLines = parsed as InvoiceExpenseLine[]
+    } catch {
+      expenseLines = []
+    }
+  }
+
+  let roleTitle: string | null = null
+  let rateBreakdown: InvoiceRateBreakdown | null = null
+  let retainerSummary: InvoiceRetainerSummary | null = null
+  let discountLines: InvoiceDiscountLine[] = []
+  let watermarksChecked: Record<string, string> = {}
+  if (row.meta_json) {
+    try {
+      const meta = JSON.parse(row.meta_json) as Record<string, unknown>
+      if (typeof meta.role_title === 'string' && meta.role_title.trim()) {
+        roleTitle = meta.role_title.trim()
+      }
+      if (meta.rate_breakdown && typeof meta.rate_breakdown === 'object') {
+        rateBreakdown = meta.rate_breakdown as InvoiceRateBreakdown
+      }
+      if (meta.retainer_summary && typeof meta.retainer_summary === 'object') {
+        retainerSummary = meta.retainer_summary as InvoiceRetainerSummary
+      }
+      if (Array.isArray(meta.discount_lines)) {
+        discountLines = meta.discount_lines as InvoiceDiscountLine[]
+      }
+      if (meta.watermarks_checked && typeof meta.watermarks_checked === 'object') {
+        watermarksChecked = meta.watermarks_checked as Record<string, string>
+      }
+    } catch {
+      // Ignore malformed optional metadata JSON.
+    }
+  }
+
   const byPersonMap = new Map<
     string,
     {
@@ -408,17 +564,29 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     hub_id: hubId,
     project_id: row.project_id,
     project_name: projectName,
+    ...(roleTitle ? { role_title: roleTitle } : {}),
     client,
     range_start: row.range_start,
     range_end: row.range_end,
+    rate_breakdown: rateBreakdown,
+    retainer_line: retainerLine,
+    retainer_summary: retainerSummary,
     line_items: lineItems,
+    labor_lines: lineItems,
+    expense_lines: expenseLines,
+    discount_lines: discountLines,
     by_person: byPerson,
     total_minutes: row.total_minutes,
+    retainer_cents: row.retainer_cents,
+    labor_cents: row.labor_cents,
+    expenses_cents: row.expenses_cents,
     subtotal_cents: row.subtotal_cents,
+    discount_cents: row.discount_cents,
+    total_cents: row.total_cents,
     currency: 'USD',
     issued_by: row.issued_by,
     issued_at: row.issued_at,
-    watermarks_checked: {},
+    watermarks_checked: watermarksChecked,
   }
 }
 
@@ -428,7 +596,37 @@ function parseSyncedInvoice(
   hubId: string,
 ): InvoiceSnapshot | null {
   if (raw && typeof raw.number === 'string' && Array.isArray(raw.line_items)) {
-    return raw as unknown as InvoiceSnapshot
+    const existing = raw as unknown as Partial<InvoiceSnapshot>
+    const lineItems = (existing.line_items ?? []) as InvoiceLineItem[]
+    const subtotalCents =
+      typeof existing.subtotal_cents === 'number'
+        ? existing.subtotal_cents
+        : lineItems.reduce((sum, item) => sum + (Number(item.amount_cents) || 0), 0)
+    const retainerCents = typeof existing.retainer_cents === 'number' ? existing.retainer_cents : 0
+    const expensesCents = typeof existing.expenses_cents === 'number' ? existing.expenses_cents : 0
+    const discountCents = typeof existing.discount_cents === 'number' ? existing.discount_cents : 0
+    const laborCents =
+      typeof existing.labor_cents === 'number'
+        ? existing.labor_cents
+        : Math.max(0, subtotalCents - retainerCents - expensesCents)
+    const totalCents =
+      typeof existing.total_cents === 'number'
+        ? existing.total_cents
+        : Math.max(0, subtotalCents - discountCents)
+    return {
+      ...(existing as InvoiceSnapshot),
+      rate_breakdown: existing.rate_breakdown ?? null,
+      retainer_line: existing.retainer_line ?? null,
+      retainer_summary: existing.retainer_summary ?? null,
+      labor_lines: Array.isArray(existing.labor_lines) ? existing.labor_lines : lineItems,
+      expense_lines: Array.isArray(existing.expense_lines) ? existing.expense_lines : [],
+      discount_lines: Array.isArray(existing.discount_lines) ? existing.discount_lines : [],
+      retainer_cents: retainerCents,
+      labor_cents: laborCents,
+      expenses_cents: expensesCents,
+      discount_cents: discountCents,
+      total_cents: totalCents,
+    }
   }
   const lines = Array.isArray(raw.lines) ? (raw.lines as InvoiceLineItem[]) : []
   const totalMinutes =
@@ -452,10 +650,21 @@ function parseSyncedInvoice(
         : { name: projectName },
     range_start: typeof raw.period_start === 'string' ? raw.period_start : raw.issued_at,
     range_end: typeof raw.period_end === 'string' ? raw.period_end : raw.issued_at,
+    rate_breakdown: null,
+    retainer_line: null,
+    retainer_summary: null,
     line_items: lines,
+    labor_lines: lines,
+    expense_lines: [],
+    discount_lines: [],
     by_person: Array.isArray(raw.by_person) ? (raw.by_person as InvoicePersonSummary[]) : [],
     total_minutes: totalMinutes,
+    retainer_cents: 0,
+    labor_cents: subtotalCents,
+    expenses_cents: 0,
     subtotal_cents: subtotalCents,
+    discount_cents: 0,
+    total_cents: subtotalCents,
     currency: typeof raw.currency === 'string' ? raw.currency : 'USD',
     issued_by: typeof raw.issued_by === 'string' ? raw.issued_by : 'owner',
     issued_at: raw.issued_at,
@@ -463,6 +672,24 @@ function parseSyncedInvoice(
       raw.watermarks_checked && typeof raw.watermarks_checked === 'object'
         ? (raw.watermarks_checked as Record<string, string>)
         : {},
+  }
+}
+
+function toProjectExpense(row: ProjectExpenseRow): ProjectExpense {
+  return {
+    id: row.id,
+    projectId: row.project_id,
+    userEmail: row.user_email,
+    userName: row.user_name,
+    incurredOn: row.incurred_on,
+    description: row.description,
+    category: row.category,
+    amountCents: row.amount_cents,
+    billable: row.billable,
+    status: row.status,
+    note: row.note,
+    invoiceId: row.invoice_id,
+    recurringTemplateId: row.recurring_template_id,
   }
 }
 
@@ -528,6 +755,134 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     await deps.collabStateSync.appendTimeEntry(payload, { personId }).catch(() => {
       // Calm off: local DB entry is already saved.
     })
+  }
+
+  const mirrorExpenseToStateRepo = async (
+    expense: ProjectExpenseRow,
+    options: { deleted?: boolean } = {},
+  ): Promise<void> => {
+    if (!deps.collabStateSync || !isStateSyncConfigured()) return
+    const personId = personIdForEmail(expense.user_email)
+    const payload: SyncedProjectExpense = {
+      id: expense.id,
+      project_id: expense.project_id,
+      person_id: personId,
+      user_email: expense.user_email,
+      user_name: expense.user_name,
+      incurred_on: expense.incurred_on,
+      description: expense.description,
+      category: expense.category,
+      amount_cents: expense.amount_cents,
+      billable: expense.billable,
+      status: expense.status,
+      note: expense.note,
+      invoice_id: expense.invoice_id,
+      recurring_template_id: expense.recurring_template_id,
+      updated_at: expense.updated_at,
+      ...(options.deleted ? { deleted: true } : {}),
+    }
+    await deps.collabStateSync.appendExpense(payload, { personId }).catch(() => {
+      // Calm off: local DB expense is already saved.
+    })
+  }
+
+  const ingestStateRepoExpenses = (projectId: string): void => {
+    if (!deps.collabStateSync || !isStateSyncConfigured()) return
+    let synced: SyncedProjectExpense[]
+    try {
+      synced = deps.collabStateSync.readExpenses({ projectId })
+    } catch {
+      return
+    }
+    const latestById = new Map<string, SyncedProjectExpense>()
+    for (const item of synced) {
+      if (item.id && typeof item.id === 'string') {
+        latestById.set(item.id, item)
+      }
+    }
+    for (const item of latestById.values()) {
+      const record = deps.store.getProjectExpenseRecord(item.id)
+      const remoteDeleted = item.deleted === true || item.deleted === 1
+      const remoteUpdatedMs =
+        typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+
+      if (record?.deleted) continue
+
+      if (remoteDeleted) {
+        if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
+          const localUpdatedMs = Date.parse(record.row.updated_at)
+          if (
+            !Number.isNaN(remoteUpdatedMs) &&
+            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+          ) {
+            deps.store.deleteProjectExpense(record.row.id)
+          }
+        }
+        continue
+      }
+
+      const existing = record?.row ?? null
+      const userEmail =
+        typeof item.user_email === 'string' && item.user_email.trim()
+          ? item.user_email.trim().toLowerCase()
+          : item.person_id
+            ? `${item.person_id}@collab.local`
+            : 'peer@collab.local'
+      const userName =
+        typeof item.user_name === 'string' && item.user_name.trim()
+          ? item.user_name.trim()
+          : item.person_id || userEmail
+      const amountCents =
+        typeof item.amount_cents === 'number' && Number.isFinite(item.amount_cents)
+          ? Math.max(1, Math.round(item.amount_cents))
+          : 0
+      if (amountCents <= 0) continue
+      const status: ExpenseStatus =
+        item.status === 'approved' || item.status === 'invoiced' ? item.status : 'draft'
+      const description =
+        typeof item.description === 'string' && item.description.trim()
+          ? item.description.trim()
+          : 'Expense'
+      const incurredOn =
+        typeof item.incurred_on === 'string' && DATE_ONLY_RE.test(item.incurred_on.slice(0, 10))
+          ? item.incurred_on.slice(0, 10)
+          : new Date(now()).toISOString().slice(0, 10)
+
+      if (!existing) {
+        deps.store.createProjectExpense({
+          id: item.id,
+          projectId,
+          userEmail,
+          userName,
+          incurredOn,
+          description,
+          category: typeof item.category === 'string' ? item.category : null,
+          amountCents,
+          billable: item.billable !== false,
+          status,
+          note: typeof item.note === 'string' ? item.note : '',
+          invoiceId: typeof item.invoice_id === 'string' ? item.invoice_id : null,
+          recurringTemplateId:
+            typeof item.recurring_template_id === 'string' ? item.recurring_template_id : null,
+        })
+      } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
+        const localUpdatedMs = Date.parse(existing.updated_at)
+        if (
+          !Number.isNaN(remoteUpdatedMs) &&
+          (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs)
+        ) {
+          deps.store.updateProjectExpense(existing.id, {
+            incurredOn,
+            description,
+            category: typeof item.category === 'string' ? item.category : null,
+            amountCents,
+            billable: item.billable !== false,
+            status: status === 'approved' ? 'approved' : 'draft',
+            note: typeof item.note === 'string' ? item.note : existing.note,
+          })
+        }
+      }
+    }
   }
 
   const ingestStateRepoEntries = (projectId: string, roundMin: number): void => {
@@ -800,9 +1155,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     entry: TimeEntryRow,
     rates: Record<string, number>,
     blocksByRef: ReadonlyMap<string, WorkBlock>,
+    fallbackDefaultCents?: number,
   ): TimeEntryView => {
     const mins = effectiveMinutes(entry)
-    const rateCents = resolveRateCents(rates, entry.user_email)
+    const rateCents = resolveRateCents(rates, entry.user_email, fallbackDefaultCents)
     const amountCents = entry.billable ? Math.round((mins / 60) * rateCents) : 0
     const sources = entry.source_ref ? (blocksByRef.get(entry.source_ref)?.sources ?? []) : []
     return {
@@ -811,6 +1167,94 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       sources,
       rate_cents: rateCents,
       amount_cents: amountCents,
+    }
+  }
+
+  const listAllProjectInvoices = (projectId: string, projectName: string): InvoiceSnapshot[] => {
+    const byId = new Map<string, InvoiceSnapshot>()
+    for (const row of deps.store.listInvoices(projectId)) {
+      byId.set(row.id, parseInvoiceRow(row, projectName, deps.hostName))
+    }
+    if (deps.collabStateSync && isStateSyncConfigured()) {
+      for (const remote of deps.collabStateSync.readInvoices(projectId)) {
+        if (byId.has(remote.id)) continue
+        const parsed = parseSyncedInvoice(remote, projectName, deps.hostName)
+        if (parsed) byId.set(parsed.id, parsed)
+      }
+    }
+    return [...byId.values()].sort((a, b) => b.issued_at.localeCompare(a.issued_at))
+  }
+
+  const findPriorCarryoverMinutes = (
+    projectId: string,
+    projectName: string,
+    beforeIso: string,
+    rolloverEnabled: boolean,
+  ): number => {
+    if (!rolloverEnabled) return 0
+    const beforeMs = Date.parse(beforeIso)
+    if (Number.isNaN(beforeMs)) return 0
+    const prior = listAllProjectInvoices(projectId, projectName)
+      .filter((inv) => {
+        const endMs = Date.parse(inv.range_end)
+        return !Number.isNaN(endMs) && endMs < beforeMs && inv.retainer_summary !== null
+      })
+      .sort(
+        (a, b) => b.range_end.localeCompare(a.range_end) || b.issued_at.localeCompare(a.issued_at),
+      )[0]
+    if (!prior?.retainer_summary?.rollover) return 0
+    return Math.max(0, Math.round(prior.retainer_summary.remaining_minutes))
+  }
+
+  const computeMonthlyRetainerBurn = (
+    project: { id: string; name: string; settings: ProjectSettings },
+    monthRaw: string,
+  ) => {
+    const retainerCents = project.settings.billing_retainer_cents
+    if (retainerCents <= 0) return null
+    const bounds = monthBoundsUtc(monthRaw)
+    const rate = projectEffectiveRate(project.settings)
+    const entries = deps.store.listTimeEntries({
+      projectId: project.id,
+      from: bounds.fromIso,
+      to: bounds.toIso,
+      billableOnly: true,
+    })
+    const billableMinutes = entries.reduce((sum, entry) => sum + effectiveMinutes(entry), 0)
+    const priorCarryoverMinutes = findPriorCarryoverMinutes(
+      project.id,
+      project.name,
+      bounds.fromIso,
+      project.settings.billing_retainer_rollover,
+    )
+    const period = computeRetainerPeriod({
+      retainerCents,
+      retainerHours: project.settings.billing_retainer_hours,
+      effectiveRateCents: rate.effective_rate_cents,
+      overageRateCents: project.settings.billing_overage_rate_cents,
+      retainerRollover: project.settings.billing_retainer_rollover,
+      priorCarryoverMinutes,
+      billableMinutes,
+    })
+    return {
+      month: bounds.month,
+      period_start: bounds.fromDate,
+      period_end: bounds.toDate,
+      retainer_cents: retainerCents,
+      retainer_label: project.settings.billing_retainer_label || DEFAULT_RETAINER_LABEL,
+      includes_hours: project.settings.billing_retainer_includes_hours,
+      rollover: project.settings.billing_retainer_rollover,
+      base_rate_cents: rate.base_rate_cents,
+      effective_rate_cents: rate.effective_rate_cents,
+      included_minutes: period.includedMinutes,
+      carryover_minutes: period.carryoverMinutes,
+      available_minutes: period.availableMinutes,
+      used_minutes: period.usedMinutes,
+      remaining_minutes: period.remainingMinutes,
+      expired_minutes: period.expiredMinutes,
+      overage_minutes: period.overageMinutes,
+      overage_rate_cents: period.overageRateCents,
+      overage_cents: period.overageCents,
     }
   }
 
@@ -861,12 +1305,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     issuerEmail: string,
     selectedPeople: readonly string[] | null,
     entries: readonly TimeEntryRow[],
+    expenses: readonly ProjectExpenseRow[] = [],
+    includeTimeEntries = true,
   ): PeerWatermark[] => {
     const synced = deps.collabStateSync ? deps.collabStateSync.readWatermarks() : {}
     const usersDir = deps.users?.()
     const requiredByEmail = new Map<string, { email: string; name: string | null }>()
 
-    if (usersDir) {
+    if (includeTimeEntries && usersDir) {
       for (const u of usersDir.list()) {
         if (u.role === 'owner') continue
         const hasProject =
@@ -885,6 +1331,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       if (!email || email === issuerEmail) continue
       if (!requiredByEmail.has(email)) {
         requiredByEmail.set(email, { email, name: entry.user_name || null })
+      }
+    }
+
+    for (const expense of expenses) {
+      const email = expense.user_email.trim().toLowerCase()
+      if (!email || email === issuerEmail) continue
+      if (!requiredByEmail.has(email)) {
+        requiredByEmail.set(email, { email, name: expense.user_name || null })
       }
     }
 
@@ -1013,6 +1467,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           usersByEmail,
         )
         ingestStateRepoEntries(project.id, roundMin)
+        ingestStateRepoExpenses(project.id)
       }
 
       const requestedPerson = ctx.query.get('person')?.trim().toLowerCase() || null
@@ -1027,6 +1482,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         ? allInRange.filter((e) => e.user_email.toLowerCase() === effectivePerson)
         : allInRange
 
+      const visibleExpenses = deps.store.listProjectExpenses({
+        projectId: project.id,
+        ...(effectivePerson ? { userEmail: effectivePerson } : {}),
+        from: fromIso.slice(0, 10),
+        to: toIso.slice(0, 10),
+      })
+
+      const effectiveRate = projectEffectiveRate(project.settings)
+
       const visibleRates: Record<string, number> = collab
         ? {
             ...(project.settings.billing_rates[me.email] !== undefined
@@ -1034,12 +1498,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
               : {}),
             ...(project.settings.billing_rates.default !== undefined
               ? { default: project.settings.billing_rates.default }
-              : {}),
+              : effectiveRate.effective_rate_cents > 0
+                ? { default: effectiveRate.effective_rate_cents / 100 }
+                : {}),
           }
         : project.settings.billing_rates
 
       const formattedEntries = visibleEntries.map((entry) =>
-        formatEntry(entry, project.settings.billing_rates, blocksByRef),
+        formatEntry(
+          entry,
+          project.settings.billing_rates,
+          blocksByRef,
+          effectiveRate.effective_rate_cents,
+        ),
       )
 
       const rawAgentHours = await readAgentHoursForProject(
@@ -1087,6 +1558,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const unattendedAgentMinutes = agentHours
         .filter((a) => !a.included)
         .reduce((sum, a) => sum + a.unattended_minutes, 0)
+      const expensesCents = visibleExpenses
+        .filter((e) => e.billable)
+        .reduce((sum, e) => sum + e.amount_cents, 0)
 
       const watermarksOut: Record<
         string,
@@ -1102,22 +1576,37 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         }
       }
 
+      const retainerBurn = collab ? null : computeMonthlyRetainerBurn(project, fromIso)
+
       return {
         project_id: project.id,
         project_name: project.name,
         billing: {
           enabled: true,
           client: project.settings.billing_client,
+          role: project.settings.billing_role,
           rates: visibleRates,
+          base_rate_cents: collab ? 0 : project.settings.billing_base_rate_cents,
+          effective_rate_cents: effectiveRate.effective_rate_cents,
+          discounts: collab ? [] : project.settings.billing_discounts,
           round_min: roundMin,
           idle_min: idleMin,
+          retainer_cents: collab ? 0 : project.settings.billing_retainer_cents,
+          retainer_label: collab ? null : project.settings.billing_retainer_label,
+          retainer_includes_hours: project.settings.billing_retainer_includes_hours,
+          retainer_hours: collab ? null : project.settings.billing_retainer_hours,
+          retainer_rollover: collab ? false : project.settings.billing_retainer_rollover,
+          overage_rate_cents: collab ? null : project.settings.billing_overage_rate_cents,
+          recurring_expenses: collab ? [] : project.settings.billing_recurring_expenses,
         },
         range: { from: fromIso, to: toIso },
         is_owner: !collab,
         current_user: me,
         people,
         entries: formattedEntries,
+        expenses: visibleExpenses,
         agent_hours: agentHours,
+        retainer_burn: retainerBurn,
         totals: {
           billable_minutes: billableMinutes,
           draft_minutes: draftMinutes,
@@ -1125,9 +1614,287 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           invoiced_minutes: invoicedMinutes,
           unattended_agent_minutes: unattendedAgentMinutes,
           billable_cents: billableCents,
+          expenses_cents: expensesCents,
         },
         watermarks: watermarksOut,
       }
+    },
+    { collaborator: true },
+  )
+
+  /** Monthly retainer burn, effective rate breakdown, and recurring expenses summary. */
+  router.on(
+    'GET',
+    '/api/time/projects/:projectId/summary',
+    (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const collab = isCollaborator(ctx.user)
+      const monthParam = ctx.query.get('month')?.trim() || new Date(now()).toISOString().slice(0, 7)
+      if (!MONTH_ONLY_RE.test(monthParam)) {
+        throw new HttpError(422, 'month must be YYYY-MM')
+      }
+      const bounds = monthBoundsUtc(monthParam)
+      const effectiveRate = projectEffectiveRate(project.settings)
+      const retainerBurn = collab ? null : computeMonthlyRetainerBurn(project, bounds.fromIso)
+      const monthlyExpenses = deps.store.listProjectExpenses({
+        projectId: project.id,
+        ...(collab ? { userEmail: currentUserIdentity(ctx.user, deps.users?.()).email } : {}),
+        from: bounds.fromDate,
+        to: bounds.toDate,
+        billableOnly: true,
+      })
+      const oneOffCents = monthlyExpenses.reduce((sum, e) => sum + e.amount_cents, 0)
+      const recurringExpenses = collab ? [] : project.settings.billing_recurring_expenses
+      const recurringCents = recurringExpenses
+        .filter((r) => r.active)
+        .reduce((sum, r) => sum + r.amountCents, 0)
+      return {
+        project_id: project.id,
+        project_name: project.name,
+        month: bounds.month,
+        role_title: project.settings.billing_role,
+        rate_breakdown: collab
+          ? null
+          : {
+              role_title: project.settings.billing_role,
+              base_rate_cents: effectiveRate.base_rate_cents,
+              effective_rate_cents: effectiveRate.effective_rate_cents,
+              rate_discounts: effectiveRate.rate_discounts,
+            },
+        retainer_burn: retainerBurn,
+        recurring_expenses: recurringExpenses,
+        monthly_recurring_cents: recurringCents,
+        monthly_expenses_cents: oneOffCents,
+      }
+    },
+    { collaborator: true },
+  )
+
+  // -- Project expenses routes (owner sees/manages all; collaborator owns only theirs) --
+
+  router.on(
+    'GET',
+    '/api/time/projects/:projectId/expenses',
+    (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const collab = isCollaborator(ctx.user)
+      const me = currentUserIdentity(ctx.user, deps.users?.())
+      if (ctx.query.get('refresh') !== '0') {
+        ingestStateRepoExpenses(project.id)
+      }
+      const fromRaw = ctx.query.get('from')?.trim() || undefined
+      const toRaw = ctx.query.get('to')?.trim() || undefined
+      if (fromRaw && Number.isNaN(Date.parse(fromRaw))) {
+        throw new HttpError(422, `Invalid from date "${fromRaw}"`)
+      }
+      if (toRaw && Number.isNaN(Date.parse(toRaw))) {
+        throw new HttpError(422, `Invalid to date "${toRaw}"`)
+      }
+      const statusRaw = ctx.query.get('status')?.trim() || undefined
+      if (
+        statusRaw !== undefined &&
+        statusRaw !== 'draft' &&
+        statusRaw !== 'approved' &&
+        statusRaw !== 'invoiced'
+      ) {
+        throw new HttpError(422, "status must be 'draft', 'approved', or 'invoiced'")
+      }
+      const requestedPerson = ctx.query.get('person')?.trim().toLowerCase() || undefined
+      const effectivePerson = collab ? me.email : requestedPerson
+      const expenses = deps.store.listProjectExpenses({
+        projectId: project.id,
+        ...(effectivePerson ? { userEmail: effectivePerson } : {}),
+        ...(fromRaw ? { from: fromRaw.slice(0, 10) } : {}),
+        ...(toRaw ? { to: toRaw.slice(0, 10) } : {}),
+        ...(statusRaw ? { status: statusRaw } : {}),
+      })
+      return {
+        project_id: project.id,
+        recurring_expenses: collab ? [] : project.settings.billing_recurring_expenses,
+        expenses,
+      }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/expenses',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const collab = isCollaborator(ctx.user)
+      const me = currentUserIdentity(ctx.user, deps.users?.())
+      const body = objectBody(await ctx.body())
+
+      const requestedEmail = optionalString(body, 'user_email', { max: 200 })?.trim().toLowerCase()
+      if (collab && requestedEmail && requestedEmail !== me.email) {
+        throw new HttpError(403, 'Collaborators can only log their own expenses')
+      }
+      const userEmail = collab ? me.email : requestedEmail || me.email
+      const matchedUser = deps
+        .users?.()
+        .list()
+        .find((u) => u.email.toLowerCase() === userEmail)
+      const userName =
+        optionalString(body, 'user_name', { max: 120 })?.trim() ||
+        matchedUser?.name ||
+        (userEmail === me.email ? me.name : userEmail)
+
+      const incurredRaw =
+        optionalString(body, 'incurred_on', { max: 64 }) ??
+        optionalString(body, 'incurredOn', { max: 64 }) ??
+        new Date(now()).toISOString().slice(0, 10)
+      const incurredDate = incurredRaw.trim().slice(0, 10)
+      if (
+        !DATE_ONLY_RE.test(incurredDate) ||
+        Number.isNaN(Date.parse(`${incurredDate}T00:00:00Z`))
+      ) {
+        throw new HttpError(422, 'incurred_on must be a valid YYYY-MM-DD date')
+      }
+
+      const description = requiredString(body, 'description', { max: 200 }).trim()
+      if (!description) throw new HttpError(422, 'description is required')
+
+      const amountCents = optionalInt(body, 'amount_cents') ?? optionalInt(body, 'amountCents')
+      if (amountCents === undefined || amountCents < 1 || amountCents > MAX_EXPENSE_CENTS) {
+        throw new HttpError(422, 'amount_cents must be a positive integer')
+      }
+
+      const category = optionalString(body, 'category', { max: 60 })?.trim() || null
+      if (body.billable !== undefined && typeof body.billable !== 'boolean') {
+        throw new HttpError(422, 'billable must be a boolean')
+      }
+      const billable = body.billable !== false
+      const statusRaw = optionalString(body, 'status') ?? 'draft'
+      if (statusRaw !== 'draft' && statusRaw !== 'approved') {
+        throw new HttpError(422, "status must be 'draft' or 'approved'")
+      }
+      const note = optionalString(body, 'note', { max: 1000 }) ?? ''
+      const recurringTemplateId =
+        optionalString(body, 'recurring_template_id', { max: 80 }) ??
+        optionalString(body, 'recurringTemplateId', { max: 80 }) ??
+        null
+
+      const created = deps.store.createProjectExpense({
+        projectId: project.id,
+        userEmail,
+        userName,
+        incurredOn: incurredDate,
+        description,
+        category,
+        amountCents,
+        billable,
+        status: statusRaw,
+        note,
+        recurringTemplateId,
+      })
+
+      await mirrorExpenseToStateRepo(created)
+      return created
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'PATCH',
+    '/api/time/expenses/:expenseId',
+    async (ctx) => {
+      const expenseId = ctx.params.expenseId
+      if (!ENTRY_ID_RE.test(expenseId)) throw new HttpError(404, 'Expense not found')
+      const existing = deps.store.getProjectExpense(expenseId)
+      if (!existing) throw new HttpError(404, 'Expense not found')
+
+      requireBillingProject(ctx.user, existing.project_id)
+      const collab = isCollaborator(ctx.user)
+      const me = currentUserIdentity(ctx.user, deps.users?.())
+      if (collab && existing.user_email.toLowerCase() !== me.email) {
+        throw new HttpError(403, 'Collaborators can only edit their own expenses')
+      }
+      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+        throw new HttpError(409, 'Invoiced expenses cannot be modified')
+      }
+
+      const body = objectBody(await ctx.body())
+      const patch: Parameters<WebStore['updateProjectExpense']>[1] = {}
+
+      const incurredRaw =
+        body.incurred_on !== undefined
+          ? optionalString(body, 'incurred_on', { max: 64 })
+          : body.incurredOn !== undefined
+            ? optionalString(body, 'incurredOn', { max: 64 })
+            : undefined
+      if (incurredRaw !== undefined) {
+        const d = incurredRaw.trim().slice(0, 10)
+        if (!DATE_ONLY_RE.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) {
+          throw new HttpError(422, 'incurred_on must be a valid YYYY-MM-DD date')
+        }
+        patch.incurredOn = d
+      }
+      if (body.description !== undefined) {
+        const desc = requiredString(body, 'description', { max: 200 }).trim()
+        if (!desc) throw new HttpError(422, 'description cannot be empty')
+        patch.description = desc
+      }
+      if (body.category !== undefined) {
+        if (body.category === null) patch.category = null
+        else patch.category = optionalString(body, 'category', { max: 60 })?.trim() || null
+      }
+      if (body.amount_cents !== undefined || body.amountCents !== undefined) {
+        const amt = optionalInt(body, 'amount_cents') ?? optionalInt(body, 'amountCents')
+        if (amt === undefined || amt < 1 || amt > MAX_EXPENSE_CENTS) {
+          throw new HttpError(422, 'amount_cents must be a positive integer')
+        }
+        patch.amountCents = amt
+      }
+      if (body.billable !== undefined) {
+        if (typeof body.billable !== 'boolean') {
+          throw new HttpError(422, 'billable must be a boolean')
+        }
+        patch.billable = body.billable
+      }
+      if (body.status !== undefined) {
+        if (body.status !== 'draft' && body.status !== 'approved') {
+          throw new HttpError(422, "status must be 'draft' or 'approved'")
+        }
+        patch.status = body.status
+      }
+      if (body.note !== undefined) {
+        patch.note = optionalString(body, 'note', { max: 1000 }) ?? ''
+      }
+
+      const updated = deps.store.updateProjectExpense(existing.id, patch)
+      if (!updated) throw new HttpError(404, 'Expense not found')
+      await mirrorExpenseToStateRepo(updated)
+      return updated
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'DELETE',
+    '/api/time/expenses/:expenseId',
+    async (ctx) => {
+      const expenseId = ctx.params.expenseId
+      if (!ENTRY_ID_RE.test(expenseId)) throw new HttpError(404, 'Expense not found')
+      const existing = deps.store.getProjectExpense(expenseId)
+      if (!existing) throw new HttpError(404, 'Expense not found')
+
+      requireBillingProject(ctx.user, existing.project_id)
+      const collab = isCollaborator(ctx.user)
+      const me = currentUserIdentity(ctx.user, deps.users?.())
+      if (collab && existing.user_email.toLowerCase() !== me.email) {
+        throw new HttpError(403, 'Collaborators can only delete their own expenses')
+      }
+      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+        throw new HttpError(409, 'Invoiced expenses cannot be deleted')
+      }
+
+      deps.store.deleteProjectExpense(existing.id)
+      await mirrorExpenseToStateRepo(
+        { ...existing, updated_at: new Date(now()).toISOString() },
+        { deleted: true },
+      )
+      return { deleted: true, id: existing.id }
     },
     { collaborator: true },
   )
@@ -1206,11 +1973,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const note = optionalString(body, 'note', { max: 1000 }) ?? ''
       const sourceRef = optionalString(body, 'source_ref', { max: 200 }) ?? null
 
+      const effectiveRate = projectEffectiveRate(project.settings)
+
       // Prevent duplicate inclusion of the same agent day summary.
       if (sourceRaw === 'agent' && sourceRef) {
         const dup = deps.store.findTimeEntryBySourceRef(project.id, userEmail, sourceRef)
         if (dup) {
-          return formatEntry(dup, project.settings.billing_rates, new Map())
+          return formatEntry(
+            dup,
+            project.settings.billing_rates,
+            new Map(),
+            effectiveRate.effective_rate_cents,
+          )
         }
       }
 
@@ -1231,7 +2005,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       })
 
       await mirrorEntryToStateRepo(created)
-      return formatEntry(created, project.settings.billing_rates, new Map())
+      return formatEntry(
+        created,
+        project.settings.billing_rates,
+        new Map(),
+        effectiveRate.effective_rate_cents,
+      )
     },
     { collaborator: true },
   )
@@ -1284,7 +2063,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const updated = deps.store.updateTimeEntry(existing.id, patch)
       if (!updated) throw new HttpError(404, 'Time entry not found')
       await mirrorEntryToStateRepo(updated)
-      return formatEntry(updated, project.settings.billing_rates, new Map())
+      return formatEntry(
+        updated,
+        project.settings.billing_rates,
+        new Map(),
+        projectEffectiveRate(project.settings).effective_rate_cents,
+      )
     },
     { collaborator: true },
   )
@@ -1348,18 +2132,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     '/api/time/projects/:projectId/invoices',
     (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
-      const byId = new Map<string, InvoiceSnapshot>()
-      for (const row of deps.store.listInvoices(project.id)) {
-        byId.set(row.id, parseInvoiceRow(row, project.name, deps.hostName))
-      }
-      if (deps.collabStateSync && isStateSyncConfigured()) {
-        for (const remote of deps.collabStateSync.readInvoices(project.id)) {
-          if (byId.has(remote.id)) continue
-          const parsed = parseSyncedInvoice(remote, project.name, deps.hostName)
-          if (parsed) byId.set(parsed.id, parsed)
-        }
-      }
-      const invoices = [...byId.values()].sort((a, b) => b.issued_at.localeCompare(a.issued_at))
+      const invoices = listAllProjectInvoices(project.id, project.name)
       return { project_id: project.id, invoices }
     },
     { ownerOnly: true },
@@ -1398,6 +2171,83 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     const rangeStart = requiredString(body, 'range_start', { max: 64 })
     const rangeEnd = requiredString(body, 'range_end', { max: 64 })
     const includeDrafts = body.include_drafts === true
+    const includeTimeEntriesRaw = body.includeTimeEntries ?? body.include_time_entries
+    if (includeTimeEntriesRaw !== undefined && typeof includeTimeEntriesRaw !== 'boolean') {
+      throw new HttpError(422, 'includeTimeEntries must be a boolean')
+    }
+    const includeTimeEntries = includeTimeEntriesRaw !== false
+
+    const includeRetainerRaw = body.includeRetainer ?? body.include_retainer
+    if (includeRetainerRaw !== undefined && typeof includeRetainerRaw !== 'boolean') {
+      throw new HttpError(422, 'includeRetainer must be a boolean')
+    }
+    const includeRetainer = includeRetainerRaw === true
+
+    const retainerIncludesHoursRaw = body.retainerIncludesHours ?? body.retainer_includes_hours
+    if (retainerIncludesHoursRaw !== undefined && typeof retainerIncludesHoursRaw !== 'boolean') {
+      throw new HttpError(422, 'retainerIncludesHours must be a boolean')
+    }
+    const retainerIncludesHours =
+      retainerIncludesHoursRaw ?? project.settings.billing_retainer_includes_hours
+
+    const retainerRolloverRaw = body.retainerRollover ?? body.retainer_rollover
+    if (retainerRolloverRaw !== undefined && typeof retainerRolloverRaw !== 'boolean') {
+      throw new HttpError(422, 'retainerRollover must be a boolean')
+    }
+    const retainerRollover = retainerRolloverRaw ?? project.settings.billing_retainer_rollover
+
+    const billOverageRaw = body.billOverage ?? body.bill_overage
+    if (billOverageRaw !== undefined && typeof billOverageRaw !== 'boolean') {
+      throw new HttpError(422, 'billOverage must be a boolean')
+    }
+    const billOverage = billOverageRaw !== false
+
+    const overageRateRaw = body.overageRateCents ?? body.overage_rate_cents
+    let overageRateCents: number | null = project.settings.billing_overage_rate_cents
+    if (overageRateRaw !== undefined) {
+      if (overageRateRaw === null) {
+        overageRateCents = null
+      } else if (
+        typeof overageRateRaw !== 'number' ||
+        !Number.isInteger(overageRateRaw) ||
+        overageRateRaw < 0 ||
+        overageRateRaw > MAX_EXPENSE_CENTS
+      ) {
+        throw new HttpError(422, 'overageRateCents must be a non-negative integer or null')
+      } else {
+        overageRateCents = overageRateRaw
+      }
+    }
+
+    const retainerHoursRaw = body.retainerHours ?? body.retainer_hours
+    let retainerHours: number | null = project.settings.billing_retainer_hours
+    if (retainerHoursRaw !== undefined) {
+      if (retainerHoursRaw === null) {
+        retainerHours = null
+      } else if (
+        typeof retainerHoursRaw !== 'number' ||
+        !Number.isFinite(retainerHoursRaw) ||
+        retainerHoursRaw <= 0 ||
+        retainerHoursRaw > 744
+      ) {
+        throw new HttpError(422, 'retainerHours must be a positive number up to 744 or null')
+      } else {
+        retainerHours = Math.round(retainerHoursRaw * 100) / 100
+      }
+    }
+
+    const roleTitleRaw = body.roleTitle ?? body.role_title
+    const roleTitle =
+      roleTitleRaw === undefined
+        ? project.settings.billing_role
+        : roleTitleRaw === null
+          ? null
+          : typeof roleTitleRaw === 'string'
+            ? roleTitleRaw.trim().slice(0, 160) || null
+            : (() => {
+                throw new HttpError(422, 'roleTitle must be a string or null')
+              })()
+
     let selectedPeople: string[] | null = null
     if (body.people !== undefined && body.people !== null) {
       if (!Array.isArray(body.people) || !body.people.every((p) => typeof p === 'string')) {
@@ -1413,29 +2263,96 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       explicitIds = new Set(body.entry_ids)
     }
 
-    const roundMin = project.settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN
-    ingestStateRepoEntries(project.id, roundMin)
-
-    const { fromIso, toIso } = normalizeDateRange(rangeStart, rangeEnd, now())
-    let candidates = deps.store.listTimeEntries({
-      projectId: project.id,
-      from: fromIso,
-      to: toIso,
-    })
-    if (explicitIds) {
-      candidates = candidates.filter((e) => explicitIds.has(e.id))
-    } else {
-      candidates = candidates.filter((e) => e.status !== 'invoiced' && e.invoice_id === null)
-      if (!includeDrafts) {
-        candidates = candidates.filter((e) => e.status === 'approved')
+    const recurringIdsRaw = body.recurringExpenseIds ?? body.recurring_expense_ids
+    const selectedRecurring: RecurringExpenseTemplate[] = []
+    if (recurringIdsRaw !== undefined && recurringIdsRaw !== null) {
+      if (
+        !Array.isArray(recurringIdsRaw) ||
+        !recurringIdsRaw.every((id) => typeof id === 'string')
+      ) {
+        throw new HttpError(422, 'recurringExpenseIds must be an array of template IDs')
+      }
+      const byId = new Map(project.settings.billing_recurring_expenses.map((t) => [t.id, t]))
+      const seen = new Set<string>()
+      for (const rawId of recurringIdsRaw) {
+        const id = rawId.trim()
+        if (!id || seen.has(id)) continue
+        const tpl = byId.get(id)
+        if (!tpl) throw new HttpError(422, `Unknown recurring expense template: ${id}`)
+        seen.add(id)
+        selectedRecurring.push({ ...tpl, active: true })
       }
     }
-    if (selectedPeople !== null) {
-      candidates = candidates.filter((e) => selectedPeople.includes(e.user_email.toLowerCase()))
+
+    const roundMin = project.settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN
+    ingestStateRepoEntries(project.id, roundMin)
+    ingestStateRepoExpenses(project.id)
+
+    const { fromIso, toIso } = normalizeDateRange(rangeStart, rangeEnd, now())
+
+    const expenseIdsRaw = body.expenseIds ?? body.expense_ids
+    const selectedExpenses: ProjectExpenseRow[] = []
+    if (expenseIdsRaw !== undefined && expenseIdsRaw !== null) {
+      if (!Array.isArray(expenseIdsRaw) || !expenseIdsRaw.every((id) => typeof id === 'string')) {
+        throw new HttpError(422, 'expenseIds must be an array of expense IDs')
+      }
+      const seen = new Set<string>()
+      for (const rawId of expenseIdsRaw) {
+        const id = rawId.trim()
+        if (!id || seen.has(id)) continue
+        const found = deps.store.getProjectExpense(id)
+        if (!found || found.project_id !== project.id) {
+          throw new HttpError(422, `Expense ${id} not found for project ${project.id}`)
+        }
+        seen.add(id)
+        selectedExpenses.push(found)
+      }
+    }
+
+    let discounts: BillingDiscount[] = project.settings.billing_discounts
+    const discountIdsRaw = body.discountIds ?? body.discount_ids
+    if (body.discounts !== undefined && body.discounts !== null) {
+      discounts = parseDiscountsOverride(body.discounts)
+    } else if (discountIdsRaw !== undefined && discountIdsRaw !== null) {
+      if (!Array.isArray(discountIdsRaw) || !discountIdsRaw.every((id) => typeof id === 'string')) {
+        throw new HttpError(422, 'discountIds must be an array of discount IDs')
+      }
+      const wanted = new Set(discountIdsRaw.map((id) => id.trim()))
+      discounts = project.settings.billing_discounts.map((d) => ({
+        ...d,
+        active: wanted.has(d.id),
+      }))
+    }
+
+    let candidates: TimeEntryRow[] = []
+    if (includeTimeEntries) {
+      candidates = deps.store.listTimeEntries({
+        projectId: project.id,
+        from: fromIso,
+        to: toIso,
+      })
+      if (explicitIds) {
+        candidates = candidates.filter((e) => explicitIds.has(e.id))
+      } else {
+        candidates = candidates.filter((e) => e.status !== 'invoiced' && e.invoice_id === null)
+        if (!includeDrafts) {
+          candidates = candidates.filter((e) => e.status === 'approved')
+        }
+      }
+      if (selectedPeople !== null) {
+        candidates = candidates.filter((e) => selectedPeople.includes(e.user_email.toLowerCase()))
+      }
     }
 
     const me = currentUserIdentity(user, deps.users?.())
-    const watermarks = gatherInvoiceWatermarks(project.id, me.email, selectedPeople, candidates)
+    const watermarks = gatherInvoiceWatermarks(
+      project.id,
+      me.email,
+      selectedPeople,
+      candidates,
+      selectedExpenses,
+      includeTimeEntries,
+    )
     const hubPrefix = formatHubPrefix(deps.hostName)
     const year = new Date(Date.parse(toIso)).getUTCFullYear()
     const seq = deps.store.nextInvoiceSequence(hubPrefix, year)
@@ -1454,21 +2371,51 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       }
     }
 
+    const priorCarryoverRaw = body.priorCarryoverMinutes ?? body.prior_carryover_minutes
+    const priorCarryoverMinutes =
+      typeof priorCarryoverRaw === 'number' &&
+      Number.isFinite(priorCarryoverRaw) &&
+      priorCarryoverRaw >= 0
+        ? Math.round(priorCarryoverRaw)
+        : findPriorCarryoverMinutes(project.id, project.name, fromIso, retainerRollover)
+
+    const retainerCents = includeRetainer ? project.settings.billing_retainer_cents : 0
+    const retainerInput =
+      includeRetainer && retainerCents > 0
+        ? {
+            label: project.settings.billing_retainer_label || DEFAULT_RETAINER_LABEL,
+            amountCents: retainerCents,
+            includesHours: retainerIncludesHours,
+            retainerHours,
+            retainerRollover,
+            overageRateCents,
+            priorCarryoverMinutes,
+            billOverage,
+          }
+        : null
+
     const result = buildInvoiceSnapshot({
       hubId: deps.hostName,
       seq,
       project: { id: project.id, name: project.name },
       client,
+      roleTitle,
       range: { start: rangeStart, end: rangeEnd },
       entries: candidates.map(toTimeEntryRecord),
       rates: project.settings.billing_rates,
+      baseRateCents: project.settings.billing_base_rate_cents || null,
+      discounts,
+      retainer: retainerInput,
+      billOverage,
+      recurringExpenses: selectedRecurring,
+      expenses: selectedExpenses.map(toProjectExpense),
       watermarks,
       issuerEmail: me.email,
       issuedBy: me.name,
       now: now(),
     })
 
-    return { result, hubPrefix, year, seq }
+    return { result, hubPrefix, year, seq, selectedExpenses }
   }
 
   /** Dry-run invoice preview & peer watermark validation (persists nothing). */
@@ -1515,10 +2462,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           })
           return RAW
         }
+        if (result.error === 'expenses_already_invoiced') {
+          sendJson(ctx.res, 409, {
+            error: 'expenses_already_invoiced',
+            detail: 'One or more selected expenses are already invoiced',
+            expense_ids: result.expense_ids,
+          })
+          return RAW
+        }
         if (result.error === 'no_billable_entries') {
           sendJson(ctx.res, 422, {
             error: 'no_billable_entries',
-            detail: 'No billable time entries match this billing period',
+            detail: 'No billable time entries, retainer, or expenses match this billing period',
           })
           return RAW
         }
@@ -1526,8 +2481,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         return RAW
       }
 
-      const { invoice, line_items_json, client_json } = result
+      const { invoice, line_items_json, retainer_json, expenses_json, meta_json, client_json } =
+        result
       const entryIds = invoice.line_items.map((item) => item.entry_id)
+      const expenseIds = invoice.expense_lines
+        .map((item) => item.expense_id)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
 
       try {
         deps.store.createInvoice(
@@ -1539,6 +2498,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             rangeStart: invoice.range_start,
             rangeEnd: invoice.range_end,
             lineItemsJson: line_items_json,
+            retainerCents: invoice.retainer_cents,
+            laborCents: invoice.labor_cents,
+            expensesCents: invoice.expenses_cents,
+            discountCents: invoice.discount_cents,
+            totalCents: invoice.total_cents,
+            retainerJson: retainer_json,
+            expensesJson: expenses_json,
+            metaJson: meta_json,
             subtotalCents: invoice.subtotal_cents,
             totalMinutes: invoice.total_minutes,
             issuedBy: invoice.issued_by,
@@ -1548,9 +2515,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             seq,
           },
           entryIds,
+          expenseIds,
         )
       } catch (error) {
         throw new HttpError(409, (error as Error).message)
+      }
+
+      for (const expId of expenseIds) {
+        const lockedExp = deps.store.getProjectExpense(expId)
+        if (lockedExp) await mirrorExpenseToStateRepo(lockedExp)
       }
 
       // Mirror frozen invoice snapshot to Option 2 `aico-collab-state` when configured.

@@ -12,11 +12,12 @@
 import { randomUUID } from 'node:crypto'
 import { baseOf, metaClock } from '@aico/shared/hlc'
 import { type Database, openPrivateDb, readMeta, transactor, writeMeta } from '@aico/store'
+import type { BillingDiscount, ExpenseStatus, RecurringExpenseTemplate } from '@aico/time'
 import { hostNameFrom } from './config'
 import type { SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -213,6 +214,9 @@ const MIGRATIONS: Record<number, string> = {
       );
       CREATE INDEX IF NOT EXISTS invoices_seq ON invoices (seq);
       CREATE INDEX IF NOT EXISTS invoices_proj_issued ON invoices (project_id, issued_at);`,
+  // P6b: retainers, role/rate discounts, recurring/one-off project_expenses, and extended invoice columns.
+  // Applied via migrateRetainerAndExpenses() so rewound/replayed migrations stay idempotent.
+  10: '',
 }
 
 /**
@@ -298,9 +302,19 @@ export interface ProjectSettings {
   active_mode: string
   billing_enabled: boolean
   billing_client: string | null
+  billing_role: string | null
   billing_rates: Record<string, number>
+  billing_base_rate_cents: number
+  billing_discounts: BillingDiscount[]
   billing_round_min: number
   billing_idle_min: number
+  billing_retainer_cents: number
+  billing_retainer_label: string | null
+  billing_retainer_includes_hours: boolean
+  billing_retainer_hours: number | null
+  billing_retainer_rollover: boolean
+  billing_overage_rate_cents: number | null
+  billing_recurring_expenses: RecurringExpenseTemplate[]
 }
 
 export interface SessionOwner {
@@ -405,6 +419,24 @@ export interface TimeEntryRow {
   updated_at: string
 }
 
+export interface ProjectExpenseRow {
+  id: string
+  project_id: string
+  user_email: string
+  user_name: string
+  incurred_on: string
+  description: string
+  category: string | null
+  amount_cents: number
+  billable: boolean
+  status: ExpenseStatus
+  note: string
+  invoice_id: string | null
+  recurring_template_id: string | null
+  created_at: string
+  updated_at: string
+}
+
 export interface InvoiceRow {
   id: string
   number: string
@@ -413,6 +445,14 @@ export interface InvoiceRow {
   range_start: string
   range_end: string
   line_items_json: string
+  retainer_cents: number
+  labor_cents: number
+  expenses_cents: number
+  discount_cents: number
+  total_cents: number
+  retainer_json: string | null
+  expenses_json: string
+  meta_json: string | null
   subtotal_cents: number
   total_minutes: number
   issued_by: string
@@ -450,6 +490,91 @@ function positiveIntOr(raw: unknown, fallback: number): number {
   return Number.isInteger(n) && n > 0 ? n : fallback
 }
 
+function nonNegativeIntOr(raw: unknown, fallback: number): number {
+  if (raw === null || raw === undefined || raw === '') return fallback
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : fallback
+}
+
+function nullableNonNegativeInt(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null
+  const n = Number(raw)
+  return Number.isInteger(n) && n >= 0 ? n : null
+}
+
+function nullablePositiveNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n : null
+}
+
+function parseBillingDiscounts(raw: unknown): BillingDiscount[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const out: BillingDiscount[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+      const label = typeof rec.label === 'string' ? rec.label.trim() : ''
+      const kind = rec.kind
+      const amount = typeof rec.amount === 'number' ? rec.amount : Number.NaN
+      if (
+        !id ||
+        !label ||
+        (kind !== 'rate_cents' && kind !== 'percent' && kind !== 'fixed_cents') ||
+        !Number.isFinite(amount) ||
+        amount < 0
+      ) {
+        continue
+      }
+      out.push({
+        id,
+        label,
+        kind,
+        amount:
+          kind === 'percent' ? Math.min(100, Math.round(amount * 100) / 100) : Math.round(amount),
+        active: rec.active !== false,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
+function parseRecurringExpenses(raw: unknown): RecurringExpenseTemplate[] {
+  if (typeof raw !== 'string' || !raw.trim()) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const out: RecurringExpenseTemplate[] = []
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+      const rec = item as Record<string, unknown>
+      const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+      const description = typeof rec.description === 'string' ? rec.description.trim() : ''
+      const amountCents =
+        typeof rec.amountCents === 'number' ? Math.round(rec.amountCents) : Number.NaN
+      if (!id || !description || !Number.isFinite(amountCents) || amountCents <= 0) continue
+      const category =
+        typeof rec.category === 'string' && rec.category.trim() ? rec.category.trim() : undefined
+      out.push({
+        id,
+        description,
+        amountCents,
+        ...(category ? { category } : {}),
+        active: rec.active !== false,
+      })
+    }
+    return out
+  } catch {
+    return []
+  }
+}
+
 function settings(row: Row): ProjectSettings {
   return {
     project_id: String(row.project_id),
@@ -461,9 +586,27 @@ function settings(row: Row): ProjectSettings {
       row.billing_client === null || row.billing_client === undefined
         ? null
         : String(row.billing_client),
+    billing_role:
+      row.billing_role === null || row.billing_role === undefined ? null : String(row.billing_role),
     billing_rates: parseBillingRates(row.billing_rates),
+    billing_base_rate_cents: nonNegativeIntOr(row.billing_base_rate_cents, 0),
+    billing_discounts: parseBillingDiscounts(row.billing_discounts),
     billing_round_min: positiveIntOr(row.billing_round_min, DEFAULT_BILLING_ROUND_MIN),
     billing_idle_min: positiveIntOr(row.billing_idle_min, DEFAULT_BILLING_IDLE_MIN),
+    billing_retainer_cents: nonNegativeIntOr(row.billing_retainer_cents, 0),
+    billing_retainer_label:
+      row.billing_retainer_label === null || row.billing_retainer_label === undefined
+        ? null
+        : String(row.billing_retainer_label),
+    billing_retainer_includes_hours:
+      row.billing_retainer_includes_hours === null ||
+      row.billing_retainer_includes_hours === undefined
+        ? true
+        : Number(row.billing_retainer_includes_hours) === 1,
+    billing_retainer_hours: nullablePositiveNumber(row.billing_retainer_hours),
+    billing_retainer_rollover: Number(row.billing_retainer_rollover ?? 0) === 1,
+    billing_overage_rate_cents: nullableNonNegativeInt(row.billing_overage_rate_cents),
+    billing_recurring_expenses: parseRecurringExpenses(row.billing_recurring_expenses),
   }
 }
 
@@ -506,6 +649,7 @@ export class WebStore {
         // A new file starts at version 1 (SCHEMA above) and climbs like an old one.
         for (let from = Number(version ?? 1); from < SCHEMA_VERSION; from += 1) {
           if (from === 7) this.migrateProjectBilling()
+          else if (from === 10) this.migrateRetainerAndExpenses()
           else this.db.exec(MIGRATIONS[from] as string)
           if (from === 1) this.backfillSync()
         }
@@ -557,6 +701,88 @@ export class WebStore {
     for (const [name, definition] of columns) {
       if (!existing.has(name)) {
         this.db.exec(`ALTER TABLE project_settings ADD COLUMN ${name} ${definition}`)
+      }
+    }
+  }
+
+  /** Schema 10 -> 11: adds retainer, discount, role, recurring/one-off expense, and extended invoice columns. */
+  private migrateRetainerAndExpenses(): void {
+    const existingSettings = new Set(
+      (this.db.prepare('PRAGMA table_info(project_settings)').all() as Row[]).map((col) =>
+        String(col.name),
+      ),
+    )
+    const settingsColumns: [string, string][] = [
+      ['billing_role', 'TEXT'],
+      ['billing_base_rate_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['billing_discounts', "TEXT NOT NULL DEFAULT '[]'"],
+      ['billing_retainer_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['billing_retainer_label', 'TEXT'],
+      [
+        'billing_retainer_includes_hours',
+        'INTEGER NOT NULL DEFAULT 1 CHECK (billing_retainer_includes_hours IN (0, 1))',
+      ],
+      ['billing_retainer_hours', 'REAL'],
+      [
+        'billing_retainer_rollover',
+        'INTEGER NOT NULL DEFAULT 0 CHECK (billing_retainer_rollover IN (0, 1))',
+      ],
+      ['billing_overage_rate_cents', 'INTEGER'],
+      ['billing_recurring_expenses', "TEXT NOT NULL DEFAULT '[]'"],
+    ]
+    for (const [name, definition] of settingsColumns) {
+      if (!existingSettings.has(name)) {
+        this.db.exec(`ALTER TABLE project_settings ADD COLUMN ${name} ${definition}`)
+      }
+    }
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS project_expenses (
+        id                    TEXT PRIMARY KEY,
+        project_id            TEXT NOT NULL,
+        user_email            TEXT NOT NULL,
+        user_name             TEXT NOT NULL DEFAULT '',
+        incurred_on           TEXT NOT NULL,
+        description           TEXT NOT NULL,
+        category              TEXT,
+        amount_cents          INTEGER NOT NULL,
+        billable              INTEGER NOT NULL DEFAULT 1 CHECK (billable IN (0, 1)),
+        status                TEXT NOT NULL DEFAULT 'draft',
+        note                  TEXT NOT NULL DEFAULT '',
+        invoice_id            TEXT,
+        recurring_template_id TEXT,
+        created_at            TEXT NOT NULL,
+        updated_at            TEXT NOT NULL,
+        sync_at               INTEGER NOT NULL DEFAULT 0,
+        origin                TEXT    NOT NULL DEFAULT '',
+        prev                  INTEGER,
+        prev_origin           TEXT,
+        deleted               INTEGER NOT NULL DEFAULT 0,
+        seq                   INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS project_expenses_seq ON project_expenses (seq);
+      CREATE INDEX IF NOT EXISTS project_expenses_proj_date ON project_expenses (project_id, incurred_on);
+      CREATE INDEX IF NOT EXISTS project_expenses_invoice ON project_expenses (invoice_id);
+    `)
+
+    const existingInvoices = new Set(
+      (this.db.prepare('PRAGMA table_info(invoices)').all() as Row[]).map((col) =>
+        String(col.name),
+      ),
+    )
+    const invoiceColumns: [string, string][] = [
+      ['retainer_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['labor_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['expenses_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['discount_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['total_cents', 'INTEGER NOT NULL DEFAULT 0'],
+      ['retainer_json', 'TEXT'],
+      ['expenses_json', "TEXT NOT NULL DEFAULT '[]'"],
+      ['meta_json', 'TEXT'],
+    ]
+    for (const [name, definition] of invoiceColumns) {
+      if (!existingInvoices.has(name)) {
+        this.db.exec(`ALTER TABLE invoices ADD COLUMN ${name} ${definition}`)
       }
     }
   }
@@ -1126,9 +1352,19 @@ export class WebStore {
       displayOrder?: number
       billingEnabled?: boolean
       billingClient?: string | null
+      billingRole?: string | null
       billingRates?: Record<string, number>
+      billingBaseRateCents?: number
+      billingDiscounts?: BillingDiscount[]
       billingRoundMin?: number
       billingIdleMin?: number
+      billingRetainerCents?: number
+      billingRetainerLabel?: string | null
+      billingRetainerIncludesHours?: boolean
+      billingRetainerHours?: number | null
+      billingRetainerRollover?: boolean
+      billingOverageRateCents?: number | null
+      billingRecurringExpenses?: RecurringExpenseTemplate[]
     },
   ): ProjectSettings {
     this.transaction(() => {
@@ -1142,9 +1378,19 @@ export class WebStore {
         active_mode: fields.activeMode ?? 'shell',
         billing_enabled: fields.billingEnabled ? 1 : 0,
         billing_client: fields.billingClient ?? null,
+        billing_role: fields.billingRole ?? null,
         billing_rates: JSON.stringify(fields.billingRates ?? {}),
+        billing_base_rate_cents: fields.billingBaseRateCents ?? 0,
+        billing_discounts: JSON.stringify(fields.billingDiscounts ?? []),
         billing_round_min: fields.billingRoundMin ?? DEFAULT_BILLING_ROUND_MIN,
         billing_idle_min: fields.billingIdleMin ?? DEFAULT_BILLING_IDLE_MIN,
+        billing_retainer_cents: fields.billingRetainerCents ?? 0,
+        billing_retainer_label: fields.billingRetainerLabel ?? null,
+        billing_retainer_includes_hours: fields.billingRetainerIncludesHours === false ? 0 : 1,
+        billing_retainer_hours: fields.billingRetainerHours ?? null,
+        billing_retainer_rollover: fields.billingRetainerRollover ? 1 : 0,
+        billing_overage_rate_cents: fields.billingOverageRateCents ?? null,
+        billing_recurring_expenses: JSON.stringify(fields.billingRecurringExpenses ?? []),
       }
       if (!existing)
         this.insertRow('project_settings', {
@@ -1168,10 +1414,29 @@ export class WebStore {
         if (fields.billingEnabled !== undefined)
           changes.billing_enabled = fields.billingEnabled ? 1 : 0
         if (fields.billingClient !== undefined) changes.billing_client = fields.billingClient
+        if (fields.billingRole !== undefined) changes.billing_role = fields.billingRole
         if (fields.billingRates !== undefined)
           changes.billing_rates = JSON.stringify(fields.billingRates)
+        if (fields.billingBaseRateCents !== undefined)
+          changes.billing_base_rate_cents = Math.max(0, Math.round(fields.billingBaseRateCents))
+        if (fields.billingDiscounts !== undefined)
+          changes.billing_discounts = JSON.stringify(fields.billingDiscounts)
         if (fields.billingRoundMin !== undefined) changes.billing_round_min = fields.billingRoundMin
         if (fields.billingIdleMin !== undefined) changes.billing_idle_min = fields.billingIdleMin
+        if (fields.billingRetainerCents !== undefined)
+          changes.billing_retainer_cents = Math.max(0, Math.round(fields.billingRetainerCents))
+        if (fields.billingRetainerLabel !== undefined)
+          changes.billing_retainer_label = fields.billingRetainerLabel
+        if (fields.billingRetainerIncludesHours !== undefined)
+          changes.billing_retainer_includes_hours = fields.billingRetainerIncludesHours ? 1 : 0
+        if (fields.billingRetainerHours !== undefined)
+          changes.billing_retainer_hours = fields.billingRetainerHours
+        if (fields.billingRetainerRollover !== undefined)
+          changes.billing_retainer_rollover = fields.billingRetainerRollover ? 1 : 0
+        if (fields.billingOverageRateCents !== undefined)
+          changes.billing_overage_rate_cents = fields.billingOverageRateCents
+        if (fields.billingRecurringExpenses !== undefined)
+          changes.billing_recurring_expenses = JSON.stringify(fields.billingRecurringExpenses)
         if (this.edit('project_settings', 'project_id', projectId, changes))
           this.db
             .prepare('UPDATE project_settings SET updated_at = ? WHERE project_id = ?')
@@ -1786,7 +2051,207 @@ export class WebStore {
     })
   }
 
+  // -- Synced project expenses ------------------------------------------------
+
+  private expenseFromRow(row: Row): ProjectExpenseRow {
+    const status = String(row.status)
+    return {
+      id: String(row.id),
+      project_id: String(row.project_id),
+      user_email: String(row.user_email),
+      user_name: String(row.user_name ?? ''),
+      incurred_on: String(row.incurred_on),
+      description: String(row.description),
+      category: row.category === null || row.category === undefined ? null : String(row.category),
+      amount_cents: Math.max(0, Math.round(Number(row.amount_cents))),
+      billable: Number(row.billable) === 1,
+      status: status === 'approved' || status === 'invoiced' ? (status as ExpenseStatus) : 'draft',
+      note: String(row.note ?? ''),
+      invoice_id:
+        row.invoice_id === null || row.invoice_id === undefined ? null : String(row.invoice_id),
+      recurring_template_id:
+        row.recurring_template_id === null || row.recurring_template_id === undefined
+          ? null
+          : String(row.recurring_template_id),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    }
+  }
+
+  getProjectExpense(id: string): ProjectExpenseRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM project_expenses WHERE id = ? AND deleted = 0')
+      .get(id) as Row | undefined
+    return row ? this.expenseFromRow(row) : null
+  }
+
+  /** Lookup an expense by id including tombstoned rows (`deleted = 1`). */
+  getProjectExpenseRecord(id: string): { row: ProjectExpenseRow; deleted: boolean } | null {
+    const row = this.db.prepare('SELECT * FROM project_expenses WHERE id = ?').get(id) as
+      | Row
+      | undefined
+    return row ? { row: this.expenseFromRow(row), deleted: Number(row.deleted) === 1 } : null
+  }
+
+  listProjectExpenses(
+    filter: {
+      projectId?: string
+      userEmail?: string
+      from?: string
+      to?: string
+      status?: ExpenseStatus
+      billableOnly?: boolean
+    } = {},
+  ): ProjectExpenseRow[] {
+    const clauses: string[] = ['deleted = 0']
+    const values: Value[] = []
+    if (filter.projectId) {
+      clauses.push('project_id = ?')
+      values.push(filter.projectId.trim().toLowerCase())
+    }
+    if (filter.userEmail) {
+      clauses.push('user_email = ?')
+      values.push(filter.userEmail.trim().toLowerCase())
+    }
+    if (filter.from) {
+      clauses.push('incurred_on >= ?')
+      values.push(filter.from.slice(0, 10))
+    }
+    if (filter.to) {
+      clauses.push('incurred_on <= ?')
+      values.push(filter.to.slice(0, 10))
+    }
+    if (filter.status) {
+      clauses.push('status = ?')
+      values.push(filter.status)
+    }
+    if (filter.billableOnly) {
+      clauses.push('billable = 1')
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM project_expenses WHERE ${clauses.join(' AND ')} ORDER BY incurred_on DESC, created_at DESC, id ASC`,
+      )
+      .all(...values) as Row[]
+    return rows.map((row) => this.expenseFromRow(row))
+  }
+
+  createProjectExpense(input: {
+    id?: string
+    projectId: string
+    userEmail: string
+    userName?: string
+    incurredOn: string
+    description: string
+    category?: string | null
+    amountCents: number
+    billable?: boolean
+    status?: ExpenseStatus
+    note?: string
+    invoiceId?: string | null
+    recurringTemplateId?: string | null
+  }): ProjectExpenseRow {
+    const id = input.id?.trim() || randomUUID()
+    const at = new Date(this.wall()).toISOString()
+    this.transaction(() => {
+      this.insertRow('project_expenses', {
+        id,
+        project_id: input.projectId.trim().toLowerCase(),
+        user_email: input.userEmail.trim().toLowerCase(),
+        user_name: (input.userName ?? '').trim(),
+        incurred_on: input.incurredOn.trim().slice(0, 10),
+        description: input.description.trim().slice(0, 200),
+        category: input.category?.trim() ? input.category.trim().slice(0, 60) : null,
+        amount_cents: Math.max(1, Math.round(input.amountCents)),
+        billable: input.billable === false ? 0 : 1,
+        status: input.status ?? 'draft',
+        note: (input.note ?? '').trim().slice(0, 1000),
+        invoice_id: input.invoiceId ?? null,
+        recurring_template_id: input.recurringTemplateId?.trim() || null,
+        created_at: at,
+        updated_at: at,
+      })
+    })
+    return this.getProjectExpense(id) as ProjectExpenseRow
+  }
+
+  updateProjectExpense(
+    id: string,
+    patch: {
+      incurredOn?: string
+      description?: string
+      category?: string | null
+      amountCents?: number
+      billable?: boolean
+      status?: 'draft' | 'approved'
+      note?: string
+    },
+  ): ProjectExpenseRow | null {
+    return this.transaction(() => {
+      const existing = this.getProjectExpense(id)
+      if (!existing) return null
+      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+        throw new Error('Invoiced expenses cannot be modified')
+      }
+      const changes: Record<string, Value> = {}
+      if (patch.incurredOn !== undefined) changes.incurred_on = patch.incurredOn.trim().slice(0, 10)
+      if (patch.description !== undefined)
+        changes.description = patch.description.trim().slice(0, 200)
+      if (patch.category !== undefined) {
+        changes.category = patch.category?.trim() ? patch.category.trim().slice(0, 60) : null
+      }
+      if (patch.amountCents !== undefined)
+        changes.amount_cents = Math.max(1, Math.round(patch.amountCents))
+      if (patch.billable !== undefined) changes.billable = patch.billable ? 1 : 0
+      if (patch.status !== undefined) changes.status = patch.status
+      if (patch.note !== undefined) changes.note = patch.note.trim().slice(0, 1000)
+      if (this.edit('project_expenses', 'id', id, changes)) {
+        this.db
+          .prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?')
+          .run(new Date(this.wall()).toISOString(), id)
+      }
+      return this.getProjectExpense(id)
+    })
+  }
+
+  deleteProjectExpense(id: string): boolean {
+    return this.transaction(() => {
+      const existing = this.getProjectExpense(id)
+      if (!existing) return false
+      if (existing.status === 'invoiced' || existing.invoice_id !== null) {
+        throw new Error('Invoiced expenses cannot be deleted')
+      }
+      const changed = this.edit('project_expenses', 'id', id, { deleted: 1 })
+      if (changed) {
+        this.db
+          .prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?')
+          .run(new Date(this.wall()).toISOString(), id)
+      }
+      return changed
+    })
+  }
+
   private invoiceFromRow(row: Row): InvoiceRow {
+    const subtotalCents = Number(row.subtotal_cents)
+    const retainerCents = nonNegativeIntOr(row.retainer_cents, 0)
+    const expensesCents = nonNegativeIntOr(row.expenses_cents, 0)
+    const discountCents = nonNegativeIntOr(row.discount_cents, 0)
+    const rawLabor = nonNegativeIntOr(row.labor_cents, 0)
+    const rawTotal = nonNegativeIntOr(row.total_cents, 0)
+    const metaJson =
+      row.meta_json === null || row.meta_json === undefined ? null : String(row.meta_json)
+    const retainerJson =
+      row.retainer_json === null || row.retainer_json === undefined
+        ? null
+        : String(row.retainer_json)
+    const isLegacy =
+      metaJson === null &&
+      retainerJson === null &&
+      retainerCents === 0 &&
+      expensesCents === 0 &&
+      discountCents === 0 &&
+      rawLabor === 0 &&
+      rawTotal === 0
     return {
       id: String(row.id),
       number: String(row.number),
@@ -1795,7 +2260,18 @@ export class WebStore {
       range_start: String(row.range_start),
       range_end: String(row.range_end),
       line_items_json: String(row.line_items_json),
-      subtotal_cents: Number(row.subtotal_cents),
+      retainer_cents: retainerCents,
+      labor_cents: isLegacy ? subtotalCents : rawLabor,
+      expenses_cents: expensesCents,
+      discount_cents: discountCents,
+      total_cents: isLegacy ? subtotalCents : rawTotal,
+      retainer_json: retainerJson,
+      expenses_json:
+        row.expenses_json === null || row.expenses_json === undefined
+          ? '[]'
+          : String(row.expenses_json),
+      meta_json: metaJson,
+      subtotal_cents: subtotalCents,
       total_minutes: Number(row.total_minutes),
       issued_by: String(row.issued_by),
       issued_at: String(row.issued_at),
@@ -1840,8 +2316,8 @@ export class WebStore {
   }
 
   /**
-   * Atomically persist a frozen invoice row and mark every included entry `invoiced`.
-   * Refuses overwriting an existing invoice id or double-invoicing any entry.
+   * Atomically persist a frozen invoice row and mark every included time entry & expense `invoiced`.
+   * Refuses overwriting an existing invoice id or double-invoicing any entry or expense.
    */
   createInvoice(
     input: {
@@ -1852,6 +2328,14 @@ export class WebStore {
       rangeStart: string
       rangeEnd: string
       lineItemsJson: string
+      retainerCents?: number
+      laborCents?: number
+      expensesCents?: number
+      discountCents?: number
+      totalCents?: number
+      retainerJson?: string | null
+      expensesJson?: string
+      metaJson?: string | null
       subtotalCents: number
       totalMinutes: number
       issuedBy: string
@@ -1861,6 +2345,7 @@ export class WebStore {
       seq?: number
     },
     entryIds: readonly string[],
+    expenseIds: readonly string[] = [],
   ): InvoiceRow {
     return this.transaction(() => {
       const existing = this.db
@@ -1876,6 +2361,26 @@ export class WebStore {
           throw new Error(`Time entry ${entryId} is already invoiced`)
         }
       }
+      for (const expenseId of expenseIds) {
+        const expense = this.getProjectExpense(expenseId)
+        if (!expense) throw new Error(`Expense ${expenseId} not found`)
+        if (expense.status === 'invoiced' || expense.invoice_id !== null) {
+          throw new Error(`Expense ${expenseId} is already invoiced`)
+        }
+      }
+      const retainerCents = Math.max(0, Math.round(input.retainerCents ?? 0))
+      const expensesCents = Math.max(0, Math.round(input.expensesCents ?? 0))
+      const discountCents = Math.max(0, Math.round(input.discountCents ?? 0))
+      const subtotalCents = Math.max(0, Math.round(input.subtotalCents))
+      const laborCents =
+        input.laborCents !== undefined
+          ? Math.max(0, Math.round(input.laborCents))
+          : Math.max(0, subtotalCents - retainerCents - expensesCents)
+      const totalCents =
+        input.totalCents !== undefined
+          ? Math.max(0, Math.round(input.totalCents))
+          : Math.max(0, subtotalCents - discountCents)
+
       this.insertRow('invoices', {
         id: input.id,
         number: input.number,
@@ -1884,7 +2389,15 @@ export class WebStore {
         range_start: input.rangeStart,
         range_end: input.rangeEnd,
         line_items_json: input.lineItemsJson,
-        subtotal_cents: Math.round(input.subtotalCents),
+        retainer_cents: retainerCents,
+        labor_cents: laborCents,
+        expenses_cents: expensesCents,
+        discount_cents: discountCents,
+        total_cents: totalCents,
+        retainer_json: input.retainerJson ?? null,
+        expenses_json: input.expensesJson ?? '[]',
+        meta_json: input.metaJson ?? null,
+        subtotal_cents: subtotalCents,
         total_minutes: Math.round(input.totalMinutes),
         issued_by: input.issuedBy,
         issued_at: input.issuedAt,
@@ -1898,6 +2411,18 @@ export class WebStore {
           })
         ) {
           this.db.prepare('UPDATE time_entries SET updated_at = ? WHERE id = ?').run(at, entryId)
+        }
+      }
+      for (const expenseId of expenseIds) {
+        if (
+          this.edit('project_expenses', 'id', expenseId, {
+            status: 'invoiced',
+            invoice_id: input.id,
+          })
+        ) {
+          this.db
+            .prepare('UPDATE project_expenses SET updated_at = ? WHERE id = ?')
+            .run(at, expenseId)
         }
       }
       if (input.hubPrefix && input.year && input.seq) {

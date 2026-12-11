@@ -41,6 +41,11 @@ import {
 } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
 import { readFile } from '@aico/tether-client/files'
+import {
+  type BillingDiscount,
+  computeEffectiveHourlyRate,
+  type RecurringExpenseTemplate,
+} from '@aico/time'
 import type { Ask } from './asks'
 import { DEFAULT_BILLING_IDLE_MIN, DEFAULT_BILLING_ROUND_MIN, type WebStore } from './db'
 import { objectBody, optionalInt, optionalString, type Router, requiredString } from './http'
@@ -346,9 +351,19 @@ function readRepoIdentity(root: string | null): RepoOwnedIdentity {
 interface ProjectBillingConfig {
   enabled: boolean
   client: string | null
+  billingRole: string | null
   rates: Record<string, number>
+  baseRateCents: number
+  discounts: BillingDiscount[]
   roundMin: number
   idleMin: number
+  retainerCents: number
+  retainerLabel: string | null
+  retainerIncludesHours: boolean
+  retainerHours: number | null
+  retainerRollover: boolean
+  overageRateCents: number | null
+  recurringExpenses: RecurringExpenseTemplate[]
 }
 
 interface ProjectCollaborator {
@@ -367,9 +382,19 @@ interface ProjectSettingsPatch {
   billing?: {
     enabled?: boolean
     client?: string | null
+    billingRole?: string | null
     rates?: Record<string, number>
+    baseRateCents?: number
+    discounts?: BillingDiscount[]
     roundMin?: number
     idleMin?: number
+    retainerCents?: number
+    retainerLabel?: string | null
+    retainerIncludesHours?: boolean
+    retainerHours?: number | null
+    retainerRollover?: boolean
+    overageRateCents?: number | null
+    recurringExpenses?: RecurringExpenseTemplate[]
   }
 }
 
@@ -392,11 +417,40 @@ const ALLOWED_SETTING_KEYS = new Set([
   'billing',
   'billing_enabled',
   'billing_client',
+  'billing_role',
   'billing_rates',
+  'billing_base_rate_cents',
+  'billing_discounts',
   'billing_round_min',
   'billing_idle_min',
+  'billing_retainer_cents',
+  'billing_retainer_label',
+  'billing_retainer_includes_hours',
+  'billing_retainer_hours',
+  'billing_retainer_rollover',
+  'billing_overage_rate_cents',
+  'billing_recurring_expenses',
 ])
 
+const ALLOWED_BILLING_KEYS = new Set([
+  'enabled',
+  'client',
+  'billingRole',
+  'rates',
+  'baseRateCents',
+  'discounts',
+  'roundMin',
+  'idleMin',
+  'retainerCents',
+  'retainerLabel',
+  'retainerIncludesHours',
+  'retainerHours',
+  'retainerRollover',
+  'overageRateCents',
+  'recurringExpenses',
+])
+
+const MAX_BILLING_CENTS = 100_000_000
 const CONTROL_CHARS = /[\p{Cc}\u2028\u2029]/u
 
 function parseBillingRatesInput(raw: unknown): Record<string, number> {
@@ -422,14 +476,126 @@ function parseBillingMinutes(raw: unknown, field: string): number {
   return raw
 }
 
-function parseBillingClient(raw: unknown): string | null {
+function parseBillingSingleLine(raw: unknown, field: string, maxLen = 120): string | null {
   if (raw === null) return null
-  if (typeof raw !== 'string') throw new HttpError(422, 'billing.client must be a string or null')
+  if (typeof raw !== 'string') throw new HttpError(422, `${field} must be a string or null`)
   const trimmed = raw.trim()
   if (!trimmed) return null
-  if (trimmed.length > 120 || CONTROL_CHARS.test(trimmed))
-    throw new HttpError(422, 'billing.client must be a single line up to 120 characters')
+  if (trimmed.length > maxLen || CONTROL_CHARS.test(trimmed))
+    throw new HttpError(422, `${field} must be a single line up to ${maxLen} characters`)
   return trimmed
+}
+
+function parseBillingCents(raw: unknown, field: string): number {
+  if (raw === null) return 0
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > MAX_BILLING_CENTS) {
+    throw new HttpError(422, `${field} must be a non-negative integer in cents`)
+  }
+  return raw
+}
+
+function parseNullableBillingCents(raw: unknown, field: string): number | null {
+  if (raw === null) return null
+  return parseBillingCents(raw, field)
+}
+
+function parseBillingRetainerHours(raw: unknown, field: string): number | null {
+  if (raw === null) return null
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0 || raw > 744) {
+    throw new HttpError(422, `${field} must be a positive number up to 744 or null`)
+  }
+  return Math.round(raw * 100) / 100
+}
+
+function parseBillingDiscountsInput(raw: unknown, field: string): BillingDiscount[] {
+  if (!Array.isArray(raw)) throw new HttpError(422, `${field} must be an array`)
+  if (raw.length > 50) throw new HttpError(422, `${field} has too many entries`)
+  const seen = new Set<string>()
+  const out: BillingDiscount[] = []
+  for (const item of raw) {
+    const obj = asObj(item)
+    if (!obj) throw new HttpError(422, `${field} items must be objects`)
+    const id = typeof obj.id === 'string' ? obj.id.trim() : ''
+    if (!id || id.length > 80 || CONTROL_CHARS.test(id))
+      throw new HttpError(422, `${field} item id must be a non-empty single-line string`)
+    if (seen.has(id)) throw new HttpError(422, `${field} has duplicate id "${id}"`)
+    seen.add(id)
+    const label = typeof obj.label === 'string' ? obj.label.trim() : ''
+    if (!label || label.length > 120 || CONTROL_CHARS.test(label))
+      throw new HttpError(422, `${field} item label must be 1 to 120 characters`)
+    const kind = obj.kind
+    if (kind !== 'rate_cents' && kind !== 'percent' && kind !== 'fixed_cents') {
+      throw new HttpError(422, `${field} item kind must be rate_cents, percent, or fixed_cents`)
+    }
+    const amount = obj.amount
+    if (typeof amount !== 'number' || !Number.isFinite(amount) || amount < 0) {
+      throw new HttpError(422, `${field} item amount must be a non-negative number`)
+    }
+    if (kind === 'percent') {
+      if (amount > 100) throw new HttpError(422, `${field} percent amount must be 0 to 100`)
+    } else if (!Number.isInteger(amount) || amount > MAX_BILLING_CENTS) {
+      throw new HttpError(422, `${field} cents amount must be a valid non-negative integer`)
+    }
+    if (typeof obj.active !== 'boolean') {
+      throw new HttpError(422, `${field} item active must be a boolean`)
+    }
+    out.push({
+      id,
+      label,
+      kind,
+      amount: kind === 'percent' ? Math.round(amount * 100) / 100 : amount,
+      active: obj.active,
+    })
+  }
+  return out
+}
+
+function parseRecurringExpensesInput(raw: unknown, field: string): RecurringExpenseTemplate[] {
+  if (!Array.isArray(raw)) throw new HttpError(422, `${field} must be an array`)
+  if (raw.length > 50) throw new HttpError(422, `${field} has too many entries`)
+  const seen = new Set<string>()
+  const out: RecurringExpenseTemplate[] = []
+  for (const item of raw) {
+    const obj = asObj(item)
+    if (!obj) throw new HttpError(422, `${field} items must be objects`)
+    const id = typeof obj.id === 'string' ? obj.id.trim() : ''
+    if (!id || id.length > 80 || CONTROL_CHARS.test(id))
+      throw new HttpError(422, `${field} item id must be a non-empty single-line string`)
+    if (seen.has(id)) throw new HttpError(422, `${field} has duplicate id "${id}"`)
+    seen.add(id)
+    const description = typeof obj.description === 'string' ? obj.description.trim() : ''
+    if (!description || description.length > 200 || CONTROL_CHARS.test(description))
+      throw new HttpError(422, `${field} item description must be 1 to 200 characters`)
+    const amountCents = obj.amountCents
+    if (
+      typeof amountCents !== 'number' ||
+      !Number.isInteger(amountCents) ||
+      amountCents < 1 ||
+      amountCents > MAX_BILLING_CENTS
+    ) {
+      throw new HttpError(422, `${field} item amountCents must be a positive integer`)
+    }
+    let category: string | undefined
+    if (obj.category !== undefined && obj.category !== null) {
+      if (typeof obj.category !== 'string')
+        throw new HttpError(422, `${field} item category must be a string`)
+      const trimmed = obj.category.trim()
+      if (trimmed.length > 60 || CONTROL_CHARS.test(trimmed))
+        throw new HttpError(422, `${field} item category must be a single line up to 60 characters`)
+      if (trimmed) category = trimmed
+    }
+    if (typeof obj.active !== 'boolean') {
+      throw new HttpError(422, `${field} item active must be a boolean`)
+    }
+    out.push({
+      id,
+      description,
+      amountCents,
+      ...(category ? { category } : {}),
+      active: obj.active,
+    })
+  }
+  return out
 }
 
 function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettingsPatch {
@@ -497,7 +663,7 @@ function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettin
     const raw = asObj(body.billing)
     if (!raw) throw new HttpError(422, 'billing must be an object')
     for (const key of Object.keys(raw)) {
-      if (!['enabled', 'client', 'rates', 'roundMin', 'idleMin'].includes(key))
+      if (!ALLOWED_BILLING_KEYS.has(key))
         throw new HttpError(422, `Unknown billing setting: ${key}`)
     }
     if (raw.enabled !== undefined) {
@@ -507,11 +673,23 @@ function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettin
       hasBilling = true
     }
     if (raw.client !== undefined) {
-      billing.client = parseBillingClient(raw.client)
+      billing.client = parseBillingSingleLine(raw.client, 'billing.client', 120)
+      hasBilling = true
+    }
+    if (raw.billingRole !== undefined) {
+      billing.billingRole = parseBillingSingleLine(raw.billingRole, 'billing.billingRole', 160)
       hasBilling = true
     }
     if (raw.rates !== undefined) {
       billing.rates = parseBillingRatesInput(raw.rates)
+      hasBilling = true
+    }
+    if (raw.baseRateCents !== undefined) {
+      billing.baseRateCents = parseBillingCents(raw.baseRateCents, 'billing.baseRateCents')
+      hasBilling = true
+    }
+    if (raw.discounts !== undefined) {
+      billing.discounts = parseBillingDiscountsInput(raw.discounts, 'billing.discounts')
       hasBilling = true
     }
     if (raw.roundMin !== undefined) {
@@ -520,6 +698,48 @@ function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettin
     }
     if (raw.idleMin !== undefined) {
       billing.idleMin = parseBillingMinutes(raw.idleMin, 'billing.idleMin')
+      hasBilling = true
+    }
+    if (raw.retainerCents !== undefined) {
+      billing.retainerCents = parseBillingCents(raw.retainerCents, 'billing.retainerCents')
+      hasBilling = true
+    }
+    if (raw.retainerLabel !== undefined) {
+      billing.retainerLabel = parseBillingSingleLine(
+        raw.retainerLabel,
+        'billing.retainerLabel',
+        120,
+      )
+      hasBilling = true
+    }
+    if (raw.retainerIncludesHours !== undefined) {
+      if (typeof raw.retainerIncludesHours !== 'boolean')
+        throw new HttpError(422, 'billing.retainerIncludesHours must be a boolean')
+      billing.retainerIncludesHours = raw.retainerIncludesHours
+      hasBilling = true
+    }
+    if (raw.retainerHours !== undefined) {
+      billing.retainerHours = parseBillingRetainerHours(raw.retainerHours, 'billing.retainerHours')
+      hasBilling = true
+    }
+    if (raw.retainerRollover !== undefined) {
+      if (typeof raw.retainerRollover !== 'boolean')
+        throw new HttpError(422, 'billing.retainerRollover must be a boolean')
+      billing.retainerRollover = raw.retainerRollover
+      hasBilling = true
+    }
+    if (raw.overageRateCents !== undefined) {
+      billing.overageRateCents = parseNullableBillingCents(
+        raw.overageRateCents,
+        'billing.overageRateCents',
+      )
+      hasBilling = true
+    }
+    if (raw.recurringExpenses !== undefined) {
+      billing.recurringExpenses = parseRecurringExpensesInput(
+        raw.recurringExpenses,
+        'billing.recurringExpenses',
+      )
       hasBilling = true
     }
   }
@@ -531,11 +751,26 @@ function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettin
     hasBilling = true
   }
   if (body.billing_client !== undefined) {
-    billing.client = parseBillingClient(body.billing_client)
+    billing.client = parseBillingSingleLine(body.billing_client, 'billing_client', 120)
+    hasBilling = true
+  }
+  if (body.billing_role !== undefined) {
+    billing.billingRole = parseBillingSingleLine(body.billing_role, 'billing_role', 160)
     hasBilling = true
   }
   if (body.billing_rates !== undefined) {
     billing.rates = parseBillingRatesInput(body.billing_rates)
+    hasBilling = true
+  }
+  if (body.billing_base_rate_cents !== undefined) {
+    billing.baseRateCents = parseBillingCents(
+      body.billing_base_rate_cents,
+      'billing_base_rate_cents',
+    )
+    hasBilling = true
+  }
+  if (body.billing_discounts !== undefined) {
+    billing.discounts = parseBillingDiscountsInput(body.billing_discounts, 'billing_discounts')
     hasBilling = true
   }
   if (body.billing_round_min !== undefined) {
@@ -544,6 +779,51 @@ function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettin
   }
   if (body.billing_idle_min !== undefined) {
     billing.idleMin = parseBillingMinutes(body.billing_idle_min, 'billing_idle_min')
+    hasBilling = true
+  }
+  if (body.billing_retainer_cents !== undefined) {
+    billing.retainerCents = parseBillingCents(body.billing_retainer_cents, 'billing_retainer_cents')
+    hasBilling = true
+  }
+  if (body.billing_retainer_label !== undefined) {
+    billing.retainerLabel = parseBillingSingleLine(
+      body.billing_retainer_label,
+      'billing_retainer_label',
+      120,
+    )
+    hasBilling = true
+  }
+  if (body.billing_retainer_includes_hours !== undefined) {
+    if (typeof body.billing_retainer_includes_hours !== 'boolean')
+      throw new HttpError(422, 'billing_retainer_includes_hours must be a boolean')
+    billing.retainerIncludesHours = body.billing_retainer_includes_hours
+    hasBilling = true
+  }
+  if (body.billing_retainer_hours !== undefined) {
+    billing.retainerHours = parseBillingRetainerHours(
+      body.billing_retainer_hours,
+      'billing_retainer_hours',
+    )
+    hasBilling = true
+  }
+  if (body.billing_retainer_rollover !== undefined) {
+    if (typeof body.billing_retainer_rollover !== 'boolean')
+      throw new HttpError(422, 'billing_retainer_rollover must be a boolean')
+    billing.retainerRollover = body.billing_retainer_rollover
+    hasBilling = true
+  }
+  if (body.billing_overage_rate_cents !== undefined) {
+    billing.overageRateCents = parseNullableBillingCents(
+      body.billing_overage_rate_cents,
+      'billing_overage_rate_cents',
+    )
+    hasBilling = true
+  }
+  if (body.billing_recurring_expenses !== undefined) {
+    billing.recurringExpenses = parseRecurringExpensesInput(
+      body.billing_recurring_expenses,
+      'billing_recurring_expenses',
+    )
     hasBilling = true
   }
 
@@ -750,9 +1030,19 @@ export class ProjectsService {
     return {
       enabled: row?.billing_enabled ?? false,
       client: row?.billing_client ?? null,
+      billingRole: row?.billing_role ?? null,
       rates: row?.billing_rates ?? {},
+      baseRateCents: row?.billing_base_rate_cents ?? 0,
+      discounts: row?.billing_discounts ?? [],
       roundMin: row?.billing_round_min ?? DEFAULT_BILLING_ROUND_MIN,
       idleMin: row?.billing_idle_min ?? DEFAULT_BILLING_IDLE_MIN,
+      retainerCents: row?.billing_retainer_cents ?? 0,
+      retainerLabel: row?.billing_retainer_label ?? null,
+      retainerIncludesHours: row?.billing_retainer_includes_hours ?? true,
+      retainerHours: row?.billing_retainer_hours ?? null,
+      retainerRollover: row?.billing_retainer_rollover ?? false,
+      overageRateCents: row?.billing_overage_rate_cents ?? null,
+      recurringExpenses: row?.billing_recurring_expenses ?? [],
     }
   }
 
@@ -829,6 +1119,15 @@ export class ProjectsService {
     const isOwner = !user?.multiUser || user.role === 'owner'
     const roadmap = project.root_path ? readRoadmap(project.root_path) : null
     const billing = this.billingConfig(id)
+    const defaultRateCents =
+      typeof billing.rates.default === 'number' ? Math.round(billing.rates.default * 100) : 0
+    const effectiveRate = computeEffectiveHourlyRate(
+      billing.baseRateCents,
+      defaultRateCents,
+      billing.discounts,
+    )
+    const activeRecurring = billing.recurringExpenses.filter((e) => e.active)
+    const recurringExpensesCents = activeRecurring.reduce((sum, e) => sum + e.amountCents, 0)
     const [agents, waiting, lastActivity, roadmapEdited] = await Promise.all([
       this.agents(),
       this.waiting([id]),
@@ -859,9 +1158,29 @@ export class ProjectsService {
       billingEnabled: billing.enabled,
       billingSummary: {
         client: billing.client,
+        billingRole: billing.billingRole,
         roundMin: billing.roundMin,
         idleMin: billing.idleMin,
-        defaultRate: typeof billing.rates.default === 'number' ? billing.rates.default : null,
+        defaultRate:
+          effectiveRate.effective_rate_cents > 0
+            ? effectiveRate.effective_rate_cents / 100
+            : typeof billing.rates.default === 'number'
+              ? billing.rates.default
+              : null,
+        ...(isOwner
+          ? {
+              baseRateCents: billing.baseRateCents,
+              effectiveRateCents: effectiveRate.effective_rate_cents,
+              retainerCents: billing.retainerCents,
+              retainerLabel: billing.retainerLabel,
+              retainerIncludesHours: billing.retainerIncludesHours,
+              retainerHours: billing.retainerHours,
+              retainerRollover: billing.retainerRollover,
+              overageRateCents: billing.overageRateCents,
+              recurringExpensesCount: activeRecurring.length,
+              recurringExpensesCents,
+            }
+          : {}),
       },
       ...(isOwner
         ? {
@@ -934,11 +1253,41 @@ export class ProjectsService {
       this.deps.store.upsertProjectSettings(id, {
         ...(patch.billing.enabled !== undefined ? { billingEnabled: patch.billing.enabled } : {}),
         ...(patch.billing.client !== undefined ? { billingClient: patch.billing.client } : {}),
+        ...(patch.billing.billingRole !== undefined
+          ? { billingRole: patch.billing.billingRole }
+          : {}),
         ...(patch.billing.rates !== undefined ? { billingRates: patch.billing.rates } : {}),
+        ...(patch.billing.baseRateCents !== undefined
+          ? { billingBaseRateCents: patch.billing.baseRateCents }
+          : {}),
+        ...(patch.billing.discounts !== undefined
+          ? { billingDiscounts: patch.billing.discounts }
+          : {}),
         ...(patch.billing.roundMin !== undefined
           ? { billingRoundMin: patch.billing.roundMin }
           : {}),
         ...(patch.billing.idleMin !== undefined ? { billingIdleMin: patch.billing.idleMin } : {}),
+        ...(patch.billing.retainerCents !== undefined
+          ? { billingRetainerCents: patch.billing.retainerCents }
+          : {}),
+        ...(patch.billing.retainerLabel !== undefined
+          ? { billingRetainerLabel: patch.billing.retainerLabel }
+          : {}),
+        ...(patch.billing.retainerIncludesHours !== undefined
+          ? { billingRetainerIncludesHours: patch.billing.retainerIncludesHours }
+          : {}),
+        ...(patch.billing.retainerHours !== undefined
+          ? { billingRetainerHours: patch.billing.retainerHours }
+          : {}),
+        ...(patch.billing.retainerRollover !== undefined
+          ? { billingRetainerRollover: patch.billing.retainerRollover }
+          : {}),
+        ...(patch.billing.overageRateCents !== undefined
+          ? { billingOverageRateCents: patch.billing.overageRateCents }
+          : {}),
+        ...(patch.billing.recurringExpenses !== undefined
+          ? { billingRecurringExpenses: patch.billing.recurringExpenses }
+          : {}),
       })
     }
 
