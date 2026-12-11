@@ -9,7 +9,6 @@ Aico is a Linux companion for people working with terminal AI tools. Agent sessi
 - Notifications leftovers: home alarm, update ready and phone pairing can't get a Settings switch until the next Android release; the Proxmox sender's own alarms (when no Aico answers) reach the phone but aren't on the shared list
 ## Next
 - Provider CLI update checks and `models.discovered.json` overlay: per-host tool rows, footer update arrow with confirm sheet, and live systemd upgrade stream (plan: docs/plans/t3-learnings/plan.md)
-- Routines page, post-deploy watch rows and caretaker fixing-agent wake for non-allowlisted failures (plan: docs/plans/t3-learnings/plan.md)
 - Project Settings sheet, `New project` flow, and `/projects` Roadmap quick-edit with `--only ROADMAP.md` commits (plan: docs/plans/t3-learnings/plan.md)
 - Local ask-only Snooze with `Snoozed N` fold and reminder wake via `Notifier` (plan: docs/plans/t3-learnings/plan.md)
 - Collab Option 2 sync, security hardening and Changes upgrade: fail-closed permissions, `yourSessions` default hidden, `web`-only peer sync, private `aico-collab-state` GitHub syncer with `age`-encrypted `.env`, opportunistic P2P link, Lantern Changes feed with PR badges and inline review notes, and checked-main `aico publish` divergence guard (plan: docs/plans/t3-learnings/plan.md)
