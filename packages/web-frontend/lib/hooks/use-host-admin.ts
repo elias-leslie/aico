@@ -1,12 +1,7 @@
 'use client'
 
-import {
-  type QueryClient,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
-import { useRouter } from 'next/navigation'
-import { useCallback, useEffect } from 'react'
+import { type QueryClient, useQuery } from '@tanstack/react-query'
+import { useEffect } from 'react'
 import type { TerminalSession } from './use-terminal-sessions'
 
 /** A tool's sign-in state on a host. `unknown` is never "signed out". */
@@ -199,19 +194,6 @@ export async function fetchHostLogins(
   return res.json()
 }
 
-/** Each tool's sign-in state on a connected host. Idle while the host is
- * away: there is nothing to ask. Fails with Tether's reason. */
-export function useHostLogins(host: string, enabled: boolean) {
-  return useQuery({
-    queryKey: ['host-logins', host],
-    queryFn: ({ signal }) => fetchHostLogins(host, signal),
-    enabled,
-    retry: false,
-    staleTime: 0,
-    refetchOnMount: 'always',
-  })
-}
-
 /** Sign-in sessions opened from the Hosts sheet, by session id, with the host
  * to re-check when each ends. Module-level: the sheet is gone by then. */
 const watchedSignIns = new Map<
@@ -250,25 +232,6 @@ export function useSignInWatch(
       })
     }
   }, [sessions, loaded])
-}
-
-/** Show a session by id, as the session list does (`?session=`): refresh the
- * list first so a session just created is known when the page switches. */
-export function useOpenSession() {
-  const router = useRouter()
-  const queryClient = useQueryClient()
-  return useCallback(
-    async (sessionId: string) => {
-      await Promise.all([
-        queryClient.refetchQueries({ queryKey: ['terminal-sessions'] }),
-        queryClient.refetchQueries({ queryKey: ['terminal-panes'] }),
-      ]).catch(() => undefined)
-      const params = new URLSearchParams(window.location.search)
-      params.set('session', sessionId)
-      router.push(`?${params.toString()}`, { scroll: false })
-    },
-    [queryClient, router],
-  )
 }
 
 /** The title Tether gives a sign-in session (hub/host-admin.ts). */
