@@ -8,6 +8,7 @@ import { buffer } from 'node:stream/consumers'
 import { transaction } from '@aico/store'
 import { routeFacts } from '@aico/usage'
 import { startedBy } from './ancestry'
+import { auditContext, formatAuditReport } from './audit'
 import { bindContextSession, estimatedTokens } from './cost'
 import { type Database, openContext } from './db'
 import {
@@ -94,7 +95,7 @@ const USAGE = `Usage: aico <memory|prompt|models|context> ...
   aico prompt get SLUG [--json]
   aico prompt revisions SLUG [--limit N] [--json]
   aico prompt update SLUG --content-file F [--reason R]
-  aico prompt measure [SLUG...]   (none: the global prompts)
+  aico prompt measure [SLUG...] [--audit] [--json]   (none: the global prompts; --audit checks all prompts, memories & NEVER_CUT budgets)
   aico models route --role R [--tool T] [--model M] [--project P] [--json]
   aico context deliver --tool T [--project P] [--session S] [--role R] [--coordinator]
                        [--event E] [--format text|json|claude|codex|pi] [--force]
@@ -309,7 +310,7 @@ function prompt(db: Database, argv: string[], io: ContextCliIo): number {
   const parsed = parse(
     rest,
     { '--limit': 'limit', '--content-file': 'content-file', '--reason': 'reason' },
-    ['--global', '--no-global', '--json'],
+    ['--global', '--no-global', '--json', '--audit'],
   )
   if (sub === 'update') {
     const slug = parsed.args[0]
@@ -348,11 +349,17 @@ function prompt(db: Database, argv: string[], io: ContextCliIo): number {
         tokens: estimatedTokens(bytes),
       }
     })
-    io.out(
-      parsed.flags.has('--json')
-        ? `${JSON.stringify({ prompts: rows })}\n`
-        : rows.map((r) => `${r.slug} ${r.bytes}B ${r.lines}L ~${r.tokens}tok\n`).join(''),
-    )
+    const audit = parsed.flags.has('--audit')
+      ? auditContext(db, parsed.args.length ? { slugs: parsed.args } : {})
+      : null
+    if (parsed.flags.has('--json')) {
+      io.out(`${JSON.stringify(audit ? { prompts: rows, audit } : { prompts: rows })}\n`)
+    } else {
+      const measured = rows
+        .map((r) => `${r.slug} ${r.bytes}B ${r.lines}L ~${r.tokens}tok\n`)
+        .join('')
+      io.out(audit ? `${measured}${measured ? '\n' : ''}${formatAuditReport(audit)}` : measured)
+    }
     return 0
   }
   if (sub === 'list') {

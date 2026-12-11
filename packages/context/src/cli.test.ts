@@ -138,3 +138,71 @@ it.each(['memory', 'prompt', 'models', 'context'])(
       }
   },
 )
+
+it('runs prompt measure --audit in both text and json modes', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'aico-audit-cli-'))
+  try {
+    const path = join(dir, 'context.db')
+    const db = openContext(path)
+    putPrompt(
+      db,
+      {
+        id: 1,
+        slug: 'global-one',
+        name: 'Global One',
+        description: '',
+        content: 'You MUST double-check your work and heed STYLE_WARN.',
+        kind: 'standard',
+        isGlobal: true,
+        bootEligible: true,
+        contextPolicy: null,
+        updatedAt: '2026-12-11T00:00:00Z',
+      },
+      'seed',
+    )
+    putPrompt(
+      db,
+      {
+        id: 2,
+        slug: 'global-two',
+        name: 'Global Two',
+        description: '',
+        content: 'You MUST double-check your work and heed STYLE_WARN.',
+        kind: 'standard',
+        isGlobal: false,
+        bootEligible: false,
+        contextPolicy: null,
+        updatedAt: '2026-12-11T00:00:00Z',
+      },
+      'seed',
+    )
+    db.close()
+
+    const out: string[] = []
+    const io: ContextCliIo = {
+      dbPath: path,
+      now: () => new Date('2026-12-11T00:00:00Z'),
+      out: (s) => out.push(s),
+      err: (s) => out.push(s),
+    }
+
+    expect(await runContextCli('prompt', ['measure', '--audit', '--json'], io)).toBe(0)
+    const jsonOut = JSON.parse(out.pop() || '{}')
+    expect(jsonOut.prompts).toHaveLength(1)
+    expect(jsonOut.audit.promptsChecked).toBe(2)
+    const kinds = new Set(jsonOut.audit.findings.map((f: { kind: string }) => f.kind))
+    expect(kinds).toEqual(
+      new Set(['booster', 'verification-ritual', 'stale-ref', 'duplicate-body']),
+    )
+
+    expect(await runContextCli('prompt', ['measure', '--audit'], io)).toBe(0)
+    const textOut = out.pop() || ''
+    expect(textOut).toContain('global-one ')
+    expect(textOut).toContain('Audit: ')
+    expect(textOut).toContain('[booster]')
+    expect(textOut).toContain('[stale-ref]')
+    expect(textOut).toContain('[duplicate-body]')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

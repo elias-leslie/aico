@@ -9,8 +9,8 @@
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
-import { blobPath, hasBlob, putOriginal, sha256 } from '@aico/notes/blobs'
-import type { NoteKind, NoteRow, NoteStore } from './notes-data'
+import { blobPath, hasBlob, putOriginal, sha256 } from './blobs'
+import type { NoteKind, NoteRow, NoteStore } from './data'
 
 // -- The shape both sources map to ------------------------------------------------
 

@@ -58,7 +58,6 @@ const LOCAL_SUFFIXES = [
 ]
 
 type Payload = Record<string, unknown>
-export type Backend = 'auto' | 'direct' | 'jina'
 export const BACKENDS: readonly string[] = ['auto', 'direct', 'jina']
 
 export interface FetchOptions {

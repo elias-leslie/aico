@@ -1,12 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
 import { buildTable } from '@aico/notes/capture-types'
+import { NotesStore, NOTES_SCHEMA_VERSION as SCHEMA_VERSION } from '@aico/notes/db'
+import { openPrivateDb } from '@aico/store'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { CaptureRouter } from './capture-router'
 import { registerNoteRoutes } from './notes'
-import { NotesStore, SCHEMA_VERSION } from './notes-db'
 import { NotesOwner } from './owners/notes'
 import { serveRoutes } from './testing'
 import { QUIET } from './testing-notices'
@@ -81,7 +81,7 @@ describe('notes', () => {
       hash: HASH,
     })
     first.close()
-    const raw = new DatabaseSync(path)
+    const raw = openPrivateDb(path)
     raw.exec(
       `DROP TABLE notes_fts; DROP TABLE notes; DROP TABLE note_items; DROP TABLE note_labels;
        DROP TABLE attachments; DROP TABLE note_revisions; ALTER TABLE captures DROP COLUMN prev_origin;

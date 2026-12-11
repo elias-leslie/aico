@@ -11,7 +11,7 @@
 import { readBlob, removeBlobs } from '@aico/notes/blobs'
 import { needsPreview } from '@aico/notes/capture-files'
 import type { CaptureTypeRow, CaptureTypeTable } from '@aico/notes/capture-types'
-import type { CaptureRow, NotesStore, RoutePlan, RouteState } from './notes-db'
+import type { CaptureRow, NotesStore, RoutePlan, RouteState } from '@aico/notes/db'
 import { type Notice, type NoticeSink, resolveNotice, sendNotice } from './notice'
 import type { GroupMember, HandOff, OwnerAdapter } from './owners/types'
 import { HttpError } from './tether'

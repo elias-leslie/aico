@@ -435,8 +435,6 @@
                       "@aico/session-engine/**",
                       "@aico/status",
                       "@aico/status/**",
-                      "@aico/store",
-                      "@aico/store/**",
                       "@aico/tasks",
                       "@aico/tasks/**",
                       "@aico/tether",
@@ -458,7 +456,7 @@
                       "@aico/webtools",
                       "@aico/webtools/**"
                     ],
-                    "message": "@aico/notes (layer 3): import only @aico/shared (package.json aico.imports; depcruise is the gate)"
+                    "message": "@aico/notes (layer 3): import only @aico/shared, @aico/store (package.json aico.imports; depcruise is the gate)"
                   }
                 ]
               }
@@ -1273,8 +1271,6 @@
                       "@aico/ops/**",
                       "@aico/session-engine",
                       "@aico/session-engine/**",
-                      "@aico/store",
-                      "@aico/store/**",
                       "@aico/tether",
                       "@aico/tether/**",
                       "@aico/ui-kit",
@@ -1282,7 +1278,7 @@
                       "@aico/web-frontend",
                       "@aico/web-frontend/**"
                     ],
-                    "message": "@aico/web-server (layer 5): import only @aico/shared, @aico/context, @aico/notify, @aico/status, @aico/tasks, @aico/usage, @aico/time, @aico/fleet, @aico/notes, @aico/tether-client, @aico/agent, @aico/webtools, @aico/video (package.json aico.imports; depcruise is the gate)"
+                    "message": "@aico/web-server (layer 5): import only @aico/shared, @aico/store, @aico/context, @aico/notify, @aico/status, @aico/tasks, @aico/usage, @aico/time, @aico/fleet, @aico/notes, @aico/tether-client, @aico/agent, @aico/webtools, @aico/video (package.json aico.imports; depcruise is the gate)"
                   }
                 ]
               }

@@ -5,7 +5,15 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { afterEach, describe, expect, it } from 'vitest'
-import { type Migration, openDatabase, transaction } from './index'
+import {
+  type Migration,
+  openDatabase,
+  openPrivateDb,
+  readMeta,
+  transaction,
+  transactor,
+  writeMeta,
+} from './index'
 
 const dirs: string[] = []
 function tempDir(): string {
@@ -135,5 +143,35 @@ describe('transaction', () => {
     expect(db.prepare('SELECT id FROM t').all()).toEqual([{ id: 'a' }])
     expect(db.isTransaction).toBe(false)
     db.close()
+  })
+})
+
+describe('openPrivateDb, meta helpers and transactor', () => {
+  it('opens 0600 WAL files, supports readOnly inspection, meta r/w and re-entrant transactions', () => {
+    const path = join(tempDir(), 'nested', 'state.db')
+    const db = openPrivateDb(path)
+    expect(statSync(path).mode & 0o777).toBe(0o600)
+    db.exec('CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    const run = transactor(db)
+    run(() => {
+      writeMeta(db, 'schema_version', '1')
+      run(() => writeMeta(db, 'seq', '4'))
+    })
+    expect(readMeta(db, 'schema_version')).toBe('1')
+    expect(readMeta(db, 'seq')).toBe('4')
+    expect(readMeta(db, 'missing')).toBeNull()
+    expect(() =>
+      run(() => {
+        writeMeta(db, 'seq', '99')
+        throw new Error('abort')
+      }),
+    ).toThrow('abort')
+    expect(readMeta(db, 'seq')).toBe('4')
+    db.close()
+
+    const ro = openPrivateDb(path, { readOnly: true })
+    expect(readMeta(ro, 'seq')).toBe('4')
+    expect(() => writeMeta(ro, 'seq', '5')).toThrow()
+    ro.close()
   })
 })

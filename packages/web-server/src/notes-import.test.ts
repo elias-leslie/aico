@@ -10,8 +10,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { blobPath } from '@aico/notes/blobs'
+import { importAll, keepReport, planKeep, readKeepFolder, verifyKeep } from '@aico/notes/import'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { importAll, keepReport, planKeep, readKeepFolder, verifyKeep } from './notes-import'
 import { type NotesCliIo, runNotesCommand } from './notes-import-cli'
 import { dump, Link, openHost, pull } from './sync/harness'
 

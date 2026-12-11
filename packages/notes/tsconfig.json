@@ -4,5 +4,13 @@
     "outDir": ".tsbuild"
   },
   "include": ["src/**/*.ts", "src/**/*.json", "capture-types.default.json", "vitest.config.ts"],
-  "exclude": ["node_modules", "dist", ".tsbuild"]
+  "exclude": ["node_modules", "dist", ".tsbuild"],
+  "references": [
+    {
+      "path": "../shared"
+    },
+    {
+      "path": "../store"
+    }
+  ]
 }

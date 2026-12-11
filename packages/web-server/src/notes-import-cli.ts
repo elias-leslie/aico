@@ -5,9 +5,9 @@
 //   tnotes verify-keep <dir> [--include-trashed]
 
 import { join, resolve } from 'node:path'
+import { NotesStore, notesDbPath } from '@aico/notes/db'
+import { importAll, keepReport, planKeep, readKeepFolder, verifyKeep } from '@aico/notes/import'
 import { dataDirPath, hostNameFrom } from './config'
-import { NotesStore } from './notes-db'
-import { importAll, keepReport, planKeep, readKeepFolder, verifyKeep } from './notes-import'
 
 export interface NotesCliIo {
   out(text: string): void
@@ -100,7 +100,7 @@ export async function runNotesCommand(
 export async function runNotesCli(argv: string[], repoRoot: string): Promise<number> {
   const env = process.env
   const dataDir = dataDirPath(env)
-  const notes = new NotesStore(join(dataDir, 'notes.db'), { hostName: hostNameFrom(env) })
+  const notes = new NotesStore(notesDbPath(dataDir), { hostName: hostNameFrom(env) })
   try {
     return await runNotesCommand(
       {

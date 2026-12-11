@@ -1,4 +1,4 @@
-import policyData from '../data/shopping-repair.json' with { type: 'json' }
+import policyData from '../../data/shopping-repair.json' with { type: 'json' }
 
 export interface ShoppingPolicy {
   project: string

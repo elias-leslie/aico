@@ -2,10 +2,10 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { putOriginal } from '@aico/notes/blobs'
+import { NotesStore } from '@aico/notes/db'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import type { CaptureDeps } from './captures'
 import { chatAttachmentIds, readChatAttachments } from './chat-attachments'
-import { NotesStore } from './notes-db'
 
 let captures: CaptureDeps
 beforeEach(async () => {

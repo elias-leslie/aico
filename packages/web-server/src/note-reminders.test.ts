@@ -1,10 +1,10 @@
+import { NotesStore } from '@aico/notes/db'
 import { Notifier, NotifyStore, parseNotice, typeOf } from '@aico/notify'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { Ask } from './asks'
 import { WebStore } from './db'
 import type { Router } from './http'
 import { ago, registerReminderRoutes, sendDueReminders } from './note-reminders'
-import { NotesStore } from './notes-db'
 import { Link, openHost, settle } from './sync/harness'
 import { serveRoutes } from './testing'
 

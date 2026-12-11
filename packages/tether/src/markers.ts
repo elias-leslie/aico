@@ -4,10 +4,6 @@
 
 const MANAGED_LIFECYCLE_VERSION = 1
 
-import type { SessionOrigin } from '@aico/tether-client/client/contracts'
-
-export type { SessionOrigin }
-
 export interface SessionMarkers {
   /** Eight lowercase hex characters; Tether's session ID and Aico's widget ID. */
   id: string

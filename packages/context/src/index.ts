@@ -3,6 +3,18 @@
 // `models route`; deliver() builds each session's context.
 
 export { routeFacts, usageSignature } from '@aico/usage'
+export {
+  type AuditCheckKind,
+  type AuditFinding,
+  type AuditOptions,
+  type AuditSeverity,
+  auditContext,
+  DEFAULT_STALE_REFS,
+  formatAuditReport,
+  type NeverCutBudgetReport,
+  type PromptAuditReport,
+  type StaleRefRule,
+} from './audit'
 export { CONTEXT_COMMANDS, type ContextCliIo, runContextCli } from './cli'
 export {
   bindContextSession,

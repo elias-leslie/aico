@@ -2,11 +2,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { blobPath, putOriginal } from '@aico/notes/blobs'
+import { NotesStore } from '@aico/notes/db'
 import { PreviewJobs } from '@aico/notes/heic'
 import { ExtractError } from '@aico/notes/vision-extract'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { type Extractor, ExtractWorker } from './extract-worker'
-import { NotesStore } from './notes-db'
 
 const GOOD = {
   type: 'grocery_list',

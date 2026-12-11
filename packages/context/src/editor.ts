@@ -12,7 +12,7 @@ export class ContextEditError extends Error {
     super(message)
   }
 }
-export interface ContextRole {
+interface ContextRole {
   name: string
   label: string
   description: string

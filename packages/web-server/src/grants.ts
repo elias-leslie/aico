@@ -3,7 +3,7 @@ import { createConnection } from 'node:net'
 import { objectBody, type Router, requiredString } from './http'
 import { HttpError } from './tether'
 
-export interface GrantRequest {
+interface GrantRequest {
   id: string
   grant: string
   title: string

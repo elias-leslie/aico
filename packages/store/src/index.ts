@@ -81,6 +81,69 @@ export function openDatabase(path: string, migrations: readonly Migration[]): Da
   }
 }
 
+/** Options for `openPrivateDb`. */
+export interface PrivateDbOptions {
+  readOnly?: boolean
+  enableForeignKeyConstraints?: boolean
+}
+
+/**
+ * Opens a private SQLite file (creating 0600 in a 0700 directory) in WAL mode with busy timeout,
+ * without touching `PRAGMA user_version` (for stores tracking `schema_version` in a `meta` table
+ * or read-only inspection handles). `':memory:'` for tests.
+ */
+export function openPrivateDb(path: string, options?: PrivateDbOptions): Database {
+  const memory = path === ':memory:'
+  const readOnly = options?.readOnly === true
+  const fresh = !memory && !readOnly && !existsSync(path)
+  if (!memory && !readOnly) mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+  const db = options === undefined ? new DatabaseSync(path) : new DatabaseSync(path, options)
+  try {
+    if (fresh) chmodSync(path, 0o600)
+    db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`)
+    if (!readOnly) useWal(db)
+  } catch (error) {
+    db.close()
+    throw error
+  }
+  return db
+}
+
+/** Reads a value from a store's `meta (key, value)` table, or null when missing. */
+export function readMeta(db: Database, key: string): string | null {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as
+    | Record<string, unknown>
+    | undefined
+  return row ? String(row.value) : null
+}
+
+/** Upserts a value into a store's `meta (key, value)` table. */
+export function writeMeta(db: Database, key: string, value: string): void {
+  db.prepare(
+    'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
+  ).run(key, value)
+}
+
+/** One transaction; a call made inside another joins it (and rolls back with it). */
+export function transactor(db: Database): <T>(work: () => T) => T {
+  let depth = 0
+  return (work) => {
+    if (depth > 0) return work()
+    depth += 1
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = work()
+      db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    } finally {
+      depth -= 1
+    }
+  }
+}
+
 /** Runs `work` in one write transaction (BEGIN IMMEDIATE): all of it lands, or none. */
 export function transaction<T>(db: Database, work: () => T): T {
   db.exec('BEGIN IMMEDIATE')

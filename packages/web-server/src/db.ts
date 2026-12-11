@@ -10,12 +10,10 @@
 // deleted physically except by tombstone cleanup (sync/engine.ts).
 
 import { randomUUID } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync } from 'node:fs'
-import { dirname } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
-import { HybridClock } from '@aico/shared/hlc'
+import { baseOf, metaClock } from '@aico/shared/hlc'
+import { type Database, openPrivateDb, readMeta, transactor, writeMeta } from '@aico/store'
 import { hostNameFrom } from './config'
-import { baseOf, type SyncHandle } from './sync/engine'
+import type { SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
 export const SCHEMA_VERSION = 10
@@ -421,87 +419,6 @@ export interface InvoiceRow {
   issued_at: string
 }
 
-// SQLite file plumbing shared with notes-db.ts: opening a private file, the `meta`
-// key/value table, and one flat transaction.
-
-/** Opens (creating 0600 in a 0700 directory) in WAL mode; `':memory:'` for tests. */
-export function openPrivateDb(
-  path: string,
-  options?: ConstructorParameters<typeof DatabaseSync>[1],
-): DatabaseSync {
-  const fresh = path !== ':memory:' && !existsSync(path)
-  if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-  const db = options === undefined ? new DatabaseSync(path) : new DatabaseSync(path, options)
-  try {
-    if (fresh) chmodSync(path, 0o600)
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 10000;')
-  } catch (error) {
-    db.close()
-    throw error
-  }
-  return db
-}
-
-export function readMeta(db: DatabaseSync, key: string): string | null {
-  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as
-    | Record<string, unknown>
-    | undefined
-  return row ? String(row.value) : null
-}
-
-export function writeMeta(db: DatabaseSync, key: string, value: string): void {
-  db.prepare(
-    'INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value',
-  ).run(key, value)
-}
-
-/** One transaction; a call made inside another joins it (and rolls back with it). */
-export function transactor(db: DatabaseSync): <T>(work: () => T) => T {
-  let depth = 0
-  return (work) => {
-    if (depth > 0) return work()
-    depth += 1
-    db.exec('BEGIN IMMEDIATE')
-    try {
-      const result = work()
-      db.exec('COMMIT')
-      return result
-    } catch (error) {
-      db.exec('ROLLBACK')
-      throw error
-    } finally {
-      depth -= 1
-    }
-  }
-}
-
-/**
- * A file's sync clock and change number, kept in `meta` (`hlc_last`, `seq`). Another process
- * writes the same file (the `aico-web` CLI, `tnotes import-keep`), so each step reads the saved
- * clock first and never saves an older one. Call inside a transaction.
- */
-export function metaClock(db: DatabaseSync, wall: () => number) {
-  const clock = new HybridClock(Number(readMeta(db, 'hlc_last') ?? 0), wall)
-  const catchUp = () => clock.observe(Number(readMeta(db, 'hlc_last') ?? 0))
-  return {
-    /** The next change number and clock value for one write, saved with it. */
-    stamp(): { at: number; seq: number } {
-      const seq = Number(readMeta(db, 'seq') ?? 0) + 1
-      catchUp()
-      const at = clock.next()
-      writeMeta(db, 'seq', String(seq))
-      writeMeta(db, 'hlc_last', String(at))
-      return { at, seq }
-    },
-    /** Moves the clock past a stamp seen from a peer (sync), and remembers it. */
-    observe(remote: number): void {
-      catchUp()
-      clock.observe(remote)
-      writeMeta(db, 'hlc_last', String(clock.last))
-    },
-  }
-}
-
 type Row = Record<string, unknown>
 
 const now = () => new Date().toISOString()
@@ -560,7 +477,7 @@ export interface WebStoreOptions {
 type Value = string | number | null
 
 export class WebStore {
-  private readonly db: DatabaseSync
+  private readonly db: Database
   private readonly clock: ReturnType<typeof metaClock>
   private readonly wall: () => number
   private readonly run: <T>(work: () => T) => T
@@ -578,7 +495,10 @@ export class WebStore {
       const version = this.meta('schema_version')
       if (version !== null && Number(version) > SCHEMA_VERSION)
         throw new Error(`${path} has schema ${version}, newer than this Aico (${SCHEMA_VERSION})`)
-      this.clock = metaClock(this.db, this.wall)
+      this.clock = metaClock(
+        { read: (key) => this.meta(key), write: (key, value) => this.setMeta(key, value) },
+        this.wall,
+      )
       this.transaction(() => {
         if (this.meta('db_id') === null) this.setMeta('db_id', randomUUID())
         if (this.meta('seq') === null) this.setMeta('seq', '0')

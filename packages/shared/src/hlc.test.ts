@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { HybridClock } from './hlc'
+import { baseOf, HybridClock, metaClock } from './hlc'
 
 describe('HybridClock', () => {
   it('follows the wall clock and never repeats a stamp', () => {
@@ -41,5 +41,39 @@ describe('HybridClock', () => {
     wall = 10 // the machine restarted with a slow clock
     const after = new HybridClock(saved, () => wall)
     expect(after.next()).toBe(saved + 1)
+  })
+})
+
+describe('baseOf and metaClock', () => {
+  it('advances base across hosts and preserves base within the same host', () => {
+    expect(baseOf('a', { origin: 'b', prev: null, prev_origin: null }, 500)).toEqual({
+      prev: 500,
+      prev_origin: 'b',
+    })
+    expect(baseOf('a', { origin: 'a', prev: 500, prev_origin: 'b' }, 600)).toEqual({
+      prev: 500,
+      prev_origin: 'b',
+    })
+    expect(baseOf('a', { origin: 'a', prev: null, prev_origin: null }, 600)).toEqual({
+      prev: null,
+      prev_origin: null,
+    })
+  })
+
+  it('persists monotonic seq and hlc_last across writers sharing a meta store', () => {
+    const map = new Map<string, string>()
+    const io = {
+      read: (key: string) => map.get(key) ?? null,
+      write: (key: string, value: string) => {
+        map.set(key, value)
+      },
+    }
+    const wall = 1000
+    const first = metaClock(io, () => wall)
+    const second = metaClock(io, () => wall)
+    expect(first.stamp()).toEqual({ at: 1000, seq: 1 })
+    expect(second.stamp()).toEqual({ at: 1001, seq: 2 })
+    first.observe(5000)
+    expect(second.stamp()).toEqual({ at: 5001, seq: 3 })
   })
 })

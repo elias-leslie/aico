@@ -188,7 +188,7 @@ class HelpShown extends Error {
   }
 }
 
-export interface TsessionArgs {
+interface TsessionArgs {
   command: string
   options: Record<string, string | boolean | undefined>
 }

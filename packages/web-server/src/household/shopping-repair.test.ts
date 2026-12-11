@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
-import type { ProblemRow } from './caretaker'
+import type { ProblemRow } from '../caretaker'
 import { shoppingRepairPass } from './shopping-repair'
 
 const dirs: string[] = []

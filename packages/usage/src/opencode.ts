@@ -19,7 +19,7 @@ const FAILURES: Record<number, string> = {
   403: 'The key has no OpenCode Go subscription',
 }
 
-export interface OpenCodeWindow {
+interface OpenCodeWindow {
   key: string
   percent: number
   resets_at: string | null

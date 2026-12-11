@@ -7,11 +7,13 @@
 // rebuilt from the rows, never synced) and LIKE otherwise.
 
 import { randomBytes } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
-import { DEFAULT_NOTE_REVISION_MINUTES } from './config'
-import { baseOf } from './sync/engine'
+import { baseOf } from '@aico/shared/hlc'
+import type { Database } from '@aico/store'
 
 /** What the project registry's ids look like (a slug), bounded. */
+/** Least time between two kept revisions of one note field while it is being edited. */
+export const DEFAULT_NOTE_REVISION_MINUTES = 5
+
 export const PROJECT_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 export const NOTE_KINDS = ['note', 'list', 'prompt'] as const
@@ -165,7 +167,7 @@ export interface ItemPatch {
 
 /** What a note needs of the store that owns the database. */
 export interface NoteCore {
-  db: DatabaseSync
+  db: Database
   transaction<T>(work: () => T): T
   stamp(): { updated_at: number; origin: string; seq: number }
   now(): number
@@ -186,7 +188,7 @@ const PREVIEW_ITEMS = 6
 const likePattern = (word: string) => `%${word.replace(/[\\%_]/g, '\\$&')}%`
 
 export class NoteStore {
-  private readonly db: DatabaseSync
+  private readonly db: Database
   private readonly windowMs: number
   /** True when `notes_fts` exists and search goes through it. */
   readonly fts: boolean

@@ -9,6 +9,7 @@ import { agentDbPath, ChatSessions, openAgentDb, tetherPush } from '@aico/agent'
 import { guestAction, guestTask, listGuests, proxmoxFrom, setGuestOnboot } from '@aico/fleet/power'
 import { pveRequest } from '@aico/fleet/proxmox'
 import { loadCaptureTypes } from '@aico/notes/capture-types'
+import { NotesStore, notesDbPath } from '@aico/notes/db'
 import { execRunner, PreviewJobs } from '@aico/notes/heic'
 import { extract } from '@aico/notes/vision-extract'
 import { realRunners } from '@aico/notes/vision-extract/runners'
@@ -44,7 +45,6 @@ import { MachinesService, registerMachineRoutes } from './machines'
 import { registerMemoryRoutes } from './memory-routes'
 import { registerMockupRoutes } from './mockups'
 import { registerReminderRoutes } from './note-reminders'
-import { NotesStore } from './notes-db'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
 import { registerNotificationRoutes } from './notifications'
@@ -89,7 +89,7 @@ import { loadUsersConfig, UserDirectory } from './users'
 function serve(): void {
   const config = loadConfig()
   const store = new WebStore(config.dbPath, { hostName: config.hostName })
-  const notes = new NotesStore(join(config.dataDir, 'notes.db'), {
+  const notes = new NotesStore(notesDbPath(config.dataDir), {
     hostName: config.hostName,
     revisionWindowMs: config.notes.revisionWindowMs,
   })

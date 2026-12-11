@@ -7,6 +7,8 @@
 // Notice rules (packages/notify/src/notice.ts): only warnings and criticals go to the phone,
 // so a reminder is a warning. Titles are masked like the list previews.
 
+import type { NoteRow } from '@aico/notes/data'
+import type { NotesStore } from '@aico/notes/db'
 import type { Notifier } from '@aico/notify'
 import { maskSecrets } from '@aico/shared/secrets'
 import { ago as agoText } from '@aico/shared/time'
@@ -14,8 +16,6 @@ import type { Ask } from './asks'
 import type { SnoozeRow } from './db'
 import { fromThisMachine } from './guard'
 import type { Router } from './http'
-import type { NoteRow } from './notes-data'
-import type { NotesStore } from './notes-db'
 import { HttpError } from './tether'
 
 const TITLE_MAX = 120

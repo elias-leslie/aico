@@ -27,6 +27,7 @@ import {
   writeDiscoveredModels,
 } from '@aico/context'
 import { execArgv } from '@aico/fleet/exec'
+import { shellQuoteMinimal as shellQuote } from '@aico/shared/shell-quote'
 import type { HostInfo, SessionDescriptor, TetherClient } from '@aico/tether-client'
 import { objectBody, RAW, type Router, sendJson } from './http'
 import { HttpError } from './tether'
@@ -257,10 +258,6 @@ export function isVersionBehind(
 ): boolean {
   const cmp = compareSemver(installed, latest)
   return cmp !== null && cmp < 0
-}
-
-function shellQuote(word: string): string {
-  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`
 }
 
 function expandHome(value: string, env: NodeJS.ProcessEnv): string {

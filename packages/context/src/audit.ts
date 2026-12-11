@@ -1,0 +1,313 @@
+// Harness-agnostic prompt & memory hygiene auditor (`aico prompt measure --audit`).
+// Checks prompts and active memories in context.db for:
+//   1. Uppercase instruction boosters (`MUST`, `CRITICAL`, `IMPORTANT`)
+//   2. Verification-ritual boilerplate ("double-check your work", "think step by step", ...)
+//   3. Stale command/flag/script references (e.g. `STYLE_WARN`, `trial-due.sh`)
+//   4. Duplicate prompt bodies (exact or whitespace-normalized duplicates across prompts)
+//   5. `NEVER_CUT` budget overflow across every tool configured in `data/delivery.json`
+
+import { createHash } from 'node:crypto'
+import type { Database } from './db'
+import { DELIVERY, type DeliveryConfig, deliver } from './deliver'
+import { listPrompts, type Prompt } from './prompts'
+
+export type AuditCheckKind =
+  | 'booster'
+  | 'verification-ritual'
+  | 'stale-ref'
+  | 'duplicate-body'
+  | 'never-cut-overflow'
+
+export type AuditSeverity = 'warn' | 'error'
+
+export interface AuditFinding {
+  kind: AuditCheckKind
+  severity: AuditSeverity
+  /** Target identifier, e.g. `prompt:safety-directive`, `memory:d3beb717`, `budget:claude-code`. */
+  target: string
+  /** Concise, human-readable summary of the finding. */
+  detail: string
+  /** Matched tokens, phrases, duplicate slugs, or contributing section ids. */
+  matches?: string[]
+}
+
+export interface StaleRefRule {
+  id: string
+  pattern: RegExp
+  reason: string
+}
+
+export interface NeverCutBudgetReport {
+  tool: string
+  budgetKind: 'hook' | 'launch'
+  budgetBytes: number
+  neverCutBytes: number
+  overBytes: number
+  sections: { id: string; kind: string; bytes: number }[]
+}
+
+export interface PromptAuditReport {
+  promptsChecked: number
+  memoriesChecked: number
+  findings: AuditFinding[]
+  budgets: NeverCutBudgetReport[]
+}
+
+export interface AuditOptions {
+  /** Restrict per-item checks to these prompt slugs (omitted: audit all prompts + active memories). */
+  slugs?: readonly string[]
+  /** Delivery settings (default: `DELIVERY` from `data/delivery.json`). */
+  settings?: DeliveryConfig
+  /** Override stale command/flag patterns (defaults to `DEFAULT_STALE_REFS`). */
+  staleRefs?: readonly StaleRefRule[]
+}
+
+const NEVER_CUT_KINDS = new Set(['guardrail', 'mandate'])
+const SEPARATOR_BYTES = 2 // '\n\n' between rendered sections in deliver.ts
+
+/** Default stale command, env var, and script references retired from Aico harnesses. */
+export const DEFAULT_STALE_REFS: readonly StaleRefRule[] = [
+  { id: 'STYLE_WARN', pattern: /\bSTYLE_WARN\b/, reason: 'retired legacy warning tag' },
+  {
+    id: 'CLAUDE_CODE_AUTO_COMPACT_WINDOW',
+    pattern: /\bCLAUDE_CODE_AUTO_COMPACT_WINDOW\b/,
+    reason: 'stale compaction window override',
+  },
+  { id: 'trial-due.sh', pattern: /\btrial-due\.sh\b/, reason: 'removed hook script' },
+  {
+    id: 'orch_*.toml',
+    pattern: /\borch_[a-z0-9_*]+\.toml\b/i,
+    reason: 'retired Codex orch role config',
+  },
+]
+
+const BOOSTER_RE = /\b(MUST|CRITICAL|IMPORTANT)\b/g
+const ALERT_MARKER_RE = /\[!(?:IMPORTANT|CRITICAL|WARNING|NOTE|TIP|CAUTION)\]/g
+
+const VERIFICATION_RITUAL_RE =
+  /\b(?:(?:always|be\s+sure\s+to|remember\s+to)\s+double[- ]check(?:\s+(?:your\s+work|everything|all\s+\w+))?|double[- ]check\s+(?:your\s+work|everything|all\s+\w+|before\s+(?:answering|responding|finishing|submitting))|re-?(?:verify|check)\s+(?:your\s+work|everything|all\s+(?:files|changes|outputs|results)|before\s+(?:answering|responding|finishing))|verify\s+(?:everything|all\s+your\s+work)\s+(?:again|twice|carefully)|check\s+your\s+work\s+(?:again|twice|carefully)|be\s+extra\s+careful|think\s+step[- ]by[- ]step)\b/gi
+
+/** Removes fenced code blocks, inline code spans, and GitHub alert markers before prose checks. */
+function stripCodeForProse(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]+`/g, ' ')
+    .replace(ALERT_MARKER_RE, ' ')
+}
+
+function normalizeBody(text: string): string {
+  return text
+    .trim()
+    .replace(/\r\n/g, '\n')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+}
+
+function auditText(
+  target: string,
+  content: string,
+  staleRefs: readonly StaleRefRule[],
+  findings: AuditFinding[],
+): void {
+  const prose = stripCodeForProse(content)
+
+  const boosterCounts = new Map<string, number>()
+  for (const match of prose.matchAll(BOOSTER_RE)) {
+    const token = match[1] as string
+    boosterCounts.set(token, (boosterCounts.get(token) ?? 0) + 1)
+  }
+  if (boosterCounts.size > 0) {
+    const tokens = [...boosterCounts.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    findings.push({
+      kind: 'booster',
+      severity: 'warn',
+      target,
+      detail: `uppercase boosters: ${tokens.map(([k, n]) => `${k} (${n})`).join(', ')}`,
+      matches: tokens.map(([k]) => k),
+    })
+  }
+
+  const rituals = new Set<string>()
+  for (const match of prose.matchAll(VERIFICATION_RITUAL_RE)) {
+    const phrase = match[0].trim().replace(/\s+/g, ' ').toLowerCase()
+    if (phrase) rituals.add(phrase)
+  }
+  if (rituals.size > 0) {
+    const matched = [...rituals].sort()
+    findings.push({
+      kind: 'verification-ritual',
+      severity: 'warn',
+      target,
+      detail: `verification-ritual boilerplate: ${matched.map((p) => `"${p}"`).join(', ')}`,
+      matches: matched,
+    })
+  }
+
+  const staleHits: StaleRefRule[] = []
+  for (const rule of staleRefs) {
+    if (rule.pattern.test(content)) staleHits.push(rule)
+  }
+  if (staleHits.length > 0) {
+    findings.push({
+      kind: 'stale-ref',
+      severity: 'warn',
+      target,
+      detail: `stale references: ${staleHits.map((r) => `${r.id} (${r.reason})`).join(', ')}`,
+      matches: staleHits.map((r) => r.id),
+    })
+  }
+}
+
+interface ActiveMemoryRow {
+  id: string
+  tier: string
+  scope: string
+  scope_id: string
+  content: string
+}
+
+function activeMemories(db: Database): ActiveMemoryRow[] {
+  return db
+    .prepare(
+      `SELECT id, tier, scope, scope_id, content FROM memories
+       WHERE tier != 'archive' ORDER BY scope, tier, id`,
+    )
+    .all() as unknown as ActiveMemoryRow[]
+}
+
+function neverCutBytesOf(sections: readonly { bytes: number }[]): number {
+  return (
+    sections.reduce((sum, s) => sum + s.bytes, 0) +
+    Math.max(0, sections.length - 1) * SEPARATOR_BYTES
+  )
+}
+
+/** Runs all harness-agnostic prompt, memory, duplicate, and NEVER_CUT budget checks against context.db. */
+export function auditContext(db: Database, options: AuditOptions = {}): PromptAuditReport {
+  const settings = options.settings ?? DELIVERY
+  const staleRefs = options.staleRefs ?? DEFAULT_STALE_REFS
+  const findings: AuditFinding[] = []
+
+  const allPrompts = listPrompts(db)
+  const slugFilter = options.slugs?.length ? new Set(options.slugs) : null
+  const targetPrompts: Prompt[] = slugFilter
+    ? allPrompts.filter((p) => slugFilter.has(p.slug))
+    : allPrompts
+
+  for (const prompt of targetPrompts) {
+    auditText(`prompt:${prompt.slug}`, prompt.content, staleRefs, findings)
+  }
+
+  const memories = slugFilter ? [] : activeMemories(db)
+  for (const memory of memories) {
+    auditText(`memory:${memory.id.slice(0, 8)}`, memory.content, staleRefs, findings)
+  }
+
+  // Duplicate prompt bodies across all prompts in context.db (filtered to groups intersecting slugFilter).
+  const byHash = new Map<string, Prompt[]>()
+  for (const prompt of allPrompts) {
+    const normalized = normalizeBody(prompt.content)
+    if (!normalized) continue
+    const hash = createHash('sha256').update(normalized).digest('hex')
+    const group = byHash.get(hash) ?? []
+    group.push(prompt)
+    byHash.set(hash, group)
+  }
+  const duplicateGroups = [...byHash.values()]
+    .filter((group) => group.length > 1)
+    .filter((group) => !slugFilter || group.some((p) => slugFilter.has(p.slug)))
+    .map((group) => [...group].sort((a, b) => a.slug.localeCompare(b.slug)))
+    .sort((a, b) => (a[0] as Prompt).slug.localeCompare((b[0] as Prompt).slug))
+
+  for (const group of duplicateGroups) {
+    const slugs = group.map((p) => p.slug)
+    const bytes = Buffer.byteLength((group[0] as Prompt).content)
+    findings.push({
+      kind: 'duplicate-body',
+      severity: 'warn',
+      target: `prompt:${slugs[0]}`,
+      detail: `duplicate prompt body (${bytes}B) shared by: ${slugs.join(', ')}`,
+      matches: slugs,
+    })
+  }
+
+  // Harness-agnostic NEVER_CUT budget checks across every tool declared in delivery.json.
+  const budgets: NeverCutBudgetReport[] = []
+  const tools = Object.entries(
+    settings.tools as Record<string, { budgetBytes: number; hookBudgetBytes?: number }>,
+  ).sort(([a], [b]) => a.localeCompare(b))
+
+  for (const [tool, limits] of tools) {
+    const checks: { budgetKind: 'hook' | 'launch'; hook: boolean; budgetBytes: number }[] = []
+    if (typeof limits.hookBudgetBytes === 'number') {
+      checks.push({
+        budgetKind: 'hook',
+        hook: true,
+        budgetBytes: Math.min(limits.budgetBytes, limits.hookBudgetBytes),
+      })
+    }
+    checks.push({ budgetKind: 'launch', hook: false, budgetBytes: limits.budgetBytes })
+
+    for (const check of checks) {
+      const result = deliver(db, { tool, hook: check.hook }, settings)
+      const neverCut = result.sections
+        .filter((s) => NEVER_CUT_KINDS.has(s.kind))
+        .map((s) => ({ id: s.id, kind: s.kind, bytes: s.bytes }))
+      const bytes = neverCutBytesOf(neverCut)
+      const overBytes = Math.max(0, bytes - check.budgetBytes)
+      // Always include hook budgets in the report; include launch budgets when they overflow.
+      if (check.budgetKind === 'hook' || overBytes > 0) {
+        budgets.push({
+          tool,
+          budgetKind: check.budgetKind,
+          budgetBytes: check.budgetBytes,
+          neverCutBytes: bytes,
+          overBytes,
+          sections: neverCut,
+        })
+      }
+      if (overBytes > 0) {
+        const label = check.budgetKind === 'hook' ? 'hookBudgetBytes' : 'budgetBytes'
+        const top = [...neverCut]
+          .sort((a, b) => b.bytes - a.bytes)
+          .slice(0, 4)
+          .map((s) => `${s.id} ${s.bytes}B`)
+          .join(', ')
+        findings.push({
+          kind: 'never-cut-overflow',
+          severity: 'error',
+          target: `budget:${tool}:${check.budgetKind}`,
+          detail: `NEVER_CUT is ${bytes}B > ${label} ${check.budgetBytes}B (+${overBytes}B; ${top})`,
+          matches: neverCut.map((s) => s.id),
+        })
+      }
+    }
+  }
+
+  return {
+    promptsChecked: targetPrompts.length,
+    memoriesChecked: memories.length,
+    findings,
+    budgets,
+  }
+}
+
+/** Formats an audit report as concise plain text for `aico prompt measure --audit`. */
+export function formatAuditReport(report: PromptAuditReport): string {
+  const lines: string[] = []
+  const budgetNote = report.budgets
+    .map(
+      (b) =>
+        `${b.tool}/${b.budgetKind} ${b.neverCutBytes}B/${b.budgetBytes}B${b.overBytes > 0 ? ` (+${b.overBytes}B OVER)` : ''}`,
+    )
+    .join(', ')
+  const header =
+    report.findings.length === 0
+      ? `Audit: ok (0 findings; ${report.promptsChecked} prompts, ${report.memoriesChecked} memories${budgetNote ? `; NEVER_CUT: ${budgetNote}` : ''})`
+      : `Audit: ${report.findings.length} finding(s) (${report.promptsChecked} prompts, ${report.memoriesChecked} memories${budgetNote ? `; NEVER_CUT: ${budgetNote}` : ''})`
+  lines.push(header)
+  for (const finding of report.findings) {
+    lines.push(`  [${finding.kind}] ${finding.target}: ${finding.detail}`)
+  }
+  return `${lines.join('\n')}\n`
+}

@@ -6,7 +6,7 @@
 // travels as service text. The router files every car capture in the batch with
 // the one event and purges them like receipts.
 
-import type { CaptureRow } from '../notes-db'
+import type { CaptureRow } from '@aico/notes/db'
 import {
   ACCEPTED_MIME,
   MAX_BYTES,
@@ -24,7 +24,7 @@ const KIND_MAX = 80
 const NOTE_MAX = 1000
 const HINT_MAX = 200
 
-export interface VehicleEvent {
+interface VehicleEvent {
   capture_id: string
   vehicle_hint: string | null
   occurred_on: string

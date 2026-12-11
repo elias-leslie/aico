@@ -7,7 +7,11 @@
   "aico": {
     "layer": 3,
     "imports": [
-      "@aico/shared"
+      "@aico/shared",
+      "@aico/store"
+    ],
+    "db": [
+      "notes.db"
     ]
   },
   "type": "module",
@@ -15,7 +19,11 @@
     "./blobs": "./src/blobs.ts",
     "./capture-files": "./src/capture-files.ts",
     "./capture-types": "./src/capture-types.ts",
+    "./data": "./src/data.ts",
+    "./db": "./src/db.ts",
+    "./export": "./src/export.ts",
     "./heic": "./src/heic.ts",
+    "./import": "./src/import.ts",
     "./vision-extract": "./src/vision-extract/index.ts",
     "./vision-extract/capture-schema": "./src/vision-extract/capture-schema.ts",
     "./vision-extract/runners": "./src/vision-extract/runners.ts"
@@ -24,6 +32,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@aico/shared": "0.1.0"
+    "@aico/shared": "0.1.0",
+    "@aico/store": "0.1.0"
   }
 }

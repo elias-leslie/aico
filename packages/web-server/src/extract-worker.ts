@@ -12,10 +12,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { blobPath, hasBlob } from '@aico/notes/blobs'
 import { extensionForMime, needsPreview } from '@aico/notes/capture-files'
+import type { CaptureRow, NotesStore, RoutePlan } from '@aico/notes/db'
 import type { PreviewJobs } from '@aico/notes/heic'
 import { ExtractError, type ExtractRequest, type ExtractResult } from '@aico/notes/vision-extract'
 import { CAPTURE_INSTRUCTIONS, CAPTURE_SCHEMA } from '@aico/notes/vision-extract/capture-schema'
-import type { CaptureRow, NotesStore, RoutePlan } from './notes-db'
 
 export type Extractor = (request: ExtractRequest) => Promise<ExtractResult>
 

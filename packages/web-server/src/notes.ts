@@ -6,9 +6,6 @@
 import { randomBytes } from 'node:crypto'
 import type { ServerResponse } from 'node:http'
 import { hasBlob } from '@aico/notes/blobs'
-import { maskSecrets } from '@aico/shared/secrets'
-import { sendBlobVariant } from './captures'
-import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
 import {
   type AttachmentRow,
   NOTE_KINDS,
@@ -23,8 +20,11 @@ import {
   REVISED_FIELDS,
   type RevisedField,
   type RevisionRow,
-} from './notes-data'
-import type { NotesStore } from './notes-db'
+} from '@aico/notes/data'
+import type { NotesStore } from '@aico/notes/db'
+import { maskSecrets } from '@aico/shared/secrets'
+import { sendBlobVariant } from './captures'
+import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
 import { HttpError } from './tether'
 
 export interface NoteDeps {
@@ -116,7 +116,7 @@ interface NoteJson {
   remindedAt: number | null
 }
 
-export interface NoteSummaryJson extends NoteJson {
+interface NoteSummaryJson extends NoteJson {
   /** The start of the text, one line's worth, for the list. */
   snippet: string
   unchecked: number
@@ -128,7 +128,7 @@ export interface NoteSummaryJson extends NoteJson {
   preview: ItemJson[]
 }
 
-export interface NoteDetailJson extends NoteJson {
+interface NoteDetailJson extends NoteJson {
   body: string
   unchecked: number
   checked: number

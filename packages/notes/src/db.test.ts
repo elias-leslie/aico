@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { openPrivateDb } from '@aico/store'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { type NewCapture, NotesStore, SCHEMA_VERSION } from './notes-db'
+import { type NewCapture, NotesStore, NOTES_SCHEMA_VERSION as SCHEMA_VERSION } from './db'
 
 const HASH = 'a'.repeat(64)
 
@@ -62,7 +62,7 @@ describe('NotesStore', () => {
   it('refuses a file from a newer Aico, and releases it', () => {
     const path = join(dir, 'notes.db')
     open(path).close()
-    const raw = new DatabaseSync(path)
+    const raw = openPrivateDb(path)
     raw.exec(`UPDATE meta SET value = '${SCHEMA_VERSION + 1}' WHERE key = 'schema_version'`)
     raw.close()
     expect(() => open(path)).toThrow(/newer than this Aico/)
@@ -73,7 +73,7 @@ describe('NotesStore', () => {
     const first = open(path)
     first.insertCapture(capture('aaaaaaaa'))
     first.close()
-    const raw = new DatabaseSync(path)
+    const raw = openPrivateDb(path)
     raw.exec(
       `DROP TABLE notes_fts; DROP TABLE notes; DROP TABLE note_items; DROP TABLE note_labels;
        DROP TABLE attachments; DROP TABLE note_revisions;
@@ -102,7 +102,7 @@ describe('NotesStore', () => {
     const { capture: kept } = first.insertCapture(capture('dddddddd'))
     const note = first.notes.create({ title: 'Kept', items: [{ text: 'milk' }] })
     first.close()
-    const raw = new DatabaseSync(path)
+    const raw = openPrivateDb(path)
     raw.exec(
       `${['captures', 'notes', 'note_items', 'note_labels', 'attachments', 'note_revisions']
         .map((table) => `ALTER TABLE ${table} DROP COLUMN prev_origin;`)
@@ -123,7 +123,7 @@ describe('NotesStore', () => {
     const first = open(path)
     const note = first.notes.create({ title: 'Kept', remindAt: wall })
     first.close()
-    const raw = new DatabaseSync(path)
+    const raw = openPrivateDb(path)
     raw.exec(
       `DROP INDEX notes_project; ALTER TABLE notes DROP COLUMN project;
        ALTER TABLE captures DROP COLUMN project; DROP INDEX notes_remind;
@@ -149,7 +149,7 @@ describe('NotesStore', () => {
     const note = first.notes.create({ title: 'Old', project: 'aico' })
     const { capture: kept } = first.insertCapture(capture('eeeeeeee', { project: 'aico' }))
     first.close()
-    const raw = new DatabaseSync(path)
+    const raw = openPrivateDb(path)
     raw.exec(
       `DROP INDEX notes_project; ALTER TABLE notes DROP COLUMN project;
        ALTER TABLE captures DROP COLUMN project; UPDATE meta SET value = '6' WHERE key = 'schema_version'`,
@@ -161,7 +161,7 @@ describe('NotesStore', () => {
     expect(store.getCapture(kept.id)).toMatchObject({ client_id: 'eeeeeeee', project: null })
     expect(store.notes.list({ project: 'aico' }).total).toBe(0)
     expect(store.notes.list().total).toBe(1)
-    const index = new DatabaseSync(path)
+    const index = openPrivateDb(path)
     expect(
       index.prepare("SELECT name FROM sqlite_master WHERE name = 'notes_project'").get(),
     ).toBeDefined()

@@ -4,11 +4,11 @@
 
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { NotesStore } from '@aico/notes/db'
 import { describe, expect, it } from 'vitest'
 import { type Ask, Asks, askNotice, registerAskRoutes, validateAsk } from './asks'
 import { WebStore } from './db'
 import { Router } from './http'
-import { NotesStore } from './notes-db'
 import { QUIET, recorder } from './testing-notices'
 
 const ASK: Ask = {

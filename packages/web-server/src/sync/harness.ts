@@ -3,8 +3,8 @@
 // page mid-way. No sockets, no timers: a "request" is a function call on the
 // server host's handle, with the answer passed through JSON as a wire would.
 
+import { NotesStore } from '@aico/notes/db'
 import { WebStore } from '../db'
-import { NotesStore } from '../notes-db'
 import {
   type ChangePage,
   type Hello,

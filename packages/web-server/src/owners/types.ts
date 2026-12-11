@@ -1,7 +1,7 @@
 // What the capture router needs of an owner: take one capture, say whether it
 // is reachable. Adapters live beside this file, one per owner id.
 
-import type { CaptureRow } from '../notes-db'
+import type { CaptureRow } from '@aico/notes/db'
 
 /** One live capture of the same upload batch (`group_id`), for owners that take a whole group. */
 export interface GroupMember {

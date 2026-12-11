@@ -19,7 +19,8 @@
 //   page changes nothing and a page applied twice changes nothing.
 
 import { createHash, randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
+import { baseOf } from '@aico/shared/hlc'
+import type { Database } from '@aico/store'
 import { DEFAULT_MAX_AHEAD_HOURS } from '../config'
 
 export type SyncValue = string | number | null
@@ -61,7 +62,7 @@ export interface SyncHandle {
   set: string
   tables: readonly SyncTable[]
   hostName: string
-  db: DatabaseSync
+  db: Database
   now(): number
   schemaVersion(): number
   meta(key: string): string | null
@@ -180,7 +181,7 @@ function tableOf(handle: SyncHandle, name: unknown): SyncTable {
   return table
 }
 
-const columnCache = new WeakMap<DatabaseSync, Map<string, string[]>>()
+const columnCache = new WeakMap<Database, Map<string, string[]>>()
 
 function columnsOf(handle: SyncHandle, table: SyncTable): string[] {
   const tables = columnCache.get(handle.db) ?? new Map<string, string[]>()
@@ -335,17 +336,6 @@ function writePeer(handle: SyncHandle, host: string, state: PeerState): void {
  * only seen the first of several edits still sees them as built on its copy.
  * Call with the table's stamp (`{ at, origin }` from `handle.stamp()`).
  */
-export function baseOf(
-  host: string,
-  current: { origin?: unknown; prev?: unknown; prev_origin?: unknown },
-  clock: unknown,
-): { prev: number | null; prev_origin: string | null } {
-  if (current.origin !== host) return { prev: Number(clock), prev_origin: String(current.origin) }
-  return current.prev_origin != null && current.prev != null
-    ? { prev: Number(current.prev), prev_origin: String(current.prev_origin) }
-    : { prev: null, prev_origin: null }
-}
-
 /** True when `later` is `earlier` or was built on it. */
 function descends(later: SyncRow, earlier: SyncRow, clock: string): boolean {
   if (later.origin === earlier.origin) return Number(later[clock]) >= Number(earlier[clock])

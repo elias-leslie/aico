@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { openPrivateDb } from '@aico/store'
 import { describe, expect, it } from 'vitest'
 import { SCHEMA_VERSION, WebStore } from './db'
 import { applyPage, changesSince } from './sync/engine'
@@ -199,7 +199,7 @@ describe('WebStore', () => {
     it('keeps every tab, link, setting and seen time, and makes them syncable', () => {
       const dir = mkdtempSync(join(tmpdir(), 'aico-web-v1-'))
       const path = join(dir, 'web.db')
-      const legacy = new DatabaseSync(path)
+      const legacy = openPrivateDb(path)
       legacy.exec(V1)
       legacy.close()
 
@@ -280,7 +280,7 @@ describe('WebStore', () => {
       first.link('s1', pane.id, 'shell')
       first.upsertProjectSettings('aico', { enabled: true })
       first.close()
-      const raw = new DatabaseSync(path)
+      const raw = openPrivateDb(path)
       raw.exec(
         `ALTER TABLE panes DROP COLUMN prev_origin; ALTER TABLE session_links DROP COLUMN prev_origin;
          ALTER TABLE project_settings DROP COLUMN prev_origin;
@@ -299,7 +299,7 @@ describe('WebStore', () => {
     it('refuses a file from a newer Aico', () => {
       const dir = mkdtempSync(join(tmpdir(), 'aico-web-v9-'))
       const path = join(dir, 'web.db')
-      const legacy = new DatabaseSync(path)
+      const legacy = openPrivateDb(path)
       legacy.exec(V1.replace("'schema_version', '1'", "'schema_version', '99'"))
       legacy.close()
       expect(() => new WebStore(path)).toThrow(/newer than this Aico/)
@@ -371,7 +371,7 @@ describe('WebStore', () => {
         const first = new WebStore(path, { hostName: 'workstation' })
         first.upsertProjectSettings('aico', { enabled: true })
         first.close()
-        const raw = new DatabaseSync(path)
+        const raw = openPrivateDb(path)
         raw.exec(`DROP TABLE snoozes; UPDATE meta SET value = '8' WHERE key = 'schema_version'`)
         raw.close()
 
@@ -467,7 +467,7 @@ describe('WebStore', () => {
         const first = new WebStore(path, { hostName: 'workstation' })
         first.upsertProjectSettings('aico', { enabled: true, billingEnabled: true })
         first.close()
-        const raw = new DatabaseSync(path)
+        const raw = openPrivateDb(path)
         raw.exec(
           `DROP TABLE time_activity; DROP TABLE time_entries; DROP TABLE invoices;
            UPDATE meta SET value = '9' WHERE key = 'schema_version'`,

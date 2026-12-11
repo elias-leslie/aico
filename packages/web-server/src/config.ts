@@ -7,13 +7,14 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DEFAULT_NOTE_REVISION_MINUTES } from '@aico/notes/data'
+import type { ExportConfig } from '@aico/notes/export'
 import type { RouteName, VisionConfig } from '@aico/notes/vision-extract'
 import type { MajorWindows } from '@aico/status'
 import { defaultTetherSocketPath, hostsFile, tetherSocketPath } from '@aico/tether-client'
 import { DEFAULT_REMOTE_UPLOAD_DIR } from '@aico/tether-client/term'
 import type { AccessConfig } from './access'
 import type { PairingConfig } from './app-pairing'
-import type { ExportConfig } from './notes-export'
 
 export interface WebConfig {
   /** Loopback only: the app has no login of its own (Access gates the edge). */
@@ -35,7 +36,7 @@ export interface WebConfig {
   /** packages/web-frontend's static export, served at `/`. */
   staticDir: string
   dbPath: string
-  /** Durable data (`notes.db`, `blobs/`): the folder `web.db` lives in unless AICO_DATA_DIR says otherwise. */
+  /** Durable data (notes store, `blobs/`): the folder `web.db` lives in unless AICO_DATA_DIR says otherwise. */
   dataDir: string
   /** This host's name on rows it writes (`origin`): AICO_HOST_NAME, else the machine's. */
   hostName: string
@@ -227,8 +228,6 @@ const DEFAULT_PHONE_HOSTS = ['app.summitflow.dev']
 const DEFAULT_FILE_SHORTCUTS = ['/tmp', '/srv/scratch']
 const DEFAULT_CAPTURE_MAX_MB = 25
 const DEFAULT_CAPTURE_MAX_FILES = 20
-/** Least time between two kept revisions of one note field while it is being edited. */
-export const DEFAULT_NOTE_REVISION_MINUTES = 5
 const DEFAULT_TOMBSTONE_DAYS = 180
 export const DEFAULT_MAX_AHEAD_HOURS = 24
 const DEFAULT_SYNC_INTERVAL_SECONDS = 60

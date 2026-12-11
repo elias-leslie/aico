@@ -33,7 +33,7 @@ import {
   pass,
   routeCheck,
 } from './caretaker'
-import { shoppingRepairPass, shoppingRow } from './shopping-repair'
+import { shoppingRepairPass, shoppingRow } from './household/shopping-repair'
 
 const CARETAKER_USAGE = `Usage: aico caretaker <command>
   run                   one pass: note what is bad, look at earlier actions, act on what has settled

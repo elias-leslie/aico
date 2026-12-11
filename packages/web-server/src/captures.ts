@@ -14,6 +14,13 @@ import {
   needsPreview,
   sniffCapture,
 } from '@aico/notes/capture-files'
+import { PROJECT_ID } from '@aico/notes/data'
+import {
+  CAPTURE_STATUSES,
+  type CaptureRow,
+  type CaptureStatus,
+  type NotesStore,
+} from '@aico/notes/db'
 import { execRunner, PreviewJobs, type PreviewState, type Runner } from '@aico/notes/heic'
 import { ROUTE_NEEDS_CHECK, type RouteName } from '@aico/notes/vision-extract'
 import type { Ask } from './asks'
@@ -25,8 +32,6 @@ import {
 } from './capture-router'
 import type { CaptureConfig } from './config'
 import { objectBody, RAW, type RequestContext, type Router, sendJson } from './http'
-import { PROJECT_ID } from './notes-data'
-import { CAPTURE_STATUSES, type CaptureRow, type CaptureStatus, type NotesStore } from './notes-db'
 import { HttpError } from './tether'
 import { RateLimiter, readUploadForm } from './uploads'
 

@@ -4,7 +4,7 @@
 // a note, recipe or document becomes a note of its own. Both attach the
 // photo and are safe to run again for the same capture.
 
-import type { NotesStore } from '../notes-db'
+import type { NotesStore } from '@aico/notes/db'
 import type { HandOff, HandOffResult, OwnerAdapter } from './types'
 
 interface Reading {

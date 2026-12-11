@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ChatSessions, openAgentDb, type RoleRules } from '@aico/agent'
 import { putOriginal } from '@aico/notes/blobs'
+import { NotesStore } from '@aico/notes/db'
 import {
   createModels,
   fauxAssistantMessage,
@@ -17,7 +18,6 @@ import type { Ask, Asks } from './asks'
 import { chatStarter } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { WebStore } from './db'
-import { NotesStore } from './notes-db'
 import { createWebServer } from './server'
 import { Shows } from './shows'
 import { TerminalHub } from './terminal'

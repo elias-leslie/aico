@@ -1,18 +1,70 @@
-// The durable notes and captures store (node:sqlite), beside web.db. Rows are
-// sync-shaped from the start: every write stamps `updated_at` (a hybrid
+// The durable notes and captures store (notes.db, opened via @aico/store). Rows
+// are sync-shaped from the start: every write stamps `updated_at` (a hybrid
 // logical clock), `origin` (this host), `prev` and `prev_origin` (the newest
 // version by another host the edit is built on, see `baseOf`), `seq` (a
 // per-database change counter), and a delete is a tombstone.
 
 import { randomBytes, randomUUID } from 'node:crypto'
-import type { DatabaseSync } from 'node:sqlite'
-import type { CaptureKind } from '@aico/notes/capture-files'
-import { metaClock, openPrivateDb, readMeta, transactor, writeMeta } from './db'
-import { NoteStore } from './notes-data'
-import { baseOf, type SyncHandle } from './sync/engine'
-import { NOTES_SYNC_TABLES } from './sync/registry'
+import { join } from 'node:path'
+import { baseOf, metaClock } from '@aico/shared/hlc'
+import { type Database, openPrivateDb, readMeta, transactor, writeMeta } from '@aico/store'
+import type { CaptureKind } from './capture-files'
+import { NoteStore } from './data'
 
-export const SCHEMA_VERSION = 7
+export const NOTES_SCHEMA_VERSION = 7
+
+/** Path to `notes.db` inside Aico's data directory. */
+export function notesDbPath(dataDir: string): string {
+  return join(dataDir, 'notes.db')
+}
+
+export type NotesSyncValue = string | number | null
+export type NotesSyncRow = Record<string, NotesSyncValue>
+
+export interface NotesSyncTable {
+  name: string
+  keys: string[]
+  clock?: string
+  merge?: 'row' | { max: string; rank?: { column: string; order: readonly string[] } }
+  text?: string[]
+  unique?: string[]
+  blob?: string
+  localOnly?: string[]
+  dropDuplicate?: boolean
+}
+
+export interface NotesConflictRevision {
+  id: string
+  table: string
+  rowId: string
+  field: string
+  text: string
+}
+
+export interface NotesSyncHandle {
+  set: string
+  tables: readonly NotesSyncTable[]
+  hostName: string
+  db: Database
+  now(): number
+  schemaVersion(): number
+  meta(key: string): string | null
+  setMeta(key: string, value: string): void
+  transaction<T>(work: () => T): T
+  stamp(): { at: number; origin: string; seq: number }
+  observe(at: number): void
+  saveRevision?(revision: NotesConflictRevision): void
+  afterApply?(touched: { table: string; row: NotesSyncRow }[]): void
+}
+
+export const NOTES_SYNC_TABLES: readonly NotesSyncTable[] = [
+  { name: 'captures', keys: ['id'], unique: ['client_id'], blob: 'hash', dropDuplicate: true },
+  { name: 'notes', keys: ['id'], text: ['title', 'body'], unique: ['source'] },
+  { name: 'note_items', keys: ['id'], text: ['text'] },
+  { name: 'note_labels', keys: ['id'] },
+  { name: 'attachments', keys: ['id'], blob: 'hash' },
+  { name: 'note_revisions', keys: ['id'] },
+]
 
 /** Which column names the note a synced row belongs to (to refresh its search entry). */
 const NOTE_ID_COLUMN: Record<string, string> = {
@@ -266,7 +318,7 @@ export interface NotesStoreOptions {
 }
 
 export class NotesStore {
-  private readonly db: DatabaseSync
+  private readonly db: Database
   private readonly clock: ReturnType<typeof metaClock>
   private readonly now: () => number
   private readonly run: <T>(work: () => T) => T
@@ -283,13 +335,15 @@ export class NotesStore {
     try {
       this.db.exec(SCHEMA)
       const version = this.meta('schema_version')
-      if (version !== null && Number(version) > SCHEMA_VERSION)
-        throw new Error(`${path} has schema ${version}, newer than this Aico (${SCHEMA_VERSION})`)
+      if (version !== null && Number(version) > NOTES_SCHEMA_VERSION)
+        throw new Error(
+          `${path} has schema ${version}, newer than this Aico (${NOTES_SCHEMA_VERSION})`,
+        )
       this.transaction(() => {
         // A new file starts at version 1 (SCHEMA above) and climbs like an old one.
-        for (let from = Number(version ?? 1); from < SCHEMA_VERSION; from += 1)
+        for (let from = Number(version ?? 1); from < NOTES_SCHEMA_VERSION; from += 1)
           this.db.exec(MIGRATIONS[from] as string)
-        this.setMeta('schema_version', String(SCHEMA_VERSION))
+        this.setMeta('schema_version', String(NOTES_SCHEMA_VERSION))
         if (this.meta('db_id') === null) this.setMeta('db_id', randomUUID())
         if (this.meta('seq') === null) this.setMeta('seq', '0')
         this.setMeta('host_name', this.hostName)
@@ -298,7 +352,10 @@ export class NotesStore {
       this.db.close()
       throw error
     }
-    this.clock = metaClock(this.db, this.now)
+    this.clock = metaClock(
+      { read: (key) => this.meta(key), write: (key, value) => this.setMeta(key, value) },
+      this.now,
+    )
     try {
       this.notes = new NoteStore({
         db: this.db,
@@ -343,14 +400,14 @@ export class NotesStore {
   }
 
   /** What the sync engine needs to read and write this file. */
-  syncHandle(): SyncHandle {
+  syncHandle(): NotesSyncHandle {
     return {
       set: 'notes',
       tables: NOTES_SYNC_TABLES,
       hostName: this.hostName,
       db: this.db,
       now: () => this.now(),
-      schemaVersion: () => SCHEMA_VERSION,
+      schemaVersion: () => NOTES_SCHEMA_VERSION,
       meta: (key) => this.meta(key),
       setMeta: (key, value) => this.setMeta(key, value),
       transaction: (work) => this.transaction(work),

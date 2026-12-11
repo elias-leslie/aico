@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { withFileLock, writeFileDurable } from '@aico/shared/durable-file'
 import { maskSecrets } from '@aico/shared/secrets'
-import type { ProblemRow } from './caretaker'
+import type { ProblemRow } from '../caretaker'
 import {
   acceptShoppingHandoff,
   type ShoppingHandoff,

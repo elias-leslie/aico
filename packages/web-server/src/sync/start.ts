@@ -5,11 +5,11 @@ import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { type FleetSettings, lanAddress, readSettings } from '@aico/fleet/settings'
 import { readPins } from '@aico/fleet/trust'
+import type { NotesStore } from '@aico/notes/db'
 import { syncPeers } from '@aico/tether-client'
 import type { WebConfig } from '../config'
 import type { WebStore } from '../db'
 import type { Router } from '../http'
-import type { NotesStore } from '../notes-db'
 import {
   type PeerSyncPolicy,
   resolvePeerDatabases,
