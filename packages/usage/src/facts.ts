@@ -5,6 +5,7 @@
 import config from '../data/usage.json' with { type: 'json' }
 import { type Database, getState, putState } from './db'
 import { creditFacts, type Lot, localDay, type Plans, planEndedAt } from './plans'
+import { PROVIDERS, poolProviderIds } from './providers'
 import { type Credit, type Facts, micros, type Reading, type Refusal } from './windows'
 
 const REFUSAL_ROWS = 1000
@@ -140,22 +141,28 @@ function usedAfterEnd(rows: ReadingRow[], end: string): boolean {
  * Collection calls this; a new end date starts over.
  */
 export function notePlanUse(db: Database, plans: Plans, now: string): void {
-  for (const { id } of config.providers) {
-    const end = planEndedAt(plans.plans, id, now)
-    if (!end || getState<string>(db, planUsedKey(id)) === end) continue
+  for (const provider of PROVIDERS) {
+    const end = planEndedAt(plans.plans, provider.id, now)
+    if (!end || getState<string>(db, planUsedKey(provider.id)) === end) continue
+    const poolIds = poolProviderIds(provider)
+    const placeholders = poolIds.map(() => '?').join(', ')
     const rows = db
-      .prepare('SELECT * FROM readings WHERE provider = ?')
-      .all(id) as unknown as ReadingRow[]
-    if (usedAfterEnd(rows, end)) putState(db, planUsedKey(id), end)
+      .prepare(`SELECT * FROM readings WHERE provider IN (${placeholders})`)
+      .all(...poolIds) as unknown as ReadingRow[]
+    const byPool = new Map<string, ReadingRow[]>()
+    for (const row of rows) byPool.set(row.provider, [...(byPool.get(row.provider) ?? []), row])
+    if ([...byPool.values()].some((poolRows) => usedAfterEnd(poolRows, end))) {
+      putState(db, planUsedKey(provider.id), end)
+    }
   }
 }
 
 /** The providers with no plan now, with when it ended; use noted after the end wins (it was early, or the plan is back). */
 function endedPlans(db: Database, plans: Plans, now: string): Record<string, string> {
   const ended: Record<string, string> = {}
-  for (const { id } of config.providers) {
-    const end = planEndedAt(plans.plans, id, now)
-    if (end && getState<string>(db, planUsedKey(id)) !== end) ended[id] = end
+  for (const provider of PROVIDERS) {
+    const end = planEndedAt(plans.plans, provider.id, now)
+    if (end && getState<string>(db, planUsedKey(provider.id)) !== end) ended[provider.id] = end
   }
   return ended
 }
@@ -178,13 +185,16 @@ export function loadFacts(db: Database, plans: Plans, now: string): Facts {
   // Stale facts, or a provider that failed on the last collection, are unknown to routing.
   const staleMin = (micros(now) - micros(saved.at)) / 60e6
   const unreadable: Record<string, string> = {}
-  for (const { id } of config.providers) {
+  for (const provider of PROVIDERS) {
+    const id = provider.id
     if (planEnded[id]) continue // No collection changes that.
+    let reason: string | null = null
     if (staleMin > config.unknown_after_min)
-      unreadable[id] = `last collected ${Math.floor(staleMin)} minutes ago, too old to trust`
+      reason = `last collected ${Math.floor(staleMin)} minutes ago, too old to trust`
     else if (saved.failed?.includes(id))
-      unreadable[id] =
-        `its last collection failed${saved.problems?.[id] ? `: ${saved.problems[id]}` : ''}`
+      reason = `its last collection failed${saved.problems?.[id] ? `: ${saved.problems[id]}` : ''}`
+    if (!reason) continue
+    for (const poolId of poolProviderIds(provider)) unreadable[poolId] = reason
   }
   if (Object.keys(unreadable).length) facts.unreadable = unreadable
   return facts

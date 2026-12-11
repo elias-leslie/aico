@@ -8,9 +8,25 @@ export {
   parseAccountProviderKey,
   rankAccountsByQuota,
 } from './accounts'
-export { collectAgyUsage, type ParsedAgyWindow, parseAgyUsage } from './agy'
+export {
+  type AgyCliOptions,
+  collectAgyCli,
+  collectAgyUsage,
+  findAgyBinary,
+  type ParsedAgyPool,
+  type ParsedAgyWindow,
+  parseAgyUsage,
+  parseAgyUsagePools,
+  type StoredAgyPoolMeta,
+} from './agy'
+export {
+  type AgyTranscriptOptions,
+  type AgyTranscriptResult,
+  agyPoolProviderForModel,
+  collectAgyTranscripts,
+} from './agy-transcripts'
 export { routeFacts, runUsageCli, USAGE_COMMANDS, type UsageCliIo } from './cli'
-export { type Collected, collect } from './collect'
+export { type Collected, type CollectIo, collect } from './collect'
 export {
   type Database,
   getState,
@@ -21,6 +37,7 @@ export {
   usageSignature,
 } from './db'
 export { latestReadings, loadFacts, recordRefusal } from './facts'
+export { collectPi, type PiOptions, type PiResult } from './pi'
 export {
   creditFacts,
   currentPlan,
@@ -33,7 +50,16 @@ export {
   pacePerDay,
 } from './plans'
 export { type ReadingEvent, storeReading } from './readings'
-export { type UsageReport, usageReport } from './report'
+export {
+  type ReportActivity,
+  type ReportAllowance,
+  type ReportModelShare,
+  type ReportPool,
+  type ReportProvider,
+  type ReportWindow,
+  type UsageReport,
+  usageReport,
+} from './report'
 export { type SpendInput, spendRow, spendRows, when } from './spend'
 export { type ProjectRef, type ProjectShare, type ProjectSplit, projectSplit } from './split'
 export {

@@ -10,7 +10,15 @@ import { collect } from './collect'
 import { getState, openUsage, plansPath, usageDbPath } from './db'
 import { loadFacts } from './facts'
 import { loadPlans } from './plans'
-import { usageReport } from './report'
+import {
+  activitySummary,
+  isActivityOnly,
+  loadPoolMeta,
+  PROVIDERS,
+  poolProviderIds,
+  type ReportActivity,
+} from './providers'
+import { lastDays, usageReport } from './report'
 import { brief, type SpendInput, spendRows } from './spend'
 import type { ProjectRef } from './split'
 import { type Facts, micros } from './windows'
@@ -37,7 +45,8 @@ export interface UsageCliIo {
 const USAGE = `Usage: aico usage [command]   (no command: show)
 
   aico usage collect [--no-status]   read each subscription's usage now and update its Status row
-  aico usage [show] [--json]         what each subscription has left, and for Claude and Codex
+  aico usage [show] [--json]         what each subscription has left (Claude, Codex, Antigravity
+                                     pools, Google AI Ultra 3rd-party Pi pilot, OpenCode Go) and
                                      which projects the last 7 days of use came from
 Subscriptions are shown as what is left and when it resets, not money. One session's tokens:
 aico recent show ID.
@@ -83,6 +92,13 @@ function spendInput(db: ReturnType<typeof openUsage>, io: UsageCliIo): SpendInpu
   const now = io.now().toISOString()
   const plans = loadPlans(plansPath(io.dataDir))
   const saved = getState<{ at: string; problems: Record<string, string> }>(db, 'collected')
+  const splitDays = lastDays(now, config.project_split.days)
+  const activity: Record<string, ReportActivity> = {}
+  for (const provider of PROVIDERS) {
+    if (provider.by_project || isActivityOnly(provider)) {
+      activity[provider.id] = activitySummary(db, poolProviderIds(provider), splitDays)
+    }
+  }
   return {
     facts: loadFacts(db, plans, now),
     plans,
@@ -90,6 +106,8 @@ function spendInput(db: ReturnType<typeof openUsage>, io: UsageCliIo): SpendInpu
     now,
     collectedAt: saved?.at ?? now,
     problems: saved?.problems ?? {},
+    activity,
+    poolMeta: loadPoolMeta(db),
   }
 }
 
@@ -182,8 +200,9 @@ function showCommand(argv: string[], io: UsageCliIo, typed: boolean): number {
         'error' in report
           ? { error: report.error }
           : Object.fromEntries(report.providers.map((p) => [p.id, p.by_project]))
+      const providers = 'error' in report ? undefined : report.providers
       io.out(
-        `${JSON.stringify({ as_of: input.now, collected_at: input.collectedAt, facts: input.facts, rows: spendRows(input), by_project }, null, 2)}\n`,
+        `${JSON.stringify({ as_of: input.now, collected_at: input.collectedAt, facts: input.facts, rows: spendRows(input), by_project, ...(providers ? { providers } : {}) }, null, 2)}\n`,
       )
       return 0
     }

@@ -66,6 +66,7 @@ const MIGRATIONS = [
      key TEXT PRIMARY KEY,
      value TEXT NOT NULL
    ) STRICT;`,
+  `ALTER TABLE daily ADD COLUMN sessions INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 /** The usage DB file in a data directory. */

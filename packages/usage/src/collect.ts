@@ -4,6 +4,8 @@
 
 import { delimiter, join } from 'node:path'
 import config from '../data/usage.json' with { type: 'json' }
+import { collectAgyCli } from './agy'
+import { collectAgyTranscripts } from './agy-transcripts'
 import { collectClaude, statuslinePaths } from './claude'
 import { collectClaudeTranscripts } from './claude-transcripts'
 import { collectCodex } from './codex'
@@ -11,6 +13,7 @@ import { type Database, getState, putState } from './db'
 import { notePlanUse } from './facts'
 import { nativeHomes, privateMatcher } from './homes'
 import { collectOpenCode } from './opencode'
+import { collectPi } from './pi'
 import { localDay, type Plans } from './plans'
 import { micros } from './windows'
 
@@ -22,6 +25,8 @@ export interface CollectIo {
   /** Epoch ms. */
   now: number
   plans: Plans
+  /** Optional test seam returning raw `agy usage --json` output (null when unavailable). */
+  runAgyUsage?: () => Promise<string | null>
 }
 
 export interface Collected {
@@ -115,6 +120,66 @@ export async function collect(db: Database, io: CollectIo): Promise<Collected> {
   } catch {
     // The message could carry a file path; say only what failed.
     fail('codex', new Error("Codex's session logs could not be read"))
+  }
+
+  try {
+    const got = await collectAgyCli(db, {
+      home: io.home,
+      env: io.env,
+      now: io.now,
+      minIntervalS: gap,
+      runAgyUsage: io.runAgyUsage,
+    })
+    if (got === 'not-set-up') problems.antigravity = 'Antigravity CLI (agy) is not installed'
+  } catch (error) {
+    fail('antigravity', error)
+  }
+
+  // Local Antigravity transcripts supply daily tokens and per-project splits; a failure here
+  // is noted without marking the live `agy usage` quota readings unreadable.
+  try {
+    const configuredAgy = (io.env.AICO_AGY_DATA_DIR ?? '').split(delimiter).filter(Boolean)
+    const result = collectAgyTranscripts(db, {
+      roots: configuredAgy.length
+        ? configuredAgy
+        : homes.map((h) => join(h, config.antigravity.data_dir)),
+      homes: homes.map((h) => `${h}/`),
+      isPrivate: privateMatcher(config.private_words),
+      now: io.now,
+      cutoverDay: cutoverDay(db, io.now),
+    })
+    if (result.unreadable) {
+      problems.antigravity = [
+        problems.antigravity,
+        `${result.unreadable} of ${result.roots} Antigravity transcript folders could not be read`,
+      ]
+        .filter(Boolean)
+        .join('; ')
+    }
+  } catch {
+    problems.antigravity = [problems.antigravity, "Antigravity's transcripts could not be read"]
+      .filter(Boolean)
+      .join('; ')
+  }
+
+  // Pi Google AI Ultra 3rd-party harness pilot: separate monthly bonus pool tracked from
+  // local Pi session logs (provider ID `google-ai-ultra`).
+  try {
+    const configuredPi = (io.env.AICO_PI_SESSIONS ?? '').split(delimiter).filter(Boolean)
+    const result = collectPi(db, {
+      roots: configuredPi.length ? configuredPi : homes.map((h) => join(h, config.pi.sessions)),
+      homes: homes.map((h) => `${h}/`),
+      isPrivate: privateMatcher(config.private_words),
+      now: io.now,
+      cutoverDay: cutoverDay(db, io.now),
+    })
+    if (result.unreadable && result.unreadable === result.roots)
+      fail('google-ai-ultra', new Error("Pi's session logs could not be read"))
+    else if (result.unreadable)
+      problems['google-ai-ultra'] =
+        `${result.unreadable} of ${result.roots} Pi session folders could not be read`
+  } catch {
+    fail('google-ai-ultra', new Error("Pi's session logs could not be read"))
   }
 
   try {

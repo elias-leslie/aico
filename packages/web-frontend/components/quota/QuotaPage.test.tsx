@@ -146,4 +146,101 @@ describe('Quota page copy', () => {
       screen.getByText(/Nothing recorded for Claude in the last 7 days/),
     ).toBeInTheDocument()
   })
+
+  it('renders both Antigravity pools separately and labels Pi Google AI Ultra bonus pool honestly without fake percentages', () => {
+    show([
+      provider({
+        id: 'antigravity',
+        name: 'Antigravity',
+        status: 'ok',
+        answer: 'Available now',
+        pools: [
+          {
+            id: 'antigravity',
+            name: 'Gemini Models',
+            description:
+              'Models within this group: Gemini 4 Neon, Gemini 4 Carbon',
+            status: 'ok',
+            answer: 'Available now',
+            windows: [
+              {
+                label: '5h',
+                state: 'ok',
+                left_percent: 98.2,
+                resets_at: '2026-12-11T17:55:03Z',
+                length_seconds: 18_000,
+                resets_in_seconds: 9000,
+                text: '5h 98.2% left, resets Dec 11, 12:55 PM EST',
+              },
+            ],
+          },
+          {
+            id: 'antigravity-3p',
+            name: 'Claude and GPT models',
+            description:
+              'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+            status: 'ok',
+            answer: 'Available now',
+            windows: [
+              {
+                label: 'weekly',
+                state: 'ok',
+                left_percent: 100,
+                resets_at: null,
+                length_seconds: 604_800,
+                resets_in_seconds: null,
+                text: 'weekly 100% left',
+              },
+            ],
+          },
+        ],
+      }),
+      provider({
+        id: 'google-ai-ultra',
+        name: 'Google AI Ultra (Pi)',
+        status: 'ok',
+        answer:
+          'Separate 3rd-party bonus pool (Dec 9, 2026 – Jan 9, 2027); does not draw down Antigravity limits',
+        windows: [],
+        allowance: {
+          kind: 'third_party_bonus',
+          separate_from: ['antigravity'],
+          pilot_start: '2026-12-09T00:00:00Z',
+          pilot_end: '2027-01-10T00:00:00Z',
+          pilot_label: 'Dec 9, 2026 – Jan 9, 2027',
+          active: true,
+          note: 'Separate monthly bonus allowance for approved 3rd-party harnesses. Google does not expose a % remaining meter.',
+        },
+        activity: {
+          days: 7,
+          requests: 9,
+          tokens: 64_000,
+          sessions: 2,
+          models: [
+            {
+              model: 'gemini-4-hydrogen',
+              requests: 9,
+              tokens: 64_000,
+              sessions: 2,
+            },
+          ],
+        },
+      }),
+    ])
+    expect(screen.getByText('Gemini Models')).toBeInTheDocument()
+    expect(screen.getByText('Claude and GPT models')).toBeInTheDocument()
+    expect(
+      screen.getByText('5h 98.2% left, resets Dec 11, 12:55 PM EST'),
+    ).toBeInTheDocument()
+    expect(screen.getByText('Weekly 100% left')).toBeInTheDocument()
+    expect(screen.getByText('Bonus pool')).toBeInTheDocument()
+    expect(
+      screen.getByText(/Google does not expose a % remaining meter/),
+    ).toBeInTheDocument()
+    expect(screen.getByText('gemini-4-hydrogen')).toBeInTheDocument()
+    expect(screen.getByText('2 sessions')).toBeInTheDocument()
+    expect(
+      screen.queryByText(/No usage windows read yet for Google AI Ultra/),
+    ).toBeNull()
+  })
 })

@@ -6,6 +6,7 @@
 
 import config from '../data/usage.json' with { type: 'json' }
 import type { Database } from './db'
+import { poolProviderIds, providerConfig } from './providers'
 
 /** A registered project: the id is the folder name the collectors file its use under. */
 export interface ProjectRef {
@@ -55,13 +56,16 @@ export function projectSplit(
   const to = days.at(-1) as string
   if (!trackedByProject(provider)) return { tracked: false, from, to, ...UNTRACKED }
   if (!unit) return { tracked: true, from, to, ...UNTRACKED }
+  const cfg = providerConfig(provider)
+  const providerIds = cfg ? poolProviderIds(cfg) : [provider]
+  const placeholders = providerIds.map(() => '?').join(', ')
   const rows = db
     .prepare(
       `SELECT project,
               ${unit === 'credits' ? 'SUM(credits_drawn)' : 'SUM(input_tokens + cache_write_tokens + output_tokens)'} AS amount
-         FROM daily WHERE provider = ? AND day >= ? AND day <= ? GROUP BY project`,
+         FROM daily WHERE provider IN (${placeholders}) AND day >= ? AND day <= ? GROUP BY project`,
     )
-    .all(provider, from, to) as unknown as { project: string; amount: number }[]
+    .all(...providerIds, from, to) as unknown as { project: string; amount: number }[]
   const named = new Map((projects ?? []).map((p) => [p.id.toLowerCase(), p]))
   const picked = new Map<string, ProjectShare>()
   const add = (key: string, make: () => Omit<ProjectShare, 'amount' | 'share'>, amount: number) => {

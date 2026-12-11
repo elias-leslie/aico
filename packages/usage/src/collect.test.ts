@@ -315,7 +315,13 @@ describe('the spend card', () => {
       problems: done.problems,
     }
     const rows = spendRows(input)
-    expect(rows.map((r) => r.id)).toEqual(['usage/claude', 'usage/codex', 'usage/opencode-go'])
+    expect(rows.map((r) => r.id)).toEqual([
+      'usage/claude',
+      'usage/codex',
+      'usage/antigravity',
+      'usage/google-ai-ultra',
+      'usage/opencode-go',
+    ])
     expect(rows[0]).toMatchObject({
       what: 'Claude usage',
       state: 'ok',
@@ -324,6 +330,8 @@ describe('the spend card', () => {
     expect(rows[0]?.meaning).toMatch(/^Available now\. Windows: weekly 7% left, resets Nov \d/)
     expect(brief({ id: 'claude', name: 'Claude' }, input)).toBe('Claude 7% weekly left')
     expect(rows[1]?.meaning).toBe('Can’t tell yet: no current usage reading.')
+    // Activity-only Pi bonus pool never raises a false warn just because Google has no % meter.
+    expect(rows.find((r) => r.id === 'usage/google-ai-ultra')?.state).toBe('ok')
   })
 })
 
@@ -341,7 +349,14 @@ describe('facts that cannot be trusted', () => {
     // Five days on with no new collection: every provider reads unknown.
     const later = new Date(NOW + 5 * 24 * HOUR).toISOString()
     const stale = loadFacts(db, { plans: [], lots: [] }, later)
-    expect(Object.keys(stale.unreadable ?? {}).sort()).toEqual(['claude', 'codex', 'opencode-go'])
+    expect(Object.keys(stale.unreadable ?? {}).sort()).toEqual([
+      'antigravity',
+      'antigravity-3p',
+      'claude',
+      'codex',
+      'google-ai-ultra',
+      'opencode-go',
+    ])
     expect(stale.collected_at).toBe(done.at)
   })
 
@@ -771,7 +786,7 @@ describe('a used-up subscription', () => {
       collectedAt: iso(NOW),
       problems: {},
     }
-    const [, , row] = spendRows(input)
+    const row = spendRows(input).find((item) => item.id === 'usage/opencode-go')
     expect(row?.meaning).toMatch(
       /^Used up until Nov \d+, [^.]+ E[SD]T \(weekly\)\. Windows: 5h 100% left; weekly used up until Nov \d+, [^.]+ E[SD]T; monthly 5% left, resets Nov \d+, [^.]+ E[SD]T\.$/,
     )
@@ -785,7 +800,7 @@ describe('a used-up subscription', () => {
     )
     // With the 5h window used up too, the line still names the week: usable again only then.
     input.facts.readings[0] = reading(300, 100, NOW + 3 * HOUR)
-    const [, , both] = spendRows(input)
+    const both = spendRows(input).find((item) => item.id === 'usage/opencode-go')
     const brief2 = brief({ id: 'opencode-go', name: 'OpenCode Go' }, input)
     expect(brief2).toMatch(/^OpenCode Go weekly used up until Nov \d+/)
     expect(both?.meaning).toContain('(5h, weekly)')

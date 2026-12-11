@@ -115,4 +115,61 @@ describe('QuotaMeter', () => {
       'Quota: couldn’t be read',
     )
   })
+
+  it('tracks Antigravity pools and does not raise warnings for Pi bonus pool without a % meter', () => {
+    state.usage = usage([
+      {
+        ...provider('antigravity', 'Antigravity', 98),
+        pools: [
+          {
+            id: 'antigravity',
+            name: 'Gemini Models',
+            description: null,
+            status: 'ok',
+            answer: 'Available now',
+            windows: [window(98)],
+          },
+          {
+            id: 'antigravity-3p',
+            name: 'Claude and GPT models',
+            description: null,
+            status: 'used_up',
+            answer: 'Used up',
+            windows: [{ ...window(0), state: 'used_up', left_percent: 0 }],
+          },
+        ],
+      },
+      {
+        ...provider('google-ai-ultra', 'Google AI Ultra (Pi)', 0),
+        status: 'ok',
+        windows: [],
+        allowance: {
+          kind: 'third_party_bonus',
+          separate_from: ['antigravity'],
+          pilot_start: '2026-12-09T00:00:00Z',
+          pilot_end: '2027-01-10T00:00:00Z',
+          pilot_label: 'Dec 9, 2026 – Jan 9, 2027',
+          active: true,
+          note: 'Google does not expose a % remaining meter.',
+        },
+        activity: {
+          days: 7,
+          requests: 2,
+          tokens: 12_000,
+          sessions: 1,
+          models: [],
+        },
+      },
+    ])
+    view()
+    const meter = screen.getByTestId('quota-meter')
+    expect(meter.textContent).toBe('98% left')
+    expect(screen.getByTestId('quota-danger')).toBeInTheDocument()
+    expect(meter.getAttribute('aria-label')).toContain(
+      'Antigravity (Gemini 98% left, Claude & GPT used up',
+    )
+    expect(meter.getAttribute('aria-label')).toContain(
+      'Google AI Ultra (Pi) bonus pool · 12K tok (7d)',
+    )
+  })
 })

@@ -12,6 +12,36 @@
       "by_project": true
     },
     {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "tools": ["agy"],
+      "by_project": true,
+      "pools": [
+        {
+          "id": "antigravity",
+          "name": "Gemini Models"
+        },
+        {
+          "id": "antigravity-3p",
+          "name": "Claude and GPT models"
+        }
+      ]
+    },
+    {
+      "id": "google-ai-ultra",
+      "name": "Google AI Ultra (Pi)",
+      "tools": ["pi"],
+      "by_project": true,
+      "meter": "activity_only",
+      "allowance": {
+        "kind": "third_party_bonus",
+        "separate_from": ["antigravity"],
+        "pilot_start": "2026-12-09T00:00:00Z",
+        "pilot_end": "2027-01-10T00:00:00Z",
+        "pilot_label": "Dec 9, 2026 – Jan 9, 2027"
+      }
+    },
+    {
       "id": "opencode-go",
       "name": "OpenCode Go",
       "tools": ["pi"],
@@ -52,6 +82,22 @@
       "weekly": 10080,
       "monthly": 43200
     }
+  },
+  "antigravity": {
+    "data_dir": ".gemini/antigravity-cli",
+    "summaries_db": "conversation_summaries.db",
+    "history_file": "history.jsonl",
+    "timeout_s": 15,
+    "remembered_steps": 500,
+    "pool_providers": {
+      "gemini": "antigravity",
+      "third_party": "antigravity-3p"
+    }
+  },
+  "pi": {
+    "sessions": ".pi/agent/sessions",
+    "remembered_entries": 500,
+    "google_ultra_providers": ["google-ai-ultra"]
   },
   "reading_min_interval_s": 900
 }

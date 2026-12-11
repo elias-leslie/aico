@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { UsageProvider, UsageReport, UsageWindow } from '../quota-usage'
-import { pickerSuffix, quotaGlances, quotaLine, quotaTitle } from './quota'
+import {
+  pickerGlance,
+  pickerSuffix,
+  quotaGlances,
+  quotaLine,
+  quotaTitle,
+} from './quota'
 
 const win = (over: Partial<UsageWindow>): UsageWindow => ({
   label: 'weekly',
@@ -247,5 +253,134 @@ describe('a subscription with no plan', () => {
     })
     expect(pickerSuffix(glance as never)).toBe('no plan')
     expect(quotaLine([glance as never])).toBe('Claude no plan')
+  })
+})
+
+describe('multi-pool Antigravity and Pi Google AI Ultra bonus pool', () => {
+  const now = Date.parse('2026-12-11T15:00:00Z')
+
+  it('preserves both Antigravity pools separately and surfaces mixed exhaustion honestly', () => {
+    const [agy] = quotaGlances(
+      report(
+        provider({
+          id: 'antigravity',
+          name: 'Antigravity',
+          tools: ['agy'],
+          status: 'ok',
+          answer: 'Available now',
+          windows: [
+            win({ label: '5h', left_percent: 98, text: '5h 98% left' }),
+          ],
+          pools: [
+            {
+              id: 'antigravity',
+              name: 'Gemini Models',
+              description: 'Gemini 4 Neon, Carbon, Hydrogen',
+              status: 'ok',
+              answer: 'Available now',
+              windows: [
+                win({
+                  label: '5h',
+                  left_percent: 98,
+                  resets_at: '2026-12-11T17:55:03Z',
+                  text: '5h 98% left',
+                }),
+              ],
+            },
+            {
+              id: 'antigravity-3p',
+              name: 'Claude and GPT models',
+              description: 'Claude Opus 5.5, Claude Sonnet 5.5',
+              status: 'used_up',
+              answer: 'Used up until Dec 15',
+              windows: [
+                win({
+                  label: 'weekly',
+                  state: 'used_up',
+                  left_percent: 0,
+                  resets_at: '2026-12-15T18:00:00Z',
+                  text: 'weekly used up',
+                }),
+              ],
+            },
+          ],
+        }),
+      ),
+      now,
+    )
+    expect(agy).toMatchObject({
+      state: 'left',
+      left: 98,
+      warn: true,
+    })
+    expect(agy?.pools?.map((p) => [p.shortName, p.state, p.left])).toEqual([
+      ['Gemini', 'left', 98],
+      ['Claude & GPT', 'used_up', 0],
+    ])
+    expect(quotaLine([agy as never])).toBe(
+      'Antigravity (Gemini 98% left, Claude & GPT used up until Dec 15)',
+    )
+  })
+
+  it('shows Pi Google AI Ultra bonus pool as activity without warning or fake %, and prefers it over ended OpenCode Go', () => {
+    const glances = quotaGlances(
+      report(
+        provider({
+          id: 'google-ai-ultra',
+          name: 'Google AI Ultra (Pi)',
+          tools: ['pi'],
+          status: 'ok',
+          answer:
+            'Separate 3rd-party bonus pool (Dec 9, 2026 – Jan 9, 2027); does not draw down Antigravity limits',
+          windows: [],
+          allowance: {
+            kind: 'third_party_bonus',
+            separate_from: ['antigravity'],
+            pilot_start: '2026-12-09T00:00:00Z',
+            pilot_end: '2027-01-10T00:00:00Z',
+            pilot_label: 'Dec 9, 2026 – Jan 9, 2027',
+            active: true,
+            note: 'Separate monthly bonus allowance. Google does not expose a % remaining meter.',
+          },
+          activity: {
+            days: 7,
+            requests: 12,
+            tokens: 85_000,
+            sessions: 2,
+            models: [
+              {
+                model: 'gemini-4-hydrogen',
+                requests: 12,
+                tokens: 85_000,
+                sessions: 2,
+              },
+            ],
+          },
+        }),
+        provider({
+          id: 'opencode-go',
+          name: 'OpenCode Go',
+          tools: ['pi'],
+          status: 'no_plan',
+          answer: 'No plan since Nov 8',
+          windows: [],
+        }),
+      ),
+      now,
+    )
+    const piBonus = glances[0]
+    expect(piBonus).toMatchObject({
+      state: 'activity',
+      left: null,
+      warn: false,
+      short: 'bonus pool · 85K tok (7d)',
+    })
+    expect(pickerGlance(glances, ['pi'])?.id).toBe('google-ai-ultra')
+    expect(pickerSuffix(piBonus as never)).toBe(
+      'Google AI Ultra (Pi) bonus pool',
+    )
+    expect(quotaLine([piBonus as never])).toBe(
+      'Google AI Ultra (Pi) bonus pool · 85K tok (7d)',
+    )
   })
 })

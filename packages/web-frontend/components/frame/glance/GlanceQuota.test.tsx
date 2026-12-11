@@ -115,6 +115,65 @@ describe('GlanceQuota', () => {
     view()
     expect(screen.getByText(/may be out of date/)).toBeVisible()
   })
+
+  it('shows both Antigravity pool bars and shows Pi bonus pool calmly without unknown warnings', () => {
+    state.usage = ok([
+      provider('antigravity', 'Antigravity', {
+        pools: [
+          {
+            id: 'antigravity',
+            name: 'Gemini Models',
+            description: null,
+            status: 'ok',
+            answer: 'Available now',
+            windows: [window(98, '5h')],
+          },
+          {
+            id: 'antigravity-3p',
+            name: 'Claude and GPT models',
+            description: null,
+            status: 'ok',
+            answer: 'Available now',
+            windows: [window(100, 'weekly')],
+          },
+        ],
+      }),
+      provider('google-ai-ultra', 'Google AI Ultra (Pi)', {
+        status: 'ok',
+        answer: 'Separate 3rd-party bonus pool',
+        windows: [],
+        allowance: {
+          kind: 'third_party_bonus',
+          separate_from: ['antigravity'],
+          pilot_start: '2026-12-09T00:00:00Z',
+          pilot_end: '2027-01-10T00:00:00Z',
+          pilot_label: 'Dec 9, 2026 – Jan 9, 2027',
+          active: true,
+          note: 'No % meter.',
+        },
+        activity: {
+          days: 7,
+          requests: 3,
+          tokens: 45_000,
+          sessions: 1,
+          models: [],
+        },
+      }),
+    ])
+    view()
+    expect(
+      screen.getByRole('img', { name: /Antigravity Gemini Models: 98% left/ }),
+    ).toBeVisible()
+    expect(
+      screen.getByRole('img', {
+        name: /Antigravity Claude and GPT models: 100% left/,
+      }),
+    ).toBeVisible()
+    expect(screen.getByText('bonus pool · 45K tok (7d)')).toBeVisible()
+    render(<Head />)
+    expect(screen.getByTestId('head')).toHaveTextContent('98% left')
+    expect(screen.getByTestId('head')).toHaveAttribute('data-tone', '')
+  })
 })
 
 describe('useQuotaGlance', () => {

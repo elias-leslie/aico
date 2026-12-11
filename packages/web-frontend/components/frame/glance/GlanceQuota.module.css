@@ -34,6 +34,20 @@
   flex: 1;
   min-width: 0;
 }
+.poolList {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 3px;
+}
+.poolBar {
+  display: block;
+  min-width: 0;
+}
+.poolName {
+  color: var(--mist);
+  font-size: 11.5px;
+}
 .details {
   margin: 8px 0 4px 18px;
   padding: 8px 10px 10px;

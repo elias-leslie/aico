@@ -15,14 +15,27 @@ function useMeter() {
   const { report, loading, failed } = useUsage()
   const glances = quotaGlances(report)
   const head = useQuotaGlance()
-  const usedUp = glances.filter((glance) => glance.state === 'used_up')
-  const lefts = glances.flatMap((glance) =>
-    glance.state === 'left' && glance.left !== null && glance.left > 0
-      ? [glance.left]
-      : [],
+  const usedUp = glances.filter(
+    (glance) =>
+      glance.state === 'used_up' ||
+      Boolean(glance.pools?.some((pool) => pool.state === 'used_up')),
   )
+  const lefts = glances.flatMap((glance) => {
+    if (glance.pools?.length) {
+      return glance.pools.flatMap((pool) =>
+        pool.state === 'left' && pool.left !== null && pool.left > 0
+          ? [pool.left]
+          : [],
+      )
+    }
+    return glance.state === 'left' && glance.left !== null && glance.left > 0
+      ? [glance.left]
+      : []
+  })
   const low = lefts.length ? Math.min(...lefts) : null
   const credits = glances.some((glance) => glance.state === 'credits')
+  const activityOnly =
+    glances.length > 0 && glances.every((glance) => glance.state === 'activity')
   const text =
     low !== null
       ? `${low}%`
@@ -36,10 +49,12 @@ function useMeter() {
               : '–'
           : credits
             ? 'cr'
-            : '?'
+            : activityOnly
+              ? '–'
+              : '?'
   const label =
     glances.length > 0
-      ? `Quota: ${quotaLine([...usedUp, ...glances.filter((glance) => glance.state !== 'used_up')])}`
+      ? `Quota: ${quotaLine([...usedUp, ...glances.filter((glance) => !usedUp.includes(glance))])}`
       : loading
         ? 'Quota: checking'
         : failed

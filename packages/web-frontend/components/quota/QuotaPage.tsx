@@ -16,6 +16,8 @@ import {
   splitDays,
   splitTitle,
   summarize,
+  type UsageActivity,
+  type UsagePool,
   type UsageProvider,
   type UsageWindow,
   unitCaption,
@@ -147,24 +149,24 @@ function ProviderCard({
   provider: UsageProvider
   now: number
 }) {
-  const stateChip =
+  const chip =
     provider.status === 'used_up'
-      ? 'warn'
-      : provider.status === 'unknown' || provider.status === 'no_plan'
-        ? 'unknown'
-        : null
+      ? { tone: 'warn', label: 'Used up' }
+      : provider.status === 'no_plan'
+        ? { tone: 'unknown', label: 'No plan' }
+        : provider.status === 'unknown'
+          ? { tone: 'unknown', label: 'Unknown' }
+          : provider.allowance
+            ? provider.allowance.active
+              ? { tone: 'ok', label: 'Bonus pool' }
+              : { tone: 'unknown', label: 'Pilot ended' }
+            : null
   return (
     <section className={styles.card} aria-label={`${provider.name} usage`}>
       <div className={styles.cardHead}>
         <h2>{provider.name}</h2>
-        {stateChip && (
-          <span className={`status-chip ${stateChip}`}>
-            {provider.status === 'used_up'
-              ? 'Used up'
-              : provider.status === 'no_plan'
-                ? 'No plan'
-                : 'Unknown'}
-          </span>
+        {chip && (
+          <span className={`status-chip ${chip.tone}`}>{chip.label}</span>
         )}
         {provider.plan && (
           <span className={styles.muted}>{provider.plan} plan</span>
@@ -175,8 +177,8 @@ function ProviderCard({
   )
 }
 
-/** What a provider's card says under its name: the answer, its windows, credits, spend and the project split.
- * The Panel's Quota row opens to the same thing. */
+/** What a provider's card says under its name: the answer, its pools/windows, allowance note,
+ * credits, activity/models, spend and the project split. The Panel's Quota row opens to the same thing. */
 export function ProviderDetails({
   provider,
   now,
@@ -184,6 +186,10 @@ export function ProviderDetails({
   provider: UsageProvider
   now: number
 }) {
+  const hasPools = Boolean(provider.pools && provider.pools.length > 0)
+  const isBonusPool = Boolean(
+    provider.allowance && provider.windows.length === 0,
+  )
   return (
     <>
       <p className={styles.summary}>{provider.answer}.</p>
@@ -192,13 +198,22 @@ export function ProviderDetails({
           Couldn’t read it fully: {provider.problem}.
         </p>
       )}
-      {provider.windows.length > 0 ? (
+      {provider.allowance && provider.status !== 'no_plan' && (
+        <p className={styles.allowanceNote}>{provider.allowance.note}</p>
+      )}
+      {provider.status === 'no_plan' ? null : hasPools ? (
+        <div className={styles.pools} aria-label="Quota pools">
+          {provider.pools?.map((pool) => (
+            <PoolSection key={pool.id} pool={pool} />
+          ))}
+        </div>
+      ) : isBonusPool ? null : provider.windows.length > 0 ? (
         <ul className={styles.windows} aria-label="Windows">
           {provider.windows.map((window) => (
             <WindowRow key={window.label} window={window} />
           ))}
         </ul>
-      ) : provider.status === 'no_plan' ? null : (
+      ) : (
         <p className={styles.spendNote}>
           No usage windows read yet for {provider.name}.
         </p>
@@ -206,9 +221,100 @@ export function ProviderDetails({
       {provider.credits && (
         <p className={styles.credits}>{sentence(provider.credits.text)}.</p>
       )}
+      {isBonusPool && provider.status !== 'no_plan' && provider.activity && (
+        <ActivitySummary activity={provider.activity} />
+      )}
       <Spend provider={provider} now={now} />
       <ByProject provider={provider} />
     </>
+  )
+}
+
+function PoolSection({ pool }: { pool: UsagePool }) {
+  const chip =
+    pool.status === 'used_up'
+      ? { tone: 'warn', label: 'Used up' }
+      : pool.status === 'unknown'
+        ? { tone: 'unknown', label: 'Unknown' }
+        : null
+  return (
+    <div className={styles.pool}>
+      <div className={styles.poolHead}>
+        <h3>{pool.name}</h3>
+        {chip && (
+          <span className={`status-chip ${chip.tone}`}>{chip.label}</span>
+        )}
+      </div>
+      {pool.description && (
+        <p className={styles.poolDesc}>{pool.description}</p>
+      )}
+      {pool.windows.length > 0 ? (
+        <ul className={styles.windows} aria-label={`${pool.name} windows`}>
+          {pool.windows.map((window) => (
+            <WindowRow key={`${pool.id}:${window.label}`} window={window} />
+          ))}
+        </ul>
+      ) : (
+        <p className={styles.spendNote}>
+          No usage windows read yet for {pool.name}.
+        </p>
+      )}
+    </div>
+  )
+}
+
+function ActivitySummary({ activity }: { activity: UsageActivity }) {
+  if (activity.requests === 0 && activity.tokens === 0) {
+    return (
+      <div className={styles.spend}>
+        <h3>Pi activity, last {activity.days} days</h3>
+        <p className={styles.spendNote}>
+          No Google AI Ultra sessions recorded in Pi over the last{' '}
+          {activity.days} days.
+        </p>
+      </div>
+    )
+  }
+  const total = activity.tokens || 1
+  return (
+    <div className={styles.spend}>
+      <h3>Pi activity, last {activity.days} days</h3>
+      <p className={`${styles.figures} ${styles.muted}`}>
+        <span>{compact(activity.tokens)} tokens</span>
+        <span>
+          {activity.requests.toLocaleString('en-US')} request
+          {activity.requests === 1 ? '' : 's'}
+        </span>
+        <span>
+          {activity.sessions.toLocaleString('en-US')} session
+          {activity.sessions === 1 ? '' : 's'}
+        </span>
+      </p>
+      {activity.models.length > 0 && (
+        <ul className={styles.projects} aria-label="Models">
+          {activity.models.map((item) => {
+            const share = item.tokens / total
+            return (
+              <li key={item.model}>
+                <span className={styles.projectName} title={item.model}>
+                  {item.model}
+                </span>
+                <span className={styles.projectFigures}>
+                  {compact(item.tokens)} · {item.requests} req
+                </span>
+                <div
+                  className={styles.shareBar}
+                  role="img"
+                  aria-label={`${item.model}: ${percent(share)} of ${compact(activity.tokens)} tokens`}
+                >
+                  <span style={{ width: `${Math.max(share * 100, 1)}%` }} />
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </div>
   )
 }
 

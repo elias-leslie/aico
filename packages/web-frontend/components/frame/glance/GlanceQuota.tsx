@@ -3,7 +3,11 @@
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { useState } from 'react'
 import { detailOf, ProviderDetails } from '@/components/quota/QuotaPage'
-import { type QuotaGlance, quotaGlances } from '@/lib/frame/quota'
+import {
+  type PoolGlance,
+  type QuotaGlance,
+  quotaGlances,
+} from '@/lib/frame/quota'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { COLLECTION_OLD_MS, type UsageProvider } from '@/lib/quota-usage'
@@ -15,8 +19,64 @@ import type { GlanceHead } from './glance-types'
 /** At or under this much left, the heading turns amber. */
 const LOW_PERCENT = 15
 
+/** One pool bar inside a multi-pool subscription (e.g. Antigravity's Gemini vs Claude/GPT pools). */
+function PoolBar({
+  parentName,
+  pool,
+}: {
+  parentName: string
+  pool: PoolGlance
+}) {
+  const unknown = pool.left === null
+  return (
+    <span className={own.poolBar}>
+      <span className={styles.quotaLine}>
+        <span className={own.poolName}>{pool.shortName}</span>
+        <span>{pool.short}</span>
+      </span>
+      <span
+        className={styles.bar}
+        data-unknown={unknown ? 'true' : undefined}
+        role="img"
+        aria-label={
+          pool.state !== 'left'
+            ? `${parentName} ${pool.name}: ${pool.answer}`
+            : `${parentName} ${pool.name}: ${pool.left}% left${pool.gone === null ? '' : `, ${pool.gone}% of the way through the window`}`
+        }
+      >
+        {!unknown && <span style={{ width: `${pool.left}%` }} />}
+        {!unknown && pool.gone !== null && (
+          <i className={styles.tick} style={{ left: `${pool.gone}%` }} />
+        )}
+      </span>
+    </span>
+  )
+}
+
 /** One subscription: its name and short line, and a bar of how much is left with a tick for how far into the window we are. */
 function QuotaBar({ glance }: { glance: QuotaGlance }) {
+  if (glance.state === 'activity') {
+    return (
+      <span className={styles.quotaLine}>
+        <b>{glance.name}</b>
+        <span>{glance.short}</span>
+      </span>
+    )
+  }
+  if (glance.pools && glance.pools.length > 1 && glance.state !== 'no_plan') {
+    return (
+      <>
+        <span className={styles.quotaLine}>
+          <b>{glance.name}</b>
+        </span>
+        <span className={own.poolList}>
+          {glance.pools.map((pool) => (
+            <PoolBar key={pool.id} parentName={glance.name} pool={pool} />
+          ))}
+        </span>
+      </>
+    )
+  }
   const unknown = glance.left === null
   return (
     <>
@@ -89,11 +149,20 @@ export function useQuotaGlance(): GlanceHead {
       : failed
         ? { value: 'Couldn’t read', tone: 'failed' }
         : { value: 'No reports yet', tone: null }
-  const usedUp = glances.filter((glance) => glance.state === 'used_up')
-  const unknown = glances.filter((glance) => glance.state === 'unknown').length
-  const lefts = glances.flatMap((glance) =>
-    glance.state === 'left' && glance.left !== null ? [glance.left] : [],
+  const usedUp = glances.filter(
+    (glance) =>
+      glance.state === 'used_up' ||
+      Boolean(glance.pools?.some((pool) => pool.state === 'used_up')),
   )
+  const unknown = glances.filter((glance) => glance.state === 'unknown').length
+  const lefts = glances.flatMap((glance) => {
+    if (glance.pools?.length) {
+      return glance.pools.flatMap((pool) =>
+        pool.state === 'left' && pool.left !== null ? [pool.left] : [],
+      )
+    }
+    return glance.state === 'left' && glance.left !== null ? [glance.left] : []
+  })
   // One by name ("OpenCode Go used up"); more as a count of subscriptions.
   if (usedUp.length)
     return {
@@ -111,6 +180,8 @@ export function useQuotaGlance(): GlanceHead {
     }
   }
   if (unknown) return { value: 'Unknown', tone: 'unknown' }
+  if (glances.some((glance) => glance.state === 'activity'))
+    return { value: 'Bonus pool', tone: null }
   if (glances.some((glance) => glance.state === 'no_plan'))
     return { value: 'No plan', tone: null }
   return { value: 'On credits', tone: null }

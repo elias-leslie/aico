@@ -38,6 +38,40 @@ export interface ProjectSplit {
   items: ProjectShare[]
 }
 
+export interface UsagePool {
+  id: string
+  name: string
+  description: string | null
+  status: UsageProvider['status']
+  answer: string
+  windows: UsageWindow[]
+}
+
+export interface UsageModelShare {
+  model: string
+  requests: number
+  tokens: number
+  sessions: number
+}
+
+export interface UsageActivity {
+  days: number
+  requests: number
+  tokens: number
+  sessions: number
+  models: UsageModelShare[]
+}
+
+export interface UsageAllowance {
+  kind: 'third_party_bonus'
+  separate_from: string[]
+  pilot_start: string | null
+  pilot_end: string | null
+  pilot_label: string | null
+  active: boolean
+  note: string
+}
+
 export interface UsageProvider {
   id: string
   name: string
@@ -55,6 +89,12 @@ export interface UsageProvider {
   tools?: string[]
   plan: string | null
   windows: UsageWindow[]
+  /** Distinct quota pools under one subscription (e.g. Antigravity's Gemini vs Claude/GPT pools). */
+  pools?: UsagePool[]
+  /** Separate non-percentage bonus allowance metadata (e.g. Google AI Ultra 3rd-party harness pilot in Pi). */
+  allowance?: UsageAllowance | null
+  /** Local activity totals (requests, tokens, sessions, models) over the recent split window. */
+  activity?: UsageActivity | null
   credits: { balance: number; lasts_days: number | null; text: string } | null
   problem: string | null
   /** Why its numbers can't be trusted (collection failed or too old); absent from older servers. */

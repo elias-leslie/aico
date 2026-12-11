@@ -42,7 +42,9 @@ export function storeReading(db: Database, event: ReadingEvent, minIntervalS: nu
     // A reading that names no reset takes the reset of the open window on record.
     if (resets === null && prevResets > event.observedAt) resets = prevResets
     if (resets !== null && resets < prevResets - 60_000) return false
-    const same = resets !== null && Math.abs(resets - prevResets) <= 60_000
+    const same =
+      (resets !== null && Math.abs(resets - prevResets) <= 60_000) ||
+      (resets === null && prev.resets_at === null)
     if (
       same &&
       used <= prev.used_percent &&
@@ -50,7 +52,7 @@ export function storeReading(db: Database, event: ReadingEvent, minIntervalS: nu
       event.observedAt - prevAt < minIntervalS * 1000
     )
       return false
-    if (same && used < prev.used_percent) used = prev.used_percent
+    if (resets !== null && same && used < prev.used_percent) used = prev.used_percent
   }
   db.prepare(
     'INSERT OR IGNORE INTO readings (provider, window_minutes, observed_at, used_percent, resets_at, source, plan_type) VALUES (?, ?, ?, ?, ?, ?, ?)',
