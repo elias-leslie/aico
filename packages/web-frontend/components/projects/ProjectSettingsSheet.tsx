@@ -29,6 +29,11 @@ import styles from './ProjectsPage.module.css'
 import timeStyles from './ProjectTimeTab.module.css'
 
 const INTENTS: readonly PlaceIntent[] = ['always', 'on-demand', 'off']
+const INTENT_LABELS: Record<PlaceIntent, string> = {
+  always: 'Always on',
+  'on-demand': 'On demand',
+  off: 'Off',
+}
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean)
@@ -212,6 +217,16 @@ export function ProjectSettingsSheet({
     setAddingPlace(false)
   }
 
+  const cancelAddPlace = () => {
+    setNewPlaceId('')
+    setNewPlaceLabel('')
+    setNewPlaceMachine('')
+    setNewPlaceKind('host')
+    setNewPlaceIntent('always')
+    setPlaceError(null)
+    setAddingPlace(false)
+  }
+
   const parsedBaseRateCents = (() => {
     const t = billingBaseRate.trim()
     if (!t) return 0
@@ -279,6 +294,13 @@ export function ProjectSettingsSheet({
     setAddingDiscount(false)
   }
 
+  const cancelAddDiscount = () => {
+    setNewDiscountLabel('')
+    setNewDiscountAmount('')
+    setDiscountError(null)
+    setAddingDiscount(false)
+  }
+
   const addRecurringExpense = () => {
     setRecurringError(null)
     const description = newRecurringDesc.trim()
@@ -305,6 +327,14 @@ export function ProjectSettingsSheet({
     setNewRecurringDesc('')
     setNewRecurringAmount('')
     setNewRecurringCategory('')
+    setAddingRecurring(false)
+  }
+
+  const cancelAddRecurring = () => {
+    setNewRecurringDesc('')
+    setNewRecurringAmount('')
+    setNewRecurringCategory('')
+    setRecurringError(null)
     setAddingRecurring(false)
   }
 
@@ -715,24 +745,35 @@ export function ProjectSettingsSheet({
                   GitHub PRs
                 </button>
               </div>
+              <p className={styles.fieldHint}>
+                {mergeMode === 'pr'
+                  ? 'Branches merge through GitHub pull requests.'
+                  : 'Review commits in Changes, then publish directly to main.'}
+              </p>
             </div>
 
             <div className={styles.field}>
               <div className={styles.fieldRow}>
                 <span className={styles.fieldLabelInline}>Places</span>
-                <button
-                  type="button"
-                  className="lantern-btn ghost small"
-                  disabled={update.isPending}
-                  onClick={() => {
-                    setAddingPlace((v) => !v)
-                    setPlaceError(null)
-                  }}
-                >
-                  <Plus size={13} aria-hidden="true" />
-                  Add place
-                </button>
+                {!addingPlace && (
+                  <button
+                    type="button"
+                    className="lantern-btn ghost small"
+                    disabled={update.isPending}
+                    onClick={() => {
+                      setAddingPlace(true)
+                      setPlaceError(null)
+                    }}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    Add place
+                  </button>
+                )}
               </div>
+              <p className={styles.fieldHint}>
+                Machines, VMs, or containers where this project runs (optional;
+                shown in Status and power controls).
+              </p>
               {runtime.length === 0 && !addingPlace && (
                 <p className={styles.fieldHint}>No places declared.</p>
               )}
@@ -781,7 +822,7 @@ export function ProjectSettingsSheet({
                       >
                         {INTENTS.map((intent) => (
                           <option key={intent} value={intent}>
-                            {intent}
+                            {INTENT_LABELS[intent]}
                           </option>
                         ))}
                       </select>
@@ -861,10 +902,17 @@ export function ProjectSettingsSheet({
                     >
                       {INTENTS.map((intent) => (
                         <option key={intent} value={intent}>
-                          {intent}
+                          {INTENT_LABELS[intent]}
                         </option>
                       ))}
                     </select>
+                    <button
+                      type="button"
+                      className="lantern-btn ghost small"
+                      onClick={cancelAddPlace}
+                    >
+                      Cancel
+                    </button>
                     <button
                       type="button"
                       className="lantern-btn small"
@@ -1024,18 +1072,20 @@ export function ProjectSettingsSheet({
                   <div className={timeStyles.subSection}>
                     <div className={styles.fieldRow}>
                       <span className={styles.fieldLabelInline}>Discounts</span>
-                      <button
-                        type="button"
-                        className="lantern-btn ghost small"
-                        disabled={update.isPending}
-                        onClick={() => {
-                          setAddingDiscount((v) => !v)
-                          setDiscountError(null)
-                        }}
-                      >
-                        <Plus size={13} aria-hidden="true" />
-                        Add discount
-                      </button>
+                      {!addingDiscount && (
+                        <button
+                          type="button"
+                          className="lantern-btn ghost small"
+                          disabled={update.isPending}
+                          onClick={() => {
+                            setAddingDiscount(true)
+                            setDiscountError(null)
+                          }}
+                        >
+                          <Plus size={13} aria-hidden="true" />
+                          Add discount
+                        </button>
+                      )}
                     </div>
                     {billingDiscounts.length === 0 && !addingDiscount && (
                       <p className={styles.fieldHint}>No discounts.</p>
@@ -1184,6 +1234,13 @@ export function ProjectSettingsSheet({
                           />
                           <button
                             type="button"
+                            className="lantern-btn ghost small"
+                            onClick={cancelAddDiscount}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
                             className="lantern-btn small"
                             onClick={addDiscount}
                           >
@@ -1327,18 +1384,20 @@ export function ProjectSettingsSheet({
                       <span className={styles.fieldLabelInline}>
                         Recurring monthly expenses
                       </span>
-                      <button
-                        type="button"
-                        className="lantern-btn ghost small"
-                        disabled={update.isPending}
-                        onClick={() => {
-                          setAddingRecurring((v) => !v)
-                          setRecurringError(null)
-                        }}
-                      >
-                        <Plus size={13} aria-hidden="true" />
-                        Add subscription
-                      </button>
+                      {!addingRecurring && (
+                        <button
+                          type="button"
+                          className="lantern-btn ghost small"
+                          disabled={update.isPending}
+                          onClick={() => {
+                            setAddingRecurring(true)
+                            setRecurringError(null)
+                          }}
+                        >
+                          <Plus size={13} aria-hidden="true" />
+                          Add subscription
+                        </button>
+                      )}
                     </div>
                     {recurringExpenses.length === 0 && !addingRecurring && (
                       <p className={styles.fieldHint}>
@@ -1460,6 +1519,13 @@ export function ProjectSettingsSheet({
                               setNewRecurringCategory(event.target.value)
                             }
                           />
+                          <button
+                            type="button"
+                            className="lantern-btn ghost small"
+                            onClick={cancelAddRecurring}
+                          >
+                            Cancel
+                          </button>
                           <button
                             type="button"
                             className="lantern-btn small"
