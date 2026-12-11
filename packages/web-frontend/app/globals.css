@@ -351,39 +351,111 @@ select {
   color: var(--ember);
 }
 
-/* The project list scrolls on its own. While naming a project or in a short
-   window, scroll the choices together so the project field has room. */
+/* New session. Only the results scroll below search. A long list of hosts
+   or models can scroll independently without resizing the project pane. */
 .lantern-new-session {
-  display: flex;
+  display: grid;
   flex: 1;
-  flex-direction: column;
   min-height: 0;
-  overflow: hidden;
+  grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  border-top: 1px solid var(--paper-veil);
 }
 
 .lantern-new-session .projects {
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  padding-bottom: 8px;
+  border-right: 1px solid var(--paper-veil);
+}
+
+.lantern-new-session .projects > :not(.project-results) {
+  flex: none;
+}
+
+.project-results {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  margin: 8px 6px 0;
+  padding: 3px;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--mist) transparent;
 }
 
-.lantern-new-session[data-creating-project] {
+.session-settings {
+  min-width: 0;
   overflow-y: auto;
+  padding-bottom: 12px;
 }
 
-.lantern-new-session[data-creating-project] .projects {
+.lantern-new-session .lantern-tools {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  min-width: 0;
+}
+
+.lantern-new-session .lantern-tool {
+  min-width: 0;
+}
+
+.lantern-new-session .lantern-btn.small {
+  max-width: 100%;
+  height: auto;
+  min-height: 28px;
+  padding-block: 4px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.session-details {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 18px;
+  padding: 14px 18px 0;
+  border-top: 1px solid var(--paper-veil);
+}
+
+.session-details .lantern-field.area {
+  min-height: 40px;
+}
+
+.session-start {
   flex: none;
-  overflow: visible;
 }
 
-@media (max-height: 720px) {
+/* One outer scroll on narrow or short screens. Keep the search and a
+   useful slice of results together, even with the keyboard open. */
+@media (max-width: 799px), (max-height: 500px) {
   .lantern-new-session {
+    display: block;
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .lantern-new-session .projects {
-    flex: none;
     overflow: visible;
+    border-right: none;
+    border-bottom: 1px solid var(--paper-veil);
+  }
+
+  .project-results {
+    flex: none;
+    max-height: clamp(156px, 30dvh, 264px);
+  }
+
+  .session-details {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding-bottom: 14px;
+  }
+
+  .session-start {
+    border-top: 1px solid var(--paper-veil);
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
   }
 }
 

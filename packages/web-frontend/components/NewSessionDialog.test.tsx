@@ -541,15 +541,28 @@ describe('NewSessionDialog', () => {
     )
   })
 
-  it('puts the agent picker above the project list, outside its scroll', () => {
+  it('puts project search first and keeps search and settings out of the scrolling results', () => {
     renderDialog()
 
+    const search = screen.getByRole('searchbox', { name: 'Find a project' })
     const agents = screen.getByRole('group', { name: 'Agent' })
     const list = screen.getByRole('radiogroup', { name: 'Project' })
+    expect(search).toHaveFocus()
     expect(
-      agents.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+      list.compareDocumentPosition(agents) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy()
-    expect(list.closest('.projects')?.contains(agents)).toBe(false)
+    expect(list).not.toContainElement(search)
+    expect(list).not.toContainElement(agents)
+    fireEvent.keyDown(search, { key: 'ArrowDown' })
+    const first = screen.getByRole('radio', { name: /Aico/ })
+    expect(first).toHaveFocus()
+    fireEvent.keyDown(first, { key: 'ArrowDown' })
+    const next = screen.getByRole('radio', { name: /Neri/ })
+    expect(next).toHaveFocus()
+    expect(next).toBeChecked()
+    expect(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri' }),
+    ).toBeEnabled()
   })
 
   it('starts the chosen agent, or a shell, in the chosen project', () => {

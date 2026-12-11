@@ -88,11 +88,6 @@ function matchesProject(project: ProjectSetting, query: string): boolean {
   )
 }
 
-/**
- * Start a session: pick an agent or a shell (the last one used is preselected),
- * then a project, and optionally name it. The picker stays put above the
- * project list, which scrolls on its own.
- */
 /** The agent buttons, each with what its subscription has left. */
 function AgentChoices({
   tools,
@@ -238,6 +233,8 @@ export function NewSessionDialog({
   const setup = useProjectSetup(isOpen && !host)
   const creating = newProjectName !== null
   const newProjectId = projectIdForName(newProjectName ?? '')
+  const searchInput = useRef<HTMLInputElement>(null)
+  const results = useRef<HTMLDivElement>(null)
   const projectNameInput = useRef<HTMLInputElement>(null)
   useEffect(() => {
     if (!creating || starting) return
@@ -281,6 +278,15 @@ export function NewSessionDialog({
     projects.find((p) => p.enabled !== false)?.id ??
     null
   const project = visibleProjects.find((p) => p.id === projectId)
+  const focusProject = (index: number) => {
+    const target = visibleProjects[index]
+    const row = results.current?.children[index] as
+      | HTMLButtonElement
+      | undefined
+    if (!target || !row || row.disabled) return
+    setPickedProjectId(target.id)
+    row.focus()
+  }
   const checkProject =
     project?.id === preparedProject?.id ? preparedProject : null
   const verifying = creating || !!checkProject
@@ -394,261 +400,25 @@ export function NewSessionDialog({
         <Dialog.Content
           data-testid="new-session-dialog"
           aria-describedby={undefined}
+          onOpenAutoFocus={(event) => {
+            if (!isMobile && searchInput.current) {
+              event.preventDefault()
+              searchInput.current.focus()
+            }
+          }}
           className={clsx(
             'lantern-sheet fixed z-[10001] flex flex-col overflow-hidden outline-none',
             isMobile
               ? 'lantern-rise inset-x-0 bottom-0 h-[92dvh] rounded-t-[14px]'
-              : 'lantern-enter top-1/2 left-1/2 max-h-[min(92dvh,820px)] w-[min(92vw,520px)] -translate-x-1/2 -translate-y-1/2 rounded-xl',
+              : 'lantern-enter top-1/2 left-1/2 h-[min(92dvh,820px)] w-[min(94vw,960px)] -translate-x-1/2 -translate-y-1/2 rounded-xl',
           )}
           style={{ color: 'var(--bone)' }}
         >
           {isMobile && <SheetHandle />}
           <SheetTitleBar title="New session" />
 
-          <div
-            className="lantern-new-session"
-            data-creating-project={creating || undefined}
-          >
-            <div className="flex-none pb-1">
-              <SectionTitle>Runs on</SectionTitle>
-              <fieldset
-                aria-label="Runs on"
-                aria-busy={hostsLoading || undefined}
-                className="lantern-tools mx-[18px]"
-                data-testid="new-session-hosts"
-              >
-                {[
-                  {
-                    name: null,
-                    hostname: localHostname,
-                    state: 'connected' as const,
-                  },
-                  ...hosts,
-                ].map((candidate) => {
-                  const label =
-                    candidate.hostname || candidate.name || localHostname
-                  const guest =
-                    guests?.find((item) => item.machine === label) ??
-                    guests?.find((item) => item.machine === candidate.name)
-                  const place =
-                    guest &&
-                    `${guest.kind === 'ct' ? 'CT' : 'VM'} ${guest.vmid}${guest.node ? ` on ${guest.node}` : ''}`
-                  const note = HOST_STATE_LABELS[candidate.state]
-                  const StateIcon =
-                    candidate.state === 'connected'
-                      ? null
-                      : HOST_STATE_ICON[candidate.state]
-                  const detail =
-                    place || (!candidate.name ? 'Serving this page' : null)
-                  return (
-                    <button
-                      key={candidate.name ?? ''}
-                      type="button"
-                      disabled={(creating && !!candidate.name) || starting}
-                      aria-pressed={(candidate.name ?? undefined) === host}
-                      onClick={() => {
-                        if (candidate.name === pickedHost) return
-                        setPickedHost(candidate.name)
-                        setPickedToolSlug(null)
-                        setStartError(null)
-                      }}
-                      className="lantern-tool min-w-0"
-                      title={
-                        [
-                          candidate.name ? null : 'Serving this page',
-                          place,
-                          note,
-                        ]
-                          .filter(Boolean)
-                          .join(' · ') || undefined
-                      }
-                    >
-                      <span className="flex min-w-0 flex-col leading-tight">
-                        <span className="truncate">{label}</span>
-                        {detail && (
-                          <span
-                            className="truncate text-xs"
-                            style={{ color: 'var(--mist)' }}
-                          >
-                            {detail}
-                          </span>
-                        )}
-                      </span>
-                      {StateIcon && (
-                        <>
-                          <StateIcon
-                            size={14}
-                            aria-hidden="true"
-                            className="ml-auto shrink-0"
-                            style={{ color: 'var(--mist)' }}
-                          />
-                          <span className="sr-only">{note}</span>
-                        </>
-                      )}
-                    </button>
-                  )
-                })}
-              </fieldset>
-              {hostsError && <Note>Couldn’t load other hosts.</Note>}
-            </div>
-
-            <div className="flex-none pb-1">
-              <SectionTitle>Start</SectionTitle>
-              <div className="px-[18px]">
-                <fieldset aria-label="Session kind" className="lantern-seg">
-                  {(['agent', 'shell'] as const).map((value) => (
-                    <button
-                      key={value}
-                      type="button"
-                      aria-pressed={kind === value}
-                      onClick={() => setKind(value)}
-                    >
-                      {value === 'agent' ? 'Agent' : 'Shell'}
-                    </button>
-                  ))}
-                </fieldset>
-                {kind === 'agent' && tools.length > 0 && (
-                  <fieldset aria-label="Agent" className="lantern-tools mt-2.5">
-                    <AgentChoices
-                      tools={tools}
-                      glances={host ? [] : glances}
-                      picked={tool?.slug}
-                      hostname={targetHostname}
-                      checkAvailability={hostConnected}
-                      onPick={(slug) => {
-                        setPickedToolSlug(slug)
-                        setPickedModelId(null)
-                      }}
-                    />
-                  </fieldset>
-                )}
-                {kind === 'agent' && tool && toolModels.length > 0 && (
-                  <div
-                    className="mt-2.5"
-                    data-testid="new-session-model-picker"
-                  >
-                    <div
-                      className="mb-1 flex items-center gap-2 text-xs"
-                      style={{ color: 'var(--mist)' }}
-                    >
-                      <span>Model</span>
-                      {toolModels.some((m) => m.isNew) && (
-                        <span
-                          className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                          style={{
-                            backgroundColor: 'var(--beacon-tint)',
-                            color: 'var(--lantern)',
-                          }}
-                          data-testid="new-session-model-has-new"
-                        >
-                          new available
-                        </span>
-                      )}
-                    </div>
-                    <div
-                      role="radiogroup"
-                      aria-label="Model"
-                      className="flex flex-wrap gap-1.5"
-                    >
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={activeModelId === null}
-                        className="lantern-btn small"
-                        style={
-                          activeModelId === null
-                            ? {
-                                borderColor: 'var(--lantern)',
-                                color: 'var(--bone)',
-                              }
-                            : undefined
-                        }
-                        onClick={() => setPickedModelId(null)}
-                      >
-                        Default
-                      </button>
-                      {toolModels.slice(0, 8).map((m) => {
-                        const selected = activeModelId === m.id
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            data-testid={`new-session-model-${m.id}`}
-                            className="lantern-btn small"
-                            style={
-                              selected
-                                ? {
-                                    borderColor: 'var(--lantern)',
-                                    color: 'var(--bone)',
-                                  }
-                                : undefined
-                            }
-                            onClick={() => setPickedModelId(m.id)}
-                          >
-                            <span>{m.name}</span>
-                            {m.isNew && (
-                              <span
-                                className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
-                                style={{
-                                  backgroundColor: 'var(--beacon-tint)',
-                                  color: 'var(--lantern)',
-                                }}
-                                data-testid={`model-new-badge-${m.id}`}
-                              >
-                                new
-                              </span>
-                            )}
-                          </button>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
-                {kind === 'agent' &&
-                  (catalogue.isLoading ||
-                    catalogue.isError ||
-                    !tool ||
-                    away) && (
-                    <p
-                      className="mt-1.5 text-xs"
-                      style={{ color: 'var(--mist)' }}
-                      aria-live="polite"
-                    >
-                      {catalogue.isLoading ? (
-                        'Checking agents…'
-                      ) : catalogue.isError ? (
-                        <>
-                          Couldn’t check agents.{' '}
-                          <button
-                            type="button"
-                            className="underline"
-                            onClick={() => void catalogue.refetch()}
-                          >
-                            Try again
-                          </button>
-                        </>
-                      ) : away ? (
-                        'Agents will be checked when this host connects.'
-                      ) : (
-                        `No agents available on ${targetHostname}.`
-                      )}
-                    </p>
-                  )}
-                {toolIsLastUsed && (
-                  <p
-                    className="mt-1.5 text-xs"
-                    style={{ color: 'var(--mist)' }}
-                    data-testid="last-used-agent"
-                  >
-                    {tool.name} was the last one you used.
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="projects overscroll-contain pb-2">
+          <div className="lantern-new-session">
+            <div className="projects">
               <SectionTitle>Project</SectionTitle>
               {creating ? (
                 <div className="space-y-2 px-[18px]">
@@ -703,6 +473,16 @@ export function NewSessionDialog({
                     />
                     <input
                       type="search"
+                      ref={searchInput}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === 'ArrowDown' &&
+                          visibleProjects.length
+                        ) {
+                          event.preventDefault()
+                          focusProject(0)
+                        }
+                      }}
                       value={query}
                       onChange={(event) => setQuery(event.target.value)}
                       placeholder="Find a project"
@@ -756,14 +536,30 @@ export function NewSessionDialog({
                 <div
                   role="radiogroup"
                   aria-label="Project"
-                  className="mx-2 mt-2 flex flex-col"
+                  ref={results}
+                  className="project-results"
                 >
-                  {visibleProjects.map((p) => (
+                  {visibleProjects.map((p, index) => (
                     <button
                       key={p.id}
                       type="button"
                       role="radio"
                       aria-checked={p.id === projectId}
+                      tabIndex={
+                        p.id === projectId || (!project && index === 0) ? 0 : -1
+                      }
+                      onKeyDown={(event) => {
+                        const count = visibleProjects.length
+                        const next = {
+                          ArrowDown: (index + 1) % count,
+                          ArrowUp: (index + count - 1) % count,
+                          Home: 0,
+                          End: count - 1,
+                        }[event.key]
+                        if (next === undefined) return
+                        event.preventDefault()
+                        focusProject(next)
+                      }}
                       disabled={starting && verifying}
                       onClick={() => setPickedProjectId(p.id)}
                       className="lantern-choice"
@@ -785,72 +581,315 @@ export function NewSessionDialog({
                 <Note>Choose an agent that can verify the project.</Note>
               )}
             </div>
+
+            <div className="session-settings">
+              <div className="flex-none pb-1">
+                <SectionTitle>Runs on</SectionTitle>
+                <fieldset
+                  aria-label="Runs on"
+                  aria-busy={hostsLoading || undefined}
+                  className="lantern-tools mx-[18px]"
+                  data-testid="new-session-hosts"
+                >
+                  {[
+                    {
+                      name: null,
+                      hostname: localHostname,
+                      state: 'connected' as const,
+                    },
+                    ...hosts,
+                  ].map((candidate) => {
+                    const label =
+                      candidate.hostname || candidate.name || localHostname
+                    const guest =
+                      guests?.find((item) => item.machine === label) ??
+                      guests?.find((item) => item.machine === candidate.name)
+                    const place =
+                      guest &&
+                      `${guest.kind === 'ct' ? 'CT' : 'VM'} ${guest.vmid}${guest.node ? ` on ${guest.node}` : ''}`
+                    const note = HOST_STATE_LABELS[candidate.state]
+                    const StateIcon =
+                      candidate.state === 'connected'
+                        ? null
+                        : HOST_STATE_ICON[candidate.state]
+                    const detail =
+                      place || (!candidate.name ? 'Serving this page' : null)
+                    return (
+                      <button
+                        key={candidate.name ?? ''}
+                        type="button"
+                        disabled={(creating && !!candidate.name) || starting}
+                        aria-pressed={(candidate.name ?? undefined) === host}
+                        onClick={() => {
+                          if (candidate.name === pickedHost) return
+                          setPickedHost(candidate.name)
+                          setPickedToolSlug(null)
+                          setStartError(null)
+                        }}
+                        className="lantern-tool min-w-0"
+                        title={
+                          [
+                            candidate.name ? null : 'Serving this page',
+                            place,
+                            note,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || undefined
+                        }
+                      >
+                        <span className="flex min-w-0 flex-col leading-tight">
+                          <span className="truncate">{label}</span>
+                          {detail && (
+                            <span
+                              className="truncate text-xs"
+                              style={{ color: 'var(--mist)' }}
+                            >
+                              {detail}
+                            </span>
+                          )}
+                        </span>
+                        {StateIcon && (
+                          <>
+                            <StateIcon
+                              size={14}
+                              aria-hidden="true"
+                              className="ml-auto shrink-0"
+                              style={{ color: 'var(--mist)' }}
+                            />
+                            <span className="sr-only">{note}</span>
+                          </>
+                        )}
+                      </button>
+                    )
+                  })}
+                </fieldset>
+                {hostsError && <Note>Couldn’t load other hosts.</Note>}
+              </div>
+
+              <div className="flex-none pb-1">
+                <SectionTitle>Session type</SectionTitle>
+                <div className="px-[18px]">
+                  <fieldset aria-label="Session kind" className="lantern-seg">
+                    {(['agent', 'shell'] as const).map((value) => (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={kind === value}
+                        onClick={() => setKind(value)}
+                      >
+                        {value === 'agent' ? 'Agent' : 'Shell'}
+                      </button>
+                    ))}
+                  </fieldset>
+                  {kind === 'agent' && tools.length > 0 && (
+                    <fieldset
+                      aria-label="Agent"
+                      className="lantern-tools mt-2.5"
+                    >
+                      <AgentChoices
+                        tools={tools}
+                        glances={host ? [] : glances}
+                        picked={tool?.slug}
+                        hostname={targetHostname}
+                        checkAvailability={hostConnected}
+                        onPick={(slug) => {
+                          setPickedToolSlug(slug)
+                          setPickedModelId(null)
+                        }}
+                      />
+                    </fieldset>
+                  )}
+                  {kind === 'agent' && tool && toolModels.length > 0 && (
+                    <div
+                      className="mt-2.5"
+                      data-testid="new-session-model-picker"
+                    >
+                      <div
+                        className="mb-1 flex items-center gap-2 text-xs"
+                        style={{ color: 'var(--mist)' }}
+                      >
+                        <span>Model</span>
+                        {toolModels.some((m) => m.isNew) && (
+                          <span
+                            className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{
+                              backgroundColor: 'var(--beacon-tint)',
+                              color: 'var(--lantern)',
+                            }}
+                            data-testid="new-session-model-has-new"
+                          >
+                            new available
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-label="Model"
+                        className="flex flex-wrap gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={activeModelId === null}
+                          className="lantern-btn small"
+                          style={
+                            activeModelId === null
+                              ? {
+                                  borderColor: 'var(--lantern)',
+                                  color: 'var(--bone)',
+                                }
+                              : undefined
+                          }
+                          onClick={() => setPickedModelId(null)}
+                        >
+                          Default
+                        </button>
+                        {toolModels.slice(0, 8).map((m) => {
+                          const selected = activeModelId === m.id
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={selected}
+                              data-testid={`new-session-model-${m.id}`}
+                              className="lantern-btn small"
+                              style={
+                                selected
+                                  ? {
+                                      borderColor: 'var(--lantern)',
+                                      color: 'var(--bone)',
+                                    }
+                                  : undefined
+                              }
+                              onClick={() => setPickedModelId(m.id)}
+                            >
+                              <span>{m.name}</span>
+                              {m.isNew && (
+                                <span
+                                  className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold"
+                                  style={{
+                                    backgroundColor: 'var(--beacon-tint)',
+                                    color: 'var(--lantern)',
+                                  }}
+                                  data-testid={`model-new-badge-${m.id}`}
+                                >
+                                  new
+                                </span>
+                              )}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {kind === 'agent' &&
+                    (catalogue.isLoading ||
+                      catalogue.isError ||
+                      !tool ||
+                      away) && (
+                      <p
+                        className="mt-1.5 text-xs"
+                        style={{ color: 'var(--mist)' }}
+                        aria-live="polite"
+                      >
+                        {catalogue.isLoading ? (
+                          'Checking agents…'
+                        ) : catalogue.isError ? (
+                          <>
+                            Couldn’t check agents.{' '}
+                            <button
+                              type="button"
+                              className="underline"
+                              onClick={() => void catalogue.refetch()}
+                            >
+                              Try again
+                            </button>
+                          </>
+                        ) : away ? (
+                          'Agents will be checked when this host connects.'
+                        ) : (
+                          `No agents available on ${targetHostname}.`
+                        )}
+                      </p>
+                    )}
+                  {toolIsLastUsed && (
+                    <p
+                      className="mt-1.5 text-xs"
+                      style={{ color: 'var(--mist)' }}
+                      data-testid="last-used-agent"
+                    >
+                      {tool.name} was the last one you used.
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="session-details">
+              {tool && (
+                <label className="flex min-w-0 items-start gap-2.5 text-xs">
+                  <span
+                    className="flex-none pt-2.5"
+                    style={{ color: 'var(--mist)' }}
+                  >
+                    First message
+                  </span>
+                  <span className="lantern-field area min-w-0 flex-1">
+                    <textarea
+                      rows={2}
+                      value={firstMessage}
+                      onChange={(event) => setFirstMessage(event.target.value)}
+                      placeholder="Optional"
+                      className="text-sm"
+                      data-testid="new-session-first-message"
+                    />
+                  </span>
+                </label>
+              )}
+              <label className="flex min-w-0 items-center gap-2.5 text-xs">
+                <span className="flex-none" style={{ color: 'var(--mist)' }}>
+                  Name <span className="font-normal">(optional)</span>
+                </span>
+                <span className="lantern-field min-w-0 flex-1">
+                  <input
+                    type="text"
+                    value={name}
+                    maxLength={MAX_NAME}
+                    onChange={(event) => setName(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Enter') {
+                        event.preventDefault()
+                        void start()
+                      }
+                    }}
+                    placeholder={
+                      creating
+                        ? 'Defaults to the project name'
+                        : project
+                          ? `Defaults to “${project.name}”`
+                          : ''
+                    }
+                    aria-label="Name (optional)"
+                    autoComplete="off"
+                    className="text-sm"
+                    data-testid="new-session-name"
+                  />
+                </span>
+              </label>
+            </div>
           </div>
 
-          <div
-            className="flex-none px-[18px] pt-2.5 pb-[18px]"
-            style={{ borderTop: '1px solid var(--paper)' }}
-          >
+          <div className="session-start px-[18px] pt-2.5 pb-[18px]">
             {startError && (
               <p
                 role="alert"
-                className="mb-2 text-sm"
+                className="mb-2 max-h-[18dvh] overflow-y-auto text-sm break-words"
                 style={{ color: 'var(--bone)' }}
                 data-testid="new-session-error"
               >
                 {startError}
               </p>
             )}
-            {tool && (
-              <label className="mb-2 flex items-start gap-2.5 text-xs">
-                <span
-                  className="flex-none pt-2.5"
-                  style={{ color: 'var(--mist)' }}
-                >
-                  First message
-                </span>
-                <span className="lantern-field area min-w-0 flex-1">
-                  <textarea
-                    rows={2}
-                    value={firstMessage}
-                    onChange={(event) => setFirstMessage(event.target.value)}
-                    placeholder="Optional"
-                    className="text-sm"
-                    data-testid="new-session-first-message"
-                  />
-                </span>
-              </label>
-            )}
-            <label className="mb-2 flex items-center gap-2.5 text-xs">
-              <span className="flex-none" style={{ color: 'var(--mist)' }}>
-                Name <span className="font-normal">(optional)</span>
-              </span>
-              <span className="lantern-field min-w-0 flex-1">
-                <input
-                  type="text"
-                  value={name}
-                  maxLength={MAX_NAME}
-                  onChange={(event) => setName(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.preventDefault()
-                      void start()
-                    }
-                  }}
-                  placeholder={
-                    creating
-                      ? 'Defaults to the project name'
-                      : project
-                        ? `Defaults to “${project.name}”`
-                        : ''
-                  }
-                  aria-label="Name (optional)"
-                  autoComplete="off"
-                  className="text-sm"
-                  data-testid="new-session-name"
-                />
-              </span>
-            </label>
             <button
               type="button"
               onClick={() => void start()}
@@ -860,7 +899,7 @@ export function NewSessionDialog({
                 (creating ? !newProjectId || !setup.root : !project) ||
                 (verifying && !canVerify)
               }
-              className="lantern-btn primary h-11! w-full text-sm!"
+              className="lantern-btn primary h-auto! min-h-11 w-full py-2 text-sm! wrap-anywhere whitespace-normal!"
             >
               {starting
                 ? creating
