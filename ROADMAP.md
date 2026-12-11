@@ -2,10 +2,21 @@
 Aico is a Linux companion for people working with terminal AI tools. Agent sessions keep running in the background and open in a browser or on the phone, owned by Tether, the session daemon. It also runs the owner's status, backups, notes and project tooling.
 
 ## Now
+- Harness unhobbling trim: structural `tmux -S` guard, `NEVER_CUT` prompt floor reduction, `agy` budget wiring, and startup hook cleanup (plan: docs/plans/t3-learnings/plan.md)
+- Sidebar, search, slot collapse and menus: collapse `PaneSlot`/`TerminalSlot`, unified Needs you top group, `Alt+K` global search, footer System icon, right-click/long-press menus, and drop desktop Compose (plan: docs/plans/t3-learnings/plan.md)
+- Docked Workbench and slim session header: desktop dock with `<1600px` Panel-to-Rail auto-fold, full-screen phone Workbench, `Alt+F` output find bar, and read-only where chip (plan: docs/plans/t3-learnings/plan.md)
+- Workbench Preview tab, viewport presets and shared Designs for collaborators (plan: docs/plans/t3-learnings/plan.md)
 - Collab Aico: symmetric dual-hub collaboration across Linux/Proxmox and isolated Mac Lima VMs with Gmail auth, multi-account Logins, previews and a universal Changes feed (plan: docs/plans/collab-aico.md)
 - Family Shopping: model fallback, fault repair and Dadbot handoff (plan: docs/plans/family-shopping.md)
 - Notifications leftovers: home alarm, update ready and phone pairing can't get a Settings switch until the next Android release; the Proxmox sender's own alarms (when no Aico answers) reach the phone but aren't on the shared list
 ## Next
+- Provider CLI update checks and `models.discovered.json` overlay: per-host tool rows, footer update arrow with confirm sheet, and live systemd upgrade stream (plan: docs/plans/t3-learnings/plan.md)
+- Routines page, post-deploy watch rows and caretaker fixing-agent wake for non-allowlisted failures (plan: docs/plans/t3-learnings/plan.md)
+- Project Settings sheet, `New project` flow, and `/projects` Roadmap quick-edit with `--only ROADMAP.md` commits (plan: docs/plans/t3-learnings/plan.md)
+- Local ask-only Snooze with `Snoozed N` fold and reminder wake via `Notifier` (plan: docs/plans/t3-learnings/plan.md)
+- Collab Option 2 sync, security hardening and Changes upgrade: fail-closed permissions, `yourSessions` default hidden, `web`-only peer sync, private `aico-collab-state` GitHub syncer with `age`-encrypted `.env`, opportunistic P2P link, Lantern Changes feed with PR badges and inline review notes, and checked-main `aico publish` divergence guard (plan: docs/plans/t3-learnings/plan.md)
+- Client time tracking and PDF invoicing: per-project `packages/time` human-active draft blocks with 15-min round-up, unattended agent hours side-by-side, append-only state-repo sync, frozen snapshot invoices with watermark close guard, and `@media print` PDF output (plan: docs/plans/t3-learnings/plan.md)
+- Targeted post-pass cleanup: split `engine.ts` and `aico-root-watch.py`, extract `notes-*` and `shopping-repair*` out of `web-server`, clear dep-cruiser/fallow baselines, dedupe `shellQuote`, and test-gate speed pass (plan: docs/plans/t3-learnings/plan.md)
 - Antigravity leftovers (report: /srv/scratch/briefs/usage-burn-2026-11-08/lane12-report.md): agy keeps every conversation on disk with whatever private text it was sent (over 1 GB on the workstation) and no off switch was found, so it needs a cleanup; `search_web` can't be denied on schema calls, so prompt text can reach a Google search
 - Antigravity working agents (report: /srv/scratch/briefs/usage-burn-2026-11-08/lane13-report.md): `st models route` can't show what its subscription has left; check the standby offers Argon and refuses coordinators once the next release reaches it
 - After the Drive (03:49) and housekeeping (05:15) runs on Nov 9: check the 44 failed Drive rows cleared, the restic caches are in `~/.cache/aico/backups` and `/var/tmp/aico-backups/cache-root`, and the journal shows `doing ...` lines
