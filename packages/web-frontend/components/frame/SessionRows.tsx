@@ -157,11 +157,18 @@ export function SessionRow({
   const needs = rawNeeds && !askShownInNeedsYou
   const chip = askShownInNeedsYou
     ? { kind: 'unknown', text: 'Ask open' }
-    : CHIP[needs ? 'need' : state.tone]
+    : needs
+      ? CHIP.need
+      : entry.state?.workerActivity
+        ? { kind: 'running', text: entry.state.workerActivity }
+        : CHIP[state.tone]
   const name = lead ? laneTitle(label, lead.entry.label) : label
   const chat = slot.chatSummary
   const doing =
-    state.tone === 'work' || state.tone === 'quiet' ? slot.doing : null
+    !entry.state?.workerActivity &&
+    (state.tone === 'work' || state.tone === 'quiet')
+      ? slot.doing
+      : null
   const checkIns =
     isTeam && !teamOpen
       ? teamMembers(row).flatMap((member) => member.entry.slot.checkIns ?? [])

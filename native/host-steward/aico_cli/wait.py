@@ -34,6 +34,7 @@ WAIT_UNTILS = ("finished", "idle", "blocked", "ended")
 WAIT_KINDS_API = 17
 # Tether API with `st aico wait cmd` (kind cmd: a watcher command run as a transient unit).
 WAIT_CMD_API = 18
+WAIT_IDLE_API = 36
 # A cmd wait's ref: Tether makes it; its unit is aico-wait-<ref>.
 CMD_REF = r"[0-9a-f]{12}"
 # A cmd wait gives up after this long unless --timeout says otherwise.
@@ -42,6 +43,7 @@ CMD_DEFAULT_MINUTES = 360
 AICO_DEPLOY_JOB = r"aico-[0-9a-f]{12}"
 # kind -> (its --until choices, the ref pattern, the ref help) (packages/tether/src/wait-kinds.ts).
 PULL_WAITS = {
+    "idle": (("idle",), "local", "all local agent sessions"),
     "job": (("done",), r"[0-9a-f]{8,32}",
             "a service job id (8+ hex; st service rebuild --detach) or an aico deploy id (aico-<12 hex>)"),
     "reply": (("acked", "closed"), r"[0-9a-f]{6,12}", "a request you sent with st sessions send (its id)"),
@@ -73,6 +75,7 @@ WAIT_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 WAIT_HELP = """usage: st aico wait KIND ...   each takes --help (st aico wait session --help)
   session ID|REQ [--until finished|idle|blocked|ended]   a session
+  idle                                                   all local agents idle, no background shells
   job ID                                                 a service job
   reply ID [--until acked|closed]                        a request you sent (st sessions send)
   ask ID                                                 an owner ask
@@ -183,6 +186,10 @@ def wait_block(collector: Collector, socket_name: str, wait: dict) -> int:
     return {"timed_out": 3}.get(wait.get("state"), 4 if wait.get("outcome") == "gone" else 0)
 
 
+def wait_api(kind: str) -> int:
+    return {"cmd": WAIT_CMD_API, "idle": WAIT_IDLE_API}.get(kind, WAIT_KINDS_API)
+
+
 def kinds_api(collector: Collector, control: str, needed: int = WAIT_KINDS_API) -> bool:
     """Whether Tether takes the pull kinds and the nudge (API 17), or `cmd` (API 18). Tether not
     answering raises Unavailable, as the call it guards would: unreachable, not old."""
@@ -211,7 +218,7 @@ def nudge_main(argv: list[str]) -> int:
     collector = Collector("", args.owner_socket, "", time.monotonic() + 10, threading.Event())
     output: dict = {"owner": "aico", "operation": "nudge", "kind": args.kind, "ref": args.ref}
     try:
-        if not kinds_api(collector, args.owner_socket, WAIT_CMD_API if args.kind == "cmd" else WAIT_KINDS_API):
+        if not kinds_api(collector, args.owner_socket, wait_api(args.kind)):
             raise Refused("wait_kind_unsupported")
         status, data = collector.receipt(args.owner_socket, "/v1/waits/check",
                                          {"kind": args.kind, "ref": args.ref}, timeout=5)
@@ -251,14 +258,22 @@ def wait_parser(operation: str, pull: tuple | None, arming: bool) -> argparse.Ar
     prog = "st aico waits" if operation == "list" else f"st aico wait {operation}"
     parser = argparse.ArgumentParser(prog=prog, description=(
         "Wait for a session (finished, idle, blocked, ended), a service job (done), a request you sent "
-        "(acked, closed), an owner ask (answered) or a host (connected), or run a bounded watcher command (cmd: Tether runs it as the "
+        "(acked, closed), an owner ask (answered), all local agents (idle) or a host (connected), or run a bounded watcher command (cmd: Tether runs it as the "
         "idle-weight user unit aico-wait-<ref>; exit 0 is ready, anything else failed): you get one line "
         "when it is ready, over or timed out, and nothing after a cancel. Lanes you launch report on their "
         "own; use this for anything else you wait on. Subagents and agents outside Aico: --block."))
     parser.add_argument("--widget-id", default=caller_widget_id())
     parser.add_argument("--owner-socket", type=socket_path, default=tether_socket())
     if pull is not None:
-        parser.add_argument("ref", help=pull[2])
+        if operation == "idle":
+            parser.description = (
+                "Wake this session when all local agents are idle. Active swarms, subagents, background "
+                "shells, blocked agents and unknown agent states keep the wait open. A plain shell or "
+                "remote session does not count. --block excludes the calling session."
+            )
+            parser.set_defaults(ref="local")
+        else:
+            parser.add_argument("ref", help=pull[2])
         parser.add_argument("--until", choices=pull[0], default=pull[0][0])
     if operation == "session":
         parser.add_argument("ref", help="the session id (eight hex characters) or its root request id")
@@ -335,7 +350,7 @@ def wait_arm(collector: Collector, args: argparse.Namespace, operation: str, pul
             raise Refused("wait_kind_unsupported")
         payload: dict = {"kind": "cmd", "argv": command, "cwd": os.getcwd(), "until": "succeeded"}
     else:
-        if pull is not None and not kinds_api(collector, args.owner_socket):
+        if pull is not None and not kinds_api(collector, args.owner_socket, wait_api(operation)):
             raise Refused("wait_kind_unsupported")
         payload = {"kind": operation, "ref": args.ref, "until": args.until}
     if block:
@@ -425,7 +440,7 @@ def wait_list(collector: Collector, args: argparse.Namespace, widget: str | None
 
 
 def wait_main(argv: list[str]) -> int:
-    """`st aico wait session|job|reply|ask|host|cmd|time|get|cancel` and `st aico waits`."""
+    """`st aico wait session|idle|job|reply|ask|host|cmd|time|get|cancel` and `st aico waits`."""
     operation = argv[0] if argv else ""
     if operation == "time":
         return wake_main(["set", *argv[1:]])

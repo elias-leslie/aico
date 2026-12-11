@@ -653,7 +653,7 @@ export interface WaitOperations {
   pullRef(kind: PullKind, ref: string): string | null
   /** The owner's state now (src/wait-kinds.ts PullRead). Cheap: files and
    * Tether's own state, read at once. */
-  read(kind: PullKind, ref: string): PullRead
+  read(kind: PullKind, ref: string, blockingCaller?: string | null): PullRead
   /** Look again beyond `read` where the owner needs a probe (a job whose
    * runner may have been killed: its owner's CLI, as an idle-weight unit),
    * then poke the waits on it. `force` (a nudge) skips the throttle. */
@@ -757,6 +757,7 @@ export class WaitService {
    * hold a transaction. */
   poke(id?: string): void {
     this.pokeKind('session', id)
+    this.pokeKind('idle')
   }
 
   /** Something a kind's waits read changed (a file, an event): look at the
@@ -875,7 +876,7 @@ export class WaitService {
   private armPull(input: ArmInput, kind: PullKind, now: number): { wait: Wait; created: boolean } {
     const ref = this.ops.pullRef(kind, input.ref)
     if (ref === null) throw new WaitRefused(404, 'not_found', { field: 'ref' })
-    const reading = this.ops.read(kind, ref)
+    const reading = this.ops.read(kind, ref, input.waiter === null ? input.by : null)
     if (reading === null) throw new WaitRefused(404, 'not_found', { field: 'ref' })
     return this.armed(
       input,
@@ -1147,7 +1148,7 @@ export class WaitService {
   }
 
   private evaluatePull(wait: Wait, kind: PullKind, now: number): void {
-    const reading = this.ops.read(kind, wait.ref)
+    const reading = this.ops.read(kind, wait.ref, wait.armedBy)
     if (reading) {
       const cursor = readingCursor(reading)
       if (!sameCursor(wait.cursor, cursor)) {
@@ -1160,6 +1161,14 @@ export class WaitService {
     if (kind === 'cmd' && reading?.state === 'failed' && reading.detail === 'timeout') {
       this.fire(wait, 'timeout', now, reading)
       return
+    }
+    if (reading?.idleSince !== undefined) {
+      const readyAt = reading.idleSince + this.ops.policy().laneSettleSeconds * 1000
+      if (now < readyAt) {
+        if (wait.deadline <= now) this.fire(wait, 'timeout', now, reading)
+        else this.recheckAt.set(wait.id, readyAt)
+        return
+      }
     }
     const verdict = pullVerdict(kind, wait.until, reading)
     if (verdict) {

@@ -40,11 +40,12 @@
  *     detail `background shells running`; `laneBackgroundHoldSeconds` and `laneClosingMaxChars`.
  * 34: `GET /v1/sessions/:id/comes-back`: a wake or wait kept past End will relaunch it.
  * 35: `POST /v1/sessions/:id/pending-input`: what a viewer sent, kept until the agent has it.
+ * 36: local agent idle waits on POST /v1/waits.
  *
  * A bump also changes EXPECTED_TETHER_API_VERSION in packages/tether-client (config.test.ts keeps
  * them equal): a deploy restarts Tether when its code changed, and the web server names a daemon
  * older than that. */
-export const API_VERSION = 35
+export const API_VERSION = 36
 
 /** Where Aico's web server listens on this host (`AICO_WEB_URL` overrides it). */
 export const AICO_WEB_DEFAULT_URL = 'http://127.0.0.1:3002'

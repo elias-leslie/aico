@@ -8,11 +8,13 @@
 // it has no transcript Tether follows: capabilities set to false below. Tether
 // delivers to it by the gated paste.
 
+import { existsSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { AgentSignal } from '../../../agent-signal'
 import { type ProcFs, UUID_RE } from '../../../proc-fs'
 import type { ContextStatus } from '../spec'
-import type { AgentProbe, TuiAdapter } from './contract'
+import { type AgentProbe, SUBAGENTS_WORKING, SWARM_ACTIVE, type TuiAdapter } from './contract'
 
 // --- Antigravity (agy) ----------------------------------------------------------
 
@@ -255,6 +257,39 @@ const AGY_FRESH: AgentSignal = {
   agentSessionId: null,
 }
 
+// The step log only covers the main turn. During SwarmWait the parent can
+// report IDLE while its summary still reports not_fully_idle for the team.
+function withSwarmState(path: string, signal: AgentSignal): AgentSignal | null {
+  const summaries = join(dirname(dirname(path)), 'conversation_summaries.db')
+  if (!existsSync(summaries)) return signal
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(summaries, { readOnly: true, timeout: 50 })
+    const row = db
+      .prepare(
+        `SELECT status, not_fully_idle, EXISTS (
+          SELECT 1 FROM conversation_summaries AS child
+          WHERE child.parent_conversation_id = parent.conversation_id
+            AND child.killed = 0 AND child.status = 'CASCADE_RUN_STATUS_RUNNING'
+        ) AS worker_running
+        FROM conversation_summaries AS parent WHERE conversation_id = ? AND killed = 0`,
+      )
+      .get(signal.agentSessionId)
+    if (!row) return signal
+    if (row.status === 'CASCADE_RUN_STATUS_RUNNING')
+      return { ...signal, state: 'working', detail: null }
+    if (row.worker_running) return { ...signal, state: 'working', detail: SUBAGENTS_WORKING }
+    // The team may be waiting for mentions between turns, with no worker
+    // currently generating. Keep the wait open without claiming progress.
+    return row.not_fully_idle ? { ...signal, state: 'working', detail: SWARM_ACTIVE } : signal
+  } catch {
+    // An unreadable summary cannot establish that the workers stopped.
+    return null
+  } finally {
+    db?.close()
+  }
+}
+
 /** Reader of one agy conversation. */
 export class AgyConversation {
   constructor(
@@ -265,7 +300,8 @@ export class AgyConversation {
 
   poll(): AgentSignal | null {
     try {
-      return agySignal(this.read(this.path), this.conversationId)
+      const signal = agySignal(this.read(this.path), this.conversationId)
+      return signal.state === 'idle' ? withSwarmState(this.path, signal) : signal
     } catch (error) {
       // agy holds the conversation's lock before it writes the database or its
       // tables: that is agy fresh at its input, not unknown.

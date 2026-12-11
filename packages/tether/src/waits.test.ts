@@ -836,6 +836,26 @@ describe('pull kinds', () => {
   const pullArm = (h: ReturnType<typeof harness>, kind: string, ref: string, until: string) =>
     h.arm({ kind: kind as Wait['kind'], ref, until })
 
+  it('rechecks on session events and fires once after all local agents settle', async () => {
+    const h = harness()
+    const idle = { state: 'idle', detail: null, title: null, idleSince: T0 }
+    h.pulls.set('idle:local', idle)
+    const { wait } = await pullArm(h, 'idle', 'local', 'idle')
+    expect(wait.state).toBe('armed')
+    h.pulls.set('idle:local', { state: 'working', detail: null, title: null })
+    h.waits.poke(OTHER)
+    await vi.advanceTimersByTimeAsync(SETTLE + 100)
+    expect(h.delivered).toEqual([])
+    h.pulls.set('idle:local', { ...idle, idleSince: Date.now() })
+    h.waits.poke(OTHER)
+    await vi.advanceTimersByTimeAsync(SETTLE - 1)
+    expect(h.delivered).toEqual([])
+    await vi.advanceTimersByTimeAsync(100)
+    h.waits.check()
+    expect(h.delivered).toHaveLength(1)
+    expect(h.delivered[0]?.line).toContain('local agents are idle')
+  })
+
   it('a job wait takes an id prefix, fires once on its final state', async () => {
     const h = harness()
     h.pulls.set(`job:${JOB}`, { state: 'running', detail: null, title: 'aico' })

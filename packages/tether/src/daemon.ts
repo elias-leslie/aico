@@ -59,7 +59,12 @@ import { nodeFileTail, nodeProcFs } from '@aico/session-engine/proc-fs'
 import { generationOf, pressKeysInRunningSession } from '@aico/session-engine/running-session'
 import { Store } from '@aico/session-engine/store'
 import { configureTmuxPaths } from '@aico/session-engine/tmux'
-import { adapterOf, bindToolSource, isDeliveryTool } from '@aico/session-engine/tui/registry'
+import {
+  adapterOf,
+  bindToolSource,
+  getTui,
+  isDeliveryTool,
+} from '@aico/session-engine/tui/registry'
 import { hostAdmissionPath, hostAdmissionRed } from '@aico/shared/host-admission'
 import { listenPrivateSocket } from '@aico/shared/http'
 import { registryProjects } from '@aico/tasks/registry'
@@ -637,6 +642,7 @@ function startWaits(
   wakes: WakeService,
   hosts: Hub | null,
   askStore: AskStore,
+  agentStates: AgentStateTracker,
 ): WaitService | null {
   const { store, events, paths, coordDocs } = context
   let pokeWaits: (kind: PullKind, ref?: string) => void = () => {}
@@ -646,6 +652,12 @@ function startWaits(
   const summitflowRoot =
     env.SUMMITFLOW_SERVICE_STATE_ROOT || join(env.HOME ?? homedir(), '.summitflow', 'services')
   const admissionPath = hostAdmissionPath(env)
+  const agentGone = (id: string) => {
+    const row = getWidget(id)
+    if (!row) return false
+    const exit = agentExitOf(row)
+    return (exit?.state === 'exit' && exit.status === 0) || Boolean(context.recovery?.isHeld(id))
+  }
   const readers = new PullReaders({
     paths: {
       jobsDir: env.TETHER_WAIT_JOBS_DIR || join(summitflowRoot, 'jobs'),
@@ -660,6 +672,14 @@ function startWaits(
       return row ? displayTitle(row) : null
     },
     host: (name) => hosts?.peerView(name)?.state ?? null,
+    agents: () =>
+      listSessions().flatMap((row) => {
+        const record = agentStates.get(row.id)
+        // The poller can also find a native agent launched inside a shell.
+        if (record.state === 'unknown' && (!getTui(row.tool)?.command.length || agentGone(row.id)))
+          return []
+        return [{ id: row.id, ...record }]
+      }),
     admissionRed: () => hostAdmissionRed(admissionPath),
     probeJob: systemdProbe(env),
     poke: (kind, ref) => pokeWaits(kind, ref),
@@ -686,7 +706,7 @@ function startWaits(
           return root?.widgetId && !getWidget(root.widgetId) ? root.widgetId : null
         },
         pullRef: (kind, ref) => readers.pullRef(kind, ref),
-        read: (kind, ref) => readers.read(kind, ref),
+        read: (kind, ref, by) => readers.read(kind, ref, by),
         refresh: (kind, ref, force) => readers.refresh(kind, ref, force),
         createCmd: (ref, spec) => readers.createCmd(ref, spec),
         cmdArgv: (ref) => readers.cmdArgv(ref),
@@ -714,14 +734,7 @@ function startWaits(
             ? laneView(remote.session, host)
             : null
         },
-        agentGone: (id) => {
-          const row = getWidget(id)
-          if (!row) return false
-          const exit = agentExitOf(row)
-          return (
-            (exit?.state === 'exit' && exit.status === 0) || Boolean(context.recovery?.isHeld(id))
-          )
-        },
+        agentGone,
         receiver: (id) => wakes.receiver(id),
         notMainAgent: async (waiter, thread) => {
           // Codex sets CODEX_THREAD_ID per thread: a subagent's differs from the
@@ -969,7 +982,18 @@ export async function startDaemon(
   const modelNotices = startModelNotices(context, env, aicoUrl)
   const lanes = startLaneReports(context, env, wakes, hosts, modelNotices)
   if (lanes) context.lanes = lanes
-  const waits = startWaits(context, env, wakes, hosts, askStore)
+  // Agent state: hook reports always; the poll only where Tether observes tmux.
+  const agentStates = new AgentStateTracker((id, record) => {
+    // What blocked a session, for the owner's "why did it ask?" (the waiting notice follows it).
+    if (record.state === 'blocked')
+      console.log(
+        `[tether:agent-state] session=${id} blocked source=${record.stateSource} detail=${record.stateDetail ?? '-'}`,
+      )
+    notifySessionChanged(id, { force: true })
+    wakes.scheduler.nudge()
+  })
+  bindAgentStates(agentStates)
+  const waits = startWaits(context, env, wakes, hosts, askStore, agentStates)
   if (waits) context.waits = waits
   handOffAsksOnEnd(context, askStore)
   const server = createTetherServer(context)
@@ -985,17 +1009,6 @@ export async function startDaemon(
   // A test instance doesn't speak for this machine: it powers nothing off.
   const idleOff =
     hosts && context.paths.instance === 'default' ? startIdleOff(context, env, hosts) : null
-  // Agent state: hook reports always; the poll only where Tether observes tmux.
-  const agentStates = new AgentStateTracker((id, record) => {
-    // What blocked a session, for the owner's "why did it ask?" (the waiting notice follows it).
-    if (record.state === 'blocked')
-      console.log(
-        `[tether:agent-state] session=${id} blocked source=${record.stateSource} detail=${record.stateDetail ?? '-'}`,
-      )
-    notifySessionChanged(id, { force: true })
-    wakes.scheduler.nudge()
-  })
-  bindAgentStates(agentStates)
   const models = startModelWatch(context, env, agentStates)
   const agentPoller = createAgentPoller(context, env, agentStates, models)
   startWhenReady(ready, env, { agentPoller, wakes, waits, lanes })

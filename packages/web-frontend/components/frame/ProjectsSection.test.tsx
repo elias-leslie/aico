@@ -132,6 +132,22 @@ afterEach(() => {
 })
 
 describe('ProjectsSection', () => {
+  it.each(['Subagents working', 'Swarm active'] as const)(
+    'shows %s on the parent row',
+    (workerActivity) => {
+      setAttention({ a: { ...state('working'), workerActivity } })
+      render(
+        <ProjectsSection
+          slots={[slot('a', 'Team', 'aico')]}
+          onSelect={vi.fn()}
+        />,
+      )
+      const row = within(screen.getByTestId('project-session'))
+      expect(row.getByText(workerActivity)).toBeVisible()
+      expect(row.queryByText('Idle')).toBeNull()
+    },
+  )
+
   it('links the Projects heading directly to /projects', () => {
     setAttention({ a: state('working') })
     render(

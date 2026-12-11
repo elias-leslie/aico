@@ -9,6 +9,7 @@
 //   reply  a coordination request this agent sent (`st sessions send`): acked, closed
 //   ask    an ask to the owner (`tether ask create`): answered
 //   host   a remote host of this hub: connected
+//   idle   all local agents have settled, with no background shells
 //   cmd    a bounded watcher command Tether runs as a transient user unit
 //          (`aico-wait-<ref>`): succeeded (exit 0); any other end is over
 //
@@ -16,7 +17,7 @@
 
 import { laneTitle } from './lane-reports'
 
-export const PULL_KINDS = ['job', 'reply', 'ask', 'host', 'cmd'] as const
+export const PULL_KINDS = ['job', 'reply', 'ask', 'host', 'idle', 'cmd'] as const
 export type PullKind = (typeof PULL_KINDS)[number]
 
 export const PULL_UNTILS: Readonly<Record<PullKind, readonly string[]>> = Object.freeze({
@@ -24,6 +25,7 @@ export const PULL_UNTILS: Readonly<Record<PullKind, readonly string[]>> = Object
   reply: ['acked', 'closed'],
   ask: ['answered'],
   host: ['connected'],
+  idle: ['idle'],
   cmd: ['succeeded'],
 })
 
@@ -33,6 +35,7 @@ export const PULL_REFS: Readonly<Record<PullKind, RegExp>> = Object.freeze({
   reply: /^[0-9a-f]{6,12}$/,
   ask: /^[0-9a-f]{12}$/,
   host: /^[a-z0-9][a-z0-9-]{0,63}$/,
+  idle: /^local$/,
   cmd: /^[0-9a-f]{12}$/,
 })
 
@@ -49,6 +52,8 @@ export interface PullReading {
   state: string
   detail: string | null
   title: string | null
+  /** When the last local agent became idle. */
+  idleSince?: number
   /** A reply's note, trimmed to one line for the waiter. */
   note?: string | null
 }
@@ -79,6 +84,8 @@ export function pullVerdict(
     case 'ask':
       if (state === 'answered' || state === 'done') return 'until'
       return state === 'withdrawn' ? 'gone' : null
+    case 'idle':
+      return state === 'idle' ? 'until' : null
     case 'host':
       return state === 'connected' ? 'until' : null
     case 'cmd':
@@ -112,6 +119,8 @@ function names(kind: PullKind, ref: string, title: string | null): { name: strin
     }
     case 'ask':
       return { name: `ask${label ? ` "${label}"` : ''} (${ref})`, look: `tether ask get ${ref}` }
+    case 'idle':
+      return { name: 'local agents', look: 'st aico sessions' }
     case 'host':
       return { name: `host ${ref}`, look: 'st aico placement' }
     case 'cmd':
@@ -152,6 +161,8 @@ function readyWords(kind: PullKind, until: string, reading: PullReading | null):
         : `answered: ${word(reading?.detail, 'yes')}${state === 'closed' ? ' (closed)' : ''}${reading?.note ? `: ${laneTitle(reading.note, REPLY_MAX)}` : ''}`
     case 'ask':
       return 'answered'
+    case 'idle':
+      return 'are idle'
     case 'host':
       return 'connected'
     case 'cmd':
@@ -193,7 +204,7 @@ export function pullLine(
   else if (outcome === 'gone')
     head = `[Wait over] ${name} ${goneWords(wait.kind, wait.until, reading)}`
   else {
-    const state = reading ? `: it is ${word(reading.state, 'unknown')}` : ''
+    const state = reading && wait.kind !== 'idle' ? `: it is ${word(reading.state, 'unknown')}` : ''
     head = `[Wait timed out] ${name} ${NOT_WORDS[wait.until] ?? `not ${wait.until}`} after ${span}${state}`
   }
   const note = wait.note ? ` · re: "${laneTitle(wait.note, noteMax)}"` : ''
@@ -203,6 +214,7 @@ export function pullLine(
 /** What a waiter's descriptor says it waits on. */
 export function pullWaitingOn(kind: PullKind, ref: string, until: string): string {
   const short = kind === 'job' ? ref.slice(0, 8) : ref
+  if (kind === 'idle') return 'waiting for local agents to go idle'
   if (kind === 'cmd') return `a wait on command ${CMD_UNIT_PREFIX}${ref} (${until})`
   return `a wait on ${kind} ${short} (${until})`
 }

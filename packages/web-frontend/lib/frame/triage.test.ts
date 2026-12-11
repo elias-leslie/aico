@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import type { Attention } from '../attention'
+import { type Attention, attentionOf } from '../attention'
 import { askText, NO_ASKS, rowState } from './triage'
 
 const NOW = Date.parse('2026-11-06T20:00:00')
@@ -21,6 +21,33 @@ describe('rowState', () => {
       { text: 'waiting for you', tone: 'need' },
     )
   })
+  it.each(['main turn over, background work running', 'subagents working'])(
+    'shows active subagents for %s even if the parent has stopped writing',
+    (detail) => {
+      const state = attentionOf(
+        {
+          activity: 'working',
+          activity_at: NOW,
+          activity_detail: detail,
+        },
+        0,
+        NOW,
+      )
+      expect(
+        rowState(
+          state,
+          {
+            session: 's',
+            conversation: 'c',
+            activity: 'working',
+            lastWriteAt: NOW - 3600000,
+          },
+          NOW,
+        ),
+      ).toEqual({ text: 'subagents working', tone: 'work', quiet: null })
+    },
+  )
+
   it('says working until it has been quiet a while, then how long', () => {
     const working = attention('working', NOW - 3_600_000)
     expect(

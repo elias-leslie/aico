@@ -151,6 +151,16 @@ def test_waits_lists_this_sessions_waits(monkeypatch):
     assert output[0]["items"][0]["note"] == "store lane"
 
 
+def test_wait_idle_watches_the_local_agents_without_a_session_ref(monkeypatch):
+    code, calls, _ = run(monkeypatch, ["wait", "idle", "--note", "maintenance"],
+                         [(200, {"apiVersion": 36}), (201, {**WAIT, "kind": "idle"})])
+    assert code == 0
+    assert calls[1][1] == {"kind": "idle", "ref": "local", "until": "idle", "waiter": "0a1b2c3d",
+                           "note": "maintenance"}
+    code, calls, output = run(monkeypatch, ["wait", "idle"], [(200, {"apiVersion": 35})])
+    assert code == 1 and len(calls) == 1 and output[0]["reason"] == "wait_kind_unsupported"
+
+
 def test_wait_time_is_a_wake(monkeypatch):
     wake = {"id": "5f1c0a9b2e7d", "dueAt": 1_793_000_000_000, "note": "check", "createdBy": "agent"}
     code, calls, _ = run(monkeypatch, ["wait", "time", "+1h", "check"], [(201, wake)])

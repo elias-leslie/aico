@@ -18,7 +18,7 @@ import {
 } from '../../../proc-fs'
 import { resolveLauncher } from '../context-support'
 import type { ContextStatus, TuiSpec } from '../spec'
-import { type AgentProbe, BACKGROUND_SHELLS, type TuiAdapter } from './contract'
+import { type AgentProbe, BACKGROUND_SHELLS, SUBAGENTS_WORKING, type TuiAdapter } from './contract'
 
 const ROLLOUT_RE = /\/\.codex\/sessions\/.*\/rollout-[^/]*\.jsonl$/
 
@@ -29,42 +29,37 @@ export interface CodexRolloutFile {
   threadId: string | null
 }
 
-/** Codex keeps its thread's rollout file open. Yields each held rollout whose
- * session_meta marks the user thread (not a subagent's): the conversation
- * `codex resume` takes. */
-function* codexUserRollouts(fs: ProcFs, pids: number[]): Generator<CodexRolloutFile> {
-  for (const pid of pids) {
-    let fds: string[] = []
+// The same process holds both the user thread and native child threads open.
+function heldRollouts(fs: ProcFs, pid: number): Set<string> | null {
+  const paths = new Set<string>()
+  let fds: string[]
+  try {
+    fds = fs.readdir(`/proc/${pid}/fd`)
+  } catch {
+    return null
+  }
+  for (const fd of fds) {
     try {
-      fds = fs.readdir(`/proc/${pid}/fd`)
+      const path = fs.readlink(`/proc/${pid}/fd/${fd}`)
+      if (ROLLOUT_RE.test(path)) paths.add(path)
     } catch {
-      continue
-    }
-    for (const fd of fds) {
-      let target: string
-      try {
-        target = fs.readlink(`/proc/${pid}/fd/${fd}`)
-      } catch {
-        continue
-      }
-      if (!ROLLOUT_RE.test(target)) continue
-      const user = codexUserThread(fs, target)
-      if (user) yield { pid, path: target, threadId: user.threadId }
+      // Closed between listing and reading the link.
     }
   }
+  return paths
 }
 
-/** A rollout's session_meta when it marks the user thread (not a subagent's);
- * null for a subagent's or an unreadable or partial rollout. */
-function codexUserThread(fs: ProcFs, path: string): { threadId: string | null } | null {
+function codexThread(fs: ProcFs, path: string) {
   try {
     const first = fs.readHead(path, 1024 * 1024).split('\n', 1)[0] as string
     const meta = JSON.parse(first) as { type?: string; payload?: Record<string, unknown> }
     const payload = meta.payload ?? {}
-    if (meta.type !== 'session_meta' || payload.parent_thread_id) return null
-    if (payload.thread_source !== undefined && payload.thread_source !== 'user') return null
+    if (meta.type !== 'session_meta') return null
     return {
       threadId: typeof payload.id === 'string' && UUID_RE.test(payload.id) ? payload.id : null,
+      user:
+        !payload.parent_thread_id &&
+        (payload.thread_source === undefined || payload.thread_source === 'user'),
     }
   } catch {
     return null
@@ -105,8 +100,8 @@ export function entryCodexRollout(
   files.sort((a, b) => (when.get(b) ?? 0) - (when.get(a) ?? 0) || (a < b ? 1 : a > b ? -1 : 0))
   for (const path of files.slice(0, scan.rolloutOpen)) {
     if (fs.mtimeMs && when.get(path) === null) continue
-    const user = codexUserThread(fs, path)
-    if (user) return { path, threadId: user.threadId }
+    const user = codexThread(fs, path)
+    if (user?.user) return { path, threadId: user.threadId }
   }
   return null
 }
@@ -156,9 +151,13 @@ function isTurnBoundary(line: string): boolean {
  * (observeCodex), else the first user rollout so its state still shows. */
 export function findCodexRollout(fs: ProcFs, pids: number[]): CodexRolloutFile | null {
   let fallback: CodexRolloutFile | null = null
-  for (const rollout of codexUserRollouts(fs, pids)) {
-    if (rollout.threadId) return rollout
-    fallback ??= rollout
+  for (const pid of pids) {
+    for (const path of heldRollouts(fs, pid) ?? []) {
+      const thread = codexThread(fs, path)
+      if (!thread?.user) continue
+      if (thread.threadId) return { pid, path, threadId: thread.threadId }
+      fallback ??= { pid, path, threadId: null }
+    }
   }
   return fallback
 }
@@ -376,10 +375,10 @@ export class CodexRollout {
 
 /** The first Codex user thread in `pids` with a resumable thread ID. */
 export function observeCodex(fs: ProcFs, pids: number[]): AgentObservation | null {
-  for (const { pid, threadId } of codexUserRollouts(fs, pids)) {
-    if (threadId) return { pid, resumeId: threadId, idle: null, blocked: false }
-  }
-  return null
+  const rollout = findCodexRollout(fs, pids)
+  return rollout?.threadId
+    ? { pid: rollout.pid, resumeId: rollout.threadId, idle: null, blocked: false }
+    : null
 }
 
 // --- model watch ------------------------------------------------------------
@@ -580,6 +579,10 @@ function codexShellRunning(fs: ProcFs, pid: number): boolean {
 }
 
 class CodexProbe implements AgentProbe {
+  // Completed threads may stay open for another turn. Retain their read offsets
+  // only while held, and never use a child's identity to resume the parent.
+  private readonly children = new Map<string, CodexRollout | null>()
+
   /** `fs` reads the agent's own /proc; an entry home's pid is another namespace's. */
   constructor(
     readonly pid: number,
@@ -590,6 +593,25 @@ class CodexProbe implements AgentProbe {
   poll(): AgentSignal | null {
     const signal = this.rollout.poll()
     if (signal?.state !== 'idle' || signal.detail || !this.fs) return signal
+    const paths = heldRollouts(this.fs, this.pid)
+    if (!paths) return null
+    paths.delete(this.rollout.path)
+    for (const path of this.children.keys()) if (!paths.has(path)) this.children.delete(path)
+    for (const path of paths) {
+      if (!this.children.has(path)) {
+        const thread = codexThread(this.fs, path)
+        if (!thread) return null
+        this.children.set(
+          path,
+          thread.user ? null : new CodexRollout(path, thread.threadId, this.rollout.tail),
+        )
+      }
+      const child = this.children.get(path)
+      if (!child) continue
+      const status = child.poll()
+      if (!status) return null
+      if (status.state !== 'idle') return { ...signal, state: 'working', detail: SUBAGENTS_WORKING }
+    }
     return codexShellRunning(this.fs, this.pid) ? { ...signal, detail: BACKGROUND_SHELLS } : signal
   }
 
@@ -606,7 +628,7 @@ function codexProbe(
   fs?: ProcFs,
 ): CodexProbe {
   if (previous instanceof CodexProbe && previous.rollout.path === codex.path)
-    return new CodexProbe(pid, previous.rollout, fs)
+    return previous.pid === pid ? previous : new CodexProbe(pid, previous.rollout, fs)
   return new CodexProbe(pid, new CodexRollout(codex.path, codex.threadId, tail), fs)
 }
 

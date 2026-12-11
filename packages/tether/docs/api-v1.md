@@ -836,7 +836,12 @@ A wait tells an agent when something it waits on is ready, instead of a check-in
 another session finished a turn, is idle, is blocked on the user, or ended. Lanes an agent launched report on their own
 ([Lane reports](#lane-reports)); a wait is for anything else. The pull kinds (API 17, below) wait on a service job, a
 request, an owner ask, a host; `cmd` (API 18) runs a bounded watcher command of
-the waiter's own. The CLI is `st aico wait session ID|REQ
+the waiter's own. `st aico wait idle [--note T] [--key K] [--timeout 2h] [--block]` (API 36) wakes the
+asking session once all local agents have been idle for the usual session settle time. A blocking call
+excludes its caller so the command can finish. New sessions join the check automatically. Standalone shells
+and remote agents are outside this wait. It does not authorize a reboot or check for unrelated machine activity.
+
+The CLI is `st aico wait session ID|REQ
 [--until finished|idle|blocked|ended] [--timeout 2h] [--note T] [--key K] [--block]`, `st aico wait job|reply|ask|
 host REF [--until …]` with the same options, `st aico wait cmd [--timeout 6h] [--note T] [--key K] [--block] --
 ARGV...`, `st aico waits [--recent]`, `st aico wait cancel WAIT`,
@@ -910,6 +915,7 @@ watch, an event), on a nudge, at every 60 s look and at start. A ref the owner d
 | `job` | a SummitFlow service job id, or a unique prefix of 8+ hex (kept whole) | `done` | `~/.summitflow/services/jobs/<id>.json` (`SUMMITFLOW_SERVICE_STATE_ROOT`, or `TETHER_WAIT_JOBS_DIR`); while the file says `queued`/`running`, `st --no-compact service result <id>` at most once a minute (at once on a nudge) as an idle-weight transient unit, never while host admission is red, so a killed runner reads `interrupted` | `succeeded`, `failed` (with its exit code), `interrupted`; a job file that goes is `gone` |
 | `reply` | a coordination request id you sent (`st sessions send`) | `acked` (answered with an intent, also when closed), `closed` | the coordination ledger `~/.summitflow/leases/_coord.json` (`TETHER_WAIT_LEDGER`): its id, state, intent, recipient and withdrawn only, never its text | closed or withdrawn without an answer is `gone` for `acked` |
 | `ask` | an owner ask id | `answered` | Tether's asks | `withdrawn` is `gone` |
+| `idle` | `local` | `idle` | Tether's current local agents | All idle, with no background shells. Working, blocked and unknown agents keep the wait open. |
 | `host` | a remote host this hub federates | `connected` | the hub's peer state (`peer.state`) | |
 | `cmd` | none sent: Tether makes a 12-hex ref | `succeeded` | the watcher's own unit (below) | exit 0 is `until`; any other end is `gone` (`failed (exit N)`, `failed (signal SIG)`, `failed (timeout)`, `failed (oom-kill)`, `could not start`) |
 

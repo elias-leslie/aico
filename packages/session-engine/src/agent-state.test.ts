@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -25,7 +25,11 @@ import {
   findCodexRollout,
   observeCodex,
 } from './lifecycle/tui/adapters/codex'
-import { BACKGROUND_SHELLS } from './lifecycle/tui/adapters/contract'
+import {
+  BACKGROUND_SHELLS,
+  SUBAGENTS_WORKING,
+  SWARM_ACTIVE,
+} from './lifecycle/tui/adapters/contract'
 import { findPiSession, PiSession } from './lifecycle/tui/adapters/pi'
 import type { FileTail, ProcFs } from './proc-fs'
 
@@ -403,6 +407,40 @@ describe('Codex rollout', () => {
     while (text.length < bytes) text += `${call}\n${quote}\n`
     return text
   }
+
+  it('keeps a finished Codex parent working while a held child thread is active', () => {
+    const child = ROLLOUT.replace(CODEX, OTHER)
+    const files = {
+      [ROLLOUT]: line('session_meta', { id: CODEX, thread_source: 'user' }),
+      [child]: line('session_meta', {
+        id: OTHER,
+        parent_thread_id: CODEX,
+        thread_source: 'subagent',
+      }),
+    }
+    const parent = memoryTail(line('event_msg', { type: 'task_complete' }) + '\n')
+    const sub = memoryTail(line('event_msg', { type: 'task_started' }) + '\n')
+    const tail: FileTail = {
+      ...parent.tail,
+      read: (path, offset, max) => (path === child ? sub : parent).tail.read(path, offset, max),
+    }
+    const links: Record<string, string> = { '/proc/30/fd/5': ROLLOUT }
+    const ctx = { fs: procfs(files, links), home: '/h', pids: [30], tail }
+    const probe = codexAdapter.state.find(ctx, null)
+    expect(probe?.poll()?.state).toBe('idle')
+    links['/proc/30/fd/7'] = child
+    expect(probe?.poll()).toMatchObject({
+      state: 'working',
+      detail: SUBAGENTS_WORKING,
+      agentSessionId: CODEX,
+    })
+    sub.file.content += line('event_msg', { type: 'task_complete' }) + '\n'
+    expect(probe?.poll()?.state).toBe('idle')
+    sub.file.content += line('event_msg', { type: 'task_started' }) + '\n'
+    expect(probe?.poll()?.state).toBe('working')
+    delete links['/proc/30/fd/7']
+    expect(probe?.poll()?.state).toBe('idle')
+  })
 
   it('reports a finished Codex turn with a command still running, until it exits', () => {
     const shell = 'PATH=/bin\0CODEX_THREAD_ID=x\0'
@@ -921,6 +959,54 @@ describe('agy conversation', () => {
       new DatabaseSync(empty).close()
       expect(new AgyConversation(empty, AGY).poll()).toMatchObject({ state: 'idle', at: null })
     } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps an idle Antigravity parent busy until its swarm settles', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-swarm-'))
+    const summary = new DatabaseSync(join(dir, 'conversation_summaries.db'))
+    try {
+      mkdirSync(join(dir, 'conversations'))
+      const path = join(dir, 'conversations', AGY + '.db')
+      const db = new DatabaseSync(path)
+      db.exec(
+        'CREATE TABLE steps(idx integer, status integer, metadata blob); CREATE TABLE executor_metadata(idx integer,data blob); INSERT INTO steps VALUES(7,3,NULL)',
+      )
+      db.prepare('INSERT INTO executor_metadata VALUES(1,?)').run(executor(7))
+      db.close()
+      summary.exec(
+        'CREATE TABLE conversation_summaries(conversation_id text primary key, status text, not_fully_idle integer, killed integer, parent_conversation_id text)',
+      )
+      summary
+        .prepare(
+          "INSERT INTO conversation_summaries VALUES(?, 'CASCADE_RUN_STATUS_IDLE', 1, 0, NULL)",
+        )
+        .run(AGY)
+      const reader = new AgyConversation(path, AGY)
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: SWARM_ACTIVE })
+      summary
+        .prepare(
+          "INSERT INTO conversation_summaries VALUES(?, 'CASCADE_RUN_STATUS_RUNNING', 0, 0, ?)",
+        )
+        .run(OTHER, AGY)
+      expect(reader.poll()).toMatchObject({
+        state: 'working',
+        detail: SUBAGENTS_WORKING,
+        agentSessionId: AGY,
+      })
+      summary.exec(
+        'UPDATE conversation_summaries SET killed=1 WHERE parent_conversation_id IS NOT NULL',
+      )
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: SWARM_ACTIVE })
+      summary.exec("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_RUNNING'")
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: null })
+      summary.exec(
+        "UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE',not_fully_idle=0 WHERE killed=0",
+      )
+      expect(reader.poll()).toMatchObject({ state: 'idle', detail: null })
+    } finally {
+      summary.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })

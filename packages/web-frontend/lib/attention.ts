@@ -11,6 +11,11 @@
 // session with an open blocking ask (Tether's `asks`) needs you until the
 // owner answers it.
 
+import {
+  MAIN_TURN_OVER,
+  SUBAGENTS_WORKING,
+  SWARM_ACTIVE,
+} from '@aico/shared/agent-activity'
 import { shortAgo } from '@aico/shared/time'
 import type { TerminalSession } from './hooks/use-terminal-sessions'
 
@@ -25,6 +30,7 @@ export type AttentionGroup =
 export interface Attention {
   group: AttentionGroup
   activity: Activity
+  workerActivity?: 'Subagents working' | 'Swarm active'
   /** When the activity began (ms), or null. */
   at: number | null
   /** State and age, e.g. `waiting 3m`, `done 1m`. */
@@ -37,7 +43,9 @@ type ActivitySession = Pick<
   TerminalSession,
   'activity' | 'activity_previous' | 'activity_at'
 > &
-  Partial<Pick<TerminalSession, 'asks' | 'backend' | 'chat'>>
+  Partial<
+    Pick<TerminalSession, 'asks' | 'backend' | 'chat' | 'activity_detail'>
+  >
 
 export function attentionOf(
   session: ActivitySession,
@@ -114,7 +122,16 @@ export function attentionOf(
           : null
   const age = at ? shortAgo(at, now) : null
   const detail = word && age ? `${word} ${age}` : word
-  return { group, activity, at, detail, age }
+  const workerActivity =
+    activity !== 'working'
+      ? undefined
+      : session.activity_detail === SWARM_ACTIVE
+        ? 'Swarm active'
+        : session.activity_detail === MAIN_TURN_OVER ||
+            session.activity_detail === SUBAGENTS_WORKING
+          ? 'Subagents working'
+          : undefined
+  return { group, activity, at, detail, age, workerActivity }
 }
 
 const RANK: Record<AttentionGroup, number> = {

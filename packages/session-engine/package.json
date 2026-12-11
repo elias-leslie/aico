@@ -12,7 +12,8 @@
       "@aico/tether-client"
     ],
     "db": [
-      "tether.db"
+      "tether.db",
+      "conversation_summaries.db"
     ]
   },
   "type": "module",

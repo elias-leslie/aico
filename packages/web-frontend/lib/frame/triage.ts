@@ -42,6 +42,12 @@ export function rowState(
   if (group === 'needs-you')
     return { text: 'waiting for you', tone: 'need', quiet: null }
   if (group === 'working') {
+    if (attention?.workerActivity)
+      return {
+        text: attention.workerActivity.toLowerCase(),
+        tone: 'work',
+        quiet: null,
+      }
     const quiet = quietMinutes(live, now)
     return {
       text: quiet === null ? 'working' : `working, quiet ${quiet} min`,

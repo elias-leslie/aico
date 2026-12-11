@@ -25,6 +25,8 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import type { AgentStateRecord } from '@aico/session-engine/agent-state'
+import { BACKGROUND_SHELLS } from '@aico/session-engine/tui/adapters/contract'
 import { CMD_UNIT_PREFIX, JOB_FINAL, type PullKind, type PullRead } from './wait-kinds'
 
 const JOB_ID = /^[0-9a-f]{32}$/
@@ -104,6 +106,10 @@ export interface PullReaderDeps {
   agentTitle?(anchor: string): string | null
   /** A hub peer's state; null when this hub has no such host. */
   host(name: string): string | null
+  /** Live local agent sessions, including those whose state is still unknown. */
+  agents(): Array<
+    { id: string } & Pick<AgentStateRecord, 'state' | 'stateAt' | 'stateAgentAt' | 'stateDetail'>
+  >
   /** Host admission is red: heavy and probing work waits. */
   admissionRed(): boolean
   /** Run the job's owner CLI: stdout, or null when it could not answer. */
@@ -306,12 +312,14 @@ export class PullReaders {
         return this.deps.ask(ref) ? ref : null
       case 'host':
         return this.deps.host(ref) !== null ? ref : null
+      case 'idle':
+        return ref === 'local' ? ref : null
       case 'cmd':
         return this.cmdSpec(ref) ? ref : null
     }
   }
 
-  read(kind: PullKind, ref: string): PullRead {
+  read(kind: PullKind, ref: string, blockingCaller?: string | null): PullRead {
     switch (kind) {
       case 'job':
         return this.readJob(ref)
@@ -324,6 +332,23 @@ export class PullReaders {
       case 'host': {
         const state = this.deps.host(ref)
         return state === null ? null : { state, detail: null, title: null }
+      }
+      case 'idle': {
+        let idleSince = 0
+        for (const agent of this.deps.agents()) {
+          // A --block caller cannot end its turn while the command is waiting.
+          if (agent.id === blockingCaller) continue
+          if (agent.state !== 'idle' || agent.stateDetail === BACKGROUND_SHELLS) {
+            return {
+              state: agent.state === 'idle' ? 'working' : agent.state,
+              detail: agent.stateDetail,
+              title: null,
+            }
+          }
+          // A whole turn may have started and ended between poll ticks.
+          idleSince = Math.max(idleSince, agent.stateAt, agent.stateAgentAt)
+        }
+        return { state: 'idle', idleSince, detail: null, title: null }
       }
       case 'cmd':
         return this.readCmd(ref)

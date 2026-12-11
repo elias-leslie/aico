@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { BACKGROUND_SHELLS } from '@aico/session-engine/tui/adapters/contract'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullKind } from './wait-kinds'
 import {
@@ -8,6 +9,7 @@ import {
   type CmdSpec,
   type CmdUnits,
   cmdResult,
+  type PullReaderDeps,
   PullReaders,
   parseJobResult,
   systemdCmdUnits,
@@ -96,8 +98,38 @@ const units: CmdUnits = {
   },
 }
 
-function readers(): PullReaders {
+it('rechecks the current local agents and excludes only a blocking caller', () => {
+  const agent = {
+    id: 'aaaa0001',
+    state: 'idle' as const,
+    stateDetail: null,
+    stateAt: 1200,
+    stateAgentAt: 0,
+  }
+  const agents: ReturnType<PullReaderDeps['agents']> = [agent]
+  const source = readers(() => agents)
+  expect(source.pullRef('idle', 'local')).toBe('local')
+  expect(source.read('idle', 'local')).toMatchObject({ state: 'idle', idleSince: 1200 })
+  for (const state of ['working', 'unknown', 'blocked'] as const) {
+    agents.push({ ...agent, id: 'bbbb0001', state })
+    expect(source.read('idle', 'local')?.state).not.toBe('idle')
+    expect(source.read('idle', 'local', 'bbbb0001')?.state).toBe('idle')
+    agents.pop()
+  }
+  agents.push({ ...agent, id: 'cccc0001', stateDetail: BACKGROUND_SHELLS })
+  expect(source.read('idle', 'local')?.state).not.toBe('idle')
+  agents.pop()
+  agents.push({ ...agent, id: 'dddd0001', stateAt: 2000 })
+  expect(source.read('idle', 'local')).toMatchObject({ state: 'idle', idleSince: 2000 })
+  agent.stateAgentAt = 2400
+  expect(source.read('idle', 'local')).toMatchObject({ state: 'idle', idleSince: 2400 })
+  agents.length = 0
+  expect(source.read('idle', 'local')?.state).toBe('idle')
+})
+
+function readers(agents: PullReaderDeps['agents'] = () => []): PullReaders {
   return new PullReaders({
+    agents,
     ledgerDoc: () => ledger,
     paths: {
       jobsDir: join(dir, 'jobs'),

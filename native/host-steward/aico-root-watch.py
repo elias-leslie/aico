@@ -91,7 +91,7 @@ AICO_HELP = f"""Usage: st aico <command> ...   each takes --help (st aico create
   root status|report|end REQ    its state, its last message, end it (more: st aico root --help)
   roots                         sessions started from Aico, as a table
   sessions [--project P]        every live session as JSON
-  wait KIND ID                  get one line when a session, job, reply, ask or host is ready
+  wait KIND [ID]                wait for idle agents, a session, job, reply, ask or host
 All commands: {'|'.join(COMMANDS)}"""
 
 
