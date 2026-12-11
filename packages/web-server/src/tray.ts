@@ -280,8 +280,10 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
     ]
   })
 
-  // Questions: the open Tether asks, blocking first, then oldest; a failing row's own ask is the row.
-  const open = (input.asks ?? []).filter((ask) => ask.state === 'open')
+  // Questions: the open Tether asks not locally snoozed, blocking first, then oldest;
+  // a failing row's own ask is the row.
+  const snoozed = (ask: Ask) => typeof ask.snoozedUntil === 'number' && ask.snoozedUntil > now
+  const open = (input.asks ?? []).filter((ask) => ask.state === 'open' && !snoozed(ask))
   const questions = open
     .filter((ask) => !input.rowAsks.has(ask.id))
     .sort((a, b) => Number(b.blocking) - Number(a.blocking) || a.createdAt - b.createdAt)

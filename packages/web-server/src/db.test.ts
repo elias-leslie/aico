@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { describe, expect, it } from 'vitest'
 import { SCHEMA_VERSION, WebStore } from './db'
 import { applyPage, changesSince } from './sync/engine'
+import { WEB_SYNC_TABLES } from './sync/registry'
 
 describe('WebStore', () => {
   it('keeps the file owner-only', () => {
@@ -303,6 +304,85 @@ describe('WebStore', () => {
       legacy.close()
       expect(() => new WebStore(path)).toThrow(/newer than this Aico/)
       rmSync(dir, { recursive: true, force: true })
+    })
+  })
+
+  describe('local ask snoozes (unsynced)', () => {
+    it('stores, claims, releases, re-snoozes and deletes snoozes without touching sync state', () => {
+      let wall = 1_700_000_000_000
+      const store = new WebStore(':memory:', { hostName: 'workstation', now: () => wall })
+      const peer = new WebStore(':memory:', { hostName: 'gem', now: () => wall })
+      try {
+        expect(WEB_SYNC_TABLES.some((t) => t.name === 'snoozes')).toBe(false)
+        const seqBefore = store.meta('seq')
+
+        const first = store.upsertSnooze('abcdef123456', wall + 3_600_000)
+        const second = store.upsertSnooze('111122223333', wall + 1_800_000)
+        expect(first).toEqual({
+          ask_id: 'abcdef123456',
+          until: wall + 3_600_000,
+          created_at: wall,
+          reminded_at: null,
+        })
+        expect(store.listActiveSnoozes(wall).map((s) => s.ask_id)).toEqual([
+          '111122223333',
+          'abcdef123456',
+        ])
+        expect(store.dueSnoozes(wall)).toEqual([])
+        // Unsynced: writing snoozes never bumps sync seq or emits sync rows.
+        expect(store.meta('seq')).toBe(seqBefore)
+        expect(changesSince(store.syncHandle(), 0, 100).rows).toEqual([])
+        applyPage(peer.syncHandle(), changesSince(store.syncHandle(), 0, 100).rows)
+        expect(peer.listActiveSnoozes(wall)).toEqual([])
+
+        // Advance past second snooze deadline: becomes due, claimed once, releasable on failure.
+        wall += 1_800_000
+        expect(store.listActiveSnoozes(wall).map((s) => s.ask_id)).toEqual(['abcdef123456'])
+        expect(store.dueSnoozes(wall).map((s) => s.ask_id)).toEqual(['111122223333'])
+        expect(store.claimSnooze('111122223333', wall)?.reminded_at).toBe(wall)
+        expect(store.claimSnooze('111122223333', wall)).toBeNull()
+        expect(store.dueSnoozes(wall)).toEqual([])
+        store.releaseSnooze('111122223333', second.until)
+        expect(store.dueSnoozes(wall).map((s) => s.ask_id)).toEqual(['111122223333'])
+        expect(store.claimSnooze('111122223333', wall)?.reminded_at).toBe(wall)
+
+        // Re-snoozing clears reminded_at so the new deadline fires again.
+        const resnoozed = store.upsertSnooze('111122223333', wall + 600_000)
+        expect(resnoozed.reminded_at).toBeNull()
+        expect(store.listActiveSnoozes(wall).map((s) => s.ask_id)).toEqual([
+          '111122223333',
+          'abcdef123456',
+        ])
+
+        // Manual delete removes the row cleanly.
+        expect(store.deleteSnooze('abcdef123456')).toBe(true)
+        expect(store.deleteSnooze('abcdef123456')).toBe(false)
+        expect(store.getSnooze('abcdef123456')).toBeNull()
+      } finally {
+        store.close()
+        peer.close()
+      }
+    })
+
+    it('migrates a schema 8 database to schema 9 by adding the snoozes table', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'aico-web-v8-'))
+      const path = join(dir, 'web.db')
+      try {
+        const first = new WebStore(path, { hostName: 'workstation' })
+        first.upsertProjectSettings('aico', { enabled: true })
+        first.close()
+        const raw = new DatabaseSync(path)
+        raw.exec(`DROP TABLE snoozes; UPDATE meta SET value = '8' WHERE key = 'schema_version'`)
+        raw.close()
+
+        const upgraded = new WebStore(path, { hostName: 'workstation' })
+        expect(upgraded.meta('schema_version')).toBe(String(SCHEMA_VERSION))
+        expect(upgraded.getProjectSettings('aico')?.enabled).toBe(true)
+        expect(upgraded.upsertSnooze('abcdef123456', 2_000_000_000_000).ask_id).toBe('abcdef123456')
+        upgraded.close()
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
     })
   })
 })

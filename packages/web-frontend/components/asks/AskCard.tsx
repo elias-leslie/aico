@@ -1,6 +1,6 @@
 'use client'
 
-import { X } from 'lucide-react'
+import { Clock, X } from 'lucide-react'
 import { useCallback, useMemo, useState } from 'react'
 import { dropAskCaptureQueue } from '@/lib/capture-queue'
 import { useServerReach } from '@/lib/frame/server-reach'
@@ -12,6 +12,7 @@ import {
 } from '@/lib/hooks/use-asks'
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { PRODUCT_NAME } from '@/lib/project-branding'
+import { canSnoozeAsk, formatSnoozeRemaining } from '@/lib/snooze'
 import { plural } from '@/lib/status'
 import {
   type MenuAnchor,
@@ -32,6 +33,7 @@ import {
   workbenchPath,
 } from './ask-card-parts'
 import { useAsker, useSessionName } from './ask-shared'
+import { SnoozePicker } from './SnoozePicker'
 
 export function AskCard({
   ask,
@@ -136,28 +138,50 @@ export function AskCard({
   }
 
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
+  const [menuView, setMenuView] = useState<'actions' | 'snooze'>('actions')
   const openMenu = useCallback((anchor: MenuAnchor) => {
+    setMenuView('actions')
     setMenuAnchor(anchor)
   }, [])
-  const closeMenu = useCallback(() => setMenuAnchor(null), [])
+  const closeMenu = useCallback(() => {
+    setMenuAnchor(null)
+    setMenuView('actions')
+  }, [])
   const trigger = useRowActionTrigger(openMenu, !inSession)
+  const snoozable = canSnoozeAsk(ask)
   const menuItems = useMemo<RowActionItem[]>(() => {
-    // P4d will insert "Snooze ▸" ahead of Dismiss in this exact menu.
-    return [
-      {
-        id: 'dismiss',
-        label: 'Dismiss',
-        icon: <X className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />,
+    const items: RowActionItem[] = []
+    if (snoozable) {
+      items.push({
+        id: 'snooze',
+        label: 'Snooze ▸',
+        icon: (
+          <Clock className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+        ),
         disabled: reply.isPending || away,
+        keepOpen: true,
         title:
           waitTitle ??
-          'Clears this without answering, marking it done, or confirming anything',
+          'Hide this question until later without answering or dismissing it',
         onSelect: () => {
-          void send({ kind: 'dismiss' }, 'Dismissed')
+          setMenuView('snooze')
         },
+      })
+    }
+    items.push({
+      id: 'dismiss',
+      label: 'Dismiss',
+      icon: <X className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />,
+      disabled: reply.isPending || away,
+      title:
+        waitTitle ??
+        'Clears this without answering, marking it done, or confirming anything',
+      onSelect: () => {
+        void send({ kind: 'dismiss' }, 'Dismissed')
       },
-    ]
-  }, [away, reply.isPending, send, waitTitle])
+    })
+    return items
+  }, [away, reply.isPending, send, snoozable, waitTitle])
 
   const Item = inSession ? 'div' : 'li'
   return (
@@ -241,6 +265,22 @@ export function AskCard({
           label={`Actions for ${asker.name}`}
           title={asker.name}
           items={menuItems}
+          subview={
+            menuView === 'snooze' && snoozable ? (
+              <SnoozePicker
+                askId={ask.id}
+                now={now}
+                disabled={away}
+                onBack={() => setMenuView('actions')}
+                onSnoozed={(_label, until) => {
+                  closeMenu()
+                  onSent?.(
+                    `Snoozed “${asker.name}” for ${formatSnoozeRemaining(until, now)}.`,
+                  )
+                }}
+              />
+            ) : undefined
+          }
           onClose={closeMenu}
         />
       )}

@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { describe, expect, it } from 'vitest'
 import { type Ask, Asks, askNotice, registerAskRoutes, validateAsk } from './asks'
+import { WebStore } from './db'
 import { Router } from './http'
 import { NotesStore } from './notes-db'
 import { QUIET, recorder } from './testing-notices'
@@ -539,5 +540,65 @@ describe('asks from a chat another session started', () => {
     await asks.receive({ ask: ASK, created: true })
     expect(runs).toHaveLength(1)
     expect(asks.snapshot().asks.map((ask) => ask.id)).toEqual([ASK.id])
+  })
+})
+
+describe('local snooze annotation and cleanup', () => {
+  it('annotates active snoozed asks without mutating state, supports excludeSnoozed, and keeps new same-session asks unsnoozed', async () => {
+    let wall = 1_700_000_000_000
+    const store = new WebStore(':memory:', { hostName: 'davion-sidarli', now: () => wall })
+    const secondAsk: Ask = {
+      ...ASK,
+      id: '111122223333',
+      question: 'Follow-up question from the same session?',
+      createdAt: 2_000,
+      updatedAt: 2_000,
+    }
+    const tether = fakeTether({
+      'GET /v1/asks?hosts=all': { items: [ASK, secondAsk] },
+      [`POST /v1/asks/${ASK.id}/answer`]: { ...ASK, state: 'answered', answer: 'Finish it now' },
+    })
+    const asks = new Asks({
+      tether: tether.client as never,
+      publicHost: null,
+      notices: QUIET,
+      snoozes: store,
+      now: () => wall,
+    })
+    const router = new Router()
+    registerAskRoutes(router, asks)
+    const server = createServer((req, res) => {
+      void router.handle(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      const until = wall + 3_600_000
+      store.upsertSnooze(ASK.id, until, wall)
+
+      // GET /api/asks annotates the snoozed ask while keeping ask.state === 'open';
+      // a second ask from the same session stays unsnoozed immediately.
+      const fullRes = await fetch(`http://127.0.0.1:${port}/api/asks`)
+      const full = (await fullRes.json()) as { asks: Ask[] }
+      expect(full.asks).toEqual([{ ...ASK, state: 'open', snoozedUntil: until }, secondAsk])
+
+      // excludeSnoozed=1 filters out actively snoozed asks.
+      const filteredRes = await fetch(`http://127.0.0.1:${port}/api/asks?excludeSnoozed=1`)
+      const filtered = (await filteredRes.json()) as { asks: Ask[] }
+      expect(filtered.asks).toEqual([secondAsk])
+
+      // Answering removes the snooze row immediately.
+      await asks.act(ASK.id, 'answer', { option: 0 })
+      expect(store.getSnooze(ASK.id)).toBeNull()
+
+      // Once expired (wall >= until), snoozedUntil disappears without mutating Tether.
+      store.upsertSnooze(secondAsk.id, wall + 60_000, wall)
+      wall += 60_000
+      expect((await asks.list()).find((a) => a.id === secondAsk.id)?.snoozedUntil).toBeUndefined()
+    } finally {
+      store.close()
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
   })
 })

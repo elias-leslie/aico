@@ -11,6 +11,7 @@ import {
   askCountsParts,
   type OwnerAsk,
   openAsks,
+  snoozedAsks,
   useApprovals,
   useOwnerAsks,
 } from '@/lib/hooks/use-asks'
@@ -38,6 +39,7 @@ import { AttachedFileView } from './AskAttached'
 import { AskCard } from './AskCard'
 import { AsksState, askTitle, Note, useSentNote } from './ask-shared'
 import styles from './NeedsYou.module.css'
+import { SnoozedFold } from './SnoozedFold'
 
 type Slot = TerminalSlot | PaneSlot
 
@@ -102,8 +104,11 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const { approvals, isLoading: approvalsLoading } = useApprovals()
   const unreachable = useServerReach().down && !known
-  const now = Date.now()
-  const waiting = orderFocused(openAsks(asks), focus)
+  const now = useClock(30_000)
+  const waiting = orderFocused(openAsks(asks, now), focus)
+  const snoozed = snoozedAsks(asks, now)
+  const focusedSnoozed =
+    focus !== null && snoozed.some((ask) => ask.id === focus)
   const taps = approvals?.taps ?? []
   const [sent, setSent] = useSentNote()
   const [viewing, setViewing] = useState<{
@@ -129,7 +134,7 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
   const summary = known
     ? [
         taps.length ? plural(taps.length, 'grant') : null,
-        ...askCountsParts(askCounts(asks)),
+        ...askCountsParts(askCounts(asks, now)),
         blockedSessions ? plural(blockedSessions, 'waiting session') : null,
       ]
         .filter(Boolean)
@@ -232,6 +237,16 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
               ))}
             </ul>
           )}
+          {snoozed.length > 0 && (
+            <div className="mt-3">
+              <SnoozedFold
+                asks={snoozed}
+                now={now}
+                defaultOpen={focusedSnoozed}
+                onWoke={setSent}
+              />
+            </div>
+          )}
         </AsksState>
       </div>
     </section>
@@ -289,8 +304,11 @@ export function NeedsYouSection({
   const [called, setCalled] = useState(false)
   const [folded, setFolded] = useState<boolean | null>(null)
   const [sent, setSent] = useSentNote()
-  const now = Date.now()
-  const waiting = orderFocused(openAsks(asks), focus)
+  const now = useClock(30_000)
+  const waiting = orderFocused(openAsks(asks, now), focus)
+  const snoozed = snoozedAsks(asks, now)
+  const focusedSnoozed =
+    focus !== null && snoozed.some((ask) => ask.id === focus)
   const taps = approvals?.taps ?? []
 
   useNeedsYouRequests((request) => {
@@ -375,6 +393,14 @@ export function NeedsYouSection({
             ))}
           </ul>
         )}
+        {snoozed.length > 0 && (
+          <SnoozedFold
+            asks={snoozed}
+            now={now}
+            defaultOpen={focusedSnoozed}
+            onWoke={setSent}
+          />
+        )}
       </AsksState>
     </>
   )
@@ -431,14 +457,24 @@ export function NeedsYouSection({
       {open ? (
         body
       ) : total === 0 && !problem ? (
-        <div className={styles.quiet}>
-          <Check
-            className="h-3.5 w-3.5 flex-none"
-            strokeWidth={1.8}
-            aria-hidden="true"
-          />
-          <span>Nothing waiting</span>
-        </div>
+        <>
+          <div className={styles.quiet}>
+            <Check
+              className="h-3.5 w-3.5 flex-none"
+              strokeWidth={1.8}
+              aria-hidden="true"
+            />
+            <span>Nothing waiting</span>
+          </div>
+          {snoozed.length > 0 && (
+            <SnoozedFold
+              asks={snoozed}
+              now={now}
+              defaultOpen={focusedSnoozed}
+              onWoke={setSent}
+            />
+          )}
+        </>
       ) : null}
     </section>
   )

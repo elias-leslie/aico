@@ -10,6 +10,8 @@
 import type { Notifier } from '@aico/notify'
 import { maskSecrets } from '@aico/shared/secrets'
 import { ago as agoText } from '@aico/shared/time'
+import type { Ask } from './asks'
+import type { SnoozeRow } from './db'
 import { fromThisMachine } from './guard'
 import type { Router } from './http'
 import type { NoteRow } from './notes-data'
@@ -20,11 +22,23 @@ const TITLE_MAX = 120
 /** A reminder this much later than its time says how late it is. */
 const LATE_MS = 5 * 60_000
 
+/** Local ask snooze store methods needed by the 1-minute reminder tick. */
+export interface SnoozeReminderStore {
+  dueSnoozes(nowMs?: number): SnoozeRow[]
+  claimSnooze(askId: string, nowMs?: number): SnoozeRow | null
+  releaseSnooze(askId: string, until: number): void
+  deleteSnooze(askId: string): boolean
+}
+
 export interface ReminderDeps {
   store: NotesStore
   notifier: Pick<Notifier, 'receive'>
   publicHost: string | null
   now?: () => number
+  /** Local hub-only ask snoozes to wake when `until <= now` (never synced). */
+  snoozes?: SnoozeReminderStore
+  /** Optional asks source so closed/withdrawn asks are pruned rather than woken. */
+  asks?: { list(): Promise<Ask[]> }
 }
 
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
@@ -64,8 +78,46 @@ function noticeFor(note: NoteRow, sentAt: number, publicHost: string | null) {
   }
 }
 
-/** Sends every reminder that is due and not yet sent; returns how many went out. */
-export function sendDueReminders(deps: ReminderDeps): { sent: number; failed: number } {
+function snoozeNoticeFor(
+  snooze: SnoozeRow,
+  ask: Ask | undefined,
+  sentAt: number,
+  publicHost: string | null,
+) {
+  const late = sentAt - snooze.until
+  const requester = ask?.requester ? maskSecrets(ask.requester).replace(/\s+/g, ' ').trim() : ''
+  const who = requester
+    ? `“${[...requester].length > TITLE_MAX ? `${[...requester].slice(0, TITLE_MAX - 1).join('')}…` : requester}”`
+    : 'A snoozed question'
+  return {
+    v: 1,
+    source: 'aico',
+    kind: 'info',
+    severity: 'warning',
+    push: 'phone',
+    interrupt: 'reminder',
+    key: `reminder:snooze:${snooze.ask_id}:${snooze.until}`,
+    title: 'Snoozed question is back',
+    body:
+      late > LATE_MS
+        ? `${who} was due back ${ago(late)}. Open Aico to answer it.`
+        : `${who} is back. Open Aico to answer it.`,
+    cooldown: 86_400,
+    ...(publicHost
+      ? {
+          open: `https://${publicHost}/?ask=${snooze.ask_id}`,
+          actions: ['open', 'mark-read'],
+          primary: 'open',
+        }
+      : {}),
+  }
+}
+
+/** Sends every note reminder and expired ask snooze that is due and not yet sent; returns counts. */
+export function sendDueReminders(
+  deps: ReminderDeps,
+  asksById?: ReadonlyMap<string, Ask> | null,
+): { sent: number; failed: number } {
   const now = (deps.now ?? Date.now)()
   const notes = deps.store.notes
   let sent = 0
@@ -82,14 +134,42 @@ export function sendDueReminders(deps: ReminderDeps): { sent: number; failed: nu
       console.error(`[aico-web] reminder for note ${claimed.id} not queued:`, error)
     }
   }
+  if (deps.snoozes) {
+    for (const due of deps.snoozes.dueSnoozes(now)) {
+      const ask = asksById?.get(due.ask_id)
+      // When Tether was read and the ask is already answered/done/withdrawn/gone, prune quietly.
+      if (asksById && ask?.state !== 'open') {
+        deps.snoozes.deleteSnooze(due.ask_id)
+        continue
+      }
+      const claimed = deps.snoozes.claimSnooze(due.ask_id, now)
+      if (!claimed) continue
+      try {
+        deps.notifier.receive(snoozeNoticeFor(claimed, ask, now, deps.publicHost), 'local')
+        sent += 1
+      } catch (error) {
+        deps.snoozes.releaseSnooze(claimed.ask_id, claimed.until)
+        failed += 1
+        console.error(`[aico-web] snooze wake for ask ${claimed.ask_id} not queued:`, error)
+      }
+    }
+  }
   return { sent, failed }
 }
 
 export function registerReminderRoutes(router: Router, deps: ReminderDeps): void {
-  router.on('POST', '/api/notes/reminders/run', (ctx) => {
+  router.on('POST', '/api/notes/reminders/run', async (ctx) => {
     // Only the job on this machine runs it; a page or the other host cannot.
     if (!fromThisMachine(ctx.req)) throw new HttpError(403, 'Send reminders from the Aico host.')
-    const { sent, failed } = sendDueReminders(deps)
+    let asksById: Map<string, Ask> | null = null
+    if (deps.snoozes && deps.asks && deps.snoozes.dueSnoozes((deps.now ?? Date.now)()).length > 0) {
+      try {
+        asksById = new Map((await deps.asks.list()).map((ask) => [ask.id, ask]))
+      } catch {
+        // Tether temporarily unavailable: wake due snoozes anyway so nothing is silently dropped.
+      }
+    }
+    const { sent, failed } = sendDueReminders(deps, asksById)
     if (failed > 0)
       return {
         state: 'failed',

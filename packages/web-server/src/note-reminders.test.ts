@@ -1,4 +1,7 @@
+import { Notifier, NotifyStore, parseNotice, typeOf } from '@aico/notify'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { Ask } from './asks'
+import { WebStore } from './db'
 import type { Router } from './http'
 import { ago, registerReminderRoutes, sendDueReminders } from './note-reminders'
 import { NotesStore } from './notes-db'
@@ -210,6 +213,158 @@ describe('note reminders', () => {
           headers: { 'x-forwarded-for': '203.0.113.9' },
         })
         expect(response.status).toBe(403)
+      } finally {
+        await api.close()
+      }
+    })
+  })
+
+  describe('expired ask snoozes on the 1-min reminder tick', () => {
+    let web: WebStore
+
+    beforeEach(() => {
+      web = new WebStore(':memory:', { hostName: 'davion-sidarli', now: () => wall })
+    })
+    afterEach(() => web.close())
+
+    const openAsk = (id: string, patch: Partial<Ask> = {}): Ask => ({
+      id,
+      session: '0123abcd',
+      requester: 'harness-trim',
+      question: 'Secret question text that should not leak to push',
+      options: ['Yes', 'No'],
+      recommended: 0,
+      body: null,
+      command: null,
+      share: null,
+      attached: [],
+      wantsFiles: null,
+      files: [],
+      blocking: true,
+      state: 'open',
+      answer: null,
+      note: null,
+      delivery: null,
+      createdAt: T0 - MIN,
+      updatedAt: T0 - MIN,
+      answeredAt: null,
+      ...patch,
+    })
+
+    it('wakes due snoozes once through Notifier.receive with interrupt: reminder and passes parseNotice/typeOf', () => {
+      web.upsertSnooze('abcdef123456', T0 + 10 * MIN, T0)
+      const withSnoozes = () => ({ ...deps(), snoozes: web })
+
+      expect(sendDueReminders(withSnoozes())).toEqual({ sent: 0, failed: 0 })
+
+      wall = T0 + 10 * MIN
+      expect(sendDueReminders(withSnoozes())).toEqual({ sent: 1, failed: 0 })
+      // Second tick does not send again once reminded_at is claimed.
+      expect(sendDueReminders(withSnoozes())).toEqual({ sent: 0, failed: 0 })
+      expect(notices).toHaveLength(1)
+
+      const sentNotice = notices[0] as Record<string, unknown>
+      expect(sentNotice).toMatchObject({
+        v: 1,
+        source: 'aico',
+        kind: 'info',
+        severity: 'warning',
+        push: 'phone',
+        interrupt: 'reminder',
+        key: `reminder:snooze:abcdef123456:${T0 + 10 * MIN}`,
+        open: 'https://aico.example.dev/?ask=abcdef123456',
+      })
+      const parsed = parseNotice(sentNotice)
+      expect(parsed).toMatchObject({
+        push: 'phone',
+        interrupt: 'reminder',
+        phone_reason: 'A reminder you set.',
+        severity: 'warning',
+      })
+      expect(typeOf(parsed)).toBe('reminder')
+      expect(web.getSnooze('abcdef123456')?.reminded_at).toBe(wall)
+      // Never leaks raw ask question into push payload.
+      expect(JSON.stringify(sentNotice)).not.toContain('Secret question text')
+    })
+
+    it('releases the claim on queue failure, retries, and wakes again when re-snoozed', () => {
+      web.upsertSnooze('abcdef123456', T0, T0 - MIN)
+      const withSnoozes = () => ({ ...deps(), snoozes: web })
+
+      failNext = true
+      expect(sendDueReminders(withSnoozes())).toEqual({ sent: 0, failed: 1 })
+      expect(web.getSnooze('abcdef123456')?.reminded_at).toBeNull()
+
+      failNext = false
+      expect(sendDueReminders(withSnoozes())).toEqual({ sent: 1, failed: 0 })
+      expect(web.getSnooze('abcdef123456')?.reminded_at).toBe(wall)
+
+      // Re-snoozing resets reminded_at so the new deadline wakes again.
+      web.upsertSnooze('abcdef123456', T0 + 30 * MIN, wall)
+      wall = T0 + 30 * MIN
+      expect(sendDueReminders(withSnoozes())).toEqual({ sent: 1, failed: 0 })
+      expect(notices).toHaveLength(2)
+    })
+
+    it('obeys Settings > Notifications switches when routed through the real Notifier door', () => {
+      const notifyStore = new NotifyStore(':memory:')
+      const realNotifier = new Notifier({
+        store: notifyStore,
+        sender: { devices: () => [] } as never,
+        outbox: { kick: async () => 0 } as never,
+        needsYou: { noticeAccepted: async () => {} } as never,
+        // Owner turned off Reminders on phone in Settings > Notifications.
+        choices: {
+          choice: (type, channel) => (type === 'reminder' && channel === 'phone' ? false : null),
+        },
+        log: () => {},
+      })
+      try {
+        web.upsertSnooze('abcdef123456', T0, T0 - MIN)
+        const result = sendDueReminders({
+          store,
+          snoozes: web,
+          notifier: realNotifier,
+          publicHost: 'aico.example.dev',
+          now: () => wall,
+        })
+        expect(result).toEqual({ sent: 1, failed: 0 })
+        const [stored] = notifyStore.list(10)
+        // Phone switch stopped the push while keeping the notice in the log.
+        expect(stored?.notice.push).toBe('tray')
+        expect(stored?.notice.phone_silenced).toBeTruthy()
+        expect(stored?.notice.interrupt).toBe('reminder')
+      } finally {
+        notifyStore.close()
+      }
+    })
+
+    it('skips and prunes snoozes whose ask is already answered or gone on POST /api/notes/reminders/run', async () => {
+      web.upsertSnooze('abcdef123456', T0, T0 - MIN)
+      web.upsertSnooze('111122223333', T0, T0 - MIN)
+      web.upsertSnooze('999999999999', T0, T0 - MIN)
+      const api = await serveRoutes((router: Router) =>
+        registerReminderRoutes(router, {
+          ...deps(),
+          snoozes: web,
+          asks: {
+            list: async () => [
+              openAsk('abcdef123456'),
+              openAsk('111122223333', { state: 'answered', answer: 'Yes' }),
+            ],
+          },
+        }),
+      )
+      try {
+        const res = await fetch(`${api.base}/api/notes/reminders/run`, { method: 'POST' })
+        expect(res.status).toBe(200)
+        expect(await res.json()).toMatchObject({ state: 'ok', sent: 1 })
+        expect(notices).toHaveLength(1)
+        expect(notices[0]?.key).toBe(`reminder:snooze:abcdef123456:${T0}`)
+        // Answered and missing asks were pruned without sending notifications.
+        expect(web.getSnooze('111122223333')).toBeNull()
+        expect(web.getSnooze('999999999999')).toBeNull()
+        expect(web.getSnooze('abcdef123456')?.reminded_at).toBe(T0)
       } finally {
         await api.close()
       }

@@ -18,7 +18,7 @@ import { hostNameFrom } from './config'
 import { baseOf, type SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -143,6 +143,14 @@ const MIGRATIONS: Record<number, string> = {
   // P4c/P6: per-project billing settings synced across hubs on project_settings.
   // Applied via migrateProjectBilling() so rewound/replayed migrations stay idempotent.
   7: '',
+  // P4d: local ask-only snoozes (strictly per-hub-owner, NEVER synced across hubs).
+  8: `CREATE TABLE IF NOT EXISTS snoozes (
+        ask_id      TEXT PRIMARY KEY,
+        until       INTEGER NOT NULL,
+        created_at  INTEGER NOT NULL,
+        reminded_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS snoozes_until ON snoozes (until);`,
 }
 
 /**
@@ -292,6 +300,13 @@ export interface CollabInviteRow {
   created_at: string
   expires_at: string
   updated_at: string
+}
+
+export interface SnoozeRow {
+  ask_id: string
+  until: number
+  created_at: number
+  reminded_at: number | null
 }
 
 // SQLite file plumbing shared with notes-db.ts: opening a private file, the `meta`
@@ -1265,5 +1280,84 @@ export class WebStore {
     values.push(now(), id)
     this.db.prepare(`UPDATE collab_invites SET ${sets.join(', ')} WHERE id = ?`).run(...values)
     return this.getCollabInvite(id)
+  }
+
+  // -- Ask snoozes (hub-local, never synced across peers) ---------------------
+
+  private snoozeFromRow(row: Row): SnoozeRow {
+    return {
+      ask_id: String(row.ask_id),
+      until: Number(row.until),
+      created_at: Number(row.created_at),
+      reminded_at:
+        row.reminded_at === null || row.reminded_at === undefined ? null : Number(row.reminded_at),
+    }
+  }
+
+  getSnooze(askId: string): SnoozeRow | null {
+    const row = this.db
+      .prepare('SELECT ask_id, until, created_at, reminded_at FROM snoozes WHERE ask_id = ?')
+      .get(askId) as Row | undefined
+    return row ? this.snoozeFromRow(row) : null
+  }
+
+  /** Active local snoozes whose deadline is still in the future, soonest first. */
+  listActiveSnoozes(nowMs = this.wall()): SnoozeRow[] {
+    const rows = this.db
+      .prepare(
+        'SELECT ask_id, until, created_at, reminded_at FROM snoozes WHERE until > ? ORDER BY until ASC, ask_id ASC',
+      )
+      .all(nowMs) as Row[]
+    return rows.map((row) => this.snoozeFromRow(row))
+  }
+
+  /** Local snoozes whose deadline has arrived and whose wake reminder has not yet been sent. */
+  dueSnoozes(nowMs = this.wall()): SnoozeRow[] {
+    const rows = this.db
+      .prepare(
+        'SELECT ask_id, until, created_at, reminded_at FROM snoozes WHERE until <= ? AND reminded_at IS NULL ORDER BY until ASC, ask_id ASC',
+      )
+      .all(nowMs) as Row[]
+    return rows.map((row) => this.snoozeFromRow(row))
+  }
+
+  /** Creates or replaces a local snooze for an ask; clears any prior `reminded_at`. */
+  upsertSnooze(askId: string, until: number, createdAt = this.wall()): SnoozeRow {
+    this.db
+      .prepare(
+        `INSERT INTO snoozes (ask_id, until, created_at, reminded_at) VALUES (?, ?, ?, NULL)
+         ON CONFLICT (ask_id) DO UPDATE SET
+           until = excluded.until,
+           created_at = excluded.created_at,
+           reminded_at = NULL`,
+      )
+      .run(askId, until, createdAt)
+    return this.getSnooze(askId) as SnoozeRow
+  }
+
+  /** Removes a local snooze (manual Wake or ask closed); returns true if a row existed. */
+  deleteSnooze(askId: string): boolean {
+    const result = this.db.prepare('DELETE FROM snoozes WHERE ask_id = ?').run(askId)
+    return Number(result.changes) > 0
+  }
+
+  /** Atomically marks one due snooze reminded so concurrent ticks never send twice. */
+  claimSnooze(askId: string, nowMs = this.wall()): SnoozeRow | null {
+    return this.transaction(() => {
+      const result = this.db
+        .prepare(
+          'UPDATE snoozes SET reminded_at = ? WHERE ask_id = ? AND until <= ? AND reminded_at IS NULL',
+        )
+        .run(nowMs, askId, nowMs)
+      if (Number(result.changes) === 0) return null
+      return this.getSnooze(askId)
+    })
+  }
+
+  /** Releases a claimed snooze when queuing the wake notice failed, if its deadline did not move. */
+  releaseSnooze(askId: string, until: number): void {
+    this.db
+      .prepare('UPDATE snoozes SET reminded_at = NULL WHERE ask_id = ? AND until = ?')
+      .run(askId, until)
   }
 }

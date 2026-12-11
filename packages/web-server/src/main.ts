@@ -67,6 +67,7 @@ import { createServiceAppsServer } from './service-apps'
 import { primaryAnswers, primaryUrl } from './service-primary'
 import { registerSharedPageRoutes } from './shared-pages'
 import { Shows } from './shows'
+import { registerSnoozeRoutes } from './snoozes'
 import { createStaticSite } from './static'
 import { registerStatusRoutes, startSelfRows } from './status'
 import {
@@ -138,6 +139,7 @@ function serve(): void {
         ? chatStarter({ startedBy: chatsRef.startedBy(ask.session) })
         : null,
     answerUrl: `http://${config.host}:${config.port}`,
+    snoozes: store,
   })
   let chatsRef: ChatSessions | undefined
   const previews = new PreviewJobs(blobsDir, execRunner)
@@ -266,6 +268,13 @@ function serve(): void {
     store: notes,
     publicHost: config.publicHost,
     notifier: notify.notifier,
+    snoozes: store,
+    asks,
+  })
+  registerSnoozeRoutes(api, {
+    store,
+    asks,
+    notify: notify.store,
   })
   registerMemoryRoutes(api, { dataDir: config.dataDir })
   registerSyncRoutes(api, sync.loop)

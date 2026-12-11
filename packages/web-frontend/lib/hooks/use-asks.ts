@@ -1,7 +1,9 @@
 'use client'
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { snoozeAsk, wakeSnoozedAsk } from '../api/snoozes'
 import { apiFetch } from '../api-fetch'
+import { isAskSnoozed, partitionOpenAsks } from '../snooze'
 import { SESSION_REFRESH_MS } from './use-terminal-sessions'
 
 /** What an ask wants back: `min` to `max` files, `hint` saying what. */
@@ -71,6 +73,8 @@ export interface OwnerAsk {
   host?: string
   /** Set while that host's link is down: this is the last copy seen, not live. */
   peer?: { state: string; since: number; listedAt: number | null }
+  /** Local hub-only snooze deadline (epoch ms); absent when not snoozed or expired. */
+  snoozedUntil?: number
 }
 
 /** A host access request waiting for the owner; approved on its page with the security key, never here. */
@@ -114,11 +118,20 @@ function parseAsks(value: unknown): OwnerAsk[] {
   return items.filter(isAsk)
 }
 
-/** Open asks first by age, oldest first: the owner answers in the order asked. */
-export function openAsks(asks: readonly OwnerAsk[]): OwnerAsk[] {
-  return asks
-    .filter((ask) => ask.state === 'open')
-    .sort((a, b) => a.createdAt - b.createdAt)
+/** Open asks not currently snoozed, oldest first: the owner answers in the order asked. */
+export function openAsks(
+  asks: readonly OwnerAsk[],
+  now = Date.now(),
+): OwnerAsk[] {
+  return partitionOpenAsks(asks, now).active
+}
+
+/** Open asks currently snoozed on this hub, soonest to wake first. */
+export function snoozedAsks(
+  asks: readonly OwnerAsk[],
+  now = Date.now(),
+): OwnerAsk[] {
+  return partitionOpenAsks(asks, now).snoozed
 }
 
 /** What the open asks are: an agent's question, a notice an app filed (a
@@ -129,10 +142,13 @@ export interface AskCounts {
   checks: number
 }
 
-export function askCounts(asks: readonly OwnerAsk[]): AskCounts {
+export function askCounts(
+  asks: readonly OwnerAsk[],
+  now = Date.now(),
+): AskCounts {
   const counts: AskCounts = { questions: 0, notices: 0, checks: 0 }
   for (const ask of asks) {
-    if (ask.state !== 'open') continue
+    if (ask.state !== 'open' || isAskSnoozed(ask, now)) continue
     if (ask.origin === 'notice') counts.notices += 1
     else if (ask.origin === 'status') counts.checks += 1
     else counts.questions += 1
@@ -237,6 +253,43 @@ export function useAskReply() {
       )
       void client.invalidateQueries({ queryKey: ASKS_KEY })
       void client.invalidateQueries({ queryKey: ['terminal-sessions'] })
+    },
+  })
+}
+
+/** Snooze one open ask locally until `until` (epoch ms); never mutates Tether state. */
+export function useSnoozeAsk() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: ({ askId, until }: { askId: string; until: number }) =>
+      snoozeAsk(askId, until),
+    onSuccess: (snooze) => {
+      client.setQueryData<OwnerAsk[]>(ASKS_KEY, (asks) =>
+        asks?.map((item) =>
+          item.id === snooze.askId
+            ? { ...item, snoozedUntil: snooze.until }
+            : item,
+        ),
+      )
+      void client.invalidateQueries({ queryKey: ASKS_KEY })
+    },
+  })
+}
+
+/** Bring a snoozed ask back into active Needs you immediately. */
+export function useWakeAsk() {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (askId: string) => wakeSnoozedAsk(askId),
+    onSuccess: ({ askId }) => {
+      client.setQueryData<OwnerAsk[]>(ASKS_KEY, (asks) =>
+        asks?.map((item) => {
+          if (item.id !== askId) return item
+          const { snoozedUntil: _dropped, ...rest } = item
+          return rest
+        }),
+      )
+      void client.invalidateQueries({ queryKey: ASKS_KEY })
     },
   })
 }

@@ -10,6 +10,7 @@ import { resolve } from 'node:path'
 import { blobPath } from '@aico/notes/blobs'
 import type { TetherClient } from '@aico/tether-client'
 import { ASK_LIMITS, ASK_OPEN_LINK, ASK_ORIGINS, type AskOrigin } from '@aico/tether-client/asks'
+import type { SnoozeRow } from './db'
 import { pendingGrants } from './grants'
 import { objectBody, type Router } from './http'
 import { tetherCall } from './lifecycle'
@@ -92,6 +93,8 @@ export interface Ask {
   host?: string
   /** Why a linked host's ask is not live (its link is down): this is the last copy seen. */
   peer?: PeerMark
+  /** Local-only snooze deadline (epoch ms) on this hub; never synced and never mutates Tether's state. */
+  snoozedUntil?: number
 }
 
 /** The hub's mark on what a down host last told us (`state`: offline, powered_off, ...). */
@@ -331,6 +334,12 @@ export interface AskFileSource {
   hostName: string
 }
 
+/** Local snooze storage wired from WebStore (unsynced, asks only). */
+export interface AskSnoozeStore {
+  listActiveSnoozes(nowMs?: number): SnoozeRow[]
+  deleteSnooze(askId: string): boolean
+}
+
 export class Asks {
   private readonly known = new Map<string, Ask>()
   private loaded = false
@@ -338,10 +347,27 @@ export class Asks {
   private listing: Promise<Ask[]> | null = null
   onChange?: () => void
 
+  /** Active snooze deadlines keyed by ask id at `nowMs` (empty when no snooze store is wired). */
+  private activeSnoozes(nowMs = (this.options.now ?? Date.now)()): Map<string, number> {
+    const store = this.options.snoozes
+    if (!store) return new Map()
+    return new Map(store.listActiveSnoozes(nowMs).map((row) => [row.ask_id, row.until]))
+  }
+
+  /** Annotates an open ask with its local snooze deadline without mutating `ask.state`. */
+  private withSnooze(ask: Ask, snoozes: ReadonlyMap<string, number>): Ask {
+    if (ask.state !== 'open') return ask
+    const until = snoozes.get(ask.id)
+    return until === undefined ? ask : { ...ask, snoozedUntil: until }
+  }
+
   /** Event-fed projection for a chat stream; reading it never waits on Tether. */
   snapshot() {
+    const snoozes = this.activeSnoozes()
     return {
-      asks: [...this.known.values()].filter((ask) => !this.routed(ask)),
+      asks: [...this.known.values()]
+        .filter((ask) => !this.routed(ask))
+        .map((ask) => this.withSnooze(ask, snoozes)),
       state: this.loaded
         ? this.listFailed
           ? 'stale'
@@ -372,6 +398,10 @@ export class Asks {
       starterOf?: (ask: Ask) => string | null
       /** Where that session answers (this server's loopback address). */
       answerUrl?: string
+      /** Local hub-only snooze table (unsynced); annotates open asks without mutating Tether. */
+      snoozes?: AskSnoozeStore
+      /** Wall clock in ms (tests pass a fake). */
+      now?: () => number
     },
   ) {}
 
@@ -390,6 +420,8 @@ export class Asks {
       if (await this.tellStarter(ask)) return
     }
     if (record.created !== true) {
+      // Once an ask leaves 'open', any local snooze on it is moot and removed.
+      if (ask && ask.state !== 'open') this.options.snoozes?.deleteSnooze(ask.id)
       // A blocking ask that is no longer open stops being a waiting notice.
       if (ask?.blocking && ask.state !== 'open')
         await resolveNotice(this.options.notices, askKey(ask.id), `The ask was ${ask.state}.`)
@@ -440,13 +472,21 @@ export class Asks {
     }
   }
 
-  /** Open and answered asks plus recently closed ones; any failing the checks are left out. */
-  list(): Promise<Ask[]> {
-    if (this.listing) return this.listing
-    this.listing = this.readList().finally(() => {
-      this.listing = null
-    })
-    return this.listing
+  /** Open and answered asks plus recently closed ones; any failing the checks are left out.
+   * Active local snoozes are annotated as `snoozedUntil` without ever mutating `ask.state`. */
+  async list(options?: { excludeSnoozed?: boolean }): Promise<Ask[]> {
+    if (!this.listing) {
+      this.listing = this.readList().finally(() => {
+        this.listing = null
+      })
+    }
+    const items = await this.listing
+    const snoozes = this.activeSnoozes()
+    if (snoozes.size === 0) return items
+    const annotated = items.map((ask) => this.withSnooze(ask, snoozes))
+    return options?.excludeSnoozed
+      ? annotated.filter((ask) => ask.snoozedUntil === undefined)
+      : annotated
   }
   private async readList(): Promise<Ask[]> {
     try {
@@ -481,6 +521,7 @@ export class Asks {
     )
     const ask = validateAsk(result)
     if (!ask) throw new HttpError(502, 'Tether answered with an ask that does not check out')
+    if (ask.state !== 'open') this.options.snoozes?.deleteSnooze(ask.id)
     this.remember(ask)
     return ask
   }
@@ -575,7 +616,11 @@ export class Asks {
 }
 
 export function registerAskRoutes(router: Router, asks: Asks, answered?: (ask: Ask) => void): void {
-  router.on('GET', '/api/asks', async () => ({ asks: await asks.list() }))
+  router.on('GET', '/api/asks', async (ctx) => {
+    const excludeSnoozed =
+      ctx.query.get('excludeSnoozed') === '1' || ctx.query.get('excludeSnoozed') === 'true'
+    return { asks: await asks.list({ excludeSnoozed }) }
+  })
 
   router.on('POST', '/api/asks/:askId/answer', async (ctx) => {
     const body = objectBody(await ctx.body())

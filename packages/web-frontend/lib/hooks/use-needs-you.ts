@@ -7,6 +7,7 @@ import {
   useApprovals,
   useOwnerAsks,
 } from '@/lib/hooks/use-asks'
+import { useClock } from '@/lib/hooks/use-clock'
 import { plural } from '@/lib/status'
 import { useSessionAttention } from './use-session-attention'
 
@@ -32,7 +33,8 @@ export interface NeedsYouCounts {
 export function useNeedsYouCounts(): NeedsYouCounts {
   const { asks, known: asksKnown } = useOwnerAsks()
   const { approvals, known: approvalsKnown } = useApprovals()
-  const kinds = askCounts(asks)
+  const now = useClock(30_000)
+  const kinds = askCounts(asks, now)
   const questions = kinds.questions + kinds.notices + kinds.checks
   const taps = approvals?.taps.length ?? 0
   const sessions = useSessionAttention().waitingNoAsk

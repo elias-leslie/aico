@@ -590,3 +590,22 @@ describe('the routes', () => {
     expect(notify.readMarks().readAllAt).toBe(NOW - 1000)
   })
 })
+
+describe('snoozed asks in the tray', () => {
+  it('hides actively snoozed asks from tray questions and corner cards, and restores them when expired', () => {
+    const active = ask('aaaaaaaaaaaa', { blocking: true })
+    const snoozed = ask('bbbbbbbbbbbb', { blocking: true, snoozedUntil: NOW + 3_600_000 })
+    const expired = ask('cccccccccccc', { blocking: true, snoozedUntil: NOW })
+    const tray = read({ asks: [active, snoozed, expired] })
+
+    expect(tray.questions.map((q: { id: string }) => q.id)).toEqual([
+      'aaaaaaaaaaaa',
+      'cccccccccccc',
+    ])
+    expect(tray.counts.questions).toBe(2)
+    expect(tray.read_marks.pushes.map((p: { id: string }) => p.id)).toEqual([
+      'aaaaaaaaaaaa',
+      'cccccccccccc',
+    ])
+  })
+})
