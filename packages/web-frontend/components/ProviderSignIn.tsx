@@ -941,6 +941,8 @@ function ActiveSignInBox({
     flow.tool === 'claude-code' ||
     flow.tool === 'pi'
 
+  const isRemoteHost = flow.host !== 'local'
+
   return (
     <div
       className={styles.flowBox}
@@ -950,7 +952,9 @@ function ActiveSignInBox({
     >
       <p className={styles.flowStatus} role="status" aria-live="polite">
         {state?.url
-          ? `Open the sign-in link in your browser to finish signing in to ${flow.label} on ${hostLabel}.`
+          ? isRemoteHost && showCallbackForm && flow.tool !== 'claude-code'
+            ? `Open the sign-in link in your browser. Because ${hostLabel} is a remote machine, the browser will redirect to a 127.0.0.1 “can’t be reached” error after you approve — that’s expected. Copy that tab’s full address bar URL and paste it below.`
+            : `Open the sign-in link in your browser to finish signing in to ${flow.label} on ${hostLabel}.`
           : `Waiting for ${flow.label} to print its sign-in link on ${hostLabel}…`}
       </p>
 
@@ -1016,7 +1020,9 @@ function ActiveSignInBox({
           <label className={styles.callbackField}>
             {flow.tool === 'claude-code'
               ? 'Paste the authorization code from claude.ai'
-              : 'If the browser redirects to a localhost page or shows a code, paste it here'}
+              : isRemoteHost
+                ? 'Paste the full 127.0.0.1 redirect URL from that browser tab (or authorization code)'
+                : 'If the browser redirects to a localhost page or shows a code, paste it here'}
             <input
               type="text"
               autoComplete="off"
