@@ -17,6 +17,7 @@ import { PaneOverflowMenu } from '../PaneOverflowMenu'
 import { ContextFillBadge } from './ContextFillBadge'
 import { HeaderNameDisplay } from './HeaderNameDisplay'
 import { PaneStatusBadge } from './PaneStatusBadge'
+import { PreviewPill } from './PreviewPill'
 import type { UnifiedTerminalHeaderProps } from './types'
 import { WhereChip } from './WhereChip'
 
@@ -45,6 +46,7 @@ export const UnifiedTerminalHeaderContent = memo(
     onToggleWorkbench,
     workbenchOpen = false,
     onOpenChanges,
+    onOpenPreview,
     previewSlot,
     onModeSwitch,
     isModeSwitching = false,
@@ -79,6 +81,16 @@ export const UnifiedTerminalHeaderContent = memo(
     )
 
     const showWhere = Boolean(session.projectId || session.host)
+    const projectId = session.projectId
+    const renderedPreviewSlot =
+      previewSlot ??
+      (projectId && onOpenPreview ? (
+        <PreviewPill
+          projectId={projectId}
+          isMobile={isMobile}
+          onOpen={() => onOpenPreview(projectId)}
+        />
+      ) : null)
     const hasSessionActions =
       !!onOpenFind ||
       !isCollaborator ||
@@ -138,10 +150,10 @@ export const UnifiedTerminalHeaderContent = memo(
           <div className="min-w-1 flex-1" />
 
           <div className="flex flex-none items-center gap-1">
-            {/* Reserved slot before Workbench toggle for P3's Preview pill. */}
+            {/* Preview pill slot before the Workbench toggle. */}
             {!isMobile && (
               <span data-slot="header-preview" className="contents">
-                {previewSlot}
+                {renderedPreviewSlot}
               </span>
             )}
 
@@ -200,8 +212,8 @@ export const UnifiedTerminalHeaderContent = memo(
           </div>
         </div>
 
-        {/* Phone sub-strip for checkout where chip + P3 Preview pill */}
-        {isMobile && (showWhere || previewSlot) && (
+        {/* Phone sub-strip for checkout where chip + Preview pill */}
+        {isMobile && (showWhere || renderedPreviewSlot) && (
           <div
             data-testid="mobile-session-strip"
             className="flex flex-none items-center gap-1.5 overflow-x-auto px-2 pb-1.5"
@@ -217,7 +229,7 @@ export const UnifiedTerminalHeaderContent = memo(
               />
             )}
             <span data-slot="header-preview" className="contents">
-              {previewSlot}
+              {renderedPreviewSlot}
             </span>
           </div>
         )}

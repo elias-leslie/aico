@@ -2,7 +2,7 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback } from 'react'
-import { type Design, fetchDesigns } from '../api/designs'
+import { type Design, type DesignList, fetchDesigns } from '../api/designs'
 import { loadState } from './load-state'
 
 const DESIGNS_KEY = ['designs'] as const
@@ -22,7 +22,7 @@ export function useDesigns() {
   /** Put a changed design (a saved note, a choice) into the list without waiting for the poll. */
   const replace = useCallback(
     (design: Design) =>
-      client.setQueryData<{ items: Design[]; unreadable: number }>(
+      client.setQueryData<DesignList>(
         DESIGNS_KEY,
         (previous) =>
           previous && {
@@ -42,6 +42,7 @@ export function useDesigns() {
   return {
     designs: query.data?.items ?? [],
     unreadable: query.data?.unreadable ?? 0,
+    offlinePeers: query.data?.offlinePeers ?? [],
     loaded: query.data !== undefined,
     ...loadState(query, query.data !== undefined),
     replace,

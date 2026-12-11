@@ -8,12 +8,12 @@
 // `sys-nate-map.summitflow.dev`) so free Cloudflare Universal SSL works with
 // zero cert mismatches; projects with their own domain can use `<slug>.<domain>`.
 
-import { existsSync, mkdirSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import type { PreviewRow, WebStore } from './db'
 import { objectBody, optionalInt, optionalString, type Router, requiredString } from './http'
 import { HttpError } from './tether'
-import { canAccessProject } from './users'
+import { canAccessProject, isPersonalWorkstationHost } from './users'
 
 const PREVIEW_PORT_MIN = 3100
 const PREVIEW_PORT_MAX = 3199
@@ -32,6 +32,55 @@ export interface PreviewRouteOptions {
   caddyListenPort?: number
   /** Optional callback after writing caddyFile (e.g. `caddy reload`). */
   onCaddyUpdated?: (file: string) => void | Promise<void>
+  /** Optional personal-hub agent browser watch-view URL (exposed to owners only, never collaborators). */
+  agentBrowserUrl?: string | null
+}
+
+/** Validate an http(s) agent browser watch-view URL, returning null for empty, "off", or unsafe values. */
+export function normalizeAgentBrowserUrl(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed || trimmed.toLowerCase() === 'off') return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    return parsed.toString().replace(/\/+$/, '')
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the personal agent browser VM watch-view URL from env (`AICO_AGENT_BROWSER_URL`)
+ * or, on personal workstation hubs only, from the registered `browser-automation` repo's
+ * `project.identity.json` hosts metadata. Never runs auto-discovery on collab hubs.
+ */
+export function resolvePersonalAgentBrowserUrl(
+  env: NodeJS.ProcessEnv,
+  options: {
+    hostName?: string | null
+    publicHost?: string | null
+    browserProjectRoot?: string | null
+  } = {},
+): string | null {
+  if (env.AICO_AGENT_BROWSER_URL !== undefined && env.AICO_AGENT_BROWSER_URL.trim() !== '') {
+    return normalizeAgentBrowserUrl(env.AICO_AGENT_BROWSER_URL)
+  }
+  if (!options.browserProjectRoot || !isPersonalWorkstationHost(options.hostName)) return null
+  try {
+    const raw = readFileSync(join(options.browserProjectRoot, 'project.identity.json'), 'utf8')
+    const identity = JSON.parse(raw) as {
+      hosts?: { production_frontend?: unknown; local_frontend?: unknown }
+    }
+    const prod = identity.hosts?.production_frontend
+    if (options.publicHost && typeof prod === 'string' && DOMAIN.test(prod.trim().toLowerCase())) {
+      return `https://${prod.trim().toLowerCase()}`
+    }
+    const local = identity.hosts?.local_frontend
+    if (typeof local === 'string') return normalizeAgentBrowserUrl(local)
+  } catch {
+    // Missing or unreadable identity file: leave agent browser link hidden.
+  }
+  return null
 }
 
 /** Normalize an arbitrary descriptive label or branch name into a DNS-safe slug. */
@@ -144,6 +193,7 @@ function writeCaddyFileAtomic(file: string, content: string): void {
 export function registerPreviewRoutes(router: Router, options: PreviewRouteOptions): void {
   const { store, host } = options
   const defaultDomain = options.defaultDomain ?? null
+  const agentBrowserUrl = normalizeAgentBrowserUrl(options.agentBrowserUrl)
 
   const syncCaddy = async () => {
     if (!options.caddyFile) return
@@ -178,7 +228,12 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
         if (owner && (item.owner_email ?? '').toLowerCase() !== owner) return false
         return true
       })
-      return { items, total: items.length }
+      const isOwner = !ctx.user || ctx.user.role === 'owner'
+      return {
+        items,
+        total: items.length,
+        ...(isOwner && agentBrowserUrl ? { agentBrowserUrl } : {}),
+      }
     },
     { collaborator: true },
   )

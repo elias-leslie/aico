@@ -10,6 +10,7 @@ import {
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Design } from '@/lib/api/designs'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { DesignsView } from './DesignsView'
 
 const nav = vi.hoisted(() => ({
@@ -79,6 +80,7 @@ function mount() {
 }
 
 beforeEach(() => {
+  resetAuthSessionForTest()
   nav.replace.mockReset()
   nav.params = new URLSearchParams('tab=designs&project=aico')
 })
@@ -86,6 +88,7 @@ afterEach(() => {
   cleanup()
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  resetAuthSessionForTest()
 })
 
 describe('Designs tab', () => {
@@ -328,5 +331,43 @@ describe('Designs tab', () => {
     expect(
       screen.getByText(/2 projects’ designs couldn’t be read/),
     ).toBeVisible()
+  })
+
+  it('shows calm offline-peer status and hides owner review buttons for collaborators', async () => {
+    nav.params = new URLSearchParams('tab=designs&project=aico')
+    serve(
+      [
+        json({
+          items: [
+            design({
+              note: 'Reviewed on owner hub',
+              host: 'nate-mbp',
+              remote: true,
+            }),
+          ],
+          unreadable: 0,
+          offlinePeers: ['nate-mbp'],
+        }),
+      ],
+      vi.fn(async (url: string) => {
+        if (url === '/api/auth/session') {
+          return json({
+            enabled: true,
+            role: 'collaborator',
+            name: 'Nate Freeman',
+            email: 'nate@example.com',
+          })
+        }
+        return json({}, 404)
+      }),
+    )
+    mount()
+    expect(
+      await screen.findByTestId('designs-offline-peers'),
+    ).toHaveTextContent('nate-mbp is off')
+    expect(screen.getByTitle('Design: Compact layout')).toBeVisible()
+    expect(screen.getByText('Reviewed on owner hub')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Use this one' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Save note' })).toBeNull()
   })
 })

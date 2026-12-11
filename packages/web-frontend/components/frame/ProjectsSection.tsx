@@ -1,11 +1,18 @@
 'use client'
 
-import { ChevronDown, ChevronRight, FolderOpen, Plus } from 'lucide-react'
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  Plus,
+  Settings,
+} from 'lucide-react'
 import Link from 'next/link'
 import { type MouseEvent, useCallback, useMemo, useState } from 'react'
 import { requestNewSession } from '@/lib/frame/new-session-request'
 import { usePinnedSessions } from '@/lib/frame/pinned-sessions'
 import { agoAt } from '@/lib/history'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useSessionAttention } from '@/lib/hooks/use-session-attention'
@@ -58,7 +65,7 @@ function countIn(
 }
 
 /** One project with live sessions: foldable heading with right-click/long-press/⋯ actions
- * (`New session here · Open project`; P4c adds `Project settings` here). */
+ * (`New session here · Open project · Project settings [owner-only]`). */
 function ProjectBlock({
   group,
   ctx,
@@ -69,6 +76,7 @@ function ProjectBlock({
   const [open, setOpen] = usePanelFold(`project:${group.id}`, true)
   const frame = useFrame()
   const closePopover = usePopoverClose()
+  const { isCollaborator } = useAuthSession()
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
   const hasProject = group.id.length > 0
   const openMenu = useCallback((anchor: MenuAnchor) => {
@@ -80,8 +88,8 @@ function ProjectBlock({
   const menuItems = useMemo<RowActionItem[]>(() => {
     if (!hasProject) return []
     const projectHref = `/projects?id=${encodeURIComponent(group.id)}`
-    // P4c will add "Project settings" into this exact project heading menu.
-    return [
+    const settingsHref = `${projectHref}&settings=1`
+    const items: RowActionItem[] = [
       {
         id: 'new-session',
         label: 'New session here',
@@ -108,7 +116,22 @@ function ProjectBlock({
         },
       },
     ]
-  }, [closePopover, frame, group.id, hasProject])
+    if (!isCollaborator) {
+      items.push({
+        id: 'project-settings',
+        label: 'Project settings',
+        icon: (
+          <Settings className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+        ),
+        onSelect: () => {
+          closePopover?.()
+          if (frame) frame.open(settingsHref)
+          else window.location.assign(settingsHref)
+        },
+      })
+    }
+    return items
+  }, [closePopover, frame, group.id, hasProject, isCollaborator])
 
   const working = countIn(group.teams, 'working')
   // When Needs you is shown above Projects, waiting counts are surfaced there instead of duplicated here.
@@ -172,6 +195,7 @@ function ProjectBlock({
 function QuietRow({ project, now }: { project: QuietProject; now: number }) {
   const frame = useFrame()
   const close = usePopoverClose()
+  const { isCollaborator } = useAuthSession()
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
   const openMenu = useCallback((anchor: MenuAnchor) => {
     setMenuAnchor(anchor)
@@ -181,8 +205,8 @@ function QuietRow({ project, now }: { project: QuietProject; now: number }) {
 
   const menuItems = useMemo<RowActionItem[]>(() => {
     const projectHref = `/projects?id=${encodeURIComponent(project.id)}`
-    // P4c will add "Project settings" into this exact project heading menu.
-    return [
+    const settingsHref = `${projectHref}&settings=1`
+    const items: RowActionItem[] = [
       {
         id: 'new-session',
         label: 'New session here',
@@ -209,7 +233,22 @@ function QuietRow({ project, now }: { project: QuietProject; now: number }) {
         },
       },
     ]
-  }, [close, frame, project.id])
+    if (!isCollaborator) {
+      items.push({
+        id: 'project-settings',
+        label: 'Project settings',
+        icon: (
+          <Settings className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+        ),
+        onSelect: () => {
+          close?.()
+          if (frame) frame.open(settingsHref)
+          else window.location.assign(settingsHref)
+        },
+      })
+    }
+    return items
+  }, [close, frame, isCollaborator, project.id])
 
   return (
     <li className={styles.quietRow} {...trigger}>

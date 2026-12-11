@@ -3,6 +3,7 @@
 import {
   Folder,
   GitCompare,
+  Globe,
   Palette,
   SquareTerminal,
   StickyNote,
@@ -15,6 +16,7 @@ import { handOffNote } from '@/components/notes/NoteEditor'
 import { NotesView } from '@/components/notes/NotesView'
 import type { WorkbenchTab } from '@/lib/workbench'
 import { FilesTab } from './FilesTab'
+import { StandalonePreviewTab } from './PreviewTab'
 import { ShellTab } from './ShellTab'
 
 interface TabView {
@@ -44,7 +46,7 @@ function StandaloneChangesTab() {
 export const TAB_VIEWS: Record<WorkbenchTab, TabView> = {
   files: { icon: Folder, Content: FilesTab },
   changes: { icon: GitCompare, Content: StandaloneChangesTab },
-  // P3 slot: preview: { icon: Globe, Content: PreviewTab },
+  preview: { icon: Globe, Content: StandalonePreviewTab },
   shell: { icon: SquareTerminal, Content: ShellTab },
   designs: { icon: Palette, Content: DesignsView },
   notes: {

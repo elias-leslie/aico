@@ -28,6 +28,7 @@ import {
 import { DockedDesignsTab } from './DockedDesignsTab'
 import { DockedNotesTab } from './DockedNotesTab'
 import { DockedFilesTab } from './FilesTab'
+import { PreviewTab } from './PreviewTab'
 import { ShellTab } from './ShellTab'
 import { TAB_VIEWS } from './tab-views'
 import styles from './WorkbenchDock.module.css'
@@ -46,9 +47,9 @@ export interface WorkbenchDockProps {
 
 /**
  * Resizable right-side docked Workbench beside the active session on desktop.
- * Session-scoped tabs (`Files · Changes · Shell`) are separated by a thin
+ * Session-scoped tabs (`Files · Changes · Preview · Shell`) are separated by a thin
  * vertical divider from global tabs (`Designs · Notes`). Collaborators see
- * `Changes · Designs` only (and `Preview` in P3).
+ * `Changes · Preview · Designs`.
  */
 export function WorkbenchDock({
   session,
@@ -177,6 +178,14 @@ export function WorkbenchDock({
             scopeBranch={dock.changesScope?.branch ?? ''}
             showAllChangesLink
             onOpenAllChanges={frame ? (href) => frame.open(href) : undefined}
+          />
+        )
+      case 'preview':
+        return (
+          <PreviewTab
+            projectId={session?.projectId ?? null}
+            preferredHost={session?.host ?? null}
+            isPhone={false}
           />
         )
       case 'shell':

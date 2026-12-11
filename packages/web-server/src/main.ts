@@ -53,7 +53,11 @@ import { PortfolioAiOwner } from './owners/portfolio-ai'
 import type { OwnerAdapter } from './owners/types'
 import { VehiclesOwner } from './owners/vehicles'
 import { Places } from './places'
-import { baseDomainFromHost, registerPreviewRoutes } from './previews'
+import {
+  baseDomainFromHost,
+  registerPreviewRoutes,
+  resolvePersonalAgentBrowserUrl,
+} from './previews'
 import { registerProjectSetupRoutes } from './project-setup'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerProviderUpdateRoutes } from './provider-updates'
@@ -319,6 +323,11 @@ function serve(): void {
     host: config.hostName,
     defaultDomain: baseDomainFromHost(config.publicHost),
     caddyFile: process.env.AICO_PREVIEWS_CADDY_FILE?.trim() || null,
+    agentBrowserUrl: resolvePersonalAgentBrowserUrl(process.env, {
+      hostName: config.hostName,
+      publicHost: config.publicHost,
+      browserProjectRoot: registry.get('browser-automation')?.root_path ?? null,
+    }),
   })
   registerChangeRoutes(api, {
     registry,
@@ -351,7 +360,13 @@ function serve(): void {
     projects: () => registry.list().map((project) => ({ id: project.id, name: project.name })),
   })
   registerLoginRoutes(api, process.env, tether, config.dataDir)
-  registerMockupRoutes(api, { dataDir: config.dataDir, tether, publicHost: config.publicHost })
+  registerMockupRoutes(api, {
+    dataDir: config.dataDir,
+    tether,
+    publicHost: config.publicHost,
+    host: config.hostName,
+    peersEnv: process.env.AICO_MOCKUPS_PEERS ?? process.env.AICO_CHANGES_PEERS,
+  })
   registerSharedPageRoutes(api, { shares: () => shows.list('here') })
   // The tray alert rule: checked on every write of rows. aico-web's own heartbeat writes every
   // few minutes, so a backup or machine row that goes late is seen then too. A notice notify

@@ -1,7 +1,5 @@
 // The Workbench's tabs and links: plain data, so a server page can read the title too.
 
-type WorkbenchTabScope = 'session' | 'global'
-
 /**
  * The single tab registry for the Workbench (docked and standalone).
  * Session-scoped tabs follow the active session; global tabs stay workspace-wide.
@@ -11,7 +9,7 @@ type WorkbenchTabScope = 'session' | 'global'
 export const WORKBENCH_TABS = [
   { id: 'files', label: 'Files', scope: 'session', collaborator: false },
   { id: 'changes', label: 'Changes', scope: 'session', collaborator: true },
-  // P3 slot: { id: 'preview', label: 'Preview', scope: 'session', collaborator: true },
+  { id: 'preview', label: 'Preview', scope: 'session', collaborator: true },
   {
     id: 'shell',
     label: 'Shell',
@@ -33,8 +31,8 @@ export interface WorkbenchTabFilterOptions {
 
 export const WORKBENCH_TITLE = 'Aico Workbench'
 
-/** Tabs visible for this user role and form factor. Collaborators see Changes and Designs
- * (plus Preview in P3); phones hide Shell because ModeToggle already covers it there. */
+/** Tabs visible for this user role and form factor. Collaborators see Changes, Preview,
+ * and Designs; phones hide Shell because ModeToggle already covers it there. */
 export function visibleWorkbenchTabs(
   options: WorkbenchTabFilterOptions = {},
 ): WorkbenchTabEntry[] {

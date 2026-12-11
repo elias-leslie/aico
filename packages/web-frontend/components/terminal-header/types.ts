@@ -23,7 +23,9 @@ export interface UnifiedTerminalHeaderProps {
   workbenchOpen?: boolean
   /** Open Workbench -> Changes scoped to the session checkout from the where chip. */
   onOpenChanges?: (scope: WorkbenchChangesScope) => void
-  /** Reserved slot before Workbench toggle for P3's Preview pill. */
+  /** Open Workbench -> Preview for the session's project from the Preview pill. */
+  onOpenPreview?: (projectId: string) => void
+  /** Optional override for the Preview pill slot before Workbench toggle. */
   previewSlot?: ReactNode
   /** Callback for mode switch (shell <-> agent) - only for project sessions */
   onModeSwitch?: (mode: TerminalMode) => void | Promise<void>

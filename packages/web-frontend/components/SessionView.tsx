@@ -242,6 +242,21 @@ export function SessionView({
     [canDock, isCollaborator, openPhoneWorkbench, sessionKey],
   )
 
+  const handleOpenPreview = useCallback(
+    (projectId: string) => {
+      if (canDock) {
+        openDockedWorkbench(sessionKey, 'preview', {
+          filter: { isCollaborator, isPhone: false },
+        })
+        return
+      }
+      openPhoneWorkbench('preview', {
+        changesScope: { project: projectId, host: session?.host ?? null },
+      })
+    },
+    [canDock, isCollaborator, openPhoneWorkbench, session?.host, sessionKey],
+  )
+
   // ModeToggle <-> Shell focus rule: on desktop, when Workbench is open on Shell,
   // choosing `shell` focuses the docked Shell tab instead of mounting a duplicate view.
   const handleModeSwitch = useCallback(
@@ -399,6 +414,7 @@ export function SessionView({
           onToggleWorkbench={handleToggleWorkbench}
           workbenchOpen={canDock && dock.open}
           onOpenChanges={handleOpenChanges}
+          onOpenPreview={handleOpenPreview}
           onModeSwitch={onModeSwitch ? handleModeSwitch : undefined}
           isModeSwitching={isModeSwitching}
           isMobile={isMobile}

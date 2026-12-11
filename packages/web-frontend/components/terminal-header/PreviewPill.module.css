@@ -1,0 +1,57 @@
+/* Live Preview pill mounted in the session header's data-slot="header-preview".
+   Lantern tokens only (packages/ui-kit/src/tokens.css). */
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--lantern-rgb) / 0.22);
+  background: rgb(var(--lantern-rgb) / 0.1);
+  color: var(--lantern);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+  cursor: pointer;
+  transition:
+    background 0.18s var(--ease-arrival),
+    border-color 0.18s var(--ease-arrival);
+}
+
+.pill:hover {
+  background: rgb(var(--lantern-rgb) / 0.18);
+  border-color: rgb(var(--lantern-rgb) / 0.36);
+}
+
+.pill:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+
+.pill.mobile {
+  min-height: 44px;
+  padding: 0 13px;
+  font-size: 13px;
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--jade);
+  flex: none;
+}
+
+.count {
+  font: 600 11px / 1 var(--font-mono);
+  opacity: 0.85;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pill {
+    transition-duration: 0.01s;
+  }
+}

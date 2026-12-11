@@ -158,4 +158,83 @@ describe('Slim session header', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Capture' }))
     expect(screen.getByTestId('capture-sheet-stub')).toBeVisible()
   })
+
+  it('mounts the Preview pill inside data-slot="header-preview" when the project has live previews and opens Preview on click', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.startsWith('/api/previews')) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'davion-sidarli:aico:dock',
+                  project_id: 'aico',
+                  slug: 'dock',
+                  host: 'davion-sidarli',
+                  port: 3100,
+                  url: 'https://aico-dock.summitflow.dev',
+                  branch: 'feat/dock',
+                  owner_email: null,
+                  owner_name: null,
+                  title: 'Dock preview',
+                  created_at: '2026-11-08T10:00:00Z',
+                  updated_at: '2026-11-08T10:00:00Z',
+                },
+              ],
+              total: 1,
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response(JSON.stringify({ items: [], total: 0 }), {
+          status: 200,
+        })
+      }),
+    )
+
+    const onOpenPreview = vi.fn()
+    const { container } = render(
+      <UnifiedTerminalHeaderContent
+        session={projectSession}
+        isActive
+        connectionStatus="connected"
+        onOpenPreview={onOpenPreview}
+      />,
+    )
+
+    const pill = await screen.findByTestId('header-preview-pill')
+    expect(
+      container.querySelector('[data-slot="header-preview"]'),
+    ).toContainElement(pill)
+    expect(pill).toHaveTextContent('Preview')
+    fireEvent.click(pill)
+    expect(onOpenPreview).toHaveBeenCalledWith('aico')
+  })
+
+  it('hides the Preview pill when the active project has zero live previews', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ items: [], total: 0 }), {
+            status: 200,
+          }),
+      ),
+    )
+
+    render(
+      <UnifiedTerminalHeaderContent
+        session={projectSession}
+        isActive
+        connectionStatus="connected"
+        onOpenPreview={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('header-preview-pill')).toBeNull()
+    })
+  })
 })

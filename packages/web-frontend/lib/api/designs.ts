@@ -18,12 +18,18 @@ export interface Design {
   state: 'pending' | 'selected' | 'passed'
   /** The server's rendered page of it, for a frame. */
   viewUrl: string
+  /** Originating hub hostname when served via 1-hop peer aggregation. */
+  host?: string
+  /** True when proxied from a peer hub (read-only on this hub). */
+  remote?: boolean
 }
 
 export interface DesignList {
   items: Design[]
   /** Project files the server couldn't read: the list is partial. */
   unreadable: number
+  /** Peer hubs that were off or unreachable during this refresh. */
+  offlinePeers?: string[]
 }
 
 export const fetchDesigns = (signal?: AbortSignal): Promise<DesignList> =>

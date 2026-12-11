@@ -50,6 +50,12 @@ vi.mock('@/components/workbench/DockedDesignsTab', () => ({
 vi.mock('@/components/workbench/DockedNotesTab', () => ({
   DockedNotesTab: () => <div data-testid="dock-notes-stub" />,
 }))
+vi.mock('@/components/workbench/PreviewTab', () => ({
+  PreviewTab: ({ projectId }: { projectId?: string | null }) => (
+    <div data-testid="dock-preview-stub" data-project={projectId ?? ''} />
+  ),
+  StandalonePreviewTab: () => null,
+}))
 vi.mock('@/components/Terminal', async () => {
   const { forwardRef, useImperativeHandle } = await import('react')
   return {
@@ -118,14 +124,21 @@ afterEach(() => {
 })
 
 describe('WorkbenchDock', () => {
-  it('groups session tabs (Files · Changes · Shell) separately from global tabs (Designs · Notes) and switches views', () => {
+  it('groups session tabs (Files · Changes · Preview · Shell) separately from global tabs (Designs · Notes) and switches views', () => {
     const session = makeProjectSession('claude-code')
     openDockedWorkbench('sess-agent', 'files')
 
     render(<WorkbenchDock session={session} />)
 
     const tabs = screen.getAllByRole('tab').map((el) => el.textContent)
-    expect(tabs).toEqual(['Files', 'Changes', 'Shell', 'Designs', 'Notes'])
+    expect(tabs).toEqual([
+      'Files',
+      'Changes',
+      'Preview',
+      'Shell',
+      'Designs',
+      'Notes',
+    ])
     expect(screen.getByTestId('workbench-group-divider')).toBeVisible()
     expect(screen.getByTestId('dock-files-stub')).toHaveTextContent(
       '/srv/workspaces/projects/aico',
@@ -135,6 +148,12 @@ describe('WorkbenchDock', () => {
     const changes = screen.getByTestId('dock-changes-stub')
     expect(changes).toHaveAttribute('data-project', 'aico')
     expect(changes).toHaveAttribute('data-all-link', 'true')
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Preview' }))
+    expect(screen.getByTestId('dock-preview-stub')).toHaveAttribute(
+      'data-project',
+      'aico',
+    )
 
     fireEvent.click(screen.getByRole('tab', { name: 'Shell' }))
     expect(
@@ -152,7 +171,7 @@ describe('WorkbenchDock', () => {
     expect(screen.getByTestId('workbench-shell-in-main')).toBeVisible()
   })
 
-  it('filters collaborator tabs to Changes and Designs only', async () => {
+  it('filters collaborator tabs to Changes, Preview, and Designs', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -179,6 +198,7 @@ describe('WorkbenchDock', () => {
     await waitFor(() => {
       expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
         'Changes',
+        'Preview',
         'Designs',
       ])
     })

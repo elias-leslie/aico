@@ -22,6 +22,7 @@ vi.mock('@/components/workbench/tab-views', () => ({
   TAB_VIEWS: {
     files: { icon: () => null, Content: () => <p>The files view</p> },
     changes: { icon: () => null, Content: () => <p>The changes view</p> },
+    preview: { icon: () => null, Content: () => <p>The preview view</p> },
     shell: { icon: () => null, Content: () => <p>The shell view</p> },
     designs: { icon: () => null, Content: () => <p>The designs view</p> },
     notes: { icon: () => null, Content: () => <p>The notes view</p> },
@@ -52,6 +53,7 @@ describe('Workbench', () => {
     expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
       'Files',
       'Changes',
+      'Preview',
       'Shell',
       'Designs',
       'Notes',
@@ -81,6 +83,7 @@ describe('Workbench', () => {
     expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
       'Files',
       'Changes',
+      'Preview',
       'Designs',
       'Notes',
     ])
@@ -92,7 +95,7 @@ describe('Workbench', () => {
     )
   })
 
-  it('restricts collaborators to Changes and Designs even if a disallowed tab is in the URL', async () => {
+  it('restricts collaborators to Changes, Preview, and Designs even if a disallowed tab is in the URL', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -115,6 +118,7 @@ describe('Workbench', () => {
     await waitFor(() => {
       expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
         'Changes',
+        'Preview',
         'Designs',
       ])
     })

@@ -32,7 +32,7 @@ function memoryStorage(): StorageLike {
 }
 
 describe('workbench tab grouping and role/viewport filtering', () => {
-  it('groups session-scoped Files · Changes · Shell apart from global Designs · Notes for desktop owners', () => {
+  it('groups session-scoped Files · Changes · Preview · Shell apart from global Designs · Notes for desktop owners', () => {
     const grouped = groupedWorkbenchTabs({
       isCollaborator: false,
       isPhone: false,
@@ -40,6 +40,7 @@ describe('workbench tab grouping and role/viewport filtering', () => {
     expect(grouped.session.map((t) => t.id)).toEqual([
       'files',
       'changes',
+      'preview',
       'shell',
     ])
     expect(grouped.global.map((t) => t.id)).toEqual(['designs', 'notes'])
@@ -50,17 +51,25 @@ describe('workbench tab grouping and role/viewport filtering', () => {
       isCollaborator: false,
       isPhone: true,
     })
-    expect(grouped.session.map((t) => t.id)).toEqual(['files', 'changes'])
+    expect(grouped.session.map((t) => t.id)).toEqual([
+      'files',
+      'changes',
+      'preview',
+    ])
     expect(grouped.global.map((t) => t.id)).toEqual(['designs', 'notes'])
     expect(
       resolveWorkbenchTab('shell', { isCollaborator: false, isPhone: true }),
     ).toBe('files')
   })
 
-  it('limits collaborators to Changes and Designs only (hiding Files, Shell, and Notes)', () => {
+  it('limits collaborators to Changes, Preview, and Designs (hiding Files, Shell, and Notes)', () => {
     for (const isPhone of [false, true]) {
       const visible = visibleWorkbenchTabs({ isCollaborator: true, isPhone })
-      expect(visible.map((t) => t.id)).toEqual(['changes', 'designs'])
+      expect(visible.map((t) => t.id)).toEqual([
+        'changes',
+        'preview',
+        'designs',
+      ])
       expect(defaultWorkbenchTab({ isCollaborator: true, isPhone })).toBe(
         'changes',
       )
@@ -73,6 +82,9 @@ describe('workbench tab grouping and role/viewport filtering', () => {
       expect(
         resolveWorkbenchTab('notes', { isCollaborator: true, isPhone }),
       ).toBe('changes')
+      expect(
+        resolveWorkbenchTab('preview', { isCollaborator: true, isPhone }),
+      ).toBe('preview')
       expect(
         resolveWorkbenchTab('designs', { isCollaborator: true, isPhone }),
       ).toBe('designs')

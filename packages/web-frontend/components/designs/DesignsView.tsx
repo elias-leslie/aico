@@ -19,6 +19,7 @@ import {
   designFrameUrl,
   saveDesignNote,
 } from '@/lib/api/designs'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useDesigns } from '@/lib/hooks/use-designs'
 import { useNoteProjects } from '@/lib/hooks/use-note-projects'
 import { KIND_LABEL, type RenderKind } from '@/lib/render'
@@ -171,6 +172,7 @@ export function DesignsView() {
   const params = useSearchParams()
   const project = params.get('project')
   const picked = params.get('design')
+  const { isCollaborator } = useAuthSession()
   const state = useDesigns()
   const { nameOf } = useNoteProjects()
   const { designs } = state
@@ -220,6 +222,17 @@ export function DesignsView() {
             >
               Try again
             </button>
+          </p>
+        )}
+        {state.offlinePeers.length > 0 && (
+          <p
+            role="status"
+            className="files-note"
+            data-testid="designs-offline-peers"
+          >
+            {state.offlinePeers.join(', ')}{' '}
+            {state.offlinePeers.length === 1 ? 'is' : 'are'} off. Showing
+            designs from online hubs.
           </p>
         )}
         {state.unreadable > 0 && (
@@ -310,8 +323,12 @@ export function DesignsView() {
                         : 'Open page'}
                     </a>
                     <p className={styles.meta}>
-                      {nameOf(selected.project)} · {KIND_LABEL[selected.kind]} ·
-                      updated {shortWhen(selected.updatedAt)}
+                      {nameOf(selected.project)}
+                      {selected.remote && selected.host
+                        ? ` · ${selected.host}`
+                        : ''}{' '}
+                      · {KIND_LABEL[selected.kind]} · updated{' '}
+                      {shortWhen(selected.updatedAt)}
                     </p>
                   </div>
                   <RenderedView
@@ -321,11 +338,17 @@ export function DesignsView() {
                     title={`Design: ${selected.title}`}
                     className={styles.frame}
                   />
-                  <Review
-                    key={`review-${selected.id}`}
-                    design={selected}
-                    changed={state.replace}
-                  />
+                  {!isCollaborator && !selected.remote ? (
+                    <Review
+                      key={`review-${selected.id}`}
+                      design={selected}
+                      changed={state.replace}
+                    />
+                  ) : selected.note ? (
+                    <div className={styles.review}>
+                      <p className={styles.meta}>{selected.note}</p>
+                    </div>
+                  ) : null}
                 </section>
               )}
             </div>

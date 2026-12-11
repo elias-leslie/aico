@@ -31,8 +31,8 @@ const SPLIT_LABEL = 'Open in new window'
  * - On phone (<560px or coarse pointer), shows full-screen Workbench with a
  *   back-to-session button and hides the Shell tab (ModeToggle covers it).
  * - On desktop pop-out windows, supports splitting individual tabs into their own windows.
- * - Session-scoped tabs (`Files · Changes · Shell`) are separated by a vertical
- *   divider from global tabs (`Designs · Notes`); collaborators see `Changes · Designs` only.
+ * - Session-scoped tabs (`Files · Changes · Preview · Shell`) are separated by a vertical
+ *   divider from global tabs (`Designs · Notes`); collaborators see `Changes · Preview · Designs`.
  */
 function Workbench() {
   const router = useRouter()

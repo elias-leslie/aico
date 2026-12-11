@@ -5,8 +5,10 @@ import { join } from 'node:path'
 import { TetherError, TetherUnavailable } from '@aico/tether-client'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { viewDocument, WRAPPED_CSP } from './design-render'
-import { MOCKUP_CSP, registerMockupRoutes } from './mockups'
+import { Router } from './http'
+import { MOCKUP_CSP, parseMockupPeers, registerMockupRoutes } from './mockups'
 import { serveRoutes } from './testing'
+import type { RequestUser } from './users'
 
 interface Ask {
   id: string
@@ -390,5 +392,382 @@ describe('mockup routes', () => {
     }
     expect(WRAPPED_CSP).toContain("script-src 'self' 'unsafe-inline'")
     expect(WRAPPED_CSP).not.toContain('allow-same-origin')
+  })
+})
+
+describe('shared collaborator mockups and 1-hop peer aggregation', () => {
+  let localDir: string
+  let peerDir: string
+  let localTether: MockupTether
+  let peerTether: MockupTether
+  let peerServer: Awaited<ReturnType<typeof serveRoutes>>
+
+  const ownerUser: RequestUser = {
+    email: 'kasadis@example.com',
+    name: 'Kasadis',
+    role: 'owner',
+    mode: 'cloudflare-access',
+    multiUser: true,
+    permissions: {
+      projects: 'all',
+      hosts: 'all',
+      interactiveTerminals: true,
+      managePreviews: true,
+      linkPeerHub: true,
+      viewChanges: true,
+      reviewChanges: true,
+      yourSessions: 'join',
+    },
+  }
+
+  const collabUser = (projects: 'all' | string[]): RequestUser => ({
+    email: 'nate@example.com',
+    name: 'Nate Freeman',
+    role: 'collaborator',
+    mode: 'cloudflare-access',
+    multiUser: true,
+    permissions: {
+      projects,
+      hosts: ['collab-kasadis-gem'],
+      interactiveTerminals: false,
+      managePreviews: false,
+      linkPeerHub: false,
+      viewChanges: true,
+      reviewChanges: true,
+      yourSessions: 'hidden',
+    },
+  })
+
+  async function invoke(
+    router: Router,
+    user: RequestUser,
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<{
+    status: number
+    headers: Record<string, string>
+    buffer: Buffer
+    text: string
+    json: unknown
+  }> {
+    const payload = body === undefined ? '' : JSON.stringify(body)
+    let status = 200
+    const headers: Record<string, string> = {}
+    let buffer: Buffer = Buffer.alloc(0)
+    const req = {
+      method,
+      on(event: string, cb: (...args: unknown[]) => void) {
+        if (event === 'data' && payload) cb(Buffer.from(payload))
+        if (event === 'end') cb()
+        return this
+      },
+      destroy() {},
+    }
+    const res = {
+      statusCode: 200,
+      setHeader(name: string, value: string | number) {
+        headers[name.toLowerCase()] = String(value)
+      },
+      end(chunk?: string | Buffer) {
+        status = this.statusCode
+        if (chunk === undefined) buffer = Buffer.alloc(0)
+        else buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8')
+      },
+    }
+    await router.handle(req as never, res as never, new URL(`http://127.0.0.1${path}`), user)
+    const text = buffer.toString('utf8')
+    let json: unknown = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      json = null
+    }
+    return { status, headers, buffer, text, json }
+  }
+
+  beforeEach(async () => {
+    localDir = await mkdtemp(join(tmpdir(), 'aico-mockups-local-'))
+    peerDir = await mkdtemp(join(tmpdir(), 'aico-mockups-peer-'))
+    localTether = new MockupTether()
+    peerTether = new MockupTether()
+    peerServer = await serveRoutes((router) =>
+      registerMockupRoutes(router, {
+        dataDir: peerDir,
+        tether: peerTether,
+        host: 'nate-mbp',
+      }),
+    )
+  })
+
+  afterEach(async () => {
+    await peerServer.close()
+    await rm(localDir, { recursive: true, force: true })
+    await rm(peerDir, { recursive: true, force: true })
+  })
+
+  it('parses peer lists from JSON or CSV and rejects unsafe protocols', () => {
+    expect(
+      parseMockupPeers(
+        '[{"host":"nate-mbp","url":"http://10.20.0.5:3002/"},{"host":"bad","url":"file:///etc/passwd"}]',
+      ),
+    ).toEqual([{ host: 'nate-mbp', url: 'http://10.20.0.5:3002' }])
+    expect(parseMockupPeers('nate-mbp=https://peer.example/,dup=http://127.0.0.1:3002')).toEqual([
+      { host: 'nate-mbp', url: 'https://peer.example' },
+      { host: 'dup', url: 'http://127.0.0.1:3002' },
+    ])
+  })
+
+  it('scopes collaborator GET/view strictly to granted projects and blocks all mutations', async () => {
+    const router = new Router()
+    registerMockupRoutes(router, {
+      dataDir: localDir,
+      tether: localTether,
+      host: 'collab-kasadis-gem',
+    })
+
+    const shared = (
+      await invoke(router, ownerUser, 'POST', '/api/mockups', {
+        project: 'seeyousunday',
+        title: 'RSVP hero',
+        html: '<!doctype html><h1>Sunday</h1>',
+        ask: false,
+      })
+    ).json as { mockup: Mockup }
+    const personal = (
+      await invoke(router, ownerUser, 'POST', '/api/mockups', {
+        project: 'aico',
+        title: 'Personal layout',
+        html: '<!doctype html><h1>Private</h1>',
+        ask: false,
+      })
+    ).json as { mockup: Mockup }
+
+    const nate = collabUser(['seeyousunday'])
+    const listed = await invoke(router, nate, 'GET', '/api/mockups')
+    expect(listed.status).toBe(200)
+    expect((listed.json as { items: Mockup[] }).items.map((m) => m.project)).toEqual([
+      'seeyousunday',
+    ])
+
+    const grantedProject = await invoke(router, nate, 'GET', '/api/mockups?project=seeyousunday')
+    expect(grantedProject.status).toBe(200)
+    expect((grantedProject.json as { items: Mockup[] }).items).toHaveLength(1)
+
+    const deniedProject = await invoke(router, nate, 'GET', '/api/mockups?project=aico')
+    expect(deniedProject.status).toBe(403)
+
+    const viewedShared = await invoke(
+      router,
+      nate,
+      'GET',
+      `/api/mockups/${shared.mockup.id}/view?project=seeyousunday`,
+    )
+    expect(viewedShared.status).toBe(200)
+    expect(viewedShared.text).toBe('<!doctype html><h1>Sunday</h1>')
+    expect(viewedShared.headers['content-security-policy']).toBe(MOCKUP_CSP)
+    expect(viewedShared.headers['x-frame-options']).toBe('SAMEORIGIN')
+
+    const viewedPersonal = await invoke(
+      router,
+      nate,
+      'GET',
+      `/api/mockups/${personal.mockup.id}/view?project=aico`,
+    )
+    expect(viewedPersonal.status).toBe(403)
+
+    // Collaborator with no projects sees nothing.
+    const emptyCollab = collabUser([])
+    const emptyList = await invoke(router, emptyCollab, 'GET', '/api/mockups')
+    expect(emptyList.status).toBe(200)
+    expect((emptyList.json as { items: Mockup[] }).items).toEqual([])
+    expect(
+      (await invoke(router, emptyCollab, 'GET', '/api/mockups?project=seeyousunday')).status,
+    ).toBe(403)
+
+    // All write/destructive/selection endpoints stay owner-only even for granted projects.
+    expect(
+      (
+        await invoke(router, nate, 'POST', '/api/mockups', {
+          project: 'seeyousunday',
+          title: 'Injected',
+          html: '<p>nope</p>',
+          ask: false,
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await invoke(
+          router,
+          nate,
+          'PATCH',
+          `/api/mockups/${shared.mockup.id}?project=seeyousunday`,
+          {
+            note: 'nope',
+          },
+        )
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await invoke(
+          router,
+          nate,
+          'POST',
+          `/api/mockups/${shared.mockup.id}/select?project=seeyousunday`,
+          {},
+        )
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await invoke(
+          router,
+          nate,
+          'DELETE',
+          `/api/mockups/${shared.mockup.id}?project=seeyousunday`,
+        )
+      ).status,
+    ).toBe(403)
+  })
+
+  it('aggregates 1-hop peer mockups, proxies view with sandbox headers, blocks ungranted/unknown hosts, and degrades calmly when a peer is off', async () => {
+    const png = Buffer.concat([
+      Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'),
+      Buffer.from('peer image bytes'),
+    ])
+    // Add shared HTML, shared PNG, and an ungranted project mockup on the peer hub.
+    const peerHtmlRes = await fetch(`${peerServer.base}/api/mockups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project: 'seeyousunday',
+        title: 'Peer checkout',
+        html: '<!doctype html><h1>From peer</h1>',
+        ask: false,
+      }),
+    })
+    const peerHtml = ((await peerHtmlRes.json()) as { mockup: Mockup }).mockup
+    const peerPngRes = await fetch(`${peerServer.base}/api/mockups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project: 'seeyousunday',
+        title: 'Peer shot',
+        kind: 'image',
+        data: png.toString('base64'),
+        ask: false,
+      }),
+    })
+    const peerPng = ((await peerPngRes.json()) as { mockup: Mockup }).mockup
+    await fetch(`${peerServer.base}/api/mockups`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project: 'secret-personal',
+        title: 'Secret',
+        html: '<h1>Secret</h1>',
+        ask: false,
+      }),
+    })
+
+    const router = new Router()
+    registerMockupRoutes(router, {
+      dataDir: localDir,
+      tether: localTether,
+      host: 'collab-kasadis-gem',
+      peers: [
+        { host: 'nate-mbp', url: peerServer.base },
+        { host: 'offline-peer', url: 'http://127.0.0.1:1' },
+      ],
+    })
+
+    await invoke(router, ownerUser, 'POST', '/api/mockups', {
+      project: 'seeyousunday',
+      title: 'Local hero',
+      html: '<!doctype html><h1>Local</h1>',
+      ask: false,
+    })
+
+    const nate = collabUser(['seeyousunday'])
+    const combined = await invoke(router, nate, 'GET', '/api/mockups')
+    expect(combined.status).toBe(200)
+    const body = combined.json as {
+      items: (Mockup & { host?: string; remote?: boolean })[]
+      offlinePeers?: string[]
+    }
+    expect(body.offlinePeers).toEqual(['offline-peer'])
+    expect(body.items.map((m) => m.title).sort()).toEqual([
+      'Local hero',
+      'Peer checkout',
+      'Peer shot',
+    ])
+    // Ungranted peer project is never leaked to the collaborator.
+    expect(body.items.some((m) => m.project === 'secret-personal')).toBe(false)
+    const remoteHtml = body.items.find((m) => m.id === peerHtml.id)
+    expect(remoteHtml?.host).toBe('nate-mbp')
+    expect(remoteHtml?.remote).toBe(true)
+    expect(remoteHtml?.viewUrl).toBe(
+      `/api/mockups/${peerHtml.id}/view?project=seeyousunday&host=nate-mbp`,
+    )
+
+    // localOnly=1 prevents peer fan-out.
+    const localOnly = await invoke(router, nate, 'GET', '/api/mockups?localOnly=1')
+    expect((localOnly.json as { items: Mockup[] }).items.map((m) => m.title)).toEqual([
+      'Local hero',
+    ])
+
+    // Proxied HTML view enforces sandbox CSP + SAMEORIGIN.
+    expect(remoteHtml).toBeDefined()
+    const proxiedHtml = await invoke(router, nate, 'GET', remoteHtml?.viewUrl ?? '')
+    expect(proxiedHtml.status).toBe(200)
+    expect(proxiedHtml.text).toBe('<!doctype html><h1>From peer</h1>')
+    expect(proxiedHtml.headers['content-security-policy']).toBe(MOCKUP_CSP)
+    expect(proxiedHtml.headers['x-frame-options']).toBe('SAMEORIGIN')
+
+    // Proxied binary image returns exact PNG bytes with image CSP.
+    const proxiedPng = await invoke(
+      router,
+      nate,
+      'GET',
+      `/api/mockups/${peerPng.id}/view?project=seeyousunday&host=nate-mbp`,
+    )
+    expect(proxiedPng.status).toBe(200)
+    expect(proxiedPng.headers['content-type']).toBe('image/png')
+    expect(proxiedPng.headers['content-security-policy']).toContain('sandbox')
+    expect(proxiedPng.buffer.equals(png)).toBe(true)
+
+    // Unknown peer host is rejected (prevents SSRF); offline peer returns 502; ungranted project returns 403.
+    expect(
+      (
+        await invoke(
+          router,
+          nate,
+          'GET',
+          `/api/mockups/${peerHtml.id}/view?project=seeyousunday&host=evil.invalid`,
+        )
+      ).status,
+    ).toBe(404)
+    expect(
+      (
+        await invoke(
+          router,
+          nate,
+          'GET',
+          `/api/mockups/${peerHtml.id}/view?project=seeyousunday&host=offline-peer`,
+        )
+      ).status,
+    ).toBe(502)
+    expect(
+      (
+        await invoke(
+          router,
+          nate,
+          'GET',
+          `/api/mockups/${peerHtml.id}/view?project=secret-personal&host=nate-mbp`,
+        )
+      ).status,
+    ).toBe(403)
   })
 })

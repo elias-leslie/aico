@@ -20,12 +20,143 @@ import {
 } from './design-render'
 import { objectBody, optionalString, RAW, type Router, requiredString } from './http'
 import { HttpError, toHttpError } from './tether'
+import { canAccessProject } from './users'
 
 export { MOCKUP_CSP }
 
 const ID = /^[0-9a-f]{12}$/
 const SESSION = /^[0-9a-f]{8}$/
 const ONE_LINE_BAD = /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u
+const PEER_LIST_TIMEOUT_MS = 3_000
+const PEER_VIEW_TIMEOUT_MS = 5_000
+const ALLOWED_HTML_CSPS = new Set<string>([MOCKUP_CSP, WRAPPED_CSP])
+const ALLOWED_IMAGE_MIMES = new Set<string>(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+
+export interface MockupPeer {
+  host: string
+  url: string
+}
+
+function normalizePeerEntry(hostRaw: unknown, urlRaw: unknown): MockupPeer | null {
+  if (typeof hostRaw !== 'string' || typeof urlRaw !== 'string') return null
+  const host = hostRaw.trim()
+  const url = urlRaw.trim().replace(/\/+$/, '')
+  if (!host || !url) return null
+  try {
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  } catch {
+    return null
+  }
+  return { host, url }
+}
+
+/**
+ * Parse peer hub HTTP endpoints from either a JSON array
+ * (`[{"host":"collab-kasadis-gem","url":"http://10.20.0.111:3002"}]`)
+ * or comma-separated `host=url` pairs.
+ */
+export function parseMockupPeers(raw: string | undefined): MockupPeer[] {
+  const trimmed = raw?.trim()
+  if (!trimmed) return []
+  const out: MockupPeer[] = []
+  const seen = new Set<string>()
+  const push = (entry: MockupPeer | null) => {
+    if (!entry) return
+    const key = entry.host.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(entry)
+  }
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>
+            push(normalizePeerEntry(rec.host, rec.url))
+          }
+        }
+      }
+    } catch {
+      return []
+    }
+    return out
+  }
+  for (const part of trimmed.split(',')) {
+    const eq = part.indexOf('=')
+    if (eq <= 0) continue
+    push(normalizePeerEntry(part.slice(0, eq), part.slice(eq + 1)))
+  }
+  return out
+}
+
+function normalizePeers(peers: readonly MockupPeer[], localHost: string | null): MockupPeer[] {
+  const localLower = localHost?.trim().toLowerCase() ?? ''
+  const seen = new Set<string>()
+  const out: MockupPeer[] = []
+  for (const raw of peers) {
+    const entry = normalizePeerEntry(raw.host, raw.url)
+    if (!entry) continue
+    const key = entry.host.toLowerCase()
+    if ((localLower && key === localLower) || seen.has(key)) continue
+    seen.add(key)
+    out.push(entry)
+  }
+  return out
+}
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  timeoutMs: number,
+  accept: string,
+): Promise<Response> {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await fetchFn(url, {
+      signal: controller.signal,
+      headers: { Accept: accept },
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function readBoundedBytes(response: Response, maxBytes: number): Promise<Buffer> {
+  const declared = Number(response.headers.get('content-length') ?? '')
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    throw new HttpError(502, 'Peer design file exceeds maximum allowed size')
+  }
+  if (!response.body) {
+    const buf = Buffer.from(await response.arrayBuffer())
+    if (buf.length > maxBytes) {
+      throw new HttpError(502, 'Peer design file exceeds maximum allowed size')
+    }
+    return buf
+  }
+  const reader = response.body.getReader()
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new HttpError(502, 'Peer design file exceeds maximum allowed size')
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total)
+}
 
 /** A text design is at most this long; an image or PDF this many bytes. */
 const MAX_TEXT = 5 * 1024 * 1024
@@ -97,18 +228,113 @@ function choiceOf(items: StoredMockup[], mockup: StoredMockup): StoredMockup | u
   return items.find((item) => item.askId === mockup.askId && item.selectedAt !== null)
 }
 
-function itemUrl(mockup: Pick<StoredMockup, 'project' | 'id'>): string {
-  return `/api/mockups/${mockup.id}?project=${encodeURIComponent(mockup.project)}`
+interface PresentedMockup {
+  id: string
+  project: string
+  title: string
+  note: string
+  kind: DesignKind
+  mime: string | null
+  size: number
+  session: string | null
+  askId: string | null
+  createdAt: string
+  updatedAt: string
+  selectedAt: string | null
+  state: 'pending' | 'selected' | 'passed'
+  viewUrl: string
+  host?: string
+  remote?: boolean
 }
 
-function present(mockup: StoredMockup, items: StoredMockup[]) {
+function viewUrlFor(project: string, id: string, host?: string | null): string {
+  const params = new URLSearchParams({ project })
+  if (host) params.set('host', host)
+  return `/api/mockups/${id}/view?${params}`
+}
+
+function present(
+  mockup: StoredMockup,
+  items: StoredMockup[],
+  localHost?: string | null,
+): PresentedMockup {
   const { html: _html, ...fields } = mockup
   const chosen = choiceOf(items, mockup)
   return {
     ...fields,
     state: mockup.selectedAt ? 'selected' : chosen ? 'passed' : 'pending',
-    viewUrl: itemUrl(mockup).replace('?', '/view?'),
+    viewUrl: viewUrlFor(mockup.project, mockup.id),
+    ...(localHost ? { host: localHost } : {}),
   }
+}
+
+function parsePeerMockup(raw: unknown, peerHost: string): PresentedMockup | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const row = raw as Record<string, unknown>
+  const kind = row.kind === undefined ? 'html' : row.kind
+  const state = row.state
+  if (
+    typeof row.id !== 'string' ||
+    !ID.test(row.id) ||
+    typeof row.project !== 'string' ||
+    !row.project.trim() ||
+    ONE_LINE_BAD.test(row.project) ||
+    typeof row.title !== 'string' ||
+    typeof row.note !== 'string' ||
+    !DESIGN_KINDS.includes(kind as DesignKind) ||
+    (state !== 'pending' && state !== 'selected' && state !== 'passed') ||
+    typeof row.createdAt !== 'string' ||
+    !Number.isFinite(Date.parse(row.createdAt)) ||
+    typeof row.updatedAt !== 'string' ||
+    !Number.isFinite(Date.parse(row.updatedAt))
+  ) {
+    return null
+  }
+  const project = row.project.trim()
+  const host = typeof row.host === 'string' && row.host.trim() ? row.host.trim() : peerHost
+  return {
+    id: row.id,
+    project,
+    title: row.title,
+    note: row.note,
+    kind: kind as DesignKind,
+    mime: typeof row.mime === 'string' ? row.mime : null,
+    size: typeof row.size === 'number' && Number.isFinite(row.size) ? row.size : 0,
+    session: typeof row.session === 'string' && SESSION.test(row.session) ? row.session : null,
+    askId: typeof row.askId === 'string' && ID.test(row.askId) ? row.askId : null,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    selectedAt:
+      typeof row.selectedAt === 'string' && Number.isFinite(Date.parse(row.selectedAt))
+        ? row.selectedAt
+        : null,
+    state,
+    viewUrl: viewUrlFor(project, row.id, peerHost),
+    host,
+    remote: true,
+  }
+}
+
+function mergeMockupLists(
+  local: readonly PresentedMockup[],
+  peerGroups: readonly (readonly PresentedMockup[])[],
+): PresentedMockup[] {
+  const byKey = new Map<string, PresentedMockup>()
+  for (const item of local) {
+    byKey.set(`${item.project}:${item.id}`, item)
+  }
+  for (const group of peerGroups) {
+    for (const item of group) {
+      const key = `${item.project}:${item.id}`
+      const existing = byKey.get(key)
+      if (!existing) {
+        byKey.set(key, item)
+      } else if (existing.remote && Date.parse(item.updatedAt) > Date.parse(existing.updatedAt)) {
+        byKey.set(key, item)
+      }
+    }
+  }
+  return [...byKey.values()]
 }
 
 /** The row as the file holds it, with what older files lack filled in; null when it doesn't check out. */
@@ -245,10 +471,21 @@ export function registerMockupRoutes(
     tether: Pick<TetherClient, 'request'>
     /** Where the owner reaches Aico from outside, so a design's question can link to it. */
     publicHost?: string | null
+    /** This hub's host name (for peer dedupe and host tagging). */
+    host?: string | null
+    /** Peer hubs for 1-hop read-only mockup aggregation and view proxy. */
+    peers?: readonly MockupPeer[]
+    /** Optional env var string (`AICO_MOCKUPS_PEERS` or `AICO_CHANGES_PEERS`). */
+    peersEnv?: string
+    /** Optional fetch override for tests. */
+    fetchFn?: typeof fetch
   },
 ): void {
   const directory = join(options.dataDir, 'mockups')
   const files = join(directory, 'files')
+  const localHost = options.host?.trim() || null
+  const fetchFn = options.fetchFn ?? globalThis.fetch
+  const peers = normalizePeers(options.peers ?? parseMockupPeers(options.peersEnv), localHost)
   const file = (project: string) =>
     join(directory, `${createHash('sha256').update(project).digest('hex')}.json`)
   let pending: Promise<unknown> = Promise.resolve()
@@ -338,19 +575,91 @@ export function registerMockupRoutes(
   }
   const settled = (items: StoredMockup[], mockup: StoredMockup) => !!choiceOf(items, mockup)
 
-  // Without a project: every project's designs, for the Designs tab.
-  router.on('GET', '/api/mockups', async (ctx) => {
-    if (ctx.query.get('project') === null) {
-      const { items, unreadable } = await loadAll()
-      return {
-        items: items.flatMap((group) => group.map((item) => present(item, group))),
-        unreadable,
+  const collectPeerMockups = async (
+    peer: MockupPeer,
+    user: Parameters<typeof canAccessProject>[0],
+    projectFilter: string | null,
+    offlinePeers: string[],
+  ): Promise<PresentedMockup[]> => {
+    const params = new URLSearchParams({ localOnly: '1' })
+    if (projectFilter) params.set('project', projectFilter)
+    try {
+      const res = await fetchWithTimeout(
+        fetchFn,
+        `${peer.url}/api/mockups?${params}`,
+        PEER_LIST_TIMEOUT_MS,
+        'application/json',
+      )
+      if (!res.ok) {
+        offlinePeers.push(peer.host)
+        return []
       }
+      const payload = (await res.json()) as { items?: unknown }
+      if (!payload || !Array.isArray(payload.items)) {
+        offlinePeers.push(peer.host)
+        return []
+      }
+      const normalized: PresentedMockup[] = []
+      for (const raw of payload.items) {
+        const item = parsePeerMockup(raw, peer.host)
+        if (!item) continue
+        if (projectFilter && item.project !== projectFilter) continue
+        if (!canAccessProject(user, item.project)) continue
+        normalized.push(item)
+      }
+      return normalized
+    } catch {
+      // Off is just off: an unreachable peer never fails the Designs tab.
+      offlinePeers.push(peer.host)
+      return []
     }
-    const project = projectOf(ctx.query.get('project'))
-    const items = await load(project)
-    return { project, items: items.map((item) => present(item, items)) }
-  })
+  }
+
+  // Without a project: every accessible project's designs, for the Designs tab (1-hop peer fan-out).
+  router.on(
+    'GET',
+    '/api/mockups',
+    async (ctx) => {
+      const localOnly = ctx.query.get('localOnly') === '1' || ctx.query.get('localOnly') === 'true'
+      const activePeers = localOnly ? [] : peers
+      const offlinePeers: string[] = []
+
+      if (ctx.query.get('project') === null) {
+        const [{ items: localGroups, unreadable }, ...peerGroups] = await Promise.all([
+          loadAll(),
+          ...activePeers.map((peer) => collectPeerMockups(peer, ctx.user, null, offlinePeers)),
+        ])
+        const localItems = localGroups.flatMap((group) =>
+          group
+            .filter((item) => canAccessProject(ctx.user, item.project))
+            .map((item) => present(item, group, localHost)),
+        )
+        const merged = mergeMockupLists(localItems, peerGroups)
+        return {
+          items: merged,
+          unreadable,
+          ...(offlinePeers.length > 0 ? { offlinePeers: [...new Set(offlinePeers)].sort() } : {}),
+        }
+      }
+
+      const project = projectOf(ctx.query.get('project'))
+      if (!canAccessProject(ctx.user, project)) {
+        throw new HttpError(403, `Access to project ${project} is not granted`)
+      }
+      const [localRaw, ...peerGroups] = await Promise.all([
+        load(project),
+        ...activePeers.map((peer) => collectPeerMockups(peer, ctx.user, project, offlinePeers)),
+      ])
+      const localItems = localRaw.map((item) => present(item, localRaw, localHost))
+      const merged = mergeMockupLists(localItems, peerGroups)
+      return {
+        project,
+        items: merged,
+        ...(offlinePeers.length > 0 ? { offlinePeers: [...new Set(offlinePeers)].sort() } : {}),
+      }
+    },
+    { collaborator: true },
+  )
 
   router.on(
     'POST',
@@ -358,6 +667,9 @@ export function registerMockupRoutes(
     async (ctx) => {
       const body = objectBody(await ctx.body())
       const project = projectOf(requiredString(body, 'project'))
+      if (!canAccessProject(ctx.user, project)) {
+        throw new HttpError(403, `Access to project ${project} is not granted`)
+      }
       const title = line(requiredString(body, 'title'), 'title')
       const design = designOf(body)
       const note = noteOf(body)
@@ -384,7 +696,7 @@ export function registerMockupRoutes(
           })
           await save(project, items)
           return {
-            mockup: present(same, items),
+            mockup: present(same, items, localHost),
             pageUrl: pageUrl(project, same.id),
             replaced: true,
           }
@@ -425,118 +737,219 @@ export function registerMockupRoutes(
         if (design.bytes) await saveBytes(id, design.bytes)
         items.push(mockup)
         await save(project, items)
-        return { mockup: present(mockup, items), pageUrl: pageUrl(project, id), replaced: false }
+        return {
+          mockup: present(mockup, items, localHost),
+          pageUrl: pageUrl(project, id),
+          replaced: false,
+        }
       })
     },
-    { maxBodyBytes: MAX_BODY },
+    { maxBodyBytes: MAX_BODY, ownerOnly: true },
   )
 
-  router.on('PATCH', '/api/mockups/:id', async (ctx) => {
-    const project = projectOf(ctx.query.get('project'))
-    const note = noteOf(objectBody(await ctx.body()))
-    return serial(async () => {
-      const { items, mockup } = await find(project, ctx.params.id)
-      if (settled(items, mockup)) throw new HttpError(409, 'This choice has already been sent')
-      mockup.note = note
-      await save(project, items)
-      return { mockup: present(mockup, items) }
-    })
-  })
-
-  router.on('DELETE', '/api/mockups/:id', async (ctx) => {
-    const project = projectOf(ctx.query.get('project'))
-    return serial(async () => {
-      const { items, mockup } = await find(project, ctx.params.id)
-      const rest = items.filter((item) => item.id !== mockup.id)
-      if (rest.length) await save(project, rest)
-      else await rm(file(project), { force: true })
-      await rm(join(files, mockup.id), { force: true })
-      // Nothing is left to choose from: the question goes too (best effort; it may be gone already).
-      if (mockup.askId !== null && !rest.some((item) => item.askId === mockup.askId)) {
-        try {
-          if (await openAsk(mockup)) await request('POST', `/v1/asks/${mockup.askId}/withdraw`)
-        } catch {}
+  router.on(
+    'PATCH',
+    '/api/mockups/:id',
+    async (ctx) => {
+      const project = projectOf(ctx.query.get('project'))
+      if (!canAccessProject(ctx.user, project)) {
+        throw new HttpError(403, `Access to project ${project} is not granted`)
       }
-      return { removed: mockup.id }
-    })
-  })
+      const note = noteOf(objectBody(await ctx.body()))
+      return serial(async () => {
+        const { items, mockup } = await find(project, ctx.params.id)
+        if (settled(items, mockup)) throw new HttpError(409, 'This choice has already been sent')
+        mockup.note = note
+        await save(project, items)
+        return { mockup: present(mockup, items, localHost) }
+      })
+    },
+    { ownerOnly: true },
+  )
 
-  router.on('POST', '/api/mockups/:id/select', async (ctx) => {
-    const project = projectOf(ctx.query.get('project'))
-    const body = objectBody(await ctx.body())
-    const note = body.note === undefined ? undefined : noteOf(body)
-    return serial(async () => {
-      const { items, mockup } = await find(project, ctx.params.id)
-      const selected = choiceOf(items, mockup)
-      if (selected && selected.id !== mockup.id)
-        throw new HttpError(409, 'Another design was already chosen')
-      if (selected) return { mockup: present(mockup, items) }
-      if (mockup.askId === null) {
-        // Nobody asked: the choice is only kept here.
+  router.on(
+    'DELETE',
+    '/api/mockups/:id',
+    async (ctx) => {
+      const project = projectOf(ctx.query.get('project'))
+      if (!canAccessProject(ctx.user, project)) {
+        throw new HttpError(403, `Access to project ${project} is not granted`)
+      }
+      return serial(async () => {
+        const { items, mockup } = await find(project, ctx.params.id)
+        const rest = items.filter((item) => item.id !== mockup.id)
+        if (rest.length) await save(project, rest)
+        else await rm(file(project), { force: true })
+        await rm(join(files, mockup.id), { force: true })
+        // Nothing is left to choose from: the question goes too (best effort; it may be gone already).
+        if (mockup.askId !== null && !rest.some((item) => item.askId === mockup.askId)) {
+          try {
+            if (await openAsk(mockup)) await request('POST', `/v1/asks/${mockup.askId}/withdraw`)
+          } catch {}
+        }
+        return { removed: mockup.id }
+      })
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/mockups/:id/select',
+    async (ctx) => {
+      const project = projectOf(ctx.query.get('project'))
+      if (!canAccessProject(ctx.user, project)) {
+        throw new HttpError(403, `Access to project ${project} is not granted`)
+      }
+      const body = objectBody(await ctx.body())
+      const note = body.note === undefined ? undefined : noteOf(body)
+      return serial(async () => {
+        const { items, mockup } = await find(project, ctx.params.id)
+        const selected = choiceOf(items, mockup)
+        if (selected && selected.id !== mockup.id)
+          throw new HttpError(409, 'Another design was already chosen')
+        if (selected) return { mockup: present(mockup, items, localHost) }
+        if (mockup.askId === null) {
+          // Nobody asked: the choice is only kept here.
+          if (note !== undefined) mockup.note = note
+          mockup.selectedAt = new Date().toISOString()
+          await save(project, items)
+          return {
+            mockup: present(mockup, items, localHost),
+            delivery: 'pull' as const,
+            answerTo: null,
+          }
+        }
+        const ask = await request('GET', `/v1/asks/${mockup.askId}`)
+        checkOrigin(ask, mockup)
         if (note !== undefined) mockup.note = note
+        const text = answerText(mockup)
+        if (
+          ask.state !== 'open' &&
+          !(ask.state === 'answered' && ask.answer === text && (ask.note ?? '') === mockup.note)
+        )
+          throw new HttpError(409, 'This question was already answered or closed')
+        // Save the exact note before delivery. A retry can reconcile an answer
+        // already delivered if the final file write failed.
+        await save(project, items)
+        const answered =
+          ask.state === 'answered'
+            ? ask
+            : await request('POST', `/v1/asks/${mockup.askId}/answer`, {
+                text,
+                note: mockup.note || null,
+              })
+        checkOrigin(answered, mockup)
         mockup.selectedAt = new Date().toISOString()
         await save(project, items)
-        return { mockup: present(mockup, items), delivery: 'pull' as const, answerTo: null }
-      }
-      const ask = await request('GET', `/v1/asks/${mockup.askId}`)
-      checkOrigin(ask, mockup)
-      if (note !== undefined) mockup.note = note
-      const text = answerText(mockup)
-      if (
-        ask.state !== 'open' &&
-        !(ask.state === 'answered' && ask.answer === text && (ask.note ?? '') === mockup.note)
-      )
-        throw new HttpError(409, 'This question was already answered or closed')
-      // Save the exact note before delivery. A retry can reconcile an answer
-      // already delivered if the final file write failed.
-      await save(project, items)
-      const answered =
-        ask.state === 'answered'
-          ? ask
-          : await request('POST', `/v1/asks/${mockup.askId}/answer`, {
-              text,
-              note: mockup.note || null,
-            })
-      checkOrigin(answered, mockup)
-      mockup.selectedAt = new Date().toISOString()
-      await save(project, items)
-      return {
-        mockup: present(mockup, items),
-        delivery: answered.delivery ?? 'pull',
-        answerTo: answered.answerTo ?? null,
-      }
-    })
-  })
+        return {
+          mockup: present(mockup, items, localHost),
+          delivery: answered.delivery ?? 'pull',
+          answerTo: answered.answerTo ?? null,
+        }
+      })
+    },
+    { ownerOnly: true },
+  )
 
   /** The design as a page to put in a frame: HTML as it is, other text wrapped, images and PDFs as themselves. */
-  router.on('GET', '/api/mockups/:id/view', async (ctx) => {
-    const { mockup } = await find(projectOf(ctx.query.get('project')), ctx.params.id)
-    const { res } = ctx
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN')
-    res.setHeader('X-Content-Type-Options', 'nosniff')
-    res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('Referrer-Policy', 'no-referrer')
-    if (mockup.kind === 'image' || mockup.kind === 'pdf') {
-      let bytes: Buffer
-      try {
-        bytes = await readFile(join(files, mockup.id))
-      } catch {
-        throw new HttpError(404, 'The file for this design is gone')
+  router.on(
+    'GET',
+    '/api/mockups/:id/view',
+    async (ctx) => {
+      const project = projectOf(ctx.query.get('project'))
+      if (!canAccessProject(ctx.user, project)) {
+        throw new HttpError(403, `Access to project ${project} is not granted`)
       }
-      res.setHeader('Content-Type', mockup.mime ?? 'application/octet-stream')
-      res.setHeader('Content-Security-Policy', mockup.kind === 'pdf' ? PDF_CSP : IMAGE_CSP)
-      res.setHeader('Content-Disposition', 'inline')
-      res.end(bytes)
+      const id = ctx.params.id
+      if (!ID.test(id)) throw new HttpError(404, 'Design not found')
+      const requestedHost = ctx.query.get('host')?.trim() || null
+      const localOnly = ctx.query.get('localOnly') === '1' || ctx.query.get('localOnly') === 'true'
+      const { res } = ctx
+
+      if (
+        requestedHost &&
+        (!localHost || requestedHost.toLowerCase() !== localHost.toLowerCase())
+      ) {
+        if (localOnly) throw new HttpError(404, 'Design not found')
+        const peer = peers.find((p) => p.host.toLowerCase() === requestedHost.toLowerCase())
+        if (!peer) throw new HttpError(404, `Unknown host ${requestedHost}`)
+        const params = new URLSearchParams({ project, localOnly: '1' })
+        let upstream: Response
+        try {
+          upstream = await fetchWithTimeout(
+            fetchFn,
+            `${peer.url}/api/mockups/${encodeURIComponent(id)}/view?${params}`,
+            PEER_VIEW_TIMEOUT_MS,
+            '*/*',
+          )
+        } catch {
+          throw new HttpError(502, `Peer ${peer.host} is off or unreachable`)
+        }
+        if (!upstream.ok) {
+          if (upstream.status === 404) throw new HttpError(404, 'Design not found')
+          const status = upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502
+          throw new HttpError(status, `Peer ${peer.host} could not serve this design`)
+        }
+        const rawMime = (upstream.headers.get('content-type') ?? '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase()
+        const isHtml = rawMime === 'text/html'
+        const isPdf = rawMime === 'application/pdf'
+        const isImage = ALLOWED_IMAGE_MIMES.has(rawMime)
+        if (!isHtml && !isPdf && !isImage) {
+          throw new HttpError(502, `Peer ${peer.host} returned an unsupported design media type`)
+        }
+        const bytes = await readBoundedBytes(upstream, MAX_BINARY)
+        const upstreamCsp = upstream.headers.get('content-security-policy')?.trim() ?? ''
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+        res.setHeader('X-Content-Type-Options', 'nosniff')
+        res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('Referrer-Policy', 'no-referrer')
+        if (isHtml) {
+          res.setHeader('Content-Type', 'text/html; charset=utf-8')
+          res.setHeader(
+            'Content-Security-Policy',
+            ALLOWED_HTML_CSPS.has(upstreamCsp) ? upstreamCsp : MOCKUP_CSP,
+          )
+        } else {
+          res.setHeader('Content-Type', rawMime)
+          res.setHeader('Content-Security-Policy', isPdf ? PDF_CSP : IMAGE_CSP)
+          res.setHeader('Content-Disposition', 'inline')
+        }
+        res.end(bytes)
+        return RAW
+      }
+
+      const { mockup } = await find(project, id)
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('Referrer-Policy', 'no-referrer')
+      if (mockup.kind === 'image' || mockup.kind === 'pdf') {
+        let bytes: Buffer
+        try {
+          bytes = await readFile(join(files, mockup.id))
+        } catch {
+          throw new HttpError(404, 'The file for this design is gone')
+        }
+        res.setHeader('Content-Type', mockup.mime ?? 'application/octet-stream')
+        res.setHeader('Content-Security-Policy', mockup.kind === 'pdf' ? PDF_CSP : IMAGE_CSP)
+        res.setHeader('Content-Disposition', 'inline')
+        res.end(bytes)
+        return RAW
+      }
+      res.setHeader('Content-Type', 'text/html; charset=utf-8')
+      if (mockup.kind === 'html') {
+        res.setHeader('Content-Security-Policy', MOCKUP_CSP)
+        res.end(mockup.html)
+      } else {
+        res.setHeader('Content-Security-Policy', WRAPPED_CSP)
+        res.end(viewDocument(mockup.kind, mockup.html, mockup.title))
+      }
       return RAW
-    }
-    res.setHeader('Content-Type', 'text/html; charset=utf-8')
-    if (mockup.kind === 'html') {
-      res.setHeader('Content-Security-Policy', MOCKUP_CSP)
-      res.end(mockup.html)
-    } else {
-      res.setHeader('Content-Security-Policy', WRAPPED_CSP)
-      res.end(viewDocument(mockup.kind, mockup.html, mockup.title))
-    }
-    return RAW
-  })
+    },
+    { collaborator: true },
+  )
 }

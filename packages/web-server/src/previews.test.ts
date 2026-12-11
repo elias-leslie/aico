@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -8,10 +8,13 @@ import {
   allocatePreviewPort,
   baseDomainFromHost,
   buildPreviewHostname,
+  normalizeAgentBrowserUrl,
   normalizeSlug,
   registerPreviewRoutes,
   renderPreviewCaddy,
+  resolvePersonalAgentBrowserUrl,
 } from './previews'
+import type { RequestUser } from './users'
 
 describe('Multi-test-server preview registry (Milestone 4)', () => {
   let store: WebStore
@@ -178,5 +181,117 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
     expect(removed.status).toBe(200)
     expect(reloads).toBe(2)
     expect(readFileSync(caddyFile, 'utf8')).toContain('no active local previews')
+  })
+
+  it('exposes configured personal agentBrowserUrl only to owners, never collaborators', async () => {
+    expect(normalizeAgentBrowserUrl('https://browser.summitflow.dev/')).toBe(
+      'https://browser.summitflow.dev',
+    )
+    expect(normalizeAgentBrowserUrl('javascript:alert(1)')).toBeNull()
+    expect(normalizeAgentBrowserUrl('off')).toBeNull()
+
+    writeFileSync(
+      join(tmpDir, 'project.identity.json'),
+      JSON.stringify({
+        hosts: {
+          production_frontend: 'browser.summitflow.dev',
+          local_frontend: 'http://localhost:3022',
+        },
+      }),
+    )
+    expect(
+      resolvePersonalAgentBrowserUrl(
+        {},
+        {
+          hostName: 'davion-sidarli',
+          publicHost: 'aico.summitflow.dev',
+          browserProjectRoot: tmpDir,
+        },
+      ),
+    ).toBe('https://browser.summitflow.dev')
+    expect(
+      resolvePersonalAgentBrowserUrl(
+        {},
+        {
+          hostName: 'collab-kasadis-gem',
+          publicHost: 'collab-kasadis-gem.summitflow.dev',
+          browserProjectRoot: tmpDir,
+        },
+      ),
+    ).toBeNull()
+    expect(
+      resolvePersonalAgentBrowserUrl(
+        { AICO_AGENT_BROWSER_URL: 'off' },
+        {
+          hostName: 'davion-sidarli',
+          publicHost: 'aico.summitflow.dev',
+          browserProjectRoot: tmpDir,
+        },
+      ),
+    ).toBeNull()
+
+    const router = new Router()
+    registerPreviewRoutes(router, {
+      store,
+      host: 'davion-sidarli',
+      defaultDomain: 'summitflow.dev',
+      agentBrowserUrl: 'https://browser.summitflow.dev',
+    })
+
+    const invokeAs = async (user: RequestUser) => {
+      let responseText = ''
+      const req = {
+        method: 'GET',
+        on(event: string, cb: () => void) {
+          if (event === 'end') cb()
+          return this
+        },
+        destroy() {},
+      }
+      const res = {
+        statusCode: 200,
+        setHeader() {},
+        end(chunk?: string) {
+          responseText = chunk ?? ''
+        },
+      }
+      await router.handle(
+        req as never,
+        res as never,
+        new URL('http://127.0.0.1/api/previews'),
+        user,
+      )
+      return JSON.parse(responseText) as { items: unknown[]; agentBrowserUrl?: string }
+    }
+
+    const ownerPayload = await invokeAs({
+      email: 'kasadis@example.com',
+      name: 'Kasadis',
+      role: 'owner',
+      mode: 'local',
+      multiUser: false,
+      permissions: {
+        projects: 'all',
+        interactiveTerminals: true,
+        managePreviews: true,
+        linkPeerHub: true,
+      },
+    })
+    expect(ownerPayload.agentBrowserUrl).toBe('https://browser.summitflow.dev')
+
+    const collabPayload = await invokeAs({
+      email: 'nate@example.com',
+      name: 'Nate Freeman',
+      role: 'collaborator',
+      mode: 'cloudflare-access',
+      multiUser: true,
+      permissions: {
+        projects: ['seeyousunday'],
+        interactiveTerminals: false,
+        managePreviews: false,
+        linkPeerHub: false,
+      },
+    })
+    expect(collabPayload.agentBrowserUrl).toBeUndefined()
   })
 })

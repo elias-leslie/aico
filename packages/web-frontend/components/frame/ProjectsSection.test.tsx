@@ -1,7 +1,14 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Attention } from '@/lib/attention'
 import { resetPinnedSessionsForTest } from '@/lib/frame/pinned-sessions'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import type { ProjectSummary } from '@/lib/projects'
 import type { AdHocSlot } from '@/lib/utils/slot'
 import { SLOT_BASE } from '@/test-stubs/session-fixtures'
@@ -108,6 +115,7 @@ const overviewOk = (data: ProjectSummary[]) => ({
 beforeEach(() => {
   localStorage.clear()
   resetPinnedSessionsForTest()
+  resetAuthSessionForTest()
   hooks.requestNew.mockClear()
   hooks.openFrame.mockClear()
   hooks.overview = overviewOk([
@@ -116,6 +124,11 @@ beforeEach(() => {
     summary('docs', 'Docs'),
   ])
   setAttention({})
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  resetAuthSessionForTest()
 })
 
 describe('ProjectsSection', () => {
@@ -133,7 +146,7 @@ describe('ProjectsSection', () => {
     expect(hooks.openFrame).toHaveBeenCalledWith('/projects')
   })
 
-  it('offers New session here and Open project in the project heading menu', () => {
+  it('offers New session here, Open project, and owner-only Project settings in project heading menus', async () => {
     setAttention({ a: state('working') })
     render(
       <ProjectsSection
@@ -143,6 +156,7 @@ describe('ProjectsSection', () => {
     )
     fireEvent.click(screen.getByRole('button', { name: 'Actions for Aico' }))
     const menu = screen.getByRole('menu', { name: 'Actions for Aico' })
+    expect(within(menu).getAllByRole('menuitem').length).toBeLessThanOrEqual(6)
     fireEvent.click(
       within(menu).getByRole('menuitem', { name: 'New session here' }),
     )
@@ -155,6 +169,58 @@ describe('ProjectsSection', () => {
       }),
     )
     expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=aico')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Aico' }))
+    fireEvent.click(
+      within(screen.getByRole('menu')).getByRole('menuitem', {
+        name: 'Project settings',
+      }),
+    )
+    expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=aico&settings=1')
+
+    // Quiet project menu also links Project settings directly.
+    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Docs' }))
+    fireEvent.click(
+      within(screen.getByRole('menu')).getByRole('menuitem', {
+        name: 'Project settings',
+      }),
+    )
+    expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=docs&settings=1')
+  })
+
+  it('hides owner-only Project settings from collaborators', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/session') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              role: 'collaborator',
+              name: 'Nate Freeman',
+              email: 'nate@example.com',
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      }),
+    )
+    setAttention({ a: state('working') })
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Tray fix', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    await waitFor(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Actions for Aico' }))
+      const menu = screen.getByRole('menu', { name: 'Actions for Aico' })
+      expect(
+        within(menu).queryByRole('menuitem', { name: 'Project settings' }),
+      ).toBeNull()
+    })
   })
 
   it('pins a session via its action menu and floats it to the top of its project', () => {

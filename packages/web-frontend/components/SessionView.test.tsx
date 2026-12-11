@@ -437,4 +437,25 @@ describe('SessionView', () => {
     expect(onUpload).toHaveBeenCalledWith('external-codex')
     expect(header?.onRefresh).toBeTypeOf('function')
   })
+
+  it('opens the Preview tab in docked Workbench on desktop and full-screen /workbench on phone from the header Preview pill', () => {
+    const [desktopHeader] = headersFor([ownSession('1')], { isMobile: false })
+    const openDesktopPreview = desktopHeader?.onOpenPreview as (
+      projectId: string,
+    ) => void
+    act(() => openDesktopPreview('project-1'))
+    expect(getWorkbenchDockState('session-1')).toMatchObject({
+      open: true,
+      tab: 'preview',
+    })
+
+    const [mobileHeader] = headersFor([ownSession('2')], { isMobile: true })
+    const openMobilePreview = mobileHeader?.onOpenPreview as (
+      projectId: string,
+    ) => void
+    act(() => openMobilePreview('project-1'))
+    expect(router.push).toHaveBeenCalledWith(
+      '/workbench?tab=preview&session=session-2&project=project-1',
+    )
+  })
 })
