@@ -559,6 +559,16 @@ def test_evaluate_learning_spike_and_new_family(tmp_path):
     assert set(codes(evaluate(hours_state(1), tmp_path))) == {"sudo.summary"}
 
 
+def test_sudo_keeps_its_observed_baseline_across_a_long_shutdown(tmp_path):
+    state = hours_state(5, family="lsof", now=NOW - 32 * 86400)
+    state["hours"][sudo._hour(NOW)] = {"lsof": 4, "brandnew": 1}
+    state["actors"] = {"brandnew": {"Agent from last month": NOW - 32 * 86400}}
+    out = evaluate(state, tmp_path)
+    signal = next(s for s in out if s.code == "sudo.new_family")
+    assert signal.fields["families"] == ["brandnew"]
+    assert "48/day" in out[0].fields["base"]
+
+
 def test_a_declared_new_family_is_a_note_and_an_undeclared_one_still_warns(tmp_path):
     site = site_for(tmp_path)
     new = hours_state(5)

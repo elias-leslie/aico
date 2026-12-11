@@ -722,10 +722,10 @@ lab_use_files = ["/var/lib/host-steward/agent-hints/lab-use.json"]
 bridge = "labnet"
 nft_table = "inet lab_isolation"
 allow = [
-  # Aico's enrolled lab workers (VM 200 agent-work 10.20.0.114, VM 201 neri-hunters 10.20.0.115) to the full peers'
-  # fleet link (CT 190 and the workstation), and CT 190 back to them.
-  { from = ["10.20.0.114", "10.20.0.115"], to = ["192.168.86.59", "192.168.86.128"], proto = "tcp", port = 7449 },
-  { from = ["192.168.86.59"], to = ["10.20.0.114", "10.20.0.115"], proto = "tcp", port = 7449 },
+  # Enrolled workers (220 collab-kasadis-gem, 200 agent-work, 201 neri-hunters) to the fleet link
+  # on CT 190 and the workstation, and CT 190 back to those workers.
+  { from = ["10.20.0.111", "10.20.0.114", "10.20.0.115"], to = ["192.168.86.59", "192.168.86.128"], proto = "tcp", port = 7449 },
+  { from = ["192.168.86.59"], to = ["10.20.0.111", "10.20.0.114", "10.20.0.115"], proto = "tcp", port = 7449 },
   # OmniNull agents to the hub.
   { to = ["192.168.86.58"], proto = "tcp", port = 9443 },
   # The workstation into the lab.

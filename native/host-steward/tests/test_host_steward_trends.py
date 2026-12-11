@@ -474,9 +474,13 @@ def test_segment_guard_open_is_failed_and_absent_is_idle():
 def test_lab_flows_page_only_outside_the_allow_list():
     guard = [g for g in DATA["site"]["segment_guards"] if g["bridge"] == "labnet"]
     worker = "NET labnet 10.20.0.1/24\nFL labnet tcp 10.20.0.114 192.168.86.128 7449\n"
+    worker += "FL labnet tcp 192.168.86.59 10.20.0.111 7449\nFL labnet tcp 10.20.0.111 192.168.86.59 7449\n"
     flows = guests.lab_flows(worker + "FL labnet udp 10.20.0.115 224.0.0.251 5353\n", guard)
     assert flows[0].state == "ok"
     for escape in (
+        "FL labnet tcp 192.168.86.59 10.20.0.111 22\n",
+        "FL labnet tcp 10.20.0.111 192.168.86.59 22\n",
+        "FL labnet tcp 192.168.86.40 10.20.0.111 7449\n",
         "FL labnet tcp 10.20.0.114 192.168.86.128 22\n",  # a worker to another workstation port
         "FL labnet tcp 10.20.0.110 192.168.86.128 7449\n",  # a lab guest that isn't a worker
         "FL labnet tcp 192.168.86.40 10.20.0.114 22\n",  # into the lab from another LAN machine

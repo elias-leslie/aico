@@ -553,21 +553,18 @@ def _stats(state: dict[str, Any], now: float, cfg: dict[str, Any]) -> dict[str, 
     for h in cur_keys:
         for fam, n in hours.get(h, {}).items():
             last24[fam] = last24.get(fam, 0) + n
-    # baseline: full 24h windows before the current one that the stored hours cover
-    first = min(
-        (datetime.strptime(h, "%Y-%m-%dT%H").replace(tzinfo=UTC).timestamp() for h in hours),
-        default=now,
-    )
-    windows: list[dict[str, int]] = []
-    for d in range(1, 15):
-        start = now - (d + 1) * 86400
-        if start + 3600 < first:
-            break
-        w: dict[str, int] = {}
-        for i in range(24):
-            for fam, n in hours.get(_hour(start + 3600 + i * 3600), {}).items():
-                w[fam] = w.get(fam, 0) + n
-        windows.append(w)
+    # The journal stores hours with calls. After a shutdown, empty calendar days are
+    # missing observations, not days with zero calls that make every command look new.
+    days: dict[int, dict[str, int]] = {}
+    for hour, counts in hours.items():
+        at = datetime.strptime(hour, "%Y-%m-%dT%H").replace(tzinfo=UTC).timestamp()
+        day = int((now - at) // 86400)
+        if day < 1:
+            continue
+        window = days.setdefault(day, {})
+        for fam, n in counts.items():
+            window[fam] = window.get(fam, 0) + n
+    windows = [days[d] for d in sorted(days)[:14]]
     learned = len(windows) >= int(cfg["learn_days"])
     median = (
         statistics.median([sum(w.values()) for w in windows])
@@ -587,17 +584,16 @@ def _hour_name(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).astimezone().strftime("%a %H:00")
 
 
-def _agents_of(family: str, state: dict[str, Any]) -> str:
+def _actors(family: str, state: dict[str, Any], hour_keys: set[str]) -> str:
+    """Only attribute this day's calls to callers seen in the same window."""
     labels = (state.get("actors") or {}).get(family) or {}
-    return " or ".join(sorted(labels, key=lambda name: -float(labels[name]))[:2]) or "an agent session"
+    current = [name for name, at in labels.items() if _hour(float(at)) in hour_keys]
+    return " or ".join(sorted(current, key=lambda name: -float(labels[name]))[:2])
 
 
-def _with_actor(family: str, state: dict[str, Any]) -> str:
-    """"userdel (Agent in session 8e2f1c0a)": the command family and who ran it, newest caller first; the bare
-    family when no caller was traced (never the command's arguments)."""
-    labels = (state.get("actors") or {}).get(family) or {}
-    names = sorted(labels, key=lambda name: -float(labels[name]))[:2]
-    return f"{family} ({' or '.join(names)})" if names else family
+def _with_actor(family: str, state: dict[str, Any], hour_keys: set[str]) -> str:
+    names = _actors(family, state, hour_keys)
+    return f"{family} ({names})" if names else family
 
 
 def _new_family_declared(
@@ -678,7 +674,7 @@ def evaluate(
                         {
                             "n": len(manual),
                             "plural": "" if len(manual) == 1 else "s",
-                            "families": [_with_actor(f, state) for f in manual],
+                            "families": [_with_actor(f, state, st["keys"]) for f in manual],
                         },
                     )
                 )
@@ -688,7 +684,7 @@ def evaluate(
                     if f in auto
                     else f"{f} from {declare.name(declared[f])}"
                     if f in declared
-                    else f"{f} from {_agents_of(f, state)}"
+                    else f"{f} from {_actors(f, state, st['keys']) or 'an agent session'}"
                     for f in new[:6]
                 )
                 out.append(
@@ -700,7 +696,7 @@ def evaluate(
                 out.append(Signal("sudo.family_spike", "warn", {"spikes": "; ".join(manual_s[:6])}))
             else:
                 by = "; ".join(
-                    f"{t} ({', '.join(auto[f][:2]) if f in auto else _agents_of(f, state)})" for f, t in spikes[:6]
+                    f"{t} ({', '.join(auto[f][:2]) if f in auto else _actors(f, state, st['keys']) or 'an agent session'})" for f, t in spikes[:6]
                 )
                 out.append(Signal("sudo.family_spike.auto", "ok", {"by": by}, note=True))
     out += _open_signals(state, now, ctx, host, float(auth["hold_hours"]), cap)
