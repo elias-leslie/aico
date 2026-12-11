@@ -1,4 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react'
+import { useEffect, useState } from 'react'
+import { flushSync } from 'react-dom'
 import {
   afterEach,
   beforeAll,
@@ -8,6 +10,7 @@ import {
   it,
   vi,
 } from 'vitest'
+import { Popover } from '@/components/projects/Popover'
 import {
   markAnswered,
   markFailed,
@@ -208,6 +211,105 @@ describe('the left side on a desktop', () => {
     nav.pathname = '/status'
     show('Status')
     fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(nav.push).toHaveBeenCalledWith('/?session=s1')
+    publishShownSession(null)
+  })
+
+  it('one Escape closes an open sheet on /projects while staying in Full tier, and a second Escape leaves /projects', () => {
+    publishShownSession('s1')
+    nav.pathname = '/projects'
+
+    function ProjectsWithSheet() {
+      const [sheetOpen, setSheetOpen] = useState(true)
+      return (
+        <div>
+          <h1>Projects</h1>
+          {sheetOpen && (
+            <Popover
+              label="Project settings"
+              sheet
+              onClose={() => setSheetOpen(false)}
+            >
+              <p>Settings body</p>
+            </Popover>
+          )}
+        </div>
+      )
+    }
+
+    render(
+      <FrameProvider page={<ProjectsWithSheet />}>
+        <Probe />
+        <LeftSide
+          onNewSession={vi.fn()}
+          rail={<p>Rail marks</p>}
+          panel={<p>Session list</p>}
+        />
+      </FrameProvider>,
+    )
+
+    expect(tier()).toBe('full')
+    const dialog = screen.getByRole('dialog', { name: 'Project settings' })
+    expect(dialog).toBeVisible()
+
+    // First Escape closes only the sheet, keeping /projects open.
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    expect(
+      screen.queryByRole('dialog', { name: 'Project settings' }),
+    ).toBeNull()
+    expect(tier()).toBe('full')
+    expect(nav.push).not.toHaveBeenCalled()
+
+    // Second Escape (with no sheet mounted) leaves /projects back to the session.
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(tier()).toBe('panel')
+    expect(nav.push).toHaveBeenCalledWith('/?session=s1')
+    publishShownSession(null)
+  })
+
+  it('keeps Full tier open even when a dialog unmounts synchronously on Escape without preventDefault', () => {
+    publishShownSession('s1')
+    nav.pathname = '/projects'
+
+    function SyncClosingDialog() {
+      const [open, setOpen] = useState(true)
+      useEffect(() => {
+        if (!open) return
+        const onKey = (event: KeyboardEvent) => {
+          if (event.key === 'Escape') {
+            flushSync(() => setOpen(false))
+          }
+        }
+        document.addEventListener('keydown', onKey)
+        return () => document.removeEventListener('keydown', onKey)
+      }, [open])
+      return open ? (
+        <div role="dialog" aria-modal="true" aria-label="Sync sheet">
+          Sheet
+        </div>
+      ) : null
+    }
+
+    render(
+      <FrameProvider page={<SyncClosingDialog />}>
+        <Probe />
+        <LeftSide
+          onNewSession={vi.fn()}
+          rail={<p>Rail marks</p>}
+          panel={<p>Session list</p>}
+        />
+      </FrameProvider>,
+    )
+
+    expect(tier()).toBe('full')
+    const dialog = screen.getByRole('dialog', { name: 'Sync sheet' })
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Sync sheet' })).toBeNull()
+    expect(tier()).toBe('full')
+    expect(nav.push).not.toHaveBeenCalled()
+
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(tier()).toBe('panel')
     expect(nav.push).toHaveBeenCalledWith('/?session=s1')
     publishShownSession(null)
   })

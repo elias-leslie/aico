@@ -4,7 +4,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { type ReactNode, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { homeHref } from '@/lib/frame/shown-session'
 import { SETTINGS_PLACES, type SettingsPlace } from '../frame/settings-places'
 import styles from './SettingsDialog.module.css'
@@ -24,6 +24,20 @@ export function SettingsDialog({
   const [opener] = useState<Element | null>(() =>
     typeof document === 'undefined' ? null : document.activeElement,
   )
+  const navRef = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    const active = navRef.current?.querySelector<HTMLElement>(
+      '[aria-current="page"]',
+    )
+    if (
+      active &&
+      active.getAttribute('href') === place.href &&
+      typeof active.scrollIntoView === 'function'
+    ) {
+      active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  }, [place.href])
   return (
     <Dialog.Root
       open
@@ -37,6 +51,9 @@ export function SettingsDialog({
           className={`lantern-sheet lantern-enter ${styles.dialog}`}
           data-testid="settings-dialog"
           aria-describedby={undefined}
+          onEscapeKeyDown={(event) => {
+            event.stopPropagation()
+          }}
           onCloseAutoFocus={(event) => {
             const back =
               opener instanceof HTMLElement && opener.isConnected
@@ -57,7 +74,11 @@ export function SettingsDialog({
               <X className="h-[18px] w-[18px]" strokeWidth={1.7} />
             </Dialog.Close>
           </header>
-          <nav className={styles.nav} aria-label="Settings sections">
+          <nav
+            ref={navRef}
+            className={styles.nav}
+            aria-label="Settings sections"
+          >
             {SETTINGS_PLACES.map((entry) => {
               const Icon = entry.icon
               return (

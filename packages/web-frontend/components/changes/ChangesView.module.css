@@ -710,23 +710,51 @@
   border: 0;
 }
 
-@media (max-width: 640px) {
-  .toolbar {
-    padding: 8px 10px;
-  }
-
+@media (max-width: 767px), (pointer: coarse) {
   .select,
   .btn,
-  .noteInput {
-    min-height: 40px;
+  .noteInput,
+  .branchChip,
+  .hostPill,
+  .allLink,
+  .actionLink,
+  .diffFileHeader {
+    height: auto;
+    min-height: 44px;
+  }
+
+  .btn,
+  .branchChip,
+  .hostPill,
+  .actionLink {
+    min-width: 44px;
+  }
+
+  .seg {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .seg::-webkit-scrollbar {
+    display: none;
   }
 
   .segBtn {
-    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    height: auto;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 9px;
   }
+}
 
-  .hostPill {
-    min-height: 36px;
+@media (max-width: 640px) {
+  .toolbar {
+    padding: 8px 10px;
   }
 
   .scrollArea {
@@ -741,10 +769,6 @@
   .cardActions .btn {
     flex: 1;
     justify-content: center;
-  }
-
-  .diffFileHeader {
-    min-height: 42px;
   }
 
   .lineNumOld {

@@ -897,4 +897,39 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
     expect(screen.queryByRole('button', { name: 'Add item to Now' })).toBeNull()
     expect(screen.getByRole('tab', { name: 'Time' })).toBeInTheDocument()
   })
+
+  it('consumes Escape inside ProjectSettingsSheet without propagating to parent page handlers', async () => {
+    routes['/api/projects/portfolio'] = () => Response.json(RICH_DETAIL)
+    const onClosed = vi.fn()
+    const windowEscape = vi.fn()
+    window.addEventListener('keydown', windowEscape)
+
+    try {
+      show('portfolio', vi.fn(), {
+        initialSettingsOpen: true,
+        onSettingsClosed: onClosed,
+      })
+
+      const dialog = await screen.findByRole('dialog', {
+        name: 'Project settings',
+      })
+      const escapeEvent = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      })
+      dialog.dispatchEvent(escapeEvent)
+
+      await vi.waitFor(() => {
+        expect(
+          screen.queryByRole('dialog', { name: 'Project settings' }),
+        ).toBeNull()
+      })
+      expect(onClosed).toHaveBeenCalledTimes(1)
+      expect(escapeEvent.defaultPrevented).toBe(true)
+      expect(windowEscape).not.toHaveBeenCalled()
+    } finally {
+      window.removeEventListener('keydown', windowEscape)
+    }
+  })
 })

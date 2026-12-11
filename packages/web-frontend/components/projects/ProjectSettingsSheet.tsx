@@ -93,7 +93,10 @@ export function ProjectSettingsSheet({
     const opener = document.activeElement as HTMLElement | null
     panelRef.current?.focus()
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !update.isPending) onClose()
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!update.isPending) onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => {

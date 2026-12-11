@@ -98,7 +98,9 @@ export function useFrame(): Frame | null {
 
 /** Whether a dialog sits over the page: Esc is then the dialog's. */
 function dialogOpen(): boolean {
-  return !!document.querySelector('[role="dialog"], [aria-modal="true"]')
+  return !!document.querySelector(
+    '[role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+  )
 }
 
 function inSession(target: EventTarget | null): boolean {
@@ -303,7 +305,14 @@ export function FrameProvider({
   // session (caught before the session sees them); Esc back to Panel from Full.
   useEffect(() => {
     if (!docked) return
+    // Record Escape events that start while a dialog/sheet is mounted so a sheet
+    // listener that closes its dialog on document never lets the same Escape also
+    // exit the underlying Full-tier page on window bubble.
+    const escapeWithDialog = new WeakSet<KeyboardEvent>()
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && dialogOpen()) {
+        escapeWithDialog.add(event)
+      }
       const key = tierKey(event)
       if (!key) return
       event.preventDefault()
@@ -314,7 +323,12 @@ export function FrameProvider({
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented) return
       if (tier !== 'full') return
-      if (dialogOpen() || inSession(event.target) || typingIn(event.target))
+      if (
+        escapeWithDialog.has(event) ||
+        dialogOpen() ||
+        inSession(event.target) ||
+        typingIn(event.target)
+      )
         return
       event.preventDefault()
       setTier(restTier)

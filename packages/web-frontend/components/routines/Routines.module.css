@@ -288,7 +288,20 @@
   gap: 8px;
   margin-top: 4px;
 }
-@media (max-width: 1023px) {
+@media (max-width: 767px), (pointer: coarse) {
+  .head {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+  }
+  .head .top {
+    width: 100%;
+  }
+  .groupHead {
+    min-height: 44px;
+  }
+}
+@media (max-width: 1023px), (pointer: coarse) {
   .controls :global(.lantern-btn),
   .note :global(.lantern-btn),
   .modeGroup :global(.lantern-btn),
@@ -296,6 +309,8 @@
   .input {
     min-height: 44px;
   }
+}
+@media (max-width: 1023px) {
   .sheet {
     max-width: none;
     border-radius: 14px 14px 0 0;

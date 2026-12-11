@@ -28,7 +28,10 @@ export function NewProjectSheet({
     const opener = document.activeElement as HTMLElement | null
     inputRef.current?.focus()
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !creating) onClose()
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      if (!creating) onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => {

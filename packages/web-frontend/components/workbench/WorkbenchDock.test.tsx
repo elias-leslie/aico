@@ -237,4 +237,52 @@ describe('WorkbenchDock', () => {
     )
     expect(getWorkbenchDockState('sess-agent').open).toBe(false)
   })
+
+  it('shows horizontal scroll cues only when tabs overflow and scrolls on click', () => {
+    const session = makeProjectSession('claude-code')
+    openDockedWorkbench('sess-agent', 'files')
+
+    render(<WorkbenchDock session={session} />)
+
+    // At default width with no overflow, no scroll arrows render.
+    expect(screen.queryByTestId('workbench-tabs-scroll-left')).toBeNull()
+    expect(screen.queryByTestId('workbench-tabs-scroll-right')).toBeNull()
+
+    const tabList = screen.getByRole('tablist', { name: 'Workbench' })
+    let scrollLeft = 0
+    Object.defineProperty(tabList, 'clientWidth', {
+      configurable: true,
+      get: () => 280,
+    })
+    Object.defineProperty(tabList, 'scrollWidth', {
+      configurable: true,
+      get: () => 400,
+    })
+    Object.defineProperty(tabList, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeft,
+      set: (value: number) => {
+        scrollLeft = Math.max(0, Math.min(120, value))
+      },
+    })
+    tabList.scrollBy = vi.fn((options?: ScrollToOptions | number) => {
+      const delta = typeof options === 'number' ? options : (options?.left ?? 0)
+      scrollLeft = Math.max(0, Math.min(120, scrollLeft + delta))
+    }) as typeof tabList.scrollBy
+
+    fireEvent.scroll(tabList)
+    expect(screen.queryByTestId('workbench-tabs-scroll-left')).toBeNull()
+    const rightCue = screen.getByTestId('workbench-tabs-scroll-right')
+    expect(rightCue).toBeVisible()
+
+    fireEvent.click(rightCue)
+    expect(scrollLeft).toBe(120)
+    expect(screen.getByTestId('workbench-tabs-scroll-left')).toBeVisible()
+    expect(screen.queryByTestId('workbench-tabs-scroll-right')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('workbench-tabs-scroll-left'))
+    expect(scrollLeft).toBe(0)
+    expect(screen.queryByTestId('workbench-tabs-scroll-left')).toBeNull()
+    expect(screen.getByTestId('workbench-tabs-scroll-right')).toBeVisible()
+  })
 })

@@ -145,6 +145,9 @@ export function UpdateConfirmSheet({
           data-testid="update-confirm-sheet"
           aria-describedby={undefined}
           className={`lantern-sheet lantern-enter ${styles.sheet}`}
+          onEscapeKeyDown={(event) => {
+            event.stopPropagation()
+          }}
         >
           <SheetHandle />
           <SheetTitleBar title="Tool updates" />

@@ -6,6 +6,7 @@ import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { HistoryAnswered } from './HistoryAnswered'
 import { HistoryList } from './HistoryList'
+import styles from './HistoryPage.module.css'
 import { HistoryToday } from './HistoryToday'
 import { HistoryTranscript } from './HistoryTranscript'
 
@@ -22,7 +23,11 @@ function OwnerHistoryTabs({
   const now = useClock(60_000)
   const answeredCount = answeredAsks(asks, now).length
   return (
-    <div role="tablist" aria-label="History sections" className="lantern-seg">
+    <div
+      role="tablist"
+      aria-label="History sections"
+      className={`lantern-seg ${styles.tabs}`}
+    >
       <button
         type="button"
         role="tab"

@@ -22,7 +22,10 @@ export function Popover({
     const opener = document.activeElement as HTMLElement | null
     ref.current?.focus()
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose()
+      if (event.key !== 'Escape') return
+      event.preventDefault()
+      event.stopPropagation()
+      onClose()
     }
     document.addEventListener('keydown', onKey)
     return () => {
@@ -42,6 +45,7 @@ export function Popover({
         ref={ref}
         className={sheet ? `${styles.pop} ${styles.sheet}` : styles.pop}
         role="dialog"
+        aria-modal={sheet ? 'true' : undefined}
         aria-label={label}
         tabIndex={-1}
       >

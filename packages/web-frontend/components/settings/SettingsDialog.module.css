@@ -65,6 +65,7 @@
 .item {
   display: flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 10px;
   min-height: 36px;
   padding: 0 10px;
@@ -72,6 +73,7 @@
   color: var(--mist);
   font-size: 13.5px;
   text-decoration: none;
+  white-space: nowrap;
   transition:
     background 0.18s var(--ease-arrival),
     color 0.18s var(--ease-arrival);
@@ -117,28 +119,35 @@
   .nav {
     flex-direction: row;
     gap: 4px;
+    min-width: 0;
     padding: 6px 8px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
-    overflow: auto hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
   }
-  /* Every place fits at 390 with its name under its icon: a touch has no tooltip to name it. */
+  .nav::-webkit-scrollbar {
+    display: none;
+  }
+  /* Horizontal scroll strip on phones: keep every label intact and >= 44x44 touch target. */
   .item {
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 0 0 auto;
+    flex-shrink: 0;
     flex-direction: column;
     justify-content: center;
     gap: 3px;
-    min-height: 48px;
-    padding: 4px 2px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 7px 10px;
     font-size: 11px;
     line-height: 1.1;
     white-space: nowrap;
   }
   .label {
-    max-width: 100%;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .pane {
     padding: 12px 14px calc(24px + env(safe-area-inset-bottom));

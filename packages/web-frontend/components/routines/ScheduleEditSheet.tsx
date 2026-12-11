@@ -179,6 +179,10 @@ export function ScheduleEditSheet({
           aria-labelledby={titleId}
           data-testid={`schedule-sheet-${routine.kind}`}
           className="fixed inset-0 z-[10001] flex items-end justify-center p-0 outline-none sm:items-center sm:p-4"
+          onEscapeKeyDown={(event) => {
+            event.stopPropagation()
+            if (update.isPending) event.preventDefault()
+          }}
         >
           <form
             onSubmit={save}

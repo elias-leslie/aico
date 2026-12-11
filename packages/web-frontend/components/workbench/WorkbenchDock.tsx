@@ -1,8 +1,8 @@
 'use client'
 
 import { clsx } from 'clsx'
-import { ExternalLink, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight, ExternalLink, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ChangesView } from '@/components/changes/ChangesView'
 import { useFrame } from '@/components/frame/FrameContext'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
@@ -70,6 +70,7 @@ export function WorkbenchDock({
   const hasTabs = sessionTabs.length > 0 || globalTabs.length > 0
 
   const rootRef = useRef<HTMLElement>(null)
+  const tabListRef = useRef<HTMLDivElement>(null)
   const dragRef = useRef<{
     x: number
     start: number
@@ -78,9 +79,27 @@ export function WorkbenchDock({
   const lastDragWidth = useRef(0)
   const [dragWidth, setDragWidth] = useState<number | null>(null)
   const [popupBlocked, setPopupBlocked] = useState(false)
+  const [tabOverflow, setTabOverflow] = useState({ left: false, right: false })
 
   // If a session restores with the dock open on a <1600px viewport, fold Panel -> Rail once.
   const visible = dock.open && hasTabs
+  const shownWidth = dragWidth ?? dock.width
+
+  const updateTabOverflow = useCallback(() => {
+    const el = tabListRef.current
+    if (!el) {
+      setTabOverflow((prev) =>
+        prev.left || prev.right ? { left: false, right: false } : prev,
+      )
+      return
+    }
+    const left = el.scrollLeft > 2
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 2
+    setTabOverflow((prev) =>
+      prev.left === left && prev.right === right ? prev : { left, right },
+    )
+  }, [])
+
   useEffect(() => {
     if (!visible) return
     notifyWorkbenchDockOpen()
@@ -91,13 +110,46 @@ export function WorkbenchDock({
     if (!visible) setPopupBlocked(false)
   }, [visible])
 
+  // Keep horizontal scroll cues synced as the dock resizes or tabs change.
+  const tabCount = sessionTabs.length + globalTabs.length
+  useEffect(() => {
+    if (!visible || shownWidth <= 0 || tabCount === 0) return
+    updateTabOverflow()
+    const el = tabListRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(updateTabOverflow)
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [visible, shownWidth, tabCount, updateTabOverflow])
+
+  // Keep the selected tab visible when switching tabs in a narrowed dock.
+  useEffect(() => {
+    if (!visible) return
+    const active = tabListRef.current?.querySelector<HTMLElement>(
+      `#workbench-dock-tab-${dock.tab}`,
+    )
+    if (typeof active?.scrollIntoView === 'function') {
+      active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+    updateTabOverflow()
+  }, [visible, dock.tab, updateTabOverflow])
+
   if (!visible) return null
 
   const containerWidth = () =>
     rootRef.current?.parentElement?.getBoundingClientRect().width ||
     (typeof window !== 'undefined' ? window.innerWidth : 1440)
 
-  const shownWidth = dragWidth ?? dock.width
+  const scrollTabs = (delta: number) => {
+    const el = tabListRef.current
+    if (!el) return
+    if (typeof el.scrollBy === 'function') {
+      el.scrollBy({ left: delta, behavior: 'smooth' })
+    } else {
+      el.scrollLeft += delta
+    }
+    updateTabOverflow()
+  }
   const shellCompanion =
     session && session.mode !== 'shell'
       ? session.companions.find((companion) => companion.mode === 'shell')
@@ -147,10 +199,7 @@ export function WorkbenchDock({
           })
         }}
       >
-        <Icon
-          className={clsx('h-3.5 w-3.5', styles.tabIcon)}
-          strokeWidth={1.7}
-        />
+        <Icon className={clsx('h-3 w-3', styles.tabIcon)} strokeWidth={1.7} />
         {entry.label}
       </button>
     )
@@ -289,20 +338,60 @@ export function WorkbenchDock({
       </div>
 
       <div className={styles.tabBar}>
-        <div role="tablist" aria-label="Workbench" className={styles.tabList}>
-          <span className="contents" data-workbench-group="session">
-            {sessionTabs.map(renderTabButton)}
-          </span>
-          {sessionTabs.length > 0 && globalTabs.length > 0 && (
-            <span
-              className={styles.vsep}
-              aria-hidden="true"
-              data-testid="workbench-group-divider"
-            />
+        <div className={styles.tabTrack}>
+          {tabOverflow.left && (
+            <button
+              type="button"
+              className={clsx(styles.scrollCue, styles.scrollCueLeft)}
+              aria-label="Scroll tabs left"
+              title="Scroll tabs left"
+              data-testid="workbench-tabs-scroll-left"
+              onClick={() => scrollTabs(-140)}
+            >
+              <ChevronLeft
+                className="h-3.5 w-3.5"
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+            </button>
           )}
-          <span className="contents" data-workbench-group="global">
-            {globalTabs.map(renderTabButton)}
-          </span>
+          <div
+            ref={tabListRef}
+            role="tablist"
+            aria-label="Workbench"
+            className={styles.tabList}
+            onScroll={updateTabOverflow}
+          >
+            <span className="contents" data-workbench-group="session">
+              {sessionTabs.map(renderTabButton)}
+            </span>
+            {sessionTabs.length > 0 && globalTabs.length > 0 && (
+              <span
+                className={styles.vsep}
+                aria-hidden="true"
+                data-testid="workbench-group-divider"
+              />
+            )}
+            <span className="contents" data-workbench-group="global">
+              {globalTabs.map(renderTabButton)}
+            </span>
+          </div>
+          {tabOverflow.right && (
+            <button
+              type="button"
+              className={clsx(styles.scrollCue, styles.scrollCueRight)}
+              aria-label="Scroll tabs right"
+              title="Scroll tabs right"
+              data-testid="workbench-tabs-scroll-right"
+              onClick={() => scrollTabs(140)}
+            >
+              <ChevronRight
+                className="h-3.5 w-3.5"
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+            </button>
+          )}
         </div>
 
         {popupBlocked && (
@@ -320,7 +409,7 @@ export function WorkbenchDock({
             data-testid="workbench-dock-popout"
             onClick={handlePopOut}
           >
-            <ExternalLink className="h-4 w-4" strokeWidth={1.7} />
+            <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.7} />
           </button>
           <button
             type="button"
@@ -330,7 +419,7 @@ export function WorkbenchDock({
             data-testid="workbench-dock-close"
             onClick={() => closeDockedWorkbench(sessionKey)}
           >
-            <X className="h-4 w-4" strokeWidth={1.7} />
+            <X className="h-3.5 w-3.5" strokeWidth={1.7} />
           </button>
         </div>
       </div>

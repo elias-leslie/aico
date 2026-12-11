@@ -1,0 +1,9 @@
+/* History section toggle: >= 44px touch targets on phones and coarse pointers. */
+@media (max-width: 767px), (pointer: coarse) {
+  :global(.lantern-seg).tabs button {
+    height: auto;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 12px;
+  }
+}

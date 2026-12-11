@@ -63,6 +63,10 @@ export function ConfirmationDialog({
           aria-labelledby={titleId}
           aria-describedby={messageId}
           className="fixed inset-0 z-[10001] flex items-center justify-center p-4 outline-none"
+          onEscapeKeyDown={(event) => {
+            event.stopPropagation()
+            if (isPending) event.preventDefault()
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault()
             confirmButtonRef.current?.focus()

@@ -55,6 +55,7 @@
 
 .field:focus-within {
   border-color: var(--lantern);
+  box-shadow: 0 0 0 1px var(--lantern);
 }
 
 .input {
@@ -65,6 +66,20 @@
   background: transparent;
   color: var(--bone);
   font-size: 13px;
+}
+
+.input:focus,
+.input:focus-visible {
+  outline: none;
+}
+
+.input::-webkit-search-cancel-button,
+.input::-webkit-search-decoration,
+.input::-webkit-search-results-button,
+.input::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
 }
 
 .input::placeholder {
@@ -95,6 +110,11 @@
 .clearBtn:hover {
   background: var(--paper-veil);
   color: var(--bone);
+}
+
+.clearBtn:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 1px;
 }
 
 .dropdown {
@@ -201,6 +221,12 @@
 
   .field {
     height: 44px;
+  }
+
+  .clearBtn {
+    width: 44px;
+    height: 44px;
+    margin-right: -9px;
   }
 
   .kbd {
