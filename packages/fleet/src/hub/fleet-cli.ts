@@ -1,7 +1,7 @@
 // Enrollment crosses the owner's existing Needs-you surface. Only public key
 // material is displayed or copied; root pins it after the exact ask is approved.
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { aicoDataDir } from '@aico/shared/data-dir'
@@ -15,16 +15,11 @@ import {
   signRelease,
   verifyRelease,
 } from '../releases'
-import {
-  forgetLogin,
-  loadToolSecrets,
-  pushToolLogins,
-  receiveLogins,
-  secretsDir,
-  toolEnvironment,
-} from '../secrets'
+import { forgetLogin, pushToolLogins, receiveLogins, secretsDir, toolEnvironment } from '../secrets'
 import { readSettings } from '../settings'
 import { approvePin, type Pin, parsePins } from '../trust'
+import { runCommand } from './host-admin'
+import { probeLocalProviders } from './host-admin-probe'
 import type { HubPorts } from './types'
 import { pushRelease, receiveUpdate, updateResult } from './update'
 
@@ -95,22 +90,11 @@ export async function runFleet(
     })
   }
   if (command === 'login-status') {
-    const entries = loadToolSecrets()
-    io.out(
-      JSON.stringify({
-        host: machineName(hostname()),
-        tools: [...new Set(entries.map((entry) => entry.tool))].map((tool) => ({
-          tool,
-          state: entries
-            .filter((entry) => entry.tool === tool)
-            .every((entry) => existsSync(join(secretsDir(), entry.file)))
-            ? 'signed_in'
-            : 'needs_sign_in',
-          source: 'Aico secrets folder',
-          credentials: [],
-        })),
-      }),
-    )
+    const probed = await probeLocalProviders({
+      logins: ports.tools.logins,
+      run: runCommand,
+    })
+    io.out(JSON.stringify(probed))
     return 0
   }
   if (command === 'push-logins') {

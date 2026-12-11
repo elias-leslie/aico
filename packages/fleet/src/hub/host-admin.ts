@@ -6,15 +6,42 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { HttpError } from '@aico/shared/http'
-import type { ToolLogin } from '@aico/shared/tool-login'
+import type { ToolLogin, ToolLoginStatus } from '@aico/shared/tool-login'
 import { execArgv, requestExec } from '../exec'
 import { type HostEntry, hostsFilePath } from '../hosts'
 import { linkPaths } from '../link'
 import { type PeerAnswer, PeerUnavailable, peerRequest } from '../peer-http'
 import { pushToolLogins, setToolGrant } from '../secrets'
 import { readSettings } from '../settings'
+import {
+  buildRemoteProbeCommand,
+  buildSignInCommand,
+  buildSignOutAction,
+  DEFAULT_PROVIDER_LOGINS,
+  mergeToolStatuses,
+  PROVIDER_PROBE_VERSION,
+  parsePiAuthFile,
+  parseRemoteProbeOutput,
+  probeLocalProviders,
+  readAccountProfiles,
+  resolveProfileSignInEnv,
+} from './host-admin-probe'
 import { downReason } from './peer'
 import type { HubTools } from './types'
+
+export {
+  buildRemoteProbeCommand,
+  buildSignInCommand,
+  buildSignOutAction,
+  DEFAULT_PROVIDER_LOGINS,
+  mergeToolStatuses,
+  PROVIDER_PROBE_VERSION,
+  parsePiAuthFile,
+  parseRemoteProbeOutput,
+  probeLocalProviders,
+  readAccountProfiles,
+  resolveProfileSignInEnv,
+}
 
 /** A command's exit code (null when it could not run or timed out), its
  * stdout, and the last line it printed on stderr (else stdout) for a reason. */
@@ -206,49 +233,31 @@ export class HostAdmin {
         host: name,
         reason: 'the host did not answer with JSON',
       })
-    return { ...parsed, host: name, checkedAt: Date.now(), actions: this.actions() }
+    // Older Tether peers only reported Aico's static secrets folder (omitting CLI
+    // logins like agy/codex and Pi's auth.json providers). Augment them with a
+    // zero-secret remote probe when probeVersion is absent and only secrets-folder
+    // (or zero) entries came back.
+    const rawTools = Array.isArray(parsed.tools) ? (parsed.tools as ToolLoginStatus[]) : []
+    const secretsOnly =
+      typeof parsed.probeVersion !== 'number' &&
+      rawTools.every((item) => item?.source === 'Aico secrets folder')
+    const tools = secretsOnly
+      ? mergeToolStatuses(rawTools, await this.localStatus(name, entry, control))
+      : rawTools
+    return { ...parsed, host: name, tools, checkedAt: Date.now(), actions: this.actions() }
   }
 
-  /** Without the fleet command: each tool's own login file on the host says whether it
-   * is signed in (a file can hold an expired login; the tool says so when run). */
+  /** Without a current fleet login-status probe: check each tool's CLI binary,
+   * auth file, and zero-secret status metadata on the host in one round trip. */
   private async localStatus(
     name: string,
     entry: HostEntry,
     control: string,
-  ): Promise<Record<string, unknown>[]> {
-    const logins = Object.entries(this.logins())
-    const checks = logins
-      .filter(([, login]) => login.local)
-      .map(([tool, login]) => {
-        const { bin, authFile } = login.local as { bin: string; authFile: string }
-        return `printf '%s %s %s\\n' ${shellQuote(tool)} "$(command -v ${shellQuote(bin)} >/dev/null && echo y || echo n)" "$(test -s "$HOME"/${shellQuote(authFile)} && echo y || echo n)"`
-      })
-    const seen = new Map<string, { bin: boolean; file: boolean }>()
-    if (checks.length) {
-      const result = await this.run(
-        remoteArgv(entry, control, checks.join('; ')),
-        STATUS_TIMEOUT_MS,
-      )
-      if (result.code === 0)
-        for (const line of result.stdout.split('\n')) {
-          const [tool, bin, file] = line.trim().split(' ')
-          if (tool) seen.set(tool, { bin: bin === 'y', file: file === 'y' })
-        }
-    }
-    return logins.map(([tool, login]) => {
-      const found = seen.get(tool)
-      const authFile = login.local?.authFile
-      if (!found || !authFile)
-        return { tool, state: 'unknown', source: 'not checked', credentials: [] }
-      if (!found.bin)
-        return { tool, state: 'unknown', source: `not installed on ${name}`, credentials: [] }
-      return {
-        tool,
-        state: found.file ? 'signed_in' : 'needs_sign_in',
-        source: `host:~/${authFile}`,
-        credentials: [],
-      }
-    })
+  ): Promise<ToolLoginStatus[]> {
+    const logins = this.logins()
+    const command = buildRemoteProbeCommand(logins)
+    const result = await this.run(remoteArgv(entry, control, command), STATUS_TIMEOUT_MS)
+    return parseRemoteProbeOutput(name, result.code === 0 ? result.stdout : '', logins)
   }
 
   /** What Aico can do per tool: sign in, and how to sign out. */
@@ -345,19 +354,25 @@ export class HostAdmin {
     if (!TOOL.test(tool)) throw new HttpError(400, 'invalid_body', { field: 'tool' })
     const login = this.logins()[tool]
     if (!login) throw new HttpError(404, 'unknown_tool', { tool })
+    const provider =
+      typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : undefined
+    if (provider !== undefined && !TOOL.test(provider))
+      throw new HttpError(400, 'invalid_body', { field: 'provider' })
+    const interactive = body.mode === 'interactive'
     const action = body.action
     if (action === 'sign_in') {
-      if (!login.signIn) throw new HttpError(409, 'sign_in_unsupported', { tool })
+      const line = buildSignInCommand(tool, login, { provider })
+      if (!line) throw new HttpError(409, 'sign_in_unsupported', { tool })
       this.host(name)
       await this.deps.hub.wakeHost(name)
-      if (login.grant) {
+      if (login.grant && !interactive && !provider) {
         await this.grant(name, tool, true)
         return [200, { host: name, tool, signedIn: true }]
       }
-      return this.openSession(name, `${this.tools.signInTitle}${tool}`, login.signIn, body)
+      return this.openSession(name, `${this.tools.signInTitle}${tool}`, line, body)
     }
     if (action !== 'sign_out') throw new HttpError(400, 'invalid_body', { field: 'action' })
-    const signOut = login.signOut
+    const signOut = buildSignOutAction(tool, login, { provider })
     if (!signOut) throw new HttpError(409, 'sign_out_unsupported', { tool })
     if (signOut.kind === 'session')
       return this.openSession(name, `Sign out: ${tool}`, signOut.line, body)

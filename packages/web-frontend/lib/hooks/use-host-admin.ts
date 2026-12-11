@@ -10,23 +10,44 @@ import { useCallback, useEffect } from 'react'
 import type { TerminalSession } from './use-terminal-sessions'
 
 /** A tool's sign-in state on a host. `unknown` is never "signed out". */
-export type LoginState = 'signed_in' | 'needs_sign_in' | 'expired' | 'unknown'
+export type LoginState =
+  | 'signed_in'
+  | 'needs_sign_in'
+  | 'expired'
+  | 'not_installed'
+  | 'unknown'
 
 export interface LoginCredential {
   name: string
+  /** Plain display label (e.g. "Google AI Ultra", "OpenAI (ChatGPT)"). */
+  label?: string
   rotates: boolean
   state: LoginState
   /** `Aico secrets folder` (served at launch) or `host:<path>` (a login on the host's disk). */
   source: string
   detail?: string
   expires_at?: string | null
+  kind?: 'oauth' | 'api_key'
+}
+
+export interface AccountProfile {
+  id: string
+  provider: string
+  label: string
+  ownerEmail?: string
+  projects?: string[]
+  isDefault?: boolean
+  shadowHome?: boolean
 }
 
 export interface ToolLogin {
   tool: string
   state: LoginState
   source: string
+  account?: string | null
+  detail?: string | null
   credentials: LoginCredential[]
+  profiles?: AccountProfile[]
 }
 
 export interface ToolActions {
@@ -36,15 +57,31 @@ export interface ToolActions {
 
 export interface HostLogins {
   host: string
+  hostname?: string
   tools: ToolLogin[]
   checkedAt: number
   actions: Record<string, ToolActions>
+}
+
+export interface ToolActionOptions {
+  provider?: string
+  mode?: 'interactive'
+  accountId?: string
+}
+
+export interface SignInFlowState {
+  tool: string
+  url: string | null
+  deviceCode: string | null
+  acceptsCallback: boolean
+  alive: boolean
 }
 
 interface HostActionAnswer {
   host?: string
   state?: string
   session?: TerminalSession
+  signedIn?: boolean
   signedOut?: boolean
   note?: string
 }
@@ -98,33 +135,76 @@ export const toolAction = (
   host: string,
   tool: string,
   action: 'sign_in' | 'sign_out',
+  options?: ToolActionOptions,
 ) =>
   hostPost(
     hostUrl(host, `/logins/${encodeURIComponent(tool)}`),
-    { action },
+    {
+      action,
+      ...(options?.provider ? { provider: options.provider } : {}),
+      ...(options?.mode ? { mode: options.mode } : {}),
+      ...(options?.accountId ? { accountId: options.accountId } : {}),
+    },
     action === 'sign_in'
       ? `Couldn’t start sign-in on ${host}`
       : `Couldn’t sign out on ${host}`,
   )
+
+/** Paste an authorization code or localhost callback URL into an active sign-in session. */
+export async function sendSignInInput(
+  sessionId: string,
+  text: string,
+): Promise<void> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/sign-in-input`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    },
+  )
+  const raw = await res.text()
+  let parsed: { detail?: string } | undefined
+  try {
+    parsed = raw ? (JSON.parse(raw) as { detail?: string }) : undefined
+  } catch {
+    parsed = undefined
+  }
+  if (!res.ok) {
+    throw new HostCallError(
+      parsed?.detail || 'Couldn’t send the sign-in code to the session',
+      res.status,
+    )
+  }
+}
+
+/** Fetch one host's provider login status directly (shared by React Query and standalone callers). */
+export async function fetchHostLogins(
+  host: string,
+  signal?: AbortSignal,
+): Promise<HostLogins> {
+  const res = await fetch(hostUrl(host, '/logins'), {
+    cache: 'no-store',
+    signal,
+  })
+  if (!res.ok) {
+    const error = await res
+      .json()
+      .catch(() => ({ detail: undefined }) as { detail?: string })
+    throw new HostCallError(
+      error.detail || 'No answer from the host',
+      res.status,
+    )
+  }
+  return res.json()
+}
 
 /** Each tool's sign-in state on a connected host. Idle while the host is
  * away: there is nothing to ask. Fails with Tether's reason. */
 export function useHostLogins(host: string, enabled: boolean) {
   return useQuery({
     queryKey: ['host-logins', host],
-    queryFn: async (): Promise<HostLogins> => {
-      const res = await fetch(hostUrl(host, '/logins'))
-      if (!res.ok) {
-        const error = await res
-          .json()
-          .catch(() => ({ detail: undefined }) as { detail?: string })
-        throw new HostCallError(
-          error.detail || 'No answer from the host',
-          res.status,
-        )
-      }
-      return res.json()
-    },
+    queryFn: ({ signal }) => fetchHostLogins(host, signal),
     enabled,
     retry: false,
     staleTime: 0,
@@ -201,6 +281,35 @@ export function signInToolOf(title: string | null | undefined) {
     : null
 }
 
+/** Fetch live OAuth URL, device code, and liveness for an active sign-in session. */
+export async function fetchSignInFlow(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<SignInFlowState | null> {
+  const res = await fetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/sign-in-link`,
+    { cache: 'no-store', signal },
+  )
+  if (res.status === 404 || res.status === 409) {
+    return {
+      tool: '',
+      url: null,
+      deviceCode: null,
+      acceptsCallback: false,
+      alive: false,
+    }
+  }
+  if (!res.ok) return null
+  const body = (await res.json()) as Partial<SignInFlowState>
+  return {
+    tool: typeof body.tool === 'string' ? body.tool : '',
+    url: typeof body.url === 'string' ? body.url : null,
+    deviceCode: typeof body.deviceCode === 'string' ? body.deviceCode : null,
+    acceptsCallback: body.acceptsCallback === true,
+    alive: body.alive !== false,
+  }
+}
+
 /** The sign-in link the tool printed in a sign-in session, as one clean URL.
  * Asks every 2 s until it shows; null while the tool has not printed it or
  * when this tool prints none. */
@@ -208,12 +317,8 @@ export function useSignInLink(sessionId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ['sign-in-link', sessionId],
     queryFn: async (): Promise<string | null> => {
-      const res = await fetch(
-        `/api/sessions/${encodeURIComponent(sessionId ?? '')}/sign-in-link`,
-      )
-      if (!res.ok) return null
-      const body: { url?: string | null } = await res.json()
-      return body.url ?? null
+      const flow = await fetchSignInFlow(sessionId ?? '')
+      return flow?.url ?? null
     },
     enabled: enabled && !!sessionId,
     retry: false,

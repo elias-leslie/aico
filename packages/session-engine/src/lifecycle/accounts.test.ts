@@ -142,6 +142,12 @@ describe('Multi-account provider profiles and Codex shadow homes', () => {
         configDir: '~/.agy-work',
       },
       {
+        id: 'pi-k1',
+        provider: 'pi',
+        label: 'Pi Work',
+        configDir: '~/.pi-work',
+      },
+      {
         id: 'gh-sys',
         provider: 'github',
         label: 'SYS GitHub',
@@ -171,6 +177,11 @@ describe('Multi-account provider profiles and Codex shadow homes', () => {
     expect(resolveAccountEnv(accounts[2], { home, runtimeDir })).toEqual({
       ANTIGRAVITY_DATA_DIR: join(home, '.agy-work'),
       AICO_ACCOUNT_ID: 'agy-k1',
+    })
+
+    expect(resolveAccountEnv(accounts[3], { home, runtimeDir })).toEqual({
+      PI_CODING_AGENT_DIR: join(home, '.pi-work'),
+      AICO_ACCOUNT_ID: 'pi-k1',
     })
 
     expect(projectToolingEnv(accounts, 'seeyousunday', { home, runtimeDir })).toEqual({

@@ -797,6 +797,7 @@ export const claudeCode: TuiAdapter = {
     signOut: { kind: 'revoke' },
     grant: true,
     local: { bin: 'claude', authFile: '.claude/.credentials.json' },
+    signInLink: { host: 'claude.ai', acceptsCallback: true },
   },
   models: { events: claudeModelEvents, promptAt: claudePromptAt, delivered: claudeDelivered },
   sessionFile: claudeTranscriptPath,

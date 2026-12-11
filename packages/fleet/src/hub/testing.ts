@@ -16,23 +16,29 @@ export const TEST_LOGINS: Record<string, ToolLogin> = {
     signOut: { kind: 'revoke' },
     grant: true,
     local: { bin: 'claude', authFile: '.claude/.credentials.json' },
+    signInLink: { host: 'claude.ai', acceptsCallback: true },
   },
   codex: {
     signIn: 'codex login --device-auth',
     signOut: { kind: 'command', line: 'codex logout' },
     local: { bin: 'codex', authFile: '.codex/auth.json' },
+    signInLink: { host: 'auth.openai.com', acceptsCallback: false },
   },
   'aico-agent': { signIn: null, signOut: null },
   pi: {
-    signIn: "echo 'In pi, type /login and pick a provider.'; pi",
+    signIn: "echo 'In pi, type /login (or /login google-ai-ultra) and pick a provider.'; pi",
     signOut: { kind: 'session', line: "echo 'In pi, type /logout.'; pi" },
     local: { bin: 'pi', authFile: '.pi/agent/auth.json' },
+    signInLink: {
+      host: 'accounts.google.com,auth.openai.com,claude.ai,github.com,openrouter.ai,auth.kimi.com,auth.meta.com,auth.x.ai',
+      acceptsCallback: true,
+    },
   },
   agy: {
-    signIn: "echo 'agy asks you to sign in when it starts.'; agy",
-    signOut: { kind: 'session', line: "echo 'In agy, type /logout.'; agy" },
+    signIn: 'agy login --no-browser',
+    signOut: { kind: 'command', line: 'agy logout' },
     local: { bin: 'agy', authFile: '.gemini/antigravity-cli/antigravity-oauth-token' },
-    signInLink: { host: 'accounts.google.com' },
+    signInLink: { host: 'accounts.google.com', acceptsCallback: true },
   },
 }
 

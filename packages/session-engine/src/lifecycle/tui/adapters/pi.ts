@@ -357,9 +357,13 @@ export const pi: TuiAdapter = {
     ],
   },
   login: {
-    signIn: "echo 'In pi, type /login and pick a provider.'; pi",
+    signIn: "echo 'In pi, type /login (or /login google-ai-ultra) and pick a provider.'; pi",
     signOut: { kind: 'session', line: "echo 'In pi, type /logout.'; pi" },
     local: { bin: 'pi', authFile: '.pi/agent/auth.json' },
+    signInLink: {
+      host: 'accounts.google.com,auth.openai.com,claude.ai,github.com,openrouter.ai,auth.kimi.com,auth.meta.com,auth.x.ai',
+      acceptsCallback: true,
+    },
   },
   models: { events: piModelEvents, delivered: piDelivered },
   sessionFile: piSessionFile,

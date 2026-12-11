@@ -1,6 +1,7 @@
 import {
   Bell,
   BookOpen,
+  Cpu,
   KeyRound,
   Smartphone,
   Undo2,
@@ -25,7 +26,18 @@ export const SETTINGS_PLACES: readonly SettingsPlace[] = [
     hint: 'what reaches your phone and desktop',
     icon: Bell,
   },
-  { label: 'Logins', href: '/logins', hint: 'agent sign-ins', icon: UserRound },
+  {
+    label: 'Providers',
+    href: '/ai-providers',
+    hint: 'coding agents and accounts',
+    icon: Cpu,
+  },
+  {
+    label: 'Logins',
+    href: '/logins',
+    hint: 'saved logins and access',
+    icon: UserRound,
+  },
   {
     label: 'Collaborators',
     href: '/collaborators',

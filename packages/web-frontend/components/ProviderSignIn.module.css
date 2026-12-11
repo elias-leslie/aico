@@ -1,0 +1,315 @@
+/* AI Providers sign-in surface: Lantern tokens only, compact functional cards,
+   amber accent for active choices, status dots/chips for provider states. */
+
+.wrap {
+  margin-top: 14px;
+}
+
+.wrapStandalone {
+  margin-top: 0;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+.hosts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hostTab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--wash);
+  color: var(--mist);
+  font: 500 12.5px / 1.2 var(--font-ui);
+  cursor: pointer;
+  transition:
+    background 0.16s var(--ease-arrival),
+    border-color 0.16s var(--ease-arrival),
+    color 0.16s var(--ease-arrival);
+}
+
+.hostTab:hover {
+  background: var(--wash-2);
+  color: var(--bone);
+}
+
+.hostTab[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--lantern) 55%, transparent);
+  background: color-mix(in srgb, var(--lantern) 14%, transparent);
+  color: var(--bone);
+}
+
+.hostTab:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+
+.dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.dotOk {
+  background: var(--jade);
+}
+
+.dotWait {
+  background: var(--beacon);
+}
+
+.dotBad {
+  background: var(--ember);
+}
+
+.dotOff {
+  background: var(--mist);
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--wash);
+}
+
+.cardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.cardIdentity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 140px;
+  flex: 1;
+}
+
+.cardTitleRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cardTitle {
+  font: 600 14px / 1.25 var(--font-ui);
+  color: var(--bone);
+}
+
+.cardMeta {
+  color: var(--mist);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cardActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.subList {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 0 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.subRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgb(var(--ink-rgb) / 0.35);
+}
+
+.subName {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--bone);
+}
+
+.subDetail {
+  color: var(--mist);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.subActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.piQuickBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.select {
+  min-height: 30px;
+  padding: 3px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgb(var(--ink-rgb) / 0.86);
+  color: var(--bone);
+  font-size: 12.5px;
+}
+
+.select:focus-visible {
+  border-color: var(--lantern);
+  outline: 2px solid var(--lantern);
+  outline-offset: 1px;
+}
+
+.profiles {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.profilesLabel {
+  color: var(--mist);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.flowBox {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--lantern) 42%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--lantern) 7%, rgb(var(--ink-rgb) / 0.72));
+}
+
+.flowStatus {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--bone);
+}
+
+.flowRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.codeBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgb(var(--ink-rgb) / 0.85);
+  color: var(--bone);
+  font: 600 14px / 1.3 var(--font-mono);
+  letter-spacing: 0.08em;
+  user-select: all;
+}
+
+.callbackForm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.callbackField {
+  display: flex;
+  flex: 1 1 240px;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.callbackField input {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: rgb(var(--ink-rgb) / 0.9);
+  color: var(--bone);
+  font: 12.5px / 1.4 var(--font-mono);
+}
+
+.callbackField input:focus-visible {
+  border-color: var(--lantern);
+  outline: 2px solid var(--lantern);
+  outline-offset: 1px;
+}
+
+@media (max-width: 640px) {
+  .hostTab {
+    min-height: 40px;
+  }
+  .callbackField input {
+    min-height: 44px;
+    font-size: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hostTab {
+    transition: none;
+  }
+}

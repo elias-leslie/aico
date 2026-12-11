@@ -89,7 +89,7 @@ describe('Panel', () => {
     )
   })
 
-  it('opens a menu above the gear with the seven setup places, each opening its page in place, no badge', () => {
+  it('opens a menu above the gear with the eight setup places, each opening its page in place, no badge', () => {
     render(<Panel slots={slots} onSelect={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
     const menu = screen.getByRole('menu', { name: 'Settings' })
@@ -99,6 +99,7 @@ describe('Panel', () => {
         .map((item) => item.textContent),
     ).toEqual([
       'Notifications',
+      'Providers',
       'Logins',
       'Collaborators',
       'Grants',
@@ -129,8 +130,8 @@ describe('Panel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
     expect(screen.queryByRole('navigation', { name: 'Sessions' })).toBeNull()
     const places = screen.getByRole('navigation', { name: 'Settings places' })
-    expect(within(places).getAllByRole('link')).toHaveLength(7)
-    expect(within(places).getByText('agent sign-ins')).toBeVisible()
+    expect(within(places).getAllByRole('link')).toHaveLength(8)
+    expect(within(places).getByText('coding agents and accounts')).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Back' }))
     expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }))

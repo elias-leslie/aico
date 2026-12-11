@@ -414,10 +414,10 @@ export const agy: TuiAdapter = {
     ],
   },
   login: {
-    signIn: "echo 'agy asks you to sign in when it starts.'; agy",
-    signOut: { kind: 'session', line: "echo 'In agy, type /logout.'; agy" },
+    signIn: 'agy login --no-browser',
+    signOut: { kind: 'command', line: 'agy logout' },
     local: { bin: 'agy', authFile: '.gemini/antigravity-cli/antigravity-oauth-token' },
-    signInLink: { host: 'accounts.google.com' },
+    signInLink: { host: 'accounts.google.com', acceptsCallback: true },
   },
   models: null,
   sessionFile: null,

@@ -32,14 +32,10 @@ import {
 } from '@/lib/hooks/use-sync-status'
 import { plural } from '@/lib/status'
 import { ConfirmationDialog } from './ConfirmationDialog'
+import { credentialDisplayName, PROVIDER_STATE_LABELS } from './ProviderSignIn'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
 
-const LOGIN_LABELS: Record<LoginState, string> = {
-  signed_in: 'Signed in',
-  needs_sign_in: 'Needs sign-in',
-  expired: 'Expired',
-  unknown: 'Unknown',
-}
+const LOGIN_LABELS: Record<LoginState, string> = PROVIDER_STATE_LABELS
 
 type Tone = 'good' | 'wait' | 'quiet'
 const TONE_COLOR: Record<Tone, string> = {
@@ -51,6 +47,7 @@ const LOGIN_TONE: Record<LoginState, Tone> = {
   signed_in: 'good',
   needs_sign_in: 'wait',
   expired: 'wait',
+  not_installed: 'quiet',
   unknown: 'quiet',
 }
 
@@ -407,9 +404,14 @@ function HostCard({ host, sync }: { host: HostChoice; sync?: PeerSync }) {
       )}
       {sync && <SyncState peer={sync} />}
 
-      <Link href="/logins" className="lantern-btn ghost small mt-3">
-        Logins and tool sign-in
-      </Link>
+      <div className="mt-3 flex flex-wrap gap-2">
+        <Link href="/ai-providers" className="lantern-btn ghost small">
+          AI providers
+        </Link>
+        <Link href="/logins" className="lantern-btn ghost small">
+          Logins and tool sign-in
+        </Link>
+      </div>
 
       <ConfirmationDialog
         isOpen={confirm !== null}
@@ -557,7 +559,17 @@ export function HostSignIn({
 
   return (
     <section aria-label={`Sign-in on ${hostname}`} className="mt-3">
-      <h4 className="lantern-sec mb-1.5">Sign-in</h4>
+      <div className="mb-1.5 flex items-center justify-between gap-2">
+        <h4 className="lantern-sec">Sign-in</h4>
+        <button
+          type="button"
+          className="lantern-btn small ghost"
+          disabled={logins.isFetching}
+          onClick={() => void logins.refetch()}
+        >
+          {logins.isFetching ? 'Checking…' : 'Refresh status'}
+        </button>
+      </div>
       {body}
       {toolError && (
         <p role="alert" className="mt-2 text-[13px] break-words">
@@ -620,12 +632,20 @@ function LoginRows({
       {data.tools.map((tool) => {
         const { text, tone } = loginText(tool)
         const actions = data.actions[tool.tool]
-        // Nothing to sign out of while it needs a sign-in; unknown may be signed in.
-        const canSignOut = !!actions?.signOut && tool.state !== 'needs_sign_in'
-        const signInFirst = !!actions?.signIn && needsSignIn(tool)
-        const signInLater = !!actions?.signIn && !signInFirst
+        const installed = tool.state !== 'not_installed'
+        // Nothing to sign out of while it needs a sign-in or is not installed; unknown may be signed in.
+        const canSignOut =
+          !!actions?.signOut && installed && tool.state !== 'needs_sign_in'
+        const signInFirst = !!actions?.signIn && installed && needsSignIn(tool)
+        const signInLater = !!actions?.signIn && installed && !signInFirst
         const busy = busyTool === tool.tool
         const name = toolName(tool.tool)
+        const signedInCredNames =
+          tool.tool === 'pi'
+            ? tool.credentials
+                .filter((c) => c.state === 'signed_in')
+                .map(credentialDisplayName)
+            : []
         const credentials = tool.credentials.length
           ? tool.credentials
           : [{ name: '', state: tool.state, source: tool.source }]
@@ -637,6 +657,16 @@ function LoginRows({
           >
             <span className="min-w-[7ch] text-[14px]">{name}</span>
             <Chip tone={tone}>{text}</Chip>
+            {tool.account && (
+              <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
+                {tool.account}
+              </span>
+            )}
+            {signedInCredNames.length > 0 && (
+              <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
+                {signedInCredNames.join(', ')}
+              </span>
+            )}
             {signInFirst && (
               <button
                 type="button"

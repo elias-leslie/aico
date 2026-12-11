@@ -685,6 +685,7 @@ export const codex: TuiAdapter = {
     signIn: 'codex login --device-auth',
     signOut: { kind: 'command', line: 'codex logout' },
     local: { bin: 'codex', authFile: '.codex/auth.json' },
+    signInLink: { host: 'auth.openai.com', acceptsCallback: false },
   },
   models: { events: codexModelEvents, delivered: codexDelivered },
   sessionFile: null,

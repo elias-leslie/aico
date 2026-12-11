@@ -45,6 +45,7 @@ const PROVIDER_CONFIG_ENV: Readonly<Record<string, string>> = {
   codex: 'CODEX_HOME',
   antigravity: 'ANTIGRAVITY_DATA_DIR',
   agy: 'ANTIGRAVITY_DATA_DIR',
+  pi: 'PI_CODING_AGENT_DIR',
   gemini: 'GEMINI_CLI_HOME',
   github: 'GH_CONFIG_DIR',
   cloudflare: 'CLOUDFLARE_CONFIG_DIR',

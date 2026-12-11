@@ -136,7 +136,7 @@ describe('login status', () => {
       expect.arrayContaining(['claude-code', 'codex', 'pi', 'agy']),
     )
     expect(tools.every((item) => item.state === 'unknown')).toBe(true)
-    expect(answer.actions).toMatchObject({ agy: { signIn: true, signOut: 'session' } })
+    expect(answer.actions).toMatchObject({ agy: { signIn: true, signOut: 'command' } })
   })
 
   it("checks each tool's own login file on a host with no fleet command", async () => {
@@ -158,9 +158,91 @@ describe('login status', () => {
       source: 'host:~/.gemini/antigravity-cli/antigravity-oauth-token',
     })
     expect(tools.codex).toMatchObject({ state: 'needs_sign_in', source: 'host:~/.codex/auth.json' })
-    expect(tools.pi).toMatchObject({ state: 'unknown', source: 'not installed on vm-1' })
+    expect(tools.pi).toMatchObject({ state: 'not_installed', source: 'not installed on vm-1' })
     expect(runs).toHaveLength(2)
     expect(runs[1]?.at(-1)).toContain('"$HOME"/')
+  })
+
+  it('augments legacy secrets-only login-status answers with remote CLI and Pi provider probes', async () => {
+    const { admin, runs } = setup({
+      run: (argv) =>
+        argv.at(-1)?.includes('fleet login-status')
+          ? {
+              code: 0,
+              stdout: JSON.stringify({
+                host: 'vm-1',
+                tools: [
+                  {
+                    tool: 'claude-code',
+                    state: 'signed_in',
+                    source: 'Aico secrets folder',
+                    credentials: [],
+                  },
+                ],
+              }),
+              output: '',
+            }
+          : {
+              code: 0,
+              stdout: [
+                'agy y y',
+                'claude-code y n',
+                'codex y y',
+                'pi y y',
+                'AGY_STATUS Signed in as dev@example.com (Google OAuth).',
+                'CODEX_STATUS Logged in using ChatGPT',
+                `PI_AUTH ${JSON.stringify([
+                  {
+                    name: 'google-ai-ultra',
+                    type: 'oauth',
+                    expires: Date.now() + 3600_000,
+                    hasCred: true,
+                    hasRefresh: true,
+                    hasDpop: true,
+                  },
+                  {
+                    name: 'openai',
+                    type: 'oauth',
+                    expires: Date.now() + 3600_000,
+                    hasCred: true,
+                    hasRefresh: true,
+                    hasDpop: false,
+                  },
+                ])}`,
+              ].join('\n'),
+              output: '',
+            },
+    })
+    const answer = await admin.status('vm-1')
+    expect(runs).toHaveLength(2)
+    const tools = Object.fromEntries(
+      (
+        answer.tools as {
+          tool: string
+          state: string
+          account?: string
+          credentials: { name: string; label?: string; state: string }[]
+        }[]
+      ).map((item) => [item.tool, item]),
+    )
+    expect(tools.agy).toMatchObject({ state: 'signed_in', account: 'dev@example.com' })
+    expect(tools.codex).toMatchObject({ state: 'signed_in', account: 'ChatGPT' })
+    expect(tools['claude-code']).toMatchObject({ state: 'signed_in' })
+    expect(tools.pi).toMatchObject({
+      state: 'signed_in',
+      credentials: [
+        expect.objectContaining({
+          name: 'google-ai-ultra',
+          label: 'Google AI Ultra',
+          state: 'signed_in',
+        }),
+        expect.objectContaining({
+          name: 'openai',
+          label: 'OpenAI (ChatGPT)',
+          state: 'signed_in',
+        }),
+      ],
+    })
   })
 
   it('refuses while the host is not connected, without running anything', async () => {
@@ -395,6 +477,43 @@ describe('sign in and out', () => {
     const [status] = await admin.signInOut('vm-1', 'pi', { action: 'sign_out' })
     expect(status).toBe(201)
     expect(peerCalls[0]?.body).toMatchObject({ name: 'Sign out: pi' })
+  })
+
+  it('signs Pi into and out of a specific provider like google-ai-ultra directly via pi auth', async () => {
+    const { admin, peerCalls, runs } = setup()
+    const [inStatus] = await admin.signInOut('vm-1', 'pi', {
+      action: 'sign_in',
+      provider: 'google-ai-ultra',
+    })
+    expect(inStatus).toBe(201)
+    expect(peerCalls[1]).toEqual({
+      method: 'POST',
+      path: '/v1/sessions/abcd1234/inject',
+      body: {
+        generation: 'g1',
+        text: "pi auth login 'google-ai-ultra' --no-browser && exit",
+        mode: 'paste',
+        submit: true,
+      },
+    })
+    const [outStatus, outBody] = await admin.signInOut('vm-1', 'pi', {
+      action: 'sign_out',
+      provider: 'google-ai-ultra',
+    })
+    expect(outStatus).toBe(200)
+    expect(outBody).toEqual({ host: 'vm-1', tool: 'pi', signedOut: true })
+    expect(runs[0]).toEqual(remoteArgv(ENTRY, CONTROL, "pi auth logout 'google-ai-ultra'"))
+  })
+
+  it('supports interactive sign-in for claude-code when mode is interactive', async () => {
+    const { admin, peerCalls, fetches } = setup()
+    const [status] = await admin.signInOut('vm-1', 'claude-code', {
+      action: 'sign_in',
+      mode: 'interactive',
+    })
+    expect(status).toBe(201)
+    expect(fetches).toEqual([])
+    expect(peerCalls[1]?.body).toMatchObject({ text: 'claude auth login && exit' })
   })
 
   it('refuses unknown tools and actions', async () => {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { extractSignInLink, SIGN_IN_TITLE, signInToolOf } from './sign-in-link'
+import { extractDeviceCode, extractSignInLink, SIGN_IN_TITLE, signInToolOf } from './sign-in-link'
 
 // agy 1.4.12's sign-in screen at 100 columns, as `tmux capture-pane -p` prints
 // it: the URL is hard-wrapped at the pane width after a one-space margin. The
@@ -75,6 +75,35 @@ describe('extractSignInLink', () => {
     const older = 'https://accounts.google.com/o/oauth2/auth?state=old'
     const newer = 'https://accounts.google.com/o/oauth2/auth?state=new'
     expect(extractSignInLink(` ${older}\n\n ${newer}\n`, 'accounts.google.com')).toBe(newer)
+  })
+
+  it('matches any allowed host in a comma-separated list for multi-provider tools like Pi', () => {
+    const hosts = 'accounts.google.com,auth.openai.com,claude.ai,github.com'
+    const googleUrl = 'https://accounts.google.com/o/oauth2/v2/auth?state=ultra'
+    const openaiUrl = 'https://auth.openai.com/codex/device'
+    expect(extractSignInLink(` Open ${googleUrl}\n`, hosts)).toBe(googleUrl)
+    expect(extractSignInLink(` Visit ${openaiUrl}.\n`, hosts)).toBe(openaiUrl)
+    expect(
+      extractSignInLink(' Visit https://accounts.google.com.evil.example/x\n', hosts),
+    ).toBeNull()
+  })
+})
+
+describe('extractDeviceCode', () => {
+  it('extracts a one-time device code near a device-auth prompt', () => {
+    const screen = [
+      'Follow these steps to sign in with ChatGPT using device code:',
+      '1. Open this link in your browser:',
+      '   https://auth.openai.com/codex/device',
+      '2. Enter this one-time code:',
+      '   WXYZ-48291',
+    ].join('\n')
+    expect(extractDeviceCode(screen)).toBe('WXYZ-48291')
+  })
+
+  it('ignores hyphenated strings without a device-code prompt cue', () => {
+    expect(extractDeviceCode('Release build ABCD-1234 ready\n')).toBeNull()
+    expect(extractDeviceCode('Enter code:\n https://example.com/ABCD-1234\n')).toBeNull()
   })
 })
 

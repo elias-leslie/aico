@@ -16,9 +16,9 @@ import {
   type Who,
 } from '@/lib/logins'
 import { AddLogin } from './AddLogin'
-import { HostSignIn } from './HostsSheet'
 import type { AccessChoices } from './LoginAccess'
 import { LoginRow } from './LoginRow'
+import { ProviderSignInPanel } from './ProviderSignIn'
 import {
   Find,
   Form,
@@ -197,6 +197,7 @@ export function LoginsPage() {
           }}
         />
       )}
+      <ProviderSignInPanel />
       {data && (
         <>
           {data.entries.length >= FIND_FROM && (
@@ -267,54 +268,6 @@ export function LoginsPage() {
             )}
           </Block>
         </>
-      )}
-      {hostState.isLoading ? (
-        <Block title="Tool sign-in">
-          <Quiet role="status">Checking machines…</Quiet>
-        </Block>
-      ) : hostState.isError ? (
-        <Block title="Tool sign-in">
-          <Notice
-            failed
-            actions={
-              <button
-                type="button"
-                className="lantern-btn small"
-                onClick={() => void hostState.refetch()}
-              >
-                Try again
-              </button>
-            }
-          >
-            Machines could not load.
-          </Notice>
-        </Block>
-      ) : hosts.length === 0 ? (
-        <Block title="Tool sign-in">
-          <Quiet>No linked machines are available.</Quiet>
-        </Block>
-      ) : (
-        <Group title="Tool sign-in" count={hosts.length} label="Tool sign-in">
-          {hosts.map((host) => (
-            <Row
-              key={host.name}
-              name={host.hostname || host.name}
-              chip={host.state === 'connected' ? 'ok' : 'off'}
-              chipText={
-                host.state === 'connected' ? 'Connected' : 'Not connected'
-              }
-            >
-              <HostSignIn
-                host={host.name}
-                hostname={host.hostname || host.name}
-                connected={host.state === 'connected'}
-                onOpened={() => {
-                  window.location.href = '/'
-                }}
-              />
-            </Row>
-          ))}
-        </Group>
       )}
       <Group title="Activity" label="Activity">
         <Row name="Recent activity" meta="The last 30 changes to logins">
