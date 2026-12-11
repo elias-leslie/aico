@@ -2,7 +2,6 @@
 Aico is a Linux companion for people working with terminal AI tools. Agent sessions keep running in the background and open in a browser or on the phone, owned by Tether, the session daemon. It also runs the owner's status, backups, notes and project tooling.
 
 ## Now
-- Harness unhobbling trim: structural `tmux -S` guard, `NEVER_CUT` prompt floor reduction, `agy` budget wiring, and startup hook cleanup (plan: docs/plans/t3-learnings/plan.md)
 - Sidebar, search, slot collapse and menus: collapse `PaneSlot`/`TerminalSlot`, unified Needs you top group, `Alt+K` global search, footer System icon, right-click/long-press menus, and drop desktop Compose (plan: docs/plans/t3-learnings/plan.md)
 - Docked Workbench and slim session header: desktop dock with `<1600px` Panel-to-Rail auto-fold, full-screen phone Workbench, `Alt+F` output find bar, and read-only where chip (plan: docs/plans/t3-learnings/plan.md)
 - Workbench Preview tab, viewport presets and shared Designs for collaborators (plan: docs/plans/t3-learnings/plan.md)
