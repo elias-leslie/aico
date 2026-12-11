@@ -7,6 +7,7 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import type {
   ProjectDetail,
   ProjectSummary,
@@ -119,8 +120,12 @@ const TIMELINE: TimelinePage = {
   end: true,
 }
 
-let routes: Record<string, () => Response | Promise<Response>>
+let routes: Record<
+  string,
+  (url: string, init?: RequestInit) => Response | Promise<Response>
+>
 beforeEach(() => {
+  resetAuthSessionForTest()
   routes = {
     '/api/projects/overview': () => Response.json(OVERVIEW),
     '/api/projects/portfolio': () => Response.json(DETAIL),
@@ -128,10 +133,10 @@ beforeEach(() => {
   }
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (url: string) => {
+    vi.fn(async (url: string, init?: RequestInit) => {
       const path = url.split('?')[0]
       const route = routes[path]
-      return route ? route() : new Response('{}', { status: 404 })
+      return route ? route(url, init) : new Response('{}', { status: 404 })
     }),
   )
   vi.stubGlobal('matchMedia', (query: string) => ({
@@ -141,15 +146,27 @@ beforeEach(() => {
     removeEventListener: () => {},
   }))
 })
-afterEach(() => vi.unstubAllGlobals())
+afterEach(() => {
+  resetAuthSessionForTest()
+  vi.unstubAllGlobals()
+})
 
-function show(selected = '', onSelect = vi.fn()) {
+function show(
+  selected = '',
+  onSelect = vi.fn(),
+  extra?: { initialSettingsOpen?: boolean; onSettingsClosed?: () => void },
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, retryDelay: 0 } },
   })
   render(
     <QueryClientProvider client={client}>
-      <ProjectsPage selected={selected} onSelect={onSelect} />
+      <ProjectsPage
+        selected={selected}
+        onSelect={onSelect}
+        initialSettingsOpen={extra?.initialSettingsOpen}
+        onSettingsClosed={extra?.onSettingsClosed}
+      />
     </QueryClientProvider>,
   )
   return onSelect
@@ -548,5 +565,336 @@ describe('detail', () => {
         name: 'Shut down or restart CT 150 (it is running)',
       }),
     ).toHaveTextContent('Shut down')
+  })
+})
+
+describe('tabs, settings, new project and roadmap quick-edit', () => {
+  const RICH_DETAIL: ProjectDetail = {
+    ...DETAIL,
+    archived: false,
+    billingEnabled: false,
+    settings: {
+      previewHostnameTemplate: '{{slug}}.portfolio.dev',
+      mergeMode: 'changes',
+      runtime: [
+        {
+          kind: 'vm',
+          id: 180,
+          label: 'Portfolio AI',
+          power: true,
+          intent: 'on-demand',
+        },
+      ],
+      archivedReason: null,
+      billing: {
+        enabled: false,
+        client: null,
+        rates: {},
+        roundMin: 15,
+        idleMin: 5,
+      },
+      personalHost: false,
+    },
+    repoOwned: {
+      found: true,
+      file: 'project.identity.json',
+      id: 'portfolio',
+      displayName: 'Portfolio AI',
+      lifecycle: 'active',
+      repository: {
+        owner: 'acme',
+        name: 'portfolio',
+        httpsUrl: 'https://github.com/acme/portfolio',
+        sshUrl: null,
+      },
+      hosts: { browser_frontend: 'portfolio.example.dev' },
+      runtime: {
+        backendPort: 3005,
+        frontendPort: null,
+        healthEndpoint: '/health',
+        backendDir: null,
+        frontendDir: null,
+      },
+      services: { backend: 'portfolio.service', defaultWorkers: [] },
+    },
+    collaborators: {
+      multiUser: true,
+      members: [
+        { email: 'nate@example.com', name: 'Nate Freeman', scope: 'project' },
+      ],
+    },
+  }
+
+  it('switches to Changes tab scoped to the project, shows Time tab only when billing is enabled, and dispatches New session', async () => {
+    let changesUrl = ''
+    routes['/api/projects/portfolio'] = () => Response.json(RICH_DETAIL)
+    routes['/api/changes'] = (url) => {
+      changesUrl = url
+      return Response.json({
+        items: [],
+        total: 0,
+        filters: { projects: ['portfolio'], authors: [], hosts: [] },
+      })
+    }
+
+    const events: string[] = []
+    const onNewSession = (event: Event) => {
+      const id = (event as CustomEvent<{ projectId?: string }>).detail
+        ?.projectId
+      if (id) events.push(id)
+    }
+    window.addEventListener('aico:new-session', onNewSession)
+    try {
+      show('portfolio')
+      await screen.findByText('Close VM 180 backup gaps')
+      expect(screen.queryByRole('tab', { name: 'Time' })).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: 'New session' }))
+      expect(events).toEqual(['portfolio'])
+
+      fireEvent.click(screen.getByRole('tab', { name: 'Changes' }))
+      expect(
+        await screen.findByRole('link', { name: 'All changes' }),
+      ).toHaveAttribute('href', '/changes?project=portfolio')
+      expect(changesUrl).toContain('project=portfolio')
+    } finally {
+      window.removeEventListener('aico:new-session', onNewSession)
+    }
+
+    // Time tab appears when billing is enabled.
+    cleanup()
+    routes['/api/projects/portfolio'] = () =>
+      Response.json({
+        ...RICH_DETAIL,
+        billingEnabled: true,
+        settings: {
+          ...RICH_DETAIL.settings!,
+          billing: {
+            enabled: true,
+            client: 'Harbor Staffing',
+            rates: { default: 125 },
+            roundMin: 15,
+            idleMin: 5,
+          },
+        },
+      })
+    show('portfolio')
+    const timeTab = await screen.findByRole('tab', { name: 'Time' })
+    fireEvent.click(timeTab)
+    expect(await screen.findByText(/Harbor Staffing/)).toBeInTheDocument()
+    expect(screen.getByText(/\$125\/h/)).toBeInTheDocument()
+  })
+
+  it('opens Project Settings automatically via initialSettingsOpen, shows read-only repo facts and Collaborators link, and saves PATCH /api/projects/:id', async () => {
+    let savedPatch: Record<string, unknown> | null = null
+    routes['/api/projects/portfolio'] = (_url, init) => {
+      if (init?.method === 'PATCH') {
+        savedPatch = JSON.parse(String(init.body)) as Record<string, unknown>
+        return Response.json({
+          ...RICH_DETAIL,
+          name: String(savedPatch.name ?? RICH_DETAIL.name),
+          billingEnabled: true,
+          settings: {
+            ...RICH_DETAIL.settings!,
+            mergeMode: 'pr',
+            billing: {
+              enabled: true,
+              client: 'Acme Co',
+              rates: { default: 140 },
+              roundMin: 15,
+              idleMin: 5,
+            },
+          },
+        })
+      }
+      return Response.json(RICH_DETAIL)
+    }
+
+    const onClosed = vi.fn()
+    show('portfolio', vi.fn(), {
+      initialSettingsOpen: true,
+      onSettingsClosed: onClosed,
+    })
+
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Project settings',
+    })
+    expect(within(dialog).getByText('acme/portfolio')).toBeInTheDocument()
+    expect(within(dialog).getByText('Nate Freeman')).toBeInTheDocument()
+    expect(
+      within(dialog).getByRole('link', { name: 'Manage' }),
+    ).toHaveAttribute('href', '/collaborators')
+
+    fireEvent.change(within(dialog).getByLabelText('Name'), {
+      target: { value: 'Portfolio Pro' },
+    })
+    fireEvent.click(within(dialog).getByRole('radio', { name: 'GitHub PRs' }))
+    fireEvent.click(within(dialog).getByRole('switch', { name: 'Billing' }))
+    fireEvent.change(within(dialog).getByLabelText('Client'), {
+      target: { value: 'Acme Co' },
+    })
+    fireEvent.change(within(dialog).getByLabelText('Default rate'), {
+      target: { value: '140' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await screen.findByRole('heading', { name: 'Portfolio Pro' })
+    expect(savedPatch).toMatchObject({
+      name: 'Portfolio Pro',
+      mergeMode: 'pr',
+      billing: {
+        enabled: true,
+        client: 'Acme Co',
+        rates: { default: 140 },
+      },
+    })
+    expect(onClosed).toHaveBeenCalled()
+  })
+
+  it('creates a new project from the list header via POST /api/project-setup and selects it', async () => {
+    let createdPayload: Record<string, unknown> | null = null
+    routes['/api/project-setup'] = (_url, init) => {
+      if (init?.method === 'POST') {
+        createdPayload = JSON.parse(String(init.body)) as Record<
+          string,
+          unknown
+        >
+        return Response.json({
+          id: 'sunday-supper',
+          name: 'Sunday Supper',
+          root_path: '/srv/workspaces/projects/sunday-supper',
+        })
+      }
+      return Response.json({ root: '/srv/workspaces/projects' })
+    }
+
+    const onSelect = show()
+    const newBtn = await screen.findByRole('button', { name: 'New project' })
+    fireEvent.click(newBtn)
+
+    const dialog = await screen.findByRole('dialog', { name: 'New project' })
+    fireEvent.change(within(dialog).getByLabelText('Project name'), {
+      target: { value: 'Sunday Supper' },
+    })
+    expect(
+      within(dialog).getByText('/srv/workspaces/projects/sunday-supper'),
+    ).toBeInTheDocument()
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Create project' }),
+    )
+
+    await vi.waitFor(() => {
+      expect(onSelect).toHaveBeenCalledWith('sunday-supper')
+    })
+    expect(createdPayload).toEqual({ name: 'Sunday Supper' })
+  })
+
+  it('supports roadmap quick-edit add, move, clear blocked, and delete', async () => {
+    let state: ProjectDetail = { ...RICH_DETAIL }
+    const ops: Record<string, unknown>[] = []
+    routes['/api/projects/portfolio'] = () => Response.json(state)
+    routes['/api/projects/portfolio/roadmap'] = (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      ops.push(body)
+      if (body.op === 'add' && body.lane === 'later') {
+        state = {
+          ...state,
+          later: [...state.later, { text: String(body.text) }],
+        }
+      } else if (
+        body.op === 'move' &&
+        body.from === 'next' &&
+        body.to === 'now'
+      ) {
+        const [moved] = state.next
+        state = { ...state, next: [], now: [...state.now, moved] }
+      } else if (body.op === 'edit' && body.blocked === null) {
+        state = {
+          ...state,
+          now: state.now.map((item, i) =>
+            i === body.index ? { ...item, blocked: undefined } : item,
+          ),
+        }
+      } else if (body.op === 'delete' && body.lane === 'later') {
+        state = { ...state, later: [] }
+      }
+      return Response.json({ changed: true, commit: 'abc1234', detail: state })
+    }
+
+    show('portfolio')
+    await screen.findByText('Close VM 180 backup gaps')
+
+    // Add to Later
+    fireEvent.click(screen.getByRole('button', { name: 'Add item to Later' }))
+    fireEvent.change(screen.getByLabelText('New line for Later'), {
+      target: { value: 'Export CSV' },
+    })
+    fireEvent.submit(
+      screen
+        .getByLabelText('New line for Later')
+        .closest('form') as HTMLElement,
+    )
+    expect(await screen.findByText('Export CSV')).toBeInTheDocument()
+
+    // Move "Quiet polling" from Next to Now via line menu
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for “Quiet polling”' }),
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Move to Now' }))
+    await vi.waitFor(() => {
+      expect(ops.some((o) => o.op === 'move' && o.to === 'now')).toBe(true)
+    })
+
+    // Clear blocked on first Now item
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Actions for “Close VM 180 backup gaps”',
+      }),
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Clear blocked' }))
+    await vi.waitFor(() => {
+      expect(ops.some((o) => o.op === 'edit' && o.blocked === null)).toBe(true)
+    })
+
+    // Delete "Export CSV" from Later
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for “Export CSV”' }),
+    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    await vi.waitFor(() => {
+      expect(screen.queryByText('Export CSV')).toBeNull()
+    })
+  })
+
+  it('hides owner-only settings and roadmap quick-edit controls for collaborators', async () => {
+    routes['/api/auth/session'] = () =>
+      Response.json({
+        enabled: true,
+        role: 'collaborator',
+        name: 'Nate Freeman',
+        email: 'nate@example.com',
+        permissions: {
+          projects: ['portfolio'],
+          hosts: ['collab-gem'],
+          interactiveTerminals: false,
+          managePreviews: true,
+          linkPeerHub: false,
+        },
+      })
+    routes['/api/project-setup'] = () =>
+      Response.json({ root: '/srv/workspaces/projects' })
+    routes['/api/projects/portfolio'] = () =>
+      Response.json({ ...DETAIL, billingEnabled: true })
+
+    show('portfolio')
+    await screen.findByText('Close VM 180 backup gaps')
+    await vi.waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: 'Project settings' }),
+      ).toBeNull()
+    })
+    expect(screen.queryByRole('button', { name: 'New project' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Add item to Now' })).toBeNull()
+    expect(screen.getByRole('tab', { name: 'Time' })).toBeInTheDocument()
   })
 })

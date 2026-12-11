@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Guest, GuestTask } from '@aico/fleet/power'
@@ -6,6 +8,8 @@ import { parseRow, type ShownRow, StatusStore } from '@aico/status'
 import { openTasksDb, type Place, Registry } from '@aico/tasks'
 import { describe, expect, it } from 'vitest'
 import type { Ask } from './asks'
+import { WebStore } from './db'
+import { Router } from './http'
 import { type GuestSource, Places } from './places'
 import {
   groupDays,
@@ -15,10 +19,12 @@ import {
   problemKind,
   problemsOf,
   readmeIntro,
+  registerProjectRoutes,
   sortOverview,
   stripTrailers,
   timeline,
 } from './projects'
+import { type RequestUser, UserDirectory } from './users'
 
 const T0 = Date.parse('2026-11-06T12:00:00Z')
 
@@ -32,6 +38,8 @@ const overviewRow = (fields: Partial<OverviewRow>): OverviewRow => ({
   problems: [],
   agents: 0,
   lastActivity: null,
+  billingEnabled: false,
+  mergeMode: 'changes',
   ...fields,
 })
 
@@ -608,5 +616,444 @@ describe('ProjectsService', () => {
     await expect(service.plan('one', 'docs/hop.md')).rejects.toMatchObject({ status: 403 })
     await expect(service.plan('bare', 'docs/plan.md')).rejects.toMatchObject({ status: 404 })
     await expect(service.plan('nope', 'x')).rejects.toMatchObject({ status: 404 })
+  })
+})
+
+// -- Project settings & Roadmap quick-edit HTTP + real Git tests ----------------------------
+
+const cleanGitEnv: NodeJS.ProcessEnv = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))),
+  GIT_TERMINAL_PROMPT: '0',
+}
+
+function gitSync(root: string, args: string[]): string {
+  return execFileSync('git', ['-C', root, ...args], {
+    env: cleanGitEnv,
+    encoding: 'utf8',
+  })
+}
+
+function initGitRepo(dir: string): void {
+  gitSync(dir, ['init', '--quiet', '--initial-branch=main'])
+  gitSync(dir, ['config', 'user.name', 'Test Owner'])
+  gitSync(dir, ['config', 'user.email', 'owner@example.com'])
+  gitSync(dir, ['config', 'commit.gpgsign', 'false'])
+  gitSync(dir, ['config', 'core.hooksPath', '/dev/null'])
+}
+
+async function startRouteServer(
+  service: ProjectsService,
+  userFor: () => RequestUser | undefined,
+): Promise<{ base: string; close: () => Promise<void> }> {
+  const router = new Router()
+  registerProjectRoutes(router, service)
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    void router.handle(req, res, url, userFor())
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const port = (server.address() as { port: number }).port
+  return {
+    base: `http://127.0.0.1:${port}`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
+
+const OWNER_USER: RequestUser = {
+  email: 'owner@example.com',
+  name: 'Owner',
+  role: 'owner',
+  mode: 'local',
+  multiUser: true,
+  permissions: {
+    projects: 'all',
+    hosts: 'all',
+    interactiveTerminals: true,
+    managePreviews: true,
+    linkPeerHub: true,
+  },
+}
+
+const COLLAB_USER: RequestUser = {
+  email: 'nate@example.com',
+  name: 'Nate Freeman',
+  role: 'collaborator',
+  mode: 'cloudflare-access',
+  multiUser: true,
+  permissions: {
+    projects: ['one'],
+    hosts: ['collab-gem'],
+    interactiveTerminals: true,
+    managePreviews: true,
+    linkPeerHub: true,
+  },
+}
+
+type DetailPayload = Awaited<ReturnType<ProjectsService['detail']>>
+type RoadmapEditPayload = Awaited<ReturnType<ProjectsService['editRoadmap']>>
+
+async function readJson<T>(res: Response): Promise<T> {
+  return (await res.json()) as T
+}
+
+describe('PATCH /api/projects/:id (Project Settings)', () => {
+  it('updates local registry and synced billing settings, keeps project.identity.json read-only, and enforces owner-only auth', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proj-settings-'))
+    writeFileSync(
+      join(dir, 'project.identity.json'),
+      JSON.stringify({
+        project: { id: 'one', display_name: 'One App', lifecycle: 'active' },
+        repository: { owner: 'acme', name: 'one', https_url: 'https://github.com/acme/one' },
+        hosts: { browser_frontend: 'one.example.dev' },
+        runtime: { backend_port: 4000, health_endpoint: '/health' },
+        services: { backend: 'one.service', default_workers: ['one-worker.service'] },
+      }),
+    )
+    const registry = new Registry(openTasksDb(':memory:'))
+    registry.register({ id: 'one', root: dir, name: 'One' })
+    const store = new WebStore(':memory:', { hostName: 'collab-gem' })
+    const users = new UserDirectory({
+      users: [
+        { email: 'owner@example.com', name: 'Owner', role: 'owner' },
+        {
+          email: 'nate@example.com',
+          name: 'Nate Freeman',
+          role: 'collaborator',
+          permissions: {
+            projects: ['one'],
+            hosts: ['collab-gem'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        },
+        {
+          email: 'other@example.com',
+          name: 'Other Person',
+          role: 'collaborator',
+          permissions: {
+            projects: ['other'],
+            hosts: ['collab-gem'],
+            interactiveTerminals: true,
+            managePreviews: true,
+            linkPeerHub: true,
+          },
+        },
+      ],
+    })
+    let tetherRefreshes = 0
+    const { p, status } = places(guests().source)
+    const service = new ProjectsService({
+      registry,
+      status,
+      tether: {
+        listSessions: async () => [],
+        projects: async () => {
+          tetherRefreshes += 1
+          return []
+        },
+      },
+      asks: { list: async () => [] },
+      places: p,
+      store,
+      users: () => users,
+      hostName: 'collab-gem',
+      git: async () => '',
+      activityMs: 1000,
+    })
+
+    let currentUser: RequestUser = OWNER_USER
+    const srv = await startRouteServer(service, () => currentUser)
+    try {
+      // Owner GET returns repoOwned facts + project collaborators.
+      const before = await readJson<DetailPayload>(await fetch(`${srv.base}/api/projects/one`))
+      expect(before.repoOwned).toMatchObject({
+        found: true,
+        id: 'one',
+        repository: { owner: 'acme', name: 'one' },
+        hosts: { browser_frontend: 'one.example.dev' },
+        runtime: { backendPort: 4000, healthEndpoint: '/health' },
+      })
+      expect(before.collaborators).toEqual({
+        multiUser: true,
+        members: [{ email: 'nate@example.com', name: 'Nate Freeman', scope: 'project' }],
+      })
+
+      // PATCH updates name, preview template, mergeMode, runtime, and synced billing config.
+      const res = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: 'One Renamed',
+          previewHostnameTemplate: '{{slug}}.one.example.dev',
+          mergeMode: 'pr',
+          runtime: [{ kind: 'host', label: 'Collab Gem', power: false, intent: 'always' }],
+          billing: {
+            enabled: true,
+            client: 'Acme Corp',
+            rates: { default: 145, 'nate@example.com': 120 },
+            roundMin: 15,
+            idleMin: 10,
+          },
+        }),
+      })
+      expect(res.status).toBe(200)
+      const updated = await readJson<DetailPayload>(res)
+      expect(updated.name).toBe('One Renamed')
+      expect(updated.billingEnabled).toBe(true)
+      expect(updated.settings).toMatchObject({
+        previewHostnameTemplate: '{{slug}}.one.example.dev',
+        mergeMode: 'pr',
+        runtime: [{ kind: 'host', label: 'Collab Gem', power: false, intent: 'always' }],
+        billing: {
+          enabled: true,
+          client: 'Acme Corp',
+          rates: { default: 145, 'nate@example.com': 120 },
+          roundMin: 15,
+          idleMin: 10,
+        },
+      })
+      expect(tetherRefreshes).toBe(1)
+      expect(store.getProjectSettings('one')).toMatchObject({
+        billing_enabled: true,
+        billing_client: 'Acme Corp',
+        billing_rates: { default: 145, 'nate@example.com': 120 },
+        billing_round_min: 15,
+        billing_idle_min: 10,
+      })
+
+      // Archive and unarchive round-trip cleanly.
+      const archivedRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived: true, archivedReason: 'Client wrapped' }),
+      })
+      expect(archivedRes.status).toBe(200)
+      const archived = await readJson<DetailPayload>(archivedRes)
+      expect(archived.archived).toBe(true)
+      expect(archived.settings?.archivedReason).toBe('Client wrapped')
+
+      const unarchivedRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ archived: false }),
+      })
+      expect(unarchivedRes.status).toBe(200)
+      expect((await readJson<DetailPayload>(unarchivedRes)).archived).toBe(false)
+
+      // Refuses attempts to mutate repo-owned fields.
+      const roRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ root_path: '/tmp/hacked' }),
+      })
+      expect(roRes.status).toBe(422)
+
+      // Refuses invalid billing / template values without mutating stored settings.
+      const badRes = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ billing: { roundMin: 0 } }),
+      })
+      expect(badRes.status).toBe(422)
+      expect(store.getProjectSettings('one')?.billing_round_min).toBe(15)
+
+      // Collaborator GET sees billingEnabled (for Time tab) but never owner settings/collaborators,
+      // and collaborator PATCH is refused with 403 owner_required.
+      currentUser = COLLAB_USER
+      const collabGet = await readJson<DetailPayload>(await fetch(`${srv.base}/api/projects/one`))
+      expect(collabGet.billingEnabled).toBe(true)
+      expect(collabGet.settings).toBeUndefined()
+      expect(collabGet.collaborators).toBeUndefined()
+      expect(collabGet.repoOwned).toBeUndefined()
+
+      const collabPatch = await fetch(`${srv.base}/api/projects/one`, {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: 'Hijacked' }),
+      })
+      expect(collabPatch.status).toBe(403)
+    } finally {
+      await srv.close()
+      store.close()
+    }
+  })
+})
+
+describe('PATCH /api/projects/:id/roadmap (scoped --only ROADMAP.md commits)', () => {
+  it('commits strictly --only ROADMAP.md while leaving unrelated staged, dirty and untracked files untouched', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proj-roadmap-git-'))
+    initGitRepo(dir)
+    mkdirSync(join(dir, 'docs'), { recursive: true })
+    writeFileSync(join(dir, 'docs/plan.md'), '# Plan\n')
+    writeFileSync(join(dir, 'dirty.txt'), 'original\n')
+    writeFileSync(join(dir, 'staged.txt'), 'v1\n')
+    writeFileSync(
+      join(dir, 'ROADMAP.md'),
+      '# Demo\nDemo project overview.\n\n## Now\n- Ship auth (plan: docs/plan.md)\n\n## Next\n- Add invoicing\n\n## Later\n',
+    )
+    gitSync(dir, ['add', '.'])
+    gitSync(dir, ['commit', '-m', 'initial'])
+
+    // Create unrelated staged, unstaged, and untracked changes in the working tree.
+    writeFileSync(join(dir, 'staged.txt'), 'v2 staged\n')
+    gitSync(dir, ['add', 'staged.txt'])
+    writeFileSync(join(dir, 'dirty.txt'), 'modified unstaged\n')
+    writeFileSync(join(dir, 'untracked.txt'), 'scratch\n')
+
+    const registry = new Registry(openTasksDb(':memory:'))
+    registry.register({ id: 'demo', root: dir, name: 'Demo' })
+    const store = new WebStore(':memory:')
+    const { p, status } = places(guests().source)
+    const service = new ProjectsService({
+      registry,
+      status,
+      tether: { listSessions: async () => [] },
+      asks: { list: async () => [] },
+      places: p,
+      store,
+      activityMs: 1000,
+    })
+
+    let currentUser: RequestUser = OWNER_USER
+    const srv = await startRouteServer(service, () => currentUser)
+    try {
+      const patch = (body: Record<string, unknown>) =>
+        fetch(`${srv.base}/api/projects/demo/roadmap`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+
+      // 1. Add item to Later.
+      const addRes = await patch({ op: 'add', lane: 'later', text: 'Build PDF export' })
+      expect(addRes.status).toBe(200)
+      const added = await readJson<RoadmapEditPayload>(addRes)
+      expect(added.changed).toBe(true)
+      expect(added.commit).toMatch(/^[0-9a-f]{7,}$/)
+      expect(added.detail.later).toEqual([{ text: 'Build PDF export' }])
+
+      // Verify HEAD touched ONLY ROADMAP.md and unrelated dirty/staged/untracked files stayed intact!
+      const headFiles = gitSync(dir, ['show', '--name-only', '--format=', 'HEAD'])
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+      expect(headFiles).toEqual(['ROADMAP.md'])
+      expect(gitSync(dir, ['diff', '--cached', '--name-only']).trim()).toBe('staged.txt')
+      expect(readFileSync(join(dir, 'dirty.txt'), 'utf8')).toBe('modified unstaged\n')
+      expect(readFileSync(join(dir, 'untracked.txt'), 'utf8')).toBe('scratch\n')
+      expect(gitSync(dir, ['status', '--porcelain=v1', '--', 'ROADMAP.md']).trim()).toBe('')
+
+      // 2. Move item from Next to Now.
+      const moveRes = await patch({
+        op: 'move',
+        from: 'next',
+        index: 0,
+        to: 'now',
+        expectedText: 'Add invoicing',
+      })
+      expect(moveRes.status).toBe(200)
+      const moved = await readJson<RoadmapEditPayload>(moveRes)
+      expect(moved.detail.now.map((i) => i.text)).toEqual(['Ship auth', 'Add invoicing'])
+      expect(moved.detail.next).toEqual([])
+      expect(gitSync(dir, ['diff', '--cached', '--name-only']).trim()).toBe('staged.txt')
+
+      // 3. Edit item (set blocked, then clear blocked).
+      const blockRes = await patch({
+        op: 'edit',
+        lane: 'now',
+        index: 1,
+        blocked: 'waiting on rate',
+        expectedText: 'Add invoicing',
+      })
+      expect(blockRes.status).toBe(200)
+      expect((await readJson<RoadmapEditPayload>(blockRes)).detail.now[1]).toEqual({
+        text: 'Add invoicing',
+        blocked: 'waiting on rate',
+      })
+
+      const unblockRes = await patch({
+        op: 'edit',
+        lane: 'now',
+        index: 1,
+        blocked: null,
+        expectedText: 'Add invoicing',
+      })
+      expect(unblockRes.status).toBe(200)
+      expect((await readJson<RoadmapEditPayload>(unblockRes)).detail.now[1]).toEqual({
+        text: 'Add invoicing',
+      })
+
+      // 4. Delete item.
+      const delRes = await patch({
+        op: 'delete',
+        lane: 'later',
+        index: 0,
+        expectedText: 'Build PDF export',
+      })
+      expect(delRes.status).toBe(200)
+      expect((await readJson<RoadmapEditPayload>(delRes)).detail.later).toEqual([])
+      expect(gitSync(dir, ['diff', '--cached', '--name-only']).trim()).toBe('staged.txt')
+
+      // 5. Refuse invalid roadmap format (missing plan file) with 422, leaving disk & git untouched.
+      const headBeforeInvalid = gitSync(dir, ['rev-parse', 'HEAD']).trim()
+      const diskBeforeInvalid = readFileSync(join(dir, 'ROADMAP.md'), 'utf8')
+      const badPlanRes = await patch({
+        op: 'add',
+        lane: 'now',
+        text: 'Broken plan link',
+        plan: 'docs/does-not-exist.md',
+      })
+      expect(badPlanRes.status).toBe(422)
+      expect(gitSync(dir, ['rev-parse', 'HEAD']).trim()).toBe(headBeforeInvalid)
+      expect(readFileSync(join(dir, 'ROADMAP.md'), 'utf8')).toBe(diskBeforeInvalid)
+
+      // 6. Refuse dirty ROADMAP.md conflict (unstaged edit) with 409.
+      writeFileSync(join(dir, 'ROADMAP.md'), `${diskBeforeInvalid}- local edit\n`)
+      const dirtyRes = await patch({ op: 'add', lane: 'now', text: 'Should fail' })
+      expect(dirtyRes.status).toBe(409)
+      expect(gitSync(dir, ['rev-parse', 'HEAD']).trim()).toBe(headBeforeInvalid)
+
+      // 7. Refuse staged ROADMAP.md conflict with 409 as well.
+      gitSync(dir, ['add', 'ROADMAP.md'])
+      const stagedRoadmapRes = await patch({ op: 'add', lane: 'now', text: 'Should also fail' })
+      expect(stagedRoadmapRes.status).toBe(409)
+      gitSync(dir, ['reset', 'HEAD', '--', 'ROADMAP.md'])
+      writeFileSync(join(dir, 'ROADMAP.md'), diskBeforeInvalid)
+
+      // 8. Collaborator cannot edit roadmap (403 owner_required).
+      currentUser = COLLAB_USER
+      const collabRes = await patch({ op: 'add', lane: 'now', text: 'Nope' })
+      expect(collabRes.status).toBe(403)
+    } finally {
+      await srv.close()
+      store.close()
+    }
+  })
+
+  it('refuses editing an existing ROADMAP.md that fails format rules (e.g. missing overview)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'proj-roadmap-bad-'))
+    initGitRepo(dir)
+    writeFileSync(join(dir, 'ROADMAP.md'), '# Bad\n\n## Now\n- Existing\n')
+    gitSync(dir, ['add', 'ROADMAP.md'])
+    gitSync(dir, ['commit', '-m', 'bad roadmap'])
+
+    const registry = new Registry(openTasksDb(':memory:'))
+    registry.register({ id: 'bad', root: dir, name: 'Bad' })
+    const { p, status } = places(guests().source)
+    const service = new ProjectsService({
+      registry,
+      status,
+      tether: { listSessions: async () => [] },
+      asks: { list: async () => [] },
+      places: p,
+      activityMs: 1000,
+    })
+
+    const beforeDisk = readFileSync(join(dir, 'ROADMAP.md'), 'utf8')
+    await expect(
+      service.editRoadmap('bad', { op: 'add', lane: 'now', text: 'Another' }),
+    ).rejects.toMatchObject({ status: 422 })
+    expect(readFileSync(join(dir, 'ROADMAP.md'), 'utf8')).toBe(beforeDisk)
   })
 })

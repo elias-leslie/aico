@@ -7,6 +7,9 @@ import { INTENTS, type Intent } from '@aico/status'
 import { transaction } from '@aico/store'
 import { type Database, openTasksDb, tasksDbPathFromEnv } from './db'
 
+export const MERGE_MODES = ['changes', 'pr'] as const
+export type MergeMode = (typeof MERGE_MODES)[number]
+
 export interface Project {
   id: string
   name: string
@@ -24,6 +27,10 @@ export interface Project {
   agent_configs: Record<string, unknown>
   /** Where the project runs; empty when nothing is deployed. Kept in agent_configs.runtime. */
   runtime: Place[]
+  /** How branches land on main: Changes review + checked publish, or GitHub PRs. */
+  merge_mode: MergeMode
+  /** Optional preview hostname template, e.g. `{{slug}}.example.dev`. */
+  preview_hostname_template: string | null
   test_config: Record<string, unknown>
   created_at: number
   retired_at: number | null
@@ -115,6 +122,39 @@ export function parseRuntime(value: unknown): Place[] {
 }
 
 const PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+const CONTROL_CHARS_RE = /[\p{Cc}\u2028\u2029]/u
+const MAX_PROJECT_NAME_LEN = 120
+const MAX_PREVIEW_TEMPLATE_LEN = 160
+const ALLOWED_PREVIEW_TOKENS = /\{\{(?:project|slug|domain)\}\}/g
+
+/** Validates an optional preview hostname template; null or blank clears the override. */
+export function parsePreviewHostnameTemplate(value: string | null): string | null {
+  if (value === null) return null
+  const trimmed = value.trim()
+  if (!trimmed) return null
+  if (trimmed.length > MAX_PREVIEW_TEMPLATE_LEN)
+    throw new ProjectError(
+      `preview hostname template must be at most ${MAX_PREVIEW_TEMPLATE_LEN} characters`,
+    )
+  if (CONTROL_CHARS_RE.test(trimmed) || /\s/.test(trimmed) || trimmed.includes('://'))
+    throw new ProjectError('preview hostname template must be a hostname pattern without spaces')
+  const stripped = trimmed.replace(ALLOWED_PREVIEW_TOKENS, 'x')
+  if (
+    stripped.includes('{') ||
+    stripped.includes('}') ||
+    stripped.includes('..') ||
+    stripped.startsWith('.') ||
+    stripped.endsWith('.') ||
+    stripped.startsWith('-') ||
+    stripped.endsWith('-') ||
+    !/^[A-Za-z0-9._-]+$/.test(stripped)
+  ) {
+    throw new ProjectError(
+      'preview hostname template may only use hostname characters and {{project}}, {{slug}}, {{domain}}',
+    )
+  }
+  return trimmed
+}
 
 type Row = Record<string, unknown>
 
@@ -126,10 +166,17 @@ function toProject(row: Row): Project {
   } catch {
     // A bad stored list reads as nothing deployed; `aico projects runtime` rewrites it.
   }
+  const merge_mode: MergeMode = agent_configs.merge_mode === 'pr' ? 'pr' : 'changes'
+  const rawTemplate =
+    typeof agent_configs.preview_hostname_template === 'string'
+      ? agent_configs.preview_hostname_template.trim()
+      : ''
   return {
     ...(row as unknown as Project),
     agent_configs,
     runtime,
+    merge_mode,
+    preview_hostname_template: rawTemplate || null,
     test_config: JSON.parse(String(row.test_config)),
   }
 }
@@ -194,8 +241,12 @@ export class Registry {
   /** Sets the name the owner sees for a project; the id stays. */
   rename(id: string, name: string): Project {
     if (!this.get(id)) throw new ProjectError(`no project ${id}`)
-    if (!name.trim()) throw new ProjectError('a project needs a name')
-    this.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run(name.trim(), id)
+    const trimmed = name.trim()
+    if (!trimmed) throw new ProjectError('a project needs a name')
+    if (trimmed.length > MAX_PROJECT_NAME_LEN)
+      throw new ProjectError(`project name must be at most ${MAX_PROJECT_NAME_LEN} characters`)
+    if (CONTROL_CHARS_RE.test(trimmed)) throw new ProjectError('project name must be on one line')
+    this.db.prepare('UPDATE projects SET name = ? WHERE id = ?').run(trimmed, id)
     return this.get(id) as Project
   }
 
@@ -208,6 +259,39 @@ export class Registry {
         "UPDATE projects SET agent_configs = json_set(agent_configs, '$.runtime', json(?)) WHERE id = ?",
       )
       .run(JSON.stringify(runtime), id)
+    return this.get(id) as Project
+  }
+
+  /** Sets how changes merge to main (`changes` review + checked publish, or `pr` on GitHub). */
+  setMergeMode(id: string, mode: MergeMode): Project {
+    if (!this.get(id)) throw new ProjectError(`no project ${id}`)
+    if (!(MERGE_MODES as readonly string[]).includes(mode))
+      throw new ProjectError(`merge mode must be ${MERGE_MODES.join(' or ')}`)
+    this.db
+      .prepare(
+        "UPDATE projects SET agent_configs = json_set(agent_configs, '$.merge_mode', ?) WHERE id = ?",
+      )
+      .run(mode, id)
+    return this.get(id) as Project
+  }
+
+  /** Sets or clears a project's preview hostname template override. */
+  setPreviewHostnameTemplate(id: string, template: string | null): Project {
+    if (!this.get(id)) throw new ProjectError(`no project ${id}`)
+    const normalized = parsePreviewHostnameTemplate(template)
+    if (normalized === null) {
+      this.db
+        .prepare(
+          "UPDATE projects SET agent_configs = json_remove(agent_configs, '$.preview_hostname_template') WHERE id = ?",
+        )
+        .run(id)
+    } else {
+      this.db
+        .prepare(
+          "UPDATE projects SET agent_configs = json_set(agent_configs, '$.preview_hostname_template', ?) WHERE id = ?",
+        )
+        .run(normalized, id)
+    }
     return this.get(id) as Project
   }
 
@@ -260,16 +344,37 @@ export class Registry {
     if (!project) throw new ProjectError(`no project ${id}`)
     if (project.retired_at !== null) throw new ProjectError(`project ${id} is already retired`)
     if (!reason.trim()) throw new ProjectError('retiring a project needs a --reason')
-    const now = this.now()
-    this.db
-      .prepare('UPDATE projects SET retired_at = ?, retired_reason = ? WHERE id = ?')
-      .run(now, reason.trim(), id)
-    this.db
-      .prepare(
-        "INSERT INTO project_events (project_id, action, owner_email, reason, recorded_at) VALUES (?, 'retired', ?, ?, ?)",
-      )
-      .run(id, owner, reason.trim(), now)
-    return this.get(id) as Project
+    return transaction(this.db, () => {
+      const now = this.now()
+      this.db
+        .prepare('UPDATE projects SET retired_at = ?, retired_reason = ? WHERE id = ?')
+        .run(now, reason.trim(), id)
+      this.db
+        .prepare(
+          "INSERT INTO project_events (project_id, action, owner_email, reason, recorded_at) VALUES (?, 'retired', ?, ?, ?)",
+        )
+        .run(id, owner, reason.trim(), now)
+      return this.get(id) as Project
+    })
+  }
+
+  /** Bring a retired project back into active lists and cwd matching. */
+  reactivate(id: string, owner: string | null = null, reason: string | null = null): Project {
+    const project = this.get(id)
+    if (!project) throw new ProjectError(`no project ${id}`)
+    if (project.retired_at === null) throw new ProjectError(`project ${id} is not retired`)
+    return transaction(this.db, () => {
+      const now = this.now()
+      this.db
+        .prepare('UPDATE projects SET retired_at = NULL, retired_reason = NULL WHERE id = ?')
+        .run(id)
+      this.db
+        .prepare(
+          "INSERT INTO project_events (project_id, action, owner_email, reason, recorded_at) VALUES (?, 'reactivated', ?, ?, ?)",
+        )
+        .run(id, owner, reason?.trim() || null, now)
+      return this.get(id) as Project
+    })
   }
 }
 

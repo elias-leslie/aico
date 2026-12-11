@@ -18,7 +18,7 @@ import { hostNameFrom } from './config'
 import { baseOf, type SyncHandle } from './sync/engine'
 import { WEB_SYNC_TABLES } from './sync/registry'
 
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -140,6 +140,9 @@ const MIGRATIONS: Record<number, string> = {
         updated_at             TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS collab_invites_email ON collab_invites (email);`,
+  // P4c/P6: per-project billing settings synced across hubs on project_settings.
+  // Applied via migrateProjectBilling() so rewound/replayed migrations stay idempotent.
+  7: '',
 }
 
 /**
@@ -215,11 +218,19 @@ export interface Link {
   last_accessed_at: string | null
 }
 
+export const DEFAULT_BILLING_ROUND_MIN = 15
+export const DEFAULT_BILLING_IDLE_MIN = 5
+
 export interface ProjectSettings {
   project_id: string
   enabled: boolean
   display_order: number
   active_mode: string
+  billing_enabled: boolean
+  billing_client: string | null
+  billing_rates: Record<string, number>
+  billing_round_min: number
+  billing_idle_min: number
 }
 
 export interface SessionOwner {
@@ -375,12 +386,40 @@ function pane(row: Row | undefined): Pane | null {
   return row ? (row as unknown as Pane) : null
 }
 
+function parseBillingRates(raw: unknown): Record<string, number> {
+  if (typeof raw !== 'string' || !raw.trim()) return {}
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    const out: Record<string, number> = {}
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0) out[k] = v
+    }
+    return out
+  } catch {
+    return {}
+  }
+}
+
+function positiveIntOr(raw: unknown, fallback: number): number {
+  const n = Number(raw)
+  return Number.isInteger(n) && n > 0 ? n : fallback
+}
+
 function settings(row: Row): ProjectSettings {
   return {
     project_id: String(row.project_id),
     enabled: Number(row.enabled) === 1,
     display_order: Number(row.display_order),
     active_mode: String(row.active_mode),
+    billing_enabled: Number(row.billing_enabled ?? 0) === 1,
+    billing_client:
+      row.billing_client === null || row.billing_client === undefined
+        ? null
+        : String(row.billing_client),
+    billing_rates: parseBillingRates(row.billing_rates),
+    billing_round_min: positiveIntOr(row.billing_round_min, DEFAULT_BILLING_ROUND_MIN),
+    billing_idle_min: positiveIntOr(row.billing_idle_min, DEFAULT_BILLING_IDLE_MIN),
   }
 }
 
@@ -419,7 +458,8 @@ export class WebStore {
         this.setMeta('host_name', this.hostName)
         // A new file starts at version 1 (SCHEMA above) and climbs like an old one.
         for (let from = Number(version ?? 1); from < SCHEMA_VERSION; from += 1) {
-          this.db.exec(MIGRATIONS[from] as string)
+          if (from === 7) this.migrateProjectBilling()
+          else this.db.exec(MIGRATIONS[from] as string)
           if (from === 1) this.backfillSync()
         }
         this.setMeta('schema_version', String(SCHEMA_VERSION))
@@ -451,6 +491,27 @@ export class WebStore {
   private stamp(): { sync_at: number; origin: string; seq: number } {
     const { at, seq } = this.clock.stamp()
     return { sync_at: at, origin: this.hostName, seq }
+  }
+
+  /** Schema 7 -> 8: adds synced billing columns to project_settings when absent. */
+  private migrateProjectBilling(): void {
+    const existing = new Set(
+      (this.db.prepare('PRAGMA table_info(project_settings)').all() as Row[]).map((col) =>
+        String(col.name),
+      ),
+    )
+    const columns: [string, string][] = [
+      ['billing_enabled', 'INTEGER NOT NULL DEFAULT 0 CHECK (billing_enabled IN (0, 1))'],
+      ['billing_client', 'TEXT'],
+      ['billing_rates', "TEXT NOT NULL DEFAULT '{}'"],
+      ['billing_round_min', 'INTEGER NOT NULL DEFAULT 15'],
+      ['billing_idle_min', 'INTEGER NOT NULL DEFAULT 5'],
+    ]
+    for (const [name, definition] of columns) {
+      if (!existing.has(name)) {
+        this.db.exec(`ALTER TABLE project_settings ADD COLUMN ${name} ${definition}`)
+      }
+    }
   }
 
   /** Rows that predate schema 2 get a stamp and a change number, so they sync like new ones. */
@@ -950,6 +1011,13 @@ export class WebStore {
     return new Map(rows.map((row) => [String(row.project_id), settings(row)]))
   }
 
+  getProjectSettings(projectId: string): ProjectSettings | null {
+    const row = this.db
+      .prepare('SELECT * FROM project_settings WHERE project_id = ? AND deleted = 0')
+      .get(projectId) as Row | undefined
+    return row ? settings(row) : null
+  }
+
   // -- Notification choices ----------------------------------------------------
 
   /** What the owner chose for a type on a channel; null when no choice is saved. */
@@ -1005,7 +1073,16 @@ export class WebStore {
   /** Create or update; only the given fields change on an existing row. */
   upsertProjectSettings(
     projectId: string,
-    fields: { enabled?: boolean; activeMode?: string; displayOrder?: number },
+    fields: {
+      enabled?: boolean
+      activeMode?: string
+      displayOrder?: number
+      billingEnabled?: boolean
+      billingClient?: string | null
+      billingRates?: Record<string, number>
+      billingRoundMin?: number
+      billingIdleMin?: number
+    },
   ): ProjectSettings {
     this.transaction(() => {
       const at = now()
@@ -1016,6 +1093,11 @@ export class WebStore {
         enabled: fields.enabled ? 1 : 0,
         display_order: fields.displayOrder ?? 0,
         active_mode: fields.activeMode ?? 'shell',
+        billing_enabled: fields.billingEnabled ? 1 : 0,
+        billing_client: fields.billingClient ?? null,
+        billing_rates: JSON.stringify(fields.billingRates ?? {}),
+        billing_round_min: fields.billingRoundMin ?? DEFAULT_BILLING_ROUND_MIN,
+        billing_idle_min: fields.billingIdleMin ?? DEFAULT_BILLING_IDLE_MIN,
       }
       if (!existing)
         this.insertRow('project_settings', {
@@ -1036,6 +1118,13 @@ export class WebStore {
         if (fields.enabled !== undefined) changes.enabled = fields.enabled ? 1 : 0
         if (fields.displayOrder !== undefined) changes.display_order = fields.displayOrder
         if (fields.activeMode !== undefined) changes.active_mode = fields.activeMode
+        if (fields.billingEnabled !== undefined)
+          changes.billing_enabled = fields.billingEnabled ? 1 : 0
+        if (fields.billingClient !== undefined) changes.billing_client = fields.billingClient
+        if (fields.billingRates !== undefined)
+          changes.billing_rates = JSON.stringify(fields.billingRates)
+        if (fields.billingRoundMin !== undefined) changes.billing_round_min = fields.billingRoundMin
+        if (fields.billingIdleMin !== undefined) changes.billing_idle_min = fields.billingIdleMin
         if (this.edit('project_settings', 'project_id', projectId, changes))
           this.db
             .prepare('UPDATE project_settings SET updated_at = ? WHERE project_id = ?')

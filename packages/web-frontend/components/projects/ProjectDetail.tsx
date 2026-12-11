@@ -1,19 +1,27 @@
 'use client'
 
+import { Clock, ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
 import { useState } from 'react'
+import { ChangesView } from '@/components/changes/ChangesView'
+import { requestNewSession } from '@/lib/frame/new-session-request'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useProjectDetail } from '@/lib/hooks/use-projects'
 import {
   agentsText,
   type ProjectDetail as Detail,
+  formatHourlyRate,
+  isBillingEnabled,
   type Place,
   type ProblemKind,
+  type ProjectTab,
   placeLine,
   placeName,
   powerActions,
   powerButtonText,
   problemText,
+  resolveProjectTab,
   runStateText,
   unknownReason,
 } from '@/lib/projects'
@@ -21,6 +29,7 @@ import { AgentsBadge, Beacon, ProblemBadge } from './Badges'
 import { BackIcon, PowerIcon } from './icons'
 import { Popover } from './Popover'
 import { PowerSheet } from './PowerSheet'
+import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import styles from './ProjectsPage.module.css'
 import { Timeline } from './Timeline'
 
@@ -84,8 +93,7 @@ function PlaceRow({
   )
 }
 
-/** A project's places with their power controls and the confirm sheet a power button opens; the page and
- * the side's Projects section both use it, so they cannot drift apart. */
+/** A project's places with their power controls and the confirm sheet a power button opens. */
 function Places({ project, now }: { project: Detail; now: number }) {
   const [index, setIndex] = useState<number | null>(null)
   const place = index === null ? undefined : project.places[index]
@@ -120,6 +128,53 @@ function Places({ project, now }: { project: Detail; now: number }) {
   )
 }
 
+function TimeStub({
+  project,
+  isOwner,
+  onOpenSettings,
+}: {
+  project: Detail
+  isOwner: boolean
+  onOpenSettings: () => void
+}) {
+  const billing = project.settings?.billing
+  const summary = project.billingSummary
+  const client = billing?.client ?? summary?.client ?? null
+  const rate =
+    typeof billing?.rates.default === 'number'
+      ? billing.rates.default
+      : (summary?.defaultRate ?? null)
+  const roundMin = billing?.roundMin ?? summary?.roundMin ?? 15
+  const idleMin = billing?.idleMin ?? summary?.idleMin ?? 5
+  const rateText = formatHourlyRate(rate)
+  const metaParts = [
+    client,
+    rateText || null,
+    `${roundMin} min round-up`,
+    `${idleMin} min idle`,
+  ].filter(Boolean)
+
+  return (
+    <section className={styles.timeStub} aria-label="Time">
+      <Clock size={22} aria-hidden="true" />
+      <p className={styles.timeTitle}>No time logged yet</p>
+      {metaParts.length > 0 && (
+        <p className={styles.timeMeta}>{metaParts.join(' · ')}</p>
+      )}
+      {isOwner && (
+        <button
+          type="button"
+          className="lantern-btn small"
+          onClick={onOpenSettings}
+        >
+          <Settings size={13} aria-hidden="true" />
+          Billing settings
+        </button>
+      )}
+    </section>
+  )
+}
+
 /** Rows a popover lists before "+ N more". */
 const MAX_ROWS = 5
 
@@ -128,17 +183,33 @@ type Open = { type: 'problem'; kind: ProblemKind } | { type: 'agents' } | null
 export function ProjectDetail({
   id,
   openProblem,
+  initialSettingsOpen = false,
+  onSettingsClosed,
+  initialTab,
   onBack,
 }: {
   id: string
   /** A badge tapped in the list opens its rows here once they arrive. */
   openProblem?: ProblemKind | 'agents' | null
+  /** Opens Project Settings automatically (e.g. from `?settings=1`). */
+  initialSettingsOpen?: boolean
+  onSettingsClosed?: () => void
+  initialTab?: string | null
   onBack: () => void
 }) {
+  const auth = useAuthSession()
+  const isOwner = !auth.isCollaborator
   const query = useProjectDetail(id)
   const now = useClock(30_000)
   const [open, setOpen] = useState<Open>(null)
   const [seenFor, setSeenFor] = useState<string>('')
+  const [settingsOpen, setSettingsOpen] = useState(
+    initialSettingsOpen && isOwner,
+  )
+  const [requestedTab, setRequestedTab] = useState<string | null>(
+    initialTab ?? null,
+  )
+
   const wanted = `${id}:${openProblem ?? ''}`
   if (seenFor !== wanted && query.data) {
     setSeenFor(wanted)
@@ -146,8 +217,20 @@ export function ProjectDetail({
     else if (openProblem) setOpen({ type: 'problem', kind: openProblem })
     else setOpen(null)
   }
+
   const close = () => setOpen(null)
+  const closeSettings = () => {
+    setSettingsOpen(false)
+    onSettingsClosed?.()
+  }
+
   const project: Detail | undefined = query.data
+  const billingOn = project ? isBillingEnabled(project) : false
+  const activeTab: ProjectTab = resolveProjectTab(requestedTab, billingOn)
+  const canStartSession =
+    Boolean(project) &&
+    !project?.archived &&
+    (isOwner || auth.permissions?.interactiveTerminals === true)
 
   return (
     <div className={styles.detail}>
@@ -170,7 +253,37 @@ export function ProjectDetail({
       )}
       {project && (
         <>
-          <h1>{project.name}</h1>
+          <div className={styles.detailHead}>
+            <div className={styles.detailTitleWrap}>
+              <h1>{project.name}</h1>
+              {project.archived && (
+                <span className={styles.quietChip}>Archived</span>
+              )}
+            </div>
+            <div className={styles.detailActions}>
+              {canStartSession && (
+                <button
+                  type="button"
+                  className="lantern-btn small"
+                  onClick={() => requestNewSession(project.id)}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                  New session
+                </button>
+              )}
+              {isOwner && (
+                <button
+                  type="button"
+                  className={styles.iconBtn}
+                  aria-label="Project settings"
+                  title="Project settings"
+                  onClick={() => setSettingsOpen(true)}
+                >
+                  <Settings size={17} aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
           {project.overview && (
             <p className={styles.overview}>{project.overview}</p>
           )}
@@ -262,7 +375,80 @@ export function ProjectDetail({
               )}
             </div>
           )}
-          <Timeline project={project} now={now} />
+          <div
+            className={styles.subtabs}
+            role="tablist"
+            aria-label="Project sections"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'roadmap'}
+              className={
+                activeTab === 'roadmap' ? styles.subtabActive : undefined
+              }
+              onClick={() => setRequestedTab('roadmap')}
+            >
+              Roadmap
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'changes'}
+              className={
+                activeTab === 'changes' ? styles.subtabActive : undefined
+              }
+              onClick={() => setRequestedTab('changes')}
+            >
+              Changes
+            </button>
+            {billingOn && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'time'}
+                className={
+                  activeTab === 'time' ? styles.subtabActive : undefined
+                }
+                onClick={() => setRequestedTab('time')}
+              >
+                Time
+              </button>
+            )}
+          </div>
+          {activeTab === 'roadmap' && (
+            <Timeline
+              project={project}
+              now={now}
+              canEdit={isOwner && !project.archived}
+            />
+          )}
+          {activeTab === 'changes' && (
+            <div className={styles.changesPanel}>
+              <div className={styles.changesBox}>
+                <ChangesView initialProject={project.id} />
+              </div>
+              <div className={styles.changesFoot}>
+                <Link
+                  href={`/changes?project=${encodeURIComponent(project.id)}`}
+                  className="lantern-btn ghost small"
+                >
+                  <ExternalLink size={12} aria-hidden="true" />
+                  All changes
+                </Link>
+              </div>
+            </div>
+          )}
+          {activeTab === 'time' && billingOn && (
+            <TimeStub
+              project={project}
+              isOwner={isOwner}
+              onOpenSettings={() => setSettingsOpen(true)}
+            />
+          )}
+          {settingsOpen && isOwner && (
+            <ProjectSettingsSheet project={project} onClose={closeSettings} />
+          )}
         </>
       )}
     </div>

@@ -307,6 +307,9 @@ function serve(): void {
       tether,
       asks,
       places,
+      store,
+      users: () => users,
+      hostName: config.hostName,
       activityMs: config.projects.activityMs,
     }),
   )

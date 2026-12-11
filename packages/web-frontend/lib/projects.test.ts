@@ -2,9 +2,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   clip,
+  formatHourlyRate,
+  isBillingEnabled,
   joinDays,
   orderProjects,
   type Place,
+  type ProjectDetail,
   type ProjectSummary,
   placeLine,
   placeName,
@@ -14,6 +17,7 @@ import {
   powerLabel,
   powerSummary,
   problemText,
+  resolveProjectTab,
   shortAge,
   splitProjects,
   timelineDay,
@@ -246,5 +250,30 @@ describe('powerButtonText', () => {
     expect(powerButtonText({ ...base, state: 'running' }).full).toBe(
       'Shut down or restart VM 180 (it is running)',
     )
+  })
+})
+
+describe('project tabs and billing helpers', () => {
+  const baseDetail = {
+    id: 'p',
+    name: 'P',
+    overview: null,
+    now: [],
+    next: [],
+    later: [],
+    places: [],
+    problems: [],
+    agents: [],
+  } satisfies ProjectDetail
+
+  it('resolves tabs cleanly and hides time when billing is disabled', () => {
+    expect(isBillingEnabled(baseDetail)).toBe(false)
+    expect(isBillingEnabled({ ...baseDetail, billingEnabled: true })).toBe(true)
+    expect(resolveProjectTab('changes', false)).toBe('changes')
+    expect(resolveProjectTab('time', false)).toBe('roadmap')
+    expect(resolveProjectTab('time', true)).toBe('time')
+    expect(formatHourlyRate(125)).toBe('$125/h')
+    expect(formatHourlyRate(95.5)).toBe('$95.50/h')
+    expect(formatHourlyRate(null)).toBe('')
   })
 })

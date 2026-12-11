@@ -1,5 +1,6 @@
 // The Projects page's data and words. The shapes follow docs/plans/projects-page/plan.md
-// (GET /api/projects/overview, /:id, /:id/timeline; POST /:id/places/:index/power).
+// and docs/plans/t3-learnings/plan.md (GET /api/projects/overview, /:id, /:id/timeline;
+// PATCH /api/projects/:id, /:id/roadmap; POST /:id/places/:index/power).
 
 import { ago, shortAgo } from '@aico/shared/time'
 import { apiFetch } from './api-fetch'
@@ -9,6 +10,9 @@ export type ProblemKind = 'fail' | 'warn' | 'quiet' | 'publish' | 'backup'
 /** Status's own state for the worst row in a group. */
 export type ProblemWorst = 'failed' | 'late' | 'unknown' | 'warn'
 export type PowerAction = 'start' | 'shutdown' | 'restart'
+export type MergeMode = 'changes' | 'pr'
+export type PlaceIntent = 'always' | 'on-demand' | 'off'
+export type ProjectTab = 'roadmap' | 'changes' | 'time'
 
 interface Problem {
   kind: ProblemKind
@@ -26,6 +30,8 @@ export interface ProjectSummary {
   problems: Problem[]
   agents: number
   lastActivity: string | null
+  billingEnabled?: boolean
+  mergeMode?: MergeMode
 }
 
 export interface RoadmapItem {
@@ -66,10 +72,78 @@ export interface ProjectAgent {
   blocked: boolean
 }
 
+export interface RegistryPlace {
+  kind: 'host' | 'vm' | 'ct'
+  id?: number
+  node?: string
+  label: string
+  power: boolean
+  intent: PlaceIntent
+  machine?: string
+  ssh?: string
+}
+
+export interface ProjectBillingConfig {
+  enabled: boolean
+  client: string | null
+  rates: Record<string, number>
+  roundMin: number
+  idleMin: number
+}
+
+export interface ProjectBillingSummary {
+  client: string | null
+  roundMin: number
+  idleMin: number
+  defaultRate: number | null
+}
+
+export interface ProjectSettingsData {
+  previewHostnameTemplate: string | null
+  mergeMode: MergeMode
+  runtime: RegistryPlace[]
+  archivedReason: string | null
+  billing: ProjectBillingConfig
+  personalHost: boolean
+}
+
+export interface RepoOwnedIdentity {
+  found: boolean
+  file: 'project.identity.json'
+  id: string | null
+  displayName: string | null
+  lifecycle: string | null
+  repository: {
+    owner: string | null
+    name: string | null
+    httpsUrl: string | null
+    sshUrl: string | null
+  } | null
+  hosts: Record<string, string>
+  runtime: {
+    backendPort: number | null
+    frontendPort: number | null
+    healthEndpoint: string | null
+    backendDir: string | null
+    frontendDir: string | null
+  } | null
+  services: {
+    backend: string | null
+    defaultWorkers: string[]
+  } | null
+}
+
+export interface ProjectCollaborator {
+  email: string
+  name: string
+  scope: 'all' | 'project'
+}
+
 export interface ProjectDetail {
   id: string
   name: string
-  overview: string
+  archived?: boolean
+  overview: string | null
   now: RoadmapItem[]
   next: RoadmapItem[]
   later: RoadmapItem[]
@@ -78,6 +152,64 @@ export interface ProjectDetail {
   places: Place[]
   problems: ProblemRows[]
   agents: ProjectAgent[]
+  billingEnabled?: boolean
+  billingSummary?: ProjectBillingSummary
+  settings?: ProjectSettingsData
+  repoOwned?: RepoOwnedIdentity
+  collaborators?: {
+    multiUser: boolean
+    members: ProjectCollaborator[]
+  }
+}
+
+export interface ProjectSettingsPatch {
+  name?: string
+  archived?: boolean
+  archivedReason?: string
+  previewHostnameTemplate?: string | null
+  mergeMode?: MergeMode
+  runtime?: RegistryPlace[]
+  billing?: Partial<ProjectBillingConfig>
+}
+
+export type RoadmapLane = (typeof LANES)[number]['key']
+
+export type RoadmapEditOp =
+  | {
+      op: 'add'
+      lane: RoadmapLane
+      text: string
+      blocked?: string
+      plan?: string
+    }
+  | {
+      op: 'move'
+      from: RoadmapLane
+      index: number
+      to: RoadmapLane
+      toIndex?: number
+      expectedText?: string
+    }
+  | {
+      op: 'edit'
+      lane: RoadmapLane
+      index: number
+      text?: string
+      blocked?: string | null
+      plan?: string | null
+      expectedText?: string
+    }
+  | {
+      op: 'delete'
+      lane: RoadmapLane
+      index: number
+      expectedText?: string
+    }
+
+export interface RoadmapEditResult {
+  changed: boolean
+  commit: string | null
+  detail: ProjectDetail
 }
 
 export interface Commit {
@@ -159,6 +291,46 @@ export const postPower = (id: string, index: number, action: PowerAction) =>
     },
     'The power change didn’t go through',
   )
+
+export const patchProjectSettings = (id: string, patch: ProjectSettingsPatch) =>
+  apiFetch<ProjectDetail>(
+    `/api/projects/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Couldn’t save project settings',
+  )
+
+export const patchProjectRoadmap = (id: string, edit: RoadmapEditOp) =>
+  apiFetch<RoadmapEditResult>(
+    `/api/projects/${encodeURIComponent(id)}/roadmap`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(edit),
+    },
+    'Couldn’t update ROADMAP.md',
+  )
+
+export function isBillingEnabled(project: ProjectDetail): boolean {
+  return Boolean(project.settings?.billing.enabled ?? project.billingEnabled)
+}
+
+export function resolveProjectTab(
+  requested: string | null | undefined,
+  billingEnabled: boolean,
+): ProjectTab {
+  if (requested === 'changes') return 'changes'
+  if (requested === 'time' && billingEnabled) return 'time'
+  return 'roadmap'
+}
+
+export function formatHourlyRate(rate: number | null | undefined): string {
+  if (typeof rate !== 'number' || !Number.isFinite(rate)) return ''
+  return `$${Number.isInteger(rate) ? rate : rate.toFixed(2)}/h`
+}
 
 // --- Order and search -------------------------------------------------------
 
@@ -385,7 +557,6 @@ export const LANES = [
   { key: 'next', label: 'Next', hint: 'up next' },
   { key: 'later', label: 'Later', hint: 'not started' },
 ] as const
-type Lane = (typeof LANES)[number]['key']
 
 /** What an empty roadmap says, and what would fill it. */
 export function emptyRoadmapText(found: boolean): string {

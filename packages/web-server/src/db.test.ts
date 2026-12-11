@@ -54,7 +54,46 @@ describe('WebStore', () => {
     expect(store.upsertProjectSettings('aico', { enabled: true })).toMatchObject({
       enabled: true,
       active_mode: 'codex',
+      billing_enabled: false,
+      billing_round_min: 15,
+      billing_idle_min: 5,
     })
+    expect(
+      store.upsertProjectSettings('aico', {
+        billingEnabled: true,
+        billingClient: 'Acme Co',
+        billingRates: { default: 125, 'nate@example.com': 110 },
+        billingRoundMin: 15,
+        billingIdleMin: 10,
+      }),
+    ).toMatchObject({
+      enabled: true,
+      active_mode: 'codex',
+      billing_enabled: true,
+      billing_client: 'Acme Co',
+      billing_rates: { default: 125, 'nate@example.com': 110 },
+      billing_round_min: 15,
+      billing_idle_min: 10,
+    })
+    // Subsequent mode switch keeps billing settings intact.
+    expect(store.upsertProjectSettings('aico', { activeMode: 'claude' })).toMatchObject({
+      active_mode: 'claude',
+      billing_enabled: true,
+      billing_client: 'Acme Co',
+      billing_rates: { default: 125, 'nate@example.com': 110 },
+    })
+
+    // Syncing project_settings carries billing columns across hubs.
+    const peer = new WebStore(':memory:', { hostName: 'peer' })
+    applyPage(peer.syncHandle(), changesSince(store.syncHandle(), 0, 100).rows)
+    expect(peer.getProjectSettings('aico')).toMatchObject({
+      billing_enabled: true,
+      billing_client: 'Acme Co',
+      billing_rates: { default: 125, 'nate@example.com': 110 },
+      billing_round_min: 15,
+      billing_idle_min: 10,
+    })
+    peer.close()
   })
   it('keeps the latest seen time per session, and only the newest few', () => {
     const store = new WebStore(':memory:')
@@ -193,6 +232,11 @@ describe('WebStore', () => {
         enabled: true,
         display_order: 3,
         active_mode: 'claude',
+        billing_enabled: false,
+        billing_client: null,
+        billing_rates: {},
+        billing_round_min: 15,
+        billing_idle_min: 5,
       })
       expect(store.seenAt().get('s1')).toBe(1_700_000_000_000)
 

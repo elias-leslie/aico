@@ -10,9 +10,11 @@ import { Roadmap } from './Roadmap'
 export function Timeline({
   project,
   now,
+  canEdit = false,
 }: {
   project: ProjectDetail
   now: number
+  canEdit?: boolean
 }) {
   const timeline = useProjectTimeline(project.id)
   const sentinel = useRef<HTMLLIElement>(null)
@@ -39,7 +41,7 @@ export function Timeline({
 
   return (
     <>
-      <Roadmap project={project} />
+      <Roadmap project={project} canEdit={canEdit} />
       <h2 className={styles.laneHead}>
         Done
         <span className={styles.laneHint}>from the project’s git history</span>

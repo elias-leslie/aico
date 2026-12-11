@@ -1,8 +1,11 @@
 'use client'
 
+import { Clock, Plus } from 'lucide-react'
 import { useState } from 'react'
 import { useServerReach } from '@/lib/frame/server-reach'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
+import { useProjectSetup } from '@/lib/hooks/use-project-setup'
 import {
   type ProblemKind,
   type ProjectSummary,
@@ -10,6 +13,7 @@ import {
   splitProjects,
 } from '@/lib/projects'
 import { AgentsBadge, Beacon, ProblemBadge, RunMark } from './Badges'
+import { NewProjectSheet } from './NewProjectSheet'
 import styles from './ProjectsPage.module.css'
 
 export type Pick = (id: string, open?: ProblemKind | 'agents') => void
@@ -39,6 +43,15 @@ function Row({
         {project.waiting ? <Beacon /> : <RunMark state={project.runState} />}
         <span className={styles.name} title={project.name}>
           {project.name}
+          {project.billingEnabled && (
+            <span
+              className={styles.billingDot}
+              title="Billing enabled"
+              aria-label="Billing enabled"
+            >
+              <Clock size={12} aria-hidden="true" />
+            </span>
+          )}
         </span>
         <span className={styles.top} title={top}>
           {top}
@@ -104,16 +117,33 @@ export function ProjectList({
   search: string
   onSearch: (value: string) => void
 }) {
+  const auth = useAuthSession()
+  const isOwner = !auth.isCollaborator
+  const setup = useProjectSetup(isOwner)
   const now = useClock(30_000)
   // When the whole server is down the offline strip's Retry is the only one.
   const down = useServerReach().down
   const [archivedOpen, setArchivedOpen] = useState(false)
+  const [newProjectOpen, setNewProjectOpen] = useState(false)
   const { active, archived } = splitProjects(projects ?? [], search)
   const searching = search.trim() !== ''
   const showArchived = archivedOpen || (searching && archived.length > 0)
 
   return (
     <aside className={styles.side}>
+      <div className={styles.listHeader}>
+        <h2 className={styles.listTitle}>Projects</h2>
+        {isOwner && setup.root && (
+          <button
+            type="button"
+            className="lantern-btn small"
+            onClick={() => setNewProjectOpen(true)}
+          >
+            <Plus size={14} aria-hidden="true" />
+            New project
+          </button>
+        )}
+      </div>
       <div className={styles.searchRow}>
         <input
           className={styles.search}
@@ -195,6 +225,12 @@ export function ProjectList({
           </>
         )}
       </div>
+      {newProjectOpen && (
+        <NewProjectSheet
+          onCreated={(id) => onPick(id)}
+          onClose={() => setNewProjectOpen(false)}
+        />
+      )}
     </aside>
   )
 }

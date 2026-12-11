@@ -43,9 +43,15 @@ const clock = (ms: number) =>
 export function ProjectsPage({
   selected,
   onSelect,
+  initialSettingsOpen = false,
+  onSettingsClosed,
+  initialTab,
 }: {
   selected: string
   onSelect: (id: string) => void
+  initialSettingsOpen?: boolean
+  onSettingsClosed?: () => void
+  initialTab?: string | null
 }) {
   const overview = useProjectOverview()
   const root = useRef<HTMLDivElement>(null)
@@ -83,9 +89,12 @@ export function ProjectsPage({
       <main className={styles.main}>
         {current && (
           <ProjectDetail
-            key={current}
+            key={`${current}:${initialSettingsOpen ? 'settings' : ''}`}
             id={current}
             openProblem={current === selected ? open : null}
+            initialSettingsOpen={initialSettingsOpen}
+            onSettingsClosed={onSettingsClosed}
+            initialTab={initialTab}
             onBack={() => {
               setOpen(null)
               onSelect('')

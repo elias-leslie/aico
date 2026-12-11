@@ -15,7 +15,12 @@ import {
   fetchTimeline,
   type PlanDocument,
   type PowerAction,
+  type ProjectSettingsPatch,
+  patchProjectRoadmap,
+  patchProjectSettings,
   postPower,
+  type RoadmapEditOp,
+  type RoadmapEditResult,
 } from '../projects'
 
 /** Places and counts move on their own; both reads refresh at these paces. */
@@ -72,5 +77,30 @@ export function usePower(id: string, index: number) {
   return useMutation({
     mutationFn: (action: PowerAction) => postPower(id, index, action),
     onSettled: () => client.invalidateQueries({ queryKey: ['projects'] }),
+  })
+}
+
+export function useUpdateProjectSettings(id: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (patch: ProjectSettingsPatch) =>
+      patchProjectSettings(id, patch),
+    onSuccess: (detail) => {
+      client.setQueryData(['projects', 'detail', id], detail)
+      void client.invalidateQueries({ queryKey: ['projects', 'overview'] })
+      void client.invalidateQueries({ queryKey: ['terminal-projects'] })
+    },
+  })
+}
+
+export function useEditRoadmap(id: string) {
+  const client = useQueryClient()
+  return useMutation<RoadmapEditResult, Error, RoadmapEditOp>({
+    mutationFn: (edit) => patchProjectRoadmap(id, edit),
+    onSuccess: (result) => {
+      client.setQueryData(['projects', 'detail', id], result.detail)
+      void client.invalidateQueries({ queryKey: ['projects', 'overview'] })
+      void client.invalidateQueries({ queryKey: ['projects', 'timeline', id] })
+    },
   })
 }

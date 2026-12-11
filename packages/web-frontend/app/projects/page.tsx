@@ -4,13 +4,26 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { Suspense } from 'react'
 import { ProjectsPage } from '@/components/projects/ProjectsPage'
 
-/** /projects, and one project at /projects?id=<id>. */
+/** /projects, and one project at /projects?id=<id>[&settings=1][&tab=roadmap|changes|time]. */
 function Projects() {
   const router = useRouter()
-  const selected = useSearchParams().get('id') ?? ''
+  const params = useSearchParams()
+  const selected = params.get('id') ?? ''
+  const settingsOpen = params.get('settings') === '1'
+  const tab = params.get('tab')
+
   return (
     <ProjectsPage
       selected={selected}
+      initialSettingsOpen={settingsOpen}
+      initialTab={tab}
+      onSettingsClosed={() => {
+        if (!settingsOpen) return
+        const next = new URLSearchParams(params.toString())
+        next.delete('settings')
+        const qs = next.toString()
+        router.replace(qs ? `/projects?${qs}` : '/projects')
+      }}
       onSelect={(id) =>
         router.push(id ? `/projects?id=${encodeURIComponent(id)}` : '/projects')
       }
