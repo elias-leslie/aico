@@ -377,6 +377,7 @@ function serve(): void {
     }),
   )
   registerPreviewRoutes(api, {
+    projectTemplate: (id) => registry.get(id)?.preview_hostname_template,
     store,
     host: config.hostName,
     defaultDomain: baseDomainFromHost(config.publicHost),

@@ -168,6 +168,10 @@ describe('NewSessionDialog', () => {
     const projectName = screen.getByRole('textbox', { name: 'Project name' })
     expect(projectName).toHaveFocus()
     fireEvent.change(projectName, { target: { value: created.name } })
+    expect(screen.getByText('New folder on davion-sidarli')).toBeVisible()
+    expect(
+      screen.getByText('Aico starts a local Git history here.'),
+    ).toBeVisible()
     expect(screen.getByText(created.root_path)).toBeVisible()
     fireEvent.change(screen.getByLabelText('First message'), {
       target: { value: 'Build a sample.' },

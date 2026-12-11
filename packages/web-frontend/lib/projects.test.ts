@@ -124,7 +124,7 @@ describe('places', () => {
   }
 
   it('names the target and the sheet buttons', () => {
-    expect(placeName(vm)).toBe('VM 180')
+    expect(placeName(vm)).toBe('Portfolio AI · VM 180')
     expect(
       placeName({ ...vm, kind: 'host', id: undefined, label: 'Workstation' }),
     ).toBe('Workstation')
@@ -171,14 +171,14 @@ describe('places', () => {
         0,
         NOW,
       ),
-    ).toBe('Running since 09:12 · No agent is working on it')
+    ).toBe('Running since 09:12 · No agents active in this project')
     expect(
       powerSummary(
         { ...vm, state: 'running', since: '2026-11-06T09:12:00' },
         2,
         NOW,
       ),
-    ).toContain('2 agents are working on it')
+    ).toContain('2 agents active in this project')
     expect(powerSummary(vm, 0, NOW)).toBe(
       'Stopped at 10:40 · checked 1 min ago',
     )
@@ -245,10 +245,10 @@ describe('powerButtonText', () => {
   it('names the action and the target', () => {
     expect(powerButtonText(base)).toEqual({
       short: 'Start',
-      full: 'Start VM 180 (it is stopped)',
+      full: 'Start X (VM 180) (it is stopped)',
     })
     expect(powerButtonText({ ...base, state: 'running' }).full).toBe(
-      'Shut down or restart VM 180 (it is running)',
+      'Shut down or restart X (VM 180) (it is running)',
     )
   })
 })

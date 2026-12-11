@@ -162,7 +162,7 @@ describe('runDeployWatch', () => {
       state: 'failed',
       actions: [{ kind: 'log', ref: 'aico logs myapp' }],
     })
-    expect(h.rows.at(-1)?.meaning).toContain('Post-deploy health failed')
+    expect(h.rows.at(-1)?.meaning).toContain('Health check failed · 2 of 3 rounds failed')
   })
 
   it('respects "off is just off": host shutdown mid-watch records off/cut, never failed or late', async () => {
@@ -178,6 +178,7 @@ describe('runDeployWatch', () => {
       h.deps,
     )
     expect(result.outcome).toBe('cut')
+    expect(result.meaning).toBe('Check stopped during shutdown')
     expect(h.rows.some((row) => row.state === 'failed')).toBe(false)
     expect(h.rows.at(-1)).toMatchObject({
       id: 'deploy:myapp',
@@ -206,12 +207,45 @@ describe('runDeployWatch', () => {
     expect(h.rows.at(-1)?.state).toBe('off')
   })
 
-  it('writes a clean ok row when a project has no HTTP health endpoint configured', async () => {
+  it('counts a recovered round once and retains revision, probe and timestamp evidence', async () => {
+    const h = harness({ probes: [502, 200, 200, 200] })
+    const result = await runDeployWatch(
+      'myapp',
+      { sha: 'abcdef1234567890', config: { checks: 4, failThreshold: 2 } },
+      h.deps,
+    )
+    expect(h.rows[0]?.meaning).toContain('round 1 of 4 · 0 passed')
+    expect(h.rows[2]?.meaning).toContain('Checking release · round 3 of 4 · 2 passed')
+    expect(result).toMatchObject({
+      outcome: 'ok',
+      passed: 3,
+      failed: 1,
+      meaning: 'Deployed · 3 of 4 rounds passed',
+    })
+    expect(h.logs[0]).toContain(h.rows[0]?.last_run)
+    expect(h.logs[0]).toContain('abcdef1234567890 · http://127.0.0.1:4100/api/health answered 502')
+  })
+
+  it('fails on a failed final round below threshold', async () => {
+    const h = harness({ probes: [200, 503] })
+    const result = await runDeployWatch(
+      'myapp',
+      { config: { checks: 2, failThreshold: 2 } },
+      h.deps,
+    )
+    expect(result).toMatchObject({
+      outcome: 'failed',
+      meaning: 'Health check failed · 1 of 2 rounds failed',
+    })
+  })
+
+  it('marks the check off when a project has no HTTP health endpoint configured', async () => {
     const h = harness({ record: { id: 'libonly' }, identity: null })
     const result = await runDeployWatch('libonly', { sha: '1234567890', machine: 'ws' }, h.deps)
     expect(result.outcome).toBe('skipped')
     expect(h.rows).toHaveLength(1)
-    expect(h.rows[0]?.state).toBe('ok')
+    expect(h.rows[0]?.state).toBe('off')
+    expect(result.meaning).toBe('Deployed · no health check configured')
   })
 })
 

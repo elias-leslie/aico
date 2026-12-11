@@ -3,6 +3,7 @@
 import { MAX_PROJECT_NAME, projectIdForName } from '@aico/shared/project-name'
 import { FolderPlus, X } from 'lucide-react'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
+import { useHosts } from '@/lib/hooks/use-hosts'
 import { useProjectSetup } from '@/lib/hooks/use-project-setup'
 import styles from './ProjectsPage.module.css'
 
@@ -14,6 +15,7 @@ export function NewProjectSheet({
   onCreated: (projectId: string) => void
   onClose: () => void
 }) {
+  const { hostname } = useHosts()
   const setup = useProjectSetup(true)
   const [name, setName] = useState('')
   const [creating, setCreating] = useState(false)
@@ -110,9 +112,17 @@ export function NewProjectSheet({
                 }}
               />
               {setup.root && projectId && (
-                <p className={styles.pathPreview}>
-                  {setup.root === '/' ? '' : setup.root}/{projectId}
-                </p>
+                <>
+                  <p className={styles.fieldHint}>
+                    New folder on {hostname || 'this server'}
+                  </p>
+                  <p className={styles.pathPreview}>
+                    {setup.root === '/' ? '' : setup.root}/{projectId}
+                  </p>
+                  <p className={styles.fieldHint}>
+                    Aico starts a local Git history here.
+                  </p>
+                </>
               )}
               {trimmed && !projectId && (
                 <p className={styles.fieldHint}>

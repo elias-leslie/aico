@@ -775,7 +775,13 @@
   color: var(--lantern);
 }
 
+.draftPreview {
+  display: block;
+  margin-top: 4px;
+  color: var(--bone);
+}
 .agentRow {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -788,7 +794,7 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 160px;
 }
 
 .agentDay {
@@ -1141,6 +1147,23 @@
 
   .invoiceMeta {
     align-items: flex-start;
+  }
+}
+
+@media (pointer: coarse) {
+  .miniBtnDanger {
+    min-width: 44px;
+  }
+  .noteBtn,
+  .miniBtn,
+  .watermarkWarn button {
+    min-height: 44px;
+  }
+}
+@media screen and (max-width: 600px) {
+  .invoiceTable th,
+  .invoiceTable td {
+    padding: 6px 3px;
   }
 }
 

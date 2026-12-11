@@ -1,8 +1,14 @@
 // The projects registry: one row per project, the id every other Aico per-project table keys
 // on (context's project_permissions, the web server's project_settings, Tether's roots).
 
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { isAbsolute, normalize, sep } from 'node:path'
+import {
+  environmentAddress,
+  type ProjectEnvironment,
+  PURPOSES,
+} from '@aico/shared/project-environment'
 import { INTENTS, type Intent } from '@aico/status'
 import { transaction } from '@aico/store'
 import { type Database, openTasksDb, tasksDbPathFromEnv } from './db'
@@ -27,7 +33,8 @@ export interface Project {
   agent_configs: Record<string, unknown>
   /** Where the project runs; empty when nothing is deployed. Kept in agent_configs.runtime. */
   runtime: Place[]
-  /** How branches land on main: Changes review + checked publish, or GitHub PRs. */
+  environments?: ProjectEnvironment[]
+  /** Preferred review method. Saving it never merges or publishes changes. */
   merge_mode: MergeMode
   /** Optional preview hostname template, e.g. `{{slug}}.example.dev`. */
   preview_hostname_template: string | null
@@ -57,6 +64,8 @@ export interface PublicationPolicy {
  * whether the Projects page may start, shut down and restart it.
  */
 export interface Place {
+  /** Stable within a project, independent of the label, order and Proxmox id. */
+  key?: string
   kind: 'host' | 'vm' | 'ct'
   /** The Proxmox VM or container id; absent for a host. */
   id?: number
@@ -80,15 +89,22 @@ const PLACE_KINDS = ['host', 'vm', 'ct']
 /** The runtime list as given (JSON), checked; a ProjectError names the first bad place. */
 export function parseRuntime(value: unknown): Place[] {
   if (!Array.isArray(value)) throw new ProjectError('runtime must be a list of places')
+  const keys = new Set<string>()
   return value.map((raw, index): Place => {
     const at = `place ${index}`
     if (!raw || typeof raw !== 'object' || Array.isArray(raw))
       throw new ProjectError(`${at} must be an object`)
     const p = raw as Record<string, unknown>
     const extra = Object.keys(p).filter(
-      (key) => !['kind', 'id', 'node', 'label', 'power', 'intent', 'machine', 'ssh'].includes(key),
+      (key) =>
+        !['key', 'kind', 'id', 'node', 'label', 'power', 'intent', 'machine', 'ssh'].includes(key),
     )
     if (extra.length) throw new ProjectError(`${at} has unknown field ${extra[0]}`)
+    if (p.key !== undefined) {
+      if (typeof p.key !== 'string' || !PROJECT_ID_RE.test(p.key) || keys.has(p.key))
+        throw new ProjectError(`${at} needs a unique machine key`)
+      keys.add(p.key)
+    }
     if (typeof p.kind !== 'string' || !PLACE_KINDS.includes(p.kind))
       throw new ProjectError(`${at} kind must be host, vm or ct`)
     if (typeof p.label !== 'string' || !p.label.trim() || p.label.length > 80)
@@ -109,6 +125,7 @@ export function parseRuntime(value: unknown): Place[] {
     if (p.kind === 'host' && p.power)
       throw new ProjectError(`${at} is a host; the page does not power hosts`)
     return {
+      ...(p.key !== undefined ? { key: p.key } : {}),
       kind: p.kind as Place['kind'],
       ...(p.id !== undefined ? { id: p.id as number } : {}),
       ...(p.node !== undefined ? { node: p.node as string } : {}),
@@ -156,6 +173,37 @@ export function parsePreviewHostnameTemplate(value: string | null): string | nul
   return trimmed
 }
 
+function parseEnvironments(value: unknown, runtime: Place[]): ProjectEnvironment[] {
+  if (!Array.isArray(value)) throw new ProjectError('Environments must be a list')
+  const ids = new Set<string>()
+  return value.map((raw): ProjectEnvironment => {
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      Array.isArray(raw) ||
+      Object.keys(raw).some((k) => !['id', 'name', 'tier', 'url', 'machineKey'].includes(k))
+    )
+      throw new ProjectError('Invalid environment fields')
+    const { id, name, tier, url, machineKey } = raw
+    if (typeof id !== 'string' || !PROJECT_ID_RE.test(id) || ids.has(id))
+      throw new ProjectError('Each environment needs a unique ID')
+    ids.add(id)
+    if (typeof name !== 'string' || !name.trim() || CONTROL_CHARS_RE.test(name))
+      throw new ProjectError('Enter an environment name on one line')
+    if (tier !== undefined && (typeof tier !== 'string' || !Object.hasOwn(PURPOSES, tier)))
+      throw new ProjectError('Choose a valid environment purpose')
+    if (url !== undefined && (typeof url !== 'string' || !environmentAddress(url)))
+      throw new ProjectError(
+        'Enter an absolute HTTP or HTTPS environment address without credentials',
+      )
+    if (machineKey !== undefined && !runtime.some((p) => p.key === machineKey))
+      throw new ProjectError('Choose a machine linked to this project for the environment')
+    if (!url && !machineKey)
+      throw new ProjectError('Each environment needs a web address or machine')
+    return { ...raw, name: name.trim() }
+  })
+}
+
 type Row = Record<string, unknown>
 
 function toProject(row: Row): Project {
@@ -166,6 +214,12 @@ function toProject(row: Row): Project {
   } catch {
     // A bad stored list reads as nothing deployed; `aico projects runtime` rewrites it.
   }
+  let environments: ProjectEnvironment[] = []
+  try {
+    environments = parseEnvironments(agent_configs.environments ?? [], runtime)
+  } catch {
+    // Never expose unvalidated links from a damaged registry.
+  }
   const merge_mode: MergeMode = agent_configs.merge_mode === 'pr' ? 'pr' : 'changes'
   const rawTemplate =
     typeof agent_configs.preview_hostname_template === 'string'
@@ -175,6 +229,7 @@ function toProject(row: Row): Project {
     ...(row as unknown as Project),
     agent_configs,
     runtime,
+    environments,
     merge_mode,
     preview_hostname_template: rawTemplate || null,
     test_config: JSON.parse(String(row.test_config)),
@@ -250,19 +305,51 @@ export class Registry {
     return this.get(id) as Project
   }
 
-  /** Replaces where the project runs (an empty list: nothing deployed). */
-  setRuntime(id: string, places: unknown): Project {
-    if (!this.get(id)) throw new ProjectError(`no project ${id}`)
-    const runtime = parseRuntime(places)
-    this.db
-      .prepare(
-        "UPDATE projects SET agent_configs = json_set(agent_configs, '$.runtime', json(?)) WHERE id = ?",
-      )
-      .run(JSON.stringify(runtime), id)
-    return this.get(id) as Project
+  /** Change both lists together. Legacy callers may still replace just runtime. */
+  setRuntime(id: string, places: unknown, environments?: unknown): Project {
+    return transaction(this.db, () => {
+      const project = this.get(id)
+      if (!project) throw new ProjectError(`no project ${id}`)
+      const runtime = parseRuntime(places === undefined ? project.runtime : places).map((place) => {
+        const previous = project.runtime.find((p) => p.key && p.key === place.key)
+        if (previous && (previous.kind !== place.kind || previous.id !== place.id))
+          throw new ProjectError('Link a different machine with a new key')
+        // Old CLI clients may omit keys. Only reconcile unambiguous, identifiable machines.
+        if (place.key) return place
+        const matches = project.runtime.filter(
+          (p) =>
+            p.kind === place.kind &&
+            (place.kind === 'host'
+              ? place.machine && place.machine === p.machine
+              : p.id === place.id),
+        )
+        return { ...place, key: (matches.length === 1 && matches[0].key) || randomUUID() }
+      })
+      const checked = parseRuntime(runtime)
+      const next =
+        environments === undefined
+          ? parseEnvironments(project.agent_configs.environments ?? [], project.runtime).map(
+              (env) => {
+                if (!env.machineKey || checked.some((p) => p.key === env.machineKey)) return env
+                if (!env.url)
+                  throw new ProjectError(
+                    `Give ${env.name} a web address, reassign it or remove it before unlinking its machine`,
+                  )
+                delete env.machineKey
+                return env
+              },
+            )
+          : parseEnvironments(environments, checked)
+      this.db
+        .prepare(
+          "UPDATE projects SET agent_configs = json_set(agent_configs, '$.runtime', json(?), '$.environments', json(?)) WHERE id = ?",
+        )
+        .run(JSON.stringify(checked), JSON.stringify(next), id)
+      return this.get(id) as Project
+    })
   }
 
-  /** Sets how changes merge to main (`changes` review + checked publish, or `pr` on GitHub). */
+  /** Sets the preferred review method for this project. */
   setMergeMode(id: string, mode: MergeMode): Project {
     if (!this.get(id)) throw new ProjectError(`no project ${id}`)
     if (!(MERGE_MODES as readonly string[]).includes(mode))

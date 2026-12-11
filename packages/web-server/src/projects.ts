@@ -16,6 +16,7 @@ import { execFile } from 'node:child_process'
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
+import { isLocalAddress } from '@aico/shared/project-environment'
 import { MAX_PROJECT_NAME } from '@aico/shared/project-name'
 import { maskSecrets } from '@aico/shared/secrets'
 import { counted, type ShownRow, type StatusStore } from '@aico/status'
@@ -385,6 +386,7 @@ interface ProjectSettingsPatch {
   previewHostnameTemplate?: string | null
   mergeMode?: MergeMode
   runtime?: Place[]
+  environments?: unknown
   billing?: {
     enabled?: boolean
     client?: string | null
@@ -420,6 +422,7 @@ const ALLOWED_SETTING_KEYS = new Set([
   'previewHostnameTemplate',
   'mergeMode',
   'runtime',
+  'environments',
   'billing',
   'billing_enabled',
   'billing_client',
@@ -654,6 +657,7 @@ function parseProjectSettingsPatch(body: Record<string, unknown>): ProjectSettin
     patch.mergeMode = body.mergeMode as MergeMode
   }
 
+  if (body.environments !== undefined) patch.environments = body.environments
   if (body.runtime !== undefined) {
     try {
       patch.runtime = parseRuntime(body.runtime)
@@ -1058,8 +1062,12 @@ export class ProjectsService {
     return waiting
   }
 
-  private views(project: Project): PlaceView[] {
-    return project.runtime.map((place) => this.deps.places.view(place))
+  private views(project: Project, user?: RequestUser): PlaceView[] {
+    return project.runtime
+      .filter((place) =>
+        canAccessHost(user, place.machine, place.kind === 'host' ? this.deps.hostName : undefined),
+      )
+      .map((place) => this.deps.places.view(place))
   }
 
   private billingConfig(projectId: string): ProjectBillingConfig {
@@ -1134,7 +1142,7 @@ export class ProjectsService {
           archived: project.retired_at !== null,
           top: roadmap?.now[0]?.text ?? null,
           waiting: waiting.get(project.id) ?? null,
-          runState: runStateOf(this.views(project)),
+          runState: runStateOf(this.views(project, user)),
           problems: problemsOf(rows, project.id).map(({ kind, count, worst }) => ({
             kind,
             count,
@@ -1160,6 +1168,15 @@ export class ProjectsService {
     const project = this.project(id)
     const isOwner = !user?.multiUser || user.role === 'owner'
     const roadmap = project.root_path ? readRoadmap(project.root_path) : null
+    const views = this.views(project, user)
+    const environments = (project.environments ?? []).map(({ machineKey, ...env }) => {
+      const linked = machineKey && views.find((p) => p.key === machineKey)
+      return {
+        ...env,
+        isLocalOnly: env.url ? isLocalAddress(new URL(env.url)) : false,
+        ...(linked ? { machine: { label: linked.label, state: linked.state } } : {}),
+      }
+    })
     const billing = this.billingConfig(id)
     const defaultRateCents =
       typeof billing.rates.default === 'number' ? Math.round(billing.rates.default * 100) : 0
@@ -1191,8 +1208,21 @@ export class ProjectsService {
         problems: roadmap?.problems ?? [],
         other: roadmap?.other ?? [],
       },
-      places: this.views(project),
-      runState: runStateOf(this.views(project)),
+      environments,
+      places: isOwner
+        ? views
+        : views.map(({ kind, label, intent, state, since, asOf }) => ({
+            kind,
+            label,
+            intent,
+            state,
+            since,
+            asOf,
+            power: false,
+            busy: null,
+            failed: null,
+          })),
+      runState: runStateOf(views),
       problems: problemsOf(this.deps.status.read().rows, id),
       agents: agents.get(id) ?? [],
       waiting: waiting.get(id) ?? null,
@@ -1230,6 +1260,7 @@ export class ProjectsService {
               previewHostnameTemplate: project.preview_hostname_template,
               mergeMode: project.merge_mode,
               runtime: project.runtime,
+              environments: project.environments ?? [],
               archivedReason: project.retired_reason,
               billing,
               personalHost: this.isPersonalHub(),
@@ -1245,6 +1276,15 @@ export class ProjectsService {
     const current = this.project(id)
     let refreshTether = false
     try {
+      if (
+        patch.runtime !== undefined ||
+        patch.environments !== undefined ||
+        current.runtime.some((p) => !p.key)
+      ) {
+        if (!this.deps.registry.setRuntime)
+          throw new HttpError(500, 'Project machine settings are unavailable on this server')
+        this.deps.registry.setRuntime(id, patch.runtime, patch.environments)
+      }
       if (patch.name !== undefined && patch.name !== current.name) {
         if (!this.deps.registry.rename)
           throw new HttpError(500, 'Project rename is unavailable on this server')
@@ -1260,11 +1300,6 @@ export class ProjectsService {
         if (!this.deps.registry.setMergeMode)
           throw new HttpError(500, 'Merge mode update is unavailable on this server')
         this.deps.registry.setMergeMode(id, patch.mergeMode)
-      }
-      if (patch.runtime !== undefined) {
-        if (!this.deps.registry.setRuntime)
-          throw new HttpError(500, 'Places update is unavailable on this server')
-        this.deps.registry.setRuntime(id, patch.runtime)
       }
       if (patch.archived !== undefined) {
         const isArchived = current.retired_at !== null
@@ -1512,11 +1547,22 @@ export class ProjectsService {
     }
   }
 
-  async power(id: string, index: number, action: PowerAction): Promise<PlaceView> {
+  async power(
+    id: string,
+    index: number,
+    action: PowerAction,
+    machineKey?: string,
+    guestId?: number,
+  ): Promise<PlaceView> {
     const project = this.project(id)
     if (project.retired_at !== null) throw new HttpError(409, `${project.name} is archived.`)
     const place = project.runtime[index]
-    if (!place) throw new HttpError(404, `${project.name} has no place ${index}`)
+    if (!place) throw new HttpError(404, `${project.name} has no machine at position ${index}`)
+    if (
+      (machineKey !== undefined && place.key !== machineKey) ||
+      (guestId !== undefined && place.id !== guestId)
+    )
+      throw new HttpError(409, 'Project machines changed. Check the machine and try again.')
     return this.deps.places.power(place, action)
   }
 }
@@ -1637,7 +1683,15 @@ export function registerProjectRoutes(router: Router, service: ProjectsService):
         throw new HttpError(422, `action must be ${POWER_ACTIONS.join(', ')}`)
       const index = Number(ctx.params.index)
       if (!Number.isInteger(index) || index < 0) throw new HttpError(422, 'index must be a number')
-      return service.power(ctx.params.id, index, action as PowerAction)
+      return service.power(
+        ctx.params.id,
+        index,
+        action as PowerAction,
+        body.machineKey === undefined
+          ? undefined
+          : requiredString(body, 'machineKey', { max: 128 }),
+        optionalInt(body, 'guestId'),
+      )
     },
     { ownerOnly: true },
   )

@@ -419,15 +419,19 @@ describe('ProjectTimeTab', () => {
       })
     })
 
+    expect(
+      screen.getByText(
+        'Adds 90 billable minutes for 90 minutes of unattended work.',
+      ),
+    ).toBeVisible()
     // 1-click unattended agent time inclusion
-    fireEvent.click(
-      screen.getByRole('button', { name: /Include as time entry/ }),
-    )
+    fireEvent.click(screen.getByRole('button', { name: /Add billable draft/ }))
     await waitFor(() => {
       expect(postedEntries).toContainEqual(
         expect.objectContaining({
           source: 'agent',
           source_ref: 'agent:2026-12-08',
+          billable: true,
           raw_minutes: 90,
         }),
       )
@@ -486,6 +490,17 @@ describe('ProjectTimeTab', () => {
       within(dialog).getByRole('button', { name: 'Issue invoice' }),
     ).toBeDisabled()
 
+    const alert = within(dialog).getByRole('alert')
+    expect(alert).toHaveTextContent(
+      'Waiting for time records through Dec 13, 2026',
+    )
+    expect(alert).toHaveTextContent(
+      'Ask Nate Freeman to sync before issuing this invoice.',
+    )
+    previewResponse.peers[0].synced_at = null
+    fireEvent.click(within(alert).getByRole('button', { name: 'Check again' }))
+    await within(dialog).findByText(/No sync recorded yet/)
+    expect(issuedCalls).toHaveLength(0)
     // Unchecking every contributor keeps Issue disabled instead of silently billing everyone
     fireEvent.click(within(dialog).getByLabelText('Kasadis'))
     fireEvent.click(within(dialog).getByLabelText('Nate Freeman'))
@@ -510,6 +525,10 @@ describe('ProjectTimeTab', () => {
       name: 'Print / Save PDF',
     })
     expect(issuedCalls).toHaveLength(1)
+    fireEvent.click(within(dialog).getByText(/Time records checked through/))
+    expect(
+      dialog.querySelector('time[datetime="2026-12-14T00:00:00.000Z"]'),
+    ).toBeVisible()
     fireEvent.click(printBtn)
     expect(printSpy).toHaveBeenCalledTimes(1)
   })
@@ -756,9 +775,7 @@ describe('ProjectTimeTab', () => {
         /Role: Director of Engineering, Security, and Architecture/,
       ),
     ).toBeInTheDocument()
-    expect(
-      within(dialog).getByText(/Effective hourly rate/),
-    ).toBeInTheDocument()
+    expect(within(dialog).getByText(/After discounts/)).toBeInTheDocument()
 
     // Unchecking "Bill overage" displays complimentary notice and requests billOverage: false
     const overageCheckbox = within(dialog).getByLabelText(/Bill overage/)
@@ -788,6 +805,20 @@ describe('ProjectTimeTab', () => {
     )
 
     const dialog = screen.getByRole('dialog', { name: 'Project settings' })
+    fireEvent.click(within(dialog).getByText('Billing details'))
+    expect(dialog).toHaveTextContent('bill as 30 minutes (two blocks)')
+    fireEvent.change(within(dialog).getByLabelText(/gap longer/), {
+      target: { value: '6' },
+    })
+    fireEvent.change(within(dialog).getByLabelText(/Round each block/), {
+      target: { value: '10' },
+    })
+    expect(dialog).toHaveTextContent(
+      'bill as 20 minutes (one block including the gap)',
+    )
+    fireEvent.click(within(dialog).getByText('Discounts'))
+    fireEvent.click(within(dialog).getByText('Retainer'))
+    fireEvent.click(within(dialog).getByText('Recurring expenses'))
     fireEvent.change(within(dialog).getByLabelText('Role / title on project'), {
       target: {
         value: 'Director of Engineering, Security, and Architecture',

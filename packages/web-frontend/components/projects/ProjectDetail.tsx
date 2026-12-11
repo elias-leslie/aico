@@ -1,5 +1,6 @@
 'use client'
 
+import { PURPOSES } from '@aico/shared/project-environment'
 import { ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
 import { useState } from 'react'
@@ -39,12 +40,12 @@ function PlaceRow({
   now,
 }: {
   place: Place
-  onOpen: () => void
+  onOpen?: () => void
   now: number
 }) {
   const name = placeName(place)
   const state = runStateText[place.state]
-  const actions = powerActions(place)
+  const actions = onOpen && powerActions(place)
   const note = place.busy
     ? ` · ${placeLine(place, now)}`
     : !place.power
@@ -88,43 +89,105 @@ function PlaceRow({
       <span className={styles.where} title={place.label}>
         {name}
       </span>
-      <span className={styles.sub}>{placeLine(place, now)}</span>
+      <span className={styles.sub}>
+        {[
+          !place.busy && place.state === 'running' && state,
+          placeLine(place, now),
+        ]
+          .filter(Boolean)
+          .join(' · ')}
+      </span>
     </div>
   )
 }
 
-/** A project's places with their power controls and the confirm sheet a power button opens. */
-function Places({ project, now }: { project: Detail; now: number }) {
-  const [index, setIndex] = useState<number | null>(null)
-  const place = index === null ? undefined : project.places[index]
-  const actions = place && powerActions(place)
+function Machines({
+  project,
+  now,
+  canPower,
+}: {
+  project: Detail
+  now: number
+  canPower: boolean
+}) {
+  // A background refresh must never move a confirmation to another guest.
+  const [selected, select] = useState<Place | null>(null)
+  const index = project.places.findIndex(
+    (p) =>
+      selected &&
+      p.key === selected.key &&
+      p.id === selected.id &&
+      p.kind === selected.kind,
+  )
+  const place = project.places[index]
+  const actions = canPower && place && powerActions(place)
+  if (!project.places.length) return null
   return (
-    <>
-      {project.places.length > 0 && (
-        <div className={styles.places}>
-          {project.places.map((item, i) => (
-            <PlaceRow
-              // biome-ignore lint/suspicious/noArrayIndexKey: a place is its position in the registry list; the power route addresses it by index
-              key={i}
-              place={item}
-              now={now}
-              onOpen={() => setIndex(i)}
-            />
-          ))}
-        </div>
-      )}
-      {index !== null && place && actions && (
+    <section className={styles.places}>
+      <h2 className={styles.fieldLabelInline}>Project machines</h2>
+      {project.places.map((item) => (
+        <PlaceRow
+          key={item.key ?? placeName(item)}
+          place={item}
+          now={now}
+          onOpen={canPower ? () => select(item) : undefined}
+        />
+      ))}
+      {actions && (
         <PowerSheet
           projectId={project.id}
           index={index}
           place={place}
           actions={actions}
           agents={project.agents.length}
+          environments={
+            project.settings?.environments
+              ?.filter((env) => place.key && env.machineKey === place.key)
+              .map((env) => env.name) ?? []
+          }
           now={now}
-          onClose={() => setIndex(null)}
+          onClose={() => select(null)}
         />
       )}
-    </>
+    </section>
+  )
+}
+
+function Environments({ project }: { project: Detail }) {
+  if (!project.environments?.length) return null
+  return (
+    <section className={styles.places}>
+      <h2 className={styles.fieldLabelInline}>Environments</h2>
+      {project.environments.map((env) => (
+        <div key={env.id} className={styles.place}>
+          <strong>{env.name}</strong>
+          {env.tier && (
+            <span className={styles.quietChip}>{PURPOSES[env.tier]}</span>
+          )}
+          {env.machine && (
+            <span className={styles.placeKindChip}>
+              {env.machine.label} · {runStateText[env.machine.state]}
+            </span>
+          )}
+          {env.isLocalOnly && (
+            <span className={styles.sub}>
+              Local only · opens on this device
+            </span>
+          )}
+          {env.url && (
+            <a
+              className="lantern-btn small"
+              href={env.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`Open ${env.name}`}
+            >
+              Open ↗
+            </a>
+          )}
+        </div>
+      ))}
+    </section>
   )
 }
 
@@ -156,7 +219,7 @@ export function ProjectDetail({
   const now = useClock(30_000)
   const [open, setOpen] = useState<Open>(null)
   const [seenFor, setSeenFor] = useState<string>('')
-  const [settingsOpen, setSettingsOpen] = useState(
+  const [settingsOpen, setSettingsOpen] = useState<boolean | 'billing'>(
     initialSettingsOpen && isOwner,
   )
   const [requestedTab, setRequestedTab] = useState<string | null>(
@@ -240,7 +303,12 @@ export function ProjectDetail({
           {project.overview && (
             <p className={styles.overview}>{project.overview}</p>
           )}
-          <Places project={project} now={now} />
+          <Environments project={project} />
+          <Machines
+            project={project}
+            now={now}
+            canPower={isOwner && !project.archived}
+          />
           {(project.problems.length > 0 || project.agents.length > 0) && (
             <div className={styles.probs}>
               {project.problems.map((problem) => (
@@ -396,11 +464,15 @@ export function ProjectDetail({
             <ProjectTimeTab
               project={project}
               isOwner={isOwner}
-              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenSettings={() => setSettingsOpen('billing')}
             />
           )}
           {settingsOpen && isOwner && (
-            <ProjectSettingsSheet project={project} onClose={closeSettings} />
+            <ProjectSettingsSheet
+              project={project}
+              openBilling={settingsOpen === 'billing'}
+              onClose={closeSettings}
+            />
           )}
         </>
       )}

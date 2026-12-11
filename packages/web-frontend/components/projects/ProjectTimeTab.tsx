@@ -716,6 +716,7 @@ export function ProjectTimeTab({
       started_at: item.started_at,
       ended_at: item.ended_at,
       raw_minutes: item.unattended_minutes,
+      billable: true,
       source: 'agent',
       source_ref: `agent:${item.day}`,
       note: `Unattended agent work (${item.session_count} ${item.session_count === 1 ? 'run' : 'runs'})`,
@@ -783,8 +784,8 @@ export function ProjectTimeTab({
         {client && <span className={styles.metaClient}>{client}</span>}
         {billingRole && <span className={styles.metaRole}>{billingRole}</span>}
         {rateText && <span>{rateText}</span>}
-        <span>{roundMin} min round-up</span>
-        <span>{idleMin} min idle</span>
+        <span>Round each block up to {roundMin} min</span>
+        <span>New block after a gap longer than {idleMin} min</span>
         {isOwner && (
           <button
             type="button"
@@ -797,6 +798,12 @@ export function ProjectTimeTab({
         )}
       </div>
 
+      {isOwner && project.settings?.personalHost && (
+        <p className={styles.agentMeta}>
+          <strong>Shared settings</strong> · These settings sync to connected
+          collaboration hubs for client time tracking.
+        </p>
+      )}
       {isOwner && (retainerCents > 0 || activeRecurringCents > 0) && (
         <div
           className={styles.summaryStrip}
@@ -818,8 +825,8 @@ export function ProjectTimeTab({
             <>
               <span>·</span>
               <span>
-                {formatMoney(baseRateCents)}/h base →{' '}
-                {formatMoney(effectiveRateCents)}/h effective
+                {formatMoney(baseRateCents)}/h standard →{' '}
+                {formatMoney(effectiveRateCents)}/h after discounts
               </span>
             </>
           )}
@@ -1334,8 +1341,16 @@ export function ProjectTimeTab({
                     </span>
                     <span className={styles.agentMeta}>
                       {item.session_count}{' '}
-                      {item.session_count === 1 ? 'agent run' : 'agent runs'} ·
-                      rounds to {formatDuration(item.rounded_minutes)}
+                      {item.session_count === 1 ? 'agent run' : 'agent runs'}
+                      {!item.included && (
+                        <span className={styles.draftPreview}>
+                          Adds {item.rounded_minutes} billable{' '}
+                          {item.rounded_minutes === 1 ? 'minute' : 'minutes'}{' '}
+                          for {item.unattended_minutes}{' '}
+                          {item.unattended_minutes === 1 ? 'minute' : 'minutes'}{' '}
+                          of unattended work.
+                        </span>
+                      )}
                     </span>
                   </div>
                   {item.included ? (
@@ -1351,7 +1366,7 @@ export function ProjectTimeTab({
                       disabled={createMut.isPending}
                     >
                       <Plus size={12} aria-hidden="true" />
-                      Include as time entry
+                      Add billable draft
                     </button>
                   )}
                 </div>

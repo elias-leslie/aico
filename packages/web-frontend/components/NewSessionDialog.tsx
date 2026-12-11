@@ -451,12 +451,16 @@ export function NewSessionDialog({
                     </button>
                   </div>
                   {setup.root && newProjectId && (
-                    <p
-                      className="break-all font-mono text-xs"
-                      style={{ color: 'var(--mist)' }}
-                    >
-                      {setup.root === '/' ? '' : setup.root}/{newProjectId}
-                    </p>
+                    <>
+                      <Note>New folder on {hostname || 'this server'}</Note>
+                      <p
+                        className="select-text break-all font-mono text-xs"
+                        style={{ color: 'var(--mist)' }}
+                      >
+                        {setup.root === '/' ? '' : setup.root}/{newProjectId}
+                      </p>
+                      <Note>Aico starts a local Git history here.</Note>
+                    </>
                   )}
                   {newProjectName.trim() && !newProjectId && (
                     <p className="text-xs" style={{ color: 'var(--mist)' }}>

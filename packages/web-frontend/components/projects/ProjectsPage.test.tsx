@@ -247,14 +247,18 @@ describe('detail', () => {
   it('opens the start sheet naming the target and cancels without a request', async () => {
     show('portfolio')
     const power = await screen.findByRole('button', {
-      name: 'Start VM 180 (it is stopped)',
+      name: 'Start Portfolio AI (VM 180) (it is stopped)',
     })
     fireEvent.click(power)
     const sheet = await screen.findByTestId('confirm-dialog')
-    expect(within(sheet).getByText('VM 180')).toBeInTheDocument()
+    expect(
+      within(sheet).getByText('Start Portfolio AI (VM 180)?'),
+    ).toBeInTheDocument()
     expect(within(sheet).getByText(/Stopped at 10:40/)).toBeInTheDocument()
     expect(
-      within(sheet).getByRole('button', { name: 'Start VM 180' }),
+      within(sheet).getByRole('button', {
+        name: 'Start Portfolio AI (VM 180)',
+      }),
     ).toBeInTheDocument()
     fireEvent.click(within(sheet).getByRole('button', { name: 'Cancel' }))
     expect(screen.queryByTestId('confirm-dialog')).toBeNull()
@@ -556,13 +560,16 @@ describe('detail', () => {
       })
     show('portfolio')
     const start = await screen.findByRole('button', {
-      name: 'Start VM 180 (it is stopped)',
+      name: 'Start Portfolio AI (VM 180) (it is stopped)',
     })
     expect(start).toHaveTextContent('Start')
-    expect(start).toHaveAttribute('title', 'Start VM 180 (it is stopped)')
+    expect(start).toHaveAttribute(
+      'title',
+      'Start Portfolio AI (VM 180) (it is stopped)',
+    )
     expect(
       screen.getByRole('button', {
-        name: 'Shut down or restart CT 150 (it is running)',
+        name: 'Shut down or restart Portfolio AI (CT 150) (it is running)',
       }),
     ).toHaveTextContent('Shut down')
   })
@@ -719,21 +726,30 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
     const dialog = await screen.findByRole('dialog', {
       name: 'Project settings',
     })
+    fireEvent.click(within(dialog).getByText('Repository details'))
     expect(within(dialog).getByText('acme/portfolio')).toBeInTheDocument()
-    expect(within(dialog).getByText('Nate Freeman')).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByText('1 assigned'))
+    expect(within(dialog).getByText('Nate Freeman')).toBeVisible()
     expect(
-      within(dialog).getByRole('link', { name: 'Manage' }),
+      within(dialog).getByRole('link', { name: 'Manage access' }),
     ).toHaveAttribute('href', '/collaborators')
 
     fireEvent.change(within(dialog).getByLabelText('Name'), {
       target: { value: 'Portfolio Pro' },
     })
-    fireEvent.click(within(dialog).getByRole('radio', { name: 'GitHub PRs' }))
+    fireEvent.click(within(dialog).getByText('Review & preview settings'))
+    fireEvent.click(
+      within(dialog).getByRole('radio', { name: 'GitHub pull requests' }),
+    )
+    expect(dialog).toHaveTextContent(
+      'Saving a review doesn’t merge, publish or deploy anything.',
+    )
+    fireEvent.click(within(dialog).getByText('Billing details'))
     fireEvent.click(within(dialog).getByRole('switch', { name: 'Billing' }))
     fireEvent.change(within(dialog).getByLabelText('Client'), {
       target: { value: 'Acme Co' },
     })
-    fireEvent.change(within(dialog).getByLabelText('Default rate'), {
+    fireEvent.change(within(dialog).getByLabelText('Fallback hourly rate'), {
       target: { value: '140' },
     })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
@@ -768,6 +784,8 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
       return Response.json({ root: '/srv/workspaces/projects' })
     }
 
+    routes['/api/hosts'] = () =>
+      Response.json({ hostname: 'studio', items: [] })
     const onSelect = show()
     const newBtn = await screen.findByRole('button', { name: 'New project' })
     fireEvent.click(newBtn)
@@ -776,6 +794,12 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
     fireEvent.change(within(dialog).getByLabelText('Project name'), {
       target: { value: 'Sunday Supper' },
     })
+    expect(
+      await within(dialog).findByText('New folder on studio'),
+    ).toBeVisible()
+    expect(
+      within(dialog).getByText('Aico starts a local Git history here.'),
+    ).toBeVisible()
     expect(
       within(dialog).getByText('/srv/workspaces/projects/sunday-supper'),
     ).toBeInTheDocument()
@@ -893,9 +917,203 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
         screen.queryByRole('button', { name: 'Project settings' }),
       ).toBeNull()
     })
+    expect(
+      screen.queryByRole('button', { name: /Start Portfolio AI/ }),
+    ).toBeNull()
     expect(screen.queryByRole('button', { name: 'New project' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Add item to Now' })).toBeNull()
     expect(screen.getByRole('tab', { name: 'Time' })).toBeInTheDocument()
+  })
+
+  it('links an environment to a legacy machine through rename and saves a stable key', async () => {
+    let patch: unknown
+    routes['/api/projects/portfolio'] = (_url, init) => {
+      if (init?.method === 'PATCH') patch = JSON.parse(String(init.body))
+      return Response.json(RICH_DETAIL)
+    }
+    show('portfolio', vi.fn(), { initialSettingsOpen: true })
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Project settings',
+    })
+    const ui = within(dialog)
+    fireEvent.click(ui.getByText('Environments'))
+    fireEvent.click(ui.getByText('Add environment'))
+    fireEvent.change(ui.getByLabelText('Environment name'), {
+      target: { value: 'Sunday' },
+    })
+    fireEvent.change(ui.getByLabelText('Web address'), {
+      target: { value: 'https://user@example.org' },
+    })
+    fireEvent.click(ui.getByText('Add'))
+    expect(ui.getByRole('alert')).toHaveTextContent(
+      'without a username or password',
+    )
+    fireEvent.change(ui.getByLabelText('Web address'), {
+      target: { value: '' },
+    })
+    const key = ui
+      .getByRole('option', { name: 'Portfolio AI · VM 180' })
+      .getAttribute('value')
+    fireEvent.change(ui.getByLabelText('Link a machine'), {
+      target: { value: key },
+    })
+    fireEvent.click(ui.getByText('Add'))
+    fireEvent.click(ui.getByText('Project machines'))
+    fireEvent.change(ui.getByLabelText('Machine name'), {
+      target: { value: 'Sunday demo' },
+    })
+    fireEvent.click(ui.getByLabelText('Allow power controls'))
+    fireEvent.click(ui.getByText('Unlink machine'))
+    expect(ui.getByRole('alert')).toHaveTextContent('Reassign Sunday')
+    expect(ui.queryByText('Confirm unlink')).toBeNull()
+    fireEvent.click(within(ui.getByRole('alert')).getByText('Cancel'))
+    fireEvent.click(ui.getByText('Save'))
+    await vi.waitFor(() =>
+      expect(patch).toMatchObject({
+        runtime: [{ key, power: false, label: 'Sunday demo' }],
+        environments: [{ machineKey: key, name: 'Sunday' }],
+      }),
+    )
+  })
+
+  it('shows local-only links, power impact and sends the key with the guest ID', async () => {
+    const guest = { ...DETAIL.places[0], key: 'demo', state: 'running' }
+    const env = {
+      id: 'work',
+      name: 'Menu',
+      tier: 'prod',
+      url: 'http://localhost',
+      machineKey: 'demo',
+    }
+    routes['/api/projects/portfolio'] = () =>
+      Response.json({
+        ...RICH_DETAIL,
+        places: [guest],
+        agents: [{ sessionId: 'one' }, { sessionId: 'two' }],
+        environments: [
+          {
+            ...env,
+            isLocalOnly: true,
+            machine: { label: guest.label, state: 'running' },
+          },
+        ],
+        settings: { ...RICH_DETAIL.settings, environments: [env] },
+      })
+    let power: unknown
+    routes['/api/projects/portfolio/places/0/power'] = (_url, init) => {
+      power = JSON.parse(String(init?.body))
+      return Response.json(guest)
+    }
+    show('portfolio')
+    expect(
+      await screen.findByRole('link', { name: 'Open Menu' }),
+    ).toHaveAttribute('href', 'http://localhost')
+    expect(screen.getByText(/Local only/)).toBeVisible()
+    expect(screen.getByText('Live')).toBeVisible()
+    fireEvent.click(
+      screen.getByRole('button', { name: /Shut down or restart/ }),
+    )
+    const sheet = await screen.findByTestId('confirm-dialog')
+    expect(sheet).toHaveTextContent('Shut down Portfolio AI (VM 180)?')
+    expect(sheet).toHaveTextContent('2 agents active in this project')
+    expect(sheet).toHaveTextContent('Linked environments · Menu')
+    fireEvent.click(
+      within(sheet).getByRole('button', {
+        name: 'Shut down Portfolio AI (VM 180)',
+      }),
+    )
+    await vi.waitFor(() =>
+      expect(power).toEqual({
+        action: 'shutdown',
+        machineKey: 'demo',
+        guestId: 180,
+      }),
+    )
+  })
+
+  it('opens invalid sections and unlinks a guest while retaining the web address', async () => {
+    let patch: unknown
+    const guest = { ...RICH_DETAIL.settings?.runtime[0], key: 'vm' }
+    const site = {
+      id: 'a',
+      name: 'Demo',
+      url: 'https://example.org',
+      machineKey: 'vm',
+    }
+    routes['/api/projects/portfolio'] = (_url, init) => {
+      if (init?.method === 'PATCH') patch = JSON.parse(String(init.body))
+      return Response.json({
+        ...RICH_DETAIL,
+        settings: {
+          ...RICH_DETAIL.settings,
+          personalHost: true,
+          runtime: [guest],
+          environments: [site],
+        },
+      })
+    }
+    show('portfolio', vi.fn(), { initialSettingsOpen: true })
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Project settings',
+    })
+    const ui = within(dialog)
+    fireEvent.click(ui.getByText('Billing details'))
+    expect(ui.getByText('Shared settings')).toBeVisible()
+    expect(dialog).toHaveTextContent(
+      'These settings sync to connected collaboration hubs',
+    )
+    fireEvent.click(ui.getByText('Project machines'))
+    fireEvent.click(ui.getByText('Unlink machine'))
+    expect(ui.getByRole('alert')).toHaveTextContent('This won’t shut it down.')
+    fireEvent.click(ui.getByText('Confirm unlink'))
+    expect(ui.getByText(/No machines linked/)).toBeVisible()
+    const summary = ui.getByText('Environments')
+    fireEvent.click(summary)
+    fireEvent.change(ui.getByLabelText('Web address'), {
+      target: { value: 'javascript:bad' },
+    })
+    fireEvent.click(summary)
+    expect(summary.closest('details')).not.toHaveAttribute('open')
+    fireEvent.click(ui.getByText('Save'))
+    expect(summary.closest('details')).toHaveAttribute('open')
+    expect(patch).toBeUndefined()
+    fireEvent.change(ui.getByLabelText('Web address'), {
+      target: { value: site.url },
+    })
+    fireEvent.click(ui.getByText('Save'))
+    await vi.waitFor(() =>
+      expect(patch).toEqual({
+        runtime: [],
+        environments: [{ id: 'a', name: 'Demo', url: site.url }],
+      }),
+    )
+  })
+
+  it('opens help on focus and hover, pins on click, and consumes Escape before closing settings', async () => {
+    routes['/api/projects/portfolio'] = () => Response.json(RICH_DETAIL)
+    show('portfolio', vi.fn(), { initialSettingsOpen: true })
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Project settings',
+    })
+    const ui = within(dialog)
+    fireEvent.click(ui.getByText('Review & preview settings'))
+    const help = ui.getByRole('button', { name: /How review/ })
+    fireEvent.pointerEnter(help, { pointerType: 'mouse' })
+    expect(help).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.pointerLeave(help)
+    expect(help).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.focus(help)
+    expect(help).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.click(help)
+    fireEvent.pointerLeave(help)
+    expect(ui.getByText('aico publish')).toBeVisible()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(help).toHaveFocus()
+    expect(help).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(help)
+    fireEvent.click(ui.getByText('Close'))
+    expect(help).toHaveFocus()
+    expect(dialog).toBeVisible()
   })
 
   it('consumes Escape inside ProjectSettingsSheet without propagating to parent page handlers', async () => {

@@ -19,6 +19,7 @@
     "./host-admission": "./src/host-admission.ts",
     "./host-pressure": "./src/host-pressure.ts",
     "./http": "./src/http.ts",
+    "./project-environment": "./src/project-environment.ts",
     "./project-name": "./src/project-name.ts",
     "./secrets": "./src/secrets.ts",
     "./shell-quote": "./src/shell-quote.ts",

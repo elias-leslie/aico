@@ -92,6 +92,7 @@ describe('project runtime', () => {
     ])
     expect(registry.get('ominull')?.runtime).toEqual([
       {
+        key: expect.any(String),
         kind: 'ct',
         id: 150,
         label: 'CT 150',

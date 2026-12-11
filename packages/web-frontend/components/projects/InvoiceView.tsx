@@ -7,6 +7,7 @@ import {
   formatDuration,
   formatHoursDecimal,
   formatMoney,
+  formatSyncTimestamp,
   type InvoiceSnapshot,
 } from '@/lib/api/time'
 import styles from './ProjectTimeTab.module.css'
@@ -175,7 +176,7 @@ export function InvoiceView({
             {rateBreakdown?.base_rate_cents !== null &&
               rateBreakdown?.base_rate_cents !== undefined && (
                 <div className={styles.invoiceRateLine}>
-                  <span>Standard rate</span>
+                  <span>Standard hourly rate</span>
                   <span className={styles.numCol}>
                     {formatMoney(
                       rateBreakdown.base_rate_cents,
@@ -200,7 +201,7 @@ export function InvoiceView({
                 rateBreakdown.base_rate_cents !== null ||
                 rateBreakdown.rate_discounts.length > 0) && (
                 <div className={styles.invoiceRateEffective}>
-                  <span>Effective hourly rate</span>
+                  <span>After discounts</span>
                   <span className={styles.numCol}>
                     {formatMoney(
                       rateBreakdown.effective_rate_cents,
@@ -487,9 +488,16 @@ export function InvoiceView({
         <footer className={styles.invoiceFootnote}>
           <span>Snapshot ID: {invoice.id}</span>
           {checkedPeers.length > 0 && (
-            <span>
-              Sync verified: {checkedPeers.map(([peer]) => peer).join(', ')}
-            </span>
+            <details>
+              <summary>
+                Time records checked through {formatDateLong(invoice.range_end)}
+              </summary>
+              {checkedPeers.map(([peer, at]) => (
+                <div key={peer}>
+                  {peer} · <time dateTime={at}>{formatSyncTimestamp(at)}</time>
+                </div>
+              ))}
+            </details>
           )}
         </footer>
       </article>

@@ -5,6 +5,7 @@
 
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { maskKnownSecrets } from '@aico/shared/secrets'
 import { machineId, postStatusRows, type StatusRow } from '@aico/status'
 import ops from '../data/ops.json' with { type: 'json' }
 import { Refusal } from './deploy-model'
@@ -218,75 +219,64 @@ export async function runDeployWatch(
     ),
     failThreshold: Math.max(1, options.config?.failThreshold ?? DEFAULT_WATCH_CONFIG.failThreshold),
   }
-  const shortSha = options.sha ? options.sha.slice(0, 10) : ''
-  const tag = shortSha ? ` (${shortSha})` : ''
   const machine = options.machine ?? machineId()
 
   const record = deps.projectRecord(projectId)
   const identity = record?.root_path ? deps.readIdentity(record.root_path) : null
   const targets = resolveWatchTargets(record, identity)
 
-  if (targets.length === 0) {
-    const meaning = `Deployed${tag}: no HTTP health target configured to watch.`
-    await deps.report(deployStatusRow(projectId, 'ok', meaning, deps.now(), machine))
-    deps.out(`[deploy-watch] ${projectId}: ${meaning}`)
-    return { outcome: 'skipped', checksRun: 0, passed: 0, failed: 0, meaning }
-  }
-
-  const cut = async (checksRun: number, passed: number, failed: number): Promise<WatchResult> => {
-    const meaning = `Post-deploy watch${tag} stopped during host shutdown; not a failure.`
-    await deps.report(deployStatusRow(projectId, 'off', meaning, deps.now(), machine))
-    deps.out(`[deploy-watch] ${projectId}: ${meaning}`)
-    return { outcome: 'cut', checksRun, passed, failed, meaning }
-  }
-
   let passed = 0
   let failed = 0
-  let lastFailure = ''
-
-  for (let check = 1; check <= cfg.checks; check++) {
-    if (options.signal?.aborted || (await deps.stopping())) return cut(check - 1, passed, failed)
-
-    const failures: string[] = []
-    for (const target of targets) {
-      const status = await deps.probe(target.url, cfg.timeoutSeconds * 1000)
-      if (!target.ok(status)) {
-        failures.push(`${target.url} answered ${status || 'nothing'}`)
-      }
-    }
-
-    if (options.signal?.aborted || (await deps.stopping())) return cut(check - 1, passed, failed)
-
-    if (failures.length === 0) {
-      passed += 1
-      const done = check === cfg.checks
-      const meaning = done
-        ? `Deployed${tag}: post-deploy health OK (${passed}/${cfg.checks} checks passed).`
-        : `Deployed${tag}: watching health (${check}/${cfg.checks} OK).`
-      await deps.report(deployStatusRow(projectId, 'ok', meaning, deps.now(), machine))
-      deps.out(`[deploy-watch] ${projectId}: ${meaning}`)
-    } else {
-      failed += 1
-      lastFailure = failures.join('; ')
-      const reachedLimit = failed >= cfg.failThreshold || check === cfg.checks
-      if (reachedLimit) {
-        const meaning = `Post-deploy health failed${tag}: ${lastFailure} (${failed}/${check} checks failed).`
-        await deps.report(deployStatusRow(projectId, 'failed', meaning, deps.now(), machine))
-        deps.out(`[deploy-watch] ${projectId}: ${meaning}`)
-        return { outcome: 'failed', checksRun: check, passed, failed, meaning }
-      }
-      deps.out(
-        `[deploy-watch] ${projectId}: check ${check}/${cfg.checks} unhealthy (${lastFailure}); rechecking`,
-      )
-    }
-
-    if (check < cfg.checks) {
-      await deps.sleep(cfg.intervalSeconds * 1000, options.signal)
-      if (options.signal?.aborted || (await deps.stopping())) return cut(check, passed, failed)
-    }
+  let meaning = ''
+  const report = async (state: StatusRow['state'], summary: string, responses: string[] = []) => {
+    meaning = summary
+    const details = [summary, options.sha, ...responses].filter(Boolean).join(' · ')
+    const row = deployStatusRow(projectId, state, details, deps.now(), machine)
+    await deps.report(row)
+    deps.out(`[deploy-watch] ${projectId} ${row.last_run} ${details}`)
+  }
+  if (targets.length === 0) {
+    await report('off', 'Deployed · no health check configured')
+    return { outcome: 'skipped', checksRun: 0, passed, failed, meaning }
   }
 
-  const meaning = `Deployed${tag}: post-deploy health OK (${passed}/${cfg.checks} checks passed).`
+  const cut = async (responses?: string[]): Promise<WatchResult> => {
+    await report('off', 'Check stopped during shutdown', responses)
+    return { outcome: 'cut', checksRun: passed + failed, passed, failed, meaning }
+  }
+  for (let check = 1; check <= cfg.checks; check++) {
+    if (options.signal?.aborted || (await deps.stopping())) return cut()
+
+    const responses: string[] = []
+    let healthy = true
+    for (const target of targets) {
+      const status = await deps.probe(target.url, cfg.timeoutSeconds * 1000)
+      const address = new URL(target.url)
+      address.username = ''
+      address.password = ''
+      responses.push(`${maskKnownSecrets(address.href)} answered ${status || 'nothing'}`)
+      if (!target.ok(status)) healthy = false
+    }
+
+    if (options.signal?.aborted || (await deps.stopping())) return cut(responses)
+    if (healthy) passed++
+    else failed++
+
+    if (!healthy && (failed >= cfg.failThreshold || check === cfg.checks)) {
+      await report('failed', `Health check failed · ${failed} of ${check} rounds failed`, responses)
+      return { outcome: 'failed', checksRun: check, passed, failed, meaning }
+    }
+
+    const summary =
+      check === cfg.checks
+        ? `Deployed · ${passed} of ${check} rounds passed`
+        : `Checking release · round ${check} of ${cfg.checks} · ${passed} passed`
+    await report('ok', summary, responses)
+    if (check < cfg.checks) {
+      await deps.sleep(cfg.intervalSeconds * 1000, options.signal)
+      if (options.signal?.aborted || (await deps.stopping())) return cut()
+    }
+  }
   return { outcome: 'ok', checksRun: cfg.checks, passed, failed, meaning }
 }
 

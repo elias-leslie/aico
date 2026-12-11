@@ -72,10 +72,16 @@ export function usePlan(
   })
 }
 
-export function usePower(id: string, index: number) {
+export function usePower(
+  id: string,
+  index: number,
+  machineKey?: string,
+  guestId?: number,
+) {
   const client = useQueryClient()
   return useMutation({
-    mutationFn: (action: PowerAction) => postPower(id, index, action),
+    mutationFn: (action: PowerAction) =>
+      postPower(id, index, action, machineKey, guestId),
     onSettled: () => client.invalidateQueries({ queryKey: ['projects'] }),
   })
 }

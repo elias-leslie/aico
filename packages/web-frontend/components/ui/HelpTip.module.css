@@ -1,0 +1,34 @@
+.help {
+  display: contents;
+}
+.trigger {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 1px solid var(--frame-edge);
+  background: var(--ink);
+  color: var(--bone);
+  font-weight: 700;
+  cursor: pointer;
+}
+.help button:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+.explanation {
+  display: flex;
+  flex: 1 0 100%;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  color: var(--bone);
+  background: var(--ink);
+  font: 13px / 1.5 var(--font-ui);
+}
+@media (pointer: coarse), (max-width: 600px) {
+  .help button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}

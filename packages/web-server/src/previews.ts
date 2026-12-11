@@ -10,6 +10,7 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { parsePreviewHostnameTemplate } from '@aico/tasks'
 import type { PreviewRow, WebStore } from './db'
 import { objectBody, optionalInt, optionalString, type Router, requiredString } from './http'
 import { HttpError } from './tether'
@@ -26,6 +27,7 @@ export interface PreviewRouteOptions {
   host: string
   /** Default base domain (e.g. `summitflow.dev`, derived from publicHost when omitted). */
   defaultDomain?: string | null
+  projectTemplate?: (projectId: string) => string | null | undefined
   /** Optional local Caddy snippet file written atomically when local previews change. */
   caddyFile?: string | null
   /** Optional port Caddy listens on for loopback tunnel targets (default 8080). */
@@ -114,6 +116,7 @@ export function buildPreviewHostname(input: {
   domain: string
   prefix?: string | null
   template?: string | null
+  takenSlugs?: ReadonlySet<string>
   takenUrls?: ReadonlySet<string>
 }): { hostname: string; slug: string } {
   const domain = input.domain.trim().toLowerCase()
@@ -139,7 +142,8 @@ export function buildPreviewHostname(input: {
     const candidateSlug = suffix === 1 ? baseSlug : `${baseSlug.slice(0, 32)}-${suffix}`
     const hostname = renderLabel(candidateSlug)
     const url = `https://${hostname}`
-    if (!input.takenUrls?.has(url)) return { hostname, slug: candidateSlug }
+    if (!input.takenUrls?.has(url) && !input.takenSlugs?.has(candidateSlug))
+      return { hostname, slug: candidateSlug }
     suffix += 1
   }
   throw new HttpError(409, 'No free preview hostname available for this slug')
@@ -257,7 +261,7 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
       const rawSlug = requiredString(body, 'slug', { max: 80 })
       const domain = optionalString(body, 'domain', { max: 253 }) || defaultDomain
       const prefix = optionalString(body, 'prefix', { max: 32 }) || null
-      const template = optionalString(body, 'template', { max: 120 }) || null
+      const requested = optionalString(body, 'template', { max: 160 })?.trim()
       const branch = optionalString(body, 'branch', { max: 120 }) || null
       const title = optionalString(body, 'title', { max: 160 }) || null
       const explicitPort = optionalInt(body, 'port')
@@ -286,7 +290,20 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
       let url: string
       let finalSlug = slug
       if (domain) {
+        let template: string | null
+        try {
+          template = parsePreviewHostnameTemplate(
+            requested || options.projectTemplate?.(projectId) || null,
+          )
+        } catch (error) {
+          throw new HttpError(422, (error as Error).message)
+        }
         const built = buildPreviewHostname({
+          takenSlugs: new Set(
+            existing
+              .filter((p) => p.host === host && p.project_id === projectId)
+              .map((p) => p.slug),
+          ),
           projectId,
           slug,
           domain,

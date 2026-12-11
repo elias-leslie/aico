@@ -395,6 +395,11 @@ export class Places {
         503,
         `${place.label}: ${this.failure ?? 'Proxmox does not list this guest.'}`,
       )
+    if (guest.type !== (place.kind === 'ct' ? 'lxc' : 'qemu'))
+      throw new HttpError(
+        409,
+        'The guest type changed. Check the project machine before changing power.',
+      )
     if (this.pending.has(place.id))
       throw new HttpError(
         409,

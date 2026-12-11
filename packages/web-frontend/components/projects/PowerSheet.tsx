@@ -24,6 +24,7 @@ export function PowerSheet({
   place,
   actions,
   agents,
+  environments,
   now,
   onClose,
 }: {
@@ -32,12 +33,13 @@ export function PowerSheet({
   place: Place
   actions: PowerAction[]
   agents: number
+  environments: string[]
   now: number
   onClose: () => void
 }) {
-  const power = usePower(projectId, index)
+  const power = usePower(projectId, index, place.key, place.id)
   const [asked, setAsked] = useState<PowerAction>(actions[0])
-  const target = placeName(place)
+  const target = placeName(place, true)
   const [main, other] = actions
 
   const run = (action: PowerAction) => {
@@ -48,8 +50,15 @@ export function PowerSheet({
   return (
     <ConfirmationDialog
       isOpen
-      title={target}
-      message={powerSummary(place, agents, now)}
+      title={`${powerLabel(main, target)}?`}
+      message={[
+        powerSummary(place, agents, now),
+        environments.length
+          ? `Linked environments · ${environments.join(', ')}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join('. ')}
       confirmText={powerLabel(main, target)}
       secondaryText={other ? powerLabel(other, target) : undefined}
       onSecondary={other ? () => run(other) : undefined}

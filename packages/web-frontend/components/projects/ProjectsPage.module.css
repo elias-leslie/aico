@@ -503,6 +503,7 @@
 }
 
 .place {
+  overflow-wrap: anywhere;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -640,7 +641,7 @@
   border-top: 1px solid rgb(var(--glass-rgb) / 0.06);
 }
 
-.pop li a {
+.pop :where(li) a {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -942,10 +943,11 @@
 }
 
 .drawerFoot {
+  flex-shrink: 0;
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  padding: 12px 18px;
+  padding: 12px 18px max(12px, env(safe-area-inset-bottom));
   border-top: 1px solid rgb(var(--glass-rgb) / 0.07);
 }
 
@@ -1032,6 +1034,7 @@
 }
 
 .pathPreview {
+  user-select: text;
   margin: 6px 0 0;
   color: var(--mist);
   font: 12px / 1.4 var(--font-mono);
@@ -1685,5 +1688,78 @@
 
   .scrim {
     background: var(--scrim);
+  }
+}
+
+.disclosure {
+  border-bottom: 1px solid var(--frame-edge);
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.disclosure[open] {
+  padding-bottom: 12px;
+}
+.disclosure > summary {
+  padding: 12px 0;
+  color: var(--bone);
+  cursor: pointer;
+  font-weight: 600;
+}
+.disclosure > summary::marker {
+  color: var(--mist);
+}
+.disclosure:where(:not([open])) > summary span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.disclosure > summary span {
+  display: block;
+  margin: 3px 0 0 15px;
+  color: var(--mist);
+  font-size: 12px;
+  font-weight: 400;
+}
+.disclosure > button {
+  margin-top: 10px;
+}
+.disclosure :focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+.availabilityHint {
+  grid-column: 1 / -1;
+  margin: 0;
+  color: var(--mist);
+  font-size: 12px;
+}
+.minuteRules {
+  display: grid;
+  gap: 8px;
+}
+.minuteRules label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 74px auto;
+  gap: 8px;
+  align-items: center;
+}
+.checkRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+@media (pointer: coarse) {
+  .disclosure button:not(.toggle),
+  .disclosure input:not([type="checkbox"]),
+  .disclosure select,
+  .place a,
+  .checkRow {
+    min-height: 44px;
+  }
+  .toggle::before {
+    content: "";
+    position: absolute;
+    inset: -11px -3px;
   }
 }

@@ -367,6 +367,7 @@ describe('Places power', () => {
     const g = guests({ status: 'stopped', uptime: 0 })
     const { p } = places(g.source)
     await expect(p.power({ ...CT, power: false }, 'start')).rejects.toMatchObject({ status: 422 })
+    await expect(p.power({ ...CT, kind: 'vm' }, 'start')).rejects.toMatchObject({ status: 409 })
     await expect(
       p.power({ kind: 'host', label: 'Workstation', power: false, intent: 'always' }, 'shutdown'),
     ).rejects.toMatchObject({ status: 422 })
@@ -822,6 +823,53 @@ describe('PATCH /api/projects/:id (Project Settings)', () => {
         billing_idle_min: 10,
       })
 
+      const patch = (body: unknown) =>
+        fetch(`${srv.base}/api/projects/one`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      const power = (body: unknown) =>
+        fetch(`${srv.base}/api/projects/one/places/0/power`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+      const environment = {
+        id: 'site',
+        name: 'Test',
+        tier: 'test',
+        url: 'http://127.0.0.2:3000',
+        machineKey: 'demo',
+      }
+      const machines = [
+        { ...CT, key: 'demo', machine: 'collab-gem', ssh: 'secret-alias' },
+        { ...CT, id: 202, key: 'other' },
+      ]
+      const linked = await readJson<DetailPayload>(
+        await patch({ runtime: machines, environments: [environment] }),
+      )
+      expect(linked.settings?.environments).toEqual([environment])
+      expect(linked.environments).toMatchObject([
+        { isLocalOnly: true, machine: { label: CT.label } },
+      ])
+      expect(
+        (
+          await patch({
+            name: 'Ignored',
+            environments: [{ ...environment, machineKey: 'elsewhere' }],
+          })
+        ).status,
+      ).toBe(422)
+      expect(registry.get('one')?.name).toBe('One Renamed')
+      expect((await power({ action: 'shutdown', machineKey: 'other' })).status).toBe(409)
+      expect((await power({ action: 'shutdown', machineKey: 'demo', guestId: 202 })).status).toBe(
+        409,
+      )
+      expect((await power({ action: 'shutdown', machineKey: null })).status).toBe(422)
+      expect((await patch({ runtime: [machines[1], machines[0]] })).status).toBe(200)
+      expect((await power({ action: 'shutdown', machineKey: 'demo' })).status).toBe(409)
+
       // Archive and unarchive round-trip cleanly.
       const archivedRes = await fetch(`${srv.base}/api/projects/one`, {
         method: 'PATCH',
@@ -962,6 +1010,21 @@ describe('PATCH /api/projects/:id (Project Settings)', () => {
       expect(collabGet.settings).toBeUndefined()
       expect(collabGet.collaborators).toBeUndefined()
       expect(collabGet.repoOwned).toBeUndefined()
+      expect(collabGet.environments).toEqual([
+        {
+          id: 'site',
+          name: 'Test',
+          tier: 'test',
+          url: environment.url,
+          isLocalOnly: true,
+          machine: { label: CT.label, state: 'unknown' },
+        },
+      ])
+      expect(collabGet.places).toHaveLength(1)
+      expect(collabGet.places[0].power).toBe(false)
+      expect(collabGet.places[0]).not.toHaveProperty('ssh')
+      expect(collabGet.places[0]).not.toHaveProperty('key')
+      expect((await power({ action: 'shutdown', machineKey: 'other' })).status).toBe(403)
 
       const collabPatch = await fetch(`${srv.base}/api/projects/one`, {
         method: 'PATCH',

@@ -1,3 +1,4 @@
+import type { ProjectEnvironment } from '@aico/shared/project-environment'
 // The Projects page's data and words. The shapes follow docs/plans/projects-page/plan.md
 // and docs/plans/t3-learnings/plan.md (GET /api/projects/overview, /:id, /:id/timeline;
 // PATCH /api/projects/:id, /:id/roadmap; POST /:id/places/:index/power).
@@ -45,6 +46,7 @@ export interface RoadmapItem {
 }
 
 export interface Place {
+  key?: string
   kind: 'host' | 'vm' | 'ct'
   id?: number
   node?: string
@@ -73,6 +75,7 @@ export interface ProjectAgent {
 }
 
 export interface RegistryPlace {
+  key?: string
   kind: 'host' | 'vm' | 'ct'
   id?: number
   node?: string
@@ -141,6 +144,7 @@ export interface ProjectSettingsData {
   previewHostnameTemplate: string | null
   mergeMode: MergeMode
   runtime: RegistryPlace[]
+  environments?: ProjectEnvironment[]
   archivedReason: string | null
   billing: ProjectBillingConfig
   personalHost: boolean
@@ -188,6 +192,10 @@ export interface ProjectDetail {
   later: RoadmapItem[]
   /** found is false when the project has no ROADMAP.md; other holds the lines of sections that are not Now, Next or Later, as written. */
   roadmap?: { found: boolean; other?: string[] }
+  environments?: (Omit<ProjectEnvironment, 'machineKey'> & {
+    isLocalOnly: boolean
+    machine?: { label: string; state: RunState }
+  })[]
   places: Place[]
   problems: ProblemRows[]
   agents: ProjectAgent[]
@@ -208,6 +216,7 @@ export interface ProjectSettingsPatch {
   previewHostnameTemplate?: string | null
   mergeMode?: MergeMode
   runtime?: RegistryPlace[]
+  environments?: ProjectEnvironment[]
   billing?: Partial<ProjectBillingConfig>
 }
 
@@ -320,13 +329,19 @@ export const fetchPlan = (id: string, path: string) =>
     'Couldn’t open this plan',
   )
 
-export const postPower = (id: string, index: number, action: PowerAction) =>
+export const postPower = (
+  id: string,
+  index: number,
+  action: PowerAction,
+  machineKey?: string,
+  guestId?: number,
+) =>
   apiFetch<unknown>(
     `/api/projects/${encodeURIComponent(id)}/places/${index}/power`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, machineKey, guestId }),
     },
     'The power change didn’t go through',
   )
@@ -490,11 +505,16 @@ export function timelineDay(date: string, now: number): string {
   return `${weekday(ms)} · ${md}${year}`
 }
 
-/** What a place is called: "VM 180", "CT 150"; a host by its label ("Workstation"). */
-export function placeName(place: Place): string {
-  if ((place.kind === 'vm' || place.kind === 'ct') && place.id !== undefined)
-    return `${place.kind.toUpperCase()} ${place.id}`
-  return place.label
+export function placeName(
+  place: Pick<Place, 'label' | 'kind' | 'id'>,
+  confirmation = false,
+): string {
+  if (place.kind === 'host' || place.id === undefined) return place.label
+  const guest = `${place.kind.toUpperCase()} ${place.id}`
+  if (!place.label || place.label === guest) return guest
+  return confirmation
+    ? `${place.label} (${guest})`
+    : `${place.label} · ${guest}`
 }
 
 const BUSY: Record<PowerAction, string> = {
@@ -574,8 +594,8 @@ export function powerSummary(
     )
     parts.push(
       agents > 0
-        ? `${plural(agents, 'agent is', 'agents are')} working on it`
-        : 'No agent is working on it',
+        ? `${plural(agents, 'agent', 'agents')} active in this project`
+        : 'No agents active in this project',
     )
   } else {
     const word = place.state === 'down' ? 'Down' : 'Stopped'
@@ -606,7 +626,7 @@ export function emptyRoadmapText(found: boolean): string {
 
 /** A power button's words: what tapping it offers for this place. */
 export function powerButtonText(place: Place): { short: string; full: string } {
-  const name = placeName(place)
+  const name = placeName(place, true)
   const actions = powerActions(place) ?? []
   if (actions.includes('start'))
     return {

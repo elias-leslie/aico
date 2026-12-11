@@ -232,6 +232,23 @@ describe('TimeActivityRecorder & time routes', () => {
         included: false,
       })
 
+      const draft = await invoke(router, 'POST', '/api/time/projects/seeyousunday/entries', {
+        user: OWNER,
+        body: {
+          started_at: agentHours[0].started_at,
+          raw_minutes: agentHours[0].unattended_minutes,
+          source: 'agent',
+          source_ref: 'agent:2026-12-08',
+          billable: true,
+        },
+      })
+      expect(draft.body).toMatchObject({
+        status: 'draft',
+        billable: true,
+        billable_minutes: agentHours[0].rounded_minutes,
+        raw_minutes: 75,
+      })
+
       // Non-billing project refuses GET /api/time/projects/aico.
       const nonBilling = await invoke(router, 'GET', '/api/time/projects/aico', { user: OWNER })
       expect(nonBilling.status).toBe(400)
@@ -461,10 +478,10 @@ describe('TimeActivityRecorder & time routes', () => {
         }),
       ])
 
-      // Collaborator advances watermark past period end (Dec 14) -> now issuing succeeds!
+      // Sync exactly at the inclusive period end is enough.
       const wmRes = await invoke(router, 'POST', '/api/time/watermark', {
         user: NATE,
-        body: { synced_at: '2026-12-14T00:10:00.000Z' },
+        body: { synced_at: '2026-12-13T23:59:59.999Z' },
       })
       expect(wmRes.status).toBe(200)
 

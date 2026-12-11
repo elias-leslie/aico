@@ -105,12 +105,14 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
   it('serves GET/POST/DELETE /api/previews and writes the local Caddy snippet atomically', async () => {
     const caddyFile = join(tmpDir, 'previews.caddy')
     let reloads = 0
-    const router = new Router()
+    let saved: string | null = null
+    let router = new Router()
     registerPreviewRoutes(router, {
       store,
       host: 'kasadis-gem',
       defaultDomain: 'summitflow.dev',
       caddyFile,
+      projectTemplate: (id) => (id === 'seeyousunday' ? saved : null),
       onCaddyUpdated: () => {
         reloads += 1
       },
@@ -181,6 +183,22 @@ describe('Multi-test-server preview registry (Milestone 4)', () => {
     expect(removed.status).toBe(200)
     expect(reloads).toBe(2)
     expect(readFileSync(caddyFile, 'utf8')).toContain('no active local previews')
+
+    const create = (template?: string) =>
+      invoke('POST', '/api/previews', { project_id: 'seeyousunday', slug: 'menu', template })
+    saved = '{{slug}}.{{domain}}'
+    expect((await create()).json.url).toBe('https://menu.summitflow.dev')
+    expect((await create()).json.url).toBe('https://menu-2.summitflow.dev')
+    expect((await create('https://wrong/')).status).toBe(422)
+    expect((await create('custom-{{slug}}.{{domain}}')).json.url).toBe(
+      'https://custom-menu-3.summitflow.dev',
+    )
+    saved = 'new-{{slug}}.{{domain}}'
+    expect((await create()).json.url).toBe('https://new-menu-4.summitflow.dev')
+    expect(store.listPreviews().map((p) => p.url)).toContain('https://menu.summitflow.dev')
+    router = new Router()
+    registerPreviewRoutes(router, { store, host: 'local', projectTemplate: () => saved })
+    expect((await create()).json.url).toBe('http://127.0.0.1:3100')
   })
 
   it('exposes configured personal agentBrowserUrl only to owners, never collaborators', async () => {

@@ -495,6 +495,18 @@ export function InvoiceSheet({
   })()
   const previewFailureText = previewFailureMessage(preview)
 
+  const checkAgain = (
+    <button
+      type="button"
+      className="lantern-btn small ghost"
+      onClick={() => void runPreview()}
+      disabled={previewMut.isPending}
+    >
+      <RefreshCw size={12} aria-hidden="true" />
+      Check again
+    </button>
+  )
+
   const canIssue =
     !issued &&
     !noPeopleSelected &&
@@ -816,15 +828,7 @@ export function InvoiceSheet({
                       </label>
                     )}
                     <span className={styles.spacer} />
-                    <button
-                      type="button"
-                      className="lantern-btn small ghost"
-                      onClick={() => void runPreview()}
-                      disabled={previewMut.isPending}
-                    >
-                      <RefreshCw size={12} aria-hidden="true" />
-                      Refresh check
-                    </button>
+                    {!behindPeers && checkAgain}
                   </div>
                 </div>
               </div>
@@ -833,24 +837,31 @@ export function InvoiceSheet({
                 <div className={styles.watermarkWarn} role="alert">
                   <div className={styles.watermarkWarnTitle}>
                     <AlertTriangle size={15} aria-hidden="true" />
-                    Waiting for collaborator sync past{' '}
-                    {formatDateLong(rangeEnd)}
+                    Waiting for time records through{' '}
+                    {formatDateLong(behindPeers[0].required_at || rangeEnd)}
                   </div>
-                  <span>
-                    One or more contributors haven’t synced past the end of this
-                    period yet (their device may be off). Wait for sync before
-                    closing the period.
-                  </span>
                   <ul className={styles.watermarkList}>
-                    {behindPeers.map((peer) => (
-                      <li key={peer.email ?? peer.id}>
-                        <strong>{peer.name || peer.email || peer.id}</strong> —{' '}
-                        {peer.synced_at
-                          ? `last synced ${formatSyncTimestamp(peer.synced_at)}`
-                          : 'not synced yet'}
-                      </li>
-                    ))}
+                    {behindPeers.map((peer) => {
+                      const name = peer.name || peer.email || peer.id
+                      return (
+                        <li key={peer.email ?? peer.id}>
+                          {peer.synced_at ? (
+                            <>
+                              {name} last synced{' '}
+                              <time dateTime={peer.synced_at}>
+                                {formatSyncTimestamp(peer.synced_at)}
+                              </time>
+                              .
+                            </>
+                          ) : (
+                            'No sync recorded yet.'
+                          )}{' '}
+                          Ask {name} to sync before issuing this invoice.
+                        </li>
+                      )
+                    })}
                   </ul>
+                  {checkAgain}
                 </div>
               )}
 
