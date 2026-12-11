@@ -82,7 +82,17 @@ const itemType = (id: string, kind: string): ItemType =>
 
 /** Same specificity as Agent Hub: role, lane group, harness, then global. */
 export function tokenBudget(db: Database, tool: string, role: string | null): number | null {
-  const harnesses = [tool, ...(tool === 'claude-code' ? ['claude'] : []), '*']
+  const harnesses = [
+    tool,
+    ...(tool === 'claude-code'
+      ? ['claude']
+      : tool === 'agy'
+        ? ['antigravity']
+        : tool === 'antigravity'
+          ? ['agy']
+          : []),
+    '*',
+  ]
   const roles = [role ?? 'unknown']
   if (
     role &&
@@ -103,7 +113,8 @@ export function tokenBudget(db: Database, tool: string, role: string | null): nu
   return null
 }
 
-/** One sentence, included in the delivery, naming its biggest loaded items. */
+/** One sentence for operator telemetry/logs naming the delivery's biggest loaded items
+ * (kept out of agent prompts so unenforced token hints never distort agent pacing). */
 export function budgetHint(
   db: Database,
   delivery: {

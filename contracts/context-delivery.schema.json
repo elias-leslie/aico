@@ -18,7 +18,7 @@
   ],
   "additionalProperties": false,
   "properties": {
-    "tool": { "enum": ["claude-code", "codex", "pi"] },
+    "tool": { "enum": ["claude-code", "codex", "pi", "agy"] },
     "project": { "type": ["string", "null"] },
     "session": { "type": ["string", "null"] },
     "role": { "type": ["string", "null"] },

@@ -86,7 +86,12 @@ describe('context inventory and use', () => {
       old.close()
       const upgraded = openContext(path)
       try {
-        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 12 })
+        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 13 })
+        expect(
+          upgraded
+            .prepare("SELECT warn_tokens FROM context_budgets WHERE harness = 'agy' AND role = '*'")
+            .get(),
+        ).toMatchObject({ warn_tokens: 32000 })
         expect(
           upgraded.prepare('SELECT count(*) AS n FROM role_context_overrides').get(),
         ).toMatchObject({ n: 0 })
@@ -261,7 +266,7 @@ describe('context inventory and use', () => {
       { cut: true, use: 'unknown' },
     )
   })
-  it('applies specific budgets and delivers one hint naming the largest items', () => {
+  it('keeps budget thresholds in telemetry without injecting budgetHint into agent prompts', () => {
     const db = seeded()
     const put = db.prepare(
       'INSERT INTO context_budgets (harness, role, warn_tokens, updated_at) VALUES (?, ?, ?, ?)',
@@ -270,6 +275,8 @@ describe('context inventory and use', () => {
     put.run('codex', '*', 1000, now.toISOString())
     put.run('*', 'builder', 25, now.toISOString())
     expect(tokenBudget(db, 'codex', 'builder')).toBe(25)
+    expect(tokenBudget(db, 'agy', null)).toBe(32000)
+    expect(tokenBudget(db, 'antigravity', null)).toBe(32000)
     const d = deliver(db, {
       tool: 'codex',
       role: 'builder',
@@ -284,10 +291,13 @@ describe('context inventory and use', () => {
         },
       ],
     })
-    expect(d.sections.filter((s) => s.id === 'context-budget')).toHaveLength(1)
-    expect(d.text).toContain('Large instructions (~100)')
+    expect(d.sections.filter((s) => s.id === 'context-budget')).toHaveLength(0)
+    expect(d.text).not.toContain('Context is about')
     expect(d.bytes).toBe(Buffer.byteLength(d.text))
+    expect(budgetHint(db, d)).toContain('Large instructions (~100)')
     expect(budgetHint(db, { ...d, bytes: 1 })).toBeNull()
+    recordDelivery(db, d, 'test', now)
+    expect(recentDeliveries(db, now)[0]?.budget).toBe(25)
   })
   it('saves prompt and role edits, rejects stale writes, and loads linked prompts', () => {
     const db = seeded()

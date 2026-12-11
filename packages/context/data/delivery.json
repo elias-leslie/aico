@@ -17,7 +17,8 @@
   },
   "aliases": {
     "claude": "claude-code",
-    "claude_code": "claude-code"
+    "claude_code": "claude-code",
+    "antigravity": "agy"
   },
   "profile": "agent_startup",
   "cutOrder": ["activity", "tool-usage", "instruction", "role", "project"],
@@ -52,7 +53,13 @@
     "pi": "pi",
     "pi_cli": "pi",
     "pi_mono": "pi",
-    "pi_tui": "pi"
+    "pi_tui": "pi",
+    "agy": "agy",
+    "agy_cli": "agy",
+    "agy_tui": "agy",
+    "antigravity": "agy",
+    "antigravity_cli": "agy",
+    "antigravity_tui": "agy"
   },
   "keepDays": 7,
   "markerHops": 3

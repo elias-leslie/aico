@@ -547,6 +547,8 @@ describe('delivery edge cases', () => {
         .run(slug, slug, policy(applicability), DELIVERY_FIXTURE.now)
     add('only-codex-tui', { consumer_surfaces: ['codex_tui'] })
     add('only-pi-mono', { consumer_surfaces: ['Pi_Mono'] })
+    add('only-agy-cli', { consumer_surfaces: ['Antigravity CLI'] })
+    add('not-agy', { exclude_consumer_surfaces: ['agy_tui'] })
     add('claude-cli', { consumer_surfaces: ['claude_cli'] })
     add('not-claude-tui', { exclude_consumer_surfaces: ['Claude TUI'] })
     add('for-role', { agent_slugs: ['implementation_agent'] })
@@ -556,11 +558,51 @@ describe('delivery edge cases', () => {
     expect(ids('codex', null)).toContain('prompt:only-codex-tui')
     expect(ids('claude-code', null)).not.toContain('prompt:only-codex-tui')
     expect(ids('pi', null)).toContain('prompt:only-pi-mono')
+    expect(ids('agy', null)).toContain('prompt:only-agy-cli')
+    expect(ids('antigravity', null)).toContain('prompt:only-agy-cli')
+    expect(ids('agy', null)).not.toContain('prompt:not-agy')
+    expect(ids('codex', null)).not.toContain('prompt:only-agy-cli')
     expect(ids('claude-code', null)).toContain('prompt:claude-cli')
     expect(ids('codex', null)).not.toContain('prompt:claude-cli')
     expect(ids('claude-code', null)).not.toContain('prompt:not-claude-tui')
     expect(ids('codex', 'implementation-agent')).toContain('prompt:for-role')
     expect(ids('codex', 'Implementation_Agent')).not.toContain('prompt:not-for-role')
     expect(ids('codex', null)).not.toContain('prompt:for-role')
+  })
+
+  it('keeps Recent Activity prefix cache-stable across same-day launches with coarse dates', () => {
+    const db = fixtureDb()
+    const earlier = deliver(db, {
+      ...request,
+      now: new Date('2026-11-03T12:00:00.000Z'),
+    })
+    const later = deliver(db, {
+      ...request,
+      now: new Date('2026-11-03T17:45:00.000Z'),
+    })
+    expect(earlier.text).toContain('- [2026-11-03] claude-code: Alpha review')
+    expect(earlier.text).not.toMatch(/ago\]/)
+    expect(later.text).toBe(earlier.text)
+    expect(later.hash).toBe(earlier.hash)
+  })
+
+  it('applies blank-slate gating when given a blank-slate work-role id', () => {
+    const db = fixtureDb()
+    const blank = deliver(db, {
+      ...request,
+      role: 'verification',
+      sources: [
+        {
+          id: 'file:brief',
+          title: 'Brief',
+          type: 'file',
+          text: 'Run checks only.',
+          required: true,
+        },
+        { id: 'file:opt', title: 'Optional', type: 'file', text: 'Skip me.' },
+      ],
+    })
+    expect(blank.sections.map((section) => section.id)).toEqual(['file:brief'])
+    expect(blank.text).toBe('Run checks only.')
   })
 })

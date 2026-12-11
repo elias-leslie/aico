@@ -8,9 +8,8 @@
 
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { ago } from '@aico/shared/time'
 import config from '../data/delivery.json' with { type: 'json' }
-import { budgetHint, contextSessionId, type ItemType } from './cost'
+import { contextSessionId, type ItemType } from './cost'
 import { type Database, getSetting, json, putSetting } from './db'
 
 export type DeliveryConfig = typeof config
@@ -145,19 +144,21 @@ function consumerOf(
   missing: Missing,
 ): Consumer {
   const role = request.role?.trim() || null
+  const roleRows = db
+    .prepare(
+      'SELECT r.name, r.work_roles, coalesce(o.mode, r.context) AS context FROM roles r LEFT JOIN role_context_overrides o ON o.role = r.name',
+    )
+    .all() as { name: string; work_roles: string; context: string | null }[]
   const known = new Set<string>()
-  for (const row of db.prepare('SELECT work_roles FROM roles').all() as { work_roles: string }[])
-    for (const work of lower(safeJson(row.work_roles, []))) known.add(work)
+  for (const r of roleRows) for (const work of lower(safeJson(r.work_roles, []))) known.add(work)
   const tags = new Set<string>()
+  const roleLower = role?.toLowerCase() ?? null
   const row = role
-    ? (db
-        .prepare(
-          'SELECT r.work_roles, coalesce(o.mode, r.context) AS context FROM roles r LEFT JOIN role_context_overrides o ON o.role = r.name WHERE r.name = ?',
-        )
-        .get(role) as { work_roles: string; context: string | null } | undefined)
+    ? (roleRows.find((r) => r.name === role) ??
+      roleRows.find((r) => lower(safeJson(r.work_roles, [])).includes(roleLower as string)))
     : undefined
   if (role) {
-    const works = row ? lower(safeJson(row.work_roles, [])) : [role.toLowerCase()]
+    const works = row ? lower(safeJson(row.work_roles, [])) : [roleLower as string]
     for (const work of works) if (known.has(work)) tags.add(`work-role:${work}`)
   }
   if (!tags.size) tags.add('work-role:unknown')
@@ -411,13 +412,16 @@ function memorySections(
 
 // --- computed blocks ----------------------------------------------------------
 
+/** Coarse UTC date (YYYY-MM-DD) so Recent Activity stays cache-stable across same-day launches. */
+const coarseDate = (at: number) => new Date(at).toISOString().slice(0, 10)
+
 function activitySection(activity: Activity[], now: Date, settings: DeliveryConfig): Built | null {
   const oldest = now.getTime() - settings.activity.maxAgeDays * 86_400_000
   const lines = activity
     .filter((entry) => entry.name.trim() && entry.at >= oldest)
     .sort((a, b) => b.at - a.at)
     .slice(0, settings.activity.maxLines)
-    .map((entry) => `- [${ago(entry.at, now.getTime())}] ${entry.tool}: ${entry.name.trim()}`)
+    .map((entry) => `- [${coarseDate(entry.at)}] ${entry.tool}: ${entry.name.trim()}`)
   if (!lines.length) return null
   const body = `## Recent Activity\n${lines.join('\n')}`
   return {
@@ -549,40 +553,23 @@ export function deliver(
   const budget = request.hook
     ? Math.min(limits.budgetBytes, limits.hookBudgetBytes ?? limits.budgetBytes)
     : limits.budgetBytes
-  let { kept, cut, over } = fit(sections, budget, settings)
-  const result = (): Delivery => ({
+  const { kept, cut, over } = fit(sections, budget, settings)
+  const text = kept.map((s) => s.body).join(SEPARATOR)
+  return {
     tool,
     project: who.project,
     session: request.session?.trim() || null,
     role: who.role,
-    hash: createHash('sha256')
-      .update(kept.map((s) => s.body).join(SEPARATOR))
-      .digest('hex'),
-    bytes: bytesOf(kept.map((s) => s.body).join(SEPARATOR)),
+    hash: createHash('sha256').update(text).digest('hex'),
+    bytes: bytesOf(text),
     budget,
     over:
       over && kept.reduce((sum, s) => sum + s.bytes + SEPARATOR.length, -SEPARATOR.length) > budget,
     sections: kept.map(publicSection),
     cut: cut.map(publicSection),
     missing,
-    text: kept.map((s) => s.body).join(SEPARATOR),
-  })
-  const hint = budgetHint(db, result())
-  if (hint) {
-    const room = budget - bytesOf(hint) - SEPARATOR.length
-    ;({ kept, cut, over } = fit(sections, Math.max(0, room), settings))
-    const line = budgetHint(db, result())
-    if (line)
-      kept.push({
-        id: 'context-budget',
-        kind: 'activity',
-        title: 'Context budget',
-        body: line,
-        bytes: bytesOf(line),
-        items: [{ id: 'context-budget', bytes: bytesOf(line) }],
-      })
+    text,
   }
-  return result()
 }
 
 /** Keep what a delivery loaded into a session (and what it cut), item by item, and

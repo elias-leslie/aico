@@ -261,6 +261,9 @@ const MIGRATIONS = [
   `UPDATE launch_tools SET
      default_row = '{"model":"gemini-4-neon","effort":null,"alternates":[{"model":"gemini-4-carbon-low","effort":null,"when":"Neon is unavailable for the task"}],"why":"Use the active Antigravity subscription with Neon as the default."}'
      WHERE name = 'antigravity' AND json_extract(default_row, '$.model') IN ('gemini-4-argon-high', 'gemini-3.8-flash-high');`,
+  // Default operator telemetry threshold for Antigravity (agy) context deliveries.
+  `INSERT OR IGNORE INTO context_budgets (harness, role, warn_tokens, note, updated_at)
+     VALUES ('agy', '*', 32000, 'Antigravity harness context warning threshold.', '2026-12-11T00:00:00Z');`,
 ]
 
 /** The context DB file in a data directory. */
