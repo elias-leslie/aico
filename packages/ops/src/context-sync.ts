@@ -147,7 +147,10 @@ const ROW_FIELDS = [
   'run_id',
   'actions',
 ] as const
-type AppRow = { id: string; project?: string; last_run?: string } & Record<string, unknown>
+type AppRow = { id: string; project?: string; last_run?: string; updated_at: string } & Record<
+  string,
+  unknown
+>
 
 /**
  * An app's report goes to the standby, which passes it to this machine and keeps it too. While this machine
@@ -176,11 +179,18 @@ export async function takeStandbyAppRows(
       })
       if (!answer.ok) continue
       const ours = new Map(
-        ((await answer.json()) as { rows: AppRow[] }).rows.map((row) => [row.id, row.last_run]),
+        ((await answer.json()) as { rows: AppRow[] }).rows.map((row) => [row.id, row]),
       )
       const newer = theirs.filter((row) => {
         const here = ours.get(row.id)
-        return row.last_run && (!here || Date.parse(row.last_run) > Date.parse(here))
+        // A backup's last_run dates the restorable data. The scheduler replaces
+        // its in-progress deadline after the run, and a failure can leave the
+        // same copy in place. Take the owner's newer report in both cases.
+        if (row.kind === 'backup' && row.machine === peer.name && row.last_run === here?.last_run)
+          return !here || Date.parse(row.updated_at) > Date.parse(here.updated_at)
+        return (
+          row.last_run && (!here?.last_run || Date.parse(row.last_run) > Date.parse(here.last_run))
+        )
       })
       if (!newer.length) continue
       const rows = newer.map((row) =>

@@ -429,6 +429,39 @@ it('takes back only the app reports the standby heard newer, as plain rows', asy
   expect(lines).toEqual(['standby: 2 app reports only it had heard'])
 })
 
+it('takes the backup owner’s corrected schedule and failure even when the copy date did not change', async () => {
+  const backup = {
+    kind: 'backup',
+    project: 'portfolio-ai',
+    machine: 'standby',
+    last_run: '2026-12-11T01:30:04.000Z',
+    next_run: '2026-12-11T13:30:00.000Z',
+    state: 'ok',
+    updated_at: '2026-12-11T01:36:00.000Z',
+  }
+  const here = ['schedule', 'failed', 'older', 'other'].map((id) => ({ ...backup, id }))
+  const next_run = '2026-12-12T01:30:00.000Z'
+  const latest = { ...backup, next_run, updated_at: '2026-12-11T02:30:00.000Z' }
+  const rows = [
+    { ...latest, id: 'schedule' },
+    { ...latest, id: 'failed', state: 'failed' },
+    { ...latest, id: 'older', updated_at: '2026-12-11T01:32:00.000Z' },
+    { ...latest, id: 'other', machine: 'elsewhere' },
+  ]
+  const exec = async () => ({ code: 0, stdout: JSON.stringify({ rows }), output: '', ended: true })
+  let posted: unknown[] = []
+  const http = (async (_url: URL, init?: RequestInit) => {
+    if (!init?.body) return Response.json({ rows: here })
+    posted = JSON.parse(String(init.body))
+    return Response.json({})
+  }) as typeof fetch
+  await takeStandbyAppRows(peers, aico, {}, exec as never, http)
+  expect(posted).toMatchObject([
+    { id: 'schedule', next_run },
+    { id: 'failed', state: 'failed' },
+  ])
+})
+
 it('says and fails nothing when the standby is off or this Aico web is restarting', async () => {
   const down = (async () => {
     throw new Error('fetch failed')
