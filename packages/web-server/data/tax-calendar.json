@@ -1,0 +1,15 @@
+{
+  "links": {
+    "w9": "https://www.irs.gov/forms-pubs/about-form-w-9",
+    "direct_pay": "https://www.irs.gov/payments/direct-pay-with-bank-account",
+    "guidance": "https://www.irs.gov/faqs/estimated-tax/individuals/individuals-2"
+  },
+  "periods": [
+    { "start": "01-01", "end": "03-31", "due": "04-15" },
+    { "start": "04-01", "end": "05-31", "due": "06-15" },
+    { "start": "06-01", "end": "08-31", "due": "09-15" },
+    { "start": "09-01", "end": "12-31", "due": "01-15" }
+  ],
+  "fixedHolidays": ["01-01", "04-16", "06-19", "07-04", "11-11", "12-25"],
+  "relief": {}
+}

@@ -1,12 +1,15 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
 import { NotesStore } from '@aico/notes/db'
 import { Notifier, NotifyStore, parseNotice, typeOf } from '@aico/notify'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Ask } from './asks'
 import { WebStore } from './db'
-import type { Router } from './http'
+import { Router } from './http'
 import { ago, registerReminderRoutes, sendDueReminders } from './note-reminders'
+import { applyPage, changesSince, createCollaboratorWebFilter } from './sync/engine'
 import { Link, openHost, settle } from './sync/harness'
 import { serveRoutes } from './testing'
+import { resolvePermissions } from './users'
 
 const MIN = 60_000
 const T0 = 1_700_000_000_000
@@ -137,7 +140,12 @@ describe('note reminders', () => {
       const send = (host: typeof a) =>
         sendDueReminders({
           store: host.notes,
-          notifier: { receive: () => (sentBy.push(host.name), {} as never) },
+          notifier: {
+            receive: () => {
+              sentBy.push(host.name)
+              return {} as never
+            },
+          },
           publicHost: null,
           now: a.clock.now,
         })
@@ -163,15 +171,14 @@ describe('note reminders', () => {
       await settle(a, b, link)
       link.down()
       a.clock.advance(2 * MIN)
-      let sent = 0
       const result = sendDueReminders({
         store: b.notes,
-        notifier: { receive: () => (sent++, {} as never) },
+        notifier,
         publicHost: null,
         now: a.clock.now,
       })
       expect(result.sent).toBe(1)
-      expect(sent).toBe(1)
+      expect(notices).toHaveLength(1)
     } finally {
       a.notes.close()
       a.web.close()
@@ -215,6 +222,140 @@ describe('note reminders', () => {
         expect(response.status).toBe(403)
       } finally {
         await api.close()
+      }
+    })
+  })
+
+  describe('private billing reviews on the leased reminder tick', () => {
+    let billing: WebStore
+    const run = () => sendDueReminders({ ...deps(), billing })
+
+    beforeEach(() => {
+      vi.stubEnv('TZ', undefined)
+      vi.stubEnv('AICO_OWNER_TZ', 'America/New_York')
+      wall = Date.parse('2028-01-18T05:00:00Z')
+      billing = new WebStore(':memory:', { hostName: 'davion-sidarli', now: () => wall })
+    })
+    afterEach(() => {
+      billing.close()
+      vi.unstubAllEnvs()
+    })
+
+    it('queues one generic review across projects on the owner day and syncs the mark privately', () => {
+      billing.upsertProjectSettings('client-one', {
+        billingEnabled: true,
+        billingClient: 'Private',
+      })
+      billing.upsertProjectSettings('client-two', { billingEnabled: true })
+      billing.saveOwnerBilling('payer:private', 'Private client')
+      wall -= MIN
+      expect(run().sent).toBe(0)
+      wall += MIN
+      expect(run()).toEqual({ sent: 1, failed: 0 })
+      expect(run().sent).toBe(0)
+      expect(notices).toEqual([
+        {
+          v: 1,
+          source: 'aico',
+          kind: 'info',
+          severity: 'warning',
+          push: 'phone',
+          interrupt: 'reminder',
+          title: 'Billing review',
+          body: 'Check whether a payment is needed.',
+          key: 'reminder:billing:2028-01-18',
+          open: 'https://aico.example.dev/billing',
+          actions: ['open', 'mark-read'],
+          primary: 'open',
+          cooldown: 86_400,
+        },
+      ])
+      const parsed = parseNotice(notices[0])
+      expect(typeOf(parsed)).toBe('reminder')
+      expect(parsed.push).toBe('phone')
+      const peer = new WebStore(':memory:', { hostName: 'aico', now: () => wall })
+      try {
+        applyPage(peer.syncHandle(), changesSince(billing.syncHandle(), 0, 100).rows)
+        expect(peer.billingEnabled('client-one')).toBe(true)
+        expect(peer.ownerBilling('tax-reminder:2027:Q4')).toBeTruthy()
+        expect(sendDueReminders({ ...deps(), billing: peer }).sent).toBe(0)
+        const filter = createCollaboratorWebFilter({ allowedProjects: 'all' })
+        expect(filter.allowTable('owner_billing')).toBe(false)
+      } finally {
+        peer.close()
+      }
+    })
+
+    it('skips disabled projects and never catches up a missed review on a later day', () => {
+      billing.upsertProjectSettings('client', { billingEnabled: false })
+      expect(run().sent).toBe(0)
+      wall = Date.parse('2028-01-19T05:00:00Z')
+      billing.upsertProjectSettings('client', { billingEnabled: true })
+      expect(run().sent).toBe(0)
+      expect(billing.listOwnerBilling('tax-reminder')).toEqual([])
+      wall = Date.parse('2028-04-18T16:00:00Z')
+      expect(run().sent).toBe(1)
+      expect(notices).toHaveLength(1)
+    })
+
+    it('matches a January payment by its explicit tax year and quarter only', () => {
+      billing.upsertProjectSettings('client', { billingEnabled: true })
+      const payment = { tax_year: 2027, quarter: 4, paid_on: '2028-01-05', amount_cents: 123456 }
+      billing.saveOwnerBilling('tax:match', { ...payment, id: 'match' })
+      expect(run().sent).toBe(0)
+      billing.saveOwnerBilling('tax:match', null)
+      billing.saveOwnerBilling('tax:other', { ...payment, id: 'other', tax_year: 2028 })
+      billing.saveOwnerBilling('tax:unassigned', { ...payment, id: 'unassigned', quarter: null })
+      billing.saveOwnerBilling('tax:earlier', { ...payment, id: 'earlier', quarter: 3 })
+      expect(run().sent).toBe(1)
+      expect(JSON.stringify(notices)).not.toContain('123456')
+    })
+
+    it('releases the synced claim if the stub queue refuses the reminder', () => {
+      billing.upsertProjectSettings('client', { billingEnabled: true })
+      failNext = true
+      expect(run()).toEqual({ sent: 0, failed: 1 })
+      expect(billing.listOwnerBilling('tax-reminder')).toEqual([])
+      failNext = false
+      expect(run()).toEqual({ sent: 1, failed: 0 })
+      expect(run().sent).toBe(0)
+    })
+
+    it('keeps the local job owner-only, including when a collaborator can access all projects', async () => {
+      billing.upsertProjectSettings('client', { billingEnabled: true })
+      const router = new Router()
+      registerReminderRoutes(router, { ...deps(), billing })
+      const url = new URL('http://localhost/api/notes/reminders/run')
+      const req = {
+        method: 'POST',
+        headers: { host: 'localhost' },
+        socket: { remoteAddress: '127.0.0.1' },
+      } as IncomingMessage
+      const res = { setHeader: vi.fn(), end: vi.fn() } as unknown as ServerResponse
+      await router.handle(req, res, url, {
+        email: 'guest@example.com',
+        name: 'Guest',
+        role: 'collaborator',
+        mode: 'cloudflare-access',
+        multiUser: true,
+        permissions: resolvePermissions('collaborator', { projects: 'all' }),
+      })
+      expect(res.statusCode).toBe(403)
+      expect(notices).toHaveLength(0)
+      await router.handle(req, res, url)
+      expect(res.statusCode).toBe(200)
+      expect(notices).toHaveLength(1)
+    })
+
+    it('does not read private billing on a collaborator hub', () => {
+      const guest = new WebStore(':memory:', { hostName: 'collab-guest' })
+      try {
+        guest.upsertProjectSettings('client', { billingEnabled: true })
+        const read = vi.spyOn(guest, 'ownerBilling')
+        expect(sendDueReminders({ ...deps(), billing: guest }).sent).toBe(0)
+        expect(read).not.toHaveBeenCalled()
+      } finally {
+        guest.close()
       }
     })
   })
