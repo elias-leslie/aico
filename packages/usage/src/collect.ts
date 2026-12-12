@@ -4,7 +4,7 @@
 
 import { delimiter, join } from 'node:path'
 import config from '../data/usage.json' with { type: 'json' }
-import { collectAgyCli } from './agy'
+import { AgySignInRequired, collectAgyCli, waitingForDesktop } from './agy'
 import { collectAgyTranscripts } from './agy-transcripts'
 import { collectClaude, statuslinePaths } from './claude'
 import { collectClaudeTranscripts } from './claude-transcripts'
@@ -27,6 +27,7 @@ export interface CollectIo {
   plans: Plans
   /** Optional test seam returning raw `agy usage --json` output (null when unavailable). */
   runAgyUsage?: () => Promise<string | null>
+  waitingForDesktop?: typeof waitingForDesktop
   /** Optional test seam returning live Codex `app-server` probe payload (null when unavailable). */
   probeCodex?: () => Promise<CodexLiveProbePayload | null>
 }
@@ -38,6 +39,8 @@ export interface Collected {
   problems: Record<string, string>
   /** Providers whose reading failed (not-set-up is a problem but not a failure). */
   failed: string[]
+  /** Readings temporarily unavailable until a local prerequisite is met. */
+  deferred?: Record<string, string>
 }
 
 /** The first local day Aico counts daily rows itself, set once (by the import or the first pass). */
@@ -52,6 +55,7 @@ function cutoverDay(db: Database, now: number): string {
 export async function collect(db: Database, io: CollectIo): Promise<Collected> {
   const problems: Record<string, string> = {}
   const failed: string[] = []
+  const deferred: Record<string, string> = {}
   const fail = (provider: string, error: unknown) => {
     problems[provider] = `${(error as Error).message}`
     failed.push(provider)
@@ -151,7 +155,12 @@ export async function collect(db: Database, io: CollectIo): Promise<Collected> {
     })
     if (got === 'not-set-up') problems.antigravity = 'Antigravity CLI (agy) is not installed'
   } catch (error) {
-    fail('antigravity', error)
+    if (
+      error instanceof AgySignInRequired &&
+      (await (io.waitingForDesktop ?? waitingForDesktop)(io.env))
+    )
+      deferred.antigravity = 'Waiting for desktop login to unlock the keyring'
+    else fail('antigravity', error)
   }
 
   // Local Antigravity transcripts supply daily tokens and per-project splits; a failure here
@@ -222,6 +231,7 @@ export async function collect(db: Database, io: CollectIo): Promise<Collected> {
     new Date(io.now - config.lookback_days * 86400_000).toISOString(),
   )
   const at = new Date(io.now).toISOString()
-  putState(db, 'collected', { at, problems, failed, codex_models: codexModels })
-  return { at, problems, failed }
+  const collected = { at, problems, failed, deferred }
+  putState(db, 'collected', { ...collected, codex_models: codexModels })
+  return collected
 }

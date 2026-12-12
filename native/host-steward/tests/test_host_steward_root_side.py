@@ -11,6 +11,12 @@ import pytest
 from host_steward import core, drill, escalation, installer
 
 
+def test_rules_name_stale_checks_and_only_count_open_findings():
+    decisions = [{"route": "clear-owner"}, {"route": "agent"}, {"check": "sudo", "route": "stale"}]
+    assert escalation.rules_summary(decisions) == ("warn", "Waiting for fresh results from sudo. 1 open host finding.")
+    assert escalation.rules_summary(decisions[:1]) == ("ok", "0 open host findings.")
+
+
 def test_rules_use_each_checks_real_deadline_and_clear_owner_rows():
     cfg = escalation.policy()
     saved = {}

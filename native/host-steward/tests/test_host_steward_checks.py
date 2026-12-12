@@ -211,6 +211,19 @@ def test_storage_smart_failure_and_missing_tool(monkeypatch):
 # perf
 
 
+def test_restart_counter_reset_ends_only_that_managers_loop():
+    def entry(manager, n):
+        return json.dumps({"_SYSTEMD_UNIT": manager, "MESSAGE": f"input.service: Scheduled restart job, restart counter is at {n}."})
+
+    user = "user@1000.service"
+    lines = [entry(user, n) for n in range(120, 127)]
+    lines.extend(entry("init.scope", n) for n in range(90, 97))
+    lines.append(entry(user, 1))
+    assert perf.restart_counts("\n".join(lines), 1000) == {("user", "input.service"): 1, ("system", "input.service"): 7}
+    lines.extend(entry(user, n) for n in range(2, 8))
+    assert perf.restart_counts("\n".join(lines), 1000)[("user", "input.service")] == 7
+
+
 def test_perf_crash_loop_and_swap(tmp_path):
     lines = "\n".join(json.dumps({"MESSAGE": f"loopy.service: Scheduled restart job, restart counter is at {i}"}) for i in range(7))
     meminfo = tmp_path / "meminfo"

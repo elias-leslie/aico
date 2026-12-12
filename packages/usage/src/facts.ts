@@ -240,6 +240,7 @@ export function loadFacts(db: Database, plans: Plans, now: string): Facts {
     at: string
     problems?: Record<string, string>
     failed?: string[]
+    deferred?: Record<string, string>
     codex_models?: Facts['codex_models']
   }>(db, 'collected')
   if (!saved) return facts
@@ -255,6 +256,7 @@ export function loadFacts(db: Database, plans: Plans, now: string): Facts {
       reason = `last collected ${Math.floor(staleMin)} minutes ago, too old to trust`
     else if (saved.failed?.includes(id))
       reason = `its last collection failed${saved.problems?.[id] ? `: ${saved.problems[id]}` : ''}`
+    else if (saved.deferred?.[id]) reason = saved.deferred[id]
     if (!reason) continue
     for (const poolId of poolProviderIds(provider)) unreadable[poolId] = reason
   }

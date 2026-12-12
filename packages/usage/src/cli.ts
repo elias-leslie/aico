@@ -6,7 +6,7 @@ import { existsSync, statSync } from 'node:fs'
 import { localTime } from '@aico/shared/time'
 import { outboxDir, postOrKeep, type StatusRow } from '@aico/status'
 import config from '../data/usage.json' with { type: 'json' }
-import { collect } from './collect'
+import { type Collected, collect } from './collect'
 import { getState, openUsage, plansPath, usageDbPath } from './db'
 import { loadFacts } from './facts'
 import { loadPlans } from './plans'
@@ -91,7 +91,7 @@ async function postRows(io: UsageCliIo, rows: StatusRow[]) {
 function spendInput(db: ReturnType<typeof openUsage>, io: UsageCliIo): SpendInput {
   const now = io.now().toISOString()
   const plans = loadPlans(plansPath(io.dataDir))
-  const saved = getState<{ at: string; problems: Record<string, string> }>(db, 'collected')
+  const saved = getState<Collected>(db, 'collected')
   const splitDays = lastDays(now, config.project_split.days)
   const activity: Record<string, ReportActivity> = {}
   for (const provider of PROVIDERS) {
@@ -106,6 +106,7 @@ function spendInput(db: ReturnType<typeof openUsage>, io: UsageCliIo): SpendInpu
     now,
     collectedAt: saved?.at ?? now,
     problems: saved?.problems ?? {},
+    deferred: saved?.deferred,
     activity,
     poolMeta: loadPoolMeta(db),
   }

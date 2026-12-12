@@ -618,6 +618,13 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
   }
   const state = load(io)
   try {
+    // Earlier releases recorded the affected row only in the daily log.
+    if (state.said.includes('no-model') && !state.unanswered) {
+      const last = readLog(io).findLast(
+        (event) => event.what === 'no-model' || event.what === 'diagnosed',
+      )
+      if (last?.what === 'no-model' && last.row) state.unanswered = [last.row]
+    }
     const caretaker = deps(io, POLICY)
     const rows = await caretaker.rows()
     await shoppingRepairPass(rows, {

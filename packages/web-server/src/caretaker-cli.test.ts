@@ -90,7 +90,49 @@ it('reports the caretaker and route-check deadlines from its scheduled interval'
   expect(rows[0]).not.toHaveProperty('next_run')
 })
 
-it('clears an earlier model warning only after a successful diagnosis', async () => {
+it('clears a legacy model warning when the original job reports recovery', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'aico-caretaker-job-'))
+  dirs.push(dataDir)
+  const directory = join(dataDir, 'caretaker')
+  mkdirSync(directory)
+  const now = new Date()
+  const job = {
+    id: 'jobs/usage-collect',
+    what: 'Usage collection',
+    shown: 'ok',
+    kind: 'job',
+    machine: 'here',
+  }
+  writeFileSync(
+    join(directory, 'state.json'),
+    JSON.stringify({
+      day: now.toISOString().slice(0, 10),
+      said: ['no-model'],
+      routesAt: now.getTime(),
+    }),
+  )
+  writeFileSync(
+    join(directory, 'log.jsonl'),
+    JSON.stringify({
+      at: now.toISOString(),
+      what: 'no-model',
+      row: job.id,
+      text: 'No model answered.',
+    }) + '\n',
+  )
+  const rows: StatusRow[] = []
+  vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.body) rows.push(...JSON.parse(String(init.body)))
+    return Response.json({ rows: [job] })
+  })
+  expect(await runCaretakerCli(['run'], { ...io, dataDir })).toBe(0)
+  expect(rows[0]).toMatchObject({
+    state: 'ok',
+    meaning: expect.stringContaining('Usage collection recovered'),
+  })
+})
+
+it('keeps an unattributed model warning until a successful diagnosis', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'aico-caretaker-recovered-'))
   dirs.push(dataDir)
   const directory = join(dataDir, 'caretaker')

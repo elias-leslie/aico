@@ -233,6 +233,36 @@ describe('Codex', () => {
   })
 })
 
+describe('Antigravity before desktop login', () => {
+  it('keeps both pools unknown to routing without failing the job while the login keyring is locked', async () => {
+    const db = openUsage(':memory:')
+    const runAgyUsage = async () => JSON.stringify({ status: 'ERROR', error: 'Not logged in' })
+    const done = await collect(db, io({ runAgyUsage, waitingForDesktop: async () => true }))
+    expect(done.failed).toEqual([])
+    const now = new Date(NOW).toISOString()
+    const facts = loadFacts(db, io().plans, now)
+    expect(facts.unreadable?.antigravity).toMatch(/desktop login/)
+    expect(facts.unreadable?.['antigravity-3p']).toEqual(facts.unreadable?.antigravity)
+    const input = { ...done, facts, now, collectedAt: done.at, machine: 'here', plans: io().plans }
+    const provider = { id: 'antigravity', name: 'Antigravity' }
+    expect(spendRow(provider, input)).toMatchObject({
+      state: 'off',
+      meaning: expect.stringContaining('desktop login'),
+    })
+    expect(brief(provider, input)).toContain('desktop login')
+    const signedOut = await collect(db, io({ runAgyUsage, waitingForDesktop: async () => false }))
+    expect(signedOut.failed).toContain('antigravity')
+    expect(signedOut.problems.antigravity).toMatch(/not signed in/)
+    expect(loadFacts(db, io().plans, now).unreadable?.antigravity).toMatch(/failed/)
+    const broken = await collect(
+      db,
+      io({ runAgyUsage: async () => 'bad payload', waitingForDesktop: async () => true }),
+    )
+    expect(broken.failed).toContain('antigravity')
+    db.close()
+  })
+})
+
 describe('OpenCode Go', () => {
   const answer = {
     usage: {

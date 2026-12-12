@@ -18,8 +18,9 @@ RESTART = re.compile(r"^(\S+?): Scheduled restart job, restart counter is at (\d
 
 
 def restart_counts(json_lines: str, owner_uid: int) -> dict[tuple[str, str], int]:
-    """(manager, unit) -> restarts in the window, from `journalctl -o json` 'Scheduled restart job' entries."""
+    """Count journal entries in each unit's current restart sequence within the window."""
     out: dict[tuple[str, str], int] = {}
+    previous: dict[tuple[str, str], int] = {}
     for line in json_lines.splitlines():
         try:
             entry = json.loads(line)
@@ -31,6 +32,12 @@ def restart_counts(json_lines: str, owner_uid: int) -> dict[tuple[str, str], int
             continue
         manager = "user" if str(entry.get("_SYSTEMD_UNIT", "")) == f"user@{owner_uid}.service" else "system"
         key = (manager, match.group(1))
+        # A fresh start (e.g. desktop login) can reset systemd's counter. Don't
+        # carry the previous loop forward or count restarts outside the window.
+        counter = int(match.group(2))
+        if counter < previous.get(key, 0):
+            out[key] = 0
+        previous[key] = counter
         out[key] = out.get(key, 0) + 1
     return out
 

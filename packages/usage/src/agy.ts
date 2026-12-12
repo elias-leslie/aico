@@ -444,6 +444,45 @@ export function findAgyBinary(env: NodeJS.ProcessEnv, home: string): string | nu
   return null
 }
 
+export class AgySignInRequired extends Error {}
+
+/** Check only the lock flag. Never start a keyring or request a secret. */
+export async function waitingForDesktop(env: NodeJS.ProcessEnv): Promise<boolean> {
+  const options = { env, timeout: config.antigravity.timeout_s * 1000 }
+  try {
+    const lock = await execFileAsync(
+      'busctl',
+      [
+        '--user',
+        '--auto-start=no',
+        'get-property',
+        'org.freedesktop.secrets',
+        '/org/freedesktop/secrets/collection/login',
+        'org.freedesktop.Secret.Collection',
+        'Locked',
+      ],
+      options,
+    )
+    if (lock.stdout.trim() !== 'b true') return false
+    const desktop = await execFileAsync(
+      'systemctl',
+      [
+        '--user',
+        '--no-ask-password',
+        'show',
+        '-p',
+        'ActiveState',
+        '--value',
+        'graphical-session.target',
+      ],
+      options,
+    )
+    return desktop.stdout.trim() === 'inactive'
+  } catch {
+    return false
+  }
+}
+
 function classifyAgyFailure(output: string): Error {
   const lower = output.toLowerCase()
   if (
@@ -453,7 +492,7 @@ function classifyAgyFailure(output: string): Error {
     lower.includes('unauthenticated') ||
     lower.includes('no credentials')
   ) {
-    return new Error('Antigravity is not signed in (run agy login)')
+    return new AgySignInRequired('Antigravity is not signed in (run agy login)')
   }
   if (lower.includes('timed out') || lower.includes('etimedout')) {
     return new Error('Antigravity usage command timed out')

@@ -80,6 +80,15 @@ def run(observations: dict[str, Any], saved: dict[str, Any], cfg: dict[str, Any]
     return decisions
 
 
+def rules_summary(decisions: list[dict[str, Any]]) -> tuple[str, str]:
+    stale = sorted(d["check"] for d in decisions if d["route"] == "stale")
+    count = sum(d["route"] not in ("clear-owner", "stale") for d in decisions)
+    summary = "1 open host finding." if count == 1 else f"{count} open host findings."
+    if stale:
+        return "warn", f"Waiting for fresh results from {', '.join(stale)}. {summary}"
+    return "ok", summary
+
+
 def main(dry_run: bool = False) -> int:
     cfg = policy()
     state = core.load_state()
@@ -98,9 +107,9 @@ def main(dry_run: bool = False) -> int:
                              "what": "Host needs attention", "kind": "check", "machine": aico_status.machine_id(),
                              "state": "warn" if decision["route"] == "owner" else "ok", "meaning": decision["meaning"], "last_run": core.iso_time(now), "next_run": core.iso_time(now + 120),
                              "actions": [{"kind": "look", "ref": decision["meaning"], "owner_only": True}]})
+        status, meaning = rules_summary(decisions)
         rows.append({"id": f"{aico_status.machine_id()}/host-rules", "what": "Host rules", "kind": "job",
-                     "machine": aico_status.machine_id(), "state": "warn" if any(d["route"] == "stale" for d in decisions) else "ok",
-                     "meaning": f"Checked {len(decisions)} open findings; decisions recorded locally.",
+                     "machine": aico_status.machine_id(), "state": status, "meaning": meaning,
                      "last_run": core.iso_time(now), "next_run": core.iso_time(now + 120),
                      "actions": [{"kind": "log", "ref": "journalctl -u host-steward-rules.service -n 100 --no-pager"}]})
         aico_status.report(rows)

@@ -112,6 +112,8 @@ export interface CaretakerState {
   routesAt?: number
   /** No model answered: nothing asks again before this. */
   askAfter?: number
+  /** Rows for which a diagnosis failed, even when the daily log entry was deduplicated. */
+  unanswered?: string[]
 }
 
 export const emptyState = (): CaretakerState => ({
@@ -395,7 +397,14 @@ export async function pass(
   const now = deps.now()
   const today = iso(now).slice(0, 10)
   if (state.day !== today)
-    Object.assign(state, { day: today, actions: 0, calls: 0, fixWakes: 0, said: [] })
+    Object.assign(state, {
+      day: today,
+      actions: 0,
+      calls: 0,
+      fixWakes: 0,
+      said: [],
+      unanswered: [],
+    })
   const say = (event: Omit<CaretakerEvent, 'at'>) => {
     try {
       deps.log({ at: iso(deps.now()), ...event })
@@ -412,6 +421,18 @@ export async function pass(
   const rows = await deps.rows()
   const bad = new Map(rows.filter((row) => isProblem(policy, row)).map((row) => [row.id, row]))
   const byId = new Map(rows.map((row) => [row.id, row]))
+
+  if (state.unanswered?.length && state.unanswered.every((id) => byId.get(id)?.shown === 'ok')) {
+    for (const id of state.unanswered)
+      say({
+        row: id,
+        what: 'cleared',
+        text: `${byId.get(id)?.what} recovered without a diagnosis.`,
+      })
+    delete state.unanswered
+    state.said = state.said.filter((key) => key !== 'no-model')
+    delete state.askAfter
+  }
 
   for (const id of Object.keys(state.seen)) if (!bad.has(id)) delete state.seen[id]
   for (const id of bad.keys()) state.seen[id] ??= now
@@ -637,6 +658,8 @@ export async function pass(
       .catch((error: Error) => ({ failed: error.message }))
     if ('failed' in answer) {
       state.askAfter = now + policy.no_model_wait_minutes * 60_000
+      state.unanswered ??= []
+      if (!state.unanswered.includes(id)) state.unanswered.push(id)
       sayOnce('no-model', {
         row: id,
         what: 'no-model',
@@ -649,6 +672,7 @@ export async function pass(
     const { diagnosis, model } = answer
     state.said = state.said.filter((key) => key !== 'no-model')
     delete state.askAfter
+    delete state.unanswered
     say({ row: id, what: 'diagnosed', text: diagnosis, model })
     const episode: Episode = {
       at: now,

@@ -300,6 +300,23 @@ describe('caretaker reaches the owner whatever else fails', () => {
     expect(whats(h.events).filter((what) => what === 'no-model')).toHaveLength(1)
   })
 
+  it('keeps a failed diagnosis visible until every affected row reports healthy', async () => {
+    const h = harness([job], () => ({ failed: 'down' }))
+    await h.go()
+    h.advance(11)
+    await h.go()
+    expect(h.state.unanswered).toEqual([job.id])
+    h.box.rows = []
+    await h.go()
+    expect(h.state.said).toContain('no-model')
+    h.box.rows = [{ ...job, shown: 'ok' }]
+    await h.go()
+    expect(h.state.said).not.toContain('no-model')
+    expect(h.state.askAfter).toBeUndefined()
+    expect(h.questions).toHaveLength(1)
+    expect(h.events.at(-1)).toMatchObject({ what: 'cleared', row: job.id })
+  })
+
   it('a strange row id still makes a notice key the notice rules accept', async () => {
     const h = harness([{ ...web, id: 'here/a b;$(id)' }], () => ({
       diagnosis: 'full',

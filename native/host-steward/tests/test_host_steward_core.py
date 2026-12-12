@@ -7,7 +7,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import pytest
 
@@ -165,6 +165,15 @@ def test_only_runs_the_named_check_and_nothing_due_runs_nothing():
     assert runner.run_checks(DATA, state, NOW + 60, run=fake, machine="m") == ([], [])
 
 
+def test_manual_check_does_not_leave_a_stale_gap_before_the_next_timer():
+    state: dict[str, Any] = {"last_run": {name: NOW for name in CHECKS}}
+    runner.run_checks(DATA, state, NOW, only=["sudo", "gates"], run=fake, machine="m")
+    assert runner.run_checks(DATA, state, NOW + 60, run=fake, machine="m") == ([], [])
+    _, ran = runner.run_checks(DATA, state, NOW + 13 * 60, run=fake, machine="m")
+    assert ran == ["sudo"]
+    assert state["observations"]["sudo"]["valid_until"] > NOW + 28 * 60
+
+
 def test_workstation_does_not_probe_or_publish_the_pve_senders_ecc_check():
     calls = []
     state = {"observations": {"ecc": {"at": NOW, "signals": []}}}
@@ -281,7 +290,8 @@ def test_install_script_copies_the_package_data_and_units(tmp_path, monkeypatch)
     assert (tmp_path / "lib/aico_status.py").is_file()
     assert (tmp_path / "bin/host-steward").resolve() == (tmp_path / "lib/host-steward").resolve()
     timer = (tmp_path / "units/host-steward-check.timer").read_text()
-    assert "OnCalendar=*:0/15" in timer
+    tick = min(cfg["every_min"] for cfg in DATA["checks"].values())
+    assert f"OnCalendar=*:0/{tick}\n" in timer
     service = (tmp_path / "units/host-steward-check.service").read_text()
     assert "ExecStart=/usr/local/lib/host-steward/host-steward check" in service
     assert "--conf-file=/etc/aico/split-dns.conf" in (tmp_path / "units/aico-split-dns.service").read_text()

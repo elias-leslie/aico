@@ -224,6 +224,7 @@ export interface SpendInput {
   collectedAt: string
   /** Why a provider could not be read on the last collection, by provider id. */
   problems: Record<string, string>
+  deferred?: Record<string, string>
   /** Optional local activity rollups per provider id (for activity-only pools). */
   activity?: Record<string, ReportActivity>
   /** Optional cached pool display metadata (e.g. Antigravity group names from `agy usage`). */
@@ -296,6 +297,7 @@ export function spendRow(
     const combined = combinePoolStatus(pools)
     const noPlan = combined.status === 'no_plan'
     const problem = noPlan ? undefined : input.problems[provider.id]
+    const deferred = noPlan ? undefined : input.deferred?.[provider.id]
     const parts: string[] = []
     if (!noPlan) {
       for (const pool of pools) {
@@ -303,7 +305,7 @@ export function spendRow(
         if (shown.length) parts.push(`${pool.name}: ${shown.map(windowText).join('; ')}.`)
       }
     }
-    let meaning = [`${combined.answer}.`, ...parts].join(' ')
+    let meaning = deferred ? `${deferred}.` : [`${combined.answer}.`, ...parts].join(' ')
     if (problem) meaning += ` ${problem}.`
     if (plan && meaning.length + plan.plan.length < 280) meaning += ` Plan: ${plan.plan}.`
     const fine =
@@ -314,7 +316,7 @@ export function spendRow(
       kind: 'check',
       machine: input.machine,
       project: 'aico',
-      state: fine && !problem ? 'ok' : 'warn',
+      state: problem ? 'warn' : deferred ? 'off' : fine ? 'ok' : 'warn',
       meaning: meaning.length > 300 ? `${meaning.slice(0, 299)}…` : meaning,
       last_run: new Date(micros(input.collectedAt) / 1000).toISOString(),
       next_run: new Date(
@@ -383,6 +385,8 @@ function briefPool(pool: EvaluatedPool): string | null {
 export function brief(provider: { id: string; name: string }, input: SpendInput): string {
   const cfg = providerConfig(provider.id)
   const problem = input.problems[provider.id]
+  const deferred = input.deferred?.[provider.id]
+  if (deferred && !input.facts.plan_ended?.[provider.id]) return `${provider.name} — ${deferred}`
 
   if (cfg && isActivityOnly(cfg)) {
     const ended = input.facts.plan_ended?.[provider.id]

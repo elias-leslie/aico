@@ -1,7 +1,7 @@
 """host-steward check [--only NAME ...] [--dry-run]: run the due checks, post their rows in one batch (the other
 commands are the modules in host_steward/jobs).
 
-A check is due when it never ran or its every_min (minus a minute of timer jitter) has passed; --only runs the
+A check is due on its interval or before its result would expire between timer ticks. --only runs the
 named checks whether due or not. A check that raises becomes a failed row ("check.crashed"), never a missing one.
 Rows go to Aico's Status API over loopback (aico_status.report, which never raises); a refused batch leaves the
 checks' last_run unset so the next timer run retries them. State (baselines, last runs) is one JSON file.
@@ -27,11 +27,14 @@ log = logging.getLogger("host-steward")
 JITTER_S = 60
 
 
-def is_due(check: str, cfg: Mapping[str, Any], state: Mapping[str, Any], now: float) -> bool:
+def is_due(check: str, cfg: Mapping[str, Any], state: Mapping[str, Any], now: float, tick_s: float = 0) -> bool:
     last = state.get("last_run", {}).get(check)
-    return (
-        not isinstance(last, int | float) or now - last >= float(cfg["every_min"]) * 60 - JITTER_S
-    )
+    if not isinstance(last, int | float) or now - last >= float(cfg["every_min"]) * 60 - JITTER_S:
+        return True
+    # A manual check can shift the deadline off the timer grid. Refresh while
+    # we can, without extending the deadline if the timer actually stops.
+    deadline = state.get("observations", {}).get(check, {}).get("valid_until")
+    return isinstance(deadline, int | float) and deadline <= now + tick_s + JITTER_S
 
 
 def run_checks(
@@ -46,12 +49,13 @@ def run_checks(
     machine = machine or aico_status.machine_id()
     cache: dict[str, Any] = {}
     rows, ran = [], []
+    tick_s = min(cfg["every_min"] for cfg in data["checks"].values()) * 60
     for check, module in CHECKS.items():
         cfg = data["checks"][check]
         if not cfg.get("run_on_host", True):
             state.get("observations", {}).pop(check, None)
             continue
-        if (only and check not in only) or (not only and not is_due(check, cfg, state, now)):
+        if (only and check not in only) or (not only and not is_due(check, cfg, state, now, tick_s)):
             continue
         ctx = core.Ctx(
             cfg=cfg,
