@@ -17,6 +17,7 @@ export const WEB_SYNC_TABLES: readonly SyncTable[] = [
   { name: 'user_session_seen', keys: ['user_email', 'session_id'], merge: { max: 'seen_at' } },
   { name: 'previews', keys: ['id'], clock: 'sync_at' },
   { name: 'change_reviews', keys: ['change_key'], clock: 'sync_at' },
+  { name: 'owner_billing', keys: ['id'], clock: 'sync_at' },
   { name: 'invoice_reviews', keys: ['id'], clock: 'sync_at' },
   { name: 'time_entries', keys: ['id'], clock: 'sync_at', invoiceLock: true },
   { name: 'project_expenses', keys: ['id'], clock: 'sync_at', invoiceLock: true },

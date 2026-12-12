@@ -58,6 +58,8 @@ async function invoke(
   const url = new URL(path, 'http://localhost')
   const handled = await router.handle(req, res, url, options.user)
   if (!handled) return { status: 404, body: { detail: 'Not Found' } }
+  if (headers['content-type']?.startsWith('text/csv'))
+    return { status, body: { csv: out, headers } }
   return { status, body: out ? (JSON.parse(out) as Record<string, unknown>) : {} }
 }
 
@@ -380,6 +382,207 @@ describe('TimeActivityRecorder & time routes', () => {
     }
   })
 
+  it('keeps the owner calendar year through local midnight on a UTC hub', async () => {
+    vi.stubEnv('TZ', 'America/New_York')
+    let clock = Date.parse('2027-01-01T01:00:00Z')
+    const now = () => clock
+    const store = new WebStore(':memory:', { hostName: 'sample', now })
+    try {
+      store.upsertProjectSettings('seeyousunday', { billingEnabled: true })
+      const router = new Router()
+      registerTimeRoutes(router, { store, registry: makeRegistry(), hostName: 'sample', now })
+      const report = () => invoke(router, 'GET', base + '/owner-billing', { user: OWNER })
+      expect((await report()).body).toMatchObject({ year: 2026, today: '2026-12-31' })
+      const cost = () =>
+        invoke(router, 'POST', base + '/owner-billing/cost', {
+          user: OWNER,
+          body: { description: 'Materials', amount_cents: 1250, incurred_on: '2027-01-01' },
+        })
+      expect((await cost()).status).toBe(422)
+      clock = Date.parse('2027-01-01T05:00:00Z')
+      expect((await cost()).status).toBe(200)
+      expect((await report()).body).toMatchObject({
+        year: 2027,
+        today: '2027-01-01',
+        totals: { cost_cents: 1250 },
+      })
+    } finally {
+      store.close()
+      vi.unstubAllEnvs()
+    }
+  })
+  it('keeps frozen payee details, payments and actual costs separate on owner hubs', async () => {
+    const now = () => Date.parse('2026-12-14T10:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'one', now })
+    const peer = new WebStore(':memory:', { hostName: 'two', now })
+    try {
+      const router = new Router()
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'See You Sunday',
+        billingRole: 'Design consultant',
+        billingRetainerCents: 300000,
+        billingRecurringExpenses: [
+          { id: 'hosting', description: 'Website subscription', active: true, amountCents: 40000 },
+        ],
+      })
+      store.upsertProjectSettings('aico', { billingEnabled: true })
+      registerTimeRoutes(router, { store, registry: makeRegistry(), hostName: 'one', now })
+      const get = (path: string) => invoke(router, 'GET', base + path, { user: OWNER })
+      const post = (path: string, body: unknown) =>
+        invoke(router, 'POST', base + path, { user: OWNER, body })
+      const profile = '/billing-profile'
+      const root = '/owner-billing'
+      for (const [method, path] of [
+        ['GET', profile],
+        ['POST', profile],
+        ['GET', root],
+        ['GET', root + '/csv'],
+        ['POST', root + '/cost'],
+        ['POST', root + '/payment'],
+        ['POST', root + '/reserve'],
+      ]) {
+        expect((await invoke(router, method, base + path, { user: NATE })).status).toBe(403)
+      }
+      expect((await get(profile)).body).toMatchObject({ payee: '', prefix: '' })
+      const payee = {
+        payee: 'Jamie Stone',
+        business: 'Forest Design',
+        instructions: 'Please pay by check.',
+        terms: 'Net 30',
+        contact: 'hello@example.test',
+        prefix: 'FD',
+      }
+      for (const invalid of [
+        { instructions: 'W-9 on file' },
+        { payee: '123-45-6789' },
+        { contact: '12-3456789' },
+        { prefix: '!BAD' },
+        { terms: 'https://example.test/secret' },
+        { business: 'Secret Client' },
+      ]) {
+        expect((await post(profile, { ...payee, ...invalid })).status).toBe(422)
+      }
+      expect((await post(profile, payee)).status).toBe(200)
+      const bill = {
+        ...december,
+        includeTimeEntries: false,
+        includeRetainer: true,
+        recurringExpenseIds: ['hosting'],
+      }
+      const preview = await post('/invoices/preview', bill)
+      expect(preview.body).toMatchObject({
+        ok: true,
+        invoice: {
+          billing_profile: payee,
+          total_cents: 340000,
+          role_title: 'Design consultant',
+          client_name_confirmed: true,
+        },
+      })
+      await post(profile, { ...payee, terms: 'Net 15' })
+      expect((await post('/invoices', { ...bill, revision: preview.body.revision })).status).toBe(
+        409,
+      )
+      await post(profile, payee)
+      const issued = await post('/invoices', { ...bill, revision: preview.body.revision })
+      const invoice = issued.body.invoice as Record<string, unknown>
+      expect(invoice).toMatchObject({
+        id: 'ONE-2026-001',
+        display_number: expect.stringMatching(/^FD-[A-F0-9]+-2026-001$/),
+      })
+      const id = String(invoice.id)
+      const locked = store.getInvoice(id)
+      await post(profile, { ...payee, payee: 'Later name' })
+      expect((await get(root)).body).toMatchObject({
+        invoices: [{ status: 'unpaid', paid_on: null }],
+        totals: { received_cents: 0, cost_count: 0, reserve_percent: 30 },
+      })
+      const payment = { invoice_id: id, status: 'paid', paid_on: '2026-12-14' }
+      for (const date of ['2026-02-30', '2026-12-15', null])
+        expect((await post(root + '/payment', { ...payment, paid_on: date })).status).toBe(422)
+      expect((await post(root + '/payment', payment)).status).toBe(200)
+      expect(
+        (
+          await invoke(router, 'POST', '/api/time/projects/aico/owner-billing/payment', {
+            user: OWNER,
+            body: payment,
+          })
+        ).status,
+      ).toBe(404)
+      expect((await get(root)).body).toMatchObject({
+        totals: {
+          service_cents: 300000,
+          subscription_cents: 40000,
+          cost_cents: 0,
+          reserve_cents: 102000,
+        },
+      })
+      const cost = { description: 'Supplies', amount_cents: 10000, incurred_on: '2026-12-01' }
+      expect((await post(root + '/cost', { ...cost, description: 'EIN for vendor' })).status).toBe(
+        422,
+      )
+      expect((await post(root + '/cost', cost)).status).toBe(200)
+      expect((await post(root + '/reserve', { reserve_percent: 101 })).status).toBe(422)
+      expect((await post(root + '/reserve', { reserve_percent: 25 })).status).toBe(200)
+      const report = (await get(root)).body
+      expect(report).toMatchObject({
+        invoices: [{ ...{ status: 'paid', paid_on: payment.paid_on } }],
+        totals: {
+          received_cents: 340000,
+          cost_cents: 10000,
+          net_cents: 330000,
+          reserve_cents: 82500,
+        },
+      })
+      const exportFile = (await get(root + '/csv?year=2026')).body
+      expect(exportFile.csv).toContain('Supplies')
+      expect(exportFile.csv).not.toMatch(/hello@|Jamie Stone|Net 30|private|reserve_percent/i)
+      expect(exportFile.headers).toMatchObject({ 'cache-control': 'private, no-store' })
+      expect((await get(root + '?year=2025')).body).toMatchObject({
+        totals: { received_cents: 0, cost_cents: 0 },
+      })
+      const costId = (report.costs as { id: string }[])[0].id
+      expect(
+        (
+          await invoke(router, 'POST', '/api/time/projects/aico/owner-billing/cost', {
+            user: OWNER,
+            body: { id: costId, void: true },
+          })
+        ).status,
+      ).toBe(404)
+      expect((await post(root + '/cost', { ...cost, id: costId, amount_cents: 9000 })).status).toBe(
+        200,
+      )
+      expect((await get(root)).body).toMatchObject({ totals: { cost_cents: 9000 } })
+      expect((await post(root + '/cost', { id: costId, void: true })).status).toBe(200)
+      expect(
+        (await post(root + '/payment', { ...payment, status: 'unknown', paid_on: null })).status,
+      ).toBe(200)
+      expect((await get(root)).body).toMatchObject({
+        totals: { received_cents: 0, cost_count: 0, unknown_payments: 1 },
+      })
+      expect(store.getInvoice(id)).toEqual(locked)
+      const reopened = await invoke(router, 'GET', '/api/time/invoices/' + id, { user: OWNER })
+      expect(reopened.body.invoice).toMatchObject({
+        billing_profile: payee,
+        display_number: invoice.display_number,
+      })
+      expect(JSON.stringify(reopened.body.invoice)).not.toMatch(
+        /Supplies|reserve|paid_on|Later name/,
+      )
+      expect(
+        createCollaboratorWebFilter({ allowedProjects: 'all' }).allowTable('owner_billing'),
+      ).toBe(false)
+      applyPage(peer.syncHandle(), changesSince(store.syncHandle(), 0, 200).rows)
+      expect(peer.ownerBilling('reserve')).toBe('25')
+      expect(peer.getInvoice(id)).toEqual(locked)
+    } finally {
+      peer.close()
+      store.close()
+    }
+  })
+
   it('enforces collaborator isolation (own entries only, cannot edit others or invoiced, cannot issue invoices)', async () => {
     const nowMs = Date.parse('2026-12-10T12:00:00.000Z')
     const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
@@ -645,6 +848,7 @@ describe('TimeActivityRecorder & time routes', () => {
       // Frozen invoice written to aico-collab-state repo
       const stateInvoices = stateSync.readInvoices('seeyousunday')
       expect(stateInvoices.map((i) => i.id)).toContain('KASADIS-GEM-2026-001')
+      expect(stateInvoices[0]).not.toHaveProperty('billing_profile')
       // Append-only JSONL mirrored (and locked entry mirrored as invoiced!)
       const mirroredOwner = stateSync.readTimeEntries({
         projectId: 'seeyousunday',

@@ -46,9 +46,11 @@ import {
   useUpdateTimeEntry,
 } from '@/lib/hooks/use-time'
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
+import { BillingProfileEditor } from './BillingProfileEditor'
 import { InvoiceSheet } from './InvoiceSheet'
+import { OwnerBillingPanel } from './OwnerBillingPanel'
 import styles from './ProjectTimeTab.module.css'
-import { TimeReview } from './TimeReview'
+import { reviewLabels, TimeReview } from './TimeReview'
 import reviewStyles from './TimeReview.module.css'
 
 type Period = InvoicePreferences['period']
@@ -106,6 +108,7 @@ function SourceIcon({ kind }: { kind: ActivityEventKind }) {
 
 function EntryRow({
   entry,
+  showReview,
   roundMin,
   showPerson,
   canEdit,
@@ -117,6 +120,7 @@ function EntryRow({
   busy,
 }: {
   entry: TimeEntryView
+  showReview: boolean
   roundMin: number
   showPerson: boolean
   canEdit: boolean
@@ -255,6 +259,32 @@ function EntryRow({
         </span>
       </div>
 
+      {showReview && !locked && entry.billable && entry.review && (
+        <button
+          type="button"
+          className={reviewStyles.outcome}
+          onClick={() => {
+            const row = document.getElementById('description-' + entry.id)
+            const panel = row?.parentElement?.closest('details')
+            if (row instanceof HTMLDetailsElement && panel) {
+              panel.open = true
+              row.open = true
+              row.querySelector('summary')?.focus()
+            }
+          }}
+        >
+          {[
+            'Client work',
+            reviewLabels[entry.review.state],
+            ...(entry.review.state === 'review' ||
+            entry.review.state === 'excluded'
+              ? []
+              : [entry.review.title, entry.review.description]),
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </button>
+      )}
       <div className={styles.entryControls}>
         {editable && (
           <>
@@ -981,7 +1011,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
               onClick={() => setInvoiceSheetMode({ kind: 'create' })}
             >
               <FileText size={13} aria-hidden="true" />
-              Create invoice
+              Preview invoice
             </button>
           )}
         </div>
@@ -1039,12 +1069,19 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
       )}
 
       {isOwner && data?.is_owner && (
-        <TimeReview
-          data={data}
-          from={range.fromDate}
-          to={range.toDate}
-          filtered={Boolean(personFilter)}
-        />
+        <>
+          <TimeReview
+            data={data}
+            from={range.fromDate}
+            to={range.toDate}
+            filtered={Boolean(personFilter)}
+          />
+          <BillingProfileEditor key={project.id} projectId={project.id} />
+          <OwnerBillingPanel
+            projectId={project.id}
+            ownerToday={data.owner_today}
+          />
+        </>
       )}
 
       {addingManual && (
@@ -1183,6 +1220,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
               <EntryRow
                 key={entry.id}
                 entry={entry}
+                showReview={Boolean(isOwner && data?.is_owner)}
                 roundMin={roundMin}
                 showPerson={showPerson}
                 canEdit={canEdit}

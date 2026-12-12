@@ -1,7 +1,7 @@
 'use client'
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   formatDayShort,
   formatDuration,
@@ -24,7 +24,7 @@ const defaultPreferences: InvoicePreferences = {
   aliases: {},
 }
 
-const reviewLabels = {
+export const reviewLabels = {
   review: 'Needs review',
   suggested: 'Suggested',
   ready: 'Ready',
@@ -294,6 +294,7 @@ function DescriptionRow({
   const review = entry.review
   return (
     <details
+      id={'description-' + entry.id}
       className={styles.row}
       onToggle={(event) => {
         if (event.currentTarget.open) setOpened(true)
@@ -335,7 +336,13 @@ export function TimeReview({
   filtered: boolean
 }) {
   const batch = useMutation({
-    mutationFn: () => suggestWork(data.project_id, { from, to }),
+    mutationFn: (automatic: boolean) =>
+      suggestWork(data.project_id, {
+        from,
+        to,
+        ...(automatic ? { automatic: true } : {}),
+      }),
+    retry: false,
     // A batch may have saved some suggestions before an error.
     onSettled: useRefreshTime(data.project_id),
   })
@@ -343,6 +350,16 @@ export function TimeReview({
     (entry) =>
       entry.billable && !entry.invoice_id && entry.status !== 'invoiced',
   )
+  const attempted = useRef(new Set<string>())
+  const autoKey = entries.some((e) => e.review?.autoEligible)
+    ? [data.project_id, from, to].join('/')
+    : ''
+  const { mutate, isPending } = batch
+  useEffect(() => {
+    if (!autoKey || isPending || attempted.current.has(autoKey)) return
+    attempted.current.add(autoKey)
+    mutate(true)
+  }, [autoKey, mutate, isPending])
   const pending = entries.filter(
     ({ review }) => review?.state !== 'ready' && review?.state !== 'excluded',
   ).length
@@ -353,7 +370,15 @@ export function TimeReview({
     <div className={styles.panels} data-no-print="true">
       <details className={projectStyles.disclosure}>
         <summary>
-          Client descriptions <small>· {pending} to review</small>
+          Client descriptions{' '}
+          <small>
+            ·{' '}
+            {batch.isPending
+              ? 'Suggesting…'
+              : batch.isError
+                ? 'Couldn’t suggest · retry'
+                : pending + ' to review'}
+          </small>
         </summary>
         {entries.length === 0 ? (
           <p className={styles.hint}>No unbilled work to review.</p>
@@ -363,7 +388,7 @@ export function TimeReview({
               <button
                 type="button"
                 className="lantern-btn small"
-                onClick={() => batch.mutate()}
+                onClick={() => batch.mutate(false)}
                 disabled={batch.isPending}
               >
                 {batch.isPending ? 'Suggesting…' : 'Suggest descriptions'}

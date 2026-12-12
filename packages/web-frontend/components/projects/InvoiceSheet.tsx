@@ -563,13 +563,13 @@ export function InvoiceSheet({
         className={styles.sheetPanel}
         role="dialog"
         aria-modal="true"
-        aria-label={issued ? `Invoice ${issued.number}` : 'Create invoice'}
+        aria-label={issued ? `Invoice ${issued.number}` : 'Preview invoice'}
         tabIndex={-1}
       >
         <div className={styles.sheetHead} data-no-print="true">
           <h2 className={styles.sheetTitle}>
             <FileText size={17} aria-hidden="true" />
-            {issued ? issued.number : 'Create invoice'}
+            {issued ? issued.number : 'Preview invoice'}
           </h2>
           <button
             type="button"

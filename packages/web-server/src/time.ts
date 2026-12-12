@@ -89,6 +89,7 @@ import {
   suggestBatch,
   type WorkDrafter,
 } from './invoice-work'
+import { billingProfile, ownerDay, registerOwnerBilling } from './owner-billing'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
 import {
@@ -510,6 +511,10 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     }
   }
 
+  const identity: Pick<
+    InvoiceSnapshot,
+    'billing_profile' | 'client_name_confirmed' | 'display_number'
+  > = {}
   let presentation: InvoiceSnapshot['presentation']
   let frozenHubId = hubId
   let frozenProjectName = projectName
@@ -524,6 +529,14 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
   if (row.meta_json) {
     try {
       const meta = JSON.parse(row.meta_json) as Record<string, unknown>
+      if (typeof meta.display_number === 'string')
+        Object.assign(identity, {
+          display_number: meta.display_number,
+          client_name_confirmed: meta.client_name_confirmed === true,
+          ...(meta.billing_profile && typeof meta.billing_profile === 'object'
+            ? { billing_profile: meta.billing_profile }
+            : {}),
+        })
       if (
         meta.presentation &&
         typeof meta.presentation === 'object' &&
@@ -618,6 +631,7 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
   return {
     schema_version: 1,
     id: row.id,
+    ...identity,
     ...(presentation ? { presentation } : {}),
     number: row.number,
     hub_id: frozenHubId,
@@ -1460,15 +1474,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     }
   }
 
-  const listAllProjectInvoices = (projectId: string, projectName: string): InvoiceSnapshot[] => {
+  const listAllProjectInvoices = (projectId?: string, projectName?: string): InvoiceSnapshot[] => {
     const byId = new Map<string, InvoiceSnapshot>()
     for (const row of deps.store.listInvoices(projectId)) {
-      byId.set(row.id, parseInvoiceRow(row, projectName, deps.hostName))
+      byId.set(row.id, parseInvoiceRow(row, projectName ?? row.project_id, deps.hostName))
     }
     if (deps.collabStateSync && isStateSyncConfigured()) {
       for (const remote of deps.collabStateSync.readInvoices(projectId)) {
         if (byId.has(remote.id)) continue
-        const parsed = parseSyncedInvoice(remote, projectName, deps.hostName)
+        const parsed = parseSyncedInvoice(remote, projectName ?? remote.project_id, deps.hostName)
         if (parsed) byId.set(parsed.id, parsed)
       }
     }
@@ -2032,7 +2046,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         expenses: visibleExpenses,
         agent_hours: agentHours,
         agent_incomplete: agentIncomplete,
-        ...(!collab ? { preferences: prefs } : {}),
+        ...(!collab ? { preferences: prefs, owner_today: ownerDay(now()) } : {}),
         retainer_burn: retainerBurn,
         totals: {
           billable_minutes: billableMinutes,
@@ -2638,11 +2652,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         preferences(deps.store, project.id),
         project.rootPath ?? process.cwd(),
         deps.draftWork,
+        body.automatic === true,
       )
     },
     { ownerOnly: true },
   )
 
+  registerOwnerBilling(router, {
+    store: deps.store,
+    registry: deps.registry,
+    project: (ctx) => requireBillingProject(ctx.user, ctx.params.projectId).id,
+    invoices: listAllProjectInvoices,
+    now,
+  })
   // -- Owner-only invoicing routes --------------------------------------------
 
   /** List issued immutable invoices for a project. */
@@ -3092,6 +3114,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const result = buildInvoiceSnapshot({
         preview,
         presentation: { summary, appendix, work },
+        billingProfile: billingProfile(deps.store, project.id),
+        publicSeries: fingerprint(hubPrefix).slice(0, 6).toUpperCase(),
+        clientNameConfirmed: Boolean(
+          name && (name === project.settings.billing_client || name !== project.name),
+        ),
         hubId: deps.hostName,
         seq,
         project: { id: project.id, name: project.name },
@@ -3144,6 +3171,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const revision = fingerprint([
         snapshot.project_id,
         snapshot.client,
+        snapshot.billing_profile,
+        snapshot.client_name_confirmed,
         snapshot.role_title,
         snapshot.range_start,
         snapshot.range_end,
@@ -3322,6 +3351,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         await deps.collabStateSync
           .writeInvoice(invoice.project_id, invoice.id, {
             ...invoice,
+            // Public payee and payment instructions stay on owner hubs. The shared
+            // mirror preserves the frozen financial claims and entry locks.
+            billing_profile: undefined,
             invoice_number: invoice.number,
             period_start: invoice.range_start,
             period_end: invoice.range_end,

@@ -501,8 +501,10 @@ describe('ProjectTimeTab', () => {
     renderTab(true)
     await screen.findByTestId('time-entry-e-draft')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create invoice' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Create invoice' })
+    fireEvent.click(screen.getByRole('button', { name: 'Preview invoice' }))
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Preview invoice',
+    })
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(
       /Nate Freeman/,
     )
@@ -575,10 +577,10 @@ describe('ProjectTimeTab', () => {
     renderTab()
     await screen.findByTestId('time-entry-e-draft')
     fireEvent.click(
-      await screen.findByRole('button', { name: 'Create invoice' }),
+      await screen.findByRole('button', { name: 'Preview invoice' }),
     )
     const dialog = within(
-      await screen.findByRole('dialog', { name: 'Create invoice' }),
+      await screen.findByRole('dialog', { name: 'Preview invoice' }),
     )
     expect(await dialog.findByText(/Sync is incomplete/)).toBeVisible()
     expect(previewCalls.at(-1)).toMatchObject({
@@ -635,7 +637,7 @@ describe('ProjectTimeTab', () => {
 
     renderTab(false)
     await screen.findByTestId('time-entry-e-nate-draft')
-    expect(screen.queryByRole('button', { name: 'Create invoice' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Preview invoice' })).toBeNull()
     expect(screen.queryByRole('group', { name: 'Filter by person' })).toBeNull()
     expect(screen.getByRole('button', { name: 'Add time' })).toBeInTheDocument()
   })
@@ -849,9 +851,11 @@ describe('ProjectTimeTab', () => {
       )
     })
 
-    // Open Create invoice sheet -> verify Rate Breakdown, Retainer, Subscriptions, and Overage waiver checkbox
-    fireEvent.click(screen.getByRole('button', { name: 'Create invoice' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Create invoice' })
+    // Open Preview invoice sheet -> verify Rate Breakdown, Retainer, Subscriptions, and Overage waiver checkbox
+    fireEvent.click(screen.getByRole('button', { name: 'Preview invoice' }))
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Preview invoice',
+    })
     expect(
       await within(dialog).findByText(
         /Role: Director of Engineering, Security, and Architecture/,
@@ -1101,8 +1105,10 @@ describe('ProjectTimeTab', () => {
     renderTab(true)
     await screen.findByText(/KG-2026-PREV/)
 
-    fireEvent.click(screen.getByRole('button', { name: 'Create invoice' }))
-    const dialog = await screen.findByRole('dialog', { name: 'Create invoice' })
+    fireEvent.click(screen.getByRole('button', { name: 'Preview invoice' }))
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Preview invoice',
+    })
 
     // Already-billed monthly retainer & codex default UNCHECKED; unbilled gemini defaults CHECKED (#14).
     fireEvent.click(within(dialog).getByText('Outcome, charges and people'))

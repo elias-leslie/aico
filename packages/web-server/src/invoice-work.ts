@@ -73,6 +73,15 @@ const mentions = (text: string, terms: string[]) => {
   return terms.some((term) => term.trim() && normal.includes(words(term)))
 }
 
+export function containsTaxId(text: string) {
+  const normalized = text.normalize('NFKC')
+  return (
+    /\b(?:ssn|ein|tin|itin|w[ -]?9|social security|tax id|taxpayer identification|employer identification)\b/iu.test(
+      normalized,
+    ) || /(?:\d[\s.-]*){9}/u.test(normalized)
+  )
+}
+
 export function publicTextPolicy(
   registry: Pick<Registry, 'list'>,
   store: WebStore,
@@ -90,6 +99,7 @@ export function publicTextPolicy(
   const foreign = (text: string) => mentions(text, other)
   const safe = (text: string) =>
     Boolean(text.trim()) &&
+    !containsTaxId(text) &&
     maskSecrets(text) === text &&
     !foreign(text) &&
     !mentions(text, policy.internalTerms) &&
@@ -215,6 +225,11 @@ export function reviewFor(
       description: stored?.description ?? '',
       evidence,
       revision,
+      autoEligible:
+        state === 'review' &&
+        !stored?.manual &&
+        evidence.length > 0 &&
+        store.ownerBilling('attempt:' + project + ':' + entry.id) !== JSON.stringify(key),
     },
   }
 }
@@ -309,11 +324,13 @@ export async function suggestBatch(
   prefs: Preferences,
   cwd: string,
   drafter: WorkDrafter = draft,
+  automatic = false,
 ) {
   const candidates = entries.flatMap((entry) => {
     if (!entry.billable || entry.invoice_id || entry.status === 'invoiced') return []
     const review = reviewFor(store, entry, rules, prefs)
     if (
+      (automatic && !review.view.autoEligible) ||
       review.manual ||
       review.mixed ||
       !review.view.evidence.length ||
@@ -322,9 +339,15 @@ export async function suggestBatch(
       return []
     return [{ entry, review }]
   })
+  if (automatic && candidates.length > policy.batchSize) candidates.length = policy.batchSize
   let updated = 0
   for (let offset = 0; offset < candidates.length; offset += policy.batchSize) {
     const batch = candidates.slice(offset, offset + policy.batchSize)
+    // Claim before awaiting the local model. An ambiguous answer, a provider
+    // error or another open tab must not cause another automatic attempt.
+    for (const { entry, review } of batch) {
+      store.saveOwnerBilling('attempt:' + entry.project_id + ':' + entry.id, review.key)
+    }
     const response = await drafter(
       batch.map(({ review }) => review.view.evidence),
       cwd,

@@ -56,6 +56,38 @@ function sample() {
   return { entry, store, rules, prefs, read, confirm }
 }
 describe('private invoice work review', () => {
+  it('deduplicates automatic attempts across concurrent requests, failures and uncertain results but allows retries', async () => {
+    const { entry, store, rules, prefs, read, confirm } = sample()
+    const item = entry(1, 'Show available dates')
+    const draft = vi.fn(async () => ({ items: [{ index: 0, kind: 'uncertain' }] }))
+    const run = (automatic = true) =>
+      suggestBatch(store, [item], rules, prefs, '/tmp', draft, automatic)
+    expect(read(item).autoEligible).toBe(true)
+    await Promise.all([run(), run()])
+    expect(draft).toHaveBeenCalledTimes(1)
+    expect(read(item)).toMatchObject({ autoEligible: false, state: 'review' })
+    await run()
+    expect(draft).toHaveBeenCalledTimes(1)
+    await run(false)
+    expect(draft).toHaveBeenCalledTimes(2)
+    store.recordTimeActivity({
+      projectId,
+      userEmail,
+      kind: 'git_commit',
+      at: Date.parse(item.started_at),
+      ref: 'new',
+      metaJson: commitMetadata('Allow cancellations'),
+    })
+    expect(read(item).autoEligible).toBe(true)
+    draft.mockRejectedValueOnce(new Error('Offline'))
+    await expect(run()).rejects.toThrow(/Offline/)
+    expect(read(item).autoEligible).toBe(false)
+    await run()
+    expect(draft).toHaveBeenCalledTimes(3)
+    confirm(item)
+    await run(false)
+    expect(draft).toHaveBeenCalledTimes(3)
+  })
   it('only sends scoped outcomes, keeps launch support general, and never changes time or replaces edits', async () => {
     const { store, entry, rules, prefs, read, confirm } = sample()
     const items = [

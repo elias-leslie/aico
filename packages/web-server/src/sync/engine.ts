@@ -26,6 +26,7 @@ import { DEFAULT_MAX_AHEAD_HOURS } from '../config'
 
 /** Web tables strictly reserved for mutually trusted full owner hubs (never replicated to/from collaborator peers). */
 const COLLAB_EXCLUDED_WEB_TABLES: ReadonlySet<string> = new Set([
+  'owner_billing',
   'invoice_reviews',
   'time_entries',
   'project_expenses',
@@ -181,7 +182,7 @@ export function isCollabSyncPeer(
 
 /**
  * Row-level web.db filter for collaborator peers (enforced on BOTH outbound serve and inbound apply):
- * - Completely excludes private billing tables (`time_entries`, `project_expenses`, `invoices`)
+ * - Completely excludes private billing tables (`owner_billing`, `invoice_reviews`, `time_entries`, `project_expenses`, `invoices`)
  *   and owner-personal tables (`notice_choices`, `session_seen`).
  * - Strictly restricts project-bearing tables (`panes`, `session_links`, `project_settings`,
  *   `previews`, `change_reviews`, `session_owners`, `user_session_seen`) to explicitly granted projects.

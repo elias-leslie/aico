@@ -179,7 +179,7 @@ function extractInvoiceMonthlyClaims(row: {
   }
 }
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -387,6 +387,14 @@ const MIGRATIONS: Record<number, string> = {
         seq INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS invoice_reviews_seq ON invoice_reviews (seq);`,
+  // Private billing facts have their own sync clock, never mutate an invoice.
+  12: `CREATE TABLE IF NOT EXISTS owner_billing (
+        id TEXT PRIMARY KEY, data TEXT NOT NULL,
+        sync_at INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '',
+        prev INTEGER, prev_origin TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS owner_billing_seq ON owner_billing (seq);`,
 }
 
 /**
@@ -2094,6 +2102,26 @@ export class WebStore {
           Date.parse(entry.ended_at),
         ),
     )
+  }
+
+  ownerBilling(id: string): string | null {
+    const row = this.db.prepare('SELECT data FROM owner_billing WHERE id=? AND deleted=0').get(id)
+    return row ? String(row.data) : null
+  }
+
+  listOwnerBilling(kind: string): { id: string; data: string }[] {
+    return this.db
+      .prepare('SELECT id,data FROM owner_billing WHERE id GLOB ? AND deleted=0 ORDER BY id')
+      .all(kind + ':*') as { id: string; data: string }[]
+  }
+
+  saveOwnerBilling(id: string, value: unknown): void {
+    const data = JSON.stringify(value)
+    this.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM owner_billing WHERE id=?').get(id)) {
+        this.edit('owner_billing', 'id', id, value === null ? { deleted: 1 } : { data, deleted: 0 })
+      } else if (value !== null) this.insertRow('owner_billing', { id, data })
+    })
   }
 
   invoiceReview(project: string, entryId?: string): string | null {

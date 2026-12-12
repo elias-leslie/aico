@@ -167,9 +167,9 @@ describe('Reviewing project time', () => {
     )
     fireEvent.click(button('Month'))
     fireEvent.click(button('Next month'))
-    await waitFor(() => expect(button('Create invoice')).toBeEnabled())
+    await waitFor(() => expect(button('Preview invoice')).toBeEnabled())
     expect(ranges.at(-1)).toEqual({ from: '2028-02-01', to: '2028-02-29' })
-    fireEvent.click(button('Create invoice'))
+    fireEvent.click(button('Preview invoice'))
     expect(
       screen.getByText('2028-02-01 to 2028-02-29 · with appendix'),
     ).toBeVisible()
@@ -284,6 +284,27 @@ describe('Reviewing project time', () => {
     expect(screen.getByText(/Suggestions cover everyone/)).toBeVisible()
   })
 
+  it('opens with a visible client review and requests eligible descriptions once despite refetch', async () => {
+    const { writes } = setup({
+      entries: [{ ...entry, review: { ...entry.review!, autoEligible: true } }],
+    })
+    const row = within(await screen.findByTestId('time-entry-block-1'))
+    const review = row.getByRole('button', {
+      name: 'Client work · Needs review',
+    })
+    expect(review).toBeVisible()
+    expect(review).not.toHaveTextContent(entry.note)
+    await waitFor(() =>
+      expect(writes).toHaveBeenCalledExactlyOnceWith(
+        '/api/time/projects/orchard/suggest-work',
+        { from: '2028-01-01', to: '2028-01-31', automatic: true },
+      ),
+    )
+    fireEvent.click(review)
+    expect(await screen.findByLabelText('Client description')).toBeVisible()
+    expect(writes).toHaveBeenCalledTimes(1)
+  })
+
   it('suggests for the range, keeps notes and evidence private, and accepts, edits, excludes and reopens a description', async () => {
     const { data, writes } = setup({
       entries: [
@@ -323,6 +344,11 @@ describe('Reviewing project time', () => {
     Object.assign(review, { state: 'ready', revision: 'accepted' })
     fireEvent.click(button('Accept'))
     expect(await screen.findByText('Ready')).toBeVisible()
+    expect(
+      within(screen.getByTestId('time-entry-block-1')).getByRole('button', {
+        name: /Client work · Ready/,
+      }),
+    ).toBeVisible()
     expect(writes).toHaveBeenLastCalledWith(path, { ...first, state: 'ready' })
     const description = 'Families can now share lists.'
     fireEvent.change(screen.getByLabelText('Client description'), {
@@ -401,7 +427,7 @@ describe('Reviewing project time', () => {
     const row = within(await screen.findByTestId('time-entry-block-1'))
     expect(
       screen.queryByText(
-        /Client descriptions|Project defaults|Private evidence/,
+        /Client descriptions|Project defaults|Private evidence|Client work|Owner billing|Billing profile/,
       ),
     ).toBeNull()
     fireEvent.click(
