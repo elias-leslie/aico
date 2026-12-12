@@ -46,11 +46,11 @@ export function ModePicker({
     >
       <Dialog.Portal>
         <Dialog.Overlay
-          className="fixed inset-0 z-[10000]"
+          className="fixed inset-0 z-[9998]"
           style={{ backgroundColor: 'var(--scrim)' }}
         />
         <Dialog.Content
-          className="lantern-sheet fixed inset-x-0 bottom-0 z-[10001] max-h-[92dvh] overflow-y-auto overscroll-contain rounded-t-xl p-3 outline-none md:inset-x-auto md:top-1/2 md:left-1/2 md:bottom-auto md:w-[360px] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-xl"
+          className="lantern-sheet fixed inset-x-0 bottom-0 z-[9999] max-h-[92dvh] overflow-y-auto overscroll-contain rounded-t-xl p-3 outline-none md:inset-x-auto md:top-1/2 md:left-1/2 md:bottom-auto md:w-[360px] md:-translate-x-1/2 md:-translate-y-1/2 md:rounded-xl"
           style={{
             color: 'var(--bone)',
             paddingBottom: 'max(12px, env(safe-area-inset-bottom))',
@@ -188,7 +188,7 @@ export function ModePicker({
                       isOpen={confirm}
                       title={`Stop ${name} and start ${selected.name}?`}
                       message={`This stops the work ${name} is doing in “${session.title}”. ${selected.name} starts without that conversation. To keep both, cancel and start a new session.`}
-                      confirmText={`Stop ${name} and replace`}
+                      confirmText={`Stop ${name} and start ${selected.name}`}
                       onCancel={() => setConfirm(false)}
                       onConfirm={() =>
                         onSelect({ action: 'replace', mode: selected.slug })

@@ -6,6 +6,7 @@ import { CaptureSheet } from '@/components/capture/CaptureSheet'
 import { MobileKeyboard } from '@/components/keyboard/MobileKeyboard'
 import { captureQueueLeft, useCaptureQueue } from '@/lib/capture-queue'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
+import { isMobileDevice } from '@/lib/utils/device'
 
 interface TerminalMobileSectionProps {
   sessions: Array<{ id: string }>
@@ -30,7 +31,9 @@ export function TerminalMobileSection({
   const { items } = useCaptureQueue()
   const [captureOpen, setCaptureOpen] = useState(false)
 
-  if (!isMobile || sessions.length === 0) return null
+  // setupMobileTerminal disables xterm's own input on these devices, even
+  // in landscape with a mouse attached or no pointer reported.
+  if (sessions.length === 0 || (!isMobile && !isMobileDevice())) return null
 
   const waiting = captureQueueLeft(items)
   const captureLabel =

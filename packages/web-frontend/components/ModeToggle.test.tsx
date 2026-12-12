@@ -143,7 +143,7 @@ describe('ModeToggle', () => {
       expect(onChange).not.toHaveBeenCalled()
       click('Replace Claude Code here…')
       expect(onChange).not.toHaveBeenCalled()
-      click('Stop Claude Code and replace')
+      click('Stop Claude Code and start Codex')
       expect(onChange).toHaveBeenCalledExactlyOnceWith({
         action: 'replace',
         mode: 'codex',

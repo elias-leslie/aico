@@ -1455,6 +1455,7 @@ div.xterm .xterm-viewport {
 /* Files > Everywhere: the path box, shortcuts, and the breadcrumb above the list. */
 .files-bar {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   flex: none;
   padding: 0 18px 8px;

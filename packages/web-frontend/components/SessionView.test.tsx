@@ -229,6 +229,30 @@ describe('SessionView', () => {
     resetWorkbenchDockForTest()
   })
 
+  it('keeps a typing path on landscape Android even when no coarse pointer is reported', async () => {
+    const { TerminalMobileSection } = await import(
+      './terminal-content/TerminalMobileSection'
+    )
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android')
+    vi.stubGlobal('innerWidth', 844)
+    try {
+      render(
+        <TerminalMobileSection
+          sessions={[{ id: 'landscape' }]}
+          activeSessionId="landscape"
+          isMobile={false}
+          handleKeyboardInput={vi.fn()}
+          handleKeyboardPaste={vi.fn()}
+          handleFileSelect={vi.fn()}
+        />,
+      )
+      expect(screen.getByLabelText('Type into the session')).toBeInTheDocument()
+    } finally {
+      vi.unstubAllGlobals()
+      vi.restoreAllMocks()
+    }
+  })
+
   it('on a shared hub, waits for an interactive frame before offering phone and upload controls', async () => {
     const { TerminalContent } = await import('./TerminalContent')
     auth.isCollaborator = true
