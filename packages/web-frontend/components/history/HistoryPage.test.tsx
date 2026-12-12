@@ -34,6 +34,11 @@ const api = vi.hoisted(() => ({
   created: [] as unknown[],
   push: [] as string[],
 }))
+vi.mock('@/lib/hooks/use-auth-session', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/hooks/use-auth-session')>()),
+  useOwnerQueries: () => true,
+}))
+
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ push: (href: string) => api.push.push(href) }),
 }))

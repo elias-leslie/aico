@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { snoozeAsk, wakeSnoozedAsk } from '../api/snoozes'
 import { apiFetch } from '../api-fetch'
 import { isAskSnoozed, partitionOpenAsks } from '../snooze'
+import { useOwnerQueries } from './use-auth-session'
 import { SESSION_REFRESH_MS } from './use-terminal-sessions'
 
 /** What an ask wants back: `min` to `max` files, `hint` saying what. */
@@ -185,6 +186,7 @@ export function answeredAsks(
 export function useOwnerAsks() {
   const query = useQuery({
     queryKey: ASKS_KEY,
+    enabled: useOwnerQueries(),
     queryFn: ({ signal }) =>
       apiFetch<unknown>('/api/asks', { signal, cache: 'no-store' }).then(
         parseAsks,
@@ -205,6 +207,7 @@ export function useOwnerAsks() {
 export function useApprovals() {
   const query = useQuery({
     queryKey: APPROVALS_KEY,
+    enabled: useOwnerQueries(),
     queryFn: ({ signal }) =>
       apiFetch<Approvals>('/api/approvals', { signal, cache: 'no-store' }),
     refetchInterval: 30_000,

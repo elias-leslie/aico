@@ -102,6 +102,7 @@ describe('Local ask-only snooze UI', () => {
           typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
         calls.push({ method, url, body })
 
+        if (url === '/api/auth/session') return jsonResponse({ enabled: false })
         if (url === '/api/asks' && method === 'GET') {
           return jsonResponse({ asks: asksState })
         }

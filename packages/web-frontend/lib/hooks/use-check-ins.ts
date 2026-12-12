@@ -2,6 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '../api-fetch'
+import { useOwnerQueries } from './use-auth-session'
 
 /** What the session menu's "Check in later" shows. `unsupported`: Aico cannot
  * tell when this session is idle (a shell, say), so it cannot check in. */
@@ -88,6 +89,7 @@ export function useCheckInActions(sessionId?: string) {
 export function useKeptCheckIns() {
   return useQuery({
     queryKey: ['kept-check-ins'],
+    enabled: useOwnerQueries(),
     queryFn: async () =>
       (
         await apiFetch<{ items: KeptCheckIn[] }>(

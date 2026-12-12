@@ -9,6 +9,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { useMemo } from 'react'
 import { apiFetch } from '../api-fetch'
+import { useOwnerQueries } from '../hooks/use-auth-session'
 
 export interface LiveSession {
   /** The Tether session. */
@@ -29,6 +30,7 @@ const QUIET_MINUTES = 10
 export function useLiveSessions() {
   const query = useQuery({
     queryKey: LIVE_QUERY_KEY,
+    enabled: useOwnerQueries(),
     queryFn: () =>
       apiFetch<{ items: LiveSession[] }>(
         '/api/history/live',

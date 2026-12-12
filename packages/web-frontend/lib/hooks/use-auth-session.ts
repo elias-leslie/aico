@@ -182,3 +182,9 @@ export function retryAuthSession() {
   emit()
   loadAuthSession()
 }
+
+/** Shared views mount before identity resolves. Wait before polling owner-only routes. */
+export function useOwnerQueries(): boolean {
+  const { status, role } = useAuthSession()
+  return status === 'ready' && role === 'owner'
+}
