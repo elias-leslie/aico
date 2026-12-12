@@ -21,6 +21,8 @@ type Execute = (command: string, args: string[]) => Promise<string>
 type Fleet = ReturnType<typeof registerMachineRoutes>
 
 const options = ['--no-ask-password', '--no-pager', '--type=service,socket,timer', '--output=json']
+// Transient Tether session servers and one-shot deploy units are internal runtime plumbing, not project services.
+const INTERNAL_TRANSIENT_UNIT = /^aico-(?:tmux-server|deploy)-/
 function parse(text: string): Record<string, string>[] {
   const rows = JSON.parse(text)
   if (!Array.isArray(rows)) throw new Error('Invalid unit list')
@@ -40,11 +42,11 @@ async function snapshot(
   ])
   const units = new Map<string, Observation>()
   for (const { unit_file: unit, state: fileState } of files) {
-    if (!UNIT.test(unit) || fileState === 'alias') continue
+    if (!UNIT.test(unit) || INTERNAL_TRANSIENT_UNIT.test(unit) || fileState === 'alias') continue
     units.set(unit, { unit, machine, scope, state: 'inactive', fileState })
   }
   for (const { unit, load, active, sub } of loaded) {
-    if (!UNIT.test(unit) || load === 'not-found') continue
+    if (!UNIT.test(unit) || INTERNAL_TRANSIENT_UNIT.test(unit) || load === 'not-found') continue
     const fileState = units.get(unit)?.fileState
     units.set(unit, {
       unit,

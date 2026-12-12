@@ -637,3 +637,20 @@ it('reads the configured guest user manager only in the background, without gran
   expect((await h.api('/services/site/action', { ...action, machine: 'app' })).status).toBe(409)
   expect(h.writes).toEqual([])
 })
+
+it('excludes transient internal session server and deploy units from discovered project services', async () => {
+  const h = await setup()
+  h.install('aico', identity('aico-web.service'))
+  h.samples.push(
+    here('aico-web.service'),
+    { ...here('aico-tmux-server-e0af6ef8.service'), file: '' },
+    { ...here('aico-deploy-b1edda038d7b.service'), file: '' },
+  )
+  const { data } = await h.api('/projects/aico/services')
+  const units = data.projects.flatMap((p: { components: { unit?: string }[] }) =>
+    p.components.map((c) => c.unit),
+  )
+  expect(units).toContain('aico-web.service')
+  expect(units).not.toContain('aico-tmux-server-e0af6ef8.service')
+  expect(units).not.toContain('aico-deploy-b1edda038d7b.service')
+})
