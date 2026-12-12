@@ -179,7 +179,7 @@ function extractInvoiceMonthlyClaims(row: {
   }
 }
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -379,6 +379,14 @@ const MIGRATIONS: Record<number, string> = {
   // P6b: retainers, role/rate discounts, recurring/one-off project_expenses, and extended invoice columns.
   // Applied via migrateRetainerAndExpenses() so rewound/replayed migrations stay idempotent.
   10: '',
+  // Independent of billable rows. Only trusted owner hubs exchange review decisions.
+  11: `CREATE TABLE IF NOT EXISTS invoice_reviews (
+        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, data TEXT NOT NULL,
+        sync_at INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '',
+        prev INTEGER, prev_origin TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS invoice_reviews_seq ON invoice_reviews (seq);`,
 }
 
 /**
@@ -1868,7 +1876,15 @@ export class WebStore {
            FROM time_activity WHERE project_id = ? AND user_email = ? AND kind = ? AND ref = ? LIMIT 1`,
         )
         .get(projectId, userEmail, input.kind, ref) as Row | undefined
-      if (existing) return this.activityFromRow(existing)
+      if (existing) {
+        if (input.kind === 'git_commit' && input.metaJson && !existing.meta_json) {
+          this.db
+            .prepare('UPDATE time_activity SET meta_json=? WHERE id=?')
+            .run(input.metaJson, String(existing.id))
+          existing.meta_json = input.metaJson
+        }
+        return this.activityFromRow(existing)
+      }
     }
     const id = input.id?.trim() || randomUUID()
     this.db
@@ -2049,6 +2065,67 @@ export class WebStore {
     }
 
     return [...byId.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+  }
+
+  invoiceOverlap(entry: TimeEntryRow, identities: string[]): boolean {
+    const parameters = identities.map(() => '?').join(',')
+    const conflict = this.db
+      .prepare(`SELECT 1 FROM time_entries
+      WHERE deleted=0 AND id!=? AND user_email IN (${parameters})
+        AND (project_id!=? OR user_email!=?) AND (started_at = ? OR (started_at < ? AND ended_at > ?)) LIMIT 1`)
+      .get(
+        entry.id,
+        ...identities,
+        entry.project_id,
+        entry.user_email,
+        entry.started_at,
+        entry.ended_at,
+        entry.started_at,
+      )
+    if (conflict) return true
+    return Boolean(
+      this.db
+        .prepare(`SELECT 1 FROM time_activity
+      WHERE user_email IN (${parameters}) AND project_id!=? AND at BETWEEN ? AND ? LIMIT 1`)
+        .get(
+          ...identities,
+          entry.project_id,
+          Date.parse(entry.started_at),
+          Date.parse(entry.ended_at),
+        ),
+    )
+  }
+
+  invoiceReview(project: string, entryId?: string): string | null {
+    const key = entryId ? `${project}:${entryId}` : project
+    const row = this.db
+      .prepare('SELECT data FROM invoice_reviews WHERE id=? AND project_id=? AND deleted=0')
+      .get(key, project)
+    return row ? String(row.data) : null
+  }
+
+  saveInvoiceReview(project: string, data: string, entryId?: string): void {
+    const id = entryId ? `${project}:${entryId}` : project
+    this.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM invoice_reviews WHERE id=?').get(id)) {
+        this.edit('invoice_reviews', 'id', id, { data, deleted: 0 })
+      } else this.insertRow('invoice_reviews', { id, project_id: project, data })
+    })
+  }
+
+  /** Run the same synchronous import and pricing queries, then discard all writes and sync stamps. */
+  previewBilling<T>(calculate: () => T): T {
+    const rollback = Symbol('preview')
+    let result: T
+    try {
+      this.transaction(() => {
+        result = calculate()
+        throw rollback
+      })
+    } catch (err) {
+      if (err !== rollback) throw err
+    }
+    return result!
   }
 
   // -- Synced time entries & frozen invoices ----------------------------------

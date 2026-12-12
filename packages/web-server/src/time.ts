@@ -48,6 +48,7 @@ import {
   type TimeEntryRecord,
   type WorkBlock,
 } from '@aico/time'
+import policy from '../data/invoice-work.json' with { type: 'json' }
 import {
   type CollabStateSync,
   personIdForEmail,
@@ -77,6 +78,17 @@ import {
   requiredString,
   sendJson,
 } from './http'
+import {
+  commitMetadata,
+  fingerprint,
+  preferences,
+  publicTextPolicy,
+  reviewFor,
+  savePreferences,
+  saveWork,
+  suggestBatch,
+  type WorkDrafter,
+} from './invoice-work'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
 import {
@@ -236,6 +248,7 @@ export interface TimeRoutesDeps {
     | 'readInvoices'
   >
   recorder?: TimeActivityRecorder
+  draftWork?: WorkDrafter
   git?: TimeGitRunner
   now?: () => number
 }
@@ -497,6 +510,7 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     }
   }
 
+  let presentation: InvoiceSnapshot['presentation']
   let frozenHubId = hubId
   let frozenProjectName = projectName
   let frozenCurrency = 'USD'
@@ -510,6 +524,12 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
   if (row.meta_json) {
     try {
       const meta = JSON.parse(row.meta_json) as Record<string, unknown>
+      if (
+        meta.presentation &&
+        typeof meta.presentation === 'object' &&
+        Array.isArray((meta.presentation as { deliverables?: unknown }).deliverables)
+      )
+        presentation = meta.presentation as InvoiceSnapshot['presentation']
       if (typeof meta.hub_id === 'string' && meta.hub_id.trim()) {
         frozenHubId = meta.hub_id.trim()
       }
@@ -598,6 +618,7 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
   return {
     schema_version: 1,
     id: row.id,
+    ...(presentation ? { presentation } : {}),
     number: row.number,
     hub_id: frozenHubId,
     project_id: row.project_id,
@@ -893,7 +914,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       status: entry.status,
       invoice_id: entry.invoice_id,
       minutes,
-      note: entry.note,
       source: entry.source,
       source_ref: entry.source_ref,
       updated_at: entry.updated_at,
@@ -922,7 +942,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       amount_cents: expense.amount_cents,
       billable: expense.billable,
       status: expense.status,
-      note: expense.note,
       invoice_id: expense.invoice_id,
       recurring_template_id: expense.recurring_template_id,
       updated_at: expense.updated_at,
@@ -1209,14 +1228,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     }
   }
 
-  const scanProjectCommits = async (
+  const readProjectCommits = async (
     projectId: string,
     rootPath: string | null | undefined,
     fromIso: string,
     toIso: string,
     padMin = 60,
-  ): Promise<void> => {
-    if (!rootPath || !existsSync(rootPath)) return
+  ): Promise<Parameters<WebStore['recordTimeActivity']>[0][]> => {
+    if (!rootPath || !existsSync(rootPath)) return []
     const padMs = Math.max(60, padMin) * 60_000
     const fromMs = Date.parse(fromIso)
     const toMs = Date.parse(toIso)
@@ -1228,20 +1247,22 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         'log',
         `--since=${sinceIso}`,
         `--until=${untilIso}`,
-        '--format=%H%x1f%ae%x1f%at',
+        '--format=%H%x1f%ae%x1f%at%x1f%s',
         '-n',
         '2000',
       ])
     } catch {
-      return
+      return []
     }
+    const commits: Parameters<WebStore['recordTimeActivity']>[0][] = []
     for (const line of out.split('\n')) {
       const trimmed = line.trim()
       if (!trimmed) continue
-      const [sha, authorEmail, epochSec] = trimmed.split('\x1f')
+      const [sha, authorEmail, epochSec, subject = ''] = trimmed.split('\x1f')
       const sec = Number(epochSec)
       if (!sha || !authorEmail || !Number.isFinite(sec)) continue
-      deps.store.recordTimeActivity({
+      commits.push({
+        metaJson: commitMetadata(subject),
         projectId,
         userEmail: authorEmail.trim().toLowerCase(),
         kind: 'git_commit',
@@ -1250,6 +1271,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         dedupeByRef: true,
       })
     }
+    return commits
   }
 
   const requireBillingProject = (
@@ -1401,7 +1423,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     usersByEmail: ReadonlyMap<string, string>,
   ): Promise<Map<string, WorkBlock>> => {
     const idleMin = project.settings.billing_idle_min || DEFAULT_BILLING_IDLE_MIN
-    await scanProjectCommits(project.id, project.rootPath, fromIso, toIso, idleMin)
+    const commits = await readProjectCommits(project.id, project.rootPath, fromIso, toIso, idleMin)
+    for (const commit of commits) deps.store.recordTimeActivity(commit)
     const { blocksByRef, changedEntries, supersededEntries } = sessionizeProjectRange(
       project.id,
       project.settings,
@@ -1529,7 +1552,16 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       to: bounds.toIso,
       billableOnly: true,
     })
-    const billableMinutes = entries.reduce((sum, entry) => sum + effectiveMinutes(entry), 0)
+    const prefs = preferences(deps.store, project.id)
+    const rules = publicTextPolicy(deps.registry, deps.store, project.id)
+    const billableMinutes = entries.reduce((sum, entry) => {
+      if (entry.started_at < bounds.fromIso || entry.started_at > bounds.toIso) return sum
+      if (entry.status !== 'invoiced') {
+        const review = reviewFor(deps.store, entry, rules, prefs)
+        if (review.mixed || review.view.state === 'excluded') return sum
+      }
+      return sum + effectiveMinutes(entry)
+    }, 0)
     if (!project.settings.billing_retainer_includes_hours) {
       return {
         month: bounds.month,
@@ -1596,8 +1628,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     humanEntries: readonly TimeEntryRow[],
     roundMin: number,
     user: RequestUser | undefined,
-  ): Promise<AgentDaySummary[]> => {
-    if (!deps.tether) return []
+  ): Promise<{ items: AgentDaySummary[]; incomplete: boolean }> => {
+    if (!deps.tether) return { items: [], incomplete: true }
     const collab = isCollaborator(user)
     const hubOwnerEmail = !collab
       ? (deps
@@ -1608,11 +1640,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           .toLowerCase() ?? currentUserIdentity(user, deps.users?.()).email)
       : null
     try {
-      const page = await deps.tether.history({ project: projectId, limit: 150 })
+      const page = await deps.tether.history({ project: projectId, limit: policy.historyLimit })
       const owners = deps.store.sessionOwners()
       const transcripts: AgentTranscript[] = []
       for (const item of page.items) {
-        if (isTestRun(item)) continue
+        if (item.project !== projectId || isTestRun(item)) continue
         if (typeof item.startedAt !== 'number' || typeof item.endedAt !== 'number') continue
         if (item.endedAt < fromMs || item.startedAt > toMs) continue
         const sessionOwner = owners.get(item.sessionId ?? item.id)
@@ -1644,9 +1676,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           started_at: e.started_at,
           ended_at: e.ended_at,
         }))
-      return summarizeAgentHours(transcripts, { humanBlocks, roundMin })
+      return {
+        items: summarizeAgentHours(transcripts, { humanBlocks, roundMin }),
+        incomplete: page.items.length >= policy.historyLimit,
+      }
     } catch {
-      return []
+      return { items: [], incomplete: true }
     }
   }
 
@@ -1863,16 +1898,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           }
         : project.settings.billing_rates
 
-      const formattedEntries = visibleEntries.map((entry) =>
-        formatEntry(
+      const prefs = preferences(deps.store, project.id)
+      const rules = collab ? null : publicTextPolicy(deps.registry, deps.store, project.id)
+      const formattedEntries = visibleEntries.map((entry) => ({
+        ...formatEntry(
           entry,
           project.settings.billing_rates,
           blocksByRef,
           effectiveRate.effective_rate_cents,
         ),
-      )
+        ...(rules && entry.status !== 'invoiced'
+          ? { review: reviewFor(deps.store, entry, rules, prefs).view }
+          : {}),
+      }))
 
-      const rawAgentHours = await readAgentHoursForProject(
+      const { items: rawAgentHours, incomplete: agentIncomplete } = await readAgentHoursForProject(
         project.id,
         fromMs,
         toMs,
@@ -1883,6 +1923,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
       const filteredAgentHours = effectivePerson
         ? rawAgentHours.filter((a) => a.user_email.toLowerCase() === effectivePerson)
         : rawAgentHours
+      const burns = new Map<string, ReturnType<typeof computeMonthlyRetainerBurn>>()
       const agentHours = filteredAgentHours.map((summary) => {
         const ref = `agent:${summary.day}`
         const existing = allInRange.find(
@@ -1891,7 +1932,32 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
             e.user_email.toLowerCase() === summary.user_email.toLowerCase() &&
             e.source_ref === ref,
         )
+        const month = summary.day.slice(0, 7)
+        if (!collab && !burns.has(month))
+          burns.set(month, computeMonthlyRetainerBurn(project, month))
+        const burn = burns.get(month)
+        const after =
+          burn && !existing && burn.includes_hours
+            ? computeRetainerPeriod({
+                retainerCents: burn.retainer_cents,
+                retainerHours: project.settings.billing_retainer_hours,
+                effectiveRateCents: burn.effective_rate_cents,
+                overageRateCents: burn.overage_rate_cents,
+                retainerRollover: burn.rollover,
+                priorCarryoverMinutes: burn.carryover_minutes,
+                billableMinutes: burn.used_minutes + summary.rounded_minutes,
+              })
+            : null
         return {
+          ...(after !== null
+            ? {
+                projected: {
+                  remaining_minutes: after.remainingMinutes,
+                  overage_minutes: after.overageMinutes,
+                  overage_cents: after.overageCents,
+                },
+              }
+            : {}),
           ...summary,
           included: Boolean(existing),
           entry_id: existing?.id ?? null,
@@ -1965,6 +2031,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         entries: formattedEntries,
         expenses: visibleExpenses,
         agent_hours: agentHours,
+        agent_incomplete: agentIncomplete,
+        ...(!collab ? { preferences: prefs } : {}),
         retainer_burn: retainerBurn,
         totals: {
           billable_minutes: billableMinutes,
@@ -2302,6 +2370,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         throw new HttpError(422, "status must be 'draft' or 'approved'")
       }
 
+      if (sourceRaw === 'agent' && statusRaw !== 'draft')
+        throw new HttpError(422, 'Add agent time as a draft for review first.')
       const startedAtRaw = requiredString(body, 'started_at', { max: 64 })
       const startedMs = Date.parse(startedAtRaw)
       if (Number.isNaN(startedMs))
@@ -2511,6 +2581,68 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     { collaborator: true },
   )
 
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/invoice-preferences',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      savePreferences(deps.store, project.id, objectBody(await ctx.body()))
+      return { updated: 1 }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/work/:entryId',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const entry = deps.store.getTimeEntry(ctx.params.entryId)
+      if (!entry || entry.project_id !== project.id)
+        throw new HttpError(404, 'Time entry not found')
+      if (
+        entry.invoice_id ||
+        entry.status === 'invoiced' ||
+        reconcileProjectInvoiceLocks(project.id, project.name).invoicedEntryIds.has(entry.id)
+      )
+        throw new HttpError(409, 'Invoiced work is locked.')
+      saveWork(deps.store, entry, publicTextPolicy(deps.registry, deps.store, project.id), body)
+      return { updated: 1 }
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/suggest-work',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const range = normalizeDateRange(
+        requiredString(body, 'from'),
+        requiredString(body, 'to'),
+        now(),
+      )
+      const entries = deps.store.listTimeEntries({
+        projectId: project.id,
+        from: range.fromIso,
+        to: range.toIso,
+        billableOnly: true,
+      })
+      const locks = reconcileProjectInvoiceLocks(project.id, project.name)
+      return suggestBatch(
+        deps.store,
+        entries.filter((e) => !locks.invoicedEntryIds.has(e.id)),
+        publicTextPolicy(deps.registry, deps.store, project.id),
+        preferences(deps.store, project.id),
+        project.rootPath ?? process.cwd(),
+        deps.draftWork,
+      )
+    },
+    { ownerOnly: true },
+  )
+
   // -- Owner-only invoicing routes --------------------------------------------
 
   /** List issued immutable invoices for a project. */
@@ -2554,6 +2686,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     project: { id: string; name: string; rootPath: string | null; settings: ProjectSettings },
     body: Record<string, unknown>,
     user: RequestUser | undefined,
+    preview = false,
   ) => {
     const rangeStart = requiredString(body, 'range_start', { max: 64 })
     const rangeEnd = requiredString(body, 'range_end', { max: 64 })
@@ -2685,119 +2818,168 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     const { fromIso, toIso, fromMs, toMs } = normalizeDateRange(rangeStart, rangeEnd, now())
     const roundMin = project.settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN
 
-    // Materialize automatic blocks (including git commit scan) for the full invoice range
-    // during BOTH preview and issuance, and mirror newly materialized entries to collab-state.
-    if (includeTimeEntries) {
+    const commits =
+      preview && includeTimeEntries
+        ? await readProjectCommits(
+            project.id,
+            project.rootPath,
+            fromIso,
+            toIso,
+            project.settings.billing_idle_min,
+          )
+        : []
+    if (!preview && includeTimeEntries)
       await materializeProjectRange(project, fromIso, toIso, fromMs, toMs, usersByEmail)
-    }
-    ingestStateRepoEntries(project.id, roundMin)
-    ingestStateRepoExpenses(project.id)
-    const {
-      invoices: existingInvoices,
-      invoicedEntryIds,
-      invoicedExpenseIds,
-    } = reconcileProjectInvoiceLocks(project.id, project.name)
-
-    const expenseIdsRaw = body.expenseIds ?? body.expense_ids
-    const selectedExpenses: ProjectExpenseRow[] = []
-    if (expenseIdsRaw !== undefined && expenseIdsRaw !== null) {
-      if (!Array.isArray(expenseIdsRaw) || !expenseIdsRaw.every((id) => typeof id === 'string')) {
-        throw new HttpError(422, 'expenseIds must be an array of expense IDs')
+    // Git reads complete before entering SQLite. Preview imports into a rollback-only
+    // transaction, with no journal writes to the shared state repository.
+    const calculate = () => {
+      if (preview && includeTimeEntries) {
+        for (const commit of commits) deps.store.recordTimeActivity(commit)
+        sessionizeProjectRange(project.id, project.settings, fromMs, toMs, usersByEmail)
       }
-      const seen = new Set<string>()
-      for (const rawId of expenseIdsRaw) {
-        const id = rawId.trim()
-        if (!id || seen.has(id)) continue
-        const found = deps.store.getProjectExpense(id)
-        if (!found || found.project_id !== project.id) {
-          throw new HttpError(422, `Expense ${id} not found for project ${project.id}`)
+      ingestStateRepoEntries(project.id, roundMin)
+      ingestStateRepoExpenses(project.id)
+      const {
+        invoices: existingInvoices,
+        invoicedEntryIds,
+        invoicedExpenseIds,
+      } = reconcileProjectInvoiceLocks(project.id, project.name)
+
+      const expenseIdsRaw = body.expenseIds ?? body.expense_ids
+      const selectedExpenses: ProjectExpenseRow[] = []
+      if (expenseIdsRaw !== undefined && expenseIdsRaw !== null) {
+        if (!Array.isArray(expenseIdsRaw) || !expenseIdsRaw.every((id) => typeof id === 'string')) {
+          throw new HttpError(422, 'expenseIds must be an array of expense IDs')
         }
-        seen.add(id)
-        selectedExpenses.push(found)
-      }
-    }
-
-    let discounts: BillingDiscount[] = project.settings.billing_discounts
-    const discountIdsRaw = body.discountIds ?? body.discount_ids
-    if (body.discounts !== undefined && body.discounts !== null) {
-      discounts = parseDiscountsOverride(body.discounts)
-    } else if (discountIdsRaw !== undefined && discountIdsRaw !== null) {
-      if (!Array.isArray(discountIdsRaw) || !discountIdsRaw.every((id) => typeof id === 'string')) {
-        throw new HttpError(422, 'discountIds must be an array of discount IDs')
-      }
-      const wanted = new Set(discountIdsRaw.map((id) => id.trim()))
-      discounts = project.settings.billing_discounts.map((d) => ({
-        ...d,
-        active: wanted.has(d.id),
-      }))
-    }
-
-    let candidates: TimeEntryRow[] = []
-    if (includeTimeEntries) {
-      candidates = deps.store.listTimeEntries({
-        projectId: project.id,
-        from: fromIso,
-        to: toIso,
-      })
-      if (explicitIds) {
-        candidates = candidates.filter((e) => explicitIds.has(e.id))
-      } else {
-        candidates = candidates.filter(
-          (e) => e.status !== 'invoiced' && e.invoice_id === null && !invoicedEntryIds.has(e.id),
-        )
-        if (!includeDrafts) {
-          candidates = candidates.filter((e) => e.status === 'approved')
+        const seen = new Set<string>()
+        for (const rawId of expenseIdsRaw) {
+          const id = rawId.trim()
+          if (!id || seen.has(id)) continue
+          const found = deps.store.getProjectExpense(id)
+          if (!found || found.project_id !== project.id) {
+            throw new HttpError(422, `Expense ${id} not found for project ${project.id}`)
+          }
+          seen.add(id)
+          selectedExpenses.push(found)
         }
       }
-      if (selectedPeople !== null) {
-        candidates = candidates.filter((e) => selectedPeople.includes(e.user_email.toLowerCase()))
-      }
-    }
 
-    // Check monthly retainer & recurring subscription claims against all existing invoices
-    // (local DB + mirrored `aico-collab-state`) to prevent double-billing and compute multi-month claims.
-    const rangeMonths = calendarMonthsInRange(fromIso, toIso)
-    const claimedRetainerMonths = new Map<string, string>()
-    const claimedRecurringMonths = new Map<string, Map<string, string>>()
-    for (const inv of existingInvoices) {
-      const claims = extractSnapshotMonthlyClaims(inv)
-      for (const m of claims.retainerMonths) {
-        if (!claimedRetainerMonths.has(m)) claimedRetainerMonths.set(m, inv.number)
-      }
-      for (const [tplId, months] of claims.recurringMonths) {
-        let map = claimedRecurringMonths.get(tplId)
-        if (!map) {
-          map = new Map<string, string>()
-          claimedRecurringMonths.set(tplId, map)
+      let discounts: BillingDiscount[] = project.settings.billing_discounts
+      const discountIdsRaw = body.discountIds ?? body.discount_ids
+      if (body.discounts !== undefined && body.discounts !== null) {
+        discounts = parseDiscountsOverride(body.discounts)
+      } else if (discountIdsRaw !== undefined && discountIdsRaw !== null) {
+        if (
+          !Array.isArray(discountIdsRaw) ||
+          !discountIdsRaw.every((id) => typeof id === 'string')
+        ) {
+          throw new HttpError(422, 'discountIds must be an array of discount IDs')
         }
-        for (const m of months) {
-          if (!map.has(m)) map.set(m, inv.number)
+        const wanted = new Set(discountIdsRaw.map((id) => id.trim()))
+        discounts = project.settings.billing_discounts.map((d) => ({
+          ...d,
+          active: wanted.has(d.id),
+        }))
+      }
+
+      let candidates: TimeEntryRow[] = []
+      if (includeTimeEntries) {
+        candidates = deps.store.listTimeEntries({
+          projectId: project.id,
+          from: fromIso,
+          to: toIso,
+        })
+        if (explicitIds) {
+          candidates = candidates.filter((e) => explicitIds.has(e.id))
+        } else {
+          candidates = candidates.filter(
+            (e) => e.status !== 'invoiced' && e.invoice_id === null && !invoicedEntryIds.has(e.id),
+          )
+          if (!includeDrafts) {
+            candidates = candidates.filter((e) => e.status === 'approved')
+          }
+        }
+        if (selectedPeople !== null) {
+          candidates = candidates.filter((e) => selectedPeople.includes(e.user_email.toLowerCase()))
         }
       }
-    }
 
-    const hubPrefix = formatHubPrefix(deps.hostName)
-    const year = new Date(Date.parse(toIso)).getUTCFullYear()
-    const seq = deps.store.nextInvoiceSequence(hubPrefix, year)
+      // Check monthly retainer & recurring subscription claims against all existing invoices
+      // (local DB + mirrored `aico-collab-state`) to prevent double-billing and compute multi-month claims.
+      const rangeMonths = calendarMonthsInRange(fromIso, toIso)
+      const claimedRetainerMonths = new Map<string, string>()
+      const claimedRecurringMonths = new Map<string, Map<string, string>>()
+      for (const inv of existingInvoices) {
+        const claims = extractSnapshotMonthlyClaims(inv)
+        for (const m of claims.retainerMonths) {
+          if (!claimedRetainerMonths.has(m)) claimedRetainerMonths.set(m, inv.number)
+        }
+        for (const [tplId, months] of claims.recurringMonths) {
+          let map = claimedRecurringMonths.get(tplId)
+          if (!map) {
+            map = new Map<string, string>()
+            claimedRecurringMonths.set(tplId, map)
+          }
+          for (const m of months) {
+            if (!map.has(m)) map.set(m, inv.number)
+          }
+        }
+      }
 
-    const retainerCents = includeRetainer ? project.settings.billing_retainer_cents : 0
-    let retainerBillingMonths: string[] | undefined
-    if (includeRetainer && retainerCents > 0) {
-      const unbilled = rangeMonths.filter((m) => !claimedRetainerMonths.has(m))
-      if (unbilled.length === 0) {
-        const existingNumbers = [
-          ...new Set(
-            rangeMonths
-              .map((m) => claimedRetainerMonths.get(m))
-              .filter((n): n is string => Boolean(n)),
-          ),
-        ]
+      const hubPrefix = formatHubPrefix(deps.hostName)
+      const year = new Date(Date.parse(toIso)).getUTCFullYear()
+      const seq = deps.store.nextInvoiceSequence(hubPrefix, year)
+
+      const retainerCents = includeRetainer ? project.settings.billing_retainer_cents : 0
+      let retainerBillingMonths: string[] | undefined
+      if (includeRetainer && retainerCents > 0) {
+        const unbilled = rangeMonths.filter((m) => !claimedRetainerMonths.has(m))
+        if (unbilled.length === 0) {
+          const existingNumbers = [
+            ...new Set(
+              rangeMonths
+                .map((m) => claimedRetainerMonths.get(m))
+                .filter((n): n is string => Boolean(n)),
+            ),
+          ]
+          return {
+            result: {
+              ok: false as const,
+              error: 'retainer_already_invoiced' as const,
+              months: rangeMonths,
+              detail: `Monthly retainer for ${rangeMonths.join(', ')} is already invoiced${existingNumbers.length > 0 ? ` (${existingNumbers.join(', ')})` : ''}`,
+            },
+            hubPrefix,
+            year,
+            seq,
+            selectedExpenses,
+          }
+        }
+        retainerBillingMonths = unbilled
+      }
+
+      const recurringBillingMonths: Record<string, string[]> = {}
+      const duplicateRecurringTemplates: string[] = []
+      const duplicateRecurringMonths = new Set<string>()
+      for (const tpl of selectedRecurring) {
+        const claimed = claimedRecurringMonths.get(tpl.id)
+        const unbilled = rangeMonths.filter((m) => !claimed?.has(m))
+        if (unbilled.length === 0) {
+          duplicateRecurringTemplates.push(tpl.id)
+          for (const m of rangeMonths) duplicateRecurringMonths.add(m)
+        } else {
+          recurringBillingMonths[tpl.id] = unbilled
+        }
+      }
+      if (duplicateRecurringTemplates.length > 0) {
+        const dupMonths = [...duplicateRecurringMonths].sort()
         return {
           result: {
             ok: false as const,
-            error: 'retainer_already_invoiced' as const,
-            months: rangeMonths,
-            detail: `Monthly retainer for ${rangeMonths.join(', ')} is already invoiced${existingNumbers.length > 0 ? ` (${existingNumbers.join(', ')})` : ''}`,
+            error: 'recurring_expense_already_invoiced' as const,
+            template_ids: duplicateRecurringTemplates,
+            months: dupMonths,
+            detail: `Recurring expense(s) ${duplicateRecurringTemplates.join(', ')} for ${dupMonths.join(', ')} already invoiced`,
           },
           hubPrefix,
           year,
@@ -2805,118 +2987,186 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
           selectedExpenses,
         }
       }
-      retainerBillingMonths = unbilled
-    }
 
-    const recurringBillingMonths: Record<string, string[]> = {}
-    const duplicateRecurringTemplates: string[] = []
-    const duplicateRecurringMonths = new Set<string>()
-    for (const tpl of selectedRecurring) {
-      const claimed = claimedRecurringMonths.get(tpl.id)
-      const unbilled = rangeMonths.filter((m) => !claimed?.has(m))
-      if (unbilled.length === 0) {
-        duplicateRecurringTemplates.push(tpl.id)
-        for (const m of rangeMonths) duplicateRecurringMonths.add(m)
-      } else {
-        recurringBillingMonths[tpl.id] = unbilled
+      const watermarks = gatherInvoiceWatermarks(
+        project.id,
+        me.email,
+        selectedPeople,
+        candidates,
+        selectedExpenses,
+        includeTimeEntries,
+      )
+
+      let client: string | InvoiceClientSnapshot | null = project.settings.billing_client
+      if (body.client && typeof body.client === 'object' && !Array.isArray(body.client)) {
+        const c = body.client as Record<string, unknown>
+        client = {
+          name:
+            optionalString(c, 'name', { max: 200 })?.trim() ||
+            project.settings.billing_client ||
+            project.name,
+          email: optionalString(c, 'email', { max: 200 }) ?? null,
+          address: optionalString(c, 'address', { max: 500 }) ?? null,
+          notes: optionalString(c, 'notes', { max: 1000 }) ?? null,
+        }
       }
-    }
-    if (duplicateRecurringTemplates.length > 0) {
-      const dupMonths = [...duplicateRecurringMonths].sort()
+
+      const priorCarryoverRaw = body.priorCarryoverMinutes ?? body.prior_carryover_minutes
+      const priorCarryoverMinutes =
+        typeof priorCarryoverRaw === 'number' &&
+        Number.isFinite(priorCarryoverRaw) &&
+        priorCarryoverRaw >= 0
+          ? Math.round(priorCarryoverRaw)
+          : findPriorCarryoverMinutes(project.id, project.name, fromIso, retainerRollover)
+
+      const retainerInput =
+        includeRetainer && retainerCents > 0
+          ? {
+              label: project.settings.billing_retainer_label || DEFAULT_RETAINER_LABEL,
+              amountCents: retainerCents,
+              includesHours: retainerIncludesHours,
+              retainerHours,
+              retainerRollover,
+              overageRateCents,
+              priorCarryoverMinutes,
+              billOverage,
+              billingMonths: retainerBillingMonths,
+            }
+          : null
+
+      // Ensure entries/expenses locked by mirrored snapshots carry invoiced status into buildInvoiceSnapshot.
+      const reconciledCandidates = candidates.map((e) => {
+        const invId = invoicedEntryIds.get(e.id)
+        return invId ? { ...e, status: 'invoiced' as const, invoice_id: invId } : e
+      })
+      const reconciledExpenses = selectedExpenses.map((e) => {
+        const invId = invoicedExpenseIds.get(e.id)
+        return invId ? { ...e, status: 'invoiced' as const, invoice_id: invId } : e
+      })
+
+      const prefs = preferences(deps.store, project.id)
+      const rules = publicTextPolicy(deps.registry, deps.store, project.id)
+      if (
+        [...selectedRecurring, ...selectedExpenses].some((item) => rules.foreign(item.description))
+      )
+        throw new HttpError(422, 'Remove charges that refer to another project before continuing.')
+      const summary = optionalString(body, 'summary', { max: 360 })?.trim() ?? ''
+      const appendix = typeof body.appendix === 'boolean' ? body.appendix : prefs.appendix
+      if (summary && !rules.safe(summary))
+        throw new HttpError(422, 'Remove private or unrelated details from the outcome summary.')
+      const work: Record<string, { title: string; description: string }> = Object.create(null)
+      let reviewCount = 0
+      let draftCount = 0
+      const eligible = reconciledCandidates.filter((entry) => {
+        if (entry.invoice_id || entry.status === 'invoiced') return true
+        if (
+          !entry.billable ||
+          effectiveMinutes(entry) <= 0 ||
+          entry.started_at < fromIso ||
+          entry.started_at > toIso
+        )
+          return false
+        const { view } = reviewFor(deps.store, entry, rules, prefs)
+        if (view.state === 'excluded') return false
+        if (view.state !== 'ready') {
+          reviewCount++
+          return false
+        }
+        if (entry.status !== 'approved') {
+          draftCount++
+          if (!preview || !includeDrafts || entry.source === 'agent') return false
+        }
+        work[entry.id] = { title: view.title, description: view.description }
+        return true
+      })
+      const expenses = reconciledExpenses.filter((e) => {
+        if (e.status !== 'draft') return true
+        draftCount++
+        return false
+      })
+      const publicLabel = (text: string | null | undefined, fallback: string) =>
+        text && rules.safe(text) ? text : fallback
+      const name = typeof client === 'string' ? client : client?.name
+      if (name && !rules.safe(name))
+        throw new HttpError(422, 'Check the client name for private or unrelated details.')
+      const result = buildInvoiceSnapshot({
+        preview,
+        presentation: { summary, appendix, work },
+        hubId: deps.hostName,
+        seq,
+        project: { id: project.id, name: project.name },
+        client: client || { name: publicLabel(project.name, 'Client') },
+        roleTitle: publicLabel(roleTitle, '') || null,
+        range: { start: rangeStart, end: rangeEnd },
+        entries: eligible.map(toTimeEntryRecord),
+        rates: project.settings.billing_rates,
+        baseRateCents: project.settings.billing_base_rate_cents || null,
+        discounts: discounts.map((d) => ({ ...d, label: publicLabel(d.label, 'Discount') })),
+        retainer: retainerInput
+          ? { ...retainerInput, label: publicLabel(retainerInput.label, DEFAULT_RETAINER_LABEL) }
+          : null,
+        billOverage,
+        recurringExpenses: selectedRecurring.map((t) => ({
+          ...t,
+          description: publicLabel(t.description, 'Subscription'),
+          category: undefined,
+        })),
+        recurringBillingMonths,
+        expenses: expenses.map((e) => ({
+          ...toProjectExpense(e),
+          description: publicLabel(e.description, 'Project expense'),
+          category: null,
+        })),
+        watermarks,
+        issuerEmail: me.email,
+        issuedBy: me.name,
+        now: now(),
+      })
+
+      if (
+        (reviewCount || draftCount) &&
+        ((!preview && result.ok) || (!result.ok && result.error === 'no_billable_entries'))
+      ) {
+        const detail =
+          'Review the selected work in Time. Approve drafts, confirm descriptions or exclude unrelated entries before issuing.'
+        if (!preview) throw new HttpError(409, detail)
+        return {
+          result: { ok: false as const, error: 'work_review' as const, detail },
+          hubPrefix,
+          year,
+          seq,
+          selectedExpenses,
+        }
+      }
+      if (!result.ok) return { result, hubPrefix, year, seq, selectedExpenses }
+      const snapshot = result.invoice
+      // Clock, provisional number and sync timestamps can advance between preview and issue.
+      const revision = fingerprint([
+        snapshot.project_id,
+        snapshot.client,
+        snapshot.role_title,
+        snapshot.range_start,
+        snapshot.range_end,
+        snapshot.presentation,
+        snapshot.rate_breakdown,
+        snapshot.line_items,
+        snapshot.retainer_line,
+        snapshot.retainer_summary,
+        snapshot.expense_lines,
+        snapshot.discount_lines,
+        snapshot.total_cents,
+      ])
+      if (!preview && body.revision !== undefined && body.revision !== revision)
+        throw new HttpError(409, 'The invoice changed. Check the updated preview before issuing.')
       return {
-        result: {
-          ok: false as const,
-          error: 'recurring_expense_already_invoiced' as const,
-          template_ids: duplicateRecurringTemplates,
-          months: dupMonths,
-          detail: `Recurring expense(s) ${duplicateRecurringTemplates.join(', ')} for ${dupMonths.join(', ')} already invoiced`,
-        },
+        result: { ...result, revision, reviewCount, draftCount },
         hubPrefix,
         year,
         seq,
         selectedExpenses,
       }
     }
-
-    const watermarks = gatherInvoiceWatermarks(
-      project.id,
-      me.email,
-      selectedPeople,
-      candidates,
-      selectedExpenses,
-      includeTimeEntries,
-    )
-
-    let client: string | InvoiceClientSnapshot | null = project.settings.billing_client
-    if (body.client && typeof body.client === 'object' && !Array.isArray(body.client)) {
-      const c = body.client as Record<string, unknown>
-      client = {
-        name:
-          optionalString(c, 'name', { max: 200 })?.trim() ||
-          project.settings.billing_client ||
-          project.name,
-        email: optionalString(c, 'email', { max: 200 }) ?? null,
-        address: optionalString(c, 'address', { max: 500 }) ?? null,
-        notes: optionalString(c, 'notes', { max: 1000 }) ?? null,
-      }
-    }
-
-    const priorCarryoverRaw = body.priorCarryoverMinutes ?? body.prior_carryover_minutes
-    const priorCarryoverMinutes =
-      typeof priorCarryoverRaw === 'number' &&
-      Number.isFinite(priorCarryoverRaw) &&
-      priorCarryoverRaw >= 0
-        ? Math.round(priorCarryoverRaw)
-        : findPriorCarryoverMinutes(project.id, project.name, fromIso, retainerRollover)
-
-    const retainerInput =
-      includeRetainer && retainerCents > 0
-        ? {
-            label: project.settings.billing_retainer_label || DEFAULT_RETAINER_LABEL,
-            amountCents: retainerCents,
-            includesHours: retainerIncludesHours,
-            retainerHours,
-            retainerRollover,
-            overageRateCents,
-            priorCarryoverMinutes,
-            billOverage,
-            billingMonths: retainerBillingMonths,
-          }
-        : null
-
-    // Ensure entries/expenses locked by mirrored snapshots carry invoiced status into buildInvoiceSnapshot.
-    const reconciledCandidates = candidates.map((e) => {
-      const invId = invoicedEntryIds.get(e.id)
-      return invId ? { ...e, status: 'invoiced' as const, invoice_id: invId } : e
-    })
-    const reconciledExpenses = selectedExpenses.map((e) => {
-      const invId = invoicedExpenseIds.get(e.id)
-      return invId ? { ...e, status: 'invoiced' as const, invoice_id: invId } : e
-    })
-
-    const result = buildInvoiceSnapshot({
-      hubId: deps.hostName,
-      seq,
-      project: { id: project.id, name: project.name },
-      client,
-      roleTitle,
-      range: { start: rangeStart, end: rangeEnd },
-      entries: reconciledCandidates.map(toTimeEntryRecord),
-      rates: project.settings.billing_rates,
-      baseRateCents: project.settings.billing_base_rate_cents || null,
-      discounts,
-      retainer: retainerInput,
-      billOverage,
-      recurringExpenses: selectedRecurring,
-      recurringBillingMonths,
-      expenses: reconciledExpenses.map(toProjectExpense),
-      watermarks,
-      issuerEmail: me.email,
-      issuedBy: me.name,
-      now: now(),
-    })
-
-    return { result, hubPrefix, year, seq, selectedExpenses }
+    return preview ? deps.store.previewBilling(calculate) : calculate()
   }
 
   /** Dry-run invoice preview & peer watermark validation (persists nothing). */
@@ -2926,11 +3176,18 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     async (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
-      const { result } = await prepareInvoiceInput(project, body, ctx.user)
+      const { result } = await prepareInvoiceInput(project, body, ctx.user, true)
       if (!result.ok) {
         return result
       }
-      return { ok: true, invoice: result.invoice }
+      return {
+        ok: true,
+        invoice: result.invoice,
+        behindPeers: result.behindPeers,
+        reviewCount: result.reviewCount,
+        draftCount: result.draftCount,
+        revision: result.revision,
+      }
     },
     { ownerOnly: true },
   )

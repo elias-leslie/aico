@@ -1,0 +1,192 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { type TimeEntryRow, WebStore } from './db'
+import {
+  commitMetadata,
+  preferences,
+  publicTextPolicy,
+  reviewFor,
+  savePreferences,
+  saveWork,
+  suggestBatch,
+} from './invoice-work'
+
+const projectId = 'cedar'
+const userEmail = 'owner@example.test'
+const outcome = {
+  kind: 'outcome',
+  title: 'Booking calendar',
+  description: 'Guests can see available dates.',
+}
+const stores: WebStore[] = []
+afterEach(() => {
+  for (const store of stores.splice(0)) store.close()
+})
+function sample() {
+  const store = new WebStore(':memory:', { hostName: 'example' })
+  stores.push(store)
+  store.upsertProjectSettings('birch', { billingClient: 'Other Lodge' })
+  const rules = publicTextPolicy({ list: () => [] }, store, projectId)
+  const prefs = preferences(store, projectId)
+  function entry(day: number, subject?: string, identity = userEmail) {
+    const date = '2026-11-' + String(day).padStart(2, '0') + 'T10:00:00.000Z'
+    if (subject)
+      store.recordTimeActivity({
+        projectId,
+        userEmail: identity,
+        kind: 'git_commit',
+        at: Date.parse(date),
+        ref: 'sample' + day,
+        metaJson: commitMetadata(subject),
+      })
+    return store.createTimeEntry({
+      projectId,
+      userEmail: identity,
+      startedAt: date,
+      endedAt: date,
+      rawMinutes: 1,
+      billableMinutes: 15,
+      source: 'auto',
+      note: 'Private session note',
+    })
+  }
+  const read = (item: TimeEntryRow) =>
+    reviewFor(store, item, rules, preferences(store, projectId)).view
+  const confirm = (item: TimeEntryRow) =>
+    saveWork(store, item, rules, { ...outcome, state: 'ready', revision: read(item).revision })
+  return { entry, store, rules, prefs, read, confirm }
+}
+describe('private invoice work review', () => {
+  it('only sends scoped outcomes, keeps launch support general, and never changes time or replaces edits', async () => {
+    const { store, entry, rules, prefs, read, confirm } = sample()
+    const items = [
+      entry(1, 'Show available dates'),
+      entry(2, 'Deploy SSH keys for launch'),
+      entry(3, 'Other Lodge calendar'),
+      entry(4),
+      entry(5, 'Added checkout'),
+      entry(6, 'Fix server logs'),
+    ]
+    const draft = vi.fn(async () => ({
+      items: [
+        { index: 0, ...outcome, minutes: 5000 },
+        { index: 1, ...outcome },
+        { index: 2, kind: 'unrelated' },
+      ],
+    }))
+    expect(await suggestBatch(store, items, rules, prefs, '/tmp', draft)).toEqual({ updated: 2 })
+    expect(draft).toHaveBeenCalledWith(
+      [['Show available dates'], ['Launch preparation'], ['Added checkout']],
+      '/tmp',
+    )
+    expect(items.map((e) => read(e).state)).toEqual([
+      'suggested',
+      'suggested',
+      'review',
+      'review',
+      'review',
+      'review',
+    ])
+    expect(read(items[1]).title).toBe('Launch support')
+    expect(() => confirm(items[2])).toThrow(/Other project/)
+    expect(store.getTimeEntry(items[0].id)).toEqual(items[0])
+    saveWork(store, items[0], rules, {
+      revision: read(items[0]).revision,
+      state: 'ready',
+      title: 'Reservations',
+      description: 'Customers can check availability.',
+    })
+    const skip = vi.fn()
+    expect(await suggestBatch(store, items.slice(0, 4), rules, prefs, '/tmp', skip)).toEqual({
+      updated: 0,
+    })
+    expect(skip).not.toHaveBeenCalled()
+    expect(read(items[0])).toMatchObject({ state: 'ready', title: 'Reservations' })
+  })
+  it('rejects ambiguous replies, private text, changed evidence and concurrent updates', async () => {
+    const { store, entry, rules, prefs, read, confirm } = sample()
+    const items = [1, 2, 3, 4, 5].map((i) => entry(i, 'Show available dates'))
+    const revision = read(items[0]).revision
+    const response = await suggestBatch(store, items, rules, prefs, '/tmp', async () => {
+      confirm(items[0])
+      return {
+        items: [
+          { index: 0, ...outcome },
+          { index: 1, ...outcome },
+          { index: 1, ...outcome },
+          { index: 2, ...outcome, title: 'Other Lodge' },
+          { index: 3, ...outcome, description: 'Aico sessions' },
+          { index: 4, kind: 'uncertain' },
+        ],
+      }
+    })
+    expect(response.updated).toBe(0)
+    expect(read(items[0]).state).toBe('ready')
+    expect(() => saveWork(store, items[0], rules, { state: 'excluded', revision })).toThrow(
+      /changed/,
+    )
+    store.recordTimeActivity({
+      projectId,
+      userEmail,
+      kind: 'git_commit',
+      ref: 'new',
+      at: Date.parse(items[0].started_at),
+      metaJson: commitMetadata('Cancel booking change'),
+    })
+    expect(read(items[0])).toMatchObject({
+      state: 'review',
+      reason: expect.stringContaining('changed'),
+    })
+    for (const title of [
+      'ops@example.test',
+      'server logs',
+      'Other Lodge',
+      'http://internal.example.test',
+      'SSH keys',
+      'private token',
+      'Deploy vendor updates',
+    ]) {
+      expect(() =>
+        saveWork(store, items[1], rules, {
+          ...outcome,
+          title,
+          state: 'ready',
+          revision: read(items[1]).revision,
+        }),
+      ).toThrow(/internal details/)
+    }
+    await expect(
+      suggestBatch(store, items, rules, prefs, '/tmp', async () => ({})),
+    ).rejects.toThrow(/read the suggested/)
+  })
+  it('holds mixed activity and same-time aliases without rekeying entries', () => {
+    const { store, entry, read, confirm } = sample()
+    const first = entry(1, 'Booking calendar')
+    confirm(first)
+    const alt = 'alias@example.test'
+    const second = entry(1, 'Calendar dates', alt)
+    expect(read(first).state).toBe('ready')
+    savePreferences(store, projectId, {
+      period: 'week',
+      appendix: true,
+      aliases: { [alt]: userEmail },
+    })
+    expect(read(first).state).toBe('review')
+    expect(() => confirm(second)).toThrow(/overlapping/)
+    expect(store.getTimeEntry(second.id)?.user_email).toBe(alt)
+    const third = entry(2, 'Checkout')
+    store.recordTimeActivity({
+      projectId: 'birch',
+      userEmail,
+      kind: 'ws_input',
+      at: Date.parse(third.started_at),
+    })
+    expect(() => confirm(third)).toThrow(/Other project/)
+    expect(() =>
+      savePreferences(store, projectId, {
+        period: 'week',
+        appendix: true,
+        aliases: { [alt]: userEmail, [userEmail]: alt },
+      }),
+    ).toThrow(/directly/)
+  })
+})

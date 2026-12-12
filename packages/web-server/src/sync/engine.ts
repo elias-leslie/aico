@@ -26,6 +26,7 @@ import { DEFAULT_MAX_AHEAD_HOURS } from '../config'
 
 /** Web tables strictly reserved for mutually trusted full owner hubs (never replicated to/from collaborator peers). */
 const COLLAB_EXCLUDED_WEB_TABLES: ReadonlySet<string> = new Set([
+  'invoice_reviews',
   'time_entries',
   'project_expenses',
   'invoices',

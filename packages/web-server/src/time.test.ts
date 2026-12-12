@@ -10,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
-import { applyPage, changesSince } from './sync/engine'
+import { applyPage, changesSince, createCollaboratorWebFilter } from './sync/engine'
 import { registerTimeRoutes, TimeActivityRecorder } from './time'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
@@ -108,6 +108,27 @@ function makeUsers(): UserDirectory {
       },
     ],
   })
+}
+
+const base = '/api/time/projects/seeyousunday'
+const december = { range_start: '2026-12-01', range_end: '2026-12-31' }
+async function readyWork(router: Router, ids?: string[]) {
+  const list = await invoke(router, 'GET', base + '?from=2026-12-01&to=2026-12-31', { user: OWNER })
+  const entries = list.body.entries as { id: string; review: { revision: string } }[]
+  if (ids) expect(entries.map((e) => e.id)).toEqual(expect.arrayContaining(ids))
+  for (const { id, review } of entries) {
+    if (ids && !ids.includes(id)) continue
+    const result = await invoke(router, 'POST', base + '/work/' + id, {
+      user: OWNER,
+      body: {
+        revision: review.revision,
+        state: 'ready',
+        title: 'Checkout',
+        description: 'Made payment confirmation easier to understand.',
+      },
+    })
+    expect(result.status).toBe(200)
+  }
 }
 
 describe('TimeActivityRecorder & time routes', () => {
@@ -255,6 +276,105 @@ describe('TimeActivityRecorder & time routes', () => {
       // Non-billing project refuses GET /api/time/projects/aico.
       const nonBilling = await invoke(router, 'GET', '/api/time/projects/aico', { user: OWNER })
       expect(nonBilling.status).toBe(400)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('requires approval and human review, protects private notes and rechecks the preview revision', async () => {
+    const at = Date.parse('2026-12-08T10:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'example', now: () => at })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingRates: { default: 120 },
+        billingRoundMin: 15,
+        billingRetainerCents: 300000,
+      })
+      const router = new Router()
+      const draftWork = vi.fn(async () => ({
+        items: [
+          {
+            index: 0,
+            kind: 'outcome',
+            title: 'Checkout',
+            description: 'Added payment confirmation.',
+          },
+        ],
+      }))
+      registerTimeRoutes(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'example',
+        now: () => at,
+        draftWork,
+      })
+      const post = (path: string, body: unknown, user = OWNER) =>
+        invoke(router, 'POST', base + path, { user, body })
+      for (const path of ['/invoice-preferences', '/suggest-work', '/work/anything'])
+        expect((await post(path, {}, NATE)).status).toBe(403)
+      const range = { from: december.range_start, to: december.range_end }
+      store.recordTimeActivity({
+        projectId: 'seeyousunday',
+        userEmail: OWNER.email as string,
+        kind: 'git_commit',
+        at,
+        ref: 'fake',
+        metaJson: JSON.stringify({ subject: 'Add payment confirmation' }),
+      })
+      const listing = await invoke(
+        router,
+        'GET',
+        base + '?from=' + range.from + '&to=' + range.to,
+        { user: OWNER },
+      )
+      const [entry] = listing.body.entries as { id: string }[]
+      const patch = (body: unknown) =>
+        invoke(router, 'PATCH', '/api/time/entries/' + entry.id, { user: OWNER, body })
+      expect((await patch({ note: 'Internal session 123', status: 'approved' })).status).toBe(200)
+      expect((await post('/suggest-work', range)).body).toEqual({ updated: 1 })
+      expect(draftWork).toHaveBeenCalledWith([['Add payment confirmation']], expect.any(String))
+      const body = { ...december, includeRetainer: true }
+      expect((await post('/invoices/preview', body)).body).toMatchObject({
+        ok: true,
+        reviewCount: 1,
+        invoice: { total_minutes: 0 },
+      })
+      expect((await post('/invoices', body)).status).toBe(409)
+      await readyWork(router, [entry.id])
+      expect(
+        (await post('/invoices/preview', { ...body, summary: 'Internal SSH session' })).status,
+      ).toBe(422)
+      const preview = await post('/invoices/preview', body)
+      expect(preview.body).toMatchObject({
+        ok: true,
+        reviewCount: 0,
+        invoice: { total_minutes: 15 },
+      })
+      expect(JSON.stringify(preview.body)).not.toContain('Internal session')
+      expect((await patch({ adjustment_min: 10 })).status).toBe(200)
+      expect((await post('/invoices', { ...body, revision: preview.body.revision })).status).toBe(
+        409,
+      )
+      const agent = {
+        started_at: '2026-12-09T12:00:00Z',
+        raw_minutes: 60,
+        source: 'agent',
+        source_ref: 'agent:2026-12-09',
+      }
+      expect((await post('/entries', { ...agent, status: 'approved' })).status).toBe(422)
+      const added = await post('/entries', agent)
+      const id = String(added.body.id)
+      await readyWork(router, [id])
+      const all = { ...body, include_drafts: true, entry_ids: [entry.id, id] }
+      expect((await post('/invoices/preview', all)).body).toMatchObject({
+        ok: true,
+        draftCount: 1,
+        invoice: { total_minutes: 25 },
+      })
+      expect((await post('/invoices', all)).status).toBe(409)
+      expect(store.listInvoices()).toEqual([])
+      expect(store.getTimeEntry(id)?.status).toBe('draft')
     } finally {
       store.close()
     }
@@ -467,6 +587,30 @@ describe('TimeActivityRecorder & time routes', () => {
       )
       await stateSync.writeWatermark('nate@example.com', '2026-12-10T18:00:00.000Z')
 
+      const alias = {
+        period: 'month',
+        appendix: false,
+        aliases: { 'nate@example.com': OWNER.email },
+      }
+      expect(
+        (await invoke(router, 'POST', base + '/invoice-preferences', { user: OWNER, body: alias }))
+          .status,
+      ).toBe(200)
+      await readyWork(router, [ownerEntryId, 'nate-entry-1'])
+      const draft = await invoke(router, 'POST', base + '/invoices/preview', {
+        user: OWNER,
+        body: december,
+      })
+      expect(draft.body).toMatchObject({
+        ok: true,
+        behindPeers: [{ email: NATE.email }],
+        invoice: {
+          total_minutes: 120,
+          presentation: { appendix: false, deliverables: [{ minutes: 120 }] },
+        },
+      })
+      expect(JSON.stringify(draft.body)).not.toMatch(/Stripe payment sheet|Hero polish/)
+      expect(storeA.listInvoices()).toHaveLength(0)
       // Attempt to issue invoice for Dec 7-13 -> REFUSED 409 peer_watermark_behind!
       const blocked = await invoke(router, 'POST', '/api/time/projects/seeyousunday/invoices', {
         user: OWNER,
@@ -519,9 +663,23 @@ describe('TimeActivityRecorder & time routes', () => {
         body: { note: 'After invoice' },
       })
       expect(lockedPatch.status).toBe(409)
-
+      expect(
+        (
+          await invoke(router, 'POST', base + '/work/nate-entry-1', {
+            user: OWNER,
+            body: { state: 'excluded' },
+          })
+        ).status,
+      ).toBe(409)
+      expect(
+        createCollaboratorWebFilter({ allowedProjects: 'all' }).allowTable('invoice_reviews'),
+      ).toBe(false)
       // HLC sync replicates time_entries & invoices to peer hubB; frozen invoice snapshot stays intact
       applyPage(storeB.syncHandle(), changesSince(storeA.syncHandle(), 0, 200).rows)
+      expect(JSON.parse(storeB.invoiceReview('seeyousunday') ?? '{}')).toEqual(alias)
+      expect(storeB.invoiceReview('seeyousunday', 'nate-entry-1')).toEqual(
+        storeA.invoiceReview('seeyousunday', 'nate-entry-1'),
+      )
       const syncedInv = storeB.getInvoice('KASADIS-GEM-2026-001')
       expect(syncedInv?.subtotal_cents).toBe(27_000)
       expect(JSON.parse(syncedInv?.line_items_json ?? '[]')).toHaveLength(2)
@@ -531,6 +689,9 @@ describe('TimeActivityRecorder & time routes', () => {
         user: OWNER,
       })
       expect(fetched.status).toBe(200)
+      expect((fetched.body.invoice as Record<string, unknown>).presentation).toEqual(
+        invoice.presentation,
+      )
       expect((fetched.body.invoice as Record<string, unknown>).number).toBe('KASADIS-GEM-2026-001')
     } finally {
       storeA.close()
@@ -949,6 +1110,7 @@ describe('TimeActivityRecorder & time routes', () => {
         overage_cents: 43_750,
       })
 
+      await readyWork(router)
       // Preview with waived overage (billOverage: false) -> $3,000 retainer + $400 subs + $15 domain = $3,415.00
       const waivedPreview = await invoke(
         router,
@@ -1066,6 +1228,11 @@ describe('TimeActivityRecorder & time routes', () => {
     const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
     try {
       store.upsertProjectSettings('seeyousunday', { billingEnabled: true })
+      store.upsertProjectSettings('seeyousunday', {
+        billingRetainerCents: 12500,
+        billingRetainerIncludesHours: true,
+        billingBaseRateCents: 12500,
+      })
       // Only 'nate-session' has positive ownership for Nate; 'unowned-legacy' has NO owner record,
       // and 'owner-session' belongs to Owner.
       store.setSessionOwner('nate-session', NATE.email as string, NATE.name)
@@ -1158,6 +1325,13 @@ describe('TimeActivityRecorder & time routes', () => {
       const ownerAgent = asOwner.body.agent_hours as Array<Record<string, unknown>>
       const ownerRow = ownerAgent.find((a) => a.user_email === OWNER.email)
       expect(ownerRow?.session_ids).toEqual(['owner-session', 'unowned-legacy'])
+      expect(ownerRow?.projected).toEqual({
+        remaining_minutes: 0,
+        overage_minutes: 60,
+        overage_cents: 12500,
+      })
+      expect(asOwner.body.entries).toEqual([])
+      expect(nateAgent[0]).not.toHaveProperty('projected')
     } finally {
       store.close()
     }
@@ -1281,10 +1455,12 @@ describe('TimeActivityRecorder & time routes', () => {
       )
       expect(storeB.getTimeEntry(e2Id)).toMatchObject({
         status: 'draft',
-        note: 'Reverted at 10:30',
+        note: '', // Private notes do not travel in the shared Git log.
         updated_at: '2026-12-08T10:30:00.000Z',
       })
 
+      expect(storeA.getTimeEntry(e2Id)?.note).toBe('Reverted at 10:30')
+      await readyWork(routerA, [e1Id])
       // 2. Hub A issues an invoice billing e1 ($100) and exp1 ($20), mirroring BOTH locked locks + snapshot.
       clockA = Date.parse('2026-12-08T12:00:00.000Z')
       const invA = await invoke(routerA, 'POST', '/api/time/projects/seeyousunday/invoices', {
@@ -1687,7 +1863,7 @@ describe('TimeActivityRecorder & time routes', () => {
       })
 
       // 1. Without EVER opening the Time tab, invoice preview & issuance MUST scan git commits
-      //    and materialize automatic blocks for the FULL Nov 1..30 range and mirror them to collab-state (#23)!
+      //    for the FULL Nov 1..30 range. Only a Time refresh can persist and mirror drafts.
       const preview = await invoke(
         router,
         'POST',
@@ -1703,10 +1879,17 @@ describe('TimeActivityRecorder & time routes', () => {
         },
       )
       expect(preview.status).toBe(200)
-      expect(preview.body.ok).toBe(true)
-      const previewInv = preview.body.invoice as Record<string, unknown>
-      expect(previewInv.line_items as unknown[]).toHaveLength(2)
-      expect(previewInv.total_minutes).toBe(30) // two 15m rounded commit blocks
+      expect(preview.body).toMatchObject({ ok: false, error: 'work_review' })
+      expect(store.listTimeEntries()).toHaveLength(0)
+      expect(store.listTimeActivity({ projectId: 'seeyousunday' })).toHaveLength(0)
+      expect(
+        stateSync.readTimeEntries({ projectId: 'seeyousunday', month: '2026-11' }),
+      ).toHaveLength(0)
+      const time = await invoke(router, 'GET', base + '?from=2026-11-01&to=2026-11-30', {
+        user: OWNER,
+      })
+      expect(time.body.entries).toHaveLength(2)
+      expect(time.body.totals).toMatchObject({ draft_minutes: 30 })
       expect(
         stateSync.readTimeEntries({ projectId: 'seeyousunday', month: '2026-11' }),
       ).toHaveLength(2)
