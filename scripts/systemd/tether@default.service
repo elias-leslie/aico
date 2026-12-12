@@ -37,7 +37,6 @@ Environment=TETHER_MEMORY_EVENTS=%h/.local/state/tether/default/memory-events.js
 Environment=TETHER_AICO_URL=https://aico.summitflow.dev
 # systemd-oomd picks this unit only when no other candidate is left.
 ManagedOOMPreference=avoid
-CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
 

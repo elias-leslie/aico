@@ -29,7 +29,6 @@ UMask=0077
 Environment=PATH=%h/.claude/bin:%h/.codex/bin:%h/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # systemd-oomd picks this unit only when no other candidate is left.
 ManagedOOMPreference=avoid
-CPUAccounting=yes
 MemoryAccounting=yes
 TasksAccounting=yes
 

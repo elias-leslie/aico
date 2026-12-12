@@ -102,7 +102,6 @@ describe('session ownership', () => {
       '--property=StandardInput=null',
       '--property=StandardOutput=journal',
       '--property=StandardError=journal',
-      '--property=CPUAccounting=yes',
       '--property=MemoryAccounting=yes',
       '--property=TasksAccounting=yes',
       '--setenv=AICO_OWNER=aico',
