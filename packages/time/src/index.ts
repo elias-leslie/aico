@@ -23,6 +23,7 @@ export {
   type BehindPeer,
   type BillingDiscount,
   type BillingDiscountKind,
+  type BillingProfile,
   type BuildInvoiceInput,
   type BuildInvoiceResult,
   DEFAULT_IDLE_MIN,

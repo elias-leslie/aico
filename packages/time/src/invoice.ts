@@ -396,8 +396,17 @@ function buildPresentation(
     group.amount_cents += line.amount_cents
     group.details.push({ date: line.date, description, minutes: line.minutes })
   }
+  const outcomes = [
+    ...new Set(
+      [...groups.values()].map((g) => g.description).filter((text) => /[.!?]$/.test(text)),
+    ),
+  ].slice(0, 2)
+  const lead = outcomes.join(' ')
   return {
-    summary: input.summary.trim() || summarizeTitles([...groups.keys()]),
+    summary:
+      input.summary.trim() ||
+      (lead.length <= 360 ? lead : outcomes[0]) ||
+      summarizeTitles([...groups.keys()]),
     appendix: input.appendix,
     deliverables: [...groups.values()],
   }
@@ -891,7 +900,23 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     a.user_name.localeCompare(b.user_name),
   )
 
+  const profile = input.billingProfile
+  const displayNumber = [
+    profile?.prefix,
+    input.publicSeries,
+    year,
+    String(input.seq).padStart(3, '0'),
+  ]
+    .filter(Boolean)
+    .join('-')
   const snapshot: InvoiceSnapshot = {
+    ...(profile
+      ? {
+          billing_profile: { ...profile },
+          display_number: displayNumber,
+          client_name_confirmed: input.clientNameConfirmed === true,
+        }
+      : {}),
     schema_version: 1,
     id: invoiceId,
     number: invoiceNumber,
@@ -937,6 +962,9 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     hub_id: snapshot.hub_id,
     project_name: snapshot.project_name,
     presentation: snapshot.presentation,
+    billing_profile: snapshot.billing_profile,
+    display_number: snapshot.display_number,
+    client_name_confirmed: snapshot.client_name_confirmed,
     currency: snapshot.currency,
     role_title: roleTitle,
     rate_breakdown: rateBreakdown,

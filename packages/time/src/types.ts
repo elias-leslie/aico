@@ -348,7 +348,20 @@ export interface InvoicePresentation {
   }[]
 }
 
+/** Owner-entered public details. The hub/login identity never fills these fields. */
+export interface BillingProfile {
+  readonly payee: string
+  readonly business: string
+  readonly contact: string
+  readonly instructions: string
+  readonly terms: string
+  readonly prefix: string
+}
+
 export interface InvoiceSnapshot {
+  readonly billing_profile?: BillingProfile
+  readonly display_number?: string
+  readonly client_name_confirmed?: boolean
   readonly schema_version: 1
   readonly id: string
   readonly number: string
@@ -412,6 +425,10 @@ export interface BuildInvoiceInput {
   seq: number
   project: { id: string; name: string }
   client: string | InvoiceClientSnapshot | null
+  billingProfile?: BillingProfile
+  clientNameConfirmed?: boolean
+  /** Stable public code to distinguish otherwise identical sequences on different hubs. */
+  publicSeries?: string
   range: { start: string; end: string }
   entries: readonly TimeEntryRecord[]
   /** Preview only. Report missing sync on success instead of refusing period close. */

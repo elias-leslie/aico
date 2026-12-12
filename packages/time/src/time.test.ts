@@ -483,6 +483,41 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     expect(Object.isFrozen(presentation.deliverables[0].details[0])).toBe(true)
   })
 
+  it('freezes the public payee and display series without changing identity or the priced lines', () => {
+    const base = sampleInvoice()
+    const original = buildInvoiceSnapshot(base)
+    const profile = {
+      payee: 'Jamie Smith',
+      business: 'Harbor Design',
+      contact: 'hello@example.test',
+      terms: 'Net 30',
+      instructions: 'Pay by check.',
+      prefix: 'HD',
+    }
+    const result = buildInvoiceSnapshot({
+      ...base,
+      billingProfile: profile,
+      publicSeries: 'AB12',
+      clientNameConfirmed: true,
+      presentation: {
+        summary: '',
+        appendix: false,
+        work: { e1: { title: 'Calendar', description: 'Guests can choose a date.' } },
+      },
+    })
+    if (!result.ok || !original.ok) throw new Error('Expected invoice')
+    expect(result.invoice.id).toEqual(original.invoice.id)
+    expect(result.invoice.number).toEqual(original.invoice.number)
+    expect(result.invoice.display_number).toMatch(/^HD-AB12-2026-\d+$/)
+    expect(result.invoice.line_items).toEqual(original.invoice.line_items)
+    expect(result.invoice.presentation?.summary).toBe('Guests can choose a date.')
+    profile.payee = 'New name'
+    expect(result.invoice.billing_profile?.payee).toBe('Jamie Smith')
+    expect(JSON.parse(result.meta_json).billing_profile).toEqual(result.invoice.billing_profile)
+    expect(Object.isFrozen(result.invoice.billing_profile)).toBe(true)
+    expect(original.invoice).not.toHaveProperty('billing_profile')
+  })
+
   it('keeps a long list of titles out of the fallback summary without dropping work', () => {
     const [entry] = sampleEntries()
     const titles = ['Checkout', 'RSVP', 'Reminders', 'Guest list']
