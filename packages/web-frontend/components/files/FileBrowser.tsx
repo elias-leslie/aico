@@ -368,8 +368,8 @@ export function FileBrowser({
   }, [])
 
   return (
-    // max-md: keeps a plain `flex` off this element so it cannot beat md:grid.
-    <div className="min-h-0 flex-1 max-md:flex max-md:flex-col md:grid md:grid-cols-[320px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]">
+    // Keep room for results below the controls when a phone keyboard is open.
+    <div className="min-h-0 flex-1 max-md:flex max-md:min-h-32 max-md:flex-col md:grid md:grid-cols-[320px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]">
       <div
         ref={list}
         tabIndex={-1}

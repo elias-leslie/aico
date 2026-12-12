@@ -1,0 +1,60 @@
+.bar {
+  display: flex;
+  align-items: center;
+}
+
+.extra {
+  display: contents;
+}
+
+.bar > .more {
+  display: none;
+}
+
+/* Twelve 44px keys fit in landscape. On a phone keep the main keys in
+   place while the extra row opens above them, away from Enter. */
+@container (width < 528px) {
+  .bar {
+    display: grid;
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+
+  .bar > button {
+    grid-row: 2;
+  }
+
+  .bar > .more {
+    display: grid;
+  }
+
+  .extra {
+    display: flex;
+    grid-column: 1 / -1;
+    grid-row: 1;
+    align-items: center;
+    margin-bottom: 4px;
+  }
+
+  .bar[data-expanded="false"] .extra {
+    display: none;
+  }
+}
+
+@container (width < 352px) {
+  .bar {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+
+  .bar > .tab {
+    grid-row: 1;
+    margin-bottom: 4px;
+  }
+
+  .extra {
+    grid-column: 2 / -1;
+  }
+
+  .bar[data-expanded="false"] > .tab {
+    display: none;
+  }
+}

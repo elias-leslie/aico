@@ -5,12 +5,15 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   CornerDownLeft,
   Eraser,
   Keyboard,
   KeyboardOff,
 } from 'lucide-react'
-import type { ReactNode } from 'react'
+import { type ReactNode, useState } from 'react'
+import styles from './ControlBar.module.css'
 import {
   type ArrowDirection,
   arrowSequence,
@@ -31,18 +34,9 @@ interface ControlBarProps {
   onCtrlToggle: () => void
   keyboardOpen: boolean
   onToggleKeyboard: () => void
+  children?: ReactNode
+  captureWaiting?: number
 }
-
-const ARROWS: Array<{
-  direction: ArrowDirection
-  label: string
-  icon: typeof ArrowUp
-}> = [
-  { direction: 'left', label: 'Left', icon: ArrowLeft },
-  { direction: 'up', label: 'Up', icon: ArrowUp },
-  { direction: 'down', label: 'Down', icon: ArrowDown },
-  { direction: 'right', label: 'Right', icon: ArrowRight },
-]
 
 /**
  * The slim key row above the phone's keyboard: the keys a phone keyboard
@@ -54,7 +48,10 @@ export function ControlBar({
   onCtrlToggle,
   keyboardOpen,
   onToggleKeyboard,
+  children,
+  captureWaiting = 0,
 }: ControlBarProps) {
+  const [expanded, setExpanded] = useState(false)
   // Sized in rem so the phone's text-scaling setting scales the bar with the
   // keyboard it sits against.
   const iconSize = remSize(KEY_ROW_METRICS.iconSize)
@@ -63,7 +60,7 @@ export function ControlBar({
     label: string,
     content: ReactNode,
     onPress: () => void,
-    extra: { pressed?: boolean; title?: string } = {},
+    extra: { pressed?: boolean; title?: string; className?: string } = {},
   ) => (
     <button
       key={label}
@@ -77,16 +74,26 @@ export function ControlBar({
       aria-pressed={extra.pressed}
       title={extra.title ?? label}
       data-no-touch-tip
-      className="lantern-key flex-1"
+      className={`lantern-key flex-1 ${extra.className ?? ''}`}
       style={{ height: remSize(KEY_ROW_METRICS.buttonSize) }}
     >
       {content}
     </button>
   )
 
+  const arrow = (
+    direction: ArrowDirection,
+    label: string,
+    Icon: typeof ArrowUp,
+  ) =>
+    key(label, <Icon {...icon} />, () =>
+      onSend(arrowSequence(direction, { ctrl: ctrlActive })),
+    )
+  const more = expanded ? 'Hide extra keys and files' : 'More keys and files'
   return (
     <div
-      className="flex min-w-0 items-center"
+      className={styles.bar}
+      data-expanded={expanded}
       style={{ paddingBottom: KEY_ROW_METRICS.paddingY }}
     >
       {key(
@@ -95,22 +102,45 @@ export function ControlBar({
         onToggleKeyboard,
       )}
       {key('Esc', 'ESC', () => onSend(KEY_SEQUENCES.ESC))}
-      {key('Tab', 'TAB', () => onSend(KEY_SEQUENCES.TAB))}
+      {key('Tab', 'TAB', () => onSend(KEY_SEQUENCES.TAB), {
+        className: styles.tab,
+      })}
       {key('Ctrl', 'CTRL', onCtrlToggle, {
         pressed: ctrlActive,
         title: 'Ctrl for the next key',
       })}
-      {ARROWS.map(({ direction, label, icon: Icon }) =>
-        key(label, <Icon {...icon} />, () =>
-          onSend(arrowSequence(direction, { ctrl: ctrlActive })),
-        ),
-      )}
+      {arrow('up', 'Up', ArrowUp)}
+      {arrow('down', 'Down', ArrowDown)}
       {key('Enter', <CornerDownLeft {...icon} />, () =>
         onSend(KEY_SEQUENCES.ENTER),
       )}
-      {key('Clear prompt', <Eraser {...icon} />, () => onSend(CLEAR_PROMPT), {
-        title: 'Clear the prompt',
-      })}
+      <button
+        type="button"
+        className={`lantern-key relative ${styles.more}`}
+        aria-label={
+          captureWaiting ? `${more} (${captureWaiting} waiting)` : more
+        }
+        title={more}
+        aria-expanded={expanded}
+        onPointerDown={keepKeyboardOpen}
+        onClick={() => setExpanded(!expanded)}
+        style={{ height: remSize(KEY_ROW_METRICS.buttonSize) }}
+      >
+        {expanded ? <ChevronDown {...icon} /> : <ChevronUp {...icon} />}
+        {captureWaiting > 0 && !expanded && (
+          <span aria-hidden="true" className="lantern-rail-count">
+            {captureWaiting}
+          </span>
+        )}
+      </button>
+      <div className={styles.extra}>
+        {arrow('left', 'Left', ArrowLeft)}
+        {arrow('right', 'Right', ArrowRight)}
+        {key('Clear prompt', <Eraser {...icon} />, () => onSend(CLEAR_PROMPT), {
+          title: 'Clear the prompt',
+        })}
+        {children}
+      </div>
     </div>
   )
 }

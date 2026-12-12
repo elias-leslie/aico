@@ -772,6 +772,32 @@
 @media (max-width: 640px) {
   .toolbar {
     padding: 8px 10px;
+    gap: 6px;
+  }
+
+  /* Fit the state buttons and their help beside the selected project.
+     Let the link use the space beside Filters before the update actions. */
+  .toolbar > .select:first-of-type {
+    flex: 1 1 84px;
+    min-width: 0;
+  }
+
+  .toolbarActions {
+    display: contents;
+  }
+
+  .branchChip,
+  .hostPill,
+  .toolbar .quiet {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .quiet summary {
+    min-height: 44px;
+    align-content: center;
+    cursor: pointer;
   }
 
   .scrollArea {

@@ -15,7 +15,7 @@ import {
 import type { FilesRequest } from '@/lib/files-opener'
 import { useProjectSettings } from '@/lib/hooks/use-project-settings'
 import { type ActiveSession, filesSourceFor } from '@/lib/utils/slot'
-import { workbenchHref } from '@/lib/workbench'
+import { workbenchHref, workbenchSession } from '@/lib/workbench-tabs'
 
 /**
  * The Files tab: the project's folder to start in, and everywhere else on this
@@ -37,7 +37,7 @@ export function FilesTab() {
   const router = useRouter()
   const params = useSearchParams()
   const project = params.get('project')
-  const session = params.get('session')
+  const { session, host } = workbenchSession(params)
   const [start, setStart] = useState(() => startAt(params))
   const address = placeOf(params.get('view') === 'shared', params.get('path'))
   // Back and Forward move the view; an address this tab wrote itself doesn't.
@@ -50,13 +50,15 @@ export function FilesTab() {
   }, [address])
   const { projects, isLoading } = useProjectSettings()
   const found = projects.find((entry) => entry.id === project)
-  const root = found?.root_path ?? null
+  // A remote session can share a project id with a different local checkout.
+  const root = session && host ? null : (found?.root_path ?? null)
   // Root to the session's folder when there is no local project root (or no project).
   const source: ProjectSource | null =
-    session && (!project || (!isLoading && !root))
+    session && (host || !project || (!isLoading && !root))
       ? { kind: 'session', sessionId: session }
       : null
-  const waiting = !!project && !start.path && !start.shared && isLoading
+  const waiting =
+    !!project && !source && !start.path && !start.shared && isLoading
 
   const request = useMemo<FilesRequest | null>(() => {
     if (start.shared) return { kind: 'shared', showId: start.show }
@@ -77,7 +79,7 @@ export function FilesTab() {
       wrote.current = placeOf(!folder, folder)
       const href = workbenchHref('files', {
         project,
-        session,
+        ...workbenchSession(params),
         path: folder,
         view: folder ? null : 'shared',
       })
@@ -85,7 +87,7 @@ export function FilesTab() {
       if (folder && address.startsWith('shared|')) router.push(href)
       else router.replace(href)
     },
-    [router, project, session, address],
+    [router, project, params, address],
   )
 
   if (waiting) return <p className="files-state">Finding {project}’s folder</p>

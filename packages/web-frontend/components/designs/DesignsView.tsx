@@ -24,7 +24,7 @@ import { useDesigns } from '@/lib/hooks/use-designs'
 import { useNoteProjects } from '@/lib/hooks/use-note-projects'
 import { KIND_LABEL, type RenderKind } from '@/lib/render'
 import { shortWhen } from '@/lib/short-when'
-import { workbenchHref } from '@/lib/workbench-tabs'
+import { workbenchHref, workbenchSession } from '@/lib/workbench-tabs'
 import styles from './Designs.module.css'
 
 const ICONS: Record<
@@ -190,7 +190,13 @@ export function DesignsView() {
   const gone = !!picked && state.loaded && !found
 
   const open = (design: Design) =>
-    router.replace(workbenchHref('designs', { project, design: design.id }))
+    router.replace(
+      workbenchHref('designs', {
+        project,
+        ...workbenchSession(params),
+        design: design.id,
+      }),
+    )
 
   const stateLine = state.isLoading ? (
     <p className="files-state">Loading designs</p>

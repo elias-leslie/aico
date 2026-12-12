@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { forwardClipboardPaste } from '@/lib/hooks/terminal-instance-utils'
 import { ControlBar } from './ControlBar'
 import { arrowSequence, ctrlLetter, KEY_SEQUENCES } from './keyMappings'
@@ -13,6 +13,8 @@ interface MobileKeyboardProps {
   /** Sends text as one bracketed paste: nothing runs until Enter. */
   onPaste: (text: string) => void
   onFilePaste?: (file: File) => void
+  children?: ReactNode
+  captureWaiting?: number
 }
 
 const ARROW_KEYS = {
@@ -44,6 +46,8 @@ export function MobileKeyboard({
   onSend,
   onPaste,
   onFilePaste,
+  children,
+  captureWaiting,
 }: MobileKeyboardProps) {
   const fieldRef = useRef<HTMLTextAreaElement>(null)
   const [focused, setFocused] = useState(false)
@@ -242,7 +246,7 @@ export function MobileKeyboard({
 
   return (
     <div
-      className="relative flex shrink-0 flex-col overflow-visible pt-1.5"
+      className="@container relative flex shrink-0 flex-col overflow-visible pt-1.5"
       style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
     >
       <textarea
@@ -269,6 +273,7 @@ export function MobileKeyboard({
         }}
         onBlur={() => {
           setFocused(false)
+          setCtrl(false)
           viewportBeforeFocusRef.current = null
           keyboardSeenRef.current = false
           resetField()
@@ -286,7 +291,10 @@ export function MobileKeyboard({
         onCtrlToggle={() => setCtrl(!ctrlRef.current)}
         keyboardOpen={focused}
         onToggleKeyboard={handleToggleKeyboard}
-      />
+        captureWaiting={captureWaiting}
+      >
+        {children}
+      </ControlBar>
     </div>
   )
 }

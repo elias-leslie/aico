@@ -122,4 +122,16 @@ describe('MobileKeyboard', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Hide keyboard' }))
     expect(document.activeElement).not.toBe(field)
   })
+
+  it('forgets a held Ctrl when typing stops so a later c cannot interrupt the session', () => {
+    const { type, sent } = setup()
+    const press = (name: string) =>
+      fireEvent.click(screen.getByRole('button', { name }))
+    press('Show keyboard')
+    press('Ctrl')
+    press('Hide keyboard')
+    press('Show keyboard')
+    type('c')
+    expect(sent()).toBe('c')
+  })
 })

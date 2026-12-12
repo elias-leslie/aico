@@ -89,6 +89,16 @@ export function readTab(value: string | null): WorkbenchTab | null {
 
 export type Params = URLSearchParams | Record<string, string | null | undefined>
 
+/** Keep the way back to this session and its checkout when a tab changes its own URL. */
+export function workbenchSession(params: Pick<URLSearchParams, 'get'>) {
+  return {
+    session: params.get('session'),
+    host: params.get('host'),
+    branch: params.get('branch'),
+    shell: params.get('shell'),
+  }
+}
+
 /** A tab's link: the tab, and whatever state it keeps in the address (its project, folder, note). */
 export function workbenchHref(tab: WorkbenchTab, params: Params = {}): string {
   const query = new URLSearchParams({ tab })

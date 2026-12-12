@@ -15,6 +15,7 @@ import { DesignsView } from '@/components/designs/DesignsView'
 import { handOffNote } from '@/components/notes/NoteEditor'
 import { NotesView } from '@/components/notes/NotesView'
 import type { WorkbenchTab } from '@/lib/workbench'
+import { workbenchHref, workbenchSession } from '@/lib/workbench-tabs'
 import { FilesTab } from './FilesTab'
 import { StandalonePreviewTab } from './PreviewTab'
 import { ShellTab } from './ShellTab'
@@ -24,6 +25,11 @@ interface TabView {
   Content: ComponentType
   /** Runs as the tab moves to a window of its own, with the address it had. */
   onSplit?: (params: URLSearchParams) => void
+}
+
+function StandaloneNotesTab() {
+  const params = useSearchParams()
+  return <NotesView base={workbenchHref('notes', workbenchSession(params))} />
 }
 
 function StandaloneChangesTab() {
@@ -51,7 +57,7 @@ export const TAB_VIEWS: Record<WorkbenchTab, TabView> = {
   designs: { icon: Palette, Content: DesignsView },
   notes: {
     icon: StickyNote,
-    Content: () => <NotesView base="/workbench?tab=notes" />,
+    Content: StandaloneNotesTab,
     // The note open here is open there now: leaving it here must not delete it as blank.
     onSplit: (params) => {
       const id = params.get('id')

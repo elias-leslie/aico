@@ -1,5 +1,6 @@
 import { act, render } from '@testing-library/react'
 import { beforeEach, expect, it, vi } from 'vitest'
+import type { ProjectSource } from '@/lib/api/pane-files'
 import type { FilesRequest } from '@/lib/files-opener'
 import { FilesTab } from './FilesTab'
 
@@ -9,6 +10,7 @@ const nav = vi.hoisted(() => ({
   replace: vi.fn(),
 }))
 const panel = vi.hoisted(() => ({
+  project: null as ProjectSource | null,
   request: null as FilesRequest | null,
   onLocate: (_folder: string | null) => {},
 }))
@@ -17,10 +19,14 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => nav.params,
 }))
 vi.mock('@/lib/hooks/use-project-settings', () => ({
-  useProjectSettings: () => ({ projects: [], isLoading: false }),
+  useProjectSettings: () => ({
+    projects: [{ id: 'aico', root_path: '/local/aico' }],
+    isLoading: false,
+  }),
 }))
 vi.mock('@/components/files/FilesPanel', () => ({
   FilesPanel: (props: typeof panel) => {
+    panel.project = props.project
     panel.request = props.request
     panel.onLocate = props.onLocate
     return null
@@ -31,6 +37,19 @@ beforeEach(() => {
   nav.push.mockClear()
   nav.replace.mockClear()
   nav.params = new URLSearchParams('tab=files&view=shared')
+})
+
+it('opens the session on its host, preserving the checkout and way back when browsing elsewhere', () => {
+  nav.params = new URLSearchParams(
+    'tab=files&project=aico&session=ab123456&host=studio&branch=work',
+  )
+  render(<FilesTab />)
+  expect(panel.project).toEqual({ kind: 'session', sessionId: 'ab123456' })
+  expect(panel.request).toBeNull()
+  act(() => panel.onLocate('/tmp'))
+  expect(nav.replace).toHaveBeenCalledWith(
+    '/workbench?tab=files&project=aico&session=ab123456&host=studio&branch=work&path=%2Ftmp',
+  )
 })
 
 it('Back from a file opened from Shared returns to Shared', () => {

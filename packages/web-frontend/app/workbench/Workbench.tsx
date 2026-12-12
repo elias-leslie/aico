@@ -7,6 +7,7 @@ import { Suspense, useState } from 'react'
 import { TAB_VIEWS } from '@/components/workbench/tab-views'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
+import { useVisualViewportHeight } from '@/lib/hooks/use-visual-viewport-height'
 import {
   groupedWorkbenchTabs,
   inWorkbenchWindow,
@@ -23,6 +24,7 @@ import {
   type WorkbenchTab,
   workbenchHref,
 } from '@/lib/workbench'
+import { workbenchSession } from '@/lib/workbench-tabs'
 
 const SPLIT_LABEL = 'Open in new window'
 
@@ -35,6 +37,7 @@ const SPLIT_LABEL = 'Open in new window'
  *   divider from global tabs (`Designs · Notes`); collaborators see `Changes · Preview · Designs`.
  */
 function Workbench() {
+  useVisualViewportHeight()
   const router = useRouter()
   const params = useSearchParams()
   const { isCollaborator, permissions } = useAuthSession()
@@ -68,19 +71,15 @@ function Workbench() {
   const apart = !soloAllowed && split.includes(tab)
   const { Content } = TAB_VIEWS[tab]
 
-  const sessionParam = params.get('session')
+  const keepParams = {
+    project: params.get('project'),
+    ...workbenchSession(params),
+  }
+  const sessionParam = keepParams.session
   const backHref = sessionParam
     ? `/?session=${encodeURIComponent(sessionParam)}`
     : '/'
   const backLabel = sessionParam ? 'Back to session' : 'Back to sessions'
-
-  const keepParams = {
-    project: params.get('project'),
-    session: sessionParam,
-    host: params.get('host'),
-    branch: params.get('branch'),
-    shell: params.get('shell'),
-  }
 
   const goTo = (next: WorkbenchTab) =>
     router.replace(workbenchHref(next, keepParams))
@@ -104,7 +103,12 @@ function Workbench() {
     const active = entry.id === tab
     const apartTab = !soloAllowed && split.includes(entry.id)
     return (
-      <div key={entry.id} className="flex flex-none items-center">
+      <div
+        key={entry.id}
+        className={
+          isPhone ? 'flex min-w-11 flex-1' : 'flex flex-none items-center'
+        }
+      >
         <button
           type="button"
           role="tab"
@@ -115,7 +119,13 @@ function Workbench() {
           className="lantern-btn ghost"
           style={{
             height: isPhone ? 44 : 34,
-            padding: isPhone ? '0 12px' : '0 10px',
+            padding: isPhone ? '0 1px' : '0 10px',
+            ...(isPhone && {
+              width: '100%',
+              flexDirection: 'column',
+              gap: 3,
+              fontSize: 'clamp(11px, 3.2vw, 12px)',
+            }),
             color: active ? 'var(--lantern)' : undefined,
             boxShadow: active ? 'inset 0 -2px 0 var(--lantern)' : undefined,
             borderRadius: 0,
@@ -165,14 +175,14 @@ function Workbench() {
         <div
           role="tablist"
           aria-label="Workbench"
-          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+          className={`flex min-w-0 flex-1 items-center overflow-x-auto ${isPhone ? '' : 'gap-1'}`}
         >
           {sessionTabs.map(renderTab)}
           {sessionTabs.length > 0 && globalTabs.length > 0 && (
             <span
               aria-hidden="true"
               data-testid="workbench-group-divider"
-              className="mx-1 h-[18px] w-px flex-none"
+              className={`h-[18px] w-px flex-none ${isPhone ? '' : 'mx-1'}`}
               style={{ backgroundColor: 'rgb(var(--glass-rgb) / 0.12)' }}
             />
           )}
@@ -192,7 +202,7 @@ function Workbench() {
         role="tabpanel"
         id="workbench-panel"
         aria-labelledby={`workbench-tab-${tab}`}
-        className="flex min-h-0 flex-1 flex-col"
+        className={`flex min-h-0 flex-1 flex-col ${tab === 'files' ? 'overflow-y-auto' : ''}`}
       >
         {apart ? (
           <div className="files-state" data-testid="workbench-apart">
@@ -221,6 +231,8 @@ export function WorkbenchScreen() {
       style={{
         backgroundColor: 'var(--term-bg-deep)',
         height: 'var(--terminal-viewport-height, 100dvh)',
+        padding:
+          'env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)',
       }}
     >
       <Suspense fallback={null}>

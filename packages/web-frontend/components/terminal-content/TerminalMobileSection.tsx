@@ -39,18 +39,14 @@ export function TerminalMobileSection({
       : 'Capture: take a photo or send files'
 
   return (
-    <div className="order-3 flex shrink-0 items-end gap-0.5 px-0.5">
-      <div className="min-w-0 flex-1">
-        <MobileKeyboard
-          sessionId={activeSessionId}
-          onSend={handleKeyboardInput}
-          onPaste={handleKeyboardPaste}
-          onFilePaste={handleFileSelect}
-        />
-      </div>
-      <div
-        className="flex flex-none items-center gap-0.5"
-        style={{ paddingBottom: 'env(safe-area-inset-bottom, 0px)' }}
+    <div className="order-3 shrink-0 px-0.5">
+      <MobileKeyboard
+        key={activeSessionId}
+        sessionId={activeSessionId}
+        onSend={handleKeyboardInput}
+        onPaste={handleKeyboardPaste}
+        onFilePaste={handleFileSelect}
+        captureWaiting={isCollaborator ? 0 : waiting}
       >
         {!isCollaborator && (
           <button
@@ -81,7 +77,7 @@ export function TerminalMobileSection({
             <Paperclip className="h-[18px] w-[18px]" strokeWidth={1.7} />
           </button>
         )}
-      </div>
+      </MobileKeyboard>
       {captureOpen && <CaptureSheet open onOpenChange={setCaptureOpen} />}
     </div>
   )

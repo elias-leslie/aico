@@ -78,7 +78,9 @@ describe('Workbench', () => {
   it('hides Shell on phone and links Back to the active session', () => {
     nav.desktop = false
     nav.narrowPhone = true
-    nav.params = new URLSearchParams('tab=shell&session=sess-42&project=aico')
+    nav.params = new URLSearchParams(
+      'tab=shell&session=sess-42&project=aico&host=studio&branch=work',
+    )
     render(<WorkbenchPage />)
     expect(screen.getAllByRole('tab').map((el) => el.textContent)).toEqual([
       'Files',
@@ -92,6 +94,10 @@ describe('Workbench', () => {
     expect(screen.getByTestId('workbench-back')).toHaveAttribute(
       'href',
       '/?session=sess-42',
+    )
+    fireEvent.click(screen.getByRole('tab', { name: 'Notes' }))
+    expect(nav.replace).toHaveBeenCalledWith(
+      '/workbench?tab=notes&project=aico&session=sess-42&host=studio&branch=work',
     )
   })
 

@@ -31,13 +31,30 @@ describe('ControlBar', () => {
       'Esc',
       'Tab',
       'Ctrl',
-      'Left',
       'Up',
       'Down',
-      'Right',
       'Enter',
+      'More keys and files',
+      'Left',
+      'Right',
       'Clear prompt',
     ])
+  })
+
+  it('opens extra keys without sending input, losing focus or consuming Ctrl', () => {
+    const { onSend } = renderControlBar({ ctrlActive: true, captureWaiting: 2 })
+    const more = screen.getByRole('button', {
+      name: 'More keys and files (2 waiting)',
+    })
+    expect(more).toHaveAttribute('aria-expanded', 'false')
+    expect(fireEvent.pointerDown(more)).toBe(false)
+    fireEvent.click(more)
+    expect(more).toHaveAttribute('aria-expanded', 'true')
+    expect(onSend).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Left' }))
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('\x1b[1;5D')
+    fireEvent.click(more)
+    expect(more).toHaveAttribute('aria-expanded', 'false')
   })
 
   it('sends each key', () => {
