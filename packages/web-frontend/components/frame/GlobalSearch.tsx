@@ -567,6 +567,7 @@ export function GlobalSearch({
   })
 
   const onInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
@@ -596,6 +597,52 @@ export function GlobalSearch({
   }
 
   const beside = useBeside(buttonRef, rail && open, 'beside')
+
+  const field = (
+    <div className={styles.field}>
+      <label className={styles.searchTarget}>
+        <Search
+          className="h-3.5 w-3.5 flex-none"
+          strokeWidth={1.7}
+          aria-hidden="true"
+        />
+        <input
+          ref={inputRef}
+          type="search"
+          className={styles.input}
+          data-autofocus={rail ? '' : undefined}
+          data-testid={rail ? undefined : 'global-search-input'}
+          aria-label={searchLabel}
+          aria-expanded={open}
+          placeholder={rail ? 'Search…' : 'Search'}
+          value={query}
+          onFocus={() => setOpen(true)}
+          onChange={(event) => {
+            setQuery(event.target.value)
+            setOpen(true)
+            setActiveIndex(0)
+          }}
+          onKeyDown={onInputKeyDown}
+        />
+      </label>
+      {query ? (
+        <button
+          type="button"
+          className={styles.clearBtn}
+          aria-label="Clear search"
+          onClick={() => {
+            setQuery('')
+            setActiveIndex(0)
+            inputRef.current?.focus()
+          }}
+        >
+          <X className="h-3.5 w-3.5" strokeWidth={1.7} />
+        </button>
+      ) : (
+        !rail && <kbd className={styles.kbd}>Alt K</kbd>
+      )}
+    </div>
+  )
 
   if (rail) {
     return (
@@ -638,40 +685,7 @@ export function GlobalSearch({
             }}
           >
             <div className={styles.popoverWrap}>
-              <div className={styles.field}>
-                <Search
-                  className="h-3.5 w-3.5 flex-none"
-                  strokeWidth={1.7}
-                  aria-hidden="true"
-                />
-                <input
-                  ref={inputRef}
-                  type="search"
-                  data-autofocus=""
-                  className={styles.input}
-                  aria-label={searchLabel}
-                  placeholder="Search…"
-                  value={query}
-                  onChange={(event) => {
-                    setQuery(event.target.value)
-                    setActiveIndex(0)
-                  }}
-                  onKeyDown={onInputKeyDown}
-                />
-                {query && (
-                  <button
-                    type="button"
-                    className={styles.clearBtn}
-                    aria-label="Clear search"
-                    onClick={() => {
-                      setQuery('')
-                      inputRef.current?.focus()
-                    }}
-                  >
-                    <X className="h-3.5 w-3.5" strokeWidth={1.7} />
-                  </button>
-                )}
-              </div>
+              {field}
               <div className={styles.popoverResults}>
                 <SearchResultsList
                   query={query}
@@ -709,46 +723,7 @@ export function GlobalSearch({
           <Plus className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
         </button>
       )}
-      <div className={styles.field}>
-        <Search
-          className="h-3.5 w-3.5 flex-none"
-          strokeWidth={1.7}
-          aria-hidden="true"
-        />
-        <input
-          ref={inputRef}
-          type="search"
-          className={styles.input}
-          data-testid="global-search-input"
-          aria-label={searchLabel}
-          aria-expanded={open}
-          placeholder="Search"
-          value={query}
-          onFocus={() => setOpen(true)}
-          onChange={(event) => {
-            setQuery(event.target.value)
-            setOpen(true)
-            setActiveIndex(0)
-          }}
-          onKeyDown={onInputKeyDown}
-        />
-        {query ? (
-          <button
-            type="button"
-            className={styles.clearBtn}
-            aria-label="Clear search"
-            onClick={() => {
-              setQuery('')
-              setActiveIndex(0)
-              inputRef.current?.focus()
-            }}
-          >
-            <X className="h-3.5 w-3.5" strokeWidth={1.7} />
-          </button>
-        ) : (
-          <kbd className={styles.kbd}>Alt K</kbd>
-        )}
-      </div>
+      {field}
       {open && (
         <div
           className={`lantern-sheet lantern-enter ${styles.dropdown}`}

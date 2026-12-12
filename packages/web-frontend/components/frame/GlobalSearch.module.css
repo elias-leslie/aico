@@ -41,7 +41,7 @@
   align-items: center;
   gap: 7px;
   height: 34px;
-  padding: 0 9px;
+  padding-right: 9px;
   border: 1px solid rgb(var(--glass-rgb) / 0.08);
   border-radius: 8px;
   background: var(--ink);
@@ -58,8 +58,20 @@
   box-shadow: 0 0 0 1px var(--lantern);
 }
 
+.searchTarget {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding-left: 9px;
+  cursor: text;
+}
+
 .input {
   flex: 1;
+  height: 100%;
   min-width: 0;
   border: 0;
   outline: none;
@@ -123,7 +135,13 @@
   left: 10px;
   right: 10px;
   z-index: 65;
-  max-height: min(62dvh, 400px);
+  /* Leave room for the phone's sheet title, search field and bottom edge
+     while the keyboard occupies the rest of the screen. */
+  max-height: min(
+    62dvh,
+    400px,
+    calc(var(--terminal-viewport-height, 100dvh) - 120px)
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 6px;
@@ -221,6 +239,10 @@
 
   .field {
     height: 44px;
+  }
+
+  .input {
+    font-size: 16px;
   }
 
   .clearBtn {

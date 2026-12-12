@@ -151,6 +151,22 @@ describe('Panel', () => {
     expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
   })
 
+  it('opens search from its icon and only chooses a result after composing text', () => {
+    state.phone = true
+    render(<Panel slots={slots} onSelect={vi.fn()} />)
+    const search = screen.getByRole('searchbox')
+    const label = search.closest('label')
+    expect(label?.control).toBe(search)
+    expect(label?.querySelector('svg')).toBeInTheDocument()
+    fireEvent.focus(search)
+    fireEvent.change(search, { target: { value: 'backups' } })
+    expect(screen.getByRole('option', { name: /Backups/ })).toBeVisible()
+    fireEvent.keyDown(search, { key: 'Enter', isComposing: true })
+    expect(state.open).not.toHaveBeenCalled()
+    fireEvent.keyDown(search, { key: 'Enter' })
+    expect(state.open).toHaveBeenCalledWith('/backups')
+  })
+
   it('scopes collaborators to Projects, Search, and permitted Changes', async () => {
     vi.stubGlobal(
       'fetch',

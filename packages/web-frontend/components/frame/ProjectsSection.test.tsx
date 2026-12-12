@@ -205,7 +205,7 @@ describe('ProjectsSection', () => {
     expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=docs&settings=1')
   })
 
-  it('hides owner-only Project settings from collaborators', async () => {
+  it('hides project settings and session creation for a view-only collaborator', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -237,6 +237,19 @@ describe('ProjectsSection', () => {
         within(menu).queryByRole('menuitem', { name: 'Project settings' }),
       ).toBeNull()
     })
+    expect(
+      screen.queryByRole('menuitem', { name: 'New session here' }),
+    ).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
+    expect(
+      screen.queryByRole('button', { name: 'New session in Docs' }),
+    ).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Docs' }))
+    expect(
+      screen.queryByRole('menuitem', { name: 'New session here' }),
+    ).toBeNull()
+    expect(screen.getByRole('menuitem', { name: 'Open project' })).toBeVisible()
   })
 
   it('pins a session via its action menu and floats it to the top of its project', () => {

@@ -64,58 +64,50 @@ function countIn(
     .filter((member) => member.entry.state?.group === group).length
 }
 
-/** One project with live sessions: foldable heading with right-click/long-press/⋯ actions
- * (`New session here · Open project · Project settings [owner-only]`). */
-function ProjectBlock({
-  group,
-  ctx,
-}: {
-  group: ProjectGroup
-  ctx: RowsContext
-}) {
-  const [open, setOpen] = usePanelFold(`project:${group.id}`, true)
+/** The active and quiet project menus offer the same permitted actions. */
+function useProjectMenu(projectId: string) {
   const frame = useFrame()
   const closePopover = usePopoverClose()
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions } = useAuthSession()
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
-  const hasProject = group.id.length > 0
+  const hasProject = projectId.length > 0
   const openMenu = useCallback((anchor: MenuAnchor) => {
     setMenuAnchor(anchor)
   }, [])
   const closeMenu = useCallback(() => setMenuAnchor(null), [])
   const trigger = useRowActionTrigger(openMenu, hasProject)
 
+  const startSession = useCallback(() => {
+    requestNewSession(projectId)
+    closePopover?.()
+  }, [closePopover, projectId])
+  const canStart = !isCollaborator || permissions?.interactiveTerminals === true
+
   const menuItems = useMemo<RowActionItem[]>(() => {
     if (!hasProject) return []
-    const projectHref = `/projects?id=${encodeURIComponent(group.id)}`
+    const projectHref = `/projects?id=${encodeURIComponent(projectId)}`
     const settingsHref = `${projectHref}&settings=1`
-    const items: RowActionItem[] = [
-      {
+    const items: RowActionItem[] = []
+    if (canStart) {
+      items.push({
         id: 'new-session',
         label: 'New session here',
         icon: <Plus className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />,
-        onSelect: () => {
-          requestNewSession(group.id)
-          closePopover?.()
-        },
+        onSelect: startSession,
+      })
+    }
+    items.push({
+      id: 'open-project',
+      label: 'Open project',
+      icon: (
+        <FolderOpen className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+      ),
+      onSelect: () => {
+        closePopover?.()
+        if (frame) frame.open(projectHref)
+        else window.location.assign(projectHref)
       },
-      {
-        id: 'open-project',
-        label: 'Open project',
-        icon: (
-          <FolderOpen
-            className="h-4 w-4"
-            strokeWidth={1.7}
-            aria-hidden="true"
-          />
-        ),
-        onSelect: () => {
-          closePopover?.()
-          if (frame) frame.open(projectHref)
-          else window.location.assign(projectHref)
-        },
-      },
-    ]
+    })
     if (!isCollaborator) {
       items.push({
         id: 'project-settings',
@@ -131,7 +123,39 @@ function ProjectBlock({
       })
     }
     return items
-  }, [closePopover, frame, group.id, hasProject, isCollaborator])
+  }, [
+    canStart,
+    startSession,
+    closePopover,
+    frame,
+    projectId,
+    hasProject,
+    isCollaborator,
+  ])
+
+  return {
+    menuItems,
+    menuAnchor,
+    openMenu,
+    closeMenu,
+    trigger,
+    hasProject,
+    startSession: canStart ? startSession : null,
+  }
+}
+
+/** One project with live sessions: foldable heading with right-click/long-press/⋯ actions
+ * (`New session here · Open project · Project settings [owner-only]`). */
+function ProjectBlock({
+  group,
+  ctx,
+}: {
+  group: ProjectGroup
+  ctx: RowsContext
+}) {
+  const [open, setOpen] = usePanelFold(`project:${group.id}`, true)
+  const { menuItems, menuAnchor, openMenu, closeMenu, trigger, hasProject } =
+    useProjectMenu(group.id)
 
   const working = countIn(group.teams, 'working')
   // When Needs you is shown above Projects, waiting counts are surfaced there instead of duplicated here.
@@ -193,62 +217,8 @@ function ProjectBlock({
 }
 
 function QuietRow({ project, now }: { project: QuietProject; now: number }) {
-  const frame = useFrame()
-  const close = usePopoverClose()
-  const { isCollaborator } = useAuthSession()
-  const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
-  const openMenu = useCallback((anchor: MenuAnchor) => {
-    setMenuAnchor(anchor)
-  }, [])
-  const closeMenu = useCallback(() => setMenuAnchor(null), [])
-  const trigger = useRowActionTrigger(openMenu)
-
-  const menuItems = useMemo<RowActionItem[]>(() => {
-    const projectHref = `/projects?id=${encodeURIComponent(project.id)}`
-    const settingsHref = `${projectHref}&settings=1`
-    const items: RowActionItem[] = [
-      {
-        id: 'new-session',
-        label: 'New session here',
-        icon: <Plus className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />,
-        onSelect: () => {
-          requestNewSession(project.id)
-          close?.()
-        },
-      },
-      {
-        id: 'open-project',
-        label: 'Open project',
-        icon: (
-          <FolderOpen
-            className="h-4 w-4"
-            strokeWidth={1.7}
-            aria-hidden="true"
-          />
-        ),
-        onSelect: () => {
-          close?.()
-          if (frame) frame.open(projectHref)
-          else window.location.assign(projectHref)
-        },
-      },
-    ]
-    if (!isCollaborator) {
-      items.push({
-        id: 'project-settings',
-        label: 'Project settings',
-        icon: (
-          <Settings className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
-        ),
-        onSelect: () => {
-          close?.()
-          if (frame) frame.open(settingsHref)
-          else window.location.assign(settingsHref)
-        },
-      })
-    }
-    return items
-  }, [close, frame, isCollaborator, project.id])
+  const { menuItems, menuAnchor, openMenu, closeMenu, trigger, startSession } =
+    useProjectMenu(project.id)
 
   return (
     <li className={styles.quietRow} {...trigger}>
@@ -262,18 +232,17 @@ function QuietRow({ project, now }: { project: QuietProject; now: number }) {
             : 'no activity yet'}
         </span>
       </span>
-      <button
-        type="button"
-        className="lantern-btn small"
-        aria-label={`New session in ${project.name}`}
-        onClick={() => {
-          requestNewSession(project.id)
-          close?.()
-        }}
-      >
-        <Plus className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
-        New session here
-      </button>
+      {startSession && (
+        <button
+          type="button"
+          className="lantern-btn small"
+          aria-label={`New session in ${project.name}`}
+          onClick={startSession}
+        >
+          <Plus className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+          New session here
+        </button>
+      )}
       <RowActionButton
         label={`Actions for ${project.name}`}
         expanded={menuAnchor !== null}
@@ -415,7 +384,7 @@ export function ProjectsSection({
       {tree.groups.length === 0 && (
         <p className={styles.empty}>
           {slots.length === 0
-            ? 'No sessions running. New session starts one.'
+            ? 'No sessions running.'
             : dedupeNeedsYou
               ? 'All active sessions are in Needs you above.'
               : 'No sessions to show.'}

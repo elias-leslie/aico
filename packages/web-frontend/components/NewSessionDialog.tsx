@@ -78,6 +78,9 @@ interface NewSessionDialogProps {
   /** The agent of the newest session, for a device that hasn't started one. */
   recentAgentSlug?: string | null
   isMobile?: boolean
+  /** Tether's regular session endpoint does not accept a model. Only show
+   * the picker for a caller that can honor the model passed to onStart. */
+  supportsModelSelection?: boolean
 }
 
 function matchesProject(project: ProjectSetting, query: string): boolean {
@@ -152,6 +155,7 @@ export function NewSessionDialog({
   onStart,
   recentAgentSlug,
   isMobile = false,
+  supportsModelSelection = false,
 }: NewSessionDialogProps) {
   const local = useProjectSettings()
   const [query, setQuery] = useState('')
@@ -182,6 +186,7 @@ export function NewSessionDialog({
     isError: hostsError,
   } = useHosts(isOpen, starting && !!pickedHost)
   const selectedHost = hosts.find((candidate) => candidate.name === pickedHost)
+  const hostMissing = !!pickedHost && !selectedHost
   const host = selectedHost?.name
   const localHostname = hostname || 'This server'
   const targetHostname = selectedHost?.hostname || host || localHostname
@@ -201,7 +206,7 @@ export function NewSessionDialog({
     selectableTools.find((t) => t.is_default) ?? selectableTools[0]
   // Usage describes the local sign-in.
   const glances = quotaGlances(useUsage(isOpen && !host).report)
-  const modelCatalog = useModelCatalog(isOpen)
+  const modelCatalog = useModelCatalog(isOpen && supportsModelSelection)
 
   // The pick, else the agent this device started last, else the newest
   // session's, else the registry's default; past one with no plan to the next
@@ -215,13 +220,16 @@ export function NewSessionDialog({
     (!!host ||
       pickerGlance(glances, [candidate.slug, ...candidate.aliases])?.state !==
         'no_plan')
+  // Defaults apply only until a choice is made. A catalogue refresh must
+  // never silently change an explicit choice while the owner is typing.
   const tool =
-    kind === 'agent'
-      ? (selectableTool(pickedToolSlug) ??
-        [rememberedTool, defaultTool, ...selectableTools].find(hasPlan) ??
-        rememberedTool ??
-        defaultTool)
-      : undefined
+    kind === 'shell'
+      ? undefined
+      : pickedToolSlug
+        ? selectableTool(pickedToolSlug)
+        : ([rememberedTool, defaultTool, ...selectableTools].find(hasPlan) ??
+          rememberedTool ??
+          defaultTool)
   const toolIsLastUsed =
     !!tool && !pickedToolSlug && tool.slug === rememberedTool?.slug
   const toolModels = useMemo(
@@ -292,7 +300,7 @@ export function NewSessionDialog({
     project?.id === preparedProject?.id ? preparedProject : null
   const verifying = creating || !!checkProject
   const canVerify = tool?.accepts_first_message === true
-  const canStart = kind === 'shell' || !!tool
+  const canStart = !hostMissing && (kind === 'shell' || !!tool)
 
   const close = () => {
     setQuery('')
@@ -373,15 +381,19 @@ export function NewSessionDialog({
     }
   }
 
-  const startLabel = !canStart
-    ? 'Start'
-    : !project
-      ? visibleProjects.length > 0
-        ? 'Pick a project'
+  const startLabel = hostMissing
+    ? 'Pick a host'
+    : !canStart
+      ? pickedToolSlug
+        ? 'Pick an agent'
         : 'Start'
-      : tool
-        ? `Start ${tool.name} in ${project.name}`
-        : `Start a shell in ${project.name}`
+      : !project
+        ? visibleProjects.length > 0
+          ? 'Pick a project'
+          : 'Start'
+        : tool
+          ? `Start ${tool.name} in ${project.name}`
+          : `Start a shell in ${project.name}`
   const startText =
     host && project && canStart
       ? `${startLabel} on ${targetHostname}`
@@ -411,10 +423,16 @@ export function NewSessionDialog({
           className={clsx(
             'lantern-sheet fixed z-[10001] flex flex-col overflow-hidden outline-none',
             isMobile
-              ? 'lantern-rise inset-x-0 bottom-0 h-[92dvh] rounded-t-[14px]'
+              ? 'lantern-rise inset-x-0 rounded-t-[14px]'
               : 'lantern-enter top-1/2 left-1/2 h-[min(92dvh,820px)] w-[min(94vw,960px)] -translate-x-1/2 -translate-y-1/2 rounded-xl',
           )}
-          style={{ color: 'var(--bone)' }}
+          style={{
+            color: 'var(--bone)',
+            ...(isMobile && {
+              height: 'min(92dvh, var(--terminal-viewport-height, 100dvh))',
+              bottom: 'calc(100% - var(--terminal-viewport-height, 100dvh))',
+            }),
+          }}
         >
           {isMobile && <SheetHandle />}
           <SheetTitleBar title="New session" />
@@ -481,6 +499,7 @@ export function NewSessionDialog({
                       type="search"
                       ref={searchInput}
                       onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return
                         if (
                           event.key === 'ArrowDown' &&
                           visibleProjects.length
@@ -496,7 +515,7 @@ export function NewSessionDialog({
                       className="text-sm"
                     />
                   </label>
-                  {!host && setup.root && (
+                  {!pickedHost && setup.root && (
                     <button
                       type="button"
                       className="lantern-btn shrink-0"
@@ -638,13 +657,12 @@ export function NewSessionDialog({
                         key={candidate.name ?? ''}
                         type="button"
                         disabled={(creating && !!candidate.name) || starting}
-                        aria-pressed={(candidate.name ?? undefined) === host}
+                        aria-pressed={candidate.name === pickedHost}
                         onClick={() => {
                           if (candidate.name === pickedHost) return
                           setPickedHost(candidate.name)
                           setAllModels(false)
                           setPickedModelId(null)
-                          setPickedToolSlug(null)
                           setStartError(null)
                         }}
                         className="lantern-tool min-w-0"
@@ -685,6 +703,11 @@ export function NewSessionDialog({
                   })}
                 </fieldset>
                 {hostsError && <Note>Couldn’t load other hosts.</Note>}
+                {hostMissing && (
+                  <Note>
+                    {pickedHost} is no longer listed. Pick a host to continue.
+                  </Note>
+                )}
               </div>
 
               <div className="flex-none pb-1">
@@ -849,6 +872,8 @@ export function NewSessionDialog({
                               Try again
                             </button>
                           </>
+                        ) : pickedToolSlug && !tool ? (
+                          'The selected agent is unavailable. Pick another agent or Shell.'
                         ) : away ? (
                           'Agents will be checked when this host connects.'
                         ) : (
@@ -900,7 +925,10 @@ export function NewSessionDialog({
                     maxLength={MAX_NAME}
                     onChange={(event) => setName(event.target.value)}
                     onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
+                      if (
+                        event.key === 'Enter' &&
+                        !event.nativeEvent.isComposing
+                      ) {
                         event.preventDefault()
                         void start()
                       }

@@ -45,6 +45,7 @@
   min-height: 0;
 }
 .settingsPageHead {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -59,7 +60,9 @@
 .settingsRows {
   display: flex;
   flex-direction: column;
-  padding: 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 8px 8px max(8px, env(safe-area-inset-bottom));
 }
 .settingsRow {
   display: flex;

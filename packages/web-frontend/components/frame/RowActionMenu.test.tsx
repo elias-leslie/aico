@@ -79,7 +79,7 @@ describe('RowActionMenu', () => {
     expect(screen.queryByRole('menu')).toBeNull()
   })
 
-  it('opens on touch long-press (450ms) and suppresses the trailing click on the row', () => {
+  it('keeps a long hold from selecting the row on release and accepts the next tap', () => {
     const onRowClick = vi.fn()
     render(
       <Harness
@@ -100,7 +100,41 @@ describe('RowActionMenu', () => {
     expect(screen.getByRole('menu', { name: 'Row actions' })).toBeVisible()
 
     // Releasing finger after a long-press must not trigger the row's click handler.
+    act(() => {
+      vi.advanceTimersByTime(1_500)
+    })
+    fireEvent.pointerUp(row)
     fireEvent.click(row)
     expect(onRowClick).not.toHaveBeenCalled()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.pointerDown(row)
+    fireEvent.pointerUp(row)
+    fireEvent.click(row)
+    expect(onRowClick).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a phone action sheet open when the keyboard resizes the window', () => {
+    vi.stubGlobal('matchMedia', () => ({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }))
+    try {
+      render(
+        <Harness
+          onRowClick={vi.fn()}
+          items={[
+            { id: 'check-in', label: 'Check in later', onSelect: vi.fn() },
+          ]}
+        />,
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Row actions' }))
+      fireEvent.resize(window)
+      expect(
+        screen.getByRole('menuitem', { name: 'Check in later' }),
+      ).toBeVisible()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

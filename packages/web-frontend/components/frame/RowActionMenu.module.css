@@ -24,9 +24,21 @@
   position: fixed;
   left: 8px;
   right: 8px;
-  bottom: max(12px, env(safe-area-inset-bottom));
+  bottom: calc(
+    100% -
+    var(--terminal-viewport-height, 100dvh) +
+    max(12px, env(safe-area-inset-bottom))
+  );
   z-index: 95;
-  max-height: min(76dvh, 520px);
+  max-height: min(
+    76dvh,
+    520px,
+    calc(
+      var(--terminal-viewport-height, 100dvh) -
+      32px -
+      env(safe-area-inset-bottom)
+    )
+  );
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 8px;

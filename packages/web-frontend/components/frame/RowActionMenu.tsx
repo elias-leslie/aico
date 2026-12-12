@@ -44,7 +44,6 @@ export function useIsActionSheet(): boolean {
 /** Touch long-press duration matching TouchTips so long-press opens the action sheet cleanly. */
 const LONG_PRESS_MS = 450
 const MOVE_CANCEL_PX = 10
-const CLICK_SUPPRESS_MS = 500
 const VIEWPORT_MARGIN = 8
 
 export type MenuAnchor =
@@ -81,7 +80,6 @@ export function useRowActionTrigger(
     null,
   )
   const suppressClickRef = useRef(false)
-  const suppressTimerRef = useRef<number | undefined>(undefined)
 
   const clearHold = useCallback(() => {
     window.clearTimeout(timerRef.current)
@@ -89,13 +87,7 @@ export function useRowActionTrigger(
     startRef.current = null
   }, [])
 
-  useEffect(
-    () => () => {
-      clearHold()
-      window.clearTimeout(suppressTimerRef.current)
-    },
-    [clearHold],
-  )
+  useEffect(() => clearHold, [clearHold])
 
   const onContextMenu = useCallback(
     (event: MouseEvent<HTMLElement>) => {
@@ -104,14 +96,22 @@ export function useRowActionTrigger(
       event.stopPropagation()
       // On touch devices, a long-press already opened the sheet via pointer timer.
       if (suppressClickRef.current) return
+      if (startRef.current) {
+        // Some phones dispatch contextmenu before the hold timer fires.
+        clearHold()
+        suppressClickRef.current = true
+      }
       onOpen({ kind: 'point', x: event.clientX, y: event.clientY })
     },
-    [enabled, onOpen],
+    [clearHold, enabled, onOpen],
   )
 
   const onPointerDown = useCallback(
     (event: PointerEvent<HTMLElement>) => {
       clearHold()
+      // Suppression belongs to the gesture. The finger may stay down for
+      // any length of time, and a browser may omit the release click.
+      suppressClickRef.current = false
       if (!enabled || event.pointerType !== 'touch') return
       const target = event.currentTarget
       startRef.current = { x: event.clientX, y: event.clientY, target }
@@ -121,10 +121,6 @@ export function useRowActionTrigger(
         timerRef.current = undefined
         if (!origin) return
         suppressClickRef.current = true
-        window.clearTimeout(suppressTimerRef.current)
-        suppressTimerRef.current = window.setTimeout(() => {
-          suppressClickRef.current = false
-        }, CLICK_SUPPRESS_MS)
         onOpen({ kind: 'element', element: origin.target })
       }, LONG_PRESS_MS)
     },
@@ -148,7 +144,6 @@ export function useRowActionTrigger(
   const onClickCapture = useCallback((event: MouseEvent<HTMLElement>) => {
     if (!suppressClickRef.current) return
     suppressClickRef.current = false
-    window.clearTimeout(suppressTimerRef.current)
     event.preventDefault()
     event.stopPropagation()
   }, [])
@@ -159,6 +154,9 @@ export function useRowActionTrigger(
     onPointerMove,
     onPointerUp: clearHold,
     onPointerCancel: clearHold,
+    onKeyDownCapture: () => {
+      suppressClickRef.current = false
+    },
     onClickCapture,
     'data-no-touch-tip': '',
     'data-action-menu': '',
@@ -293,7 +291,9 @@ export function RowActionMenu({
     window.addEventListener('mousedown', onDown, true)
     window.addEventListener('keydown', onKey, true)
     window.addEventListener('scroll', onScroll, true)
-    window.addEventListener('resize', onClose)
+    // The phone sheet follows the viewport when a keyboard opens. A
+    // pointer-anchored desktop menu loses its anchor on resize.
+    if (!isSheet) window.addEventListener('resize', onClose)
     return () => {
       window.removeEventListener('mousedown', onDown, true)
       window.removeEventListener('keydown', onKey, true)

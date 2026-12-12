@@ -590,6 +590,63 @@ describe('NewSessionDialog', () => {
     expect(onStart).toHaveBeenLastCalledWith('neri', '/srv/neri', 'codex')
   })
 
+  it('keeps an unavailable agent choice from silently starting another agent', () => {
+    const onStart = vi.fn<Start>()
+    const dialog = (
+      <NewSessionDialog isOpen isMobile onClose={vi.fn()} onStart={onStart} />
+    )
+    const view = render(dialog)
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+    toolState.lists.local = [tools[0]]
+    view.rerender(
+      <NewSessionDialog isOpen isMobile onClose={vi.fn()} onStart={onStart} />,
+    )
+    expect(screen.getByRole('button', { name: 'Pick an agent' })).toBeDisabled()
+    expect(screen.getByText(/selected agent is unavailable/)).toBeVisible()
+    expect(onStart).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Claude Code' }))
+    expect(
+      screen.getByRole('button', { name: 'Start Claude Code in Aico' }),
+    ).toBeEnabled()
+  })
+
+  it('keeps the selected agent when the host changes and asks again if unavailable', () => {
+    hostState.hosts = [
+      { name: 'lab', state: 'connected' },
+      { name: 'agent-work', state: 'connected' },
+    ]
+    toolState.lists['agent-work'] = [tools[0]]
+    const { onStart } = renderDialog('neri')
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+    fireEvent.click(screen.getByRole('button', { name: 'lab' }))
+    expect(
+      screen.getByRole('button', { name: 'Start Codex in Neri on lab' }),
+    ).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'agent-work' }))
+    expect(screen.getByRole('button', { name: 'Pick an agent' })).toBeDisabled()
+    expect(onStart).not.toHaveBeenCalled()
+  })
+
+  it('keeps a vanished host choice from silently launching on the local machine', () => {
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    const onStart = vi.fn<Start>()
+    const view = render(
+      <NewSessionDialog isOpen isMobile onClose={vi.fn()} onStart={onStart} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'lab' }))
+    hostState.hosts = []
+    view.rerender(
+      <NewSessionDialog isOpen isMobile onClose={vi.fn()} onStart={onStart} />,
+    )
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    expect(screen.getByText(/lab is no longer listed/)).toBeVisible()
+    expect(onStart).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /davion-sidarli/ }))
+    expect(
+      screen.getByRole('button', { name: 'Start Claude Code in Aico' }),
+    ).toBeEnabled()
+  })
+
   it('starts a shell when Shell is chosen', () => {
     const { onStart } = renderDialog()
 
@@ -749,7 +806,16 @@ describe('NewSessionDialog', () => {
     expect(screen.getByRole('button', { name: 'Start' })).toBeDisabled()
   })
 
-  it('lists discovered overlay models with a 7-day new badge and allows selecting them', async () => {
+  it('skips model choices and their request when starting a regular session', () => {
+    resetProviderUpdatesForTest()
+    const fetch = vi.fn(async () => Response.json({ models: [] }))
+    vi.stubGlobal('fetch', fetch)
+    renderDialog('aico')
+    expect(fetch).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('new-session-model-picker')).toBeNull()
+  })
+
+  it('offers discovered models when the launch callback supports selecting one', async () => {
     resetProviderUpdatesForTest()
     vi.stubGlobal(
       'fetch',
@@ -793,7 +859,15 @@ describe('NewSessionDialog', () => {
     )
 
     const onStart = vi.fn()
-    renderDialog('aico', onStart)
+    render(
+      <NewSessionDialog
+        isOpen
+        supportsModelSelection
+        defaultProjectId="aico"
+        onClose={vi.fn()}
+        onStart={onStart}
+      />,
+    )
 
     fireEvent.click(
       await screen.findByRole('button', { name: 'All models (9)' }),
