@@ -1,27 +1,264 @@
 'use client'
 
-import { ExternalLink, Lock, Printer } from 'lucide-react'
+import { ExternalLink, Printer } from 'lucide-react'
 import Link from 'next/link'
 import {
   formatDateLong,
   formatDuration,
-  formatHoursDecimal,
   formatMoney,
   formatSyncTimestamp,
   type InvoiceSnapshot,
 } from '@/lib/api/time'
-import styles from './ProjectTimeTab.module.css'
+import styles from './InvoiceView.module.css'
 
-const SOURCE_LABEL: Record<string, string> = {
-  auto: 'Tracked',
-  agent: 'Agent',
-  manual: 'Manual',
+type WorkGroup = NonNullable<
+  InvoiceSnapshot['presentation']
+>['deliverables'][number]
+
+// Keep the overview to six rows. Preserve every title and sum the already
+// rounded amounts. The appendix still uses the original groups.
+function overview(groups: readonly WorkGroup[]) {
+  if (groups.length <= 6) return groups
+  const rest = groups.slice(5)
+  return [
+    ...groups.slice(0, 5),
+    {
+      title: rest.map((group) => group.title).join(' · '),
+      description: '',
+      minutes: rest.reduce((sum, group) => sum + group.minutes, 0),
+      amount_cents: rest.reduce((sum, group) => sum + group.amount_cents, 0),
+    },
+  ]
 }
 
-/**
- * Printable invoice view: renders inside a dark Lantern frame on screen
- * (uilint-clean) and switches to crisp white paper under `@media print`.
- */
+function hours(minutes: number) {
+  if (minutes % 60 === 0) return `${minutes / 60}h`
+  return minutes < 60 ? `${minutes}m` : formatDuration(minutes)
+}
+
+function coversHours(invoice: InvoiceSnapshot) {
+  return (invoice.retainer_summary ?? invoice.retainer_line)?.includes_hours
+}
+
+// formatDateLong returns its input for an invalid date. Never echo a raw field.
+function date(value: string) {
+  if (/^\d{4}-\d{2}$/.test(value)) return value
+  const formatted = formatDateLong(value)
+  return formatted === value ? '—' : formatted
+}
+
+function AppendixGroup({ group }: { group: WorkGroup }) {
+  // Client details have no entry IDs and even identical entries can recur.
+  const occurrences = new Map<string, number>()
+  return (
+    <tbody>
+      <tr>
+        <th colSpan={3} scope="rowgroup">
+          {group.title}
+        </th>
+      </tr>
+      {group.details.map((detail) => {
+        const occurrence = (occurrences.get(detail.date) ?? 0) + 1
+        occurrences.set(detail.date, occurrence)
+        return (
+          <tr key={`${detail.date}-${occurrence}`}>
+            <td>{date(detail.date)}</td>
+            <td>{detail.description}</td>
+            <td className={styles.figure}>{hours(detail.minutes)}</td>
+          </tr>
+        )
+      })}
+    </tbody>
+  )
+}
+
+function Allowance({ invoice }: { invoice: InvoiceSnapshot }) {
+  const plan = invoice.retainer_summary
+  const line = invoice.retainer_line
+  if (!coversHours(invoice)) return null
+  if (!plan?.available_minutes) {
+    return (
+      <p className={styles.allowance}>
+        {hours(invoice.total_minutes)} worked
+        {line?.included_minutes
+          ? ` · ${hours(line.included_minutes)} included`
+          : ' · Included in retainer'}
+      </p>
+    )
+  }
+  return (
+    <p className={styles.allowance}>
+      <strong>
+        {hours(plan.used_minutes)} of {hours(plan.available_minutes)} used
+      </strong>
+      {plan.carryover_minutes > 0 && (
+        <>
+          {' '}
+          ({hours(plan.included_minutes)} included +{' '}
+          {hours(plan.carryover_minutes)} carried over)
+        </>
+      )}
+      {' · '}
+      {hours(plan.remaining_minutes)} remaining
+      {' · '}
+      {plan.rollover ? 'Unused hours roll over' : 'No rollover'}
+    </p>
+  )
+}
+
+function Charges({
+  invoice,
+  currency,
+}: {
+  invoice: InvoiceSnapshot
+  currency: string
+}) {
+  const {
+    presentation,
+    rate_breakdown: rate,
+    retainer_line: line,
+    retainer_summary: plan,
+    expense_lines: expenses = [],
+    discount_lines: discounts = [],
+  } = invoice
+  const money = (cents: number) => formatMoney(cents, currency)
+  const covered = coversHours(invoice)
+  const retainer =
+    invoice.retainer_cents ?? line?.amount_cents ?? plan?.amount_cents ?? 0
+  const expenseTotal =
+    invoice.expenses_cents ??
+    expenses.reduce((sum, item) => sum + item.amount_cents, 0)
+  const labor =
+    invoice.labor_cents ??
+    Math.max(0, invoice.subtotal_cents - retainer - expenseTotal)
+  const discount =
+    invoice.discount_cents ??
+    discounts.reduce((sum, item) => sum + item.discount_cents, 0)
+  const total =
+    invoice.total_cents ?? Math.max(0, invoice.subtotal_cents - discount)
+
+  return (
+    <section className={styles.charges} aria-label="Charges">
+      <h3>Charges</h3>
+      {rate &&
+        (rate.base_rate_cents !== null ||
+          rate.rate_discounts.length > 0 ||
+          rate.effective_rate_cents > 0) && (
+          <p className={styles.rates}>
+            {rate.base_rate_cents !== null && (
+              <span>Standard rate {money(rate.base_rate_cents)}/h</span>
+            )}
+            {rate.rate_discounts.map((item) => (
+              <span key={item.id}>
+                {presentation ? item.label : 'Rate discount'} −
+                {money(item.amount_cents)}/h
+              </span>
+            ))}
+            {(rate.rate_discounts.length > 0 ||
+              rate.base_rate_cents !== rate.effective_rate_cents) && (
+              <span>
+                {rate.rate_discounts.length ? 'After discounts' : 'Hourly rate'}{' '}
+                {money(rate.effective_rate_cents)}/h
+              </span>
+            )}
+          </p>
+        )}
+      <dl className={styles.ledger}>
+        {retainer > 0 && (
+          <div>
+            <dt>
+              {(presentation && (line?.label || plan?.label)) || 'Retainer'}
+              {covered === false && <span> · Hours billed separately</span>}
+            </dt>
+            <dd>{money(retainer)}</dd>
+          </div>
+        )}
+        {/* With an allowance, labor_cents already contains the overage. */}
+        {covered && plan && plan.overage_minutes > 0 ? (
+          <div>
+            <dt>
+              Overage{' '}
+              <span>
+                · {hours(plan.overage_minutes)} at{' '}
+                {money(plan.overage_rate_cents)}/h
+              </span>
+              {plan.overage_waived && (
+                <> · {money(plan.waived_overage_cents)} waived</>
+              )}
+            </dt>
+            <dd>{money(plan.overage_cents)}</dd>
+          </div>
+        ) : (
+          (labor > 0 || (!covered && invoice.total_minutes > 0)) && (
+            <div>
+              <dt>
+                {covered ? (
+                  'Overage'
+                ) : (
+                  <>
+                    Hourly work <span>· {hours(invoice.total_minutes)}</span>
+                  </>
+                )}
+              </dt>
+              <dd>{money(labor)}</dd>
+            </div>
+          )
+        )}
+        {expenses.map((item) => (
+          <div key={item.id}>
+            <dt>
+              {(presentation && item.description) ||
+                (item.kind === 'recurring' ? 'Subscription' : 'Expense')}
+              {item.date ? (
+                <span> · {date(item.date)}</span>
+              ) : (
+                item.kind === 'recurring' && <span> · Monthly</span>
+              )}
+            </dt>
+            <dd>{money(item.amount_cents)}</dd>
+          </div>
+        ))}
+        {!expenses.length && expenseTotal > 0 && (
+          <div>
+            <dt>Expenses and subscriptions</dt>
+            <dd>{money(expenseTotal)}</dd>
+          </div>
+        )}
+      </dl>
+      <dl className={styles.ledger}>
+        {discount > 0 && (
+          <>
+            <div>
+              <dt>Subtotal</dt>
+              <dd>{money(invoice.subtotal_cents)}</dd>
+            </div>
+            {discounts.length ? (
+              discounts.map((item) => (
+                <div key={item.id}>
+                  <dt>
+                    {(presentation && item.label) || 'Discount'}
+                    {item.kind === 'percent' && ` (${item.amount}%)`}
+                  </dt>
+                  <dd>−{money(item.discount_cents)}</dd>
+                </div>
+              ))
+            ) : (
+              <div>
+                <dt>Discount</dt>
+                <dd>−{money(discount)}</dd>
+              </div>
+            )}
+          </>
+        )}
+        <div className={styles.total}>
+          <dt>Total ({currency})</dt>
+          <dd>{money(total)}</dd>
+        </div>
+      </dl>
+    </section>
+  )
+}
+
 export function InvoiceView({
   invoice,
   isPreview = false,
@@ -31,475 +268,169 @@ export function InvoiceView({
   isPreview?: boolean
   showStandaloneLink?: boolean
 }) {
-  const checkedPeers = Object.entries(invoice.watermarks_checked ?? {})
-  const rateBreakdown = invoice.rate_breakdown ?? null
-  const roleTitle = invoice.role_title ?? rateBreakdown?.role_title ?? null
-  const retainerLine = invoice.retainer_line ?? null
-  const retainerSummary = invoice.retainer_summary ?? null
-  const expenseLines = invoice.expense_lines ?? []
-  const discountLines = invoice.discount_lines ?? []
-  const retainerCents =
-    invoice.retainer_cents ?? retainerLine?.amount_cents ?? 0
-  const expensesCents =
-    invoice.expenses_cents ??
-    expenseLines.reduce((sum, item) => sum + item.amount_cents, 0)
-  const discountCents = invoice.discount_cents ?? 0
-  const laborCents =
-    invoice.labor_cents ??
-    Math.max(0, invoice.subtotal_cents - retainerCents - expensesCents)
-  const grandTotalCents =
-    invoice.total_cents ?? Math.max(0, invoice.subtotal_cents - discountCents)
-  const hoursCoveredByRetainer = Boolean(
-    retainerSummary?.includes_hours ?? retainerLine?.includes_hours,
-  )
-
-  const retainerDetailText = (() => {
-    if (!retainerSummary) {
-      return retainerLine?.includes_hours
-        ? 'Covers tracked hours'
-        : 'Plus hourly work'
-    }
-    if (!retainerSummary.includes_hours) {
-      return 'Base monthly retainer · hours billed separately'
-    }
-    if (retainerSummary.available_minutes <= 0) {
-      return 'Covers tracked hours'
-    }
-    const parts: string[] = [
-      `${formatHoursDecimal(retainerSummary.included_minutes)} included`,
-    ]
-    if (retainerSummary.carryover_minutes > 0) {
-      parts.push(
-        `+${formatHoursDecimal(retainerSummary.carryover_minutes)} carryover`,
-      )
-    }
-    parts.push(`${formatHoursDecimal(retainerSummary.used_minutes)} worked`)
-    if (retainerSummary.overage_minutes > 0) {
-      parts.push(
-        `${formatHoursDecimal(retainerSummary.overage_minutes)} overage`,
-      )
-    } else if (retainerSummary.remaining_minutes > 0) {
-      parts.push(
-        retainerSummary.rollover
-          ? `${formatHoursDecimal(retainerSummary.remaining_minutes)} rolls over`
-          : `${formatHoursDecimal(retainerSummary.remaining_minutes)} unused (no rollover)`,
-      )
-    }
-    return parts.join(' · ')
-  })()
+  const { presentation } = invoice
+  // Legacy text wasn't reviewed. Even a new form can default the client
+  // field to the project when billing settings have no client.
+  const name = presentation && invoice.client.name.trim()
+  const client =
+    name &&
+    ![invoice.project_name, invoice.project_id].some(
+      (value) => value.trim().toLowerCase() === name.toLowerCase(),
+    )
+      ? name
+      : null
+  const covered = coversHours(invoice)
+  const currency = /^[a-z]{3}$/i.test(invoice.currency)
+    ? invoice.currency.toUpperCase()
+    : '—'
+  const groups = presentation?.deliverables ?? []
+  const appendix = presentation?.appendix
+    ? groups.filter((group) => group.details.length)
+    : []
+  const number = isPreview
+    ? null
+    : /(?:^|-)(\d{4}-\d+)$/.exec(invoice.number)?.[1]
+  const title = isPreview
+    ? 'Draft invoice'
+    : number
+      ? `Invoice ${number}`
+      : 'Invoice'
+  const checks =
+    !isPreview && showStandaloneLink
+      ? [...new Set(Object.values(invoice.watermarks_checked ?? {}))]
+      : []
 
   return (
-    <div className={styles.invoiceFrame}>
-      {!isPreview && (
-        <div className={styles.invoiceBar} data-no-print="true">
-          <span className={`${styles.chip} ${styles.chipInvoiced}`}>
-            <Lock size={11} aria-hidden="true" />
-            Frozen snapshot
-          </span>
-          <span className={styles.spacer} />
-          {showStandaloneLink && (
-            <Link
-              href={`/invoices?id=${encodeURIComponent(invoice.id)}`}
-              className="lantern-btn small ghost"
-            >
-              <ExternalLink size={13} aria-hidden="true" />
-              Printable page
-            </Link>
-          )}
-          <button
-            type="button"
-            className="lantern-btn small primary"
-            onClick={() => window.print()}
+    <div className={styles.frame}>
+      <div className={styles.tools} data-no-print="true">
+        {isPreview && !presentation && invoice.role_title && (
+          <span>Role: {invoice.role_title}</span>
+        )}
+        {checks.length > 0 && (
+          <details>
+            <summary>
+              Time records checked through {date(invoice.range_end)}
+            </summary>
+            {checks.map((at) => (
+              <time key={at} dateTime={at}>
+                {formatSyncTimestamp(at)}
+              </time>
+            ))}
+          </details>
+        )}
+        {!isPreview && showStandaloneLink && (
+          <Link
+            href={`/invoices?id=${encodeURIComponent(invoice.id)}`}
+            className="lantern-btn small ghost"
           >
-            <Printer size={13} aria-hidden="true" />
-            Print / Save PDF
-          </button>
-        </div>
-      )}
+            <ExternalLink size={13} aria-hidden="true" />
+            Printable page
+          </Link>
+        )}
+        <button
+          type="button"
+          className="lantern-btn small primary"
+          onClick={() => window.print()}
+        >
+          <Printer size={13} aria-hidden="true" />
+          {isPreview ? 'Print draft / Save PDF' : 'Print / Save PDF'}
+        </button>
+      </div>
 
-      <article
-        className={styles.invoiceDoc}
-        aria-label={`Invoice ${invoice.number}`}
-      >
-        <header className={styles.invoiceTop}>
-          <div className={styles.invoiceBrand}>
-            <h2 className={styles.invoiceHeading}>
-              {isPreview ? 'Invoice preview' : 'Invoice'}
+      <article className={styles.document} aria-label={title}>
+        <header className={styles.header}>
+          <div>
+            <h2>
+              {isPreview && <span className={styles.draft}>Draft</span>} Invoice
+              {number && <span className={styles.number}> {number}</span>}
             </h2>
-            <span className={styles.invoiceNumber}>{invoice.number}</span>
+            {client && (
+              <p className={styles.client}>
+                Bill to <strong>{client}</strong>
+              </p>
+            )}
+            {presentation && invoice.role_title && (
+              <p>Role: {invoice.role_title}</p>
+            )}
           </div>
-          <div className={styles.invoiceMeta}>
-            <span>
-              Period: {formatDateLong(invoice.range_start)} –{' '}
-              {formatDateLong(invoice.range_end)}
-            </span>
-            <span>
-              {isPreview ? 'Draft date' : 'Issued'}:{' '}
-              {formatDateLong(invoice.issued_at)}
-            </span>
-            <span>Project: {invoice.project_name}</span>
+          <div className={styles.dates}>
+            <p>
+              {isPreview ? 'Draft date' : 'Issued'}{' '}
+              <strong>{date(invoice.issued_at)}</strong>
+            </p>
+            <p>Period</p>
+            <strong>
+              {date(invoice.range_start)} – {date(invoice.range_end)}
+            </strong>
           </div>
         </header>
-
-        <section className={styles.invoiceParties} aria-label="Invoice parties">
-          <div>
-            <p className={styles.partyLabel}>Bill to</p>
-            <p className={styles.partyName}>{invoice.client.name}</p>
-            {invoice.client.email && (
-              <p className={styles.partyDetail}>{invoice.client.email}</p>
-            )}
-            {invoice.client.address && (
-              <p className={styles.partyDetail}>{invoice.client.address}</p>
-            )}
-            {invoice.client.notes && (
-              <p className={styles.partyDetail}>{invoice.client.notes}</p>
-            )}
-          </div>
-          <div>
-            <p className={styles.partyLabel}>Issued by</p>
-            <p className={styles.partyName}>{invoice.issued_by}</p>
-            <p className={styles.partyDetail}>Hub: {invoice.hub_id}</p>
-          </div>
-        </section>
-
-        {(roleTitle ||
-          (rateBreakdown &&
-            (rateBreakdown.base_rate_cents !== null ||
-              rateBreakdown.rate_discounts.length > 0))) && (
-          <section
-            className={styles.invoiceRateBox}
-            aria-label="Role and rate breakdown"
-          >
-            {roleTitle && (
-              <div className={styles.invoiceRateRole}>Role: {roleTitle}</div>
-            )}
-            {rateBreakdown?.base_rate_cents !== null &&
-              rateBreakdown?.base_rate_cents !== undefined && (
-                <div className={styles.invoiceRateLine}>
-                  <span>Standard hourly rate</span>
-                  <span className={styles.numCol}>
-                    {formatMoney(
-                      rateBreakdown.base_rate_cents,
-                      invoice.currency,
-                    )}
-                    /h
-                  </span>
-                </div>
-              )}
-            {rateBreakdown?.rate_discounts.map((disc) => (
-              <div key={disc.id} className={styles.invoiceRateLine}>
-                <span>{disc.label}</span>
-                <span
-                  className={`${styles.numCol} ${styles.invoiceDiscountAmt}`}
-                >
-                  −{formatMoney(disc.amount_cents, invoice.currency)}/h
-                </span>
-              </div>
-            ))}
-            {rateBreakdown &&
-              (rateBreakdown.effective_rate_cents > 0 ||
-                rateBreakdown.base_rate_cents !== null ||
-                rateBreakdown.rate_discounts.length > 0) && (
-                <div className={styles.invoiceRateEffective}>
-                  <span>After discounts</span>
-                  <span className={styles.numCol}>
-                    {formatMoney(
-                      rateBreakdown.effective_rate_cents,
-                      invoice.currency,
-                    )}
-                    /h
-                  </span>
-                </div>
-              )}
-          </section>
+        {presentation?.summary && (
+          <p className={styles.summary}>{presentation.summary}</p>
         )}
 
-        {retainerLine && (
-          <section className={styles.invoiceTableWrap} aria-label="Retainer">
-            <h3 className={styles.invoiceSectionHead}>Retainer</h3>
-            <table className={styles.invoiceTable}>
-              <thead>
-                <tr>
-                  <th>Description</th>
-                  <th>Details</th>
-                  <th className={styles.numCol}>Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>{retainerLine.label}</td>
-                  <td>{retainerDetailText}</td>
-                  <td className={styles.numCol}>
-                    {formatMoney(retainerLine.amount_cents, invoice.currency)}
-                  </td>
-                </tr>
-                {retainerSummary && retainerSummary.overage_minutes > 0 && (
-                  <tr>
-                    <td>
-                      Overage (
-                      {formatHoursDecimal(retainerSummary.overage_minutes)} @{' '}
-                      {formatMoney(
-                        retainerSummary.overage_rate_cents,
-                        invoice.currency,
-                      )}
-                      /h)
-                      {retainerSummary.overage_waived && (
-                        <span className={styles.invoiceWaivedTag}>
-                          Waived · complimentary
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      {retainerSummary.overage_waived
-                        ? `Complimentary (${formatMoney(retainerSummary.waived_overage_cents, invoice.currency)} value)`
-                        : 'Hours beyond retainer cap'}
-                    </td>
-                    <td className={styles.numCol}>
-                      {formatMoney(
-                        retainerSummary.overage_cents,
-                        invoice.currency,
-                      )}
-                    </td>
-                  </tr>
+        {groups.length > 0 && (
+          <table className={styles.table} aria-label="Work completed">
+            <thead>
+              <tr>
+                <th scope="col">Work completed</th>
+                <th scope="col" className={styles.figure}>
+                  Hours
+                </th>
+                {!covered && (
+                  <th scope="col" className={styles.figure}>
+                    Amount
+                  </th>
                 )}
-              </tbody>
-            </table>
-          </section>
+              </tr>
+            </thead>
+            <tbody>
+              {overview(groups).map((group) => (
+                <tr key={group.title}>
+                  <td>
+                    <strong>{group.title}</strong>
+                    {group.description && group.description !== group.title && (
+                      <span className={styles.description}>
+                        {group.description}
+                      </span>
+                    )}
+                  </td>
+                  <td className={styles.figure}>{hours(group.minutes)}</td>
+                  {!covered && (
+                    <td className={styles.figure}>
+                      {formatMoney(group.amount_cents, currency)}
+                    </td>
+                  )}
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
+        <Allowance invoice={invoice} />
+        <Charges invoice={invoice} currency={currency} />
 
-        {invoice.line_items.length > 0 && (
-          <section
-            className={styles.invoiceTableWrap}
-            aria-label={hoursCoveredByRetainer ? 'Work log' : 'Time and labor'}
-          >
-            <h3 className={styles.invoiceSectionHead}>
-              {hoursCoveredByRetainer
-                ? 'Work Log (included in retainer)'
-                : 'Time & Labor'}
-            </h3>
-
-            {invoice.by_person.length > 0 && (
-              <table className={styles.invoiceTable}>
-                <thead>
-                  <tr>
-                    <th>Contributor</th>
-                    <th className={styles.numCol}>Entries</th>
-                    <th className={styles.numCol}>Hours</th>
-                    <th className={styles.numCol}>Rate</th>
-                    <th className={styles.numCol}>Subtotal</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {invoice.by_person.map((person) => (
-                    <tr key={person.user_email}>
-                      <td>{person.user_name}</td>
-                      <td className={styles.numCol}>{person.entry_count}</td>
-                      <td className={styles.numCol}>
-                        {formatDuration(person.minutes)}
-                      </td>
-                      <td className={styles.numCol}>
-                        {hoursCoveredByRetainer
-                          ? 'Included'
-                          : `${formatMoney(person.rate_cents, invoice.currency)}/h`}
-                      </td>
-                      <td className={styles.numCol}>
-                        {hoursCoveredByRetainer
-                          ? formatMoney(0, invoice.currency)
-                          : formatMoney(
-                              person.subtotal_cents,
-                              invoice.currency,
-                            )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-
-            <table className={styles.invoiceTable} style={{ marginTop: 10 }}>
+        {appendix.length > 0 && (
+          <section aria-label="Work appendix" className={styles.appendix}>
+            <h3>Appendix · Work details</h3>
+            <p>
+              {title}
+              {client && ` · ${client}`} · {date(invoice.issued_at)}
+            </p>
+            <table className={styles.table}>
               <thead>
                 <tr>
-                  <th>Date</th>
-                  <th>Person</th>
-                  <th>Description</th>
-                  <th className={styles.numCol}>Hours</th>
-                  <th className={styles.numCol}>Rate</th>
-                  <th className={styles.numCol}>Amount</th>
+                  <th scope="col">Date</th>
+                  <th scope="col">Work completed</th>
+                  <th scope="col" className={styles.figure}>
+                    Hours
+                  </th>
                 </tr>
               </thead>
-              <tbody>
-                {invoice.line_items.map((item) => {
-                  const covered =
-                    hoursCoveredByRetainer || Boolean(item.included_in_retainer)
-                  return (
-                    <tr key={item.entry_id}>
-                      <td>{item.date}</td>
-                      <td>{item.user_name}</td>
-                      <td>
-                        {item.note || `${invoice.project_name} work`}
-                        {' · '}
-                        <span className={styles.totalsMuted}>
-                          {SOURCE_LABEL[item.source] ?? item.source}
-                        </span>
-                      </td>
-                      <td className={styles.numCol}>
-                        {formatDuration(item.minutes)}
-                      </td>
-                      <td className={styles.numCol}>
-                        {covered
-                          ? 'Included'
-                          : `${formatMoney(item.rate_cents, invoice.currency)}/h`}
-                      </td>
-                      <td className={styles.numCol}>
-                        {formatMoney(item.amount_cents, invoice.currency)}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
+              {appendix.map((group) => (
+                <AppendixGroup key={group.title} group={group} />
+              ))}
             </table>
           </section>
         )}
-
-        {expenseLines.length > 0 && (
-          <section
-            className={styles.invoiceTableWrap}
-            aria-label="Expenses and subscriptions"
-          >
-            <h3 className={styles.invoiceSectionHead}>
-              Expenses &amp; Subscriptions
-            </h3>
-            <table className={styles.invoiceTable}>
-              <thead>
-                <tr>
-                  <th>Date</th>
-                  <th>Type</th>
-                  <th>Description</th>
-                  <th className={styles.numCol}>Amount</th>
-                </tr>
-              </thead>
-              <tbody>
-                {expenseLines.map((item) => (
-                  <tr key={item.id}>
-                    <td>{item.date ?? 'Monthly'}</td>
-                    <td>
-                      {item.kind === 'recurring' ? 'Subscription' : 'Expense'}
-                    </td>
-                    <td>
-                      {item.description}
-                      {item.category && (
-                        <>
-                          {' · '}
-                          <span className={styles.totalsMuted}>
-                            {item.category}
-                          </span>
-                        </>
-                      )}
-                      {item.note && (
-                        <>
-                          {' — '}
-                          <span className={styles.totalsMuted}>
-                            {item.note}
-                          </span>
-                        </>
-                      )}
-                    </td>
-                    <td className={styles.numCol}>
-                      {formatMoney(item.amount_cents, invoice.currency)}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </section>
-        )}
-
-        <div className={styles.invoiceTotals}>
-          {retainerCents > 0 && (
-            <div className={styles.totalRow}>
-              <span>{retainerLine?.label ?? 'Retainer'}</span>
-              <span className={styles.numCol}>
-                {formatMoney(retainerCents, invoice.currency)}
-              </span>
-            </div>
-          )}
-          {invoice.total_minutes > 0 && (
-            <div className={styles.totalRow}>
-              <span>
-                {hoursCoveredByRetainer
-                  ? `Work log (${formatDuration(invoice.total_minutes)})`
-                  : `Total time (${formatDuration(invoice.total_minutes)})`}
-              </span>
-              <span className={styles.numCol}>
-                {hoursCoveredByRetainer
-                  ? 'Included'
-                  : formatMoney(laborCents, invoice.currency)}
-              </span>
-            </div>
-          )}
-          {retainerSummary && retainerSummary.overage_minutes > 0 && (
-            <div className={styles.totalRow}>
-              <span>
-                Overage ({formatHoursDecimal(retainerSummary.overage_minutes)}
-                {retainerSummary.overage_waived ? ' · waived' : ''})
-              </span>
-              <span className={styles.numCol}>
-                {formatMoney(retainerSummary.overage_cents, invoice.currency)}
-              </span>
-            </div>
-          )}
-          {expensesCents > 0 && (
-            <div className={styles.totalRow}>
-              <span>Expenses &amp; subscriptions</span>
-              <span className={styles.numCol}>
-                {formatMoney(expensesCents, invoice.currency)}
-              </span>
-            </div>
-          )}
-          {discountLines.length > 0 && (
-            <>
-              <div className={styles.totalRow}>
-                <span>Subtotal</span>
-                <span className={styles.numCol}>
-                  {formatMoney(invoice.subtotal_cents, invoice.currency)}
-                </span>
-              </div>
-              {discountLines.map((disc) => (
-                <div key={disc.id} className={styles.totalRow}>
-                  <span>
-                    {disc.label}
-                    {disc.kind === 'percent' ? ` (${disc.amount}%)` : ''}
-                  </span>
-                  <span
-                    className={`${styles.numCol} ${styles.invoiceDiscountAmt}`}
-                  >
-                    −{formatMoney(disc.discount_cents, invoice.currency)}
-                  </span>
-                </div>
-              ))}
-            </>
-          )}
-          <div className={styles.totalGrand}>
-            <span>Total ({invoice.currency})</span>
-            <span>{formatMoney(grandTotalCents, invoice.currency)}</span>
-          </div>
-        </div>
-
-        <footer className={styles.invoiceFootnote}>
-          <span>Snapshot ID: {invoice.id}</span>
-          {checkedPeers.length > 0 && (
-            <details>
-              <summary>
-                Time records checked through {formatDateLong(invoice.range_end)}
-              </summary>
-              {checkedPeers.map(([peer, at]) => (
-                <div key={peer}>
-                  {peer} · <time dateTime={at}>{formatSyncTimestamp(at)}</time>
-                </div>
-              ))}
-            </details>
-          )}
-        </footer>
       </article>
     </div>
   )

@@ -1,0 +1,305 @@
+.frame {
+  min-width: 0;
+  flex: none;
+  container-type: inline-size;
+}
+
+.tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: var(--mist);
+}
+
+.tools > :is(details, span) {
+  margin-right: auto;
+}
+
+.tools summary {
+  cursor: pointer;
+}
+
+.tools time {
+  display: block;
+}
+
+.tools :is(a, button, summary):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+
+.document {
+  --secondary: color-mix(in srgb, var(--mist) 75%, var(--bone));
+  --line: var(--paper-veil);
+  --accent: var(--lantern);
+  padding: 20px 22px;
+  background: var(--ink);
+  border: 1px solid var(--frame-edge);
+  border-radius: 12px;
+  color: var(--bone);
+  font: 13px / 1.4 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.document :is(h2, h3, p, dl, dd) {
+  margin: 0;
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.header h2,
+.appendix h3 {
+  font: 500 22px / 1.2 var(--font-display);
+}
+
+.draft {
+  display: inline-block;
+  margin-right: 0.6em;
+  padding: 0.18em 0.48em;
+  vertical-align: middle;
+  border: 1px solid;
+  border-radius: 4px;
+  font: 700 0.58em / 1.25 var(--font-ui);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.number {
+  color: var(--accent);
+  font: 600 0.75em var(--font-mono);
+}
+
+.header p,
+.appendix p,
+.description,
+.ledger span,
+.rates {
+  color: var(--secondary);
+}
+
+.header strong {
+  color: var(--bone);
+  font-weight: 600;
+}
+
+.header .client {
+  margin: 8px 0 2px;
+}
+
+.client strong {
+  margin-left: 0.25em;
+  font-size: 1.18em;
+}
+
+.dates {
+  text-align: right;
+  flex: none;
+}
+
+.dates p + p {
+  margin-top: 0.55em;
+}
+
+.document .summary {
+  margin-top: 12px;
+  font-size: 1.1em;
+}
+
+.table {
+  width: 100%;
+  margin-top: 14px;
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.table :is(td, th) {
+  padding-block: 6px;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid var(--line);
+}
+
+.table :is(td, th) + :is(td, th) {
+  padding-left: 12px;
+}
+
+.table .figure {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.table thead,
+.charges h3 {
+  font-size: 0.91em;
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.description {
+  display: block;
+}
+
+.document .allowance {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent);
+  background: var(--paper);
+}
+
+.charges {
+  margin-top: 16px;
+}
+
+.rates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 14px;
+  padding: 4px 0;
+  font-size: 0.94em;
+}
+
+.ledger > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 0;
+}
+
+.ledger dd {
+  text-align: right;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.ledger .total {
+  margin-top: 5px;
+  padding: 8px 0 0;
+  border-top: 1px solid currentColor;
+  color: var(--accent);
+  font-size: 1.35em;
+  font-weight: 600;
+}
+
+.appendix {
+  margin-top: 24px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+
+.appendix tbody th {
+  padding-top: 12px;
+}
+
+@media screen and (pointer: coarse) {
+  .tools :is(button, a, summary) {
+    min-height: 44px;
+  }
+}
+
+@media screen {
+  @container (max-width: 460px) {
+    .document {
+      padding: 14px 12px;
+    }
+
+    .header {
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .dates {
+      text-align: left;
+    }
+
+    .dates p + p {
+      display: inline;
+      margin-right: 0.3em;
+    }
+
+    .table :is(td, th) + :is(td, th) {
+      padding-left: 6px;
+    }
+  }
+}
+
+@media print {
+  /* Keep the browser's URL header/footer off the invoice. Inset the content
+     instead, including on subsequent pages of a long appendix. */
+  @page client-invoice {
+    margin: 0 12mm;
+  }
+
+  html:has(.document),
+  body:has(.document) {
+    page: client-invoice;
+    overflow: visible;
+    background: white;
+    color-scheme: light;
+  }
+
+  /* Print only the article, through both the project dialog and page shells.
+     Their fixed, scrolling ancestors would otherwise clip the invoice. */
+  body :has(.document) {
+    display: contents !important;
+  }
+
+  :has(.document) > :not(.document):not(:has(.document)) {
+    display: none !important;
+  }
+
+  .document {
+    --bone: #151515;
+    --secondary: #444;
+    --line: #ccc;
+    --accent: var(--bone);
+    --paper: transparent;
+    border: 0;
+    padding: 12mm 0;
+    background: white;
+    font-size: 10pt;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .table :is(th, td) {
+    padding-block: 4px;
+  }
+
+  .table tr,
+  .ledger > div,
+  .ledger:last-child,
+  .document .allowance {
+    break-inside: avoid;
+  }
+
+  .table tbody tr:has(th),
+  .charges h3,
+  .rates {
+    break-after: avoid;
+  }
+
+  .appendix {
+    break-before: page;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .appendix td:first-child {
+    white-space: nowrap;
+    width: 1%;
+  }
+}
