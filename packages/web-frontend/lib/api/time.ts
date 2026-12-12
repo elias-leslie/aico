@@ -56,7 +56,23 @@ export interface RetainerBurnSummary {
   overage_cents: number
 }
 
+export interface InvoicePreferences {
+  period: 'week' | 'month'
+  appendix: boolean
+  aliases: Record<string, string>
+}
+
+export interface WorkReview {
+  state: 'review' | 'suggested' | 'ready' | 'excluded'
+  title: string
+  description: string
+  reason: string
+  evidence: string[]
+  revision: string
+}
+
 export interface TimeEntryView {
+  review?: WorkReview
   id: string
   project_id: string
   user_email: string
@@ -81,6 +97,11 @@ export interface TimeEntryView {
 }
 
 export interface AgentHoursDay {
+  projected?: {
+    remaining_minutes: number
+    overage_minutes: number
+    overage_cents: number
+  }
   project_id: string
   user_email: string
   day: string
@@ -103,6 +124,8 @@ export interface TimePerson {
 }
 
 export interface ProjectTimeResponse {
+  preferences?: InvoicePreferences
+  agent_incomplete?: boolean
   project_id: string
   project_name: string
   billing: {
@@ -272,6 +295,17 @@ export interface InvoicePersonSummary {
 }
 
 export interface InvoiceSnapshot {
+  presentation?: {
+    summary: string
+    appendix: boolean
+    deliverables: readonly {
+      title: string
+      description: string
+      minutes: number
+      amount_cents: number
+      details: readonly { date: string; description: string; minutes: number }[]
+    }[]
+  }
   schema_version: 1
   id: string
   number: string
@@ -304,7 +338,15 @@ export interface InvoiceSnapshot {
 }
 
 export type InvoicePreviewResult =
-  | { ok: true; invoice: InvoiceSnapshot }
+  | {
+      ok: true
+      invoice: InvoiceSnapshot
+      behindPeers?: BehindPeer[]
+      reviewCount?: number
+      draftCount?: number
+      revision?: string
+    }
+  | { ok: false; error: 'work_review'; detail: string }
   | {
       ok: false
       error: 'peer_watermark_behind'
@@ -377,6 +419,9 @@ export interface UpdateTimeEntryPatch {
 }
 
 export interface InvoiceRequestInput {
+  summary?: string
+  appendix?: boolean
+  revision?: string
   range_start: string
   range_end: string
   people?: string[]
@@ -547,6 +592,42 @@ export function fetchProjectTime(
   )
 }
 
+function updateReview(projectId: string, path: string, input: unknown) {
+  return apiFetch<{ updated: number }>(
+    `/api/time/projects/${encodeURIComponent(projectId)}/${path}`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+    'Couldn’t update the invoice review',
+  )
+}
+
+export function saveInvoicePreferences(
+  projectId: string,
+  prefs: InvoicePreferences,
+) {
+  return updateReview(projectId, 'invoice-preferences', prefs)
+}
+
+export function suggestWork(
+  projectId: string,
+  range: { from: string; to: string },
+) {
+  return updateReview(projectId, 'suggest-work', range)
+}
+
+export function saveWorkReview(
+  projectId: string,
+  entryId: string,
+  input: Pick<WorkReview, 'title' | 'description' | 'revision'> & {
+    state: 'ready' | 'review' | 'excluded'
+  },
+) {
+  return updateReview(projectId, `work/${encodeURIComponent(entryId)}`, input)
+}
+
 export function createTimeEntry(
   projectId: string,
   input: CreateTimeEntryInput,
@@ -596,7 +677,7 @@ export function fetchProjectExpenses(
     status?: ExpenseStatus
   } = {},
 ): Promise<ProjectExpensesResponse> {
-  const params = new URLSearchParams()
+  const params = new URLSearchParams({ refresh: '0' })
   if (options.from) params.set('from', options.from)
   if (options.to) params.set('to', options.to)
   if (options.person) params.set('person', options.person)

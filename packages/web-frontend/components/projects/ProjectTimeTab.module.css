@@ -281,65 +281,6 @@
 }
 
 /* InvoiceView grouped sections */
-.invoiceRateBox {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 10px 12px;
-  border: 1px solid rgb(var(--glass-rgb) / 0.09);
-  border-radius: 8px;
-  background: rgb(var(--glass-rgb) / 0.025);
-  font-size: 12px;
-}
-
-.invoiceRateRole {
-  font-weight: 600;
-  color: var(--bone);
-}
-
-.invoiceRateLine {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  color: var(--mist);
-}
-
-.invoiceRateEffective {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 4px;
-  margin-top: 2px;
-  border-top: 1px solid rgb(var(--glass-rgb) / 0.08);
-  font-weight: 600;
-  color: var(--bone);
-}
-
-.invoiceSectionHead {
-  margin: 0 0 6px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.05em;
-  text-transform: uppercase;
-  color: var(--mist);
-}
-
-.invoiceWaivedTag {
-  display: inline-flex;
-  align-items: center;
-  margin-left: 6px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--beacon-tint);
-  color: var(--lantern);
-  font-size: 10.5px;
-  font-weight: 600;
-}
-
-.invoiceDiscountAmt {
-  color: var(--jade);
-}
-
 .toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -401,11 +342,6 @@
 .rangeLabel {
   color: var(--mist);
   font: 12px var(--font-mono);
-}
-
-.totals {
-  font: 600 13px var(--font-mono);
-  color: var(--bone);
 }
 
 .totalsMuted {
@@ -895,6 +831,33 @@
   background: var(--ink);
 }
 
+.invoiceOptions > summary {
+  cursor: pointer;
+  color: var(--lantern);
+  font-weight: 600;
+  padding-block: 7px;
+}
+
+.invoiceOptions > * + * {
+  margin-top: 10px;
+}
+
+.invoiceOptions textarea.input {
+  height: auto;
+  padding-block: 6px;
+  resize: vertical;
+}
+
+.sheetBody > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.sheetPanel :is(summary, input, button, textarea):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+
 .watermarkWarn {
   display: flex;
   flex-direction: column;
@@ -922,160 +885,11 @@
   font-size: 12px;
 }
 
-/* Dark-screen InvoiceView (uilint max_page_luminance <= 0.02 safe!) */
-.invoiceFrame {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
 .invoiceBar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-}
-
-.invoiceDoc {
-  display: flex;
-  flex-direction: column;
-  gap: 18px;
-  padding: 20px 22px;
-  border: 1px solid var(--frame-edge);
-  border-radius: 12px;
-  background: var(--ink);
-  color: var(--bone);
-}
-
-.invoiceTop {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 14px;
-  padding-bottom: 14px;
-  border-bottom: 1px solid rgb(var(--glass-rgb) / 0.08);
-}
-
-.invoiceBrand {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.invoiceHeading {
-  margin: 0;
-  font: 500 22px / 1.2 var(--font-display);
-  color: var(--bone);
-}
-
-.invoiceNumber {
-  font: 600 13px var(--font-mono);
-  color: var(--lantern);
-}
-
-.invoiceMeta {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 3px;
-  font-size: 12px;
-  color: var(--mist);
-}
-
-.invoiceParties {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14px;
-}
-
-.partyLabel {
-  margin: 0 0 4px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--mist);
-}
-
-.partyName {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--bone);
-}
-
-.partyDetail {
-  margin: 2px 0 0;
-  font-size: 12px;
-  color: var(--mist);
-  white-space: pre-line;
-}
-
-.invoiceTableWrap {
-  overflow-x: auto;
-}
-
-.invoiceTable {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-
-.invoiceTable th {
-  padding: 8px 6px;
-  border-bottom: 1px solid rgb(var(--glass-rgb) / 0.12);
-  color: var(--mist);
-  font-size: 11px;
-  font-weight: 700;
-  text-align: left;
-  white-space: nowrap;
-}
-
-.invoiceTable td {
-  padding: 8px 6px;
-  border-bottom: 1px solid rgb(var(--glass-rgb) / 0.06);
-  vertical-align: top;
-}
-
-.numCol {
-  text-align: right;
-  font-family: var(--font-mono);
-  white-space: nowrap;
-}
-
-.invoiceTotals {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  padding-top: 8px;
-}
-
-.totalRow {
-  display: flex;
-  gap: 24px;
-  font-size: 13px;
-  color: var(--mist);
-}
-
-.totalGrand {
-  display: flex;
-  gap: 24px;
-  font: 600 16px var(--font-mono);
-  color: var(--bone);
-  padding-top: 6px;
-  border-top: 1px solid var(--frame-edge);
-}
-
-.invoiceFootnote {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid rgb(var(--glass-rgb) / 0.06);
-  color: var(--mist);
-  font-size: 11px;
 }
 
 /* Standalone /invoices route shell */
@@ -1140,14 +954,6 @@
     width: 100%;
     border-left: 0;
   }
-
-  .invoiceParties {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .invoiceMeta {
-    align-items: flex-start;
-  }
 }
 
 @media (pointer: coarse) {
@@ -1160,111 +966,20 @@
     min-height: 44px;
   }
 }
-@media screen and (max-width: 600px) {
-  .invoiceTable th,
-  .invoiceTable td {
-    padding: 6px 3px;
+@media screen and (max-width: 480px) {
+  .sheetBody {
+    padding: 10px;
   }
-}
-
-/* White paper print stylesheet for browser Print -> Save PDF */
-@media print {
-  .sheetScrim {
-    position: static;
-    display: block;
-    background: #ffffff;
+  .configBox {
+    padding: 8px 10px;
   }
-
-  .sheetPanel {
-    width: 100%;
-    height: auto;
-    border: 0;
-    background: #ffffff;
-    color: #111111;
-    box-shadow: none;
+  .configBox .addGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-
-  .sheetHead,
-  .sheetFoot,
-  .configBox,
-  .watermarkWarn,
-  .invoiceBar,
-  :global([data-no-print="true"]) {
-    display: none !important;
+  .configBox .addGrid label:last-child {
+    grid-column: 1 / -1;
   }
-
-  .sheetBody,
-  .standalonePage,
-  .standaloneInner {
-    padding: 0;
-    margin: 0;
-    max-width: none;
-    overflow: visible;
-    background: #ffffff;
-    color: #111111;
-  }
-
-  .invoiceDoc {
-    border: 0;
-    border-radius: 0;
-    padding: 0;
-    background: #ffffff;
-    color: #111111;
-    box-shadow: none;
-  }
-
-  .invoiceHeading,
-  .partyName,
-  .totalGrand,
-  .invoiceRateRole,
-  .invoiceRateEffective {
-    color: #111111;
-  }
-
-  .invoiceNumber {
-    color: #111111;
-  }
-
-  .invoiceRateBox {
-    background: #fafafa;
-    border-color: #d4d4d8;
-  }
-
-  .invoiceWaivedTag {
-    background: #f4f4f5;
-    color: #27272a;
-    border: 1px solid #d4d4d8;
-  }
-
-  .invoiceDiscountAmt {
-    color: #111111;
-  }
-
-  .invoiceMeta,
-  .partyLabel,
-  .partyDetail,
-  .invoiceTable th,
-  .invoiceSectionHead,
-  .invoiceRateLine,
-  .totalRow,
-  .invoiceFootnote {
-    color: #52525b;
-  }
-
-  .invoiceTop,
-  .invoiceTable th,
-  .invoiceTable td,
-  .invoiceRateEffective,
-  .totalGrand,
-  .invoiceFootnote {
-    border-color: #d4d4d8;
-  }
-
-  .invoiceTable tr {
-    break-inside: avoid;
-  }
-
-  .invoiceTotals {
-    break-inside: avoid;
+  .invoiceOptions > summary {
+    min-height: 44px;
   }
 }

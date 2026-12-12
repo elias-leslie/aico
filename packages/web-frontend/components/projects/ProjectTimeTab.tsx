@@ -28,6 +28,7 @@ import {
   formatHoursDecimal,
   formatMoney,
   formatTimeSpan,
+  type InvoicePreferences,
   type InvoiceSnapshot,
   type ProjectExpenseView,
   personInitials,
@@ -47,6 +48,28 @@ import {
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
 import { InvoiceSheet } from './InvoiceSheet'
 import styles from './ProjectTimeTab.module.css'
+import { TimeReview } from './TimeReview'
+import reviewStyles from './TimeReview.module.css'
+
+type Period = InvoicePreferences['period']
+
+function periodRange(period: Period, offset: number) {
+  if (period === 'week') return weekRange(offset)
+  const now = new Date()
+  const year = now.getUTCFullYear()
+  const month = now.getUTCMonth() + offset
+  const first = new Date(Date.UTC(year, month, 1))
+  const last = new Date(Date.UTC(year, month + 1, 0))
+  return {
+    fromDate: first.toISOString().slice(0, 10),
+    toDate: last.toISOString().slice(0, 10),
+    label: first.toLocaleDateString('en-US', {
+      month: 'long',
+      year: 'numeric',
+      timeZone: 'UTC',
+    }),
+  }
+}
 
 function SourceIcon({ kind }: { kind: ActivityEventKind }) {
   switch (kind) {
@@ -185,8 +208,9 @@ function EntryRow({
                 className={styles.noteInput}
                 value={draftNote}
                 onChange={(e) => setDraftNote(e.target.value)}
-                placeholder="What did you work on?"
-                aria-label="Time entry note"
+                placeholder="Private note"
+                aria-label="Private time entry note"
+                maxLength={1000}
                 onBlur={submitNote}
               />
             </form>
@@ -200,13 +224,18 @@ function EntryRow({
                 setDraftNote(entry.note)
                 setEditingNote(true)
               }}
-              title={entry.note || (editable ? 'Add a note' : undefined)}
+              title={
+                entry.note ? `Private note · ${entry.note}` : 'Private note'
+              }
             >
               {entry.note ? (
-                entry.note
+                <>
+                  <span className={styles.notePlaceholder}>Private · </span>
+                  {entry.note}
+                </>
               ) : (
                 <span className={styles.notePlaceholder}>
-                  {editable ? 'Add note…' : 'No note'}
+                  {editable ? 'Add private note…' : 'No private note'}
                 </span>
               )}
             </button>
@@ -415,7 +444,7 @@ function ExpenseRow({
               />
             </label>
             <label className={styles.field}>
-              <span className={styles.fieldLabel}>Note</span>
+              <span className={styles.fieldLabel}>Private note</span>
               <input
                 type="text"
                 className={styles.input}
@@ -468,7 +497,9 @@ function ExpenseRow({
                 <span className={styles.chip}>{expense.category}</span>
               )}
               {expense.note && (
-                <span className={styles.expenseNote}>{expense.note}</span>
+                <span className={styles.expenseNote}>
+                  Private · {expense.note}
+                </span>
               )}
             </div>
             <span className={statusClass}>{expense.status}</span>
@@ -540,20 +571,20 @@ function ExpenseRow({
   )
 }
 
-/**
- * Project Time tab: week work blocks, unattended agent hours inclusion,
- * manual time logging, collaborator isolation, and owner invoicing.
- */
-export function ProjectTimeTab({
-  project,
-  isOwner,
-  onOpenSettings,
-}: {
+interface TimeTabProps {
   project: ProjectDetail
   isOwner: boolean
   onOpenSettings: () => void
-}) {
-  const [weekOffset, setWeekOffset] = useState(0)
+}
+
+export function ProjectTimeTab(props: TimeTabProps) {
+  return <ProjectTime key={props.project.id} {...props} />
+}
+
+function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
+  const [selection, setSelection] = useState<Period | null>(null)
+  const period = selection ?? 'month'
+  const [offset, setOffset] = useState(0)
   const [personFilter, setPersonFilter] = useState<string>('')
   const [addingManual, setAddingManual] = useState(false)
   const [manualDate, setManualDate] = useState(() =>
@@ -580,13 +611,24 @@ export function ProjectTimeTab({
     null | { kind: 'create' } | { kind: 'view'; invoice: InvoiceSnapshot }
   >(null)
 
-  const week = useMemo(() => weekRange(weekOffset), [weekOffset])
+  const range = useMemo(() => periodRange(period, offset), [period, offset])
 
   const timeQuery = useProjectTime(project.id, {
-    from: week.fromDate,
-    to: week.toDate,
+    from: range.fromDate,
+    to: range.toDate,
     person: isOwner && personFilter ? personFilter : undefined,
   })
+  const preference = timeQuery.data
+    ? (timeQuery.data.preferences?.period ?? 'month')
+    : null
+  useEffect(() => {
+    if (preference && !selection) setSelection(preference)
+  }, [preference, selection])
+
+  const navigate = (unit: Period, step: number) => {
+    setSelection(unit)
+    setOffset(step)
+  }
   const invoicesQuery = useProjectInvoices(project.id, isOwner)
   const createMut = useCreateTimeEntry(project.id)
   const updateMut = useUpdateTimeEntry(project.id)
@@ -712,14 +754,14 @@ export function ProjectTimeTab({
   }
 
   const handleIncludeAgent = (item: AgentHoursDay) => {
-    void createMut.mutateAsync({
+    createMut.mutate({
       started_at: item.started_at,
       ended_at: item.ended_at,
       raw_minutes: item.unattended_minutes,
       billable: true,
+      status: 'draft',
       source: 'agent',
       source_ref: `agent:${item.day}`,
-      note: `Unattended agent work (${item.session_count} ${item.session_count === 1 ? 'run' : 'runs'})`,
       user_email: item.user_email,
     })
   }
@@ -779,13 +821,17 @@ export function ProjectTimeTab({
       : 0
 
   return (
-    <section className={styles.wrap} aria-label="Time">
+    <section
+      className={`${styles.wrap} ${reviewStyles.time}`}
+      aria-label="Time"
+    >
       <div className={styles.metaBar}>
         {client && <span className={styles.metaClient}>{client}</span>}
         {billingRole && <span className={styles.metaRole}>{billingRole}</span>}
         {rateText && <span>{rateText}</span>}
-        <span>Round each block up to {roundMin} min</span>
-        <span>New block after a gap longer than {idleMin} min</span>
+        <span>
+          Rounds up to {roundMin} min · splits after {idleMin} min idle
+        </span>
         {isOwner && (
           <button
             type="button"
@@ -800,8 +846,7 @@ export function ProjectTimeTab({
 
       {isOwner && project.settings?.personalHost && (
         <p className={styles.agentMeta}>
-          <strong>Shared settings</strong> · These settings sync to connected
-          collaboration hubs for client time tracking.
+          Billing settings sync across connected hubs.
         </p>
       )}
       {isOwner && (retainerCents > 0 || activeRecurringCents > 0) && (
@@ -821,7 +866,7 @@ export function ProjectTimeTab({
               {formatMoney(activeRecurringCents)}/mo subscriptions
             </span>
           )}
-          {baseRateCents > 0 && (
+          {baseRateCents > 0 && baseRateCents !== effectiveRateCents && (
             <>
               <span>·</span>
               <span>
@@ -865,52 +910,50 @@ export function ProjectTimeTab({
       )}
 
       <div className={styles.toolbar}>
-        <div className={styles.seg} role="group" aria-label="Week range">
+        <div className={styles.seg} role="group" aria-label="Time period">
+          {(['week', 'month'] as const).map((unit) => (
+            <button
+              type="button"
+              key={unit}
+              className={styles.segBtn}
+              aria-pressed={unit === period}
+              data-active={unit === period}
+              onClick={() => navigate(unit, unit === period ? offset : 0)}
+            >
+              {unit === 'week' ? 'Week' : 'Month'}
+            </button>
+          ))}
+        </div>
+        <div className={styles.seg} role="group" aria-label="Date range">
           <button
             type="button"
             className={styles.navBtn}
-            aria-label="Previous week"
-            onClick={() => setWeekOffset((w) => w - 1)}
+            aria-label={`Previous ${period}`}
+            onClick={() => navigate(period, offset - 1)}
           >
             <ChevronLeft size={15} aria-hidden="true" />
           </button>
           <button
             type="button"
             className={styles.segBtn}
-            data-active={weekOffset === 0 ? 'true' : undefined}
-            onClick={() => setWeekOffset(0)}
+            data-active={offset === 0}
+            onClick={() => navigate(period, 0)}
           >
-            This week
-          </button>
-          <button
-            type="button"
-            className={styles.segBtn}
-            data-active={weekOffset === -1 ? 'true' : undefined}
-            onClick={() => setWeekOffset(-1)}
-          >
-            Last week
+            This {period}
           </button>
           <button
             type="button"
             className={styles.navBtn}
-            aria-label="Next week"
-            onClick={() => setWeekOffset((w) => w + 1)}
+            aria-label={`Next ${period}`}
+            onClick={() => navigate(period, offset + 1)}
           >
             <ChevronRight size={15} aria-hidden="true" />
           </button>
         </div>
 
-        <span className={styles.rangeLabel}>{week.label}</span>
-
-        {data && (
-          <span className={styles.totals}>
-            {formatDuration(data.totals.billable_minutes)}
-            {' · '}
-            <span className={styles.totalsMuted}>
-              {formatMoney(data.totals.billable_cents)}
-            </span>
-          </span>
-        )}
+        <span className={styles.rangeLabel} aria-live="polite">
+          {range.label}
+        </span>
 
         <span className={styles.spacer} />
 
@@ -918,7 +961,14 @@ export function ProjectTimeTab({
           <button
             type="button"
             className="lantern-btn small"
-            onClick={() => setAddingManual((v) => !v)}
+            onClick={() => {
+              setManualDate(
+                offset === 0
+                  ? new Date().toISOString().slice(0, 10)
+                  : range.fromDate,
+              )
+              setAddingManual((v) => !v)
+            }}
           >
             <Plus size={13} aria-hidden="true" />
             Add time
@@ -927,6 +977,7 @@ export function ProjectTimeTab({
             <button
               type="button"
               className="lantern-btn small primary"
+              disabled={!data}
               onClick={() => setInvoiceSheetMode({ kind: 'create' })}
             >
               <FileText size={13} aria-hidden="true" />
@@ -946,6 +997,7 @@ export function ProjectTimeTab({
             type="button"
             className={styles.personPill}
             data-active={personFilter === '' ? 'true' : undefined}
+            aria-pressed={personFilter === ''}
             onClick={() => setPersonFilter('')}
           >
             Everyone
@@ -956,6 +1008,8 @@ export function ProjectTimeTab({
               type="button"
               className={styles.personPill}
               data-active={personFilter === person.email ? 'true' : undefined}
+              aria-pressed={personFilter === person.email}
+              title={person.email}
               onClick={() => setPersonFilter(person.email)}
             >
               <span className={styles.avatar}>
@@ -967,9 +1021,36 @@ export function ProjectTimeTab({
         </div>
       )}
 
+      {data && (
+        <dl className={reviewStyles.totals} aria-label="Billable time">
+          <div>
+            <dt>Draft</dt>
+            <dd>{formatDuration(data.totals.draft_minutes)}</dd>
+          </div>
+          <div>
+            <dt>Approved</dt>
+            <dd>{formatDuration(data.totals.approved_minutes)}</dd>
+          </div>
+          <div>
+            <dt>Invoiced</dt>
+            <dd>{formatDuration(data.totals.invoiced_minutes)}</dd>
+          </div>
+        </dl>
+      )}
+
+      {isOwner && data?.is_owner && (
+        <TimeReview
+          data={data}
+          from={range.fromDate}
+          to={range.toDate}
+          filtered={Boolean(personFilter)}
+        />
+      )}
+
       {addingManual && (
         <form
           className={styles.addForm}
+          data-no-print="true"
           onSubmit={(e) => void handleManualSubmit(e)}
           aria-label="Add manual time entry"
         >
@@ -1009,16 +1090,20 @@ export function ProjectTimeTab({
                 required
               />
             </label>
-            <label className={styles.field}>
-              <span className={styles.fieldLabel}>Note</span>
+            <div className={styles.field}>
+              <span className={styles.fieldLabel}>
+                <label htmlFor="manual-time-note">Note</label> · Private
+              </span>
               <input
+                id="manual-time-note"
                 type="text"
                 className={styles.input}
                 value={manualNote}
+                maxLength={1000}
                 onChange={(e) => setManualNote(e.target.value)}
                 placeholder="Client call, review, design…"
               />
-            </label>
+            </div>
           </div>
           {manualError && (
             <p className={styles.errorText} role="alert">
@@ -1053,8 +1138,11 @@ export function ProjectTimeTab({
         </form>
       )}
 
-      <div className={styles.workspace}>
-        <div className={styles.entriesCol}>
+      <div
+        className={`${styles.workspace} ${reviewStyles.workspace}`}
+        data-no-print="true"
+      >
+        <div className={`${styles.entriesCol} ${reviewStyles.entries}`}>
           {timeQuery.isPending && !data && (
             <div className={styles.emptyBox} role="status">
               <Clock size={20} aria-hidden="true" />
@@ -1084,7 +1172,7 @@ export function ProjectTimeTab({
           {data && !timeQuery.isError && entries.length === 0 && (
             <div className={styles.emptyBox}>
               <Clock size={20} aria-hidden="true" />
-              <span>No time logged in this week yet.</span>
+              <span>No time logged this {period}.</span>
             </div>
           )}
 
@@ -1144,7 +1232,7 @@ export function ProjectTimeTab({
                 type="button"
                 className="lantern-btn small"
                 onClick={() => {
-                  setExpDate(week.fromDate)
+                  setExpDate(range.fromDate)
                   setAddingExpense((v) => !v)
                 }}
               >
@@ -1209,7 +1297,7 @@ export function ProjectTimeTab({
                     />
                   </label>
                   <label className={styles.field}>
-                    <span className={styles.fieldLabel}>Note</span>
+                    <span className={styles.fieldLabel}>Private note</span>
                     <input
                       type="text"
                       className={styles.input}
@@ -1284,7 +1372,7 @@ export function ProjectTimeTab({
               expenses.length === 0 &&
               (!isOwner || recurringExpenses.length === 0) && (
                 <div className={styles.emptyBox}>
-                  <span>No expenses logged in this week yet.</span>
+                  <span>No expenses logged this {period}.</span>
                 </div>
               )}
 
@@ -1332,15 +1420,33 @@ export function ProjectTimeTab({
               <Bot size={15} aria-hidden="true" />
               Unattended agent time
             </h3>
+            {data?.agent_incomplete && (
+              <div role="status" className={styles.agentMeta}>
+                Agent time is incomplete.{' '}
+                <button
+                  type="button"
+                  className={styles.miniBtn}
+                  disabled={timeQuery.isFetching}
+                  onClick={() => void timeQuery.refetch()}
+                >
+                  Retry
+                </button>
+              </div>
+            )}
+            {createMut.isError && createMut.variables.source === 'agent' && (
+              <p className={styles.errorText} role="alert">
+                Couldn’t add the draft. {createMut.error.message}
+              </p>
+            )}
             {!data || (timeQuery.isError && !agentHours.length) ? (
               <span className={styles.agentMeta}>
                 {timeQuery.isError
                   ? 'Couldn’t load agent time.'
                   : 'Checking agent time…'}
               </span>
-            ) : agentHours.length === 0 ? (
+            ) : !data.agent_incomplete && agentHours.length === 0 ? (
               <span className={styles.agentMeta}>
-                No unattended agent runs in this week.
+                No unattended agent time this {period}.
               </span>
             ) : (
               agentHours.map((item) => (
@@ -1353,19 +1459,37 @@ export function ProjectTimeTab({
                       {formatDayShort(item.day)} ·{' '}
                       {formatDuration(item.unattended_minutes)}
                     </span>
-                    <span className={styles.agentMeta}>
-                      {item.session_count}{' '}
-                      {item.session_count === 1 ? 'agent run' : 'agent runs'}
-                      {!item.included && (
-                        <span className={styles.draftPreview}>
+                    {showPerson && (
+                      <span className={styles.agentMeta}>
+                        {item.user_email}
+                      </span>
+                    )}
+                    {!item.included && (
+                      <>
+                        <span className={styles.agentMeta}>
                           Adds {item.rounded_minutes} billable{' '}
                           {item.rounded_minutes === 1 ? 'minute' : 'minutes'}{' '}
                           for {item.unattended_minutes}{' '}
                           {item.unattended_minutes === 1 ? 'minute' : 'minutes'}{' '}
                           of unattended work.
                         </span>
-                      )}
-                    </span>
+                        {item.projected ? (
+                          <span className={styles.draftPreview}>
+                            With this draft ·{' '}
+                            {formatDuration(item.projected.remaining_minutes)}{' '}
+                            remaining
+                            {' · '}
+                            {formatDuration(item.projected.overage_minutes)}{' '}
+                            overage ({formatMoney(item.projected.overage_cents)}
+                            )
+                          </span>
+                        ) : retainerBurn?.includes_hours ? (
+                          <span className={styles.agentMeta}>
+                            Allowance estimate unavailable.
+                          </span>
+                        ) : null}
+                      </>
+                    )}
                   </div>
                   {item.included ? (
                     <span className={`${styles.chip} ${styles.chipApproved}`}>
@@ -1377,7 +1501,7 @@ export function ProjectTimeTab({
                       type="button"
                       className={styles.miniBtn}
                       onClick={() => handleIncludeAgent(item)}
-                      disabled={createMut.isPending}
+                      disabled={createMut.isPending || timeQuery.isFetching}
                     >
                       <Plus size={12} aria-hidden="true" />
                       Add billable draft
@@ -1459,6 +1583,7 @@ export function ProjectTimeTab({
           projectId={project.id}
           projectName={project.name}
           defaultClient={client}
+          defaultAppendix={data?.preferences?.appendix ?? false}
           defaultRoleTitle={billingRole}
           effectiveRateCents={effectiveRateCents}
           discounts={discounts}
@@ -1468,8 +1593,8 @@ export function ProjectTimeTab({
           defaultRetainerRollover={retainerRollover}
           defaultOverageRateCents={overageRateCents}
           recurringExpenses={recurringExpenses}
-          initialStart={week.fromDate}
-          initialEnd={week.toDate}
+          initialStart={range.fromDate}
+          initialEnd={range.toDate}
           people={people}
           existingInvoices={invoices}
           existingInvoice={

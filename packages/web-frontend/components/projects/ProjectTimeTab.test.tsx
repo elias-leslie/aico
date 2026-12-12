@@ -515,13 +515,14 @@ describe('ProjectTimeTab', () => {
       'Waiting for time records through Dec 13, 2026',
     )
     expect(alert).toHaveTextContent(
-      'Ask Nate Freeman to sync before issuing this invoice.',
+      /Nate Freeman (?:can finish syncing after the period ends|to sync before issuing this invoice)/,
     )
     previewResponse.peers[0].synced_at = null
     fireEvent.click(within(alert).getByRole('button', { name: 'Check again' }))
     await within(dialog).findByText(/No sync recorded yet/)
     expect(issuedCalls).toHaveLength(0)
     // Unchecking every contributor keeps Issue disabled instead of silently billing everyone
+    fireEvent.click(within(dialog).getByText('Outcome, charges and people'))
     fireEvent.click(within(dialog).getByLabelText('Kasadis'))
     fireEvent.click(within(dialog).getByLabelText('Nate Freeman'))
     expect(
@@ -541,6 +542,7 @@ describe('ProjectTimeTab', () => {
     await waitFor(() => expect(issueBtn).toBeEnabled())
 
     fireEvent.click(issueBtn)
+    await within(dialog).findByText(/Time records checked through/)
     const printBtn = await within(dialog).findByRole('button', {
       name: 'Print / Save PDF',
     })
@@ -551,6 +553,66 @@ describe('ProjectTimeTab', () => {
     ).toBeVisible()
     fireEvent.click(printBtn)
     expect(printSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a printable monthly draft while sync or review is incomplete and submits only the checked revision', async () => {
+    const print = vi.fn()
+    vi.stubGlobal('print', print)
+    previewResponse = {
+      ok: true,
+      invoice: ISSUED_INVOICE,
+      revision: 'first',
+      behindPeers: [
+        {
+          id: 'peer',
+          name: 'Alex',
+          email: null,
+          synced_at: null,
+          required_at: '2099-12-31T23:59:59Z',
+        },
+      ],
+    }
+    renderTab()
+    await screen.findByTestId('time-entry-e-draft')
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Create invoice' }),
+    )
+    const dialog = within(
+      await screen.findByRole('dialog', { name: 'Create invoice' }),
+    )
+    expect(await dialog.findByText(/Sync is incomplete/)).toBeVisible()
+    expect(previewCalls.at(-1)).toMatchObject({
+      include_drafts: false,
+      appendix: false,
+    })
+    const issue = dialog.getByRole('button', { name: 'Issue invoice' })
+    expect(issue).toBeDisabled()
+    fireEvent.click(await dialog.findByRole('button', { name: /Print draft/ }))
+    expect(print).toHaveBeenCalledTimes(1)
+    expect(issuedCalls).toHaveLength(0)
+    previewResponse = {
+      ok: true,
+      invoice: ISSUED_INVOICE,
+      revision: 'second',
+      reviewCount: 1,
+    }
+    fireEvent.click(dialog.getByLabelText('Include work appendix'))
+    expect(await dialog.findByText(/item needs review/)).toBeVisible()
+    expect(issue).toBeDisabled()
+    previewResponse = { ok: true, invoice: ISSUED_INVOICE, revision: 'final' }
+    fireEvent.click(dialog.getByText('Outcome, charges and people'))
+    fireEvent.change(dialog.getByLabelText('Outcome summary'), {
+      target: { value: 'Faster booking on phones.' },
+    })
+    await waitFor(() => expect(issue).toBeEnabled())
+    fireEvent.click(issue)
+    await waitFor(() =>
+      expect(issuedCalls[0]).toMatchObject({
+        revision: 'final',
+        appendix: true,
+        summary: 'Faster booking on phones.',
+      }),
+    )
   })
 
   it('hides owner-only invoicing and person filters in collaborator mode', async () => {
@@ -798,6 +860,7 @@ describe('ProjectTimeTab', () => {
     expect(within(dialog).getByText(/After discounts/)).toBeInTheDocument()
 
     // Unchecking "Bill overage" displays complimentary notice and requests billOverage: false
+    fireEvent.click(within(dialog).getByText('Outcome, charges and people'))
     const overageCheckbox = within(dialog).getByLabelText(/Bill overage/)
     expect(overageCheckbox).toBeChecked()
     fireEvent.click(overageCheckbox)
@@ -1042,6 +1105,7 @@ describe('ProjectTimeTab', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Create invoice' })
 
     // Already-billed monthly retainer & codex default UNCHECKED; unbilled gemini defaults CHECKED (#14).
+    fireEvent.click(within(dialog).getByText('Outcome, charges and people'))
     const retainerCb = within(dialog).getByLabelText(/Monthly retainer/)
     const codexCb = within(dialog).getByLabelText(/Codex Pro subscription/)
     const geminiCb = within(dialog).getByLabelText(/Gemini subscription/)

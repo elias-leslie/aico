@@ -179,6 +179,7 @@ export function InvoiceSheet({
   projectId,
   projectName,
   defaultClient,
+  defaultAppendix = false,
   defaultRoleTitle = null,
   effectiveRateCents = 0,
   discounts = [],
@@ -197,6 +198,7 @@ export function InvoiceSheet({
 }: {
   projectId: string
   projectName: string
+  defaultAppendix?: boolean
   defaultClient: string | null
   defaultRoleTitle?: string | null
   effectiveRateCents?: number
@@ -229,7 +231,10 @@ export function InvoiceSheet({
     people.map((p) => p.email),
   )
   const [includeTimeEntries, setIncludeTimeEntries] = useState(true)
-  const [includeDrafts, setIncludeDrafts] = useState(true)
+  const [includeDrafts, setIncludeDrafts] = useState(false)
+  const [summary, setSummary] = useState('')
+  const [appendix, setAppendix] = useState(defaultAppendix)
+  const lastRequest = useRef(0)
   const [clientName, setClientName] = useState(defaultClient ?? projectName)
   const [roleTitle, setRoleTitle] = useState(defaultRoleTitle ?? '')
 
@@ -282,7 +287,7 @@ export function InvoiceSheet({
     () =>
       (expensesQuery.data?.expenses ?? []).filter(
         (exp) =>
-          exp.billable && exp.status !== 'invoiced' && exp.invoice_id === null,
+          exp.billable && exp.status === 'approved' && exp.invoice_id === null,
       ),
     [expensesQuery.data?.expenses],
   )
@@ -329,6 +334,8 @@ export function InvoiceSheet({
           : {}
         : { includeTimeEntries: false, people: [] }),
       include_drafts: includeDrafts,
+      summary: summary.trim(),
+      appendix,
       ...(hasRetainer && includeRetainer
         ? {
             includeRetainer: true,
@@ -356,6 +363,8 @@ export function InvoiceSheet({
     }
   }, [
     billOverage,
+    summary,
+    appendix,
     clientName,
     defaultRetainerRollover,
     defaultRoleTitle,
@@ -377,7 +386,11 @@ export function InvoiceSheet({
     selectedRecurringIds,
   ])
 
+  const [checkedPayload, setCheckedPayload] = useState('')
+  const payload = JSON.stringify(buildPayload())
+  const currentPreview = checkedPayload === payload
   const runPreview = useCallback(async () => {
+    const request = ++lastRequest.current
     setPreviewError(null)
     setIssueError(null)
     setIssueBehindPeers(null)
@@ -387,14 +400,18 @@ export function InvoiceSheet({
     }
     try {
       const res = await previewMut.mutateAsync(buildPayload())
-      setPreview(res)
+      if (request === lastRequest.current) {
+        setCheckedPayload(payload)
+        setPreview(res)
+      }
     } catch (err) {
+      if (request !== lastRequest.current) return
       setPreview(null)
       setPreviewError(
         err instanceof Error ? err.message : 'Couldn’t preview invoice',
       )
     }
-  }, [buildPayload, noPeopleSelected, previewMut.mutateAsync])
+  }, [buildPayload, payload, noPeopleSelected, previewMut.mutateAsync])
 
   useEffect(() => {
     panelRef.current?.focus()
@@ -445,19 +462,30 @@ export function InvoiceSheet({
     setIssueError(null)
     setIssueBehindPeers(null)
     if (noPeopleSelected) return
-    const res = await issueMut.mutateAsync(buildPayload())
-    if (res.ok) {
-      setIssued(res.invoice)
-      return
+    if (!canIssue || !preview?.ok) return
+    try {
+      const res = await issueMut.mutateAsync({
+        ...buildPayload(),
+        revision: preview.revision,
+      })
+      if (res.ok) {
+        setIssued(res.invoice)
+        return
+      }
+      if (res.error === 'peer_watermark_behind' && res.peers) {
+        setIssueBehindPeers(res.peers)
+      }
+      setIssueError(res.detail)
+    } catch {
+      setIssueError(
+        'Couldn’t confirm issuance. Check issued invoices before trying again.',
+      )
     }
-    if (res.error === 'peer_watermark_behind' && res.peers) {
-      setIssueBehindPeers(res.peers)
-    }
-    setIssueError(res.detail)
   }
 
   const behindPeers =
     issueBehindPeers ??
+    (preview?.ok && preview.behindPeers?.length ? preview.behindPeers : null) ??
     (preview && !preview.ok && preview.error === 'peer_watermark_behind'
       ? preview.peers
       : null)
@@ -507,11 +535,19 @@ export function InvoiceSheet({
     </button>
   )
 
+  const held = preview?.ok
+    ? (preview.reviewCount ?? 0) + (preview.draftCount ?? 0)
+    : 0
   const canIssue =
     !issued &&
     !noPeopleSelected &&
     !previewMut.isPending &&
     !issueMut.isPending &&
+    !expensesQuery.isFetching &&
+    !expensesQuery.isError &&
+    currentPreview &&
+    !issueError &&
+    !held &&
     Boolean(preview?.ok) &&
     !behindPeers
 
@@ -551,7 +587,11 @@ export function InvoiceSheet({
             <InvoiceView invoice={issued} showStandaloneLink />
           ) : (
             <>
-              <div className={styles.configBox} data-no-print="true">
+              <fieldset
+                disabled={issueMut.isPending}
+                className={styles.configBox}
+                data-no-print="true"
+              >
                 <div className={styles.addGrid}>
                   <label className={styles.field}>
                     <span className={styles.fieldLabel}>Period start</span>
@@ -583,7 +623,19 @@ export function InvoiceSheet({
                   </label>
                 </div>
 
-                {(defaultRoleTitle || roleTitle) && (
+                <details className={styles.invoiceOptions}>
+                  <summary>Outcome, charges and people</summary>
+                  <label className={styles.field}>
+                    <span className={styles.fieldLabel}>Outcome summary</span>
+                    <textarea
+                      className={styles.input}
+                      rows={2}
+                      maxLength={360}
+                      value={summary}
+                      placeholder="Use the reviewed deliverables"
+                      onChange={(event) => setSummary(event.target.value)}
+                    />
+                  </label>
                   <label className={styles.field}>
                     <span className={styles.fieldLabel}>
                       Role / title on invoice
@@ -597,218 +649,159 @@ export function InvoiceSheet({
                       placeholder="Role / title"
                     />
                   </label>
-                )}
 
-                {hasRetainer && (
-                  <div className={styles.invoiceConfigSection}>
-                    <label className={styles.checkLabel}>
-                      <input
-                        type="checkbox"
-                        checked={includeRetainer}
-                        onChange={(e) => setIncludeRetainer(e.target.checked)}
-                      />
-                      {retainerLabel || 'Monthly retainer'} (
-                      {formatMoney(retainerCents)})
-                      {retainerAlreadyBilledForRange && (
-                        <span className={styles.totalsMuted}>
-                          {' '}
-                          · already invoiced for {currentRangeMonths.join(', ')}
-                        </span>
-                      )}
-                    </label>
-                    {includeRetainer && (
-                      <>
-                        <div
-                          className={styles.invoiceRadioGroup}
-                          role="radiogroup"
-                          aria-label="Retainer hour billing"
-                        >
-                          <label className={styles.checkLabel}>
-                            <input
-                              type="radio"
-                              name="retainer-hours-mode"
-                              checked={retainerIncludesHours}
-                              onChange={() => setRetainerIncludesHours(true)}
-                            />
-                            Tracked hours included in retainer ($0 extra, shown
-                            as work log)
-                          </label>
-                          <label className={styles.checkLabel}>
-                            <input
-                              type="radio"
-                              name="retainer-hours-mode"
-                              checked={!retainerIncludesHours}
-                              onChange={() => setRetainerIncludesHours(false)}
-                            />
-                            Bill hours in addition to retainer
-                          </label>
-                        </div>
-
-                        {retainerIncludesHours && (
-                          <div className={styles.invoiceInlineRow}>
-                            <label className={styles.field}>
-                              <span className={styles.fieldLabel}>
-                                Overage rate ($/h)
-                              </span>
+                  {hasRetainer && (
+                    <div className={styles.invoiceConfigSection}>
+                      <label className={styles.checkLabel}>
+                        <input
+                          type="checkbox"
+                          checked={includeRetainer}
+                          onChange={(e) => setIncludeRetainer(e.target.checked)}
+                        />
+                        {retainerLabel || 'Monthly retainer'} (
+                        {formatMoney(retainerCents)})
+                        {retainerAlreadyBilledForRange && (
+                          <span className={styles.totalsMuted}>
+                            {' '}
+                            · already invoiced for{' '}
+                            {currentRangeMonths.join(', ')}
+                          </span>
+                        )}
+                      </label>
+                      {includeRetainer && (
+                        <>
+                          <div
+                            className={styles.invoiceRadioGroup}
+                            role="radiogroup"
+                            aria-label="Retainer hour billing"
+                          >
+                            <label className={styles.checkLabel}>
                               <input
-                                type="number"
-                                min="0"
-                                step="0.01"
-                                className={styles.input}
-                                style={{ maxWidth: 110 }}
-                                aria-label="Invoice overage rate"
-                                placeholder={overagePlaceholder}
-                                value={overageRateDollars}
-                                onChange={(e) =>
-                                  setOverageRateDollars(e.target.value)
-                                }
+                                type="radio"
+                                name="retainer-hours-mode"
+                                checked={retainerIncludesHours}
+                                onChange={() => setRetainerIncludesHours(true)}
                               />
+                              Tracked hours included in retainer ($0 extra,
+                              shown as work log)
+                            </label>
+                            <label className={styles.checkLabel}>
+                              <input
+                                type="radio"
+                                name="retainer-hours-mode"
+                                checked={!retainerIncludesHours}
+                                onChange={() => setRetainerIncludesHours(false)}
+                              />
+                              Bill hours in addition to retainer
                             </label>
                           </div>
-                        )}
 
-                        {retainerIncludesHours && previewOverageMinutes > 0 && (
-                          <>
+                          {retainerIncludesHours && (
                             <div className={styles.invoiceInlineRow}>
-                              <label className={styles.checkLabel}>
+                              <label className={styles.field}>
+                                <span className={styles.fieldLabel}>
+                                  Overage rate ($/h)
+                                </span>
                                 <input
-                                  type="checkbox"
-                                  checked={billOverage}
+                                  type="number"
+                                  min="0"
+                                  step="0.01"
+                                  className={styles.input}
+                                  style={{ maxWidth: 110 }}
+                                  aria-label="Invoice overage rate"
+                                  placeholder={overagePlaceholder}
+                                  value={overageRateDollars}
                                   onChange={(e) =>
-                                    setBillOverage(e.target.checked)
+                                    setOverageRateDollars(e.target.value)
                                   }
                                 />
-                                Bill overage (
-                                {formatHoursDecimal(previewOverageMinutes)} @{' '}
-                                {formatMoney(previewOverageRateCents)}/h ={' '}
-                                {formatMoney(previewRawOverageCents)})
                               </label>
                             </div>
-                            {!billOverage && (
-                              <span className={styles.invoiceWaivedNote}>
-                                Overage waived — complimentary ($0.00)
-                              </span>
+                          )}
+
+                          {retainerIncludesHours &&
+                            previewOverageMinutes > 0 && (
+                              <>
+                                <div className={styles.invoiceInlineRow}>
+                                  <label className={styles.checkLabel}>
+                                    <input
+                                      type="checkbox"
+                                      checked={billOverage}
+                                      onChange={(e) =>
+                                        setBillOverage(e.target.checked)
+                                      }
+                                    />
+                                    Bill overage (
+                                    {formatHoursDecimal(previewOverageMinutes)}{' '}
+                                    @ {formatMoney(previewOverageRateCents)}/h ={' '}
+                                    {formatMoney(previewRawOverageCents)})
+                                  </label>
+                                </div>
+                                {!billOverage && (
+                                  <span className={styles.invoiceWaivedNote}>
+                                    Overage waived — complimentary ($0.00)
+                                  </span>
+                                )}
+                              </>
                             )}
-                          </>
-                        )}
-                      </>
-                    )}
-                  </div>
-                )}
-
-                {discounts.length > 0 && (
-                  <div className={styles.invoiceConfigSection}>
-                    <span className={styles.fieldLabel}>Discounts</span>
-                    <div className={styles.invoiceCheckList}>
-                      {discounts.map((disc) => (
-                        <label key={disc.id} className={styles.checkLabel}>
-                          <input
-                            type="checkbox"
-                            checked={selectedDiscountIds.includes(disc.id)}
-                            onChange={() => toggleDiscount(disc.id)}
-                          />
-                          {disc.label} (
-                          {disc.kind === 'percent'
-                            ? `−${disc.amount}%`
-                            : disc.kind === 'rate_cents'
-                              ? `−${formatMoney(disc.amount)}/h`
-                              : `−${formatMoney(disc.amount)}`}
-                          )
-                        </label>
-                      ))}
+                        </>
+                      )}
                     </div>
-                  </div>
-                )}
-
-                {recurringExpenses.length > 0 && (
-                  <div className={styles.invoiceConfigSection}>
-                    <span className={styles.fieldLabel}>
-                      Recurring monthly expenses
-                    </span>
-                    <div className={styles.invoiceCheckList}>
-                      {recurringExpenses.map((item) => {
-                        const claimed = billedClaims.recurringMonths.get(
-                          item.id,
-                        )
-                        const alreadyBilled =
-                          currentRangeMonths.length > 0 &&
-                          currentRangeMonths.every((m) => claimed?.has(m))
-                        return (
-                          <label key={item.id} className={styles.checkLabel}>
-                            <input
-                              type="checkbox"
-                              checked={selectedRecurringIds.includes(item.id)}
-                              onChange={() => toggleRecurring(item.id)}
-                            />
-                            {item.description} ({formatMoney(item.amountCents)})
-                            {alreadyBilled && (
-                              <span className={styles.totalsMuted}>
-                                {' '}
-                                · already invoiced for{' '}
-                                {currentRangeMonths.join(', ')}
-                              </span>
-                            )}
-                          </label>
-                        )
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {eligibleOneOffExpenses.length > 0 && (
-                  <div className={styles.invoiceConfigSection}>
-                    <span className={styles.fieldLabel}>
-                      One-off expenses in range
-                    </span>
-                    <div className={styles.invoiceCheckList}>
-                      {eligibleOneOffExpenses.map((exp) => (
-                        <label key={exp.id} className={styles.checkLabel}>
-                          <input
-                            type="checkbox"
-                            checked={!deselectedExpenseIds.has(exp.id)}
-                            onChange={() => toggleExpense(exp.id)}
-                          />
-                          {exp.incurred_on} · {exp.description} (
-                          {formatMoney(exp.amount_cents)})
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                <div className={styles.invoiceConfigSection}>
-                  {(hasRetainer ||
-                    recurringExpenses.length > 0 ||
-                    eligibleOneOffExpenses.length > 0) && (
-                    <label className={styles.checkLabel}>
-                      <input
-                        type="checkbox"
-                        checked={includeTimeEntries}
-                        onChange={(e) =>
-                          setIncludeTimeEntries(e.target.checked)
-                        }
-                      />
-                      Include time entries
-                    </label>
                   )}
 
-                  {includeTimeEntries && people.length > 1 && (
-                    <div className={styles.field}>
-                      <span className={styles.fieldLabel}>People included</span>
-                      <div className={styles.peopleBar}>
-                        {people.map((person) => {
-                          const checked = selectedPeople.includes(person.email)
+                  {discounts.length > 0 && (
+                    <div className={styles.invoiceConfigSection}>
+                      <span className={styles.fieldLabel}>Discounts</span>
+                      <div className={styles.invoiceCheckList}>
+                        {discounts.map((disc) => (
+                          <label key={disc.id} className={styles.checkLabel}>
+                            <input
+                              type="checkbox"
+                              checked={selectedDiscountIds.includes(disc.id)}
+                              onChange={() => toggleDiscount(disc.id)}
+                            />
+                            {disc.label} (
+                            {disc.kind === 'percent'
+                              ? `−${disc.amount}%`
+                              : disc.kind === 'rate_cents'
+                                ? `−${formatMoney(disc.amount)}/h`
+                                : `−${formatMoney(disc.amount)}`}
+                            )
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {recurringExpenses.length > 0 && (
+                    <div className={styles.invoiceConfigSection}>
+                      <span className={styles.fieldLabel}>
+                        Recurring monthly expenses
+                      </span>
+                      <div className={styles.invoiceCheckList}>
+                        {recurringExpenses.map((item) => {
+                          const claimed = billedClaims.recurringMonths.get(
+                            item.id,
+                          )
+                          const alreadyBilled =
+                            currentRangeMonths.length > 0 &&
+                            currentRangeMonths.every((m) => claimed?.has(m))
                           return (
-                            <label
-                              key={person.email}
-                              className={styles.checkLabel}
-                            >
+                            <label key={item.id} className={styles.checkLabel}>
                               <input
                                 type="checkbox"
-                                checked={checked}
-                                onChange={() => togglePerson(person.email)}
+                                checked={selectedRecurringIds.includes(item.id)}
+                                onChange={() => toggleRecurring(item.id)}
                               />
-                              {person.name}
+                              {item.description} (
+                              {formatMoney(item.amountCents)})
+                              {alreadyBilled && (
+                                <span className={styles.totalsMuted}>
+                                  {' '}
+                                  · already invoiced for{' '}
+                                  {currentRangeMonths.join(', ')}
+                                </span>
+                              )}
                             </label>
                           )
                         })}
@@ -816,23 +809,119 @@ export function InvoiceSheet({
                     </div>
                   )}
 
-                  <div className={styles.addFoot}>
-                    {includeTimeEntries && (
+                  {eligibleOneOffExpenses.length > 0 && (
+                    <div className={styles.invoiceConfigSection}>
+                      <span className={styles.fieldLabel}>
+                        One-off expenses in range
+                      </span>
+                      <div className={styles.invoiceCheckList}>
+                        {eligibleOneOffExpenses.map((exp) => (
+                          <label key={exp.id} className={styles.checkLabel}>
+                            <input
+                              type="checkbox"
+                              checked={!deselectedExpenseIds.has(exp.id)}
+                              onChange={() => toggleExpense(exp.id)}
+                            />
+                            {exp.incurred_on} · {exp.description} (
+                            {formatMoney(exp.amount_cents)})
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className={styles.invoiceConfigSection}>
+                    {(hasRetainer ||
+                      recurringExpenses.length > 0 ||
+                      eligibleOneOffExpenses.length > 0) && (
                       <label className={styles.checkLabel}>
                         <input
                           type="checkbox"
-                          checked={includeDrafts}
-                          onChange={(e) => setIncludeDrafts(e.target.checked)}
+                          checked={includeTimeEntries}
+                          onChange={(e) =>
+                            setIncludeTimeEntries(e.target.checked)
+                          }
                         />
-                        Include draft entries
+                        Include time entries
                       </label>
                     )}
-                    <span className={styles.spacer} />
-                    {!behindPeers && checkAgain}
-                  </div>
-                </div>
-              </div>
 
+                    {includeTimeEntries && people.length > 1 && (
+                      <div className={styles.field}>
+                        <span className={styles.fieldLabel}>
+                          People included
+                        </span>
+                        <div className={styles.peopleBar}>
+                          {people.map((person) => {
+                            const checked = selectedPeople.includes(
+                              person.email,
+                            )
+                            return (
+                              <label
+                                key={person.email}
+                                className={styles.checkLabel}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => togglePerson(person.email)}
+                                />
+                                {person.name}
+                              </label>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className={styles.addFoot}>
+                      {includeTimeEntries && (
+                        <label className={styles.checkLabel}>
+                          <input
+                            type="checkbox"
+                            checked={includeDrafts}
+                            onChange={(e) => setIncludeDrafts(e.target.checked)}
+                          />
+                          Preview reviewed human drafts
+                        </label>
+                      )}
+                      <span className={styles.spacer} />
+                    </div>
+                  </div>
+                </details>
+                <div className={styles.addFoot}>
+                  <label className={styles.checkLabel}>
+                    <input
+                      type="checkbox"
+                      checked={appendix}
+                      onChange={(e) => setAppendix(e.target.checked)}
+                    />
+                    Include work appendix
+                  </label>
+                  <span className={styles.spacer} />
+                  {!behindPeers && checkAgain}
+                </div>
+              </fieldset>
+
+              {expensesQuery.isError && (
+                <p className={styles.errorText} role="alert">
+                  Couldn’t check expenses.{' '}
+                  <button
+                    className="lantern-btn small"
+                    type="button"
+                    onClick={() => void expensesQuery.refetch()}
+                  >
+                    Try again
+                  </button>
+                </p>
+              )}
+              {held > 0 && (
+                <div className={styles.watermarkWarn} role="alert">
+                  {held} {held === 1 ? 'item needs' : 'items need'} review in
+                  Time. Approve the work and confirm its description or leave it
+                  off the invoice.
+                </div>
+              )}
               {behindPeers && behindPeers.length > 0 && (
                 <div className={styles.watermarkWarn} role="alert">
                   <div className={styles.watermarkWarnTitle}>
@@ -840,6 +929,12 @@ export function InvoiceSheet({
                     Waiting for time records through{' '}
                     {formatDateLong(behindPeers[0].required_at || rangeEnd)}
                   </div>
+                  {preview?.ok && (
+                    <p>
+                      Sync is incomplete. This draft may change. Issuing is
+                      unavailable until the period has synced.
+                    </p>
+                  )}
                   <ul className={styles.watermarkList}>
                     {behindPeers.map((peer) => {
                       const name = peer.name || peer.email || peer.id
@@ -856,7 +951,9 @@ export function InvoiceSheet({
                           ) : (
                             'No sync recorded yet.'
                           )}{' '}
-                          Ask {name} to sync before issuing this invoice.
+                          {Date.parse(peer.required_at) > Date.now()
+                            ? `${name} can finish syncing after the period ends.`
+                            : `Ask ${name} to sync before issuing this invoice.`}
                         </li>
                       )
                     })}
@@ -907,9 +1004,14 @@ export function InvoiceSheet({
                 </p>
               )}
 
-              {preview?.ok && (
-                <InvoiceView invoice={preview.invoice} isPreview />
-              )}
+              {preview?.ok &&
+                currentPreview &&
+                !issueError &&
+                !previewMut.isPending &&
+                !expensesQuery.isFetching &&
+                !expensesQuery.isError && (
+                  <InvoiceView invoice={preview.invoice} isPreview />
+                )}
             </>
           )}
         </div>

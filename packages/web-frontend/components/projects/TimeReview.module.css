@@ -1,0 +1,125 @@
+section.time {
+  gap: 9px;
+  overflow-wrap: anywhere;
+}
+
+.time .workspace {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.entries {
+  flex: 999 1 550px;
+}
+
+.workspace > aside {
+  flex: 1 1 280px;
+}
+
+.totals {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+  padding: 8px 10px;
+  background: var(--rim);
+  border: 1px solid var(--frame-edge);
+  border-radius: 9px;
+}
+
+.totals > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.totals dt,
+.hint,
+.panels small {
+  margin: 0;
+  color: var(--mist);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.totals dd {
+  margin: 0;
+  font: 600 13px var(--font-mono);
+}
+
+.panels {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+}
+
+.panels > details {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.panels > details[open] {
+  flex-basis: 100%;
+}
+
+.panels summary {
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.alias {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  align-items: center;
+  gap: 4px 12px;
+}
+
+.row {
+  margin-top: 6px;
+  border-top: 1px solid var(--frame-edge);
+}
+
+.row > summary {
+  font-size: 12px;
+  color: var(--mist);
+}
+
+.row strong,
+.row > summary:hover {
+  color: var(--bone);
+}
+
+.date {
+  font-family: var(--font-mono);
+}
+
+.evidence {
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.evidence ul {
+  margin: 0;
+  padding-left: 1.5em;
+}
+
+.form .description {
+  height: auto;
+  padding-block: 6px;
+  resize: vertical;
+}
+
+@media (max-width: 1023px), (pointer: coarse) {
+  .panels summary,
+  .panels button,
+  .panels select {
+    min-height: 44px;
+  }
+}
