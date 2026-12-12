@@ -40,6 +40,31 @@ function coversHours(invoice: InvoiceSnapshot) {
   return (invoice.retainer_summary ?? invoice.retainer_line)?.includes_hours
 }
 
+function clientName(invoice: InvoiceSnapshot) {
+  // Older invoices can contain unreviewed text or a project fallback.
+  if (!invoice.presentation) return null
+  const name = invoice.client.name.trim()
+  const normalized = name.toLowerCase()
+  if (normalized === invoice.project_name.trim().toLowerCase()) {
+    return invoice.client_name_confirmed === true ? name : null
+  }
+  return normalized === invoice.project_id.trim().toLowerCase() ? null : name
+}
+
+function publicNumber(invoice: InvoiceSnapshot) {
+  // Only the frozen display number can supply a prefix. The immutable
+  // number starts with the internal hub name.
+  const display = invoice.display_number
+  if (
+    display &&
+    display.toLowerCase() !== invoice.number.toLowerCase() &&
+    /^(?:[a-z0-9-]+-)?\d{4}-\d+$/i.test(display)
+  ) {
+    return display
+  }
+  return /(?:^|-)(\d{4}-\d+)$/.exec(invoice.number)?.[1]
+}
+
 // formatDateLong returns its input for an invalid date. Never echo a raw field.
 function date(value: string) {
   if (/^\d{4}-\d{2}$/.test(value)) return value
@@ -268,17 +293,8 @@ export function InvoiceView({
   isPreview?: boolean
   showStandaloneLink?: boolean
 }) {
-  const { presentation } = invoice
-  // Legacy text wasn't reviewed. Even a new form can default the client
-  // field to the project when billing settings have no client.
-  const name = presentation && invoice.client.name.trim()
-  const client =
-    name &&
-    ![invoice.project_name, invoice.project_id].some(
-      (value) => value.trim().toLowerCase() === name.toLowerCase(),
-    )
-      ? name
-      : null
+  const { presentation, billing_profile: profile } = invoice
+  const client = clientName(invoice)
   const covered = coversHours(invoice)
   const currency = /^[a-z]{3}$/i.test(invoice.currency)
     ? invoice.currency.toUpperCase()
@@ -287,9 +303,7 @@ export function InvoiceView({
   const appendix = presentation?.appendix
     ? groups.filter((group) => group.details.length)
     : []
-  const number = isPreview
-    ? null
-    : /(?:^|-)(\d{4}-\d+)$/.exec(invoice.number)?.[1]
+  const number = isPreview ? null : publicNumber(invoice)
   const title = isPreview
     ? 'Draft invoice'
     : number
@@ -349,6 +363,12 @@ export function InvoiceView({
                 Bill to <strong>{client}</strong>
               </p>
             )}
+            {profile?.business && (
+              <p>
+                From <strong>{profile.business}</strong>
+              </p>
+            )}
+            {profile?.contact && <p>Contact {profile.contact}</p>}
             {presentation && invoice.role_title && (
               <p>Role: {invoice.role_title}</p>
             )}
@@ -407,6 +427,22 @@ export function InvoiceView({
         )}
         <Allowance invoice={invoice} />
         <Charges invoice={invoice} currency={currency} />
+        {profile &&
+          (profile.payee || profile.terms || profile.instructions) && (
+            <footer className={styles.payment}>
+              {profile.payee && (
+                <span>
+                  Pay to <strong>{profile.payee}</strong>
+                </span>
+              )}
+              {profile.terms && (
+                <span>
+                  Terms <strong>{profile.terms}</strong>
+                </span>
+              )}
+              {profile.instructions && <p>{profile.instructions}</p>}
+            </footer>
+          )}
 
         {appendix.length > 0 && (
           <section aria-label="Work appendix" className={styles.appendix}>

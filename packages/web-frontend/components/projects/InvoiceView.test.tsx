@@ -79,6 +79,15 @@ const presentation = {
   ],
 }
 
+const profile = {
+  payee: 'Jamie Smith',
+  business: 'Harbor Design',
+  contact: 'billing@harbor.test',
+  instructions: 'Use the invoice number as the payment reference.',
+  terms: 'Net 30',
+  prefix: 'HD',
+}
+
 const invoice: InvoiceSnapshot = {
   schema_version: 1,
   id: 'private/invoice',
@@ -165,6 +174,78 @@ function clientDocument() {
 }
 
 describe('InvoiceView', () => {
+  it('prints the frozen billing details and public number, including the number on the appendix', () => {
+    const issued = {
+      ...invoice,
+      presentation: { ...presentation, appendix: true },
+      billing_profile: { ...profile, private_note: 'Private accounting note' },
+      display_number: 'HD-AB12-2026-014',
+      project_name: 'Cedar Lodge',
+      client_name_confirmed: true,
+      payment_status: 'Paid in full',
+      reserve_cents: 12345,
+      cost_cents: 6789,
+    }
+    render(<InvoiceView invoice={issued} />)
+    const doc = clientDocument()
+    expect(doc).toHaveAccessibleName('Invoice HD-AB12-2026-014')
+    expect(doc).toHaveTextContent(/Bill to Cedar Lodge/)
+    expect(doc).toHaveTextContent(profile.business)
+    expect(doc).toHaveTextContent(profile.contact)
+    expect(doc).toHaveTextContent('Product engineer')
+    expect(doc).toHaveTextContent(/Total \(USD\).*\$3,400.00/)
+    expect(doc).toHaveTextContent(/Pay to Jamie Smith/)
+    expect(doc).toHaveTextContent(profile.terms)
+    expect(doc).toHaveTextContent(profile.instructions)
+    expect(doc.outerHTML).not.toMatch(/Paid in full|12345|123\.45|6789|67\.89/)
+    const appendix = within(doc).getByRole('region', { name: /appendix/i })
+    expect(appendix).toHaveTextContent('Invoice HD-AB12-2026-014 · Cedar Lodge')
+    expect(appendix).not.toHaveTextContent(profile.instructions)
+  })
+
+  it('previews the public payment details without a provisional number on either page', () => {
+    render(
+      <InvoiceView
+        invoice={{
+          ...invoice,
+          presentation: { ...presentation, appendix: true },
+          billing_profile: { ...profile, business: '', contact: '', terms: '' },
+          display_number: 'HD-AB12-2026-014',
+        }}
+        isPreview
+      />,
+    )
+    const doc = clientDocument()
+    expect(doc).toHaveAccessibleName('Draft invoice')
+    expect(doc).toHaveTextContent(profile.payee)
+    expect(doc).toHaveTextContent(profile.instructions)
+    expect(doc.outerHTML).not.toMatch(/HD-AB12|2026-014|Contact|Terms|From/)
+  })
+
+  it('omits blank profile fields and never prints a canonical number as a public label', () => {
+    render(
+      <InvoiceView
+        invoice={{
+          ...invoice,
+          display_number: invoice.number,
+          billing_profile: {
+            payee: '',
+            business: '',
+            contact: '',
+            terms: '',
+            instructions: '',
+            prefix: '',
+          },
+        }}
+      />,
+    )
+    const doc = clientDocument()
+    expect(doc).toHaveAccessibleName('Invoice 2026-014')
+    expect(doc).not.toHaveTextContent(
+      /Pay to|From|Contact|Terms|Payment instructions/,
+    )
+  })
+
   it('prints the draft directly, with the reviewed work and no invoice number or appendix', () => {
     const print = vi.fn()
     vi.stubGlobal('print', print)
@@ -263,6 +344,19 @@ describe('InvoiceView', () => {
           ...invoice,
           client: { name: invoice.project_name.toUpperCase() },
           presentation: { ...presentation, appendix: true },
+        }}
+      />,
+    )
+    expect(clientDocument()).not.toHaveTextContent('Bill to')
+  })
+
+  it('keeps the internal project ID off the invoice even with a confirmed client', () => {
+    render(
+      <InvoiceView
+        invoice={{
+          ...invoice,
+          client: { name: invoice.project_id },
+          client_name_confirmed: true,
         }}
       />,
     )

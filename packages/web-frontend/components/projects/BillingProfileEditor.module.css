@@ -1,0 +1,15 @@
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px 12px;
+}
+
+.fields > div:last-child {
+  grid-column: 1 / -1;
+}
+
+@media print {
+  .editor[data-no-print] {
+    display: none;
+  }
+}

@@ -193,6 +193,17 @@
   font-weight: 600;
 }
 
+.payment {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin-top: 12px;
+}
+
+.payment p {
+  flex-basis: 100%;
+}
+
 .appendix {
   margin-top: 24px;
   padding-top: 18px;
@@ -282,6 +293,11 @@
   .ledger > div,
   .ledger:last-child,
   .document .allowance {
+    break-inside: avoid;
+  }
+
+  .payment {
+    break-before: avoid;
     break-inside: avoid;
   }
 

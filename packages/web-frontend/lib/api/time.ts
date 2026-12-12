@@ -62,7 +62,17 @@ export interface InvoicePreferences {
   aliases: Record<string, string>
 }
 
+export interface BillingProfile {
+  payee: string
+  business: string
+  contact: string
+  instructions: string
+  terms: string
+  prefix: string
+}
+
 export interface WorkReview {
+  autoEligible?: boolean
   state: 'review' | 'suggested' | 'ready' | 'excluded'
   title: string
   description: string
@@ -124,6 +134,7 @@ export interface TimePerson {
 }
 
 export interface ProjectTimeResponse {
+  owner_today?: string
   preferences?: InvoicePreferences
   agent_incomplete?: boolean
   project_id: string
@@ -295,6 +306,9 @@ export interface InvoicePersonSummary {
 }
 
 export interface InvoiceSnapshot {
+  billing_profile?: BillingProfile
+  display_number?: string
+  client_name_confirmed?: boolean
   presentation?: {
     summary: string
     appendix: boolean
@@ -611,9 +625,41 @@ export function saveInvoicePreferences(
   return updateReview(projectId, 'invoice-preferences', prefs)
 }
 
+function billingProfileUrl(projectId: string) {
+  return `/api/time/projects/${encodeURIComponent(projectId)}/billing-profile`
+}
+
+export function fetchBillingProfile(projectId: string) {
+  return apiFetch<BillingProfile>(
+    billingProfileUrl(projectId),
+    undefined,
+    'Couldn’t load the billing profile.',
+  )
+}
+
+export function saveBillingProfile(projectId: string, profile: BillingProfile) {
+  const { payee, business, contact, instructions, terms, prefix } = profile
+  return apiFetch<{ updated: 1 }>(
+    billingProfileUrl(projectId),
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        payee,
+        business,
+        contact,
+        instructions,
+        terms,
+        prefix,
+      }),
+    },
+    'Couldn’t save the billing profile.',
+  )
+}
+
 export function suggestWork(
   projectId: string,
-  range: { from: string; to: string },
+  range: { from: string; to: string; automatic?: boolean },
 ) {
   return updateReview(projectId, 'suggest-work', range)
 }
