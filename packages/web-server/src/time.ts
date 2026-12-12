@@ -1455,6 +1455,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     return blocksByRef
   }
 
+  // A contributor can read and edit their own row. An owner's notes on
+  // someone else's work belong only to the private owner hubs.
+  const noteKey = (entry: TimeEntryRow) => 'note:' + entry.project_id + ':' + entry.id
+  const visibleEntry = (entry: TimeEntryRow, collab: boolean, email: string) => {
+    if (collab || entry.user_email.toLowerCase() === email) return entry
+    const saved = deps.store.ownerBilling(noteKey(entry))
+    return saved === null ? entry : { ...entry, note: JSON.parse(saved) as string }
+  }
+
   const formatEntry = (
     entry: TimeEntryRow,
     rates: Record<string, number>,
@@ -1823,7 +1832,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             effective_minutes: mins,
             status: entry.status,
             source: entry.source,
-            note: entry.note,
+            note: visibleEntry(entry, collab, me.email).note,
           })
         }
       }
@@ -1916,7 +1925,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const rules = collab ? null : publicTextPolicy(deps.registry, deps.store, project.id)
       const formattedEntries = visibleEntries.map((entry) => ({
         ...formatEntry(
-          entry,
+          visibleEntry(entry, collab, me.email),
           project.settings.billing_rates,
           blocksByRef,
           effectiveRate.effective_rate_cents,
@@ -2434,7 +2443,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         const dup = deps.store.findTimeEntryBySourceRef(project.id, userEmail, sourceRef)
         if (dup) {
           return formatEntry(
-            dup,
+            visibleEntry(dup, collab, me.email),
             project.settings.billing_rates,
             new Map(),
             effectiveRate.effective_rate_cents,
@@ -2442,6 +2451,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         }
       }
 
+      const separateNote = !collab && userEmail !== me.email
       const created = deps.store.createTimeEntry({
         projectId: project.id,
         userEmail,
@@ -2455,12 +2465,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         status: statusRaw,
         source: sourceRaw,
         sourceRef,
-        note,
+        note: separateNote ? '' : note,
       })
+      if (separateNote && note) deps.store.saveOwnerBilling(noteKey(created), note.trim())
 
       await mirrorEntryToStateRepo(created)
       return formatEntry(
-        created,
+        visibleEntry(created, collab, me.email),
         project.settings.billing_rates,
         new Map(),
         effectiveRate.effective_rate_cents,
@@ -2519,11 +2530,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         patch.status = body.status
       }
 
-      const updated = deps.store.updateTimeEntry(existing.id, patch)
+      const ownerNote =
+        !collab && existing.user_email.toLowerCase() !== me.email ? patch.note : undefined
+      if (ownerNote !== undefined) delete patch.note
+      const updated = Object.keys(patch).length
+        ? deps.store.updateTimeEntry(existing.id, patch)
+        : existing
       if (!updated) throw new HttpError(404, 'Time entry not found')
-      await mirrorEntryToStateRepo(updated)
+      if (ownerNote !== undefined) deps.store.saveOwnerBilling(noteKey(updated), ownerNote.trim())
+      if (updated !== existing) await mirrorEntryToStateRepo(updated)
       return formatEntry(
-        updated,
+        visibleEntry(updated, collab, me.email),
         project.settings.billing_rates,
         new Map(),
         projectEffectiveRate(project.settings).effective_rate_cents,

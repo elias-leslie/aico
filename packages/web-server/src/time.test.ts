@@ -831,6 +831,18 @@ describe('TimeActivityRecorder & time routes', () => {
         status: 'approved',
       })
 
+      const ownerEdit = await invoke(router, 'PATCH', `/api/time/entries/${nateEntry.id}`, {
+        user: OWNER,
+        body: { note: 'Private owner review' },
+      })
+      expect(ownerEdit.body.note).toBe('Private owner review')
+      expect(store.getTimeEntry(nateEntry.id)?.note).toBe('Updated by Nate')
+      const contributor = await invoke(router, 'GET', base + '?from=2026-12-07&to=2026-12-13', {
+        user: NATE,
+      })
+      expect(contributor.body.entries).toMatchObject([{ note: 'Updated by Nate' }])
+      expect(JSON.stringify(contributor.body)).not.toContain('Private owner review')
+
       // Collaborator CANNOT edit or delete owner's entry
       const editOwner = await invoke(router, 'PATCH', `/api/time/entries/${ownerEntry.id}`, {
         user: NATE,
@@ -874,6 +886,18 @@ describe('TimeActivityRecorder & time routes', () => {
       expect((listAsOwner.body.entries as Array<Record<string, unknown>>).map((e) => e.id)).toEqual(
         [ownerEntry.id, nateEntry.id],
       )
+      expect(listAsOwner.body.entries).toMatchObject([{}, { note: 'Private owner review' }])
+      const onBehalf = await invoke(router, 'POST', base + '/entries', {
+        user: OWNER,
+        body: {
+          user_email: NATE.email,
+          started_at: '2026-12-10T14:00:00Z',
+          raw_minutes: 30,
+          note: 'Owner only',
+        },
+      })
+      expect(onBehalf.body.note).toBe('Owner only')
+      expect(store.getTimeEntry(String(onBehalf.body.id))?.note).toBe('')
     } finally {
       store.close()
     }
