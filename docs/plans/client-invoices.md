@@ -8,3 +8,12 @@ The owner reviews work in Time. The client sees outcomes and charges. Only an ex
 4. **Freeze and sync.** Preserve line IDs, invoice locks, original rates and rounding. Store the reviewed presentation with new snapshots. Support old snapshots without rewriting them. Keep private fields out of shared state.
 
 Use synthetic records for domain, route, sync, desktop, phone and print checks. Verify the example of 9h 30m out of 24h with a $3,000 retainer and $400 in subscriptions. Check stale changes, partial evidence, privacy and two-hub behavior. Activation belongs to the coordinator.
+
+## Owner billing
+
+The first four phases landed locally and passed focused domain, server, UI and synthetic print checks. Monthly drafts show missing sync before period close. The owner confirms each description. Commit subjects supply scoped evidence for automatic time. Other entries need a manual outcome.
+
+5. **Billing identity and records.** Keep the project's payee, optional business, contact, payment instructions, terms and display prefix independent of the login. Use the existing billing role. Freeze public fields only on new invoices. Keep canonical numbers and locks intact. Do not collect tax IDs or forms.
+6. **Owner totals and export.** Record full payment status and date separately from frozen invoices. Separate services, subscriptions, reimbursements and discounts. Enter actual costs independently of charges. Show received amounts for the selected calendar year and a private reserve estimate, initially 30% of positive receipts less recorded costs. Export annual CSV for the CPA. Show missing records and avoid assumptions about deductibility. Restrict records and export to the owner.
+
+Verify with synthetic invoices, existing and new snapshots, owner-hub sync, collaborator denial, date boundaries, charges versus costs, exact cents, CSV safety, and print isolation. Publish and activate nothing from this lane.
