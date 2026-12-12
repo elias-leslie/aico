@@ -75,10 +75,36 @@ const MIGRATIONS = [
    ) STRICT;
    CREATE INDEX notice_sends_seq ON notice_sends (seq);
    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT`,
+  // Local only. A cancellation has its own retry state and never changes the original delivery.
+  // The old app messages used the key as their tag. Only the last delivery under it can be visible.
+  `ALTER TABLE outbox ADD COLUMN legacy_tag TEXT;
+   ALTER TABLE outbox ADD COLUMN close_due INTEGER DEFAULT 0;
+   ALTER TABLE outbox ADD COLUMN close_attempts INTEGER NOT NULL DEFAULT 0;
+   UPDATE outbox SET legacy_tag = (SELECT key FROM notices WHERE id = notice_id)
+     WHERE state IN ('sent','unsure','sending');
+   UPDATE outbox SET close_due = NULL WHERE legacy_tag IS NOT NULL AND id NOT IN (
+     SELECT MAX(id) FROM outbox WHERE legacy_tag IS NOT NULL GROUP BY device, legacy_tag
+   );
+   CREATE INDEX outbox_close ON outbox (close_due) WHERE state IN ('sent','unsure')`,
 ]
 
-/** The notify set's version: two Aicos sync it only when they agree. */
-export const NOTIFY_SCHEMA_VERSION = MIGRATIONS.length
+/** Version of the synced tables. The local outbox migration leaves the wire schema unchanged. */
+export const NOTIFY_SCHEMA_VERSION = 3
+
+// Both the queue and already delivered items follow the same read marks and recoveries.
+// A newer push under a recurring key replaces the previous one only once it went out.
+const CLEARED = `(
+  n.answer IS NOT NULL OR
+  EXISTS (SELECT 1 FROM notice_reads WHERE notice_id = n.id OR notice_id = n.ask_id
+    OR (n.source = 'aico' AND n.key LIKE 'ask:%' AND notice_id = substr(n.key, 5))) OR
+  EXISTS (SELECT 1 FROM marks WHERE name = 'read_all' AND at >= n.received_at) OR
+  EXISTS (SELECT 1 FROM notices later
+    WHERE later.source = n.source AND later.key = n.key
+      AND (later.received_at, later.rowid) > (n.received_at, n.rowid)
+      AND (json_extract(later.doc, '$.severity') = 'ok' OR
+           EXISTS (SELECT 1 FROM outbox newer WHERE newer.notice_id = later.id
+                   AND newer.device = o.device AND newer.state = 'sent')))
+)`
 
 /**
  * A notice that arrived from another Aico waits this long, so word that it went can catch up. It
@@ -140,6 +166,14 @@ export interface OutboxRow {
   receivedAt: number
 }
 
+export interface PhoneClose {
+  id: number
+  device: string
+  noticeId: string
+  legacyTag: string | null
+  attempts: number
+}
+
 export interface Accepted {
   id: string
   /** A repeat of an open key inside its cooldown: logged, not sent again. */
@@ -173,6 +207,8 @@ export interface NotifySyncParts {
 export class NotifyStore {
   private readonly db: Database
   private readonly hostName: string
+  /** Wake the outbox after a local read, even when no new alert was queued. */
+  onRead?: () => void
 
   /** `hostName`: this Aico's name on what it writes (AICO_HOST_NAME). */
   constructor(path: string, options: { hostName?: string } = {}) {
@@ -348,15 +384,14 @@ export class NotifyStore {
     const earlier = this.db
       .prepare(
         `SELECT id, doc FROM notices WHERE source = ? AND key = ? AND id != ? AND received_at > ?
-         AND (received_at < ? OR (received_at = ? AND id < ?))
-         ORDER BY received_at DESC, id DESC LIMIT 1`,
+         AND (received_at, rowid) < (?, (SELECT rowid FROM notices WHERE id = ?))
+         ORDER BY received_at DESC, rowid DESC LIMIT 1`,
       )
       .get(
         row.source,
         row.key,
         id,
         Number(row.received_at) - notice.cooldown * 1000,
-        row.received_at,
         row.received_at,
         id,
       ) as { id: string; doc: string } | undefined
@@ -378,25 +413,26 @@ export class NotifyStore {
     const notice = JSON.parse(row.doc) as Notice
     if (notice.severity === 'ok') return false
     const at = Number(row.received_at)
-    const others = this.db
+    // A recovery between two pushes makes the second one news. Use the same order as accept(),
+    // even when a recovery and a new problem were recorded in the same millisecond.
+    const entries = this.db
       .prepare(
-        `SELECT id, received_at, doc FROM notices
-         WHERE source = ? AND key = ? AND id != ? AND received_at BETWEEN ? AND ?`,
+        `SELECT id, json_extract(doc, '$.severity') AS severity FROM notices
+         WHERE source = ? AND key = ? AND received_at BETWEEN ? AND ? ORDER BY received_at, rowid`,
       )
-      .all(row.source, row.key, id, at - notice.cooldown * 1000, at + notice.cooldown * 1000) as {
+      .all(row.source, row.key, at - notice.cooldown * 1000, at + notice.cooldown * 1000) as {
       id: string
-      received_at: number
-      doc: string
+      severity: string
     }[]
-    const isOk = (doc: string) => (JSON.parse(doc) as Notice).severity === 'ok'
-    return others.some((other) => {
-      if (isOk(other.doc) || !this.pushRecorded(other.id)) return false
-      // A recovery between them makes this one news.
-      const [from, to] = [Number(other.received_at), at].sort((x, y) => x - y) as [number, number]
-      return !others.some(
-        (o) => isOk(o.doc) && Number(o.received_at) > from && Number(o.received_at) < to,
-      )
-    })
+    const atId = entries.findIndex((entry) => entry.id === id)
+    for (const step of [-1, 1]) {
+      for (let i = atId + step; entries[i]; i += step) {
+        const entry = entries[i]
+        if (!entry || entry.severity === 'ok') break
+        if (this.pushRecorded(entry.id)) return true
+      }
+    }
+    return false
   }
 
   /**
@@ -521,6 +557,47 @@ export class NotifyStore {
   }
 
   // -- the outbox -------------------------------------------------------------------
+
+  /** Never send a waiting alert after it has been handled, including during a retry. */
+  cleared(rowId: number): boolean {
+    return !!this.db
+      .prepare(`SELECT 1 FROM outbox o JOIN notices n ON n.id = o.notice_id
+       WHERE o.id = ? AND ${CLEARED}`)
+      .get(rowId)
+  }
+
+  /** Each machine cancels only the notifications it delivered or may have delivered. */
+  dueCloses(now: number): PhoneClose[] {
+    return this.db
+      .prepare(
+        `SELECT o.id, o.device, o.notice_id AS noticeId, o.legacy_tag AS legacyTag,
+              o.close_attempts AS attempts
+       FROM outbox o JOIN notices n ON n.id = o.notice_id
+       WHERE o.state IN ('sent','unsure') AND o.close_due <= ? AND ${CLEARED}
+       ORDER BY o.device, o.id`,
+      )
+      .all(now) as unknown as PhoneClose[]
+  }
+
+  finishCloses(rows: PhoneClose[], retryAt: number | null): void {
+    this.tx(() => {
+      const update = this.db.prepare(
+        'UPDATE outbox SET close_due = ?, close_attempts = close_attempts + 1 WHERE id = ?',
+      )
+      for (const row of rows) update.run(retryAt, row.id)
+    })
+  }
+
+  /** FCM can deliver the item after its cancellation. A signed "shown" ack gives it another clear. */
+  shown(device: string, ids: string[]): void {
+    const reopen = this.db.prepare(
+      `UPDATE outbox SET close_due = 0 WHERE notice_id = ? AND device = ? AND close_due IS NULL
+       AND close_attempts > 0`,
+    )
+    let changed = false
+    for (const id of ids) if (reopen.run(id, device).changes) changed = true
+    if (changed) this.onRead?.()
+  }
 
   /**
    * Takes the due rows for one sender in one write: each turns `sending`, so no other pass (in
@@ -786,14 +863,24 @@ export class NotifyStore {
 
   /** The owner read these (a notice id, or the id of an ask); the first read time stays. */
   markRead(ids: readonly string[], via: string, now: number): void {
+    if (!ids.length) return
     this.tx(() => {
       const known = this.db.prepare('SELECT 1 FROM notice_reads WHERE notice_id = ?')
       const insert = this.db.prepare(
         'INSERT INTO notice_reads (notice_id, read_at, via, seq) VALUES (?, ?, ?, ?)',
       )
-      for (const id of new Set(ids)) if (!known.get(id)) insert.run(id, now, via, this.stamp().seq)
+      // The tray also posts blocking questions by ask id. The phone posts the matching notice id.
+      const linked = this.db.prepare(
+        `SELECT id FROM notices WHERE ask_id = ? OR (source = 'aico' AND key = 'ask:' || ?)
+         UNION SELECT COALESCE(ask_id, substr(key, 5)) AS id FROM notices
+           WHERE id = ? AND (ask_id IS NOT NULL OR (source = 'aico' AND key LIKE 'ask:%'))`,
+      )
+      const reads = new Set(ids)
+      for (const id of ids) for (const row of linked.all(id, id, id)) reads.add(String(row.id))
+      for (const id of reads) if (!known.get(id)) insert.run(id, now, via, this.stamp().seq)
       this.db.prepare('DELETE FROM notice_reads WHERE read_at < ?').run(now - READ_KEPT_MS)
     })
+    this.onRead?.()
   }
 
   /** Mark all read: everything that came at or before `at` (epoch ms) is read. Never moves back. */
@@ -810,6 +897,7 @@ export class NotifyStore {
         )
         .run(at, this.stamp().seq)
     })
+    this.onRead?.()
   }
 
   /** When each marked notice was read, and the last Mark all read (0: never). */

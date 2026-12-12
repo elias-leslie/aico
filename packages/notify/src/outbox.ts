@@ -6,10 +6,18 @@
 // phone at most once. While the paired-phones file can't be read, rows wait
 // (pending) and are tried again. Its Status row says what it did.
 
+import { randomUUID } from 'node:crypto'
 import type { StatusRow } from '@aico/status'
 import { keptOffPhone, NO_CHOICES, type NoticeChoices, phoneSilenced } from './choices'
-import { itemPlaintext, type PhoneSender, type SendResult, TTL_S } from './fcm'
-import { ANY_PHONE, type NotifyStore } from './store'
+import {
+  itemPlaintext,
+  PAYLOAD_MAX,
+  type PhoneSender,
+  phoneTag,
+  type SendResult,
+  TTL_S,
+} from './fcm'
+import { ANY_PHONE, type NotifyStore, type PhoneClose } from './store'
 
 /** First retry after this; each later one waits twice as long, up to MAX_BACKOFF_MS. */
 export const FIRST_BACKOFF_MS = 15_000
@@ -28,6 +36,26 @@ export function backoff(attempts: number): number {
 
 const RETRY: ReadonlySet<SendResult> = new Set(['retry', 'no-token'])
 const PHONES_UNREADABLE = "can't read the paired phones"
+
+function* closeBatches(rows: PhoneClose[]) {
+  let batch: PhoneClose[] = []
+  let message = { v: 1, id: randomUUID(), close: [] as string[] }
+  let bytes = JSON.stringify(message).length
+  for (const row of rows) {
+    const tag = row.legacyTag ?? phoneTag(row.noticeId)
+    const size = Buffer.byteLength(JSON.stringify(tag))
+    if (batch.length && (row.device !== batch[0]?.device || bytes + size + 1 > PAYLOAD_MAX)) {
+      yield { batch, data: Buffer.from(JSON.stringify(message)) }
+      batch = []
+      message = { v: 1, id: randomUUID(), close: [] }
+      bytes = JSON.stringify(message).length
+    }
+    bytes += size + (batch.length ? 1 : 0)
+    batch.push(row)
+    message.close.push(tag)
+  }
+  if (batch.length) yield { batch, data: Buffer.from(JSON.stringify(message)) }
+}
 
 export interface OutboxOptions {
   store: NotifyStore
@@ -86,9 +114,36 @@ export class Outbox {
 
   /** One pass over the due rows; the number sent. */
   async pass(): Promise<number> {
-    const { store, sender } = this.options
     const hold = this.options.holding?.()
     if (hold?.firm) return 0
+    const sent = await this.sendItems(hold)
+    await this.clearDelivered()
+    return sent
+  }
+
+  /** Android's encrypted 'c' message removes just these tags, including group summaries.
+   * Batch Mark all read and catch-up after a restart without creating new visible notices. */
+  private async clearDelivered(): Promise<void> {
+    const { store, sender } = this.options
+    const due = store.dueCloses(this.now())
+    if (!due.length) return
+    const paired = sender.devices()
+    if (!paired) return
+    for (const { batch, data } of closeBatches(due)) {
+      const first = batch[0] as PhoneClose
+      const device = paired.find((one) => one.id === first.device)
+      let result: SendResult = 'gone'
+      if (device) {
+        result = await sender.send(device, data, TTL_S.critical, 'c').catch(() => 'retry' as const)
+        console.log(`[notify] clear ${batch.length} on ${device.id}: ${result}`)
+      }
+      const retry = RETRY.has(result) || result === 'unsure'
+      store.finishCloses(batch, retry ? this.now() + backoff(first.attempts) : null)
+    }
+  }
+
+  private async sendItems(hold: { by: string } | null | undefined): Promise<number> {
+    const { store, sender } = this.options
     // One row at a time, right before its send: `sending` always means really in flight, so a
     // restart only ever leaves one unsure row, never a queue that didn't go.
     const claim = () =>
@@ -97,15 +152,21 @@ export class Outbox {
         1,
         hold ? this.now() - (this.options.holdMaxMs ?? HOLD_MAX_MS) : undefined,
       )[0]
-    let row = claim()
-    if (!row) return 0
+    const first = claim()
+    if (!first) return 0
     const paired = sender.devices()
     const devices = new Map((paired ?? []).map((device) => [device.id, device]))
     let sent = 0
-    for (let taken = 0; row && taken < PASS_ROWS; taken++, row = claim()) {
+    for (let taken = 0; taken < PASS_ROWS; taken++) {
+      const row = taken === 0 ? first : claim()
+      if (!row) break
       const stored = store.get(row.noticeId)
       const device = devices.get(row.device)
       const now = this.now()
+      if (stored && store.cleared(row.id)) {
+        store.dropOutboxRow(row.id)
+        continue
+      }
       if (stored && paired === null) {
         // Not the phone's fault and not for good: wait and read the file again.
         const result = PHONES_UNREADABLE

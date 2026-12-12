@@ -83,7 +83,7 @@ describe('itemPlaintext', () => {
       title: 'Port scan from the lab',
       severity: 'critical',
       channel: 'critical',
-      tag: 'alerts:abc',
+      tag: 'n-a1b2',
       group: 'ominull',
       kind: 'manual',
       ts: 1_700_000_000,
@@ -160,8 +160,15 @@ describe('FcmSender', () => {
     const sent = JSON.parse(String(calls[0]?.init.body))
     expect(calls[0]?.url).toBe('https://fcm.googleapis.com/v1/projects/proj/messages:send')
     expect(sent.message.token).toBe('tok')
+    expect(sent.message.data.t).toBe('m')
     expect(sent.message.android).toEqual({ priority: 'HIGH', ttl: '600s' })
     expect(decrypt(unb64u(sent.message.data.ct), p.keys, p.auth).toString()).toBe('{"v":1}')
+    const close = Buffer.from('{"v":1,"id":"abc","close":["n-a1b2"]}')
+    expect(await answer(200).send(device, close, 600, 'c')).toBe('sent')
+    const cancel = JSON.parse(String(calls[1]?.init.body)).message
+    expect(cancel.data.t).toBe('c')
+    expect(cancel.notification).toBeUndefined()
+    expect(decrypt(unb64u(cancel.data.ct), p.keys, p.auth)).toEqual(close)
     const unregistered = { error: { details: [{ errorCode: 'UNREGISTERED' }] } }
     expect(await answer(404, unregistered).send(device, Buffer.from('x'), 1)).toBe('gone')
     expect(await answer(503).send(device, Buffer.from('x'), 1)).toBe('retry')

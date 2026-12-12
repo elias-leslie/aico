@@ -56,6 +56,13 @@ def relay_item(item, caller: dict) -> dict:
         raise ValueError("Relay item must be an app item.")
     if not isinstance(item.get("id"), str) or re.fullmatch(r"[0-9A-Za-z_.:-]{1,80}", item["id"]) is None:
         raise ValueError("Bad relay item id.")
+    if "close" in item:
+        # Only Aico item tags, never a Proxmox alarm or a phone-local notification.
+        tags = item["close"]
+        if (set(item) != {"v", "id", "close"} or not isinstance(tags, list) or not tags
+                or not all(isinstance(tag, str) and re.fullmatch(r"n-[0-9a-f]{12}", tag) for tag in tags)):
+            raise ValueError("Bad relay cancellation.")
+        return item
     if item.get("severity") not in RELAY_SEVERITIES or item.get("channel") not in RELAY_CHANNELS:
         raise ValueError("Relay severity or channel is not allowed.")
     if not (_text(item.get("title"), 300) and item["title"] and _text(item.get("body"), 2000, lines=True)
@@ -105,7 +112,8 @@ def push(cfg: dict, name: str, text: str, *, now=None, send=None) -> dict:
         if len(text.encode()) > MAX_STDIN:
             raise ValueError("Notice is too long.")
         item = relay_item(raw.get("item"), caller)
-        return (send or (lambda message: sender.deliver(cfg, message, "relay:" + message["id"], now)))(item)
+        prefix = "clear:" if "close" in item else "relay:"
+        return (send or (lambda message: sender.deliver(cfg, message, prefix + message["id"], now)))(item)
     notice = validate(text, caller)
     key = caller["log_prefix"] + notice["key"]
     path = Path(cfg["state_dir"]) / "receipts.json"

@@ -299,6 +299,7 @@ export class NotifyHub {
       choices: deps.choices,
       holding: () => this.holding?.() ?? null,
     })
+    this.store.onRead = () => this.wakeOutbox()
     this.needsYou = new NeedsYou({
       store: this.store,
       asks: tetherAsks(deps.tether),
@@ -316,6 +317,10 @@ export class NotifyHub {
     })
   }
 
+  private wakeOutbox(): void {
+    void this.outbox.kick().catch((error) => console.error('[notify] outbox pass failed:', error))
+  }
+
   /** notify.db as a sync set: what comes from another Aico joins this one's list and outbox. */
   syncHandle(): SyncHandle {
     return {
@@ -324,6 +329,9 @@ export class NotifyHub {
       tables: NOTIFY_SYNC_TABLES,
       schemaVersion: () => NOTIFY_SCHEMA_VERSION,
       afterApply: (touched) => {
+        // Read marks and recoveries can arrive on their own. Send after the sync commits.
+        if (touched.some(({ table }) => table !== 'notice_sends'))
+          setImmediate(() => this.wakeOutbox())
         const rows = touched.flatMap(({ table, row }) =>
           table === 'notices'
             ? [{ table, id: String(row.id) }]
@@ -335,11 +343,7 @@ export class NotifyHub {
         this.withdrawOwnAsks(touched)
         const devices = this.sender.devices()?.map((device) => device.id) ?? [ANY_PHONE]
         if (this.store.takeSynced(rows, devices, Date.now()))
-          setTimeout(() => {
-            this.outbox
-              .kick()
-              .catch((error) => console.error('[notify] outbox pass failed:', error))
-          }, SYNC_SETTLE_MS + 100).unref()
+          setTimeout(() => this.wakeOutbox(), SYNC_SETTLE_MS + 100).unref()
       },
     }
   }

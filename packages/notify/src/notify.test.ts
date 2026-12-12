@@ -11,14 +11,17 @@ const device: Device = { id: 'dev1', fcmToken: 't', encPub: 'k', auth: 'a' }
 
 function fakeSender(results: SendResult[], devices: Device[] | null = [device]) {
   const sent: string[] = []
+  const closes: { device: string; tags: string[] }[] = []
   const sender: PhoneSender = {
     devices: () => devices,
-    send: async (_device, plaintext) => {
-      sent.push(JSON.parse(plaintext.toString()).id)
+    send: async (phone, plaintext, _ttl, type) => {
+      const data = JSON.parse(plaintext.toString())
+      if (type === 'c') closes.push({ device: phone.id, tags: data.close })
+      else sent.push(data.id)
       return results.shift() ?? 'sent'
     },
   }
-  return { sender, sent }
+  return { sender, sent, closes }
 }
 
 const warning = parseNotice({
@@ -33,12 +36,13 @@ const warning = parseNotice({
 function setup(results: SendResult[] = [], devices: Device[] | null = [device]) {
   let now = 1_000_000
   const store = new NotifyStore(':memory:')
-  const { sender, sent } = fakeSender(results, devices)
+  const { sender, sent, closes } = fakeSender(results, devices)
   const outbox = new Outbox({ store, sender, publicHost: 'aico.example', now: () => now })
   return {
     store,
     outbox,
     sent,
+    closes,
     at: () => now,
     advance: (ms: number) => {
       now += ms
@@ -47,6 +51,115 @@ function setup(results: SendResult[] = [], devices: Device[] | null = [device]) 
 }
 
 describe('the outbox', () => {
+  it('clears the phone notification when a Chrome request is handled on desktop', async () => {
+    const store = new NotifyStore(':memory:')
+    const visible = new Set<string>()
+    const sender: PhoneSender = {
+      devices: () => [device],
+      send: async (_device, plaintext, _ttl, type) => {
+        const push = JSON.parse(plaintext.toString())
+        if (type === 'c') for (const tag of push.close) visible.delete(tag)
+        else visible.add(push.tag)
+        return 'sent'
+      },
+    }
+    const outbox = new Outbox({ store, sender, publicHost: null })
+    const needsYou = new NeedsYou({ store, asks: new FakeAsks() })
+    const notifier = new Notifier({ store, sender, outbox, needsYou })
+    const key = 'approve:elevate:abc'
+    const { id } = notifier.receive(
+      {
+        v: 1,
+        source: 'aico',
+        kind: 'info',
+        severity: 'warning',
+        title: 'Open your main Chrome?',
+        body: 'Approve in the tray.',
+        key,
+        push: 'phone',
+        interrupt: 'needs-you',
+      },
+      'local',
+    )
+    await outbox.kick()
+    expect(visible).toEqual(new Set([`n-${id}`]))
+    await notifier.resolve('aico', key, 'Access request approved.')
+    await outbox.kick()
+    expect(visible.size).toBe(0)
+    store.close()
+  })
+
+  it('retries only the silent clear, even if the same condition comes back', async () => {
+    const { store, outbox, sent, at, advance, closes } = setup(['sent', 'retry'])
+    const old = store.accept(warning, 'local', ['dev1'], at())
+    await outbox.kick()
+    store.accept({ ...warning, severity: 'ok' }, 'local', [], at())
+    await outbox.kick()
+    const next = store.accept(warning, 'local', ['dev1'], at())
+    await outbox.kick()
+    expect(closes).toHaveLength(1)
+    advance(FIRST_BACKOFF_MS)
+    await outbox.kick()
+    await outbox.kick()
+    expect(sent).toEqual([old.id, next.id])
+    expect(closes.map((c) => c.tags)).toEqual([[`n-${old.id}`], [`n-${old.id}`]])
+    expect(store.outboxSummary(0).sent).toBe(2)
+    store.close()
+  })
+
+  it('drops a pending retry and clears the phone already in flight when the desktop reads it', async () => {
+    const { store, outbox, sent, closes, at, advance } = setup(
+      ['retry'],
+      [device, { ...device, id: 'dev2' }],
+    )
+    const { id } = store.accept(warning, 'local', ['dev1', 'dev2'], at())
+    const pass = outbox.kick()
+    await Promise.resolve()
+    store.markRead([id], 'tray', at())
+    await pass
+    advance(FIRST_BACKOFF_MS)
+    await outbox.kick()
+    expect(sent).toEqual([id, id])
+    expect(closes).toEqual([{ device: 'dev2', tags: [`n-${id}`] }])
+    store.close()
+  })
+
+  it('batches read marks per phone and clears a late arrival again only on the phone that showed it', async () => {
+    const { store, outbox, at, advance, closes } = setup([], [device, { ...device, id: 'dev2' }])
+    const one = store.accept(warning, 'local', ['dev1', 'dev2'], at())
+    const two = store.accept({ ...warning, key: 'other' }, 'local', ['dev1'], at())
+    const through = at()
+    advance(1)
+    store.accept({ ...warning, key: 'later' }, 'local', ['dev1'], at())
+    await outbox.kick()
+    store.markAllRead(through)
+    await outbox.kick()
+    expect(closes).toEqual([
+      { device: 'dev1', tags: [`n-${one.id}`, `n-${two.id}`] },
+      { device: 'dev2', tags: [`n-${one.id}`] },
+    ])
+    store.shown('dev2', [one.id, two.id])
+    await outbox.kick()
+    expect(closes).toHaveLength(3)
+    expect(closes[2]).toEqual(closes[1])
+    store.close()
+  })
+
+  it.each(['answered', 'done', 'withdrawn'])(
+    'clears the notification when its ask is %s',
+    async (state) => {
+      const { store, outbox, at, closes } = setup()
+      const needsYou = new NeedsYou({ store, asks: new FakeAsks(), now: at })
+      const { id } = store.accept(warning, 'local', ['dev1'], at())
+      store.setAsk(id, 'ask1')
+      await outbox.kick()
+      await needsYou.askChanged({ id: 'ask1', state, answer: state === 'answered' ? 'Done' : null })
+      await outbox.kick()
+      expect(closes).toEqual([{ device: 'dev1', tags: [`n-${id}`] }])
+      store.close()
+    },
+  )
+
   it('sends each notice once per phone; a repeat inside the cooldown is logged, not queued', async () => {
     const { store, outbox, sent, advance, at } = setup()
     const first = store.accept(warning, 'local', ['dev1'], at())
@@ -68,12 +181,7 @@ describe('the outbox', () => {
     const { store, outbox, sent, advance, at } = setup()
     const first = store.accept(warning, 'local', ['dev1'], at())
     advance(1_000)
-    const ok = store.accept(
-      { ...warning, severity: 'ok', title: 'Disk fine' },
-      'local',
-      ['dev1'],
-      at(),
-    )
+    const ok = store.accept({ ...warning, severity: 'ok', title: 'Disk fine' }, 'local', [], at())
     expect(ok.repeat).toBe(false)
     advance(1_000)
     const back = store.accept(warning, 'local', ['dev1'], at())
@@ -82,7 +190,8 @@ describe('the outbox', () => {
     expect(store.get(ok.id)?.repeats).toBe(0)
     expect(store.list().map((n) => n.id)).toContain(back.id)
     await outbox.kick()
-    expect(sent).toEqual([first.id, ok.id, back.id])
+    // The first problem ended while queued. A recovery is never itself a phone alert.
+    expect(sent).toEqual([back.id])
     // and one more of the same inside the cooldown is a repeat of the new one
     advance(1_000)
     expect(store.accept(warning, 'local', ['dev1'], at())).toEqual({ id: back.id, repeat: true })

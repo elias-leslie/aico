@@ -47,7 +47,7 @@ export interface AppApiDeps {
   phoneLocalOff(): string[]
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
-  notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead'>
+  notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead' | 'shown'>
   asks: {
     list(): Promise<Ask[]>
     answer(id: string, reply: { option: number }): Promise<Ask>
@@ -352,6 +352,7 @@ export class AppApi {
       )
         throw new AppError(409, 'No longer open.')
       await this.deps.asks.answer(id, { option: Number(choice[1]) })
+      this.deps.notify.markRead([id], `phone:${phone.id.slice(0, 8)}`, this.now())
       return { ok: true, text: `Answered: ${option}.`, item: id }
     }
     if (kind === 'n') {
@@ -511,7 +512,16 @@ export class AppApi {
       'POST',
       '/api/app/ack',
       this.wrap(async (_ctx, phone, body) => {
-        await this.deps.phones.ack(phone.id, jsonObject(body), Math.floor(this.now() / 1000))
+        const data = jsonObject(body)
+        await this.deps.phones.ack(phone.id, data, Math.floor(this.now() / 1000))
+        if (Array.isArray(data.acks)) {
+          const shown = data.acks.flatMap((ack) =>
+            ack?.t === 'm' && ack.shown === true && typeof ack.id === 'string' ? [ack.id] : [],
+          )
+          if (shown.length) this.deps.notify.shown(phone.id, shown)
+          const cleared = data.acks.filter((ack) => ack?.t === 'c').length
+          if (cleared) console.log(`[notify] phone acknowledged ${cleared} clear message(s)`)
+        }
         return { ok: true }
       }),
     )

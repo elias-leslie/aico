@@ -40,7 +40,8 @@ def relay(**over):
 
 def test_relay_sends_the_item_once_per_phone_and_keeps_critical(cfg, monkeypatch):
     sent = []
-    def fcm_push(_device, plain, severity, _project, _token):
+    def fcm_push(_device, plain, severity, _project, _token, *, close):
+        assert not close
         sent.append((json.loads(plain), severity))
         return 200
     monkeypatch.setattr(sender.fcm, "fcm_push", fcm_push)
@@ -48,6 +49,23 @@ def test_relay_sends_the_item_once_per_phone_and_keeps_critical(cfg, monkeypatch
     assert push.push(cfg, "aico", relay(), now=200)["ok"]
     assert len(sent) == 1
     assert sent[0][1] == "critical" and sent[0][0]["title"] == "Backups failed"
+
+
+def test_relay_clears_only_aico_notifications(cfg, monkeypatch):
+    sent = []
+    def fcm_push(_device, plain, _severity, _project, _token, *, close):
+        sent.append((json.loads(plain), close))
+        return 200
+    monkeypatch.setattr(sender.fcm, "fcm_push", fcm_push)
+    message = {"v": 1, "id": "clear-1", "close": ["n-a1b2c3d4e5f6"]}
+    def request(**fields):
+        return json.dumps({"v": 1, "source": "aico", "kind": "relay", "item": {**message, **fields}})
+    assert push.push(cfg, "aico", request(), now=100)["ok"]
+    assert push.push(cfg, "aico", request(), now=200)["ok"]
+    assert sent == [(message, True)]
+    for invalid in ({"close": ["pve-sender:workstation-down"]}, {"close": []}, {"title": "Alert"}):
+        with pytest.raises(ValueError):
+            push.push(cfg, "aico", request(**invalid), now=100)
 
 
 def test_relay_without_a_phone_route_is_not_ok(cfg):

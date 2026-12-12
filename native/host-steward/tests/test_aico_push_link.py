@@ -56,7 +56,8 @@ def test_open_link_is_an_app_action_without_monkeypatching_sender(tmp_path, monk
           "devices": [{"fcm_token": "fixture"}]}})
     write(Path(cfg["token_cache"]), {"access_token": "fixture", "key_id": "fixture", "expires_at": 9999})
     seen = []
-    def transport(_dev, plain, *_args):
+    def transport(_dev, plain, *_args, close):
+        assert not close
         seen.append(json.loads(plain))
         return 200
     monkeypatch.setattr(sender.fcm, "fcm_push", transport)

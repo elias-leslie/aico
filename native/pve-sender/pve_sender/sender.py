@@ -77,7 +77,8 @@ def deliver(cfg: dict, item: dict, delivery_id: str, now: float | None = None) -
         return {"ok": False, "result": "No paired phone route on Proxmox."}
     cache_path = Path(cfg["token_cache"])
     cache = read(cache_path, {})
-    severity = item["severity"]
+    close = "close" in item
+    severity = "critical" if close else item["severity"]  # keep the clear as long as the longest-lived item
     try:
         if (cache.get("key_id") != account.get("private_key_id")
                 or float(cache.get("expires_at", 0)) - now <= 300):
@@ -88,7 +89,7 @@ def deliver(cfg: dict, item: dict, delivery_id: str, now: float | None = None) -
         receipts_path = Path(cfg["state_dir"]) / "device-receipts.json"
         receipts = read(receipts_path, {})
         event = receipts.setdefault(delivery_id, {})
-        plain = json.dumps(item, ensure_ascii=False).encode()
+        plain = json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode()
         # The encrypted record and its base64 must fit FCM's 4096-byte data limit.
         if len(plain) > 2900:
             return {"ok": False, "result": "Phone message is too long."}
@@ -97,7 +98,7 @@ def deliver(cfg: dict, item: dict, delivery_id: str, now: float | None = None) -
             device_id = hashlib.sha256(device["fcm_token"].encode()).hexdigest()
             code = event.get(device_id)
             if code is None:
-                code = fcm.fcm_push(device, plain, severity, account["project_id"], token)
+                code = fcm.fcm_push(device, plain, severity, account["project_id"], token, close=close)
                 if 200 <= code < 300 or code in (404, 410):
                     event[device_id] = code
                     write(receipts_path, receipts)

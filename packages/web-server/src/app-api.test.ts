@@ -11,10 +11,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppApi, setDrill } from './app-api'
 import { AppError, canonical, deviceIdOf, PhoneRegistry } from './app-phones'
 import { publishApk } from './app-release'
-import type { Approval, Ask } from './asks'
+import { type Approval, type Ask, askNotice } from './asks'
 import { Router } from './http'
 import { createWebServer } from './server'
 import type { TerminalHub } from './terminal'
+import { buildTray } from './tray'
 
 const NOW = Date.UTC(2026, 10, 3, 12, 0, 0)
 const guard = {
@@ -446,10 +447,37 @@ describe('act', () => {
 
   it('answers the question with the option the button names', async () => {
     const action = await choiceFor(1)
+    const { id } = notify.accept(
+      parseNotice(askNotice(ask(), null, 'aico.example.dev')),
+      'local',
+      [device],
+      NOW,
+    )
+    const tray = () =>
+      buildTray({
+        now: NOW,
+        publicHost: 'aico.example.dev',
+        status: status.read(),
+        notices: notify.list(),
+        marks: notify.readMarks(),
+        asks,
+        askError: null,
+        rowAsks: new Set(),
+        approvals: [],
+      })
+    expect(tray().summary).toMatchObject({ unread_rows: [[id]] })
     const reply = await call('POST', '/api/app/items/a1b2c3d4e5f6/act', { body: { action } })
     expect(reply.status).toBe(200)
     expect(reply.body).toMatchObject({ ok: true, text: 'Answered: Later.' })
     expect(answered).toEqual([{ id: 'a1b2c3d4e5f6', option: 1 }])
+    // Even before Tether's change arrives both copies have left the desktop unread list.
+    expect(tray().summary).toMatchObject({ unread_rows: [] })
+    expect(tray().read_marks).toMatchObject({
+      pushes: [
+        expect.objectContaining({ id: ask().id, read_at: NOW / 1000 }),
+        expect.objectContaining({ id, read_at: NOW / 1000 }),
+      ],
+    })
   })
 
   it('takes the older route by row id too', async () => {
@@ -473,6 +501,7 @@ describe('act', () => {
     expect(changed.status).toBe(409)
     expect(changed.body.error).toBe('No longer open.')
     expect(answered).toEqual([])
+    expect(notify.readMarks().reads.size).toBe(0)
   })
 
   it('answers the plain 404 the app looks for when there is no such item', async () => {

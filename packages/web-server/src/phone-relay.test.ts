@@ -31,6 +31,15 @@ describe('relaySender', () => {
     expect(await relay(75, '{"ok": false}').sender.send(RELAY_DEVICE, item, 60)).toBe('retry')
   })
 
+  it('relays cancellations by notice id, without forwarding arbitrary legacy keys', async () => {
+    const { sender, calls } = relay(0, '{"ok":true}')
+    const clear = { v: 1, id: 'clear-1', close: ['n-a1b2c3d4e5f6', 'status:old'] }
+    expect(await sender.send(RELAY_DEVICE, Buffer.from(JSON.stringify(clear)), 60, 'c')).toBe(
+      'sent',
+    )
+    expect(JSON.parse(calls[0]?.input ?? '').item).toEqual({ ...clear, close: ['n-a1b2c3d4e5f6'] })
+  })
+
   it('stops on a refusal and is unsure when the answer is lost', async () => {
     expect(await relay(2, '').sender.send(RELAY_DEVICE, item, 60)).toBe('rejected:2')
     expect(await relay(null, '').sender.send(RELAY_DEVICE, item, 60)).toBe('unsure')

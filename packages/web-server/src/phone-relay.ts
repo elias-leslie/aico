@@ -45,6 +45,11 @@ export function relaySender(alias: string, exec: RelayRun = run): PhoneSender {
 
 async function relay(alias: string, exec: RelayRun, plaintext: Buffer): Promise<SendResult> {
   const item = JSON.parse(plaintext.toString('utf8'))
+  // Legacy tags are arbitrary sender keys. The relay can only remove Aico's own item tags.
+  if (Array.isArray(item.close)) {
+    item.close = item.close.filter((tag: string) => /^n-[0-9a-f]{12}$/.test(tag))
+    if (!item.close.length) return `rejected:${REFUSED}`
+  }
   const { code, out } = await exec(
     ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', alias],
     JSON.stringify({ v: 1, source: 'aico', kind: 'relay', item }),

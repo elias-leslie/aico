@@ -193,10 +193,17 @@ export class NeedsYou {
    * me" on an OmniNull alert is sent to the hub; the ask is then closed as done.
    */
   async askChanged(ask: AnsweredAsk): Promise<void> {
-    if (ask.state !== 'answered' || ask.answer === null) return
+    if (!['answered', 'done', 'withdrawn'].includes(ask.state)) return
     const { store } = this.options
     const stored = store.byAsk(ask.id)
-    if (!stored || !store.answer(stored.id, ask.answer, this.now)) return
+    if (!stored) return
+    store.markRead([stored.id], 'ask', this.now)
+    if (
+      ask.state !== 'answered' ||
+      ask.answer === null ||
+      !store.answer(stored.id, ask.answer, this.now)
+    )
+      return
     let outcome = `Answered: ${ask.answer}`
     if (asksVerdict(stored.notice)) {
       const ids = alertIds(stored.notice)

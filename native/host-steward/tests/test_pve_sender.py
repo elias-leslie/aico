@@ -209,7 +209,8 @@ def test_sender_does_not_repeat_successful_recipient_after_partial_failure(cfg, 
           "devices": [{"fcm_token": "good"}, {"fcm_token": "retry"}]}})
     write(Path(cfg["token_cache"]), {"access_token": "fixture", "key_id": "fixture", "expires_at": 9999})
     called = []
-    def transport(dev, *_a):
+    def transport(dev, *_a, close):
+        assert not close
         called.append(dev["fcm_token"])
         return 200 if dev["fcm_token"] == "good" or called.count("retry") > 1 else 503
     monkeypatch.setattr(sender.fcm, "fcm_push", transport)
@@ -224,7 +225,8 @@ def test_permanent_rejection_does_not_resend_to_healthy_phone(cfg, monkeypatch):
           "devices": [{"fcm_token": "good"}, {"fcm_token": "gone"}]}})
     write(Path(cfg["token_cache"]), {"access_token": "fixture", "key_id": "fixture", "expires_at": 9999})
     called = []
-    def transport(dev, *_a):
+    def transport(dev, *_a, close):
+        assert not close
         called.append(dev["fcm_token"])
         return 200 if dev["fcm_token"] == "good" else 404
     monkeypatch.setattr(sender.fcm, "fcm_push", transport)
@@ -334,7 +336,8 @@ def test_fcm_route_uses_existing_cache_and_app_protocol(cfg, monkeypatch):
           "base": "https://aico.example.dev", "devices": [{"fcm_token": "fixture", "enc_pub": "fixture", "auth": "fixture"}]}})
     write(Path(cfg["token_cache"]), {"access_token": "fixture", "key_id": "fixture", "expires_at": 9999})
     captured = []
-    def send(_dev, plain, _severity, _project, _token):
+    def send(_dev, plain, _severity, _project, _token, *, close):
+        assert not close
         captured.append(json.loads(plain))
         return 200
     monkeypatch.setattr(sender.fcm, "fcm_push", send)
@@ -387,7 +390,8 @@ def test_portfolio_can_send_again_after_its_window(cfg, monkeypatch):
           "devices": [{"fcm_token": "good"}]}})
     write(Path(cfg["token_cache"]), {"access_token": "fixture", "key_id": "fixture", "expires_at": 999999})
     calls = []
-    def transport(*_args):
+    def transport(*_args, close):
+        assert not close
         calls.append(1)
         return 200
     monkeypatch.setattr(sender.fcm, "fcm_push", transport)

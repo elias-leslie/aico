@@ -1,6 +1,6 @@
 // The phone route: FCM HTTP v1 data messages carrying the whole item, encrypted
 // to the app's own key (RFC 8291, one aes128gcm record), the message the paired
-// Aico Android app reads (app contract `m`).
+// Aico Android app reads (item `m`, silent cancellation `c`).
 //
 // Nothing secret is held here. The short-lived FCM access token is minted by
 // host-steward as root (the Firebase key never leaves root) and read from its file; the paired
@@ -173,7 +173,8 @@ export function itemPlaintext(
     detail,
     severity: notice.severity,
     channel,
-    tag: notice.key ?? `n-${id}`,
+    // A key can reopen. An old cancellation arriving late must only remove its own item.
+    tag: phoneTag(id),
     group: notice.source,
     kind: 'manual',
     ts,
@@ -193,6 +194,8 @@ export function itemPlaintext(
   }
   return data
 }
+
+export const phoneTag = (id: string) => `n-${id}`
 
 /**
  * One send's outcome: sent (FCM took it); retry (unreachable, 429, 5xx, or no usable access
@@ -222,7 +225,7 @@ function failedSend(error: unknown): 'retry' | 'unsure' {
 export interface PhoneSender {
   /** The paired phones; null when the device file cannot be read. */
   devices(): Device[] | null
-  send(device: Device, plaintext: Buffer, ttlS: number): Promise<SendResult>
+  send(device: Device, plaintext: Buffer, ttlS: number, type?: 'm' | 'c'): Promise<SendResult>
 }
 
 export interface FcmConfig {
@@ -243,14 +246,19 @@ export class FcmSender implements PhoneSender {
     return readDevices(this.config.devicesFile)
   }
 
-  async send(device: Device, plaintext: Buffer, ttlS: number): Promise<SendResult> {
+  async send(
+    device: Device,
+    plaintext: Buffer,
+    ttlS: number,
+    type: 'm' | 'c' = 'm',
+  ): Promise<SendResult> {
     const access = readAccessToken(this.config.tokenFile, this.now())
     if (!access) return 'no-token'
     const message = {
       message: {
         token: device.fcmToken,
-        data: { t: 'm', ct: b64u(encrypt(device.encPub, device.auth, plaintext)) },
-        android: { priority: 'HIGH', ttl: `${ttlS}s` },
+        data: { t: type, ct: b64u(encrypt(device.encPub, device.auth, plaintext)) },
+        android: { priority: type === 'c' ? 'NORMAL' : 'HIGH', ttl: `${ttlS}s` },
       },
     }
     let response: Response

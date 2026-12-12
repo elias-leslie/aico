@@ -70,11 +70,11 @@ def mint(sa: dict, now: float) -> tuple[str, float]:
         status = exc.code if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
         raise ValueError(f"mint failed: {status}") from None
 
-def fcm_push(dev: dict, plaintext: bytes, severity: str, project: str, token: str) -> int:
+def fcm_push(dev: dict, plaintext: bytes, severity: str, project: str, token: str, *, close: bool = False) -> int:
     """POST one FCM data message; returns the HTTP status (0 = network failure, 404 = the app's token is gone)."""
     ct = encrypt(dev["enc_pub"], dev["auth"], plaintext)
-    msg = {"message": {"token": dev["fcm_token"], "data": {"t": "m", "ct": b64u(ct)},
-                       "android": {"priority": "HIGH", "ttl": f"{TTL.get(severity, 43200)}s"}}}
+    msg = {"message": {"token": dev["fcm_token"], "data": {"t": "c" if close else "m", "ct": b64u(ct)},
+                       "android": {"priority": "NORMAL" if close else "HIGH", "ttl": f"{TTL.get(severity, 43200)}s"}}}
     req = urllib.request.Request(FCM_URL.format(project=project), data=json.dumps(msg).encode(), method="POST",
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:

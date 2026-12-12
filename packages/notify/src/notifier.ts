@@ -98,7 +98,7 @@ export class Notifier {
       `${accepted.repeat ? 'repeat of' : 'took'} ${accepted.id} from ${notice.source} via ${via} (${notice.severity}, ${notice.push}${devices[0] === ANY_PHONE ? ', phones unknown yet' : devices.length ? `, ${devices.length} phone(s)` : ''})`,
     )
     if (accepted.repeat) return accepted
-    if (devices.length)
+    if (devices.length || notice.severity === 'ok')
       void outbox.kick().catch((error) => log(`outbox pass failed: ${(error as Error).message}`))
     const pending = needsYou
       .noticeAccepted(accepted.id, notice)

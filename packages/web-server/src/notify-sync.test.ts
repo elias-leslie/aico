@@ -35,11 +35,14 @@ function aico(host: string, device: string) {
   const store = new NotifyStore(join(dir, `${host}.db`), { hostName: host })
   opened.push(store)
   const pushes: string[] = []
+  const closes: string[] = []
   const state = { holding: null as { by: string; firm?: boolean } | null, now: T0 }
   const sender: PhoneSender = {
     devices: () => [{ id: device, fcmToken: '', encPub: '', auth: '' }],
-    send: async (_device, plaintext) => {
-      pushes.push(JSON.parse(plaintext.toString('utf8')).id)
+    send: async (_device, plaintext, _ttl, type) => {
+      const data = JSON.parse(plaintext.toString('utf8'))
+      if (type === 'c') closes.push(...data.close)
+      else pushes.push(data.id)
       return 'sent'
     },
   }
@@ -69,7 +72,7 @@ function aico(host: string, device: string) {
       )
     },
   }
-  return { host, store, outbox, sender, pushes, state, handle, device }
+  return { host, store, outbox, sender, pushes, closes, state, handle, device }
 }
 type Aico = ReturnType<typeof aico>
 
@@ -431,6 +434,22 @@ describe('one list across Aicos', () => {
     gem.state.holding = null
     gem.state.now += SYNC_SETTLE_MS + 1
     expect(await gem.outbox.pass()).toBe(0)
+  })
+
+  it('a read on another Aico clears the phone once through the original sender', async () => {
+    const ws = aico('workstation', 'phone-1')
+    const gem = aico('gem', 'proxmox')
+    const { id } = raise(ws)
+    await ws.outbox.kick()
+    await sync(ws, gem)
+    gem.store.markRead([id], 'tray', T0)
+    await sync(ws, gem)
+    await gem.outbox.kick()
+    await ws.outbox.kick()
+    await ws.outbox.kick()
+    expect(gem.closes).toEqual([])
+    expect(ws.closes).toEqual([`n-${id}`])
+    expect(ws.pushes).toEqual([id])
   })
 
   it('reads and Mark all read travel; notices from before the list stay where they are', async () => {
