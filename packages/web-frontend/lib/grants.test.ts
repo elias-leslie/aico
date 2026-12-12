@@ -75,7 +75,7 @@ describe('splitGrants', () => {
     )
     expect(active[0]?.title).toBe('Open your main Chrome for 15 min?')
     expect(active[0]?.when).toContain(
-      'Waiting for your tap in the Nightshift or Aico tray',
+      'Approve or deny with your security key in the Aico tray on your computer',
     )
   })
 })

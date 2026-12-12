@@ -3,7 +3,7 @@
 // them for the drawer, passes the owner's answer back, and sends one fixed-text
 // notice (the Notifier) for each new blocking ask. The Approvals tab lists
 // the pending host grants (host-steward) as links only: approving stays in
-// the grant page with the security key. Every field crosses an agent-controlled
+// the desktop tray with the security key. Every field crosses an agent-controlled
 // boundary, so each is checked again here.
 
 import { resolve } from 'node:path'
@@ -673,7 +673,7 @@ export function registerAskRoutes(
     ask: await asks.act(ctx.params.askId, 'withdraw'),
   }))
 
-  // Links only: approving happens on the grant page with the security key.
+  // Links only: approving happens in the desktop tray with the security key.
   router.on('GET', '/api/approvals', async () => {
     const taps = await asks.approvals()
     return taps === null ? { state: 'unavailable', taps: [] } : { state: 'ok', taps }

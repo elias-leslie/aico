@@ -63,7 +63,7 @@ export function PhoneAppSection() {
     <section aria-label="Phone app">
       <SectionHead
         title="Phone app"
-        sub="Install Aico on your Android phone to get alerts and answer requests."
+        sub="Install Aico Alerts on Android for notifications and questions. Access requests still need your security key in the desktop tray."
       >
         <button
           className="lantern-btn small"
@@ -87,7 +87,7 @@ export function PhoneAppSection() {
               name="Install the app"
               meta={
                 data.published
-                  ? 'Android. Open this page on your phone after installing.'
+                  ? 'Aico Alerts has a blue bell. Older versions have the lantern. Return here on your phone to pair.'
                   : 'The app download is not available yet.'
               }
               chip={data.published ? 'ok' : 'off'}

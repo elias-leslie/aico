@@ -1,7 +1,7 @@
 import { type NoticeChannel, NotifyStore, parseNotice } from '@aico/notify'
 import { describe, expect, it } from 'vitest'
 import type { Router } from './http'
-import { type ChoiceStore, registerNotificationRoutes } from './notifications'
+import { type ChoiceStore, phoneLocalOff, registerNotificationRoutes } from './notifications'
 
 class Memory implements ChoiceStore {
   rows = new Map<string, { phone: boolean | null; desktop: boolean | null }>()
@@ -27,7 +27,8 @@ function harness() {
   registerNotificationRoutes(router, { notify, choices, now: () => NOW })
   const call = async (name: string, ctx: object = {}) =>
     (await routes.get(name)?.(ctx as never)) as never
-  const list = () => call('GET /api/notifications') as Promise<{ types: Row[]; fixed: unknown[] }>
+  const list = () =>
+    call('GET /api/notifications') as Promise<{ types: Row[]; fixed: Pick<Row, 'id' | 'phone'>[] }>
   const put = (type: string, channel: string, on: unknown) =>
     call('PUT /api/notifications/choice', { body: async () => ({ type, channel, on }) })
   return { notify, choices, call, list, put }
@@ -152,4 +153,20 @@ describe('Settings > Notifications', () => {
       }),
     ).rejects.toThrow(/this machine/)
   })
+})
+
+it('saves each phone-only choice without enabling a desktop switch or creating a sender row', async () => {
+  const h = harness()
+  expect(phoneLocalOff(h.choices)).toEqual([])
+  for (const { id, phone } of (await h.list()).fixed) {
+    expect(phone.on).toBe(true)
+    await h.put(id, 'phone', false)
+    expect(phoneLocalOff(h.choices)).toEqual([id])
+    const { types, fixed } = await h.list()
+    expect(fixed.find((row) => row.id === id)?.phone.on).toBe(false)
+    expect(types.some((row) => row.id === id)).toBe(false)
+    await expect(h.put(id, 'desktop', true)).rejects.toThrow(/only appears on the phone/)
+    await h.put(id, 'phone', true)
+    expect(phoneLocalOff(h.choices)).toEqual([])
+  }
 })

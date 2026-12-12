@@ -2,8 +2,7 @@
 //! local socket), time left, and Approve / Deny with the security key. Approve from the notification starts the key
 //! at once (PIN first when the key needs one for user verification, then "Touch your key"); Review waits for a click.
 //! Enter in the PIN field and the Approve button both submit the PIN. The answer goes back over the local socket and
-//! root verifies it. Then the next open ask, closing after the last. "Open in browser" is today's web page, always there
-//! as the fallback. Every step goes to the unit journal (never the PIN), and every failure shows in the window.
+//! root verifies it. Then the next open ask, closing after the last. "View in Aico" opens the grants history. Every step goes to the unit journal (never the PIN), and every failure shows in the window.
 //! The signing handover also asks the key for its unlock secret (hmac-secret, sealed to root: seal.rs); it is never
 //! logged or written anywhere.
 
@@ -47,44 +46,43 @@ pub fn log(msg: impl AsRef<str>) {
 
 // Aico's palette (status and approve page tokens): dark, low glare, whatever the desktop theme is.
 const CSS: &str = "
-window.ns-win { background-color: #0f1218; color: #e6e9f0; }
-window.ns-win.ns-popover { border-radius: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6), 0 0 0 1px #2b3242; }
+window.ns-win { background-color: #0b0d11; color: #e7e2d6; }
+window.ns-win.ns-popover { border-radius: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6), 0 0 0 1px #2b2f36; }
 window.ns-popover .titlebar { min-height: 0; padding: 0; border: none; background: none; box-shadow: none; }
-.ns-win label { color: #e6e9f0; }
-.ns-win label.ns-brand { color: #a3abbc; font-size: 0.82em; font-weight: 600; letter-spacing: 1px; }
-.ns-win label.ns-left { color: #a3abbc; font-size: 0.9em; }
-.ns-win label.ns-left-low { color: #f2b552; font-weight: bold; }
+.ns-win label { color: #e7e2d6; }
+.ns-win label.ns-brand { color: #e5a647; font-size: 0.82em; font-weight: 600; letter-spacing: 1px; }
+.ns-win label.ns-left { color: #aaa9a6; font-size: 0.9em; }
+.ns-win label.ns-left-low { color: #ffbd52; font-weight: bold; }
 .ns-win label.ns-title { font-size: 1.55em; font-weight: bold; }
-.ns-win label.ns-lead { color: #c3c9d6; }
-.ns-win expander-widget title label { color: #a3abbc; font-weight: normal; }
-.ns-win expander-widget title expander { color: #a3abbc; }
-.ns-win label.ns-dt { color: #a3abbc; font-size: 0.92em; }
+.ns-win label.ns-lead { color: #d1cec7; }
+.ns-win expander-widget title label { color: #aaa9a6; font-weight: normal; }
+.ns-win expander-widget title expander { color: #aaa9a6; }
+.ns-win label.ns-dt { color: #aaa9a6; font-size: 0.92em; }
 .ns-win label.ns-dd { font-size: 0.92em; }
-.ns-key { background-color: #181c25; border: 1px solid #2b3242; border-radius: 10px; padding: 14px 16px; }
+.ns-key { background-color: #1c1f24; border: 1px solid #2b2f36; border-radius: 10px; padding: 14px 16px; }
 .ns-key.ns-wait { background-color: #152238; border-color: #35507f; }
 .ns-key.ns-ok { background-color: #12291d; border-color: #2f6b49; }
 .ns-key.ns-bad { background-color: #341719; border-color: #7a3a44; }
 .ns-win label.ns-khead { font-size: 1.2em; font-weight: bold; }
-.ns-win label.ns-ksub { color: #c3c9d6; }
-.ns-icon { color: #86b4ff; }
-.ns-icon.ns-ok { color: #5fd08f; }
+.ns-win label.ns-ksub { color: #d1cec7; }
+.ns-icon { color: #83b6ff; }
+.ns-icon.ns-ok { color: #7ad68a; }
 .ns-icon.ns-bad { color: #ff6f6f; }
-@keyframes ns-pulse { from { opacity: 1; } to { opacity: 0.3; } }
-.ns-pulse { animation: ns-pulse 0.8s ease-in-out infinite alternate; }
-.ns-win entry.ns-pin { background-color: #0f1218; background-image: none; color: #e6e9f0; border: 1px solid #4a5468;
-  border-radius: 8px; min-height: 38px; padding: 0 10px; font-size: 1.2em; caret-color: #e6e9f0; box-shadow: none; outline: none; }
-.ns-win entry.ns-pin:focus-within { border-color: #ffe08a; }
+.ns-win entry.ns-pin { background-color: #0b0d11; background-image: none; color: #e7e2d6; border: 1px solid #4a5468;
+  border-radius: 8px; min-height: 38px; padding: 0 10px; font-size: 1.2em; caret-color: #e7e2d6; box-shadow: none; outline: none; }
+.ns-win entry.ns-pin:focus-within { border-color: #ffbd52; }
 .ns-win entry.ns-pin:focus-within placeholder { opacity: 0; }
-.ns-win button { background-image: none; background-color: #1f2430; color: #e6e9f0; border: 1px solid #4a5468;
+.ns-win button { background-image: none; background-color: #1c1f24; color: #e7e2d6; border: 1px solid #4a5468;
   border-radius: 8px; padding: 8px 16px; box-shadow: none; text-shadow: none; min-height: 24px; }
-.ns-win button:hover { background-color: #273150; }
-.ns-win:not(:backdrop) button:focus-visible { outline: 2px solid #ffe08a; outline-offset: 2px; }
+.ns-win button:hover { background-color: #2b2f36; }
+.ns-win:not(:backdrop) button:focus-visible { outline: 2px solid #ffbd52; outline-offset: 2px; }
 .ns-win button:disabled { opacity: 0.5; }
-.ns-win button.ns-go { background-color: #2f8f5b; border-color: #37a368; color: #ffffff; font-weight: bold; padding: 8px 26px; }
-.ns-win button.ns-go:hover { background-color: #37a368; }
+.ns-win button.ns-decision { min-width: 64px; font-weight: bold; }
+.ns-win button.ns-go { background-color: #e5a647; border-color: #e5a647; color: #0b0d11; }
+.ns-win button.ns-go:hover { background-color: #ffbd52; }
 .ns-win button.ns-go label, .ns-win button label { color: inherit; }
-.ns-win button.ns-flat { background-color: transparent; border-color: transparent; color: #86b4ff; }
-.ns-win button.ns-flat:hover { background-color: #181c25; }
+.ns-win button.ns-flat { background-color: transparent; border-color: transparent; color: #83b6ff; }
+.ns-win button.ns-flat:hover { background-color: #1c1f24; }
 ";
 
 enum Msg {
@@ -94,7 +92,7 @@ enum Msg {
     Outcome(Value),
     /// The ask was fetched again just before signing and can't be signed as shown: new text, or no longer open.
     Refreshed(Value),
-    Failed { text: String, forget_pin: bool },
+    Failed(String),
 }
 
 /// What the key panel shows.
@@ -135,18 +133,19 @@ struct State {
     ask: Value,
     done: HashSet<String>,
     answered: u32,
-    pin: Option<String>,
+    remaining: u32,
     busy: bool,
     pin_shown: bool,
     pin_for: Option<&'static str>,
     leaving: bool,
+    checking: bool,
     first_url: String, // the notifier's link for the first ask (built from the site file and root's list)
 }
 
-/// "Open in browser": the approve page for the ask shown, built from root's site file, never from the reply.
+/// The grants page for the ask shown. The daemon passes the first URL to its child process.
 fn page_url(st: &State) -> String {
     let kind = s(&st.ask, "kind");
-    if kind.is_empty() || st.ask.get("error").is_some() {
+    if st.done.is_empty() && st.first_url.starts_with("https://") {
         return st.first_url.clone();
     }
     crate::ask_url(kind, &st.id)
@@ -228,9 +227,21 @@ fn same_card(shown: &Value, fresh: &Value) -> bool {
 fn buttons(app: &Shared) {
     let (ui, state) = (&app.0, app.1.borrow());
     let ok = signable(&state.ask) && !state.busy;
+    let denying = state.pin_for == Some("deny");
+    if denying {
+        ui.approve.remove_css_class("ns-go");
+        ui.deny.add_css_class("ns-go");
+    } else {
+        ui.deny.remove_css_class("ns-go");
+        ui.approve.add_css_class("ns-go");
+    }
     ui.approve.set_sensitive(ok);
     ui.deny.set_sensitive(ok);
     ui.browser.set_sensitive(!page_url(&state).is_empty());
+}
+
+fn pin_instruction(decision: Option<&str>) -> &'static str {
+    if decision == Some("deny") { "Press Enter to deny this request." } else { "Press Enter to approve this request." }
 }
 
 fn panel(app: &Shared, p: Panel) {
@@ -244,20 +255,23 @@ fn panel(app: &Shared, p: Panel) {
         }
         Panel::Working(t) => ("ns-wait", "", true, t.into(), String::new(), false),
         Panel::Pin { retries, wrong } => {
+            let instruction = pin_instruction(app.1.borrow().pin_for);
             let tries = match retries {
                 Some(n) if n <= 3 => format!(" {n} tries left before the key locks."),
                 Some(n) => format!(" {n} tries left."),
                 None => String::new(),
             };
             if wrong {
-                ("ns-bad", "dialog-password-symbolic", false, "Wrong PIN".into(), format!("Type it again.{tries}"), true)
+                ("ns-bad", "dialog-password-symbolic", false, "Wrong PIN".into(), format!("Try again.{tries} {instruction}"), true)
             } else {
                 ("", "dialog-password-symbolic", false, "Enter your security key PIN".into(),
-                 "Then press Enter or Approve.".into(), true)
+                 instruction.into(), true)
             }
         }
-        Panel::Touch => ("ns-wait", "auth-fingerprint-symbolic", false, "Touch your security key".into(),
-                         "Touch its contact when it blinks.".into(), false),
+        Panel::Touch => {
+            let action = if app.1.borrow().pin_for == Some("deny") { "deny" } else { "approve" };
+            ("ns-wait", "dialog-password-symbolic", false, format!("Touch your key to {action}"), String::new(), false)
+        }
         Panel::Done { ok, head, text } => (if ok { "ns-ok" } else { "" }, if ok { "emblem-ok-symbolic" } else { "action-unavailable-symbolic" },
                                            false, head, text, false),
         Panel::Note(t) => ("", "dialog-information-symbolic", false, t, String::new(), false),
@@ -265,10 +279,7 @@ fn panel(app: &Shared, p: Panel) {
     };
     classes(&ui.key, &[tone].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>(), &all);
     let icon_tone = match tone { "ns-ok" => "ns-ok", "ns-bad" => "ns-bad", _ => "" };
-    classes(&ui.icon, &[icon_tone].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>(), &["ns-ok", "ns-bad", "ns-pulse"]);
-    if icon == "auth-fingerprint-symbolic" {
-        ui.icon.add_css_class("ns-pulse");
-    }
+    classes(&ui.icon, &[icon_tone].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>(), &["ns-ok", "ns-bad"]);
     ui.icon.set_icon_name(Some(icon).filter(|i| !i.is_empty()));
     ui.icon.set_pixel_size(48); // the old Dialog icon size
     ui.icon.set_visible(!icon.is_empty() && !spin);
@@ -277,6 +288,7 @@ fn panel(app: &Shared, p: Panel) {
     ui.khead.set_text(&head);
     ui.ksub.set_text(&sub);
     ui.ksub.set_visible(!sub.is_empty());
+    if !pin { ui.pin.set_text(""); }
     ui.pin.set_visible(pin);
     ui.key.set_visible(true);
     app.1.borrow_mut().pin_shown = pin;
@@ -296,7 +308,8 @@ fn fit(app: &Shared) {
     // the content's width at the window's real width (the outer box has 20 px margins), not what the scroll area
     // holds while the window is still the size of its first, everything-visible layout
     fn apply(ui: &Ui) {
-        let (_, natural, _, _) = ui.body.measure(gtk::Orientation::Vertical, WIDTH - 40);
+        let (_, natural, _, _) = ui.body.measure(gtk::Orientation::Vertical, ui.body.width().max(WIDTH - 40));
+        ui.scroll.set_min_content_height(-1);
         ui.scroll.set_max_content_height(natural.clamp(1, 520));
         ui.scroll.set_min_content_height(natural.min(520));
         ui.win.set_default_size(WIDTH, 1);
@@ -313,7 +326,7 @@ fn render(app: &Shared) {
     let ui = &app.0;
     let state = app.1.borrow();
     let a = &state.ask;
-    let open = proto::open_ids().into_iter().filter(|x| !state.done.contains(x) && *x != state.id).count() as u32;
+    let open = state.remaining;
     let total = state.answered + 1 + open;
     ui.brand.set_text(&if total > 1 { format!("AICO APPROVAL · {} OF {total}", state.answered + 1) } else {
         "AICO APPROVAL".into()
@@ -332,15 +345,16 @@ fn render(app: &Shared) {
         ui.details.attach(&k, 0, i as i32, 1, 1);
         ui.details.attach(&v, 1, i as i32, 1, 1);
     }
-    ui.details_box.set_expanded(false);
+    ui.details_box.set_expanded(a["kind"] == "elevate");
     tick_left(ui, a);
     let (pending, local) = (a["state"] == "pending", a["local"].as_str().map(str::to_string));
-    let ended = format!("{}. {}", s(a, "label"), s(a, "text"));
+    let ended = outcome_label(a);
+    let detail = s(a, "text").to_string();
     let ok = matches!(s(a, "state"), "applied" | "approved" | "no-op");
     drop(state);
     ui.win.set_visible(true);
     if !pending {
-        panel(app, Panel::Done { ok, head: ended.trim_end_matches(". ").to_string(), text: String::new() });
+        panel(app, Panel::Done { ok, head: ended, text: detail });
     } else if let Some(why) = local {
         panel(app, Panel::Note(why));
     } else {
@@ -358,9 +372,9 @@ fn tick_left(ui: &Ui, ask: &Value) {
 
 /// Work on the key and with root, off the UI thread.
 fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pin: Option<String>) {
-    let fail = |text: &str, forget_pin: bool| {
+    let fail = |text: &str| {
         log(format!("not sent: {text}"));
-        let _ = tx.send_blocking(Msg::Failed { text: text.into(), forget_pin });
+        let _ = tx.send_blocking(Msg::Failed(text.into()));
     };
     // Root rebinds the challenge when another ask joins a batch after this card opened, so sign only a fresh copy.
     let ask = match proto::ask(s(&ask, "id")) {
@@ -370,19 +384,19 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
             let _ = tx.send_blocking(Msg::Refreshed(fresh));
             return;
         }
-        Ok(fresh) => return fail(&format!("Couldn't re-check the ask with root: {}. Nothing was sent.", s(&fresh, "error")), false),
-        Err(e) => return fail(&format!("Couldn't re-check the ask with root ({e}). Nothing was sent."), false),
+        Ok(fresh) => return fail(&format!("Couldn't re-check the ask with root: {}. Nothing was sent.", s(&fresh, "error"))),
+        Err(e) => return fail(&format!("Couldn't re-check the ask with root ({e}). Nothing was sent.")),
     };
     log(format!("{decision}: looking for the security key"));
     let dev = match Key::find(fido_lib(), &|m| log(m)) {
         Ok(d) => d,
-        Err(text) => return fail(&text, false),
+        Err(text) => return fail(&text),
     };
     let builtin_uv = dev.has_uv();
     let has_pin = dev.has_pin();
     log(format!("key {}: PIN set {has_pin}, built-in verification {builtin_uv}, PIN tries left {:?}", dev.path(), dev.pin_retries()));
     if !builtin_uv && !has_pin {
-        return fail("This key has no PIN, so it can't verify you here. Open in browser instead.", false);
+        return fail("This key has no PIN, so it can't verify you here. Check the request in Aico.");
     }
     if !builtin_uv && pin.is_none() {
         log("PIN needed: asking for it");
@@ -392,14 +406,14 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     let id = s(&ask, "id").to_string();
     let challenge = match proto::unhex(s(&ask["challenges"], decision)) {
         Some(c) if c.len() == 32 => c,
-        _ => return fail("Root's challenge for this ask is missing. Open in browser instead.", false),
+        _ => return fail("Root's challenge for this ask is missing. Check the request in Aico."),
     };
     // the signing handover: the key's unlock secret too (hmac-secret with the browser's PRF salt, seal.rs)
     let want_prf = decision == "approve" && ask["prf"].is_object();
     let hmac_salt = if want_prf {
         match ask["prf"]["salt"].as_str().and_then(proto::unb64url) {
             Some(v) if v.len() == 32 => Some(crate::seal::prf_salt(&v)),
-            _ => return fail("Root's unlock request for this signing is malformed. Open in browser instead.", false),
+            _ => return fail("Root's unlock request for this signing is malformed. Check the request in Aico."),
         }
     } else {
         None
@@ -407,14 +421,14 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     let creds: Vec<Vec<u8>> = ask["creds"].as_array().cloned().unwrap_or_default().iter()
         .filter_map(|c| c.as_str().and_then(proto::unb64url)).collect();
     if creds.is_empty() {
-        return fail("No passkey is enrolled for this ask. Open in browser instead.", false);
+        return fail("No passkey is enrolled for this ask. Check the request in Aico.");
     }
     // The key is asked only for the approve host named in root's site file, with the local origin root expects for
     // it: never a site or origin the approve service's reply names (it could name another site's login).
     let host = crate::approve_host();
     let origin = format!("nightshift-desktop://{host}");
     if host.is_empty() || s(&ask, "rp") != host || s(&ask, "origin") != origin {
-        return fail("This ask names another site than the approve host, so the key was not asked. Open in browser instead.", false);
+        return fail("This ask names another site than the approve host, so the key was not asked. Check the request in Aico.");
     }
     let cdj = proto::client_data(&challenge, &origin);
     let cdh = proto::sha256(&cdj);
@@ -425,6 +439,7 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     let asked = Instant::now();
     *WAITING_DEV.lock().unwrap() = dev.handle();
     let res = dev.assert(&host, &cdh, &creds, pin.as_deref(), true, hmac_salt.as_ref());
+    drop(pin);
     *WAITING_DEV.lock().unwrap() = None;
     let a = match res {
         Ok(a) => a,
@@ -437,20 +452,20 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
                 fido::ERR_PIN_AUTH_INVALID | fido::ERR_PIN_REQUIRED | fido::ERR_PIN_NOT_SET => {
                     let _ = tx.send_blocking(Msg::NeedPin { retries: dev.pin_retries(), wrong: false });
                 }
-                fido::ERR_PIN_AUTH_BLOCKED => fail("Too many wrong PINs in a row. Unplug the key, plug it back in, then try again.", true),
-                fido::ERR_PIN_BLOCKED => fail("The PIN is blocked on this key. Open in browser to use another passkey.", true),
-                fido::ERR_NO_CREDENTIALS => fail("This key isn't one of your passkeys. Open in browser to use another.", false),
-                fido::ERR_ACTION_TIMEOUT => fail("No touch in time, so nothing was sent. Press Approve to try again.", false),
-                fido::ERR_KEEPALIVE_CANCEL => fail("The key stopped waiting, so nothing was sent. Press Approve to try again.", false),
-                fido::ERR_OPERATION_DENIED => fail("The key turned it down, so nothing was sent.", false),
-                fido::ERR_UV_BLOCKED => fail("The key's own check is blocked. Open in browser instead.", true),
-                fido::ERR_RX => fail("The key stopped answering. Check it's plugged in, then try again.", false),
-                _ => fail(&format!("The key said: {msg}. Nothing was sent. Try again or open in browser."), false),
+                fido::ERR_PIN_AUTH_BLOCKED => fail("Too many wrong PINs in a row. Unplug the key, plug it back in, then try again."),
+                fido::ERR_PIN_BLOCKED => fail("The PIN is blocked on this key. Try another registered key."),
+                fido::ERR_NO_CREDENTIALS => fail("This key isn't one of your passkeys. Try another registered key."),
+                fido::ERR_ACTION_TIMEOUT => fail("No touch in time, so nothing was sent. Try again."),
+                fido::ERR_KEEPALIVE_CANCEL => fail("The key stopped waiting, so nothing was sent. Try again."),
+                fido::ERR_OPERATION_DENIED => fail("The key turned it down, so nothing was sent."),
+                fido::ERR_UV_BLOCKED => fail("The key's own check is blocked. Check the request in Aico."),
+                fido::ERR_RX => fail("The key stopped answering. Check it's plugged in, then try again."),
+                _ => fail(&format!("The key said: {msg}. Nothing was sent. Try again.")),
             };
         }
         Err(e) => {
             log(format!("key error {e:?}"));
-            return fail("The key stopped answering. Try again or open in browser.", false);
+            return fail("The key stopped answering. Try again.");
         }
     };
     let touched = Instant::now();
@@ -459,21 +474,27 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     if want_prf {
         let secret = a.hmac_secret.as_ref().filter(|v| v.len() == 32);
         if secret.is_none() {
-            return fail("This key gave no unlock secret, so it can't sign. Nothing was sent. Open in browser to use another passkey.", false);
+            return fail("This key gave no unlock secret, so it can't sign. Nothing was sent. Try another registered key.");
         }
         if let Some(secret) = secret {
             match crate::seal::seal_prf(secret, s(&ask["prf"], "transport"), &id, &proto::b64url(&a.credential_id)) {
                 Ok(v) => msg["prf"] = v,
-                Err(e) => return fail(&format!("The unlock secret couldn't be sealed for root ({e}). Nothing was sent."), false),
+                Err(e) => return fail(&format!("The unlock secret couldn't be sealed for root ({e}). Nothing was sent.")),
             }
         }
     }
     drop(a);
     let posted = match proto::call(&msg) {
         Ok(v) if v["code"] == 200 => v,
-        Ok(v) => return fail(&format!("Root's service refused it: {}.", s(&v, "error")), false),
-        Err(e) => return fail(&format!("Root's service didn't answer ({e}). Open in browser instead."), false),
+        Ok(v) => return fail(&format!("Root's service refused it: {}.", s(&v, "error"))),
+        Err(e) => return fail(&format!("Root's service didn't answer ({e}). Check the request in Aico.")),
     };
+    // The grants service returns the verified decision directly. Older services may
+    // acknowledge receipt first, in which case follow the existing status protocol.
+    if matches!(s(&posted, "state"), "approved" | "denied") {
+        let _ = tx.send_blocking(Msg::Outcome(posted));
+        return;
+    }
     let _ = tx.send_blocking(Msg::Posted);
     let aid = s(&posted, "answer_id").to_string();
     log(format!("answer {aid} posted; waiting for root"));
@@ -483,7 +504,7 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
         let Ok(st) = proto::status(&id) else { continue };
         let rejected = st["rejected_answers"].as_array().is_some_and(|r| r.iter().any(|x| x.as_str() == Some(aid.as_str())));
         if st["state"] == "pending" && rejected {
-            return fail("Your key's answer didn't check out, so nothing was done. Try again.", false);
+            return fail("Your key's answer didn't check out, so nothing was done. Try again.");
         }
         if st["state"] != "pending" {
             log(format!("{decision}: root recorded {} {:.0} ms after the key answered", s(&st, "state"),
@@ -492,11 +513,12 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
             return;
         }
     }
-    fail("Root hasn't confirmed yet. It may still go through; check the Status page.", false);
+    fail("No confirmation yet. Check the request in Aico before trying again.");
 }
 
 /// Approve or Deny pressed, or Enter in the PIN field: with the PIN field showing, its text is the PIN.
 fn act(app: &Shared, decision: &'static str) {
+    let mut pin = None;
     {
         let mut st = app.1.borrow_mut();
         if st.busy || !signable(&st.ask) {
@@ -509,12 +531,12 @@ fn act(app: &Shared, decision: &'static str) {
             if text.is_empty() {
                 drop(st);
                 log(format!("{decision} pressed with an empty PIN field"));
-                app.0.ksub.set_text("Type the PIN first, then press Enter or Approve.");
+                app.0.ksub.set_text("Enter your security key PIN first.");
                 app.0.ksub.set_visible(true);
                 app.0.pin.grab_focus();
                 return;
             }
-            st.pin = Some(text);
+            pin = Some(text);
             log(format!("PIN submitted for {decision}"));
         }
         st.busy = true;
@@ -522,7 +544,7 @@ fn act(app: &Shared, decision: &'static str) {
     }
     buttons(app);
     panel(app, Panel::Working("Looking for your security key..."));
-    let (tx, ask, pin) = { let st = app.1.borrow(); (app.2.clone(), st.ask.clone(), st.pin.clone()) };
+    let (tx, ask) = (app.2.clone(), app.1.borrow().ask.clone());
     std::thread::spawn(move || worker(tx, ask, decision, pin));
 }
 
@@ -537,29 +559,31 @@ fn finish(app: &Shared, wait_ms: u64) {
 /// The next open ask (oldest deadline first, never one this window already handled), or close.
 fn next(app: &Shared) {
     let skip: HashSet<String> = { let st = app.1.borrow(); st.done.iter().cloned().chain([st.id.clone()]).collect() };
-    for id in proto::open_ids() {
-        if skip.contains(&id) {
-            continue;
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        let found = gtk::gio::spawn_blocking(move || {
+            let ids: Vec<_> = proto::open_ids().into_iter().filter(|id| !skip.contains(id)).collect();
+            let count = ids.len();
+            ids.into_iter().find_map(|id| {
+                let ask = proto::ask(&id).ok()?;
+                (ask["state"] == "pending").then_some((id, ask, count))
+            })
+        }).await;
+        let Ok(Some((id, ask, count))) = found else { quit("no more open asks"); return };
+        log(format!("next open ask {}", &id[..8]));
+        {
+            let mut st = app.1.borrow_mut();
+            let old = std::mem::replace(&mut st.id, id);
+            st.done.insert(old);
+            st.remaining = count as u32 - 1;
+            st.ask = ask;
+            st.pin_for = None;
+            st.busy = false;
+            st.leaving = false;
         }
-        if let Ok(ask) = proto::ask(&id) {
-            if ask["state"] == "pending" {
-                log(format!("next open ask {}", &id[..8]));
-                {
-                    let mut st = app.1.borrow_mut();
-                    let old = std::mem::take(&mut st.id);
-                    st.done.insert(old);
-                    st.id = id;
-                    st.ask = ask;
-                    st.busy = false;
-                    st.leaving = false;
-                }
-                render(app);
-                app.0.approve.grab_focus();
-                return;
-            }
-        }
-    }
-    quit("no more open asks");
+        render(&app);
+        app.0.approve.grab_focus();
+    });
 }
 
 fn quit(why: &str) {
@@ -574,11 +598,7 @@ fn quit(why: &str) {
 fn on_msg(app: &Shared, msg: Msg) {
     match msg {
         Msg::NeedPin { retries, wrong } => {
-            {
-                let mut st = app.1.borrow_mut();
-                st.busy = false;
-                st.pin = None;
-            }
+            app.1.borrow_mut().busy = false;
             buttons(app);
             panel(app, Panel::Pin { retries, wrong });
         }
@@ -587,9 +607,7 @@ fn on_msg(app: &Shared, msg: Msg) {
         Msg::Outcome(st) => {
             let state = s(&st, "state").to_string();
             let ok = matches!(state.as_str(), "approved" | "applied" | "no-op");
-            let head = if state == "denied" { "Denied".into() } else if ok { "Approved".to_string() } else {
-                s(&st, "label").to_string()
-            };
+            let head = if ok { "Approved".to_string() } else { outcome_label(&st) };
             panel(app, Panel::Done { ok, head, text: s(&st, "text").to_string() });
             {
                 let mut a = app.1.borrow_mut();
@@ -604,51 +622,67 @@ fn on_msg(app: &Shared, msg: Msg) {
             {
                 let mut st = app.1.borrow_mut();
                 st.busy = false;
-                st.pin = None;
+                st.pin_for = None;
                 st.ask = fresh;
             }
             render(app);
             if open {
-                panel(app, Panel::Note("This ask changed while it was open. Check it again, then press Approve.".into()));
+                panel(app, Panel::Note("This ask changed while it was open. Review the changes before deciding.".into()));
             } else if app.1.borrow().ask["state"] != "pending" {
                 finish(app, 2500);
             }
         }
-        Msg::Failed { text, forget_pin } => {
-            {
-                let mut st = app.1.borrow_mut();
-                st.busy = false;
-                if forget_pin {
-                    st.pin = None;
-                }
-            }
+        Msg::Failed(text) => {
+            app.1.borrow_mut().busy = false;
             panel(app, Panel::Failed(text));
             buttons(app);
         }
     }
 }
 
-/// Every second the time left; every 2 s whether the ask ended elsewhere (phone, web, expiry) while it is shown.
+fn outcome_label(st: &Value) -> String {
+    match s(st, "state") {
+        _ if !st["error"].is_null() => "Couldn’t load this request. Reopen it from the tray.".into(),
+        "revoked" => "Withdrawn".into(),
+        "expired" => "Expired".into(),
+        "approved" => "Approved".into(),
+        "denied" => "Denied".into(),
+        _ if !s(st, "label").is_empty() => s(st, "label").into(),
+        _ => "Request closed".into(),
+    }
+}
+
+/// Tick locally. A slow service must never block PIN entry, Close or the countdown.
 fn watch_status(app: &Shared) {
-    let a2 = app.clone();
+    let app = app.clone();
     glib::timeout_add_local(Duration::from_secs(1), move || {
-        let (id, ask, busy) = { let st = a2.1.borrow(); (st.id.clone(), st.ask.clone(), st.busy) };
-        tick_left(&a2.0, &ask);
-        if busy || ask["state"] != "pending" || a2.1.borrow().leaving {
-            return glib::ControlFlow::Continue;
-        }
-        if (now() as u64).is_multiple_of(2) || ask["expires"].as_f64().unwrap_or(0.0) <= now() {
-            if let Ok(st) = proto::status_ui(&id) {
-                if st["state"].is_string() && st["state"] != "pending" {
-                    log(format!("ended elsewhere: {}", s(&st, "state")));
-                    a2.1.borrow_mut().ask["state"] = st["state"].clone();
-                    panel(&a2, Panel::Done { ok: matches!(s(&st, "state"), "applied" | "approved" | "no-op"),
-                                             head: s(&st, "label").to_string(), text: s(&st, "text").to_string() });
-                    buttons(&a2);
-                    finish(&a2, 2500);
-                }
+        let id = {
+            let mut st = app.1.borrow_mut();
+            tick_left(&app.0, &st.ask);
+            if st.busy || st.checking || st.ask["state"] != "pending" || st.leaving ||
+                (!(now() as u64).is_multiple_of(2) && left_secs(&st.ask) > 0.0) {
+                return glib::ControlFlow::Continue;
             }
-        }
+            st.checking = true;
+            st.id.clone()
+        };
+        let app = app.clone();
+        glib::spawn_future_local(async move {
+            let request = id.clone();
+            let result = gtk::gio::spawn_blocking(move || proto::status_ui(&request)).await;
+            let mut current = app.1.borrow_mut();
+            current.checking = false;
+            let Ok(Ok(st)) = result else { return };
+            if current.id != id || current.busy || current.leaving || !st["state"].is_string() || st["state"] == "pending" {
+                return;
+            }
+            current.ask["state"] = st["state"].clone();
+            drop(current);
+            panel(&app, Panel::Done { ok: matches!(s(&st, "state"), "applied" | "approved" | "no-op"),
+                                      head: outcome_label(&st), text: s(&st, "text").to_string() });
+            buttons(&app);
+            finish(&app, 2500);
+        });
         glib::ControlFlow::Continue
     });
 }
@@ -662,13 +696,8 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
         return 64;
     }
     let _ = ID8.set(id[..8].to_string());
+    crate::set_status_host(fallback_url);
     let first = proto::ask(id).unwrap_or_else(|e| serde_json::json!({"id": id, "error": e}));
-    if first.get("error").is_some() && fallback_url.starts_with("https://") {
-        // root's local service is not there (not installed yet, or down): today's browser path, as if never here
-        log(format!("{}; opening the approve page instead", s(&first, "error")));
-        browser::open(&if review { fallback_url.to_string() } else { format!("{fallback_url}#approve") });
-        return 0;
-    }
     if gtk::init().is_err() {
         log("no display");
         return 2;
@@ -722,7 +751,7 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
     let khead = label("", "ns-khead");
     let ksub = label("", "ns-ksub");
     for l in [&khead, &ksub] {
-        l.set_width_chars(46); // a wide minimum, so the window's smallest height is the height at its real width
+        l.set_max_width_chars(34); // wrap inside the card without moving the decision buttons sideways
     }
     let pin = gtk::Entry::new();
     pin.add_css_class("ns-pin");
@@ -739,9 +768,10 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
     key.append(&ktext);
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     let approve = gtk::Button::with_label("Approve");
-    approve.add_css_class("ns-go");
     let deny = gtk::Button::with_label("Deny");
-    let browser_b = gtk::Button::with_label("Open in browser");
+    approve.add_css_class("ns-decision");
+    deny.add_css_class("ns-decision");
+    let browser_b = gtk::Button::with_label("View in Aico");
     browser_b.add_css_class("ns-flat");
     let close = gtk::Button::with_label("Close");
     close.add_css_class("ns-flat");
@@ -757,7 +787,8 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
     let (tx, rx) = async_channel::unbounded::<Msg>(); // worker results to the GTK thread
     let ui = Ui { win: win.clone(), body, scroll, brand, left, title, lead, details_box, details, key, icon, spinner, khead,
                   ksub, pin, approve, deny, browser: browser_b };
-    let state = State { id: id.into(), ask: first, first_url: fallback_url.into(), ..Default::default() };
+    let remaining = proto::open_ids().iter().filter(|x| x.as_str() != id).count() as u32;
+    let state = State { id: id.into(), ask: first, remaining, first_url: fallback_url.into(), ..Default::default() };
     let app: Shared = Rc::new((ui, RefCell::new(state), tx));
     {
         let a2 = app.clone();
@@ -822,7 +853,7 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
     if app.1.borrow().ask.get("error").is_some() {
         let e = s(&app.1.borrow().ask, "error").to_string();
         log(format!("ask not loaded: {e}"));
-        panel(&app, Panel::Failed(format!("Couldn't load this ask ({e}). Open in browser instead.")));
+        panel(&app, Panel::Failed(format!("Couldn't load this ask ({e}). Check the request in Aico.")));
         buttons(&app);
     }
     {
@@ -853,6 +884,19 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pin_prompt_names_the_selected_decision() {
+        assert_eq!(super::pin_instruction(Some("deny")), "Press Enter to deny this request.");
+        assert_eq!(super::pin_instruction(Some("approve")), "Press Enter to approve this request.");
+    }
+
+    #[test]
+    fn status_without_display_text_still_explains_why_the_card_closed() {
+        assert_eq!(super::outcome_label(&serde_json::json!({"state":"revoked"})), "Withdrawn");
+        assert_eq!(super::outcome_label(&serde_json::json!({"state":"expired"})), "Expired");
+        assert!(outcome_label(&serde_json::json!({"error":"unavailable"})).contains("Reopen"));
+    }
 
     #[test]
     fn fresh_ask_signs_only_when_it_reads_the_same() {

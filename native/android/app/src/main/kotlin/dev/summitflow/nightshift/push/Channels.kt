@@ -18,10 +18,10 @@ object Channels {
     const val WARNING = "warning"
     const val INFO = "info"
     const val REPORTS = "reports"
-    /** Loudest first. */
+    /** Priority for choosing a group summary channel. */
     val ALL = listOf(CRITICAL, NEEDS_YOU, WARNING, INFO, REPORTS)
 
-    /** The loudest of [channels] by [ALL]'s order; unknown ids rank last. Null when there are none. */
+    /** The highest priority of [channels] by [ALL]'s order; unknown ids rank last. Null when there are none. */
     fun loudest(channels: Collection<String>): String? =
         channels.minByOrNull { ALL.indexOf(it).let { i -> if (i < 0) ALL.size else i } }
 
@@ -32,16 +32,14 @@ object Channels {
         fun ch(name: String, importance: Int, desc: String) = NotificationChannel(id, name, importance).also { it.description = desc }
         return when (id) {
             // Never passes Do Not Disturb (owner 2026-11-01: criticals are read in the morning).
-            CRITICAL -> ch("Critical and outages", NotificationManager.IMPORTANCE_HIGH, "Home is down or something critical needs you now.").apply {
-                setSound(tone, notif)
-                enableVibration(true)
-                enableLights(true)
+            CRITICAL -> ch("Critical and outages", NotificationManager.IMPORTANCE_LOW, "Home is down or something critical needs you.").apply {
+                setSound(null, null); enableVibration(false)
             }
             NEEDS_YOU -> ch("Needs you", NotificationManager.IMPORTANCE_HIGH, "Approvals and questions only you can answer.").apply {
                 setSound(tone, notif); enableVibration(true)
             }
-            WARNING -> ch("Warnings", NotificationManager.IMPORTANCE_DEFAULT, "Something is off but nothing is down.").apply {
-                setSound(tone, notif); enableVibration(true)
+            WARNING -> ch("Warnings", NotificationManager.IMPORTANCE_LOW, "Something is off but nothing is down.").apply {
+                setSound(null, null); enableVibration(false)
             }
             INFO -> ch("Info", NotificationManager.IMPORTANCE_LOW, "Things that happened. Silent.").apply {
                 setSound(null, null); enableVibration(false)

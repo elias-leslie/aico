@@ -5,8 +5,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import androidx.core.net.toUri
 import dev.summitflow.nightshift.R
+import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Item
 import dev.summitflow.nightshift.model.usableActions
@@ -116,9 +117,11 @@ object Notifier {
      * @return true when the notification was posted
      */
     fun local(
-        ctx: Context, channel: String, tag: String, title: String, text: String, alarm: Boolean,
+        ctx: Context, alert: LocalAlert?, channel: String, tag: String, title: String, text: String, alarm: Boolean,
         screen: String? = null,
     ): Boolean {
+        // Only a manually requested test has no alert type.
+        if (alert != null && !Store.get(ctx).allows(alert)) return false
         val nm = ctx.getSystemService(NotificationManager::class.java)
         if (!nm.areNotificationsEnabled()) return false
         if (nm.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
@@ -146,7 +149,7 @@ object Notifier {
     }
 
     private fun openLink(ctx: Context, url: String): PendingIntent {
-        val i = Intent(ctx, OpenLinkActivity::class.java).setData(Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val i = Intent(ctx, OpenLinkActivity::class.java).setData(url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return PendingIntent.getActivity(ctx, ("link:$url").hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 

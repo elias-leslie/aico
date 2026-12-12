@@ -14,15 +14,15 @@ use std::time::Duration;
 
 const HIDE_S: u64 = 9;
 const CSS: &str = "
-.ns-row { background-color: #181c25; border: 1px solid #2b3242; border-radius: 10px; padding: 10px 12px; }
+.ns-row { background-color: #1c1f24; border: 1px solid #2b2f36; border-radius: 10px; padding: 10px 12px; }
 .ns-win button.ns-small { padding: 2px 8px; min-height: 0; font-size: 0.9em; }
 .ns-win label.ns-rtitle { font-weight: bold; }
-.ns-win label.ns-rbody { color: #c3c9d6; font-size: 0.92em; }
-.ns-win label.ns-rmeta { color: #a3abbc; font-size: 0.85em; }
-.ns-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #86b4ff; margin-top: 7px; }
+.ns-win label.ns-rbody { color: #d1cec7; font-size: 0.92em; }
+.ns-win label.ns-rmeta { color: #aaa9a6; font-size: 0.85em; }
+.ns-dot { min-width: 8px; min-height: 8px; border-radius: 4px; background-color: #83b6ff; margin-top: 7px; }
 .ns-dot.critical { background-color: #ff6f6f; }
-.ns-dot.warning { background-color: #f2b552; }
-.ns-dot.ok { background-color: #5fd08f; }
+.ns-dot.warning { background-color: #ffbd52; }
+.ns-dot.ok { background-color: #7ad68a; }
 ";
 pub const MAX: usize = 3;
 

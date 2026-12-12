@@ -1,12 +1,13 @@
 package dev.summitflow.nightshift.push
 
-import android.net.Uri
+import androidx.core.net.toUri
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
 import dev.summitflow.nightshift.crypto.B64
 import dev.summitflow.nightshift.crypto.DeviceKeys
 import dev.summitflow.nightshift.crypto.Rfc8291
+import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.PendingAck
 import dev.summitflow.nightshift.model.Push
@@ -25,7 +26,7 @@ class NsMessagingService : FirebaseMessagingService() {
         if (cfg == null) {
             // No keys to read it with and no device to ack as; at least say so.
             if (meantToShow) Notifier.local(
-                this, Channels.WARNING, UNPAIRED_TAG, "This phone isn't paired",
+                this, LocalAlert.PAIRING, Channels.WARNING, UNPAIRED_TAG, "This phone isn't paired",
                 "Open the app to pair again. This phone gets Aico alerts but isn't paired.",
                 alarm = false,
             )
@@ -41,8 +42,8 @@ class NsMessagingService : FirebaseMessagingService() {
         } catch (e: Exception) {
             Log.w(TAG, "unreadable $t message: ${e.javaClass.simpleName}")
             val shown = meantToShow && Notifier.local(
-                this, Channels.WARNING, UNREADABLE_TAG, "An alert this phone couldn't read",
-                "Open Aico on the computer or ${Uri.parse(cfg.base).host ?: cfg.base}. This phone may need pairing again.",
+                this, LocalAlert.PAIRING, Channels.WARNING, UNREADABLE_TAG, "An alert this phone couldn't read",
+                "Open Aico on the computer or ${cfg.base.toUri().host ?: cfg.base}. This phone may need pairing again.",
                 alarm = false,
             )
             store.addAck(PendingAck.unreadable(message.messageId, e, received, shown))

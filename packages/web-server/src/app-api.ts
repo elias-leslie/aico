@@ -44,6 +44,7 @@ const NOT_FOUND = 'not found'
 
 export interface AppApiDeps {
   pairing?: PairingConfig
+  phoneLocalOff(): string[]
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
   notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead'>
@@ -162,14 +163,14 @@ function approvalRow(tap: Approval): Row {
   return {
     id: `a:${tap.id}`,
     title: cut(tap.title, 200),
-    body: `Approve with your security key within ${Math.max(1, Math.round(tap.expiresInS / 60))} min or deny.`,
+    body: 'Approve or deny with your security key in the Aico tray on your computer.',
     severity: 'warning',
-    state: 'Needs you',
+    state: 'Access request',
     ts: 0,
     age: `${Math.max(1, Math.round(tap.expiresInS / 60))} min left`,
     url: tap.url,
     item: null,
-    actions: [{ id: 'approve', label: 'Approve', tier: 'key', url: tap.url }],
+    actions: [{ id: 'open', label: 'Review request', tier: 'view', url: tap.url }],
   }
 }
 
@@ -251,6 +252,7 @@ function jsonObject(body: Buffer): Record<string, unknown> {
 }
 
 interface Snapshot {
+  unavailable?: string[]
   needs_you: Row[]
   recent: Row[]
 }
@@ -301,14 +303,18 @@ export class AppApi {
       this.deps.asks.list().catch(() => null),
       this.deps.asks.approvals().catch(() => null),
     ])
-    const open = (asks ?? []).filter((ask) => ask.state === 'open' && !rowAsks.has(ask.id))
+    const open = (asks ?? []).filter(
+      (ask) => ask.state === 'open' && !rowAsks.has(ask.id) && (ask.snoozedUntil ?? 0) <= nowMs,
+    )
     open.sort((a, b) => Number(b.blocking) - Number(a.blocking) || a.createdAt - b.createdAt)
+    const { rows } = this.deps.status.read()
+    const unavailable = []
+    if (!rows.length) unavailable.push('Status')
+    if (approvals === null) unavailable.push('approvals')
+    if (asks === null) unavailable.push('questions')
     const needs_you = [
       ...(approvals ?? []).map(approvalRow),
-      ...this.deps.status
-        .read()
-        .rows.filter(counted)
-        .map((row) => problemRow(row, host, nowMs)),
+      ...rows.filter(counted).map((row) => problemRow(row, host, nowMs)),
       ...open.map((ask) => askRow(ask, host, nowMs)),
     ]
     const asked = new Set(open.map((ask) => ask.id))
@@ -322,7 +328,7 @@ export class AppApi {
       )
       .slice(0, RECENT_MAX)
       .map((stored) => noticeRow(stored, nowMs))
-    return { needs_you, recent }
+    return { needs_you, recent, ...(unavailable.length ? { unavailable } : {}) }
   }
 
   /** The button a row's `item` and action id name, done now. Answers `{ok, text}` or throws an AppError. */
@@ -472,7 +478,7 @@ export class AppApi {
           sendJson(ctx.res, 503, { drill: true })
           return RAW
         }
-        return this.health(phones)
+        return { ...this.health(phones), phone_local_off: this.deps.phoneLocalOff() }
       }),
     )
     router.on(
@@ -480,7 +486,11 @@ export class AppApi {
       '/api/app/items',
       this.wrap(async (_ctx, _phone, _body, phones) => {
         try {
-          return { health: this.health(phones), ...(await this.snapshot()) }
+          return {
+            health: this.health(phones),
+            phone_local_off: this.deps.phoneLocalOff(),
+            ...(await this.snapshot()),
+          }
         } catch (error) {
           console.error('[app] items failed:', error)
           throw new AppError(503, 'the list cannot be read now')
@@ -590,7 +600,10 @@ export class AppApi {
 
     let rev = ''
     let line = ''
+    let reading = false
     const watch = async () => {
+      if (reading) return
+      reading = true
       try {
         const snap = await this.snapshot()
         const next = createHash('sha256').update(JSON.stringify(snap)).digest('hex').slice(0, 12)
@@ -608,6 +621,8 @@ export class AppApi {
         line = nextLine
       } catch (error) {
         console.error('[app] live feed check failed:', error)
+      } finally {
+        reading = false
       }
     }
     void watch()

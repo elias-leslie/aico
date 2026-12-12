@@ -121,20 +121,38 @@ data class Health(val ok: Boolean?, val now: Long?, val checkedAt: Long?, val ph
 }
 
 /** What the server said on /api/app/items, with when we heard it. */
-data class ItemsSnapshot(val fetchedAt: Long, val health: Health?, val needsYou: List<Item>, val recent: List<Item>) {
+data class ItemsSnapshot(
+    val fetchedAt: Long,
+    val health: Health?,
+    val needsYou: List<Item>,
+    val recent: List<Item>,
+    val unavailable: List<String> = emptyList(),
+) {
+    fun find(id: String): Item? {
+        val row = Item.rowIdOf(id)
+        return needsYou.firstOrNull { it.rowId == row } ?: recent.firstOrNull { it.rowId == row }
+    }
+
     fun toJson(): JsonObject = buildJsonObject {
         put("fetched_at", fetchedAt)
+        put("unavailable", JsonArray(unavailable.map { JsonPrimitive(it) }))
         health?.let { put("health", it.toJson()) }
         put("needs_you", JsonArray(needsYou.map { it.toJson() }))
         put("recent", JsonArray(recent.map { it.toJson() }))
     }
 
     companion object {
+        // Missing or malformed sections must not replace a good cache with an all-clear.
+        private fun rows(o: JsonObject, key: String): List<Item> =
+            requireNotNull(o.arr(key)).map { requireNotNull((it as? JsonObject)?.let(Item::parse)) }
+                .also { list -> require(list.distinctBy { it.id }.size == list.size) }
+
         fun parse(o: JsonObject, fetchedAt: Long) = ItemsSnapshot(
             fetchedAt = fetchedAt,
             health = o.obj("health")?.let(Health::parse),
-            needsYou = o.arr("needs_you")?.mapNotNull { (it as? JsonObject)?.let(Item::parse) } ?: emptyList(),
-            recent = o.arr("recent")?.mapNotNull { (it as? JsonObject)?.let(Item::parse) } ?: emptyList(),
+            needsYou = rows(o, "needs_you"),
+            recent = rows(o, "recent"),
+            unavailable = o.strings("unavailable"),
         )
 
         fun fromCache(o: JsonObject): ItemsSnapshot = parse(o, o.long("fetched_at") ?: 0)

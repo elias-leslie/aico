@@ -77,7 +77,7 @@ pub mod tests {
         assert!(acts(0)[0]["url"].as_str().unwrap().ends_with("/status"));
         assert_eq!(acts(2)[0]["id"], "approve");
         assert_eq!(acts(2)[0]["tier"], "key");
-        assert_eq!(crate::panel::summary(&d, &crate::panel::questions(&d)), "2 need you · 1 approval waiting · 1 question · 1 unread");
+        assert_eq!(crate::panel::summary(&d, &crate::panel::questions(&d)), "2 problems · 1 approval waiting · 1 question · 1 unread");
     }
 
     #[test]

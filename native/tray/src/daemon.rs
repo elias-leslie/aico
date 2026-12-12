@@ -37,6 +37,9 @@ struct State {
     notice_shown: HashSet<String>,
     notice_since: f64,
     queued: bool,
+    reading_grants: bool,
+    revoke_error: Option<String>,
+    questions: Option<published::AicoAsks>,
     wake: f64, // a re-read is due then (wake_at)
     quiet_queue: bool, // cards queued up during a quiet hour (only the newest few come up after)
     approval_cards_off: bool, // the last known Settings switch: a failed read must not bring a silenced card back
@@ -115,6 +118,7 @@ fn refresh_notices(st: &Shared) {
     let shown: HashMap<String, u32> = s.notice_shown.iter().map(|k| (k.clone(), 1)).collect();
     let fresh = notices::to_show(&log, s.notice_since, &shown, &cl);
     let skip = fresh.len().saturating_sub(NOTICES_PER_PASS);
+    let added = !fresh.is_empty();
     for e in fresh.into_iter().skip(skip) {
         let id = e["id"].as_str().unwrap_or("").to_string();
         let age = now() - e["ts"].as_f64().unwrap_or(0.0);
@@ -129,10 +133,14 @@ fn refresh_notices(st: &Shared) {
     // everything up to the newest final entry is decided; a pending one keeps its place until its result lands
     let decided = log.as_array().map(|a| a.iter().take_while(|e| e["result"] != "pending")
         .filter_map(|e| e["ts"].as_f64()).fold(s.notice_since, f64::max)).unwrap_or(s.notice_since);
-    s.notice_since = decided;
-    s.notice_shown.retain(|id| log.as_array().is_some_and(|a| a.iter().any(|e| e["id"].as_str() == Some(id))));
+    let old = std::mem::replace(&mut s.notice_since, decided);
+    let before = s.notice_shown.len();
+    let ids: HashSet<_> = log.as_array().into_iter().flatten().filter_map(|e| e["id"].as_str()).collect();
+    s.notice_shown.retain(|id| ids.contains(id.as_str()));
     s.log = log;
-    save_notices(&s);
+    if added || old != decided || before != s.notice_shown.len() {
+        save_notices(&s);
+    }
     drop(s);
     show_toasts(st);
 }
@@ -185,19 +193,37 @@ fn show_toasts(st: &Shared) {
 }
 
 fn refresh(st: &Shared) {
+    let mut s = st.borrow_mut();
+    s.queued = false;
+    if std::mem::replace(&mut s.reading_grants, true) {
+        return;
+    }
+    let st = st.clone();
+    glib::spawn_future_local(async move {
+        let public = gio::spawn_blocking(published::public).await.unwrap_or_default();
+        st.borrow_mut().reading_grants = false;
+        apply_grants(&st, public);
+    });
+}
+
+fn apply_grants(st: &Shared, public: serde_json::Value) {
     let t = now();
-    let public = published::public();
+    let unknown = !public["requests"].is_array() || !public["grants"].is_array();
     let list = published::waiting(&public, &st.borrow().log, t);
     let ids: HashSet<&str> = list.iter().map(|w| w.id.as_str()).collect();
     let quiet = crate::quiet::until(t);
     let mut s = st.borrow_mut();
-    s.queued = false;
-    s.shown.retain(|r| ids.contains(r.as_str()));
+    let before = s.shown.len();
+    // A failed read must not replay previously dismissed cards when the service recovers.
+    if !unknown {
+        s.shown.retain(|r| ids.contains(r.as_str()));
+    }
     // in a quiet hour an ask's card waits until it is about to expire (the tray lists it meanwhile)
     // while the inbox is open it lists a new ask under Approvals; its card comes up once the inbox closes
     let holding = s.window.is_some() && s.panel;
     // the owner silenced approval cards on the desktop (Settings > Notifications): the tray still lists the request
-    let cards_off = s.approval_cards_off;
+    // Wait for the initial Settings read before showing any automatic approval card.
+    let cards_off = s.approval_cards_off || (!s.first_read && s.reading);
     let new: Vec<(String, String)> = list.iter().filter(|w| !cards_off && !holding && !s.shown.contains(&w.id))
         .filter(|w| crate::quiet::ask_may_show(quiet, w.expires, t)).map(|w| (w.id.clone(), w.kind.clone())).collect();
     if quiet > 0.0 {
@@ -208,7 +234,7 @@ fn refresh(st: &Shared) {
     for (rid, _) in &new {
         s.shown.insert(rid.clone());
     }
-    save_notes(&s);
+    if !new.is_empty() || before != s.shown.len() { save_notes(&s); }
     if let Some(tray) = s.tray.clone() {
         use crate::notices;
         let asks = list.iter().map(|w| crate::tray::Ask { id: w.id.clone(), kind: w.kind.clone(), title: w.title.clone(),
@@ -217,15 +243,17 @@ fn refresh(st: &Shared) {
         let (summary, at) = (&s.summary, t);
         tray.set(crate::tray::View {
             asks,
+            grants_unknown: unknown,
+            revoke_error: s.revoke_error.clone(),
             // the tray rule's items (the item store); every unread push while it is unknown; unknown before the
             // tray's first good read of the store
             unread: (!log.is_null()).then(|| published::unread_rows(summary, at)
                 .map_or_else(|| notices::unread(log, &cl), |rows| notices::unread_items(&rows, log, &cl))),
-            aico: {
+            aico: s.questions.clone().unwrap_or_else(|| {
                 let feed = std::fs::read(published::aico_feed_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
                 published::aico_asks(&feed.unwrap_or_default(),
                                      |u| notices::open_link(&serde_json::json!({"refs": {"open": u}})))
-            },
+            }),
             grants: published::grants(&public, &summary["grant_labels"], t),
             needs_you: Some(published::needs_you(summary, at)),
             needs_you_at: summary["at"].as_f64().unwrap_or(0.0),
@@ -240,7 +268,7 @@ fn refresh(st: &Shared) {
         eprintln!("ask {} arrived: showing its card", &rid[..8]);
         open_window(st, rid, kind); // the card walks every open ask, the others included
     }
-    refresh_notices(st);
+    show_toasts(st);
 }
 
 /// Read everything again at `at` (a quiet hour ends, or an ask waiting through one gets close to expiring). Only the
@@ -291,6 +319,8 @@ fn on_items(st: &Shared, r: Result<serde_json::Value, String>) {
             s.approval_cards_off = off;
         }
         s.summary_why = why;
+        // Use the same filtered questions as the inbox (snoozed and Status-owned rows excluded).
+        s.questions = r.as_ref().ok().map(published::inbox_questions);
         if let Ok(v) = &r {
             let log = crate::notices::log_of(v);
             if !log.is_null() {
@@ -311,6 +341,9 @@ fn on_items(st: &Shared, r: Result<serde_json::Value, String>) {
     };
     if again {
         read_items(st);
+    }
+    if r.is_ok() {
+        refresh_notices(st);
     }
     queue(st);
 }
@@ -538,10 +571,15 @@ pub fn run() -> i32 {
               while let Ok(c) = rx.recv().await {
                 match c {
                     crate::tray::Click::Inbox => open_panel(&s2),
-                    crate::tray::Click::EndAccess { kind } => match published::revoke(&kind) {
-                        Ok(rid) => eprintln!("tray: ending {kind} access now (request {})", &rid[..8]),
-                        Err(e) => eprintln!("tray: could not end {kind} access: {e}"),
-                    },
+                    crate::tray::Click::EndAccess { id } => {
+                        let st = s2.clone();
+                        glib::spawn_future_local(async move {
+                            let result = gio::spawn_blocking(move || published::revoke(&id)).await;
+                            st.borrow_mut().revoke_error = (!matches!(result, Ok(Ok(()))))
+                                .then(|| "Couldn’t confirm that access ended. Check Grants in Aico.".into());
+                            queue(&st);
+                        });
+                    }
                     crate::tray::Click::Quiet => {
                         let t = now();
                         if crate::quiet::until(t) > 0.0 {
@@ -557,7 +595,7 @@ pub fn run() -> i32 {
                     crate::tray::Click::Board => {
                         let host = crate::status_host();
                         if !host.is_empty() {
-                            crate::browser::open(&format!("https://{host}/"));
+                            crate::browser::open(&crate::notices::url(""));
                         }
                     }
                 }

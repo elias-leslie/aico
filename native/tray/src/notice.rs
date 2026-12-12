@@ -14,10 +14,10 @@ use std::time::Duration;
 
 const WIDTH: i32 = 460;
 pub const CSS: &str = "
-.ns-win label.ns-meta { color: #a3abbc; font-size: 0.85em; }
+.ns-win label.ns-meta { color: #aaa9a6; font-size: 0.85em; }
 .ns-win label.ns-ttl { font-size: 1.25em; font-weight: bold; }
 .ns-win label.ns-cmd { font-family: monospace; font-size: 0.92em; }
-.ns-cmdrow { background-color: #0f1218; border: 1px solid #2b3242; border-radius: 8px; padding: 6px 8px; }
+.ns-cmdrow { background-color: #0b0d11; border: 1px solid #2b2f36; border-radius: 8px; padding: 6px 8px; }
 .ns-win button.ns-small { padding: 2px 10px; min-height: 0; font-size: 0.9em; }
 .ns-key.ns-attn { background-color: #2a2414; border-color: #6b5a2f; }
 ";

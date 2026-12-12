@@ -19,6 +19,7 @@ const view = (on = true) => ({
       id: 'phone-home-alarm',
       label: 'Home unreachable alarm',
       hint: 'Built in.',
+      phone: { on },
     },
   ],
 })
@@ -125,19 +126,28 @@ describe('NotificationsSection', () => {
     expect(screen.getByLabelText('Reached the phone')).toBeVisible()
   })
 
-  it('shows a row with no switch as what it is', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(() => json(view())),
+  it('saves the phone-only switch and explains when it takes effect', async () => {
+    const fetcher = vi.fn((_url: string, init?: RequestInit) =>
+      json(view(init?.method !== 'PUT')),
     )
+    vi.stubGlobal('fetch', fetcher)
     render(<NotificationsSection />)
+    const toggle = await screen.findByRole('switch', {
+      name: 'Home unreachable alarm on the phone',
+    })
+    expect(toggle).toBeChecked()
+    expect(screen.getByText(/next time it reaches home/)).toBeVisible()
     expect(
-      await screen.findByRole('img', {
-        name: /Home unreachable alarm on the phone: on, no switch/,
+      screen.queryByRole('switch', {
+        name: 'Home unreachable alarm on the desktop',
       }),
-    ).toBeVisible()
-    expect(
-      screen.queryByRole('switch', { name: /Home unreachable alarm/ }),
     ).toBeNull()
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle).not.toBeChecked())
+    expect(JSON.parse(String(fetcher.mock.calls[1][1]?.body))).toEqual({
+      type: 'phone-home-alarm',
+      channel: 'phone',
+      on: false,
+    })
   })
 })

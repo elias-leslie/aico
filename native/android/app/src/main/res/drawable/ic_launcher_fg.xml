@@ -1,12 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The Aico lantern (packages/web-frontend/public/icons/icon.svg), scaled into the adaptive icon's safe zone. Source: evidence/icon/final.mjs. -->
+<!-- Aico Alerts. Source: evidence/icon/final.mjs -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <group android:scaleX="0.66" android:scaleY="0.66" android:translateX="21" android:translateY="21">
-        <path android:strokeColor="#E5A647" android:strokeWidth="6" android:pathData="M43,12a7,7 0 1,0 14,0a7,7 0 1,0 -14,0z" />
-        <path android:fillColor="#E5A647" android:pathData="M34.5,24H65.5a3.5,3.5 0 0 1 3.5,3.5V27.5a3.5,3.5 0 0 1 -3.5,3.5H34.5a3.5,3.5 0 0 1 -3.5,-3.5V27.5a3.5,3.5 0 0 1 3.5,-3.5z" />
-        <path android:fillColor="#E5A647" android:fillType="evenOdd" android:pathData="M20,80V64a30,30 0 0,1 60,0V80a7,7 0 0,1 -7,7H27a7,7 0 0,1 -7,-7zM50,50a12,12 0 1,0 0,24a12,12 0 1,0 0,-24z" />
-        <path android:fillColor="#FFE3A3" android:pathData="M38,62a12,12 0 1,0 24,0a12,12 0 1,0 -24,0z" />
-        <path android:fillColor="#B47A2A" android:pathData="M37,90H63a3,3 0 0 1 3,3V93a3,3 0 0 1 -3,3H37a3,3 0 0 1 -3,-3V93a3,3 0 0 1 3,-3z" />
+    <group android:translateX="0" android:translateY="0">
+        <path android:fillColor="#0B0D11" android:pathData="M50,33a4,4 0,0 1,8 0v1a17,17 0,0 1,13 17v6q0,6 5,10q3,5 -3,5H35q-6,0 -3,-5q5,-4 5,-10v-6a17,17 0,0 1,13 -17zM47,76h14a7,7 0,0 1,-14 0z" />
+        <path android:strokeColor="#0B0D11" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="M26,50Q26,39 35,31M82,50Q82,39 73,31" />
     </group>
 </vector>

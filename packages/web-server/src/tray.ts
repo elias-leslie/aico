@@ -260,7 +260,7 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
         id: tap.id,
         kind,
         title: tap.title,
-        body: `Approve with your security key within ${Math.max(1, Math.round(tap.expiresInS / 60))} min or deny.`,
+        body: 'Use your security key to approve or deny this request.',
         left: tap.expiresInS,
         left_text: `${Math.max(1, Math.round(tap.expiresInS / 60))} min left`,
         open: tap.url,
@@ -268,13 +268,13 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
         actions: [
           {
             id: 'approve',
-            label: 'Approve',
+            label: 'Review request',
             tier: 'key',
-            hint: 'Opens the approval card: approve or deny there; your security key confirms either.',
+            hint: 'Open the security key prompt in the tray.',
             primary: true,
             approve: { request: tap.id, kind },
           },
-          ...openAction(tap.url, 'Open', 'Where this item lives.'),
+          ...openAction(tap.url, 'View in Aico', 'See this request and its history.'),
         ],
       },
     ]
@@ -453,9 +453,9 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
     more: 0,
     counts: {
       needs: needs.length,
-      approvals: approvals.length,
-      board: needs.length + approvals.length,
-      questions: questions.length,
+      approvals: input.approvals === null ? null : approvals.length,
+      board: input.approvals === null ? null : needs.length + approvals.length,
+      questions: input.asks === null ? null : questions.length,
       unread: notifications.length,
       open: 0,
       reports: notifications.length,
@@ -498,14 +498,14 @@ export function registerTrayRoutes(router: Router, deps: TrayDeps): void {
 
   router.on('GET', '/api/tray', async (ctx) => {
     requireThisMachine(ctx.req)
-    let asks: Ask[] | null = null
     let askError: string | null = null
-    try {
-      asks = await deps.asks.list()
-    } catch (error) {
-      askError = error instanceof Error ? error.message : String(error)
-    }
-    const approvals = await deps.asks.approvals().catch(() => null)
+    const [asks, approvals] = await Promise.all([
+      deps.asks.list().catch((error) => {
+        askError = error instanceof Error ? error.message : String(error)
+        return null
+      }),
+      deps.asks.approvals().catch(() => null),
+    ])
     return buildTray({
       now: now(),
       publicHost: deps.publicHost,

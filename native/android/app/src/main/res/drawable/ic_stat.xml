@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Notification small icon: the Aico lantern, white on transparent (Android tints it). -->
+<!-- Aico Alerts. Source: evidence/icon/final.mjs -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
-    <group android:scaleX="0.2" android:scaleY="0.2" android:translateX="2" android:translateY="2">
-        <path android:strokeColor="#FFFFFF" android:strokeWidth="9" android:pathData="M41.5,13a8.5,8.5 0 1,0 17,0a8.5,8.5 0 1,0 -17,0z" />
-        <path android:fillColor="#FFFFFF" android:pathData="M29.5,26H70.5a4.5,4.5 0 0 1 4.5,4.5V30.5a4.5,4.5 0 0 1 -4.5,4.5H29.5a4.5,4.5 0 0 1 -4.5,-4.5V30.5a4.5,4.5 0 0 1 4.5,-4.5z" />
-        <path android:fillColor="#FFFFFF" android:fillType="evenOdd" android:pathData="M14,84V70a36,36 0 0,1 72,0V84a10,10 0 0,1 -10,10H24a10,10 0 0,1 -10,-10zM50,55a15,15 0 1,0 0,30a15,15 0 1,0 0,-30z" />
+    android:width="24dp" android:height="24dp" android:viewportWidth="72" android:viewportHeight="72">
+    <group android:translateX="-18" android:translateY="-18">
+        <path android:fillColor="#FFFFFF" android:pathData="M50,33a4,4 0,0 1,8 0v1a17,17 0,0 1,13 17v6q0,6 5,10q3,5 -3,5H35q-6,0 -3,-5q5,-4 5,-10v-6a17,17 0,0 1,13 -17zM47,76h14a7,7 0,0 1,-14 0z" />
+        <path android:strokeColor="#FFFFFF" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="M26,50Q26,39 35,31M82,50Q82,39 73,31" />
     </group>
 </vector>

@@ -29,7 +29,7 @@ data class DeviceState(
     companion object {
         fun read(ctx: Context): DeviceState {
             val nm = ctx.getSystemService(NotificationManager::class.java)
-            val channels = Channels.ALL.associateWith { nm.getNotificationChannel(it)?.importance ?: 0 }
+            val channels = Channels.ALL.mapNotNull { id -> nm.getNotificationChannel(id)?.let { id to it.importance } }.toMap()
             return DeviceState(
                 notifications = nm.areNotificationsEnabled(),
                 channels = channels,

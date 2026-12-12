@@ -87,7 +87,7 @@ function classify(
         ? make(
             'waiting',
             'Waiting',
-            `Waiting for your tap in the Nightshift or Aico tray. Expires ${formatWhen(expiresMs, now)}`,
+            `Approve or deny with your security key in the Aico tray on your computer. Expires ${formatWhen(expiresMs, now)}`,
             true,
           )
         : make(

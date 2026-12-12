@@ -2,7 +2,7 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
 import { formatWhen } from '@/lib/capture-format'
 import {
@@ -84,6 +84,17 @@ export function GrantsPage() {
   const data = query.data
   const split = data ? splitGrants(data, now) : null
   const uses = data?.uses ?? []
+  // The tray and phone link to one request. Focus it once, never again on polling.
+  const [linked] = useState(() =>
+    typeof window === 'undefined'
+      ? null
+      : new URLSearchParams(window.location.search).get('request'),
+  )
+  const found = data?.requests.some((row) => row.id === linked)
+  useEffect(() => {
+    if (linked && found)
+      document.getElementById(linked)?.querySelector('button')?.focus()
+  }, [linked, found])
 
   return (
     <section aria-label="Agent access requests">
@@ -131,6 +142,9 @@ export function GrantsPage() {
             : 'Nothing below counts as open or closed until it loads.'}
         </Notice>
       )}
+      {linked && found === false && (
+        <Quiet role="status">This request is no longer listed.</Quiet>
+      )}
       {revokeError && <Notice failed>{revokeError}</Notice>}
 
       {split && (
@@ -145,6 +159,7 @@ export function GrantsPage() {
                 <GrantRow
                   key={item.request.id}
                   item={item}
+                  linked={linked === item.request.id}
                   busy={revoking === item.request.id}
                   used={grantUseLine(item, uses, now)}
                   onEnd={() => void end(item)}
@@ -161,6 +176,7 @@ export function GrantsPage() {
                 <GrantRow
                   key={item.request.id}
                   item={item}
+                  linked={linked === item.request.id}
                   busy={false}
                   used={grantUseLine(item, uses, now)}
                   onEnd={() => undefined}
@@ -177,11 +193,13 @@ export function GrantsPage() {
 /** A request: its title, who asked and when, and a state chip. Open ones start open, with their one action. */
 function GrantRow({
   item,
+  linked,
   busy,
   used,
   onEnd,
 }: {
   item: GrantItem
+  linked: boolean
   busy: boolean
   /** How it was used, folded into one line. */
   used: string | null
@@ -195,7 +213,7 @@ function GrantRow({
       meta={`${request.agent || 'An agent'} · ${item.when}`}
       chip={CHIP[item.kind] as Chip}
       chipText={item.chip}
-      defaultOpen={item.live}
+      defaultOpen={item.live || linked}
     >
       {request.reason && <p>{request.reason}</p>}
       {used && <small>{used}</small>}

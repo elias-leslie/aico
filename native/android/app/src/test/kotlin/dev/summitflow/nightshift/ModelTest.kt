@@ -14,6 +14,8 @@ import dev.summitflow.nightshift.model.Push
 import dev.summitflow.nightshift.model.obj
 import dev.summitflow.nightshift.model.parseObject
 import dev.summitflow.nightshift.model.usableActions
+import dev.summitflow.nightshift.model.strings
+import dev.summitflow.nightshift.data.LocalAlert
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -31,6 +33,19 @@ class ModelTest {
 
     private fun refused(p: String?) {
         try { PairingParser.parse(p); fail("accepted: $p") } catch (e: PairingException) { assertTrue(e.message!!.isNotBlank()) }
+    }
+
+    @Test fun aPushFindsTheCurrentRowAndMissingSectionsNeverLookEmpty() {
+        val row = """{"id":"n:42","title":"Current","state":"Answered"}"""
+        val snap = ItemsSnapshot.parse(parseObject(
+            """{"needs_you":[],"recent":[$row],"unavailable":["approvals"]}"""), 123,
+        )
+        assertEquals("Answered", snap.find("42")?.state)
+        assertEquals(snap.find("n:42"), snap.find("42"))
+        assertEquals(listOf("approvals"), ItemsSnapshot.fromCache(snap.toJson()).unavailable)
+        for (bad in listOf("{}", """{"needs_you":[],"recent":[null]}""", """{"needs_you":[],"recent":[$row,$row]}""")) {
+            assertTrue(runCatching { ItemsSnapshot.parse(parseObject(bad), 123) }.isFailure)
+        }
     }
 
     // --- pairing payload ---
@@ -196,6 +211,9 @@ class PhoneApiContractTest {
     }
 
     @Test fun healthAndUpdateAndAnswersParse() {
+        for (key in listOf("health", "items")) {
+            assertEquals(listOf(LocalAlert.UPDATE.id), fixtures.obj(key)!!.strings("phone_local_off"))
+        }
         val health = Health.parse(fixtures.obj("health")!!)
         assertEquals(true, health.ok)
         assertEquals(1793806800L, health.checkedAt)

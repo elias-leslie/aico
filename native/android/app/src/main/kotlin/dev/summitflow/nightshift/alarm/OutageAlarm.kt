@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
 import dev.summitflow.nightshift.data.ProbeLog
+import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Health
 import dev.summitflow.nightshift.net.ApiClient
@@ -18,6 +19,7 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlinx.serialization.json.JsonObject
 
 /**
  * One home probe: [cause] null when home is fine; [answered] home's side answered at all (OutageRule.answered);
@@ -64,7 +66,9 @@ object OutageAlarm {
         val cfg = store.config() ?: return
         val pool = Executors.newFixedThreadPool(2)
         try {
-            val home = pool.submit<HomeProbe> { probeHome(ApiClient(cfg)) }
+            val home = pool.submit<HomeProbe> {
+                probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it) }
+            }
             val net = pool.submit<Boolean> { ApiClient.publicProbe(PUBLIC_URL, PROBE_TIMEOUT_SEC) }
             val probe = home.get(PROBE_TIMEOUT_SEC + 5, TimeUnit.SECONDS)
             // a public probe that can't finish is an offline round, not a lost one: home's answer is still recorded
@@ -91,6 +95,7 @@ object OutageAlarm {
     /** One GET of home's health, read into a [HomeProbe]. [now]: the phone's clock. */
     internal fun probeHome(
         api: ApiClient, now: Long = System.currentTimeMillis() / 1000, timeoutSec: Long = PROBE_TIMEOUT_SEC,
+        onHealth: (JsonObject) -> Unit = {},
     ): HomeProbe =
         when (val r = api.get("/api/app/health", timeoutSec)) {
             is ApiResult.Err -> {
@@ -103,6 +108,7 @@ object OutageAlarm {
             }
             is ApiResult.Ok -> {
                 val h = Health.parse(r.json)
+                onHealth(r.json)
                 val cause = OutageRule.cause(200, false, h.checkedAt, h.now, now)
                 HomeProbe(cause, true, h.now, when (cause) {
                     null -> "ok"
@@ -118,23 +124,23 @@ object OutageAlarm {
             is OutageEffect.Raise -> {
                 val (title, body) = OutageRule.alarmText(effect, ::clock)
                 // "Can't reach home" isn't sensitive: the lock screen shows the title as is.
-                Notifier.local(ctx, Channels.CRITICAL, HOME_QUIET_TAG, title, body, alarm = true)
+                Notifier.local(ctx, LocalAlert.HOME, Channels.CRITICAL, HOME_QUIET_TAG, title, body, alarm = true)
             }
             OutageEffect.Clear -> Notifier.cancel(ctx, listOf(HOME_QUIET_TAG))
             OutageEffect.Recover -> {
                 Notifier.cancel(ctx, listOf(HOME_QUIET_TAG))
                 Notifier.local(
-                    ctx, Channels.INFO, "home-answers", "Home answers again", "Aico at home is back.",
+                    ctx, LocalAlert.HOME, Channels.INFO, "home-answers", "Home answers again", "Aico at home is back.",
                     alarm = false,
                 )
             }
         }
     }
 
-    /** Status screen: a local critical notification, so the owner can hear what an outage sounds like. False: not posted. */
+    /** Status screen: a local critical notification, using the current channel settings. False: not posted. */
     fun test(ctx: Context): Boolean = Notifier.local(
-        ctx, Channels.CRITICAL, TEST_TAG, "Test alarm: nothing is wrong",
-        "This is what a critical alert sounds like.", alarm = true,
+        ctx, null, Channels.CRITICAL, TEST_TAG, "Test notification",
+        "This is how an outage alert appears on this phone.", alarm = true,
     )
 
     /** "17:12" today, "Fri 17:12" otherwise, in the phone's zone. */
@@ -157,6 +163,7 @@ class AlarmReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
         if (Store.get(app).config() != null) OutageAlarm.schedule(app)
     }
 }

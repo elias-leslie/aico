@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,7 +22,6 @@ class MainActivity : ComponentActivity() {
 
     /** A notification tap asks the screen to open this item; the screen clears it once shown. */
     private val openItem = mutableStateOf<String?>(null)
-    private val openSettings = mutableStateOf(false)
     private val openStatus = mutableStateOf(false)
 
     private val askNotifications =
@@ -29,17 +29,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        val dark = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = dark, navigationBarStyle = dark)
         if (savedInstanceState == null) handle(intent)
-        if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted() && savedInstanceState == null) requestNotifications()
         setContent {
             NsTheme {
                 Screens(
                     vm = vm,
                     openItem = openItem.value,
                     onItemOpened = { openItem.value = null },
-                    wantSettings = openSettings.value,
-                    onSettingsShown = { openSettings.value = false },
                     wantStatus = openStatus.value,
                     onStatusShown = { openStatus.value = false },
                     onRequestNotifications = ::requestNotifications,
@@ -64,7 +62,7 @@ class MainActivity : ComponentActivity() {
         i ?: return
         val data = i.data
         if (data != null && PairLink.isFresh(data.scheme, data.host, i.flags)) {
-            openSettings.value = true
+            openStatus.value = true
             vm.pairLink(data.getQueryParameter("p"))
         }
         i.getStringExtra(EXTRA_ITEM)?.let { openItem.value = it }
@@ -72,11 +70,12 @@ class MainActivity : ComponentActivity() {
         setIntent(Intent(this, MainActivity::class.java))
     }
 
-    private fun notificationsGranted() =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
-
     private fun requestNotifications() {
-        if (Build.VERSION.SDK_INT >= 33) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (Build.VERSION.SDK_INT < 33) return
+        val permission = Manifest.permission.POST_NOTIFICATIONS
+        if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
+            askNotifications.launch(permission)
+        }
     }
 
     companion object {

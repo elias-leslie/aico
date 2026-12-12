@@ -39,7 +39,7 @@ const DIRECT_SENDS: { what: string; pattern: RegExp; only: string[] }[] = [
   {
     what: 'a phone-local notification',
     pattern: /Notifier\.local\(/,
-    // Shown in Settings as the rows that have no switch (FIXED_ROWS in web-server notifications.ts).
+    // Notifier.local checks the phone-only switches from Settings (PHONE_LOCAL in web-server notifications.ts).
     only: [
       'native/android/app/src/main/kotlin/dev/summitflow/nightshift/alarm/OutageAlarm.kt',
       'native/android/app/src/main/kotlin/dev/summitflow/nightshift/update/Updater.kt',

@@ -17,6 +17,7 @@ import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveFeed
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.push.OpenLinkActivity
+import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -26,7 +27,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** [snapshot] is what we last heard (from disk until the first refresh lands); [error] is why the newest try failed. */
-data class ItemsUi(val snapshot: ItemsSnapshot?, val refreshing: Boolean, val error: String?)
+data class ItemsUi(
+    val snapshot: ItemsSnapshot?,
+    val refreshing: Boolean,
+    val error: String?,
+    val current: Boolean = false,
+)
 
 sealed interface PairUi {
     data object Idle : PairUi
@@ -43,7 +49,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val store = Store.get(app)
 
     val config = MutableStateFlow<Config?>(store.config())
-    val items = MutableStateFlow(ItemsUi(store.snapshot(), false, null))
+    val items = MutableStateFlow(ItemsUi(null, false, null))
     val pairing = MutableStateFlow<PairUi>(PairUi.Idle)
     /** A pairing link that would replace the current pairing, waiting for the owner's yes. */
     val confirmPair = MutableStateFlow<String?>(null)
@@ -62,18 +68,29 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var pendingRefresh: Job? = null
 
     init {
-        if (config.value != null) refresh()
+        val initial = config.value
+        if (initial != null) viewModelScope.launch {
+            val cached = withContext(Dispatchers.IO) { store.snapshot() }
+            if (initial === config.value && items.value.snapshot == null) items.update { it.copy(snapshot = cached) }
+        }
     }
 
     /** The lists or an item view came up: hold the live feed. Main thread. */
     fun startLive() {
         if (feed != null) return
-        val cfg = store.config() ?: return
+        val cfg = config.value ?: return
+        // The stream sends hello on connect. Read once on hello (or the first failure if
+        // streaming is unavailable), not once each for creation, resume and hello.
+        var first = true
         lateinit var f: LiveFeed
         f = LiveFeed(
             open = { ApiClient(cfg).openStream("/api/app/stream", it) },
-            onEvent = { if (it.type in LiveFeed.REFRESH_ON && feed === f) requestRefresh() },
-            onState = { if (feed === f) live.value = it },
+            onEvent = { if (it.type in LiveFeed.REFRESH_ON) requestRefresh(f) },
+            onState = { state ->
+                if (feed === f) live.value = state
+                if (first && state is LiveState.Down) requestRefresh(f)
+                if (state !is LiveState.Connecting) first = false
+            },
             lastEventId = lastEventId,
         )
         feed = f
@@ -84,6 +101,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun stopLive() {
         val f = feed ?: return
         feed = null
+        items.update { it.copy(current = false) }
+        pendingRefresh?.cancel()
+        again = false
         lastEventId = f.lastEventId
         f.stop()
         live.value = LiveState.Off
@@ -92,48 +112,54 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() = stopLive()
 
     /** From the feed (any thread): re-read the list once a burst of events settles. */
-    private fun requestRefresh() {
+    private fun requestRefresh(source: LiveFeed) {
         viewModelScope.launch {
-            if (pendingRefresh?.isActive == true) return@launch
+            if (feed !== source || pendingRefresh?.isActive == true) return@launch
             pendingRefresh = launch { delay(DEBOUNCE_MS); refresh() }
         }
     }
 
     fun refresh() {
-        val cfg = store.config() ?: return
+        val cfg = config.value ?: return
         if (items.value.refreshing) { again = true; return }
         again = false
         items.update { it.copy(refreshing = true) }
         viewModelScope.launch {
-            val r = withContext(Dispatchers.IO) { ApiClient(cfg).get("/api/app/items") }
-            when (r) {
-                is ApiResult.Ok -> {
-                    val snap = try {
-                        ItemsSnapshot.parse(r.json, System.currentTimeMillis() / 1000)
-                    } catch (e: Exception) { null }
-                    if (snap != null) {
-                        withContext(Dispatchers.IO) { store.saveSnapshot(snap) }
-                        items.value = ItemsUi(snap, false, null)
-                    } else {
-                        items.update { it.copy(refreshing = false, error = "Home's list wasn't readable.") }
+            val result = withContext(Dispatchers.IO) {
+                when (val r = ApiClient(cfg).get("/api/app/items")) {
+                    is ApiResult.Err -> ItemsUi(null, false, r.message)
+                    is ApiResult.Ok -> try {
+                        val snap = ItemsSnapshot.parse(r.json, System.currentTimeMillis() / 1000)
+                        try {
+                            store.updateLocalAlerts(cfg.deviceId, r.json)
+                            store.saveSnapshot(snap, cfg.deviceId)
+                            ItemsUi(snap, false, null)
+                        } catch (_: IOException) {
+                            ItemsUi(snap, false, "Couldn’t save this list for offline use.")
+                        }
+                    } catch (_: IllegalArgumentException) {
+                        ItemsUi(null, false, "Couldn’t read the list from home.")
                     }
                 }
-                is ApiResult.Err -> items.update { it.copy(refreshing = false, error = r.message) }
             }
+            if (cfg !== config.value) return@launch
+            items.update { result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null) }
             if (again) refresh()
         }
     }
 
-    fun find(id: String): Item? = store.findItem(id)
+    suspend fun received(id: String): Item? = withContext(Dispatchers.IO) { store.findReceived(id) }
 
     fun act(item: Item, action: String) {
         if (acting.value != null) return
+        val cfg = config.value ?: return
         acting.value = item.rowId
         viewModelScope.launch {
             val a = withContext(Dispatchers.IO) { Act.run(getApplication(), item, action) }
-            answers.update { it + (item.rowId to if (a.ok) a.text else "Didn't go through: ${a.text}") }
-            // Approve answers with its approval card (and an open/answer row with its page): open it, allowlisted only.
-            a.openUrl?.takeIf { Origins.allowed(it, store.config()?.origins ?: emptyList()) }?.let {
+            if (cfg !== config.value) return@launch
+            answers.value = mapOf(item.rowId to if (a.ok) a.text else "Couldn’t send that. ${a.text}")
+            // A link in an older server’s answer still has to belong to the current pairing.
+            a.openUrl?.takeIf { Origins.allowed(it, cfg.origins) }?.let {
                 OpenLinkActivity.launchTab(getApplication(), it)
             }
             acting.value = null
@@ -162,17 +188,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         pairing.value = PairUi.Working
         viewModelScope.launch {
             val err = withContext(Dispatchers.IO) { PairFlow.run(getApplication(), p) }
-            config.value = store.config()
-            items.value = ItemsUi(store.snapshot(), false, null)
             pairing.value = if (err == null) PairUi.Idle else PairUi.Failed(err)
             if (err == null) {
+                config.value = withContext(Dispatchers.IO) { store.config() }
+                items.value = ItemsUi(null, false, null)
+                answers.value = emptyMap()
+                acting.value = null
                 // a running feed belongs to the old pairing: start over with the new keys
                 val wasLive = feed != null
                 stopLive()
                 lastEventId = null
                 if (wasLive) startLive()
                 justPaired.value = true
-                refresh()
             }
         }
     }

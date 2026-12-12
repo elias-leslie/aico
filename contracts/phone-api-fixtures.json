@@ -1,6 +1,7 @@
 {
   "_about": "What aico-web's /api/app/* answers and what the phone app parses (native/android, packages/web-server/src/app-api.ts). The server test checks its real answers have these shapes; the app's tests parse these samples. Change both sides together.",
   "health": {
+    "phone_local_off": ["phone-update"],
     "ok": true,
     "now": 1793808000,
     "checked_at": 1793806800,
@@ -8,6 +9,7 @@
     "line": "last check 11:40, phone confirmed 11:50"
   },
   "items": {
+    "phone_local_off": ["phone-update"],
     "health": {
       "ok": true,
       "now": 1793808000,

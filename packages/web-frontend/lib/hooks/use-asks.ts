@@ -78,7 +78,7 @@ export interface OwnerAsk {
   snoozedUntil?: number
 }
 
-/** A host access request waiting for the owner; approved on its page with the security key, never here. */
+/** A host access request waiting for the owner; approved in the desktop tray with the security key, never here. */
 export interface Approval {
   id: string
   title: string

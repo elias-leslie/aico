@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { AppApi, setDrill } from './app-api'
 import { AppError, canonical, deviceIdOf, PhoneRegistry } from './app-phones'
 import { publishApk } from './app-release'
-import type { Ask } from './asks'
+import type { Approval, Ask } from './asks'
 import { Router } from './http'
 import { createWebServer } from './server'
 import type { TerminalHub } from './terminal'
@@ -30,6 +30,7 @@ let port: number
 let status: StatusStore
 let notify: NotifyStore
 let phones: PhoneRegistry
+let grants: Approval[] | null
 let asks: Ask[]
 let answered: { id: string; option: number }[]
 let clock: number
@@ -117,9 +118,11 @@ beforeEach(async () => {
   clock = NOW
   status = new StatusStore(':memory:', () => clock)
   notify = new NotifyStore(':memory:')
+  grants = []
   asks = []
   answered = []
   const api = new AppApi({
+    phoneLocalOff: () => ['phone-update'],
     phones,
     status,
     notify,
@@ -129,7 +132,7 @@ beforeEach(async () => {
         answered.push({ id, option: reply.option })
         return ask({ id, state: 'answered' })
       },
-      approvals: async () => [],
+      approvals: async () => grants,
     },
     machine: 'here',
     publicHost: 'aico.example.dev',
@@ -260,6 +263,12 @@ describe('signed calls', () => {
 })
 
 describe('health', () => {
+  it('sends the local alert choices with the existing background check and foreground read', async () => {
+    for (const path of ['/api/app/health', '/api/app/items']) {
+      expect((await call('GET', path)).body.phone_local_off).toEqual(['phone-update'])
+    }
+  })
+
   it('is fresh when aico-web and a host check both reported lately, as the older of the two', async () => {
     reports(2, 20)
     const reply = await call('GET', '/api/app/health')
@@ -399,6 +408,26 @@ describe('items', () => {
       url: 'https://aico.example.dev/status',
     })
     expect(reply.body.health.ok).toBe(true)
+  })
+
+  it('keeps snoozes and directs approvals to the tray, with a review link on the phone', async () => {
+    asks = [ask({ snoozedUntil: NOW + MINUTE })]
+    const url = 'https://aico.example.dev/grants?request=abc'
+    grants = [{ id: 'abc', url, title: 'Access?', expiresInS: 180 }]
+    const { body } = await call('GET', '/api/app/items')
+    expect(body.needs_you).toHaveLength(1)
+    expect(body.needs_you[0].body).toContain('Aico tray')
+    expect(body.needs_you[0].actions).toEqual([
+      { id: 'open', label: 'Review request', tier: 'view', url },
+    ])
+  })
+
+  it('keeps available questions when approvals and Status cannot be read', async () => {
+    grants = null
+    asks = [ask()]
+    const { body } = await call('GET', '/api/app/items')
+    expect(body.needs_you[0].id).toBe('q:a1b2c3d4e5f6')
+    expect(body.unavailable).toEqual(['Status', 'approvals'])
   })
 
   it('shows an empty list as empty', async () => {

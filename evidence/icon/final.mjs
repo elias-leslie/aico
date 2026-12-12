@@ -22,27 +22,22 @@ writeFileSync(`${ICONS}icon-maskable.svg`, svg('Aico lantern icon, maskable', `$
 writeFileSync(`${ICONS}icon-small.svg`, svg('Aico lantern icon, small sizes', 'A heavier lantern without its base, for 16 to 48 px.', tile(112, small(), 4.2, 46)))
 writeFileSync(`${ICONS}icon-apple.svg`, svg('Aico lantern icon, full-bleed', 'Square tile for apple-touch; iOS rounds it.', tile(0, full(), 3.6, 76)))
 
-// Android vectors (100-unit box scaled into the 108dp adaptive canvas: safe zone is the central 66dp).
-const R = (x, y, w, h, r) => `M${x + r},${y}H${x + w - r}a${r},${r} 0 0 1 ${r},${r}V${y + h - r}a${r},${r} 0 0 1 -${r},${r}H${x + r}a${r},${r} 0 0 1 -${r},-${r}V${y + r}a${r},${r} 0 0 1 ${r},-${r}z`
-const C = (cx, cy, r) => `M${cx - r},${cy}a${r},${r} 0 1,0 ${2 * r},0a${r},${r} 0 1,0 -${2 * r},0z`
-const path = (extra, d) => `        <path ${extra} android:pathData="${d}" />`
-const ring = (col, cy, r, w) => `        <path android:strokeColor="${col}" android:strokeWidth="${w}" android:pathData="${C(50, cy, r)}" />`
-const ZOOM = 0.6 // 100 units -> 60dp, centred in 108dp
-const groupOpen = (s, tx) => `    <group android:scaleX="${s}" android:scaleY="${s}" android:translateX="${tx}" android:translateY="${tx}">`
-const vec = (w, vp, comment, inner) => `<?xml version="1.0" encoding="utf-8"?>\n<!-- ${comment} -->\n<vector xmlns:android="http://schemas.android.com/apk/res/android"\n    android:width="${w}dp" android:height="${w}dp" android:viewportWidth="${vp}" android:viewportHeight="${vp}">\n${inner}\n</vector>\n`
-const dome = (col, d) => path(`android:fillColor="${col}" android:fillType="evenOdd"`, d)
-const domeFull = 'M20,80V64a30,30 0 0,1 60,0V80a7,7 0 0,1 -7,7H27a7,7 0 0,1 -7,-7zM50,50a12,12 0 1,0 0,24a12,12 0 1,0 0,-24z'
-const domeSmall = 'M14,84V70a36,36 0 0,1 72,0V84a10,10 0 0,1 -10,10H24a10,10 0 0,1 -10,-10zM50,55a15,15 0 1,0 0,30a15,15 0 1,0 0,-30z'
-const fg = [
-  groupOpen(0.66, 21),
-  ring(A, 12, 7, 6),
-  path(`android:fillColor="${A}"`, R(31, 24, 38, 7, 3.5)),
-  dome(A, domeFull),
-  path(`android:fillColor="${G}"`, C(50, 62, 12)),
-  path(`android:fillColor="${B}"`, R(34, 90, 32, 6, 3)),
-  '    </group>',
-].join('\n')
-writeFileSync(`${RES}ic_launcher_fg.xml`, vec(108, 108, 'The Aico lantern (packages/web-frontend/public/icons/icon.svg), scaled into the adaptive icon\'s safe zone. Source: evidence/icon/final.mjs.', fg))
-const monoShapes = (cy) => [ring('#FFFFFF', 13, 8.5, 9), path('android:fillColor="#FFFFFF"', R(25, 26, 50, 9, 4.5)), dome('#FFFFFF', domeSmall)].join('\n')
-writeFileSync(`${RES}ic_launcher_mono.xml`, vec(108, 108, 'The lantern as one shape for themed launcher icons (Android tints the alpha).', `${groupOpen(0.66, 21)}\n${monoShapes()}\n    </group>`))
-writeFileSync(`${RES}ic_stat.xml`, vec(24, 24, 'Notification small icon: the Aico lantern, white on transparent (Android tints it).', `${groupOpen(0.2, 2)}\n${monoShapes()}\n    </group>`))
+// Aico Alerts has its own silhouette, including on launchers that supply the colours.
+// 108 dp adaptive canvas, centred on (54,54) within the 66 dp safe circle.
+const bell = 'M50,33a4,4 0,0 1,8 0v1a17,17 0,0 1,13 17v6q0,6 5,10q3,5 -3,5H35q-6,0 -3,-5q5,-4 5,-10v-6a17,17 0,0 1,13 -17zM47,76h14a7,7 0,0 1,-14 0z'
+const waves = 'M26,50Q26,39 35,31M82,50Q82,39 73,31'
+function alertIcon(name, color, size, viewport) {
+  writeFileSync(`${RES}${name}.xml`, `<?xml version="1.0" encoding="utf-8"?>
+<!-- Aico Alerts. Source: evidence/icon/final.mjs -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="${size}dp" android:height="${size}dp" android:viewportWidth="${viewport}" android:viewportHeight="${viewport}">
+    <group android:translateX="${(viewport - 108) / 2}" android:translateY="${(viewport - 108) / 2}">
+        <path android:fillColor="${color}" android:pathData="${bell}" />
+        <path android:strokeColor="${color}" android:strokeWidth="5" android:strokeLineCap="round" android:pathData="${waves}" />
+    </group>
+</vector>
+`)
+}
+alertIcon('ic_launcher_fg', INK, 108, 108)
+alertIcon('ic_launcher_mono', '#FFFFFF', 108, 108)
+alertIcon('ic_stat', '#FFFFFF', 24, 72)

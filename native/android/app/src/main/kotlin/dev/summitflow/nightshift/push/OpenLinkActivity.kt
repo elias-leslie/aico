@@ -1,7 +1,7 @@
 package dev.summitflow.nightshift.push
 
 import android.app.Activity
-import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Bundle
 import android.widget.Toast
 import androidx.browser.customtabs.CustomTabsIntent
@@ -26,7 +26,11 @@ class OpenLinkActivity : Activity() {
         fun launchTab(ctx: android.content.Context, url: String) {
             val tab = CustomTabsIntent.Builder().setColorScheme(CustomTabsIntent.COLOR_SCHEME_DARK).build()
             if (ctx !is Activity) tab.intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            tab.launchUrl(ctx, Uri.parse(url))
+            try {
+                tab.launchUrl(ctx, url.toUri())
+            } catch (_: android.content.ActivityNotFoundException) {
+                Toast.makeText(ctx, "No browser is available to open this link.", Toast.LENGTH_LONG).show()
+            }
         }
     }
 }

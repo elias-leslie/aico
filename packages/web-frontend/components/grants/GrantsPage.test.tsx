@@ -59,6 +59,21 @@ describe('GrantsPage', () => {
     api.calls = []
   })
 
+  it('opens and focuses the linked request even if it has since expired', async () => {
+    const id = 'c'.repeat(32)
+    api.view = view({ requests: [request(id, 'expired', nowS - 60)] })
+    window.history.replaceState(null, '', `/grants?request=${id}`)
+    try {
+      renderPage()
+      expect(await screen.findByText('Why')).toBeVisible()
+      expect(
+        screen.getByRole('button', { name: /Your main Chrome/ }),
+      ).toHaveFocus()
+    } finally {
+      window.history.replaceState(null, '', '/grants')
+    }
+  })
+
   it('splits Active and History and never asks for a tap on an expired request', async () => {
     api.view = view({
       requests: [
@@ -74,7 +89,9 @@ describe('GrantsPage', () => {
     expect(within(active).getAllByRole('listitem')).toHaveLength(1)
     expect(within(history).getAllByText('Expired')).toHaveLength(2)
     expect(within(history).queryByText(/Needs your tap|Waiting/)).toBeNull()
-    expect(screen.getByText(/Nightshift or Aico tray/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/security key in the Aico tray/),
+    ).toBeInTheDocument()
   })
 
   it("folds a grant's heartbeat uses into its history row and lists no raw uses", async () => {

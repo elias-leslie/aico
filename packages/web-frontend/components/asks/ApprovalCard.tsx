@@ -12,11 +12,11 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
           Grant request
         </span>
         <span
-          className="min-w-0 truncate"
+          className="min-w-0"
           style={{ color: 'var(--mist)' }}
-          title="Approving takes a tap of your security key, on its own page"
+          title="Approve or deny with your security key in the Aico tray on your computer."
         >
-          security key · expires in{' '}
+          Security key in the Aico tray · expires in{' '}
           {minutes >= 60
             ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
             : `${minutes}m`}
@@ -32,7 +32,7 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
           rel="noreferrer noopener"
           className="lantern-btn primary small"
         >
-          Review and approve
+          Review request
         </a>
         <a href="/grants" className="lantern-btn small">
           All grants

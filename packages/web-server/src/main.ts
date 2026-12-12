@@ -47,7 +47,7 @@ import { registerMockupRoutes } from './mockups'
 import { registerReminderRoutes } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
-import { registerNotificationRoutes } from './notifications'
+import { phoneLocalOff, registerNotificationRoutes } from './notifications'
 import { holdingFor, NOTICE_FIRST_SYNC_MS, NOTICE_PEER_ALIVE_PASSES, NotifyHub } from './notify'
 import { NotesOwner } from './owners/notes'
 import { PortfolioAiOwner } from './owners/portfolio-ai'
@@ -494,6 +494,7 @@ function serve(): void {
   })
   const app = new AppApi({
     pairing: config.pairing,
+    phoneLocalOff: () => phoneLocalOff(store),
     phones,
     status,
     notify: notify.store,

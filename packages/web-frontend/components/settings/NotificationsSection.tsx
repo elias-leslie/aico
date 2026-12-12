@@ -3,7 +3,6 @@
 import {
   FolderGit2,
   Info,
-  Lock,
   Monitor,
   Radio,
   Server,
@@ -26,7 +25,8 @@ interface TypeRow {
   phoned: number
 }
 
-interface FixedRow {
+interface PhoneRow {
+  phone?: { on: boolean }
   id: string
   label: string
   hint: string
@@ -34,7 +34,7 @@ interface FixedRow {
 
 interface View {
   types: TypeRow[]
-  fixed: FixedRow[]
+  fixed: PhoneRow[]
 }
 
 interface RecentItem {
@@ -208,7 +208,11 @@ export function NotificationsSection() {
 
   const saves = useRef(0)
 
-  async function save(row: TypeRow, channel: Channel, on: boolean) {
+  async function save(
+    row: Pick<TypeRow, 'label' | 'id'>,
+    channel: Channel,
+    on: boolean,
+  ) {
     const mine = ++saves.current
     setSaving(`${row.id}/${channel}`)
     setSaveError('')
@@ -224,7 +228,7 @@ export function NotificationsSection() {
       if (mine === saves.current) setData(fresh)
     } catch {
       setSaveError(
-        `${row.label} on the ${channel} was not saved. It is still ${row[channel].on ? 'on' : 'off'}.`,
+        `${row.label} on the ${channel} was not saved. It is still ${on ? 'off' : 'on'}.`,
       )
     } finally {
       if (mine === saves.current) setSaving(null)
@@ -323,6 +327,10 @@ export function NotificationsSection() {
               </li>
             ))}
           </ul>
+          <Quiet>
+            Aico Alerts 0.4.0 or later picks up these phone settings the next
+            time it reaches home. The phone keeps them offline.
+          </Quiet>
           <ul className={styles.rows} aria-label="Built into the phone app">
             {data.fixed.map((row) => (
               <li key={row.id} className={styles.row} data-testid={row.id}>
@@ -334,8 +342,8 @@ export function NotificationsSection() {
                       className={styles.count}
                       data-none="true"
                       aria-expanded={open === row.id}
-                      aria-label={`${row.label}: not counted, and no switch here. Show why.`}
-                      title="Not counted: the phone keeps this itself"
+                      aria-label={`About ${row.label}`}
+                      title="The phone handles this alert locally"
                       onClick={() =>
                         setOpen((now) => (now === row.id ? null : row.id))
                       }
@@ -343,18 +351,17 @@ export function NotificationsSection() {
                       ?
                     </button>
                   </div>
-                  <span
-                    className={styles.locked}
-                    title={row.hint}
-                    aria-label={`${row.label} on the phone: on, no switch`}
-                    role="img"
-                  >
-                    <Lock
-                      className="h-3.5 w-3.5"
-                      strokeWidth={1.7}
-                      aria-hidden="true"
+                  {row.phone ? (
+                    <Switch
+                      label={`${row.label} on the phone`}
+                      title={row.hint}
+                      checked={row.phone.on}
+                      busy={saving === `${row.id}/phone`}
+                      onChange={(on) => void save(row, 'phone', on)}
                     />
-                  </span>
+                  ) : (
+                    <span className={styles.locked}>Unavailable</span>
+                  )}
                   <span className={styles.locked} aria-hidden="true">
                     –
                   </span>

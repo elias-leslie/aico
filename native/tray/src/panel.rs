@@ -22,25 +22,25 @@ use std::time::SystemTime;
 const WIDTH: i32 = 560;
 const CSS: &str = "
 .ns-panel list { background-color: transparent; }
-.ns-panel row.ns-item { border-radius: 10px; padding: 10px 12px; margin: 2px 0; background-color: #151922; }
-.ns-panel row.ns-item:hover { background-color: #1b2130; }
-.ns-panel row.ns-item:focus { outline: 2px solid #ffe08a; outline-offset: -2px; }
-.ns-panel button:focus-visible { outline: 2px solid #ffe08a; outline-offset: 1px; }
+.ns-panel row.ns-item { border-radius: 10px; padding: 10px 12px; margin: 2px 0; background-color: #15171b; }
+.ns-panel row.ns-item:hover { background-color: #23262c; }
+.ns-panel row.ns-item:focus { outline: 2px solid #ffbd52; outline-offset: -2px; }
+.ns-panel button:focus-visible { outline: 2px solid #ffbd52; outline-offset: 1px; }
 .ns-panel button.ns-quick { padding: 0 8px; min-height: 0; }
-.ns-panel row.ns-item.ns-open { background-color: #181c25; border: 1px solid #2b3242; }
+.ns-panel row.ns-item.ns-open { background-color: #1c1f24; border: 1px solid #2b2f36; }
 .ns-panel row.ns-head { padding: 12px 4px 4px 4px; }
-.ns-panel label.ns-sect { color: #a3abbc; font-size: 0.82em; font-weight: 600; letter-spacing: 1px; }
+.ns-panel label.ns-sect { color: #aaa9a6; font-size: 0.82em; font-weight: 600; letter-spacing: 1px; }
 .ns-panel label.ns-row-t { font-weight: bold; }
 .ns-panel label.ns-sev { font-size: 0.78em; font-weight: bold; border-radius: 6px; padding: 1px 6px; }
 .ns-panel label.ns-sev.ns-critical { background-color: #341719; color: #ff8f8f; }
-.ns-panel label.ns-sev.ns-warning { background-color: #2a2414; color: #f2b552; }
-.ns-panel label.ns-sev.ns-info { background-color: #152238; color: #86b4ff; }
-.ns-panel label.ns-sev.ns-ok { background-color: #14291d; color: #5fd08f; }
-.ns-panel label.ns-dot { color: #86b4ff; font-weight: bold; }
-.ns-panel label.ns-pill { font-size: 0.8em; border: 1px solid #4a5468; border-radius: 6px; padding: 0 5px; color: #c3c9d6; }
-.ns-panel label.ns-pill.ns-p-open { border-color: #6b5a2f; color: #f2b552; }
-.ns-panel label.ns-pill.ns-p-ok { border-color: #2f6b49; color: #5fd08f; }
-.ns-panel label.ns-handoff { color: #86b4ff; font-size: 0.88em; }
+.ns-panel label.ns-sev.ns-warning { background-color: #2a2414; color: #ffbd52; }
+.ns-panel label.ns-sev.ns-info { background-color: #152238; color: #83b6ff; }
+.ns-panel label.ns-sev.ns-ok { background-color: #14291d; color: #7ad68a; }
+.ns-panel label.ns-dot { color: #83b6ff; font-weight: bold; }
+.ns-panel label.ns-pill { font-size: 0.8em; border: 1px solid #4a5468; border-radius: 6px; padding: 0 5px; color: #d1cec7; }
+.ns-panel label.ns-pill.ns-p-open { border-color: #6b5a2f; color: #ffbd52; }
+.ns-panel label.ns-pill.ns-p-ok { border-color: #2f6b49; color: #7ad68a; }
+.ns-panel label.ns-handoff { color: #83b6ff; font-size: 0.88em; }
 ";
 
 /// One line of the panel: a section heading or an item.
@@ -87,11 +87,12 @@ fn sev_word(s: &str) -> &'static str {
 pub fn summary(data: &Value, questions: &Result<Vec<Value>, String>) -> String {
     let c = &data["counts"];
     let mut parts = Vec::new();
-    parts.push(match c["needs"].as_u64() {
-        Some(0) => "nothing needs you".into(),
-        Some(n) => if n == 1 { "1 needs you".into() } else { format!("{n} need you") },
-        None => "Needs you unknown".into(),
-    });
+    match c["needs"].as_u64() {
+        _ if data["snapshot"] == "missing" => parts.push("status unavailable".into()),
+        Some(0) => {}
+        Some(n) => parts.push(count(n as usize, "problem", "problems")),
+        None => parts.push("status unavailable".into()),
+    }
     match c["approvals"].as_u64() {
         Some(0) => {}
         Some(n) => parts.push(count(n as usize, "approval waiting", "approvals waiting")),
@@ -115,6 +116,9 @@ pub fn summary(data: &Value, questions: &Result<Vec<Value>, String>) -> String {
         Some(n) => parts.push(format!("{n} unread")),
         None => parts.push("notifications unknown".into()),
     }
+    if parts.is_empty() {
+        return "Nothing waiting".into();
+    }
     let t = parts.join(" · ");
     let mut ch = t.chars();
     ch.next().map(|f| f.to_uppercase().chain(ch).collect()).unwrap_or_default()
@@ -131,7 +135,7 @@ pub fn lines(data: &Value, questions: &Result<Vec<Value>, String>, now: f64, lin
     let mut out = Vec::new();
     let empty = Vec::new();
     // no lists at all (Aico couldn't be read): an empty section says unknown, never nothing
-    let known = data["needs"].is_array();
+    let known = data["needs"].is_array() && data["snapshot"] != "missing";
     let needs = data["needs"].as_array().unwrap_or(&empty);
     // A section that is known to be empty says nothing (one line below covers all four); one that may not be says
     // unknown, never nothing.
@@ -159,7 +163,8 @@ pub fn lines(data: &Value, questions: &Result<Vec<Value>, String>, now: f64, lin
         }));
     }
     let asks = data["approvals"].as_array().unwrap_or(&empty);
-    match (data["approvals"].is_array(), asks.len()) {
+    let available = data["approvals"].is_array() && data["counts"].get("approvals") != Some(&Value::Null);
+    match (available, asks.len()) {
         (false, _) => out.push(Line::Head("APPROVALS · UNKNOWN".into())),
         (true, 0) => quiet += 1,
         (true, n) => out.push(Line::Head(format!("APPROVALS ({n})"))),
@@ -228,7 +233,7 @@ pub fn lines(data: &Value, questions: &Result<Vec<Value>, String>, now: f64, lin
         }));
     }
     if quiet == 4 {
-        out.push(Line::Head("NOTHING WAITING".into())); // all four known empty: one line, not four
+        out.push(Line::Head("NOTHING WAITING".into()));
     }
     out
 }
@@ -245,7 +250,8 @@ struct Panel {
     scroll: gtk::ScrolledWindow,
     summary: gtk::Label,
     health: gtk::Label,
-    more: gtk::Button,
+    mark: gtk::Button,
+    dash: gtk::Button,
     data: RefCell<Value>,
     questions: RefCell<Questions>,
     expanded: RefCell<HashSet<String>>,
@@ -323,14 +329,16 @@ fn typing(p: &Shared) -> bool {
 }
 
 fn render(p: &Shared) {
-    let data = p.data.borrow().clone();
-    let qs = p.questions.borrow().clone();
+    let data = p.data.borrow();
+    let qs = p.questions.borrow();
     let now = crate::daemon::now();
     let focused = p.list.focus_child().and_then(|r| r.downcast::<gtk::ListBoxRow>().ok()).map(|r| r.widget_name().to_string());
     let inner = gtk::prelude::GtkWindowExt::focus(&p.win);
     let scroll = p.scroll.vadjustment().value();
     let all = lines(&data, &qs, now, aico_link);
     let prints: Vec<String> = all.iter().map(|l| print(p, l)).collect();
+    let empty = matches!(all.as_slice(), [Line::Head(h)] if h == "NOTHING WAITING");
+    p.scroll.set_visible(!empty);
     p.summary.set_text(&summary(&data, &qs));
     let mut health = health_line(&data);
     if let Some((t, _)) = p.status.borrow().get("") {
@@ -339,11 +347,10 @@ fn render(p: &Shared) {
     }
     p.health.set_text(&health);
     p.health.set_visible(!health.is_empty());
-    // the link under the list (inbox.elsewhere)
-    p.more.set_label(&match data["elsewhere"].as_str() {
-        Some(t) if !t.is_empty() => t.to_string(),
-        _ => "Open the Status page".into(),
-    });
+    p.mark.set_sensitive(data["counts"]["unread"].as_u64().is_some_and(|n| n > 0) && data["at"].as_f64().is_some_and(|t| t > 0.0));
+    p.dash.set_sensitive(!crate::status_host().is_empty());
+    drop(data);
+    drop(qs);
     if *p.shown.borrow() == prints {
         return; // nothing on the list changed: no row is rebuilt (a choice being made in one stays)
     }
@@ -449,6 +456,11 @@ fn moves(shown: &[String], all: &[Line]) -> bool {
     !shown.is_empty() && was != now
 }
 
+fn quick_action(actions: &[Value]) -> Option<&Value> {
+    actions.iter().find(|a| s(a, "id") == "approve")
+        .or_else(|| actions.iter().find(|a| s(a, "id") == "open"))
+}
+
 fn item_row(p: &Shared, it: &Item) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     row.set_widget_name(&it.key);
@@ -487,8 +499,8 @@ fn item_row(p: &Shared, it: &Item) -> gtk::ListBoxRow {
     let m = wrapped(&it.meta, "ns-meta", 1);
     m.set_hexpand(true);
     meta.append(&m);
-    // where the item goes, one click away without opening the row (the rest of its actions are inside)
-    if let Some(btn) = (!open).then(|| it.actions.iter().find(|a| s(a, "id") == "open")).flatten()
+    // Access requests go straight to the local review card. Browser links are secondary.
+    if let Some(btn) = (!open).then(|| quick_action(&it.actions)).flatten()
         .and_then(|a| action_button(p, it, a)) {
         btn.remove_css_class("ns-go");
         btn.add_css_class("ns-flat");
@@ -587,7 +599,6 @@ fn detail(p: &Shared, it: &Item) -> gtk::Box {
         }
         b.append(&qb);
     }
-    let line = key_line(&it.actions);
     let buttons = gtk::FlowBox::new();
     buttons.set_selection_mode(gtk::SelectionMode::None);
     buttons.set_max_children_per_line(5);
@@ -600,9 +611,6 @@ fn detail(p: &Shared, it: &Item) -> gtk::Box {
             buttons.insert(&btn, -1);
         }
     }
-    if !line.is_empty() {
-        b.append(&wrapped(&line, "ns-meta", 0));
-    }
     b.append(&buttons);
     b
 }
@@ -612,7 +620,7 @@ pub fn key_line(actions: &[Value]) -> String {
     let keyed: Vec<&str> = actions.iter().filter(|a| s(a, "tier") == "key").map(|a| s(a, "label")).collect();
     match keyed.as_slice() {
         [] => String::new(),
-        ["Approve"] => "Approve opens the approval card; your security key confirms it there.".into(),
+        ["Approve" | "Review request"] => "Use your security key to approve or deny this request.".into(),
         [one] => format!("{one} opens the approval card; your security key confirms it."),
         [rest @ .., last] => format!("{} and {last} each open the approval card; your security key confirms it.", rest.join(", ")),
     }
@@ -685,7 +693,7 @@ fn act(p: &Shared, key: &str, id: &str, a: &Value) {
             let url = s(a, "url").to_string();
             if openable(&url) {
                 read(p, key);
-                log(format!("open {url}"));
+                log("opening link");
                 browser::open(&url);
                 quit(p, "Open pressed");
             } else {
@@ -803,7 +811,7 @@ fn on_msg(p: &Shared, m: Msg) {
                     .unwrap_or_else(|| "Your note is sent.".into()),
                 Err(e) => format!("{e}. Nothing was sent."),
             };
-            log(format!("{key}: {text}"));
+            log(format!("{key}: answer received"));
             say_until_read(p, &key, &text);
             load(p);
         }
@@ -841,13 +849,15 @@ pub fn run() -> i32 {
     outer.set_margin_end(16);
     outer.set_size_request(WIDTH - 32, -1);
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let brand = label("INBOX", "ns-brand"); // the window title says Aico; the buttons need the width
+    let brand = label("AICO INBOX", "ns-brand"); // the window title says Aico; the buttons need the width
     brand.set_wrap(false); // never broken mid-word next to the buttons
     brand.set_hexpand(true);
     let mark = gtk::Button::with_label("Mark all read");
     mark.add_css_class("ns-flat");
+    mark.set_sensitive(false);
     let dash = gtk::Button::with_label("Status");
     dash.add_css_class("ns-flat");
+    dash.set_sensitive(false);
     dash.set_tooltip_text(Some("The Aico Status page in the browser"));
     let close = gtk::Button::with_label("Close");
     close.add_css_class("ns-flat");
@@ -863,16 +873,13 @@ pub fn run() -> i32 {
     scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
     scroll.set_propagate_natural_height(true);
     scroll.set_child(Some(&list));
-    let more = gtk::Button::with_label("Open the Status page");
-    more.add_css_class("ns-flat");
-    more.set_halign(gtk::Align::Start);
-    for w in [head.upcast_ref::<gtk::Widget>(), summary_l.upcast_ref(), health.upcast_ref(), scroll.upcast_ref(), more.upcast_ref()] {
+    for w in [head.upcast_ref::<gtk::Widget>(), summary_l.upcast_ref(), health.upcast_ref(), scroll.upcast_ref()] {
         outer.append(w);
     }
     win.set_child(Some(&outer));
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let p: Shared = Rc::new(Panel {
-        win: win.clone(), list: list.clone(), scroll: scroll.clone(), summary: summary_l, health, more: more.clone(),
+        win: win.clone(), list: list.clone(), scroll: scroll.clone(), summary: summary_l, health, mark: mark.clone(), dash: dash.clone(),
         data: RefCell::new(Value::Null), questions: RefCell::new(Ok(vec![])), expanded: RefCell::new(HashSet::new()),
         status: RefCell::new(HashMap::new()), gen: Cell::new(0), shown: RefCell::new(vec![]),
         rows: RefCell::new(HashMap::new()), loading: Cell::new(false), again: Cell::new(false), busy: Cell::new(false),
@@ -914,23 +921,19 @@ pub fn run() -> i32 {
         });
         let p2 = p.clone();
         mark.connect_clicked(move |_| {
+            // Only mark through the snapshot the owner actually saw.
+            let Some(at) = p2.data.borrow()["at"].as_f64().filter(|at| *at > 0.0) else { return };
+            p2.mark.set_sensitive(false);
             log("mark all read");
             let tx = p2.tx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send_blocking(Msg::Marked(String::new(), notices::mark_opened()));
+                let _ = tx.send_blocking(Msg::Marked(String::new(), notices::mark_read_up_to(at)));
             });
         });
         let p2 = p.clone();
         dash.connect_clicked(move |_| {
-            let url = p2.data.borrow()["links"]["dashboard"].as_str().map(str::to_string)
-                .unwrap_or_else(|| format!("https://{}/status", crate::status_host()));
-            browser::open(&url);
-            quit(&p2, "Status");
-        });
-        let p2 = p.clone();
-        more.connect_clicked(move |_| {
             browser::open(&notices::url(""));
-            quit(&p2, "Status page");
+            quit(&p2, "Status");
         });
         let p2 = p.clone();
         close.connect_clicked(move |_| quit(&p2, "Close pressed"));
@@ -1003,7 +1006,7 @@ pub fn run() -> i32 {
     let then = p.then.borrow_mut().take();
     match then {
         // the key's card in this same place: the owner pressed Approve, Expected, Not expected or Mute here
-        Some((id, kind)) => crate::window::run(&id, false, &crate::ask_url(&kind, &id), false),
+        Some((id, kind)) => crate::window::run(&id, true, &crate::ask_url(&kind, &id), false),
         None => 0,
     }
 }
@@ -1126,7 +1129,7 @@ mod tests {
         let owner = data["needs"][0]["actions"].as_array().unwrap();
         assert_eq!(key_line(owner), ""); // Expected, Not expected and Mute are plain: recorded at once, no key
         assert_eq!(key_line(data["approvals"][0]["actions"].as_array().unwrap()),
-                   "Approve opens the approval card; your security key confirms it there.");
+                   "Use your security key to approve or deny this request.");
         assert_eq!(key_line(&[]), "");
         // every action the model offers is one the panel knows how to do
         for part in ["needs", "approvals", "notifications"] {
@@ -1141,17 +1144,29 @@ mod tests {
     }
 
     #[test]
+    fn the_primary_shortcut_reviews_before_using_the_key() {
+        let actions = json!([{"id": "open"}, {"id": "approve"}]);
+        assert_eq!(quick_action(actions.as_array().unwrap()).unwrap()["id"], "approve");
+    }
+
+    #[test]
     fn unknown_is_never_zero() {
+        let missing = json!({"needs": [], "snapshot": "missing", "counts": {"needs": 0, "approvals": null, "unread": 0},
+                             "approvals": [], "notifications": []});
+        assert_eq!(summary(&missing, &Ok(vec![])), "Status unavailable · approvals unknown");
+        let output = lines(&missing, &Ok(vec![]), 1000.0, |_| None);
+        assert!(output.contains(&Line::Head("APPROVALS · UNKNOWN".into())));
+        assert!(!output.contains(&Line::Head("NOTHING WAITING".into())));
         let data = json!({"counts": {"needs": 4, "approvals": 0, "unread": 10}});
-        assert_eq!(summary(&data, &Ok(vec![])), "4 need you · 10 unread");
-        assert_eq!(summary(&data, &Err("Tether isn't reachable".into())), "4 need you · questions unknown · 10 unread");
+        assert_eq!(summary(&data, &Ok(vec![])), "4 problems · 10 unread");
+        assert_eq!(summary(&data, &Err("Tether isn't reachable".into())), "4 problems · questions unknown · 10 unread");
         // the tray rule's header: what still needs anything, nothing else
         assert_eq!(summary(&json!({"counts": {"needs": 0, "approvals": 0, "unread": 1, "open": 0}}), &Ok(vec![])),
-                   "Nothing needs you · 1 unread");
+                   "1 unread");
         assert_eq!(summary(&json!({"counts": {"needs": 0, "approvals": 1, "unread": 0, "open": 2}}), &Ok(vec![])),
-                   "Nothing needs you · 1 approval waiting · 2 still open");
+                   "1 approval waiting · 2 still open");
         assert_eq!(summary(&json!({"counts": {}}), &Ok(vec![])),
-                   "Needs you unknown · approvals unknown · notifications unknown");
+                   "Status unavailable · approvals unknown · notifications unknown");
         let ls = lines(&json!({}), &Err("Tether isn't reachable".into()), 0.0, |_| None);
         assert!(ls.contains(&Line::Head("QUESTIONS · UNKNOWN (Tether isn't reachable)".into())));
     }

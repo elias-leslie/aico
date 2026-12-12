@@ -67,7 +67,8 @@ pub fn public() -> Value {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grant {
-    pub kind: String,
+    pub id: String,
+    pub slot: i32, // stable while this grant is on the menu, assigned by Tray::set
     pub label: String,
     pub expires: f64,
 }
@@ -81,7 +82,8 @@ pub fn grants(public: &Value, labels: &Value, now: f64) -> Vec<Grant> {
             let kind = g["kind"].as_str().filter(|k| !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))?;
             let expires = g["expires"].as_f64().filter(|e| *e > now)?;
             let label = labels[kind].as_str().filter(|l| !l.is_empty()).unwrap_or(kind).to_string();
-            Some(Grant { kind: kind.into(), label, expires })
+            let id = g["id"].as_str().filter(|id| crate::proto::valid_id(id))?;
+            Some(Grant { id: id.into(), slot: 0, label, expires })
         })
         .collect();
     out.sort_by(|a, b| a.expires.total_cmp(&b.expires));
@@ -153,13 +155,33 @@ pub fn aico_asks(feed: &Value, check: impl Fn(&str) -> Option<String>) -> AicoAs
                url: feed["newest"]["url"].as_str().and_then(check), at: at / 1000.0 }
 }
 
-/// End every open grant of `kind` now: one revoke call on the grants service, which the notifier sees on its next read.
-pub fn revoke(kind: &str) -> Result<String, String> {
-    if kind.is_empty() || !kind.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
-        return Err("bad grant kind".into());
+pub fn inbox_questions(data: &Value) -> AicoAsks {
+    let Some(rows) = data["questions"].as_array().filter(|_| data["questions_unknown"].is_null()) else {
+        return AicoAsks::default();
+    };
+    let url = rows.first().and_then(|q| crate::notices::open_link(&serde_json::json!({"refs": {"open": q["open"]}})));
+    AicoAsks {
+        open: rows.len(),
+        blocking: rows.iter().filter(|q| q["blocking"] == true).count(),
+        url,
+        at: data["at"].as_f64().unwrap_or_default(),
     }
-    crate::proto::call(&serde_json::json!({"op": "revoke", "kind": kind}))
-        .map(|v| v.to_string())
+}
+
+/// End just the grant the owner clicked. A kind can include other open or pending requests.
+fn revoke_request(id: &str) -> Result<Value, String> {
+    if !crate::proto::valid_id(id) {
+        return Err("Invalid grant ID".into());
+    }
+    Ok(serde_json::json!({"op": "revoke", "id": id}))
+}
+
+pub fn revoke(id: &str) -> Result<(), String> {
+    let reply = crate::proto::call(&revoke_request(id)?)?;
+    match reply["revoked"].as_u64() {
+        Some(0 | 1) => Ok(()), // already ended, or ended by this click
+        _ => Err("Couldn’t confirm that access ended. Check Grants in Aico.".into()),
+    }
 }
 
 #[cfg(test)]
@@ -190,14 +212,14 @@ mod tests {
     #[test]
     fn open_grants_soonest_first_with_their_labels() {
         let public = json!({"grants": [
-            {"id": "a", "kind": "owner-chrome", "expires": 3000.0},
-            {"id": "b", "kind": "github-admin", "expires": 2000.0},
-            {"id": "c", "kind": "github-admin", "expires": 900.0},
-            {"id": "d", "kind": "../x", "expires": 3000.0}]});
+            {"id": "a".repeat(32), "kind": "owner-chrome", "expires": 3000.0},
+            {"id": "b".repeat(32), "kind": "github-admin", "expires": 2000.0},
+            {"id": "c".repeat(32), "kind": "github-admin", "expires": 900.0},
+            {"id": "d".repeat(32), "kind": "../x", "expires": 3000.0}]});
         let labels = json!({"github-admin": "GitHub admin"});
         let g = grants(&public, &labels, 1000.0);
-        assert_eq!(g, vec![Grant { kind: "github-admin".into(), label: "GitHub admin".into(), expires: 2000.0 },
-                           Grant { kind: "owner-chrome".into(), label: "owner-chrome".into(), expires: 3000.0 }]);
+        assert_eq!(g, vec![Grant { id: "b".repeat(32), slot: 0, label: "GitHub admin".into(), expires: 2000.0 },
+                           Grant { id: "a".repeat(32), slot: 0, label: "owner-chrome".into(), expires: 3000.0 }]);
     }
 
     #[test]
@@ -230,7 +252,18 @@ mod tests {
     }
 
     #[test]
-    fn revoke_rejects_invalid_kinds_before_using_the_root_socket() {
+    fn counts_only_inbox_questions_and_never_links_an_unknown_list() {
+        let mut data = crate::items::tests::tray_sample();
+        let q = inbox_questions(&data);
+        assert_eq!((q.open, q.blocking), (1, 1));
+        data["questions_unknown"] = json!("no answer");
+        assert_eq!(inbox_questions(&data), AicoAsks::default());
+    }
+
+    #[test]
+    fn revoke_names_one_request_even_when_several_share_a_kind() {
+        let id = "e".repeat(32);
+        assert_eq!(revoke_request(&id).unwrap(), json!({"op": "revoke", "id": id}));
         assert!(revoke("../etc").is_err());
     }
 }

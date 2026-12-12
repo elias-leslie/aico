@@ -1,5 +1,5 @@
 //! The tray icon (StatusNotifierItem over D-Bus, shown by GNOME's AppIndicator extension), with its menu (DBusMenu).
-//! The icon shows how many things wait: approvals, open Status problems and agent reports nobody has read; it turns to
+//! The icon shows how many things wait: approvals, questions, open Status problems and agent reports nobody has read; it turns to
 //! the attention icon while an approval waits; the icon is Aico's lantern, with a dot while anything waits. Its menu
 //! says what waits, opens the inbox, lists open access grants with "End access now", the quiet hour and the Status page
 //! with its problem count.
@@ -60,7 +60,7 @@ pub enum Click {
     /// "Open inbox", or a double / middle click on the icon: the inbox panel (panel.rs).
     Inbox,
     Board,
-    EndAccess { kind: String },
+    EndAccess { id: String },
     /// The newest Aico ask (Tether's feed), a vetted https link.
     Aico { url: String },
     /// "Quiet for 1 hour", or "End quiet now" while one is on (quiet.rs reads which when it is clicked).
@@ -78,6 +78,8 @@ pub struct Ask {
 #[derive(Default, Clone, PartialEq)]
 pub struct View {
     pub asks: Vec<Ask>,
+    pub grants_unknown: bool,
+    pub revoke_error: Option<String>,
     pub unread: Option<usize>, // None: the tray has not read the store yet (never a made-up zero)
     pub grants: Vec<crate::published::Grant>,
     pub needs_you: Option<crate::published::NeedsYou>,
@@ -90,7 +92,9 @@ pub struct View {
 #[derive(Default)]
 struct Inner {
     view: View,
+    view_at: f64,
     revision: u32,
+    next_grant: i32,
     shown: Vec<(i32, String)>, // the labels of the last layout sent, to see whether the clock changed one
     hidden: bool, // the shell extension shows the moon (shell.rs): this item is Passive
 }
@@ -110,7 +114,19 @@ const QUIET_ID: i32 = 12;
 const AICO_ID: i32 = 13;
 const INBOX_ID: i32 = 14;
 const GRANT_BASE: i32 = 200;
-const END_BASE: i32 = 300;
+const END_BASE: i32 = GRANT_BASE + 1;
+const ERROR_ID: i32 = 15;
+
+// D-Bus can deliver an old menu click after the list changed. Never recycle a slot.
+fn assign_slots(old: &[crate::published::Grant], new: &mut [crate::published::Grant], next: &mut i32) {
+    for grant in new {
+        grant.slot = old.iter().find(|g| g.id == grant.id).map_or_else(|| {
+            let slot = *next;
+            *next += 2; // a label and its action
+            slot
+        }, |g| g.slot);
+    }
+}
 
 /// Passive while the shell extension shows the icon (GNOME's AppIndicator extension then hides this one).
 fn status(v: &View, hidden: bool) -> &'static str {
@@ -126,10 +142,11 @@ fn icon_at(v: &View, now: f64) -> &'static str {
     if waiting_at(v, now) == 0 { crate::icons::TRAY } else { crate::icons::TRAY_DOT }
 }
 
-/// Approvals, open Status problems (when Aico's count is current) and unread agent reports: what the number beside the
+/// Approvals, open questions, open Status problems (when Aico's count is current) and unread agent reports: what the number beside the
 /// icon counts.
 fn waiting_at(v: &View, now: f64) -> usize {
-    v.asks.len() + needs_count(v, now).unwrap_or(0) + v.unread.unwrap_or(0)
+    let questions = if now - v.aico.at <= crate::published::AICO_MAX_AGE_S { v.aico.open } else { 0 };
+    v.asks.len() + needs_count(v, now).unwrap_or(0) + questions + v.unread.unwrap_or(0)
 }
 
 pub fn label_of(v: &View) -> String {
@@ -168,13 +185,20 @@ fn needs_text(n: usize) -> String {
 
 fn tooltip_at(v: &View, now: f64) -> String {
     let asks = match v.asks.len() {
+        _ if v.grants_unknown => "approvals unavailable".to_string(),
         0 => "no approvals waiting".to_string(),
         1 => "1 approval waiting".to_string(),
         n => format!("{n} approvals waiting"),
     };
     let needs = needs_count(v, now).filter(|n| *n > 0).map(|n| format!("{}, ", needs_text(n))).unwrap_or_default();
+    let questions = match v.aico.open {
+        0 => String::new(),
+        _ if now - v.aico.at > crate::published::AICO_MAX_AGE_S => String::new(),
+        1 => "1 question, ".into(),
+        n => format!("{n} questions, "),
+    };
     let quiet = if v.quiet_until > 0.0 { format!(", quiet until {}", clock(v.quiet_until)) } else { String::new() };
-    capital(&format!("{needs}{asks}, {}{quiet}", new_text(v.unread)))
+    capital(&format!("{needs}{questions}{asks}, {}{quiet}", new_text(v.unread)))
 }
 
 fn capital(t: &str) -> String {
@@ -249,6 +273,7 @@ pub fn rows_at(v: &View, now: f64) -> Vec<Row> {
     let lead = needs.filter(|n| *n > 0).map(|n| format!("{} · ", needs_text(n))).unwrap_or_default();
     let asks = v.asks.iter().filter(|a| a.expires > now).count();
     let waiting = match asks {
+        _ if v.grants_unknown => "approvals unavailable".to_string(),
         0 => "no approvals waiting".to_string(),
         1 => "1 approval waiting".to_string(),
         n => format!("{n} approvals waiting"),
@@ -265,14 +290,17 @@ pub fn rows_at(v: &View, now: f64) -> Vec<Row> {
     }
     // open access stays one click from ending it
     let open = v.grants.iter().filter(|g| g.expires > now).count();
-    for (i, g) in v.grants.iter().enumerate().filter(|(_, g)| g.expires > now) {
+    if let Some(error) = &v.revoke_error {
+        out.push(note(ERROR_ID, error));
+    }
+    for g in v.grants.iter().filter(|g| g.expires > now) {
         let mut label = g.label.clone();
         if let Some(c) = label.get(..1) {
             label = format!("{}{}", c.to_uppercase(), &label[1..]);
         }
-        out.push(note(GRANT_BASE + i as i32, format!("{label} access open until {}", clock(g.expires))));
+        out.push(note(GRANT_BASE + g.slot, format!("{label} access open until {}", clock(g.expires))));
         let end = if open == 1 { "End access now".to_string() } else { format!("End {} access now", g.label) };
-        out.push(row(END_BASE + i as i32, end));
+        out.push(row(END_BASE + g.slot, end));
     }
     out.push(sep(SEP_ID));
     use crate::published::NeedsYou;
@@ -349,7 +377,7 @@ pub(crate) fn click_for(v: &View, id: i32) -> Option<Click> {
         BOARD_ID => Some(Click::Board),
         QUIET_ID => Some(Click::Quiet),
         AICO_ID => v.aico.url.clone().map(|url| Click::Aico { url }),
-        i if i >= END_BASE => v.grants.get((i - END_BASE) as usize).map(|g| Click::EndAccess { kind: g.kind.clone() }),
+        i if i >= END_BASE => v.grants.iter().find(|g| END_BASE + g.slot == i).map(|g| Click::EndAccess { id: g.id.clone() }),
         _ => None,
     }
 }
@@ -509,11 +537,15 @@ impl Tray {
     }
 
     /// Show this view; signals the host only for what changed.
-    pub fn set(&self, view: View) {
+    pub fn set(&self, mut view: View) {
         let mut g = self.inner.lock().unwrap();
+        let Inner { view: previous, next_grant, .. } = &mut *g;
+        assign_slots(&previous.grants, &mut view.grants, next_grant);
         if g.view == view {
             return;
         }
+        let now = crate::daemon::now();
+        let before = std::mem::replace(&mut g.view_at, now);
         let old = std::mem::replace(&mut g.view, view);
         g.revision += 1;
         let (rev, v, hidden) = (g.revision, g.view.clone(), g.hidden);
@@ -528,8 +560,13 @@ impl Tray {
         if label_of(&old) != label_of(&v) {
             emit(&self.conn, ITEM_PATH, ITEM_IFACE, "XAyatanaNewLabel", Some((label_of(&v), "99").to_variant()));
         }
-        emit(&self.conn, ITEM_PATH, ITEM_IFACE, "NewToolTip", None);
-        emit(&self.conn, MENU_PATH, MENU_IFACE, "LayoutUpdated", Some((rev, 0i32).to_variant()));
+        // A newer snapshot often only changes the timestamp. Leave an open menu alone.
+        if tooltip_at(&old, before) != tooltip_at(&v, now) {
+            emit(&self.conn, ITEM_PATH, ITEM_IFACE, "NewToolTip", None);
+        }
+        if rows_at(&old, before) != rows_at(&v, now) {
+            emit(&self.conn, MENU_PATH, MENU_IFACE, "LayoutUpdated", Some((rev, 0i32).to_variant()));
+        }
     }
 
     /// The shell extension came (true) or went (false): this item hides behind its icon, or shows again.
@@ -616,7 +653,7 @@ mod tests {
     #[test]
     fn menu_leads_with_the_inbox_and_maps_clicks() {
         let mut v = view(2, 1);
-        v.grants = vec![Grant { kind: "github-admin".into(), label: "GitHub admin".into(), expires: NOW + 1800.0 }];
+        v.grants = vec![Grant { id: "a".repeat(32), slot: 0, label: "GitHub admin".into(), expires: NOW + 1800.0 }];
         v.needs_you = Some(NeedsYou::Count(4));
         v.needs_you_at = NOW - 30.0;
         let rows = rows_at(&v, NOW);
@@ -632,7 +669,7 @@ mod tests {
         assert_eq!(labels(&view(0, 0))[2], "Open inbox");
         assert_eq!(click_for(&v, INBOX_ID), Some(Click::Inbox));
         assert_eq!(click_for(&v, BOARD_ID), Some(Click::Board));
-        assert_eq!(click_for(&v, END_BASE), Some(Click::EndAccess { kind: "github-admin".into() }));
+        assert_eq!(click_for(&v, END_BASE), Some(Click::EndAccess { id: "a".repeat(32) }));
         assert_eq!(click_for(&v, GRANT_BASE), None); // the grant line itself is only a note
         assert_eq!(click_for(&v, HEAD_ID), None);
         assert_eq!(click_for(&v, END_BASE + 1), None);
@@ -686,7 +723,12 @@ mod tests {
         a.aico = crate::published::AicoAsks { open: 2, blocking: 1, url: Some("https://aico.example/?ask=e0062e61c89f".into()), at: NOW - 30.0 };
         assert!(labels(&a).contains(&"Questions: 2 waiting, 1 blocking an agent".to_string()));
         assert_eq!(click_for(&a, AICO_ID), Some(Click::Aico { url: "https://aico.example/?ask=e0062e61c89f".into() }));
+        assert_eq!(label_at(&a, NOW), "2");
+        assert!(tooltip_at(&a, NOW).contains("2 questions"));
+        a.grants_unknown = true;
+        assert!(labels(&a)[1].starts_with("Approvals unavailable"));
         a.aico.at = NOW - 600.0;
+        assert_eq!(label_at(&a, NOW), "");
         let row = rows_at(&a, NOW).into_iter().find(|r| r.id == AICO_ID).unwrap();
         assert!(row.label == "Questions unknown (Tether not reporting)" && !row.enabled);
     }
@@ -694,15 +736,21 @@ mod tests {
     #[test]
     fn several_grants() {
         let mut v = view(0, 0);
-        v.grants = vec![Grant { kind: "github-admin".into(), label: "GitHub admin".into(), expires: NOW + 60.0 },
-                        Grant { kind: "owner-chrome".into(), label: "your main Chrome".into(), expires: NOW + 600.0 }];
+        v.grants = vec![Grant { id: "a".repeat(32), slot: 0, label: "GitHub admin".into(), expires: NOW + 60.0 },
+                        Grant { id: "b".repeat(32), slot: 2, label: "your main Chrome".into(), expires: NOW + 600.0 }];
         let l = labels(&v);
         assert!(l.iter().any(|x| x.starts_with("Your main Chrome access open until ")));
         assert!(l.contains(&"End your main Chrome access now".to_string()) && l.contains(&"End GitHub admin access now".to_string()));
         // one ran out since the last refresh: its rows go, the other keeps its own id and says just "End access now"
         let later = rows_at(&v, NOW + 120.0);
         assert!(!later.iter().any(|r| r.id == GRANT_BASE || r.id == END_BASE));
-        assert_eq!(later.iter().find(|r| r.id == END_BASE + 1).unwrap().label, "End access now");
+        assert_eq!(later.iter().find(|r| r.id == END_BASE + 2).unwrap().label, "End access now");
+        let old = v.grants.clone();
+        v.grants.remove(0);
+        let mut next = 4;
+        assign_slots(&old, &mut v.grants, &mut next);
+        assert_eq!(click_for(&v, END_BASE), None);
+        assert_eq!(click_for(&v, END_BASE + 2), Some(Click::EndAccess { id: "b".repeat(32) }));
         // a single underscore is a dbusmenu mnemonic: doubled so "aico_web" shows as written
         let p = row_props(&row(INBOX_ID, "aico_web"));
         assert_eq!(p.get::<HashMap<String, Variant>>().unwrap()["label"].str(), Some("aico__web"));

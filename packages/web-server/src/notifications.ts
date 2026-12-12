@@ -27,28 +27,29 @@ import { HttpError } from './tether'
 const WEEK_MS = 7 * 86_400_000
 const RECENT_MAX = 20
 
-/**
- * What reaches the owner without passing a door that can read a switch: built into the phone app,
- * so a switch needs a new app release (native/android alarm/OutageAlarm.kt, update/Updater.kt,
- * push/NsMessagingService.kt). Shown as what they are, never hidden.
- */
-const FIXED_ROWS = [
+// The phone raises these itself. Keep the existing "fixed" response field for old web clients.
+const PHONE_LOCAL = [
   {
     id: 'phone-home-alarm',
     label: 'Home unreachable alarm',
-    hint: "The phone raises this itself when it can't reach home, so nothing here can reach it then. A switch needs an app update.",
+    hint: 'The phone checks whether home answers. This controls both outage and recovery alerts.',
   },
   {
     id: 'phone-update',
     label: 'App update ready',
-    hint: 'The phone app says this itself when a new version is downloaded. A switch needs an app update.',
+    hint: 'The phone lets you know when an update needs your help to install.',
   },
   {
     id: 'phone-pairing',
     label: 'Phone pairing problem',
-    hint: "The phone app says this itself when it can't read an alert. A switch needs an app update.",
+    hint: 'The phone lets you know when it can’t read an alert.',
   },
 ] as const
+
+export function phoneLocalOff(store: Pick<ChoiceStore, 'noticeChoices'>) {
+  const choices = store.noticeChoices()
+  return PHONE_LOCAL.filter(({ id }) => choices.get(id)?.phone === false).map(({ id }) => id)
+}
 
 export interface ChoiceStore {
   noticeChoices(): Map<string, { phone: boolean | null; desktop: boolean | null }>
@@ -74,13 +75,12 @@ function ruleDefault(id: string, week: readonly StoredNotice[], channel: NoticeC
   )
 }
 
-function typeRows(deps: NotificationDeps, now: number) {
+function typeRows(deps: NotificationDeps, now: number, saved = deps.choices.noticeChoices()) {
   const byType = new Map<string, StoredNotice[]>()
   for (const stored of deps.notify.since(now - WEEK_MS)) {
     const id = typeOf(stored.notice)
     byType.set(id, [...(byType.get(id) ?? []), stored])
   }
-  const saved = deps.choices.noticeChoices()
   const named = NOTICE_TYPES.map((type) => type.id)
   const senders = [...new Set([...byType.keys(), ...saved.keys()])]
     // A choice saved for a type since retired is no row of its own.
@@ -128,7 +128,16 @@ function whyWords(stored: StoredNotice): string {
 
 export function registerNotificationRoutes(router: Router, deps: NotificationDeps): void {
   const now = () => (deps.now ?? Date.now)()
-  const list = () => ({ types: typeRows(deps, now()), fixed: FIXED_ROWS })
+  const list = () => {
+    const saved = deps.choices.noticeChoices()
+    return {
+      types: typeRows(deps, now(), saved),
+      fixed: PHONE_LOCAL.map((row) => ({
+        ...row,
+        phone: { on: saved.get(row.id)?.phone ?? true },
+      })),
+    }
+  }
 
   router.on('GET', '/api/notifications', () => list())
 
@@ -155,8 +164,11 @@ export function registerNotificationRoutes(router: Router, deps: NotificationDep
   router.on('PUT', '/api/notifications/choice', async (ctx) => {
     const body = objectBody(await ctx.body())
     const { type, channel, on } = body
-    if (typeof type !== 'string' || !validTypeId(type))
+    const local = PHONE_LOCAL.some((row) => row.id === type)
+    if (typeof type !== 'string' || (!local && !validTypeId(type)))
       throw new HttpError(422, 'type: not a notification type')
+    if (local && channel !== 'phone')
+      throw new HttpError(422, 'This alert only appears on the phone.')
     if (!(CHANNELS as readonly unknown[]).includes(channel))
       throw new HttpError(422, 'channel: phone or desktop')
     if (typeof on !== 'boolean') throw new HttpError(422, 'on: true or false')

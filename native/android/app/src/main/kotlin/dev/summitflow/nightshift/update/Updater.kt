@@ -16,6 +16,7 @@ import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
 import dev.summitflow.nightshift.BuildConfig
+import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.data.UpdateState
 import dev.summitflow.nightshift.net.ApiClient
@@ -146,7 +147,7 @@ object Updater {
         }
         if (UpdateRules.shouldNotifyWaiting(code, installed, before.notifiedCode)) {
             Notifier.local(
-                ctx, Channels.INFO, USB_TAG, UpdateRules.USB_TITLE, UpdateRules.usbWaiting(name),
+                ctx, LocalAlert.UPDATE, Channels.INFO, USB_TAG, UpdateRules.USB_TITLE, UpdateRules.usbWaiting(name),
                 alarm = false, screen = Notifier.SCREEN_STATUS,
             )
             edit(ctx) { it.copy(notifiedCode = code) }
@@ -305,8 +306,8 @@ object Updater {
     /** Shown once per version, on the silent Info channel. Never while Advanced Protection blocks updates. */
     internal fun notifyReady(ctx: Context, name: String) {
         Notifier.local(
-            ctx, Channels.INFO, NOTICE_TAG, "Update ready: tap to install",
-            "Version $name is ready. Tap to open Status, then tap Install.",
+            ctx, LocalAlert.UPDATE, Channels.INFO, NOTICE_TAG, "Aico Alerts update ready",
+            "Version $name is ready. Tap to open This phone, then choose Install.",
             alarm = false, screen = Notifier.SCREEN_STATUS,
         )
     }

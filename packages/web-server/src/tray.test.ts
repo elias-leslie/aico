@@ -554,6 +554,7 @@ describe('the routes', () => {
     const own = await call('GET', '/api/tray')
     expect(own.status).toBe(200)
     expect(own.body.counts.needs).toBe(1)
+    expect(own.body.counts.approvals).toBeNull()
     expect(own.body.approvals).toEqual([]) // grants unreadable: no approvals listed, not a made-up list
     const proxied = await call('GET', '/api/tray', undefined, {
       host: HOST,

@@ -8,7 +8,9 @@ import dev.summitflow.nightshift.alarm.OutageEffect
 import dev.summitflow.nightshift.alarm.OutageRule
 import dev.summitflow.nightshift.data.Config
 import dev.summitflow.nightshift.data.ProbeLog
+import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
+import dev.summitflow.nightshift.model.parseObject
 import dev.summitflow.nightshift.model.FcmConfig
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.net.ApiResult
@@ -126,11 +128,33 @@ class PlannedOffStoreTest {
         return client("http://127.0.0.1:${srv.address.port}")
     }
 
-    private fun client(base: String) = ApiClient(
+    private fun config(base: String) =
         Config(base, "cid", "csec", emptyList(), "", FcmConfig("p", "a", "k", "s"), "dev", "phone", "au", "enc", "sig",
-            null, false),
-        sign = { ByteArray(64) }, clock = { 1_000 },
-    )
+            null, false)
+
+    private fun client(base: String) = ApiClient(config(base), sign = { ByteArray(64) }, clock = { 1_000 })
+
+    @Test fun homeChecksKeepPhoneChoicesOfflineAndOnlyForThisPairing() {
+        val dir = tmp.newFolder()
+        val store = Store(dir)
+        val cfg = config("https://example.invalid")
+        store.saveConfig(cfg)
+        assertTrue(LocalAlert.entries.all(store::allows))
+        val response = """{"ok":true,"now":1000,"checked_at":1000,"phone_local_off":["phone-home-alarm","phone-update"]}"""
+        OutageAlarm.probeHome(home(200, response), now = 1000) { store.updateLocalAlerts(cfg.deviceId, it) }
+        store.updateLocalAlerts(cfg.deviceId, parseObject("{}"))
+        store.updateLocalAlerts(cfg.deviceId, parseObject("""{"phone_local_off":[false]}"""))
+        assertFalse(Store(dir).allows(LocalAlert.HOME))
+        assertFalse(store.allows(LocalAlert.UPDATE))
+        assertTrue(store.allows(LocalAlert.PAIRING))
+        store.updateLocalAlerts(cfg.deviceId, parseObject("""{"phone_local_off":[]}"""))
+        assertTrue(store.allows(LocalAlert.HOME))
+        store.updateLocalAlerts(cfg.deviceId, parseObject("""{"phone_local_off":["phone-pairing"]}"""))
+        assertFalse(store.allows(LocalAlert.PAIRING))
+        store.replaceConfig(cfg.copy(deviceId = "next"))
+        store.updateLocalAlerts(cfg.deviceId, parseObject(response))
+        assertTrue(LocalAlert.entries.all(store::allows))
+    }
 
     private fun httpDate() = DateTimeFormatter.RFC_1123_DATE_TIME.format(ZonedDateTime.now(java.time.ZoneOffset.UTC))
 
