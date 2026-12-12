@@ -1,0 +1,450 @@
+{
+  "directory": "/srv/workspaces/backups/cloudflare/managed",
+  "project": "aico",
+  "job": "cloudflare-guard",
+  "cooldownSeconds": 21600,
+  "readTimeoutMs": 30000,
+  "rdapUrl": "https://pubapi.registry.google/rdap/domain/summitflow.dev",
+  "tls": {
+    "port": 443,
+    "warnDays": 21,
+    "criticalDays": 14,
+    "hosts": [
+      "93d7829b261395b2.summitflow.dev",
+      "aico.summitflow.dev",
+      "app.summitflow.dev",
+      "bb.summitflow.dev",
+      "browser.summitflow.dev",
+      "collab-nate-mbp.summitflow.dev",
+      "dadbot.summitflow.dev",
+      "jobs.summitflow.dev",
+      "mf.summitflow.dev",
+      "neri.summitflow.dev",
+      "omi.summitflow.dev",
+      "port.summitflow.dev",
+      "pve.summitflow.dev",
+      "sys-e1.summitflow.dev",
+      "sys-e2.summitflow.dev",
+      "sys-e3.summitflow.dev",
+      "sys-kasadis.summitflow.dev",
+      "sys-n1.summitflow.dev",
+      "sys-n2.summitflow.dev",
+      "sys-n3.summitflow.dev",
+      "sys-nate.summitflow.dev"
+    ]
+  },
+  "domain": {
+    "warnDays": 60,
+    "criticalDays": 30,
+    "lock": "client transfer prohibited"
+  },
+  "webTypes": ["A", "AAAA", "CNAME"],
+  "publicPages": ["93d7829b261395b2.summitflow.dev"],
+  "fleetTcp": ["fleet-kasadis-gem.summitflow.dev", "fleet-nate-mbp.summitflow.dev"],
+  "broadRules": ["everyone", "email_domain", "any_valid_service_token", "geo"],
+  "broadPrefixMax": {
+    "ipv4": 24,
+    "ipv6": 64
+  },
+  "baseline": {
+    "account": "9cfabb152a7bd00bfd1355139039d084",
+    "zone": {
+      "id": "fd5e1e39d9bdabd6a782cf789f77782d",
+      "name": "summitflow.dev",
+      "status": "active"
+    },
+    "proxiedCnames": {
+      "93d7829b261395b2.summitflow.dev": "93d7829b261395b2.pages.dev",
+      "aico.summitflow.dev": "b7a55015-173e-4abf-b0f7-88c5a2089d35.cfargotunnel.com",
+      "app.summitflow.dev": "b7a55015-173e-4abf-b0f7-88c5a2089d35.cfargotunnel.com",
+      "bb.summitflow.dev": "8b7883cc-bf75-456b-873a-95e6ff956ef8.cfargotunnel.com",
+      "browser.summitflow.dev": "2757c3c8-caa6-444b-8f88-dc02b21bd1a8.cfargotunnel.com",
+      "collab-nate-mbp.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
+      "dadbot.summitflow.dev": "ba77aeda-6130-4b38-b095-53adb4c9fe00.cfargotunnel.com",
+      "fleet-kasadis-gem.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
+      "fleet-nate-mbp.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
+      "jobs.summitflow.dev": "4377e69f-fc47-432c-a282-580ed54f1b79.cfargotunnel.com",
+      "mf.summitflow.dev": "2757c3c8-caa6-444b-8f88-dc02b21bd1a8.cfargotunnel.com",
+      "neri.summitflow.dev": "2757c3c8-caa6-444b-8f88-dc02b21bd1a8.cfargotunnel.com",
+      "omi.summitflow.dev": "3376c3de-a882-414c-8847-deb94c72c2a5.cfargotunnel.com",
+      "port.summitflow.dev": "cdd3c8b5-0951-4d73-b9e7-25798ef0b4c6.cfargotunnel.com",
+      "pve.summitflow.dev": "9483e71c-897d-42d3-8049-9fbcf516a917.cfargotunnel.com",
+      "sys-e1.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
+      "sys-e2.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
+      "sys-e3.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
+      "sys-kasadis.summitflow.dev": "904e2589-dcb2-4bc9-97d6-cc283b9ce704.cfargotunnel.com",
+      "sys-n1.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
+      "sys-n2.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
+      "sys-n3.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com",
+      "sys-nate.summitflow.dev": "21df7bbf-3c00-4065-b97a-40063ab08c66.cfargotunnel.com"
+    },
+    "unproxiedTxt": [
+      {
+        "name": "summitflow.dev",
+        "sha256": "cf6f382bf8c294157ef8c4e06a3d2205fc4bf68187cc133c39e010d19cc67984"
+      },
+      {
+        "name": "_dmarc.summitflow.dev",
+        "sha256": "00497165f228222fe94beb80963d8b88fe0642a507aba14cdefbde1851e95392"
+      },
+      {
+        "name": "summitflow.dev",
+        "sha256": "d7684f9c1e59b991cc6c64fd9e6f87f5175f80f5383481e0eef4bd37c0cb8853"
+      }
+    ],
+    "apps": [
+      {
+        "id": "6a84594a-7618-41b5-9e11-7787fe29c1f9",
+        "type": "self_hosted",
+        "domains": ["aico.summitflow.dev"],
+        "policies": ["6f149d83-2ea8-44ad-87e8-0d60c75d4916", "c33817a9-046a-4062-8e7d-a5d6551b9185"]
+      },
+      {
+        "id": "436496bb-bf9c-4ec4-9660-e6386f1bdab3",
+        "type": "self_hosted",
+        "domains": [
+          "sys-kasadis.summitflow.dev",
+          "sys-e1.summitflow.dev",
+          "sys-e2.summitflow.dev",
+          "sys-e3.summitflow.dev",
+          "sys-nate.summitflow.dev",
+          "sys-n1.summitflow.dev",
+          "sys-n2.summitflow.dev",
+          "sys-n3.summitflow.dev"
+        ],
+        "policies": ["c33817a9-046a-4062-8e7d-a5d6551b9185"]
+      },
+      {
+        "id": "70f52b69-496c-44c5-8821-87a23a88a64d",
+        "type": "self_hosted",
+        "domains": ["collab-nate-mbp.summitflow.dev"],
+        "policies": ["c33817a9-046a-4062-8e7d-a5d6551b9185"]
+      },
+      {
+        "id": "8bbd7fba-5716-40a7-9023-7f3a891df485",
+        "type": "self_hosted",
+        "domains": ["dadbot.summitflow.dev"],
+        "policies": ["5456302c-2424-40ec-b60d-c417c21504bf"]
+      },
+      {
+        "id": "d3d31325-4249-49eb-ac1f-1510b01a1bb4",
+        "type": "self_hosted",
+        "domains": ["app.summitflow.dev"],
+        "policies": ["5355eadf-3681-4332-aaab-a32e6e6c0903", "fdee683c-d4d2-4db9-a9a5-dc15d4b1e422"]
+      },
+      {
+        "id": "e556bcdd-bc17-47d4-85a5-3f44d633dc6a",
+        "type": "self_hosted",
+        "domains": ["pve.summitflow.dev"],
+        "policies": ["684f0454-c12f-46b4-89fa-719162ac034f"]
+      },
+      {
+        "id": "5b441f82-f533-44c5-8c78-2bd194fb3647",
+        "type": "self_hosted",
+        "domains": ["browser.summitflow.dev"],
+        "policies": ["beb263e9-3bef-40eb-a6e2-6e6942959e46"]
+      },
+      {
+        "id": "5e238423-4cc6-4809-be01-bcfa5042ef19",
+        "type": "self_hosted",
+        "domains": ["neri.summitflow.dev"],
+        "policies": ["0612b72c-81b2-4de5-af2a-6f8e770321ca"]
+      },
+      {
+        "id": "cf720bd5-2ad7-4cc8-910d-f0d1f2e51636",
+        "type": "self_hosted",
+        "domains": ["jobs.summitflow.dev"],
+        "policies": ["520aece8-41dd-4ec2-82c5-22dbb51ef99d"]
+      },
+      {
+        "id": "8f5097e2-5476-4a01-89ee-94502edecd74",
+        "type": "self_hosted",
+        "domains": ["omi.summitflow.dev"],
+        "policies": ["0533279e-d040-4058-91e7-e7124eb334f7", "668a6659-6baa-466b-ac15-a267471e546a"]
+      },
+      {
+        "id": "8656e6dc-0162-4fcb-a823-592bb42f6143",
+        "type": "self_hosted",
+        "domains": ["bb.summitflow.dev"],
+        "policies": ["cae0f3a2-46cf-4d66-b9be-0c18346c1b36", "7e762b95-d9fb-4c5c-a7d8-4f81457bac91"]
+      },
+      {
+        "id": "c7adddeb-a4aa-46a5-961a-40b4740a7387",
+        "type": "self_hosted",
+        "domains": ["mf.summitflow.dev"],
+        "policies": ["8c3ca8fe-d210-4001-85cf-72e54f8e6bbf"]
+      },
+      {
+        "id": "c5f43736-dff4-47ac-bea3-5800a738658c",
+        "type": "self_hosted",
+        "domains": ["port.summitflow.dev"],
+        "policies": ["d2891bab-ac90-4435-be72-62908125ab4c"]
+      },
+      {
+        "id": "78743f22-9020-408f-9149-c47cd50c4a22",
+        "type": "warp",
+        "domains": ["summitflow.cloudflareaccess.com/warp"],
+        "policies": ["0e12b505-3c15-4d11-b51a-16317b654223"]
+      }
+    ],
+    "policies": [
+      {
+        "id": "c33817a9-046a-4062-8e7d-a5d6551b9185",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "68939d52cc76ba58b32844f3fb49ee56e8249c9cdeedd5ab2ba46205458c13eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "5456302c-2424-40ec-b60d-c417c21504bf",
+        "decision": "allow",
+        "memberHashes": [
+          "2d352f48cd59728c299df80316a27ba5e7483334f356925aa684f3261873292f",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42",
+          "97406248738316a0d7ec14f10662ed12354865f168d48a29693efa9cab9ed9df",
+          "c2ebf89126089ca6f9e5868dfab5995e27401e28eba66d700c1ff1cafd8bce9e"
+        ]
+      },
+      {
+        "id": "fdee683c-d4d2-4db9-a9a5-dc15d4b1e422",
+        "decision": "non_identity",
+        "memberHashes": ["58181825e440e91174184a26709c3535396721cafe1acb0d416cef5aa2e6f363"]
+      },
+      {
+        "id": "0e12b505-3c15-4d11-b51a-16317b654223",
+        "decision": "allow",
+        "memberHashes": ["06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb"]
+      },
+      {
+        "id": "684f0454-c12f-46b4-89fa-719162ac034f",
+        "decision": "allow",
+        "memberHashes": ["6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"]
+      },
+      {
+        "id": "beb263e9-3bef-40eb-a6e2-6e6942959e46",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "350f4b95-ebf3-457e-9925-f2bbbc0d052f",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "5355eadf-3681-4332-aaab-a32e6e6c0903",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "be6620c3-4e9e-45ee-b5b8-5aea4d185251",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "0612b72c-81b2-4de5-af2a-6f8e770321ca",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "520aece8-41dd-4ec2-82c5-22dbb51ef99d",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42",
+          "97406248738316a0d7ec14f10662ed12354865f168d48a29693efa9cab9ed9df"
+        ]
+      },
+      {
+        "id": "668a6659-6baa-466b-ac15-a267471e546a",
+        "decision": "non_identity",
+        "memberHashes": ["d7f0418443622197d422504a857c7bc0fe95a54d0c761654500a29ffded16aa0"]
+      },
+      {
+        "id": "0533279e-d040-4058-91e7-e7124eb334f7",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "7e762b95-d9fb-4c5c-a7d8-4f81457bac91",
+        "decision": "non_identity",
+        "memberHashes": [
+          "06ebfb0d14b52eed9b689265e68c8845726a989066420571350963ebe34f9baa",
+          "69033ca85d3c23a9ce9fc024aa4a3443997bce839896f49df9edb48de75e03ee"
+        ]
+      },
+      {
+        "id": "cae0f3a2-46cf-4d66-b9be-0c18346c1b36",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42",
+          "97406248738316a0d7ec14f10662ed12354865f168d48a29693efa9cab9ed9df"
+        ]
+      },
+      {
+        "id": "6e138c30-6971-455d-9a47-d9efc0a264f5",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "317e8aa1bf16c540ef1ce13209de3dd5efdf01929390050ab038bec9c458f41a",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "1036dc1f-29ba-4a7c-b897-a10ca66de5f5",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "d2891bab-ac90-4435-be72-62908125ab4c",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42",
+          "97406248738316a0d7ec14f10662ed12354865f168d48a29693efa9cab9ed9df"
+        ]
+      },
+      {
+        "id": "9bd44bf3-fee1-4613-a7dc-d79b2abd16ba",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "8c3ca8fe-d210-4001-85cf-72e54f8e6bbf",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "2d352f48cd59728c299df80316a27ba5e7483334f356925aa684f3261873292f",
+          "317e8aa1bf16c540ef1ce13209de3dd5efdf01929390050ab038bec9c458f41a",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42",
+          "c2ebf89126089ca6f9e5868dfab5995e27401e28eba66d700c1ff1cafd8bce9e"
+        ]
+      },
+      {
+        "id": "c8ba76f6-0aac-4088-b866-1e9628d7d1bf",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "699e3980-d200-47e2-a1bf-ae0d4250bcda",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "d82ef87e-7509-45b7-97fa-e97bd114d68b",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "3bfd6058-914e-496e-a30d-86d5c975d63d",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "6f149d83-2ea8-44ad-87e8-0d60c75d4916",
+        "decision": "allow",
+        "memberHashes": [
+          "06067979e7f8726d8f680d8916ad0987efb61107c3b3a4754f92c48f246291eb",
+          "6e94155b42989589fdad55c7eafe1f191c4c6ebc79e3be84938eba39af548f42"
+        ]
+      },
+      {
+        "id": "e828d8b2-d468-48a5-9153-1d738b3a07b6",
+        "decision": "non_identity",
+        "memberHashes": ["64022144f7580b99715cd8a3bf660412991d5a9cf7e30f59fd0580212437db32"]
+      }
+    ],
+    "groups": [],
+    "tunnels": [
+      "21df7bbf-3c00-4065-b97a-40063ab08c66",
+      "2757c3c8-caa6-444b-8f88-dc02b21bd1a8",
+      "3376c3de-a882-414c-8847-deb94c72c2a5",
+      "4377e69f-fc47-432c-a282-580ed54f1b79",
+      "8b7883cc-bf75-456b-873a-95e6ff956ef8",
+      "904e2589-dcb2-4bc9-97d6-cc283b9ce704",
+      "9483e71c-897d-42d3-8049-9fbcf516a917",
+      "b7a55015-173e-4abf-b0f7-88c5a2089d35",
+      "ba77aeda-6130-4b38-b095-53adb4c9fe00",
+      "cdd3c8b5-0951-4d73-b9e7-25798ef0b4c6"
+    ],
+    "originTls": [
+      {
+        "tunnelId": "9483e71c-897d-42d3-8049-9fbcf516a917",
+        "hostname": "pve.summitflow.dev",
+        "caPool": "/etc/pve/pve-root-ca.pem",
+        "originServerName": "davion-gem",
+        "noTLSVerify": false
+      }
+    ],
+    "unproxiedMx": [
+      {
+        "name": "summitflow.dev",
+        "priority": 0,
+        "content": "."
+      }
+    ]
+  },
+  "checks": {
+    "active": [
+      "Sanitized configuration backup",
+      "Public hosts and Access coverage",
+      "DNS records and proxying",
+      "Access policy links, rules and groups",
+      "Zone status and DNSSEC",
+      "Tunnel origin certificate verification",
+      "Edge certificate expiry",
+      "Domain expiry and transfer lock",
+      "Offline rollback verification"
+    ],
+    "inactive": {
+      "Access service token expiry": "Missing access-service-token.read",
+      "User API token expiry": "Unavailable through OAuth",
+      "Account API token expiry": "Missing account-api-tokens.write",
+      "Zone TLS settings and certificate packs": "Missing zone-settings.read and ssl-and-certificates.read",
+      "Pages projects": "Missing page.read",
+      "Workers routes": "Missing workers-routes.read",
+      "Organization-wide Access settings": "The saved grant cannot read the organization",
+      "Registrar auto-renew": "The saved grant cannot read registrar settings",
+      "SeeYouSunday": "Outside the saved account grant"
+    }
+  },
+  "externalScopes": ["tls", "rdap"]
+}

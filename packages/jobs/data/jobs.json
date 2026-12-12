@@ -23,6 +23,17 @@
       "lease_s": 300
     },
     {
+      "kind": "cloudflare-guard",
+      "what": "Back up Cloudflare settings and check public access",
+      "project": "aico",
+      "home": "davion-sidarli",
+      "every_min": 360,
+      "run": {
+        "command": ["../../web-server/scripts/aico", "backups", "cloudflare", "run", "--scheduled"]
+      },
+      "lease_s": 300
+    },
+    {
       "kind": "check-nightly",
       "what": "Nightly full check and live session checks",
       "project": "aico",

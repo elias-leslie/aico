@@ -279,6 +279,27 @@ describe('the types', () => {
     expect(of({ ...page, fields: [{ label: 'Rule', value: 'lab escape' }] })).toBe('security-lab')
   })
 
+  it('routes urgent Cloudflare changes through the security rule and the owner’s switch', () => {
+    const notice = {
+      v: 1,
+      source: 'aico',
+      key: 'cloudflare-drift:dnssec',
+      kind: 'alert',
+      severity: 'critical',
+      interrupt: 'security',
+      cooldown: 21600,
+      title: 'Cloudflare DNSSEC is inactive',
+      body: 'Check the domain in Cloudflare.',
+    }
+    const parsed = parseNotice(notice)
+    expect(typeOf(parsed)).toBe('cloudflare-drift')
+    expect(parsed.push).toBe('phone')
+    expect(desktopCard(parsed, NO_CHOICES)).toBe(true)
+    const h = harness({ 'cloudflare-drift': { phone: false } })
+    const { id } = h.notifier.receive(notice, 'local')
+    expect(h.store.get(id)?.deliveries).toEqual([])
+  })
+
   it('files the senders the data shows', () => {
     expect(of({ source: 'aico', key: 'aico-waiting:x' })).toBe('agent-waiting')
     expect(of({ source: 'aico', kind: 'question', key: 'ask:x' })).toBe('agent-question')

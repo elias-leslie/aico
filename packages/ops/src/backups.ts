@@ -47,6 +47,7 @@ import {
   saveRun,
   saveState,
 } from './backup-runtime'
+import { cloudflareGuard } from './cloudflare-guard'
 import { Refusal } from './deploy'
 import { recovery } from './recovery'
 
@@ -361,6 +362,9 @@ const USAGE = `Usage:
   aico backups recover bootstrap --machine workstation|gem --to /srv/scratch/NEW_FOLDER [--plan]
   aico backups recover check|snapshots|restore|repair --repository REPO --password-file FILE [--to NEW_FOLDER] [--snapshot ID]
   aico backups drill [--plan] [--scheduled]             monthly scratch restore and live Aico counts
+  aico backups cloudflare run [--scheduled] [--dry-run] [--json]
+  aico backups cloudflare status [--json]
+  aico backups cloudflare verify-rollback [--snapshot PATH] [--json]
   aico backups run native|drive|append|snapshots|guard|verify
   aico backups run snapshots --pressure [--scratch-only]  disk pressure: scratch's snapshots go, then only the newest work points stay
   aico backups snapshots SOURCE [--target native|drive|append] [--all] [--json]  newest copies to restore
@@ -371,7 +375,17 @@ No key setup, prune or forget commands. Settings: AICO_BACKUPS_CONFIG.`
 
 /** Without --all, how many copies `snapshots` lists. */
 const SNAPSHOTS_SHOWN = 10
-const VERBS = ['list', 'request', 'recover', 'drill', 'run', 'snapshots', 'browse', 'restore']
+const VERBS = [
+  'list',
+  'request',
+  'recover',
+  'drill',
+  'cloudflare',
+  'run',
+  'snapshots',
+  'browse',
+  'restore',
+]
 
 /** The usage lines of one backups command ("aico backups restore ..."), or all of them. */
 export function backupsUsage(verb?: string): string {
@@ -768,6 +782,7 @@ export async function backups(argv: string[], env = process.env): Promise<number
     console.log(backupsUsage(verb))
     return 0
   }
+  if (verb === 'cloudflare') return cloudflareGuard(args, env)
   if (verb !== 'recover' && verb !== 'drill') check(verb as string, args)
   const cfg = config(env),
     machine = env.AICO_BACKUP_MACHINE || machineId()

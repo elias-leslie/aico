@@ -86,6 +86,14 @@ const RULES: readonly Rule[] = [
     match: key('canary'),
   },
   {
+    id: 'cloudflare-drift',
+    label: 'Cloudflare security',
+    hint: 'Public access changed, a domain protection is off, or a certificate or domain expires soon.',
+    phone: true,
+    desktop: true,
+    match: key('cloudflare-drift'),
+  },
+  {
     id: 'agent-waiting',
     label: 'Agent waiting',
     hint: 'A session has waited on you for a while with nobody looking at it.',
