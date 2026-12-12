@@ -5,6 +5,7 @@ import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { OwnerAsk } from '@/lib/hooks/use-asks'
 import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
+import { useFrame } from '../frame/FrameContext'
 
 export function Note({ children }: { children: ReactNode }) {
   return (
@@ -65,16 +66,18 @@ export function OpenSession({
   onOpen?: () => void
 }) {
   const router = useRouter()
+  const frame = useFrame()
   if (!sessionId) return null
   return (
     <button
       type="button"
       className="lantern-btn small"
       onClick={() => {
-        const params = new URLSearchParams(window.location.search)
-        params.delete('ask')
-        params.set('session', sessionId)
-        router.push(`?${params.toString()}`, { scroll: false })
+        // On Needs you and History, close() would route back to the previous session.
+        if (frame && !frame.docked) frame.setSheetOpen(false)
+        router.push(`/?session=${encodeURIComponent(sessionId)}`, {
+          scroll: false,
+        })
         onOpen?.()
       }}
     >

@@ -72,7 +72,7 @@ function Chip({
     <button
       type="button"
       aria-pressed={pressed}
-      className="inline-flex min-h-9 flex-none items-center gap-1.5 rounded-full px-3 text-[13px]"
+      className="inline-flex min-h-11 min-w-11 flex-none items-center justify-center gap-1.5 rounded-full px-3 text-[13px] lg:min-h-9"
       style={
         pressed
           ? {
@@ -108,7 +108,7 @@ function Labels({ labels }: { labels: string[] }) {
       {labels.map((label) => (
         <span
           key={label}
-          className="rounded-full px-2 py-px text-[11px]"
+          className="min-w-0 rounded-full px-2 py-px text-[11px] [overflow-wrap:anywhere]"
           style={{ background: 'var(--paper-veil)', color: 'var(--mist)' }}
         >
           {label}
@@ -310,6 +310,7 @@ export function NoteList({
           <input
             type="search"
             aria-label="Search notes"
+            className="max-lg:text-base"
             placeholder="Search notes"
             value={text}
             onChange={(event) => setText(event.target.value)}

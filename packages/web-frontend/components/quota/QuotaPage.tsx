@@ -357,8 +357,17 @@ function Spend({ provider, now }: { provider: UsageProvider; now: number }) {
       </div>
     )
   const today = localDay(now)
-  const heights = barHeights(days, unit)
   const { total, peak, recordedDays } = summarize(days, unit)
+  if (!recordedDays)
+    return (
+      <div className={styles.spend}>
+        <h3>{unitCaption(unit)}</h3>
+        <p className={styles.spendNote}>
+          No daily usage recorded for {provider.name} in this period.
+        </p>
+      </div>
+    )
+  const heights = barHeights(days, unit)
   const slot = 20
   const width = slot * days.length
   const unrecorded = days.length - recordedDays
@@ -367,57 +376,64 @@ function Spend({ provider, now }: { provider: UsageProvider; now: number }) {
       <h3>{unitCaption(unit)}</h3>
       <p className={`${styles.figures} ${styles.muted}`}>
         <span>
-          {recordedDays} days: {compact(total)} {unit}
+          {compact(total)} {unit} over {recordedDays}{' '}
+          {recordedDays === 1 ? 'day' : 'days'}
         </span>
-        <span>
-          Most in a day: {compact(peak)} {unit}
-        </span>
+        {peak > 0 && (
+          <span>
+            Most in a day: {compact(peak)} {unit}
+          </span>
+        )}
       </p>
-      <svg
-        className={styles.chart}
-        viewBox={`0 0 ${width} 64`}
-        preserveAspectRatio="none"
-        role="img"
-        aria-label={`${provider.name} ${unit} per day, ${days.length} days. ${total > 0 ? `${compact(total)} ${unit} in all, most in a day ${compact(peak)}.` : 'Nothing spent.'} The table below has each day.`}
-      >
-        {days.map((day, i) => {
-          const h = heights[i]
-          const x = i * slot + 3
-          const tip = dayText(day, unit, today)
-          if (h === null)
-            return (
-              <rect
-                key={day.day}
-                className={styles.gap}
-                x={x}
-                y={61}
-                width={slot - 6}
-                height={2}
-                rx={1}
-              >
-                <title>{tip}</title>
-              </rect>
-            )
-          const barH = Math.max(h * 60, dayValue(day, unit) ? 2 : 0)
-          return (
-            <rect
-              key={day.day}
-              className={day.day === today ? styles.today : styles.bar1}
-              x={x}
-              y={62 - barH}
-              width={slot - 6}
-              height={barH}
-              rx={2}
-            >
-              <title>{tip}</title>
-            </rect>
-          )
-        })}
-      </svg>
-      <div className={styles.axis} aria-hidden="true">
-        <span>{dayLabel(days[0]?.day ?? today, today)}</span>
-        <span>Today</span>
-      </div>
+      {peak > 0 && (
+        <>
+          <svg
+            className={styles.chart}
+            viewBox={`0 0 ${width} 64`}
+            preserveAspectRatio="none"
+            role="img"
+            aria-label={`${provider.name} ${unit} per day, ${days.length} days. ${compact(total)} ${unit} in all, most in a day ${compact(peak)}. The table below has each day.`}
+          >
+            {days.map((day, i) => {
+              const h = heights[i]
+              const x = i * slot + 3
+              const tip = dayText(day, unit, today)
+              if (h === null)
+                return (
+                  <rect
+                    key={day.day}
+                    className={styles.gap}
+                    x={x}
+                    y={61}
+                    width={slot - 6}
+                    height={2}
+                    rx={1}
+                  >
+                    <title>{tip}</title>
+                  </rect>
+                )
+              const barH = Math.max(h * 60, dayValue(day, unit) ? 2 : 0)
+              return (
+                <rect
+                  key={day.day}
+                  className={day.day === today ? styles.today : styles.bar1}
+                  x={x}
+                  y={62 - barH}
+                  width={slot - 6}
+                  height={barH}
+                  rx={2}
+                >
+                  <title>{tip}</title>
+                </rect>
+              )
+            })}
+          </svg>
+          <div className={styles.axis} aria-hidden="true">
+            <span>{dayLabel(days[0]?.day ?? today, today)}</span>
+            <span>Today</span>
+          </div>
+        </>
+      )}
       {unrecorded > 0 && (
         <p className={styles.spendNote}>
           Spend isn’t recorded for {provider.name} before{' '}

@@ -262,8 +262,9 @@
 
 .legend {
   display: flex;
-  gap: 12px;
-  margin: 0;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0 0 12px;
   font-size: 12px;
   color: var(--mist);
 }

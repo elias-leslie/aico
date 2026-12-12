@@ -482,7 +482,7 @@ button.rowHead:focus-visible {
   opacity: 0.6;
   cursor: default;
 }
-@media (max-width: 760px) {
+@media (max-width: 1023px), (pointer: coarse) {
   .switch {
     min-height: 44px;
   }

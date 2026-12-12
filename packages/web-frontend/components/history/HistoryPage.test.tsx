@@ -12,6 +12,7 @@ import { HistoryPage } from './HistoryPage'
 
 const api = vi.hoisted(() => ({
   collaborator: false,
+  compact: false,
   list: null as unknown,
   detail: null as unknown,
   events: {} as Record<string, unknown>,
@@ -34,6 +35,9 @@ const api = vi.hoisted(() => ({
   signals: [] as (AbortSignal | undefined)[],
   created: [] as unknown[],
   push: [] as string[],
+}))
+vi.mock('@/lib/hooks/use-media-query', () => ({
+  useMediaQuery: () => api.compact,
 }))
 vi.mock('@/lib/hooks/use-auth-session', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/hooks/use-auth-session')>()),
@@ -165,6 +169,7 @@ const renderPage = (id = '', at: number | null = null, search = '') => {
 
 beforeEach(() => {
   api.collaborator = false
+  api.compact = false
   api.list = null
   api.detail = null
   api.events = {}
@@ -340,6 +345,21 @@ describe('row names', () => {
     expect(rows.queryByText('aico')).toBeNull()
   })
 
+  it('reports an empty filter result without saying there is no history', async () => {
+    api.list = { items: [session()] }
+    const client = new QueryClient()
+    render(
+      <QueryClientProvider client={client}>
+        <HistoryPage failedOnly />
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByText('No failed sessions')).toBeVisible()
+    expect(
+      screen.getByText('No recent sessions match these filters.'),
+    ).toBeVisible()
+    expect(screen.queryByText('None yet')).toBeNull()
+  })
+
   it('lists only failed sessions when asked', async () => {
     api.list = {
       items: [
@@ -364,6 +384,21 @@ describe('row names', () => {
     expect(screen.queryByText(/demo/)).toBeNull()
     expect(screen.getByText('Failed')).toBeTruthy()
   })
+  it('keeps search in reach on a phone and still opens the full day timeline', async () => {
+    api.compact = true
+    api.list = { items: [session({ endedAt: Date.now() })] }
+    renderPage()
+    const summary = screen.getByText('Today’s timeline')
+    expect(summary.closest('details')).not.toHaveAttribute('open')
+    expect(
+      screen.getByRole('searchbox', { name: 'Search past sessions' }),
+    ).toBeVisible()
+    fireEvent.click(summary)
+    expect(
+      await screen.findByRole('list', { name: 'Sessions today' }),
+    ).toBeVisible()
+  })
+
   it('shows the Today timeline above past sessions and browses Answered asks moved out of Needs you', async () => {
     api.list = { items: [session({ id: 'codex:today', project: 'aico' })] }
     api.asks = {
@@ -391,6 +426,9 @@ describe('row names', () => {
     }
     renderPage()
     expect(screen.getByTestId('history-today')).toBeVisible()
+    expect(
+      screen.getByText('Today’s timeline').closest('details'),
+    ).toHaveAttribute('open')
     expect(await screen.findByTestId('history-rows')).toBeVisible()
 
     fireEvent.click(screen.getByRole('tab', { name: /^Answered/ }))

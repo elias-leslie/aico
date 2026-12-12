@@ -42,6 +42,29 @@ const show = (providers: object[]) => {
 }
 
 describe('Quota page copy', () => {
+  it('keeps the daily table for a measured zero and distinguishes missing readings', () => {
+    const day = { day: '2026-11-06', credits: null, tokens: 0, requests: 0 }
+    show(
+      [true, false].map((recorded) =>
+        provider({
+          id: recorded ? 'claude' : 'codex',
+          name: recorded ? 'Claude' : 'Codex',
+          spend: {
+            unit: 'tokens',
+            recorded_since: day.day,
+            days: [{ ...day, recorded }],
+          },
+        }),
+      ),
+    )
+    expect(screen.getByText('0 tokens over 1 day')).toBeVisible()
+    expect(screen.getByText('Show each day')).toBeVisible()
+    expect(screen.queryByRole('img')).toBeNull()
+    expect(
+      screen.getByText('No daily usage recorded for Codex in this period.'),
+    ).toBeVisible()
+  })
+
   it('leads with one plain answer, then the windows', () => {
     show([
       provider({

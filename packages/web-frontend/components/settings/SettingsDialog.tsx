@@ -4,10 +4,15 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useState } from 'react'
 import { homeHref } from '@/lib/frame/shown-session'
 import { SETTINGS_PLACES, type SettingsPlace } from '../frame/settings-places'
 import styles from './SettingsDialog.module.css'
+
+// The portal can mount after the dialog's effects. Scroll when the active link itself mounts.
+function revealSection(link: HTMLAnchorElement | null) {
+  link?.scrollIntoView?.({ block: 'nearest', inline: 'center' })
+}
 
 /** Settings: one large dialog over the session (a full-screen sheet on a phone). Its own short list
  * switches section; the section's page (the route's content) fills the right side. Esc, the close
@@ -24,20 +29,6 @@ export function SettingsDialog({
   const [opener] = useState<Element | null>(() =>
     typeof document === 'undefined' ? null : document.activeElement,
   )
-  const navRef = useRef<HTMLElement>(null)
-
-  useEffect(() => {
-    const active = navRef.current?.querySelector<HTMLElement>(
-      '[aria-current="page"]',
-    )
-    if (
-      active &&
-      active.getAttribute('href') === place.href &&
-      typeof active.scrollIntoView === 'function'
-    ) {
-      active.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    }
-  }, [place.href])
   return (
     <Dialog.Root
       open
@@ -74,21 +65,19 @@ export function SettingsDialog({
               <X className="h-[18px] w-[18px]" strokeWidth={1.7} />
             </Dialog.Close>
           </header>
-          <nav
-            ref={navRef}
-            className={styles.nav}
-            aria-label="Settings sections"
-          >
+          <nav className={styles.nav} aria-label="Settings sections">
             {SETTINGS_PLACES.map((entry) => {
               const Icon = entry.icon
+              const active = entry.href === place.href
               return (
                 <Link
                   key={entry.href}
+                  ref={active ? revealSection : undefined}
                   href={entry.href}
                   replace
                   scroll={false}
                   className={styles.item}
-                  aria-current={entry.href === place.href ? 'page' : undefined}
+                  aria-current={active ? 'page' : undefined}
                   title={entry.hint}
                   aria-label={entry.label}
                 >

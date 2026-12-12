@@ -116,13 +116,13 @@ function Labels({
       {note.labels.map((label) => (
         <span
           key={label}
-          className="inline-flex items-center gap-1 rounded-full py-px pr-1 pl-2.5 text-[12px]"
+          className="inline-flex max-w-full items-center gap-1 rounded-full py-px pr-1 pl-2.5 text-[12px] [overflow-wrap:anywhere]"
           style={{ background: 'var(--paper-veil)', color: 'var(--bone)' }}
         >
           {label}
           <button
             type="button"
-            className="grid h-6 w-6 place-items-center"
+            className="grid size-11 flex-none place-items-center lg:size-6"
             aria-label={`Remove label ${label}`}
             onClick={() => set(note.labels.filter((have) => have !== label))}
           >
@@ -135,7 +135,7 @@ function Labels({
         aria-label="Add a label"
         placeholder="Add a label"
         maxLength={40}
-        className="min-h-9 w-32 min-w-0 bg-transparent px-1 text-[13px] outline-none focus-visible:underline"
+        className="min-h-11 w-32 min-w-0 bg-transparent px-1 text-base outline-none focus-visible:underline lg:min-h-9 lg:text-[13px]"
         style={{ color: 'var(--bone)' }}
         value={text}
         onChange={(event) => setText(event.target.value)}
@@ -474,7 +474,7 @@ function Editor({
           placeholder={isList ? 'Text' : 'Write a note'}
           rows={isList ? 2 : 6}
           maxLength={200000}
-          className="w-full resize-none bg-transparent py-1 text-[15px] leading-relaxed outline-none placeholder:text-[var(--mist)]"
+          className="w-full resize-none bg-transparent py-1 text-base leading-relaxed outline-none placeholder:text-[var(--mist)] lg:text-[15px]"
           style={{ color: 'var(--bone)' }}
           value={text.body}
           onChange={(event) => auto.edit({ body: event.target.value })}

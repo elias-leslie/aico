@@ -9,6 +9,9 @@ const state = vi.hoisted(() => ({
   isError: false,
   approvals: { state: 'ok', taps: [] } as Approvals,
   sent: [] as unknown[],
+  push: vi.fn(),
+  close: vi.fn(),
+  setSheetOpen: vi.fn(),
 }))
 
 vi.mock('@/lib/hooks/use-asks', async (importOriginal) => ({
@@ -60,7 +63,15 @@ vi.mock('@/lib/hooks/use-session-attention', () => ({
 }))
 
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ push: vi.fn() }),
+  useRouter: () => ({ push: state.push }),
+}))
+
+vi.mock('../frame/FrameContext', () => ({
+  useFrame: () => ({
+    docked: false,
+    close: state.close,
+    setSheetOpen: state.setSheetOpen,
+  }),
 }))
 
 const NOW = Date.now()
@@ -180,5 +191,16 @@ describe('NeedsYouSection unified top group', () => {
       'href',
       '/history?tab=answered',
     )
+  })
+
+  it('opens the asking session on home without going back to the previous session', () => {
+    state.asks = [makeAsk()]
+    render(<NeedsYouPage />)
+    fireEvent.click(screen.getByRole('button', { name: 'Open session' }))
+    expect(state.push).toHaveBeenCalledWith('/?session=0123abcd', {
+      scroll: false,
+    })
+    expect(state.setSheetOpen).toHaveBeenCalledWith(false)
+    expect(state.close).not.toHaveBeenCalled()
   })
 })

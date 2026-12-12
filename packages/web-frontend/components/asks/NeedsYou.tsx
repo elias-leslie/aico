@@ -148,16 +148,17 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
       className="flex h-full min-h-0 flex-col"
     >
       <div className="flex items-center gap-2 pt-3 pr-3 pb-2 pl-4">
-        <h1
-          id="needs-you-page-title"
-          className="min-w-0 flex-1 truncate"
-          style={{ font: '500 18px/1.2 var(--font-display)' }}
-        >
-          Needs you
-        </h1>
-        <span className="truncate text-[12px]" style={{ color: 'var(--mist)' }}>
-          {summary}
-        </span>
+        <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-3 gap-y-1">
+          <h1
+            id="needs-you-page-title"
+            style={{ font: '500 18px/1.2 var(--font-display)' }}
+          >
+            Needs you
+          </h1>
+          <span className="text-[12px]" style={{ color: 'var(--mist)' }}>
+            {summary}
+          </span>
+        </div>
         <Link
           href="/history?tab=answered"
           className="lantern-btn ghost small"
@@ -229,9 +230,6 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
                   ask={ask}
                   now={now}
                   onSent={setSent}
-                  onOpenSession={() => {
-                    if (frame && !frame.docked) frame.close()
-                  }}
                   onOpenFile={openAttached(ask)}
                 />
               ))}
@@ -332,11 +330,6 @@ export function NeedsYouSection({
         : { value: 'Nothing waiting', tone: null }
   const open =
     popout || (folded === null ? total > 0 || problem || !!sent : !folded)
-  const leave = () => {
-    if (frame && !frame.docked) frame.close()
-    closePopover?.()
-  }
-
   const body = (
     <>
       {sent && (
@@ -372,7 +365,7 @@ export function NeedsYouSection({
                 now={now}
                 compact
                 onSent={setSent}
-                onOpenSession={leave}
+                onOpenSession={closePopover ?? undefined}
               />
             ))}
             {waitingSessions.map((entry) => (

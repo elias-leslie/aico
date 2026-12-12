@@ -92,7 +92,7 @@ export function HistoryList({
         ? 'Not loaded'
         : stale
           ? `As of ${clock(readAt)} · couldn’t refresh`
-          : shown?.length
+          : items?.length
             ? `${counted} · updated ${agoAt(readAt, now)}`
             : 'None yet'
 
@@ -238,11 +238,11 @@ export function HistoryList({
                   ? `No ${toolName(tool)} sessions yet`
                   : 'No sessions yet'}
             </h3>
-            {onlyFailed && 'None of the recent sessions ended in an error. '}
-            {tests > 0 && `${countOf(tests, 'test run')} hidden. `}
-            Aico reads the sessions Claude Code, Codex and Pi keep on this host
-            about every 15 seconds. None has turned up in the recent days it
-            looks back over.
+            {onlyFailed
+              ? 'No recent sessions match these filters.'
+              : !showTests && tests > 0
+                ? 'Only test runs match. Show them with the filter above.'
+                : 'Recent sessions will appear here as Aico reads them.'}
           </div>
         </div>
       )}
@@ -302,11 +302,14 @@ export function HistoryList({
           })}
         </div>
       )}
-      {!searching && items && items.length >= 100 && (
-        <p className="status-muted history-cap">
-          Showing the newest {count(items.length)}.
-        </p>
-      )}
+      {!searching &&
+        items &&
+        items.length >= HISTORY_PAGE &&
+        shown?.length === items.length && (
+          <p className="status-muted history-cap">
+            Showing the newest {count(items.length)}.
+          </p>
+        )}
     </>
   )
 }

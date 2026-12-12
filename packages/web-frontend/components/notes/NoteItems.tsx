@@ -103,7 +103,7 @@ function ItemRow({
           type="text"
           aria-label="Item"
           maxLength={2000}
-          className="min-h-11 min-w-0 flex-1 bg-transparent text-[15px] outline-none focus-visible:underline"
+          className="min-h-11 min-w-0 flex-1 bg-transparent text-base outline-none focus-visible:underline lg:text-[15px]"
           style={{
             color: item.checked ? 'var(--mist)' : 'var(--bone)',
             textDecoration: item.checked ? 'line-through' : 'none',
@@ -308,7 +308,7 @@ export function NoteItems({
           placeholder="Add an item"
           enterKeyHint="next"
           maxLength={2000}
-          className="min-h-11 min-w-0 flex-1 rounded-md px-3 text-[15px] outline-none focus-visible:border-[var(--lantern)]"
+          className="min-h-11 min-w-0 flex-1 rounded-md px-3 text-base outline-none focus-visible:border-[var(--lantern)] lg:text-[15px]"
           style={{
             background: 'rgb(var(--ink-rgb) / 0.86)',
             border: '1px solid var(--paper-veil)',

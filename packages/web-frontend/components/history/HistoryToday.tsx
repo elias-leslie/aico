@@ -13,6 +13,7 @@ import {
 } from '@/lib/frame/digest'
 import { askCounts, useOwnerAsks } from '@/lib/hooks/use-asks'
 import { useClock } from '@/lib/hooks/use-clock'
+import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { useTodayTime } from '@/lib/hooks/use-time'
 import { TodayTimeline } from '../today/TodayTimeline'
 
@@ -21,6 +22,7 @@ const DAY_MS = 86_400_000
 /** Today's summary ("While you were away") and 24-hour session timeline at the top of History. */
 export function HistoryToday() {
   const lastLook = useLastLook()
+  const compact = useMediaQuery('(max-width: 767px), (pointer: coarse)')
   const now = useClock(60_000)
   const start = useMemo(() => digestStart(lastLook, Date.now()), [lastLook])
   const { digest, loading, failed, refetch } = useDigest(start)
@@ -90,7 +92,10 @@ export function HistoryToday() {
           </p>
         )}
       </div>
-      <div className="status-rows" style={{ padding: 12 }}>
+      <details className="status-rows px-3 open:pb-3" open={!compact}>
+        <summary className="cursor-pointer py-3 text-[13px] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--lantern)]">
+          Today’s timeline
+        </summary>
         <TodayTimeline />
         {billableBlocks.length > 0 && (
           <div
@@ -164,7 +169,7 @@ export function HistoryToday() {
             </div>
           </div>
         )}
-      </div>
+      </details>
     </section>
   )
 }

@@ -165,7 +165,10 @@ export function AskHead({
               {urgency}
             </span>
           )}
-          <span className="min-w-0 truncate" style={{ color: 'var(--mist)' }}>
+          <span
+            className="min-w-0 flex-1 [overflow-wrap:anywhere]"
+            style={{ color: 'var(--mist)' }}
+          >
             <span style={{ color: 'var(--bone)' }}>{asker.name}</span>
             {' · asked '}
             {ago(ask.createdAt, now)}
@@ -242,7 +245,9 @@ export function AskChoices({
           onClick={() => onChoose(choice === index ? null : index)}
         >
           <b aria-hidden="true">{index + 1}</b>
-          <span className="min-w-0 flex-1">{option}</span>
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            {option}
+          </span>
           {ask.recommended === index && <em>recommended</em>}
         </button>
       ))}
