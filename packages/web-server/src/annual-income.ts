@@ -1,3 +1,4 @@
+import { readingDay } from '@aico/shared/time'
 import type { InvoiceSnapshot } from '@aico/time'
 
 export type PaymentStatus = 'unknown' | 'unpaid' | 'paid'
@@ -101,6 +102,9 @@ const columns = [
   'cost_usd',
   'description',
   'note',
+  'tax_year',
+  'tax_payment_usd',
+  'reported_1099_usd',
 ] as const
 
 function csvCell(value: string | number | undefined): string {
@@ -126,6 +130,13 @@ export function annualIncome(input: {
   reservePercent: number
   invoices: (Pick<BillingInvoice, 'status' | 'paid_on'> & { invoice: InvoiceSnapshot })[]
   costs: (OwnerCost & { project_id: string })[]
+  taxPayments?: readonly {
+    tax_year: number
+    paid_on: string
+    amount_cents: number
+    quarter: number | null
+  }[]
+  reported?: readonly { project_ids: string[]; amount_cents: number }[]
 }): { totals: AnnualTotals; csv: string } {
   const { year, today, reservePercent } = input
   const start = `${year}-01-01`
@@ -157,7 +168,9 @@ export function annualIncome(input: {
       invoice_number: invoice.number,
       display_number: invoice.display_number ?? invoice.number,
       invoice_id: invoice.id,
-      issued_on: invoice.issued_at.slice(0, 10),
+      issued_on: Number.isFinite(Date.parse(invoice.issued_at))
+        ? new Date(readingDay(invoice.issued_at)).toISOString().slice(0, 10)
+        : undefined,
       paid_on,
     }
     const usd =
@@ -226,6 +239,29 @@ export function annualIncome(input: {
   const positiveNet = BigInt(Math.max(0, totals.net_cents))
   totals.reserve_cents = Number((positiveNet * basisPoints + 5_000n) / 10_000n)
 
+  // These are separate CPA figures, never added to revenue or business costs.
+  for (const payment of input.taxPayments ?? []) {
+    if (payment.tax_year !== year || payment.paid_on > today) continue
+    rows.push(
+      csvRow({
+        type: 'tax_payment',
+        paid_on: payment.paid_on,
+        tax_year: String(year),
+        tax_payment_usd: payment.amount_cents,
+        note: payment.quarter ? 'Q' + payment.quarter : undefined,
+      }),
+    )
+  }
+  for (const form of input.reported ?? []) {
+    rows.push(
+      csvRow({
+        type: '1099',
+        project_id: form.project_ids.join(' / '),
+        tax_year: String(year),
+        reported_1099_usd: form.amount_cents,
+      }),
+    )
+  }
   const notes = [
     `Payments received from ${start} through ${through}. Charges are before invoice discounts.`,
     `Excluded invoices with unknown payment status across all years (${totals.unknown_payments}) and unsupported invoices for this period (${totals.unsupported_invoices}).`,

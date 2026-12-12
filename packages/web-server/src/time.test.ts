@@ -7,11 +7,12 @@ import { Readable } from 'node:stream'
 import type { Registry } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { registerTimeApi } from './api'
 import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
 import { applyPage, changesSince, createCollaboratorWebFilter } from './sync/engine'
-import { registerTimeRoutes, TimeActivityRecorder } from './time'
+import { TimeActivityRecorder } from './time'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
 const tempDirs: string[] = []
@@ -222,7 +223,7 @@ describe('TimeActivityRecorder & time routes', () => {
       } as unknown as Pick<TetherClient, 'history'>
 
       const router = new Router()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry,
         hostName: 'kasadis-gem',
@@ -304,7 +305,7 @@ describe('TimeActivityRecorder & time routes', () => {
           },
         ],
       }))
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: makeRegistry(),
         hostName: 'example',
@@ -382,6 +383,167 @@ describe('TimeActivityRecorder & time routes', () => {
     }
   })
 
+  it('shares setup only by explicit payer link and keeps private paperwork out of client and CPA views', async () => {
+    const now = () => Date.parse('2028-01-18T13:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'sample', now })
+    const router = new Router()
+    const next = '/api/time/projects/aico'
+    const setup = base + '/onboarding'
+    const get = (url: string) => invoke(router, 'GET', url, { user: OWNER })
+    const post = (url: string, body: unknown) => invoke(router, 'POST', url, { user: OWNER, body })
+    try {
+      registerTimeApi(router, { store, registry: makeRegistry(), hostName: 'sample', now })
+      expect((await get('/api/billing')).status).toBe(404)
+      expect((await post('/api/billing/tax-payment', {})).status).toBe(404)
+      for (const id of ['seeyousunday', 'aico'])
+        store.upsertProjectSettings(id, {
+          billingEnabled: true,
+          billingClient: 'Lakeside',
+          billingRole: 'Product engineer',
+          billingRates: { default: 125 },
+          billingRetainerCents: 300000,
+        })
+      for (const path of [setup, '/api/billing', '/api/billing/csv'])
+        expect((await invoke(router, 'GET', path, { user: NATE })).status).toBe(403)
+      for (const path of [
+        setup + '/associate',
+        setup + '/step',
+        '/api/billing/tax-payment',
+        '/api/billing/checklist',
+        '/api/billing/form',
+      ])
+        expect((await invoke(router, 'POST', path, { user: NATE, body: {} })).status).toBe(403)
+      const empty = await get(setup)
+      expect(empty.body).toMatchObject({
+        payer: null,
+        choices: [],
+        role: 'Product engineer',
+        effective_rate_cents: 12500,
+        w9: expect.stringContaining('www.irs.gov'),
+      })
+      expect(store.listOwnerBilling('step')).toEqual([])
+      const associate = async (path: string) => {
+        expect((await post(path + '/onboarding/associate', { name: 'Lakeside' })).status).toBe(200)
+        return ((await get(path + '/onboarding')).body.payer as { id: string }).id
+      }
+      const first = await associate(base)
+      const other = await associate(next)
+      expect(first).not.toBe(other)
+      const mark = {
+        payer_id: first,
+        item: 'w9_completed',
+        date: '2027-12-10',
+        reference: 'Vault / Lakeside paperwork',
+      }
+      for (const bad of [
+        'https://example.test/share',
+        '123-45-6789',
+        '12-3456789',
+        'token abc',
+        '//files',
+        'my.site',
+        'secret',
+        'key=abc',
+        'bearer private',
+      ]) {
+        expect((await post(setup + '/step', { ...mark, reference: bad })).status).toBe(422)
+      }
+      expect((await post(setup + '/step', mark)).status).toBe(200)
+      const nextSetup = next + '/onboarding'
+      expect((await get(nextSetup)).body.payer).toMatchObject({
+        checklist: { w9_completed: { date: null } },
+      })
+      expect((await post(nextSetup + '/associate', { payer_id: first })).status).toBe(200)
+      expect((await get(nextSetup)).body.payer).toMatchObject({
+        checklist: {
+          w9_completed: { date: mark.date, reference: mark.reference },
+          w9_supplied: { date: null },
+        },
+      })
+      expect((await post(nextSetup + '/step', { ...mark, payer_id: other })).status).toBe(409)
+      expect((await post(nextSetup + '/step', { ...mark, date: null })).status).toBe(200)
+      expect((await get(setup)).body.payer).toMatchObject({
+        checklist: { w9_completed: { date: null } },
+      })
+      const issued = await post(base + '/invoices', {
+        range_start: '2027-12-01',
+        range_end: '2027-12-31',
+        includeRetainer: true,
+        includeTimeEntries: false,
+      })
+      expect(issued.status).toBe(200)
+      expect(JSON.stringify(issued.body)).not.toMatch(
+        /Vault|paperwork|payer_id|w9|1099|tax_payment/i,
+      )
+      const invoice = issued.body.invoice as Record<string, unknown>
+      const paid = { status: 'paid', paid_on: '2027-12-31', invoice_id: invoice.id }
+      expect((await post(base + '/owner-billing/payment', paid)).status).toBe(200)
+      const path = '/api/billing?year=2027'
+      const prior = (await get(path)).body
+      expect(prior).toMatchObject({
+        totals: { received_cents: 300000, reserve_cents: 90000 },
+        remaining_cents: 90000,
+        payers: [{ id: first, totals: { received_cents: 300000 } }],
+      })
+      expect((prior.periods as { due: string }[])[3].due).toBe('2028-01-18')
+      expect((await get('/api/billing')).body.review_year).toBe(2027)
+      const payment = { tax_year: 2027, paid_on: '2028-01-18', quarter: 4, amount_cents: 51000 }
+      expect((await post('/api/billing/tax-payment', payment)).status).toBe(200)
+      const checklist = { year: 2027, item: 'receipts', date: '2028-01-18' }
+      expect((await post('/api/billing/checklist', checklist)).status).toBe(200)
+      const form = {
+        payer_id: first,
+        year: 2027,
+        expected: true,
+        received_on: '2028-01-17',
+        amount_cents: 295000,
+        reviewed_on: '2028-01-18',
+      }
+      expect((await post('/api/billing/form', { ...form, received_on: null })).status).toBe(422)
+      expect((await post('/api/billing/form', form)).status).toBe(200)
+      const updated = (await get(path)).body
+      expect(updated).toMatchObject({
+        tax_paid_cents: 51000,
+        remaining_cents: 39000,
+        totals: { net_cents: 300000, cost_cents: 0 },
+        checklist: { receipts: checklist.date, filed: null },
+        payers: [
+          {
+            form: { amount_cents: 295000, reviewed_on: form.reviewed_on },
+            totals: { received_cents: 300000 },
+          },
+        ],
+      })
+      expect((await get('/api/billing')).body).toMatchObject({
+        year: 2028,
+        tax_paid_cents: 0,
+        checklist: { receipts: null },
+      })
+      const csv = (await get('/api/billing/csv?year=2027')).body.csv
+      expect(csv).toContain(invoice.id)
+      expect(csv).toContain(invoice.display_number)
+      expect(csv).toContain('510.00')
+      expect(csv).toContain('2950.00')
+      expect(csv).not.toMatch(/Lakeside|paperwork|vault|w9|reviewed_on|payer_id/i)
+      const id = (updated.tax_payments as { id: string }[])[0].id
+      expect(
+        (await post('/api/billing/tax-payment', { ...payment, id, amount_cents: 110000 })).status,
+      ).toBe(200)
+      expect((await get(path)).body.remaining_cents).toBe(0)
+      expect((await post('/api/billing/tax-payment', { id, void: true })).status).toBe(200)
+      expect((await post('/api/billing/checklist', { ...checklist, date: null })).status).toBe(200)
+      expect((await get(path)).body).toMatchObject({
+        remaining_cents: 90000,
+        checklist: { receipts: null },
+      })
+      expect((await post(nextSetup + '/associate', { payer_id: null })).status).toBe(200)
+      expect((await get(nextSetup)).body.payer).toBeNull()
+      expect((await get(path)).body.payers).toHaveLength(2)
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps the owner calendar year through local midnight on a UTC hub', async () => {
     vi.stubEnv('TZ', 'America/New_York')
     let clock = Date.parse('2027-01-01T01:00:00Z')
@@ -390,7 +552,7 @@ describe('TimeActivityRecorder & time routes', () => {
     try {
       store.upsertProjectSettings('seeyousunday', { billingEnabled: true })
       const router = new Router()
-      registerTimeRoutes(router, { store, registry: makeRegistry(), hostName: 'sample', now })
+      registerTimeApi(router, { store, registry: makeRegistry(), hostName: 'sample', now })
       const report = () => invoke(router, 'GET', base + '/owner-billing', { user: OWNER })
       expect((await report()).body).toMatchObject({ year: 2026, today: '2026-12-31' })
       const cost = () =>
@@ -427,7 +589,7 @@ describe('TimeActivityRecorder & time routes', () => {
         ],
       })
       store.upsertProjectSettings('aico', { billingEnabled: true })
-      registerTimeRoutes(router, { store, registry: makeRegistry(), hostName: 'one', now })
+      registerTimeApi(router, { store, registry: makeRegistry(), hostName: 'one', now })
       const get = (path: string) => invoke(router, 'GET', base + path, { user: OWNER })
       const post = (path: string, body: unknown) =>
         invoke(router, 'POST', base + path, { user: OWNER, body })
@@ -621,7 +783,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: makeRegistry(),
         hostName: 'kasadis-gem',
@@ -746,7 +908,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store: storeA,
         registry: makeRegistry(),
         hostName: 'kasadis-gem',
@@ -932,7 +1094,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: makeRegistry(),
         hostName: 'kasadis-gem',
@@ -983,7 +1145,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: makeRegistry(),
         hostName: 'kasadis-gem',
@@ -1155,7 +1317,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: makeRegistry(),
         hostName: 'kasadis-gem',
@@ -1495,7 +1657,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: makeRegistry(),
         hostName: 'kasadis-gem',
@@ -1581,7 +1743,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const users = makeUsers()
       const routerA = new Router()
-      registerTimeRoutes(routerA, {
+      registerTimeApi(routerA, {
         store: storeA,
         registry: makeRegistry(),
         hostName: 'hub-a',
@@ -1590,7 +1752,7 @@ describe('TimeActivityRecorder & time routes', () => {
         now: () => clockA,
       })
       const routerB = new Router()
-      registerTimeRoutes(routerB, {
+      registerTimeApi(routerB, {
         store: storeB,
         registry: makeRegistry(),
         hostName: 'hub-b',
@@ -1882,7 +2044,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const users = makeUsers()
       const routerA = new Router()
-      registerTimeRoutes(routerA, {
+      registerTimeApi(routerA, {
         store: storeA,
         registry: reg,
         hostName: 'origin-hub',
@@ -1977,7 +2139,7 @@ describe('TimeActivityRecorder & time routes', () => {
       applyPage(storeB.syncHandle(), changesSince(storeA.syncHandle(), 0, 200).rows)
       projectDisplayName = 'Renamed Client Project'
       const routerB = new Router()
-      registerTimeRoutes(routerB, {
+      registerTimeApi(routerB, {
         store: storeB,
         registry: reg,
         hostName: 'replica-hub',
@@ -2057,7 +2219,7 @@ describe('TimeActivityRecorder & time routes', () => {
 
       const router = new Router()
       const users = makeUsers()
-      registerTimeRoutes(router, {
+      registerTimeApi(router, {
         store,
         registry: reg,
         hostName: 'kasadis-gem',

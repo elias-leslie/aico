@@ -25,11 +25,14 @@ import {
 } from './http'
 import { createLifecycle, type PaneView, tetherCall } from './lifecycle'
 import { registerNoteRoutes } from './notes'
+import { registerOwnerBilling } from './owner-billing'
 import { registerPaneFileRoutes } from './pane-files'
+import { registerPayerRoutes } from './payer'
 import { registerRecoveryRoutes } from './recovery'
 import { byText, SHELL_MODE } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
 import { findSession, HttpError, listTools } from './tether'
+import { registerTimeRoutes, type TimeRoutesDeps } from './time'
 import { registerUploadRoutes, uploadTargets } from './uploads'
 import {
   canAccessHost,
@@ -73,6 +76,13 @@ const MAX_SESSION_NAME = 160
 const SESSION_ID = /^[0-9a-f]{8}$/
 /** A tool's own conversation id (Claude Code and Codex use UUIDs). */
 const RESUME_ID = /^[0-9A-Za-z][0-9A-Za-z-]{7,63}$/
+
+// Use the same billing-enabled project lookup and merged invoice list across all three route groups.
+export function registerTimeApi(router: Router, deps: TimeRoutesDeps) {
+  const billing = registerTimeRoutes(router, deps)
+  const setup = registerOwnerBilling(router, billing)
+  registerPayerRoutes(router, setup)
+}
 
 export function buildApi(deps: ApiDeps): Router {
   const life = createLifecycle(deps)

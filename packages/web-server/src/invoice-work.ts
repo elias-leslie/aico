@@ -111,7 +111,7 @@ export function publicTextPolicy(
 type TextPolicy = ReturnType<typeof publicTextPolicy>
 
 export function commitMetadata(subject: string): string | null {
-  if (!subject || maskSecrets(subject) !== subject) return null
+  if (!subject || containsTaxId(subject) || maskSecrets(subject) !== subject) return null
   return JSON.stringify({ subject: subject.slice(0, 300) })
 }
 

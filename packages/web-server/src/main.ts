@@ -16,7 +16,7 @@ import { realRunners } from '@aico/notes/vision-extract/runners'
 import { machineId, StatusStore, statusDbPath } from '@aico/status'
 import { openTasksDb, Registry, tasksDbPathFromEnv } from '@aico/tasks'
 import { TetherClient } from '@aico/tether-client'
-import { buildApi } from './api'
+import { buildApi, registerTimeApi } from './api'
 import { AppApi } from './app-api'
 import { PhoneRegistry } from './app-phones'
 import { Asks, validateAsk } from './asks'
@@ -83,7 +83,7 @@ import {
 import { registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
 import { ThermalGuardDelivery } from './thermal-guard'
-import { registerTimeRoutes, TimeActivityRecorder } from './time'
+import { TimeActivityRecorder } from './time'
 import { registerTrayRoutes } from './tray'
 import { registerUsageRoutes } from './usage-routes'
 import { loadUsersConfig, UserDirectory } from './users'
@@ -317,6 +317,7 @@ function serve(): void {
   })
   registerReminderRoutes(api, {
     store: notes,
+    billing: store,
     publicHost: config.publicHost,
     notifier: notify.notifier,
     snoozes: store,
@@ -407,7 +408,7 @@ function serve(): void {
       timeRecorder.record(event)
     },
   })
-  registerTimeRoutes(api, {
+  registerTimeApi(api, {
     store,
     registry,
     hostName: config.hostName,

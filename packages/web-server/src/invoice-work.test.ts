@@ -56,6 +56,10 @@ function sample() {
   return { entry, store, rules, prefs, read, confirm }
 }
 describe('private invoice work review', () => {
+  it('keeps tax paperwork and identifiers out of stored suggestion evidence', () => {
+    for (const text of ['Signed W-9', 'Tax ID 123-45-6789', '12-3456789'])
+      expect(commitMetadata(text)).toBeNull()
+  })
   it('deduplicates automatic attempts across concurrent requests, failures and uncertain results but allows retries', async () => {
     const { entry, store, rules, prefs, read, confirm } = sample()
     const item = entry(1, 'Show available dates')

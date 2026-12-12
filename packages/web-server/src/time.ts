@@ -89,7 +89,7 @@ import {
   suggestBatch,
   type WorkDrafter,
 } from './invoice-work'
-import { billingProfile, ownerDay, registerOwnerBilling } from './owner-billing'
+import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
 import {
@@ -894,7 +894,7 @@ function shouldReplaceSyncedRecord<
   return true
 }
 
-export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
+export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): BillingDeps {
   const now = deps.now ?? Date.now
   const git = deps.git ?? defaultGit
 
@@ -2658,13 +2658,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     { ownerOnly: true },
   )
 
-  registerOwnerBilling(router, {
-    store: deps.store,
-    registry: deps.registry,
-    project: (ctx) => requireBillingProject(ctx.user, ctx.params.projectId).id,
-    invoices: listAllProjectInvoices,
-    now,
-  })
   // -- Owner-only invoicing routes --------------------------------------------
 
   /** List issued immutable invoices for a project. */
@@ -3368,4 +3361,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
     },
     { ownerOnly: true },
   )
+  return {
+    store: deps.store,
+    registry: deps.registry,
+    project: (ctx) => requireBillingProject(ctx.user, ctx.params.projectId).id,
+    rate: (id) => projectEffectiveRate(deps.store.getProjectSettings(id)!).effective_rate_cents,
+    invoices: listAllProjectInvoices,
+    now,
+  }
 }

@@ -99,9 +99,9 @@ describe('annualIncome', () => {
       unsupported_invoices: 0,
     })
     expect(csv.split('\r\n').slice(0, 3)).toEqual([
-      'type,project_id,invoice_number,display_number,invoice_id,issued_on,paid_on,incurred_on,services_usd,subscriptions_usd,reimbursements_usd,unclassified_usd,discount_usd,received_usd,cost_usd,description,note',
-      '"payment","alpha","SAMPLE-2025-001","SAMPLE-2025-001","canonical-id","2025-12-31","2026-01-01",,3000.00,400.00,12.34,0.00,5.67,3406.67,,,',
-      '"cost","beta",,,,,,"2026-06-30",,,,,,,10.01,"Printing, ""proofs""",',
+      'type,project_id,invoice_number,display_number,invoice_id,issued_on,paid_on,incurred_on,services_usd,subscriptions_usd,reimbursements_usd,unclassified_usd,discount_usd,received_usd,cost_usd,description,note,tax_year,tax_payment_usd,reported_1099_usd',
+      '"payment","alpha","SAMPLE-2025-001","SAMPLE-2025-001","canonical-id","2025-12-31","2026-01-01",,3000.00,400.00,12.34,0.00,5.67,3406.67,,,,,,',
+      '"cost","beta",,,,,,"2026-06-30",,,,,,,10.01,"Printing, ""proofs""",,,,',
     ])
     expect(csv).not.toMatch(/private|example\.invalid|reserve/i)
     expect(csv).toContain('Other costs may be missing')

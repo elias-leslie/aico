@@ -15,12 +15,21 @@ import {
   requiredString,
 } from './http'
 import { containsTaxId, publicTextPolicy } from './invoice-work'
+import {
+  billingProjects,
+  payerChoices,
+  payerForm,
+  type registerPayerRoutes,
+  taxRecords,
+} from './payer'
+import { taxLinks, taxPeriods, taxReviewsOn } from './tax-calendar'
 import { HttpError } from './tether'
 
-interface BillingDeps {
+export interface BillingDeps {
   store: WebStore
   registry: Pick<Registry, 'list'>
   project: (ctx: RequestContext) => string
+  rate: (id: string) => number
   invoices: (project?: string) => InvoiceSnapshot[]
   now: () => number
 }
@@ -113,7 +122,10 @@ function records(store: WebStore, snapshots: InvoiceSnapshot[]) {
 
 export const ownerDay = (at: number | string) => new Date(readingDay(at)).toISOString().slice(0, 10)
 
-export function registerOwnerBilling(router: Router, deps: BillingDeps) {
+export function registerOwnerBilling(
+  router: Router,
+  deps: BillingDeps,
+): Parameters<typeof registerPayerRoutes>[1] {
   const { store, project } = deps
   const base = '/api/time/projects/:projectId'
   const root = base + '/owner-billing'
@@ -133,12 +145,60 @@ export function registerOwnerBilling(router: Router, deps: BillingDeps) {
     owner,
   )
 
+  const enabled = () =>
+    billingProjects(store, new Map(deps.registry.list().map((p) => [p.id, p.name])))
   const report = (ctx: RequestContext, csv: boolean) => {
-    const id = project(ctx)
+    const id = ctx.params.projectId ? project(ctx) : null
+    const projects = enabled()
+    if (!projects.length) throw new HttpError(404, 'No billing projects.')
     const date = today()
     const year = reportYear(ctx.query.get('year'), date)
-    const data = records(store, deps.invoices())
-    const result = annualIncome({ ...data, year, today: date })
+    const ids = new Set(projects.map((p) => p.id))
+    const data = records(
+      store,
+      deps.invoices().filter((inv) => ids.has(inv.project_id)),
+    )
+    data.costs = data.costs.filter((cost) => ids.has(cost.project_id))
+    const tax = taxRecords(store, year)
+    const choices = payerChoices(store, projects)
+    const groups = new Map<string, typeof projects>()
+    for (const p of projects) {
+      const key = p.payer_id ?? 'project:' + p.id
+      const group = groups.get(key) ?? []
+      group.push(p)
+      groups.set(key, group)
+    }
+    const payers = [...groups.values()].map((group) => {
+      const first = group[0]
+      const payer = choices.find((p) => p.id === first.payer_id)
+      const projectIds = group.map((p) => p.id)
+      const { totals } = annualIncome({
+        year,
+        today: date,
+        reservePercent: data.reservePercent,
+        invoices: data.invoices.filter(({ invoice }) => projectIds.includes(invoice.project_id)),
+        costs: data.costs.filter((cost) => projectIds.includes(cost.project_id)),
+      })
+      return {
+        id: payer?.id ?? null,
+        name: payer?.name ?? first.client ?? first.name,
+        projects: group.map((p) => p.name),
+        projectIds,
+        totals,
+        form: payer ? payerForm(store, year, payer.id) : null,
+      }
+    })
+    const result = annualIncome({
+      ...data,
+      year,
+      today: date,
+      taxPayments: tax.tax_payments,
+      reported: payers.flatMap((p) =>
+        p.form?.received_on && p.form.amount_cents !== null
+          ? [{ project_ids: p.projectIds, amount_cents: p.form.amount_cents }]
+          : [],
+      ),
+    })
     if (csv) {
       ctx.res.setHeader('Content-Type', 'text/csv; charset=utf-8')
       ctx.res.setHeader('Content-Disposition', 'attachment; filename="billing-' + year + '.csv"')
@@ -151,9 +211,22 @@ export function registerOwnerBilling(router: Router, deps: BillingDeps) {
       year,
       today: date,
       totals: result.totals,
+      ...(!id
+        ? {
+            projects,
+            payers,
+            periods: taxPeriods(year),
+            review_year: taxReviewsOn(date).find((p) => p.taxYear !== Number(date.slice(0, 4)))
+              ?.taxYear,
+            links: taxLinks,
+            ...tax,
+            remaining_cents: Math.max(0, result.totals.reserve_cents - tax.tax_paid_cents),
+          }
+        : {}),
       invoices: data.invoices
-        .filter(({ invoice }) => invoice.project_id === id)
+        .filter(({ invoice }) => !id || invoice.project_id === id)
         .map(({ invoice, status, paid_on }) => ({
+          project_id: invoice.project_id,
           id: invoice.id,
           number: invoice.display_number ?? invoice.number,
           issued_on: ownerDay(invoice.issued_at),
@@ -162,10 +235,12 @@ export function registerOwnerBilling(router: Router, deps: BillingDeps) {
           paid_on,
         })),
       costs: data.costs.filter(
-        (cost) => cost.project_id === id && cost.incurred_on.startsWith(year + '-'),
+        (cost) => (!id || cost.project_id === id) && cost.incurred_on.startsWith(year + '-'),
       ),
     }
   }
+  router.on('GET', '/api/billing', (ctx) => report(ctx, false), owner)
+  router.on('GET', '/api/billing/csv', (ctx) => report(ctx, true), owner)
   router.on('GET', root, (ctx) => report(ctx, false), owner)
   router.on('GET', root + '/csv', (ctx) => report(ctx, true), owner)
   router.on(
@@ -246,4 +321,23 @@ export function registerOwnerBilling(router: Router, deps: BillingDeps) {
     },
     owner,
   )
+  return {
+    store,
+    project,
+    projects: enabled,
+    today,
+    date: recordedDate,
+    year: reportYear,
+    setup: (id) => {
+      const settings = store.getProjectSettings(id)!
+      return {
+        payee: billingProfile(store, id).payee,
+        role: settings.billing_role,
+        rates: settings.billing_rates,
+        base_rate_cents: settings.billing_base_rate_cents,
+        effective_rate_cents: deps.rate(id),
+        w9: taxLinks.w9,
+      }
+    },
+  }
 }
