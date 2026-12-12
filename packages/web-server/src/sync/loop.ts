@@ -15,7 +15,7 @@ import {
   type SyncHandle,
   type SyncRowFilter,
 } from './engine'
-import type { Peer } from './peer'
+import { cursorHost, type Peer } from './peer'
 
 const DAY_MS = 86_400_000
 const LAST_MAINTENANCE = 'maintenance_at'
@@ -271,12 +271,12 @@ export class SyncLoop {
     const { notes, web, now } = this.deps
     const last = Number(notes.meta(LAST_MAINTENANCE) ?? 0)
     if (now() - last < DAY_MS) return
-    // The peers' names for themselves are what they ask with; fall back to the registry name.
+    // Match the listener's served: keys even before the peer has answered a hello.
     // Only wait on peers that are actually allowed to pull each database.
     const removed = [notes, web].map((handle) => {
       const names = peers
         .filter((peer) => this.handlesFor(peer).some((allowed) => allowed.set === handle.set))
-        .map((peer) => this.statuses.get(peer.name)?.host ?? peer.name)
+        .map((peer) => cursorHost(peer.name))
       return purgeTombstones(handle, { retentionMs: this.deps.tombstoneMs, peers: names })
     })
     const blobs = await removeUnreferenced(this.deps.blobsDir, [notes, web], {

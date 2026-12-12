@@ -19,6 +19,7 @@ import {
   serveChanges,
   serveHello,
 } from './engine'
+import { cursorHost } from './peer'
 
 export interface SyncServerDeps {
   hostName: string
@@ -81,7 +82,15 @@ export function createSyncServer(deps: SyncServerDeps): Server {
   router.on('GET', '/sync/hello', (ctx) => {
     const peer = authenticatedPeer(ctx)
     const allowed = deps.allowedDatabases ? deps.allowedDatabases(peer) : undefined
-    return serveHello(deps.handles, deps.hostName, deps.now(), deps.buildId, deps.standby, allowed)
+    const hello = serveHello(
+      deps.handles,
+      deps.hostName,
+      deps.now(),
+      deps.buildId,
+      deps.standby,
+      allowed,
+    )
+    return { ...hello, cursor_host: cursorHost(peer) }
   })
   router.on('GET', '/sync/changes', (ctx) => {
     const handle = handleOf(ctx.query.get('set'))
@@ -99,7 +108,7 @@ export function createSyncServer(deps: SyncServerDeps): Server {
       return serveChanges(handle, {
         since: Number(ctx.query.get('since')),
         limit: Number(ctx.query.get('limit')),
-        peer,
+        peer: cursorHost(peer),
         ...(allowed ? { allowedSets: allowed } : {}),
         ...(rowFilter ? { rowFilter } : {}),
       })

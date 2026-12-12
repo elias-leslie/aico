@@ -8,17 +8,21 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FLEET_PEER_HEADER } from '@aico/fleet/trust'
 import { blobPath, hasBlob, putOriginal, putVariant, readBlob, sha256 } from '@aico/notes/blobs'
+import { NOTIFY_SCHEMA_VERSION, NotifyStore } from '@aico/notify'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { copyMissingBlobs, removeUnreferenced } from './blobs'
 import {
   createCollaboratorWebFilter,
   pullSet,
+  readPeer,
   resolvePeerDatabases,
   type SyncDatabase,
+  serveHello,
 } from './engine'
-import { type Host, openHost } from './harness'
+import { type Host, Link, openHost, settle } from './harness'
 import { type LoopSyncPeer, SyncLoop } from './loop'
 import { type Peer, unixPeer } from './peer'
+import { NOTIFY_SYNC_TABLES } from './registry'
 import { createSyncServer, listenUnix } from './server'
 import { allowedDatabasesForPeer, buildSyncPeerPolicies, resolvePeerRowFilter } from './start'
 
@@ -42,18 +46,30 @@ interface Door {
 async function door(
   name: string,
   peerSocket: () => string | null,
-  options: { schema?: number; build?: string } = {},
+  options: { schema?: number; build?: string; fleetPeer?: string; notify?: NotifyStore } = {},
 ): Promise<Door> {
   const host = openHost(name)
   const blobs = join(root, `${name}-blobs`)
   const socket = join(root, `${name}.sock`)
   const self: Door = { host, blobs, socket, nudges: 0, logs: [] } as unknown as Door
-  const handles = [host.handles.notes, host.handles.web]
+  const notify = options.notify && {
+    ...options.notify.syncParts(),
+    set: 'notify',
+    tables: NOTIFY_SYNC_TABLES,
+    schemaVersion: () => NOTIFY_SCHEMA_VERSION,
+  }
+  const handles = [host.handles.notes, host.handles.web, ...(notify ? [notify] : [])]
+  const databases = options.fleetPeer
+    ? resolvePeerDatabases({ name: options.fleetPeer, role: 'full' })
+    : undefined
   if (options.schema !== undefined)
     for (const handle of handles) handle.schemaVersion = () => options.schema as number
   self.server = createSyncServer({
     hostName: name,
     buildId: options.build,
+    allowedDatabases: databases
+      ? (peer) => (peer === options.fleetPeer ? databases : [])
+      : undefined,
     handles,
     blobsDir: blobs,
     now: host.clock.now,
@@ -65,13 +81,14 @@ async function door(
   self.loop = new SyncLoop({
     notes: host.handles.notes,
     web: host.handles.web,
+    notify,
     blobsDir: blobs,
     peers: () => {
       const path = peerSocket()
-      return path ? [{ name: 'peer', socket: path }] : []
+      return path ? [{ name: options.fleetPeer ?? 'peer', socket: path, databases }] : []
     },
     connect: (peer) => {
-      const link = unixPeer(peer.socket, { idleMs: 2_000 })
+      const link = unixPeer(peer.socket, { idleMs: 2_000, fleetPeer: options.fleetPeer })
       return self.wrap ? self.wrap(link) : link
     },
     now: host.clock.now,
@@ -207,6 +224,133 @@ describe('the sync listener', () => {
 })
 
 describe('two hosts over sockets', () => {
+  it('resumes personal sync when Fleet names differ from stored hub names', async () => {
+    const toGem = join(root, 'to-gem.sock')
+    const toWs = join(root, 'to-workstation.sock')
+    const wsNotify = new NotifyStore(':memory:', { hostName: 'workstation' })
+    const gemNotify = new NotifyStore(':memory:', { hostName: 'gem' })
+    const ws = await door('workstation', () => toGem, { fleetPeer: 'aico', notify: wsNotify })
+    const gem = await door('gem', () => toWs, { fleetPeer: 'davion-sidarli', notify: gemNotify })
+    const wsProxy = await fleetAuthProxy(ws.socket, 'aico', toWs)
+    const gemProxy = await fleetAuthProxy(gem.socket, 'davion-sidarli', toGem)
+    try {
+      // Resume a real nonzero cursor on both sides, recorded under the original Aico names.
+      ws.host.web.saveOwnerBilling('reserve', 10)
+      gem.host.notes.notes.create({ title: 'Already synced' })
+      await settle(ws.host, gem.host, new Link())
+      const wsId = ws.host.handles.web.meta('db_id')
+      const gemId = gem.host.handles.notes.meta('db_id')
+      const cursor = readPeer(gem.host.handles.web, 'workstation')?.cursor
+      expect(cursor).toBeGreaterThan(0)
+
+      expect((await get(toGem, '/sync/hello')).status).toBe(200)
+      expect((await get(toGem, '/sync/hello?peer=workstation')).status).toBe(403)
+      expect((await get(toWs, '/sync/changes?set=web&since=0&limit=1&peer=gem')).status).toBe(403)
+      expect((await get(toWs, '/sync/nudge?peer=gem', 'POST')).status).toBe(403)
+      const impersonator = unixPeer(toGem, { idleMs: 2_000, fleetPeer: 'collab-other' })
+      await expect(impersonator.hello('workstation')).rejects.toThrow(/does not match/)
+      const wrongHost = unixPeer(toGem, { idleMs: 2_000, fleetPeer: 'davion-sidarli' })
+      await expect(wrongHost.hello('workstation')).rejects.toThrow(/does not match/)
+      const result = await pullSet(ws.host.handles.web, unixPeer(toGem, { idleMs: 2_000 }))
+      expect(result, result.error).toMatchObject({ status: 'ok', host: 'gem' })
+
+      ws.host.web.upsertProjectSettings('seeyousunday', {
+        enabled: true,
+        activeMode: 'codex',
+        billingEnabled: true,
+        billingClient: 'Synthetic client',
+        billingBaseRateCents: 12000,
+      })
+      ws.host.web.saveOwnerBilling('reserve', 25)
+      wsNotify.markAllRead(1234)
+      const hash = await putOriginal(gem.blobs, Buffer.from('photo'))
+      await putVariant(gem.blobs, hash, 'thumb', Buffer.from('tiny'))
+      gem.host.notes.insertCapture({
+        clientId: 'photo',
+        kind: 'image',
+        name: 'a.jpg',
+        mime: 'image/jpeg',
+        size: 5,
+        hash,
+      })
+
+      await gem.loop.run()
+      expect(gem.loop.status()).toMatchObject([
+        {
+          name: 'davion-sidarli',
+          host: 'workstation',
+          state: 'ok',
+          databases: ['web', 'notes', 'notify'],
+        },
+      ])
+      expect(ws.host.handles.web.meta('db_id')).toBe(wsId)
+      expect(ws.host.handles.web.meta('served:gem')).toBe(String(cursor))
+      expect(ws.host.handles.web.meta('handed:gem')).toBe(ws.host.handles.web.meta('seq'))
+      expect(ws.host.handles.web.meta('handed:aico')).toBeNull()
+      expect(readPeer(gem.host.handles.web, 'davion-sidarli')).toBeNull()
+      expect(gem.host.web.getProjectSettings('seeyousunday')).toMatchObject({
+        billing_enabled: true,
+        billing_client: 'Synthetic client',
+        billing_base_rate_cents: 12000,
+      })
+      expect(gem.host.web.ownerBilling('reserve')).toBe('25')
+      expect(gemNotify.readMarks().readAllAt).toBe(1234)
+      gemNotify.markAllRead(2345)
+      ws.loop.watch()
+      await ws.loop.run()
+      expect(ws.loop.status()).toMatchObject([{ name: 'aico', host: 'gem', state: 'ok' }])
+      expect(gem.nudges).toBe(1)
+      expect(gem.host.handles.notes.meta('db_id')).toBe(gemId)
+      expect(gem.host.handles.notes.meta('handed:davion-sidarli')).toBeNull()
+      expect(gem.host.handles.notes.meta('handed:workstation')).toBe(
+        gem.host.handles.notes.meta('seq'),
+      )
+      expect(wsNotify.readMarks().readAllAt).toBe(2345)
+      expect(hasBlob(ws.blobs, hash)).toBe(true)
+      expect((await readBlob(ws.blobs, hash, 'thumb'))?.toString()).toBe('tiny')
+      for (const socket of [toWs, toGem]) {
+        const hello = await unixPeer(socket, { idleMs: 2_000 }).hello()
+        expect(hello.sets).toMatchObject({
+          web: { schema_version: ws.host.handles.web.schemaVersion() },
+          notes: { schema_version: ws.host.handles.notes.schemaVersion() },
+          notify: { schema_version: NOTIFY_SCHEMA_VERSION },
+        })
+      }
+    } finally {
+      for (const proxy of [wsProxy, gemProxy]) {
+        proxy.close()
+        proxy.closeAllConnections()
+      }
+      wsNotify.close()
+      gemNotify.close()
+    }
+  })
+
+  it('does not present a saved cursor to an older listener using the wrong namespace', async () => {
+    const ws = await door('workstation', () => null)
+    const gem = await door('gem', () => null)
+    gem.host.web.saveOwnerBilling('reserve', 10)
+    await settle(ws.host, gem.host, new Link())
+    const before = readPeer(ws.host.handles.web, 'gem')
+    expect(before?.cursor).toBeGreaterThan(0)
+    const requests: string[] = []
+    const legacy = createHttpServer((req, res) => {
+      requests.push(req.url ?? '')
+      res.end(JSON.stringify(serveHello([gem.host.handles.web], 'gem', gem.host.clock.now())))
+    })
+    const path = join(root, 'legacy.sock')
+    await listenUnix(legacy, path)
+    try {
+      const result = await pullSet(ws.host.handles.web, unixPeer(path, { idleMs: 2_000 }))
+      expect(result.status).toBe('unreachable')
+      expect(requests).toEqual(['/sync/hello'])
+      expect(readPeer(ws.host.handles.web, 'gem')).toEqual(before)
+    } finally {
+      legacy.close()
+      legacy.closeAllConnections()
+    }
+  })
+
   it('converge after an edit on each side, copy a photo, and retry a corrupted download', async () => {
     let bSocket: string | null = null
     let aSocket: string | null = null
@@ -321,6 +465,21 @@ describe('two hosts over sockets', () => {
 })
 
 describe('daily cleanup', () => {
+  it('uses the saved acknowledgement for a Fleet peer even before its first hello', async () => {
+    const ws = await door('workstation', () => join(root, 'offline.sock'), { fleetPeer: 'aico' })
+    const gem = await door('gem', () => null)
+    const notes = ws.host.notes.notes
+    const pulled = notes.create({ title: 'Pulled' })
+    notes.remove(pulled.id)
+    await settle(ws.host, gem.host, new Link())
+    const pending = notes.create({ title: 'Pending' })
+    notes.remove(pending.id)
+    ws.host.clock.advance(181 * DAY)
+    await ws.loop.run()
+    expect(notes.getNote(pulled.id, true)).toBeNull()
+    expect(notes.getNote(pending.id, true)?.deleted).toBe(1)
+  })
+
   it('removes tombstones and blobs nothing names once, after the grace period', async () => {
     const a = await door('alpha', () => null)
     const keep = await putOriginal(a.blobs, Buffer.from('kept'))
@@ -712,7 +871,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
   })
 
   it('filters web.db replication to granted projects and excludes billing records/columns in both directions for collaborator peers (#3)', async () => {
-    const personal = openHost('davion-sidarli')
+    const personal = openHost('workstation')
     const collab = openHost('collab-nate-mbp')
     const personalSocket = join(root, 'p3.sock')
     const collabSocket = join(root, 'c3.sock')
@@ -752,7 +911,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
     const collabFilter = resolvePeerRowFilter({
       peerName: 'collab-nate-mbp',
       set: 'web',
-      localHostName: 'davion-sidarli',
+      localHostName: personal.name,
       peerPolicy: { name: 'collab-nate-mbp', wan: true, peerHub: true, role: 'collaborator' },
       store: personal.web,
       usersConfig,
@@ -763,7 +922,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       resolvePeerRowFilter({
         peerName: 'aico',
         set: 'web',
-        localHostName: 'davion-sidarli',
+        localHostName: personal.name,
         peerPolicy: { name: 'aico', personal: true, role: 'full' },
         store: personal.web,
         usersConfig,
@@ -783,6 +942,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       activeMode: 'claude',
     })
     personal.web.link('bbbb2222', privatePane.id, 'claude')
+    personal.web.saveOwnerBilling('reserve', 25)
     personal.web.upsertProjectSettings('seeyousunday', {
       enabled: true,
       activeMode: 'codex',
@@ -864,7 +1024,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
     })
 
     const personalServer = createSyncServer({
-      hostName: 'davion-sidarli',
+      hostName: personal.name,
       handles: [personal.handles.web],
       blobsDir: join(root, 'p3-blobs'),
       now: personal.clock.now,
@@ -890,7 +1050,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       // 1. Collaborator pulls from personal hub -> gets ONLY seeyousunday pane/link/non-billing settings; ZERO private-proj or billing data!
       const pullToCollab = await pullSet(
         collab.handles.web,
-        unixPeer(personalProxySock, { idleMs: 2_000 }),
+        unixPeer(personalProxySock, { idleMs: 2_000, fleetPeer: 'davion-sidarli' }),
         { allowedSets: ['web'] },
       )
       expect(pullToCollab.status).toBe('ok')
@@ -899,6 +1059,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       expect(collab.web.getLink('aaaa1111')).not.toBeNull()
       expect(collab.web.getLink('bbbb2222')).toBeNull()
       expect(collab.web.getProjectSettings('private-proj')).toBeNull()
+      expect(collab.web.ownerBilling('reserve')).toBeNull()
       expect(collab.web.getProjectSettings('seeyousunday')?.billing_client).not.toBe(
         'Secret Client LLC',
       )
@@ -911,9 +1072,10 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
 
       // 2. Personal hub pulls from collaborator hub WITH inbound rowFilter -> drops rogue private-proj pane, drops collaborator SQLite time entry, and preserves owner's billing_* columns!
       collab.clock.advance(60_000)
+      collab.web.saveOwnerBilling('reserve', 1)
       const pullToPersonal = await pullSet(
         personal.handles.web,
-        unixPeer(collabProxySock, { idleMs: 2_000 }),
+        unixPeer(collabProxySock, { idleMs: 2_000, fleetPeer: 'collab-nate-mbp' }),
         {
           allowedSets: ['web'],
           rowFilter: createCollaboratorWebFilter({
@@ -926,6 +1088,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       expect(personal.web.listPanes().map((p) => p.id)).not.toContain(roguePane.id)
       // Owner's private billing settings on seeyousunday MUST remain untouched despite collaborator's newer project_settings row!
       const ownerSettings = personal.web.getProjectSettings('seeyousunday')
+      expect(personal.web.ownerBilling('reserve')).toBe('25')
       expect(ownerSettings?.billing_client).toBe('Secret Client LLC')
       expect(ownerSettings?.billing_base_rate_cents).toBe(25000)
       expect(ownerSettings?.billing_retainer_cents).toBe(500000)

@@ -140,6 +140,8 @@ export interface ChangePage {
 
 export interface Hello {
   host: string
+  /** The listener's served:/handed: key for this caller. Older listeners omit it. */
+  cursor_host?: string
   /** The peer's wall clock, for the skew estimate. */
   now: number
   sets: Record<string, { db_id: string; schema_version: number; seq: number }>
@@ -304,7 +306,7 @@ export function resolvePeerDatabases(
 }
 
 export interface PeerTransport {
-  hello(peer?: string): Promise<Hello>
+  hello(host?: string): Promise<Hello>
   changes(request: { set: string; since: number; limit: number; peer: string }): Promise<ChangePage>
 }
 
@@ -433,7 +435,7 @@ export function changesSince(
   return { db_id: handle.meta('db_id') ?? '', rows, next, more }
 }
 
-/** A peer is told apart from a stranger only by the name it gives; the link is the authentication. */
+/** The host in the response identifies the remote database for peer: cursors. Fleet authenticates the link. */
 export function serveHello(
   handles: readonly SyncHandle[],
   host: string,

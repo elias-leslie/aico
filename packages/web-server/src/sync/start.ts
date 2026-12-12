@@ -279,7 +279,7 @@ export function startSync(options: {
         return []
       }
     },
-    connect: (peer) => unixPeer(peer.socket, { idleMs: config.sync.idleMs }),
+    connect: (peer) => unixPeer(peer.socket, { idleMs: config.sync.idleMs, fleetPeer: peer.name }),
     now: Date.now,
     buildId: config.buildId,
     tombstoneMs: config.sync.tombstoneMs,
