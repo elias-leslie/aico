@@ -6,7 +6,6 @@ import { ContinueNotice } from '@/components/ContinueNotice'
 import { ChatSession } from '@/components/chat/ChatSession'
 import { EmptySessionState } from '@/components/EmptySessionState'
 import { useFrame } from '@/components/frame/FrameContext'
-import type { TerminalMode } from '@/components/ModeToggle'
 import { TerminalComponent, type TerminalHandle } from '@/components/Terminal'
 import {
   ConnectionNotice,
@@ -38,6 +37,7 @@ import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
 import {
   type ActiveSession,
   getShownSession,
+  type ModeChoice,
   type SessionRef,
 } from '@/lib/utils/slot'
 import {
@@ -91,7 +91,7 @@ export interface SessionViewProps {
   onNewSession?: () => void
   onModeSwitch?: (
     session: ActiveSession,
-    mode: TerminalMode,
+    mode: ModeChoice,
   ) => void | Promise<void>
   isModeSwitching?: boolean
   onChatBack?: () => void
@@ -303,10 +303,10 @@ export function SessionView({
   // ModeToggle <-> Shell focus rule: on desktop, when Workbench is open on Shell,
   // choosing `shell` focuses the docked Shell tab instead of mounting a duplicate view.
   const handleModeSwitch = useCallback(
-    (mode: TerminalMode) => {
+    (mode: ModeChoice) => {
       if (!session) return
       const action = resolveModeSwitchAction({
-        targetMode: mode,
+        targetMode: typeof mode === 'string' ? mode : mode.mode,
         canDock,
         dockOpen: dock.open,
         dockTab: dock.tab,
@@ -445,6 +445,7 @@ export function SessionView({
     <div className="h-full w-full" style={{ backgroundColor: 'var(--rim)' }}>
       <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
         <UnifiedTerminalHeader
+          key={session.sessionId}
           session={session}
           isActive={true}
           fontSize={fontSize}

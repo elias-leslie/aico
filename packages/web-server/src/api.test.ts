@@ -808,13 +808,58 @@ describe('panes', () => {
     ).toBe("Mode 'codex' not available on this pane")
   })
 
-  it('switches the agent tool by loading it into the running session', async () => {
+  it('never replaces an agent behind Shell without confirming that exact launch', async () => {
+    const pane = store.createPane({ projectId: 'aico', name: 'Aico', activeMode: 'shell' })
+    const shell = tether.add()
+    const agent = tether.add({ tool: 'codex' })
+    store.link(shell.id, pane.id, 'shell')
+    store.link(agent.id, pane.id, 'codex')
+    const url = `/api/panes/${pane.id}/agent-tool`
+    const replace = { id: agent.id, mode: 'codex', generation: 'g1' }
+    for (const expected of [
+      undefined,
+      { ...replace, id: shell.id },
+      { ...replace, mode: 'pi' },
+      { ...replace, generation: 'old' },
+    ]) {
+      expect((await call('PUT', url, { agent_tool_slug: 'cc', replace: expected })).status).toBe(
+        409,
+      )
+    }
+    expect(tether.callsOf('loadTui')).toEqual([])
+    expect(tether.callsOf('end')).toEqual([])
+    expect(store.getPane(pane.id)?.active_mode).toBe('shell')
+    expect(store.getLink(agent.id)?.mode).toBe('codex')
+  })
+
+  it('never ends a retained launch or creates an agent in place of a vanished one', async () => {
+    const pane = store.createPane({ projectId: 'aico', name: 'Aico', activeMode: 'shell' })
+    const agent = tether.add({ tool: 'codex', rootRequestId: 'root' })
+    store.link(agent.id, pane.id, 'codex')
+    const url = `/api/panes/${pane.id}/agent-tool`
+    const change = {
+      agent_tool_slug: 'cc',
+      replace: { id: agent.id, mode: 'codex', generation: 'g1' },
+    }
+    expect((await call('PUT', url, change)).status).toBe(409)
+    expect(tether.callsOf('end')).toEqual([])
+    expect(tether.callsOf('loadTui')).toEqual([])
+    tether.sessions.delete(agent.id)
+    expect((await call('PUT', url, change)).status).toBe(409)
+    expect(tether.sessions.size).toBe(0)
+  })
+
+  it('switches only the confirmed agent once, even if the request is repeated', async () => {
     const pane = store.createPane({ projectId: 'aico', name: 'Aico', activeMode: 'shell' })
     const agent = tether.add({ tool: 'codex' })
     store.link(agent.id, pane.id, 'codex')
-    const { body } = await call('PUT', `/api/panes/${pane.id}/agent-tool`, {
+    const change = {
       agent_tool_slug: 'cc',
-    })
+      replace: { id: agent.id, mode: 'codex', generation: 'g1' },
+    }
+    const url = `/api/panes/${pane.id}/agent-tool`
+    const { body } = await call('PUT', url, change)
+    expect((await call('PUT', url, change)).status).toBe(409)
     expect(tether.callsOf('loadTui')).toEqual([[agent.id, 'g1', 'claude']])
     expect(store.getLink(agent.id)?.mode).toBe('claude')
     expect(body.active_mode).toBe('claude')

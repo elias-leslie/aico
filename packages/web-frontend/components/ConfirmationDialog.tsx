@@ -43,7 +43,8 @@ export function ConfirmationDialog({
 }: ConfirmationDialogProps) {
   const titleId = useId()
   const messageId = useId()
-  const confirmButtonRef = useRef<HTMLButtonElement>(null)
+  const opener = useRef<Element | null>(null)
+  const initialButtonRef = useRef<HTMLButtonElement>(null)
   const accentColor = variant === 'danger' ? 'var(--ember)' : 'var(--beacon)'
 
   return (
@@ -69,10 +70,15 @@ export function ConfirmationDialog({
           }}
           onOpenAutoFocus={(event) => {
             event.preventDefault()
-            confirmButtonRef.current?.focus()
+            opener.current = document.activeElement
+            initialButtonRef.current?.focus()
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault()
+            if (opener.current instanceof HTMLElement) opener.current.focus()
           }}
         >
-          <div className="lantern-sheet lantern-enter w-full max-w-sm rounded-xl p-5">
+          <div className="lantern-sheet lantern-enter max-h-full w-full max-w-sm overflow-y-auto rounded-xl p-5">
             <div className="flex items-start gap-3">
               <AlertTriangle
                 className="mt-0.5 h-5 w-5 flex-shrink-0"
@@ -91,7 +97,7 @@ export function ConfirmationDialog({
                 </Dialog.Title>
                 <Dialog.Description
                   id={messageId}
-                  className="mt-1.5 text-[13px] leading-normal"
+                  className="mt-1.5 break-words text-[13px] leading-normal"
                   style={{ color: 'var(--mist)' }}
                 >
                   {message}
@@ -111,6 +117,7 @@ export function ConfirmationDialog({
             <div className="mt-5 flex flex-wrap justify-end gap-2">
               <button
                 type="button"
+                ref={variant === 'danger' ? initialButtonRef : undefined}
                 data-testid="confirm-dialog-cancel"
                 onClick={onCancel}
                 disabled={isPending}
@@ -131,13 +138,16 @@ export function ConfirmationDialog({
               )}
               <button
                 type="button"
-                ref={confirmButtonRef}
+                ref={variant === 'warning' ? initialButtonRef : undefined}
                 data-testid="confirm-dialog-confirm"
                 onClick={onConfirm}
                 disabled={isPending}
                 aria-busy={isPending}
                 className="lantern-btn max-md:min-h-11"
                 style={{
+                  height: 'auto',
+                  whiteSpace: 'normal',
+                  paddingBlock: 8,
                   borderColor: accentColor,
                   backgroundColor: `color-mix(in srgb, ${accentColor} 16%, transparent)`,
                 }}

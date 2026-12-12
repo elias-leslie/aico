@@ -1,9 +1,8 @@
 import type { ReactNode } from 'react'
 import type { ConnectionStatus } from '@/components/terminal.types'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
-import type { ActiveSession } from '@/lib/utils/slot'
+import type { ActiveSession, ModeChoice } from '@/lib/utils/slot'
 import type { WorkbenchChangesScope } from '@/lib/workbench-dock'
-import type { TerminalMode } from '../ModeToggle'
 
 export interface UnifiedTerminalHeaderProps {
   session: ActiveSession
@@ -28,7 +27,7 @@ export interface UnifiedTerminalHeaderProps {
   /** Optional override for the Preview pill slot before Workbench toggle. */
   previewSlot?: ReactNode
   /** Callback for mode switch (shell <-> agent) - only for project sessions */
-  onModeSwitch?: (mode: TerminalMode) => void | Promise<void>
+  onModeSwitch?: (mode: ModeChoice) => void | Promise<void>
   /** Whether mode switch is in progress */
   isModeSwitching?: boolean
   isMobile?: boolean

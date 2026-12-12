@@ -1,125 +1,96 @@
 'use client'
 
-import { clsx } from 'clsx'
 import { ChevronDown, Loader2 } from 'lucide-react'
-import { memo, useCallback, useRef, useState } from 'react'
+import { useState } from 'react'
 import type { AgentTool } from '@/lib/hooks/use-agent-tools'
+import type { ActiveSession, ModeChoice } from '@/lib/utils/slot'
 import { AgentIcon, getAgentColor } from './AgentIcon'
-import { ModeTogglePopover } from './ModeTogglePopover'
-
-/** Mode is either 'shell' for terminal mode, or an agent tool slug */
-export type TerminalMode = string
+import { ModePicker } from './ModePicker'
 
 interface ModeToggleProps {
-  value: TerminalMode
-  onChange: (mode: TerminalMode) => void | Promise<void>
-  disabled?: boolean
-  isMobile?: boolean
-  /** External loading state - when true, toggle is disabled and shows spinner */
+  session: ActiveSession
+  onChange: (choice: ModeChoice) => void | Promise<void>
   isLoading?: boolean
-  /** Agent tools the session can run besides the shell. */
-  agentTools?: AgentTool[]
+  agentTools: AgentTool[]
+  toolsLoading?: boolean
+  toolsFailed?: boolean
+  /** The phone opens the picker from the session menu. Its mark is passive. */
+  phone?: { open: boolean; close: () => void }
 }
 
-/**
- * What runs in this session, as a labelled control ("Runs Claude Code"). It
- * opens the list saying what each pick does to what is running.
- */
-export const ModeToggle = memo(function ModeToggle({
-  value,
+export function ModeToggle({
+  session,
   onChange,
-  disabled = false,
-  isMobile = false,
-  isLoading = false,
-  agentTools = [],
+  isLoading,
+  agentTools,
+  toolsLoading,
+  toolsFailed,
+  phone,
 }: ModeToggleProps) {
-  const [internalLoading, setInternalLoading] = useState(false)
-  const [showPopover, setShowPopover] = useState(false)
-  const buttonRef = useRef<HTMLButtonElement>(null)
-
-  const busy = isLoading || internalLoading
-  const isAgentMode = value !== 'shell'
-  const activeTool = agentTools.find((t) => t.slug === value)
-  const label = isAgentMode ? (activeTool?.name ?? 'Agent') : 'Shell'
-  const noAgents = agentTools.length === 0
-  const isDisabled = disabled || busy || noAgents
-  const accentColor = getAgentColor(
-    isAgentMode ? value : 'shell',
-    activeTool?.color,
+  const [open, setOpen] = useState(false)
+  const [pending, setPending] = useState(false)
+  const busy = isLoading || pending
+  const active = agentTools.find((tool) => tool.slug === session.mode)
+  const label =
+    active?.name ?? (session.mode === 'shell' ? 'Shell' : session.mode)
+  const color = getAgentColor(session.mode, active?.color)
+  const mark = busy ? (
+    <Loader2 size={16} className="lantern-spin" style={{ color }} />
+  ) : (
+    <AgentIcon slug={session.mode} size={16} color={color} />
   )
-
-  const handleSelectMode = useCallback(
-    async (mode: TerminalMode) => {
-      setShowPopover(false)
-      if (mode === value) return
-      setInternalLoading(true)
-      try {
-        await onChange(mode)
-      } catch {
-        /* caller handles errors */
-      } finally {
-        setInternalLoading(false)
-      }
-    },
-    [onChange, value],
-  )
-
-  const text = busy
-    ? 'Switching what runs here…'
-    : noAgents
-      ? 'This session runs a shell. No agents are set up to switch to.'
-      : `Runs ${label}. Change what runs here.`
-
+  const visible = phone ? phone.open : open
+  const close = () => (phone ? phone.close() : setOpen(false))
+  const select = async (choice: ModeChoice) => {
+    if (busy) return
+    close()
+    setPending(true)
+    try {
+      await onChange(choice)
+    } finally {
+      setPending(false)
+    }
+  }
+  const text = busy ? 'Switching what runs here…' : `Runs ${label}`
   return (
-    <div className="relative inline-block min-w-0 flex-none">
-      <button
-        ref={buttonRef}
-        type="button"
-        data-testid="mode-toggle"
-        onClick={(event) => {
-          event.stopPropagation()
-          if (!isDisabled) setShowPopover((open) => !open)
-        }}
-        disabled={isDisabled}
-        className={clsx('lantern-mode', isMobile && 'phone')}
-        title={text}
-        aria-label={text}
-        aria-busy={busy}
-        aria-haspopup="menu"
-        aria-expanded={showPopover}
-      >
-        {busy ? (
-          <Loader2
-            width={16}
-            height={16}
-            className="lantern-spin"
-            style={{ color: accentColor }}
+    <>
+      {phone || !session.paneId ? (
+        <span role="img" aria-label={text} title={text} className="flex-none">
+          {mark}
+        </span>
+      ) : (
+        <button
+          type="button"
+          data-testid="mode-toggle"
+          onClick={() => setOpen(true)}
+          disabled={busy}
+          className="lantern-mode flex-none"
+          title={text}
+          aria-label={busy ? text : `${text}. Change what runs here.`}
+          aria-busy={!!busy}
+          aria-haspopup="dialog"
+          aria-expanded={visible}
+        >
+          {mark}
+          <span className="k">Runs</span>
+          <span className="v">{label}</span>
+          <ChevronDown
+            className="h-3.5 w-3.5 flex-none"
+            strokeWidth={1.7}
+            aria-hidden="true"
           />
-        ) : (
-          <AgentIcon
-            slug={isAgentMode ? value : 'shell'}
-            size={16}
-            color={accentColor}
-          />
-        )}
-        {!isMobile && <span className="k">Runs</span>}
-        {!isMobile && <span className="v">{label}</span>}
-        <ChevronDown
-          className="h-3.5 w-3.5 flex-none"
-          strokeWidth={1.7}
-          aria-hidden="true"
-        />
-      </button>
-      {showPopover && !noAgents && (
-        <ModeTogglePopover
-          buttonRef={buttonRef}
-          value={value}
+        </button>
+      )}
+      {visible && !busy && session.paneId && (
+        <ModePicker
+          session={session}
           agentTools={agentTools}
-          currentLabel={label}
-          onClose={() => setShowPopover(false)}
-          onSelectMode={handleSelectMode}
+          toolsLoading={toolsLoading}
+          toolsFailed={toolsFailed}
+          onClose={close}
+          onSelect={select}
         />
       )}
-    </div>
+    </>
   )
-})
+}

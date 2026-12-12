@@ -44,6 +44,22 @@ describe('PaneOverflowMenu', () => {
     }
   })
 
+  it('requires a separate decision to reset work and focuses Cancel', () => {
+    const reset = vi.fn()
+    render(<PaneOverflowMenu isMobile onReset={reset} />)
+    const openReset = () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Session menu' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Reset session' }))
+    }
+    openReset()
+    expect(screen.getByText('Cancel')).toHaveFocus()
+    fireEvent.click(screen.getByText('Cancel'))
+    expect(reset).not.toHaveBeenCalled()
+    openReset()
+    fireEvent.click(screen.getByRole('button', { name: 'Reset session' }))
+    expect(reset).toHaveBeenCalledTimes(1)
+  })
+
   it('lists the session actions with End session last', () => {
     render(
       <PaneOverflowMenu

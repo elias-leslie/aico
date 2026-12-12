@@ -3,13 +3,13 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { TerminalMode } from '@/components/ModeToggle'
 import type { ConnectionStatus, TerminalHandle } from '@/components/Terminal'
 import { getAgentState } from '@/lib/utils/agent-state'
 import {
   type ActiveSession,
   buildActiveSessions,
   getSlotSessionId,
+  type ModeChoice,
   type SessionRef,
 } from '@/lib/utils/slot'
 import { useAgentPolling } from './use-agent-polling'
@@ -160,12 +160,48 @@ export function newPaneSessionId(pane: TerminalPane): string | undefined {
   )
 }
 
-/** Choosing an agent the pane doesn't run (another tool, or the first one on
- * a shell-only pane) starts or replaces its agent session; only going back to
- * the shell, or to the agent already there, toggles the pane's mode. */
-export function needsAgentSwitch(pane: TerminalPane, mode: string): boolean {
-  const agent = pane.sessions.find((session) => session.mode !== 'shell')
-  return mode !== 'shell' && agent?.mode !== mode
+// Only the exact container showing this session is eligible. A project
+// can have several, and a free-standing view belongs to none of them.
+export function modeChangeTarget(
+  session: ActiveSession,
+  choice: ModeChoice,
+  panes: TerminalPane[],
+) {
+  const pane = panes.find((p) => p.id === session.paneId)
+  if (
+    !pane ||
+    !pane.sessions.some(
+      (s) => s.id === session.sessionId && s.mode === session.mode,
+    )
+  )
+    throw new Error('This session changed. Reopen it and try again.')
+  if (typeof choice === 'string') {
+    if (choice === 'shell' || pane.sessions.some((s) => s.mode === choice))
+      return { kind: 'show', paneId: pane.id } as const
+    if (!session.paneAgent && !pane.sessions.some((s) => s.mode !== 'shell'))
+      return { kind: 'start', paneId: pane.id } as const
+  } else if (choice.action === 'replace') {
+    const agent = session.paneAgent
+    if (
+      agent?.generation &&
+      agent.can_respawn &&
+      pane.sessions.some(
+        (s) =>
+          s.id === agent.id &&
+          s.mode === agent.mode &&
+          s.generation === agent.generation &&
+          s.can_respawn,
+      )
+    ) {
+      const { id, mode, generation } = agent
+      return {
+        kind: 'replace',
+        paneId: pane.id,
+        replace: { id, mode, generation },
+      } as const
+    }
+  }
+  throw new Error('The agent changed. Check what’s running and try again.')
 }
 
 /** What the header says when switching shell/agent fails. */
@@ -216,7 +252,9 @@ export function useSessionView({
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const queryClient = useQueryClient()
-  const isMobile = useMediaQuery('(max-width: 767px)')
+  const isMobile = useMediaQuery(
+    '(max-width: 767px), (hover: none) and (pointer: coarse)',
+  )
 
   const {
     sessions,
@@ -224,11 +262,7 @@ export function useSessionView({
     reset,
     isLoading: sessionsLoading,
   } = useTerminalSessions({ includeDetached: true })
-  const {
-    projects,
-    switchMode,
-    isLoading: projectsLoading,
-  } = useProjectSettings()
+  const { projects, isLoading: projectsLoading } = useProjectSettings()
   const {
     allPanes: panes,
     isLoading: panesLoading,
@@ -546,54 +580,45 @@ export function useSessionView({
   )
 
   // Shell <-> agent tool on a project session.
-  const sessionsRef = useRef(sessions)
-  useEffect(() => {
-    sessionsRef.current = sessions
-  }, [sessions])
   const [isModeSwitching, setIsModeSwitching] = useState(false)
   const [modeSwitchError, setModeSwitchError] = useState<{
     message: string
   } | null>(null)
   const clearModeSwitchError = useCallback(() => setModeSwitchError(null), [])
   const handleModeSwitch = useCallback(
-    async (session: ActiveSession, mode: TerminalMode) => {
-      if (!session.canSwitchMode || !session.projectId) return
+    async (session: ActiveSession, choice: ModeChoice) => {
+      if (!session.canSwitchMode || isModeSwitching) return
+      const mode = typeof choice === 'string' ? choice : choice.mode
       setIsModeSwitching(true)
       setModeSwitchError(null)
       try {
-        const projectSessions = sessionsRef.current.filter(
-          (s) => s.project_id === session.projectId,
-        )
-        // The cached lists, not this render's: a just-closed pane must not
-        // be switched.
-        const freshPanes = getCachedPanes(queryClient, panes)
-        const pane = session.paneId
-          ? freshPanes.find((p) => p.id === session.paneId)
-          : freshPanes.find((p) => p.project_id === session.projectId)
-
-        let target: TerminalSession | undefined
-        if (pane) {
-          const updated = needsAgentSwitch(pane, mode)
-            ? await switchTool(pane.id, mode)
-            : await setActiveMode(pane.id, mode)
-          target = updated.sessions.find((s) => s.mode === mode)
-          if (!target) {
-            console.error('Pane missing session for mode:', mode, updated)
-            return
-          }
-          const state =
-            getAgentState(target) ??
-            getAgentState(projectSessions.find((s) => s.id === target?.id))
-          if (mode !== 'shell' && agentNeedsStart(state))
-            await startAgent(target.id)
-        } else {
-          // A project session with no pane here: switch the project's mode.
-          await switchMode(session.projectId, mode)
-          target = projectSessions.find((s) => s.mode === mode)
-          if (!target) return
-          if (mode !== 'shell' && agentNeedsStart(getAgentState(target)))
-            await startAgent(target.id)
+        if (typeof choice !== 'string' && choice.action === 'new') {
+          await handleNewTerminalForProject(
+            session.projectId,
+            mode,
+            session.workingDir,
+            session.host,
+          )
+          return
         }
+        const change = modeChangeTarget(
+          session,
+          choice,
+          getCachedPanes(queryClient, panes),
+        )
+        const updated =
+          change.kind === 'show'
+            ? await setActiveMode(change.paneId, mode)
+            : await switchTool({
+                paneId: change.paneId,
+                slug: mode,
+                replace: change.kind === 'replace' ? change.replace : undefined,
+              })
+        const target = updated.sessions.find((s) => s.mode === mode)
+        if (!target) throw new Error('This session is no longer available.')
+        // Returning to a companion is navigation, never an implicit respawn.
+        if (change.kind !== 'show' && agentNeedsStart(getAgentState(target)))
+          await startAgent(target.id)
         switchToSession(target.id)
       } catch (error) {
         const name = agentTools.find((tool) => tool.slug === mode)?.name ?? mode
@@ -604,11 +629,12 @@ export function useSessionView({
     },
     [
       agentTools,
+      isModeSwitching,
+      handleNewTerminalForProject,
       queryClient,
       panes,
       switchTool,
       setActiveMode,
-      switchMode,
       startAgent,
       switchToSession,
     ],

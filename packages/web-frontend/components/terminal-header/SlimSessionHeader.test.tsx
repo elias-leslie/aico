@@ -7,7 +7,14 @@ import { UnifiedTerminalHeaderContent } from './UnifiedTerminalHeaderContent'
 import { WhereChip } from './WhereChip'
 
 vi.mock('@/lib/hooks/use-agent-tools', () => ({
-  useAgentTools: () => ({ enabledTools: [], agentTools: [], isLoading: false }),
+  useAgentTools: () => ({
+    enabledTools: [
+      { slug: 'codex', name: 'Codex' },
+      { slug: 'claude-code', name: 'Claude Code' },
+    ],
+    agentTools: [],
+    isLoading: false,
+  }),
 }))
 vi.mock('@/lib/hooks/use-terminal-panes', () => ({
   useTerminalPanes: () => ({ renamePane: vi.fn() }),
@@ -62,6 +69,38 @@ afterEach(() => {
 })
 
 describe('Slim session header', () => {
+  it('puts the phone picker in the session menu and drops a stale confirmation on refresh', () => {
+    const onModeSwitch = vi.fn()
+    const header = (generation: string) => (
+      <UnifiedTerminalHeaderContent
+        session={{
+          ...projectSession,
+          paneAgent: {
+            id: 'sess-1',
+            mode: 'claude-code',
+            generation,
+            can_respawn: true,
+          },
+          workingDir: null,
+        }}
+        onModeSwitch={onModeSwitch}
+        isMobile
+      />
+    )
+    const view = render(header('old'))
+    expect(screen.queryByTestId('mode-toggle')).toBeNull()
+    fireEvent.click(screen.getByRole('img', { name: 'Runs Claude Code' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    fireEvent.click(screen.getByTestId('pane-overflow-menu'))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Shell and agents' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+    fireEvent.click(screen.getByText('Replace Claude Code here…'))
+    expect(screen.getByTestId('confirm-dialog')).toBeVisible()
+    view.rerender(header('new'))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(onModeSwitch).not.toHaveBeenCalled()
+  })
+
   it('discards the previous checkout and never guesses another folder or host', async () => {
     const row = {
       project_id: 'aico',

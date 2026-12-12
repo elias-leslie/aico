@@ -5,7 +5,7 @@ import type {
 } from '@/components/terminal.types'
 import type { UploadDone } from '@/lib/hooks/use-terminal-action-handlers'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
-import type { ActiveSession, SessionRef } from '@/lib/utils/slot'
+import type { ActiveSession, ModeChoice, SessionRef } from '@/lib/utils/slot'
 
 export interface TerminalContentProps {
   // Session state
@@ -24,7 +24,7 @@ export interface TerminalContentProps {
   onCloseSession: (session: ActiveSession) => void
   handleOpenTerminalManager?: () => void
   handleUploadClick: (sessionId?: string) => void
-  onModeSwitch: (session: ActiveSession, mode: string) => void
+  onModeSwitch: (session: ActiveSession, mode: ModeChoice) => void
   isModeSwitching: boolean
 
   // File upload

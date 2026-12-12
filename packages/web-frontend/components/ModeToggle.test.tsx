@@ -1,6 +1,8 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { AgentTool } from '@/lib/hooks/use-agent-tools'
+import { fromPane } from '@/lib/utils/slot'
+import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import { ModeToggle } from './ModeToggle'
 
 const mockTool = (overrides: Partial<AgentTool>): AgentTool => ({
@@ -23,220 +25,168 @@ const mockTool = (overrides: Partial<AgentTool>): AgentTool => ({
   ...overrides,
 })
 
+const tools = [
+  mockTool({ name: 'Claude Code' }),
+  mockTool({ name: 'Codex', slug: 'codex' }),
+]
+
+function shown(mode = 'claude-code', withAgent = true, canReplace = true) {
+  const shell = {
+    ...SESSION_BASE,
+    id: 's',
+    mode: 'shell',
+    is_alive: true,
+    name: 'Testing',
+    working_dir: null,
+  }
+  const agent = {
+    ...shell,
+    id: 'a',
+    mode: 'claude-code',
+    generation: 'first',
+    can_respawn: canReplace,
+  }
+  return fromPane({
+    id: 'p',
+    pane_type: 'project',
+    pane_order: 0,
+    pane_name: 'Testing',
+    project_id: 'aico',
+    active_mode: mode,
+    is_detached: false,
+    created_at: null,
+    sessions: withAgent ? [shell, agent] : [shell],
+  })
+}
+
+function open(session = shown()) {
+  const onChange = vi.fn()
+  render(
+    <ModeToggle session={session} onChange={onChange} agentTools={tools} />,
+  )
+  const trigger = screen.getByTestId('mode-toggle')
+  trigger.focus()
+  fireEvent.click(trigger)
+  return { onChange, trigger }
+}
+const click = (name: string) =>
+  fireEvent.click(screen.getByRole('button', { name }))
+
 describe('ModeToggle', () => {
-  it('is a labelled control saying what runs, without claiming a restart', () => {
-    render(
-      <ModeToggle
-        value="claude-code"
-        onChange={vi.fn()}
-        agentTools={[mockTool({ name: 'Claude Code' })]}
-      />,
-    )
-    const button = screen.getByTestId('mode-toggle')
-    expect(button).toHaveTextContent('RunsClaude Code')
-    expect(button).toHaveAttribute(
-      'aria-label',
+  it('offers an immediate way to open Shell and keep the current agent', () => {
+    const { onChange, trigger } = open()
+    expect(trigger).toHaveTextContent('RunsClaude Code')
+    expect(trigger).toHaveAccessibleName(
       'Runs Claude Code. Change what runs here.',
     )
-  })
-
-  it('shows the mark alone on a phone, with what runs in its name', () => {
-    render(
-      <ModeToggle
-        value="shell"
-        isMobile
-        onChange={vi.fn()}
-        agentTools={[mockTool({})]}
-      />,
+    expect(screen.getByRole('dialog')).toHaveTextContent(
+      'Opening Shell keeps Claude Code running.',
     )
-    const toggle = screen.getByTestId('mode-toggle')
-    expect(toggle).toHaveTextContent(/^$/)
-    expect(toggle.getAttribute('aria-label')).toMatch(/Shell/)
+    expect(
+      screen
+        .getByRole('button', { name: 'Codex' })
+        .querySelector('[data-agent-icon="codex"]'),
+    ).toHaveAttribute('aria-hidden', 'true')
+    click('Open Shell')
+    expect(onChange).toHaveBeenCalledWith('shell')
   })
 
-  it('opens an explanation and each option with what it does, never switching on the first click', () => {
+  it('returns to the existing agent from Shell, even without a tool catalogue', () => {
     const onChange = vi.fn()
     render(
       <ModeToggle
-        value="claude-code"
+        session={shown('shell')}
         onChange={onChange}
-        agentTools={[
-          mockTool({ name: 'Claude Code' }),
-          mockTool({ id: 'agy', name: 'Antigravity', slug: 'agy' }),
-        ]}
+        agentTools={[]}
+        toolsFailed
       />,
     )
     fireEvent.click(screen.getByTestId('mode-toggle'))
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Couldn’t load agents.',
+    )
+    click('Return to claude-code')
+    expect(onChange).toHaveBeenCalledWith('claude-code')
+  })
+
+  it('stages even a first start and leaves Shell running', () => {
+    const { onChange } = open(shown('shell', false))
+    click('Codex')
+    expect(screen.getByText(/Shell stays open/)).toBeVisible()
+    expect(screen.queryByText(/Replace/)).toBeNull()
     expect(onChange).not.toHaveBeenCalled()
-    expect(screen.getByTestId('mode-explainer')).toHaveTextContent(
-      'ends Claude Code and starts the new one',
-    )
-    expect(
-      screen.getByRole('menuitem', { name: /Claude Code.*Running now/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('menuitem', { name: /Antigravity.*replaces it/ }),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByRole('menuitem', { name: /Shell.*opens the shell/ }),
-    ).toBeInTheDocument()
+    click('Start Codex')
+    expect(onChange).toHaveBeenCalledWith('codex')
   })
 
-  it('from a shell, the menu says the shell keeps running beside the agent', () => {
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={vi.fn()}
-        agentTools={[mockTool({ name: 'Claude Code' })]}
-      />,
-    )
-    fireEvent.click(screen.getByTestId('mode-toggle'))
-    expect(screen.getByTestId('mode-explainer')).toHaveTextContent(
-      'starts it beside the shell, which keeps running',
-    )
-  })
+  it.each(['shell', 'claude-code'])(
+    'keeps the agent by default from %s',
+    (mode) => {
+      const { onChange } = open(shown(mode))
+      click('Codex')
+      click('Codex')
+      expect(onChange).not.toHaveBeenCalled()
+      click('Start Codex in a new session')
+      expect(onChange).toHaveBeenCalledWith({ action: 'new', mode: 'codex' })
+    },
+  )
 
-  it('from a shell, an agent row says it starts it', () => {
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={vi.fn()}
-        agentTools={[mockTool({ name: 'Claude Code' })]}
-      />,
-    )
-    fireEvent.click(screen.getByTestId('mode-toggle'))
-    expect(
-      screen.getByRole('menuitem', { name: /Claude Code.*starts it/ }),
-    ).toBeInTheDocument()
-  })
-
-  it('shows each option with its tinted mark next to the label', () => {
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={vi.fn()}
-        agentTools={[
-          mockTool({}),
-          mockTool({ id: 'agy', name: 'Antigravity', slug: 'agy' }),
-        ]}
-      />,
-    )
-
-    fireEvent.click(screen.getByTestId('mode-toggle'))
-
-    for (const [label, slug, fill] of [
-      ['Shell', 'shell', '#8A8F98'],
-      ['Claude', 'claude-code', '#D97757'],
-      ['Antigravity', 'agy', '#3186FF'],
-    ]) {
-      const item = screen.getByRole('menuitem', {
-        name: new RegExp(`^${label}`),
+  it.each(['shell', 'claude-code'])(
+    'requires explicit confirmation from %s, with initial focus on Cancel',
+    async (mode) => {
+      const { onChange } = open(shown(mode))
+      click('Codex')
+      click('Replace Claude Code here…')
+      expect(screen.getByText(/stops the work Claude Code/)).toBeVisible()
+      expect(screen.getByText('Cancel')).toHaveFocus()
+      click('Cancel')
+      expect(onChange).not.toHaveBeenCalled()
+      click('Replace Claude Code here…')
+      expect(onChange).not.toHaveBeenCalled()
+      click('Stop Claude Code and replace')
+      expect(onChange).toHaveBeenCalledExactlyOnceWith({
+        action: 'replace',
+        mode: 'codex',
       })
-      const mark = item.querySelector(`[data-agent-icon="${slug}"]`)
-      expect(mark).toHaveAttribute('aria-hidden', 'true')
-      expect(mark?.querySelector('svg')).toHaveAttribute('fill', fill)
-    }
+    },
+  )
+
+  it('never offers to replace a retained agent', () => {
+    open(shown('shell', true, false))
+    click('Codex')
+    expect(screen.getByText('Start Codex in a new session')).toBeVisible()
+    expect(screen.queryByText(/Replace/)).toBeNull()
   })
 
-  it('switches only when an option is picked', async () => {
-    const onChange = vi.fn().mockResolvedValue(undefined)
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={onChange}
-        agentTools={[mockTool({})]}
-      />,
-    )
-    fireEvent.click(screen.getByTestId('mode-toggle'))
-    fireEvent.click(screen.getByRole('menuitem', { name: /^Claude/ }))
-    await waitFor(() => expect(onChange).toHaveBeenCalledWith('claude-code'))
-  })
-
-  it('picking the running mode changes nothing', () => {
-    const onChange = vi.fn()
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={onChange}
-        agentTools={[mockTool({})]}
-      />,
-    )
-    fireEvent.click(screen.getByTestId('mode-toggle'))
-    fireEvent.click(screen.getByRole('menuitem', { name: /^Shell/ }))
+  it('lets Escape dismiss confirmation and picker without starting anything', async () => {
+    const { trigger, onChange } = open()
+    click('Codex')
+    click('Replace Claude Code here…')
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByTestId('confirm-dialog')).toBeNull()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(trigger).toHaveFocus())
     expect(onChange).not.toHaveBeenCalled()
   })
 
-  it('closes the mode menu on Escape and returns focus to the toggle', async () => {
-    render(
+  it('keeps the phone mark passive and labels the busy and unavailable states', () => {
+    const props = { session: shown(), onChange: vi.fn(), agentTools: [] }
+    const view = render(
       <ModeToggle
-        value="shell"
-        onChange={vi.fn()}
-        agentTools={[
-          mockTool({}),
-          mockTool({ id: 't2', name: 'Codex', slug: 'codex' }),
-        ]}
+        {...props}
+        agentTools={tools}
+        phone={{ open: false, close: vi.fn() }}
       />,
     )
-    const button = screen.getByTestId('mode-toggle')
-    fireEvent.click(button)
-    await screen.findByRole('menu')
-    fireEvent.keyDown(document, { key: 'Escape' })
-    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull())
-    expect(document.activeElement).toBe(button)
-  })
-
-  it('is disabled and says why when no agent tools are loaded', () => {
-    render(<ModeToggle value="shell" onChange={vi.fn()} />)
-    const button = screen.getByTestId('mode-toggle')
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute(
-      'aria-label',
-      'This session runs a shell. No agents are set up to switch to.',
-    )
-  })
-
-  it('shows loading state via aria-busy when isLoading is true', () => {
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={vi.fn()}
-        isLoading
-        agentTools={[mockTool({})]}
-      />,
-    )
-    const button = screen.getByTestId('mode-toggle')
-    expect(button).toHaveAttribute('aria-busy', 'true')
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute('aria-label', 'Switching what runs here…')
-  })
-
-  it('does not open when disabled', () => {
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={vi.fn()}
-        disabled
-        agentTools={[mockTool({})]}
-      />,
-    )
+    expect(screen.getByRole('img', { name: 'Runs Claude Code' })).toBeVisible()
+    expect(screen.queryByRole('button')).toBeNull()
+    view.rerender(<ModeToggle {...props} isLoading />)
+    expect(screen.getByRole('button')).toBeDisabled()
+    expect(screen.getByRole('button')).toHaveAttribute('aria-busy', 'true')
+    view.rerender(<ModeToggle {...props} session={shown('shell', false)} />)
     fireEvent.click(screen.getByTestId('mode-toggle'))
-    expect(screen.queryByRole('menu')).toBeNull()
-  })
-
-  it('resets loading state after onChange rejects', async () => {
-    const onChange = vi.fn().mockRejectedValue(new Error('fail'))
-    render(
-      <ModeToggle
-        value="shell"
-        onChange={onChange}
-        agentTools={[mockTool({})]}
-      />,
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'No agents are available.',
     )
-    fireEvent.click(screen.getByTestId('mode-toggle'))
-    fireEvent.click(screen.getByRole('menuitem', { name: /^Claude/ }))
-    await waitFor(() => expect(onChange).toHaveBeenCalled())
-    await waitFor(() => {
-      expect(screen.getByTestId('mode-toggle')).not.toBeDisabled()
-    })
   })
 })

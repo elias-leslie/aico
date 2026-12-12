@@ -262,12 +262,6 @@ select {
   }
 }
 
-.lantern-mode.phone {
-  height: 44px;
-  gap: 6px;
-  padding: 0 8px;
-}
-
 .lantern-mode:hover:not(:disabled),
 .lantern-mode[aria-expanded="true"] {
   background: var(--paper-veil);
@@ -1251,9 +1245,9 @@ div.xterm .xterm-viewport {
   box-shadow: var(--shadow-soft);
 }
 
-@media (pointer: coarse) {
+@media (max-width: 767px), (pointer: coarse) {
   .lantern-jump {
-    height: 40px;
+    height: 44px;
     padding: 0 16px;
     font-size: 13px;
   }
@@ -1380,9 +1374,9 @@ div.xterm .xterm-viewport {
   text-align: left;
 }
 
-@media (pointer: coarse) {
+@media (max-width: 767px), (pointer: coarse) {
   .lantern-file-row {
-    min-height: 42px;
+    min-height: 44px;
   }
 }
 
@@ -1650,6 +1644,15 @@ div.xterm .xterm-viewport {
 }
 
 @media (max-width: 1023px), (pointer: coarse) {
+  .lantern-new-session .lantern-btn.small,
+  .lantern-new-session .lantern-seg button {
+    min-height: 44px;
+  }
+
+  .lantern-new-session .lantern-field :is(input, textarea) {
+    font-size: 16px;
+  }
+
   .lantern-seg.compact button {
     height: 44px;
     padding: 0 16px;
@@ -1667,7 +1670,9 @@ div.xterm .xterm-viewport {
     width: 44px;
     height: 44px;
   }
+}
 
+@media (max-width: 767px), (pointer: coarse) {
   .files-go .lantern-field,
   .files-go .lantern-btn,
   .files-chip,
@@ -1963,6 +1968,8 @@ a.lantern-ask-attached {
     min-height: 44px;
   }
 
+  .lantern-ask-later,
+  .lantern-ask-more,
   .lantern-ask .lantern-ask-option,
   .lantern-ask .lantern-ask-note,
   .lantern-session-ask-head {

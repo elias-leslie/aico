@@ -11,7 +11,8 @@ import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { renameTarget } from '@/lib/utils/slot'
 import { visibleWorkbenchTabs, workbenchTip } from '@/lib/workbench'
 import { CaptureSheet } from '../capture/CaptureSheet'
-import { SideEdgeButton } from '../frame/SideEdgeButton'
+import { useFrame } from '../frame/FrameContext'
+import { SideEdgeButton, sideIsAway } from '../frame/SideEdgeButton'
 import { ModeToggle } from '../ModeToggle'
 import { PaneOverflowMenu } from '../PaneOverflowMenu'
 import { ContextFillBadge } from './ContextFillBadge'
@@ -27,7 +28,7 @@ const CHECK_IN_SHELL_NOTE =
 /**
  * Slim session header:
  * - Desktop: [ModeToggle?] [state badge] [name] [context fill] [where chip] …… [P3 preview slot] [Workbench toggle] [⋯]
- * - Phone:   [≡] [ModeToggle?] [state dot] [name] …… [Workbench] [⋯] + slim checkout sub-strip
+ * - Phone:   [≡] [tool mark] [state dot] [name] …… [Workbench] [⋯] + slim checkout sub-strip
  * Standalone Files, Notes, Capture, and the always-open 260px search box are removed:
  * Files & Notes live 1 tap inside Workbench, Capture moves into `⋯` (desktop) and
  * the typing bar (phone), and Find in output opens via Alt+F or `⋯`.
@@ -53,7 +54,26 @@ export const UnifiedTerminalHeaderContent = memo(
     isMobile = false,
     connectionStatus,
   }: UnifiedTerminalHeaderProps) {
-    const { enabledTools } = useAgentTools()
+    const {
+      enabledTools,
+      isLoading: toolsLoading,
+      isError: toolsFailed,
+    } = useAgentTools()
+    const frame = useFrame()
+    const compact = isMobile || sideIsAway(frame)
+    const [pickerFor, setPickerFor] = useState<string | null>(null)
+    const agent = session.paneAgent
+    // Never carry an open picker or confirmation across a change of launch.
+    const pickerKey = [
+      session.id,
+      session.sessionId,
+      session.mode,
+      agent?.id,
+      agent?.generation,
+      agent?.mode,
+    ].join('/')
+    const offerPicker =
+      compact && session.canSwitchMode && !!session.paneId && !!onModeSwitch
     const { isCollaborator, permissions, publicHost } = useAuthSession()
     const viewChanges = !isCollaborator || permissions?.viewChanges === true
     const { renamePane } = useTerminalPanes()
@@ -94,6 +114,7 @@ export const UnifiedTerminalHeaderContent = memo(
         />
       ) : null)
     const hasSessionActions =
+      offerPicker ||
       !!onOpenFind ||
       !isCollaborator ||
       !!onUpload ||
@@ -117,11 +138,20 @@ export const UnifiedTerminalHeaderContent = memo(
           {/* The session's tool mark; switches shell <-> agent on a project */}
           {session.canSwitchMode && onModeSwitch && (
             <ModeToggle
-              value={session.mode}
+              key={pickerKey}
+              session={session}
               onChange={onModeSwitch}
-              disabled={isModeSwitching}
               isLoading={isModeSwitching}
-              isMobile={isMobile}
+              phone={
+                compact
+                  ? {
+                      open: pickerFor === pickerKey,
+                      close: () => setPickerFor(null),
+                    }
+                  : undefined
+              }
+              toolsLoading={toolsLoading}
+              toolsFailed={toolsFailed}
               agentTools={enabledTools}
             />
           )}
@@ -198,7 +228,11 @@ export const UnifiedTerminalHeaderContent = memo(
 
             {hasSessionActions && (
               <PaneOverflowMenu
-                key={session.sessionId}
+                key={pickerKey}
+                onChooseMode={
+                  offerPicker ? () => setPickerFor(pickerKey) : undefined
+                }
+                isModeSwitching={isModeSwitching}
                 onFind={onOpenFind}
                 onCapture={
                   !isCollaborator ? () => setCaptureOpen(true) : undefined

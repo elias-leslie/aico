@@ -1,6 +1,7 @@
 'use client'
 
 import {
+  ArrowLeftRight,
   Camera,
   Clock,
   Link2,
@@ -21,11 +22,14 @@ import {
   type TerminalFontSize,
 } from '@/lib/hooks/use-terminal-settings'
 import { CheckInPanel } from './CheckInPanel'
+import { ConfirmationDialog } from './ConfirmationDialog'
 import { MenuItemButton } from './MenuItemButton'
 
 export interface PaneOverflowMenuProps {
   linkSessionId?: string | null
   publicHost?: string
+  onChooseMode?: () => void
+  isModeSwitching?: boolean
   onFind?: () => void
   onCapture?: () => void
   captureWaiting?: number
@@ -56,6 +60,8 @@ const ICON = 'h-[18px] w-[18px]'
 export function PaneOverflowMenu({
   linkSessionId,
   publicHost,
+  onChooseMode,
+  isModeSwitching,
   onFind,
   onCapture,
   captureWaiting = 0,
@@ -71,6 +77,7 @@ export function PaneOverflowMenu({
   onFontSizeChange,
   isMobile = false,
 }: PaneOverflowMenuProps) {
+  const [confirmReset, setConfirmReset] = useState(false)
   const [isOpen, setIsOpen] = useState(false)
   const [copied, setCopied] = useState<'ok' | 'manual' | null>(null)
   const sessionLink =
@@ -104,7 +111,10 @@ export function PaneOverflowMenu({
   useEffect(() => {
     if (!isOpen) return
     const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeMenu()
+      if (e.key === 'Escape') {
+        closeMenu()
+        buttonRef.current?.focus()
+      }
     }
     document.addEventListener('keydown', handleEscape)
     return () => document.removeEventListener('keydown', handleEscape)
@@ -142,13 +152,26 @@ export function PaneOverflowMenu({
         <MoreHorizontal className={ICON} strokeWidth={1.7} />
       </button>
 
+      {onReset && confirmReset && (
+        <ConfirmationDialog
+          isOpen
+          title="Reset this session?"
+          message="This stops the current work and restarts the session everywhere it’s open. To refresh the screen without interrupting work, use Redraw."
+          confirmText="Reset session"
+          onCancel={() => setConfirmReset(false)}
+          onConfirm={() => {
+            setConfirmReset(false)
+            onReset()
+          }}
+        />
+      )}
       {isOpen && (
         <div
           ref={menuRef}
           role="menu"
           aria-label="Session menu"
           data-testid="pane-overflow-menu-items"
-          className={`lantern-sheet lantern-enter absolute right-0 top-full z-50 mt-1.5 rounded-xl p-1.5 ${view === 'check-in' ? 'w-[min(300px,calc(100vw-16px))]' : 'min-w-[232px]'}`}
+          className={`lantern-sheet lantern-enter absolute right-0 top-full z-50 mt-1.5 max-h-[calc(var(--terminal-viewport-height,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-xl p-1.5 ${view === 'check-in' || isMobile ? 'w-[min(300px,calc(100vw-16px))]' : 'min-w-[232px]'}`}
         >
           {view === 'check-in' && checkInSessionId ? (
             <CheckInPanel
@@ -159,6 +182,18 @@ export function PaneOverflowMenu({
             />
           ) : (
             <>
+              {onChooseMode && (
+                <MenuItemButton
+                  icon={<ArrowLeftRight className={ICON} strokeWidth={1.7} />}
+                  label="Shell and agents"
+                  onClick={run(() => {
+                    buttonRef.current?.focus()
+                    onChooseMode()
+                  })}
+                  isMobile
+                  unavailable={isModeSwitching ? 'Switching…' : undefined}
+                />
+              )}
               {onFind && (
                 <MenuItemButton
                   icon={<Search className={ICON} strokeWidth={1.7} />}
@@ -298,7 +333,11 @@ export function PaneOverflowMenu({
                 <MenuItemButton
                   icon={<RotateCcw className={ICON} strokeWidth={1.7} />}
                   label="Reset session"
-                  onClick={run(onReset)}
+                  variant="danger"
+                  onClick={run(() => {
+                    buttonRef.current?.focus()
+                    setConfirmReset(true)
+                  })}
                   isMobile={isMobile}
                 />
               )}

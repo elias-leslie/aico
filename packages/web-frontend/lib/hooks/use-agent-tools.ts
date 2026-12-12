@@ -85,16 +85,24 @@ export function useSessionAgentTools(
   }
 }
 
-async function switchPaneAgentTool(
-  paneId: string,
-  agentToolSlug: string,
-): Promise<TerminalPane> {
+interface ToolChange {
+  paneId: string
+  slug: string
+  /** Omit for a first start. The server refuses to replace anything else. */
+  replace?: { id: string; mode: string; generation: string }
+}
+
+async function switchPaneAgentTool({
+  paneId,
+  slug,
+  replace,
+}: ToolChange): Promise<TerminalPane> {
   return apiFetch(
     `/api/panes/${paneId}/agent-tool`,
     {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agent_tool_slug: agentToolSlug }),
+      body: JSON.stringify({ agent_tool_slug: slug, replace }),
     },
     'Failed to switch agent tool',
   )
@@ -123,17 +131,15 @@ export function useAgentTools() {
   const defaultTool = enabledTools.find((t) => t.is_default) ?? enabledTools[0]
 
   const switchToolMutation = useMutation({
-    mutationFn: ({ paneId, slug }: { paneId: string; slug: string }) =>
-      switchPaneAgentTool(paneId, slug),
-    onSuccess: () => {
+    mutationFn: switchPaneAgentTool,
+    onSettled: () => {
       queryClient.invalidateQueries({ queryKey: ['terminal-panes'] })
       queryClient.invalidateQueries({ queryKey: ['terminal-sessions'] })
     },
   })
 
   const switchTool = useCallback(
-    async (paneId: string, slug: string) =>
-      switchToolMutation.mutateAsync({ paneId, slug }),
+    (change: ToolChange) => switchToolMutation.mutateAsync(change),
     [switchToolMutation],
   )
 

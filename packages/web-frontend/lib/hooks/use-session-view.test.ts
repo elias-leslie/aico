@@ -1,13 +1,13 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { buildActiveSessions } from '@/lib/utils/slot'
+import { buildActiveSessions, fromPane } from '@/lib/utils/slot'
 import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import {
   afterSessionEnds,
   agentNeedsStart,
   deriveActiveSessionId,
+  modeChangeTarget,
   modeSwitchFailure,
-  needsAgentSwitch,
   newPaneSessionId,
   parsePersistedSessionId,
   projectLinkSessionId,
@@ -160,13 +160,51 @@ describe('opening a project link', () => {
 })
 
 describe('session actions', () => {
-  it('starts or replaces the agent unless the pane already runs it; shell only toggles', () => {
-    const p = pane('p', [session('s'), session('a', { mode: 'claude' })])
-    expect(needsAgentSwitch(p, 'codex')).toBe(true)
-    expect(needsAgentSwitch(p, 'claude')).toBe(false)
-    expect(needsAgentSwitch(p, 'shell')).toBe(false)
-    // A shell-only pane has no agent session to toggle to: it gets one.
-    expect(needsAgentSwitch(pane('p', [session('s')]), 'codex')).toBe(true)
+  it('only navigates or starts the first agent without explicit replacement', () => {
+    const shell = session('s')
+    const empty = pane('p', [shell])
+    const p = pane('p', [
+      shell,
+      session('a', { mode: 'claude', generation: 'g1' }),
+    ])
+    const onShell = fromPane(p)
+    expect(modeChangeTarget(onShell, 'claude', [p]).kind).toBe('show')
+    expect(
+      modeChangeTarget(fromPane({ ...p, active_mode: 'claude' }), 'shell', [p])
+        .kind,
+    ).toBe('show')
+    expect(modeChangeTarget(fromPane(empty), 'codex', [empty]).kind).toBe(
+      'start',
+    )
+    expect(() => modeChangeTarget(fromPane(empty), 'codex', [p])).toThrow()
+    expect(() => modeChangeTarget(onShell, 'codex', [p])).toThrow()
+    expect(() => modeChangeTarget(onShell, 'claude', [empty])).toThrow()
+    const change = { action: 'replace', mode: 'codex' } as const
+    expect(modeChangeTarget(onShell, change, [p])).toEqual({
+      kind: 'replace',
+      paneId: 'p',
+      replace: { id: 'a', mode: 'claude', generation: 'g1' },
+    })
+    const now = pane('p', [
+      shell,
+      session('a', { mode: 'claude', generation: 'g2' }),
+    ])
+    expect(() => modeChangeTarget(onShell, change, [now])).toThrow()
+  })
+
+  it('never targets a different session in the same project', () => {
+    const owned = pane('owned', [session('s')])
+    const other = pane('other', [session('elsewhere')])
+    const [external] = buildActiveSessions(
+      [],
+      [session('linked', { is_external: true, project_id: 'aico' })],
+      new Map(),
+    )
+    expect(() => modeChangeTarget(fromPane(owned), 'codex', [other])).toThrow()
+    expect(() => modeChangeTarget(external, 'codex', [other])).toThrow()
+    expect(() =>
+      modeChangeTarget(fromPane(owned), 'codex', [{ ...other, id: 'owned' }]),
+    ).toThrow()
   })
 
   it('says plainly what failed when the shell/agent switch is refused', () => {

@@ -25,6 +25,9 @@ import {
   getCoordinatorBadge,
 } from './coordinator-badge'
 
+/** A plain slug can only show an existing session or start the first agent. */
+export type ModeChoice = string | { action: 'new' | 'replace'; mode: string }
+
 /** What the UI offers on a session, from the backend's `can_*` flags. */
 export interface SessionCapabilities {
   /** Rename the session in Tether (otherwise a rename names its container). */
@@ -79,6 +82,11 @@ interface SessionMetadata {
   slotId?: string
   /** Backing container/pane id when managed by a web app container. */
   paneId?: string
+  /** The launch a tool change would replace, even when Shell is in front. */
+  paneAgent?: Pick<
+    TerminalSession,
+    'id' | 'mode' | 'generation' | 'can_respawn'
+  >
   /** Modes of companion live sessions (read by sidebar/end-dialog helpers). */
   alsoRunning?: string[]
 }
@@ -236,6 +244,7 @@ interface BuildActiveSessionInput {
   title: string
   mode: string
   sessionMode?: string
+  paneAgent?: SessionMetadata['paneAgent']
   companions?: SessionCompanion[]
   isExternal: boolean
   createdAt?: string | null
@@ -262,6 +271,7 @@ function createActiveSession(input: BuildActiveSessionInput): ActiveSession {
   const alsoRunning = companions.map((c) => c.mode)
   const shared = {
     ...meta,
+    paneAgent: input.paneAgent,
     ...(slotId ? { slotId } : {}),
     ...(paneId ? { paneId } : {}),
     ...(alsoRunning.length > 0 ? { alsoRunning } : {}),
@@ -353,6 +363,9 @@ export function fromPane(pane: TerminalPane): ActiveSession {
   return createActiveSession({
     id: `pane-${pane.id}`,
     paneId: pane.id,
+    paneAgent: pane.sessions.find(
+      (s) => s.mode !== 'shell' && s.is_alive !== false,
+    ),
     projectId: isProject
       ? pane.project_id
       : (activeSession?.project_id ?? null),

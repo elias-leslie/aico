@@ -531,26 +531,45 @@ export function buildApi(deps: ApiDeps): Router {
       requirePaneInteract(ctx.user, pane)
       if (!pane.project_id) throw new HttpError(400, 'Only project panes support agent tools')
       const slug = await requireTool(ref)
-      const agent = pane.sessions.find((session) => session.mode !== SHELL_MODE)
-      if (agent?.can_respawn) {
+      if (slug === SHELL_MODE) throw new HttpError(400, 'Choose an agent to start')
+      const agents = pane.sessions.filter((session) => session.mode !== SHELL_MODE)
+      const agent = agents[0]
+      // A first start (including from an older client) never authorizes a
+      // replacement. Fence the exact launch the user saw, even behind Shell.
+      if (agent || body.replace !== undefined) {
+        const expected = objectBody(body.replace)
+        if (
+          agents.length !== 1 ||
+          !agent?.can_respawn ||
+          !agent.generation ||
+          expected.id !== agent.id ||
+          expected.generation !== agent.generation ||
+          expected.mode !== agent.mode ||
+          slug === agent.mode
+        ) {
+          throw new HttpError(
+            409,
+            'Can’t replace this agent. Reopen the session or start a new one.',
+          )
+        }
+        const generation = agent.generation
         const descriptor = await tetherCall(
-          () => tether.loadTui(agent.id, String(agent.generation), slug),
+          () => tether.loadTui(agent.id, generation, slug),
           `Session ${agent.id} not found`,
         )
         store.updateLink(agent.id, { mode: descriptor.tool || slug })
       } else {
         const shell = pane.sessions.find((session) => session.mode === SHELL_MODE)
+        if (!shell) throw new HttpError(409, 'This shell has ended.')
         // The row is named for the session on screen: the new agent takes that name, so the
         // switch doesn't rename the row (the shell's name would otherwise vanish from the list).
-        const shown = pane.sessions.find((session) => session.mode === pane.active_mode) ?? shell
-        const keep = shown ? (shown.task ?? (shown.name !== shown.id ? shown.name : null)) : null
-        if (agent) await endSession(agent.id)
+        const keep = shell.task ?? (shell.name !== shell.id ? shell.name : null)
         const created = await newSession({
           paneId: id,
           mode: slug,
           projectId: pane.project_id,
-          workingDir: shell?.working_dir ?? null,
-          host: shell?.host ?? agent?.host ?? null,
+          workingDir: shell.working_dir,
+          host: shell.host,
           name: keep,
         })
         if (ctx.user?.multiUser && ctx.user.email) {

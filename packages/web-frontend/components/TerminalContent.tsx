@@ -80,6 +80,7 @@ function TerminalContentBody({
   const shown = getShownSession(activeSessions, activeSessionId)
   // A deep link or a session picked from the sheet shows that session.
   const setSheetOpen = frame?.setSheetOpen
+  const onPage = !!frame?.page
   // Not on first render: a page opened by its link (/needs-you on a phone)
   // keeps its sheet open.
   const firstSession = useRef(true)
@@ -89,7 +90,7 @@ function TerminalContentBody({
       firstSession.current = false
       return
     }
-    setSheetOpen?.(false)
+    if (!onPage && activeSessionId) setSheetOpen?.(false)
   }, [activeSessionId])
   useShownSessionPublisher(shown)
   const canDock = frame?.docked === true
@@ -171,8 +172,8 @@ function TerminalContentBody({
       />
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col overflow-visible"
-        // Full covers the session: it keeps its size underneath, out of reach.
-        inert={atFull}
+        // Both the phone sheet and Full cover a still-mounted session.
+        inert={atFull || (!canDock && !!frame?.sheetOpen)}
         data-testid="session-side"
       >
         {/* The session, file upload input, and upload status toasts */}
