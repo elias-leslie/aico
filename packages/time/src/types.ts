@@ -240,6 +240,7 @@ export interface InvoiceClientSnapshot {
   name: string
   email?: string | null
   address?: string | null
+  /** Older snapshots only. New invoices omit private notes. */
   notes?: string | null
 }
 
@@ -251,7 +252,8 @@ export interface InvoiceLineItem {
   readonly user_email: string
   readonly user_name: string
   readonly source: TimeEntrySource
-  readonly note: string
+  /** Older snapshots only. */
+  readonly note?: string
   readonly raw_minutes: number
   readonly billable_minutes: number
   readonly adjustment_min: number
@@ -312,7 +314,8 @@ export interface InvoiceExpenseLine {
   readonly billing_month?: string | null
   readonly description: string
   readonly category: string | null
-  readonly note: string
+  /** Older snapshots only. */
+  readonly note?: string
   readonly amount_cents: number
   readonly expense_id: string | null
   readonly recurring_template_id: string | null
@@ -329,6 +332,22 @@ export interface InvoicePersonSummary {
   readonly entry_count: number
 }
 
+export interface InvoicePresentation {
+  readonly summary: string
+  readonly appendix: boolean
+  readonly deliverables: readonly {
+    readonly title: string
+    readonly description: string
+    readonly minutes: number
+    readonly amount_cents: number
+    readonly details: readonly {
+      readonly date: string
+      readonly description: string
+      readonly minutes: number
+    }[]
+  }[]
+}
+
 export interface InvoiceSnapshot {
   readonly schema_version: 1
   readonly id: string
@@ -338,6 +357,7 @@ export interface InvoiceSnapshot {
   readonly project_name: string
   readonly role_title?: string | null
   readonly client: Readonly<InvoiceClientSnapshot>
+  readonly presentation?: InvoicePresentation
   readonly range_start: string
   readonly range_end: string
   readonly rate_breakdown: InvoiceRateBreakdown | null
@@ -394,6 +414,14 @@ export interface BuildInvoiceInput {
   client: string | InvoiceClientSnapshot | null
   range: { start: string; end: string }
   entries: readonly TimeEntryRecord[]
+  /** Preview only. Report missing sync on success instead of refusing period close. */
+  preview?: boolean
+  /** Reviewed client text keyed by the original time entry ID. */
+  presentation?: {
+    summary: string
+    appendix: boolean
+    work: Readonly<Record<string, { title: string; description: string }>>
+  }
   /** Hourly rates in major currency units (e.g. dollars/hour), keyed by email or `'default'`. */
   rates: Readonly<Record<string, number>>
   /** Optional role / title on the project (e.g. "Director of Engineering, Security, and Architecture"). */
@@ -430,6 +458,8 @@ export type BuildInvoiceResult =
   | {
       readonly ok: true
       readonly invoice: InvoiceSnapshot
+      /** Preview only. Never part of the invoice or its serialized metadata. */
+      readonly behindPeers?: readonly BehindPeer[]
       readonly line_items_json: string
       readonly retainer_json: string | null
       readonly expenses_json: string

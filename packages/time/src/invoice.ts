@@ -12,6 +12,7 @@ import {
   type InvoiceExpenseLine,
   type InvoiceLineItem,
   type InvoicePersonSummary,
+  type InvoicePresentation,
   type InvoiceRateBreakdown,
   type InvoiceRetainerLine,
   type InvoiceRetainerSummary,
@@ -143,6 +144,12 @@ export function checkPeriodWatermarks(
   if (!end) {
     throw new RangeError(`Invalid rangeEnd timestamp: "${rangeEnd}"`)
   }
+  const { checked, failure } = assessWatermarks(end, peers)
+  return failure ?? { ok: true, checked }
+}
+
+// A preview needs both the verified sync times and the same failure that would block issue.
+function assessWatermarks(end: { ms: number; iso: string }, peers: readonly PeerWatermark[]) {
   const behind: BehindPeer[] = []
   const checked: Record<string, string> = {}
 
@@ -161,15 +168,11 @@ export function checkPeriodWatermarks(
     }
   }
 
-  if (behind.length > 0) {
-    return {
-      ok: false,
-      error: 'peer_watermark_behind',
-      range_end: end.iso,
-      peers: behind,
-    }
-  }
-  return { ok: true, checked }
+  const failure =
+    behind.length > 0
+      ? ({ ok: false, error: 'peer_watermark_behind', range_end: end.iso, peers: behind } as const)
+      : null
+  return { checked, failure }
 }
 
 /**
@@ -355,7 +358,48 @@ function normalizeClient(
     name: client.name.trim() || fallbackName,
     ...(client.email ? { email: client.email.trim() } : {}),
     ...(client.address ? { address: client.address.trim() } : {}),
-    ...(client.notes ? { notes: client.notes.trim() } : {}),
+  }
+}
+
+function summarizeTitles(titles: string[]): string {
+  const [first, second, ...others] = titles
+  return others.length > 1 ? `${first}, ${second} and ${others.length} more` : titles.join(', ')
+}
+
+function buildPresentation(
+  input: NonNullable<BuildInvoiceInput['presentation']>,
+  lines: readonly InvoiceLineItem[],
+): InvoicePresentation {
+  const groups = new Map<
+    string,
+    {
+      title: string
+      description: string
+      minutes: number
+      amount_cents: number
+      details: { date: string; description: string; minutes: number }[]
+    }
+  >()
+  // Use each priced line once, in invoice order. Retainer and overage stay separate.
+  for (const line of lines) {
+    const work = Object.hasOwn(input.work, line.entry_id) ? input.work[line.entry_id] : undefined
+    const title = work?.title.trim() || 'Project work'
+    const description = work?.description.trim() ?? ''
+    let group = groups.get(title)
+    if (!group) {
+      group = { title, description: '', minutes: 0, amount_cents: 0, details: [] }
+      groups.set(title, group)
+    }
+    // Lead with the first reviewed description and keep every entry in the appendix.
+    group.description ||= description
+    group.minutes += line.minutes
+    group.amount_cents += line.amount_cents
+    group.details.push({ date: line.date, description, minutes: line.minutes })
+  }
+  return {
+    summary: input.summary.trim() || summarizeTitles([...groups.keys()]),
+    appendix: input.appendix,
+    deliverables: [...groups.values()],
   }
 }
 
@@ -500,7 +544,6 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     tplId: string,
     description: string,
     category: string | null,
-    note: string,
     amountCents: number,
   ) => {
     const months = normalizeMonths(input.recurringBillingMonths?.[tplId])
@@ -514,7 +557,6 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
         billing_month: months[0],
         description,
         category,
-        note,
         amount_cents: amountCents,
         expense_id: null,
         recurring_template_id: tplId,
@@ -531,7 +573,6 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
         billing_month: month,
         description: `${description} (${month})`,
         category,
-        note,
         amount_cents: amountCents,
         expense_id: null,
         recurring_template_id: tplId,
@@ -552,7 +593,6 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
       tplId,
       tpl.description.trim() || 'Monthly expense',
       tpl.category?.trim() || null,
-      '',
       amountCents,
     )
   }
@@ -592,17 +632,13 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
         tplId,
         item.description.trim() || 'Monthly expense',
         item.category?.trim() || null,
-        item.note?.trim() || '',
         amountCents,
       )
     }
   }
 
-  // Watermark check runs BEFORE accepting period close so missing collaborator sync always blocks.
-  const watermarkCheck = checkPeriodWatermarks(end.iso, requiredPeers)
-  if (!watermarkCheck.ok) {
-    return watermarkCheck
-  }
+  const { checked, failure } = assessWatermarks(end, requiredPeers)
+  if (failure && input.preview !== true) return failure
 
   if (alreadyInvoiced.length > 0) {
     return {
@@ -633,7 +669,6 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
         date,
         description: expense.description.trim() || 'Project expense',
         category: expense.category?.trim() || null,
-        note: expense.note.trim(),
         amount_cents: Math.round(expense.amountCents),
         expense_id: expense.id,
         recurring_template_id: expense.recurringTemplateId?.trim() || null,
@@ -719,7 +754,6 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
       user_email: email,
       user_name: userName,
       source: entry.source,
-      note: entry.note.trim(),
       raw_minutes: entry.raw_minutes,
       billable_minutes: entry.billable_minutes,
       adjustment_min: entry.adjustment_min,
@@ -866,6 +900,9 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     project_name: input.project.name.trim() || input.project.id,
     ...(roleTitle ? { role_title: roleTitle } : {}),
     client: clientSnapshot,
+    ...(input.presentation
+      ? { presentation: buildPresentation(input.presentation, lineItems) }
+      : {}),
     range_start: start.iso,
     range_end: end.iso,
     rate_breakdown: rateBreakdown,
@@ -890,7 +927,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     currency: (input.currency?.trim() || 'USD').toUpperCase(),
     issued_by: input.issuedBy?.trim() || issuerEmail || 'owner',
     issued_at: issuedAt,
-    watermarks_checked: { ...watermarkCheck.checked },
+    watermarks_checked: checked,
   }
 
   const lineItemsJson = JSON.stringify(lineItems)
@@ -899,6 +936,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
   const metaJson = JSON.stringify({
     hub_id: snapshot.hub_id,
     project_name: snapshot.project_name,
+    presentation: snapshot.presentation,
     currency: snapshot.currency,
     role_title: roleTitle,
     rate_breakdown: rateBreakdown,
@@ -906,13 +944,14 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     retainer_months: retainerMonths,
     recurring_expense_months: recurringExpenseMonths,
     discount_lines: discountLines,
-    watermarks_checked: { ...watermarkCheck.checked },
+    watermarks_checked: snapshot.watermarks_checked,
   })
   const clientJson = JSON.stringify(clientSnapshot)
 
   return {
     ok: true,
     invoice: deepFreeze(snapshot),
+    ...(failure ? { behindPeers: failure.peers } : {}),
     line_items_json: lineItemsJson,
     retainer_json: retainerJson,
     expenses_json: expensesJson,

@@ -3,12 +3,14 @@ import {
   type ActivityEvent,
   type AgentTranscript,
   type BillingDiscount,
+  type BuildInvoiceInput,
   buildInvoiceSnapshot,
   checkPeriodWatermarks,
   computeEffectiveHourlyRate,
   computeRetainerPeriod,
   effectiveMinutes,
   formatInvoiceNumber,
+  type InvoicePresentation,
   type ProjectExpense,
   type RecurringExpenseTemplate,
   roundUpMinutes,
@@ -300,6 +302,236 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     },
   ]
 
+  const sampleInvoice = (): BuildInvoiceInput => ({
+    hubId: 'KG',
+    seq: 7,
+    project: { id: 'seeyousunday', name: 'See You Sunday' },
+    client: 'Mara Events',
+    range: { start: '2026-12-01', end: '2026-12-31' },
+    entries: sampleEntries(),
+    rates: { default: 150, 'nate@example.com': 120 },
+    issuerEmail: 'kasadis@example.com',
+    watermarks: { 'nate@example.com': '2027-01-01T00:00:00.000Z' },
+    now: '2027-01-01T01:00:00.000Z',
+  })
+
+  const sampleExpense: ProjectExpense = {
+    id: 'expense',
+    projectId: 'seeyousunday',
+    userEmail: 'nate@example.com',
+    incurredOn: '2026-12-10',
+    description: 'Registration',
+    amountCents: 1_500,
+    billable: true,
+    status: 'approved',
+    note: 'Private expense note',
+    invoiceId: null,
+  }
+
+  it('previews the real retainer and expenses while reporting only the peers still behind', () => {
+    const entries = sampleEntries()
+    entries[1].ended_at = '2026-12-09T22:00:00.000Z'
+    entries[1].raw_minutes = 480
+    entries[1].billable_minutes = 480
+    const synced = '2027-01-01T00:00:00.000Z'
+    const input: BuildInvoiceInput = {
+      ...sampleInvoice(),
+      entries,
+      retainer: { amountCents: 300_000, retainerHours: 24 },
+      expenses: [
+        { kind: 'recurring', id: 'tools', description: 'Subscriptions', amountCents: 40_000 },
+      ],
+      presentation: {
+        summary: 'Checkout and RSVP updates',
+        appendix: false,
+        work: {
+          e1: { title: 'Checkout', description: 'Payment form' },
+          e2: { title: 'RSVP', description: 'Mobile layout' },
+        },
+      },
+      watermarks: { current: synced, late: '2026-12-30T18:00:00.000Z' },
+    }
+    const blocked = buildInvoiceSnapshot(input)
+    if (blocked.ok || blocked.error !== 'peer_watermark_behind') throw new Error('Expected guard')
+    expect(buildInvoiceSnapshot({ ...input, preview: false })).toEqual(blocked)
+    const preview = buildInvoiceSnapshot({ ...input, preview: true })
+    if (!preview.ok) throw new Error('Expected preview')
+    expect(preview.behindPeers).toEqual(blocked.peers)
+    expect(preview.behindPeers).toMatchObject([
+      { id: 'late', synced_at: '2026-12-30T18:00:00.000Z' },
+      { email: 'nate@example.com', synced_at: null },
+    ])
+    expect(preview.invoice).toMatchObject({
+      schema_version: 1,
+      total_minutes: 570,
+      retainer_summary: { included_minutes: 1440, used_minutes: 570, remaining_minutes: 870 },
+      retainer_cents: 300_000,
+      labor_cents: 0,
+      expenses_cents: 40_000,
+      total_cents: 340_000,
+      presentation: {
+        summary: 'Checkout and RSVP updates',
+        appendix: false,
+        deliverables: [
+          { minutes: 90, amount_cents: 0 },
+          { minutes: 480, amount_cents: 0 },
+        ],
+      },
+    })
+    expect(preview.invoice.watermarks_checked).toEqual({ current: synced })
+    expect(JSON.parse(preview.meta_json).watermarks_checked).toEqual({ current: synced })
+    expect(preview.invoice).not.toHaveProperty('behindPeers')
+    expect(JSON.parse(preview.meta_json)).not.toHaveProperty('behindPeers')
+
+    const watermarks = { current: synced, late: synced, 'nate@example.com': synced }
+    const issued = buildInvoiceSnapshot({ ...input, watermarks })
+    if (!issued.ok) throw new Error('Expected issue after sync')
+    expect(issued.invoice).toEqual({ ...preview.invoice, watermarks_checked: watermarks })
+    expect(issued).not.toHaveProperty('behindPeers')
+    expect(buildInvoiceSnapshot({ ...input, watermarks, preview: true })).toEqual(issued)
+  })
+
+  it('still rejects duplicates, empty invoices and invalid ranges in previews with missing sync', () => {
+    const input = { ...sampleInvoice(), preview: true, watermarks: { missing: null } }
+    const entries = sampleEntries()
+    entries[0].invoice_id = 'prior'
+    expect(buildInvoiceSnapshot({ ...input, entries })).toEqual({
+      ok: false,
+      error: 'entries_already_invoiced',
+      entry_ids: ['e1'],
+    })
+    const expense = { ...sampleExpense, invoiceId: 'prior' }
+    expect(buildInvoiceSnapshot({ ...input, expenses: [expense] })).toEqual({
+      ok: false,
+      error: 'expenses_already_invoiced',
+      expense_ids: ['expense'],
+    })
+    expect(buildInvoiceSnapshot({ ...input, entries: [] })).toEqual({
+      ok: false,
+      error: 'no_billable_entries',
+    })
+    expect(buildInvoiceSnapshot({ ...input, range: { start: 'bad', end: 'bad' } })).toMatchObject({
+      ok: false,
+      error: 'invalid_range',
+    })
+  })
+
+  it('groups reviewed work by title from the original rounded lines and freezes the details', () => {
+    const [first, second, excluded] = sampleEntries()
+    const short = {
+      ...first,
+      ended_at: '2026-12-08T10:20:00.000Z',
+      raw_minutes: 20,
+      billable_minutes: 20,
+      adjustment_min: 2,
+    }
+    const later = {
+      ...short,
+      id: 'later',
+      started_at: '2026-12-10T10:00:00.000Z',
+      ended_at: '2026-12-10T10:20:00.000Z',
+    }
+    const work = {
+      e1: { title: 'Checkout', description: 'Payment form' },
+      e2: { title: 'RSVP', description: 'Mobile layout' },
+      later: { title: 'Checkout', description: 'Receipt layout' },
+      [excluded.id]: { title: 'Excluded', description: 'Internal only' },
+    }
+    const built = buildInvoiceSnapshot({
+      ...sampleInvoice(),
+      entries: [later, second, excluded, short],
+      rates: { default: 100.05, 'nate@example.com': 120 },
+      presentation: { summary: '  ', appendix: true, work },
+    })
+    if (!built.ok || !built.invoice.presentation) throw new Error('Expected reviewed presentation')
+    const charges = built.invoice.line_items.map((l) => [l.entry_id, l.rate_cents, l.amount_cents])
+    expect(charges).toEqual([
+      ['e1', 10_005, 3_669],
+      ['e2', 12_000, 12_000],
+      ['later', 10_005, 3_669],
+    ])
+    const presentation: InvoicePresentation = built.invoice.presentation
+    work.e1.description = 'Edited later'
+    expect(presentation).toEqual({
+      summary: 'Checkout, RSVP',
+      appendix: true,
+      deliverables: [
+        {
+          title: 'Checkout',
+          description: 'Payment form',
+          minutes: 44,
+          amount_cents: 7_338, // 2 × 3,669, not 7,337 from re-pricing 44 minutes
+          details: [
+            { date: '2026-12-08', description: 'Payment form', minutes: 22 },
+            { date: '2026-12-10', description: 'Receipt layout', minutes: 22 },
+          ],
+        },
+        {
+          title: 'RSVP',
+          description: 'Mobile layout',
+          minutes: 60,
+          amount_cents: 12_000,
+          details: [{ date: '2026-12-09', description: 'Mobile layout', minutes: 60 }],
+        },
+      ],
+    })
+    expect(JSON.parse(built.meta_json).presentation).toEqual(presentation)
+    expect(Object.isFrozen(presentation)).toBe(true)
+    expect(Object.isFrozen(presentation.deliverables)).toBe(true)
+    expect(Object.isFrozen(presentation.deliverables[0])).toBe(true)
+    expect(Object.isFrozen(presentation.deliverables[0].details)).toBe(true)
+    expect(Object.isFrozen(presentation.deliverables[0].details[0])).toBe(true)
+  })
+
+  it('keeps a long list of titles out of the fallback summary without dropping work', () => {
+    const [entry] = sampleEntries()
+    const titles = ['Checkout', 'RSVP', 'Reminders', 'Guest list']
+    const entries = titles.map((_, i) => ({ ...entry, id: `entry-${i}` }))
+    const work = Object.fromEntries(
+      entries.map(({ id }, i) => [id, { title: titles[i], description: '' }]),
+    )
+    const built = buildInvoiceSnapshot({
+      ...sampleInvoice(),
+      entries,
+      presentation: { summary: '', appendix: false, work },
+    })
+    if (!built.ok) throw new Error('Expected invoice')
+    expect(built.invoice.presentation?.summary).toBe('Checkout, RSVP and 2 more')
+    expect(built.invoice.presentation?.deliverables.map((group) => group.title)).toEqual(titles)
+  })
+
+  it.each([false, true])('omits private notes from every output (presentation %s)', (reviewed) => {
+    const input = sampleInvoice()
+    const built = buildInvoiceSnapshot({
+      ...input,
+      client: { name: 'Client', address: 'Billing address', notes: 'Private client note' },
+      entries: [{ ...input.entries[0], id: 'constructor', note: 'Private time note' }],
+      expenses: [
+        sampleExpense,
+        {
+          kind: 'recurring',
+          id: 'tools',
+          description: 'Subscriptions',
+          amountCents: 40_000,
+          note: 'Private recurring note',
+        },
+      ],
+      presentation: reviewed ? { summary: '', appendix: true, work: {} } : undefined,
+    })
+    if (!built.ok) throw new Error('Expected invoice')
+    expect(JSON.stringify(built)).not.toContain('Private')
+    expect(JSON.parse(built.client_json)).toEqual({ name: 'Client', address: 'Billing address' })
+    expect(JSON.parse(built.line_items_json)[0]).not.toHaveProperty('note')
+    expect(JSON.parse(built.expenses_json)).toEqual(built.invoice.expense_lines)
+    for (const line of built.invoice.expense_lines) expect(line).not.toHaveProperty('note')
+    if (reviewed) {
+      expect(built.invoice.presentation).toMatchObject({
+        summary: 'Project work',
+        deliverables: [{ description: '', minutes: 90, details: [{ description: '' }] }],
+      })
+    }
+  })
+
   it('refuses period close when any contributing collaborator watermark is behind range.end or missing', () => {
     const behind = buildInvoiceSnapshot({
       hubId: 'kasadis-gem',
@@ -394,7 +626,9 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     client.name = 'MUTATED CLIENT'
     rates.default = 999
 
-    expect(built.invoice.line_items[0].note).toBe('Checkout sheet wiring')
+    expect(built.invoice.line_items[0]).not.toHaveProperty('note')
+    expect(built.invoice).not.toHaveProperty('presentation')
+    expect(JSON.parse(built.meta_json)).not.toHaveProperty('presentation')
     expect(built.invoice.line_items[0].minutes).toBe(90)
     expect(built.invoice.client.name).toBe('Mara Events')
     expect(JSON.parse(built.line_items_json)[0].amount_cents).toBe(22_500)
@@ -589,6 +823,7 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
       range: { start: '2026-12-01', end: '2026-12-31' },
       entries: [],
       rates: {},
+      presentation: { summary: '', appendix: false, work: {} },
       retainer: { amountCents: 300_000, includesHours: true },
       expenses: [
         { kind: 'recurring', id: 'codex', description: 'Codex Pro', amountCents: 20_000 },
@@ -599,6 +834,11 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     expect(retainerOnly.ok).toBe(true)
     if (!retainerOnly.ok) throw new Error('Expected retainer-only ok')
     expect(retainerOnly.invoice.line_items).toEqual([])
+    expect(retainerOnly.invoice.presentation).toEqual({
+      summary: '',
+      appendix: false,
+      deliverables: [],
+    })
     expect(retainerOnly.invoice.total_minutes).toBe(0)
     expect(retainerOnly.invoice.retainer_cents).toBe(300_000)
     expect(retainerOnly.invoice.expenses_cents).toBe(40_000)

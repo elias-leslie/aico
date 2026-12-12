@@ -37,6 +37,7 @@ export {
   type InvoiceExpenseLine,
   type InvoiceLineItem,
   type InvoicePersonSummary,
+  type InvoicePresentation,
   type InvoiceRateBreakdown,
   type InvoiceRecurringExpenseInput,
   type InvoiceRetainerInput,
