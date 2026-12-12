@@ -1,0 +1,57 @@
+.panel .settings {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+}
+
+.settings dd {
+  font-family: var(--font-ui);
+}
+
+.payer {
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+}
+
+.fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+}
+
+.fields label {
+  display: grid;
+  flex: 1 1 240px;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 4px;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.fields .date {
+  flex: 0 1 150px;
+}
+
+.fields input,
+.fields select {
+  width: 100%;
+}
+
+.fields + p {
+  margin-block: 6px;
+}
+
+@media (max-width: 1023px), (pointer: coarse) {
+  .panel input,
+  .panel a {
+    min-height: 44px;
+  }
+}
+
+@media print {
+  .panel[data-no-print] {
+    display: none;
+  }
+}
