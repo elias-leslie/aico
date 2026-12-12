@@ -81,6 +81,69 @@ const runnerFor = (
     log: (line) => logs.push(line),
   })
 
+it.each(['ok', 'failed'] as const)(
+  'refreshes local Status when the lease host finishes a whole slot between ticks (%s)',
+  async (state) => {
+    const local = new JobStore(':memory:')
+    const remote = new JobStore(':memory:')
+    const slot = Date.parse('2026-12-12T01:05:00Z')
+    const next = Date.parse('2026-12-19T01:05:00Z')
+    let now = slot - 1000
+    const status = new StatusStore(':memory:', () => now)
+    const row = () => status.read().rows.find((entry) => entry.id === 'jobs/backup')
+    try {
+      status.upsert([
+        parseRow({
+          id: 'b/machine',
+          what: 'b',
+          kind: 'machine',
+          machine: 'b',
+          state: 'ok',
+          meaning: 'Running.',
+          next_run: new Date(next).toISOString(),
+        }),
+      ])
+      remote.ensure(job.kind, now)
+      remote.record(job.kind, { state: 'ok', meaning: 'Finished.' }, now, 'b', slot, now)
+      const runner = new Runner({
+        store: local,
+        jobs: [{ ...job, lease_host: 'b', workers: ['a', 'b'] }],
+        machine: 'a',
+        holder: 'a:1',
+        now: () => now,
+        authority: () => remote,
+        act: async () => {
+          throw new Error('The lease host already ran this slot')
+        },
+        postRows: async (rows) => void status.upsert(rows),
+      })
+      runner.start()
+      await runner.tick()
+      expect(row()?.next_run).toBe(new Date(slot).toISOString())
+      const lease = remote.claim(job.kind, { holder: 'b:1', machine: 'b' }, slot, 60_000)
+      if (!lease) throw new Error('no remote lease')
+      const meaning = state === 'ok' ? 'Finished.' : 'Exited 1.'
+      remote.complete(lease, { state, meaning, runId: lease.leaseId }, slot, next)
+      now = slot + 10 * 60_000
+      expect(row()?.shown).toBe('late')
+      await runner.tick()
+      await runner.idle()
+      expect(row()).toMatchObject({
+        shown: state,
+        machine: 'b',
+        last_run: new Date(slot).toISOString(),
+        run_id: lease.leaseId,
+        next_run: new Date(next).toISOString(),
+      })
+      expect(remote.get(job.kind)?.fence).toBe(lease.fence)
+    } finally {
+      local.close()
+      remote.close()
+      status.close()
+    }
+  },
+)
+
 it.each([
   [false, false],
   [true, false],

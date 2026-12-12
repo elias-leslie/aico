@@ -71,7 +71,7 @@ export class Runner {
   private readonly running = new Map<string, Promise<void>>()
   private readonly unsent = new Map<string, StatusRow>()
   /** What each queued row last said (see rowSignature), so a state another machine changed is sent again. */
-  private readonly announced = new Map<string, { signature: string; leased: boolean }>()
+  private readonly announced = new Map<string, { signature: string; refreshAt: number }>()
   /** Every kind this process has known (its row may be from before a restart), to take the row down when the routine is removed. */
   private readonly rowKinds = new Set<string>()
   /** Jobs held elsewhere whose lease host held a lease when last asked: not stood in for until
@@ -187,9 +187,9 @@ export class Runner {
         }
       if (!lease) {
         const announced = this.announced.get(job.kind)
-        // A completion can commit remotely while its reply is lost. Refresh the
-        // row after that run or startup; settled future jobs need no extra reads.
-        if (remote !== store && (!announced || announced.leased))
+        // Another worker can finish the whole slot between ticks. Once due, read
+        // the result even if we never saw a lease or lost the completion reply.
+        if (remote !== store && (!announced || this.now() >= announced.refreshAt))
           try {
             const state = await remote.get(job.kind)
             if (state && announced?.signature !== rowSignature(state, this.now()))
@@ -419,7 +419,11 @@ export class Runner {
     const row = jobRow(job, state, now)
     this.unsent.set(row.id, row)
     this.rowKinds.add(job.kind)
-    this.announced.set(job.kind, { signature: rowSignature(state, now), leased: !!state.leaseId })
+    const due = state.paused ? Infinity : state.nextRun
+    this.announced.set(job.kind, {
+      signature: rowSignature(state, now),
+      refreshAt: state.leaseId ? now : due,
+    })
   }
 
   private async flush(): Promise<void> {
