@@ -1,9 +1,12 @@
 // Cloudflare is read only here. Aico gets Status on every run and drift notices
 // only when all sections are available.
 import { createHash } from 'node:crypto'
+import type { LookupAddress } from 'node:dns'
+import { lookup } from 'node:dns/promises'
 import { chmodSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { BlockList, isIP } from 'node:net'
 import { basename, dirname, join } from 'node:path'
-import { checkServerIdentity, connect } from 'node:tls'
+import { type ConnectionOptions, checkServerIdentity, connect, type TLSSocket } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
 import { withFileLock, writeFileDurable } from '@aico/shared/durable-file'
 import { maskKnownSecrets, maskSecrets } from '@aico/shared/secrets'
@@ -176,6 +179,13 @@ const app = fields({
   destinations: optional(list(fields({ type: required, uri: required }))),
   policies: list(policy),
   session_duration: optional(safe),
+  mfa_config: optional(
+    fields({
+      mfa_disabled: optional(flag),
+      allowed_authenticators: optional(list(required)),
+      session_duration: optional(safe),
+    }),
+  ),
   allowed_idps: optional(list(id)),
   auto_redirect_to_identity: optional(flag),
   allow_authenticate_via_warp: optional(flag),
@@ -284,11 +294,83 @@ function complete(input: unknown) {
   return data
 }
 
-function certificate(host: string): Promise<Data['tls'][number]> {
+// Node applies IPv4 subnet rules to IPv4-mapped IPv6 addresses as well.
+const unicastV6 = new BlockList()
+unicastV6.addSubnet('2000::', 3, 'ipv6')
+unicastV6.addSubnet('::ffff:0:0', 96, 'ipv6')
+const special = new BlockList()
+special.addSubnet('0.0.0.0', 8)
+special.addSubnet('10.0.0.0', 8)
+special.addSubnet('100.64.0.0', 10)
+special.addSubnet('127.0.0.0', 8)
+special.addSubnet('169.254.0.0', 16)
+special.addSubnet('172.16.0.0', 12)
+special.addSubnet('192.0.0.0', 24)
+special.addSubnet('192.0.2.0', 24)
+special.addSubnet('192.88.99.0', 24)
+special.addSubnet('192.168.0.0', 16)
+special.addSubnet('198.18.0.0', 15)
+special.addSubnet('198.51.100.0', 24)
+special.addSubnet('203.0.113.0', 24)
+special.addSubnet('224.0.0.0', 3) // multicast and reserved
+special.addSubnet('2001::', 23, 'ipv6') // IETF protocol assignments, including benchmarks
+special.addSubnet('2001:db8::', 32, 'ipv6')
+special.addSubnet('2002::', 16, 'ipv6') // 6to4
+special.addSubnet('3ffe::', 16, 'ipv6')
+special.addSubnet('3fff::', 20, 'ipv6')
+
+export function isGlobalIp(address: string): boolean {
+  const family = isIP(address)
+  if (family === 4) return !special.check(address)
+  return (
+    family === 6 &&
+    !address.includes('%') &&
+    unicastV6.check(address, 'ipv6') &&
+    !special.check(address, 'ipv6')
+  )
+}
+
+async function edgeIp(host: string, io: IO) {
+  const local = await io.lookup(host, { all: true })
+  requireData(local.length)
+  if (local.every(({ address }) => isGlobalIp(address))) return local[0].address
+
+  // A split view can include both public and local answers. Discard the whole set.
+  for (const [query, recordType, family] of [
+    ['A', 1, 4],
+    ['AAAA', 28, 6],
+  ] as const) {
+    const url = new URL(tls.dohUrl)
+    requireData(url.protocol === 'https:')
+    url.searchParams.set('name', host)
+    url.searchParams.set('type', query)
+    const response = await io.http(url, {
+      headers: { accept: 'application/dns-json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(readTimeoutMs),
+    })
+    requireData(response.ok)
+    const body = object(await response.json())
+    requireData(body.Status === 0)
+    for (const { type, data } of list(object)(body.Answer ?? [])) {
+      if (type !== recordType || typeof data !== 'string') continue
+      if (isIP(data) === family && isGlobalIp(data)) return data
+    }
+  }
+  throw new Error('No global edge address.')
+}
+
+async function certificate(host: string, io: IO): Promise<Data['tls'][number]> {
+  const targetIp = await edgeIp(host, io)
   return new Promise((resolve, reject) => {
     // Inspect only the edge certificate. Send no application traffic. An expired
     // leaf can still be inspected, but never trust an unrelated certificate.
-    const socket = connect({ host, port: tls.port, servername: host, rejectUnauthorized: false })
+    const socket = io.connect({
+      host: targetIp,
+      port: tls.port,
+      servername: host,
+      rejectUnauthorized: false,
+    })
     socket.setTimeout(readTimeoutMs, () => socket.destroy(new Error('TLS timeout')))
     socket.once('error', reject)
     socket.once('close', () => reject(new Error('TLS closed')))
@@ -330,7 +412,8 @@ async function registry(http: typeof fetch) {
 interface IO {
   directory: string
   run: Execute
-  certificate: typeof certificate
+  lookup: (host: string, options: { all: true }) => Promise<LookupAddress[]>
+  connect: (options: ConnectionOptions) => TLSSocket
   http: typeof fetch
   now: () => Date
 }
@@ -384,7 +467,7 @@ async function collect(io: IO) {
     }
   }
   const external = Promise.all([
-    read('tls', () => Promise.all(tls.hosts.map(io.certificate))),
+    read('tls', () => Promise.all(tls.hosts.map((host) => certificate(host, io)))),
     read('rdap', () => registry(io.http)),
   ])
   await read('grant', async () => grant(await st('status')))
@@ -416,6 +499,7 @@ const titles = {
   unproxied: 'A DNS record bypasses the Cloudflare proxy',
   bypass: 'A policy bypasses Cloudflare Access',
   empty: 'A Cloudflare Access app has no policies',
+  app: 'An unapproved Cloudflare Access app was found',
   'policy-link': 'An Access app has an unapproved policy',
   'origin-tls': 'Tunnel origin certificate verification changed',
   broad: 'A Cloudflare Access rule is broad',
@@ -443,8 +527,8 @@ function drift(data: Data, now: number) {
   for (const a of data.apps) {
     if (!a.policies.length) add('empty', a.name)
     const approved = baseline.apps.find((app) => app.id === a.id)
-    if (approved && a.policies.some((p) => !approved.policies.includes(p.id)))
-      add('policy-link', a.name)
+    if (!approved) add('app', a.name)
+    else if (a.policies.some((p) => !approved.policies.includes(p.id))) add('policy-link', a.name)
     if (a.type !== 'self_hosted') continue
     const destinations = a.destinations?.filter((d) => d.type === 'public').map((d) => d.uri)
     for (const uri of destinations ?? a.self_hosted_domains ?? (a.domain ? [a.domain] : [])) {
@@ -838,7 +922,8 @@ export async function cloudflareGuard(
   const io: IO = {
     directory: settings.directory,
     run: execute,
-    certificate,
+    lookup,
+    connect,
     http: fetch,
     now: () => new Date(),
     ...overrides,

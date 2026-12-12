@@ -6,6 +6,7 @@
   "readTimeoutMs": 30000,
   "rdapUrl": "https://pubapi.registry.google/rdap/domain/summitflow.dev",
   "tls": {
+    "dohUrl": "https://cloudflare-dns.com/dns-query",
     "port": 443,
     "warnDays": 21,
     "criticalDays": 14,
@@ -185,6 +186,12 @@
         "type": "warp",
         "domains": ["summitflow.cloudflareaccess.com/warp"],
         "policies": ["0e12b505-3c15-4d11-b51a-16317b654223"]
+      },
+      {
+        "id": "30faf930-4a04-4520-bde5-98094c45ca38",
+        "type": "app_launcher",
+        "domains": ["summitflow.cloudflareaccess.com"],
+        "policies": ["684f0454-c12f-46b4-89fa-719162ac034f"]
       }
     ],
     "policies": [

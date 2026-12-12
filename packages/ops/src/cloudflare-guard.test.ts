@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import {
   chmodSync,
   existsSync,
@@ -12,13 +13,17 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { ConnectionOptions, TLSSocket } from 'node:tls'
 import { jobEnv, majorOf, parseRow } from '@aico/status'
 import { afterEach, expect, it, vi } from 'vitest'
 import settings from '../data/cloudflare-guard.json' with { type: 'json' }
 import { backups } from './backups'
-import { cloudflareGuard } from './cloudflare-guard'
+import { cloudflareGuard, isGlobalIp } from './cloudflare-guard'
 
 const { baseline, tls } = settings
+const splitHost = 'aico.summitflow.dev'
+const loopback = { address: '127.0.0.1', family: 4 }
+const publicV4 = { address: '1.1.1.1', family: 4 }
 const day = '2026-12-12'
 const start = Date.parse(`${day}T12:00:00Z`)
 const after = (days: number) => new Date(start + days * 86_400_000).toISOString()
@@ -193,14 +198,33 @@ function harness() {
     const total_count = h.short && path.includes(h.short) ? count + 1 : count
     return json({ result, result_info: { page: 1, count, total_count } })
   })
-  const certificate = vi.fn(async (host: string) => {
-    if (h.fail === host) throw new Error(stripped)
-    return { host, validFrom: after(-30), validTo: after(data.tlsDays), fingerprint: 'AA:BB' }
+  const lookup = vi.fn(async (_host: string) => [
+    publicV4,
+    { address: '2606:4700::1111', family: 6 },
+  ])
+  const connect = vi.fn(({ servername }: ConnectionOptions) => {
+    if (h.fail === servername) throw new Error(stripped)
+    const socket = new EventEmitter() as TLSSocket
+    Object.assign(socket, {
+      authorized: true,
+      setTimeout() {},
+      destroy() {},
+      getPeerCertificate: () => ({
+        valid_from: after(-30),
+        valid_to: after(data.tlsDays),
+        fingerprint256: 'AA:BB',
+      }),
+    })
+    queueMicrotask(() => socket.emit('secureConnect'))
+    return socket
   })
+  const doh = vi.fn((_url: URL, _request?: RequestInit) => Response.json({ Status: 0 }))
   const http: typeof fetch = async (url, request) => {
     if (String(url) === settings.rdapUrl)
       return Response.json(data.rdap, { status: h.fail === 'rdap' ? 503 : 200 })
-    const { origin, pathname } = new URL(String(url))
+    const parsed = new URL(String(url))
+    const { origin, pathname } = parsed
+    if (origin + pathname === tls.dohUrl) return doh(parsed, request)
     if (origin !== env.AICO_WEB_URL || request?.method !== 'POST')
       throw new Error('Unexpected HTTP request')
     posts.push({ path: pathname, body: JSON.parse(String(request.body)) })
@@ -210,14 +234,15 @@ function harness() {
     const code = await cloudflareGuard(args, env, {
       directory,
       run,
-      certificate,
+      lookup,
+      connect,
       http,
       now: () => new Date(h.now),
     })
     return { code, output: String(log.mock.calls.at(-1)?.[0] ?? '') }
   }
   const check = (...args: string[]) => invoke('run', '--scheduled', '--json', ...args)
-  return Object.assign(h, { invoke, check, run, certificate })
+  return Object.assign(h, { invoke, check, run, lookup, connect, doh })
 }
 
 it('routes the CLI and refuses an invalid flag before reading or writing', async () => {
@@ -226,6 +251,172 @@ it('routes the CLI and refuses an invalid flag before reading or writing', async
   expect(log.mock.calls[0][0]).toContain('cloudflare verify-rollback')
   await expect(backups(['cloudflare', 'run', '--dryrun'])).rejects.toMatchObject({ code: 2 })
 })
+
+it('allows only global edge addresses, including mapped IPv4 in dotted and hex notation', () => {
+  const global = [
+    '1.1.1.1',
+    '100.63.255.255',
+    '100.128.0.0',
+    '172.15.255.255',
+    '172.32.0.0',
+    '198.17.255.255',
+    '198.20.0.0',
+    '223.255.255.255',
+    '2606:4700::1111',
+    '2001:4860:4860::8888',
+    '::ffff:8.8.8.8',
+    '0:0:0:0:0:FFFF:808:808',
+  ]
+  const other = [
+    'localhost',
+    '127.1',
+    '0.1.2.3',
+    '10.0.0.1',
+    '100.64.0.0',
+    '100.127.255.255',
+    '127.255.255.255',
+    '169.254.1.1',
+    '172.16.0.0',
+    '172.31.255.255',
+    '192.0.0.1',
+    '192.0.2.1',
+    '192.88.99.1',
+    '192.168.1.1',
+    '198.18.0.0',
+    '198.19.255.255',
+    '198.51.100.1',
+    '203.0.113.1',
+    '224.0.0.0',
+    '240.0.0.1',
+    '255.255.255.255',
+    '::',
+    '::1',
+    '::127.0.0.1',
+    '::ffff:10.0.0.1',
+    '::FFFF:7f00:1',
+    '::ffff:c0a8:1',
+    '64:ff9b::7f00:1',
+    '100::1',
+    '2001:2::1',
+    '2001:db8::1',
+    '2002:7f00:1::',
+    '3ffe::1',
+    '3fff:fff::1',
+    '4000::1',
+    'fc00::1',
+    'fdff::1',
+    'fe80::1%lo',
+    'febf::1',
+    'ff02::1',
+  ]
+  for (const address of global) expect(isGlobalIp(address), address).toBe(true)
+  for (const address of other) expect(isGlobalIp(address), address).toBe(false)
+})
+
+it('connects to the first public address with the original SNI and skips DoH for global DNS', async () => {
+  const h = harness()
+  expect((await h.check('--dry-run')).code).toBe(0)
+  expect(h.lookup).toHaveBeenCalledWith(tls.hosts[0], { all: true })
+  expect(h.doh).not.toHaveBeenCalled()
+  expect(h.connect).toHaveBeenCalledWith({
+    host: '1.1.1.1',
+    port: tls.port,
+    servername: tls.hosts[0],
+    rejectUnauthorized: false,
+  })
+})
+
+it('resolves split DNS over HTTPS and pins the first global A answer with the original SNI', async () => {
+  const h = harness()
+  h.lookup.mockImplementation(async (host) => (host === splitHost ? [loopback] : [publicV4]))
+  h.doh.mockImplementation(() =>
+    Response.json({
+      Status: 0,
+      Answer: [
+        { type: 5, data: '8.8.8.8' },
+        { type: 1, data: '10.0.0.1' },
+        { type: 1, data: '104.21.1.2' },
+        { type: 1, data: '104.21.1.3' },
+      ],
+    }),
+  )
+  expect(JSON.parse((await h.check('--dry-run')).output).complete).toBe(true)
+  expect(h.doh).toHaveBeenCalledTimes(1)
+  const [url, request] = h.doh.mock.calls[0]
+  expect(url.href).toBe(`https://cloudflare-dns.com/dns-query?name=${splitHost}&type=A`)
+  expect(request).toMatchObject({
+    headers: { accept: 'application/dns-json' },
+    signal: expect.any(AbortSignal),
+  })
+  expect(h.connect).toHaveBeenCalledWith({
+    host: '104.21.1.2',
+    port: tls.port,
+    servername: splitHost,
+    rejectUnauthorized: false,
+  })
+})
+
+it('discards mixed local answers and falls back to AAAA when no global A answer exists', async () => {
+  const h = harness()
+  h.lookup.mockImplementation(async (host) =>
+    host === splitHost ? [publicV4, loopback] : [publicV4],
+  )
+  h.doh.mockImplementation((url) => {
+    const record =
+      url.searchParams.get('type') === 'A'
+        ? { type: 1, data: '192.168.0.1' }
+        : { type: 28, data: '2606:4700::1111' }
+    return Response.json({ Status: 0, Answer: [record] })
+  })
+  expect(JSON.parse((await h.check('--dry-run')).output).complete).toBe(true)
+  expect(h.doh.mock.calls.map(([url]) => url.searchParams.get('type'))).toEqual(['A', 'AAAA'])
+  expect(h.connect).toHaveBeenCalledWith(
+    expect.objectContaining({ host: '2606:4700::1111', servername: splitHost }),
+  )
+})
+
+it.each(['non-global answers', 'empty answers', 'DNS failure', 'HTTP failure'])(
+  'skips TLS and preserves the last good snapshot on DoH %s',
+  async (reason) => {
+    const h = harness()
+    await h.check()
+    const latest = h.file('latest.json')
+    const cached = JSON.parse(h.file('state.json')).scopes.tls
+    h.now += 3600_000
+    h.connect.mockClear()
+    h.lookup.mockResolvedValue([loopback])
+    h.doh.mockImplementation(() => {
+      if (reason === 'empty answers') return Response.json({ Status: 0 })
+      const Answer =
+        reason === 'non-global answers'
+          ? [
+              { type: 1, data: '10.0.0.1' },
+              { type: 1, data: '127.0.0.1' },
+              { type: 1, data: '100.64.0.1' },
+              { type: 1, data: '169.254.1.1' },
+              { type: 28, data: '::1' },
+              { type: 28, data: 'fd00::1' },
+              { type: 28, data: 'fe80::1' },
+              { type: 28, data: '::ffff:192.168.0.1' },
+            ]
+          : [{ type: 1, data: '1.1.1.1' }]
+      return Response.json(
+        { Status: reason === 'DNS failure' ? 3 : 0, Answer },
+        { status: reason === 'HTTP failure' ? 503 : 200 },
+      )
+    })
+    expect(JSON.parse((await h.check()).output)).toMatchObject({
+      complete: false,
+      findings: null,
+      unavailable: ['tls'],
+    })
+    expect(h.doh).toHaveBeenCalled()
+    expect(h.connect).not.toHaveBeenCalled()
+    expect(h.file('latest.json')).toBe(latest)
+    expect(JSON.parse(h.file('state.json')).scopes.tls).toEqual(cached)
+    expect(h.notices()).toEqual([])
+  },
+)
 
 it('reads only Cloudflare metadata, never origins, and a dry run does not create a directory or post', async () => {
   const h = harness()
@@ -238,7 +429,7 @@ it('reads only Cloudflare metadata, never origins, and a dry run does not create
   })
   expect(h.posts).toEqual([])
   expect(existsSync(h.directory)).toBe(false)
-  expect(h.certificate.mock.calls.map(([host]) => host)).toEqual(tls.hosts)
+  expect(h.connect.mock.calls.map(([options]) => options.servername)).toEqual(tls.hosts)
   expect(h.run.mock.calls.filter(([a]) => a[4]?.endsWith('/configurations'))).toHaveLength(10)
   for (const [args] of h.run.mock.calls) {
     expect(args.slice(0, 2)).toEqual(['st', 'cloudflare'])
@@ -293,7 +484,7 @@ it('keeps a complete private daily backup, ignores powered-off tunnels and strip
   await h.check()
   expect(h.history()).toEqual([`${day}.json`, '2026-12-13.json'])
   const info = JSON.parse((await h.invoke('status', '--json')).output)
-  expect(info.lastGood).toMatchObject({ dns: 29, apps: 14, tunnels: 10 })
+  expect(info.lastGood).toMatchObject({ dns: 29, apps: 15, tunnels: 10 })
   expect(info.checks).toEqual(settings.checks)
   expect(h.notices()).toHaveLength(0)
   expect(h.text()).not.toContain(stripped)
@@ -365,10 +556,69 @@ it('keeps the 27-record no-mail baseline quiet and TXT values private', async ()
   }
 })
 
+const launcher = 'summitflow.cloudflareaccess.com'
+it('accepts the 15 apps and 19 policy links with the owner-only launcher and PVE', async () => {
+  const h = harness()
+  expect(h.data.apps).toHaveLength(15)
+  expect(h.data.apps.flatMap((a) => a.policies)).toHaveLength(19)
+  const owner = [{ id: '684f0454-c12f-46b4-89fa-719162ac034f' }]
+  expect(h.data.apps.find((a) => a.type === 'app_launcher')).toMatchObject({
+    id: '30faf930-4a04-4520-bde5-98094c45ca38',
+    domain: launcher,
+    policies: owner,
+  })
+  expect(h.data.apps.find((a) => a.domain === pve.hostname)?.policies).toMatchObject(owner)
+  expect(JSON.parse((await h.check()).output).findings).toEqual([])
+  expect(h.notices()).toEqual([])
+})
+
+it('backs up only the allowed MFA fields and shows the app change in rollback without drift', async () => {
+  const h = harness()
+  await h.check()
+  const app = h.data.apps.find((a) => a.type === 'app_launcher')
+  if (!app) throw new Error('Missing launcher')
+  const mfa = {
+    mfa_disabled: false,
+    allowed_authenticators: ['security_key'],
+    session_duration: '12h',
+  }
+  Object.assign(app, { mfa_config: { ...mfa, client_secret: stripped } })
+  expect(JSON.parse((await h.check()).output).findings).toEqual([])
+  const latest = JSON.parse(h.file('latest.json'))
+  expect(latest.data.apps.find((a: { id: string }) => a.id === app.id).mfa_config).toEqual(mfa)
+  expect(h.notices()).toEqual([])
+  const path = join(h.directory, 'history', `${day}.json`)
+  const result = await h.invoke('verify-rollback', '--snapshot', path, '--json')
+  expect(JSON.parse(result.output).changes).toEqual([
+    { action: 'update', resource: `apps ${app.name}` },
+  ])
+})
+
+it('flags an unknown Access app ID even when the name and policies match an approved app', async () => {
+  const h = harness()
+  const approved = h.data.apps[0]
+  h.data.apps.push({ ...approved, id: fakeId(99) })
+  expect(JSON.parse((await h.check()).output).findings).toEqual([
+    { category: 'app', detail: approved.name, critical: true },
+  ])
+  expect(h.notices()).toEqual([
+    expect.objectContaining({ key: 'cloudflare-drift:app', severity: 'critical' }),
+  ])
+})
+
+it.each([launcher, pve.hostname])('flags an extra policy linked to %s', async (domain) => {
+  const h = harness()
+  const app = h.data.apps.find((a) => a.domain === domain)
+  if (!app) throw new Error('Missing owner-only app')
+  app.policies.push(policy('c33817a9-046a-4062-8e7d-a5d6551b9185'))
+  expect(JSON.parse((await h.check()).output).findings).toEqual([
+    { category: 'policy-link', detail: domain, critical: true },
+  ])
+})
+
 it('allows tightening but flags reattaching the detached service policy to any of the seven apps', async () => {
   const h = harness()
   const shared = 'e828d8b2-d468-48a5-9153-1d738b3a07b6'
-  expect(h.data.apps).toHaveLength(14)
   expect(h.data.policies).toHaveLength(26)
   expect(h.data.policies.some((p) => p.id === shared)).toBe(true)
   expect(h.data.apps.flatMap((a) => a.policies).some((p) => p.id === shared)).toBe(false)
@@ -652,7 +902,8 @@ it('verifies offline, with no effects, and rejects tampering, incomplete data an
   const state = h.file('state.json')
   const snapshot = join(h.directory, 'other.json')
   h.run.mockClear()
-  h.certificate.mockClear()
+  h.lookup.mockClear()
+  h.connect.mockClear()
   h.posts.length = 0
   const verify = async (expected: number) => {
     const result = await h.invoke('verify-rollback', '--snapshot', snapshot, '--json')
@@ -680,7 +931,8 @@ it('verifies offline, with no effects, and rejects tampering, incomplete data an
     await verify(1)
   }
   expect(h.run).not.toHaveBeenCalled()
-  expect(h.certificate).not.toHaveBeenCalled()
+  expect(h.lookup).not.toHaveBeenCalled()
+  expect(h.connect).not.toHaveBeenCalled()
   expect(h.posts).toEqual([])
   expect(h.file('latest.json')).toBe(latest)
   expect(h.file('state.json')).toBe(state)

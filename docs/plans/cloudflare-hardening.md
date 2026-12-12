@@ -14,14 +14,15 @@ Saved OAuth grant (`cloudflare-mcp-oauth`, workstation `davion-sidarli` only):
    - Writes `latest.json` (only on complete required fetch), `state.json` (per-scope last-good cache & active alert state), and `history/YYYY-MM-DD.json` (plus `history/YYYY-MM-DD-<hash8>.json` on config change within a day; no auto-pruning).
 2. **Unexpected public web hosts & Access coverage drift** (DNS + Access apps + Tunnel ingress):
    - The hardened zone has 27 DNS records. The 23 proxied CNAMEs serve 20 private HTTP hosts behind Access, two Fleet TCP peers and one public Pages site. One apex verification TXT and three no-mail protections (null MX, SPF TXT and DMARC TXT) account for the other four records.
-   - The 14 Access apps include 13 self-hosted apps covering the 20 web hosts and one WARP enrollment app. There are no Bypass policies.
+   - The 15 Access apps have 19 policy links. They include 13 self-hosted apps covering the 20 web hosts, WARP enrollment and the app launcher. The launcher and PVE share the same owner-only allow policy. There are no Bypass policies.
    - Critical drift on: any routing DNS record (`A`, `AAAA`, `CNAME`) or non-TCP tunnel ingress hostname without a matching Access app outside the explicit non-Access allowlist; any unexpected/unproxied routing DNS (`A`, `AAAA`, `CNAME`); DNSSEC not active; zone paused/non-active.
    - Back up non-routing records such as `TXT`, `MX`, `CAA`, `SRV` and `NS` without raising public-host alerts. Sanitized TXT values stay in the private snapshots. Omit them from the state cache, logs, Status, notices and CLI output, including rollback diffs.
    - Powered-off host invariant: never inspect origin HTTP reachability or infer exposure/failure from `tunnel.status` (`down`/`inactive`) or `connections === 0`.
 3. **Access Bypass & broad policy drift** (Access apps + reusable policies + groups):
-   - All 26 reusable policies remain. The shared service policy was detached from seven apps (`aico`, `app`, `browser`, `neri`, `bb`, `mf` and `port`). Reattaching it or linking any unapproved policy to a baseline app triggers a critical alert. Removing links stays quiet as long as the app retains a policy.
+   - All 26 reusable policies remain. The shared service policy was detached from seven apps (`aico`, `app`, `browser`, `neri`, `bb`, `mf` and `port`). An unknown app ID or an unapproved policy link on a baseline app triggers a critical alert. Removing links stays quiet as long as the app retains a policy.
    - Critical drift on: any `bypass` policy, any Access app with 0 policies, any broad rule (`everyone`, `email_domain`, `any_valid_service_token`, broad IP CIDR like `0.0.0.0/0` or `::/0`, `geo`), any unapproved email address or unapproved service token UUID added to a policy/group.
 4. **Edge TLS certificate expiry** (direct read-only TLS SNI handshake to Cloudflare edge on configured hostnames; works even when origin host is powered off):
+   - For split DNS, the guard uses public DNS over HTTPS, validates the global IP and sends the original hostname as SNI. `host-steward` still monitors the local Caddy certificate.
    - Warn <= 21 days (Status only), Critical + FCM (`interrupt: 'security'`) <= 14 days.
 5. **Domain registrar expiry & transfer lock** (public Google Registry RDAP `https://pubapi.registry.google/rdap/domain/summitflow.dev`):
    - Warn <= 60 days (Status only), Critical + FCM (`interrupt: 'security'`) <= 30 days or if `client transfer prohibited` disappears.
