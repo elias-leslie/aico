@@ -92,8 +92,9 @@ else
     exit 0
   fi
   rsync "${rsync_base[@]}" "${link[@]}" "$release/" "$HOST:$staging/"
-  # Compare every file's contents, not only size and time.
-  differences="$(rsync "${rsync_base[@]}" --checksum --dry-run --itemize-changes "$release/" "$HOST:$staging/")"
+  # Excluded caches can change a directory's mtime while the release is live.
+  # Verify every file's contents and permissions without comparing directory times.
+  differences="$(rsync "${rsync_base[@]}" --checksum --omit-dir-times --dry-run --itemize-changes "$release/" "$HOST:$staging/")"
   [ -z "$differences" ] || fail "the copy on $HOST differs from the workstation release:
 $(printf '%s\n' "$differences" | head -n 20)"
   ssh_peer "mv '$staging' '$target'"
