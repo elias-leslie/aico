@@ -323,11 +323,13 @@ function buildAgentSetupPrompt(input: {
 }): string {
   const peerName = `collab-${input.deviceSlug}`
   const osLabel = input.os === 'macos' ? 'macOS' : input.os === 'windows' ? 'Windows' : 'Linux'
+  const freshMac = input.os === 'macos' && input.vmMode === 'fresh_vm'
+  const canPair = input.hubName.startsWith('collab-') && input.hubPublicKey && input.hubFleetHost
   const vmPlan =
     input.os === 'macos'
       ? input.vmMode === 'existing_vm'
         ? `Use my existing Linux VM on macOS (ask me which VM/SSH host if not obvious), verify Ubuntu/Debian with systemd + Node 22 + tmux, and keep my macOS home directory unmounted/isolated.`
-        : `Install Lima (brew install lima cloudflared node) if missing and create a fresh isolated Ubuntu 24.04 Lima VM named "${peerName}" using docs/collab/lima-collab.yaml (vmType: vz, mounts: [], forwardAgent: false). Optionally offer to install native/lima-host LaunchAgent for Proxmox-like VM control.`
+        : `Check for Git, Node 22+ and Lima on the Mac (brew install lima node). The join script creates the isolated Ubuntu VM "${peerName}" with no host mounts or SSH agent forwarding.`
       : input.os === 'windows'
         ? input.vmMode === 'existing_vm'
           ? `Use my existing WSL2 / Linux VM (verify systemd=true in /etc/wsl.conf, Node 22+, tmux) and isolate collab work under ~/workspaces/projects.`
@@ -340,9 +342,9 @@ function buildAgentSetupPrompt(input: {
 
   const domainNote =
     input.domainMode === 'custom'
-      ? `I am bringing my own domain/Cloudflare tunnel (${input.customDomain || 'ask me for my domain and tunnel token'}). Configure ~/.config/aico/identity.json and cloudflared with my own hostname and Cloudflare Access aud tag.`
+      ? `I am bringing my own domain/Cloudflare tunnel (${input.customDomain || 'confirm the domain'}). Use manual setup for my hostname, tunnel and Cloudflare Access audience. Do not print credentials.`
       : input.bundleAvailable
-        ? `I downloaded the join bundle file to ~/Downloads/${input.bundleFilename}. Read it (never print or commit any token inside it!) and pass it to scripts/collab-join.sh --bundle ~/Downloads/${input.bundleFilename}.`
+        ? `Use the downloaded file without displaying or committing its contents. ${freshMac ? 'Run this in the checkout on the Mac. The script copies the committed source and bundle into the VM.' : 'Transfer the file privately into the Linux environment first and use its path there.'} Run ./scripts/collab-join.sh --bundle ~/Downloads/${input.bundleFilename}`
         : `My hub hostname will be https://${input.invite.peerHostname || `${peerName}.summitflow.dev`}. Ask me for the Cloudflare Tunnel token from the hub admin if ~/Downloads/${input.bundleFilename} is not present.`
 
   const projectLines =
@@ -359,13 +361,15 @@ function buildAgentSetupPrompt(input: {
     ``,
     `Steps to complete:`,
     `1. VM / host prep: ${vmPlan}`,
-    `2. Clone Aico (https://github.com/elias-leslie/aico.git) inside the Linux environment and run scripts/collab-join.sh (or scripts/install.sh --start).`,
+    `2. Use the agreed Aico checkout ${freshMac ? 'on the Mac, outside the VM' : 'inside Linux'}. ${input.bundleAvailable ? 'Run scripts/collab-join.sh from the repository root with the saved bundle.' : 'Follow the manual setup. Do not run scripts/collab-join.sh without a join bundle.'}`,
     `3. Domain & tunnel config: ${domainNote}`,
     `4. Register these shared projects in Aico (aico projects register ...):`,
     projectLines,
     `5. Keep my personal AI subscriptions (Claude, Codex, Antigravity, Gemini) strictly local inside this environment (localOnly: true — never replicate them).`,
-    `6. Paste the \`aico-peer:...\` output from \`collab-join.sh\` (or raw JSON from \`tether fleet identity full\`) back into ${input.invite.inviteUrl} for one-click approval.`,
-    ...(input.hubPublicKey && input.hubFleetHost
+    canPair
+      ? `6. Paste the aico-peer:... output from collab-join.sh back into ${input.invite.inviteUrl} for approval. Verify connectivity separately.`
+      : '6. Open http://localhost:3002 for local work. Use the original shared workspace in the browser for collaboration. This hub does not pair with the VM.',
+    ...(canPair
       ? [
           ``,
           `Reference (remote hub to peer with):`,
@@ -441,16 +445,21 @@ function pinFleetPeer(
   role: 'collaborator' | 'full' | 'worker' = 'collaborator',
 ): { pinned: boolean; note: string } {
   try {
-    const doc = readJsonOr<{
-      pins: { name: string; publicKey: string; role: string }[]
-      usedAskIds?: string[]
-    }>(allowlistPath, { pins: [] })
-    const pins = Array.isArray(doc.pins) ? [...doc.pins] : []
+    const doc = existsSync(allowlistPath)
+      ? JSON.parse(readFileSync(allowlistPath, 'utf8'))
+      : { pins: [], usedAskIds: [] }
+    if (
+      !Array.isArray(doc.pins) ||
+      (doc.usedAskIds !== undefined && !Array.isArray(doc.usedAskIds))
+    ) {
+      throw new Error('Invalid fleet allowlist')
+    }
+    const pins = [...doc.pins]
     const idx = pins.findIndex((p) => p.name === name)
     const entry = { name, publicKey, role }
     if (idx >= 0) pins[idx] = entry
     else pins.push(entry)
-    writeJsonAtomic(allowlistPath, { ...doc, pins }, 0o644)
+    writeJsonAtomic(allowlistPath, { usedAskIds: [], ...doc, pins }, 0o644)
     return { pinned: true, note: `Pinned ${name} (${role}) in ${allowlistPath}` }
   } catch (error) {
     return {
@@ -625,7 +634,17 @@ export function upsertFleetWanPeer(
   fleetHostname: string,
 ): UpsertFleetWanPeerResult {
   try {
-    const doc = readJsonOr<Record<string, unknown>>(fleetConfigPath, {})
+    const doc: Record<string, unknown> = existsSync(fleetConfigPath)
+      ? JSON.parse(readFileSync(fleetConfigPath, 'utf8'))
+      : {}
+    if (
+      !doc ||
+      Array.isArray(doc) ||
+      typeof doc !== 'object' ||
+      (doc.peers !== undefined && !Array.isArray(doc.peers))
+    ) {
+      throw new Error('Invalid fleet configuration')
+    }
     const peers = Array.isArray(doc.peers) ? [...(doc.peers as Record<string, unknown>[])] : []
     const localPort = allocateWanForwarderPort(peers, peerName)
     const entry = {
@@ -1188,6 +1207,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           ? `fleet-${normalizeSlug(row.enrolled_device, 28)}.${row.custom_domain}`
           : row.fleet_hostname || `fleet-${normalizeSlug(row.enrolled_device, 28)}.${defaultDomain}`
       const fleet = upsertFleetWanPeer(fleetConfigPath, peerName, targetFleetHost)
+      if (!fleet.updated) throw new HttpError(500, fleet.note)
       const updated = store.updateCollabInvite(row.id, { status: 'paired' }) as CollabInviteRow
       return {
         invite: toInviteView(updated, publicHost, now(), livePermissionsFor(updated)),

@@ -11,6 +11,7 @@ import {
   usePaneListError,
   useTerminalPanes,
 } from './use-terminal-panes'
+import { SESSION_REFRESH_MS } from './use-terminal-sessions'
 
 vi.mock('../api-fetch', () => ({ apiFetch: vi.fn() }))
 
@@ -62,7 +63,40 @@ describe('useTerminalPanes', () => {
       return reply ? (reply() as never) : Promise.reject(new Error(url))
     })
     serve('GET /api/panes', async () => paneList([]))
-    serve('GET /api/panes/detached', async () => paneList([detachedPane]))
+  })
+
+  it('only polls the live pane list and never waits on detached panes', async () => {
+    vi.useFakeTimers()
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      const { result, unmount, rerender } = renderHook(
+        () => useTerminalPanes(),
+        {
+          wrapper: createWrapper(queryClient),
+        },
+      )
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(result.current.isLoading).toBe(false)
+      expect(result.current.loadFailed).toBe(false)
+      expect(result.current.detachedPanes).toEqual([])
+      const panes = result.current.allPanes
+      rerender()
+      expect(result.current.allPanes).toBe(panes)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SESSION_REFRESH_MS)
+      })
+      expect(vi.mocked(apiFetch).mock.calls.map(([url]) => url)).toEqual([
+        '/api/panes',
+        '/api/panes',
+      ])
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('puts a new detached pane in the detached cache and the full session list at once', async () => {
@@ -74,8 +108,7 @@ describe('useTerminalPanes', () => {
     })
     queryClient.setQueryData(['terminal-panes'], paneList([]))
     queryClient.setQueryData(['terminal-detached-panes'], paneList([]))
-    queryClient.setQueryData(['terminal-sessions', false], [])
-    queryClient.setQueryData(['terminal-sessions', true], [])
+    queryClient.setQueryData(['terminal-sessions'], [])
     serve('POST /api/panes', async () => detachedPane)
 
     const { result } = renderHook(() => useTerminalPanes(), {
@@ -109,7 +142,7 @@ describe('useTerminalPanes', () => {
       ).toEqual([detachedPane])
       expect(
         queryClient
-          .getQueryData<Array<{ id: string }>>(['terminal-sessions', true])
+          .getQueryData<Array<{ id: string }>>(['terminal-sessions'])
           ?.map((session) => session.id),
       ).toEqual(['session-a'])
     })

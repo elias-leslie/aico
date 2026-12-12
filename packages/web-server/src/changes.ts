@@ -17,7 +17,13 @@ import type { Registry } from '@aico/tasks'
 import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
 import type { CollabStateSync } from './collab-state-sync'
 import type { ChangeReviewRow, ChangeReviewStatus, PreviewRow, WebStore } from './db'
-import { objectBody, optionalString, type Router, requiredString } from './http'
+import {
+  objectBody,
+  optionalString,
+  type RequestContext,
+  type Router,
+  requiredString,
+} from './http'
 import { stripTrailers } from './projects'
 import { HttpError } from './tether'
 import {
@@ -571,6 +577,14 @@ function matchSessionForChange(
   return null
 }
 
+async function projectWorktrees(git: GitRunner, root: string): Promise<WorktreeInfo[]> {
+  try {
+    return parseWorktrees(await git(root, ['worktree', 'list', '--porcelain']), root)
+  } catch {
+    return [{ path: root, branch: null }]
+  }
+}
+
 async function collectProjectWip(
   git: GitRunner,
   project: { id: string; name: string; root_path: string },
@@ -579,13 +593,7 @@ async function collectProjectWip(
   previews: readonly PreviewRow[],
   reviews: ReadonlyMap<string, ChangeReviewRow>,
 ): Promise<ChangeItem[]> {
-  let worktrees: WorktreeInfo[] = [{ path: project.root_path, branch: null }]
-  try {
-    const rawWt = await git(project.root_path, ['worktree', 'list', '--porcelain'])
-    worktrees = parseWorktrees(rawWt, project.root_path)
-  } catch {
-    // Non-worktree git repo fallback.
-  }
+  const worktrees = await projectWorktrees(git, project.root_path)
 
   const items: ChangeItem[] = []
   for (const wt of worktrees) {
@@ -1124,34 +1132,101 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
     { collaborator: true },
   )
 
+  const checkoutTarget = ({ user, query }: RequestContext) => {
+    if (!canViewChanges(user)) {
+      throw new HttpError(403, 'Changes feed access is not granted on this hub')
+    }
+    const projectId = query.get('project')?.trim() ?? ''
+    if (!PROJECT_ID.test(projectId)) throw new HttpError(422, 'Invalid project id')
+    if (!canAccessProject(user, projectId)) {
+      throw new HttpError(403, `Access to project ${projectId} is not granted`)
+    }
+    const host = query.get('host')?.trim() || deps.host
+    if (!canAccessHost(user, host, deps.host)) {
+      throw new HttpError(403, `Access to host ${host} is not granted`)
+    }
+    const requestedWorktree = query.get('worktree')?.trim() || null
+    const local = host.toLowerCase() === deps.host.toLowerCase()
+    const peer = local ? null : peers.find((p) => p.host.toLowerCase() === host.toLowerCase())
+    if (!local && !peer) throw new HttpError(404, `Unknown host ${host}`)
+    return { projectId, requestedWorktree, peer }
+  }
+
+  // The session header needs only the exact checkout's branch and tracked
+  // line counts. No feed, history, reviews, session list or GitHub lookups.
+  router.on(
+    'GET',
+    '/api/changes/checkout',
+    async (ctx) => {
+      const { projectId, requestedWorktree, peer } = checkoutTarget(ctx)
+      if (!requestedWorktree || !isAbsolute(requestedWorktree)) {
+        throw new HttpError(422, 'An absolute worktree path is required')
+      }
+      const worktree = requestedWorktree.replace(/\/+$/, '')
+      if (peer) {
+        // No host in the forwarded query, so the peer only reads its local checkout.
+        const params = new URLSearchParams({ project: projectId, worktree })
+        try {
+          const res = await fetchWithTimeout(
+            fetchFn,
+            `${peer.url}/api/changes/checkout?${params}`,
+            PEER_TIMEOUT_MS,
+          )
+          if (!res.ok) return null
+          const item = (await res.json()) as Partial<ChangeItem> | null
+          if (
+            item?.host !== peer.host ||
+            item.project_id !== projectId ||
+            item.worktree_path !== worktree ||
+            !(item.branch === null || typeof item.branch === 'string') ||
+            !Number.isSafeInteger(item.insertions) ||
+            !Number.isSafeInteger(item.deletions)
+          )
+            return null
+          const { host, project_id, worktree_path, branch, insertions, deletions } = item
+          return { host, project_id, worktree_path, branch, insertions, deletions }
+        } catch {
+          return null
+        }
+      }
+      const project = deps.registry.get(projectId)
+      if (!project?.root_path || project.retired_at !== null || !existsSync(project.root_path)) {
+        throw new HttpError(404, `Project ${projectId} has no local checkout`)
+      }
+      const checkouts = await projectWorktrees(git, project.root_path)
+      const matches = checkouts.filter((wt) => wt.path === worktree)
+      if (matches.length !== 1) return null
+      const [checkout] = matches
+      try {
+        const { insertions, deletions } = parseNumstat(
+          await git(checkout.path, ['diff', 'HEAD', '--numstat']),
+        )
+        return {
+          host: deps.host,
+          project_id: projectId,
+          worktree_path: checkout.path,
+          branch: checkout.branch,
+          insertions,
+          deletions,
+        }
+      } catch {
+        // An unborn HEAD or missing checkout has no reliable line counts.
+        return null
+      }
+    },
+    { collaborator: true },
+  )
+
   router.on(
     'GET',
     '/api/changes/diff',
     async (ctx) => {
-      if (!canViewChanges(ctx.user)) {
-        throw new HttpError(403, 'Changes feed access is not granted on this hub')
-      }
-      const projectId = ctx.query.get('project')?.trim() ?? ''
+      const { projectId, requestedWorktree, peer } = checkoutTarget(ctx)
       const ref = ctx.query.get('ref')?.trim() ?? ''
-      const requestedWorktree = ctx.query.get('worktree')?.trim() || null
-      const requestedHost = ctx.query.get('host')?.trim() || null
-      if (!PROJECT_ID.test(projectId)) throw new HttpError(422, 'Invalid project id')
-      if (!canAccessProject(ctx.user, projectId)) {
-        throw new HttpError(403, `Access to project ${projectId} is not granted`)
-      }
       if (ref !== 'wip' && !SHA.test(ref))
         throw new HttpError(422, 'ref must be "wip" or a commit SHA')
 
-      const targetHost = requestedHost || deps.host
-      if (!canAccessHost(ctx.user, targetHost, deps.host)) {
-        throw new HttpError(403, `Access to host ${targetHost} is not granted`)
-      }
-
-      if (requestedHost && requestedHost.toLowerCase() !== deps.host.toLowerCase()) {
-        const peer = peers.find((p) => p.host.toLowerCase() === requestedHost.toLowerCase())
-        if (!peer) {
-          throw new HttpError(404, `Unknown host ${requestedHost}`)
-        }
+      if (peer) {
         const params = new URLSearchParams({ project: projectId, ref })
         if (requestedWorktree) params.set('worktree', requestedWorktree)
         let res: Response
@@ -1186,13 +1261,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       let targetRoot = resolve(project.root_path)
       if (requestedWorktree) {
         const wanted = resolve(requestedWorktree)
-        let allowed = [targetRoot]
-        try {
-          const rawWt = await git(targetRoot, ['worktree', 'list', '--porcelain'])
-          allowed = parseWorktrees(rawWt, targetRoot).map((w) => resolve(w.path))
-        } catch {
-          // fall back to main root only
-        }
+        const allowed = (await projectWorktrees(git, targetRoot)).map((w) => resolve(w.path))
         if (!allowed.includes(wanted)) {
           throw new HttpError(403, 'worktree path is not a registered worktree of this project')
         }

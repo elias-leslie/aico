@@ -260,6 +260,7 @@ function serve(): void {
     },
   })
   const api = buildApi({
+    publicHost: config.publicHost,
     tether,
     store,
     uploads: config.uploads,

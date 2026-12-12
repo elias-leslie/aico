@@ -54,7 +54,7 @@ export const UnifiedTerminalHeaderContent = memo(
     connectionStatus,
   }: UnifiedTerminalHeaderProps) {
     const { enabledTools } = useAgentTools()
-    const { isCollaborator, permissions } = useAuthSession()
+    const { isCollaborator, permissions, publicHost } = useAuthSession()
     const viewChanges = !isCollaborator || permissions?.viewChanges === true
     const { renamePane } = useTerminalPanes()
     const { update: updateSession } = useTerminalSessions()
@@ -63,7 +63,7 @@ export const UnifiedTerminalHeaderContent = memo(
     const [captureOpen, setCaptureOpen] = useState(false)
 
     const target = renameTarget(session)
-    const canRename = target !== null
+    const canRename = !isCollaborator && target !== null
     const captureWaiting = captureQueueLeft(captureItems)
     const hasWorkbenchTabs =
       visibleWorkbenchTabs({ isCollaborator, viewChanges, isPhone: isMobile })
@@ -140,10 +140,12 @@ export const UnifiedTerminalHeaderContent = memo(
             />
           </div>
 
-          <ContextFillBadge
-            sessionId={session.sessionId || null}
-            mode={session.mode}
-          />
+          {!isCollaborator && (
+            <ContextFillBadge
+              sessionId={session.sessionId || null}
+              mode={session.mode}
+            />
+          )}
 
           {!isMobile && showWhere && (
             <WhereChip
@@ -196,13 +198,18 @@ export const UnifiedTerminalHeaderContent = memo(
 
             {hasSessionActions && (
               <PaneOverflowMenu
+                key={session.sessionId}
                 onFind={onOpenFind}
                 onCapture={
                   !isCollaborator ? () => setCaptureOpen(true) : undefined
                 }
                 captureWaiting={captureWaiting}
                 onRename={canRename ? () => setIsRenaming(true) : undefined}
-                checkInSessionId={session.sessionId || null}
+                linkSessionId={session.sessionId}
+                publicHost={publicHost}
+                checkInSessionId={
+                  isCollaborator ? null : session.sessionId || null
+                }
                 checkInUnavailable={
                   session.mode === 'shell' ? CHECK_IN_SHELL_NOTE : undefined
                 }

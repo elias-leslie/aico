@@ -378,6 +378,7 @@ export function buildActiveSessions(
   panes: readonly TerminalPane[],
   sessions: readonly TerminalSession[],
   projectNames: ReadonlyMap<string, string>,
+  chosenSessionId?: string | null,
 ): ActiveSession[] {
   const coveredIds = new Set(
     panes.flatMap((pane) => pane.sessions.map((session) => session.id)),
@@ -394,7 +395,18 @@ export function buildActiveSessions(
         slotId: `session-${session.id}`,
       }),
     )
-  return [...panes.map(fromPane), ...standalone]
+  // A shared link picks a live companion in this browser only. Never change
+  // the pane's saved mode (the other viewer may be using its shell).
+  const rows = panes.map((pane) => {
+    const chosen =
+      chosenSessionId && pane.pane_type === 'project'
+        ? pane.sessions.find(
+            (s) => s.id === chosenSessionId && s.is_alive !== false,
+          )
+        : undefined
+    return fromPane(chosen ? { ...pane, active_mode: chosen.mode } : pane)
+  })
+  return [...rows, ...standalone]
 }
 
 /**

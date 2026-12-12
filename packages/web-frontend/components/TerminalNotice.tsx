@@ -9,6 +9,7 @@ import { sessionHostLabel } from '@/lib/machines'
 import { modelSwitchCopy } from '@/lib/model-switch-copy'
 
 const LOST: Partial<Record<ConnectionStatus, string>> = {
+  access_denied: 'No access to this session',
   disconnected: 'Disconnected',
   error: 'Connection error',
   timeout: 'Timed out',
@@ -52,9 +53,11 @@ export function ConnectionNotice({
       >
         <p className="t">{lost}</p>
         <p className="d">
-          {hasConnected
-            ? 'This view stopped updating. The session keeps running.'
-            : 'Couldn’t reach the session.'}
+          {status === 'access_denied'
+            ? 'Reconnect to check your access again.'
+            : hasConnected
+              ? 'This view stopped updating. The session keeps running.'
+              : 'Couldn’t reach the session.'}
         </p>
         {onReconnect && (
           <button
@@ -135,12 +138,11 @@ export function SizeHolderNotice({
 
 interface WatchModeNoticeProps {
   ownerName: string | null
-  onJoin: () => void
+  onJoin?: () => void
   isMobile?: boolean
 }
 
-/** Server-enforced watch-only mode on another engineer's session: typing and
- * paste stay blocked until the viewer clicks Join. */
+/** Only offer Join when this socket can switch to typing. */
 export function WatchModeNotice({
   ownerName,
   onJoin,
@@ -154,18 +156,22 @@ export function WatchModeNotice({
       data-testid="watch-mode-notice"
     >
       <p>
-        {ownerName ? `Watching ${ownerName}` : 'Watch-only'}
-        {!isMobile && (
-          <span className="d">. Typing is paused until you join.</span>
+        {ownerName ? `Watching ${ownerName}` : 'Watching'}
+        {onJoin ? (
+          !isMobile && <span className="d">. Join to type.</span>
+        ) : (
+          <span className="d"> · Read only</span>
         )}
       </p>
-      <button
-        type="button"
-        className="lantern-btn small primary"
-        onClick={onJoin}
-      >
-        Join
-      </button>
+      {onJoin && (
+        <button
+          type="button"
+          className="lantern-btn small primary"
+          onClick={onJoin}
+        >
+          Join
+        </button>
+      )}
     </div>
   )
 }

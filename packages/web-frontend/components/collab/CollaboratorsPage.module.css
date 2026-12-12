@@ -118,6 +118,7 @@
 
 .blockLabel {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   color: var(--bone);
@@ -146,6 +147,8 @@
 
 .checkPill {
   display: inline-flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 6px;
   min-height: 30px;
@@ -262,9 +265,15 @@
 }
 
 @media (max-width: 640px) {
+  .seg {
+    max-width: 100%;
+  }
+
   .segBtn {
-    height: 36px;
-    padding: 0 12px;
+    flex: 1;
+    justify-content: center;
+    height: 40px;
+    padding: 0 6px;
   }
 
   .checkPill {

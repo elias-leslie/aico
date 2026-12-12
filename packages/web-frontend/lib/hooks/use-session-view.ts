@@ -244,10 +244,6 @@ export function useSessionView({
     () => new Map(projects.map((project) => [project.id, project.name])),
     [projects],
   )
-  const activeSessions = useMemo(
-    () => buildActiveSessions(panes, sessions, projectNames),
-    [panes, projectNames, sessions],
-  )
   const isLoading = sessionsLoading || projectsLoading || panesLoading
 
   // --- The open session: the URL, else the remembered one -----------------
@@ -282,6 +278,10 @@ export function useSessionView({
         persistedSessionId,
       ),
     [sessions, onHome, urlSessionId, urlProjectId, persistedSessionId],
+  )
+  const activeSessions = useMemo(
+    () => buildActiveSessions(panes, sessions, projectNames, chosenSessionId),
+    [panes, projectNames, sessions, chosenSessionId],
   )
   // Only a session the switcher lists is shown; nothing is picked for the user.
   const activeSessionId =

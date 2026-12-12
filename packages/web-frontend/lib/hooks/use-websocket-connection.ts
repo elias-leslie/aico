@@ -1,12 +1,17 @@
 'use client'
 
 import type React from 'react'
+import type {
+  AccessModeState,
+  ConnectionStatus,
+} from '../../components/terminal.types'
 import { getWsUrl } from '../api-config'
 import {
   CONNECTION_TIMEOUT,
   WS_CLIENT_PING_INTERVAL,
   WS_CLOSE_CODE_SESSION_DEAD,
 } from '../constants/terminal'
+import { retryAuthSession } from './use-auth-session'
 
 export interface WebSocketConnectionRefs {
   wsRef: React.MutableRefObject<WebSocket | null>
@@ -47,10 +52,7 @@ export interface HistoryFrame {
 }
 
 /** Server-enforced watch/interactive mode for shared sessions (`access_mode`). */
-export interface AccessModeFrame {
-  mode: 'watch' | 'interactive'
-  owner: { email: string; name: string } | null
-}
+export type AccessModeFrame = AccessModeState
 
 export interface WebSocketConnectionCallbacks {
   onMessage?: (data: string) => void
@@ -66,12 +68,13 @@ export interface WebSocketConnectionCallbacks {
   onDisconnect?: () => void
   getDimensions?: () => { cols: number; rows: number } | null
   sendInitialResize?: boolean
-  setStatus: (status: string) => void
+  setStatus: (status: ConnectionStatus) => void
 }
 
 // Binary protocol message types (must match backend)
 const MSG_OUTPUT = 0x01
 export const MSG_CONTROL = 0x02
+const WS_CLOSE_CODE_ACCESS_DENIED = 4003
 
 /** Client capabilities advertised in the initial resize message. */
 const CLIENT_CAPABILITIES = ['binary_protocol']
@@ -140,7 +143,7 @@ export function openWebSocketConnection(
   } = callbacks
   // Out of retries, the status alone says so: the terminal area shows the
   // notice for it (components/TerminalNotice.tsx).
-  const scheduleReconnect = (exhaustedStatus: string) => {
+  const scheduleReconnect = (exhaustedStatus: ConnectionStatus) => {
     if (retryCountRef.current < MAX_RECONNECT_ATTEMPTS) {
       const attempt = retryCountRef.current + 1
       const delay = getReconnectDelay(retryCountRef.current)
@@ -196,6 +199,7 @@ export function openWebSocketConnection(
     if (wsRef.current !== ws) return
     if (ws.readyState !== WebSocket.CONNECTING) return
     wsRef.current = null
+    connectingRef.current = false
     ws.close()
     if (!mountedRef.current) return
     scheduleReconnect('timeout')
@@ -295,11 +299,27 @@ export function openWebSocketConnection(
     }
     if (!mountedRef.current) return
 
-    if (event.code !== WS_CLOSE_CODE_SESSION_DEAD) {
+    if (event.code === WS_CLOSE_CODE_ACCESS_DENIED) {
+      // The hub closes existing sockets on a permission edit. Re-read the
+      // viewer's role and connect with the new grants. An actual denial stops.
+      let changed = false
+      try {
+        changed = JSON.parse(event.reason)?.error === 'permissions_changed'
+      } catch {
+        // Empty and older close reasons carry no permission change.
+      }
+      if (changed) {
+        retryAuthSession()
+        scheduleReconnect('disconnected')
+        return
+      }
+      setStatus('access_denied')
+    } else if (event.code === WS_CLOSE_CODE_SESSION_DEAD) {
+      setStatus('session_dead')
+    } else {
       scheduleReconnect('disconnected')
       return
     }
-    setStatus('session_dead')
     onDisconnect?.()
   }
 
@@ -357,7 +377,11 @@ export function dispatchControlMessage(
         typeof rawOwner.name === 'string'
           ? { email: rawOwner.email, name: rawOwner.name }
           : null
-      callbacks.onAccessMode?.({ mode: control.access_mode, owner })
+      callbacks.onAccessMode?.({
+        mode: control.access_mode,
+        canJoin: control.can_join === true,
+        owner,
+      })
       return true
     }
 

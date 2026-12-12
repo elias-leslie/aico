@@ -199,6 +199,7 @@ describe('Codex reader', () => {
     await h.scan()
     expect(h.list()[0]).toMatchObject({
       id: 'claude-code:early',
+      sessionId: 'abcd1234',
       outcome: 'aborted',
     })
     expect(path).toContain('early.jsonl')

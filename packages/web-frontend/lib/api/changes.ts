@@ -58,6 +58,35 @@ export interface ChangesResponse {
   offlinePeers?: string[]
 }
 
+export type CheckoutSummary = Pick<
+  ChangeItem,
+  | 'project_id'
+  | 'host'
+  | 'worktree_path'
+  | 'branch'
+  | 'insertions'
+  | 'deletions'
+>
+
+export async function fetchCheckoutSummary(
+  project: string,
+  worktree: string,
+  host: string | null,
+  signal: AbortSignal,
+): Promise<CheckoutSummary | null> {
+  const params = new URLSearchParams({ project, worktree })
+  if (host) params.set('host', host)
+  const res = await fetch(`/api/changes/checkout?${params}`, { signal })
+  if (!res.ok) return null
+  const item = (await res.json()) as CheckoutSummary | null
+  return item?.project_id === project &&
+    item.worktree_path === worktree &&
+    item.host &&
+    (!host || item.host === host)
+    ? item
+    : null
+}
+
 export interface ChangesFetchResponse {
   fetched: string[]
   failed: { project_id: string; error: string }[]

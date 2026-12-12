@@ -446,7 +446,7 @@ describe('access mode', () => {
     const callbacks = { ...buildCallbacks(), onAccessMode }
     expect(
       dispatchControlMessage(
-        '{"__ctrl":true,"access_mode":"watch","session_owner":{"email":"a@b.com","name":"Alice"}}',
+        '{"__ctrl":true,"access_mode":"watch","can_join":true,"session_owner":{"email":"a@b.com","name":"Alice"}}',
         callbacks,
       ),
     ).toBe(true)
@@ -456,9 +456,17 @@ describe('access mode', () => {
         callbacks,
       ),
     ).toBe(true)
+    dispatchControlMessage('{"__ctrl":true,"access_mode":"watch"}', callbacks)
     expect(onAccessMode.mock.calls).toEqual([
-      [{ mode: 'watch', owner: { email: 'a@b.com', name: 'Alice' } }],
-      [{ mode: 'interactive', owner: null }],
+      [
+        {
+          mode: 'watch',
+          canJoin: true,
+          owner: { email: 'a@b.com', name: 'Alice' },
+        },
+      ],
+      [{ mode: 'interactive', canJoin: false, owner: null }],
+      [{ mode: 'watch', canJoin: false, owner: null }],
     ])
   })
 })

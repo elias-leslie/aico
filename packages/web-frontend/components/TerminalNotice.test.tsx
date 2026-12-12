@@ -45,6 +45,22 @@ describe('ConnectionNotice', () => {
     )
   })
 
+  it('offers a fresh access check without claiming the process ended', () => {
+    const onReconnect = vi.fn()
+    render(
+      <ConnectionNotice
+        status="access_denied"
+        hasConnected
+        onReconnect={onReconnect}
+      />,
+    )
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'No access to this session',
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
+    expect(onReconnect).toHaveBeenCalledOnce()
+  })
+
   it('says the session ended and offers a new one', () => {
     const onNewSession = vi.fn()
     render(
@@ -79,6 +95,14 @@ describe('SizeHolderNotice', () => {
 })
 
 describe('WatchModeNotice', () => {
+  it('only describes read access on a phone without permission to join', () => {
+    render(<WatchModeNotice ownerName="Partner" isMobile />)
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Watching Partner · Read only',
+    )
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+
   it('names who owns the session and offers Join', () => {
     const onJoin = vi.fn()
     render(<WatchModeNotice ownerName="Partner" onJoin={onJoin} />)

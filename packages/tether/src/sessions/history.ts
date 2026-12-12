@@ -49,6 +49,8 @@ export interface HistoryOptions {
 
 export interface SessionSummary {
   id: string
+  /** Tether session bound to this conversation, when known in a history list. */
+  sessionId?: string
   tool: HistoryTool
   parentId: string | null
   project: string | null
@@ -778,7 +780,8 @@ export class History {
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
     const rows = this.db
       .prepare(
-        `SELECT t.*, (SELECT count(*) FROM transcript_files f WHERE f.transcript_id = t.id) AS files_written
+        `SELECT t.*, (SELECT session_id FROM transcript_owners WHERE transcript_id = t.id) AS bound_session,
+          (SELECT count(*) FROM transcript_files f WHERE f.transcript_id = t.id) AS files_written
          FROM transcripts t WHERE ${where.join(' AND ')}
          ORDER BY COALESCE(ended_at, file_mtime) DESC LIMIT ${limit}`,
       )
@@ -1026,9 +1029,12 @@ export class History {
   }
 }
 
-function summaryOf(row: Row & { files_written: number }): SessionSummary {
+function summaryOf(
+  row: Row & { files_written: number; bound_session?: string | null },
+): SessionSummary {
   return {
     id: row.id,
+    ...(row.bound_session ? { sessionId: row.bound_session } : {}),
     tool: row.tool as HistoryTool,
     parentId: row.parent_id,
     project: row.project,

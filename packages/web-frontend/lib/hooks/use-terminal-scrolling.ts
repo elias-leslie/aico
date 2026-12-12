@@ -10,6 +10,7 @@ import {
   computeWheelLineDelta,
   getWheelMouseTickCount,
   isAlternateScreen,
+  panViewer,
   pointToCell,
   refreshTerminalViewport,
   setupTouchHandlers,
@@ -31,6 +32,7 @@ interface UseTerminalScrollingOptions {
   isMobile: boolean
   /** Whether the program asked for SGR mouse reports. */
   isSgrMouse?: () => boolean
+  isReadOnly?: () => boolean
 }
 
 interface ScrollingSetupResult {
@@ -47,6 +49,7 @@ export function useTerminalScrolling({
   terminalRef,
   isMobile,
   isSgrMouse,
+  isReadOnly,
 }: UseTerminalScrollingOptions): UseTerminalScrollingReturn {
   const sendArrowKey = useCallback(
     (direction: 'up' | 'down') => {
@@ -103,7 +106,18 @@ export function useTerminalScrolling({
       // mouse report is left to xterm, which encodes it.
       const handleWheel = (e: WheelEvent) => {
         const terminal = terminalRef.current
-        if (!terminal || e.deltaY === 0) return
+        if (!terminal) return
+        if (isReadOnly?.()) {
+          if (e.ctrlKey) return
+          e.preventDefault()
+          e.stopImmediatePropagation()
+          if (!panViewer(container, terminal, e.deltaX, e.deltaY) && e.deltaY) {
+            terminal.scrollLines(computeWheelLineDelta(e.deltaY))
+            refreshTerminalViewport(terminal)
+          }
+          return
+        }
+        if (e.deltaY === 0) return
         const action = controlWheelAction({
           mouseTracking: terminal.modes.mouseTrackingMode !== 'none',
           sgrMouse: isSgrMouse?.() ?? false,
@@ -137,6 +151,7 @@ export function useTerminalScrolling({
           sendMouseWheel,
           sendMouseClick,
           isSgrMouse,
+          isReadOnly,
         })
       }
 
@@ -145,6 +160,7 @@ export function useTerminalScrolling({
     [
       terminalRef,
       isSgrMouse,
+      isReadOnly,
       isMobile,
       sendArrowKey,
       sendMouseClick,

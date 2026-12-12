@@ -1,77 +1,37 @@
-# Collab Aico — Collaborator Setup (UI Invite + Isolated VM)
+# Collaborate from a Mac or phone
 
-## Quickest Way (Recommended): Use the Invite Link
-1. Open the **invite link** shared by the hub owner (`https://aico.summitflow.dev/invite?id=...`) and sign in with Gmail — browser access to `/changes`, previews, and sessions is active immediately.
-2. In **Connect your own machine**, pick your OS (**macOS**, **Linux**, or **Windows**), VM preference, device name, and domain option, then click **Generate setup instructions**.
-3. Click **Download join bundle** and either paste the **Copy prompt for your agent** into your coding agent (Claude Code, Codex, Gemini, Antigravity, Cursor) or run:
-   ```bash
-   ./scripts/collab-join.sh --bundle ~/Downloads/aico-join-<device>.json
-   ```
-4. Paste the printed `aico-peer:...` pairing string back into the invite page so the hub owner can click **Approve & pair**.
+## Start with the browser
 
-## On-Demand Mac VM Control (Zero Idle RAM / Battery Burn)
-- `collab-join.sh` automatically installs the lightweight `aico-lima-host` LaunchAgent (~15 MB idle RAM, 0% CPU) while leaving the Linux VM itself **on-demand** (not forced to boot on login).
-- Bookmark **`http://127.0.0.1:7489`** (or use Chrome/Safari **Add to Dock**) for 1-click **Start VM**, **Stop VM (free RAM)**, **Restart**, **Take Snapshot**, and **Open Aico** — even when the VM is powered off.
-- **Optional macOS menubar indicator:** install [SwiftBar](https://github.com/swiftbar/SwiftBar) (`brew install --cask swiftbar`) and symlink `~/.local/share/aico-lima-host/aico-vm.5s.sh` into your SwiftBar plugins folder for a `🟢 Aico VM` / `⚪ Aico Off` menubar toggle.
+Only the person running the coding session needs an agent. Both people can use Aico in a browser during a voice call. The shared workspace must be online.
 
----
+1. The owner opens **Settings → Collaborators**, expands the collaborator and checks the project and the machine running it. Leave the default at **Hidden** and set the project exception to **Watch**. Turn on **View changes** and **Review changes** for a two-way review. The collaborator also needs their invited Google account in the Cloudflare Access policy.
+2. The owner opens the project session and chooses **Session menu → Copy session link**. The link selects that session and grants no access. Watch covers all sessions for that project on the selected machines, including output already in the session. Keep private work in a different project.
+3. The collaborator signs in with the allowed Google account and opens the link. **Watching** means they can read and scroll. On a phone, drag to read a wide screen or use the session menu to reduce the text size. The person running the session keeps control of its size. Personal workstations block shared typing.
+4. For SeeYouSunday, either person can open [Changes](https://aico.summitflow.dev/changes?project=seeyousunday). Open a diff, leave a review note and use **Open session** on a linked change to return to live work. The owner can open Changes alongside the session in Workbench on a larger screen. A preview link appears only when a preview has been registered and the viewer can reach it.
+5. If a link no longer opens, check that the session is still running and the project and machine are still shared. If sign-in stops at Cloudflare, check the account and Access policy. Installing Ubuntu won’t fix sign-in.
 
-## Manual Reference (macOS Isolated Lima VM)
+To end viewing, change the project exception to **Hidden**. Changes has separate switches. Canceling a setup link leaves existing browser access in place.
 
-This sets up an isolated Ubuntu Linux VM on macOS (Apple Silicon) running your own independent Aico Hub + Tether + dev environment (`collab-<you>-<device>`, e.g. `collab-nate-mbp`).
+## Optional local Ubuntu VM
 
-**What stays isolated:**
-- The VM has **zero access** to your macOS files (`mounts: []`) or personal SSH agent (`forwardAgent: false`).
-- `aico-lima-host` only manages Lima VMs prefixed `collab-*` — no arbitrary macOS shell access.
-- Your hub runs locally at `http://localhost:3002` (even completely offline) and over Cloudflare at `https://collab-<you>-<device>.summitflow.dev` when online.
+Use this when the collaborator wants an independent Linux workspace on the Mac. Browser viewing and review work without a VM, subscription or downloaded bundle.
 
----
+- Use an Aico checkout with the current join script and a saved **Connect my computer** setup. Check which revision you have on the Mac. The script exports committed files from that checkout. A local commit on the owner’s computer does not update the collaborator’s clone.
+- For the managed domain option, download the private join bundle on the Mac. Keep it out of source control, messages and agent prompts. A bundle with no provisioned tunnel supports local use only. Custom domains need separate tunnel and Access configuration.
+- The Lima template uses an Ubuntu guest with four CPUs, 8 GiB RAM and a 60 GiB virtual disk. It has no Mac home mount or SSH agent forwarding. The first run downloads and builds dependencies. Use a dedicated guest name. Keep personal accounts and existing development machines separate.
 
-## 1. Install Lima & cloudflared on macOS
+From the Aico repository root **on the Mac**, with Git, Node 22+ and Lima installed, use the command copied from the setup page. For example, for a device named `nate-mbp` run
 
 ```bash
-brew install lima cloudflared node
+./scripts/collab-join.sh --bundle "$HOME/Downloads/aico-join-nate-mbp.json"
 ```
 
-## 2. Create Your Isolated Collab VM
+Check the guest with `limactl list` and open [local Aico](http://localhost:3002). The optional [VM dashboard](http://127.0.0.1:7489) manages guests named `collab-*`. To free memory, stop the VM there or run `limactl stop collab-nate-mbp`. Start it again with `limactl start collab-nate-mbp`.
 
-Pick an owner-qualified name like `collab-nate-mbp`:
+The script sets up Aico. It does not supply a project checkout, a development database or agent credentials. Follow the project README inside the guest if local development is needed.
 
-```bash
-limactl start --name=collab-nate-mbp ./docs/collab/lima-collab.yaml
-```
+## Separate hubs
 
-Set the VM hostname to match its fleet peer name:
+A personal workstation is a browser host for shared sessions. Keep it out of fleet pairing. A standalone VM created from its bundle has no automatic link back. Continue to use the original workspace in the browser.
 
-```bash
-limactl shell collab-nate-mbp -- sudo hostnamectl set-hostname collab-nate-mbp
-```
-
-Verify isolation & systemd inside the VM:
-
-```bash
-limactl shell collab-nate-mbp -- bash -c 'systemctl --user status --no-pager | head -n 5; ls /Users 2>&1 || true'
-```
-
-## 3. Optional: Enable Proxmox-Style Mac VM Manageability (`aico-lima-host`)
-
-1. Copy `native/lima-host/{lima-host.mjs,server.mjs}` to `~/.local/share/aico-lima-host/`.
-2. Generate a random Bearer token (mode `0600`):
-   ```bash
-   mkdir -p ~/.config/aico-lima-host && chmod 700 ~/.config/aico-lima-host
-   openssl rand -hex 32 > ~/.config/aico-lima-host/token && chmod 600 ~/.config/aico-lima-host/token
-   ```
-3. Copy `native/lima-host/com.aico.lima-host.plist.example` to `~/Library/LaunchAgents/com.aico.lima-host.plist`, replace `REPLACE_USER` with your macOS username, and load it:
-   ```bash
-   launchctl load -w ~/Library/LaunchAgents/com.aico.lima-host.plist
-   ```
-4. Verify locally:
-   ```bash
-   curl -H "Authorization: Bearer $(cat ~/.config/aico-lima-host/token)" http://127.0.0.1:7489/guests
-   ```
-
-## 4. Enroll into WAN Fleet & Cloudflare Tunnel
-
-1. Inside the VM, run `tether fleet identity` and share the printed public JSON + enrollment code with the other hub owner to pin your Ed25519 key in `/etc/aico/fleet-peers.json`.
-2. Start the per-host Cloudflare Tunnel token inside the VM (exposing `collab-<you>-<device>.summitflow.dev`, your fleet TCP proxy, and your project preview routes).
-3. Save your personal AI subscriptions (Claude, Codex, Antigravity, Gemini) **inside your VM only** — they stay local to your machine.
+For two isolated collaboration hubs, submit the pairing string if the script prints one. Approval records the peer configuration. Check the pinned identities, forwarder on the dialing side, both host registries and the actual connection before relying on sync. Verify each feature separately. A saved pairing does not establish live session sharing, a preview route or an asynchronous review repository.

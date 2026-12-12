@@ -109,9 +109,7 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
       setBundleUrl(res.bundleUrl)
       setBundleFilename(res.bundleFilename)
       setDetail((prev) => (prev ? { ...prev, invite: res.invite } : prev))
-      setMessage(
-        'Tailored instructions ready. Download the join bundle and paste the prompt into your agent.',
-      )
+      setMessage('Setup instructions are ready.')
     } catch (err) {
       setError(
         (err as Error).message || 'Could not generate setup instructions',
@@ -161,6 +159,8 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
   }
 
   const { invite, hub, projects } = detail
+  const canPair =
+    hub.name.startsWith('collab-') && hub.publicKey && hub.fleetHostname
   const grants = invite.permissions
   const hasHost = grants.hosts === 'all' || Boolean(grants.hosts?.length)
   const sharing = projects.map(
@@ -188,6 +188,11 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
       >
         {invite.status !== 'revoked' && (
           <>
+            {hasHost && sharing.some((v) => v !== 'hidden') && (
+              <a href="/" className="lantern-btn primary small">
+                Open sessions
+              </a>
+            )}
             {grants.viewChanges && (
               <a href="/changes" className="lantern-btn primary small">
                 <ExternalLink size={14} aria-hidden="true" />
@@ -218,6 +223,10 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
 
       {invite.status !== 'revoked' && (
         <Group title="Shared projects">
+          <Quiet>
+            Use Aico in this browser on your computer or phone. No installation
+            or coding agent needed.
+          </Quiet>
           <Row
             name={
               projects.length
@@ -266,8 +275,9 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
           <details className={kit.group}>
             <summary>Connect my computer</summary>
             <Quiet>
-              Connecting a computer adds local offline capability and local
-              previews alongside this hub.
+              Optional. A separate Linux environment can run your own sessions
+              and previews. For a new Mac VM, start in an Aico checkout on the
+              Mac. The setup script copies the files into Ubuntu.
             </Quiet>
             <Form onSubmit={(e) => void handleGenerate(e)}>
               <label>
@@ -327,9 +337,7 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                     setDomainMode(e.target.value as 'host' | 'custom')
                   }
                 >
-                  <option value="host">
-                    Use {hub.domain} (zero Cloudflare setup)
-                  </option>
+                  <option value="host">Use {hub.domain}</option>
                   <option value="custom">
                     Bring my own domain / Cloudflare tunnel
                   </option>
@@ -372,6 +380,12 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                   marginTop: '1rem',
                 }}
               >
+                {invite.domainMode === 'host' && !invite.tunnelProvisioned && (
+                  <Quiet>
+                    This bundle does not set up remote access. Use the browser
+                    here until the tunnel is configured.
+                  </Quiet>
+                )}
                 <Actions>
                   {invite.domainMode === 'host' && (
                     <a
@@ -400,23 +414,25 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                       </>
                     )}
                   </button>
-                  <button
-                    type="button"
-                    className="lantern-btn small"
-                    onClick={() => void copyText('manual-cmd', manualCommand)}
-                  >
-                    {copiedKey === 'manual-cmd' ? (
-                      <>
-                        <Check size={14} aria-hidden="true" />
-                        Copied CLI command
-                      </>
-                    ) : (
-                      <>
-                        <Copy size={14} aria-hidden="true" />
-                        Copy 1-line script fallback
-                      </>
-                    )}
-                  </button>
+                  {invite.domainMode === 'host' && manualCommand && (
+                    <button
+                      type="button"
+                      className="lantern-btn small"
+                      onClick={() => void copyText('manual-cmd', manualCommand)}
+                    >
+                      {copiedKey === 'manual-cmd' ? (
+                        <>
+                          <Check size={14} aria-hidden="true" />
+                          Copied CLI command
+                        </>
+                      ) : (
+                        <>
+                          <Copy size={14} aria-hidden="true" />
+                          Copy setup command
+                        </>
+                      )}
+                    </button>
+                  )}
                 </Actions>
 
                 <pre
@@ -424,9 +440,9 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                     margin: 0,
                     padding: '0.85rem',
                     borderRadius: '8px',
-                    border: '1px solid var(--border)',
-                    backgroundColor: 'var(--ink-2)',
-                    color: 'var(--paper)',
+                    border: '1px solid var(--frame-edge)',
+                    backgroundColor: 'var(--ink)',
+                    color: 'var(--bone)',
                     fontSize: '0.82rem',
                     lineHeight: 1.45,
                     whiteSpace: 'pre-wrap',
@@ -436,33 +452,41 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
                   {agentPrompt}
                 </pre>
 
-                <Form onSubmit={(e) => void handleEnroll(e)}>
-                  <label style={{ gridColumn: '1 / -1' }}>
-                    <span>
-                      Step 2 — Paste the <code>aico-peer:…</code> pairing string
-                      from your agent
-                    </span>
-                    <input
-                      type="text"
-                      value={pairingString}
-                      placeholder="aico-peer:eyJuYW1lIjoiY29sbGFiLW5hdGUtbWJwIi..."
-                      onChange={(e) => setPairingString(e.target.value)}
-                    />
-                  </label>
-                  <div style={{ gridColumn: '1 / -1' }}>
-                    <Actions>
-                      <button
-                        type="submit"
-                        className="lantern-btn primary small"
-                        disabled={enrolling || !pairingString.trim()}
-                      >
-                        {enrolling
-                          ? 'Submitting…'
-                          : 'Submit peer key for approval'}
-                      </button>
-                    </Actions>
-                  </div>
-                </Form>
+                {canPair ? (
+                  <Form onSubmit={(e) => void handleEnroll(e)}>
+                    <label style={{ gridColumn: '1 / -1' }}>
+                      <span>
+                        Paste the <code>aico-peer:…</code> pairing string from
+                        the setup script
+                      </span>
+                      <input
+                        type="text"
+                        value={pairingString}
+                        placeholder="aico-peer:eyJuYW1lIjoiY29sbGFiLW5hdGUtbWJwIi..."
+                        onChange={(e) => setPairingString(e.target.value)}
+                      />
+                    </label>
+                    <div style={{ gridColumn: '1 / -1' }}>
+                      <Actions>
+                        <button
+                          type="submit"
+                          className="lantern-btn primary small"
+                          disabled={enrolling || !pairingString.trim()}
+                        >
+                          {enrolling
+                            ? 'Submitting…'
+                            : 'Submit peer key for approval'}
+                        </button>
+                      </Actions>
+                    </div>
+                  </Form>
+                ) : (
+                  <Quiet>
+                    This computer runs Aico locally. Keep using the shared
+                    workspace in your browser. Pairing is unavailable on this
+                    hub.
+                  </Quiet>
+                )}
               </div>
             )}
           </details>

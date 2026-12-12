@@ -197,6 +197,31 @@ export function computeWheelLineDelta(deltaY: number): number {
   )
 }
 
+/** A watcher sees the other device's entire grid. Pan that grid locally,
+ * then scroll xterm history above its top. Never scroll the program itself. */
+export function panViewer(
+  container: HTMLElement,
+  terminal: XtermTerminal,
+  deltaX: number,
+  deltaY: number,
+): boolean {
+  if (container.scrollWidth > container.clientWidth && deltaX) {
+    container.scrollLeft += deltaX
+    if (Math.abs(deltaX) > Math.abs(deltaY)) return true
+  }
+  const buffer = terminal.buffer.active
+  const inHistory = buffer.viewportY < buffer.baseY
+  const maxTop = container.scrollHeight - container.clientHeight
+  if (
+    (deltaY < 0 && container.scrollTop > 0) ||
+    (deltaY > 0 && container.scrollTop < maxTop && !inHistory)
+  ) {
+    container.scrollTop += deltaY
+    return true
+  }
+  return isAlternateScreen(terminal)
+}
+
 // ---------------------------------------------------------------------------
 // Touch event handler setup
 // ---------------------------------------------------------------------------
@@ -213,6 +238,7 @@ export interface TouchScrollDeps {
   sendMouseClick?: (column: number, row: number) => void
   /** Whether the program asked for SGR mouse reports. */
   isSgrMouse?: () => boolean
+  isReadOnly?: () => boolean
 }
 
 export function setupTouchHandlers(
@@ -220,6 +246,7 @@ export function setupTouchHandlers(
   deps: TouchScrollDeps,
 ): () => void {
   let touchStartY = 0
+  let lastSentX = 0
   let lastSentY = 0
   let pendingNormalScrollDeltaY = 0
   let tap: { x: number; y: number; at: number } | null = null
@@ -235,6 +262,7 @@ export function setupTouchHandlers(
         ? { x: touch.clientX, y: touch.clientY, at: Date.now() }
         : null
     touchStartY = e.touches[0].clientY
+    lastSentX = touch.clientX
     lastSentY = touchStartY
     pendingNormalScrollDeltaY = 0
   }
@@ -257,11 +285,23 @@ export function setupTouchHandlers(
       ;({ touchStartY, lastSentY } = initializeTouchTracking(currentY))
     }
 
+    const readOnly = deps.isReadOnly?.()
+    if (readOnly) {
+      e.preventDefault()
+      e.stopPropagation()
+      const deltaX = lastSentX - e.touches[0].clientX
+      lastSentX = e.touches[0].clientX
+      if (panViewer(container, terminal, deltaX, lastSentY - currentY)) {
+        lastSentY = currentY
+        return
+      }
+    }
+
     // Applications that track the mouse keep their own scrollback (Claude Code
     // draws in the alternate screen, where tmux stores no history at all), so
     // hand the drag to the application as wheel reports. That is what a wheel
     // does on a desktop terminal, and it is the only history these panes have.
-    if (isMouseTrackingActive(terminal)) {
+    if (!readOnly && isMouseTrackingActive(terminal)) {
       e.preventDefault()
       e.stopPropagation()
       const screen = container.querySelector<HTMLElement>('.xterm-screen')
@@ -340,6 +380,7 @@ export function setupTouchHandlers(
     if (
       !started ||
       !terminal ||
+      deps.isReadOnly?.() ||
       !deps.sendMouseClick ||
       e.touches.length > 0 ||
       Date.now() - started.at > TAP_MAX_DURATION_MS ||

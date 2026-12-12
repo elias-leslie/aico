@@ -16,6 +16,7 @@ import {
   TETHER_CAN,
 } from '@/test-stubs/session-fixtures'
 import { SessionView, type SessionViewProps } from './SessionView'
+import type { AccessModeState } from './terminal.types'
 
 function session(
   id: string,
@@ -99,6 +100,8 @@ const sizeHolderHooks = vi.hoisted(() => ({
     | ((away: { host: string; state: string } | null) => void)
     | null,
   claimSize: vi.fn(),
+  accessChange: null as ((mode: AccessModeState | null) => void) | null,
+  setInteractive: vi.fn(),
   search: vi.fn(() => ({
     query: '',
     totalMatches: 2,
@@ -128,11 +131,13 @@ vi.mock('@/components/Terminal', async () => {
         isVisible,
         onSizeHolderChange,
         onHostStateChange,
+        onAccessModeChange,
       }: {
         sessionId: string
         sessionMode?: string
         isVisible?: boolean
         onSizeHolderChange?: (holder: string | null) => void
+        onAccessModeChange?: (access: AccessModeState | null) => void
         onHostStateChange?: (
           away: { host: string; state: string } | null,
         ) => void
@@ -141,12 +146,14 @@ vi.mock('@/components/Terminal', async () => {
     ) {
       useImperativeHandle(ref, () => ({
         claimSize: sizeHolderHooks.claimSize,
+        setInteractive: sizeHolderHooks.setInteractive,
         search: sizeHolderHooks.search,
         clearSearch: sizeHolderHooks.clearSearch,
       }))
       terminalProps.push({ sessionId, sessionMode, isVisible })
       sizeHolderHooks.change = onSizeHolderChange ?? null
       sizeHolderHooks.hostChange = onHostStateChange ?? null
+      sizeHolderHooks.accessChange = onAccessModeChange ?? null
       return <div data-testid={`terminal-${sessionId}`} />
     }),
   }
@@ -167,6 +174,11 @@ vi.mock('@/components/terminal-header', async (importOriginal) => {
 
 vi.mock('./KeptCheckIns', () => ({ KeptCheckIns: () => null }))
 vi.mock('./ContinueNotice', () => ({ ContinueNotice: () => null }))
+const auth = vi.hoisted(() => ({ isCollaborator: false, multiUser: false }))
+vi.mock('@/lib/hooks/use-auth-session', () => ({ useAuthSession: () => auth }))
+vi.mock('./asks/SessionAsk', () => ({
+  SessionAsk: () => <div data-testid="owner-ask" />,
+}))
 vi.mock('@/lib/hooks/use-agent-tools', () => ({
   useAgentTools: () => ({ agentTools: [] }),
 }))
@@ -204,6 +216,8 @@ function headersFor(
 
 describe('SessionView', () => {
   beforeEach(() => {
+    auth.isCollaborator = false
+    auth.multiUser = false
     localStorage.clear()
     resetWorkbenchDockForTest()
     router.push.mockClear()
@@ -213,6 +227,77 @@ describe('SessionView', () => {
 
   afterEach(() => {
     resetWorkbenchDockForTest()
+  })
+
+  it('on a shared hub, waits for an interactive frame before offering phone and upload controls', async () => {
+    const { TerminalContent } = await import('./TerminalContent')
+    auth.isCollaborator = true
+    auth.multiUser = true
+    const fileInputRef = { current: null }
+    const onFile = vi.fn()
+    render(
+      <TerminalContent
+        activeSessions={[ownSession('1')]}
+        activeSessionId="session-1"
+        sessions={[{ id: 'session-1' }]}
+        terminalStatuses={new Map([['session-1', 'connected']])}
+        isMobile
+        fontSize={14}
+        setFontSize={vi.fn()}
+        setTerminalRef={vi.fn()}
+        handleStatusChange={vi.fn()}
+        onSwitchSession={vi.fn()}
+        onResetSession={vi.fn()}
+        onCloseSession={vi.fn()}
+        handleUploadClick={vi.fn()}
+        onModeSwitch={vi.fn()}
+        isModeSwitching={false}
+        fileInputRef={fileInputRef}
+        progress={0}
+        isUploading={false}
+        uploadError={null}
+        handleFileInputChange={vi.fn()}
+        handleFileSelect={onFile}
+        handleKeyboardInput={vi.fn()}
+        handleKeyboardPaste={vi.fn()}
+      />,
+    )
+    const keyboard = () => screen.queryByLabelText('Type into the session')
+    expect(keyboard()).toBeNull()
+    const watch = { mode: 'watch', canJoin: false, owner: null } as const
+    act(() => sizeHolderHooks.accessChange?.(watch))
+    expect(screen.queryByRole('button', { name: 'Join' })).toBeNull()
+    expect(screen.queryByTestId('mobile-bar-upload')).toBeNull()
+    expect(fileInputRef.current).toBeDisabled()
+    fireEvent.drop(screen.getByTestId('terminal-session-1'), {
+      dataTransfer: { types: ['Files'], files: [new File(['a'], 'a.txt')] },
+    })
+    expect(onFile).not.toHaveBeenCalled()
+    for (const handler of [
+      'onModeSwitch',
+      'onUpload',
+      'onReset',
+      'onCloseSession',
+    ]) {
+      expect(headerProps.at(-1)?.[handler]).toBeUndefined()
+    }
+    act(() => sizeHolderHooks.accessChange?.({ ...watch, canJoin: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Join' }))
+    expect(sizeHolderHooks.setInteractive).toHaveBeenCalledWith(true)
+    expect(keyboard()).toBeNull()
+    act(() =>
+      sizeHolderHooks.accessChange?.({
+        ...watch,
+        mode: 'interactive',
+        canJoin: true,
+      }),
+    )
+    expect(keyboard()).toBeInTheDocument()
+    expect(screen.getByTestId('mobile-bar-upload')).toBeEnabled()
+    expect(fileInputRef.current).toBeEnabled()
+    expect(screen.queryByTestId('owner-ask')).toBeNull()
+    act(() => sizeHolderHooks.accessChange?.(null))
+    expect(keyboard()).toBeNull()
   })
   it('shows size-holder state while connected and claims size via Use here', () => {
     const statuses = new Map([['session-1', 'connected' as const]])

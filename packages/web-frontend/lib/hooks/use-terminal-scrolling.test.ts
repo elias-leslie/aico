@@ -226,7 +226,13 @@ describe('useTerminalScrolling', () => {
 describe('useTerminalScrolling touch taps', () => {
   const clickPrefix = `${String.fromCharCode(27)}[<0;`
 
-  function setup(options: { tracking?: 'any' | 'none'; sgr?: boolean } = {}) {
+  function setup(
+    options: {
+      tracking?: 'any' | 'none'
+      sgr?: boolean
+      readOnly?: boolean
+    } = {},
+  ) {
     const { tracking = 'any', sgr = true } = options
     const terminal = {
       buffer: { active: { type: 'alternate' } },
@@ -252,11 +258,35 @@ describe('useTerminalScrolling touch taps', () => {
         },
         isMobile: true,
         isSgrMouse: () => sgr,
+        isReadOnly: () => options.readOnly === true,
       }),
     )
     const cleanup = result.current.setupScrolling(container)
     return { container, send, cleanup }
   }
+
+  it('pans an oversized watched screen without sending taps, wheel or arrow input', () => {
+    const { container, send, cleanup } = setup({ readOnly: true })
+    Object.defineProperties(container, {
+      scrollWidth: { value: 1024 },
+      clientWidth: { value: 360 },
+      scrollHeight: { value: 900 },
+      clientHeight: { value: 640 },
+    })
+    container.dispatchEvent(createTouchEvent('touchstart', 300, 290))
+    container.dispatchEvent(createTouchEvent('touchmove', 300, 90))
+    container.dispatchEvent(createTouchEvent('touchmove', 200, 90))
+    container.dispatchEvent(createTouchEvent('touchend', 200, 90))
+    expect(container.scrollLeft).toBe(200)
+    expect(container.scrollTop).toBe(100)
+    container.dispatchEvent(createTouchEvent('touchstart', 200, 90))
+    container.dispatchEvent(createTouchEvent('touchend', 200, 90))
+    container.dispatchEvent(new WheelEvent('wheel', { deltaY: 60 }))
+    expect(container.scrollTop).toBe(160)
+    expect(send).not.toHaveBeenCalled()
+    cleanup.touchCleanup()
+    cleanup.wheelCleanup()
+  })
 
   it('reports a tap as a left click to a program that tracks the mouse', () => {
     const { container, send, cleanup } = setup()

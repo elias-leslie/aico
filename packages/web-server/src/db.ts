@@ -1446,6 +1446,14 @@ export class WebStore {
     return new Map(rows.map((row) => [String(row.project_id), settings(row)]))
   }
 
+  billingEnabled(projectId: string): boolean {
+    return !!this.db
+      .prepare(
+        'SELECT 1 FROM project_settings WHERE project_id = ? AND deleted = 0 AND billing_enabled = 1',
+      )
+      .get(projectId)
+  }
+
   getProjectSettings(projectId: string): ProjectSettings | null {
     const row = this.db
       .prepare('SELECT * FROM project_settings WHERE project_id = ? AND deleted = 0')

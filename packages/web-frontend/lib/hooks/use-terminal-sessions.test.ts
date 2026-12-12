@@ -3,7 +3,10 @@ import { act, renderHook, waitFor } from '@testing-library/react'
 import { createElement } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ROOT_CAN, TETHER_CAN } from '@/test-stubs/session-fixtures'
-import { useTerminalSessions } from './use-terminal-sessions'
+import {
+  SESSION_REFRESH_MS,
+  useTerminalSessions,
+} from './use-terminal-sessions'
 
 // Mock global fetch
 const mockFetch = vi.fn()
@@ -103,36 +106,40 @@ describe('useTerminalSessions', () => {
     expect(result.current.error).toBeDefined()
   })
 
-  it('can include detached sessions for detached-pane windows', async () => {
-    const body = JSON.stringify({ items: mockSessions, total: 2 })
-    mockFetch.mockResolvedValueOnce({
-      ok: true,
-      text: async () => body,
-      json: async () => JSON.parse(body),
-    })
-
-    const { result } = renderHook(
-      () => useTerminalSessions({ includeDetached: true }),
-      {
-        wrapper: createWrapper(),
-      },
-    )
-
-    await waitFor(() => {
-      expect(result.current.isLoading).toBe(false)
-    })
-
-    expect(mockFetch).toHaveBeenCalledWith(
-      '/api/sessions?include_detached=true',
-      undefined,
-    )
+  it('shares one session request per refresh with legacy includeDetached callers', async () => {
+    vi.useFakeTimers()
+    try {
+      mockFetch.mockImplementation(async () =>
+        Response.json({ items: mockSessions, total: 2 }),
+      )
+      const { result, unmount } = renderHook(
+        () => ({
+          normal: useTerminalSessions(),
+          all: useTerminalSessions({ includeDetached: true }),
+        }),
+        { wrapper: createWrapper() },
+      )
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(result.current.normal.sessions).toHaveLength(2)
+      expect(result.current.all.sessions).toBe(result.current.normal.sessions)
+      expect(mockFetch).toHaveBeenCalledTimes(1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SESSION_REFRESH_MS)
+      })
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('invalidates attached and detached pane session names after a manual rename', async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     })
-    queryClient.setQueryData(['terminal-sessions', false], mockSessions)
+    queryClient.setQueryData(['terminal-sessions'], mockSessions)
     queryClient.setQueryData(['terminal-panes'], { items: [] })
     queryClient.setQueryData(['terminal-detached-panes'], { items: [] })
     const renamed = {

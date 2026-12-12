@@ -2,7 +2,7 @@
 
 import { clsx } from 'clsx'
 import { useRouter } from 'next/navigation'
-import { useCallback, useEffect, useRef } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { publishShownSession } from '@/lib/frame/shown-session'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
@@ -134,9 +134,14 @@ function TerminalContentBody({
     [canDock, viewChanges, isCollaborator, router, select],
   )
 
+  const newSession =
+    !isCollaborator || permissions?.interactiveTerminals
+      ? handleOpenTerminalManager
+      : undefined
   const currentId = shown?.id
-  // A chat has no terminal to type keys into.
-  const chatShown = shown?.chat === true
+  // Never carry another session's input permissions across a switch.
+  const [inputSession, setInputSession] = useState<string | null>(null)
+  const canType = !!inputSession && inputSession === shown?.sessionId
 
   return (
     <div
@@ -146,13 +151,13 @@ function TerminalContentBody({
       )}
     >
       <LeftSide
-        onNewSession={handleOpenTerminalManager}
+        onNewSession={newSession}
         rail={
           <Rail
             slots={activeSessions}
             currentId={currentId}
             onSelect={select}
-            onNewSession={handleOpenTerminalManager}
+            onNewSession={newSession}
           />
         }
         panel={
@@ -196,19 +201,20 @@ function TerminalContentBody({
           handleFileSelect={handleFileSelect}
           activeSessionId={activeSessionId}
           isMobile={isMobile}
+          canType={canType}
+          onInputSessionChange={setInputSession}
           onChatBack={
             frame && !frame.docked ? () => frame.setSheetOpen(true) : undefined
           }
         />
 
         {/* The open session's question for the owner, above where you type */}
-        <SessionAsk
-          sessionId={!chatShown && shown ? shown.sessionId || null : null}
-          className="order-3 flex-none"
-        />
+        {!isCollaborator && canType && (
+          <SessionAsk sessionId={inputSession} className="order-3 flex-none" />
+        )}
 
         {/* Phone typing, key row, and Capture/Upload triggers while a session is open */}
-        {!chatShown && shown && (
+        {canType && shown && (
           <TerminalMobileSection
             sessions={sessions}
             activeSessionId={activeSessionId}
@@ -230,11 +236,9 @@ function TerminalContentBody({
           allSessions={activeSessions}
           fontSize={fontSize}
           inert={atFull}
-          onInsertPath={
-            shown?.sessionId && !chatShown ? handleKeyboardPaste : undefined
-          }
+          onInsertPath={canType ? handleKeyboardPaste : undefined}
           onSwitchMainMode={
-            shown ? (mode) => onModeSwitch(shown, mode) : undefined
+            canType && shown ? (mode) => onModeSwitch(shown, mode) : undefined
           }
         />
       )}

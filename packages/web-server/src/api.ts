@@ -54,7 +54,9 @@ export interface ApiDeps {
   captures?: CaptureDeps
   /** The size a new session starts at, before any viewer claims one. */
   defaultSize?: { cols: number; rows: number }
-  /** This hub's own host name (used for collaborator host allowlist checks on local sessions). */
+  /** Public hostname for links copied from a local session. */
+  publicHost?: string | null
+  /** This hub's own host name for collaborator host checks. */
   localHostName?: string
   /**
    * Explicitly override whether local sessions on this hub allow interactive collaborator shells.
@@ -939,6 +941,7 @@ export function buildApi(deps: ApiDeps): Router {
           name: ctx.user.name,
           role: ctx.user.role,
           permissions: ctx.user.permissions,
+          ...(deps.publicHost ? { publicHost: deps.publicHost } : {}),
         }
       }
       return {

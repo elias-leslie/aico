@@ -124,12 +124,15 @@ describe('AppFrame', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
-  it('lets the popped-out notes window stand alone, without the frame', () => {
-    show('/notes?new=note')
-    expect(screen.getByText('The page')).toBeInTheDocument()
-    expect(screen.queryByTestId('app-frame')).toBeNull()
-    expect(screen.queryByTestId('terminal-tabs')).toBeNull()
-  })
+  it.each(['/notes?new=note', '/invite?id=one'])(
+    'shows %s without mounting the session frame',
+    (path) => {
+      show(path)
+      expect(screen.getByText('The page')).toBeInTheDocument()
+      expect(screen.queryByTestId('app-frame')).toBeNull()
+      expect(screen.queryByTestId('terminal-tabs')).toBeNull()
+    },
+  )
 
   it('hides the Settings dialog when /api/auth/session returns role collaborator', async () => {
     vi.stubGlobal(

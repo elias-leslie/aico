@@ -6,7 +6,6 @@ import {
   UploadErrorToast,
   UploadProgressToast,
 } from '@/components/UploadStatusToast'
-import { getShownSession } from '@/lib/utils/slot'
 import type { TerminalContentProps } from './types'
 
 /** The slice of content props used by the active session view and upload surface. */
@@ -38,6 +37,8 @@ type TerminalFileSectionProps = Pick<
   | 'isMobile'
 > & {
   onChatBack?: () => void
+  canType: boolean
+  onInputSessionChange: (sessionId: string | null) => void
 }
 
 export function TerminalFileSection({
@@ -55,6 +56,8 @@ export function TerminalFileSection({
   onModeSwitch,
   isModeSwitching,
   onChatBack,
+  canType,
+  onInputSessionChange,
   fileInputRef,
   progress,
   isUploading,
@@ -67,9 +70,6 @@ export function TerminalFileSection({
   activeSessionId,
   isMobile,
 }: TerminalFileSectionProps) {
-  // A chat takes typed messages, not dropped files.
-  const chatShown =
-    getShownSession(activeSessions, activeSessionId)?.chat === true
   return (
     <>
       {/* Hidden file input for upload button */}
@@ -77,7 +77,8 @@ export function TerminalFileSection({
         ref={fileInputRef}
         type="file"
         className="hidden"
-        onChange={handleFileInputChange}
+        disabled={!canType}
+        onChange={canType ? handleFileInputChange : undefined}
         accept="image/*,.md,.txt,.json,.pdf"
       />
 
@@ -96,7 +97,7 @@ export function TerminalFileSection({
       {/* The session, with drag-drop upload */}
       <FileUploadDropzone
         onFileSelect={handleFileSelect}
-        disabled={isUploading || chatShown}
+        disabled={isUploading || !canType}
         className={clsx(
           'relative flex-1 min-h-0 min-w-0 overflow-hidden',
           isMobile ? 'order-1' : 'order-2',
@@ -109,6 +110,7 @@ export function TerminalFileSection({
           isMobile={isMobile ?? false}
           onTerminalRef={setTerminalRef}
           onStatusChange={handleStatusChange}
+          onInputSessionChange={onInputSessionChange}
           terminalStatuses={terminalStatuses}
           onSwitch={onSwitchSession}
           onFontSizeChange={setFontSize}

@@ -533,12 +533,13 @@ export class TerminalHub {
         controlFrame({
           __ctrl: true,
           access_mode: readOnly ? 'watch' : 'interactive',
+          can_join: canInteract,
           ...(owner ? { session_owner: owner } : {}),
           ...(joinRefused ? { join_refused: joinRefused } : {}),
         }),
       )
     }
-    if (readOnly || owner !== null) sendAccessMode()
+    if (user?.multiUser || readOnly || owner !== null) sendAccessMode()
     let waitTimer: NodeJS.Timeout | undefined
     await Promise.race([
       first,
@@ -646,7 +647,7 @@ export class TerminalHub {
     let claim: () => Promise<void> = async () => {}
     const claimWhenReady = () => {
       const current = link
-      if (current) void current.ready.then(() => (isCurrent() ? claim() : undefined))
+      if (current) void current.ready.then(() => (!readOnly && isCurrent() ? claim() : undefined))
     }
 
     const attach = async (): Promise<void> => {
@@ -774,7 +775,7 @@ export class TerminalHub {
           if (automated) mayClaim = at.claim || fromAutomated
           // An unsized socket (an observer) never claims; a real view takes
           // the size from an automated one.
-          if ((at.claim || fromAutomated) && current.cols > 0) {
+          if (!readOnly && (at.claim || fromAutomated) && current.cols > 0) {
             claimed = true
             void claim()
           } else if (at.holder)
@@ -855,7 +856,10 @@ export class TerminalHub {
         const nextReadOnly = !canInteract ? true : !control.interactive
         if (nextReadOnly !== readOnly) {
           readOnly = nextReadOnly
-          if (readOnly) claimed = false
+          if (readOnly) {
+            claimed = false
+            size = null
+          }
           mayClaim = !automated && !readOnly
           sendAccessMode()
         } else if (!canInteract && control.interactive) {

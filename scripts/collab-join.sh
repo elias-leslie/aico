@@ -37,14 +37,28 @@ done
 }
 command -v node >/dev/null 2>&1 || { echo "collab-join: Node.js 22+ is required" >&2; exit 1; }
 
-PEER_NAME="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.peerName || "collab-dev")' "$BUNDLE")"
+# Keep parser errors from printing fragments of a malformed bundle.
+PEER_NAME="$(node - "$BUNDLE" <<'NODE'
+let b
+try {
+  b = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'))
+} catch {
+  throw new Error('Cannot read the join bundle as JSON')
+}
+if (b?.schemaVersion !== 1 || typeof b.peerName !== 'string' || !/^collab-[a-z0-9][a-z0-9-]{0,27}$/.test(b.peerName) ||
+    !b.identity?.runtime?.backend_port || !b.users?.users?.some(u => u.role === 'owner'))
+  throw new Error('Expected a Collab Aico join bundle')
+console.log(b.peerName)
+NODE
+)"
 
 # macOS host entrypoint: install lightweight on-demand VM controller + delegate into isolated Ubuntu Lima VM.
 if [ "$(uname -s)" = "Darwin" ]; then
   command -v limactl >/dev/null 2>&1 || {
-    echo "collab-join: Lima is not installed. Run: brew install lima cloudflared node" >&2
+    echo "collab-join: Install Lima with brew install lima" >&2
     exit 1
   }
+  SOURCE_SHA="$(git -C "$REPO" rev-parse --verify HEAD)"
   # Install lightweight aico-lima-host LaunchAgent (~15 MB idle RAM) so the VM can be started/stopped
   # on demand from http://127.0.0.1:7489 without burning battery/RAM when not collaborating.
   LIMA_HOST_DIR="$HOME/.local/share/aico-lima-host"
@@ -54,57 +68,127 @@ if [ "$(uname -s)" = "Darwin" ]; then
   cp "$REPO/native/lima-host/lima-host.mjs" "$REPO/native/lima-host/server.mjs" "$REPO/native/lima-host/aico-vm.5s.sh" "$LIMA_HOST_DIR/"
   chmod +x "$LIMA_HOST_DIR/aico-vm.5s.sh"
   if [ ! -f "$LIMA_CFG_DIR/token" ]; then
-    openssl rand -hex 32 > "$LIMA_CFG_DIR/token"
-    chmod 600 "$LIMA_CFG_DIR/token"
+    (umask 077 && openssl rand -hex 32 > "$LIMA_CFG_DIR/token")
   fi
   PLIST="$HOME/Library/LaunchAgents/com.aico.lima-host.plist"
   NODE_BIN="$(command -v node)"
   sed -e "s#REPLACE_USER#$USER#g" -e "s#/opt/homebrew/bin/node#$NODE_BIN#g" \
     "$REPO/native/lima-host/com.aico.lima-host.plist.example" > "$PLIST"
   launchctl unload "$PLIST" >/dev/null 2>&1 || true
-  launchctl load -w "$PLIST" >/dev/null 2>&1 || true
-  echo "==> On-demand VM dashboard ready at http://127.0.0.1:7489 (bookmark or Add to Dock)"
+  if launchctl load -w "$PLIST"; then
+    echo "==> VM dashboard installed at http://127.0.0.1:7489"
+  else
+    echo "collab-join: Could not load the optional dashboard. Use limactl to manage the VM." >&2
+  fi
 
-  if ! limactl list -q | grep -qx "$PEER_NAME"; then
-    echo "==> Creating isolated Lima VM $PEER_NAME (on-demand; stop anytime from http://127.0.0.1:7489)"
+  if ! limactl list -q | grep -Fx "$PEER_NAME" >/dev/null; then
+    echo "==> Creating isolated Lima VM $PEER_NAME"
     limactl start --yes --name="$PEER_NAME" "$REPO/docs/collab/lima-collab.yaml"
   else
-    limactl start "$PEER_NAME" >/dev/null 2>&1 || true
+    limactl start --yes "$PEER_NAME"
   fi
-  limactl shell "$PEER_NAME" -- sudo hostnamectl set-hostname "$PEER_NAME" || true
-  limactl shell "$PEER_NAME" -- bash -c 'mkdir -p ~/src/aico ~/.config/aico && chmod 700 ~/.config/aico'
-  tar -C "$REPO" --exclude=node_modules --exclude=.next --exclude=.git -cf - . \
-    | limactl shell "$PEER_NAME" -- tar -xf - -C ~/src/aico
-  limactl shell "$PEER_NAME" -- bash -c 'cat > ~/.config/aico/join-bundle.json && chmod 600 ~/.config/aico/join-bundle.json' < "$BUNDLE"
-  exec limactl shell "$PEER_NAME" -- bash ~/src/aico/scripts/collab-join.sh --bundle ~/.config/aico/join-bundle.json
+  # The host cwd and home are not mounted. Resolve all paths in the guest.
+  guest=(limactl shell --workdir / "$PEER_NAME" -- bash -ec)
+  "${guest[@]}" '
+    if [ -n "${SSH_AUTH_SOCK:-}" ] || findmnt -rn -t virtiofs,9p,fuse.sshfs >/dev/null; then
+      echo "collab-join: Use an isolated VM without host mounts or SSH agent forwarding" >&2
+      exit 1
+    fi
+    sudo hostnamectl set-hostname "$1"
+  ' bash "$PEER_NAME"
+  # Export this commit only. Never stream the working tree, Git history or local state.
+  git -C "$REPO" archive --format=tar "$SOURCE_SHA" -- . \
+    ':(exclude)docs' ':(exclude)evidence' ':(exclude).env*' ':(exclude)**/.env*' \
+    ':(exclude)*.pem' ':(exclude)*.key' ':(exclude)*.db' ':(exclude)*.sqlite*' \
+    ':(exclude)*.age' ':(exclude)aico-join-*.json' \
+    | "${guest[@]}" '
+        release="$HOME/.local/lib/aico/releases/$1"
+        mkdir -p "$release"
+        tar -xf - -C "$release"
+      ' bash "$SOURCE_SHA"
+  exec "${guest[@]}" '
+    bundle=$(mktemp)
+    trap "rm -f -- \"\$bundle\"" EXIT
+    cat > "$bundle"
+    export AICO_INSTALL_SOURCE_SHA="$1"
+    bash "$HOME/.local/lib/aico/releases/$1/scripts/collab-join.sh" --bundle "$bundle"
+  ' bash "$SOURCE_SHA" < "$BUNDLE"
 fi
 
 echo "==> Configuring Collab Aico hub $PEER_NAME"
 mkdir -p ~/.config/aico ~/.config/systemd/user/aico-web.service.d ~/.local/state/aico ~/workspaces/projects
 chmod 700 ~/.config/aico
 
-# Write identity.json, users.json, previews.caddy, and fleet config without echoing secrets.
-node - "$BUNDLE" <<'NODE'
+# Only isolated collaborator hubs with a public identity can join this fleet.
+REMOTE="$(node - "$BUNDLE" "$(hostname)" <<'NODE'
+const bundle = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'))
+const hub = bundle.remoteHub
+if (!hub?.name?.startsWith('collab-') || !hub.publicKey || !hub.fleetHostname) process.exit(0)
+if (process.argv[3].toLowerCase().split('.')[0] !== bundle.peerName)
+  throw new Error('The guest hostname must match the join bundle peerName')
+if (!/^collab-[a-z0-9][a-z0-9-]{0,24}$/.test(hub.name) || hub.name === bundle.peerName ||
+    !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(hub.fleetHostname) ||
+    hub.fleetHostname.length > 253 || !/^[A-Za-z0-9+/]{59}=$/.test(hub.publicKey))
+  throw new Error('Invalid inviting hub identity or hostname')
+console.log(hub.name, hub.publicKey, hub.fleetHostname)
+NODE
+)"
+read -r REMOTE_NAME REMOTE_KEY REMOTE_FLEET_HOST <<< "$REMOTE"
+if [ -n "$REMOTE" ]; then
+  # Read before replacing. Piping into tee on the same file can erase all pins
+  # and consumed approvals before the reader starts.
+  sudo install -d -m 755 /etc/aico
+  sudo node - /etc/aico/fleet-peers.json "$REMOTE_NAME" "$REMOTE_KEY" <<'NODE'
+const fs = require('node:fs')
+const { createPublicKey } = require('node:crypto')
+const [file, name, publicKey] = process.argv.slice(2)
+const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' })
+if (key.asymmetricKeyType !== 'ed25519' || key.export({ format: 'der', type: 'spki' }).toString('base64') !== publicKey)
+  throw new Error('Expected an Ed25519 public key')
+const current = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : { pins: [] }
+if (!Array.isArray(current.pins)) throw new Error('Invalid fleet pins')
+if (current.usedAskIds === undefined) current.usedAskIds = []
+const pins = current.pins
+const idx = pins.findIndex(p => p.name === name)
+if (idx >= 0 && pins[idx].publicKey !== publicKey)
+  throw new Error('Revoke the old key before enrolling a replacement')
+if (pins.some(p => p.name !== name && p.publicKey === publicKey))
+  throw new Error('Duplicate fleet identity')
+const entry = { name, publicKey, role: 'collaborator' }
+if (idx >= 0) pins[idx] = entry
+else pins.push(entry)
+const next = file + '.tmp-' + process.pid
+fs.writeFileSync(next, JSON.stringify(current, null, 2) + '\n', { mode: 0o644, flag: 'wx' })
+fs.renameSync(next, file)
+NODE
+else
+  echo "==> Fleet link off. Pairing requires an isolated collab-* hub with a public key and fleet hostname."
+fi
+
+# Write identity.json, users.json, previews.caddy and the peer config without echoing secrets.
+node - "$BUNDLE" "$REMOTE_FLEET_HOST" <<'NODE'
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
 const home = os.homedir()
 const bundle = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
-const writeJson = (p, val, mode) => {
-  fs.mkdirSync(path.dirname(p), { recursive: true })
-  fs.writeFileSync(p, `${JSON.stringify(val, null, 2)}\n`, { mode })
+const read = (file, fallback) => fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : fallback
+const writeJson = (file, value) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const next = file + '.tmp-' + process.pid
+  fs.writeFileSync(next, JSON.stringify(value, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+  fs.renameSync(next, file)
 }
 
-writeJson(path.join(home, '.config/aico/identity.json'), bundle.identity, 0o600)
-writeJson(path.join(home, '.config/aico/users.json'), bundle.users, 0o600)
+writeJson(path.join(home, '.config/aico/identity.json'), bundle.identity)
+writeJson(path.join(home, '.config/aico/users.json'), bundle.users)
 
 const dropIn = [
   '[Service]',
   'Environment=AICO_IDENTITY_FILE=%h/.config/aico/identity.json',
-  `Environment=AICO_HOST_NAME=${bundle.peerName}`,
+  'Environment=AICO_HOST_NAME=' + bundle.peerName,
   'Environment=AICO_USERS_CONFIG=%h/.config/aico/users.json',
-  `Environment=AICO_PREVIEWS_DOMAIN=${bundle.domain || 'summitflow.dev'}`,
   'Environment=AICO_PREVIEWS_CADDY_FILE=%h/.local/state/aico/previews.caddy',
   'Environment=AICO_PROJECTS_ROOT=%h/workspaces/projects',
   'Environment=AICO_PORTFOLIO_URL=off',
@@ -120,76 +204,88 @@ if (!fs.existsSync(previewsCaddy)) {
   fs.writeFileSync(previewsCaddy, '# Managed by Aico previews (do not edit by hand)\n', { mode: 0o644 })
 }
 
-if (bundle.remoteHub?.name && bundle.remoteHub?.fleetHostname) {
+if (process.argv[3]) {
   const fleetPath = path.join(home, '.config/aico/fleet.json')
-  const current = fs.existsSync(fleetPath) ? JSON.parse(fs.readFileSync(fleetPath, 'utf8')) : {}
-  const peers = Array.isArray(current.peers) ? current.peers : []
-  const entry = {
-    name: bundle.remoteHub.name,
+  const hostsPath = path.join(home, '.config/tether/hosts.json')
+  const current = read(fleetPath, {})
+  const hosts = read(hostsPath, [])
+  const peers = current.peers ?? []
+  const runtime = process.env.XDG_RUNTIME_DIR || '/run/user/' + process.getuid()
+  const syncSocket = path.join(runtime, 'aico/sync.sock')
+  const name = bundle.remoteHub.name
+  const upsert = (entries, values) => {
+    const index = entries.findIndex(p => p.name === name)
+    if (index >= 0) Object.assign(entries[index], values)
+    else entries.push({ name, ...values })
+  }
+  upsert(peers, {
     endpoint: { address: '127.0.0.1', port: 17449 },
     wan: true,
     peerHub: true,
+    personal: false,
+    databases: ['web'],
     tunnelHostname: bundle.remoteHub.fleetHostname,
-  }
-  const idx = peers.findIndex((p) => p.name === entry.name)
-  if (idx >= 0) peers[idx] = { ...peers[idx], ...entry }
-  else peers.push(entry)
-  writeJson(
-    fleetPath,
-    {
-      ...current,
-      machine: bundle.peerName,
-      allowlist: '/etc/aico/fleet-peers.json',
-      listen: current.listen || { address: '127.0.0.1', port: 7449 },
-      peers,
-    },
-    0o600,
-  )
+  })
+  writeJson(fleetPath, {
+    mode: 'full',
+    listen: { address: '127.0.0.1', port: 7449 },
+    stateDir: path.join(process.env.XDG_STATE_HOME || path.join(home, '.local/state'), 'aico'),
+    syncSocket,
+    retryMinMs: 2000,
+    retryMaxMs: 300000,
+    deadMs: 300000,
+    statusMs: 30000,
+    statusUrl: 'http://127.0.0.1:' + bundle.identity.runtime.backend_port + '/api/status/rows',
+    ...current,
+    machine: bundle.peerName,
+    allowlist: '/etc/aico/fleet-peers.json',
+    peerRoot: path.join(runtime, 'aico/fleet'),
+    peers,
+  })
+  // The session hub and web sync discover their peers through this registry.
+  upsert(hosts, {
+    ssh: name,
+    socket: path.join(runtime, 'tether/default/control.sock'),
+    sync: syncSocket,
+    peerHub: true,
+  })
+  writeJson(hostsPath, hosts)
 }
 NODE
-
-# Pin the inviting hub's Ed25519 key in /etc/aico/fleet-peers.json if present.
-REMOTE_NAME="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.remoteHub?.name || "")' "$BUNDLE")"
-REMOTE_KEY="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.remoteHub?.publicKey || "")' "$BUNDLE")"
-if [ -n "$REMOTE_NAME" ] && [ -n "$REMOTE_KEY" ]; then
-  sudo install -d -m 755 /etc/aico
-  node - "$REMOTE_NAME" "$REMOTE_KEY" <<'NODE' | sudo tee /etc/aico/fleet-peers.json >/dev/null
-const fs = require('node:fs')
-const [name, publicKey] = process.argv.slice(2)
-const current = fs.existsSync('/etc/aico/fleet-peers.json')
-  ? JSON.parse(fs.readFileSync('/etc/aico/fleet-peers.json', 'utf8'))
-  : { pins: [] }
-const pins = Array.isArray(current.pins) ? current.pins : []
-const idx = pins.findIndex((p) => p.name === name)
-const entry = { name, publicKey, role: 'full' }
-if (idx >= 0) pins[idx] = entry
-else pins.push(entry)
-process.stdout.write(`${JSON.stringify({ ...current, pins }, null, 2)}\n`)
-NODE
-  sudo chmod 644 /etc/aico/fleet-peers.json
-fi
 
 # Install and start Aico services.
 (cd "$REPO" && bash scripts/install.sh --start)
 
-# Configure loopback Caddy for previews if installed.
+# Preview routes are whole sites in the guest user's private home. Run their
+# loopback listener as that user without replacing any system Caddy config.
 if command -v caddy >/dev/null 2>&1; then
-  sudo tee /etc/caddy/Caddyfile >/dev/null <<CADDY
+  cat > "$HOME/.config/aico/Caddyfile" <<'CADDY'
 {
 	admin off
 	auto_https off
 }
 
+import ../../.local/state/aico/previews.caddy
+
 :8080 {
 	bind 127.0.0.1
-	import $HOME/.local/state/aico/previews.caddy
-	handle {
-		respond "No preview active on this host" 404
-	}
+	respond "No preview active on this host" 404
 }
 CADDY
-  sudo systemctl enable --now caddy >/dev/null 2>&1 || true
-  sudo systemctl restart caddy >/dev/null 2>&1 || true
+  cat > "$HOME/.config/systemd/user/aico-previews.service" <<UNIT
+[Unit]
+Description=Aico local previews
+
+[Service]
+ExecStart=$(command -v caddy) run --config %h/.config/aico/Caddyfile
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user --no-ask-password daemon-reload
+  systemctl --user --no-ask-password enable aico-previews.service
+  systemctl --user --no-ask-password restart aico-previews.service
 fi
 
 # Install Cloudflare Tunnel token if included in the bundle (never echoed).
@@ -197,10 +293,8 @@ HAS_TOKEN="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv
 if [ "$HAS_TOKEN" = "yes" ] && command -v cloudflared >/dev/null 2>&1; then
   sudo install -d -m 755 /etc/cloudflared
   node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(b.cloudflare.tunnelToken).trim())' "$BUNDLE" \
-    | sudo tee /etc/cloudflared/collab-token >/dev/null
-  sudo chmod 600 /etc/cloudflared/collab-token
-  sudo chown root:root /etc/cloudflared/collab-token
-  sudo tee /etc/systemd/system/cloudflared-collab.service >/dev/null <<'UNIT'
+    | sudo install -m 600 /dev/stdin /etc/cloudflared/collab-token
+  sudo tee /etc/systemd/system/cloudflared-collab.service >/dev/null <<UNIT
 [Unit]
 Description=cloudflared (Collab Aico tunnel)
 After=network-online.target
@@ -209,23 +303,21 @@ Wants=network-online.target
 [Service]
 TimeoutStartSec=15
 Type=notify
-ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel run --token-file /etc/cloudflared/collab-token
+ExecStart=$(command -v cloudflared) --no-autoupdate tunnel run --token-file /etc/cloudflared/collab-token
 Restart=on-failure
 RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-  sudo systemctl daemon-reload
-  sudo systemctl enable --now cloudflared-collab.service
+  sudo systemctl --no-ask-password daemon-reload
+  sudo systemctl --no-ask-password enable cloudflared-collab.service
+  sudo systemctl --no-ask-password restart cloudflared-collab.service
 fi
 
 # Install and start local cloudflared TCP forwarder for the inviting hub's fleet tunnel.
-REMOTE_FLEET_HOST="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.remoteHub?.fleetHostname || "")' "$BUNDLE")"
 if [ -n "$REMOTE_FLEET_HOST" ] && command -v cloudflared >/dev/null 2>&1; then
-  if [[ "$REMOTE_FLEET_HOST" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$ ]]; then
-    CLOUDFLARED_BIN="$(command -v cloudflared)"
-    sudo tee /etc/systemd/system/cloudflared-fleet-remote.service >/dev/null <<UNIT
+  sudo tee /etc/systemd/system/cloudflared-fleet-remote.service >/dev/null <<UNIT
 [Unit]
 Description=cloudflared TCP forwarder for remote Collab Aico hub
 After=network-online.target
@@ -233,28 +325,27 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=${CLOUDFLARED_BIN} access tcp --hostname ${REMOTE_FLEET_HOST} --url 127.0.0.1:17449
+ExecStart=$(command -v cloudflared) access tcp --hostname ${REMOTE_FLEET_HOST} --url 127.0.0.1:17449
 Restart=always
 RestartSec=5s
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-    sudo systemctl daemon-reload
-    sudo systemctl enable --now cloudflared-fleet-remote.service
-    sudo systemctl restart cloudflared-fleet-remote.service
-  else
-    echo "collab-join: skipping cloudflared-fleet-remote.service (invalid remoteHub.fleetHostname)" >&2
-  fi
+  sudo systemctl --no-ask-password daemon-reload
+  sudo systemctl --no-ask-password enable cloudflared-fleet-remote.service
+  sudo systemctl --no-ask-password restart cloudflared-fleet-remote.service
 fi
 
-# Generate Ed25519 fleet identity and print the 1-line pairing string.
-ID_JSON="$("$HOME/.local/bin/tether" fleet identity full)"
+echo ""
+echo "==> Aico installed at http://localhost:3002"
+[ -n "$REMOTE" ] || exit 0
+
+# Return the public collaborator identity to the inviting hub.
+ID_JSON="$("$HOME/.local/bin/tether" fleet identity collaborator)"
 PAIRING="$(node -e 'const d=JSON.parse(process.argv[1]); console.log("aico-peer:" + Buffer.from(JSON.stringify(d)).toString("base64url"))' "$ID_JSON")"
 INVITE_URL="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.inviteUrl || "")' "$BUNDLE")"
 
-echo ""
-echo "==> Done! Your local Aico hub is running at http://localhost:3002"
 echo "==> Paste this pairing string into ${INVITE_URL:-your invite page}:"
 echo ""
 echo "$PAIRING"

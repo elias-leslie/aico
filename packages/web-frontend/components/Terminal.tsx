@@ -19,6 +19,7 @@ import {
 } from '../lib/constants/terminal'
 import { wasCreatedHere } from '../lib/created-here'
 import type { TerminalRendererStatus } from '../lib/hooks/terminal-instance-utils'
+import { useAuthSession } from '../lib/hooks/use-auth-session'
 import { useTerminalHandle } from '../lib/hooks/use-terminal-handle'
 import { useTerminalInstance } from '../lib/hooks/use-terminal-instance'
 import { useTerminalResize } from '../lib/hooks/use-terminal-resize'
@@ -196,6 +197,15 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     onHostStateChangeRef.current = onHostStateChange
     const onAccessModeChangeRef = useRef(onAccessModeChange)
     onAccessModeChangeRef.current = onAccessModeChange
+    // Input handlers live as long as xterm. They must see a mode change
+    // immediately, including when the holder frame follows in the same batch.
+    const { multiUser } = useAuthSession()
+    const readOnlyRef = useRef(multiUser)
+    const [readOnly, setReadOnly] = useState(multiUser)
+    const inputBlocked = useCallback(
+      () => readOnlyRef.current || hostAwayRef.current,
+      [],
+    )
 
     // History lines this view's seeds carry: a phone loads the last few
     // thousand (a slow link pays for each line on every attach) and more on
@@ -244,7 +254,8 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
           const first = !heardHolderRef.current
           heardHolderRef.current = true
           holdsSizeRef.current = here
-          sameBrowserHolderRef.current = !here && sameBrowser
+          sameBrowserHolderRef.current =
+            !here && sameBrowser && !readOnlyRef.current
           if (
             first &&
             sameBrowserHolderRef.current &&
@@ -260,6 +271,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
             !here &&
             !viewer &&
             !isObserver &&
+            !readOnlyRef.current &&
             wasCreatedHere(sessionId) &&
             isPageActive()
           ) {
@@ -275,6 +287,8 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
           onHostStateChangeRef.current?.(hostAwayRef.current ? frame : null)
         },
         onAccessMode: (frame) => {
+          readOnlyRef.current = frame.mode === 'watch'
+          setReadOnly(readOnlyRef.current)
           onAccessModeChangeRef.current?.(frame)
         },
         // The size this view would take, sent unclaimed at connect: the
@@ -329,11 +343,12 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     }, [isObserver])
     const sendUsedInput = useCallback(
       (data: string) => {
-        if (wsRef.current?.readyState !== WebSocket.OPEN) return
+        if (inputBlocked() || wsRef.current?.readyState !== WebSocket.OPEN)
+          return
         sendInput(data)
         claimOnInput()
       },
-      [claimOnInput, sendInput, wsRef],
+      [claimOnInput, inputBlocked, sendInput, wsRef],
     )
 
     // Paste goes through tmux, which brackets the text only when the program
@@ -341,25 +356,29 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     const pasteInput = useCallback(
       (data: string) => {
         const text = data.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
-        if (text && wsRef.current?.readyState === WebSocket.OPEN) {
+        if (
+          text &&
+          !inputBlocked() &&
+          wsRef.current?.readyState === WebSocket.OPEN
+        ) {
           wsRef.current.send(JSON.stringify({ __ctrl: true, paste: text }))
           claimOnInput()
         }
         return Promise.resolve()
       },
-      [claimOnInput, wsRef],
+      [claimOnInput, inputBlocked, wsRef],
     )
     const inputArrived = useCallback(() => {
       const ws = wsRef.current
-      return ws?.readyState === WebSocket.OPEN
+      return !inputBlocked() && ws?.readyState === WebSocket.OPEN
         ? serverAnswers(ws, reconnect)
         : Promise.resolve(false)
-    }, [reconnect, wsRef])
+    }, [inputBlocked, reconnect, wsRef])
     const pasteFile = useCallback(
       (file: File) => {
-        void onFilePaste?.(file, sessionId)
+        if (!inputBlocked()) void onFilePaste?.(file, sessionId)
       },
-      [onFilePaste, sessionId],
+      [inputBlocked, onFilePaste, sessionId],
     )
 
     const isMobile = useMemo(() => isMobileDevice(), [])
@@ -369,11 +388,12 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       terminalRef,
       isMobile,
       isSgrMouse,
+      isReadOnly: inputBlocked,
     })
 
     const handleTerminalData = useCallback(
       (data: string) => {
-        if (!isFocusedRef.current || hostAwayRef.current) return
+        if (!isFocusedRef.current) return
         sendUsedInput(data)
       },
       [sendUsedInput],
@@ -383,6 +403,7 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       {
         sessionMode,
         fontSize,
+        fixedSize: viewSize !== null,
         scrollback: controlHistoryLines ?? SCROLLBACK,
         onData: handleTerminalData,
         onPaste: pasteInput,
@@ -415,16 +436,17 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
       fitAddonRef,
       containerRef,
       wsRef,
-      canClaim: !isObserver && isVisible,
+      canClaim: !readOnly && !isObserver && isVisible,
       holdsSize,
       viewSize,
     })
 
     // Claiming fits this view at once; the holder notice confirms it.
     const claimSize = useCallback(() => {
+      if (inputBlocked() || isObserver) return
       setViewSize(null)
       handleResize()
-    }, [handleResize])
+    }, [handleResize, inputBlocked, isObserver])
     reclaimRef.current = claimSize
 
     // Shown at another size than before: the visible screen is read again at
@@ -518,8 +540,10 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
         hostAwayRef.current = false
         onHostStateChangeRef.current?.(null)
       }
+      readOnlyRef.current = multiUser || status === 'access_denied'
+      setReadOnly(readOnlyRef.current)
       onAccessModeChangeRef.current?.(null)
-    }, [status])
+    }, [multiUser, status])
 
     useEffect(() => {
       if (heldBy === null) {

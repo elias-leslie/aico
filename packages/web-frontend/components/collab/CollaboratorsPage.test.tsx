@@ -258,6 +258,63 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     })
   })
 
+  it('can share a workstation with a browser-only watcher without enabling pairing or input', async () => {
+    const bodies: unknown[] = []
+    const overview = {
+      ...overviewMock,
+      availableHosts: [],
+      hub: {
+        ...overviewMock.hub,
+        name: 'workstation',
+        personalHost: false,
+        interactiveCollabAllowed: false,
+      },
+    }
+    vi.stubGlobal(
+      'fetch',
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (String(input) === '/api/collab') return Response.json(overview)
+        if (init?.method === 'POST') {
+          bodies.push(JSON.parse(String(init.body)))
+          return Response.json({
+            invite: overview.invites[0],
+            inviteUrl: overview.invites[0].inviteUrl,
+            cloudflare: { detail: 'Manual' },
+          })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    )
+    render(<CollaboratorsPage />)
+    await screen.findByText('Elias')
+    fireEvent.click(screen.getByRole('button', { name: 'Invite collaborator' }))
+    fireEvent.change(screen.getByLabelText('Name'), {
+      target: { value: 'Viewer' },
+    })
+    fireEvent.change(screen.getByLabelText('Gmail address'), {
+      target: { value: 'viewer@example.org' },
+    })
+    fireEvent.click(screen.getByLabelText('SeeYouSunday'))
+    fireEvent.click(screen.getByRole('radio', { name: 'Watch' }))
+    expect(screen.getByRole('radio', { name: 'Join' })).toBeDisabled()
+    const submit = screen.getByRole('button', {
+      name: 'Grant access & create link',
+    })
+    expect(submit).toBeDisabled()
+    fireEvent.click(screen.getByLabelText('workstation (watch only)'))
+    fireEvent.click(submit)
+    await waitFor(() => expect(bodies).toHaveLength(1))
+    expect(bodies[0]).toMatchObject({
+      permissions: {
+        projects: ['seeyousunday'],
+        hosts: ['workstation'],
+        yourSessions: 'watch',
+        linkPeerHub: false,
+        interactiveTerminals: false,
+      },
+    })
+  })
+
   it('defaults allowed execution hosts to collab-* plus custom deviceSlug in the invite form and edits per-host checkboxes on collaborators', async () => {
     const inviteBodies: unknown[] = []
     const patchBodies: unknown[] = []
@@ -479,7 +536,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(await screen.findByText(/Welcome, Nate Freeman/i)).toBeTruthy()
     expect(screen.getByText(/is your shared workspace/i)).toBeTruthy()
     expect(
-      screen.getByText(/adds local offline capability and local previews/i),
+      screen.getByText(/start in an Aico checkout on the Mac/i),
     ).toBeTruthy()
     expect(screen.getByRole('link', { name: /Open Changes/i })).toBeTruthy()
 

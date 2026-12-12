@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import type { Registry } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
@@ -154,6 +154,7 @@ describe('TimeActivityRecorder & time routes', () => {
           sessionId: 's1',
         }),
       ).toBe(true)
+      const lookup = vi.spyOn(store, 'billingEnabled')
       wall += 5_000 // within 30s throttle
       expect(
         recorder.record({
@@ -163,6 +164,8 @@ describe('TimeActivityRecorder & time routes', () => {
           sessionId: 's1',
         }),
       ).toBe(false)
+      expect(lookup).not.toHaveBeenCalled()
+      lookup.mockRestore()
       wall += 7 * 60_000 // 7m later (<= 8m idleMin) -> merges into same block
       expect(
         recorder.record({
@@ -1100,7 +1103,8 @@ describe('TimeActivityRecorder & time routes', () => {
               filesWritten: 1,
             },
             {
-              id: 'nate-session',
+              id: 'codex:example-conversation',
+              sessionId: 'nate-session',
               tool: 'codex',
               parentId: null,
               project: 'seeyousunday',
@@ -1141,7 +1145,7 @@ describe('TimeActivityRecorder & time routes', () => {
       expect(nateAgent[0]).toMatchObject({
         user_email: 'nate@example.com',
         unattended_minutes: 45,
-        session_ids: ['nate-session'],
+        session_ids: ['codex:example-conversation'],
       })
 
       const asOwner = await invoke(

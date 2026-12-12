@@ -121,6 +121,7 @@ interface SessionListResponse {
 }
 
 interface UseTerminalSessionsOptions {
+  /** Kept for older callers. The server always lists all visible sessions. */
   includeDetached?: boolean
 }
 
@@ -143,17 +144,8 @@ export const SESSION_REFRESH_MS = 5_000
 
 const jsonHeaders = { 'Content-Type': 'application/json' }
 
-const fetchSessions = async (
-  includeDetached = false,
-): Promise<TerminalSession[]> => {
-  const params = new URLSearchParams()
-  if (includeDetached) {
-    params.set('include_detached', 'true')
-  }
-  const query = params.toString()
-  const path = query ? `/api/sessions?${query}` : '/api/sessions'
-  return (await apiFetch<SessionListResponse>(path)).items
-}
+const fetchSessions = async (): Promise<TerminalSession[]> =>
+  (await apiFetch<SessionListResponse>('/api/sessions')).items
 
 const updateSession = (sessionId: string, req: UpdateSessionRequest) =>
   apiFetch<TerminalSession>(`/api/sessions/${sessionId}`, {
@@ -185,7 +177,7 @@ const resetAllSessions = () =>
 /** Query keys shared across session and pane hooks. */
 export const ACTIVE_PANES_QUERY_KEY = ['terminal-panes'] as const
 export const DETACHED_PANES_QUERY_KEY = ['terminal-detached-panes'] as const
-const SESSIONS_QUERY_KEY = ['terminal-sessions'] as const
+export const SESSIONS_QUERY_KEY = ['terminal-sessions'] as const
 
 export const invalidatePanesAndSessions = (
   queryClient: ReturnType<typeof useQueryClient>,
@@ -196,11 +188,10 @@ export const invalidatePanesAndSessions = (
 }
 
 /** Hook for managing terminal sessions with backend sync */
-export function useTerminalSessions(options: UseTerminalSessionsOptions = {}) {
-  const { includeDetached = false } = options
+export function useTerminalSessions(_options?: UseTerminalSessionsOptions) {
   const queryClient = useQueryClient()
   const invalidate = () =>
-    queryClient.invalidateQueries({ queryKey: ['terminal-sessions'] })
+    queryClient.invalidateQueries({ queryKey: SESSIONS_QUERY_KEY })
 
   const {
     data: sessions = [],
@@ -208,8 +199,8 @@ export function useTerminalSessions(options: UseTerminalSessionsOptions = {}) {
     isError,
     error,
   } = useQuery({
-    queryKey: ['terminal-sessions', includeDetached],
-    queryFn: () => fetchSessions(includeDetached),
+    queryKey: SESSIONS_QUERY_KEY,
+    queryFn: fetchSessions,
     // Agent state (needs you, working, ...) changes without any web app
     // action, so keep the list fresh while the app is open.
     refetchInterval: SESSION_REFRESH_MS,
@@ -230,9 +221,8 @@ export function useTerminalSessions(options: UseTerminalSessionsOptions = {}) {
     onSuccess: (_result, { sessionId }) => {
       // Unlisted at once: until the refetch lands, the ended session would
       // still be found as the one this browser had open and shown again.
-      queryClient.setQueriesData<TerminalSession[]>(
-        { queryKey: ['terminal-sessions'] },
-        (old) => old?.filter((session) => session.id !== sessionId),
+      queryClient.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (old) =>
+        old?.filter((session) => session.id !== sessionId),
       )
       invalidatePanesAndSessions(queryClient)
       // A kept check-in outlives the session it was set on.
@@ -242,27 +232,14 @@ export function useTerminalSessions(options: UseTerminalSessionsOptions = {}) {
 
   const resetMutation = useMutation({
     mutationFn: resetSession,
-    onMutate: async (oldSessionId) => {
-      await queryClient.cancelQueries({ queryKey: ['terminal-sessions'] })
-      return {
-        oldSessionId,
-        previousSessions: queryClient.getQueryData<TerminalSession[]>([
-          'terminal-sessions',
-        ]),
-      }
-    },
+    onMutate: () => queryClient.cancelQueries({ queryKey: SESSIONS_QUERY_KEY }),
     onSuccess: (newSession, oldSessionId) => {
-      queryClient.setQueryData<TerminalSession[]>(
-        ['terminal-sessions'],
-        (old) =>
-          old
-            ? [...old.filter((s) => s.id !== oldSessionId), newSession]
-            : [newSession],
+      queryClient.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (old) =>
+        old
+          ? [...old.filter((s) => s.id !== oldSessionId), newSession]
+          : [newSession],
       )
     },
-    onError: (_err, _oldSessionId, ctx) =>
-      ctx?.previousSessions &&
-      queryClient.setQueryData(['terminal-sessions'], ctx.previousSessions),
     onSettled: invalidate,
   })
 

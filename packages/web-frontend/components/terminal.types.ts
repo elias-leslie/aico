@@ -19,6 +19,7 @@ export interface TerminalProps {
 
 export interface AccessModeState {
   mode: 'watch' | 'interactive'
+  canJoin: boolean
   owner: { email: string; name: string } | null
 }
 
@@ -32,6 +33,7 @@ export type ConnectionStatus =
   | 'connected'
   | 'disconnected'
   | 'error'
+  | 'access_denied'
   | 'session_dead'
   | 'timeout'
 

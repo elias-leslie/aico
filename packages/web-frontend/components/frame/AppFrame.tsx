@@ -13,7 +13,7 @@ import { settingsPlaceAt } from './settings-places'
 
 /** Pages that stand alone: the Workbench window and the notes page and the phone's
  * offline captures and mockups (they work from the saved copy). */
-const STANDALONE = ['/notes', '/workbench', '/captures', '/mockups']
+const STANDALONE = ['/invite', '/notes', '/workbench', '/captures', '/mockups']
 
 function isStandalone(pathname: string): boolean {
   return STANDALONE.some(

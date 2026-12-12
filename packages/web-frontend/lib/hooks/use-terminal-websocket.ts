@@ -61,8 +61,8 @@ interface UseTerminalWebSocketReturn {
  * Hook for managing WebSocket connection to terminal backend.
  *
  * Handles:
- * - Connection with timeout and exponential-backoff retry (up to 10 attempts)
- * - Status tracking (connecting, connected, disconnected, error, session_dead, timeout)
+ * - Connection with timeout and exponential-backoff retry
+ * - Status tracking
  * - Message forwarding
  *
  * Connection logic lives in use-websocket-connection.ts.
@@ -180,7 +180,10 @@ export function useTerminalWebSocket({
         onDisconnect: () => onDisconnectRef.current?.(),
         getDimensions: () => getDimensionsRef.current?.() ?? null,
         sendInitialResize,
-        setStatus: (s) => setStatus(s as ConnectionStatus),
+        setStatus: (next) => {
+          statusRef.current = next
+          setStatus(next)
+        },
       },
     )
   }, [sendInitialResize, sessionId, workingDir])
@@ -223,11 +226,20 @@ export function useTerminalWebSocket({
     }
   }, [])
 
+  // A network change won't restore a closed session or changed permissions.
+  const canAutoReconnect = useCallback(
+    () =>
+      mountedRef.current &&
+      statusRef.current !== 'session_dead' &&
+      statusRef.current !== 'access_denied',
+    [],
+  )
+
   // Auto-reconnect when page becomes visible (mobile resume from sleep)
   useEffect(() => {
     const handleVisibilityChange = () => {
       if (document.visibilityState !== 'visible') return
-      if (!mountedRef.current) return
+      if (!canAutoReconnect()) return
       const ws = wsRef.current
       if (
         !ws ||
@@ -254,7 +266,7 @@ export function useTerminalWebSocket({
     document.addEventListener('visibilitychange', handleVisibilityChange)
     return () =>
       document.removeEventListener('visibilitychange', handleVisibilityChange)
-  }, [reconnect])
+  }, [canAutoReconnect, reconnect])
 
   // The device lost its network: the socket can look open for minutes, so
   // replace it with a fresh attempt at once and stop showing Live. If the
@@ -262,21 +274,16 @@ export function useTerminalWebSocket({
   // (the server can still be reachable, e.g. on this machine, and then it
   // simply connects); when the network is back, retry at once.
   useEffect(() => {
-    const handleOffline = () => {
-      if (!mountedRef.current || statusRef.current === 'session_dead') return
-      reconnect()
+    const handleNetworkChange = () => {
+      if (canAutoReconnect()) reconnect()
     }
-    const handleOnline = () => {
-      if (!mountedRef.current || statusRef.current === 'session_dead') return
-      reconnect()
-    }
-    window.addEventListener('offline', handleOffline)
-    window.addEventListener('online', handleOnline)
+    window.addEventListener('offline', handleNetworkChange)
+    window.addEventListener('online', handleNetworkChange)
     return () => {
-      window.removeEventListener('offline', handleOffline)
-      window.removeEventListener('online', handleOnline)
+      window.removeEventListener('offline', handleNetworkChange)
+      window.removeEventListener('online', handleNetworkChange)
     }
-  }, [reconnect])
+  }, [canAutoReconnect, reconnect])
 
   // Cleanup on unmount
   useEffect(() => {

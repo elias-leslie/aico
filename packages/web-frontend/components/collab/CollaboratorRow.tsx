@@ -33,7 +33,20 @@ function summarizePermissions(user: CollabUser): string {
           ? 'no hosts'
           : `hosts: ${user.permissions.hosts.join(', ')}`
   const vis = user.permissions.yourSessions ?? 'hidden'
-  const caps: string[] = [`sessions: ${vis}`]
+  const exceptions = Object.entries(
+    user.permissions.yourSessionsByProject ?? {},
+  )
+    .filter(
+      ([id]) =>
+        user.permissions.projects === 'all' ||
+        user.permissions.projects.includes(id),
+    )
+    .map(([id, mode]) => `${id} ${mode}`)
+  const caps: string[] = [
+    exceptions.length
+      ? [`default: ${vis}`, ...exceptions].join(', ')
+      : `sessions: ${vis}`,
+  ]
   if (user.permissions.viewChanges) {
     caps.push(user.permissions.reviewChanges ? 'changes + review' : 'changes')
   }
@@ -366,24 +379,25 @@ export function CollaboratorRow({
 
           <div className={styles.sectionBlock}>
             <div className={styles.blockLabel}>
-              Machines where {user.name} can run sessions
+              Machines for sessions and Changes
             </div>
             <p className={styles.blockHint}>
-              Collaborators can only run sessions on selected collab VMs — never
-              on your personal workstation.
+              Choose where {user.name} can see the selected projects. They can
+              watch on your personal workstation but can’t type.
             </p>
             {(() => {
               const userHosts = Array.isArray(user.permissions.hosts)
                 ? user.permissions.hosts
                 : []
               const hostChoices = [
-                ...new Set([...(data.availableHosts ?? []), ...userHosts]),
+                ...new Set([
+                  hubName.toLowerCase(),
+                  ...(data.availableHosts ?? []),
+                  ...userHosts,
+                ]),
               ]
               const currentHosts =
                 user.permissions.hosts === 'all' ? hostChoices : userHosts
-              if (hostChoices.length === 0) {
-                return <Quiet>No execution hosts available yet.</Quiet>
-              }
               return (
                 <div className={styles.pillRow}>
                   {hostChoices.map((host) => {
@@ -404,7 +418,12 @@ export function CollaboratorRow({
                             })
                           }}
                         />
-                        <span>{host}</span>
+                        <span>
+                          {host}
+                          {host === hubName.toLowerCase() && personalHost
+                            ? ' (watch only)'
+                            : ''}
+                        </span>
                       </label>
                     )
                   })}
@@ -413,6 +432,12 @@ export function CollaboratorRow({
             })()}
           </div>
 
+          {user.permissions.hosts !== 'all' &&
+            !user.permissions.hosts?.length && (
+              <Quiet>
+                No machines selected. Sessions and Changes won’t appear.
+              </Quiet>
+            )}
           <Actions>
             <button
               type="button"

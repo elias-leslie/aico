@@ -142,6 +142,81 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
     })
   })
 
+  it('reads only the selected registered checkout, including a clean linked worktree', async () => {
+    const linked = join(repoDir, 'second checkout')
+    runGit(repoDir, ['worktree', 'add', '-b', 'other', linked])
+    const get = (path: string) =>
+      invoke(
+        'GET',
+        `/api/changes/checkout?project=seeyousunday&worktree=${encodeURIComponent(path)}`,
+      )
+    const previews = vi.spyOn(store, 'listPreviews')
+    const reviews = vi.spyOn(store, 'listChangeReviews')
+    expect(await get(repoDir)).toEqual({
+      status: 200,
+      json: {
+        project_id: 'seeyousunday',
+        host: 'kasadis-gem',
+        worktree_path: repoDir,
+        branch: 'main',
+        insertions: 1,
+        deletions: 0,
+      },
+    })
+    expect((await get(`${linked}/`)).json).toMatchObject({
+      worktree_path: linked,
+      branch: 'other',
+      insertions: 0,
+      deletions: 0,
+    })
+    expect((await get('/etc')).json).toBeNull()
+    expect((await get('')).status).toBe(422)
+    expect(previews).not.toHaveBeenCalled()
+    expect(reviews).not.toHaveBeenCalled()
+  })
+
+  it('checks access before lookup and contacts just the named peer without forwarding host', async () => {
+    const summary = {
+      project_id: 'seeyousunday',
+      host: 'studio',
+      worktree_path: '/work',
+      branch: 'feature',
+      insertions: 4,
+      deletions: 2,
+    }
+    const fetchFn = vi.fn(async () => Response.json({ ...summary, files: ['private'] }))
+    const lookup = vi.fn()
+    router = new Router()
+    registerChangeRoutes(router, {
+      registry: { get: lookup, list: lookup },
+      store,
+      host: 'kasadis-gem',
+      peers: [
+        { host: 'studio', url: 'https://studio.example' },
+        { host: 'other', url: 'https://other.example' },
+      ],
+      tether: { listSessions: lookup },
+      git: lookup,
+      gh: lookup,
+      fetchFn,
+    })
+    const path = '/api/changes/checkout?project=seeyousunday&worktree=%2Fwork&host=studio'
+    for (const denied of [{ viewChanges: undefined }, { projects: [] }, { hosts: ['other'] }]) {
+      expect((await invoke('GET', path, undefined, denied)).status).toBe(403)
+    }
+    expect(fetchFn).not.toHaveBeenCalled()
+    expect(await invoke('GET', path)).toEqual({ status: 200, json: summary })
+    expect(fetchFn).toHaveBeenCalledExactlyOnceWith(
+      'https://studio.example/api/changes/checkout?project=seeyousunday&worktree=%2Fwork',
+      expect.anything(),
+    )
+    fetchFn.mockResolvedValueOnce(Response.json({ ...summary, project_id: 'other' }))
+    expect((await invoke('GET', path)).json).toBeNull()
+    fetchFn.mockRejectedValueOnce(new Error('offline'))
+    expect((await invoke('GET', path)).json).toBeNull()
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
   it('aggregates live WIP and committed history with preview URLs, diffs, and async review markers', async () => {
     const all = await invoke('GET', '/api/changes?project=seeyousunday')
     expect(all.status).toBe(200)

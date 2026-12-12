@@ -64,9 +64,7 @@ export function InviteForm({
     'selected',
   )
   const [selectedProjects, setSelectedProjects] = useState<string[]>([])
-  const [selectedHosts, setSelectedHosts] = useState(() =>
-    defaultCollabHosts(data.availableHosts),
-  )
+  const [selectedHosts, setSelectedHosts] = useState<string[] | null>(null)
   const [includeCustomSlugHost, setIncludeCustomSlugHost] = useState(true)
 
   // Fail-closed defaults matching P5a: yourSessions defaults to 'hidden'.
@@ -84,12 +82,22 @@ export function InviteForm({
     existing?.role === 'owner' &&
     role !== 'owner' &&
     data.users.filter((user) => user.role === 'owner').length === 1
-  const availableHosts = data.availableHosts ?? []
+  const local = data.hub.name.trim().toLowerCase()
+  const availableHosts = [...new Set([local, ...(data.availableHosts ?? [])])]
+  // Pairing is optional. A browser-only invite never silently includes remote
+  // machines or a personal workstation.
+  const hosts =
+    selectedHosts ?? defaultCollabHosts(linkPeerHub ? availableHosts : [local])
   const customSlugHost =
     role === 'collaborator' && linkPeerHub ? peerHostFromSlug(deviceSlug) : null
   const showCustomSlugHost =
     customSlugHost !== null && !availableHosts.includes(customSlugHost)
   const hubName = data.hub.name
+  const needsHost =
+    role === 'collaborator' &&
+    (yourSessions !== 'hidden' || viewChanges) &&
+    !hosts.length &&
+    !(showCustomSlugHost && includeCustomSlugHost)
 
   const toggleProject = (id: string) => {
     setSelectedProjects((prev) =>
@@ -98,20 +106,20 @@ export function InviteForm({
   }
 
   const toggleHost = (host: string) => {
-    setSelectedHosts((prev) =>
-      prev.includes(host) ? prev.filter((h) => h !== host) : [...prev, host],
+    setSelectedHosts(
+      hosts.includes(host) ? hosts.filter((h) => h !== host) : [...hosts, host],
     )
   }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
-    if (replacingLastOwner || busy) return
+    if (replacingLastOwner || busy || needsHost) return
     onBusyChange(true)
     onError('')
     try {
       const allowedHosts = [
         ...new Set([
-          ...selectedHosts,
+          ...hosts,
           ...(showCustomSlugHost && includeCustomSlugHost && customSlugHost
             ? [customSlugHost]
             : []),
@@ -134,7 +142,7 @@ export function InviteForm({
             }
           : {
               projects: projectScope === 'all' ? 'all' : selectedProjects,
-              hosts: linkPeerHub ? allowedHosts : [],
+              hosts: allowedHosts,
               interactiveTerminals: personalHost ? false : interactiveTerminals,
               managePreviews,
               linkPeerHub,
@@ -239,7 +247,8 @@ export function InviteForm({
                     }
                   >
                     <option value="host">
-                      Use {data.hub.domain} (zero setup)
+                      Use {data.hub.domain}
+                      {data.cloudflare.configured ? '' : ' (manual setup)'}
                     </option>
                     <option value="custom">
                       Collaborator brings own domain / tunnel
@@ -282,51 +291,43 @@ export function InviteForm({
               </div>
             )}
 
-            {linkPeerHub && (
-              <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
-                <div className={styles.blockLabel}>
-                  Machines where {name.trim() || 'they'} can run sessions
-                </div>
-                <p className={styles.blockHint}>
-                  Collaborators can only run sessions on selected collab VMs —
-                  never on your personal workstation.
-                </p>
-                <div className={styles.pillRow}>
-                  {availableHosts.length === 0 && !showCustomSlugHost ? (
-                    <Quiet>
-                      No collab VMs registered yet. Enter a computer name above
-                      to include their paired VM.
-                    </Quiet>
-                  ) : (
-                    <>
-                      {availableHosts.map((host) => (
-                        <label key={host} className={styles.checkPill}>
-                          <input
-                            type="checkbox"
-                            checked={selectedHosts.includes(host)}
-                            onChange={() => toggleHost(host)}
-                          />
-                          <span>{host}</span>
-                        </label>
-                      ))}
-                      {showCustomSlugHost && customSlugHost && (
-                        <label
-                          key={customSlugHost}
-                          className={styles.checkPill}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={includeCustomSlugHost}
-                            onChange={() => setIncludeCustomSlugHost((v) => !v)}
-                          />
-                          <span>{customSlugHost}</span>
-                        </label>
-                      )}
-                    </>
-                  )}
-                </div>
+            <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
+              <div className={styles.blockLabel}>
+                Machines for sessions and Changes
               </div>
-            )}
+              <p className={styles.blockHint}>
+                Choose where they can see the selected projects. They can type
+                only on eligible machines, never on your personal workstation.
+              </p>
+              <div className={styles.pillRow}>
+                {availableHosts.map((host) => (
+                  <label key={host} className={styles.checkPill}>
+                    <input
+                      type="checkbox"
+                      checked={hosts.includes(host)}
+                      onChange={() => toggleHost(host)}
+                    />
+                    <span>
+                      {host}
+                      {host === local && personalHost ? ' (watch only)' : ''}
+                    </span>
+                  </label>
+                ))}
+                {showCustomSlugHost && customSlugHost && (
+                  <label key={customSlugHost} className={styles.checkPill}>
+                    <input
+                      type="checkbox"
+                      checked={includeCustomSlugHost}
+                      onChange={() => setIncludeCustomSlugHost((v) => !v)}
+                    />
+                    <span>{customSlugHost}</span>
+                  </label>
+                )}
+              </div>
+              {needsHost && (
+                <Quiet>Select a machine to share sessions or Changes.</Quiet>
+              )}
+            </div>
 
             <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
               <div className={styles.blockLabel}>
@@ -439,7 +440,7 @@ export function InviteForm({
             <button
               type="submit"
               className="lantern-btn primary small"
-              disabled={busy || replacingLastOwner}
+              disabled={busy || replacingLastOwner || needsHost}
             >
               {busy
                 ? 'Creating invite…'

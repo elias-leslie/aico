@@ -270,6 +270,65 @@ describe('TerminalComponent', () => {
     expect(resizeHookOptions?.holdsSize).toBe(true)
   })
 
+  it('keeps the other grid and blocks input until the server confirms Join', async () => {
+    const send = vi.fn()
+    websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send }
+    const onFilePaste = vi.fn()
+    const ref = createRef<TerminalHandle>()
+    render(
+      <TerminalComponent
+        ref={ref}
+        sessionId="shared"
+        onFilePaste={onFilePaste}
+      />,
+    )
+    const initialInput = terminalInstanceOptions
+    const size = { cols: 200, rows: 60 }
+    act(() => {
+      websocketState.options?.onAccessMode?.({
+        mode: 'watch',
+        canJoin: true,
+        owner: null,
+      })
+      websocketState.options?.onSizeHolder?.({
+        here: false,
+        viewer: null,
+        size,
+        sameBrowser: true,
+      })
+    })
+    expect(resizeHookOptions?.canClaim).toBe(false)
+    send.mockClear()
+    await act(async () => {
+      ref.current?.setInteractive?.(true)
+      initialInput?.onData('key')
+      initialInput?.onPaste('paste')
+      initialInput?.onFilePaste?.(new File(['a'], 'a.txt'))
+      ref.current?.sendInput('key')
+      await ref.current?.pasteInput('text')
+      ref.current?.claimSize()
+      window.dispatchEvent(new Event('focus'))
+    })
+    expect(send.mock.calls).toEqual([
+      [JSON.stringify({ __ctrl: true, interactive: true })],
+    ])
+    expect(onFilePaste).not.toHaveBeenCalled()
+    expect(websocketState.sendInput).not.toHaveBeenCalled()
+    expect(resizeHandle).not.toHaveBeenCalled()
+    expect(resizeHookOptions?.viewSize).toEqual(size)
+    expect(await ref.current?.inputArrived()).toBe(false)
+    act(() =>
+      websocketState.options?.onAccessMode?.({
+        mode: 'interactive',
+        canJoin: true,
+        owner: null,
+      }),
+    )
+    act(() => initialInput?.onData('x'))
+    expect(websocketState.sendInput).toHaveBeenCalledWith('x')
+    expect(resizeHandle).toHaveBeenCalledOnce()
+  })
+
   it('the first input claims the size, spaced out, and not once this view holds it', () => {
     vi.useFakeTimers()
     websocketState.wsRefCurrent = { readyState: WebSocket.OPEN, send: vi.fn() }

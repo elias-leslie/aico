@@ -80,6 +80,7 @@ export interface SessionViewProps {
   isMobile?: boolean
   onTerminalRef?: (sessionId: string, handle: TerminalHandle | null) => void
   onStatusChange?: (sessionId: string, status: ConnectionStatus) => void
+  onInputSessionChange?: (sessionId: string | null) => void
   terminalStatuses?: Map<string, ConnectionStatus>
   onSwitch?: (session: SessionRef) => void
   onFontSizeChange?: (size: TerminalFontSize) => void
@@ -107,6 +108,7 @@ export function SessionView({
   isMobile = false,
   onTerminalRef,
   onStatusChange,
+  onInputSessionChange,
   terminalStatuses,
   onSwitch,
   onFontSizeChange,
@@ -121,7 +123,12 @@ export function SessionView({
 }: SessionViewProps) {
   const frame = useFrame()
   const router = useRouter()
-  const { isCollaborator, permissions } = useAuthSession()
+  const {
+    isCollaborator,
+    multiUser,
+    permissions,
+    status: authStatus,
+  } = useAuthSession()
   const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const [refreshVersion, setRefreshVersion] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
@@ -365,6 +372,23 @@ export function SessionView({
     }
   }, [])
 
+  const access = accessMode?.key === termKey ? accessMode : null
+  const awayHere =
+    !chat && hostAway?.key === termKey && status === 'connected'
+      ? hostAway
+      : null
+  // Each connection to a shared hub starts with fresh permissions. Wait for
+  // this terminal's own mode before offering input, even after a redraw.
+  const readOnly =
+    status === 'access_denied' ||
+    access?.mode === 'watch' ||
+    (authStatus === 'checking' && !access) ||
+    (multiUser && !!sessionId && (status !== 'connected' || !access))
+  const inputSession = !chat && !readOnly && !awayHere ? sessionId : null
+  useEffect(() => {
+    onInputSessionChange?.(inputSession)
+  }, [inputSession, onInputSessionChange])
+
   if (!session) {
     return (
       <EmptySessionState
@@ -379,31 +403,26 @@ export function SessionView({
   if (session.chat && sessionId)
     return <ChatSession key={sessionId} id={sessionId} onBack={onChatBack} />
 
-  const awayHere =
-    !chat && hostAway?.key === termKey && status === 'connected'
-      ? hostAway
-      : null
-
   const watchHere =
-    !chat &&
-    !awayHere &&
-    accessMode?.key === termKey &&
-    accessMode.mode === 'watch' &&
-    status === 'connected'
-      ? accessMode
+    !chat && !awayHere && access?.mode === 'watch' && status === 'connected'
+      ? access
       : null
   const holderShown =
     !chat &&
     !awayHere &&
-    !watchHere &&
+    !readOnly &&
     sizeHolder?.key === termKey &&
     status === 'connected'
   // Use here was pressed on this session and the size is this view's now.
-  const claimedShown = !watchHere && !holderShown && claimedKey === termKey
+  const claimedShown = !readOnly && !holderShown && claimedKey === termKey
   const sizeNotice = watchHere ? (
     <WatchModeNotice
       ownerName={watchHere.owner?.name ?? null}
-      onJoin={() => handleRef.current?.setInteractive?.(true)}
+      onJoin={
+        watchHere.canJoin
+          ? () => handleRef.current?.setInteractive?.(true)
+          : undefined
+      }
       isMobile={isMobile}
     />
   ) : holderShown ? (
@@ -431,27 +450,27 @@ export function SessionView({
           fontSize={fontSize}
           onFontSizeChange={chat ? undefined : onFontSizeChange}
           onReset={
-            onReset && session.can.reset && !chat
+            onReset && session.can.reset && !chat && !readOnly
               ? () => onReset(session)
               : undefined
           }
           onCloseSession={
-            onCloseSession && session.can.end
+            onCloseSession && session.can.end && !readOnly
               ? () => onCloseSession(session)
               : undefined
           }
           onRefresh={chat ? undefined : refresh}
           onUpload={
-            onUpload && !chat
-              ? () => onUpload(sessionId ?? undefined)
-              : undefined
+            onUpload && inputSession ? () => onUpload(inputSession) : undefined
           }
           onOpenFind={sessionId && !chat ? openFind : undefined}
           onToggleWorkbench={handleToggleWorkbench}
           workbenchOpen={canDock && dock.open}
           onOpenChanges={handleOpenChanges}
           onOpenPreview={handleOpenPreview}
-          onModeSwitch={onModeSwitch ? handleModeSwitch : undefined}
+          onModeSwitch={
+            onModeSwitch && !readOnly ? handleModeSwitch : undefined
+          }
           isModeSwitching={isModeSwitching}
           isMobile={isMobile}
           connectionStatus={
@@ -472,9 +491,11 @@ export function SessionView({
           />
         )}
 
-        {!signInTool && <ContinueNotice slot={session} />}
+        {!signInTool && !readOnly && !isCollaborator && (
+          <ContinueNotice slot={session} />
+        )}
 
-        {signInTool && sessionId && (
+        {signInTool && sessionId && !isCollaborator && (
           <SignInLink sessionId={sessionId} tool={signInTool} />
         )}
 
@@ -544,7 +565,11 @@ export function SessionView({
             <HostNotice
               away={awayHere}
               onReconnect={() => handleRef.current?.reconnectHost()}
-              onPowerOn={() => powerHost(awayHere.host, 'on')}
+              onPowerOn={
+                isCollaborator
+                  ? undefined
+                  : () => powerHost(awayHere.host, 'on')
+              }
             />
           )}
         </div>

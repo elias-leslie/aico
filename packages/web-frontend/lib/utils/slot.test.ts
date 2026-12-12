@@ -484,3 +484,20 @@ describe('buildActiveSessions and selectors', () => {
     expect(isPaneSlot(free)).toBe(false)
   })
 })
+
+it('keeps a linked live companion visible when the other viewer switches modes', () => {
+  const shell = makeSession('tether', { mode: 'shell', id: 'shell-id' })
+  const agent = makeSession('tether', { id: 'agent-id' })
+  const pane = makePane('project', [shell, agent])
+  const rows = buildActiveSessions([pane], [shell, agent], new Map(), agent.id)
+  expect(rows).toHaveLength(1)
+  expect(rows[0]).toMatchObject({
+    sessionId: agent.id,
+    mode: 'codex',
+    companions: [{ sessionId: shell.id, mode: 'shell' }],
+  })
+  expect(pane.active_mode).toBe('shell')
+  expect(
+    buildActiveSessions([pane], [shell, agent], new Map())[0].sessionId,
+  ).toBe(shell.id)
+})

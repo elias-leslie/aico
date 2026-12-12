@@ -213,7 +213,8 @@ export function useTerminalInstance(
     if (!terminalRef.current) return
     terminalRef.current.options.fontSize = options.fontSize
     terminalRef.current.options.scrollback = options.scrollback
-    if (fitAddonRef.current) fitTerminal(fitAddonRef.current)
+    if (!optionsRef.current.fixedSize && fitAddonRef.current)
+      fitTerminal(fitAddonRef.current)
   }, [options.fontSize, options.scrollback, terminalRef, fitAddonRef])
 
   return { isReady }

@@ -18,6 +18,32 @@ vi.mock('@/lib/hooks/use-check-ins', async (importOriginal) => ({
 }))
 
 describe('PaneOverflowMenu', () => {
+  it('copies just the public link for the open session, even on a phone', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      render(
+        <PaneOverflowMenu
+          isMobile
+          linkSessionId="ab12cd34"
+          publicHost="aico.example"
+        />,
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Session menu' }))
+      fireEvent.click(
+        screen.getByRole('menuitem', { name: 'Copy session link' }),
+      )
+      expect(await screen.findByRole('status')).toHaveTextContent(
+        'Only people with access',
+      )
+      expect(writeText).toHaveBeenCalledWith(
+        'https://aico.example/?session=ab12cd34',
+      )
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('lists the session actions with End session last', () => {
     render(
       <PaneOverflowMenu

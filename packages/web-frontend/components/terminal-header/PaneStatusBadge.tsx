@@ -8,6 +8,7 @@ const STATUS_META: Record<ConnectionStatus, { label: string; dot: string }> = {
   connecting: { label: 'Connecting', dot: 'var(--mist)' },
   disconnected: { label: 'Disconnected', dot: 'var(--ember)' },
   error: { label: 'Connection error', dot: 'var(--ember)' },
+  access_denied: { label: 'No access', dot: 'var(--mist)' },
   session_dead: { label: 'Ended', dot: 'var(--mist)' },
   timeout: { label: 'Timed out', dot: 'var(--ember)' },
 }

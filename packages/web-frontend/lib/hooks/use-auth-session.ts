@@ -6,6 +6,7 @@ import type { UserPermissions, UserRole } from '@/lib/api/collab'
 export interface AuthSession {
   status: 'checking' | 'ready' | 'failed'
   role: UserRole
+  publicHost?: string
   isCollaborator: boolean
   multiUser: boolean
   name: string | null
@@ -17,6 +18,7 @@ interface AuthSessionResponse {
   enabled?: boolean
   multiUser?: boolean
   role?: UserRole
+  publicHost?: string
   name?: string | null
   email?: string | null
   permissions?: UserPermissions | null
@@ -74,6 +76,7 @@ function sameSession(a: AuthSession, b: AuthSession): boolean {
   return (
     a.status === b.status &&
     a.role === b.role &&
+    a.publicHost === b.publicHost &&
     a.isCollaborator === b.isCollaborator &&
     a.multiUser === b.multiUser &&
     a.name === b.name &&
@@ -96,6 +99,7 @@ function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
   const permissions = raw.permissions ?? null
   return {
     status: 'ready',
+    publicHost: raw.publicHost,
     role,
     isCollaborator: role === 'collaborator',
     multiUser,
@@ -172,6 +176,7 @@ export function useAuthSession(): AuthSession {
 }
 
 export function retryAuthSession() {
+  loadedFetch = null
   failedFetch = null
   currentSession = { ...currentSession, status: 'checking' }
   emit()

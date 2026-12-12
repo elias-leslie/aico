@@ -244,6 +244,8 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(setup.invite.status).toBe('setup')
     expect(setup.bundleFilename).toBe('aico-join-nate-mbp.json')
     expect(setup.agentPrompt).toContain('Lima')
+    expect(setup.agentPrompt).toContain('on the Mac, outside the VM')
+    expect(setup.agentPrompt).toContain('copies the committed source and bundle')
     expect(setup.agentPrompt).toContain('SeeYouSunday')
     expect(setup.agentPrompt).toContain(TEST_PUBKEY)
 
@@ -328,6 +330,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(approved.forwarder.systemdUnit).toContain(
       'ExecStart=/usr/bin/cloudflared access tcp --hostname fleet-nate-mbp.summitflow.dev --url 127.0.0.1:17449',
     )
+    expect(JSON.parse(readFileSync(allowlistPath, 'utf8')).usedAskIds).toEqual([])
     const pinsDoc = JSON.parse(readFileSync(allowlistPath, 'utf8')) as {
       pins: { name: string; publicKey: string }[]
     }

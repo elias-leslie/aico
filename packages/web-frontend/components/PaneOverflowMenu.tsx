@@ -3,6 +3,7 @@
 import {
   Camera,
   Clock,
+  Link2,
   MoreHorizontal,
   Paperclip,
   Pencil,
@@ -23,6 +24,8 @@ import { CheckInPanel } from './CheckInPanel'
 import { MenuItemButton } from './MenuItemButton'
 
 export interface PaneOverflowMenuProps {
+  linkSessionId?: string | null
+  publicHost?: string
   onFind?: () => void
   onCapture?: () => void
   captureWaiting?: number
@@ -51,6 +54,8 @@ const ICON = 'h-[18px] w-[18px]'
  * actions, and End session last.
  */
 export function PaneOverflowMenu({
+  linkSessionId,
+  publicHost,
   onFind,
   onCapture,
   captureWaiting = 0,
@@ -67,12 +72,30 @@ export function PaneOverflowMenu({
   isMobile = false,
 }: PaneOverflowMenuProps) {
   const [isOpen, setIsOpen] = useState(false)
+  const [copied, setCopied] = useState<'ok' | 'manual' | null>(null)
+  const sessionLink =
+    linkSessionId && typeof window !== 'undefined'
+      ? new URL(
+          `/?session=${encodeURIComponent(linkSessionId)}`,
+          publicHost ? `https://${publicHost}` : window.location.origin,
+        ).href
+      : null
+  const copyLink = async () => {
+    if (!sessionLink) return
+    try {
+      await navigator.clipboard.writeText(sessionLink)
+      setCopied('ok')
+    } catch {
+      setCopied('manual')
+    }
+  }
   const [view, setView] = useState<'menu' | 'check-in'>('menu')
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
 
   const closeMenu = useCallback(() => {
     setIsOpen(false)
+    setCopied(null)
     setView('menu')
   }, [])
   const clickOutsideRefs = useMemo(() => [buttonRef, menuRef], [])
@@ -144,6 +167,38 @@ export function PaneOverflowMenu({
                   isMobile={isMobile}
                   title={isMobile ? 'Find in output' : 'Find in output · Alt+F'}
                 />
+              )}
+              {sessionLink && (
+                <>
+                  <MenuItemButton
+                    icon={<Link2 className={ICON} strokeWidth={1.7} />}
+                    label={
+                      copied === 'ok'
+                        ? 'Session link copied'
+                        : 'Copy session link'
+                    }
+                    title="Only people who already have access can open this link"
+                    onClick={() => void copyLink()}
+                    isMobile={isMobile}
+                  />
+                  {copied === 'manual' && (
+                    <label className="block px-2 py-1 text-xs">
+                      Select and copy this link
+                      <input
+                        aria-label="Session link"
+                        className="block w-full"
+                        value={sessionLink}
+                        readOnly
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                    </label>
+                  )}
+                  {copied && (
+                    <p role="status" className="px-2 pb-1 text-xs">
+                      Only people with access can open it.
+                    </p>
+                  )}
+                </>
               )}
               {onNotes && (
                 <MenuItemButton

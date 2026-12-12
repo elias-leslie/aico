@@ -34,53 +34,33 @@ Permissions are **fail-closed**: omitting a collaborator's `permissions` block o
 - **`"join"` is never permitted on personal workstation `davion-sidarli`** (OS wall: a shell there runs as `kasadis` with sudo).
 - Explicit `viewChanges` and `reviewChanges` flags gate the Changes feed and review markers.
 
-On **your** collab hub (`collab-kasadis-gem.summitflow.dev`):
+Use **Settings → Collaborators** to update an existing account. Host access and project access are both required. The following example grants browser viewing and review for one project on a named hub. Substitute the actual hub name shown in Settings. A personal hub may share Watch while keeping interactive access off.
 
 ```json
 {
   "users": [
-    { "email": "YOUR_GMAIL_HERE", "name": "Owner", "role": "owner" },
+    { "email": "owner@example.org", "name": "Owner", "role": "owner" },
     {
-      "email": "nate.freeman.npi@gmail.com",
-      "name": "Nate Freeman",
+      "email": "viewer@example.org",
+      "name": "Viewer",
       "role": "collaborator",
       "permissions": {
-        "projects": {
-          "seeyousunday": {
-            "yourSessions": "hidden",
-            "viewChanges": true,
-            "reviewChanges": true
-          }
-        }
+        "projects": ["seeyousunday"],
+        "hosts": ["collab-kasadis-gem"],
+        "yourSessions": "hidden",
+        "yourSessionsByProject": { "seeyousunday": "watch" },
+        "viewChanges": true,
+        "reviewChanges": true,
+        "interactiveTerminals": false,
+        "managePreviews": false,
+        "linkPeerHub": false
       }
     }
   ]
 }
 ```
 
-On **Nate's** Mac Lima hub (`collab-nate-mbp.summitflow.dev`), flip the roles so he owns his hub, local Logins, and what you see on his machine:
-
-```json
-{
-  "users": [
-    { "email": "nate.freeman.npi@gmail.com", "name": "Nate Freeman", "role": "owner" },
-    {
-      "email": "YOUR_GMAIL_HERE",
-      "name": "Owner",
-      "role": "collaborator",
-      "permissions": {
-        "projects": {
-          "seeyousunday": {
-            "yourSessions": "hidden",
-            "viewChanges": true,
-            "reviewChanges": true
-          }
-        }
-      }
-    }
-  ]
-}
-```
+The Changes switches apply across the granted projects and machines. The session exceptions are per project. On a separate collaborator hub, the collaborator owns their own account and decides what they share in return. See [Browser and Mac setup](mac-setup.md).
 
 ## 4. Per-Project Secrets & Multi-Subscription Profiles
 

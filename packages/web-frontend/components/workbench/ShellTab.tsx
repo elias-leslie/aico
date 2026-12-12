@@ -7,6 +7,7 @@ import {
   TerminalComponent,
   type TerminalHandle,
 } from '@/components/Terminal'
+import { ConnectionNotice } from '@/components/TerminalNotice'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
 import { sessionHostLabel } from '@/lib/machines'
 import type { ActiveSession } from '@/lib/utils/slot'
@@ -27,6 +28,7 @@ const STATUS_DOT: Record<ConnectionStatus, string> = {
   connecting: 'var(--mist)',
   disconnected: 'var(--ember)',
   error: 'var(--ember)',
+  access_denied: 'var(--mist)',
   session_dead: 'var(--mist)',
   timeout: 'var(--ember)',
 }
@@ -169,6 +171,13 @@ export function ShellTab({
           className="h-full"
           onStatusChange={setStatus}
         />
+        {status === 'access_denied' && (
+          <ConnectionNotice
+            status={status}
+            hasConnected={false}
+            onReconnect={() => handleRef.current?.reconnect()}
+          />
+        )}
       </div>
     </div>
   )

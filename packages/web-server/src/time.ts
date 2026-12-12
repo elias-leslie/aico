@@ -179,24 +179,18 @@ export class TimeActivityRecorder {
     try {
       const projectId = input.projectId?.trim().toLowerCase()
       if (!projectId) return false
-      const settings = this.options.store.getProjectSettings(projectId)
-      if (!settings?.billing_enabled) return false
-
       const userEmail = this.resolveEmail(input.userEmail)
       const at = input.at ?? this.now()
 
+      let key: string | undefined
       if (input.kind === 'ws_input' || input.kind === 'ws_visible') {
-        const key = `${projectId}\0${userEmail}\0${input.kind}\0${input.sessionId ?? ''}`
+        key = `${projectId}\0${userEmail}\0${input.kind}\0${input.sessionId ?? ''}`
         const prev = this.lastRecorded.get(key)
         if (prev !== undefined && at - prev < this.throttleMs) {
           return false
         }
-        this.lastRecorded.set(key, at)
-        if (this.lastRecorded.size > 2000) {
-          const oldest = this.lastRecorded.keys().next().value
-          if (oldest) this.lastRecorded.delete(oldest)
-        }
       }
+      if (!this.options.store.billingEnabled(projectId)) return false
 
       this.options.store.recordTimeActivity({
         projectId,
@@ -208,6 +202,13 @@ export class TimeActivityRecorder {
         metaJson: input.meta ? JSON.stringify(input.meta) : null,
         dedupeByRef: input.kind === 'git_commit',
       })
+      if (key) {
+        this.lastRecorded.set(key, at)
+        if (this.lastRecorded.size > 2000) {
+          const oldest = this.lastRecorded.keys().next().value
+          if (oldest) this.lastRecorded.delete(oldest)
+        }
+      }
       return true
     } catch {
       // Activity recording must never disrupt live terminal, chat, ask, or review paths.
@@ -1614,7 +1615,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): void {
         if (isTestRun(item)) continue
         if (typeof item.startedAt !== 'number' || typeof item.endedAt !== 'number') continue
         if (item.endedAt < fromMs || item.startedAt > toMs) continue
-        const sessionOwner = owners.get(item.id)
+        const sessionOwner = owners.get(item.sessionId ?? item.id)
         const positiveOwnerEmail = sessionOwner?.email?.trim().toLowerCase() || null
         if (collab) {
           // Unattributed / historical sessions are strictly owner-only; collaborators see ONLY

@@ -4,6 +4,7 @@ import { Folder, Plus, RotateCcw, StickyNote } from 'lucide-react'
 import { usePathname, useSearchParams } from 'next/navigation'
 import { newChat } from '@/lib/chat'
 import { useServerReach } from '@/lib/frame/server-reach'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useSessionAttention } from '@/lib/hooks/use-session-attention'
 import { usePaneListError } from '@/lib/hooks/use-terminal-panes'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
@@ -32,6 +33,7 @@ export function EmptySessionState({
   onFiles,
 }: EmptySessionStateProps) {
   const attention = useSessionAttention()
+  const { isCollaborator, permissions } = useAuthSession()
   // Can't reach the server: the list is its last answer, so its states are muted.
   const down = useServerReach().down
   const { isError, retry } = usePaneListError()
@@ -71,6 +73,30 @@ export function EmptySessionState({
               <RotateCcw className="h-4 w-4" strokeWidth={1.7} />
               Try again
             </button>
+          </>
+        ) : isCollaborator ? (
+          <>
+            <p role="status">
+              {missing
+                ? 'This session ended or isn’t shared with you.'
+                : slots.length > 0
+                  ? 'Choose a shared session to follow along.'
+                  : 'No shared sessions are running here.'}
+            </p>
+            {permissions?.viewChanges && (
+              <a className="lantern-btn primary" href="/changes">
+                Open Changes
+              </a>
+            )}
+            {permissions?.interactiveTerminals && onNewSession && (
+              <button
+                type="button"
+                className="lantern-btn"
+                onClick={onNewSession}
+              >
+                New session
+              </button>
+            )}
           </>
         ) : (
           <>

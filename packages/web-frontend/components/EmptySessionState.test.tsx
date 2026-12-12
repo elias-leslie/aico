@@ -2,6 +2,11 @@ import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { EmptySessionState } from './EmptySessionState'
 
+const auth = vi.hoisted(() => ({
+  isCollaborator: false,
+  permissions: { viewChanges: true },
+}))
+vi.mock('@/lib/hooks/use-auth-session', () => ({ useAuthSession: () => auth }))
 const nav = vi.hoisted(() => ({ pathname: '/', query: '' }))
 const frame = vi.hoisted(() => ({
   value: null as { docked: boolean; tier: string } | null,
@@ -36,12 +41,27 @@ vi.mock('./frame/FrameContext', () => ({ useFrame: () => frame.value }))
 
 describe('EmptySessionState', () => {
   beforeEach(() => {
+    auth.isCollaborator = false
     nav.pathname = '/'
     nav.query = ''
     frame.value = null
   })
 
   const slot = { type: 'terminal', id: 's1' } as never
+
+  it('points watchers with an unavailable link to Changes without owner actions', () => {
+    auth.isCollaborator = true
+    nav.query = 'session=abcd1234'
+    render(<EmptySessionState slots={[]} onNewSession={vi.fn()} />)
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'ended or isn’t shared',
+    )
+    expect(screen.getByRole('link', { name: 'Open Changes' })).toHaveAttribute(
+      'href',
+      '/changes',
+    )
+    expect(screen.queryByRole('button')).toBeNull()
+  })
 
   it('lists running sessions unless the side panel already does', () => {
     const { rerender } = render(

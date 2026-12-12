@@ -580,7 +580,7 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
     // Wait for initial control frames (transport + access_mode: watch).
     await new Promise((resolve) => setTimeout(resolve, 100))
     const initial = parseControlFrames(frames)
-    expect(initial.some((f) => f.access_mode === 'watch')).toBe(true)
+    expect(initial.find((f) => f.access_mode === 'watch')).toMatchObject({ can_join: true })
 
     // Attempt to type, paste, and resize while in watch mode: server must drop all of them.
     ws.send('rm -rf /\n')
@@ -1220,10 +1220,15 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
       (await httpRequest(port, 'POST', '/api/files?session_id=2222bbbb', edgeHeaders(watcherJwt)))
         .status,
     ).toBe(403)
+  })
 
-    // Watch socket on davion-sidarli stays read-only and refuses interactive: true.
+  it.each([
+    ['1111aaaa', 'personal_host'],
+    ['2222bbbb', 'not_allowed'],
+  ])('keeps %s read-only and refuses Join for %s', async (id, refusal) => {
+    const watcherJwt = jwt({ email: 'watcher@gmail.com' })
     const frames: Buffer[] = []
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/1111aaaa`, {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/${id}`, {
       headers: { ...edgeHeaders(watcherJwt), origin: 'https://collab.example' },
     })
     openSockets.push(ws)
@@ -1239,8 +1244,9 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
     ws.send('sudo id\n')
     await new Promise((resolve) => setTimeout(resolve, 80))
     const ctrl = parseControlFrames(frames)
+    expect(ctrl.find((f) => f.access_mode === 'watch')).toMatchObject({ can_join: false })
     expect(ctrl.some((f) => f.access_mode === 'interactive')).toBe(false)
-    expect(ctrl.some((f) => f.join_refused === 'personal_host')).toBe(true)
+    expect(ctrl.some((f) => f.join_refused === refusal)).toBe(true)
     expect(links.flatMap((l) => l.written)).toEqual([])
     ws.close()
   })
@@ -1297,6 +1303,9 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
     localWs.send(JSON.stringify({ __ctrl: true, interactive: true }))
     localWs.send('cat ~/.ssh/id_ed25519\n')
     await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(parseControlFrames(localFrames).find((f) => f.access_mode === 'watch')).toMatchObject({
+      can_join: false,
+    })
     expect(parseControlFrames(localFrames).some((f) => f.access_mode === 'interactive')).toBe(false)
     expect(parseControlFrames(localFrames).some((f) => f.join_refused === 'personal_host')).toBe(
       true,

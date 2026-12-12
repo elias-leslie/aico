@@ -35,6 +35,7 @@ const PERSONAL_HOSTS = new Set(['davion-sidarli', 'davion-gem', 'aico'])
 
 function isPersonalHub(overview: CollabOverview | null): boolean {
   if (!overview) return false
+  if (overview.hub.interactiveCollabAllowed === false) return true
   if (typeof overview.hub.personalHost === 'boolean') {
     return overview.hub.personalHost
   }
@@ -166,7 +167,9 @@ export function CollaboratorsPage() {
     setLastCreatedUrl(null)
     try {
       const res = await approveCollabPeer(invite.id)
-      setMessage(`Paired ${res.peerName} (${res.pin.note}; ${res.fleet.note}).`)
+      setMessage(
+        `Paired ${res.peerName}. Check the connection on both computers before relying on sync.`,
+      )
       await load()
     } catch (err) {
       setError((err as Error).message || 'Could not approve peer hub')

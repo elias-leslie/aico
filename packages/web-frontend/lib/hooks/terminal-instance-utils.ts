@@ -137,6 +137,8 @@ export interface TerminalInstanceOptions {
   /** The session's tool slug: Claude Code and shells run their own drag. */
   sessionMode?: string
   fontSize: number
+  /** Keep another viewer's grid when font or scrollback settings change. */
+  fixedSize?: boolean
   scrollback: number
   onData: (data: string) => void
   onPaste: (data: string) => void

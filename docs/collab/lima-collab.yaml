@@ -8,9 +8,10 @@
 #   are reachable natively in the Mac's browser at http://localhost:<port>.
 
 vmType: "vz"
-rosetta:
-  enabled: true
-  binfmt: true
+# The guest builds Aico natively. No Rosetta installation or container runtime needed.
+containerd:
+  system: false
+  user: false
 
 images:
   - location: "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
@@ -27,6 +28,7 @@ mounts: []
 
 ssh:
   forwardAgent: false
+  loadDotSSHPubKeys: false
 
 portForwards:
   # Local Aico Web UI (works even with zero internet)
@@ -37,19 +39,35 @@ portForwards:
     hostPort: 3040
   - guestPortRange: [3100, 3199]
     hostPortRange: [3100, 3199]
+  # Suppress Lima's catch-all forward for other listeners, including Fleet.
+  - guestIP: "0.0.0.0"
+    ignore: true
 
 provision:
   - mode: system
     script: |
       #!/usr/bin/env bash
-      set -euxo pipefail
+      set -euo pipefail
+      # Keep the fleet hostname set by the join script across Lima boots.
+      echo 'preserve_hostname: true' > /etc/cloud/cloud.cfg.d/99-aico-hostname.cfg
+      loginctl enable-linger "{{.User}}"
+      # Lima reruns provisioning on boot. An installed VM must also boot offline.
+      node_ready() {
+        command -v npm >/dev/null && node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)'
+      }
+      if command -v cloudflared >/dev/null && command -v caddy >/dev/null && \
+        command -v tmux >/dev/null && node_ready; then
+        exit 0
+      fi
       export DEBIAN_FRONTEND=noninteractive
       apt-get update
       apt-get install -y --no-install-recommends \
-        ca-certificates curl git jq tmux build-essential python3 python3-venv \
+        ca-certificates curl git jq tmux openssl build-essential python3 python3-venv \
         caddy gnupg lsb-release
+      # The join script runs the preview listener as the guest user.
+      systemctl --no-ask-password disable --now caddy.service
       # Node.js 22 LTS
-      if ! command -v node >/dev/null 2>&1; then
+      if ! node_ready; then
         curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
         apt-get install -y nodejs
       fi
@@ -57,9 +75,7 @@ provision:
       if ! command -v cloudflared >/dev/null 2>&1; then
         mkdir -p --mode=0755 /usr/share/keyrings
         curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
-        echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared noble main' \
+        echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \
           | tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
         apt-get update && apt-get install -y cloudflared
       fi
-      # Enable systemd user lingering for Tether background sessions.
-      loginctl enable-linger "${LIMA_CIDATA_USER:-ubuntu}" || true

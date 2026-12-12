@@ -1,6 +1,11 @@
 'use client'
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  skipToken,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { useCallback, useMemo } from 'react'
 import { apiFetch } from '../api-fetch'
 import { markCreatedHere } from '../created-here'
@@ -9,6 +14,7 @@ import {
   DETACHED_PANES_QUERY_KEY,
   invalidatePanesAndSessions,
   SESSION_REFRESH_MS,
+  SESSIONS_QUERY_KEY,
   type TerminalSession,
 } from './use-terminal-sessions'
 
@@ -63,10 +69,10 @@ interface PanePlacementOptions {
   firstMessage?: string
 }
 
+const EMPTY_PANES: TerminalPane[] = []
+
 const api = {
   fetchPanes: (): Promise<PaneListResponse> => apiFetch('/api/panes'),
-  fetchDetachedPanes: (): Promise<PaneListResponse> =>
-    apiFetch('/api/panes/detached'),
   createPane: async (request: CreatePaneRequest): Promise<TerminalPane> => {
     const pane = await apiFetch<TerminalPane>('/api/panes', {
       method: 'POST',
@@ -93,9 +99,6 @@ const api = {
     )
   },
 }
-
-const ACTIVE_SESSIONS_QUERY_KEY = ['terminal-sessions', false] as const
-const ALL_SESSIONS_QUERY_KEY = ['terminal-sessions', true] as const
 
 /** A pane's sessions as full sessions, placed in the pane's project and
  * ordered as the pane lists them. */
@@ -215,27 +218,17 @@ const removeSessions = (
 ): TerminalSession[] | undefined =>
   current?.filter((session) => !sessionIds.has(session.id))
 
-const syncSessionCaches = (
+const syncSessionCache = (
   qc: ReturnType<typeof useQueryClient>,
   pane: TerminalPane,
 ) => {
   const sessions = paneSessionsAsSessions(pane)
-  const sessionIds = new Set(sessions.map((session) => session.id))
-  if (pane.is_detached) {
-    qc.setQueryData<TerminalSession[]>(ACTIVE_SESSIONS_QUERY_KEY, (current) =>
-      removeSessions(current, sessionIds),
-    )
-  } else {
-    qc.setQueryData<TerminalSession[]>(ACTIVE_SESSIONS_QUERY_KEY, (current) =>
-      upsertSessions(current, sessions),
-    )
-  }
-  qc.setQueryData<TerminalSession[]>(ALL_SESSIONS_QUERY_KEY, (current) =>
+  qc.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (current) =>
     upsertSessions(current, sessions),
   )
 }
 
-const removePaneSessionsFromCaches = (
+const removePaneSessionsFromCache = (
   qc: ReturnType<typeof useQueryClient>,
   paneId: string,
 ) => {
@@ -248,10 +241,7 @@ const removePaneSessionsFromCaches = (
     ...collectIds(qc.getQueryData<PaneListResponse>(DETACHED_PANES_QUERY_KEY)),
   ])
   if (sessionIds.size === 0) return
-  qc.setQueryData<TerminalSession[]>(ACTIVE_SESSIONS_QUERY_KEY, (current) =>
-    removeSessions(current, sessionIds),
-  )
-  qc.setQueryData<TerminalSession[]>(ALL_SESSIONS_QUERY_KEY, (current) =>
+  qc.setQueryData<TerminalSession[]>(SESSIONS_QUERY_KEY, (current) =>
     removeSessions(current, sessionIds),
   )
 }
@@ -286,18 +276,17 @@ export function useTerminalPanes() {
     queryFn: api.fetchPanes,
     refetchInterval: SESSION_REFRESH_MS,
   })
-  const detachedQuery = useQuery({
+  // The detached endpoint always returns an empty list. Keep observing
+  // legacy mutation results without requesting it on mount or invalidation.
+  const { data: detachedData } = useQuery<PaneListResponse>({
     queryKey: DETACHED_PANES_QUERY_KEY,
-    queryFn: api.fetchDetachedPanes,
-    refetchInterval: SESSION_REFRESH_MS,
+    queryFn: skipToken,
   })
   const { data, isError, error } = activeQuery
-  const detachedData = detachedQuery.data
-  const loadFailed =
-    failedWithoutData(activeQuery) || failedWithoutData(detachedQuery)
+  const loadFailed = failedWithoutData(activeQuery)
 
-  const panes = data?.items ?? []
-  const detachedPanes = detachedData?.items ?? []
+  const panes = data?.items ?? EMPTY_PANES
+  const detachedPanes = detachedData?.items ?? EMPTY_PANES
   const allPanes = useMemo(
     () => [...panes, ...detachedPanes],
     [panes, detachedPanes],
@@ -307,7 +296,7 @@ export function useTerminalPanes() {
     mutationFn: api.createPane,
     onSuccess: (pane) => {
       syncPaneCaches(queryClient, pane)
-      syncSessionCaches(queryClient, pane)
+      syncSessionCache(queryClient, pane)
       invalidatePanesAndSessions(queryClient)
     },
   })
@@ -317,7 +306,7 @@ export function useTerminalPanes() {
       api.updatePane(paneId, req),
     onSuccess: (pane) => {
       syncPaneCaches(queryClient, pane)
-      syncSessionCaches(queryClient, pane)
+      syncSessionCache(queryClient, pane)
       invalidatePanesAndSessions(queryClient)
     },
   })
@@ -325,7 +314,7 @@ export function useTerminalPanes() {
   const deleteMutation = useMutation({
     mutationFn: api.deletePane,
     onSuccess: (_result, paneId) => {
-      removePaneSessionsFromCaches(queryClient, paneId)
+      removePaneSessionsFromCache(queryClient, paneId)
       removePaneFromCaches(queryClient, paneId)
       invalidatePanesAndSessions(queryClient)
     },
@@ -376,9 +365,7 @@ export function useTerminalPanes() {
     panes,
     detachedPanes,
     allPanes,
-    // New sessions are detached panes: a link to one waits for both lists.
-    isLoading:
-      (activeQuery.isLoading || detachedQuery.isLoading) && !loadFailed,
+    isLoading: activeQuery.isLoading && !loadFailed,
     loadFailed,
     isError,
     error,

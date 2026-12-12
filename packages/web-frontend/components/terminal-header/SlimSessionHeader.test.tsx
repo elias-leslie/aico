@@ -64,7 +64,6 @@ afterEach(() => {
 describe('Slim session header', () => {
   it('discards the previous checkout and never guesses another folder or host', async () => {
     const row = {
-      kind: 'wip',
       project_id: 'aico',
       host: 'studio',
       worktree_path: '/work',
@@ -73,17 +72,22 @@ describe('Slim session header', () => {
       deletions: 1,
     }
     const open = vi.fn()
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () =>
-        Response.json({
-          items: [row, { ...row, host: 'peer', worktree_path: '/other' }],
-        }),
-      ),
-    )
+    const fetch = vi.fn(async () => Response.json(row))
+    vi.stubGlobal('fetch', fetch)
     const session = { ...projectSession, host: 'studio', workingDir: '/work/' }
     const view = render(<WhereChip session={session} onOpenChanges={open} />)
     expect(await screen.findByText('studio · first')).toBeVisible()
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/changes/checkout?project=aico&worktree=%2Fwork&host=studio',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+    view.rerender(
+      <WhereChip
+        session={{ ...session, sessionId: 'other' }}
+        onOpenChanges={open}
+      />,
+    )
+    expect(fetch).toHaveBeenCalledTimes(1)
     view.rerender(
       <WhereChip
         session={{ ...session, sessionId: 'other', workingDir: '/other' }}
@@ -100,42 +104,37 @@ describe('Slim session header', () => {
     })
   })
 
+  it('skips checkout requests without a folder, permission or a reachable host', () => {
+    const fetch = vi.fn()
+    vi.stubGlobal('fetch', fetch)
+    const view = render(
+      <WhereChip session={projectSession} viewChanges={false} />,
+    )
+    view.rerender(
+      <WhereChip session={{ ...projectSession, workingDir: null }} />,
+    )
+    view.rerender(
+      <WhereChip
+        session={{ ...projectSession, host: 'studio', hostState: 'offline' }}
+      />,
+    )
+    expect(fetch).not.toHaveBeenCalled()
+  })
+
   it('shows state badge, name, context fill, read-only where chip, preview slot, Workbench toggle, and menu without decluttered buttons', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input)
-        if (url.startsWith('/api/changes')) {
-          return new Response(
-            JSON.stringify({
-              localHost: 'davion-sidarli',
-              items: [
-                {
-                  change_key: 'aico:wip:davion-sidarli:feat/dock',
-                  kind: 'wip',
-                  project_id: 'aico',
-                  project_name: 'Aico',
-                  host: 'davion-sidarli',
-                  branch: 'feat/dock',
-                  worktree_path: '/srv/workspaces/projects/aico',
-                  sha: null,
-                  subject: 'WIP',
-                  author_name: 'Kasadis',
-                  author_email: null,
-                  at: new Date().toISOString(),
-                  files_changed: 2,
-                  insertions: 48,
-                  deletions: 12,
-                  files: ['a.ts', 'b.ts'],
-                  preview_url: null,
-                  review: null,
-                },
-              ],
-              total: 1,
-              filters: { projects: ['aico'], authors: [], hosts: [] },
-            }),
-            { status: 200 },
-          )
+        if (url.startsWith('/api/changes/checkout?')) {
+          return Response.json({
+            project_id: 'aico',
+            host: 'davion-sidarli',
+            branch: 'feat/dock',
+            worktree_path: '/srv/workspaces/projects/aico',
+            insertions: 48,
+            deletions: 12,
+          })
         }
         return new Response('{}', { status: 404 })
       }),
