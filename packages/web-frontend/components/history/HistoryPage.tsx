@@ -1,5 +1,6 @@
 'use client'
 
+import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import { answeredAsks, useOwnerAsks } from '@/lib/hooks/use-asks'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
@@ -67,9 +68,27 @@ export function HistoryPage({
   failedOnly?: boolean
   initialTab?: HistoryTab
 }) {
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, status } = useAuthSession()
   const [tab, setTab] = useState<HistoryTab>(initialTab)
   useEffect(() => setTab(initialTab), [initialTab])
+
+  if (status !== 'ready' || isCollaborator) {
+    return (
+      <main className="status-page history-page">
+        <div className="status">
+          <h1>History</h1>
+          <p role="status">
+            {status === 'checking'
+              ? 'Checking access…'
+              : status === 'failed'
+                ? 'Couldn’t check access. Reload to try again.'
+                : 'Only the workspace owner can read session history.'}
+          </p>
+          {isCollaborator && <Link href="/">Open shared sessions</Link>}
+        </div>
+      </main>
+    )
+  }
 
   if (session) {
     return (
@@ -81,22 +100,18 @@ export function HistoryPage({
     )
   }
 
-  const activeTab: HistoryTab = isCollaborator ? 'sessions' : tab
-
   return (
     <main className="status-page history-page">
       <div className="status">
         <header className="status-head">
           <h1>History</h1>
-          {!isCollaborator && (
-            <OwnerHistoryTabs tab={activeTab} onSelect={setTab} />
-          )}
+          <OwnerHistoryTabs tab={tab} onSelect={setTab} />
         </header>
-        {activeTab === 'answered' ? (
+        {tab === 'answered' ? (
           <HistoryAnswered />
         ) : (
           <>
-            {!isCollaborator && !failedOnly && !search && <HistoryToday />}
+            {!failedOnly && !search && <HistoryToday />}
             <HistoryList failedOnly={failedOnly} search={search} embedded />
           </>
         )}

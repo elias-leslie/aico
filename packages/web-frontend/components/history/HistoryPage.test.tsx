@@ -11,6 +11,7 @@ import { ApiError } from '@/lib/api-fetch'
 import { HistoryPage } from './HistoryPage'
 
 const api = vi.hoisted(() => ({
+  collaborator: false,
   list: null as unknown,
   detail: null as unknown,
   events: {} as Record<string, unknown>,
@@ -36,7 +37,8 @@ const api = vi.hoisted(() => ({
 }))
 vi.mock('@/lib/hooks/use-auth-session', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/hooks/use-auth-session')>()),
-  useOwnerQueries: () => true,
+  useAuthSession: () => ({ status: 'ready', isCollaborator: api.collaborator }),
+  useOwnerQueries: () => !api.collaborator,
 }))
 
 vi.mock('next/navigation', () => ({
@@ -162,6 +164,7 @@ const renderPage = (id = '', at: number | null = null, search = '') => {
 }
 
 beforeEach(() => {
+  api.collaborator = false
   api.list = null
   api.detail = null
   api.events = {}
@@ -176,6 +179,18 @@ beforeEach(() => {
 })
 
 describe('recent sessions list', () => {
+  it.each(['', 'codex:abc'])(
+    'keeps owner history private for a shared link (%s)',
+    (id) => {
+      api.collaborator = true
+      renderPage(id)
+      expect(
+        screen.getByRole('link', { name: 'Open shared sessions' }),
+      ).toHaveAttribute('href', '/')
+      expect(api.calls).toEqual([])
+    },
+  )
+
   it('shows each session with its state, tokens and a link to the transcript', async () => {
     api.list = {
       items: [

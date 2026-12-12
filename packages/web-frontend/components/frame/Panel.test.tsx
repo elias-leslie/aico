@@ -151,7 +151,7 @@ describe('Panel', () => {
     expect(screen.getByRole('navigation', { name: 'Sessions' })).toBeVisible()
   })
 
-  it('scopes collaborators to Projects, Search, and footer [Changes] [History] with subtle Collaborator badge', async () => {
+  it('scopes collaborators to Projects, Search, and permitted Changes', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -185,19 +185,17 @@ describe('Panel', () => {
     expect(screen.queryByTestId('footer-usage')).toBeNull()
     expect(screen.queryByRole('button', { name: 'Settings' })).toBeNull()
 
-    // Footer shows Changes, History, and subtle Collaborator badge.
     const foot = screen.getByTestId('sidebar-footer')
     const changes = within(foot).getByRole('link', { name: 'Changes' })
-    const history = within(foot).getByRole('link', { name: 'History' })
+    expect(within(foot).queryByRole('link', { name: 'History' })).toBeNull()
     expect(changes).toBeVisible()
-    expect(history).toBeVisible()
     expect(screen.getByTestId('collaborator-badge')).toHaveTextContent(
       'Nate Freeman',
     )
 
     fireEvent.click(changes)
     expect(state.open).toHaveBeenCalledWith('/changes')
-    fireEvent.click(history)
-    expect(state.open).toHaveBeenCalledWith('/history')
+    fireEvent.focus(screen.getByRole('searchbox'))
+    expect(screen.queryByRole('option', { name: /History/ })).toBeNull()
   })
 })

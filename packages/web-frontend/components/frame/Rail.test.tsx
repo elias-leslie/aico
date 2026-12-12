@@ -114,7 +114,7 @@ describe('Rail', () => {
     expect(state.open).not.toHaveBeenCalled()
   })
 
-  it('scopes collaborator Rail to Search, Projects, Changes, History, and subtle Collaborator badge', async () => {
+  it('scopes collaborator Rail to Search, Projects and permitted Changes', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -150,6 +150,6 @@ describe('Rail', () => {
     expect(screen.getByTestId('rail-search')).toBeVisible()
     expect(screen.getByTestId('rail-projects')).toBeVisible()
     expect(screen.getByTestId('rail-changes')).toBeVisible()
-    expect(screen.getByTestId('rail-history')).toBeVisible()
+    expect(screen.queryByTestId('rail-history')).toBeNull()
   })
 })

@@ -20,8 +20,13 @@ describe('SideList', () => {
     resetAuthSessionForTest()
   })
 
-  it('mirrors the owner footer and System children, merging Today and Recent into History', () => {
+  it('mirrors the owner footer and System children, merging Today and Recent into History', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ enabled: false })),
+    )
     render(<SideList pathname="/history" query={new URLSearchParams()} />)
+    await screen.findByRole('link', { name: 'History' })
 
     for (const label of [
       'Projects',
@@ -47,7 +52,7 @@ describe('SideList', () => {
     expect(screen.queryByRole('link', { name: 'Recent' })).toBeNull()
   })
 
-  it('shows only Projects, Changes, History, and Workbench for collaborators', async () => {
+  it('shows only Projects, Changes and Workbench for collaborators', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -80,7 +85,7 @@ describe('SideList', () => {
       'page',
     )
     expect(screen.getByRole('link', { name: 'Projects' })).toBeVisible()
-    expect(screen.getByRole('link', { name: 'History' })).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'History' })).toBeNull()
     expect(screen.getByRole('link', { name: 'Workbench' })).toBeVisible()
 
     for (const hidden of [

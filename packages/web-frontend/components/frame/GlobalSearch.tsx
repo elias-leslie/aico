@@ -153,12 +153,6 @@ const COLLABORATOR_PAGES: readonly SearchPage[] = [
     href: '/changes',
   },
   {
-    id: 'history',
-    label: 'History',
-    hint: 'past sessions',
-    href: '/history',
-  },
-  {
     id: 'workbench',
     label: 'Workbench',
     hint: 'changes, previews and designs',
@@ -205,6 +199,7 @@ function SearchDataLoader({
 
   const historyQuery = useQuery({
     queryKey: ['history', ''],
+    enabled: !isCollaborator,
     queryFn: () =>
       apiFetch<{ items: HistorySession[] }>(
         '/api/history?limit=100',
@@ -238,7 +233,7 @@ function SearchDataLoader({
     }
 
     const recentSessions: SearchRecentSession[] = (
-      historyQuery.data?.items ?? []
+      isCollaborator ? [] : (historyQuery.data?.items ?? [])
     )
       .filter((session) => !session.test)
       .map((session) => ({
@@ -460,7 +455,10 @@ export function GlobalSearch({
   onNewSession?: () => void
   rail?: boolean
 }) {
-  const { isCollaborator } = useAuthSession()
+  const { isCollaborator, permissions, status } = useAuthSession()
+  const searchLabel = isCollaborator
+    ? 'Search sessions, projects and pages'
+    : 'Search sessions, projects, pages and notes'
   const queryClient = useContext(QueryClientContext)
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
@@ -523,7 +521,15 @@ export function GlobalSearch({
     [loaded.slotStates, slots],
   )
 
-  const pages = isCollaborator ? COLLABORATOR_PAGES : OWNER_PAGES
+  const pages = useMemo(
+    () =>
+      isCollaborator
+        ? COLLABORATOR_PAGES.filter(
+            (page) => page.id !== 'changes' || permissions?.viewChanges,
+          )
+        : OWNER_PAGES,
+    [isCollaborator, permissions?.viewChanges],
+  )
 
   const groups = useMemo(
     () =>
@@ -594,7 +600,7 @@ export function GlobalSearch({
   if (rail) {
     return (
       <>
-        {open && queryClient && (
+        {open && status === 'ready' && queryClient && (
           <SearchDataLoader
             slots={slots}
             isCollaborator={isCollaborator}
@@ -643,7 +649,7 @@ export function GlobalSearch({
                   type="search"
                   data-autofocus=""
                   className={styles.input}
-                  aria-label="Search sessions, projects, pages and notes"
+                  aria-label={searchLabel}
                   placeholder="Search…"
                   value={query}
                   onChange={(event) => {
@@ -684,7 +690,7 @@ export function GlobalSearch({
 
   return (
     <div ref={rootRef} className={styles.topRow} data-testid="sidebar-top">
-      {open && queryClient && (
+      {open && status === 'ready' && queryClient && (
         <SearchDataLoader
           slots={slots}
           isCollaborator={isCollaborator}
@@ -714,7 +720,7 @@ export function GlobalSearch({
           type="search"
           className={styles.input}
           data-testid="global-search-input"
-          aria-label="Search sessions, projects, pages and notes"
+          aria-label={searchLabel}
           aria-expanded={open}
           placeholder="Search"
           value={query}

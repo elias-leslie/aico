@@ -107,7 +107,7 @@ function UsageFooterButton({ rail }: { rail: boolean }) {
 /**
  * Unified sidebar footer toolbar:
  * - Owner: [System•] [Changes] [History] [Usage] [Settings] + reserved right-aligned slot for P4a's [↑].
- * - Collaborator: [Changes] [History] + subtle Collaborator badge.
+ * - Collaborator: [Changes] + subtle Collaborator badge.
  */
 export function SidebarFooter({
   rail = false,
@@ -155,21 +155,6 @@ export function SidebarFooter({
             />
           </Link>
         )}
-        <Link
-          href="/history"
-          className={styles.iconBtn}
-          aria-label="History"
-          title="History"
-          aria-current={historyCurrent ? 'page' : undefined}
-          data-testid={rail ? 'rail-history' : 'footer-history'}
-          onClick={(event) => openHref(event, '/history')}
-        >
-          <History
-            className="h-[18px] w-[18px]"
-            strokeWidth={1.7}
-            aria-hidden="true"
-          />
-        </Link>
         {rail ? (
           <span
             className={styles.iconBtn}

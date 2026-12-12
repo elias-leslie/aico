@@ -111,12 +111,6 @@ const COLLABORATOR_PLACES: readonly Place[] = [
     match: (path) => path === '/changes',
   },
   {
-    label: 'History',
-    href: '/history',
-    icon: History,
-    match: (path) => path === '/history' || path === '/today',
-  },
-  {
     label: 'Workbench',
     href: '/workbench',
     icon: PanelsTopLeft,
@@ -246,7 +240,8 @@ export function SideList({
   pathname: string
   query: URLSearchParams
 }) {
-  const { isCollaborator, permissions } = useAuthSession()
+  const { status, isCollaborator, permissions } = useAuthSession()
+  if (status !== 'ready') return null
   if (isCollaborator) {
     return (
       <CollaboratorSideList
