@@ -17,3 +17,13 @@ The first four phases landed locally and passed focused domain, server, UI and s
 6. **Owner totals and export.** Record full payment status and date separately from frozen invoices. Separate services, subscriptions, reimbursements and discounts. Enter actual costs independently of charges. Show received amounts for the selected calendar year and a private reserve estimate, initially 30% of positive receipts less recorded costs. Export annual CSV for the CPA. Show missing records and avoid assumptions about deductibility. Restrict records and export to the owner.
 
 Verify with synthetic invoices, existing and new snapshots, owner-hub sync, collaborator denial, date boundaries, charges versus costs, exact cents, CSV safety, and print isolation. Publish and activate nothing from this lane.
+
+## Client setup and tax paperwork
+
+The private billing checkpoint includes owner-calendar receipts, separate costs, frozen public profiles, annual figures and a CSV with canonical and visible invoice numbers. Automatic description attempts are keyed to evidence and the owner can retry them manually.
+
+7. **Client setup.** Associate each billing project with a payer explicitly. Show the actual billing identity, role and rates, then share dated agreement, W-9 and payment-method steps across the linked projects. Support undo and private plain-text vault locators. Never store forms, tax IDs, credentials or arbitrary links. Viewing the [IRS W-9 page](https://www.irs.gov/forms-pubs/about-form-w-9) makes no changes.
+8. **Owner Billing.** Give the owner one overview of receipts, actual costs and reserve by calendar year, with payer breakdowns, estimated payments recorded against their tax year, and the remaining target. Reuse project payment and cost controls. Show unlinked projects and missing records explicitly.
+9. **Tax review.** Track reconciliation, expense review, payer 1099 comparisons and filing. Give the owner annual figures to take to the CPA. Keep private records off invoices, shared state, model evidence and notifications. Send a generic reminder through the existing Android path to review whether a payment is needed. Use the [IRS calendar](https://www.irs.gov/faqs/estimated-tax/individuals/individuals-2), holiday adjustments and configurable exceptions. Link to [IRS Direct Pay](https://www.irs.gov/payments/direct-pay-with-bank-account). No filing or payment automation.
+
+Use owner-local dates throughout. Test January payments for the prior tax year, holidays, deduplication with no backfill, same-name payers, collaborator denial, private references, arithmetic and rendered views on both screen sizes.
