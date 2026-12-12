@@ -983,3 +983,13 @@
     min-height: 44px;
   }
 }
+
+.workReview {
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.workReview:not(:has(section)) {
+  display: none;
+}

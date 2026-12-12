@@ -180,7 +180,7 @@ export function reviewFor(
       ((subjects.length > 0 || !stored.manual) && stored.fingerprint !== key))
   const blocked =
     mixed ||
-    (stored?.state === 'ready' &&
+    ((stored?.state === 'ready' || stored?.state === 'suggested') &&
       (!policyForProject.safe(stored.title) || !policyForProject.safe(stored.description)))
   const state =
     stored?.state === 'excluded'
@@ -206,12 +206,19 @@ export function reviewFor(
   const revision = fingerprint([
     key,
     source,
+    state,
     entry.status,
+    entry.billable_minutes,
     entry.billable,
     entry.adjustment_min,
     entry.invoice_id,
   ])
   return {
+    // Approval alone may change the edit revision, never the outcome being reviewed.
+    outcomeKey:
+      stored && (state === 'suggested' || state === 'ready')
+        ? fingerprint([key, stored.title.trim(), stored.description.trim()])
+        : null,
     key,
     entryKey,
     mixed,
@@ -231,6 +238,69 @@ export function reviewFor(
         evidence.length > 0 &&
         store.ownerBilling('attempt:' + project + ':' + entry.id) !== JSON.stringify(key),
     },
+  }
+}
+
+// Owner-only proposal. Never copy the review object (private evidence and
+// previous edits can still be present on a review that is no longer valid).
+export function pendingEntry(
+  entry: TimeEntryRow,
+  { view, outcomeKey }: ReturnType<typeof reviewFor>,
+  minutes: number,
+  person?: string,
+) {
+  return {
+    id: entry.id,
+    started_at: entry.started_at,
+    ended_at: entry.ended_at,
+    approved: entry.status === 'approved',
+    person: person && !person.includes('@') ? person : undefined,
+    needsRefresh: false,
+    minutes,
+    state: view.state,
+    revision: view.revision,
+    outcomeKey,
+    title: outcomeKey ? view.title.trim() : '',
+    description: outcomeKey ? view.description.trim() : '',
+  }
+}
+
+export function pendingWork(entries: ReturnType<typeof pendingEntry>[], rules: TextPolicy) {
+  if (!entries.length) return undefined
+  const groups = new Map<
+    string,
+    { title: string; description: string; minutes: number; count: number }
+  >()
+  const outcomes = new Set<string>()
+  let minutes = 0
+  let approvedMinutes = 0
+  let unconfirmedCount = 0
+  for (const row of entries) {
+    if (row.approved) approvedMinutes += row.minutes
+    else minutes += row.minutes
+    if (row.state !== 'ready') unconfirmedCount++
+    const { title, description } = row
+    if (!description) continue
+    const group = groups.get(title) ?? { title, description, minutes: 0, count: 0 }
+    group.minutes += row.minutes
+    group.count++
+    groups.set(title, group)
+    outcomes.add(description)
+  }
+  // Keep whole, distinct outcomes, including different changes in one area.
+  let summary = ''
+  for (const text of outcomes) {
+    const next = summary ? summary + (/[.!?]$/.test(summary) ? ' ' : '. ') + text : text
+    if (next.length > 360 || !rules.safe(next)) break
+    summary = next
+  }
+  return {
+    entries,
+    minutes,
+    approvedMinutes,
+    unconfirmedCount,
+    summary,
+    deliverables: [...groups.values()],
   }
 }
 

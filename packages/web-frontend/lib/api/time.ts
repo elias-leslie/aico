@@ -351,16 +351,45 @@ export interface InvoiceSnapshot {
   watermarks_checked: Record<string, string>
 }
 
+export interface PendingWork {
+  minutes: number
+  approvedMinutes: number
+  unconfirmedCount: number
+  summary: string
+  deliverables: {
+    title: string
+    description: string
+    minutes: number
+    count: number
+  }[]
+  entries: (Pick<WorkReview, 'title' | 'description' | 'state' | 'revision'> & {
+    id: string
+    started_at: string
+    ended_at: string
+    minutes: number
+    approved: boolean
+    outcomeKey: string | null
+    person?: string
+    needsRefresh?: boolean
+  })[]
+}
+
+interface InvoiceReview {
+  approvedOutcomes?: string[]
+  pending?: PendingWork
+  reviewCount?: number
+  draftCount?: number
+  blockingCount?: number
+}
+
 export type InvoicePreviewResult =
-  | {
+  | (InvoiceReview & {
       ok: true
       invoice: InvoiceSnapshot
       behindPeers?: BehindPeer[]
-      reviewCount?: number
-      draftCount?: number
       revision?: string
-    }
-  | { ok: false; error: 'work_review'; detail: string }
+    })
+  | (InvoiceReview & { ok: false; error: 'work_review'; detail: string })
   | {
       ok: false
       error: 'peer_watermark_behind'
@@ -426,6 +455,7 @@ export interface CreateTimeEntryInput {
 }
 
 export interface UpdateTimeEntryPatch {
+  revision?: string
   adjustment_min?: number
   billable?: boolean
   note?: string
@@ -433,6 +463,7 @@ export interface UpdateTimeEntryPatch {
 }
 
 export interface InvoiceRequestInput {
+  summarySources?: string[]
   summary?: string
   appendix?: boolean
   revision?: string

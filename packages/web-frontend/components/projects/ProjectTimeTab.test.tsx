@@ -570,6 +570,217 @@ describe('ProjectTimeTab', () => {
     expect(printSpy).toHaveBeenCalledTimes(1)
   })
 
+  it('previews only the person selected in Time and clears their summary when changing scope', async () => {
+    renderTab()
+    await screen.findByTestId('time-entry-e-draft')
+    fireEvent.click(screen.getByTitle('nate@example.com'))
+    const open = screen.getByRole('button', { name: 'Preview invoice' })
+    await waitFor(() => expect(open).toBeEnabled())
+    fireEvent.click(open)
+    const dialog = within(
+      await screen.findByRole('dialog', { name: 'Preview invoice' }),
+    )
+    await waitFor(() =>
+      expect(previewCalls.at(-1)?.people).toEqual(['nate@example.com']),
+    )
+    fireEvent.click(dialog.getByText('Outcome, charges and people'))
+    fireEvent.change(dialog.getByLabelText('Outcome summary'), {
+      target: { value: 'Mobile booking.' },
+    })
+    await waitFor(() =>
+      expect(previewCalls.at(-1)?.summary).toBe('Mobile booking.'),
+    )
+    fireEvent.click(dialog.getByLabelText('Kasadis'))
+    await waitFor(() => expect(previewCalls.at(-1)?.summary).toBe(''))
+    expect(previewCalls.at(-1)?.people).toBeUndefined()
+  })
+
+  it('updates the open draft when suggestions arrive and reviews them without printing or billing them', async () => {
+    const batch = Promise.withResolvers<Response>()
+    const fetcher = vi.mocked(fetch).getMockImplementation()!
+    const work = vi.fn(() => Response.json({ updated: 1 }))
+    vi.mocked(fetch).mockImplementation(async (url, init) => {
+      if (String(url).endsWith('/suggest-work')) return batch.promise
+      if (String(url).endsWith('/work/e-draft')) return work()
+      return fetcher(url, init)
+    })
+    const entry = timeState.entries[0]
+    const review = {
+      state: 'review' as const,
+      title: '',
+      description: '',
+      evidence: ['Raw subject'],
+      reason: '',
+      revision: 'original',
+      autoEligible: true,
+    }
+    entry.review = review
+    const invoice = {
+      ...ISSUED_INVOICE,
+      line_items: [{ ...ISSUED_INVOICE.line_items[0], entry_id: 'approved' }],
+      presentation: {
+        summary: 'Customers can download receipts.',
+        appendix: false,
+        deliverables: [],
+      },
+    }
+    const row = {
+      id: entry.id,
+      started_at: entry.started_at,
+      ended_at: entry.ended_at,
+      minutes: 45,
+      approved: false,
+      outcomeKey: null,
+      state: review.state,
+      title: '',
+      description: '',
+      revision: 'original',
+    }
+    const pending = {
+      minutes: 45,
+      approvedMinutes: 0,
+      unconfirmedCount: 1,
+      summary: '',
+      deliverables: [],
+      entries: [row],
+    }
+    previewResponse = {
+      ok: true,
+      invoice,
+      revision: 'first',
+      draftCount: 1,
+      blockingCount: 0,
+      pending,
+    }
+    renderTab()
+    await screen.findByTestId('time-entry-e-draft')
+    fireEvent.click(screen.getByRole('button', { name: 'Preview invoice' }))
+    const dialog = within(
+      await screen.findByRole('dialog', { name: 'Preview invoice' }),
+    )
+    expect(await dialog.findByText(/1 entry needs a description/)).toBeVisible()
+    const description = 'Guests can change their reservation.'
+    const suggestion = {
+      ...row,
+      state: 'suggested' as const,
+      title: 'Bookings',
+      description,
+      outcomeKey: 'booking',
+      revision: 'new',
+    }
+    entry.review = { ...review, ...suggestion, autoEligible: false }
+    previewResponse = {
+      ...previewResponse,
+      pending: {
+        ...pending,
+        summary: description,
+        deliverables: [
+          { title: 'Bookings', description, minutes: 45, count: 1 },
+        ],
+        entries: [suggestion],
+      },
+    }
+    batch.resolve(Response.json({ updated: 1 }))
+    await dialog.findByText(description, { selector: 'p' })
+    const proposal = await dialog.findByRole('region', { name: 'Pending work' })
+    expect(proposal).toHaveTextContent(description)
+    expect(proposal).not.toHaveTextContent(/Raw subject|Checkout sheet wiring/)
+    expect(dialog.getByRole('article')).toHaveTextContent(
+      invoice.presentation.summary,
+    )
+    expect(dialog.getByRole('article')).not.toHaveTextContent(description)
+    expect(dialog.getByRole('button', { name: 'Issue invoice' })).toBeDisabled()
+    const leave = dialog.getByLabelText('Leave pending hours off this invoice')
+    fireEvent.click(leave)
+    expect(dialog.getByRole('button', { name: 'Issue invoice' })).toBeEnabled()
+    fireEvent.click(leave)
+    fireEvent.click(
+      dialog.getByRole('button', { name: 'Edit proposed summary' }),
+    )
+    expect(dialog.getByLabelText('Proposed outcome summary')).toHaveValue(
+      invoice.presentation.summary + ' ' + description,
+    )
+    expect(
+      dialog.getByRole('button', { name: 'Apply to invoice' }),
+    ).toBeDisabled()
+    fireEvent.click(dialog.getByText(/Review 1 suggestion/))
+    expect(await dialog.findByLabelText('Client description')).toHaveValue(
+      description,
+    )
+    const edited = 'Guests can update reservations and download receipts.'
+    fireEvent.change(dialog.getByLabelText('Proposed outcome summary'), {
+      target: { value: edited },
+    })
+    const accepted = {
+      ...suggestion,
+      state: 'ready' as const,
+      revision: 'confirmed',
+    }
+    previewResponse = {
+      ...previewResponse,
+      pending: {
+        ...previewResponse.pending!,
+        unconfirmedCount: 0,
+        entries: [accepted],
+      },
+    }
+    fireEvent.click(dialog.getByRole('button', { name: 'Accept' }))
+    await waitFor(() => expect(work).toHaveBeenCalledTimes(1))
+    expect(fetch).toHaveBeenCalledWith(
+      '/api/time/projects/seeyousunday/work/e-draft',
+      expect.objectContaining({
+        body: expect.stringContaining('"revision":"new"'),
+      }),
+    )
+    expect(previewCalls.every((call) => call.summary === '')).toBe(true)
+    expect(issuedCalls).toHaveLength(0)
+    expect(patchedEntries).toHaveLength(0)
+    const approve = await dialog.findByRole('button', { name: 'Approve 45m' })
+    expect(
+      dialog.getByRole('button', { name: 'Apply to invoice' }),
+    ).toBeDisabled()
+    previewResponse = {
+      ok: true,
+      revision: 'approved',
+      approvedOutcomes: ['booking'],
+      invoice: {
+        ...invoice,
+        line_items: [...invoice.line_items, ...ISSUED_INVOICE.line_items],
+        total_minutes: 90,
+        presentation: {
+          ...invoice.presentation,
+          deliverables: [
+            {
+              title: 'Bookings',
+              description,
+              minutes: 45,
+              amount_cents: 0,
+              details: [{ date: '2026-12-08', description, minutes: 45 }],
+            },
+          ],
+        },
+      },
+    }
+    fireEvent.click(approve)
+    await waitFor(() =>
+      expect(
+        dialog.getByRole('button', { name: 'Apply to invoice' }),
+      ).toBeEnabled(),
+    )
+    expect(patchedEntries).toEqual([
+      { id: entry.id, body: { status: 'approved', revision: 'confirmed' } },
+    ])
+    expect(previewCalls.at(-1)?.summary).toBe('')
+    fireEvent.click(dialog.getByRole('button', { name: 'Apply to invoice' }))
+    await waitFor(() =>
+      expect(previewCalls.at(-1)).toMatchObject({
+        summary: edited,
+        summarySources: ['booking'],
+      }),
+    )
+    expect(issuedCalls).toHaveLength(0)
+  })
+
   it('keeps a printable monthly draft while sync or review is incomplete and submits only the checked revision', async () => {
     const print = vi.fn()
     vi.stubGlobal('print', print)

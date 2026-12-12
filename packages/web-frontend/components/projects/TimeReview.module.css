@@ -147,3 +147,85 @@ section.time {
     min-height: 44px;
   }
 }
+
+.proposal {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 9px;
+  border-left: 3px solid var(--lantern);
+  padding: 12px 14px;
+  background: var(--ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.proposal :is(h3, h4, p) {
+  margin: 0;
+}
+
+.proposal h3 {
+  font: 500 19px var(--font-display);
+}
+
+.proposal h4 {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--lantern);
+}
+
+.lead {
+  font-size: 15px;
+}
+
+.group {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  column-gap: 10px;
+}
+
+.group span {
+  font-variant-numeric: tabular-nums;
+}
+
+.group p {
+  flex-basis: 100%;
+}
+
+.proposal button {
+  justify-self: start;
+}
+
+.proposal textarea {
+  height: auto;
+  padding-block: 6px;
+}
+
+.reviewList {
+  border-top: 1px solid var(--frame-edge);
+}
+
+.reviewList summary {
+  cursor: pointer;
+  padding-top: 9px;
+  color: var(--lantern);
+  font-weight: 600;
+}
+
+.reviewList .row {
+  display: grid;
+  gap: 8px;
+  padding-block: 10px;
+}
+
+@media (max-width: 1023px), (pointer: coarse) {
+  .proposal :is(summary, button, input) {
+    min-height: 44px;
+  }
+}
+
+@media print {
+  .proposal {
+    display: none !important;
+  }
+}

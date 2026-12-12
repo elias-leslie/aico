@@ -284,6 +284,277 @@ describe('TimeActivityRecorder & time routes', () => {
     }
   })
 
+  it('previews grouped suggestions for 34 draft human sessions without changing the retainer invoice', async () => {
+    const at = Date.parse('2026-12-08T10:00:00.000Z')
+    const store = new WebStore(':memory:', { hostName: 'example', now: () => at })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingBaseRateCents: 12500,
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+        billingRetainerCents: 300000,
+        billingRetainerIncludesHours: true,
+        billingRecurringExpenses: [
+          {
+            id: 'hosting',
+            description: 'Hosting',
+            amountCents: 40000,
+            active: true,
+            category: 'Web',
+          },
+        ],
+      })
+      const router = new Router()
+      const description = 'Guests can change their reservation.'
+      const otherOutcome = 'Booked dates are hidden from the calendar.'
+      const draftWork = vi.fn(async () => ({
+        items: [
+          ...[0, 1, 2].map((index) => ({
+            index,
+            kind: 'outcome',
+            title: 'Reservations',
+            description: index === 1 ? otherOutcome : description,
+          })),
+          { index: 3, kind: 'uncertain', title: 'Unverified', description: 'Possibly complete' },
+        ],
+      }))
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'example',
+        now: () => at,
+        draftWork,
+        users: makeUsers,
+      })
+      for (let i = 0; i < 34; ++i) {
+        store.recordTimeActivity({
+          projectId: 'seeyousunday',
+          userEmail: (i % 2 ? OWNER : NATE).email as string,
+          at: at - (34 - i) * 3600000,
+          kind: i < 4 ? 'git_commit' : 'ws_input',
+          ref: 'sample' + i,
+          metaJson: i < 4 ? JSON.stringify({ subject: 'Allow reservation changes' }) : null,
+        })
+      }
+      const post = (path: string, body: unknown) =>
+        invoke(router, 'POST', base + path, { user: OWNER, body })
+      const list = await invoke(router, 'GET', base + '?from=2026-12-01&to=2026-12-31', {
+        user: OWNER,
+      })
+      expect(list.body.entries).toHaveLength(34)
+      expect(
+        (
+          await post('/suggest-work', {
+            from: december.range_start,
+            to: december.range_end,
+            automatic: true,
+          })
+        ).body,
+      ).toEqual({ updated: 3 })
+      store.recordTimeActivity({
+        projectId: 'seeyousunday',
+        userEmail: OWNER.email as string,
+        at,
+        kind: 'ws_input',
+      })
+      const before = store.listTimeEntries()
+      const bill = { ...december, includeRetainer: true, recurringExpenseIds: ['hosting'] }
+      for (const options of [bill, { ...bill, include_drafts: true }]) {
+        const { body } = await post('/invoices/preview', options)
+        expect(body).toMatchObject({
+          ok: true,
+          draftCount: 35,
+          reviewCount: 0,
+          behindPeers: [{ email: NATE.email }],
+          pending: {
+            minutes: 525,
+            unconfirmedCount: 35,
+            summary: description + ' ' + otherOutcome,
+            deliverables: [{ title: 'Reservations', minutes: 45, description, count: 3 }],
+          },
+          invoice: {
+            total_minutes: 0,
+            total_cents: 340000,
+            line_items: [],
+            retainer_summary: { used_minutes: 0, overage_minutes: 0 },
+            presentation: { summary: '', deliverables: [] },
+          },
+        })
+        expect(JSON.stringify(body.invoice)).not.toContain(description)
+        const rows = (body.pending as { entries: { needsRefresh: boolean }[] }).entries
+        expect(rows).toHaveLength(35)
+        expect(rows.filter((row) => row.needsRefresh)).toHaveLength(1)
+        expect(JSON.stringify(body)).not.toMatch(
+          /Allow reservation|Unverified|Possibly complete|meta_json|sample0/,
+        )
+      }
+      for (const scope of [{ people: [] }, { includeTimeEntries: false }, { entry_ids: [] }]) {
+        const { body } = await post('/invoices/preview', { ...bill, ...scope })
+        expect(body).toMatchObject({ draftCount: 0, reviewCount: 0 })
+        expect(body.pending).toBeUndefined()
+      }
+      const scoped = { ...bill, people: [OWNER.email] }
+      expect((await post('/invoices/preview', scoped)).body).toMatchObject({
+        draftCount: 18,
+        pending: { minutes: 270, deliverables: [{ minutes: 15 }] },
+      })
+      const noEvidence = { ...december, entry_ids: [before[3].id, before[5].id] }
+      expect((await post('/invoices/preview', noEvidence)).body).toMatchObject({
+        ok: false,
+        error: 'work_review',
+        draftCount: 2,
+        pending: { minutes: 30, unconfirmedCount: 2, summary: '', deliverables: [] },
+      })
+      expect(draftWork).toHaveBeenCalledTimes(1)
+      expect(store.listTimeEntries()).toEqual(before)
+      expect(store.listInvoices()).toEqual([])
+
+      // Re-check saved suggestions against the current client list.
+      store.upsertProjectSettings('secret-client', { billingClient: 'Reservations' })
+      const foreign = await post('/invoices/preview', bill)
+      expect(foreign.body.pending).toMatchObject({ summary: '', deliverables: [] })
+      expect(JSON.stringify(foreign.body)).not.toMatch(
+        /Reservations|Booked dates|Guests can change/,
+      )
+      store.upsertProjectSettings('secret-client', { billingClient: 'Other Lodge' })
+
+      // Revalidate when the evidence, project overlap, or owner decision changes.
+      const [stale, mixed, excluded] = before
+      store.recordTimeActivity({
+        projectId: 'seeyousunday',
+        userEmail: stale.user_email,
+        kind: 'git_commit',
+        at: Date.parse(stale.started_at),
+        ref: 'changed',
+        metaJson: JSON.stringify({ subject: 'Restore prior dates' }),
+      })
+      store.recordTimeActivity({
+        projectId: 'aico',
+        userEmail: mixed.user_email,
+        kind: 'ws_input',
+        at: Date.parse(mixed.started_at),
+      })
+      const { body } = await post('/invoices/preview', bill)
+      const rows = (body.pending as { entries: { id: string; revision: string }[] }).entries
+      expect(rows.some((row) => row.id === mixed.id)).toBe(false)
+      expect(
+        (
+          await post('/work/' + excluded.id, {
+            state: 'excluded',
+            revision: rows.find((row) => row.id === excluded.id)?.revision,
+          })
+        ).status,
+      ).toBe(200)
+      const checked = await post('/invoices/preview', bill)
+      expect(checked.body.pending).toMatchObject({ summary: '', deliverables: [] })
+      expect(JSON.stringify(checked.body)).not.toMatch(
+        /Booked dates|Guests can change|Restore prior/,
+      )
+      expect(JSON.stringify(checked.body.pending)).not.toContain(excluded.id)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('keeps pending human work separate from approved charges, rollover and locks', async () => {
+    const store = new WebStore(':memory:', { hostName: 'example' })
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingRetainerCents: 300000,
+        billingBaseRateCents: 12500,
+        billingRetainerIncludesHours: true,
+        billingRetainerRollover: true,
+        billingRoundMin: 15,
+      })
+      const router = new Router()
+      registerTimeApi(router, { store, registry: makeRegistry(), hostName: 'example' })
+      const post = (path: string, body: unknown) =>
+        invoke(router, 'POST', base + path, { user: OWNER, body })
+      const add = async (day: number, status: string, minutes: number) => {
+        const response = await post('/entries', {
+          started_at: '2026-12-0' + day + 'T10:00:00Z',
+          status,
+          raw_minutes: minutes,
+          note: 'Private scratchpad',
+        })
+        return String(response.body.id)
+      }
+      const approved = await add(1, 'approved', 1380)
+      const draft = await add(2, 'draft', 120)
+      await readyWork(router, [approved])
+      const list = await invoke(router, 'GET', base + '?from=2026-12-01&to=2026-12-31', {
+        user: OWNER,
+      })
+      const [, row] = list.body.entries as { review: { revision: string } }[]
+      expect(
+        (
+          await post('/work/' + draft, {
+            state: 'ready',
+            revision: row.review.revision,
+            title: 'Calendar',
+            description: 'Blocked reserved dates.',
+          })
+        ).status,
+      ).toBe(200)
+      const bill = { ...december, includeRetainer: true }
+      const preview = await post('/invoices/preview', bill)
+      expect(preview.body).toMatchObject({
+        draftCount: 1,
+        reviewCount: 0,
+        blockingCount: 0,
+        invoice: {
+          total_minutes: 1380,
+          retainer_summary: { used_minutes: 1380, remaining_minutes: 60, overage_minutes: 0 },
+          presentation: { summary: 'Made payment confirmation easier to understand.' },
+        },
+        pending: { minutes: 120, unconfirmedCount: 0, summary: 'Blocked reserved dates.' },
+      })
+      expect(JSON.stringify(preview.body)).not.toContain('Private scratchpad')
+      const proposal = {
+        summary: 'Blocked reserved dates.',
+        summarySources: [
+          (preview.body.pending as { entries: { outcomeKey: string }[] }).entries[0].outcomeKey,
+        ],
+      }
+      expect((await post('/invoices/preview', { ...bill, ...proposal })).status).toBe(409)
+      expect((await post('/invoices', { ...bill, ...proposal })).status).toBe(409)
+      for (const scope of [{ include_drafts: true }, { entry_ids: [approved, draft] }]) {
+        const selected = { ...bill, ...scope }
+        expect((await post('/invoices/preview', selected)).body).toMatchObject({
+          blockingCount: 1,
+          invoice: { total_minutes: 1380, total_cents: 300000 },
+        })
+        expect((await post('/invoices', selected)).status).toBe(409)
+      }
+      const issued = await post('/invoices', { ...bill, revision: preview.body.revision })
+      expect(issued.status).toBe(200)
+      expect(issued.body.invoice).toMatchObject({
+        total_minutes: 1380,
+        line_items: [{ entry_id: approved }],
+      })
+      expect(JSON.stringify(issued.body)).not.toContain('Blocked reserved')
+      expect(store.getTimeEntry(draft)?.status).toBe('draft')
+      expect(store.getTimeEntry(approved)?.status).toBe('invoiced')
+      const rowRevision = (preview.body.pending as { entries: { revision: string }[] }).entries[0]
+        .revision
+      const approve = await invoke(router, 'PATCH', '/api/time/entries/' + draft, {
+        user: OWNER,
+        body: { status: 'approved', revision: rowRevision },
+      })
+      expect(approve.status).toBe(200)
+      expect((await post('/invoices/preview', { ...december, ...proposal })).status).toBe(200)
+      expect((await post('/invoices/preview', december)).body).toMatchObject({
+        draftCount: 0,
+        reviewCount: 0,
+        invoice: { total_minutes: 120, presentation: { summary: 'Blocked reserved dates.' } },
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('requires approval and human review, protects private notes and rechecks the preview revision', async () => {
     const at = Date.parse('2026-12-08T10:00:00.000Z')
     const store = new WebStore(':memory:', { hostName: 'example', now: () => at })
@@ -334,13 +605,26 @@ describe('TimeActivityRecorder & time routes', () => {
       const [entry] = listing.body.entries as { id: string }[]
       const patch = (body: unknown) =>
         invoke(router, 'PATCH', '/api/time/entries/' + entry.id, { user: OWNER, body })
-      expect((await patch({ note: 'Internal session 123', status: 'approved' })).status).toBe(200)
       expect((await post('/suggest-work', range)).body).toEqual({ updated: 1 })
       expect(draftWork).toHaveBeenCalledWith([['Add payment confirmation']], expect.any(String))
       const body = { ...december, includeRetainer: true }
+      const first = await post('/invoices/preview', body)
+      expect(first.body).toMatchObject({
+        draftCount: 1,
+        reviewCount: 0,
+        pending: { summary: 'Added payment confirmation.' },
+      })
+      const revision = (first.body.pending as { entries: { revision: string }[] }).entries[0]
+        .revision
+      expect(
+        (await patch({ note: 'Internal session 123', status: 'approved', revision })).status,
+      ).toBe(200)
+      expect((await patch({ status: 'draft', revision })).status).toBe(409)
       expect((await post('/invoices/preview', body)).body).toMatchObject({
         ok: true,
+        draftCount: 0,
         reviewCount: 1,
+        pending: { summary: 'Added payment confirmation.', minutes: 0, approvedMinutes: 15 },
         invoice: { total_minutes: 0 },
       })
       expect((await post('/invoices', body)).status).toBe(409)
@@ -370,7 +654,9 @@ describe('TimeActivityRecorder & time routes', () => {
       const id = String(added.body.id)
       await readyWork(router, [id])
       const all = { ...body, include_drafts: true, entry_ids: [entry.id, id] }
-      expect((await post('/invoices/preview', all)).body).toMatchObject({
+      const withAgent = (await post('/invoices/preview', all)).body
+      expect(withAgent.pending).toBeUndefined()
+      expect(withAgent).toMatchObject({
         ok: true,
         draftCount: 1,
         invoice: { total_minutes: 25 },

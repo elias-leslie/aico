@@ -1,7 +1,7 @@
 'use client'
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import {
   formatDayShort,
   formatDuration,
@@ -156,11 +156,13 @@ function ProjectDefaults({ data }: { data: ProjectTimeResponse }) {
   )
 }
 
-function DescriptionEditor({
+export function DescriptionEditor({
   entry,
   review,
+  approval,
 }: {
-  entry: TimeEntryView
+  approval?: ReactNode
+  entry: Pick<TimeEntryView, 'project_id' | 'id'>
   review: WorkReview
 }) {
   // Keep the revision the owner started editing, even if a batch finishes meanwhile.
@@ -184,7 +186,7 @@ function DescriptionEditor({
       className={styles.form}
       onSubmit={(event) => {
         event.preventDefault()
-        save.mutate('ready')
+        if (!stale && (!approval || draft)) save.mutate('ready')
       }}
     >
       {review.reason && <p className={styles.hint}>{review.reason}</p>}
@@ -240,22 +242,24 @@ function DescriptionEditor({
         </p>
       )}
       <div className={time.addFoot}>
-        {!excluded && (
-          <button
-            className="lantern-btn small primary"
-            type="submit"
-            disabled={
-              save.isPending ||
-              stale ||
-              !value.title.trim() ||
-              !value.description.trim()
-            }
-          >
-            {review.state === 'suggested' && !draft
-              ? 'Accept'
-              : 'Save as ready'}
-          </button>
-        )}
+        {approval && !draft
+          ? approval
+          : !excluded && (
+              <button
+                className="lantern-btn small primary"
+                type="submit"
+                disabled={
+                  save.isPending ||
+                  stale ||
+                  !value.title.trim() ||
+                  !value.description.trim()
+                }
+              >
+                {review.state === 'suggested' && !draft
+                  ? 'Accept'
+                  : 'Save as ready'}
+              </button>
+            )}
         <button
           className="lantern-btn small"
           type="button"

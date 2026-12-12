@@ -81,6 +81,8 @@ import {
 import {
   commitMetadata,
   fingerprint,
+  pendingEntry,
+  pendingWork,
   preferences,
   publicTextPolicy,
   reviewFor,
@@ -2506,6 +2508,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
 
       const body = objectBody(await ctx.body())
+      if (body.revision !== undefined) {
+        const current = deps.store.getTimeEntry(entryId)
+        if (
+          !current ||
+          current.project_id !== project.id ||
+          collab ||
+          reviewFor(
+            deps.store,
+            current,
+            publicTextPolicy(deps.registry, deps.store, project.id),
+            preferences(deps.store, project.id),
+          ).view.revision !== body.revision
+        )
+          throw new HttpError(409, 'This work changed. Check the latest preview before approving.')
+      }
       const patch: Parameters<WebStore['updateTimeEntry']>[1] = {}
 
       if (body.adjustment_min !== undefined) {
@@ -2927,9 +2944,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           candidates = candidates.filter(
             (e) => e.status !== 'invoiced' && e.invoice_id === null && !invoicedEntryIds.has(e.id),
           )
-          if (!includeDrafts) {
-            candidates = candidates.filter((e) => e.status === 'approved')
-          }
         }
         if (selectedPeople !== null) {
           candidates = candidates.filter((e) => selectedPeople.includes(e.user_email.toLowerCase()))
@@ -3020,11 +3034,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         }
       }
 
+      // Displaying pending human work must not expand the billing or sync scope.
+      const selected = (e: TimeEntryRow) =>
+        e.status === 'approved' || includeDrafts || !!explicitIds
       const watermarks = gatherInvoiceWatermarks(
         project.id,
         me.email,
         selectedPeople,
-        candidates,
+        candidates.filter(selected),
         selectedExpenses,
         includeTimeEntries,
       )
@@ -3087,35 +3104,63 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (summary && !rules.safe(summary))
         throw new HttpError(422, 'Remove private or unrelated details from the outcome summary.')
       const work: Record<string, { title: string; description: string }> = Object.create(null)
+      const pendingEntries: ReturnType<typeof pendingEntry>[] = []
+      const approvedOutcomes = new Set<string>()
       let reviewCount = 0
       let draftCount = 0
+      let blockingCount = 0
       const eligible = reconciledCandidates.filter((entry) => {
         if (entry.invoice_id || entry.status === 'invoiced') return true
+        const minutes = effectiveMinutes(entry)
         if (
           !entry.billable ||
-          effectiveMinutes(entry) <= 0 ||
+          minutes <= 0 ||
           entry.started_at < fromIso ||
-          entry.started_at > toIso
+          entry.started_at > toIso ||
+          (!selected(entry) && (!preview || entry.source === 'agent'))
         )
           return false
-        const { view } = reviewFor(deps.store, entry, rules, prefs)
+        const assessment = reviewFor(deps.store, entry, rules, prefs)
+        const { view, mixed, outcomeKey } = assessment
         if (view.state === 'excluded') return false
-        if (view.state !== 'ready') {
-          reviewCount++
-          return false
+        if (entry.status === 'approved' && view.state === 'ready' && outcomeKey) {
+          approvedOutcomes.add(outcomeKey)
+          work[entry.id] = { title: view.title, description: view.description }
+          return true
         }
-        if (entry.status !== 'approved') {
-          draftCount++
-          if (!preview || !includeDrafts || entry.source === 'agent') return false
-        }
-        work[entry.id] = { title: view.title, description: view.description }
-        return true
+        if (selected(entry)) blockingCount++
+        if (entry.status === 'draft') draftCount++
+        else reviewCount++
+        if (preview && !mixed && entry.source !== 'agent')
+          pendingEntries.push(
+            pendingEntry(entry, assessment, minutes, usersByEmail.get(entry.user_email)),
+          )
+        return false
       })
       const expenses = reconciledExpenses.filter((e) => {
         if (e.status !== 'draft') return true
         draftCount++
+        blockingCount++
         return false
       })
+      if (
+        summary &&
+        body.summarySources !== undefined &&
+        (!Array.isArray(body.summarySources) ||
+          !body.summarySources.every((key) => approvedOutcomes.has(key)))
+      ) {
+        throw new HttpError(
+          409,
+          'Work behind this summary changed. Clear the outcome summary and review the latest draft.',
+        )
+      }
+      const review = {
+        approvedOutcomes: [...approvedOutcomes],
+        reviewCount,
+        draftCount,
+        blockingCount,
+        pending: pendingWork(pendingEntries, rules),
+      }
       const publicLabel = (text: string | null | undefined, fallback: string) =>
         text && rules.safe(text) ? text : fallback
       const name = typeof client === 'string' ? client : client?.name
@@ -3168,7 +3213,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           'Review the selected work in Time. Approve drafts, confirm descriptions or exclude unrelated entries before issuing.'
         if (!preview) throw new HttpError(409, detail)
         return {
-          result: { ok: false as const, error: 'work_review' as const, detail },
+          result: { ok: false as const, error: 'work_review' as const, detail, ...review },
           hubPrefix,
           year,
           seq,
@@ -3198,7 +3243,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (!preview && body.revision !== undefined && body.revision !== revision)
         throw new HttpError(409, 'The invoice changed. Check the updated preview before issuing.')
       return {
-        result: { ...result, revision, reviewCount, draftCount },
+        result: { ...result, revision, ...review },
         hubPrefix,
         year,
         seq,
@@ -3216,6 +3261,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
       const { result } = await prepareInvoiceInput(project, body, ctx.user, true)
+      // Preview may have found new or extended sessions that only existed
+      // inside the dry run. Don't offer a save against an older row.
+      if ('pending' in result && result.pending) {
+        for (const row of result.pending.entries) {
+          const saved = deps.store.getTimeEntry(row.id)
+          if (
+            !saved ||
+            saved.started_at !== row.started_at ||
+            saved.ended_at !== row.ended_at ||
+            effectiveMinutes(saved) !== row.minutes ||
+            (saved.status === 'approved') !== row.approved
+          )
+            row.needsRefresh = true
+        }
+      }
       if (!result.ok) {
         return result
       }
@@ -3225,6 +3285,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         behindPeers: result.behindPeers,
         reviewCount: result.reviewCount,
         draftCount: result.draftCount,
+        blockingCount: result.blockingCount,
+        approvedOutcomes: result.approvedOutcomes,
+        pending: result.pending,
         revision: result.revision,
       }
     },

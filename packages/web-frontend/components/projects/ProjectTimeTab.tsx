@@ -1634,6 +1634,8 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
           defaultRetainerRollover={retainerRollover}
           defaultOverageRateCents={overageRateCents}
           recurringExpenses={recurringExpenses}
+          initialPerson={personFilter}
+          timeUpdatedAt={timeQuery.dataUpdatedAt}
           initialStart={range.fromDate}
           initialEnd={range.toDate}
           people={people}

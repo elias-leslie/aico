@@ -21,6 +21,7 @@ import {
   useProjectExpenses,
 } from '@/lib/hooks/use-time'
 import { InvoiceView } from './InvoiceView'
+import { InvoiceWork } from './InvoiceWork'
 import styles from './ProjectTimeTab.module.css'
 
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -144,7 +145,12 @@ function formatCentsPlaceholder(cents: number): string {
 function previewFailureMessage(
   preview: InvoicePreviewResult | null,
 ): string | null {
-  if (!preview || preview.ok) return null
+  if (
+    !preview ||
+    preview.ok ||
+    (preview.error === 'work_review' && preview.pending)
+  )
+    return null
   if (
     preview.error === 'peer_watermark_behind' ||
     preview.error === 'no_billable_entries'
@@ -189,6 +195,8 @@ export function InvoiceSheet({
   defaultRetainerRollover = false,
   defaultOverageRateCents = null,
   recurringExpenses = [],
+  initialPerson,
+  timeUpdatedAt,
   initialStart,
   initialEnd,
   people,
@@ -209,6 +217,8 @@ export function InvoiceSheet({
   defaultRetainerRollover?: boolean
   defaultOverageRateCents?: number | null
   recurringExpenses?: readonly RecurringExpenseTemplate[]
+  initialPerson: string
+  timeUpdatedAt: number
   initialStart: string
   initialEnd: string
   people: readonly TimePerson[]
@@ -228,11 +238,15 @@ export function InvoiceSheet({
   const [rangeStart, setRangeStart] = useState(initialStart)
   const [rangeEnd, setRangeEnd] = useState(initialEnd)
   const [selectedPeople, setSelectedPeople] = useState<string[]>(() =>
-    people.map((p) => p.email),
+    initialPerson ? [initialPerson] : people.map((p) => p.email),
   )
   const [includeTimeEntries, setIncludeTimeEntries] = useState(true)
-  const [includeDrafts, setIncludeDrafts] = useState(false)
-  const [summary, setSummary] = useState('')
+  const [approvedOnly, setApprovedOnly] = useState('')
+  const [outcome, setOutcome] = useState<{ text: string; sources?: string[] }>({
+    text: '',
+  })
+  const setSummary = (text: string, sources?: string[]) =>
+    setOutcome({ text, sources })
   const [appendix, setAppendix] = useState(defaultAppendix)
   const lastRequest = useRef(0)
   const [clientName, setClientName] = useState(defaultClient ?? projectName)
@@ -329,12 +343,14 @@ export function InvoiceSheet({
       range_start: rangeStart,
       range_end: rangeEnd,
       ...(effectiveIncludeTime
-        ? people.length > 1 && selectedPeople.length < people.length
+        ? (initialPerson && selectedPeople.length === 1) ||
+          (people.length > 1 && selectedPeople.length < people.length)
           ? { people: selectedPeople }
           : {}
         : { includeTimeEntries: false, people: [] }),
-      include_drafts: includeDrafts,
-      summary: summary.trim(),
+      include_drafts: false,
+      summary: outcome.text.trim(),
+      summarySources: outcome.sources,
       appendix,
       ...(hasRetainer && includeRetainer
         ? {
@@ -363,15 +379,15 @@ export function InvoiceSheet({
     }
   }, [
     billOverage,
-    summary,
+    outcome,
     appendix,
     clientName,
     defaultRetainerRollover,
     defaultRoleTitle,
     discounts.length,
     hasRetainer,
-    includeDrafts,
     includeRetainer,
+    initialPerson,
     includeTimeEntries,
     overageRateDollars,
     people.length,
@@ -387,7 +403,13 @@ export function InvoiceSheet({
   ])
 
   const [checkedPayload, setCheckedPayload] = useState('')
-  const payload = JSON.stringify(buildPayload())
+  const payload = JSON.stringify([buildPayload(), timeUpdatedAt])
+  const scope = JSON.stringify([
+    rangeStart,
+    rangeEnd,
+    selectedPeople,
+    includeTimeEntries,
+  ])
   const currentPreview = checkedPayload === payload
   const runPreview = useCallback(async () => {
     const request = ++lastRequest.current
@@ -401,6 +423,7 @@ export function InvoiceSheet({
     try {
       const res = await previewMut.mutateAsync(buildPayload())
       if (request === lastRequest.current) {
+        setApprovedOnly('')
         setCheckedPayload(payload)
         setPreview(res)
       }
@@ -415,6 +438,9 @@ export function InvoiceSheet({
 
   useEffect(() => {
     panelRef.current?.focus()
+  }, [])
+
+  useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !issueMut.isPending) {
         event.preventDefault()
@@ -432,6 +458,7 @@ export function InvoiceSheet({
   }, [issued, runPreview])
 
   const togglePerson = (email: string) => {
+    setSummary('')
     setSelectedPeople((prev) =>
       prev.includes(email) ? prev.filter((e) => e !== email) : [...prev, email],
     )
@@ -536,9 +563,13 @@ export function InvoiceSheet({
     </button>
   )
 
-  const held = preview?.ok
-    ? (preview.reviewCount ?? 0) + (preview.draftCount ?? 0)
-    : 0
+  const review =
+    preview?.ok || preview?.error === 'work_review' ? preview : null
+  const pending = review?.pending
+  const held = (review?.reviewCount ?? 0) + (review?.draftCount ?? 0)
+  const blocking = review?.blockingCount ?? held
+  const otherHeld = held - (pending?.entries.length ?? 0)
+  const canLeaveDrafts = preview?.ok && held > 0 && !blocking && !behindPeers
   const canIssue =
     !issued &&
     !noPeopleSelected &&
@@ -548,7 +579,8 @@ export function InvoiceSheet({
     !expensesQuery.isError &&
     currentPreview &&
     !issueError &&
-    !held &&
+    !blocking &&
+    (!held || approvedOnly === payload) &&
     Boolean(preview?.ok) &&
     !behindPeers
 
@@ -602,7 +634,10 @@ export function InvoiceSheet({
                       type="date"
                       className={styles.input}
                       value={rangeStart}
-                      onChange={(e) => setRangeStart(e.target.value)}
+                      onChange={(e) => {
+                        setSummary('')
+                        setRangeStart(e.target.value)
+                      }}
                     />
                   </label>
                   <label className={styles.field}>
@@ -611,7 +646,10 @@ export function InvoiceSheet({
                       type="date"
                       className={styles.input}
                       value={rangeEnd}
-                      onChange={(e) => setRangeEnd(e.target.value)}
+                      onChange={(e) => {
+                        setSummary('')
+                        setRangeEnd(e.target.value)
+                      }}
                     />
                   </label>
                   <label className={styles.field}>
@@ -634,7 +672,7 @@ export function InvoiceSheet({
                       className={styles.input}
                       rows={2}
                       maxLength={360}
-                      value={summary}
+                      value={outcome.text}
                       placeholder="Use the reviewed deliverables"
                       onChange={(event) => setSummary(event.target.value)}
                     />
@@ -841,9 +879,10 @@ export function InvoiceSheet({
                         <input
                           type="checkbox"
                           checked={includeTimeEntries}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            setSummary('')
                             setIncludeTimeEntries(e.target.checked)
-                          }
+                          }}
                         />
                         Include time entries
                       </label>
@@ -876,20 +915,6 @@ export function InvoiceSheet({
                         </div>
                       </div>
                     )}
-
-                    <div className={styles.addFoot}>
-                      {includeTimeEntries && (
-                        <label className={styles.checkLabel}>
-                          <input
-                            type="checkbox"
-                            checked={includeDrafts}
-                            onChange={(e) => setIncludeDrafts(e.target.checked)}
-                          />
-                          Preview reviewed human drafts
-                        </label>
-                      )}
-                      <span className={styles.spacer} />
-                    </div>
                   </div>
                 </details>
                 <div className={styles.addFoot}>
@@ -918,11 +943,28 @@ export function InvoiceSheet({
                   </button>
                 </p>
               )}
-              {held > 0 && (
+              <fieldset
+                data-no-print="true"
+                className={styles.workReview}
+                hidden={!currentPreview || !review}
+                disabled={issueMut.isPending || previewMut.isPending}
+              >
+                <InvoiceWork
+                  key={scope}
+                  projectId={projectId}
+                  pending={pending}
+                  approvedOutcomes={review?.approvedOutcomes ?? []}
+                  invoice={preview?.ok ? preview.invoice : undefined}
+                  range={{ from: rangeStart, to: rangeEnd }}
+                  refresh={runPreview}
+                  apply={setSummary}
+                />
+              </fieldset>
+              {otherHeld > 0 && (
                 <div className={styles.watermarkWarn} role="alert">
-                  {held} {held === 1 ? 'item needs' : 'items need'} review in
-                  Time. Approve the work and confirm its description or leave it
-                  off the invoice.
+                  {otherHeld} {otherHeld === 1 ? 'item needs' : 'items need'}{' '}
+                  review in Time. Approve the work and confirm its description
+                  or leave it off the invoice.
                 </div>
               )}
               {behindPeers && behindPeers.length > 0 && (
@@ -1020,6 +1062,19 @@ export function InvoiceSheet({
         </div>
 
         <div className={styles.sheetFoot} data-no-print="true">
+          {!issued && canLeaveDrafts && currentPreview && (
+            <label className={styles.checkLabel}>
+              <input
+                type="checkbox"
+                checked={approvedOnly === payload}
+                disabled={issueMut.isPending || previewMut.isPending}
+                onChange={(event) =>
+                  setApprovedOnly(event.target.checked ? payload : '')
+                }
+              />
+              Leave pending hours off this invoice
+            </label>
+          )}
           <button
             type="button"
             className="lantern-btn small ghost"
