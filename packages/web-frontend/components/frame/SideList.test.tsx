@@ -3,6 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { SideList } from './SideList'
 
+const projects = vi.hoisted(() => [{ billingEnabled: true }])
+vi.mock('@/lib/hooks/use-projects', () => ({
+  useProjectOverview: () => ({ data: projects }),
+}))
+
 vi.mock('@/lib/hooks/use-status', () => ({
   useStatus: () => ({ view: { summary: { problems: 0 } } }),
 }))
@@ -12,6 +17,7 @@ vi.mock('@/lib/hooks/use-media-query', () => ({
 
 describe('SideList', () => {
   beforeEach(() => {
+    projects[0].billingEnabled = true
     resetAuthSessionForTest()
   })
 
@@ -30,6 +36,7 @@ describe('SideList', () => {
 
     for (const label of [
       'Projects',
+      'Billing',
       'Changes',
       'History',
       'Usage & limits',
@@ -50,6 +57,23 @@ describe('SideList', () => {
     )
     expect(screen.queryByRole('link', { name: 'Today' })).toBeNull()
     expect(screen.queryByRole('link', { name: 'Recent' })).toBeNull()
+  })
+
+  it('only links to Billing while a billing project exists', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ enabled: false })),
+    )
+    projects[0].billingEnabled = false
+    const page = <SideList pathname="/billing" query={new URLSearchParams()} />
+    const { rerender } = render(page)
+    await screen.findByRole('link', { name: 'Projects' })
+    expect(screen.queryByRole('link', { name: 'Billing' })).toBeNull()
+    projects[0].billingEnabled = true
+    rerender(<SideList pathname="/billing" query={new URLSearchParams()} />)
+    const link = screen.getByRole('link', { name: 'Billing' })
+    expect(link).toHaveAttribute('href', '/billing')
+    expect(link).toHaveAttribute('aria-current', 'page')
   })
 
   it('shows only Projects, Changes and Workbench for collaborators', async () => {
@@ -89,6 +113,7 @@ describe('SideList', () => {
     expect(screen.getByRole('link', { name: 'Workbench' })).toBeVisible()
 
     for (const hidden of [
+      'Billing',
       'Status',
       'Backups',
       'Machines',

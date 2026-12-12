@@ -284,6 +284,19 @@ describe('Reviewing project time', () => {
     expect(screen.getByText(/Suggestions cover everyone/)).toBeVisible()
   })
 
+  it('only suggests for the saved week after discovering the project period', async () => {
+    const { writes } = setup({
+      preferences: { period: 'week', appendix: false, aliases: {} },
+      entries: [{ ...entry, review: { ...entry.review!, autoEligible: true } }],
+    })
+    await waitFor(() =>
+      expect(writes).toHaveBeenCalledExactlyOnceWith(
+        '/api/time/projects/orchard/suggest-work',
+        { from: '2027-12-27', to: '2028-01-02', automatic: true },
+      ),
+    )
+  })
+
   it('opens with a visible client review and requests eligible descriptions once despite refetch', async () => {
     const { writes } = setup({
       entries: [{ ...entry, review: { ...entry.review!, autoEligible: true } }],
@@ -427,7 +440,7 @@ describe('Reviewing project time', () => {
     const row = within(await screen.findByTestId('time-entry-block-1'))
     expect(
       screen.queryByText(
-        /Client descriptions|Project defaults|Private evidence|Client work|Owner billing|Billing profile/,
+        /Client descriptions|Project defaults|Private evidence|Client work|Owner billing|Billing profile|Client setup/,
       ),
     ).toBeNull()
     fireEvent.click(

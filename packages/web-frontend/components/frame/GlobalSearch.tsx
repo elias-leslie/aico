@@ -70,6 +70,13 @@ const OWNER_PAGES: readonly SearchPage[] = [
     keywords: ['roadmap'],
   },
   {
+    id: 'billing',
+    label: 'Billing',
+    hint: 'payments, costs and tax review',
+    href: '/billing',
+    keywords: ['invoices', 'payers', '1099'],
+  },
+  {
     id: 'changes',
     label: 'Changes',
     hint: 'commits and work in progress',
@@ -161,6 +168,7 @@ const COLLABORATOR_PAGES: readonly SearchPage[] = [
 ]
 
 interface LoadedSearchData {
+  billingEnabled: boolean
   recentSessions: SearchRecentSession[]
   projects: SearchProject[]
   notes: SearchNote[]
@@ -169,6 +177,7 @@ interface LoadedSearchData {
 }
 
 const EMPTY_DATA: LoadedSearchData = {
+  billingEnabled: false,
   recentSessions: [],
   projects: [],
   notes: [],
@@ -266,6 +275,7 @@ function SearchDataLoader({
         }))
 
     return {
+      billingEnabled: overview.data?.some((p) => p.billingEnabled) ?? false,
       recentSessions,
       projects,
       notes,
@@ -527,8 +537,12 @@ export function GlobalSearch({
         ? COLLABORATOR_PAGES.filter(
             (page) => page.id !== 'changes' || permissions?.viewChanges,
           )
-        : OWNER_PAGES,
-    [isCollaborator, permissions?.viewChanges],
+        : OWNER_PAGES.filter(
+            (page) =>
+              page.id !== 'billing' ||
+              (status === 'ready' && loaded.billingEnabled),
+          ),
+    [isCollaborator, permissions?.viewChanges, status, loaded.billingEnabled],
   )
 
   const groups = useMemo(

@@ -1,6 +1,6 @@
 'use client'
 
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useId, useState } from 'react'
 import {
   type BillingProfile,
@@ -56,6 +56,7 @@ function ProfileForm({
   projectId: string
   open: boolean
 }) {
+  const client = useQueryClient()
   const id = useId()
   const [edits, setEdits] = useState<Partial<BillingProfile>>({})
   const profile = useQuery({
@@ -67,7 +68,12 @@ function ProfileForm({
   const save = useMutation({
     mutationFn: (value: BillingProfile) => saveBillingProfile(projectId, value),
     onSuccess: async () => {
-      await profile.refetch()
+      await Promise.all([
+        profile.refetch(),
+        client.invalidateQueries({
+          queryKey: ['time', 'onboarding', projectId],
+        }),
+      ])
       setEdits({})
     },
   })

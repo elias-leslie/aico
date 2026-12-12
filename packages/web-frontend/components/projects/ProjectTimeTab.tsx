@@ -46,7 +46,7 @@ import {
   useUpdateTimeEntry,
 } from '@/lib/hooks/use-time'
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
-import { BillingProfileEditor } from './BillingProfileEditor'
+import { ClientSetup } from './ClientSetup'
 import { InvoiceSheet } from './InvoiceSheet'
 import { OwnerBillingPanel } from './OwnerBillingPanel'
 import styles from './ProjectTimeTab.module.css'
@@ -743,7 +743,8 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
     .reduce((sum, r) => sum + r.amountCents, 0)
   const rateText = formatHourlyRate(displayRate)
 
-  const data = timeQuery.data
+  // Wait for the saved range before opening review or requesting a suggestion batch.
+  const data = selection || preference === period ? timeQuery.data : undefined
   const entries = data?.entries ?? []
   const expenses = data?.expenses ?? []
   const retainerBurn = data?.retainer_burn ?? null
@@ -1076,7 +1077,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
             to={range.toDate}
             filtered={Boolean(personFilter)}
           />
-          <BillingProfileEditor key={project.id} projectId={project.id} />
+          <ClientSetup key={project.id} projectId={project.id} />
           <OwnerBillingPanel
             projectId={project.id}
             ownerToday={data.owner_today}
@@ -1588,7 +1589,9 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
                 invoices.map((inv) => (
                   <div key={inv.id} className={styles.invoiceRow}>
                     <div className={styles.agentInfo}>
-                      <span className={styles.agentDay}>{inv.number}</span>
+                      <span className={styles.agentDay}>
+                        {inv.display_number ?? inv.number}
+                      </span>
                       <span className={styles.agentMeta}>
                         {inv.total_minutes > 0
                           ? `${formatDuration(inv.total_minutes)} · `

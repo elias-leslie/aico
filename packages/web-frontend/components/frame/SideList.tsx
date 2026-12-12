@@ -10,6 +10,7 @@ import {
   GitCompare,
   History,
   PanelsTopLeft,
+  Receipt,
   RefreshCw,
   Server,
   StickyNote,
@@ -19,6 +20,7 @@ import type { ComponentType } from 'react'
 import { shownProject } from '@/lib/frame/shown-project'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
+import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useStatus } from '@/lib/hooks/use-status'
 import { plural } from '@/lib/status'
 import { openFilesWindow, openNotes, workbenchTip } from '@/lib/workbench'
@@ -45,6 +47,12 @@ const PLACES: readonly (readonly Place[])[] = [
       href: '/projects',
       icon: Folder,
       match: (path) => path === '/projects',
+    },
+    {
+      label: 'Billing',
+      href: '/billing',
+      icon: Receipt,
+      match: onlyPath('/billing'),
     },
     {
       label: 'Changes',
@@ -163,6 +171,9 @@ function OwnerSideList({
   query: URLSearchParams
 }) {
   const { view } = useStatus()
+  const billingEnabled = useProjectOverview().data?.some(
+    (p) => p.billingEnabled,
+  )
   // Files opens in a window beside Aico; a phone has none, and Files is in its session bar.
   const sideWindows = useMediaQuery('(pointer: fine)')
   const problems = view?.summary.problems
@@ -184,6 +195,7 @@ function OwnerSideList({
         // biome-ignore lint/suspicious/noArrayIndexKey: fixed groups
         <div key={index} className={styles.sideGroup}>
           {group.map((place) => {
+            if (place.href === '/billing' && !billingEnabled) return null
             const Icon = place.icon
             const current = place.match(pathname, query)
             return (

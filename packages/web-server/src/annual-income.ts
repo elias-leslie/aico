@@ -166,7 +166,8 @@ export function annualIncome(input: {
     const reference = {
       project_id: invoice.project_id,
       invoice_number: invoice.number,
-      display_number: invoice.display_number ?? invoice.number,
+      // InvoiceView prints only year and sequence on older snapshots.
+      display_number: invoice.display_number ?? /(?:^|-)(\d{4}-\d+)$/.exec(invoice.number)?.[1],
       invoice_id: invoice.id,
       issued_on: Number.isFinite(Date.parse(invoice.issued_at))
         ? new Date(readingDay(invoice.issued_at)).toISOString().slice(0, 10)

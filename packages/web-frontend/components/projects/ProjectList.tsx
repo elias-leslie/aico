@@ -1,6 +1,7 @@
 'use client'
 
 import { Clock, Plus } from 'lucide-react'
+import Link from 'next/link'
 import { useState } from 'react'
 import { useServerReach } from '@/lib/frame/server-reach'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
@@ -133,6 +134,13 @@ export function ProjectList({
     <aside className={styles.side}>
       <div className={styles.listHeader}>
         <h2 className={styles.listTitle}>Projects</h2>
+        {auth.status === 'ready' &&
+          isOwner &&
+          projects?.some((p) => p.billingEnabled) && (
+            <Link href="/billing" className="lantern-btn small ghost">
+              Billing
+            </Link>
+          )}
         {isOwner && setup.root && (
           <button
             type="button"

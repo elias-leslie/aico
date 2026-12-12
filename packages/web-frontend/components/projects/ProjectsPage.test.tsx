@@ -217,12 +217,21 @@ it('switches project views by URL and returns to the selected overview and tab',
 })
 
 describe('list', () => {
+  it('links the owner to Billing only when a project has billing enabled', async () => {
+    routes['/api/projects/overview'] = () =>
+      Response.json([{ ...OVERVIEW[0], billingEnabled: true }])
+    show()
+    expect(
+      await screen.findByRole('link', { name: 'Billing' }),
+    ).toHaveAttribute('href', '/billing')
+  })
   it('shows a skeleton, then projects by name, with Archived collapsed', async () => {
     show()
     expect(
       screen.getByRole('status', { name: 'Loading projects' }),
     ).toBeInTheDocument()
     await screen.findByText('Cinderwake')
+    expect(screen.queryByRole('link', { name: 'Billing' })).toBeNull()
     const names = screen
       .getAllByRole('button')
       .filter((b) => b.className.includes('pick'))
@@ -935,6 +944,8 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
   })
 
   it('hides owner-only settings and roadmap quick-edit controls for collaborators', async () => {
+    routes['/api/projects/overview'] = () =>
+      Response.json(OVERVIEW.map((p) => ({ ...p, billingEnabled: true })))
     routes['/api/auth/session'] = () =>
       Response.json({
         enabled: true,
@@ -966,6 +977,7 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
     ).toBeNull()
     expect(screen.queryByRole('button', { name: 'New project' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Add item to Now' })).toBeNull()
+    expect(screen.queryByRole('link', { name: 'Billing' })).toBeNull()
     expect(screen.getByRole('tab', { name: 'Time' })).toBeInTheDocument()
   })
 

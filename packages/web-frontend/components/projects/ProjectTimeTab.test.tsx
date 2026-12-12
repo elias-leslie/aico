@@ -389,6 +389,19 @@ function renderTab(isOwner = true) {
 }
 
 describe('ProjectTimeTab', () => {
+  it('uses the frozen client number in invoice history and its dialog', async () => {
+    invoicesState = [
+      { ...ISSUED_INVOICE, display_number: 'HD-15A3F2-2026-002' },
+    ]
+    renderTab(true)
+    expect(await screen.findByText('HD-15A3F2-2026-002')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'View / Print' }))
+    expect(
+      await screen.findByRole('dialog', { name: 'Invoice HD-15A3F2-2026-002' }),
+    ).toBeVisible()
+    expect(screen.queryByText(ISSUED_INVOICE.number)).toBeNull()
+  })
+
   it('only shows an empty invoice history after a successful check', async () => {
     const server = globalThis.fetch
     let failed = true

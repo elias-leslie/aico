@@ -522,6 +522,7 @@ export function InvoiceSheet({
     return `${formatCentsPlaceholder(fallbackCents)} (effective)`
   })()
   const previewFailureText = previewFailureMessage(preview)
+  const issuedNumber = issued?.display_number ?? issued?.number
 
   const checkAgain = (
     <button
@@ -563,13 +564,15 @@ export function InvoiceSheet({
         className={styles.sheetPanel}
         role="dialog"
         aria-modal="true"
-        aria-label={issued ? `Invoice ${issued.number}` : 'Preview invoice'}
+        aria-label={
+          issuedNumber ? `Invoice ${issuedNumber}` : 'Preview invoice'
+        }
         tabIndex={-1}
       >
         <div className={styles.sheetHead} data-no-print="true">
           <h2 className={styles.sheetTitle}>
             <FileText size={17} aria-hidden="true" />
-            {issued ? issued.number : 'Preview invoice'}
+            {issuedNumber ?? 'Preview invoice'}
           </h2>
           <button
             type="button"
