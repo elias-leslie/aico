@@ -64,10 +64,6 @@ export function fetchOwnerBilling(
   )
 }
 
-export function ownerBillingCsvUrl(projectId: string, year: number) {
-  return `${base(projectId)}/csv?year=${year}`
-}
-
 export function saveOwnerBilling(projectId: string, update: BillingUpdate) {
   const path =
     'invoice_id' in update

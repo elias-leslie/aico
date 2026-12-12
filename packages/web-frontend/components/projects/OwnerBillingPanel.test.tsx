@@ -8,6 +8,7 @@ import {
 } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { BillingInvoice, OwnerBilling } from '@/lib/api/owner-billing'
+import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { useIssueInvoice } from '@/lib/hooks/use-time'
 import { OwnerBillingPanel } from './OwnerBillingPanel'
 
@@ -69,6 +70,8 @@ function setup(ownerToday?: string, now = new Date(2028, 2, 1)) {
     Response.json({ updated: 1 }),
   )
   vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
+    if (url === '/api/auth/session')
+      return Response.json({ enabled: true, role: 'owner' })
     if (url === `${base}/invoices` && options?.method === 'POST')
       return Response.json({ invoice })
     if (options?.method === 'POST')
@@ -89,6 +92,7 @@ function setup(ownerToday?: string, now = new Date(2028, 2, 1)) {
 
 afterEach(() => {
   cleanup()
+  resetAuthSessionForTest()
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
@@ -101,52 +105,43 @@ it('loads privately on opening, follows the real issue hook and refetches on reo
   const { data, load } = setup()
   data.invoices = []
   expect(
-    screen.getByText('Owner billing').closest('[data-no-print]'),
+    (await screen.findByText('Owner billing')).closest('[data-no-print]'),
   ).toHaveAttribute('data-no-print', 'true')
   expect(load).not.toHaveBeenCalled()
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   expect(await screen.findByText('No issued invoices.')).toBeVisible()
   expect(screen.getByText('No costs recorded.')).toBeVisible()
   expect(load).toHaveBeenCalledWith(`${path}?year=2028`)
   data.invoices = [invoice]
   click('Issue')
   expect(await screen.findByText(invoice.number)).toBeVisible()
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   await waitFor(() => expect(screen.queryByText(invoice.number)).toBeNull())
   data.invoices = [{ ...invoice, status: 'unpaid' }]
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   expect(await screen.findByText(/Unpaid/)).toBeVisible()
   expect(load).toHaveBeenCalledTimes(3)
 })
 
-it('separates annual totals and gaps from the project, including historical CSV scope', async () => {
+it('keeps project payments and historical costs on Time and links to the annual report', async () => {
   const { data, load } = setup()
-  click('Owner billing')
-  expect(await screen.findByText('$3,409.25')).toBeVisible()
-  expect(screen.getByText('Year to date')).toBeVisible()
-  expect(screen.getByText('$1,020.08')).toBeVisible()
-  expect(screen.getByText(/Services/)).toHaveTextContent(
-    'Services $3,000.00 · Subscriptions $400.00 · Reimbursements $29.00 · Less discounts $20.00',
-  )
-  expect(screen.getByText('Incomplete').parentElement).toHaveTextContent(
-    'Unknown payments across all years (2) · Unsupported invoices excluded (1) · Unclassified receipts $0.25',
-  )
-  expect(screen.getByText(/Only costs you enter/)).toBeVisible()
+  fireEvent.click(await screen.findByText('Owner billing'))
+  expect(await screen.findByText(invoice.number)).toBeVisible()
+  expect(
+    screen.getByRole('link', { name: 'Billing across projects' }),
+  ).toHaveAttribute('href', '/billing')
+  expect(screen.queryByText('$3,409.25')).toBeNull()
+  expect(screen.queryByText('Reserve target')).toBeNull()
+  expect(document.querySelector('[download]')).toBeNull()
   change('Year', '2029')
-  expect(screen.queryByRole('link')).toBeNull()
+  expect(screen.getByRole('alert')).toHaveTextContent('through 2028')
   expect(load).toHaveBeenCalledTimes(1)
   data.year = 2013
-  data.totals.reserve_cents = 0
   change('Year', '2013')
-  expect(await screen.findByText('$0.00')).toBeVisible()
+  expect(await screen.findByText(/This project · 2013/)).toBeVisible()
   expect(load).toHaveBeenLastCalledWith(`${path}?year=2013`)
-  expect(screen.getByText('Full year')).toBeVisible()
-  expect(screen.getByText(/This project · 2013/)).toBeVisible()
   expect(screen.getByText(/This project · All years/)).toBeVisible()
   expect(screen.getByText(invoice.number)).toBeVisible()
-  const csv = screen.getByRole('link', { name: 'Download 2013 CSV' })
-  expect(csv).toHaveAttribute('download')
-  expect(csv).toHaveAttribute('href', `${path}/csv?year=2013`)
   click('Add cost')
   expect(await screen.findByLabelText('Date paid')).toHaveValue('')
   expect(screen.getByLabelText('Date paid')).toBeInvalid()
@@ -162,7 +157,7 @@ it('uses the owner’s December 31 in New York even when the browser has moved i
   const { data, load } = setup(ownerToday, new Date(2028, 0, 1))
   data.year = 2027
   data.today = '2027-12-31'
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   fireEvent.click(await screen.findByText('Add cost'))
   expect(load).toHaveBeenCalledWith(`${path}?year=2027`)
   expect(screen.getByLabelText('Year')).toHaveValue(2027)
@@ -177,7 +172,7 @@ it('uses the owner’s December 31 in New York even when the browser has moved i
 
 it('uses the fresh report date for full payments, then clears it for unpaid and unknown', async () => {
   const { data, write } = setup('2028-02-29')
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   fireEvent.click(await screen.findByText(invoice.number))
   expect(await screen.findByLabelText('Payment status')).toHaveValue('unknown')
   change('Payment status', 'paid')
@@ -214,7 +209,7 @@ it('uses the fresh report date for full payments, then clears it for unpaid and 
 
 it('adds exact paid costs, keeps failed edits and voids only the chosen cost', async () => {
   const { data, write } = setup()
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   fireEvent.click(await screen.findByText('Add cost'))
   expect(await screen.findByLabelText('Description')).toHaveAttribute(
     'maxlength',
@@ -268,29 +263,16 @@ it('adds exact paid costs, keeps failed edits and voids only the chosen cost', a
   })
 })
 
-it('recovers from a failed load and refreshes the global reserve after a valid edit', async () => {
-  const { load, data, write } = setup()
+it('recovers from a failed project load', async () => {
+  const { load } = setup()
   load.mockReturnValueOnce(
     Response.json({ detail: 'Billing unavailable.' }, { status: 503 }),
   )
-  click('Owner billing')
+  fireEvent.click(await screen.findByText('Owner billing'))
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'Billing unavailable.',
   )
   expect(screen.queryByText('No costs recorded.')).toBeNull()
   click('Try again')
-  fireEvent.click(await screen.findByText('Reserve target'))
-  expect(await screen.findByLabelText('Reserve target (%)')).toHaveValue(30)
-  for (const value of ['-1', '100.01', '30.001']) {
-    change('Reserve target (%)', value)
-    expect(screen.getByLabelText('Reserve target (%)')).toBeInvalid()
-  }
-  change('Reserve target (%)', '12.25')
-  data.totals.reserve_percent = 12.25
-  data.totals.reserve_cents = 41653
-  click('Save')
-  expect(await screen.findByText('$416.53')).toBeVisible()
-  expect(write).toHaveBeenCalledWith(`${path}/reserve`, {
-    reserve_percent: 12.25,
-  })
+  expect(await screen.findByText(invoice.number)).toBeVisible()
 })
