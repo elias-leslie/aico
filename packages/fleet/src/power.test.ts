@@ -105,6 +105,24 @@ function fakePve(
 }
 
 describe('Proxmox through the API', () => {
+  it('recognizes boolean and numeric templates and refuses both kinds of write', async () => {
+    const call: PveRequest = async (method, path) => {
+      if (method !== 'GET' || !path.startsWith('/cluster/')) throw new Error('unexpected request')
+      return [1, true, '1'].map((template, i) => ({
+        template,
+        vmid: 9000 + i,
+        node: 'pve',
+        type: 'qemu',
+        name: 'image',
+        status: 'stopped',
+      }))
+    }
+    const templates = await listGuests(call)
+    expect(templates.map((t) => t.template)).toEqual([true, true, true])
+    expect((await guestPower(call)).size).toBe(0)
+    await expect(guestAction(call, templates[0], 'start')).rejects.toThrow('Templates')
+    await expect(setGuestOnboot(call, templates[1], true)).rejects.toThrow('Templates')
+  })
   it('reads power for every named guest', async () => {
     const { call } = fakePve({})
     expect([...(await guestPower(call))]).toEqual([

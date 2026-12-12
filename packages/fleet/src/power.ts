@@ -7,6 +7,8 @@ import type { HostEntry } from './hosts'
 import { guestConfig, isUpid, PveError, type PveRequest, setOnboot } from './proxmox'
 import { type FleetSettings, fleetFile } from './settings'
 
+const isTemplate = (value: unknown) => value === true || value === 1 || value === '1'
+
 export function parseGuestPower(value: unknown): Map<string, string> {
   if (!Array.isArray(value)) throw new Error('Proxmox guest list must be an array')
   const power = new Map<string, string>()
@@ -16,6 +18,7 @@ export function parseGuestPower(value: unknown): Map<string, string> {
       !row ||
       typeof row !== 'object' ||
       !['qemu', 'lxc'].includes(row.type) ||
+      isTemplate(row.template) ||
       typeof row.name !== 'string'
     )
       continue
@@ -140,7 +143,7 @@ export function parseGuests(value: unknown): Guest[] {
       uptime: Number(row.uptime) || 0,
       maxmem: Number(row.maxmem) || 0,
       maxcpu: Number(row.maxcpu) || 0,
-      template: row.template === 1,
+      template: isTemplate(row.template),
     })
   }
   return guests
@@ -157,6 +160,7 @@ export async function listGuests(call: PveRequest): Promise<Guest[]> {
   const guests = parseGuests(await call('GET', '/cluster/resources?type=vm'))
   return await Promise.all(
     guests.map(async (guest) => {
+      if (guest.template) return guest
       try {
         return { ...guest, onboot: onbootOf(await guestConfig(call, guest)) }
       } catch {
@@ -178,9 +182,10 @@ export type GuestAction = (typeof GUEST_ACTIONS)[number]
  * throws, so a failed request is never reported as done. */
 export async function guestAction(
   call: PveRequest,
-  guest: Pick<Guest, 'vmid' | 'type' | 'node'>,
+  guest: Pick<Guest, 'vmid' | 'type' | 'node'> & { template?: boolean },
   action: GuestAction,
 ): Promise<string | null> {
+  if (guest.template) throw new PveError('Templates cannot be powered.')
   if (!(GUEST_ACTIONS as readonly string[]).includes(action))
     throw new Error(`No guest action ${action}`)
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(guest.node)) throw new PveError('Bad Proxmox node name')
@@ -213,9 +218,10 @@ export async function guestTask(
 
 export async function setGuestOnboot(
   call: PveRequest,
-  guest: Pick<Guest, 'vmid' | 'type' | 'node'>,
+  guest: Pick<Guest, 'vmid' | 'type' | 'node'> & { template?: boolean },
   on: boolean,
 ): Promise<void> {
+  if (guest.template) throw new PveError('Templates cannot start at boot.')
   await setOnboot(call, guest, on)
 }
 

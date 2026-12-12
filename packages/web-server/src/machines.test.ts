@@ -6,6 +6,7 @@ import type { TetherClient } from '@aico/tether-client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Router } from './http'
 import { MachinesService, registerMachineRoutes } from './machines'
+import { runMachinesCli } from './machines-cli'
 import { type GuestSource, Places } from './places'
 
 const T0 = Date.parse('2026-11-07T12:00:00Z')
@@ -318,6 +319,44 @@ describe('machine routes', () => {
       body: JSON.stringify(body),
     })
 
+  it('includes both physical hosts and unregistered guests once in the CLI', async () => {
+    ctx.list.push(guest(210, 'site'), guest(140, 'vault', { type: 'lxc' }))
+    await ctx.places.refresh()
+    let output = ''
+    const res = await runMachinesCli(['--json'], {
+      baseUrl: base,
+      out: (line) => {
+        output += line
+      },
+      err: vi.fn(),
+      fetch: async (url) =>
+        String(url).endsWith('/hosts') ? Response.json({ items: [{ name: 'site' }] }) : fetch(url),
+    })
+    expect(res).toBe(0)
+    expect(
+      JSON.parse(output)
+        .machines.map((m: { name: string }) => m.name)
+        .sort(),
+    ).toEqual(
+      [
+        'apps',
+        'ominull-hub',
+        'aico',
+        'agent-work',
+        'davion-sidarli',
+        'gem',
+        'site',
+        'vault',
+      ].sort(),
+    )
+  })
+
+  it('refuses templates through both machine write routes', async () => {
+    expect((await post('/api/machines/ubuntu-cloud/power', { action: 'on' })).status).toBe(404)
+    expect((await post('/api/machines/ubuntu-cloud/autostart', { on: true })).status).toBe(404)
+    expect(ctx.calls).toEqual([])
+  })
+
   it('serves the guests', async () => {
     const answer = (await (await fetch(`${base}/api/machines/guests`)).json()) as {
       items: unknown[]
@@ -374,7 +413,7 @@ describe('session copies', () => {
     const router = new Router()
     registerMachineRoutes(
       router,
-      {} as MachinesService,
+      setup().service,
       async () => 'ok',
       () => clock,
       async () => {
@@ -405,7 +444,7 @@ describe('services', () => {
     const router = new Router()
     registerMachineRoutes(
       router,
-      {} as MachinesService,
+      setup().service,
       async (args) => {
         calls.push(args)
         return args[0] === 'units' ? '[{"machine":"aico","units":[]}]' : 'ok'

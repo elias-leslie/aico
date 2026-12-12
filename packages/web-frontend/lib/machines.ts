@@ -357,6 +357,7 @@ export function buildMachines(
     ...own.keys(),
     ...links.keys(),
     ...hostOf.keys(),
+    ...(guests ?? []).map((guest) => guest.machine),
   ])
   const machines: Machine[] = [...keys].map((key) => {
     const isWorkstation = key === workstationKey
@@ -376,6 +377,7 @@ export function buildMachines(
       isWorkstation || GUEST_FREE.has(key)
         ? null
         : (guests?.find((g) => g.machine === key) ?? null)
+    if (guest?.state === 'unknown' && !row && !link && !host) up = 'unknown'
     if (guest)
       up = upWithGuest(
         up,

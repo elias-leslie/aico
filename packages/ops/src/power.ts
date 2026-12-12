@@ -53,6 +53,9 @@ interface UnitState {
   unit: string
   label: string
   state: string
+  scope: UnitDef['scope']
+  fileState: string
+  sub: string
   reloadsPage: boolean
 }
 
@@ -65,7 +68,7 @@ interface MachineUnits {
 
 type PeerExec = (
   peer: { name: string; exec: string },
-  args: string,
+  args: string[],
 ) => Promise<{ code: number; stdout: string; output: string }>
 
 export interface PowerDeps {
@@ -145,7 +148,7 @@ export function powerDeps(out: (line: string) => void, env = process.env): Power
     peerExec: (peer, args) =>
       requestExec(
         peer.exec,
-        ['sh', '-c', `cd "$HOME" && ${syncConfig.peerAico} power ${args}`],
+        ['sh', '-c', `cd "$HOME" && exec ${syncConfig.peerAico} power "$@"`, 'power', ...args],
         Buffer.alloc(0),
       ),
   }
@@ -242,31 +245,39 @@ const unitsHere = (deps: PowerDeps): UnitState[] =>
   deps.cfg.units
     .filter((def) => !def.machines || def.machines.includes(deps.machine))
     .map((def) => ({ def, read: unitRead(deps, def) }))
-    .filter(({ read }) => read.load !== 'not-found')
+    .filter(({ read }) => read.load === 'loaded')
     .map(({ def, read }) => ({
       unit: def.unit,
       label: def.label,
       state: read.state,
+      scope: def.scope,
+      fileState: read.fileState,
+      sub: read.sub,
       reloadsPage: def.reloadsPage === true,
     }))
 
-function unitRead(deps: PowerDeps, def: UnitDef): { state: string; load: string } {
+function unitRead(deps: PowerDeps, def: UnitDef) {
   const result = deps.run('systemctl', [
     ...(def.scope === 'user' ? ['--user'] : []),
     'show',
     def.unit,
-    '--property=ActiveState,LoadState',
+    '--property=ActiveState,LoadState,UnitFileState,SubState',
   ])
   const value = (name: string) =>
     new RegExp(`^${name}=(.*)$`, 'm').exec(result.out)?.[1]?.trim() ?? 'unknown'
-  return { state: value('ActiveState'), load: value('LoadState') }
+  return {
+    state: value('ActiveState'),
+    load: value('LoadState'),
+    fileState: value('UnitFileState'),
+    sub: value('SubState'),
+  }
 }
 
 /** A peer's answer, or why there is none; a machine that is off is not waited for. */
 async function askPeer(
   deps: PowerDeps,
   peer: { name: string; exec: string },
-  args: string,
+  args: string[],
 ): Promise<{ code: number; stdout: string; output: string }> {
   const silent = { code: 255, stdout: '', output: `${peer.name} didn't answer` }
   let timer: NodeJS.Timeout | undefined
@@ -281,21 +292,24 @@ async function askPeer(
   }
 }
 
-async function allUnits(deps: PowerDeps): Promise<MachineUnits[]> {
+async function allUnits(deps: PowerDeps, online?: string[]): Promise<MachineUnits[]> {
   const others = await Promise.all(
-    deps.peers().map(async (peer): Promise<MachineUnits> => {
-      const answer = await askPeer(deps, peer, 'units --here --json')
-      try {
-        if (answer.code === 0) {
-          const list = JSON.parse(answer.stdout.trim().split('\n').pop() ?? '') as MachineUnits[]
-          const units = list[0]?.units
-          if (Array.isArray(units)) return { machine: peer.name, units }
+    deps
+      .peers()
+      .filter((peer) => !online || online.includes(peer.name))
+      .map(async (peer): Promise<MachineUnits> => {
+        const answer = await askPeer(deps, peer, ['units', '--here', '--json'])
+        try {
+          if (answer.code === 0) {
+            const list = JSON.parse(answer.stdout.trim().split('\n').pop() ?? '') as MachineUnits[]
+            const units = list[0]?.units
+            if (Array.isArray(units)) return { machine: peer.name, units }
+          }
+        } catch {
+          /* Said below as not answering. */
         }
-      } catch {
-        /* Said below as not answering. */
-      }
-      return { machine: peer.name, units: null, error: `${peer.name} didn't answer` }
-    }),
+        return { machine: peer.name, units: null, error: `${peer.name} didn't answer` }
+      }),
   )
   return [{ machine: deps.machine, units: unitsHere(deps) }, ...others]
 }
@@ -306,7 +320,7 @@ async function restartUnit(deps: PowerDeps, unit: string, on: string): Promise<n
   if (on !== deps.machine) {
     const peer = deps.peers().find((candidate) => candidate.name === on)
     if (!peer) throw new Refusal(`${on} is not a machine that runs Aico`, 2)
-    const answer = await askPeer(deps, peer, `restart ${unit}`)
+    const answer = await askPeer(deps, peer, ['restart', unit])
     if (answer.code !== 0)
       throw new Refusal(
         answer.output.trim().replace(/^aico power:\s*/, '') || `${on} didn't answer`,
@@ -326,6 +340,43 @@ async function restartUnit(deps: PowerDeps, unit: string, on: string): Promise<n
   return 0
 }
 
+/** The peer rechecks its own unit allowlist and manager. Never pass a project command to a peer. */
+async function changeUnit(deps: PowerDeps, args: string[]): Promise<number> {
+  const [action, scope, unit, on = deps.machine] = args
+  const def = deps.cfg.units.find(
+    (d) => d.unit === unit && d.scope === scope && (!d.machines || d.machines.includes(on)),
+  )
+  if (
+    !def ||
+    !['start', 'stop', 'restart', 'enable', 'disable'].includes(action) ||
+    args.length > 4
+  )
+    throw new Refusal('Unsupported service or action', 2)
+  if (on !== deps.machine) {
+    const peer = deps.peers().find((p) => p.name === on)
+    if (!peer) throw new Refusal('Unknown peer', 2)
+    const result = await askPeer(deps, peer, ['unit', action, scope, unit])
+    if (result.code !== 0) throw new Refusal(`Could not confirm ${action} on ${on}.`)
+    return 0
+  }
+  const read = unitRead(deps, def)
+  if (
+    read.load !== 'loaded' ||
+    (['enable', 'disable'].includes(action) && !['enabled', 'disabled'].includes(read.fileState))
+  )
+    throw new Refusal('Service is unavailable', 2)
+  const command = [
+    'systemctl',
+    '--no-ask-password',
+    ...(scope === 'user' ? ['--user'] : []),
+    action,
+    unit,
+  ]
+  const [bin, ...argv] = scope === 'system' ? ['sudo', '-n', ...command] : command
+  if (deps.run(bin, argv).code !== 0) throw new Refusal(`Could not ${action} ${unit}.`)
+  return 0
+}
+
 export async function power(argv: string[], deps: PowerDeps): Promise<number> {
   const [verb, target, ...rest] = argv
   const dry = rest.includes('--dry-run')
@@ -336,10 +387,17 @@ export async function power(argv: string[], deps: PowerDeps): Promise<number> {
   }
   if (verb === 'on') return await start(deps, target as string, hostOf(deps, target))
   if (verb === 'off') return await shutDown(deps, target as string, hostOf(deps, target), dry)
+  if (verb === 'unit') return changeUnit(deps, argv.slice(1))
   if (verb === 'units') {
     const list = argv.includes('--here')
       ? [{ machine: deps.machine, units: unitsHere(deps) }]
-      : await allUnits(deps)
+      : await allUnits(
+          deps,
+          argv
+            .find((arg) => arg.startsWith('--peers='))
+            ?.slice('--peers='.length)
+            .split(','),
+        )
     if (argv.includes('--json')) deps.out(JSON.stringify(list))
     else
       for (const { machine, units, error } of list) {

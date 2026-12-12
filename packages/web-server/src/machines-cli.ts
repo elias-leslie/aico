@@ -64,20 +64,31 @@ export async function runMachinesCli(argv: string[], io: MachinesIo): Promise<nu
   }
   const guests = guestsRead.status === 'fulfilled' ? items<Guest>(guestsRead.value) : []
   const hosts = hostsRead.status === 'fulfilled' ? items<Host>(hostsRead.value) : []
+  const physical =
+    guestsRead.status === 'fulfilled'
+      ? ((guestsRead.value as { hosts?: { machine: string; state: string }[] }).hosts ?? [])
+      : []
   const hostByName = new Map(hosts.map((host) => [host.name, host]))
-  const names = [...new Set([...guests.map((g) => g.machine), ...hosts.map((h) => h.name)])]
+  const names = [
+    ...new Set([
+      ...guests.map((g) => g.machine),
+      ...hosts.map((h) => h.name),
+      ...physical.map((h) => h.machine),
+    ]),
+  ]
   const rows = names.map((name) => {
     const guest = guests.find((g) => g.machine === name)
     const host = hostByName.get(name)
-    return { name, guest: guest ?? null, host: host ?? null }
+    const physicalHost = physical.find((h) => h.machine === name)
+    return { name, physicalHost, guest: guest ?? null, host: host ?? null }
   })
   if (argv.includes('--json')) {
     io.out(`${JSON.stringify({ machines: rows })}\n`)
   } else {
-    const table = rows.map(({ name, guest, host }) => [
+    const table = rows.map(({ name, guest, host, physicalHost }) => [
       name,
       guest?.vmid === undefined ? '-' : String(guest.vmid),
-      guest?.state ?? '-',
+      guest?.state ?? physicalHost?.state ?? '-',
       guest?.autostart == null ? '-' : guest.autostart ? 'yes' : 'no',
       host ? `${host.state} (${host.sessions})` : 'no',
       guest?.projects.map((p) => p.id).join(', ') || '-',

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -670,6 +671,46 @@ it.each([
     }),
   ).toBe(0)
   expect(context.output).toEqual(expected)
+})
+
+it('keeps listing service status after a project without an identity', async () => {
+  const dir = temp()
+  const registry = join(dir, 'aico')
+  writeFileSync(
+    registry,
+    `#!/bin/sh
+if [ "$2" = list ]; then
+  echo '[{"id":"empty"},{"id":"site"}]'
+else
+  printf '{"id":"%s","root_path":"%s/%s"}' "$3" "$HOME" "$3"
+fi
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(join(dir, 'systemctl'), '#!/bin/sh\necho active\n', { mode: 0o755 })
+  mkdirSync(join(dir, 'empty'))
+  mkdirSync(join(dir, 'site'))
+  writeFileSync(
+    join(dir, 'site/project.identity.json'),
+    JSON.stringify({
+      project: { id: 'site' },
+      runtime: {},
+      services: { backend: 'site.service' },
+    }),
+  )
+  let output = ''
+  expect(
+    await main(['service', 'status'], {
+      root,
+      cwd: dir,
+      env: { HOME: dir, AICO_BIN: registry, PATH: `${dir}:${process.env.PATH}` },
+      execute: async ([command, ...args], env) => {
+        output = execFileSync(command, args, { env, encoding: 'utf8' })
+        return 0
+      },
+    }),
+  ).toBe(0)
+  expect(output).toMatch(/empty +no managed services[\s\S]+site +site.service:active/)
 })
 
 it.each(['status', 'start', 'stop', 'restart'])(

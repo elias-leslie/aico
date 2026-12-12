@@ -99,7 +99,7 @@ function harness(options: Options = {}) {
     },
     peers: () => [{ name: 'davion-sidarli', exec: '/x' }],
     peerExec: (_peer, args) => {
-      events.push(`peer ${args}`)
+      events.push(`peer ${args.join(' ')}`)
       const answer = options.peerAnswer ?? { code: 0, stdout: '', output: '' }
       return answer === 'silent' ? new Promise(() => {}) : Promise.resolve(answer)
     },
@@ -107,7 +107,11 @@ function harness(options: Options = {}) {
       const command = [cmd, ...args].join(' ')
       events.push(command)
       if (cmd === 'systemctl' && args.includes('show'))
-        return { code: 0, out: 'ActiveState=active\nLoadState=loaded\n', err: '' }
+        return {
+          code: 0,
+          out: 'ActiveState=active\nLoadState=loaded\nUnitFileState=enabled\n',
+          err: '',
+        }
       if (options.failing?.some((text) => command.includes(text)))
         return { code: 1, out: '', err: 'nope' }
       if (cmd === 'ssh')
@@ -234,3 +238,33 @@ it('restarts only a listed service: user, system through sudo, a peer through th
   ])
   expect(await refusal(power(['restart', 'sshd.service'], h.deps))).toContain('not a service')
 })
+
+it('limits unit reads to online peers and sends only a scoped operation to the chosen peer', async () => {
+  const h = harness()
+  await power(['units', '--json', '--peers='], h.deps)
+  expect(h.events.filter((e) => e.startsWith('peer'))).toEqual([])
+  expect(JSON.parse(h.lines[0])[0].units[0]).toMatchObject({ scope: 'user', fileState: 'enabled' })
+  await power(['unit', 'restart', 'user', 'aico-web.service', 'davion-sidarli'], h.deps)
+  expect(h.events.at(-1)).toBe('peer unit restart user aico-web.service')
+})
+
+it.each(['start', 'stop', 'restart', 'enable', 'disable'])(
+  'peer accepts only a configured unit for %s',
+  async (action) => {
+    const h = harness()
+    for (const args of [
+      ['user', 'only.service'],
+      ['system', 'aico-web.service'],
+      ['user', 'other.service'],
+    ])
+      await expect(power(['unit', action, ...args], h.deps)).rejects.toThrow('Unsupported')
+    await expect(power(['unit', 'rebuild', 'user', 'aico-web.service'], h.deps)).rejects.toThrow(
+      'Unsupported',
+    )
+    expect(h.events).toEqual([])
+    await power(['unit', action, 'user', 'aico-web.service'], h.deps)
+    expect(h.events.filter((e) => !e.includes(' show '))).toEqual([
+      `systemctl --no-ask-password --user ${action} aico-web.service`,
+    ])
+  },
+)

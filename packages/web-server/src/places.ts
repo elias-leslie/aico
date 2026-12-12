@@ -1,5 +1,5 @@
-// Where projects run, and the power buttons: a poller reads Proxmox (through the fleet's SSH
-// alias) for each place's power state, and the page's start / shutdown / restart go through the
+// Where projects run, and the power buttons: a poller reads the Proxmox API for each
+// place's power state, and the page's start / shutdown / restart go through the
 // same route. Shutdown and restart are clean (guest shutdown / reboot); a hard stop is offered
 // only after one of them failed (Proxmox's task ended with an error).
 // Every reading is also fed to Status as the machine's observed power (setObservedPower), so an
@@ -91,6 +91,7 @@ const shown = (action: PowerAction): Exclude<PowerAction, 'stop'> =>
 const iso = (ms: number) => new Date(ms).toISOString()
 
 export class Places {
+  private readonly aliases = new Map<number, string>()
   private snapshot: Map<number, Guest> | null = null
   private readAt: number | null = null
   private failure: string | null = null
@@ -106,9 +107,13 @@ export class Places {
     this.startedAt = this.now()
   }
 
-  start(): void {
-    void this.refresh()
-    this.timer = setInterval(() => void this.refresh(), this.options.pollMs)
+  start(afterPoll?: () => Promise<void>): void {
+    const poll = () =>
+      void this.refresh()
+        .then(afterPoll)
+        .catch(() => console.warn('[aico-web] Machine inventory unavailable.'))
+    poll()
+    this.timer = setInterval(poll, this.options.pollMs)
     this.timer.unref()
   }
 
@@ -140,8 +145,8 @@ export class Places {
 
   private async read(): Promise<void> {
     const { guests } = this.options
-    this.syncIntents()
     if (!guests) {
+      this.syncIntents()
       this.failure = 'No Proxmox access is set up on this machine.'
       return
     }
@@ -149,6 +154,7 @@ export class Places {
     try {
       const list = await guests.list()
       this.snapshot = new Map(list.map((guest) => [guest.vmid, guest]))
+      this.syncIntents()
       this.readAt = at
       this.failure = null
       this.observe(at)
@@ -158,17 +164,14 @@ export class Places {
     }
   }
 
-  /** Feeds each declared guest's power state into Status; a guest Proxmox does not list or reports oddly keeps its last reading. */
+  /** Feeds each non-template guest's power state into Status; a guest Proxmox does not list or reports oddly keeps its last reading. */
   private observe(at: number): void {
-    const done = new Set<string>()
-    for (const place of this.options.declared()) {
-      if (!place.machine || place.kind === 'host' || place.id === undefined) continue
-      if (done.has(place.machine)) continue
-      const guest = this.snapshot?.get(place.id)
-      if (guest?.status !== 'running' && guest?.status !== 'stopped') continue
-      done.add(place.machine)
+    for (const guest of this.snapshot?.values() ?? []) {
+      if (guest.template || (guest.status !== 'running' && guest.status !== 'stopped')) continue
+      const machine = this.machineOf(guest)
+      if (!machine) continue
       this.options.status.setObservedPower(
-        place.machine,
+        machine,
         guest.status === 'running',
         at,
         guest.status === 'running' ? at - guest.uptime * 1000 : at,
@@ -232,15 +235,25 @@ export class Places {
   /** Copies each place's declared intent into Status, so alerts and the badge can use it. */
   private syncIntents(): void {
     const machines = new Map<string, Place['intent']>()
-    for (const place of this.options.declared())
-      if (place.machine && !machines.has(place.machine)) machines.set(place.machine, place.intent)
+    this.aliases.clear()
+    for (const place of this.options.declared()) {
+      if (!place.machine) continue
+      if (place.id !== undefined) {
+        if (this.snapshot?.get(place.id)?.template) continue
+        if (!this.aliases.has(place.id)) this.aliases.set(place.id, place.machine)
+      }
+      if (!machines.has(place.machine)) machines.set(place.machine, place.intent)
+    }
+    for (const guest of this.snapshot?.values() ?? []) {
+      const name = this.machineOf(guest)
+      if (name && !guest.template && !machines.has(name)) machines.set(name, 'on-demand')
+    }
     this.options.status.syncIntents([...machines].map(([machine, intent]) => ({ machine, intent })))
   }
 
   /** The machine of a guest, from the declared places. */
-  private machineOf(guest: Guest): string | undefined {
-    return this.options.declared().find((place) => place.kind !== 'host' && place.id === guest.vmid)
-      ?.machine
+  private machineOf(guest: Guest): string {
+    return this.aliases.get(guest.vmid) ?? guest.name
   }
 
   /** Whether the place is meant to be off right now (parked, on demand and unused, or stopped). */
@@ -248,6 +261,37 @@ export class Places {
     return place.machine
       ? this.options.status.expectedOff().has(place.machine)
       : place.intent !== 'always'
+  }
+
+  /** Hosts are separate from guests. In particular the current server may itself be a guest. */
+  hosts() {
+    const names = new Set([this.options.machine])
+    const guests = new Set<string>()
+    for (const guest of this.snapshot?.values() ?? []) {
+      names.add(guest.node)
+      guests.add(guest.name)
+      guests.add(this.machineOf(guest))
+    }
+    const declared = this.options.declared()
+    for (const place of declared) {
+      if (place.machine) (place.kind === 'host' ? names : guests).add(place.machine)
+    }
+    for (const row of this.options.status.read({ kind: ['machine'] }).rows)
+      if (!row.id.startsWith('fleet/')) names.add(row.machine)
+    return [...names]
+      .filter((name) => !guests.has(name))
+      .map((machine) => {
+        const label =
+          declared.find((p) => p.kind === 'host' && p.machine === machine)?.label ?? machine
+        const { state, since } = this.view({
+          kind: 'host',
+          label,
+          machine,
+          power: false,
+          intent: 'always',
+        })
+        return { machine, label, state, since }
+      })
   }
 
   /** What the last Proxmox reading listed (templates left out), when it was read, and why it
@@ -267,8 +311,9 @@ export class Places {
   async setAutostart(vmid: number, on: boolean): Promise<Guest> {
     const { guests } = this.options
     if (!guests) throw new HttpError(503, 'No Proxmox access is set up on this machine.')
-    await this.refresh()
+    await this.refreshFresh()
     const guest = this.snapshot?.get(vmid)
+    if (guest?.template) throw new HttpError(422, 'Templates have no power controls.')
     if (this.failure || !guest)
       throw new HttpError(503, this.failure ?? 'Proxmox does not list this guest.')
     try {
@@ -300,12 +345,31 @@ export class Places {
     const pending = place.id === undefined ? undefined : this.pending.get(place.id)
     const busy = pending ? shown(pending.action) : null
     const failed = place.id === undefined ? null : (this.failures.get(place.id) ?? null)
-    if (this.failure)
-      return { ...base, state: 'unknown', since: null, asOf, busy, failed, note: this.failure }
     const guest = place.id === undefined ? undefined : this.snapshot?.get(place.id)
+    if (guest?.template)
+      return {
+        ...base,
+        power: false,
+        state: 'unknown',
+        since: null,
+        asOf,
+        note: 'This is a template.',
+      }
+    if (this.failure)
+      return {
+        ...base,
+        power: false,
+        state: 'unknown',
+        since: null,
+        asOf,
+        busy,
+        failed,
+        note: this.failure,
+      }
     if (!guest)
       return {
         ...base,
+        power: false,
         state: 'unknown',
         since: null,
         asOf,
@@ -368,7 +432,7 @@ export class Places {
         note: 'No report from this machine.',
       }
     const state: PlaceState =
-      row.shown === 'ok' || row.shown === 'warn'
+      row.shown === 'ok' || (row.shown === 'warn' && !row.id.startsWith('fleet/'))
         ? 'running'
         : row.shown === 'off'
           ? 'stopped'
@@ -388,8 +452,9 @@ export class Places {
     if (!place.power || place.kind === 'host' || place.id === undefined)
       throw new HttpError(422, `${place.label} is not powered from the page.`)
     if (!guests) throw new HttpError(503, 'No Proxmox access is set up on this machine.')
-    await this.refresh()
+    await this.refreshFresh()
     const guest = this.snapshot?.get(place.id)
+    if (guest?.template) throw new HttpError(422, 'Templates have no power controls.')
     if (this.failure || !guest)
       throw new HttpError(
         503,

@@ -76,6 +76,7 @@ export class MachinesService {
         id: guest.vmid,
         node: guest.node,
         label: guest.name,
+        machine: guest.name,
         power: true,
         intent: 'on-demand',
       }
@@ -89,7 +90,7 @@ export class MachinesService {
     return this.guests()
   }
 
-  guests(): { items: MachineGuest[]; asOf: string | null; failure: string | null } {
+  guests() {
     const { guests, asOf, failure } = this.places.guestList()
     const declared = this.declared()
     const items = guests.map((guest): MachineGuest => {
@@ -116,7 +117,7 @@ export class MachinesService {
         ),
       }
     })
-    return { items, asOf, failure }
+    return { items, hosts: this.places.hosts(), asOf, failure }
   }
 
   /** The guest a machine name stands for, with its place. */
@@ -136,7 +137,7 @@ export class MachinesService {
   }
 
   async power(machine: string, action: 'on' | 'off' | 'restart' | 'stop', force: boolean) {
-    await this.places.refresh()
+    await this.places.refreshFresh()
     const { place } = this.find(machine)
     if (!place.power) throw new HttpError(422, `${machine} is not powered from the page.`)
     const link = await this.tether
@@ -167,7 +168,7 @@ export class MachinesService {
   }
 
   async autostart(machine: string, on: boolean): Promise<MachineGuest> {
-    await this.places.refresh()
+    await this.places.refreshFresh()
     await this.places.setAutostart(this.find(machine).guest.vmid, on)
     return this.item(machine)
   }
@@ -176,7 +177,21 @@ export class MachinesService {
 const MACHINE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const UNIT = /^[A-Za-z0-9][A-Za-z0-9@._-]*\.service$/
 /** The page polls and a reading asks the other machine too. */
-const SERVICES_FRESH_MS = 4000
+export const SERVICES_FRESH_MS = 4000
+
+interface PowerMachine {
+  machine: string
+  units:
+    | {
+        unit: string
+        label: string
+        state: string
+        scope?: 'user' | 'system'
+        fileState?: string
+        sub?: string
+      }[]
+    | null
+}
 
 export type PowerCommand = (args: string[]) => Promise<string>
 
@@ -223,19 +238,27 @@ export function registerMachineRoutes(
   router.on('GET', '/api/machines/guests', (ctx) =>
     service.guestsNow(ctx.query.get('fresh') === '1'),
   )
-  let services: { value: unknown; at: number } | null = null
-  router.on('GET', '/api/machines/services', async () => {
-    if (services && now() - services.at <= SERVICES_FRESH_MS) return services.value
-    let machines: unknown
-    try {
-      machines = JSON.parse(await power(['units', '--json']))
-    } catch (error) {
-      if (error instanceof HttpError) throw error
+  // Both directories share the same snapshot. A change in power invalidates it immediately.
+  let services: { value: Promise<PowerMachine[]>; at: number; peers: string } | null = null
+  const readUnits = (fresh = false, { items, hosts } = service.guests()) => {
+    const peers = [...hosts, ...items]
+      .filter((m) => m.state === 'running' && !('busy' in m && m.busy))
+      .map((m) => m.machine)
+      .sort()
+      .join(',')
+    if (!fresh && services?.peers === peers && now() - services.at <= SERVICES_FRESH_MS)
+      return services.value
+    const value = power(['units', '--json', `--peers=${peers}`]).then((output) => {
+      try {
+        const data = JSON.parse(output)
+        if (Array.isArray(data)) return data as PowerMachine[]
+      } catch {}
       throw new HttpError(502, 'The services came back unreadable.')
-    }
-    services = { value: { machines }, at: now() }
-    return services.value
-  })
+    })
+    services = { value, at: now(), peers }
+    return value
+  }
+  router.on('GET', '/api/machines/services', async () => ({ machines: await readUnits() }))
   let held: { value: unknown; at: number } | null = null
   router.on('GET', '/api/machines/session-copies', async () => {
     if (held && now() - held.at <= SERVICES_FRESH_MS) return held.value
@@ -290,4 +313,11 @@ export function registerMachineRoutes(
     },
     { ownerOnly: true },
   )
+  return {
+    readUnits,
+    power,
+    invalidate: () => {
+      services = null
+    },
+  }
 }

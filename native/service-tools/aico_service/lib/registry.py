@@ -62,12 +62,18 @@ def project_record(project_id: str) -> tuple[dict[str, Any], Path]:
     return row, Path(root_raw)
 
 
-def project_identity(project_id: str) -> tuple[dict[str, Any], Path]:
+def project_identity(project_id: str, *, status_only: bool = False) -> tuple[dict[str, Any], Path]:
     _row, root = project_record(project_id)
     try:
         identity = json.loads((root / "project.identity.json").read_text())
+    except FileNotFoundError as exc:
+        if status_only:
+            return {}, root
+        raise RegistryError(f"Registered project {project_id} has no project.identity.json") from exc
     except (OSError, ValueError) as exc:
         raise RegistryError(f"Registered project {project_id} has no readable project.identity.json") from exc
+    if status_only and isinstance(identity, dict) and "services" not in identity:
+        return {}, root
     if (not isinstance(identity, dict) or not isinstance(identity.get("project"), dict)
             or identity["project"].get("id") != project_id
             or not isinstance(identity.get("runtime"), dict)

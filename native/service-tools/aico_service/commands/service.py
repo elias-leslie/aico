@@ -39,9 +39,9 @@ class RebuildScope(StrEnum):
     worker = "worker"
 
 
-def _load(project: str, *, status_only: bool = False) -> service_ops.ProjectServices:
+def _load(project: str) -> service_ops.ProjectServices:
     try:
-        return service_ops.load_status_project(project) if status_only else service_ops.load_project(project)
+        return service_ops.load_project(project)
     except service_ops.ServiceError as exc:
         output_error(str(exc))
         raise typer.Exit(1) from None
@@ -124,7 +124,15 @@ def status(
     projects = [project] if project else service_ops.project_ids()
     errors = 0
     for project_id in projects:
-        services = _load(project_id, status_only=True)
+        try:
+            services = service_ops.load_status_project(project_id)
+        except service_ops.ServiceError as exc:
+            output_error(f"{project_id}: {exc}")
+            errors += 1
+            continue
+        if not services.all_services and not services.manual_workers:
+            print(f"{project_id:<15} no managed services")
+            continue
         if not services.deployment and (user := service_deploy_client.delegated_user(services.runtime_user)):
             errors += _deploy_via_socket(services, user, "status", None) != 0
             continue

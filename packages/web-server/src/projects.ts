@@ -283,6 +283,15 @@ function intOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isInteger(value) ? value : null
 }
 
+export function readIdentityFile(root: string | null) {
+  if (!root) return null
+  try {
+    return asObj(JSON.parse(readFileSync(join(root, 'project.identity.json'), 'utf8')))
+  } catch {
+    return null
+  }
+}
+
 /** Reads read-only repo facts from `project.identity.json`. Never throws. */
 function readRepoIdentity(root: string | null): RepoOwnedIdentity {
   const empty: RepoOwnedIdentity = {
@@ -296,15 +305,7 @@ function readRepoIdentity(root: string | null): RepoOwnedIdentity {
     runtime: null,
     services: null,
   }
-  if (!root) return empty
-  const file = join(root, 'project.identity.json')
-  if (!existsSync(file)) return empty
-  let parsed: Record<string, unknown> | null = null
-  try {
-    parsed = asObj(JSON.parse(readFileSync(file, 'utf8')))
-  } catch {
-    return empty
-  }
+  const parsed = readIdentityFile(root)
   if (!parsed) return empty
   const project = asObj(parsed.project)
   const repo = asObj(parsed.repository)

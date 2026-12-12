@@ -66,6 +66,8 @@ import { registerRoutineRoutes } from './routines'
 import { createWebServer } from './server'
 import { createServiceAppsServer } from './service-apps'
 import { primaryAnswers, primaryUrl } from './service-primary'
+import { ServiceUnits } from './service-units'
+import { registerServiceRoutes } from './services'
 import { registerSharedPageRoutes } from './shared-pages'
 import { Shows } from './shows'
 import { registerSnoozeRoutes } from './snoozes'
@@ -415,12 +417,19 @@ function serve(): void {
   })
   const machines = new MachinesService(places, registry, tether)
   notify.hubFleet = () => hubMachines(machines.guests().items, status)
-  registerMachineRoutes(api, machines)
+  const fleetUnits = registerMachineRoutes(api, machines)
+  const units = new ServiceUnits(
+    machine,
+    fleetUnits,
+    config.projects.pveTimeoutMs,
+    config.projects.pollMs,
+  )
+  registerServiceRoutes(api, { here: machine, registry, machines, status, units })
   registerAwayRoutes(api, {
     status,
     guestMachines: async () => (await machines.guestsNow()).items.map((guest) => guest.machine),
   })
-  places.start()
+  places.start(() => units.poll(machines.guests(), registry.list()))
   registerGrantRoutes(api)
   const canaryFolder = join(config.dataDir, 'canary')
   const canaryEvents = new CanaryEvents(canaryFolder)

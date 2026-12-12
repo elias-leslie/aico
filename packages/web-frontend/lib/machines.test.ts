@@ -319,6 +319,17 @@ describe('buildMachines with Proxmox guests', () => {
       ]),
     )
 
+  it('includes guests without a Status report or a session host', () => {
+    const list = by([
+      guest({ machine: 'lab', vmid: 121 }),
+      guest({ machine: 'site', vmid: 210, state: 'running' }),
+      guest({ machine: 'unread', vmid: 220, state: 'unknown' }),
+    ])
+    expect(list.lab?.up).toBe('off')
+    expect(list.site?.up).toBe('on')
+    expect(list.unread?.up).toBe('unknown')
+  })
+
   it('puts each guest on its machine and never on the two computers', () => {
     const list = by([
       guest({}),

@@ -169,9 +169,10 @@ def load_status_project(project_id: str) -> ProjectServices:
     used by rebuild/start/stop or any source-mutating operation.
     """
     mapping = _SERVICE_POLICY.get("status_projects", {}).get(project_id)
-    if mapping is None:
-        return load_project(project_id)
     try:
+        if mapping is None:
+            identity, root = registry.project_identity(project_id, status_only=True)
+            return _project_from_identity(identity, project_id, root)
         row, root = registry.project_record(project_id)
     except registry.RegistryError as exc:
         raise ServiceError(str(exc)) from exc
