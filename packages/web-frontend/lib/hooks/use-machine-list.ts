@@ -46,12 +46,18 @@ export function useMachineList() {
   const hostsKnown = !hosts.isError || hosts.hosts.length > 0
   const loading =
     (status.loading && !status.view) || hosts.isLoading || proxmox.isLoading
-  const bothFailed = status.failed && hosts.isError && hosts.hosts.length === 0
+  const bothFailed =
+    status.failed &&
+    hosts.isError &&
+    hosts.hosts.length === 0 &&
+    !proxmox.guests?.length &&
+    !proxmox.inventoryHosts?.length
   const list = buildMachines(
     status.view,
     hostsKnown ? hosts.hosts : null,
     now,
     proxmox.guests,
+    proxmox.inventoryHosts,
   )
   const refresh = () => {
     void status.refetch()

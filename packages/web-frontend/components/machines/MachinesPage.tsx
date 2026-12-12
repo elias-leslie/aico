@@ -1,7 +1,7 @@
 'use client'
 
 import { RefreshCw } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ConfirmationDialog } from '@/components/ConfirmationDialog'
 import styles from '@/components/pages/FullPage.module.css'
 import { awayAll, useAwayStatus } from '@/lib/hooks/use-machine-guests'
@@ -30,7 +30,7 @@ import { SessionCopies } from './SessionCopies'
 import { StandbyTag } from './StandbyTag'
 
 /** Machines: every machine once, whether it is up, what it is for, and power where it applies. */
-export function MachinesPage() {
+export function MachinesPage({ selected }: { selected?: string } = {}) {
   const {
     status,
     hosts,
@@ -87,7 +87,12 @@ export function MachinesPage() {
     body = (
       <ul className={styles.list} aria-label="Machines">
         {list.machines.map((machine) => (
-          <MachineRow key={machine.key} machine={machine} onChanged={moved} />
+          <MachineRow
+            key={machine.key}
+            machine={machine}
+            selected={selected === machine.key}
+            onChanged={moved}
+          />
         ))}
       </ul>
     )
@@ -172,10 +177,7 @@ export function MachinesPage() {
         )}
         {!loading && !bothFailed && status.failed && (
           <div className={styles.notice} role="status">
-            <p>
-              Couldn’t read the other machines, so only the ones sessions run on
-              are listed.
-            </p>
+            <p>Couldn’t read Status. Some machines may be missing.</p>
             <button
               type="button"
               className="lantern-btn small"
@@ -252,11 +254,17 @@ export function MachinesPage() {
 
 function MachineRow({
   machine,
+  selected,
   onChanged,
 }: {
   machine: Machine
+  selected: boolean
   onChanged: () => void
 }) {
+  const ref = useRef<HTMLLIElement>(null)
+  useEffect(() => {
+    if (selected) ref.current?.scrollIntoView?.({ block: 'center' })
+  }, [selected])
   const controls = useMachineControls(machine, onChanged)
   const guest = machine.guest
   const name = machine.name
@@ -269,7 +277,12 @@ function MachineRow({
   const hint = guest ? autostartHint(guest) : ''
 
   return (
-    <li className={styles.row} data-testid={`machine-${machine.key}`}>
+    <li
+      ref={ref}
+      aria-current={selected || undefined}
+      className={selected ? `${styles.row} ${mine.selected}` : styles.row}
+      data-testid={`machine-${machine.key}`}
+    >
       <div className={styles.chipCol}>
         <span className={`status-chip ${UP_CHIP[machine.up]}`}>
           {UP_WORD[machine.up]}
@@ -288,6 +301,9 @@ function MachineRow({
       <div className={styles.main}>
         <div className={styles.title}>
           {name}
+          <span className={mine.plainTag}>
+            {guest ? `${guest.kind.toUpperCase()} ${guest.vmid}` : 'Host'}
+          </span>
           {machine.sessionHost && (
             <span
               className={styles.tag}

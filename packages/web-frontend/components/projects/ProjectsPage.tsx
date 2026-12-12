@@ -1,11 +1,13 @@
 'use client'
 
+import Link from 'next/link'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { type ProblemKind, splitProjects } from '@/lib/projects'
 import { ProjectDetail } from './ProjectDetail'
 import { ProjectList } from './ProjectList'
 import styles from './ProjectsPage.module.css'
+import { ServicesDirectory } from './ServicesDirectory'
 
 /** Below this the list and the project take turns (the CSS container query uses the same 760). */
 const NARROW_PX = 760
@@ -40,19 +42,48 @@ const clock = (ms: number) =>
  * Projects: the list on the left and one project on the right; on a phone the list, then the
  * project with a way back. `selected` is the project in the address; `onSelect('')` goes back.
  */
-export function ProjectsPage({
+interface Props {
+  selected: string
+  onSelect: (id: string) => void
+  initialSettingsOpen?: boolean
+  editEnvironments?: boolean
+  onSettingsClosed?: () => void
+  initialTab?: string | null
+  services?: boolean
+}
+
+export function ProjectsPage({ services = false, ...props }: Props) {
+  const params = new URLSearchParams()
+  if (props.selected) params.set('id', props.selected)
+  if (props.initialTab) params.set('tab', props.initialTab)
+  const overview = params.size ? `/projects?${params}` : '/projects'
+  params.set('view', 'services')
+  return (
+    <div className={styles.shell}>
+      <nav className={styles.views} aria-label="Project views">
+        <Link href={overview} aria-current={!services ? 'page' : undefined}>
+          Overview
+        </Link>
+        <Link
+          href={`/projects?${params}`}
+          aria-current={services ? 'page' : undefined}
+        >
+          Services
+        </Link>
+      </nav>
+      {services ? <ServicesDirectory /> : <Overview {...props} />}
+    </div>
+  )
+}
+
+function Overview({
+  editEnvironments,
   selected,
   onSelect,
   initialSettingsOpen = false,
   onSettingsClosed,
   initialTab,
-}: {
-  selected: string
-  onSelect: (id: string) => void
-  initialSettingsOpen?: boolean
-  onSettingsClosed?: () => void
-  initialTab?: string | null
-}) {
+}: Props) {
   const overview = useProjectOverview()
   const root = useRef<HTMLDivElement>(null)
   const phone = useNarrow(root)
@@ -93,6 +124,7 @@ export function ProjectsPage({
             id={current}
             openProblem={current === selected ? open : null}
             initialSettingsOpen={initialSettingsOpen}
+            editEnvironments={editEnvironments}
             onSettingsClosed={onSettingsClosed}
             initialTab={initialTab}
             onBack={() => {

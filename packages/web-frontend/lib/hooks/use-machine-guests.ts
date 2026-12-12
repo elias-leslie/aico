@@ -9,6 +9,7 @@ export interface MachineGuest {
   /** The machine name Status and Tether know it by. */
   machine: string
   vmid: number
+  template?: boolean
   node?: string
   kind: 'vm' | 'ct'
   state: 'running' | 'stopped' | 'down' | 'starting' | 'unknown'
@@ -28,7 +29,15 @@ export interface MachineGuest {
   projects: { id: string; name: string }[]
 }
 
+export interface InventoryHost {
+  machine: string
+  label: string
+  state: MachineGuest['state']
+  since: string | null
+}
+
 interface GuestsAnswer {
+  hosts?: InventoryHost[]
   items: MachineGuest[]
   asOf: string | null
   failure: string | null
@@ -60,6 +69,7 @@ export function useMachineGuests(fast = false, enabled = true) {
     ? 'The Aico server didn’t answer.'
     : (answer?.failure ?? null)
   return {
+    inventoryHosts: query.isError ? undefined : answer?.hosts,
     guests: failure || !answer ? null : answer.items,
     failure,
     isLoading: query.isLoading,

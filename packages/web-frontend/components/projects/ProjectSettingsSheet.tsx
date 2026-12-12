@@ -72,11 +72,11 @@ function centsToInput(
 /** Slide-over (full-screen on phone) editing local registry & synced billing settings. */
 export function ProjectSettingsSheet({
   project,
-  openBilling = false,
+  openSection,
   onClose,
 }: {
   project: ProjectDetail
-  openBilling?: boolean
+  openSection?: 'billing' | 'environments'
   onClose: () => void
 }) {
   // Compare against what the owner opened. A background refresh must not turn
@@ -179,17 +179,18 @@ export function ProjectSettingsSheet({
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null
     panelRef.current?.focus()
-    if (openBilling) {
+    if (openSection) {
       const section = panelRef.current?.querySelector<HTMLDetailsElement>(
-        '[data-section="billing"]',
+        `[data-section="${openSection}"]`,
       )
       if (section) {
         section.open = true
+        section.querySelector('summary')?.focus()
         section.scrollIntoView?.({ block: 'start' })
       }
     }
     return () => opener?.focus?.()
-  }, [openBilling])
+  }, [openSection])
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return

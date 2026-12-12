@@ -91,11 +91,11 @@ const host = (over: Partial<HostChoice> = {}): HostChoice => ({
   ...over,
 })
 
-function renderPage() {
+function renderPage(selected?: string) {
   const client = new QueryClient()
   return render(
     <QueryClientProvider client={client}>
-      <MachinesPage />
+      <MachinesPage selected={selected} />
     </QueryClientProvider>,
   )
 }
@@ -283,9 +283,7 @@ describe('MachinesPage', () => {
   it('is partial, not empty, when Status cannot be read', () => {
     data.status = { ...ok(view([])), view: null, failed: true }
     renderPage()
-    expect(
-      screen.getByText(/Couldn’t read the other machines/),
-    ).toBeInTheDocument()
+    expect(screen.getByText(/Couldn’t read Status/)).toBeInTheDocument()
     expect(screen.getByTestId('machine-agent-work')).toBeInTheDocument()
   })
 
@@ -329,6 +327,42 @@ describe('MachinesPage', () => {
         refetch: vi.fn(),
       }
     }
+
+    it('includes unregistered guests and hosts, selects the linked VM and excludes templates even with a session link', () => {
+      withGuests(
+        guest({
+          machine: 'standalone',
+          kind: 'vm',
+          vmid: 210,
+          state: 'stopped',
+          intent: null,
+          autostart: false,
+        }),
+        guest({ machine: 'vault', vmid: 140, intent: null }),
+        guest({ machine: 'agent-work', template: true }),
+        guest({ machine: 'base-image', template: true, state: 'stopped' }),
+      )
+      data.guests.inventoryHosts = [
+        { machine: 'node', label: 'Other node', state: 'unknown', since: null },
+      ]
+      renderPage('standalone')
+      const vm = screen.getByTestId('machine-standalone')
+      expect(vm).toHaveAttribute('aria-current', 'true')
+      expect(vm).toHaveTextContent('VM 210')
+      expect(vm).toHaveTextContent('Off')
+      expect(within(vm).getByRole('switch')).not.toBeChecked()
+      expect(within(vm).getByRole('button', { name: 'Power on' })).toBeVisible()
+      const ct = screen.getByTestId('machine-vault')
+      expect(ct).toHaveTextContent('CT 140')
+      expect(within(ct).getByRole('switch')).toBeChecked()
+      const node = within(screen.getByTestId('machine-node'))
+      expect(node.getByText('Host')).toBeVisible()
+      expect(node.getByText('Unknown')).toBeVisible()
+      expect(screen.queryByTestId('machine-base-image')).toBeNull()
+      expect(screen.queryByTestId('machine-agent-work')).toBeNull()
+      expect(data.machinePower).not.toHaveBeenCalled()
+      expect(data.autostart).not.toHaveBeenCalled()
+    })
 
     it('offers Restart and Shut down on a machine that is on, and asks first', async () => {
       withGuests(guest({}))

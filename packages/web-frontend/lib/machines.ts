@@ -3,7 +3,7 @@
 
 import { spanText } from '@aico/shared/time'
 import type { HostChoice } from './hooks/use-hosts'
-import type { MachineGuest } from './hooks/use-machine-guests'
+import type { InventoryHost, MachineGuest } from './hooks/use-machine-guests'
 import {
   MACHINE_LABEL,
   thisMachineHostname,
@@ -333,11 +333,15 @@ export function buildMachines(
   hosts: HostChoice[] | null,
   now: number,
   guests: readonly MachineGuest[] | null = null,
+  inventoryHosts: readonly InventoryHost[] = [],
 ): Machines {
+  const physical = new Map(inventoryHosts.map((host) => [host.machine, host]))
   const hostNames = new Set((hosts ?? []).map((host) => host.name))
   // On the standby, the Workstation is a machine it links to, not the one serving the page.
   const workstationKey =
-    view?.machine === STANDBY.machine || hostNames.has(WORKSTATION_MACHINE)
+    view?.machine === STANDBY.machine ||
+    hostNames.has(WORKSTATION_MACHINE) ||
+    physical.has(WORKSTATION_MACHINE)
       ? WORKSTATION_MACHINE
       : (view?.machine ?? WORKSTATION_LABEL)
   const rows = (view?.rows ?? []).filter((row) => row.kind === 'machine')
@@ -354,13 +358,18 @@ export function buildMachines(
 
   const keys = new Set<string>([
     workstationKey,
+    ...physical.keys(),
     ...own.keys(),
     ...links.keys(),
     ...hostOf.keys(),
     ...(guests ?? []).map((guest) => guest.machine),
   ])
+  // A template must not regain power controls through a matching session host.
+  for (const guest of guests ?? [])
+    if (guest.template) keys.delete(guest.machine)
   const machines: Machine[] = [...keys].map((key) => {
     const isWorkstation = key === workstationKey
+    const inventory = physical.get(key)
     const row = own.get(key)
     const link = links.get(key)
     const host = hostOf.get(key)
@@ -372,6 +381,13 @@ export function buildMachines(
     else if (row) up = upFromRow(row)
     else if (host) up = upFromHost(host)
     else if (link) up = upFromRow(link)
+    else if (inventory)
+      up =
+        inventory.state === 'running'
+          ? 'on'
+          : inventory.state === 'stopped'
+            ? 'off'
+            : 'unknown'
     else up = 'on'
     const guest =
       isWorkstation || GUEST_FREE.has(key)
@@ -395,7 +411,9 @@ export function buildMachines(
         : noteFor(up, row ?? link, host, now)
     return {
       key,
-      name: isWorkstation ? WORKSTATION_LABEL : (MACHINE_LABEL[key] ?? key),
+      name: isWorkstation
+        ? WORKSTATION_LABEL
+        : (MACHINE_LABEL[key] ?? inventory?.label ?? key),
       up,
       purpose:
         PURPOSE[key] ??
@@ -431,11 +449,12 @@ export function machineCount(rows: readonly StatusRow[]): number {
 export function machinesLine(list: Machines): string {
   const total = list.machines.length
   const hosts = list.machines.filter((m) => m.sessionHost)
-  if (list.partial)
+  if (list.partial && hosts.length === total)
     return `${plural(hosts.length, 'machine')} can run sessions. The other machines couldn’t be read.`
   const countOn = (items: readonly Machine[]) =>
     items.filter((m) => m.up === 'on').length
   const all = `${plural(total, 'machine')}, ${countOn(list.machines)} on.`
+  if (list.partial) return `${all} Status is unavailable.`
   if (list.hostsUnknown)
     return `${all} Sessions can run on some of them (the session hosts couldn’t be checked).`
   const on = countOn(hosts)

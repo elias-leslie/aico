@@ -95,6 +95,7 @@ export function useUpdateProjectSettings(id: string) {
       client.setQueryData(['projects', 'detail', id], detail)
       void client.invalidateQueries({ queryKey: ['projects', 'overview'] })
       void client.invalidateQueries({ queryKey: ['terminal-projects'] })
+      void client.invalidateQueries({ queryKey: ['projects', 'services'] })
     },
   })
 }

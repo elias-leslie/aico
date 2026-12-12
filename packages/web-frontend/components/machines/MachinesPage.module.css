@@ -129,3 +129,8 @@
     min-height: 44px;
   }
 }
+
+.selected {
+  box-shadow: inset 3px 0 var(--lantern);
+  background: rgb(var(--lantern-rgb) / 0.04);
+}

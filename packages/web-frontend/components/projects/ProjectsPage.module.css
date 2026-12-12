@@ -1,13 +1,41 @@
-.page {
+.shell {
   display: grid;
-  grid-template-columns: 400px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
   height: var(--terminal-viewport-height, 100dvh);
   background: var(--ink);
   color: var(--bone);
   font: 14px / 1.45 var(--font-ui);
 }
 
-.page :is(button, a, input):focus-visible {
+.views {
+  display: flex;
+  gap: 4px;
+  padding-inline: 12px;
+  border-bottom: 1px solid var(--paper-veil);
+}
+
+.views a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 14px;
+  border-bottom: 2px solid transparent;
+  color: color-mix(in srgb, var(--mist) 65%, var(--bone));
+}
+.views a[aria-current],
+.views a:hover {
+  color: var(--bone);
+  border-color: var(--lantern);
+}
+
+.page {
+  display: grid;
+  grid-template-columns: 400px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.shell :is(button, a, input, select):focus-visible {
   outline: 2px solid var(--lantern);
   outline-offset: 2px;
   border-radius: 6px;

@@ -15,12 +15,17 @@ function Projects() {
   return (
     <ProjectsPage
       selected={selected}
+      services={params.get('view') === 'services'}
+      editEnvironments={
+        settingsOpen && params.get('section') === 'environments'
+      }
       initialSettingsOpen={settingsOpen}
       initialTab={tab}
       onSettingsClosed={() => {
         if (!settingsOpen) return
         const next = new URLSearchParams(params.toString())
         next.delete('settings')
+        next.delete('section')
         const qs = next.toString()
         router.replace(qs ? `/projects?${qs}` : '/projects')
       }}

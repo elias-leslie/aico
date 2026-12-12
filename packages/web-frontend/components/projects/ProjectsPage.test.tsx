@@ -131,6 +131,8 @@ beforeEach(() => {
     '/api/auth/session': () => Response.json({ enabled: false }),
     '/api/projects/overview': () => Response.json(OVERVIEW),
     '/api/projects/portfolio': () => Response.json(DETAIL),
+    '/api/projects/portfolio/services': () =>
+      Response.json({ projects: [], updatedAt: new Date().toISOString() }),
     '/api/projects/portfolio/timeline': () => Response.json(TIMELINE),
   }
   vi.stubGlobal(
@@ -173,6 +175,46 @@ function show(
   )
   return onSelect
 }
+
+it('switches project views by URL and returns to the selected overview and tab', async () => {
+  routes['/api/services'] = () =>
+    Response.json({ projects: [], updatedAt: new Date().toISOString() })
+  const client = new QueryClient()
+  function page(services: boolean) {
+    return (
+      <QueryClientProvider client={client}>
+        <ProjectsPage
+          services={services}
+          selected="portfolio"
+          initialTab="roadmap"
+          onSelect={vi.fn()}
+        />
+      </QueryClientProvider>
+    )
+  }
+  const view = render(page(false))
+  expect(screen.getByRole('link', { name: 'Services' })).toHaveAttribute(
+    'href',
+    '/projects?id=portfolio&tab=roadmap&view=services',
+  )
+  expect(await screen.findByRole('tab', { name: 'Roadmap' })).toBeVisible()
+  expect(
+    await screen.findByText('No environments or managed services.'),
+  ).toBeVisible()
+  view.rerender(page(true))
+  expect(screen.getByRole('link', { name: 'Services' })).toHaveAttribute(
+    'aria-current',
+    'page',
+  )
+  expect(screen.getByRole('link', { name: 'Overview' })).toHaveAttribute(
+    'href',
+    '/projects?id=portfolio&tab=roadmap',
+  )
+  expect(screen.getByRole('searchbox', { name: /address/ })).toBeVisible()
+  expect(screen.queryByRole('tab', { name: 'Roadmap' })).toBeNull()
+  view.rerender(page(false))
+  expect(await screen.findByRole('tab', { name: 'Changes' })).toBeVisible()
+})
 
 describe('list', () => {
   it('shows a skeleton, then projects by name, with Archived collapsed', async () => {
@@ -1001,6 +1043,52 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
         ],
         settings: { ...RICH_DETAIL.settings, environments: [env] },
       })
+    routes['/api/projects/portfolio/services'] = () =>
+      Response.json({
+        updatedAt: new Date().toISOString(),
+        canControl: true,
+        projects: [
+          {
+            id: 'portfolio:work',
+            projectName: DETAIL.name,
+            projectId: DETAIL.id,
+            environmentName: env.name,
+            environmentId: env.id,
+            tier: 'live',
+            state: 'running',
+            summary: 'Menu service',
+            note: '',
+            canControl: true,
+            address: {
+              url: env.url,
+              display: 'localhost',
+              localOnly: true,
+              source: 'environment',
+            },
+            components: [
+              {
+                id: 'menu-web',
+                label: 'Menu site',
+                kind: 'web',
+                state: 'running',
+                unit: 'menu.service',
+                machine: 'demo',
+                unitScope: 'system',
+                controls: {
+                  start: false,
+                  restart: true,
+                  stop: true,
+                  autostart: false,
+                },
+              },
+            ],
+            links: {
+              status: '/status?project=portfolio',
+              environments: '/projects?id=portfolio#environments',
+            },
+          },
+        ],
+      })
     let power: unknown
     routes['/api/projects/portfolio/places/0/power'] = (_url, init) => {
       power = JSON.parse(String(init?.body))
@@ -1012,6 +1100,25 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
     ).toHaveAttribute('href', 'http://localhost')
     expect(screen.getByText(/Local only/)).toBeVisible()
     expect(screen.getByText('Live')).toBeVisible()
+    const section = within(screen.getByRole('region', { name: 'Environments' }))
+    fireEvent.click(section.getByRole('button', { name: /Services for/ }))
+    expect(section.getByText('Menu site')).toBeVisible()
+    expect(section.getByRole('button', { name: 'Restart' })).toBeEnabled()
+    expect(section.getByRole('link', { name: 'View status' })).toHaveAttribute(
+      'href',
+      '/status?project=portfolio',
+    )
+    expect(
+      section.getByRole('button', { name: 'Copy URL for Menu' }),
+    ).toBeVisible()
+    fireEvent.click(section.getByRole('button', { name: 'Edit environments' }))
+    const settings = await screen.findByRole('dialog', {
+      name: 'Project settings',
+    })
+    expect(
+      within(settings).getByText('Environments').closest('details'),
+    ).toHaveAttribute('open')
+    fireEvent.keyDown(settings, { key: 'Escape' })
     fireEvent.click(
       screen.getByRole('button', { name: /Shut down or restart/ }),
     )

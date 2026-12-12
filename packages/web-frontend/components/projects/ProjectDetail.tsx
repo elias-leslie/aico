@@ -1,6 +1,5 @@
 'use client'
 
-import { PURPOSES } from '@aico/shared/project-environment'
 import { ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
 import { useState } from 'react'
@@ -32,6 +31,7 @@ import { PowerSheet } from './PowerSheet'
 import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import styles from './ProjectsPage.module.css'
 import { ProjectTimeTab } from './ProjectTimeTab'
+import { ProjectServices } from './ServicesDirectory'
 import { Timeline } from './Timeline'
 
 function PlaceRow({
@@ -153,44 +153,6 @@ function Machines({
   )
 }
 
-function Environments({ project }: { project: Detail }) {
-  if (!project.environments?.length) return null
-  return (
-    <section className={styles.places}>
-      <h2 className={styles.fieldLabelInline}>Environments</h2>
-      {project.environments.map((env) => (
-        <div key={env.id} className={styles.place}>
-          <strong>{env.name}</strong>
-          {env.tier && (
-            <span className={styles.quietChip}>{PURPOSES[env.tier]}</span>
-          )}
-          {env.machine && (
-            <span className={styles.placeKindChip}>
-              {env.machine.label} · {runStateText[env.machine.state]}
-            </span>
-          )}
-          {env.isLocalOnly && (
-            <span className={styles.sub}>
-              Local only · opens on this device
-            </span>
-          )}
-          {env.url && (
-            <a
-              className="lantern-btn small"
-              href={env.url}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label={`Open ${env.name}`}
-            >
-              Open ↗
-            </a>
-          )}
-        </div>
-      ))}
-    </section>
-  )
-}
-
 /** Rows a popover lists before "+ N more". */
 const MAX_ROWS = 5
 
@@ -200,6 +162,7 @@ export function ProjectDetail({
   id,
   openProblem,
   initialSettingsOpen = false,
+  editEnvironments,
   onSettingsClosed,
   initialTab,
   onBack,
@@ -209,6 +172,7 @@ export function ProjectDetail({
   openProblem?: ProblemKind | 'agents' | null
   /** Opens Project Settings automatically (e.g. from `?settings=1`). */
   initialSettingsOpen?: boolean
+  editEnvironments?: boolean
   onSettingsClosed?: () => void
   initialTab?: string | null
   onBack: () => void
@@ -219,8 +183,12 @@ export function ProjectDetail({
   const now = useClock(30_000)
   const [open, setOpen] = useState<Open>(null)
   const [seenFor, setSeenFor] = useState<string>('')
-  const [settingsOpen, setSettingsOpen] = useState<boolean | 'billing'>(
-    initialSettingsOpen && isOwner,
+  const [settingsOpen, setSettingsOpen] = useState<
+    boolean | 'billing' | 'environments'
+  >(
+    initialSettingsOpen &&
+      isOwner &&
+      (editEnvironments ? 'environments' : true),
   )
   const [requestedTab, setRequestedTab] = useState<string | null>(
     initialTab ?? null,
@@ -307,7 +275,10 @@ export function ProjectDetail({
           {project.overview && (
             <p className={styles.overview}>{project.overview}</p>
           )}
-          <Environments project={project} />
+          <ProjectServices
+            project={project}
+            onEdit={isOwner ? () => setSettingsOpen('environments') : undefined}
+          />
           <Machines
             project={project}
             now={now}
@@ -476,7 +447,7 @@ export function ProjectDetail({
           {settingsOpen && isOwner && (
             <ProjectSettingsSheet
               project={project}
-              openBilling={settingsOpen === 'billing'}
+              openSection={settingsOpen === true ? undefined : settingsOpen}
               onClose={closeSettings}
             />
           )}
