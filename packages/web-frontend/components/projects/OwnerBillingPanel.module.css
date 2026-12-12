@@ -1,0 +1,57 @@
+.panel .totals {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 142px), 1fr));
+}
+
+.panel label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px;
+  padding: 0 0 8px;
+  min-width: 0;
+  border: 0;
+}
+
+.fields label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  flex: 0 1 148px;
+  min-width: 0;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.fields label:has(input[name="description"]) {
+  flex: 1 1 200px;
+}
+
+.fields input,
+.fields select {
+  width: 100%;
+}
+
+.warning {
+  color: var(--lantern);
+  font-size: 12px;
+  margin: 0;
+}
+
+@media (max-width: 1023px), (pointer: coarse) {
+  .panel input,
+  .panel a {
+    min-height: 44px;
+  }
+}
+
+@media print {
+  .panel[data-no-print] {
+    display: none;
+  }
+}
