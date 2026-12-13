@@ -15,7 +15,7 @@ type WorkGroup = NonNullable<
   InvoiceSnapshot['presentation']
 >['deliverables'][number]
 
-// Keep the overview to six rows. Preserve every title and sum the already
+// For itemized invoices, keep the overview to six rows. Preserve every title and sum the already
 // rounded amounts. The appendix still uses the original groups.
 function overview(groups: readonly WorkGroup[]) {
   if (groups.length <= 6) return groups
@@ -104,9 +104,11 @@ function Allowance({ invoice }: { invoice: InvoiceSnapshot }) {
   if (invoice.presentation?.cycle && plan?.available_minutes) {
     return (
       <p className={styles.allowance}>
-        <strong>{hours(invoice.total_minutes)} worked</strong> ·{' '}
+        <strong>{hours(invoice.total_minutes)} recorded</strong> ·{' '}
         {hours(plan.available_minutes)} included ·{' '}
-        {hours(plan.remaining_minutes)} remaining
+        {plan.overage_minutes
+          ? hours(plan.overage_minutes) + ' extra'
+          : hours(plan.remaining_minutes) + ' remaining'}
       </p>
     )
   }
@@ -329,6 +331,7 @@ export function InvoiceView({
     ? invoice.currency.toUpperCase()
     : '—'
   const groups = presentation?.deliverables ?? []
+  const workLabel = cycle ? 'Work summary' : 'Work completed'
   const appendix = presentation?.appendix
     ? groups.filter((group) => group.details.length)
     : []
@@ -424,10 +427,10 @@ export function InvoiceView({
         )}
 
         {groups.length > 0 && (
-          <table className={styles.table} aria-label="Work completed">
+          <table className={styles.table} aria-label={workLabel}>
             <thead>
               <tr>
-                <th scope="col">Work completed</th>
+                <th scope="col">{workLabel}</th>
                 {!presentation?.cycle && (
                   <th scope="col" className={styles.figure}>
                     Hours
@@ -441,7 +444,7 @@ export function InvoiceView({
               </tr>
             </thead>
             <tbody>
-              {overview(groups).map((group) => (
+              {(cycle ? groups : overview(groups)).map((group) => (
                 <tr key={group.title}>
                   <td>
                     <strong>{group.title}</strong>

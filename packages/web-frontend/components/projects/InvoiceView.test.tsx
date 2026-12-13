@@ -195,7 +195,7 @@ describe('InvoiceView', () => {
     )
     expect(doc).toHaveTextContent(/Work period.*Nov 7, 2026.*Dec 11, 2026/)
     expect(doc).toHaveTextContent(
-      /9h 30m worked.*24h included.*14h 30m remaining/,
+      /9h 30m recorded.*24h included.*14h 30m remaining/,
     )
     expect(doc).toHaveTextContent(/Additional labor.*\$0.00/)
     expect(doc).toHaveTextContent(/Next retainer.*Dec 12, 2026.*Jan 11, 2027/)
@@ -203,6 +203,45 @@ describe('InvoiceView', () => {
     expect(doc).toHaveTextContent(/Total \(USD\).*\$3,400.00/)
     expect(doc).not.toHaveTextContent('Hosting subscription')
     expect(within(doc).getByRole('table')).not.toHaveTextContent('4h 30m')
+  })
+
+  it('prints every monthly description including monitoring and shows extra hours', () => {
+    const cycle = {
+      from: '2026-11-12',
+      to: '2026-12-11',
+      next: '2026-12-12',
+      nextEnd: '2027-01-11',
+      due: '2026-12-26',
+    }
+    const deliverables = Array.from({ length: 8 }, (_, i) => ({
+      title: i === 7 ? 'Website monitoring' : 'Work ' + i,
+      description:
+        i === 7 ? 'Checked traffic and backups.' : 'Checked the directory.',
+      minutes: i === 7 ? 195 : 180,
+      amount_cents: 0,
+      details: [],
+    }))
+    render(
+      <InvoiceView
+        isPreview
+        invoice={{
+          ...invoice,
+          total_minutes: 1455,
+          retainer_summary: {
+            ...allowance,
+            remaining_minutes: 0,
+            overage_minutes: 15,
+            used_minutes: 1440,
+          },
+          presentation: { ...presentation, deliverables, cycle },
+        }}
+      />,
+    )
+    const doc = clientDocument()
+    const table = within(doc).getByRole('table', { name: 'Work summary' })
+    expect(table).toHaveTextContent('Checked traffic and backups.')
+    expect(within(table).getAllByRole('row')).toHaveLength(9)
+    expect(doc).toHaveTextContent(/24h 15m recorded.*24h included.*15m extra/)
   })
 
   it('prints the frozen billing details and public number, including the number on the appendix', () => {
