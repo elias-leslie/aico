@@ -11,6 +11,7 @@ import { type FormEvent, useEffect, useState } from 'react'
 import {
   type BillingCycle,
   formatDateLong as date,
+  formatHoursDecimal,
   formatDuration as hours,
   type InvoiceSnapshot,
   formatMoney as money,
@@ -19,6 +20,7 @@ import {
 } from '@/lib/api/time'
 import { apiFetch } from '@/lib/api-fetch'
 import { useIssueInvoice } from '@/lib/hooks/use-time'
+import { ClientApprovals } from './ClientApprovals'
 import { InvoiceView } from './InvoiceView'
 import css from './MonthlyBilling.module.css'
 
@@ -187,6 +189,210 @@ interface Props {
   refresh: () => void
 }
 
+function hasExtraApproval({ approval }: BillingCycle) {
+  return (approval.extraCents ?? approval.extraMinutes) > 0
+}
+
+function DeliveryForm({
+  cycle,
+  plan,
+  working,
+  save,
+  test,
+}: {
+  cycle: BillingCycle
+  plan: InvoiceSnapshot['retainer_summary']
+  working: boolean
+  save: (data: {
+    to: string
+    approver?: string
+    enabled: boolean
+    overage: BillingCycle['mail']['overage']
+  }) => void
+  test?: (minutes: number) => void
+}) {
+  const { mail, next } = cycle
+  const { overage } = mail
+  const [signer, setSigner] = useState(mail.approver ?? '')
+  const [addresses, setAddresses] = useState(
+    mail.recipient.split(/,\s*/).join('\n'),
+  )
+  const [invoices, setInvoices] = useState(mail.enabled)
+  const [automatic, setAutomatic] = useState(overage.enabled)
+  const [threshold, setThreshold] = useState(
+    String(overage.remainingMinutes / 60),
+  )
+  const [amount, setAmount] = useState(String(overage.requestMinutes / 60))
+  const [defer, setDefer] = useState(overage.startFrom === next)
+  const remainingMinutes = Number(threshold) * 60
+  const requestMinutes = Number(amount) * 60
+  const validAmount = requestMinutes > 0 && requestMinutes % 15 === 0
+  const sent = mail.log.find((m) => m.id === 'request:' + cycle.from)
+  const approved = hasExtraApproval(cycle)
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    save({
+      to: String(new FormData(e.currentTarget).get('to') ?? ''),
+      approver:
+        String(new FormData(e.currentTarget).get('approver') ?? '') ||
+        undefined,
+      enabled: invoices,
+      overage: {
+        enabled: automatic,
+        remainingMinutes: automatic
+          ? remainingMinutes
+          : overage.remainingMinutes,
+        requestMinutes: automatic ? requestMinutes : overage.requestMinutes,
+        startFrom: automatic && defer ? next : undefined,
+      },
+    })
+  }
+  return (
+    <form className={css.form} onSubmit={submit}>
+      <label className={css.recipients}>
+        Billing recipients
+        <textarea
+          name="to"
+          rows={2}
+          required={automatic || invoices}
+          autoCapitalize="none"
+          spellCheck={false}
+          value={addresses}
+          onChange={(e) => setAddresses(e.target.value)}
+        />
+        <small>
+          Separate addresses with commas or new lines. Everyone can see the
+          recipient list.
+        </small>
+      </label>
+      {!!mail.approvers?.length && (
+        <label className={css.recipients}>
+          Who can approve extra work by link?
+          <select
+            name="approver"
+            value={signer}
+            onChange={(e) => setSigner(e.target.value)}
+          >
+            <option value="">Email reply only</option>
+            {mail.approvers.map((p) => (
+              <option key={p.email} value={p.email}>
+                {p.name} · {p.email}
+              </option>
+            ))}
+          </select>
+          <small>
+            {signer &&
+            !addresses
+              .toLowerCase()
+              .split(/[,;\r\n]/)
+              .some((a) => a.trim() === signer)
+              ? 'This sign-in address is different. Check that the approver receives mail at one of the addresses above.'
+              : 'Only the selected person can confirm a limit after signing in.'}
+          </small>
+        </label>
+      )}
+      <label className={css.early}>
+        <input
+          type="checkbox"
+          checked={invoices}
+          onChange={(e) => setInvoices(e.target.checked)}
+        />
+        Email invoices when I issue them
+      </label>
+      <label className={css.early}>
+        <input
+          type="checkbox"
+          checked={automatic}
+          onChange={(e) => setAutomatic(e.target.checked)}
+        />
+        Ask for extra hours automatically
+      </label>
+      {automatic && (
+        <>
+          <p className={css.full}>
+            Aico asks once per period unless extra time is already approved. The
+            email includes a current progress PDF. No payment is requested.
+          </p>
+          <label>
+            Hours left when Aico asks
+            <input
+              type="number"
+              min="0"
+              max={
+                plan?.available_minutes
+                  ? Math.floor((plan.available_minutes - 1) / 15) / 4
+                  : undefined
+              }
+              step=".25"
+              required
+              value={threshold}
+              onChange={(e) => setThreshold(e.target.value)}
+            />
+          </label>
+          <label>
+            Extra hours to request
+            <input
+              type="number"
+              min=".25"
+              step=".25"
+              required
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+            />
+          </label>
+          {plan && validAmount && (
+            <p className={css.full}>
+              Up to{' '}
+              {money(Math.round(Number(amount) * plan.overage_rate_cents))} at{' '}
+              {money(plan.overage_rate_cents)}/h. Only hours worked are billed.
+            </p>
+          )}
+          {approved || sent ? (
+            <p className={css.full}>
+              {approved
+                ? 'Extra time is already approved for this period.'
+                : 'Aico won’t send another request this period.'}
+            </p>
+          ) : (
+            <>
+              <label className={css.early}>
+                <input
+                  type="checkbox"
+                  checked={defer}
+                  onChange={(e) => setDefer(e.target.checked)}
+                />
+                Start next period on {date(next)}
+              </label>
+              {!defer && plan && plan.remaining_minutes <= remainingMinutes && (
+                <p className={css.full} role="alert">
+                  {plan.overage_minutes
+                    ? 'The retainer is already over budget. Aico will skip this period. Check Client approvals.'
+                    : 'The threshold has been reached. Aico may email the recipients as soon as you save.'}
+                </p>
+              )}
+            </>
+          )}
+        </>
+      )}
+      <div className={css.buttons}>
+        <button type="submit" disabled={working} className="lantern-btn small">
+          Save delivery
+        </button>
+        {automatic && (
+          <button
+            type="button"
+            className="lantern-btn small"
+            disabled={working || !test || !validAmount}
+            onClick={() => test?.(requestMinutes)}
+          >
+            Send test request to {mail.sender}
+          </button>
+        )}
+      </div>
+    </form>
+  )
+}
+
 export function MonthlyBilling({
   data,
   cycle,
@@ -228,6 +434,11 @@ export function MonthlyBilling({
     queryKey: ['time', 'monthly', data.project_id, from, updated],
     queryFn: () => previewInvoice(data.project_id, request),
     enabled: !saved && !before,
+    // Keep in-progress approval notes intact during the regular time refresh.
+    placeholderData: (old, query) =>
+      query?.queryKey[2] === data.project_id && query.queryKey[3] === from
+        ? old
+        : undefined,
     retry: false,
   })
   const result = preview.data
@@ -239,7 +450,9 @@ export function MonthlyBilling({
   const spent = invoice?.expenses_cents ?? 0
   const extra = plan?.overage_minutes ?? 0
   const needsApproval =
-    extra > approval.extraMinutes ||
+    (approval.extraCents === undefined
+      ? extra > approval.extraMinutes
+      : (plan?.overage_cents ?? 0) > approval.extraCents) ||
     spent > Math.max(cycle.expenseLimit, approval.expenseCents)
   const blocked = !!ready?.blockingCount || !!ready?.behindPeers?.length
   const today = data.owner_today ?? from
@@ -247,6 +460,11 @@ export function MonthlyBilling({
     current &&
     from > cycle.first &&
     !invoices.some((i) => i.presentation?.cycle?.next === from)
+  const requestDelivery = mail.log.find((m) => m.id === 'request:' + from)
+  const autoRequest =
+    current &&
+    mail.overage.enabled &&
+    (!mail.overage.startFrom || from >= mail.overage.startFrom)
   const delivery = saved ? mail.log.find((m) => m.id === saved.id) : null
   const action = async (task: () => Promise<string>) => {
     setWorking(true)
@@ -259,9 +477,12 @@ export function MonthlyBilling({
       setWorking(false)
     }
   }
-  const documentAction = (progress: boolean, test = false) =>
+  const documentAction = (
+    kind: 'draft' | 'invoice' | 'progress' | 'request',
+    test = false,
+    requestMinutes?: number,
+  ) =>
     action(async () => {
-      const kind = saved ? 'invoice' : progress ? 'progress' : 'draft'
       const res = await fetch(endpoint + 'document', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -271,6 +492,7 @@ export function MonthlyBilling({
           revision: ready?.revision,
           test,
           kind,
+          requestMinutes,
         }),
       })
       if (!res.ok)
@@ -333,6 +555,7 @@ export function MonthlyBilling({
             type="button"
             aria-pressed={name === section}
             onClick={() => {
+              if (name === 'Settings' && !current) navigate(0)
               setSection(name)
               setShow(false)
               setFeedback('')
@@ -391,40 +614,31 @@ export function MonthlyBilling({
               </p>
             </details>
             {mail.sender && (
-              <form
-                className={css.form}
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  const fields = new FormData(e.currentTarget)
+              <DeliveryForm
+                key={JSON.stringify([
+                  mail.sender,
+                  mail.recipient,
+                  mail.approver,
+                  mail.enabled,
+                  mail.overage,
+                ])}
+                cycle={cycle}
+                plan={plan}
+                working={working}
+                save={(payload) =>
                   void action(async () => {
-                    await post(endpoint + 'delivery', { to: fields.get('to') })
+                    await post(endpoint + 'delivery', payload)
                     refresh()
                     return 'Delivery updated.'
                   })
-                }}
-              >
-                <label>
-                  Automatically email issued invoices to
-                  <input
-                    name="to"
-                    type="email"
-                    defaultValue={mail.recipient}
-                    placeholder="Leave blank to keep off"
-                  />
-                </label>
-                <button
-                  type="submit"
-                  disabled={working}
-                  className="lantern-btn small"
-                >
-                  Save delivery
-                </button>
-              </form>
+                }
+                test={
+                  current && ready?.revision && !preview.isFetching
+                    ? (minutes) => void documentAction('request', true, minutes)
+                    : undefined
+                }
+              />
             )}
-            <p>
-              Test copies always go to your own address. Only issuing an invoice
-              sends it to the saved recipient.
-            </p>
           </div>
         </>
       ) : (
@@ -569,86 +783,71 @@ export function MonthlyBilling({
                           Activity for overlapping work or missing updates.
                         </p>
                       )}
-                      {plan.remaining_minutes <= plan.available_minutes / 5 &&
-                        !extra && (
+                      {requestDelivery ? (
+                        <p role="status">
+                          {requestDelivery.status === 'sent'
+                            ? 'Extra hours requested from ' +
+                              requestDelivery.to +
+                              '.'
+                            : 'Request delivery unconfirmed. Check Gmail Sent before contacting the client.'}
+                          {requestDelivery.request?.decision
+                            ? ' Confirmed ' +
+                              money(requestDelivery.request.decision.cents) +
+                              ' for this period.'
+                            : requestDelivery.status === 'sent' &&
+                              !hasExtraApproval(cycle) &&
+                              (requestDelivery.approver
+                                ? ' Waiting for confirmation.'
+                                : ' Record the agreed limit in Client approvals after the client responds.')}
+                        </p>
+                      ) : (
+                        !hasExtraApproval(cycle) &&
+                        !extra &&
+                        (autoRequest ? (
                           <p role="status">
-                            The retainer is almost used up. Check approval for
-                            additional hours.
+                            Aico will request up to{' '}
+                            {formatHoursDecimal(mail.overage.requestMinutes)}{' '}
+                            extra at{' '}
+                            {formatHoursDecimal(mail.overage.remainingMinutes)}{' '}
+                            remaining.
                           </p>
-                        )}
+                        ) : (
+                          plan.remaining_minutes <=
+                            plan.available_minutes / 5 && (
+                            <p role="status">
+                              The retainer is almost used up. Check approval for
+                              additional hours.
+                            </p>
+                          )
+                        ))
+                      )}
                       {needsApproval && (
                         <p role="alert">
                           Extra time or expenses exceed the recorded approval.
                           Tracking continues.
                         </p>
                       )}
-                      <details
-                        className={css.panel}
-                        open={needsApproval || undefined}
-                      >
-                        <summary>
-                          Client approvals · {hours(approval.extraMinutes)}{' '}
-                          extra ·{' '}
-                          {money(
-                            Math.max(approval.expenseCents, cycle.expenseLimit),
-                          )}{' '}
-                          expenses
-                        </summary>
-                        <form
-                          className={css.form}
-                          onSubmit={(e) => {
-                            e.preventDefault()
-                            const fields = new FormData(e.currentTarget)
-                            void action(async () => {
-                              await post(endpoint + 'spending', {
-                                from,
-                                extraMinutes: Math.round(
-                                  Number(fields.get('hours')) * 60,
-                                ),
-                                expenseCents: Math.round(
-                                  Number(fields.get('expenses')) * 100,
-                                ),
-                              })
-                              refresh()
-                              return 'Approval recorded.'
-                            })
-                          }}
-                        >
-                          <label>
-                            Extra hours approved
-                            <input
-                              name="hours"
-                              type="number"
-                              min="0"
-                              step=".25"
-                              defaultValue={approval.extraMinutes / 60}
-                            />
-                          </label>
-                          <label>
-                            Total expenses approved ($)
-                            <input
-                              name="expenses"
-                              type="number"
-                              min="0"
-                              step=".01"
-                              defaultValue={
-                                Math.max(
-                                  approval.expenseCents,
-                                  cycle.expenseLimit,
-                                ) / 100
-                              }
-                            />
-                          </label>
-                          <button
-                            type="submit"
-                            disabled={working}
-                            className="lantern-btn small"
-                          >
-                            Record approval
-                          </button>
-                        </form>
-                      </details>
                     </>
+                  )}
+                  {(!saved || approval.at) && (
+                    <ClientApprovals
+                      key={from + ':' + (approval.at ?? '')}
+                      cycle={cycle}
+                      rateCents={
+                        plan.overage_rate_cents ??
+                        data.billing.effective_rate_cents ??
+                        0
+                      }
+                      refresh={refresh}
+                      project={data.project_id}
+                      needsApproval={needsApproval}
+                      frozen={!!saved}
+                      requestRevision={
+                        current && !saved && !blocked
+                          ? ready?.revision
+                          : undefined
+                      }
+                    />
                   )}
                   <div className={css.buttons}>
                     {!saved && (
@@ -672,7 +871,7 @@ export function MonthlyBilling({
                           type="button"
                           className="lantern-btn small"
                           disabled={working}
-                          onClick={() => void documentAction(true)}
+                          onClick={() => void documentAction('progress')}
                         >
                           <Download size={14} />
                           Save progress PDF
@@ -708,7 +907,9 @@ export function MonthlyBilling({
                           className="lantern-btn small"
                           type="button"
                           disabled={working}
-                          onClick={() => void documentAction(false)}
+                          onClick={() =>
+                            void documentAction(saved ? 'invoice' : 'draft')
+                          }
                         >
                           Download {saved ? 'invoice' : 'draft'}
                         </button>
@@ -717,7 +918,12 @@ export function MonthlyBilling({
                             className="lantern-btn small"
                             type="button"
                             disabled={working}
-                            onClick={() => void documentAction(false, true)}
+                            onClick={() =>
+                              void documentAction(
+                                saved ? 'invoice' : 'draft',
+                                true,
+                              )
+                            }
                           >
                             Send test to {mail.sender}
                           </button>

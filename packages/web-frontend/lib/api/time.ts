@@ -135,12 +135,43 @@ export interface TimePerson {
   watermark: string | null
 }
 
+interface Approval {
+  extraMinutes: number
+  extraCents?: number
+  expenseCents: number
+  scope?: 'period' | 'monthly'
+  from?: string
+  standingCents?: number
+  note?: string
+  attachment?: { name: string; id: string }
+  at?: number
+}
+
 export interface BillingCycle {
   mail: {
     sender: string | null
     recipient: string
+    approver?: string
+    approvers?: { name: string; email: string }[]
     enabled: boolean
-    log: { id: string; status: string; to: string }[]
+    overage: {
+      enabled: boolean
+      remainingMinutes: number
+      requestMinutes: number
+      startFrom?: string
+    }
+    log: {
+      id: string
+      status: string
+      to: string
+      at: number
+      approver?: string
+      request?: {
+        id: string
+        requestedCents: number
+        decision?: { cents: number; at: number }
+      }
+    }[]
   }
   from: string
   to: string
@@ -159,7 +190,7 @@ export interface BillingCycle {
     priorAuthor: string
     trackingFrom: number
   }
-  approval: { extraMinutes: number; expenseCents: number }
+  approval: Approval
 }
 export interface ProjectTimeResponse {
   cycle?: BillingCycle

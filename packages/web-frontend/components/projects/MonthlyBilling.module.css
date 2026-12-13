@@ -125,7 +125,8 @@
   flex: 1 1 160px;
   min-width: 0;
 }
-.form :is(input, select) {
+.form :is(input, select, textarea) {
+  box-sizing: border-box;
   min-width: 0;
   width: 100%;
   border-radius: 7px;
@@ -134,6 +135,17 @@
   font: inherit;
   border: 1px solid var(--frame-edge);
   padding: 8px;
+}
+.form textarea {
+  resize: vertical;
+  line-height: 1.5;
+}
+.form label.recipients,
+.form .full {
+  flex-basis: 100%;
+}
+.form label.recipients small {
+  font-size: inherit;
 }
 .form label.early {
   display: flex;
@@ -173,4 +185,15 @@
   .billing {
     gap: 13px;
   }
+}
+
+.request {
+  margin-block: 14px;
+  color: var(--bone);
+  padding-block: 10px;
+  border-block: 1px solid var(--frame-edge);
+}
+.request summary,
+.panel a {
+  color: var(--lantern);
 }

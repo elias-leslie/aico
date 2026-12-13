@@ -1,5 +1,6 @@
 {
   "retainerWarningFraction": 0.8,
+  "overageRequest": { "remainingMinutes": 120, "requestMinutes": 240 },
   "model": "local/qwen3-vl:8b-instruct",
   "batchSize": 24,
   "historyLimit": 500,

@@ -5,16 +5,17 @@ import { ownerDay } from './owner-billing'
 // Deliberately render from public presentation fields, never from time notes,
 // transcript evidence, private owner settings or an arbitrary HTML body.
 export type DocumentKind = 'progress' | 'draft' | 'invoice'
-const money = (n: number) =>
+export const money = (n: number) =>
   new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(n / 100)
-const date = (s: string) =>
+export const date = (s: string) =>
   new Date(s).toLocaleDateString('en-US', {
     timeZone: 'UTC',
     month: 'short',
     day: 'numeric',
     year: 'numeric',
   })
-const hours = (n: number) => (n % 60 ? Math.floor(n / 60) + 'h ' + (n % 60) + 'm' : n / 60 + 'h')
+export const hours = (n: number) =>
+  n % 60 ? Math.floor(n / 60) + 'h ' + (n % 60) + 'm' : n / 60 + 'h'
 
 export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, asOf: string) {
   const { presentation, billing_profile: profile, retainer_summary: plan } = invoice

@@ -74,19 +74,6 @@ export function billingCycle(plan: Agreement, today: string, offset = 0) {
   }
 }
 
-export interface Spending {
-  extraMinutes: number
-  expenseCents: number
-}
-export function spending(store: WebStore, project: string, from: string): Spending {
-  return (
-    JSON.parse(store.ownerBilling('spending:' + project + ':' + from) ?? 'null') ?? {
-      extraMinutes: 0,
-      expenseCents: 0,
-    }
-  )
-}
-
 // Only genuine input extends an interval. A foreground reconnect or a commit
 // can explain work, but neither is evidence of how long a person was there.
 export function activeBlocks(

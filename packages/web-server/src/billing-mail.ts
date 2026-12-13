@@ -1,0 +1,205 @@
+import { randomUUID } from 'node:crypto'
+import type { InvoiceSnapshot } from '@aico/time'
+import policy from '../data/invoice-work.json' with { type: 'json' }
+import { MAX_EXPENSE_CENTS } from './billing-approvals'
+import { billingPdf, date, hours, money } from './billing-pdf'
+import type { WebStore } from './db'
+import { objectBody, optionalInt, optionalString, requiredString } from './http'
+import { type Attachment, type Mail, recipients } from './mail'
+import { HttpError } from './tether'
+
+interface Delivery {
+  approver?: string
+  sender: string | null
+  to: string
+  enabled: boolean
+  overage: {
+    enabled: boolean
+    remainingMinutes: number
+    requestMinutes: number
+    startFrom?: string
+  }
+}
+
+export function delivery(store: WebStore, id: string): Delivery {
+  const prior = JSON.parse(store.ownerBilling('delivery:' + id) ?? 'null')
+  // Existing single-recipient projects opted into issued invoices only.
+  return {
+    approver: prior?.approver,
+    sender: prior?.sender ?? null,
+    to: prior?.to ?? '',
+    enabled: prior?.enabled ?? !!prior?.to,
+    overage: prior?.overage ?? { enabled: false, ...policy.overageRequest },
+  }
+}
+
+export function requestedMinutes(body: Record<string, unknown>) {
+  const minutes = optionalInt(body, 'requestMinutes') ?? policy.overageRequest.requestMinutes
+  if (minutes <= 0 || minutes > 31 * 24 * 60)
+    throw new HttpError(422, 'Enter a positive number of extra hours within one month.')
+  return minutes
+}
+
+export function deliverySettings(
+  body: Record<string, unknown>,
+  sender: string | null,
+  included: number,
+  next?: string,
+  approvers: string[] = [],
+): Delivery {
+  const approver = optionalString(body, 'approver')?.trim().toLowerCase() || undefined
+  if (approver && !approvers.includes(approver))
+    throw new HttpError(422, 'Choose a current project contact to approve extra hours.')
+  const to = recipients(requiredString(body, 'to'))
+  const enabled = body.enabled ?? !!to
+  const settings = objectBody(body.overage)
+  const automatic = settings.enabled ?? false
+  if (typeof enabled !== 'boolean' || typeof automatic !== 'boolean')
+    throw new HttpError(422, 'Check the email settings.')
+  if (enabled || automatic) {
+    if (!sender) throw new HttpError(409, 'Connect Gmail before enabling delivery.')
+    if (!to) throw new HttpError(422, 'Add a billing email address first.')
+  }
+  const requestMinutes = requestedMinutes(settings)
+  const remainingMinutes =
+    optionalInt(settings, 'remainingMinutes') ?? policy.overageRequest.remainingMinutes
+  if (remainingMinutes < 0 || (automatic && (!next || remainingMinutes >= included)))
+    throw new HttpError(422, 'Choose a threshold below the included hours.')
+  const startFrom = optionalString(settings, 'startFrom')
+  if (startFrom !== undefined && startFrom !== next)
+    throw new HttpError(422, 'Refresh the billing period before choosing a start date.')
+  return {
+    to,
+    approver,
+    sender,
+    enabled,
+    overage: { enabled: automatic, remainingMinutes, requestMinutes, startFrom },
+  }
+}
+
+export interface RequestDetails {
+  id: string
+  project: string
+  through: string
+  requestedCents: number
+  rateCents: number
+  usedMinutes: number
+  includedMinutes: number
+  decision?: { cents: number; at: number }
+}
+
+export function requestDetails(invoice: InvoiceSnapshot, requestedCents: number): RequestDetails {
+  const cycle = invoice.presentation?.cycle
+  const plan = invoice.retainer_summary
+  if (!cycle || !plan || !plan.overage_rate_cents)
+    throw new HttpError(422, 'Set an hourly rate before requesting extra time.')
+  if (
+    !Number.isInteger(requestedCents) ||
+    requestedCents <= 0 ||
+    requestedCents > MAX_EXPENSE_CENTS
+  )
+    throw new HttpError(422, 'Enter the total amount of extra labor to request.')
+  return {
+    id: randomUUID(),
+    project: invoice.project_name,
+    through: cycle.to,
+    rateCents: plan.overage_rate_cents,
+    requestedCents,
+    usedMinutes: plan.used_minutes,
+    includedMinutes: plan.available_minutes,
+  }
+}
+
+export async function requestEmail(
+  invoice: InvoiceSnapshot,
+  request: RequestDetails,
+  today: string,
+  host?: string | null,
+  test = false,
+): Promise<Attachment> {
+  const { project, through, requestedCents, usedMinutes, includedMinutes, rateCents } = request
+  const id = test ? 'test-' + requestedCents : request.id
+  const link = host
+    ? 'https://' +
+      host +
+      '/approve-hours?project=' +
+      encodeURIComponent(invoice.project_id) +
+      '&id=' +
+      id
+    : ''
+  const minutes = (requestedCents * 60) / rateCents
+  const amount =
+    money(requestedCents) + (Number.isInteger(minutes) ? ' (' + hours(minutes) + ')' : '')
+  const subject = project + ' — approval for extra hours through ' + date(through)
+  const message = [
+    'Hi,',
+    'I’ve used ' +
+      hours(usedMinutes) +
+      ' of the ' +
+      hours(includedMinutes) +
+      ' included for ' +
+      project +
+      '. I’ve attached the latest work summary.',
+    'Would you approve up to ' +
+      amount +
+      ' in total extra work through ' +
+      date(through) +
+      ' at ' +
+      money(rateCents) +
+      ' per hour? I’ll bill only the extra time used.',
+    link
+      ? 'Sign in with your Aico account to confirm or change the limit.\n' + link
+      : 'Please reply with your approval or a different limit.',
+    'No payment is due now.',
+    invoice.billing_profile?.payee,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+  return {
+    pdf: await billingPdf(invoice, 'progress', today),
+    filename: 'work-progress.pdf',
+    subject,
+    message,
+  }
+}
+
+// A request id locates a record. Only the named, authenticated collaborator may answer.
+export interface RequestRecord {
+  request: RequestDetails
+  approver?: string
+  approvalRevision: string
+}
+
+export function requestKey(project: string, from: string) {
+  return 'sent:' + project + ':request:' + from
+}
+
+// Claim before Gmail sees the message. A lost response must never trigger a duplicate.
+export async function sendOnce(
+  store: WebStore,
+  mail: Mail,
+  project: string,
+  id: string,
+  destination: Delivery,
+  content: Attachment,
+  now: number,
+  request?: RequestRecord,
+  replace?: string,
+) {
+  const key = 'sent:' + project + ':' + id
+  const prior = store.ownerBilling(key)
+  if (prior && (!replace || JSON.parse(prior).request?.id !== replace)) return
+  if (!destination.sender || destination.sender !== mail.sender()) return
+  const record = { project, id, to: destination.to, at: now, ...request }
+  store.saveOwnerBilling(key, { ...record, status: 'sending' })
+  let status = 'sent'
+  try {
+    await mail.send(destination.to, content)
+  } catch {
+    status = 'unconfirmed'
+  }
+  const updated = JSON.parse(store.ownerBilling(key) ?? 'null')
+  if (updated && updated.request?.id === request?.request.id)
+    store.saveOwnerBilling(key, { ...updated, status })
+  return status
+}

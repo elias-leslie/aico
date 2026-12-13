@@ -2871,6 +2871,223 @@ describe('Owner monthly billing', () => {
     }
   })
 
+  it('sends one progress request at the configured balance, without issuing, charging, or approving', async () => {
+    let wall = Date.parse('2026-12-17T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    let tick!: (project: string, owner: string) => Promise<void>
+    const project = 'seeyousunday'
+    const run = () => tick(project, OWNER.email!)
+    const send = vi.fn(
+      async (_to: string, _content: { pdf: Buffer; subject: string; message: string }) => {},
+    )
+    const post = (path: string, body: Record<string, unknown>, user = OWNER) =>
+      invoke(router, 'POST', base + path, { body, user })
+    const dates = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    const preview = async () => (await post('/invoices/preview', dates)).body
+    const mail = {
+      to: 'first@example.com, SECOND@example.org\nfirst@example.com',
+      enabled: false,
+      overage: { enabled: true, requestMinutes: 240, remainingMinutes: 120 },
+    }
+    try {
+      store.upsertProjectSettings(project, {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingRetainerCents: 300000,
+        billingBaseRateCents: 12500,
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        now,
+        mail: { sender: () => OWNER.email, send },
+        schedule: (fn) => {
+          tick = fn
+        },
+      })
+      expect((await post('/agreement', { first: dates.range_start, dueDays: 14 })).status).toBe(200)
+      expect((await post('/delivery', mail, NATE)).status).toBe(403)
+      expect((await post('/delivery', { ...mail, to: 'bad' })).status).toBe(422)
+      expect((await post('/delivery', { ...mail, to: '' })).status).toBe(422)
+      expect(
+        (await post('/delivery', { ...mail, overage: { enabled: true, remainingMinutes: 1440 } }))
+          .status,
+      ).toBe(422)
+      expect((await post('/delivery', mail)).body).toMatchObject({
+        recipient: 'first@example.com, second@example.org',
+        enabled: false,
+        overage: mail.overage,
+      })
+      const work = async (day: string, raw_minutes: number) => {
+        expect(
+          (
+            await post('/entries', {
+              source: 'manual',
+              started_at: day + 'T06:00:00Z',
+              raw_minutes,
+            })
+          ).status,
+        ).toBeLessThan(300)
+      }
+      await work('2026-12-12', 720)
+      await work('2026-12-13', 585)
+      await run()
+      expect(send).not.toHaveBeenCalled()
+      const test = {
+        ...dates,
+        revision: (await preview()).revision,
+        kind: 'request',
+        to: 'stranger@example.org',
+      }
+      expect((await post('/document', test)).status).toBe(422)
+      expect((await post('/document', { ...test, requestMinutes: 180, test: true })).status).toBe(
+        200,
+      )
+      expect(send.mock.calls[0][0]).toBe(OWNER.email)
+      expect(send.mock.calls[0][1].message).toContain('$375.00')
+      await work('2026-12-14', 15)
+      await post('/delivery', { ...mail, overage: { ...mail.overage, startFrom: '2027-01-12' } })
+      await run()
+      expect(send).toHaveBeenCalledTimes(1)
+      await post('/delivery', mail)
+      await Promise.all([run(), run()])
+      await run()
+      expect(send).toHaveBeenCalledTimes(2)
+      const [to, content] = send.mock.calls[1]
+      expect(to).toBe('first@example.com, second@example.org')
+      expect(content.message).toContain('22h of the 24h')
+      expect(content.message).toContain('$500.00 (4h)')
+      expect(content.message).toContain('Jan 11, 2027')
+      expect(content.pdf.subarray(0, 5).toString()).toBe('%PDF-')
+      expect(store.listInvoices(project)).toHaveLength(0)
+      expect(store.listOwnerBilling('spending')).toHaveLength(0)
+      expect(store.listOwnerBilling('sent')).toHaveLength(1)
+      const proof = {
+        from: dates.range_start,
+        scope: 'monthly',
+        extraCents: 100000,
+        note: 'evidence stays private',
+        attachment: { name: 'evidence.eml', base64: 'Zm9v' },
+      }
+      expect((await post('/spending', proof, NATE)).status).toBe(403)
+      const saved = (await post('/spending', proof)).body
+      expect(saved).toMatchObject({ extraMinutes: 480, extraCents: 100000 })
+      const attachment = saved.attachment as { id: string }
+      expect(
+        (await invoke(router, 'GET', base + '/spending/' + attachment.id, { user: NATE })).status,
+      ).toBe(403)
+      expect(JSON.stringify(await preview())).not.toMatch(/evidence stays private|evidence.eml/)
+      wall = Date.parse('2027-01-17T16:00:00Z')
+      await work('2027-01-12', 720)
+      await work('2027-01-13', 600)
+      await run()
+      expect(send).toHaveBeenCalledTimes(2)
+      await post('/spending', { from: '2027-01-12', extraCents: 0, scope: 'monthly' })
+      send.mockRejectedValueOnce(new Error('interrupted'))
+      await run()
+      await run()
+      expect(send).toHaveBeenCalledTimes(3)
+      expect(store.ownerBilling('sent:seeyousunday:request:2027-01-12')).toContain('unconfirmed')
+    } finally {
+      store.close()
+    }
+  })
+
+  it('accepts only the designated project contact, latest request and explicit confirmation, keeping the proof private', async () => {
+    let wall = Date.parse('2026-12-17T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const project = 'seeyousunday'
+    const send = vi.fn(async (_to: string, _content: { message: string }) => {})
+    const post = (path: string, body: Record<string, unknown>, user = OWNER) =>
+      invoke(router, 'POST', base + path, { body, user })
+    const read = (path: string, user = NATE) => invoke(router, 'GET', base + path, { user })
+    const dates = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    const preview = async () => (await post('/invoices/preview', dates)).body
+    try {
+      store.upsertProjectSettings(project, {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingRetainerCents: 300000,
+        billingBaseRateCents: 12500,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        now,
+        publicHost: 'billing.example.com',
+        mail: { sender: () => OWNER.email, send },
+      })
+      await post('/agreement', { first: dates.range_start, dueDays: 14 })
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2026-12-13T15:00:00Z',
+        raw_minutes: 60,
+      })
+      const targets = { to: 'first@example.com, bills@example.com', enabled: true }
+      expect((await post('/delivery', { ...targets, approver: 'bills@example.com' })).status).toBe(
+        422,
+      )
+      expect((await post('/delivery', { ...targets, approver: NATE.email })).body).toMatchObject({
+        approver: NATE.email,
+      })
+      const view = await preview()
+      const proposal = { ...dates, revision: view.revision, cents: 100_000 }
+      expect((await post('/requests', proposal, NATE)).status).toBe(403)
+      expect((await post('/requests', proposal)).body).toMatchObject({ status: 'sent' })
+      expect((await post('/requests', proposal)).status).toBe(409)
+      expect(send).toHaveBeenCalledTimes(1)
+      expect(send.mock.calls[0][0]).toBe(targets.to)
+      const email = send.mock.calls[0][1].message
+      expect(email).toContain('$1,000.00 (8h)')
+      expect(email).toContain('https://billing.example.com/approve-hours?project=seeyousunday&id=')
+      const id = email.split('id=')[1].split('\n')[0]
+      const url = '/requests/' + id
+      expect((await read(url, OWNER)).status).toBe(403)
+      expect((await read(url, { ...NATE, email: 'first@example.com' })).status).toBe(403)
+      expect((await read(url)).body).toMatchObject({ requestedCents: 100000 })
+      expect(store.listOwnerBilling('spending')).toHaveLength(0)
+      expect((await post('/requests/test-100000', { cents: 50000 })).body).toMatchObject({
+        test: true,
+        decision: { cents: 50000 },
+      })
+      expect(store.listOwnerBilling('spending')).toHaveLength(0)
+      expect((await post('/requests', { ...proposal, replace: id, cents: 75000 })).status).toBe(200)
+      expect((await post(url, { cents: 100000 }, NATE)).status).toBe(403)
+      const active = '/requests/' + send.mock.calls[1][1].message.split('id=')[1].split('\n')[0]
+      store.upsertProjectSettings(project, { billingRetainerHours: 40 })
+      expect((await post(active, { cents: 50000 }, NATE)).status).toBe(409)
+      store.upsertProjectSettings(project, { billingRetainerHours: 24 })
+      expect((await post(active, { cents: 1.25 }, NATE)).status).toBe(422)
+      expect((await post(active, { cents: 100000 }, NATE)).body).toMatchObject({
+        decision: { cents: 100000 },
+      })
+      expect((await post(active, { cents: 100000 }, NATE)).status).toBe(200)
+      expect((await post(active, { cents: 300000 }, NATE)).status).toBe(409)
+      expect((await read('?cycle=0', OWNER)).body).toMatchObject({
+        cycle: { approval: { scope: 'period', extraCents: 100000, extraMinutes: 480 } },
+      })
+      expect(JSON.stringify((await preview()).invoice)).not.toContain(NATE.email)
+      expect(store.listInvoices(project)).toHaveLength(0)
+      wall = Date.parse('2027-01-12T05:01:00Z')
+      expect((await post(active, { cents: 100000 }, NATE)).status).toBe(403)
+      expect((await read('?cycle=0', OWNER)).body).toMatchObject({
+        cycle: { approval: { extraMinutes: 0 } },
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps saved hours, charges one cycle, previews to self and emails only an explicitly issued invoice once', async () => {
     let wall = Date.parse('2026-12-13T16:00:00Z')
     const now = () => wall

@@ -1,0 +1,88 @@
+.page {
+  display: flex;
+  height: var(--terminal-viewport-height, 100dvh);
+  overflow-y: auto;
+  padding: max(18px, env(safe-area-inset-top)) 16px
+    max(18px, env(safe-area-inset-bottom));
+  background: var(--ink);
+  color: var(--bone);
+  font: 16px / 1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.panel {
+  margin: auto;
+  width: min(100%, 32rem);
+  min-width: 0;
+  padding: clamp(18px, 6vw, 34px);
+  background: var(--rim);
+  border-radius: 16px;
+  border: 1px solid var(--frame-edge);
+}
+.panel h1 {
+  font: 600 clamp(25px, 6vw, 32px) / 1.2 var(--font-display);
+  margin-bottom: 8px;
+}
+.panel p {
+  color: var(--mist);
+}
+.panel .project {
+  margin-bottom: 8px;
+  font-weight: 600;
+  color: var(--lantern);
+}
+.panel .test {
+  padding: 10px 12px;
+  margin-bottom: 18px;
+  background: var(--term-accent-soft);
+  border-radius: 8px;
+  color: var(--bone);
+}
+.panel dl {
+  padding: 14px 0;
+  margin: 22px 0;
+  border-block: 1px solid var(--frame-edge);
+}
+.panel dl div {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.panel dl div + div {
+  margin-top: 8px;
+}
+.panel dd,
+.amount {
+  font-weight: 600;
+}
+.amount input {
+  display: block;
+  background: var(--ink);
+  border: 1px solid var(--frame-edge);
+  border-radius: 8px;
+  margin: 8px 0;
+  padding: 10px 12px;
+  font-size: 20px;
+  width: 100%;
+}
+.panel button {
+  margin-top: 20px;
+  min-height: 48px;
+  height: auto;
+  width: 100%;
+  font-size: 16px;
+  white-space: normal;
+}
+.panel :is(input, button):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 3px;
+}
+.panel p[role="status"] {
+  color: var(--bone);
+  font-weight: 600;
+}
+.panel .note {
+  font-size: 14px;
+  margin-top: 14px;
+}

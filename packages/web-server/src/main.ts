@@ -425,9 +425,10 @@ function serve(): void {
     },
   })
   registerTimeApi(api, {
+    publicHost: config.publicHost,
     mail: registerMail(api, config.publicHost),
     schedule: (run) => {
-      monthly = run
+      if (!standby) monthly = run
     },
     reminder: (id, key, body) =>
       notify.notifier.receive(

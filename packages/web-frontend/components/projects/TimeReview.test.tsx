@@ -9,7 +9,11 @@ import {
 } from '@testing-library/react'
 import type { ComponentProps } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import type { ProjectTimeResponse, TimeEntryView } from '@/lib/api/time'
+import type {
+  BillingCycle,
+  ProjectTimeResponse,
+  TimeEntryView,
+} from '@/lib/api/time'
 import type { ProjectDetail } from '@/lib/projects'
 import type { InvoiceSheet } from './InvoiceSheet'
 import { ProjectTimeTab } from './ProjectTimeTab'
@@ -144,6 +148,7 @@ function setup(changes: Partial<ProjectTimeResponse> = {}, owner = true) {
             available_minutes: 1440,
             remaining_minutes: 1380,
             overage_minutes: 0,
+            overage_rate_cents: 12500,
             overage_cents: 0,
           },
         },
@@ -178,7 +183,7 @@ afterEach(() => {
 
 const button = (name: string) => screen.getByRole('button', { name })
 
-function setupCycle() {
+function setupCycle(mail: Partial<BillingCycle['mail']> = {}) {
   const first = '2027-12-12'
   return setup({
     owner_today: '2028-01-01',
@@ -199,7 +204,14 @@ function setupCycle() {
         priorAuthor: source,
         trackingFrom: 1,
       },
-      mail: { enabled: false, sender: null, recipient: '', log: [] },
+      mail: {
+        enabled: false,
+        sender: null,
+        recipient: '',
+        log: [],
+        overage: { enabled: false, remainingMinutes: 120, requestMinutes: 240 },
+        ...mail,
+      },
       approval: { extraMinutes: 0, expenseCents: 0 },
     },
   })
@@ -235,6 +247,128 @@ describe('Reviewing project time', () => {
     fireEvent.click(button('Settings'))
     expect(button('Connect Gmail')).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Save delivery' })).toBeNull()
+  })
+  it('separates an emailed proposal from a recorded dollar approval and preserves a verbal note', async () => {
+    const { writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+      approver: 'alex@example.com',
+    })
+    await screen.findByText('Simplified the filters.')
+    fireEvent.click(screen.getByText(/Client approvals/))
+    fireEvent.click(screen.getByText('Request approval by email'))
+    fireEvent.change(
+      screen.getByLabelText('Total extra labor to request ($)'),
+      { target: { value: '1000' } },
+    )
+    fireEvent.click(button('Send $1,000.00 request'))
+    expect(writes).toHaveBeenCalledWith(
+      '/api/time/projects/orchard/requests',
+      expect.objectContaining({ cents: 100000, revision: 'draft' }),
+    )
+    expect(writes).toHaveBeenCalledTimes(1)
+    fireEvent.change(screen.getByLabelText('Private note or email link'), {
+      target: { value: 'Agreed by phone' },
+    })
+    fireEvent.change(screen.getByLabelText('Approved extra labor ($)'), {
+      target: { value: '500' },
+    })
+    fireEvent.click(button('Record approval'))
+    expect(await screen.findByText('Approval recorded.')).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/spending',
+      expect.objectContaining({
+        scope: 'period',
+        note: 'Agreed by phone',
+        extraCents: 50000,
+        expenseCents: 40000,
+      }),
+    )
+  })
+  it('tests a request privately before saving recipients and a start date, independently of invoices', async () => {
+    const { writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+      enabled: true,
+    })
+    await screen.findByText('Simplified the filters.')
+    fireEvent.click(button('Settings'))
+    const recipients = screen.getByRole('textbox', {
+      name: /Billing recipients/,
+    })
+    expect(recipients).toHaveValue('client@example.com')
+    const to = 'client@example.com\naccounts@example.com'
+    fireEvent.change(recipients, { target: { value: to } })
+    fireEvent.click(screen.getByLabelText('Email invoices when I issue them'))
+    fireEvent.click(screen.getByLabelText('Ask for extra hours automatically'))
+    expect(screen.getByText(/Up to \$500.00 at \$125.00/)).toBeVisible()
+    const threshold = screen.getByLabelText('Hours left when Aico asks')
+    fireEvent.change(threshold, { target: { value: '23' } })
+    expect(screen.getByText(/The threshold has been reached/)).toBeVisible()
+    fireEvent.click(screen.getByLabelText(/Start next period on Jan 12, 2028/))
+    expect(screen.queryByText(/The threshold has been reached/)).toBeNull()
+    fireEvent.change(threshold, { target: { value: '1.5' } })
+    fireEvent.change(screen.getByLabelText('Extra hours to request'), {
+      target: { value: '3.25' },
+    })
+    expect(screen.getByText(/Up to \$406.25/)).toBeVisible()
+    fireEvent.click(button('Send test request to ' + primary))
+    expect(
+      await screen.findByText('Test sent to ' + primary + '.'),
+    ).toBeVisible()
+    expect(writes.mock.calls).toEqual([
+      [
+        '/api/time/projects/orchard/document',
+        {
+          monthly: true,
+          range_start: '2027-12-12',
+          range_end: '2028-01-11',
+          revision: 'draft',
+          kind: 'request',
+          requestMinutes: 195,
+          test: true,
+        },
+      ],
+    ])
+    fireEvent.click(button('Save delivery'))
+    expect(await screen.findByText('Delivery updated.')).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/delivery',
+      {
+        to,
+        enabled: false,
+        overage: {
+          enabled: true,
+          remainingMinutes: 90,
+          requestMinutes: 195,
+          startFrom: '2028-01-12',
+        },
+      },
+    )
+  })
+  it('distinguishes a request from approval and shows unconfirmed delivery', async () => {
+    setupCycle({
+      sender: primary,
+      recipient: 'client@example.com, accounts@example.com',
+      overage: { enabled: true, remainingMinutes: 120, requestMinutes: 240 },
+      log: [
+        {
+          id: 'request:2027-12-12',
+          to: 'client@example.com',
+          status: 'unconfirmed',
+          at: 1,
+        },
+      ],
+    })
+    expect(
+      await screen.findByText(/Request delivery unconfirmed/),
+    ).toBeVisible()
+    expect(screen.queryByText(/Aico will request/)).toBeNull()
+    fireEvent.click(button('Settings'))
+    expect(
+      screen.getByRole('textbox', { name: /Billing recipients/ }),
+    ).toHaveValue('client@example.com\naccounts@example.com')
+    expect(screen.getByText(/won’t send another request/)).toBeVisible()
   })
   it('starts with the UTC month, applies the project week and keeps an explicit range for invoicing', async () => {
     const { ranges } = setup({

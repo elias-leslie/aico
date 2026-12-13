@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { activeBlocks, billingCycle, midnight } from './billing-cycle'
-import { compose } from './mail'
+import { compose, recipients } from './mail'
 
 const project = 'site'
 const t = Date.parse('2026-12-12T12:00:00Z')
@@ -54,7 +54,7 @@ it('uses owner midnights across DST and clips a month-end anchor without driftin
   })
   expect(midnight('2026-03-09') - midnight('2026-03-08')).toBe(23 * 3600000)
 })
-it('allows only one delivery address and encodes the attachment and subject', () => {
+it('validates each delivery address and encodes the attachment and subject', () => {
   const content = {
     subject: 'Test\r\nBcc: other@example.com',
     message: 'Text',
@@ -64,10 +64,11 @@ it('allows only one delivery address and encodes the attachment and subject', ()
   expect(() =>
     compose('from@example.com', 'to@example.com\r\nBcc: x@example.com', content),
   ).toThrow()
-  const mime = Buffer.from(
-    compose('from@example.com', 'to@example.com', content),
-    'base64url',
-  ).toString()
+  const to = recipients('To@example.com, TO@example.com\nteam@example.org; other@example.org')
+  expect(to).toBe('to@example.com, team@example.org, other@example.org')
+  expect(() => recipients('to@example.com\r\nBcc: private@example.com')).toThrow()
+  const mime = Buffer.from(compose('from@example.com', to, content), 'base64url').toString()
+  expect(mime).toContain('To: to@example.com,\r\n team@example.org,\r\n other@example.org')
   expect(mime).not.toContain('Bcc:')
   expect(mime).toContain('application/pdf')
   expect(mime).toContain('c2FtcGxl')

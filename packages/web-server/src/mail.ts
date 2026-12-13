@@ -44,9 +44,28 @@ export interface Mail {
   send: (to: string, content: Attachment) => Promise<void>
 }
 
-export function address(s: string) {
-  if (!emailPattern.test(s) || s.length > 254) throw new HttpError(422, 'Enter one email address.')
+function address(s: string) {
+  const [local, domain] = s.split('@')
+  if (
+    !emailPattern.test(s) ||
+    s.length > 254 ||
+    local.length > 64 ||
+    local.startsWith('.') ||
+    local.endsWith('.') ||
+    local.includes('..') ||
+    domain
+      .split('.')
+      .some((label) => !label || label.length > 63 || label.startsWith('-') || label.endsWith('-'))
+  )
+    throw new HttpError(422, 'Check each email address.')
   return s
+}
+export function recipients(input: string) {
+  const addresses = input
+    .split(/[,;\r\n]/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+  return [...new Set(addresses.map(address))].join(', ')
 }
 const encoded = (data: Buffer) =>
   data
@@ -60,7 +79,7 @@ export function compose(sender: string, to: string, content: Attachment) {
   return Buffer.from(
     [
       'From: ' + address(sender),
-      'To: ' + address(to),
+      'To: ' + to.split(', ').map(address).join(',\r\n '),
       'Subject: =?utf-8?B?' + Buffer.from(subject).toString('base64') + '?=',
       'MIME-Version: 1.0',
       'Content-Type: multipart/mixed; boundary="' + boundary + '"',

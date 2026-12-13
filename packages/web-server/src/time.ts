@@ -50,8 +50,25 @@ import {
   type WorkBlock,
 } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
-import { activeBlocks, agreement, billingCycle, midnight, spending } from './billing-cycle'
-import { billingPdf } from './billing-pdf'
+import {
+  APPROVAL_FILE_BYTES,
+  MAX_EXPENSE_CENTS,
+  readApprovalFile,
+  recordApproval,
+  spending,
+} from './billing-approvals'
+import { activeBlocks, agreement, billingCycle, midnight } from './billing-cycle'
+import {
+  delivery,
+  deliverySettings,
+  type RequestRecord,
+  requestDetails,
+  requestEmail,
+  requestedMinutes,
+  requestKey,
+  sendOnce,
+} from './billing-mail'
+import { billingPdf, money } from './billing-pdf'
 import {
   type CollabStateSync,
   personIdForEmail,
@@ -96,7 +113,7 @@ import {
   summarizeGroups,
   type WorkDrafter,
 } from './invoice-work'
-import { address, type Mail } from './mail'
+import type { Mail } from './mail'
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
@@ -116,7 +133,6 @@ const ENTRY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/
 const INVOICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/
 const MONTH_ONLY_RE = /^\d{4}-(?:0[1-9]|1[0-2])$/
-const MAX_EXPENSE_CENTS = 100_000_000
 const WS_THROTTLE_MS = 30_000
 const GIT_COMMIT_SCAN_TIMEOUT_MS = 3_000
 const DAY_MS = 86_400_000
@@ -241,6 +257,7 @@ export class TimeActivityRecorder {
 }
 
 export interface TimeRoutesDeps {
+  publicHost?: string | null
   mail?: Mail
   schedule?: (run: (project: string, owner: string) => Promise<void>) => void
   reminder?: (project: string, key: string, body: string) => void
@@ -1949,30 +1966,64 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     if (n < 0 || n > max) throw new HttpError(422, 'Check the amount or hours.')
     return n
   }
-  const delivery = (id: string) =>
-    JSON.parse(deps.store.ownerBilling('delivery:' + id) ?? 'null') as {
-      to: string
-      sender: string
-    } | null
-  const mailState = (project: string) => ({
-    sender: deps.mail?.sender() ?? null,
-    recipient: delivery(project)?.to ?? '',
-    enabled: !!delivery(project) && delivery(project)?.sender === deps.mail?.sender(),
-    log: deps.store.listOwnerBilling('sent').flatMap((r) => {
-      const item = JSON.parse(r.data)
-      return item.project === project ? [item] : []
-    }),
-  })
+  const rateFor = (settings: ProjectSettings) =>
+    settings.billing_overage_rate_cents ?? projectEffectiveRate(settings).effective_rate_cents
+  const includedMinutes = (settings: ProjectSettings) =>
+    computeRetainerPeriod({
+      retainerCents: settings.billing_retainer_cents,
+      retainerHours: settings.billing_retainer_hours,
+      effectiveRateCents: projectEffectiveRate(settings).effective_rate_cents,
+      billableMinutes: 0,
+    }).includedMinutes
+  const approvers = (project: string) => {
+    const users = deps.users?.()
+    if (!users || !deps.publicHost) return []
+    return users
+      .list()
+      .filter((u) => {
+        const resolved = users.resolve({ viaCloudflare: true, email: u.email })
+        return (
+          resolved.ok &&
+          resolved.user.role === 'collaborator' &&
+          canAccessProject(resolved.user, project)
+        )
+      })
+      .map(({ name, email }) => ({ name, email }))
+  }
+  const mailState = (project: string) => {
+    const destination = delivery(deps.store, project)
+    const sender = deps.mail?.sender() ?? null
+    const connected = !!sender && sender === destination.sender
+    return {
+      sender,
+      recipient: destination.to,
+      approver: destination.approver,
+      approvers: approvers(project),
+      enabled: connected && destination.enabled,
+      overage: { ...destination.overage, enabled: connected && destination.overage.enabled },
+      log: deps.store.listOwnerBilling('sent').flatMap((r) => {
+        const item = JSON.parse(r.data)
+        return item.project === project ? [item] : []
+      }),
+    }
+  }
   router.on(
     'POST',
     '/api/time/projects/:projectId/delivery',
     async (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
-      const to = requiredString(body, 'to').trim()
-      const sender = deps.mail?.sender()
-      if (to && !sender) throw new HttpError(409, 'Connect Gmail before enabling delivery.')
-      deps.store.saveOwnerBilling('delivery:' + project.id, to ? { sender, to: address(to) } : null)
+      const plan = agreement(deps.store, project.id)
+      const settings = deliverySettings(
+        body,
+        deps.mail?.sender() ?? null,
+        includedMinutes(project.settings),
+        plan ? billingCycle(plan, ownerDay(now())).next : undefined,
+        approvers(project.id).map((p) => p.email),
+      )
+      if (settings.overage.enabled && rateFor(project.settings) <= 0)
+        throw new HttpError(422, 'Set an hourly rate before requesting extra time.')
+      deps.store.saveOwnerBilling('delivery:' + project.id, settings)
       return mailState(project.id)
     },
     { ownerOnly: true },
@@ -2078,11 +2129,31 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       midnight(from)
       if (!plan || from < plan.first || billingCycle(plan, from).from !== from)
         throw new HttpError(422, 'Choose a billing period.')
-      const extraMinutes = bounded(body, 'extraMinutes', 31 * 24 * 60)
-      const expenseCents = bounded(body, 'expenseCents', MAX_EXPENSE_CENTS)
-      const approved = { extraMinutes, expenseCents, at: now() }
-      deps.store.saveOwnerBilling('spending:' + project.id + ':' + from, approved)
-      return approved
+      if (
+        listAllProjectInvoices(project.id, project.name).some(
+          (i) => i.presentation?.cycle?.from === from,
+        )
+      )
+        throw new HttpError(409, 'This billing period has already been invoiced.')
+      return recordApproval(deps.store, project.id, from, rateFor(project.settings), body, now())
+    },
+    { ownerOnly: true, maxBodyBytes: 2 * APPROVAL_FILE_BYTES },
+  )
+  router.on(
+    'GET',
+    '/api/time/projects/:projectId/spending/:id',
+    (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const file = readApprovalFile(deps.store, project.id, ctx.params.id)
+      ctx.res.setHeader('Content-Type', 'application/octet-stream')
+      ctx.res.setHeader(
+        'Content-Disposition',
+        "attachment; filename*=UTF-8''" + encodeURIComponent(file.name),
+      )
+      ctx.res.setHeader('X-Content-Type-Options', 'nosniff')
+      ctx.res.setHeader('Cache-Control', 'no-store')
+      ctx.res.end(file.data)
+      return RAW
     },
     { ownerOnly: true },
   )
@@ -2315,7 +2386,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
                 ...cycle,
                 plan,
                 mail: mailState(project.id),
-                approval: spending(deps.store, project.id, cycle.from),
+                approval: spending(deps.store, project.id, cycle.from, rateFor(project.settings)),
               },
             }
           : {}),
@@ -3090,7 +3161,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const plan = agreement(deps.store, project.id)
     if (plan) midnight(rangeStart)
     const cycle = plan ? billingCycle(plan, rangeStart) : null
-    const approval = cycle ? spending(deps.store, project.id, cycle.from) : null
     if (cycle && plan) {
       if (
         !DATE_ONLY_RE.test(rangeStart) ||
@@ -3696,11 +3766,16 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
       if (!result.ok) return { result, hubPrefix, year, seq, selectedExpenses }
       const snapshot = result.invoice
+      const approval = cycle
+        ? spending(deps.store, project.id, cycle.from, rateFor(project.settings))
+        : null
       if (
         cycle &&
         approval &&
         !preview &&
-        ((snapshot.retainer_summary?.overage_minutes ?? 0) > approval.extraMinutes ||
+        ((approval.extraCents !== undefined
+          ? (snapshot.retainer_summary?.overage_cents ?? 0) > approval.extraCents
+          : (snapshot.retainer_summary?.overage_minutes ?? 0) > approval.extraMinutes) ||
           snapshot.expenses_cents > Math.max(cycle.expenseLimit, approval.expenseCents))
       )
         throw new HttpError(
@@ -3709,7 +3784,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         )
       // Clock, provisional number and sync timestamps can advance between preview and issue.
       const revision = fingerprint([
-        ...(cycle ? [delivery(project.id), deps.mail?.sender(), approval] : []),
+        ...(cycle ? [delivery(deps.store, project.id), deps.mail?.sender(), approval] : []),
         snapshot.project_id,
         snapshot.client,
         snapshot.billing_profile,
@@ -3740,6 +3815,166 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     }
     return preview ? deps.store.previewBilling(calculate) : calculate()
   }
+
+  function requestedCost(invoice: InvoiceSnapshot, minutes: number) {
+    return Math.round((minutes * (invoice.retainer_summary?.overage_rate_cents ?? 0)) / 60)
+  }
+  async function sendRequest(invoice: InvoiceSnapshot, requestedCents: number, replace?: string) {
+    const { project_id: id } = invoice
+    const destination = delivery(deps.store, id)
+    const plan = agreement(deps.store, id)
+    const range = plan && billingCycle(plan, ownerDay(now()))
+    if (!range || range.from !== invoice.presentation?.cycle?.from)
+      throw new HttpError(409, 'Requests are only available for the current period.')
+    if (!destination.to || !deps.mail || destination.sender !== deps.mail.sender())
+      throw new HttpError(409, 'Check the billing recipients and Gmail connection.')
+    if (destination.approver && !approvers(id).some((p) => p.email === destination.approver))
+      throw new HttpError(409, 'Choose a current project contact to approve extra hours.')
+    const request = requestDetails(invoice, requestedCents)
+    const approvalRevision = fingerprint(spending(deps.store, id, range.from, request.rateCents))
+    const content = await requestEmail(
+      invoice,
+      request,
+      ownerDay(now()),
+      destination.approver ? deps.publicHost : null,
+    )
+    if (
+      now() > range.toMs ||
+      fingerprint(destination) !== fingerprint(delivery(deps.store, id)) ||
+      approvalRevision !== fingerprint(spending(deps.store, id, range.from, request.rateCents))
+    )
+      return
+    return sendOnce(
+      deps.store,
+      deps.mail,
+      id,
+      'request:' + range.from,
+      destination,
+      content,
+      now(),
+      { request, approvalRevision, approver: destination.approver },
+      replace,
+    )
+  }
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/requests',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const body = objectBody(await ctx.body())
+      const { result } = await prepareInvoiceInput(project, body, ctx.user, true)
+      if (
+        !result.ok ||
+        result.revision !== body.revision ||
+        result.blockingCount ||
+        result.behindPeers?.length
+      )
+        throw new HttpError(409, 'Refresh the work summary and check Activity before sending.')
+      const status = await sendRequest(
+        result.invoice,
+        bounded(body, 'cents', MAX_EXPENSE_CENTS),
+        optionalString(body, 'replace'),
+      )
+      if (!status)
+        throw new HttpError(409, 'The request changed or was already sent. Refresh the overview.')
+      return { status }
+    },
+    { ownerOnly: true },
+  )
+
+  // A link can be opened by a mail scanner. Only a signed-in project contact
+  // can make a decision, and only via an explicit POST on the open period.
+  for (const method of ['GET', 'POST'])
+    router.on(
+      method,
+      '/api/time/projects/:projectId/requests/:id',
+      async (ctx) => {
+        const body = method === 'POST' ? objectBody(await ctx.body()) : undefined
+        const cents = body ? optionalInt(body, 'cents') : undefined
+        if (body && (cents === undefined || cents < 0 || cents > MAX_EXPENSE_CENTS))
+          throw new HttpError(422, 'Enter a valid dollar amount.')
+        const project = requireBillingProject(ctx.user, ctx.params.projectId)
+        const plan = agreement(deps.store, project.id)
+        if (!plan) throw new HttpError(404, 'Billing period not found.')
+        const cycle = billingCycle(plan, ownerDay(now()))
+        const test = /^test-(\d+)$/.exec(ctx.params.id)
+        const decision = cents !== undefined ? { cents, at: now() } : undefined
+        if (test && ctx.user?.role === 'owner') {
+          const { result } = await prepareInvoiceInput(
+            project,
+            { range_start: cycle.from, range_end: cycle.to },
+            ctx.user,
+            true,
+          )
+          if (!result.ok) throw new HttpError(409, 'Refresh the work summary before testing.')
+          return { ...requestDetails(result.invoice, Number(test[1])), test: true, decision }
+        }
+        const key = requestKey(project.id, cycle.from)
+        const saved = JSON.parse(deps.store.ownerBilling(key) ?? 'null') as RequestRecord | null
+        const email = ctx.user?.email
+        if (
+          !email ||
+          ctx.user?.mode !== 'cloudflare-access' ||
+          !isCollaborator(ctx.user) ||
+          !saved?.request ||
+          saved.request.id !== ctx.params.id ||
+          saved.approver !== email ||
+          delivery(deps.store, project.id).approver !== email
+        )
+          throw new HttpError(
+            403,
+            'Use the invited account and the latest approval link for this period.',
+          )
+        const { request } = saved
+        if (request.decision) {
+          if (decision && decision.cents !== request.decision.cents)
+            throw new HttpError(
+              409,
+              'A decision is already recorded. Ask for a new request to change it.',
+            )
+          return request
+        }
+        const approval = spending(deps.store, project.id, cycle.from, request.rateCents)
+        if (
+          request.through !== cycle.to ||
+          includedMinutes(project.settings) !== request.includedMinutes ||
+          rateFor(project.settings) !== request.rateCents ||
+          saved.approvalRevision !== fingerprint(approval)
+        )
+          throw new HttpError(
+            409,
+            'The billing terms or approval changed. Ask for an updated request.',
+          )
+        if (!decision) return request
+        deps.store.syncHandle().transaction(() => {
+          recordApproval(
+            deps.store,
+            project.id,
+            cycle.from,
+            request.rateCents,
+            {
+              extraCents: decision.cents,
+              expenseCents: approval.expenseCents,
+              note:
+                'Confirmed by ' + email + ' on ' + ownerDay(decision.at) + ' for this period only.',
+            },
+            decision.at,
+          )
+          request.decision = decision
+          deps.store.saveOwnerBilling(key, saved)
+        })
+        deps.reminder?.(
+          project.id,
+          key + ':' + request.id,
+          'The client confirmed a limit of ' +
+            money(decision.cents) +
+            ' for extra work this period.',
+        )
+        return request
+      },
+      { collaborator: true },
+    )
 
   // Use the existing owner maintenance tick. Keep drafts dynamic and unnumbered
   // until the owner issues the reviewed statement, even if a reminder is missed.
@@ -3810,35 +4045,79 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           'hours',
           'Check the remaining retainer hours and any extra time approved for this period.',
         )
-      if (
-        result.invoice.expenses_cents >
-        Math.max(plan.expenseLimit, spending(deps.store, id, range.from).expenseCents)
-      )
+      const approved = spending(deps.store, id, range.from, rateFor(project.settings))
+      if (result.invoice.expenses_cents > Math.max(plan.expenseLimit, approved.expenseCents))
         note('costs', 'Project expenses exceed the recorded approval.')
+      const destination = delivery(deps.store, id)
+      const options = destination.overage
+      if (
+        !options.enabled ||
+        !burn ||
+        !burn.available_minutes ||
+        !burn.used_minutes ||
+        (options.startFrom && range.from < options.startFrom) ||
+        (approved.extraCents ?? approved.extraMinutes) > 0 ||
+        burn.remaining_minutes > options.remainingMinutes
+      )
+        continue
+      if (deps.store.ownerBilling(requestKey(id, range.from))) continue
+      if (
+        burn.overage_minutes ||
+        result.blockingCount ||
+        result.behindPeers?.length ||
+        !deps.mail ||
+        destination.sender !== deps.mail.sender() ||
+        !burn.overage_rate_cents
+      ) {
+        note(
+          'check-request',
+          'No request for extra hours was sent. Check the current hours, approvals and billing email settings.',
+        )
+        continue
+      }
+      const status = await sendRequest(
+        result.invoice,
+        requestedCost(result.invoice, options.requestMinutes),
+      )
+      if (status === 'unconfirmed')
+        note(
+          'check-sent',
+          'Delivery of the extra hours request is uncertain. Check Sent in Gmail before contacting the client.',
+        )
     }
   })
 
-  const deliverInvoice = async (invoice: InvoiceSnapshot) => {
-    const sender = deps.mail?.sender()
-    const destination = delivery(invoice.project_id)
-    if (!destination || !invoice.presentation?.cycle) return
-    const key = 'sent:' + invoice.project_id + ':' + invoice.id
-    if (deps.store.ownerBilling(key)) return
-    const record = { project: invoice.project_id, id: invoice.id, to: destination.to, at: now() }
-    // Claim before awaiting the provider. An interrupted response is ambiguous.
-    deps.store.saveOwnerBilling(key, { ...record, status: 'sending' })
+  const deliverInvoice = async (
+    invoice: InvoiceSnapshot,
+    destination: ReturnType<typeof delivery>,
+  ) => {
+    if (!destination.enabled || !invoice.presentation?.cycle) return
     try {
-      if (!sender || !deps.mail || destination.sender !== sender) throw new Error()
+      if (!deps.mail || destination.sender !== deps.mail.sender())
+        throw new Error('Sender unavailable')
       const pdf = await billingPdf(invoice, 'invoice', ownerDay(now()))
-      await deps.mail.send(destination.to, {
-        pdf,
-        subject: invoice.project_name + ' invoice ' + invoice.display_number,
-        filename: 'invoice.pdf',
-        message: 'Attached is the monthly invoice for ' + invoice.project_name + '. Thank you.',
-      })
-      deps.store.saveOwnerBilling(key, { ...record, status: 'sent' })
+      await sendOnce(
+        deps.store,
+        deps.mail,
+        invoice.project_id,
+        invoice.id,
+        destination,
+        {
+          pdf,
+          subject: invoice.project_name + ' invoice ' + invoice.display_number,
+          filename: 'invoice.pdf',
+          message: 'Attached is the monthly invoice for ' + invoice.project_name + '. Thank you.',
+        },
+        now(),
+      )
     } catch {
-      deps.store.saveOwnerBilling(key, { ...record, status: 'unconfirmed' })
+      deps.store.saveOwnerBilling('sent:' + invoice.project_id + ':' + invoice.id, {
+        project: invoice.project_id,
+        id: invoice.id,
+        to: destination.to,
+        at: now(),
+        status: 'unconfirmed',
+      })
     }
   }
   router.on(
@@ -3848,7 +4127,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
       const kind = requiredString(body, 'kind')
-      if (kind !== 'progress' && kind !== 'draft' && kind !== 'invoice')
+      if (kind !== 'progress' && kind !== 'draft' && kind !== 'invoice' && kind !== 'request')
         throw new HttpError(422, 'Choose a billing document.')
       let invoice: InvoiceSnapshot
       if (kind === 'invoice') {
@@ -3863,7 +4142,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           throw new HttpError(409, 'Work changed. Refresh your overview before exporting.')
         invoice = result.invoice
       }
-      const pdf = await billingPdf(invoice, kind, ownerDay(now()))
+      if (kind === 'request' && body.test !== true)
+        throw new HttpError(422, 'Only test requests can be sent here.')
+      const request =
+        kind === 'request'
+          ? await requestEmail(
+              invoice,
+              requestDetails(invoice, requestedCost(invoice, requestedMinutes(body))),
+              ownerDay(now()),
+              delivery(deps.store, project.id).approver ? deps.publicHost : null,
+              true,
+            )
+          : null
+      const pdf =
+        request?.pdf ??
+        (await billingPdf(invoice, kind === 'request' ? 'progress' : kind, ownerDay(now())))
       const filename = kind + '-' + invoice.presentation?.cycle?.from + '.pdf'
       if (body.test === true) {
         const sender = deps.mail?.sender()
@@ -3871,13 +4164,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         if (!deps.mail || !sender || sender !== me.email)
           throw new HttpError(409, 'Connect your own Gmail account before sending a test.')
         try {
-          await deps.mail.send(sender, {
-            pdf,
-            filename,
-            subject:
-              '[TEST] ' + project.name + ' ' + (kind === 'progress' ? 'work progress' : 'invoice'),
-            message: 'Test copy for your review only. No payment requested.',
-          })
+          await deps.mail.send(
+            sender,
+            request
+              ? { ...request, subject: '[TEST] ' + request.subject }
+              : {
+                  pdf,
+                  filename,
+                  subject:
+                    '[TEST] ' +
+                    project.name +
+                    ' ' +
+                    (kind === 'progress' ? 'work progress' : 'invoice'),
+                  message: 'Test copy for your review only. No payment requested.',
+                },
+          )
         } catch {
           throw new HttpError(
             502,
@@ -4052,6 +4353,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(409, (error as Error).message)
       }
 
+      const destination = delivery(deps.store, project.id)
       // Mirror BOTH locked time entries AND locked project expenses alongside the frozen invoice.
       for (const entryId of entryIds) {
         const lockedEntry = deps.store.getTimeEntry(entryId)
@@ -4080,7 +4382,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           })
       }
 
-      await deliverInvoice(invoice)
+      await deliverInvoice(invoice, destination)
       return { invoice }
     },
     { ownerOnly: true },
