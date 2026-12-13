@@ -2836,8 +2836,12 @@ describe('Owner monthly billing', () => {
           },
         },
       })
-      expect(await activity(0)).toMatchObject({ totals: { billable_minutes: 1290 } })
-      expect(await activity(-1)).toMatchObject({ totals: { billable_minutes: 15 } })
+      expect(await activity(0)).toMatchObject({ totals: { billable_minutes: 1290 }, expenses: [] })
+      expect(await activity(-1)).toMatchObject({
+        totals: { billable_minutes: 15 },
+        cycle: { to: '2026-12-11' },
+        expenses: [{ incurred_on: '2026-12-11', amount_cents: 3000 }],
+      })
       expect(store.listTimeEntries({ projectId })).toEqual(saved)
       wall = Date.parse('2027-01-12T05:01:00Z')
       expect((await post('/invoices', { ...period, revision: initial.revision })).status).toBe(409)

@@ -53,10 +53,10 @@ export function billingCycle(plan: Agreement, today: string, offset = 0) {
   // Leave the payment date, renewal day and expense window on the original schedule.
   const opening = plan.includeEarlierWork ? plan.first.slice(0, 8) + '01' : plan.first
   const workFrom = from === plan.first ? opening : from
-  const until = next === plan.first ? opening : next
-  const to = iso(Date.parse(until) - DAY)
+  const workUntil = next === plan.first ? opening : next
+  const to = iso(month(index + 1) - DAY)
   const fromMs = midnight(workFrom)
-  const toMs = midnight(until) - 1
+  const toMs = midnight(workUntil) - 1
   return {
     from,
     workFrom,
