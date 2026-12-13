@@ -33,6 +33,9 @@ export function useMediaQuery(query: string, defaultValue = false): boolean {
 
     // Listen for changes
     const handler = (event: MediaQueryListEvent) => {
+      // Printing changes the viewport and pointer type. Switching the app
+      // frame in response unmounts the invoice before Chrome lays it out.
+      if (window.matchMedia('print').matches) return
       setMatches(event.matches)
     }
 
