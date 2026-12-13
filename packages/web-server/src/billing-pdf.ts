@@ -99,16 +99,8 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
   y -= 10
   text(title, 25, headline)
   y -= 3
-  const earlier = cycle.earlierWork
-  const start = progress && earlier ? earlier.from : cycle.from
-  text(
-    (earlier && !progress ? 'Retainer period · ' : '') +
-      date(start) +
-      ' – ' +
-      date(progress && asOf < cycle.to ? asOf : cycle.to),
-    12,
-    bold,
-  )
+  const start = cycle.workStart ?? cycle.earlierWork?.from ?? cycle.from
+  text(date(start) + ' – ' + date(progress && asOf < cycle.to ? asOf : cycle.to), 12, bold)
   if (profile?.payee) text('Prepared by ' + profile.payee, 10, regular, muted)
   if (!progress) {
     text(
@@ -135,23 +127,10 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
       text(group.description, 10, regular, muted)
     y -= 8
   }
-  room((progress ? 120 : 240) + (earlier ? 15 : 0))
+  room(progress ? 120 : 240)
   rule()
   row('Hours worked', hours(invoice.total_minutes), true)
-  if (earlier) {
-    text(
-      'Includes ' +
-        hours(earlier.minutes) +
-        ' of work starting ' +
-        date(earlier.from) +
-        ', before the first retainer began.',
-      10,
-      regular,
-      muted,
-    )
-    y -= 5
-  }
-  row('Included in the retainer', hours(plan.available_minutes))
+  row('Included hours', hours(plan.available_minutes))
   row(
     plan.overage_minutes ? 'Additional hours' : 'Hours remaining',
     hours(plan.overage_minutes || plan.remaining_minutes),
@@ -162,20 +141,12 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
     text('For information only. No payment requested.', 11, bold, accent)
     text('Current service period ends ' + date(cycle.to) + '.', 10, regular, muted)
   } else {
-    if (cycle.openingPaid)
-      text(
-        'Opening retainer received ' +
-          date(cycle.from) +
-          ' · ' +
-          money(cycle.openingPaid) +
-          ' paid',
-        10,
-        regular,
-        muted,
-      )
-    y -= 5
-    if (plan.overage_minutes)
-      row('Additional hours at ' + money(plan.overage_rate_cents) + '/h', money(plan.overage_cents))
+    row(
+      plan.overage_minutes
+        ? 'Additional labor at ' + money(plan.overage_rate_cents) + '/h'
+        : 'Additional labor',
+      money(plan.overage_cents),
+    )
     if (invoice.expenses_cents) row('Project tools and expenses', money(invoice.expenses_cents))
     row(
       'Next retainer · ' + date(cycle.next) + ' – ' + date(cycle.nextEnd),
@@ -187,9 +158,10 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
     text(
       'Retainer due ' +
         date(cycle.next) +
-        '. Additional hours and expenses due ' +
-        date(cycle.due) +
-        '.',
+        '.' +
+        (plan.overage_cents || invoice.expenses_cents
+          ? ' Other charges due ' + date(cycle.due) + '.'
+          : ''),
       10,
       regular,
       muted,

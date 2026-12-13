@@ -345,7 +345,7 @@ export interface InvoiceSnapshot {
       next: string
       nextEnd: string
       due: string
-      openingPaid: number
+      workStart?: string
       earlierWork?: { from: string; minutes: number }
     }
     summary: string

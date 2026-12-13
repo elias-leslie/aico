@@ -101,6 +101,15 @@ function Allowance({ invoice }: { invoice: InvoiceSnapshot }) {
   const plan = invoice.retainer_summary
   const line = invoice.retainer_line
   if (!coversHours(invoice)) return null
+  if (invoice.presentation?.cycle && plan?.available_minutes) {
+    return (
+      <p className={styles.allowance}>
+        <strong>{hours(invoice.total_minutes)} worked</strong> ·{' '}
+        {hours(plan.available_minutes)} included ·{' '}
+        {hours(plan.remaining_minutes)} remaining
+      </p>
+    )
+  }
   if (!plan?.available_minutes) {
     return (
       <p className={styles.allowance}>
@@ -189,9 +198,6 @@ function Charges({
             )}
           </p>
         )}
-      {presentation?.cycle?.openingPaid ? (
-        <p>Opening retainer paid · {money(presentation.cycle.openingPaid)}</p>
-      ) : null}
       <dl className={styles.ledger}>
         {retainer > 0 && (
           <div>
@@ -211,7 +217,7 @@ function Charges({
         {covered && plan && plan.overage_minutes > 0 ? (
           <div>
             <dt>
-              Overage{' '}
+              {presentation?.cycle ? 'Additional labor' : 'Overage'}{' '}
               <span>
                 · {hours(plan.overage_minutes)} at{' '}
                 {money(plan.overage_rate_cents)}/h
@@ -223,11 +229,17 @@ function Charges({
             <dd>{money(plan.overage_cents)}</dd>
           </div>
         ) : (
-          (labor > 0 || (!covered && invoice.total_minutes > 0)) && (
+          (presentation?.cycle ||
+            labor > 0 ||
+            (!covered && invoice.total_minutes > 0)) && (
             <div>
               <dt>
                 {covered ? (
-                  'Overage'
+                  presentation?.cycle ? (
+                    'Additional labor'
+                  ) : (
+                    'Overage'
+                  )
                 ) : (
                   <>
                     Hourly work <span>· {hours(invoice.total_minutes)}</span>
@@ -311,6 +323,7 @@ export function InvoiceView({
 }) {
   const { presentation, billing_profile: profile } = invoice
   const client = clientName(invoice)
+  const cycle = presentation?.cycle
   const covered = coversHours(invoice)
   const currency = /^[a-z]{3}$/i.test(invoice.currency)
     ? invoice.currency.toUpperCase()
@@ -394,12 +407,15 @@ export function InvoiceView({
               {isPreview ? 'Draft date' : 'Issued'}{' '}
               <strong>{date(invoice.issued_at)}</strong>
             </p>
-            <p>
-              {presentation?.cycle?.earlierWork ? 'Retainer period' : 'Period'}
-            </p>
+            <p>{cycle ? 'Work period' : 'Period'}</p>
             <strong>
-              {date(presentation?.cycle?.from ?? invoice.range_start)} –{' '}
-              {date(presentation?.cycle?.to ?? invoice.range_end)}
+              {date(
+                cycle?.workStart ??
+                  cycle?.earlierWork?.from ??
+                  cycle?.from ??
+                  invoice.range_start,
+              )}{' '}
+              – {date(cycle?.to ?? invoice.range_end)}
             </strong>
           </div>
         </header>
@@ -449,19 +465,14 @@ export function InvoiceView({
           </table>
         )}
         <Allowance invoice={invoice} />
-        {presentation?.cycle?.earlierWork && (
-          <p>
-            Includes {hours(presentation.cycle.earlierWork.minutes)} of work
-            starting {date(presentation.cycle.earlierWork.from)}, before the
-            first retainer began.
-          </p>
-        )}
         <Charges invoice={invoice} currency={currency} />
-        {presentation?.cycle && (
+        {cycle && (
           <p>
-            Retainer due {date(presentation.cycle.next)}. Extra hours and
-            expenses due {date(presentation.cycle.due)}. Receipts available upon
-            request.
+            Retainer due {date(cycle.next)}.
+            {!!(invoice.expenses_cents || invoice.labor_cents) && (
+              <> Other charges due {date(cycle.due)}.</>
+            )}
+            {!!invoice.expenses_cents && ' Receipts available upon request.'}
           </p>
         )}
         {profile &&

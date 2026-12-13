@@ -2830,13 +2830,18 @@ describe('Owner monthly billing', () => {
             cycle: {
               from: '2026-12-12',
               next: '2027-01-12',
-              openingPaid: 300000,
-              earlierWork: { from: '2026-12-07', minutes: 405 },
+              workStart: '2026-12-07',
             },
           },
         },
       })
-      expect(await activity(0)).toMatchObject({ totals: { billable_minutes: 1290 }, expenses: [] })
+      expect(current.invoice).toMatchObject({ range_start: '2026-12-07T05:00:00.000Z' })
+      expect(JSON.stringify(current.invoice)).not.toMatch(/openingPaid|earlierWork/)
+      expect(await activity(0)).toMatchObject({
+        cycle: { openingPaid: 300000 },
+        totals: { billable_minutes: 1290 },
+        expenses: [],
+      })
       expect(await activity(-1)).toMatchObject({
         totals: { billable_minutes: 15 },
         cycle: { to: '2026-12-11' },
@@ -2858,7 +2863,7 @@ describe('Owner monthly billing', () => {
       expect(next.body).toMatchObject({
         invoice: {
           total_minutes: 0,
-          presentation: { cycle: { from: '2027-01-12', openingPaid: 0 } },
+          presentation: { cycle: { from: '2027-01-12', workStart: '2027-01-12' } },
         },
       })
     } finally {
@@ -2942,7 +2947,7 @@ describe('Owner monthly billing', () => {
               to: dates.range_end,
               next: '2027-01-12',
               due: '2027-01-26',
-              openingPaid: 300000,
+              workStart: dates.range_start,
             },
           },
         },

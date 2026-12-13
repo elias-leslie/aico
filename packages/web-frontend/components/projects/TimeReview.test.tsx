@@ -128,7 +128,7 @@ function setup(changes: Partial<ProjectTimeResponse> = {}, owner = true) {
           project_id: project.id,
           project_name: project.name,
           presentation: {
-            cycle: data.cycle,
+            cycle: { ...data.cycle, workStart: '2027-12-07' },
             deliverables: [
               {
                 title: 'Directory search',
@@ -218,6 +218,10 @@ describe('Reviewing project time', () => {
     setupCycle()
     expect(await screen.findByText('Simplified the filters.')).toBeVisible()
     expect(screen.getByRole('progressbar')).toHaveAttribute('value', '60')
+    expect(screen.getByText(/Dec 7, 2027.*Jan 11, 2028/)).toBeVisible()
+    expect(
+      screen.queryByText(/before the first retainer|Retainer paid/),
+    ).toBeNull()
     expect(
       screen.queryByRole('button', { name: /Private.*Keep this note private/ }),
     ).toBeNull()

@@ -174,15 +174,14 @@ function clientDocument() {
 }
 
 describe('InvoiceView', () => {
-  it('separates the single payment received from next month and groups expenses in the print preview', () => {
+  it('shows one work period, the remaining hours and only the charges due in the print preview', () => {
     const cycle = {
       from: '2026-11-12',
       to: '2026-12-11',
       next: '2026-12-12',
       nextEnd: '2027-01-11',
       due: '2026-12-26',
-      openingPaid: 300000,
-      earlierWork: { from: '2026-11-07', minutes: 405 },
+      workStart: '2026-11-07',
     }
     render(
       <InvoiceView
@@ -191,11 +190,14 @@ describe('InvoiceView', () => {
       />,
     )
     const doc = clientDocument()
-    expect(within(doc).getAllByText(/Opening retainer paid/)).toHaveLength(1)
-    expect(doc).toHaveTextContent(
-      /Includes 6h 45m of work starting Nov 7, 2026/,
+    expect(doc).not.toHaveTextContent(
+      /Opening retainer|before the first|6h 45m|Nov 12, 2026/,
     )
-    expect(doc).toHaveTextContent(/Retainer period.*Nov 12, 2026/)
+    expect(doc).toHaveTextContent(/Work period.*Nov 7, 2026.*Dec 11, 2026/)
+    expect(doc).toHaveTextContent(
+      /9h 30m worked.*24h included.*14h 30m remaining/,
+    )
+    expect(doc).toHaveTextContent(/Additional labor.*\$0.00/)
     expect(doc).toHaveTextContent(/Next retainer.*Dec 12, 2026.*Jan 11, 2027/)
     expect(doc).toHaveTextContent(/Project tools and expenses.*\$400.00/)
     expect(doc).toHaveTextContent(/Total \(USD\).*\$3,400.00/)

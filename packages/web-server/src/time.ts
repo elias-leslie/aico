@@ -3588,17 +3588,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const name = typeof client === 'string' ? client : client?.name
       if (name && !rules.safe(name))
         throw new HttpError(422, 'Check the client name for private or unrelated details.')
-      // Freeze the early portion of the same priced entries, never a second charge.
-      const earlier =
+      // Use one work period in the document. Renewals and expense claims
+      // still use the regular billing day, regardless of when payment arrived.
+      const workStart =
         cycle && cycle.workFrom < cycle.from
-          ? eligible.filter((entry) => ownerDay(entry.started_at) < cycle.from)
-          : []
-      const earlierWork = earlier.length
-        ? {
-            from: ownerDay(Math.min(...earlier.map((entry) => Date.parse(entry.started_at)))),
-            minutes: earlier.reduce((total, entry) => total + effectiveMinutes(entry), 0),
-          }
-        : undefined
+          ? eligible.reduce((start, entry) => {
+              const day = ownerDay(entry.started_at)
+              return day < start ? day : start
+            }, cycle.from)
+          : cycle?.from
       const input: BuildInvoiceInput = {
         preview,
         presentation: {
@@ -3613,8 +3611,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
                   next: cycle.next,
                   nextEnd: cycle.nextEnd,
                   due: cycle.due,
-                  openingPaid: cycle.openingPaid,
-                  ...(earlierWork ? { earlierWork } : {}),
+                  workStart,
                 },
               }
             : {}),
@@ -3630,7 +3627,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         client: client || { name: publicLabel(project.name, 'Client') },
         roleTitle: publicLabel(roleTitle, '') || null,
         range: cycle
-          ? { start: cycle.fromIso, end: cycle.toIso }
+          ? {
+              start:
+                workStart && workStart !== cycle.workFrom
+                  ? new Date(midnight(workStart)).toISOString()
+                  : cycle.fromIso,
+              end: cycle.toIso,
+            }
           : { start: rangeStart, end: rangeEnd },
         entries: eligible.map((e) =>
           toTimeEntryRecord(

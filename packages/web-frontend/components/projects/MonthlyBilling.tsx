@@ -234,7 +234,8 @@ export function MonthlyBilling({
   const ready = result?.ok ? result : undefined
   const invoice = saved ?? ready?.invoice
   const plan = invoice?.retainer_summary
-  const earlier = invoice?.presentation?.cycle?.earlierWork
+  const period = invoice?.presentation?.cycle
+  const workStart = period?.workStart ?? period?.earlierWork?.from ?? from
   const spent = invoice?.expenses_cents ?? 0
   const extra = plan?.overage_minutes ?? 0
   const needsApproval =
@@ -431,7 +432,7 @@ export function MonthlyBilling({
           <div className={css.line}>
             <div>
               <h3>
-                {date(from)} – {date(to)}
+                {date(workStart)} – {date(to)}
               </h3>
               <span>
                 {data.billing.client} ·{' '}
@@ -530,21 +531,14 @@ export function MonthlyBilling({
                         />
                         <div className={css.line}>
                           <span>
-                            {cycle.openingPaid &&
-                            cycle.openingPaid === invoice.retainer_cents
-                              ? `Retainer paid · ${money(cycle.openingPaid)}`
-                              : `Retainer ${money(invoice.retainer_cents ?? 0)}${cycle.openingPaid ? ' · ' + money(cycle.openingPaid) + ' paid' : ''}`}
+                            Retainer {money(invoice.retainer_cents ?? 0)}
                           </span>
                           <span>Expenses {money(spent)}</span>
-                          <span>Extra time {money(plan.overage_cents)}</span>
+                          <span>
+                            Additional labor {money(plan.overage_cents)}
+                          </span>
                         </div>
                       </div>
-                      {earlier && (
-                        <p>
-                          Includes {hours(earlier.minutes)} of work starting{' '}
-                          {date(earlier.from)}, before the first retainer began.
-                        </p>
-                      )}
                       <div className={css.line}>
                         <h3>Work this period</h3>
                         <span>

@@ -340,7 +340,9 @@ export interface InvoicePresentation {
     next: string
     nextEnd: string
     due: string
-    openingPaid: number
+    /** Work covered, independent of the recurring billing date. */
+    workStart?: string
+    /** Older frozen snapshots only. */
     earlierWork?: { from: string; minutes: number }
   }
   readonly summary: string
@@ -445,15 +447,7 @@ export interface BuildInvoiceInput {
   preview?: boolean
   /** Reviewed client text keyed by the original time entry ID. */
   presentation?: {
-    cycle?: {
-      from: string
-      to: string
-      next: string
-      nextEnd: string
-      due: string
-      openingPaid: number
-      earlierWork?: { from: string; minutes: number }
-    }
+    cycle?: InvoicePresentation['cycle']
     summary: string
     appendix: boolean
     work: Readonly<Record<string, { title: string; description: string }>>
