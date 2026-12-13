@@ -1132,6 +1132,12 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       })
 
     try {
+      const desktop = await call('/api/files/open-in-app', {
+        method: 'POST',
+        body: JSON.stringify({ host: 'collab-gem', path: join(dir, 'example.pdf') }),
+      })
+      expect(desktop.status).toBe(403)
+      expect(await desktop.json()).toMatchObject({ error: 'owner_required' })
       // Filtered lists show only seeyousunday (no private-proj, no adhoc).
       const panes = (await (await call('/api/panes')).json()) as { items: { project_id: string }[] }
       expect(panes.items.map((p) => p.project_id)).toEqual(['seeyousunday'])

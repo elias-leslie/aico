@@ -32,7 +32,9 @@ See the [Changelog](../CHANGELOG.md) for shipped changes.
 
 **`files browser`** — Browse the session's working directory. Preview files, copy paths, insert paths into prompts — without leaving the terminal.
 
-**`files and shares`** — The session bar's Files opens Shared and Project. Shared lists what agents filed with `tether share` or attached to a question, newest first: each file opens in a preview (text and images) and each folder opens to browse, read where they are, never copied. Project browses the session's folder. A file path in the terminal (absolute or starting with `~/`) is a link: click it to open that file or folder in Files. A share is filed quietly: nothing pops up for one. When an agent needs you to look at something it asks, and the question's card has Open.
+**`files and shares`** — Click a file path in the terminal, or a linked file in an agent’s reply, to preview it in Files. Aico also recognizes older `sandbox:/` file links. In agent replies use `[report](/absolute/path/report.pdf)`. Files → Shared lists files an agent filed with `tether share` or attached to a question. These entries point to the originals.
+
+**Open in app** sends the original document to the default app on the computer named on the button. **Download** saves a copy on the device you’re using. The desktop action is available to the owner for common documents, media and ZIP files on this hub. Files from remote sessions, programs and unsupported formats stay in the viewer.
 
 **`project deep links`** — Open `/?project=myapp&dir=/path` to jump straight into a project workspace. Bookmark your setups.
 

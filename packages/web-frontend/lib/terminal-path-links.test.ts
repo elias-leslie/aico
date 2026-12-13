@@ -27,6 +27,18 @@ describe('findPaths', () => {
       { path: '/etc/hosts', start: 5, end: 15 },
     ])
   })
+
+  it('opens a sandbox file by its local name while matching the entire printed link', () => {
+    const target = 'sandbox:/mnt/data/Revised%20draft.pdf'
+    expect(findPaths(`(${target}),`)).toEqual([
+      { path: '/mnt/data/Revised draft.pdf', start: 1, end: target.length + 1 },
+    ])
+    expect(
+      paths(
+        'sandbox://server/path sandbox:relative sandbox:/%FF sandbox:/%2fhost',
+      ),
+    ).toEqual([])
+  })
 })
 
 describe('wrappedRows', () => {

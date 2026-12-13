@@ -16,6 +16,7 @@ import {
   NotFound,
   readFile,
 } from '@aico/tether-client/files'
+import { desktopFile } from './desktop-file'
 import type { RequestContext, Router } from './http'
 import type { Lifecycle } from './lifecycle'
 import { SHELL_MODE, type WebSession } from './sessions'
@@ -138,7 +139,7 @@ async function remoteFiles(
       'GET',
       `/v1/sessions/${encodeURIComponent(folder.sessionId)}/files/${route}${query}`,
     )
-    const { host: _host, ...answer } = body
+    const { host: _host, desktop: _desktop, ...answer } = body
     return answer
   } catch (error) {
     if (!(error instanceof TetherError)) throw toHttpError(error)
@@ -176,6 +177,7 @@ function registerFolderRoutes(
   tether: TetherClient,
   base: string,
   folders: Folders,
+  localHostName?: string,
 ): void {
   // Where the project folder is, so Everywhere can start in it; a folder on another host is
   // named by host (this computer's files are not that folder).
@@ -216,7 +218,9 @@ function registerFolderRoutes(
       const folder = await folders(ctx)
       if ('host' in folder) return remoteFiles(tether, folder, 'content', path)
       try {
-        return readFile(folder.root, path)
+        const file = readFile(folder.root, path)
+        if (ctx.user?.role === 'collaborator') return file
+        return { ...file, desktop: desktopFile(localHostName, join(folder.root, path)) }
       } catch (error) {
         throw translate(error)
       }
@@ -231,11 +235,21 @@ export function registerPaneFileRoutes(
   tether: TetherClient,
   localHostName?: string,
 ): void {
-  registerFolderRoutes(router, tether, '/api/panes/:paneId/files', (ctx) => {
-    validateUuid(ctx.params.paneId)
-    return paneFolder(life, ctx.params.paneId, ctx.user, localHostName)
-  })
-  registerFolderRoutes(router, tether, '/api/sessions/:sessionId/files', (ctx) =>
-    sessionFolder(life, ctx.params.sessionId, ctx.user, localHostName),
+  registerFolderRoutes(
+    router,
+    tether,
+    '/api/panes/:paneId/files',
+    (ctx) => {
+      validateUuid(ctx.params.paneId)
+      return paneFolder(life, ctx.params.paneId, ctx.user, localHostName)
+    },
+    localHostName,
+  )
+  registerFolderRoutes(
+    router,
+    tether,
+    '/api/sessions/:sessionId/files',
+    (ctx) => sessionFolder(life, ctx.params.sessionId, ctx.user, localHostName),
+    localHostName,
   )
 }

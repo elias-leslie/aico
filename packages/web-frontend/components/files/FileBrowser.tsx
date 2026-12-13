@@ -14,14 +14,17 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Monitor,
   X,
 } from 'lucide-react'
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { RenderedView } from '@/components/render/RenderedView'
 import {
+  type DesktopFile,
   type FilesSource,
   isHtmlPath,
   type ListingView,
+  openInApp,
   type PaneFileTreeEntry,
   rawFileUrl,
   sharedPageUrl,
@@ -440,6 +443,54 @@ export function FileBrowser({
   )
 }
 
+function OpenInApp({ file }: { file: DesktopFile }) {
+  const [state, setState] = useState<'ready' | 'opening' | 'sent'>('ready')
+  const [error, setError] = useState('')
+  useEffect(() => {
+    if (state !== 'sent') return
+    const reset = window.setTimeout(() => setState('ready'), 1500)
+    return () => window.clearTimeout(reset)
+  }, [state])
+  async function launch() {
+    setError('')
+    setState('opening')
+    try {
+      await openInApp(file)
+      setState('sent')
+    } catch (err) {
+      setState('ready')
+      setError(
+        err instanceof Error ? err.message : 'Couldn’t reach the desktop.',
+      )
+    }
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="lantern-btn small"
+        title={`Open the original in the default app on ${file.host}`}
+        disabled={state === 'opening'}
+        onClick={launch}
+      >
+        <Monitor className="h-3.5 w-3.5" />
+        <span aria-live="polite">
+          {state === 'sent'
+            ? `Sent to ${file.host}`
+            : state === 'opening'
+              ? 'Opening…'
+              : `Open in app · ${file.host}`}
+        </span>
+      </button>
+      {error && (
+        <span role="alert" className="basis-full text-xs">
+          {error}
+        </span>
+      )}
+    </>
+  )
+}
+
 /**
  * The chosen file of a folder: its name, size and kind, Open / Insert path /
  * Copy, and its text or image. A folder that is not a tab's opens images
@@ -602,21 +653,29 @@ export function FilePreview({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
-              {renderKind && selectedPath && (
-                <fieldset aria-label="View" className="lantern-seg compact">
-                  {(['rendered', 'source'] as const).map((option) => (
-                    <button
-                      key={option}
-                      type="button"
-                      aria-pressed={mode === option}
-                      onClick={() =>
-                        setPick({ path: selectedPath, mode: option })
-                      }
-                    >
-                      {option === 'rendered' ? 'Rendered' : 'Source'}
-                    </button>
-                  ))}
-                </fieldset>
+              {renderKind &&
+                selectedPath &&
+                !(renderKind === 'pdf' && content.data.is_binary) && (
+                  <fieldset aria-label="View" className="lantern-seg compact">
+                    {(['rendered', 'source'] as const).map((option) => (
+                      <button
+                        key={option}
+                        type="button"
+                        aria-pressed={mode === option}
+                        onClick={() =>
+                          setPick({ path: selectedPath, mode: option })
+                        }
+                      >
+                        {option === 'rendered' ? 'Rendered' : 'Source'}
+                      </button>
+                    ))}
+                  </fieldset>
+                )}
+              {content.data.desktop && (
+                <OpenInApp
+                  key={content.data.desktop.path}
+                  file={content.data.desktop}
+                />
               )}
               {rawUrl && (
                 <a
@@ -625,7 +684,11 @@ export function FilePreview({
                   rel="noopener noreferrer"
                   className="lantern-btn small"
                 >
-                  <ExternalLink className="h-3.5 w-3.5" />
+                  {content.data.is_binary && !image ? (
+                    <Download className="h-3.5 w-3.5" />
+                  ) : (
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  )}
                   {pageUrl
                     ? 'Open page'
                     : content.data.is_binary && !image

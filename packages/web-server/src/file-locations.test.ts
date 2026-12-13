@@ -10,13 +10,20 @@ import {
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MOCKUP_CSP, WRAPPED_CSP } from './design-render'
 import { filePlaces, rawType, registerFileLocationRoutes } from './file-locations'
 import { serveRoutes } from './testing'
 
 let top: string
 let server: Awaited<ReturnType<typeof serveRoutes>>
+const launch = vi.fn(async (_path: string) => {})
+const postOpen = (path: string, host = 'workstation') =>
+  fetch(`${server.base}/api/files/open-in-app`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ host, path }),
+  })
 
 const query = (root: string, path?: string) =>
   `root=${encodeURIComponent(root)}${path === undefined ? '' : `&path=${encodeURIComponent(path)}`}`
@@ -24,6 +31,7 @@ const get = (route: string, root: string, path?: string) =>
   fetch(`${server.base}/api/files/${route}?${query(root, path)}`)
 
 beforeEach(async () => {
+  launch.mockClear()
   top = realpathSync(mkdtempSync(join(tmpdir(), 'aico-locations-')))
   mkdirSync(join(top, 'work'))
   writeFileSync(join(top, 'work', 'prompt.md'), '# Prompt\n')
@@ -34,7 +42,11 @@ beforeEach(async () => {
   writeFileSync(join(top, '.ssh', 'notes'), 'x')
   symlinkSync(join(top, 'work', '.env'), join(top, 'work', 'innocent.txt'))
   server = await serveRoutes((router) =>
-    registerFileLocationRoutes(router, { shortcuts: [top, join(top, 'missing')] }),
+    registerFileLocationRoutes(router, {
+      shortcuts: [top, join(top, 'missing')],
+      localHostName: 'workstation',
+      launch,
+    }),
   )
 })
 
@@ -49,6 +61,40 @@ afterEach(async () => {
 })
 
 describe('file locations', () => {
+  it('opens the chosen document only on explicit request, with the full path as one argument', async () => {
+    const name = 'Contract & notes (2).PDF'
+    const file = join(top, 'work', name)
+    writeFileSync(file, '%PDF-1.7')
+    const preview = await get('content', join(top, 'work'), name)
+    expect(await preview.json()).toMatchObject({ desktop: { host: 'workstation', path: file } })
+    expect((await get('open-in-app', top, name)).status).toBe(405)
+    expect(launch).not.toHaveBeenCalled()
+    expect((await postOpen(file)).status).toBe(200)
+    expect(launch.mock.calls).toEqual([[file]])
+  })
+
+  it('does not launch folders, commands, secrets, executables, or a different hub’s file', async () => {
+    const folder = join(top, 'work')
+    const executable = join(folder, 'runner.txt')
+    writeFileSync(executable, 'test', { mode: 0o755 })
+    writeFileSync(join(folder, 'launcher.desktop'), 'test')
+    symlinkSync('launcher.desktop', join(folder, 'alias.pdf'))
+    for (const target of [
+      folder,
+      executable,
+      join(folder, '.env'),
+      join(folder, 'innocent.txt'),
+      join(folder, 'launcher.desktop'),
+      join(folder, 'alias.pdf'),
+      'https://example.com/report.pdf',
+      'relative.pdf',
+    ]) {
+      expect((await postOpen(target)).status).toBeGreaterThanOrEqual(400)
+    }
+    expect((await postOpen(join(folder, 'prompt.md'), 'elsewhere')).status).toBe(409)
+    expect((await postOpen(join(folder, 'removed.docx'))).status).toBe(404)
+    expect(launch).not.toHaveBeenCalled()
+  })
   it('shows HTML, SVG, Markdown and PDF rendered, each sandboxed, and refuses the rest', async () => {
     const work = join(top, 'work')
     writeFileSync(join(work, 'page.html'), '<h1>Page</h1>')

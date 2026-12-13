@@ -561,7 +561,7 @@ describe('transcript', () => {
             at: null,
             role: 'assistant',
             kind: 'text',
-            text: 'Wrote [the report](/srv/x/report.md).',
+            text: 'Wrote [the report](/srv/x/report.md). [PDF](sandbox:/mnt/data/contract.pdf)',
           },
         ],
         older: null,
@@ -573,6 +573,17 @@ describe('transcript', () => {
     const final = await screen.findByTestId('history-final')
     expect(final).toHaveTextContent('Wrote the report.')
     expect(final).not.toHaveTextContent('](')
+    const open = vi
+      .spyOn(window, 'open')
+      .mockReturnValue({ focus: vi.fn() } as unknown as Window)
+    try {
+      fireEvent.click(within(final).getByRole('button', { name: 'PDF' }))
+      expect(open.mock.calls[0]?.[0]).toBe(
+        '/workbench?tab=files&path=%2Fmnt%2Fdata%2Fcontract.pdf',
+      )
+    } finally {
+      open.mockRestore()
+    }
   })
 
   const detail = () => ({

@@ -935,7 +935,7 @@ export function buildApi(deps: ApiDeps): Router {
     registerNoteRoutes(router, deps.captures)
   }
   registerPaneFileRoutes(router, life, tether, localHostName)
-  registerFileLocationRoutes(router, { shortcuts: deps.fileShortcuts ?? [] })
+  registerFileLocationRoutes(router, { shortcuts: deps.fileShortcuts ?? [], localHostName })
   registerShowRoutes(router, deps.shows)
   registerAskRoutes(router, deps.asks, (ask) => {
     if (ask.session && deps.chats?.has(ask.session))

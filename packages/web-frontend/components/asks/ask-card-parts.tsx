@@ -96,6 +96,7 @@ function AskBody({ text, clamp }: { text: string; clamp: boolean }) {
       <PlainMarkdown
         text={text}
         buttons
+        onOpenPath={(path) => openFilesAnywhere({ kind: 'path', path })}
         onOpenApp={(path) => openAppPath(path, (to) => router.push(to))}
         className={clsx(
           'lantern-ask-body text-[13.5px]',

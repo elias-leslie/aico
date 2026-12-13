@@ -52,6 +52,26 @@ it('shows a markdown link as its label, never as [label](path)', () => {
   expect(web.getAttribute('rel')).toContain('noopener')
 })
 
+it('opens sandbox links and plain sandbox addresses only as local files', () => {
+  const opened: string[] = []
+  const { container, getByRole } = render(
+    <PlainMarkdown
+      text={
+        '**[PDF](sandbox:/mnt/data/contract%20v2.pdf)** or sandbox:/mnt/data/packet.zip. [Web](sandbox://host/a) [Bad](sandbox:/%00) [Other](file:///tmp/example) `sandbox:/tmp/example`'
+      }
+      onOpenPath={(path) => opened.push(path)}
+    />,
+  )
+  getByRole('button', { name: 'PDF' }).click()
+  getByRole('button', { name: 'packet.zip' }).click()
+  expect(opened).toEqual(['/mnt/data/contract v2.pdf', '/mnt/data/packet.zip'])
+  expect(container.querySelectorAll('button')).toHaveLength(2)
+  expect(container.querySelector('a')).toBeNull()
+  expect(container.querySelector('code')?.textContent).toBe(
+    'sandbox:/tmp/example',
+  )
+})
+
 it('names a local file when the page cannot open it', () => {
   const { container } = render(
     <PlainMarkdown text={'[report](/srv/x/report.md)'} />,

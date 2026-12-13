@@ -1,11 +1,13 @@
 import { clsx } from 'clsx'
 import type { ReactNode } from 'react'
+import { sandboxPath } from '@/lib/agent-file-path'
 import { readTab, tabLabel } from '@/lib/workbench-tabs'
 import styles from './PlainMarkdown.module.css'
 
-/** A local file (`/srv/…`, not `//host` or a URL): opened in place when the page can, else just named. */
-const isLocalPath = (target: string) =>
+const filePath = (target: string) =>
   target.startsWith('/') && !target.startsWith('//')
+    ? target
+    : sandboxPath(target)
 const isWebLink = (target: string) => /^https?:\/\//i.test(target)
 
 /** The pages of Aico itself an agent's text may point to (`/workbench?tab=designs…`). */
@@ -86,15 +88,18 @@ function inline(text: string, key: string, links: LinkOptions): ReactNode[] {
   const out: ReactNode[] = []
   const pattern = new RegExp(
     [
-      '\\[([^\\]\\n]+)\\]\\(([^)\\s]+)\\)',
-      '\\*\\*(.+?)\\*\\*',
-      '`([^`]+)`',
-      '(?<![\\w*])\\*([^*\\s][^*]*?)\\*(?![\\w*])',
+      '\\[(?<label>[^\\]\\n]+)\\]\\((?<target>[^)\\s]+)\\)',
+      ...(onOpenPath
+        ? ['(?<![\\w/:])(?<sandbox>sandbox:/[^\\s<>()\\]`]+)']
+        : []),
+      '\\*\\*(?<bold>.+?)\\*\\*',
+      '`(?<code>[^`]+)`',
+      '(?<![\\w*])\\*(?<em>[^*\\s][^*]*?)\\*(?![\\w*])',
       // Bare addresses, only where links are buttons.
       ...(buttons
         ? [
-            '(?<![\\w/])(https?:\\/\\/[^\\s<>()\\]]+)',
-            `(?<![\\w/.:-])(/(?:${APP_ROUTES})(?:[/?#][^\\s<>()]*)?)`,
+            '(?<![\\w/])(?<web>https?:\\/\\/[^\\s<>()\\]]+)',
+            `(?<![\\w/.:-])(?<app>/(?:${APP_ROUTES})(?:[/?#][^\\s<>()]*)?)`,
           ]
         : []),
     ].join('|'),
@@ -106,61 +111,69 @@ function inline(text: string, key: string, links: LinkOptions): ReactNode[] {
     if (match.index > last) out.push(text.slice(last, match.index))
     const id = `${key}-${index++}`
     let end = match.index + match[0].length
-    if (match[1] !== undefined) {
-      const label = match[1]
-      const target = match[2] as string
-      if (buttons && (isWebLink(target) || isAppPath(target)))
+    const { label, target, sandbox, bold, code, em, web, app } =
+      match.groups ?? {}
+    if (target || sandbox) {
+      const [address, tail] = sandbox ? trimmed(sandbox) : [target, '']
+      end -= tail.length
+      const path = filePath(address)
+      const name = label ?? (path?.split('/').pop() || address)
+      if (buttons && (isWebLink(address) || isAppPath(address)))
         out.push(
           <LinkButton
             key={id}
-            href={target}
-            label={label}
-            app={isAppPath(target)}
+            href={address}
+            label={name}
+            app={isAppPath(address)}
             onOpenApp={onOpenApp}
           />,
         )
-      else if (isWebLink(target))
+      else if (isWebLink(address))
         out.push(
           <a
             key={id}
             className={styles.link}
-            href={target}
+            href={address}
             target="_blank"
             rel="noreferrer noopener"
           >
-            {label}
+            {name}
           </a>,
         )
-      else if (isLocalPath(target) && onOpenPath)
+      else if (path && onOpenPath)
         out.push(
           <button
             key={id}
             type="button"
             className={styles.link}
-            title={`Open ${target}`}
-            onClick={() => onOpenPath(target)}
+            title={`Open ${path}`}
+            onClick={() => onOpenPath(path)}
           >
-            {label}
+            {name}
           </button>,
         )
       else
         out.push(
-          <span key={id} title={target}>
-            {label}
+          <span key={id} title={address}>
+            {name}
           </span>,
         )
-    } else if (match[3] !== undefined)
-      out.push(<strong key={id}>{match[3]}</strong>)
-    else if (match[4] !== undefined) out.push(<code key={id}>{match[4]}</code>)
-    else if (match[5] !== undefined) out.push(<em key={id}>{match[5]}</em>)
+    } else if (bold !== undefined)
+      out.push(
+        <strong key={id}>
+          {bold.includes('](') ? inline(bold, id, links) : bold}
+        </strong>,
+      )
+    else if (code !== undefined) out.push(<code key={id}>{code}</code>)
+    else if (em !== undefined) out.push(<em key={id}>{em}</em>)
     else {
-      const [address, tail] = trimmed((match[6] ?? match[7]) as string)
+      const [address, tail] = trimmed(web ?? app)
       out.push(
         <LinkButton
           key={id}
           href={address}
           label={linkLabel(address)}
-          app={match[7] !== undefined}
+          app={app !== undefined}
           onOpenApp={onOpenApp}
         />,
       )

@@ -25,6 +25,8 @@ export interface PaneFileTreeResponse {
 }
 
 export interface PaneFileContentResponse {
+  /** Only offered to the owner for a supported file on this hub. */
+  desktop?: DesktopFile
   path: string
   name: string
   content: string | null
@@ -34,6 +36,23 @@ export interface PaneFileContentResponse {
   is_binary: boolean
   language: string | null
   truncated: boolean
+}
+
+export interface DesktopFile {
+  host: string
+  path: string
+}
+
+export function openInApp(file: DesktopFile) {
+  return apiFetch<{ host: string }>(
+    '/api/files/open-in-app',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(file),
+    },
+    'Couldn’t reach the desktop. Try again or use Download.',
+  )
 }
 
 /** How a listing of any folder is ordered and filtered. */

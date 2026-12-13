@@ -226,6 +226,38 @@ function accessFrom(identity: Identity): AccessConfig | null {
 const DEFAULT_PHONE_HOSTS = ['app.summitflow.dev']
 /** Where agents leave files besides a project: scratch space. */
 const DEFAULT_FILE_SHORTCUTS = ['/tmp', '/srv/scratch']
+/** Documents and media that Files can hand to the user's desktop, never programs or launchers. */
+export const DESKTOP_FILE_EXTENSIONS = new Set([
+  '.pdf',
+  '.txt',
+  '.md',
+  '.csv',
+  '.rtf',
+  '.docx',
+  '.xlsx',
+  '.pptx',
+  '.odt',
+  '.ods',
+  '.odp',
+  '.jpg',
+  '.jpeg',
+  '.png',
+  '.webp',
+  '.gif',
+  '.heic',
+  '.tiff',
+  '.bmp',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.flac',
+  '.ogg',
+  '.mp4',
+  '.mov',
+  '.mkv',
+  '.webm',
+  '.zip',
+])
 const DEFAULT_CAPTURE_MAX_MB = 25
 const DEFAULT_CAPTURE_MAX_FILES = 20
 const DEFAULT_TOMBSTONE_DAYS = 180

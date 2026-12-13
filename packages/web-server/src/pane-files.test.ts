@@ -42,7 +42,7 @@ beforeEach(async () => {
   writeFileSync(join(agentDir, 'other.txt'), 'x')
   const life = createLifecycle({ tether: tether.client, store })
   ;({ base, close } = await serveRoutes((router) =>
-    registerPaneFileRoutes(router, life, tether.client),
+    registerPaneFileRoutes(router, life, tether.client, 'workstation'),
   ))
 })
 
@@ -54,7 +54,7 @@ afterEach(async () => {
 })
 
 describe('pane file routes', () => {
-  it("browses the shell's working directory, never naming the root", async () => {
+  it('keeps the tab path relative and offers the owner the local desktop document', async () => {
     const id = pane(shellDir, agentDir)
     const tree = await get(`/api/panes/${id}/files/tree`)
     expect(tree).toEqual({
@@ -73,6 +73,7 @@ describe('pane file routes', () => {
       path: 'README.md',
       content: 'hello',
       language: 'markdown',
+      desktop: { host: 'workstation', path: join(shellDir, 'README.md') },
     })
     expect(content.body).not.toHaveProperty('absolute_path')
   })
@@ -129,7 +130,12 @@ describe('pane file routes', () => {
     expect(await get(`/api/panes/${created.id}/files/tree`)).toEqual({ status: 200, body: listing })
     tether.hostAnswers.set(`GET ${remote}/content?path=far.txt`, {
       status: 200,
-      body: { path: 'far.txt', content: 'far away', host: 'agent-work' },
+      body: {
+        path: 'far.txt',
+        content: 'far away',
+        host: 'agent-work',
+        desktop: { host: 'workstation', path: '/tmp/far.txt' },
+      },
     })
     expect(await get(`/api/panes/${created.id}/files/content?path=far.txt`)).toEqual({
       status: 200,

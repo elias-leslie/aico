@@ -25,7 +25,8 @@ import {
   viewDocument,
   WRAPPED_CSP,
 } from './design-render'
-import { RAW, type RequestContext, type Router } from './http'
+import { desktopFile, launchDocument } from './desktop-file'
+import { objectBody, RAW, type RequestContext, type Router, requiredString } from './http'
 import { translate } from './pane-files'
 import { HttpError } from './tether'
 
@@ -243,11 +244,40 @@ export function filePlaces(shortcuts: readonly string[]): FilePlace[] {
 
 export function registerFileLocationRoutes(
   router: Router,
-  options: { shortcuts: readonly string[] } = { shortcuts: [] },
+  options: {
+    shortcuts: readonly string[]
+    localHostName?: string
+    launch?: typeof launchDocument
+  } = { shortcuts: [] },
 ): void {
   router.on('GET', '/api/files/stat', (ctx) => statLocation(ctx.query.get('path') ?? ''))
 
   router.on('GET', '/api/files/places', () => ({ places: filePlaces(options.shortcuts) }))
+
+  router.on(
+    'POST',
+    '/api/files/open-in-app',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const host = requiredString(body, 'host')
+      const path = requiredString(body, 'path')
+      if (host !== options.localHostName)
+        throw new HttpError(409, 'This file belongs to another computer. Reopen the file there.')
+      try {
+        const file = desktopFile(host, path)
+        if (!file || file.path !== path)
+          throw new HttpError(
+            415,
+            'This file can’t be opened in a desktop app. Reopen the preview or use Download.',
+          )
+        await (options.launch ?? launchDocument)(file.path)
+        return { host }
+      } catch (error) {
+        throw translate(error)
+      }
+    },
+    { ownerOnly: true },
+  )
 
   router.on('GET', '/api/files/tree', (ctx) => {
     const root = locationRoot(ctx)
@@ -263,7 +293,8 @@ export function registerFileLocationRoutes(
     const path = ctx.query.get('path')
     if (path === null) throw new HttpError(422, 'path is required')
     try {
-      return readFile(root, path, ANYWHERE)
+      const file = readFile(root, path, ANYWHERE)
+      return { ...file, desktop: desktopFile(options.localHostName, join(root, path)) }
     } catch (error) {
       throw translate(error)
     }

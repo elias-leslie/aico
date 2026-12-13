@@ -6,7 +6,6 @@ import { useEffect, useRef, useState } from 'react'
 import { PlainMarkdown } from '@/components/PlainMarkdown'
 import { TranscriptFold } from '@/components/TranscriptFold'
 import { ApiError } from '@/lib/api-fetch'
-import { openFiles } from '@/lib/files-opener'
 import { useLiveSessions } from '@/lib/frame/live'
 import {
   clock,
@@ -26,11 +25,12 @@ import {
   useHistorySession,
 } from '@/lib/hooks/use-history'
 import { useSessionLabels } from '@/lib/hooks/use-session-labels'
+import { openFilesAnywhere } from '@/lib/workbench'
 import { Marked } from './Marked'
 import { ReopenSession } from './ReopenSession'
 
-/** A file the agent linked: opens in the session view's Files, when one is on screen. */
-const openPath = (path: string) => openFiles({ kind: 'path', path })
+/** Use the session's Files panel when present, or the standalone Workbench. */
+const openPath = (path: string) => openFilesAnywhere({ kind: 'path', path })
 
 const ROLE: Record<HistoryEvent['role'], string> = {
   user: 'You',

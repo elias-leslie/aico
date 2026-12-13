@@ -6,6 +6,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Capture, CaptureUpload } from '@/lib/api/captures'
 import { dropAskCaptureQueue, setCaptureLimits } from '@/lib/capture-queue'
+import { openFiles } from '@/lib/files-opener'
 import { useNeedsYouRequests } from '@/lib/frame/needs-you-request'
 import type { OwnerAsk } from '@/lib/hooks/use-asks'
 import { SessionAsk } from './SessionAsk'
@@ -112,6 +113,17 @@ beforeEach(() => {
 })
 
 describe('SessionAsk', () => {
+  it('opens an agent’s sandbox file from the question body in Files', () => {
+    state.asks = [ask({ body: '[Draft](sandbox:/mnt/data/contract.pdf)' })]
+    vi.mocked(openFiles).mockReturnValueOnce(true)
+    render(<SessionAsk sessionId="0123abcd" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Draft' }))
+    expect(openFiles).toHaveBeenCalledWith({
+      kind: 'path',
+      path: '/mnt/data/contract.pdf',
+    })
+  })
+
   it('shows nothing for another session’s question', () => {
     state.asks = [ask({ session: '99999999' })]
     render(<SessionAsk sessionId="0123abcd-full-id" />)

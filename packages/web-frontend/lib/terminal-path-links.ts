@@ -1,9 +1,10 @@
 import type { IBuffer, IBufferLine, ILink, Terminal } from '@xterm/xterm'
+import { sandboxPath } from '@/lib/agent-file-path'
 import { MAX_LINK_SCAN_CHARS } from '@/lib/constants/terminal'
 import { openFiles } from '@/lib/files-opener'
 
 /** An absolute or home path, starting where a word starts (so not the `//` of a URL). */
-const PATH = /(?<=^|[\s"'`(<[{=])~?\/[^\s"'`<>()[\]{}|]+/g
+const PATH = /(?<=^|[\s"'`(<[{=])(?:sandbox:|~)?\/[^\s"'`<>()[\]{}|]+/g
 /** Trailing punctuation and a `:line:col` suffix are not part of the path. */
 const TRAILING = /(?::\d+){1,2}$|[.,:;!?]+$/
 
@@ -25,7 +26,13 @@ export function findPaths(text: string): FoundPath[] {
     }
     // A bare `/` or `~/` names nothing worth opening.
     if (path.replace(/^~/, '').length < 2) continue
-    found.push({ path, start: match.index, end: match.index + path.length })
+    const local = path.startsWith('sandbox:') ? sandboxPath(path) : path
+    if (local)
+      found.push({
+        path: local,
+        start: match.index,
+        end: match.index + path.length,
+      })
   }
   return found
 }
@@ -80,7 +87,7 @@ export function registerPathLinks(term: Terminal): { dispose(): void } {
       })
       const links: ILink[] = findPaths(text)
         .map(({ path, start, end }) => ({
-          text: path,
+          text: text.slice(start, end),
           range: { start: at(start), end: at(end - 1) },
           activate: () => {
             openFiles({ kind: 'path', path })
