@@ -266,9 +266,6 @@ function Charges({
           </div>
         )}
       </dl>
-      {presentation?.cycle?.openingPaid ? (
-        <p>Opening retainer paid · {money(presentation.cycle.openingPaid)}</p>
-      ) : null}
       <dl className={styles.ledger}>
         {discount > 0 && (
           <>

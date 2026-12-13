@@ -420,7 +420,7 @@ export function MonthlyBilling({
               </button>
             </div>
           </div>
-          {before ? (
+          {before && section !== 'Activity' ? (
             <div>
               Before the agreement · {hours(data.totals.billable_minutes)}{' '}
               recorded.{' '}
@@ -484,10 +484,10 @@ export function MonthlyBilling({
                         />
                         <div className={css.line}>
                           <span>
-                            Retainer {money(invoice.retainer_cents ?? 0)}
-                            {cycle.openingPaid
-                              ? ' · ' + money(cycle.openingPaid) + ' paid'
-                              : ''}
+                            {cycle.openingPaid &&
+                            cycle.openingPaid === invoice.retainer_cents
+                              ? `Retainer paid · ${money(cycle.openingPaid)}`
+                              : `Retainer ${money(invoice.retainer_cents ?? 0)}${cycle.openingPaid ? ' · ' + money(cycle.openingPaid) + ' paid' : ''}`}
                           </span>
                           <span>Expenses {money(spent)}</span>
                           <span>Extra time {money(plan.overage_cents)}</span>

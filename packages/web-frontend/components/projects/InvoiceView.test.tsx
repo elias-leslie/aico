@@ -174,6 +174,30 @@ function clientDocument() {
 }
 
 describe('InvoiceView', () => {
+  it('separates the single payment received from next month and groups expenses in the print preview', () => {
+    const cycle = {
+      from: '2026-11-12',
+      to: '2026-12-11',
+      next: '2026-12-12',
+      nextEnd: '2027-01-11',
+      due: '2026-12-26',
+      openingPaid: 300000,
+    }
+    render(
+      <InvoiceView
+        invoice={{ ...invoice, presentation: { ...presentation, cycle } }}
+        isPreview
+      />,
+    )
+    const doc = clientDocument()
+    expect(within(doc).getAllByText(/Opening retainer paid/)).toHaveLength(1)
+    expect(doc).toHaveTextContent(/Next retainer.*Dec 12, 2026.*Jan 11, 2027/)
+    expect(doc).toHaveTextContent(/Project tools and expenses.*\$400.00/)
+    expect(doc).toHaveTextContent(/Total \(USD\).*\$3,400.00/)
+    expect(doc).not.toHaveTextContent('Hosting subscription')
+    expect(within(doc).getByRole('table')).not.toHaveTextContent('4h 30m')
+  })
+
   it('prints the frozen billing details and public number, including the number on the appendix', () => {
     const issued = {
       ...invoice,
