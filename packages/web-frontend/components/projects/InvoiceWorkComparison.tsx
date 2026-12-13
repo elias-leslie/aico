@@ -230,9 +230,10 @@ export function InvoiceWorkComparison({
       continue
     }
     const label = row.topic || row.title || 'Needs a description'
-    const group = groups.get(label) ?? []
+    const id = row.groupId ?? label
+    const group = groups.get(id) ?? []
     group.push(row)
-    groups.set(label, group)
+    groups.set(id, group)
   }
   const details = (minutes: number) => {
     if (!plan?.includes_hours || !plan.available_minutes) return null
@@ -281,13 +282,18 @@ export function InvoiceWorkComparison({
       )}
       {[...groups]
         .sort((a, b) => sum(b[1]) - sum(a[1]))
-        .map(([label, rows]) => (
+        .map(([id, rows]) => (
           <WorkGroup
             key={rows.map((r) => r.revision + r.estimate?.revision).join('/')}
             rows={rows}
             notes={notes}
-            label={label}
-            brief={briefs?.find((b) => b.title === label)?.description}
+            label={
+              (rows[0].person ? rows[0].person + ' · ' : '') +
+              (rows[0].topic || rows[0].title || 'Needs a description')
+            }
+            brief={
+              briefs?.find((b) => (b.groupId ?? b.title) === id)?.description
+            }
             held={false}
             projectId={projectId}
             range={range}

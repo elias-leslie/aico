@@ -2685,6 +2685,9 @@ describe('invoice work periods', () => {
       expect((await post('/review-group', selection([...mine, mine[0]]))).status).toBe(409)
       expect((await post('/review-group', selection(entries))).status).toBe(409)
       expect(
+        (await post('/review-group', selection(entries.filter((e) => e.estimate.minutes)))).status,
+      ).toBe(422)
+      expect(
         (await post('/review-group', { ...approval, title: 'Private server logs' })).status,
       ).toBe(422)
       const stale = selection(mine)

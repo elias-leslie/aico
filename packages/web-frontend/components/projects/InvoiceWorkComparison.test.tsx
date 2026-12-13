@@ -29,6 +29,7 @@ it('shows group totals and projected retainer usage, then submits only the revie
     state: 'suggested',
     outcomeKey: 'k' + i,
     title: 'Page ' + i,
+    groupId: 'owner',
     topic: 'Website launch',
     description: 'Checked page ' + i + '.',
     estimate: {
@@ -38,13 +39,26 @@ it('shows group totals and projected retainer usage, then submits only the revie
       revision: 'group',
     },
   }))
+  rows.push({
+    ...rows[0],
+    id: 'other',
+    person: 'Contributor',
+    revision: 'other',
+    groupId: 'peer',
+    description: 'Reviewed a different page.',
+    estimate: { ...rows[0].estimate!, minutes: 15 },
+  })
   const pending: PendingWork = {
-    minutes: 45,
+    minutes: 60,
     approvedMinutes: 0,
-    unconfirmedCount: 3,
+    unconfirmedCount: 4,
     entries: rows,
     briefs: [
-      { title: 'Website launch', description: 'Reviewed the landing pages.' },
+      {
+        groupId: 'owner',
+        title: 'Website launch',
+        description: 'Reviewed the landing pages.',
+      },
     ],
     deliverables: [],
     summary: 'Unreviewed notes.',
@@ -68,17 +82,17 @@ it('shows group totals and projected retainer usage, then submits only the revie
   )
   const panel = screen.getByRole('region', { name: 'Pending work' })
   expect(panel).toHaveAttribute('data-no-print', 'true')
-  expect(panel).toHaveTextContent('15m left on retainer')
-  expect(panel).toHaveTextContent('45m left on retainer')
+  expect(panel).toHaveTextContent('0h left on retainer')
+  expect(panel).toHaveTextContent('30m left on retainer')
+  expect(panel).toHaveTextContent('Contributor · Website launch · 15m')
   expect(panel).not.toHaveTextContent('Unreviewed notes.')
   fireEvent.click(screen.getByText('Website launch · 15m'))
   expect(screen.getByDisplayValue('Reviewed the landing pages.')).toBeVisible()
   fireEvent.click(screen.getByRole('checkbox', { name: /Checked page 1/ }))
   expect(screen.queryByDisplayValue('Reviewed the landing pages.')).toBeNull()
-  fireEvent.change(
-    screen.getByLabelText('Client description for the selected work'),
-    { target: { value: 'Updated the homepage.' } },
-  )
+  fireEvent.change(screen.getByDisplayValue('Checked page 0.'), {
+    target: { value: 'Updated the homepage.' },
+  })
   fireEvent.click(
     screen.getByRole('button', { name: 'Approve 10m and description' }),
   )

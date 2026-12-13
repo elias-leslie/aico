@@ -2742,6 +2742,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           throw new HttpError(409, 'This work changed. Check the latest descriptions.')
         return { row, review, estimate }
       })
+      if (!exclude && changes.some(({ row }) => row.user_email !== changes[0].row.user_email))
+        throw new HttpError(422, 'Review each person’s time separately.')
       const accepted = deps.store.syncHandle().transaction(() =>
         changes.map(({ row, review, estimate }) => {
           saveWork(deps.store, row, rules, {

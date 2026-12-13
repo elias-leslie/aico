@@ -10,6 +10,7 @@
     "batchSize": 8,
     "groupLimit": 6,
     "relatedGapMinutes": 15,
+    "commonNameWords": ["the", "and", "for", "of", "in", "on", "at", "to", "with"],
     "privateTerms": [
       "private",
       "confidential",
@@ -59,7 +60,13 @@
       "operating system",
       "work log",
       "our tools",
-      "filing status"
+      "filing status",
+      "agreement",
+      "contract draft",
+      "bookkeeping",
+      "bank account",
+      "estimate of fees",
+      "accounting"
     ],
     "topics": [
       {
@@ -129,7 +136,10 @@
           "sign ins",
           "access settings",
           "account access",
-          "authentication"
+          "authentication",
+          "privacy text",
+          "privacy notice",
+          "privacy policy"
         ]
       },
       {
@@ -141,9 +151,41 @@
           "feedback",
           "stakeholders",
           "planning meeting",
-          "client review"
+          "client review",
+          "new link for",
+          "preview link",
+          "shared preview",
+          "sent for review"
         ]
       }
+    ],
+    "technicalTerms": [
+      "dns",
+      "cache",
+      "ttl",
+      "nameservers",
+      "registrar",
+      "netlify",
+      "rollback",
+      "access control",
+      "integrity",
+      "workflows",
+      "technical validation",
+      "automation",
+      "certificate",
+      "domain visibility",
+      "production",
+      "infrastructure",
+      "workstation",
+      "data alignment",
+      "data integrity",
+      "system integrity",
+      "risk exposure",
+      "rebuild",
+      "deduplication",
+      "implementation",
+      "link issued",
+      "account number"
     ]
   },
   "internalTerms": [

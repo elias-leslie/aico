@@ -352,7 +352,7 @@ export interface InvoiceSnapshot {
 }
 
 export interface PendingWork {
-  briefs?: { title: string; description: string }[]
+  briefs?: { groupId?: string; title: string; description: string }[]
   minutes: number
   approvedMinutes: number
   unconfirmedCount: number
@@ -371,6 +371,7 @@ export interface PendingWork {
     approved: boolean
     outcomeKey: string | null
     person?: string
+    groupId?: string
     topic?: string
     needsRefresh?: boolean
     estimate?: {

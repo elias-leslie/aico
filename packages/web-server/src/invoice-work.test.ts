@@ -284,8 +284,23 @@ it('ties the group wording to its exact active sources and invalidates it on a p
     pendingEntry(r, reviewFor(store, r, rules, prefs), 15, undefined, periods.get(r.id)),
   )
   expect(pendingWork(pending, rules, store, projectId)?.briefs).toEqual([
-    { title: 'Signup and forms', description: 'Simplified signup.' },
+    { groupId: pending[0].groupId, title: 'Signup and forms', description: 'Simplified signup.' },
   ])
   expect(pendingWork(pending.slice(1), rules, store, projectId)?.briefs).toEqual([])
   expect(store.listTimeEntries({ status: 'approved' })).toEqual([])
+})
+
+it('keeps names and operational wording out of generated work without hiding the client identity', async () => {
+  const { store, entry, prefs } = sample()
+  store.upsertProjectSettings(projectId, { billingEnabled: true, billingClient: 'Jamie Walker' })
+  const rules = publicTextPolicy({ list: () => [] }, store, projectId)
+  const rows = [entry(1, 'Updated website'), entry(2, 'Reviewed website')]
+  const result = await suggestBatch(store, rows, rules, prefs, '/tmp', async () => ({
+    items: [
+      { ...outcome, index: 0, title: 'New link for Jamie' },
+      { ...outcome, index: 1, description: 'Changed DNS settings.' },
+    ],
+  }))
+  expect(result.updated).toBe(0)
+  expect(rules.safe('Jamie Walker')).toBe(true)
 })
