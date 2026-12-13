@@ -229,3 +229,69 @@ section.time {
     display: none !important;
   }
 }
+
+.comparison {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.comparison > div {
+  padding: 10px 12px;
+  background: var(--rim);
+  border-radius: 8px;
+  color: var(--mist);
+}
+
+.comparison strong {
+  display: block;
+  color: var(--bone);
+  font: 500 22px var(--font-display);
+}
+
+.comparison > div:last-child strong {
+  color: var(--lantern);
+}
+
+.workItem {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  cursor: pointer;
+}
+
+.workItem span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.reviewList > .form {
+  padding: 10px 0;
+}
+
+.reviewList :is(input:not([type="checkbox"]), textarea) {
+  min-width: 0;
+  width: 100%;
+}
+
+.workItem input[type="checkbox"] {
+  margin: 3px 0 0;
+  min-height: auto;
+  accent-color: var(--lantern);
+}
+.workItem {
+  min-height: 44px;
+}
+.heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+.proposal .groupBrief {
+  display: block;
+  font-weight: 400;
+  margin-top: 4px;
+  color: var(--bone);
+  line-height: 1.5;
+}

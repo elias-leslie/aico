@@ -352,6 +352,7 @@ export interface InvoiceSnapshot {
 }
 
 export interface PendingWork {
+  briefs?: { title: string; description: string }[]
   minutes: number
   approvedMinutes: number
   unconfirmedCount: number
@@ -370,7 +371,14 @@ export interface PendingWork {
     approved: boolean
     outcomeKey: string | null
     person?: string
+    topic?: string
     needsRefresh?: boolean
+    estimate?: {
+      minutes: number
+      active: number
+      reason: string
+      revision: string
+    }
   })[]
 }
 
@@ -623,12 +631,18 @@ export function personInitials(nameOrEmail: string): string {
 
 export function fetchProjectTime(
   projectId: string,
-  options: { from?: string; to?: string; person?: string } = {},
+  options: {
+    from?: string
+    to?: string
+    person?: string
+    refresh?: boolean
+  } = {},
 ): Promise<ProjectTimeResponse> {
   const params = new URLSearchParams()
   if (options.from) params.set('from', options.from)
   if (options.to) params.set('to', options.to)
   if (options.person) params.set('person', options.person)
+  if (options.refresh === false) params.set('refresh', '0')
   const qs = params.toString()
   return apiFetch<ProjectTimeResponse>(
     `/api/time/projects/${encodeURIComponent(projectId)}${qs ? `?${qs}` : ''}`,
@@ -693,6 +707,28 @@ export function suggestWork(
   range: { from: string; to: string; automatic?: boolean },
 ) {
   return updateReview(projectId, 'suggest-work', range)
+}
+
+export function reviewWorkGroup(
+  projectId: string,
+  range: { from: string; to: string },
+  rows: PendingWork['entries'],
+  action: 'approve' | 'exclude',
+  title: string,
+  description: string,
+) {
+  return updateReview(projectId, 'review-group', {
+    ...range,
+    action,
+    title,
+    description,
+    entries: rows.map((row) => ({
+      id: row.id,
+      revision: row.revision,
+      minutes: row.estimate?.minutes,
+      periodRevision: row.estimate?.revision,
+    })),
+  })
 }
 
 export function saveWorkReview(

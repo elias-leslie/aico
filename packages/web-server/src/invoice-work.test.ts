@@ -2,12 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type TimeEntryRow, WebStore } from './db'
 import {
   commitMetadata,
+  pendingEntry,
+  pendingWork,
   preferences,
   publicTextPolicy,
   reviewFor,
   savePreferences,
   saveWork,
   suggestBatch,
+  summarizeGroups,
 } from './invoice-work'
 
 const projectId = 'cedar'
@@ -225,4 +228,64 @@ describe('private invoice work review', () => {
       }),
     ).toThrow(/directly/)
   })
+})
+
+it('groups different proposed titles across the period without rewriting detail, edits or time', async () => {
+  const { store, entry, read, rules, prefs, confirm } = sample()
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  const rows = [
+    entry(1, 'Verify Sunday times'),
+    entry(2, 'Check Sunday schedule'),
+    entry(3, 'Calendar review'),
+  ]
+  const before = store.listTimeEntries()
+  const mock = async () => ({
+    items: ['Sunday times', 'Worship hours', 'Schedule'].map((title, index) => ({
+      title,
+      index,
+      kind: 'outcome',
+      description: 'Reviewed ' + title + '.',
+    })),
+  })
+  await suggestBatch(store, rows, rules, prefs, '/tmp', mock, true, async () => {
+    confirm(rows[2])
+    return { groups: [{ title: 'Service times', indices: [0, 1, 2] }] }
+  })
+  expect(rows.map((r) => read(r).title)).toEqual([
+    'Service times',
+    'Service times',
+    'Booking calendar',
+  ])
+  expect(read(rows[1]).description).toBe('Reviewed Worship hours.')
+  expect(store.listTimeEntries()).toEqual(before)
+})
+
+it('ties the group wording to its exact active sources and invalidates it on a partial selection', async () => {
+  const { store, entry, rules, prefs } = sample()
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  const rows = [
+    entry(1, 'Updated the signup form'),
+    entry(2, 'Reviewed signup'),
+    entry(3, 'Edited signup fields'),
+  ]
+  const estimate = { minutes: 15, active: 10, reason: '', revision: 'period' }
+  const periods = new Map(
+    rows.map((row, i) => [row.id, { ...estimate, minutes: i === 2 ? 0 : 15 }]),
+  )
+  const draft = vi.fn(async () => ({
+    items: [{ index: 0, kind: 'outcome', description: 'Simplified signup.' }],
+  }))
+  await summarizeGroups(store, projectId, periods, rules, '/tmp', draft)
+  expect(draft).toHaveBeenCalledWith(
+    [['Signup and forms', 'Updated the signup form', 'Reviewed signup']],
+    '/tmp',
+  )
+  const pending = rows.map((r) =>
+    pendingEntry(r, reviewFor(store, r, rules, prefs), 15, undefined, periods.get(r.id)),
+  )
+  expect(pendingWork(pending, rules, store, projectId)?.briefs).toEqual([
+    { title: 'Signup and forms', description: 'Simplified signup.' },
+  ])
+  expect(pendingWork(pending.slice(1), rules, store, projectId)?.briefs).toEqual([])
+  expect(store.listTimeEntries({ status: 'approved' })).toEqual([])
 })

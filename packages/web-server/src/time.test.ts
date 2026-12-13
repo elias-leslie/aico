@@ -2611,3 +2611,101 @@ describe('TimeActivityRecorder & time routes', () => {
     }
   })
 })
+
+describe('invoice work periods', () => {
+  it('separates evidence from duration, shares rounding and only approves an unchanged owner selection', async () => {
+    const store = new WebStore(':memory:', { hostName: 'sample' })
+    try {
+      const router = new Router()
+      const projectId = 'seeyousunday'
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerIncludesHours: true,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'sample',
+        users: makeUsers,
+      })
+      const start = Date.parse('2026-12-11T15:00:00Z')
+      function event(m: number, kind: string, email = OWNER.email, sessionId = 'same') {
+        store.recordTimeActivity({
+          projectId,
+          userEmail: email as string,
+          kind,
+          sessionId,
+          at: start + m * 60000,
+        })
+      }
+      for (const m of [0, 4, 10, 14, 20, 24]) event(m, 'ws_input')
+      for (const m of [0, 4]) event(m, 'ws_input', NATE.email)
+      event(1, 'git_commit', 'alias@example.com')
+      event(45, 'ws_visible')
+      event(60, 'ask_answered')
+      const post = (path: string, body: unknown, user = OWNER) =>
+        invoke(router, 'POST', base + path, { user, body })
+      const preview = () => post('/invoices/preview', { ...december, includeRetainer: true })
+      const load = () =>
+        invoke(router, 'GET', base + '?from=2026-12-01&to=2026-12-31', { user: OWNER })
+      await load()
+      const first = await preview()
+      type Proposal = {
+        id: string
+        person?: string
+        revision: string
+        estimate: { minutes: number; revision: string }
+      }
+      const entries = (first.body.pending as { entries: Proposal[] }).entries
+      const mine = entries.filter((e) => e.person === OWNER.name && e.estimate.minutes)
+      expect(mine.map((e) => e.estimate.minutes)).toEqual([5, 5, 5])
+      expect(entries.find((e) => e.person === NATE.name)?.estimate.minutes).toBe(15)
+      expect(entries.filter((e) => !e.estimate.minutes)).toHaveLength(3)
+      expect(first.body.invoice).toMatchObject({
+        total_minutes: 0,
+        retainer_summary: { used_minutes: 0 },
+      })
+      const selection = (rows: Proposal[]) => ({
+        from: december.range_start,
+        to: december.range_end,
+        action: 'approve',
+        title: 'Service times',
+        description: 'Reviewed Sunday service times.',
+        entries: rows.map((row) => ({
+          id: row.id,
+          revision: row.revision,
+          periodRevision: row.estimate.revision,
+          minutes: row.estimate.minutes,
+        })),
+      })
+      const approval = selection(mine)
+      expect((await post('/review-group', approval, NATE)).status).toBe(403)
+      expect((await post('/review-group', selection([...mine, mine[0]]))).status).toBe(409)
+      expect((await post('/review-group', selection(entries))).status).toBe(409)
+      expect(
+        (await post('/review-group', { ...approval, title: 'Private server logs' })).status,
+      ).toBe(422)
+      const stale = selection(mine)
+      stale.entries[2].revision = 'stale'
+      expect((await post('/review-group', stale)).status).toBe(409)
+      expect(store.listTimeEntries({ status: 'approved' })).toHaveLength(0)
+      expect((await post('/review-group', approval)).body).toEqual({ updated: 3 })
+      expect((await post('/review-group', approval)).status).toBe(409)
+      await load()
+      const second = await preview()
+      expect(second.body.invoice).toMatchObject({
+        total_minutes: 15,
+        retainer_summary: { used_minutes: 15, remaining_minutes: 1425 },
+        presentation: { deliverables: [{ title: 'Service times', minutes: 15 }] },
+      })
+      expect(JSON.stringify(second.body.invoice)).not.toMatch(
+        /periodRevision|Based on active|estimate/,
+      )
+      expect(store.listInvoices()).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
+})

@@ -89,6 +89,7 @@ import {
   savePreferences,
   saveWork,
   suggestBatch,
+  summarizeGroups,
   type WorkDrafter,
 } from './invoice-work'
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
@@ -101,6 +102,8 @@ import {
   type RequestUser,
   type UserDirectory,
 } from './users'
+import { collectWorkNotes } from './work-journal'
+import { workPeriods } from './work-periods'
 
 const execFileAsync = promisify(execFile)
 
@@ -236,7 +239,7 @@ export interface TimeRoutesDeps {
   store: WebStore
   registry: Pick<Registry, 'list' | 'get'>
   hostName: string
-  tether?: Pick<TetherClient, 'history'>
+  tether?: Pick<TetherClient, 'history'> & Partial<Pick<TetherClient, 'historyEvents'>>
   users?: () => UserDirectory
   collabStateSync?: Pick<
     CollabStateSync,
@@ -899,6 +902,20 @@ function shouldReplaceSyncedRecord<
 export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): BillingDeps {
   const now = deps.now ?? Date.now
   const git = deps.git ?? defaultGit
+  const journal = async (project: string, owner: string) => {
+    const tether = deps.tether
+    if (!tether?.historyEvents) return
+    await collectWorkNotes(
+      deps.store,
+      {
+        history: tether.history.bind(tether),
+        historyEvents: tether.historyEvents.bind(tether),
+      },
+      deps.registry,
+      project,
+      owner,
+    )
+  }
 
   const isStateSyncConfigured = (): boolean => {
     try {
@@ -1876,6 +1893,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const shouldRefresh = ctx.query.get('refresh') !== '0'
       let blocksByRef = new Map<string, WorkBlock>()
       if (shouldRefresh) {
+        if (!collab)
+          await journal(project.id, me.email).catch(() =>
+            console.warn('[aico-web] Incomplete billing work journal for', project.id),
+          )
         blocksByRef = await materializeProjectRange(
           project,
           fromIso,
@@ -2661,6 +2682,89 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     { ownerOnly: true },
   )
 
+  // One owner action, checked against the same period and source rows as the preview.
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/review-group',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const body = objectBody(await ctx.body())
+      const range = normalizeDateRange(
+        requiredString(body, 'from'),
+        requiredString(body, 'to'),
+        now(),
+      )
+      const items = body.entries
+      if (
+        !Array.isArray(items) ||
+        !items.length ||
+        (body.action !== 'approve' && body.action !== 'exclude')
+      )
+        throw new HttpError(422, 'Choose the work to review.')
+      const exclude = body.action === 'exclude'
+      const rules = publicTextPolicy(deps.registry, deps.store, project.id)
+      const prefs = preferences(deps.store, project.id)
+      const locked = reconcileProjectInvoiceLocks(project.id, project.name).invoicedEntryIds
+      const periods = workPeriods(deps.store, project.id, range.fromIso, range.toIso)
+      const seen = new Set<string>()
+      const changes = items.map((input) => {
+        const item = objectBody(input)
+        const id = requiredString(item, 'id')
+        const row = deps.store.getTimeEntry(id)
+        const estimate = periods.get(id)
+        if (
+          seen.has(id) ||
+          !row ||
+          !estimate ||
+          row.project_id !== project.id ||
+          row.invoice_id ||
+          locked.has(id) ||
+          row.started_at < range.fromIso ||
+          row.started_at > range.toIso ||
+          row.status !== 'draft' ||
+          estimate.revision !== item.periodRevision ||
+          estimate.minutes !== item.minutes ||
+          !row.billable ||
+          (!exclude && estimate.minutes <= 0)
+        )
+          throw new HttpError(
+            409,
+            'Time changed. Refresh the comparison before reviewing this group.',
+          )
+        seen.add(id)
+        const review = reviewFor(deps.store, row, rules, prefs)
+        if (
+          review.view.revision !== item.revision ||
+          review.mixed ||
+          review.view.state === 'excluded' ||
+          review.manual
+        )
+          throw new HttpError(409, 'This work changed. Check the latest descriptions.')
+        return { row, review, estimate }
+      })
+      const accepted = deps.store.syncHandle().transaction(() =>
+        changes.map(({ row, review, estimate }) => {
+          saveWork(deps.store, row, rules, {
+            revision: review.view.revision,
+            state: exclude ? 'excluded' : 'ready',
+            title: body.title,
+            description: body.description,
+          })
+          if (exclude) return row
+          const updated = deps.store.updateTimeEntry(row.id, {
+            status: 'approved',
+            adjustmentMin: estimate.minutes - row.billable_minutes,
+          })
+          if (!updated) throw new HttpError(409, 'Time changed. Refresh this group.')
+          return updated
+        }),
+      )
+      if (!exclude) for (const row of accepted) await mirrorEntryToStateRepo(row)
+      return { updated: accepted.length }
+    },
+    { ownerOnly: true },
+  )
+
   router.on(
     'POST',
     '/api/time/projects/:projectId/suggest-work',
@@ -2679,7 +2783,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         billableOnly: true,
       })
       const locks = reconcileProjectInvoiceLocks(project.id, project.name)
-      return suggestBatch(
+      await journal(project.id, currentUserIdentity(ctx.user, deps.users?.()).email)
+      const result = await suggestBatch(
         deps.store,
         entries.filter((e) => !locks.invoicedEntryIds.has(e.id)),
         publicTextPolicy(deps.registry, deps.store, project.id),
@@ -2688,6 +2793,16 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         deps.draftWork,
         body.automatic === true,
       )
+      if (!deps.draftWork && entries.length) {
+        await summarizeGroups(
+          deps.store,
+          project.id,
+          workPeriods(deps.store, project.id, range.fromIso, range.toIso),
+          publicTextPolicy(deps.registry, deps.store, project.id),
+          project.rootPath ?? process.cwd(),
+        )
+      }
+      return result
     },
     { ownerOnly: true },
   )
@@ -3104,6 +3219,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (summary && !rules.safe(summary))
         throw new HttpError(422, 'Remove private or unrelated details from the outcome summary.')
       const work: Record<string, { title: string; description: string }> = Object.create(null)
+      const periods =
+        preview && includeTimeEntries ? workPeriods(deps.store, project.id, fromIso, toIso) : null
       const pendingEntries: ReturnType<typeof pendingEntry>[] = []
       const approvedOutcomes = new Set<string>()
       let reviewCount = 0
@@ -3133,7 +3250,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         else reviewCount++
         if (preview && !mixed && entry.source !== 'agent')
           pendingEntries.push(
-            pendingEntry(entry, assessment, minutes, usersByEmail.get(entry.user_email)),
+            pendingEntry(
+              entry,
+              assessment,
+              minutes,
+              usersByEmail.get(entry.user_email),
+              periods?.get(entry.id),
+            ),
           )
         return false
       })
@@ -3159,7 +3282,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         reviewCount,
         draftCount,
         blockingCount,
-        pending: pendingWork(pendingEntries, rules),
+        pending: pendingWork(pendingEntries, rules, deps.store, project.id),
       }
       const publicLabel = (text: string | null | undefined, fallback: string) =>
         text && rules.safe(text) ? text : fallback

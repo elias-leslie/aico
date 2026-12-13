@@ -87,6 +87,7 @@ import { TimeActivityRecorder } from './time'
 import { registerTrayRoutes } from './tray'
 import { registerUsageRoutes } from './usage-routes'
 import { loadUsersConfig, UserDirectory } from './users'
+import { collectWorkNotes } from './work-journal'
 
 function serve(): void {
   const config = loadConfig()
@@ -257,6 +258,15 @@ function serve(): void {
     },
     tick: async () => {
       await Promise.all([router.tick(), thermal.tick()])
+      if (config.ownerTether && registryRef) {
+        const owner = usersRef?.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
+        for (const [project, settings] of store.allProjectSettings()) {
+          if (settings.billing_enabled)
+            await collectWorkNotes(store, tether, registryRef, project, owner).catch(() =>
+              console.warn('[aico-web] Incomplete billing work journal for', project),
+            )
+        }
+      }
     },
   })
   const api = buildApi({

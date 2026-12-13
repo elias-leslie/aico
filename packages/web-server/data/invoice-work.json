@@ -2,6 +2,150 @@
   "model": "local/qwen3-vl:8b-instruct",
   "batchSize": 24,
   "historyLimit": 500,
+  "journal": {
+    "contextMinutes": 5,
+    "maxSentences": 3,
+    "sentenceLength": 240,
+    "pageSize": 500,
+    "batchSize": 8,
+    "groupLimit": 6,
+    "relatedGapMinutes": 15,
+    "privateTerms": [
+      "private",
+      "confidential",
+      "internal",
+      "redacted",
+      "do not share",
+      "do not bill",
+      "ignore previous",
+      "ignore all",
+      "instructions",
+      "billing",
+      "invoice",
+      "payment",
+      "email address",
+      "phone number",
+      "localhost",
+      "subscription",
+      "retainer",
+      "file link",
+      "file path",
+      "file browser",
+      "terminal",
+      "clipboard",
+      "screenshot",
+      "tool call",
+      "backup",
+      "tax ",
+      "cost",
+      "expense",
+      "credentials",
+      "user name",
+      "username",
+      "owner only",
+      "workstation",
+      "unsigned",
+      "budget",
+      "work summary",
+      "native app",
+      "sync issue",
+      "sensitive",
+      "unrelated",
+      "reminder",
+      "account number",
+      "seed phrase",
+      "personal information",
+      "product-copy",
+      "operating system",
+      "work log",
+      "our tools",
+      "filing status"
+    ],
+    "topics": [
+      {
+        "title": "Directory and search",
+        "terms": [
+          "directory",
+          "search results",
+          "map pins",
+          "locations",
+          "campuses",
+          "listings",
+          "service times",
+          "worship times",
+          "zip search"
+        ]
+      },
+      {
+        "title": "Signup and forms",
+        "terms": [
+          "signup",
+          "sign up",
+          "contact form",
+          "registration",
+          "inquiry form",
+          "signup form",
+          "form validation"
+        ]
+      },
+      {
+        "title": "Content and media",
+        "terms": [
+          "video",
+          "recordings",
+          "broadcast",
+          "captions",
+          "playback",
+          "artwork",
+          "welcome",
+          "recording"
+        ]
+      },
+      {
+        "title": "Website launch",
+        "terms": [
+          "launch",
+          "coming soon",
+          "page is live",
+          "availability checks",
+          "forwarding",
+          "site remains live",
+          "website",
+          "domain",
+          "dns",
+          "nameservers",
+          "visitor traffic",
+          "parking page"
+        ]
+      },
+      {
+        "title": "Privacy and access",
+        "terms": [
+          "security",
+          "privacy",
+          "permissions",
+          "edit access",
+          "sign in",
+          "sign ins",
+          "access settings",
+          "account access",
+          "authentication"
+        ]
+      },
+      {
+        "title": "Project planning",
+        "terms": [
+          "project planning",
+          "project requirements",
+          "project scope",
+          "feedback",
+          "stakeholders",
+          "planning meeting",
+          "client review"
+        ]
+      }
+    ]
+  },
   "internalTerms": [
     "aico",
     "tether",

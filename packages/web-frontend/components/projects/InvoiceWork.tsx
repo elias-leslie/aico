@@ -11,6 +11,7 @@ import {
   type PendingWork,
 } from '@/lib/api/time'
 import { useUpdateTimeEntry } from '@/lib/hooks/use-time'
+import { InvoiceWorkComparison } from './InvoiceWorkComparison'
 import time from './ProjectTimeTab.module.css'
 import { DescriptionEditor } from './TimeReview'
 import styles from './TimeReview.module.css'
@@ -124,6 +125,7 @@ export function InvoiceWork({
     onSuccess: refresh,
   })
   const entries = pending?.entries ?? []
+  const compare = entries.some((e) => e.estimate)
   const described = entries.filter((e) => e.description)
   const missing = entries.filter((e) => !e.description)
   const suggested = described.filter((e) => e.state === 'suggested')
@@ -182,7 +184,17 @@ export function InvoiceWork({
               client descriptions.
             </p>
           )}
-          {pending.summary && (
+          {compare && (
+            <InvoiceWorkComparison
+              projectId={projectId}
+              range={range}
+              entries={entries}
+              briefs={pending.briefs}
+              invoice={invoice}
+              refresh={refresh}
+            />
+          )}
+          {!compare && pending.summary && (
             <>
               <div>
                 <h4>Proposed outcome summary</h4>
@@ -268,17 +280,29 @@ export function InvoiceWork({
       )}
       {pending && (
         <>
-          <p>
-            {described.length} of {entries.length} pending{' '}
-            {entries.length === 1 ? 'entry' : 'entries'} described · {ready}{' '}
-            confirmed. Confirm the description and approve the time to include
-            it in charges or retainer usage.
-          </p>
-          <ReviewList rows={described} projectId={projectId} label={action} />
+          {!compare && (
+            <p>
+              {described.length} of {entries.length} pending{' '}
+              {entries.length === 1 ? 'entry' : 'entries'} described · {ready}{' '}
+              confirmed. Confirm the description and approve the time to include
+              it in charges or retainer usage.
+            </p>
+          )}
+          <ReviewList
+            rows={described}
+            projectId={projectId}
+            label={
+              compare ? 'Individual descriptions and original hours' : action
+            }
+          />
           <ReviewList
             rows={missing}
             projectId={projectId}
-            label={`${missing.length} ${missing.length === 1 ? 'entry needs a description' : 'entries need descriptions'} · Write or exclude`}
+            label={
+              compare
+                ? 'Edit or exclude individual entries without descriptions'
+                : `${missing.length} ${missing.length === 1 ? 'entry needs a description' : 'entries need descriptions'} · Write or exclude`
+            }
           />
           {unsaved > 0 && (
             <div className={time.addFoot}>

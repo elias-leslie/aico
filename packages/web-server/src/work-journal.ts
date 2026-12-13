@@ -1,0 +1,93 @@
+// Only derive notes from public-facing assistant updates in the same conversation
+// as the person's own interactions. Never read prompts, tool output or reasoning
+// into a billing record. The transcript cursor and notes stay on this machine.
+import type { Registry } from '@aico/tasks'
+import type { TetherClient } from '@aico/tether-client'
+import policy from '../data/invoice-work.json' with { type: 'json' }
+import type { WebStore } from './db'
+import { fingerprint, publicTextPolicy, workNotes } from './invoice-work'
+import { isTestRun } from './test-runs'
+
+const settings = policy.journal
+type History = Pick<TetherClient, 'history' | 'historyEvents'>
+
+function sentences(text: string, rules: ReturnType<typeof publicTextPolicy>) {
+  if (
+    rules.foreign(text) ||
+    /[$£€]|\b(?:\d[\s().-]*){7,}\b/u.test(text) ||
+    settings.privateTerms.some((term) => text.toLowerCase().includes(term))
+  )
+    return []
+  return text
+    .replace(/\*\*/g, '')
+    .split(/\n|(?<=[.!?])\s+/u)
+    .map((line) => line.trim().replace(/^[-•]\s+/, ''))
+    .filter(
+      (line) =>
+        line.length <= settings.sentenceLength &&
+        !/[?{}[\]]|\b(?:I’ll|I'll|going to|plan to|will|would|could|should|next step)\b/iu.test(
+          line,
+        ) &&
+        !/[/\\|=#]|\b\w{24,}\b|^\w+:$/u.test(line) &&
+        rules.safe(line) &&
+        /\p{L}+[ ]+\p{L}+/u.test(line),
+    )
+}
+
+// Read incrementally, including turns that finished after the last interaction.
+// A short-lived connection failure leaves the last completed page resumable.
+export async function collectWorkNotes(
+  store: WebStore,
+  tether: History,
+  registry: Pick<Registry, 'list'>,
+  project: string,
+  owner: string,
+) {
+  if (!store.billingEnabled(project)) return
+  const rules = publicTextPolicy(registry, store, project)
+  const { items } = await tether.history({ project, limit: policy.historyLimit })
+  const margin = settings.contextMinutes * 60_000
+  for (const item of items) {
+    const session = item.sessionId
+    if (!session || item.project !== project || item.parentId || isTestRun(item) || !item.startedAt)
+      continue
+    const userEmail = store.sessionOwner(session)?.email || owner
+    if (!userEmail || userEmail.toLowerCase() !== owner.toLowerCase()) continue
+    const cursor = 'work-journal:' + fingerprint([project, session, item.id, userEmail])
+    let from = Number(store.meta(cursor))
+    const activity = store
+      .listTimeActivity({
+        projectId: project,
+        userEmail,
+        fromMs: item.startedAt,
+        toMs: item.endedAt ?? undefined,
+      })
+      .filter(
+        (row) =>
+          row.session_id === session && row.kind !== 'ws_visible' && row.kind !== 'git_commit',
+      )
+    if (!activity.length) continue
+    let index = -1
+    for (;;) {
+      const page = await tether.historyEvents(item.id, { from, limit: settings.pageSize })
+      const next = page.newer ?? page.size
+      if (next <= from || !store.billingEnabled(project)) break
+      const notes = new Map<string, string[]>()
+      for (const event of page.items) {
+        if (event.role !== 'assistant' || event.kind !== 'text' || !event.at) continue
+        while (index + 1 < activity.length && activity[index + 1].at <= event.at) index++
+        const anchor = activity[index]
+        if (!anchor || event.at - anchor.at > margin) continue
+        const lines = sentences(event.text, rules)
+        if (!lines.length) continue
+        const prior = notes.get(anchor.id) ?? workNotes(anchor.meta_json)
+        const merged = [...new Set([...prior, ...lines])].slice(-settings.maxSentences)
+        notes.set(anchor.id, merged)
+        anchor.meta_json = JSON.stringify({ workNotes: merged })
+      }
+      store.recordWorkNotes(cursor, next, notes)
+      if (page.newer === null) break
+      from = next
+    }
+  }
+}
