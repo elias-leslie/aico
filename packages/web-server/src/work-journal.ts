@@ -5,7 +5,7 @@ import type { Registry } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import type { WebStore } from './db'
-import { fingerprint, publicTextPolicy, workNotes } from './invoice-work'
+import { fingerprint, publicTextPolicy, siteCheckNote, workNotes } from './invoice-work'
 import { isTestRun } from './test-runs'
 
 const settings = policy.journal
@@ -53,7 +53,8 @@ export async function collectWorkNotes(
       continue
     const userEmail = store.sessionOwner(session)?.email || owner
     if (!userEmail || userEmail.toLowerCase() !== owner.toLowerCase()) continue
-    const cursor = 'work-journal:v2:' + fingerprint([project, session, item.id, userEmail])
+    const key = fingerprint([project, session, item.id, userEmail])
+    const cursor = 'work-journal:v3:' + key
     let from = Number(store.meta(cursor))
     const activity = store
       .listTimeActivity({
@@ -64,11 +65,17 @@ export async function collectWorkNotes(
       })
       .filter((row) => row.session_id === session && row.kind !== 'git_commit')
     if (!activity.some((row) => row.kind !== 'ws_visible')) continue
+    // Revisit the last page of previously indexed sessions once for status
+    // reports. Keep the existing cursor for all older work and human edits.
+    let replay = from ? 0 : Number(store.meta('work-journal:v2:' + key))
     let index = -1
     let turn = store.meta(cursor + ':turn') ?? ''
     for (;;) {
-      const page = await tether.historyEvents(item.id, { from, limit: settings.pageSize })
-      const next = page.newer ?? page.size
+      const page = await tether.historyEvents(
+        item.id,
+        replay ? { before: replay, limit: settings.pageSize } : { from, limit: settings.pageSize },
+      )
+      const next = replay || (page.newer ?? page.size)
       if (next <= from || !store.billingEnabled(project)) break
       const notes = new Map<string, string[]>()
       for (const event of page.items) {
@@ -85,7 +92,8 @@ export async function collectWorkNotes(
         if (event.role !== 'assistant') continue
         const anchor = activity[index]
         if (!anchor || (event.at - anchor.at > margin && turn !== anchor.id)) continue
-        const lines = sentences(event.text, rules)
+        const check = siteCheckNote(event.text, rules)
+        const lines = check ? [check] : replay ? [] : sentences(event.text, rules)
         if (!lines.length) continue
         const prior = notes.get(anchor.id) ?? workNotes(anchor.meta_json)
         const merged = [...new Set([...prior, ...lines])].slice(-settings.maxSentences)
@@ -93,7 +101,8 @@ export async function collectWorkNotes(
         anchor.meta_json = JSON.stringify({ workNotes: merged })
       }
       store.recordWorkNotes(cursor, next, notes, turn)
-      if (page.newer === null) break
+      if (!replay && page.newer === null) break
+      replay = 0
       from = next
     }
   }

@@ -1,7 +1,17 @@
 import type { TetherClient } from '@aico/tether-client'
 import { expect, it, vi } from 'vitest'
 import { WebStore } from './db'
-import { preferences, publicTextPolicy, reviewFor, saveWork, suggestBatch } from './invoice-work'
+import {
+  fingerprint,
+  pendingEntry,
+  pendingWork,
+  preferences,
+  publicTextPolicy,
+  reviewFor,
+  saveWork,
+  siteCheckNote,
+  suggestBatch,
+} from './invoice-work'
 import { collectWorkNotes } from './work-journal'
 
 it('uses only scoped assistant updates, resumes pages and keeps the journal out of synced time and manual text', async () => {
@@ -153,6 +163,106 @@ it('keeps the result of a long turn across refreshes and never creates time for 
     ])
     expect(events.map((row) => row.at)).toEqual([at, at + 25 * min])
     expect(store.listTimeEntries()).toEqual([])
+  } finally {
+    store.close()
+  }
+})
+
+it('recovers recent site checks from the previous cursor, groups them and keeps private numbers out of work notes', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  try {
+    const projectId = 'example',
+      userEmail = 'owner@example.com',
+      sessionId = 'test-session'
+    const at = Date.parse('2026-12-13T11:56:00Z')
+    const later = at + 5 * 3600000
+    const registry = { list: () => [] }
+    store.upsertProjectSettings(projectId, { billingEnabled: true })
+    const rows = [at, later].map((t) => {
+      store.recordTimeActivity({ projectId, userEmail, sessionId, at: t, kind: 'ws_input' })
+      return store.createTimeEntry({
+        projectId,
+        userEmail,
+        startedAt: new Date(t).toISOString(),
+        endedAt: new Date(t + 60000).toISOString(),
+        rawMinutes: 1,
+        billableMinutes: 15,
+        source: 'auto',
+        sourceRef: 'clock:' + String(t),
+      })
+    })
+    const key = fingerprint([projectId, sessionId, 'history', userEmail])
+    store.recordWorkNotes('work-journal:v2:' + key, 100, new Map(), '')
+    const historyEvents = vi.fn(async (_: string, query: { before?: number }) => ({
+      size: 100,
+      newer: null,
+      items: query.before
+        ? [
+            {
+              at: at + 1,
+              kind: 'text',
+              role: 'assistant',
+              text: 'Website and HTTPS healthy. Private storage checked. Backups successful at 7:00.',
+            },
+            { at: later + 1, kind: 'text', role: 'user', text: 'Check my site' },
+            {
+              at: later + 2,
+              kind: 'text',
+              role: 'assistant',
+              text: 'Everything is healthy. Traffic: 39 homepage requests. Form submissions: 13. Server errors: 0. Backups: 21 of 21 successful.',
+            },
+          ]
+        : [],
+    }))
+    const tether = {
+      history: async () => ({
+        items: [{ sessionId, id: 'history', startedAt: at - 1, project: projectId }],
+      }),
+      historyEvents,
+    } as unknown as TetherClient
+    const run = () => collectWorkNotes(store, tether, registry, projectId, userEmail)
+    await run()
+    await run()
+    expect(historyEvents.mock.calls.filter(([, q]) => q.before)).toHaveLength(1)
+    const rules = publicTextPolicy(registry, store, projectId)
+    expect(
+      siteCheckNote('I’ll check site traffic, backups and whether forms are working.', rules),
+    ).toBe('')
+    expect(siteCheckNote('Do not bill. Website healthy. Backups successful.', rules)).toBe('')
+    expect(siteCheckNote('Checked the website status.', rules)).toBe('Checked site availability.')
+    const reviews = rows.map((row) => reviewFor(store, row, rules, preferences(store, projectId)))
+    expect(reviews.map((r) => r.view.title)).toEqual(['Website monitoring', 'Website monitoring'])
+    expect(reviews[0].view.description).toBe('Checked site availability and backups.')
+    expect(reviews[1].view.autoEligible).toBe(false)
+    const grouped = pendingWork(
+      rows.map((r, i) => pendingEntry(r, reviews[i], 15)),
+      rules,
+      store,
+      projectId,
+    )
+    expect(grouped?.briefs).toMatchObject([
+      {
+        title: 'Website monitoring',
+        description: 'Checked site availability, traffic, form submissions, and backups.',
+      },
+    ])
+    expect(grouped?.minutes).toBe(30)
+    expect(
+      store
+        .listTimeActivity({ projectId })
+        .map((e) => e.meta_json)
+        .join(''),
+    ).not.toMatch(/39|13|21|Private storage|7:00|Check my site/)
+    expect(store.listTimeEntries({ projectId })).toHaveLength(2)
+    saveWork(store, rows[0], rules, {
+      state: 'ready',
+      revision: reviews[0].view.revision,
+      title: 'Owner decision',
+      description: 'Reviewed the website.',
+    })
+    expect(reviewFor(store, rows[0], rules, preferences(store, projectId)).view.title).toBe(
+      'Owner decision',
+    )
   } finally {
     store.close()
   }

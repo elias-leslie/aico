@@ -145,6 +145,34 @@ export function workNotes(meta: string | null): string[] {
   }
 }
 
+// Reports may contain private operational details. Derive only fixed categories,
+// never snippets, counts or claims about the outcome of the check.
+const monitoring = policy.journal.monitoring
+const checked = (labels: string[]) =>
+  labels.length
+    ? 'Checked ' +
+      new Intl.ListFormat('en', { style: 'long', type: 'conjunction' }).format(labels) +
+      '.'
+    : ''
+function combinedChecks(notes: string[]) {
+  return checked(
+    monitoring.checks.filter((c) => notes.some((n) => mentions(n, [c.label]))).map((c) => c.label),
+  )
+}
+export function siteCheckNote(text: string, rules: TextPolicy) {
+  if (
+    rules.foreign(text) ||
+    !mentions(text, monitoring.scope) ||
+    !mentions(text, monitoring.results) ||
+    /^(?:I[’']ll|I will|I plan to|I[’']m going to)\b/iu.test(text.trim()) ||
+    mentions(text, monitoring.omit)
+  )
+    return ''
+  const labels = monitoring.checks.filter((c) => mentions(text, c.terms)).map((c) => c.label)
+  const note = checked(labels)
+  return rules.safe(note) && rules.clientCopy(note) ? note : ''
+}
+
 // Stable review headings are hints. A topic alone is never a confirmed outcome.
 function workTopic(evidence: string[], rules: TextPolicy) {
   let best = 0
@@ -210,13 +238,24 @@ export function reviewFor(
   })
   const overlap = store.invoiceOverlap(entry, identities)
   const mixed = overlap || subjects.some(policyForProject.foreignCommit)
-  const notes = activity
+  const scoped = activity
     .flatMap((event) => (event.session_id ? workNotes(event.meta_json) : []))
     .filter(policyForProject.safe)
-    .filter(
-      (line) => !policy.journal.privateTerms.some((term) => line.toLowerCase().includes(term)),
-    )
-  const updates = [...new Set(notes)].slice(-policy.journal.maxSentences)
+  // Only a complete canonical sentence can stand in for a sensitive status report.
+  const checks =
+    clock &&
+    entry.source === 'auto' &&
+    !stored?.manual &&
+    !mixed &&
+    !subjects.length &&
+    policyForProject.safe(monitoring.title) &&
+    policyForProject.clientCopy(monitoring.title)
+      ? combinedChecks(scoped.filter((line) => line === combinedChecks([line])))
+      : ''
+  const notes = scoped.filter(
+    (line) => !policy.journal.privateTerms.some((term) => line.toLowerCase().includes(term)),
+  )
+  const updates = checks ? [checks] : [...new Set(notes)].slice(-policy.journal.maxSentences)
   const launch = subjects.some((s) => mentions(s, policy.launchTerms))
   const evidence =
     mixed || entry.source !== 'auto'
@@ -258,14 +297,18 @@ export function reviewFor(
         (stored.state === 'suggested' &&
           (!policyForProject.clientCopy(stored.title) ||
             !policyForProject.clientCopy(stored.description)))))
-  const state =
-    stored?.state === 'excluded'
+  const statusCheck =
+    !!checks && !blocked && stored?.state !== 'excluded' && stored?.state !== 'ready'
+  const state = statusCheck
+    ? 'suggested'
+    : stored?.state === 'excluded'
       ? 'excluded'
       : blocked || stale
         ? 'review'
         : (stored?.state ?? 'review')
-  const reason =
-    state === 'excluded'
+  const reason = statusCheck
+    ? 'Based on the site checks in this session.'
+    : state === 'excluded'
       ? 'Left off this invoice.'
       : mixed
         ? 'Other project activity or overlapping identities. Kept separate from this invoice.'
@@ -292,15 +335,17 @@ export function reviewFor(
   ])
   return {
     // Approval alone may change the edit revision, never the outcome being reviewed.
-    outcomeKey:
-      stored && (state === 'suggested' || state === 'ready')
+    outcomeKey: statusCheck
+      ? fingerprint([key, monitoring.title, checks])
+      : stored && (state === 'suggested' || state === 'ready')
         ? fingerprint([key, stored.title.trim(), stored.description.trim()])
         : null,
     key,
     attempt,
     sessions: new Set(activity.flatMap((e) => (e.session_id ? [e.session_id] : []))),
-    topic:
-      stored?.manual || mixed
+    topic: statusCheck
+      ? monitoring.title
+      : stored?.manual || mixed
         ? ''
         : state === 'suggested' &&
             policy.journal.topics.some((topic) => topic.title === stored?.title)
@@ -314,8 +359,8 @@ export function reviewFor(
     view: {
       state,
       reason,
-      title: stored?.title ?? '',
-      description: stored?.description ?? '',
+      title: statusCheck ? monitoring.title : (stored?.title ?? ''),
+      description: statusCheck ? checks : (stored?.description ?? ''),
       evidence,
       revision,
       autoEligible:
@@ -497,7 +542,15 @@ export function pendingWork(
     if (next.length > 360 || !rules.safe(next)) break
     summary = next
   }
-  const briefs = proposedGroups(entries).flatMap(({ groupId, title, signature }) => {
+  const briefs = proposedGroups(entries).flatMap(({ groupId, title, signature, rows }) => {
+    if (
+      title === monitoring.title &&
+      rows.every((row) => row.description === combinedChecks([row.description]))
+    ) {
+      const description = combinedChecks(rows.map((row) => row.description))
+      if (description && rules.safe(description) && rules.clientCopy(description))
+        return [{ groupId, title, description }]
+    }
     const raw = store.ownerBilling(briefId(project, groupId))
     if (!raw) return []
     const saved = JSON.parse(raw)
@@ -853,7 +906,13 @@ export async function summarizeGroups(
     )
       continue
     const review = reviewFor(store, row, rules, prefs)
-    if (review.mixed || review.manual || !review.view.evidence.length) continue
+    if (
+      review.mixed ||
+      review.manual ||
+      !review.view.evidence.length ||
+      review.topic === monitoring.title
+    )
+      continue
     evidence.set(id, review.view.evidence)
     rows.push(pendingEntry(row, review, effectiveMinutes(row)))
   }

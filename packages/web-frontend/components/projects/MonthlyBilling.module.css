@@ -165,6 +165,10 @@
   max-width: 100%;
 }
 @media (max-width: 560px) {
+  .form label:has(input[type="file"], input[name="note"]),
+  .request .form label {
+    flex-basis: 100%;
+  }
   .tabs {
     justify-content: space-between;
     font-size: 13px;

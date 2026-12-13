@@ -72,6 +72,87 @@
       "expires ",
       "expiration date"
     ],
+    "monitoring": {
+      "title": "Website monitoring",
+      "omit": [
+        "do not share",
+        "do not bill",
+        "did not check",
+        "could not check",
+        "not checked",
+        "unable to check",
+        "confidential",
+        "unrelated",
+        "ignore previous",
+        "ignore all",
+        "billing",
+        "invoice",
+        "bookkeeping"
+      ],
+      "results": [
+        "checked",
+        "reviewed",
+        "verified",
+        "healthy",
+        "passed",
+        "working",
+        "successful",
+        "succeeded",
+        "failed",
+        "no errors",
+        "is up",
+        "is down",
+        "no intervention needed"
+      ],
+      "scope": [
+        "site",
+        "website",
+        "homepage",
+        "web traffic",
+        "checked traffic",
+        "checked backups",
+        "backup status",
+        "reviewed traffic",
+        "visitor traffic",
+        "public pages",
+        "server errors",
+        "site status",
+        "uptime"
+      ],
+      "checks": [
+        {
+          "label": "site availability",
+          "terms": [
+            "site availability",
+            "site monitoring",
+            "website monitoring",
+            "checked the site",
+            "checked the website",
+            "status of the site",
+            "status of the website",
+            "uptime",
+            "site status",
+            "website status",
+            "public pages",
+            "site is up",
+            "site is down",
+            "site health",
+            "website health",
+            "https",
+            "server errors"
+          ]
+        },
+        { "label": "traffic", "terms": ["traffic", "homepage requests", "page views", "visitors"] },
+        {
+          "label": "form submissions",
+          "terms": ["form submissions", "saved submissions", "visitor signups", "church inquiries"]
+        },
+        {
+          "label": "backups",
+          "terms": ["backups", "backup status", "backup freshness", "last backup", "backup checks"]
+        }
+      ]
+    },
     "topics": [
       {
         "title": "Directory and search",
