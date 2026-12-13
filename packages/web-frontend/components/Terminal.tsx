@@ -31,6 +31,7 @@ import {
   type HistoryFrame,
   MSG_CONTROL,
 } from '../lib/hooks/use-websocket-connection'
+import { useWorkActivity } from '../lib/hooks/use-work-activity'
 import {
   swallowQueryReplies,
   trackSgrMouse,
@@ -302,6 +303,15 @@ export const TerminalComponent = forwardRef<TerminalHandle, TerminalProps>(
     useEffect(() => {
       reseedWsRef.current = wsRef
     }, [wsRef])
+    useWorkActivity(
+      isVisible && !isObserver,
+      () => {
+        const ws = wsRef.current
+        if (ws?.readyState === WebSocket.OPEN)
+          ws.send(JSON.stringify({ __ctrl: true, attention: true }))
+      },
+      containerRef,
+    )
 
     const sendRendererStatus = useCallback(
       (rendererStatus: TerminalRendererStatus) => {

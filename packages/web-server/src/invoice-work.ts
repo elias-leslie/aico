@@ -5,6 +5,7 @@ import { readingDay } from '@aico/shared/time'
 import { type Registry, readRoadmap } from '@aico/tasks'
 import { effectiveMinutes } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
+import { agreement } from './billing-cycle'
 import type { TimeEntryRow, WebStore } from './db'
 import { HttpError } from './tether'
 
@@ -175,7 +176,20 @@ export function reviewFor(
     fromMs: Date.parse(entry.started_at),
     toMs: Date.parse(entry.ended_at),
   })
-  const subjects = activity.flatMap((event) => {
+  // Keep changes as evidence for active work without starting a clock for a commit.
+  const clock = entry.source_ref?.startsWith('clock:')
+  const plan = clock ? agreement(store, project) : null
+  const author = plan?.owner === email ? plan.priorAuthor : null
+  const changes = clock
+    ? store
+        .listTimeActivity({
+          projectId: project,
+          fromMs: Date.parse(entry.started_at),
+          toMs: Date.parse(entry.ended_at) + policy.journal.contextMinutes * 60_000,
+        })
+        .filter((event) => identities.includes(event.user_email) || event.user_email === author)
+    : activity
+  const subjects = changes.flatMap((event) => {
     if (event.kind !== 'git_commit' || !event.meta_json) return []
     try {
       const subject = JSON.parse(event.meta_json)?.subject

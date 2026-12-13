@@ -57,7 +57,7 @@ function nameOf(note: NoteRow): string {
   return [...clean].length > TITLE_MAX ? `${[...clean].slice(0, TITLE_MAX - 1).join('')}…` : clean
 }
 
-function reminderNotice(
+export function reminderNotice(
   publicHost: string | null,
   path: string,
   content: { key: string; title: string; body: string },

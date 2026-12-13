@@ -1,0 +1,720 @@
+'use client'
+import { useQuery } from '@tanstack/react-query'
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FileText,
+  Plus,
+} from 'lucide-react'
+import { type FormEvent, useState } from 'react'
+import {
+  type BillingCycle,
+  formatDateLong as date,
+  formatDuration as hours,
+  type InvoiceSnapshot,
+  formatMoney as money,
+  type ProjectTimeResponse,
+  previewInvoice,
+} from '@/lib/api/time'
+import { apiFetch } from '@/lib/api-fetch'
+import { useIssueInvoice } from '@/lib/hooks/use-time'
+import { InvoiceView } from './InvoiceView'
+import css from './MonthlyBilling.module.css'
+
+const sections = ['Overview', 'Activity', 'Invoices', 'Settings'] as const
+export type Section = (typeof sections)[number]
+const post = (path: string, body: unknown) =>
+  apiFetch<{ url?: string }>(
+    path,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    'Could not save. Check the details and try again.',
+  )
+const base = (id: string) =>
+  '/api/time/projects/' + encodeURIComponent(id) + '/'
+export function AgreementForm({
+  data,
+  refresh,
+}: {
+  data: ProjectTimeResponse
+  refresh: () => void
+}) {
+  const [error, setError] = useState('')
+  const plan = data.cycle?.plan
+  const save = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    const fields = new FormData(e.currentTarget)
+    try {
+      await post(base(data.project_id) + 'agreement', {
+        first: fields.get('first'),
+        openingPaid: Math.round(Number(fields.get('paid')) * 100),
+        expenseLimit: Math.round(Number(fields.get('expenses')) * 100),
+        dueDays: Number(fields.get('days')),
+        priorAuthor: fields.get('alias'),
+      })
+      setError('Saved.')
+      refresh()
+    } catch (err) {
+      setError((err as Error).message)
+    }
+  }
+  return (
+    <details className={css.panel}>
+      <summary>
+        {plan ? 'Agreement and payment terms' : 'Set up monthly billing'}
+      </summary>
+      <form onSubmit={save} className={css.form}>
+        <label>
+          First day of service
+          <input
+            type="date"
+            name="first"
+            required
+            defaultValue={plan?.first ?? data.owner_today}
+          />
+        </label>
+        <label>
+          First retainer paid ($)
+          <input
+            type="number"
+            step=".01"
+            min="0"
+            name="paid"
+            defaultValue={(plan?.openingPaid ?? 0) / 100}
+          />
+        </label>
+        <label>
+          Monthly expense limit ($)
+          <input
+            type="number"
+            step=".01"
+            min="0"
+            name="expenses"
+            defaultValue={(plan?.expenseLimit ?? 0) / 100}
+          />
+        </label>
+        <label>
+          Days to pay extra charges
+          <input
+            type="number"
+            min="0"
+            name="days"
+            defaultValue={plan?.dueDays ?? 14}
+          />
+        </label>
+        <label>
+          My earlier Git identity
+          <select name="alias" defaultValue={plan?.priorAuthor ?? ''}>
+            <option value="">None</option>
+            {[
+              ...new Set([
+                plan?.priorAuthor,
+                ...data.entries
+                  .filter(
+                    (e) =>
+                      e.source === 'auto' &&
+                      e.user_email !== data.current_user.email &&
+                      e.sources.includes('git_commit'),
+                  )
+                  .map((e) => e.user_email),
+              ]),
+            ]
+              .filter(Boolean)
+              .map((email) => (
+                <option key={email}>{email}</option>
+              ))}
+          </select>
+        </label>
+        <button type="submit" className="lantern-btn small">
+          Save agreement
+        </button>
+      </form>
+      <p>
+        New activity rounds up once per day. Existing time stays as recorded.
+      </p>
+      {error && <p role="status">{error}</p>}
+    </details>
+  )
+}
+
+interface Props {
+  data: ProjectTimeResponse
+  cycle: BillingCycle
+  invoices: InvoiceSnapshot[]
+  section: Section
+  setSection: (s: Section) => void
+  offset: number
+  navigate: (n: number) => void
+  updated: number
+  addTime: () => void
+  addExpense: () => void
+  settings: () => void
+  refresh: () => void
+}
+
+export function MonthlyBilling({
+  data,
+  cycle,
+  invoices,
+  section,
+  setSection,
+  offset,
+  navigate,
+  updated,
+  refresh,
+  addTime,
+  addExpense,
+  settings,
+}: Props) {
+  const { from, to, next, mail, approval } = cycle
+  const endpoint = base(data.project_id)
+  const request = { monthly: true, range_start: from, range_end: to }
+  const current = offset === 0
+  const before = from < cycle.first
+  const saved = invoices.find((i) => i.presentation?.cycle?.from === from)
+  const [show, setShow] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const [working, setWorking] = useState(false)
+  const issue = useIssueInvoice(data.project_id)
+  const preview = useQuery({
+    queryKey: ['time', 'monthly', data.project_id, from, updated],
+    queryFn: () => previewInvoice(data.project_id, request),
+    enabled: !saved && !before,
+    retry: false,
+  })
+  const result = preview.data
+  const ready = result?.ok ? result : undefined
+  const invoice = saved ?? ready?.invoice
+  const plan = invoice?.retainer_summary
+  const spent = invoice?.expenses_cents ?? 0
+  const extra = plan?.overage_minutes ?? 0
+  const needsApproval =
+    extra > approval.extraMinutes ||
+    spent > Math.max(cycle.expenseLimit, approval.expenseCents)
+  const blocked = !!ready?.blockingCount || !!ready?.behindPeers?.length
+  const today = data.owner_today ?? from
+  const pendingPrevious =
+    current &&
+    from > cycle.first &&
+    !invoices.some((i) => i.presentation?.cycle?.next === from)
+  const delivery = saved ? mail.log.find((m) => m.id === saved.id) : null
+  const action = async (task: () => Promise<string>) => {
+    setWorking(true)
+    setFeedback('')
+    try {
+      setFeedback(await task())
+    } catch (error) {
+      setFeedback((error as Error).message)
+    } finally {
+      setWorking(false)
+    }
+  }
+  const documentAction = (progress: boolean, test = false) =>
+    action(async () => {
+      const kind = saved ? 'invoice' : progress ? 'progress' : 'draft'
+      const res = await fetch(endpoint + 'document', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...request,
+          id: saved?.id,
+          revision: ready?.revision,
+          test,
+          kind,
+        }),
+      })
+      if (!res.ok)
+        throw new Error(
+          (await res.json()).detail ?? 'Could not prepare the PDF.',
+        )
+      if (test) return 'Test sent to ' + mail.sender + '.'
+      const a = document.createElement('a')
+      a.href = URL.createObjectURL(await res.blob())
+      a.download = data.project_name + '-' + kind + '-' + from + '.pdf'
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
+      return 'PDF prepared.'
+    })
+  const send = () =>
+    action(async () => {
+      const response = await issue.mutateAsync({
+        ...request,
+        revision: ready?.revision,
+      })
+      if (!response.ok) throw new Error(response.detail)
+      refresh()
+      return 'Invoice issued.'
+    })
+  const connect = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault()
+    const fields = new FormData(e.currentTarget)
+    void action(async () => {
+      const file = fields.get('credentials') as File
+      let web:
+        | { client_id: string; client_secret: string; redirect_uris: string[] }
+        | undefined
+      if (file?.size) {
+        try {
+          const parsed = JSON.parse(await file.text()).web
+          web = {
+            client_id: parsed.client_id,
+            client_secret: parsed.client_secret,
+            redirect_uris: parsed.redirect_uris,
+          }
+        } catch {
+          throw new Error('Choose the web client JSON downloaded from Google.')
+        }
+      }
+      const result = await post('/api/mail/google/start', {
+        web,
+        sender: data.current_user.email,
+        project: data.project_id,
+      })
+      if (result.url) window.location.assign(result.url)
+      return 'Opening Google…'
+    })
+  }
+  return (
+    <section className={css.billing} aria-label="Monthly billing">
+      <nav className={css.tabs} aria-label="Billing sections">
+        {sections.map((name) => (
+          <button
+            key={name}
+            type="button"
+            aria-pressed={name === section}
+            onClick={() => {
+              setSection(name)
+              setShow(false)
+              setFeedback('')
+            }}
+          >
+            {name}
+          </button>
+        ))}
+      </nav>
+      {section === 'Settings' ? (
+        <>
+          <div className={css.line}>
+            <b>{data.billing.client}</b>
+            <button
+              className="lantern-btn small"
+              type="button"
+              onClick={settings}
+            >
+              Rates and expenses
+            </button>
+          </div>
+          <AgreementForm data={data} refresh={refresh} />
+          <div className={css.panel}>
+            <h3>Aico Mail</h3>
+            <p>
+              {mail.sender
+                ? 'Connected to ' + mail.sender
+                : 'Connect Gmail for test messages and invoice delivery.'}
+            </p>
+            <details open={!mail.sender}>
+              <summary>
+                {mail.sender ? 'Reconnect Gmail' : 'Google connection'}
+              </summary>
+              <form onSubmit={connect} className={css.form}>
+                <label>
+                  Google web client JSON
+                  <input
+                    name="credentials"
+                    type="file"
+                    accept=".json"
+                    required={!mail.sender}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="lantern-btn small"
+                  disabled={working}
+                >
+                  Connect Gmail
+                </button>
+              </form>
+              <p>
+                Allow Google to confirm your address and send mail. Aico cannot
+                read your inbox.
+              </p>
+            </details>
+            {mail.sender && (
+              <form
+                className={css.form}
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const fields = new FormData(e.currentTarget)
+                  void action(async () => {
+                    await post(endpoint + 'delivery', { to: fields.get('to') })
+                    refresh()
+                    return 'Delivery updated.'
+                  })
+                }}
+              >
+                <label>
+                  Automatically email issued invoices to
+                  <input
+                    name="to"
+                    type="email"
+                    defaultValue={mail.recipient}
+                    placeholder="Leave blank to keep off"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={working}
+                  className="lantern-btn small"
+                >
+                  Save delivery
+                </button>
+              </form>
+            )}
+            <p>
+              Test copies always go to your own address. Only issuing an invoice
+              sends it to the saved recipient.
+            </p>
+          </div>
+        </>
+      ) : (
+        <>
+          <div className={css.line}>
+            <div>
+              <h3>
+                {date(from)} – {date(to)}
+              </h3>
+              <span>
+                {data.billing.client} ·{' '}
+                {money(data.billing.effective_rate_cents ?? 0)}/h
+              </span>
+            </div>
+            <div className={css.buttons}>
+              <button
+                type="button"
+                className="lantern-btn small"
+                aria-label="Previous billing period"
+                onClick={() => navigate(offset - 1)}
+              >
+                <ChevronLeft size={16} />
+              </button>
+              <button
+                className="lantern-btn small"
+                type="button"
+                disabled={current}
+                onClick={() => navigate(0)}
+              >
+                Current
+              </button>
+              <button
+                type="button"
+                className="lantern-btn small"
+                aria-label="Next billing period"
+                disabled={current}
+                onClick={() => navigate(offset + 1)}
+              >
+                <ChevronRight size={16} />
+              </button>
+            </div>
+          </div>
+          {before ? (
+            <div>
+              Before the agreement · {hours(data.totals.billable_minutes)}{' '}
+              recorded.{' '}
+              <button
+                className="lantern-btn small"
+                type="button"
+                onClick={() => setSection('Activity')}
+              >
+                View activity
+              </button>
+            </div>
+          ) : section === 'Activity' ? (
+            <p>
+              Private records · {data.billing.idle_min} minutes idle ·{' '}
+              {data.billing.round_min}-minute increments. Open a work entry for
+              its evidence.
+            </p>
+          ) : (
+            <>
+              {pendingPrevious && (
+                <button
+                  className="lantern-btn small"
+                  type="button"
+                  onClick={() => navigate(-1)}
+                >
+                  Review previous period for invoicing
+                </button>
+              )}
+              {preview.isError || (result && !result.ok) ? (
+                <div role="alert">
+                  Couldn’t load this statement.{' '}
+                  <button type="button" onClick={refresh}>
+                    Refresh
+                  </button>
+                </div>
+              ) : !invoice || !plan ? (
+                <p role="status">Preparing the work summary…</p>
+              ) : (
+                <>
+                  {section === 'Overview' && (
+                    <>
+                      <div className={css.balance}>
+                        <div className={css.line}>
+                          <strong>
+                            {hours(invoice.total_minutes)}{' '}
+                            <small>of {hours(plan.available_minutes)}</small>
+                          </strong>
+                          <b>
+                            {extra
+                              ? hours(extra) + ' extra'
+                              : hours(plan.remaining_minutes) + ' remaining'}
+                          </b>
+                        </div>
+                        <progress
+                          aria-label="Retainer hours used"
+                          value={Math.min(
+                            plan.available_minutes,
+                            invoice.total_minutes,
+                          )}
+                          max={plan.available_minutes || 1}
+                        />
+                        <div className={css.line}>
+                          <span>
+                            Retainer {money(invoice.retainer_cents ?? 0)}
+                            {cycle.openingPaid
+                              ? ' · ' + money(cycle.openingPaid) + ' paid'
+                              : ''}
+                          </span>
+                          <span>Expenses {money(spent)}</span>
+                          <span>Extra time {money(plan.overage_cents)}</span>
+                        </div>
+                      </div>
+                      <div className={css.line}>
+                        <h3>Work this period</h3>
+                        <span>
+                          {saved ? 'Invoiced' : 'Next invoice ' + date(next)}
+                        </span>
+                      </div>
+                      <div className={css.groups}>
+                        {invoice.presentation?.deliverables.map((g) => (
+                          <div key={g.title}>
+                            <div>
+                              <b>{g.title}</b>
+                              <p>{g.description}</p>
+                            </div>
+                            <strong>{hours(g.minutes)}</strong>
+                          </div>
+                        ))}
+                        {!invoice.total_minutes && (
+                          <p>Work will appear as you use this project.</p>
+                        )}
+                      </div>
+                    </>
+                  )}
+                  {!saved && (
+                    <>
+                      {blocked && (
+                        <p role="alert">
+                          Some records need attention before issue. Check
+                          Activity for overlapping work or missing updates.
+                        </p>
+                      )}
+                      {plan.remaining_minutes <= plan.available_minutes / 5 &&
+                        !extra && (
+                          <p role="status">
+                            The retainer is almost used up. Check approval for
+                            additional hours.
+                          </p>
+                        )}
+                      {needsApproval && (
+                        <p role="alert">
+                          Extra time or expenses exceed the recorded approval.
+                          Tracking continues.
+                        </p>
+                      )}
+                      <details
+                        className={css.panel}
+                        open={needsApproval || undefined}
+                      >
+                        <summary>
+                          Client approvals · {hours(approval.extraMinutes)}{' '}
+                          extra ·{' '}
+                          {money(
+                            Math.max(approval.expenseCents, cycle.expenseLimit),
+                          )}{' '}
+                          expenses
+                        </summary>
+                        <form
+                          className={css.form}
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            const fields = new FormData(e.currentTarget)
+                            void action(async () => {
+                              await post(endpoint + 'spending', {
+                                from,
+                                extraMinutes: Math.round(
+                                  Number(fields.get('hours')) * 60,
+                                ),
+                                expenseCents: Math.round(
+                                  Number(fields.get('expenses')) * 100,
+                                ),
+                              })
+                              refresh()
+                              return 'Approval recorded.'
+                            })
+                          }}
+                        >
+                          <label>
+                            Extra hours approved
+                            <input
+                              name="hours"
+                              type="number"
+                              min="0"
+                              step=".25"
+                              defaultValue={approval.extraMinutes / 60}
+                            />
+                          </label>
+                          <label>
+                            Total expenses approved ($)
+                            <input
+                              name="expenses"
+                              type="number"
+                              min="0"
+                              step=".01"
+                              defaultValue={
+                                Math.max(
+                                  approval.expenseCents,
+                                  cycle.expenseLimit,
+                                ) / 100
+                              }
+                            />
+                          </label>
+                          <button
+                            type="submit"
+                            disabled={working}
+                            className="lantern-btn small"
+                          >
+                            Record approval
+                          </button>
+                        </form>
+                      </details>
+                    </>
+                  )}
+                  <div className={css.buttons}>
+                    {!saved && (
+                      <>
+                        <button
+                          type="button"
+                          className="lantern-btn small"
+                          onClick={addTime}
+                        >
+                          <Plus size={14} />
+                          Add time
+                        </button>
+                        <button
+                          className="lantern-btn small"
+                          type="button"
+                          onClick={addExpense}
+                        >
+                          Add expense
+                        </button>
+                        <button
+                          type="button"
+                          className="lantern-btn small"
+                          disabled={working}
+                          onClick={() => void documentAction(true)}
+                        >
+                          <Download size={14} />
+                          Save progress PDF
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      aria-expanded={show}
+                      className="lantern-btn small primary"
+                      onClick={() => setShow(!show)}
+                    >
+                      <FileText size={14} />
+                      {show
+                        ? 'Close preview'
+                        : saved
+                          ? 'View invoice'
+                          : 'Preview invoice'}
+                    </button>
+                  </div>
+                  {delivery && (
+                    <p role="status">
+                      {delivery.status === 'sent'
+                        ? 'Emailed to ' + delivery.to
+                        : 'Delivery unconfirmed. Check Gmail Sent before sending another copy.'}
+                    </p>
+                  )}
+                  {show && (
+                    <>
+                      <InvoiceView invoice={invoice} isPreview={!saved} />
+                      <div className={css.buttons}>
+                        <button
+                          className="lantern-btn small"
+                          type="button"
+                          disabled={working}
+                          onClick={() => void documentAction(false)}
+                        >
+                          Download {saved ? 'invoice' : 'draft'}
+                        </button>
+                        {mail.sender ? (
+                          <button
+                            className="lantern-btn small"
+                            type="button"
+                            disabled={working}
+                            onClick={() => void documentAction(false, true)}
+                          >
+                            Send test to {mail.sender}
+                          </button>
+                        ) : (
+                          <button
+                            className="lantern-btn small"
+                            type="button"
+                            onClick={() => setSection('Settings')}
+                          >
+                            Connect Gmail to send tests
+                          </button>
+                        )}
+                        {!saved &&
+                          (today < next ? (
+                            <p>Ready to issue {date(next)}.</p>
+                          ) : (
+                            <button
+                              className="lantern-btn small primary"
+                              type="button"
+                              disabled={
+                                working ||
+                                blocked ||
+                                needsApproval ||
+                                !ready?.revision ||
+                                preview.isFetching
+                              }
+                              onClick={() => void send()}
+                            >
+                              {mail.enabled
+                                ? 'Issue and email ' + mail.recipient
+                                : 'Issue invoice'}
+                            </button>
+                          ))}
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </>
+      )}
+      {feedback && <p role="status">{feedback}</p>}
+    </section>
+  )
+}

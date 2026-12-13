@@ -403,10 +403,12 @@ function buildPresentation(
   ].slice(0, 2)
   const lead = outcomes.join(' ')
   return {
-    summary:
-      input.summary.trim() ||
-      (lead.length <= 360 ? lead : outcomes[0]) ||
-      summarizeTitles([...groups.keys()]),
+    ...(input.cycle ? { cycle: input.cycle } : {}),
+    summary: input.cycle
+      ? ''
+      : input.summary.trim() ||
+        (lead.length <= 360 ? lead : outcomes[0]) ||
+        summarizeTitles([...groups.keys()]),
     appendix: input.appendix,
     deliverables: [...groups.values()],
   }

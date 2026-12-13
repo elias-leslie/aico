@@ -42,9 +42,10 @@ import { registerGrantRoutes } from './grants'
 import { hubMachines } from './hub-machines'
 import { registerLoginRoutes } from './logins'
 import { MachinesService, registerMachineRoutes } from './machines'
+import { registerMail } from './mail'
 import { registerMemoryRoutes } from './memory-routes'
 import { registerMockupRoutes } from './mockups'
-import { registerReminderRoutes } from './note-reminders'
+import { registerReminderRoutes, reminderNotice } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
 import { phoneLocalOff, registerNotificationRoutes } from './notifications'
@@ -117,6 +118,7 @@ function serve(): void {
     status,
     tether,
   })
+  let monthly: ((project: string, owner: string) => Promise<void>) | undefined
   let registryRef: Registry | undefined
   let usersRef: UserDirectory | undefined
   const timeRecorder = new TimeActivityRecorder({
@@ -261,10 +263,14 @@ function serve(): void {
       if (config.ownerTether && registryRef) {
         const owner = usersRef?.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
         for (const [project, settings] of store.allProjectSettings()) {
-          if (settings.billing_enabled)
+          if (settings.billing_enabled) {
             await collectWorkNotes(store, tether, registryRef, project, owner).catch(() =>
               console.warn('[aico-web] Incomplete billing work journal for', project),
             )
+            await monthly?.(project, owner).catch(() =>
+              console.warn('[aico-web] Could not update the project billing summary', project),
+            )
+          }
         }
       }
     },
@@ -419,6 +425,19 @@ function serve(): void {
     },
   })
   registerTimeApi(api, {
+    mail: registerMail(api, config.publicHost),
+    schedule: (run) => {
+      monthly = run
+    },
+    reminder: (id, key, body) =>
+      notify.notifier.receive(
+        reminderNotice(config.publicHost, '/projects?id=' + encodeURIComponent(id) + '&tab=time', {
+          key,
+          title: 'Project billing',
+          body,
+        }),
+        'local',
+      ),
     store,
     registry,
     hostName: config.hostName,

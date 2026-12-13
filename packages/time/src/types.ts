@@ -5,6 +5,7 @@ export const DEFAULT_RETAINER_LABEL = 'Monthly retainer'
 export const ACTIVITY_EVENT_KINDS = [
   'ws_input',
   'ws_visible',
+  'attention',
   'chat_send',
   'ask_answered',
   'change_review',
@@ -333,6 +334,14 @@ export interface InvoicePersonSummary {
 }
 
 export interface InvoicePresentation {
+  readonly cycle?: {
+    from: string
+    to: string
+    next: string
+    nextEnd: string
+    due: string
+    openingPaid: number
+  }
   readonly summary: string
   readonly appendix: boolean
   readonly deliverables: readonly {
@@ -435,6 +444,14 @@ export interface BuildInvoiceInput {
   preview?: boolean
   /** Reviewed client text keyed by the original time entry ID. */
   presentation?: {
+    cycle?: {
+      from: string
+      to: string
+      next: string
+      nextEnd: string
+      due: string
+      openingPaid: number
+    }
     summary: string
     appendix: boolean
     work: Readonly<Record<string, { title: string; description: string }>>

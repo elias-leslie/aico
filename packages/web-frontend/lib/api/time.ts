@@ -8,6 +8,7 @@ export type { BillingDiscount, RecurringExpenseTemplate }
 export type ActivityEventKind =
   | 'ws_input'
   | 'ws_visible'
+  | 'attention'
   | 'chat_send'
   | 'ask_answered'
   | 'change_review'
@@ -82,6 +83,7 @@ export interface WorkReview {
 }
 
 export interface TimeEntryView {
+  sessions?: string[]
   review?: WorkReview
   id: string
   project_id: string
@@ -133,7 +135,33 @@ export interface TimePerson {
   watermark: string | null
 }
 
+export interface BillingCycle {
+  mail: {
+    sender: string | null
+    recipient: string
+    enabled: boolean
+    log: { id: string; status: string; to: string }[]
+  }
+  from: string
+  to: string
+  next: string
+  nextEnd: string
+  due: string
+  openingPaid: number
+  expenseLimit: number
+  first: string
+  plan: {
+    first: string
+    openingPaid: number
+    expenseLimit: number
+    dueDays: number
+    priorAuthor: string
+    trackingFrom: number
+  }
+  approval: { extraMinutes: number; expenseCents: number }
+}
 export interface ProjectTimeResponse {
+  cycle?: BillingCycle
   owner_today?: string
   preferences?: InvoicePreferences
   agent_incomplete?: boolean
@@ -310,6 +338,14 @@ export interface InvoiceSnapshot {
   display_number?: string
   client_name_confirmed?: boolean
   presentation?: {
+    cycle?: {
+      from: string
+      to: string
+      next: string
+      nextEnd: string
+      due: string
+      openingPaid: number
+    }
     summary: string
     appendix: boolean
     deliverables: readonly {
@@ -467,6 +503,7 @@ export interface UpdateTimeEntryPatch {
 }
 
 export interface InvoiceRequestInput {
+  monthly?: boolean
   summarySources?: string[]
   summary?: string
   appendix?: boolean
@@ -632,12 +669,14 @@ export function fetchProjectTime(
     to?: string
     person?: string
     refresh?: boolean
+    cycle?: number
   } = {},
 ): Promise<ProjectTimeResponse> {
   const params = new URLSearchParams()
   if (options.from) params.set('from', options.from)
   if (options.to) params.set('to', options.to)
   if (options.person) params.set('person', options.person)
+  if (options.cycle !== undefined) params.set('cycle', String(options.cycle))
   if (options.refresh === false) params.set('refresh', '0')
   const qs = params.toString()
   return apiFetch<ProjectTimeResponse>(

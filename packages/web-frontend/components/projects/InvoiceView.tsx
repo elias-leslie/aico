@@ -165,7 +165,8 @@ function Charges({
   return (
     <section className={styles.charges} aria-label="Charges">
       <h3>Charges</h3>
-      {rate &&
+      {!presentation?.cycle &&
+        rate &&
         (rate.base_rate_cents !== null ||
           rate.rate_discounts.length > 0 ||
           rate.effective_rate_cents > 0) && (
@@ -188,11 +189,19 @@ function Charges({
             )}
           </p>
         )}
+      {presentation?.cycle?.openingPaid ? (
+        <p>Opening retainer paid · {money(presentation.cycle.openingPaid)}</p>
+      ) : null}
       <dl className={styles.ledger}>
         {retainer > 0 && (
           <div>
             <dt>
-              {(presentation && (line?.label || plan?.label)) || 'Retainer'}
+              {presentation?.cycle
+                ? 'Next retainer · ' +
+                  date(presentation.cycle.next) +
+                  ' – ' +
+                  date(presentation.cycle.nextEnd)
+                : (presentation && (line?.label || plan?.label)) || 'Retainer'}
               {covered === false && <span> · Hours billed separately</span>}
             </dt>
             <dd>{money(retainer)}</dd>
@@ -229,27 +238,37 @@ function Charges({
             </div>
           )
         )}
-        {expenses.map((item) => (
-          <div key={item.id}>
-            <dt>
-              {(presentation && item.description) ||
-                (item.kind === 'recurring' ? 'Subscription' : 'Expense')}
-              {item.date ? (
-                <span> · {date(item.date)}</span>
-              ) : (
-                item.kind === 'recurring' && <span> · Monthly</span>
-              )}
-            </dt>
-            <dd>{money(item.amount_cents)}</dd>
+        {presentation?.cycle && expenseTotal > 0 && (
+          <div>
+            <dt>Project tools and expenses</dt>
+            <dd>{money(expenseTotal)}</dd>
           </div>
-        ))}
-        {!expenses.length && expenseTotal > 0 && (
+        )}
+        {!presentation?.cycle &&
+          expenses.map((item) => (
+            <div key={item.id}>
+              <dt>
+                {(presentation && item.description) ||
+                  (item.kind === 'recurring' ? 'Subscription' : 'Expense')}
+                {item.date ? (
+                  <span> · {date(item.date)}</span>
+                ) : (
+                  item.kind === 'recurring' && <span> · Monthly</span>
+                )}
+              </dt>
+              <dd>{money(item.amount_cents)}</dd>
+            </div>
+          ))}
+        {!presentation?.cycle && !expenses.length && expenseTotal > 0 && (
           <div>
             <dt>Expenses and subscriptions</dt>
             <dd>{money(expenseTotal)}</dd>
           </div>
         )}
       </dl>
+      {presentation?.cycle?.openingPaid ? (
+        <p>Opening retainer paid · {money(presentation.cycle.openingPaid)}</p>
+      ) : null}
       <dl className={styles.ledger}>
         {discount > 0 && (
           <>
@@ -380,7 +399,8 @@ export function InvoiceView({
             </p>
             <p>Period</p>
             <strong>
-              {date(invoice.range_start)} – {date(invoice.range_end)}
+              {date(presentation?.cycle?.from ?? invoice.range_start)} –{' '}
+              {date(presentation?.cycle?.to ?? invoice.range_end)}
             </strong>
           </div>
         </header>
@@ -393,9 +413,11 @@ export function InvoiceView({
             <thead>
               <tr>
                 <th scope="col">Work completed</th>
-                <th scope="col" className={styles.figure}>
-                  Hours
-                </th>
+                {!presentation?.cycle && (
+                  <th scope="col" className={styles.figure}>
+                    Hours
+                  </th>
+                )}
                 {!covered && (
                   <th scope="col" className={styles.figure}>
                     Amount
@@ -414,7 +436,9 @@ export function InvoiceView({
                       </span>
                     )}
                   </td>
-                  <td className={styles.figure}>{hours(group.minutes)}</td>
+                  {!presentation?.cycle && (
+                    <td className={styles.figure}>{hours(group.minutes)}</td>
+                  )}
                   {!covered && (
                     <td className={styles.figure}>
                       {formatMoney(group.amount_cents, currency)}
@@ -427,6 +451,13 @@ export function InvoiceView({
         )}
         <Allowance invoice={invoice} />
         <Charges invoice={invoice} currency={currency} />
+        {presentation?.cycle && (
+          <p>
+            Retainer due {date(presentation.cycle.next)}. Extra hours and
+            expenses due {date(presentation.cycle.due)}. Receipts available upon
+            request.
+          </p>
+        )}
         {profile &&
           (profile.payee || profile.terms || profile.instructions) && (
             <footer className={styles.payment}>

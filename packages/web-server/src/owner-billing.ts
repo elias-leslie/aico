@@ -4,6 +4,7 @@ import { readingDay } from '@aico/shared/time'
 import type { Registry } from '@aico/tasks'
 import type { BillingProfile, InvoiceSnapshot } from '@aico/time'
 import { annualIncome, type OwnerCost, type PaymentStatus } from './annual-income'
+import { agreement } from './billing-cycle'
 import type { WebStore } from './db'
 import {
   objectBody,
@@ -159,6 +160,10 @@ export function registerOwnerBilling(
       deps.invoices().filter((inv) => ids.has(inv.project_id)),
     )
     data.costs = data.costs.filter((cost) => ids.has(cost.project_id))
+    const advances = projects.flatMap(({ id: project_id }) => {
+      const plan = agreement(store, project_id)
+      return plan?.openingPaid ? [{ project_id, amount: plan.openingPaid, date: plan.first }] : []
+    })
     const tax = taxRecords(store, year)
     const choices = payerChoices(store, projects)
     const groups = new Map<string, typeof projects>()
@@ -176,6 +181,7 @@ export function registerOwnerBilling(
         year,
         today: date,
         reservePercent: data.reservePercent,
+        advances: advances.filter((a) => projectIds.includes(a.project_id)),
         invoices: data.invoices.filter(({ invoice }) => projectIds.includes(invoice.project_id)),
         costs: data.costs.filter((cost) => projectIds.includes(cost.project_id)),
       })
@@ -190,6 +196,7 @@ export function registerOwnerBilling(
     })
     const result = annualIncome({
       ...data,
+      advances,
       year,
       today: date,
       taxPayments: tax.tax_payments,

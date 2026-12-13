@@ -125,7 +125,7 @@ export interface TerminalDeps {
   onActivity?(event: {
     projectId: string | null
     userEmail: string | null
-    kind: 'ws_input' | 'ws_visible'
+    kind: 'ws_input' | 'ws_visible' | 'attention'
     sessionId: string
   }): void
   /** The most history lines a seed carries (and the page's scrollback holds). */
@@ -867,6 +867,13 @@ export class TerminalHub {
         }
         if (readOnly) return
       }
+      if (!automated && control && 'attention' in control && control.attention === true)
+        this.deps.onActivity?.({
+          projectId: descriptor.projectId ?? null,
+          userEmail: user?.email ?? null,
+          sessionId,
+          kind: 'attention',
+        })
       if (readOnly) {
         if (control?.probe === true && ws.readyState === WebSocket.OPEN) {
           ws.send(controlFrame({ __ctrl: true, pong: true, live: isCurrent() && link !== null }))

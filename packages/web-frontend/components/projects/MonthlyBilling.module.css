@@ -1,0 +1,150 @@
+.billing {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  color: var(--bone);
+  font: 14px / 1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.billing :is(p, h3) {
+  margin: 0;
+}
+.billing h3 {
+  font-size: 16px;
+}
+.billing p,
+.line span,
+.billing small {
+  color: var(--mist);
+}
+.billing [role="alert"] {
+  color: var(--lantern);
+}
+.tabs,
+.line,
+.buttons,
+.form,
+.groups > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.tabs {
+  gap: 4px;
+  border-bottom: 1px solid var(--frame-edge);
+}
+.tabs button {
+  cursor: pointer;
+  padding: 10px 12px;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--mist);
+  border-bottom: 2px solid transparent;
+}
+.tabs button[aria-pressed="true"] {
+  color: var(--bone);
+  border-color: var(--lantern);
+}
+.tabs button:focus-visible,
+.billing summary:focus-visible {
+  outline: 2px solid var(--lantern);
+}
+.line,
+.groups > div {
+  justify-content: space-between;
+}
+.balance,
+.panel {
+  border: 1px solid var(--frame-edge);
+  border-radius: 12px;
+  background: var(--paper);
+  padding: 14px 18px;
+  min-width: 0;
+}
+.balance strong {
+  font: 600 22px var(--font-ui);
+}
+.balance small {
+  font-size: 15px;
+  font-weight: 400;
+}
+.balance progress {
+  accent-color: var(--lantern);
+  display: block;
+  width: 100%;
+  height: 10px;
+  margin: 12px 0;
+}
+.groups > div {
+  flex-wrap: nowrap;
+  align-items: baseline;
+  gap: 18px;
+  border-top: 1px solid var(--frame-edge);
+  padding: 12px 0;
+}
+.groups strong {
+  white-space: nowrap;
+}
+.groups > div:last-child {
+  padding-bottom: 0;
+}
+.panel {
+  font: 14px / 1.5 var(--font-ui);
+}
+.panel summary {
+  cursor: pointer;
+}
+.form {
+  margin: 14px 0;
+  align-items: end;
+}
+.form label {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+  flex: 1 1 160px;
+  min-width: 0;
+}
+.form :is(input, select) {
+  min-width: 0;
+  width: 100%;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--bone);
+  font: inherit;
+  border: 1px solid var(--frame-edge);
+  padding: 8px;
+}
+.form button,
+.buttons button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-height: 36px;
+  max-width: 100%;
+}
+@media (max-width: 560px) {
+  .tabs {
+    justify-content: space-between;
+    font-size: 13px;
+  }
+  .tabs button {
+    padding: 10px 3px;
+  }
+  .balance,
+  .panel {
+    padding: 12px;
+  }
+  .line {
+    gap: 6px;
+  }
+  .buttons {
+    gap: 6px;
+  }
+  .billing {
+    gap: 13px;
+  }
+}

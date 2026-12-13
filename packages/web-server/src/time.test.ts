@@ -11,6 +11,7 @@ import { registerTimeApi } from './api'
 import { CollabStateSync } from './collab-state-sync'
 import { WebStore } from './db'
 import { Router } from './http'
+import { registerMail } from './mail'
 import { applyPage, changesSince, createCollaboratorWebFilter } from './sync/engine'
 import { TimeActivityRecorder } from './time'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
@@ -30,17 +31,22 @@ async function invoke(
   router: Router,
   method: string,
   path: string,
-  options: { body?: unknown; user?: RequestUser } = {},
+  options: {
+    body?: unknown
+    user?: RequestUser
+    headers?: Record<string, string>
+    responseHeaders?: Record<string, string>
+  } = {},
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   const rawBody = options.body !== undefined ? JSON.stringify(options.body) : ''
   const req = Readable.from(rawBody ? [Buffer.from(rawBody, 'utf8')] : []) as IncomingMessage
   req.method = method
   req.url = path
-  req.headers = rawBody ? { 'content-type': 'application/json' } : {}
+  req.headers = { ...(rawBody ? { 'content-type': 'application/json' } : {}), ...options.headers }
 
   let status = 200
   let out = ''
-  const headers: Record<string, string> = {}
+  const headers: Record<string, string> = options.responseHeaders ?? {}
   const res = {
     set statusCode(code: number) {
       status = code
@@ -2734,4 +2740,209 @@ describe('grouped invoice descriptions', () => {
       store.close()
     }
   })
+})
+
+describe('Owner monthly billing', () => {
+  it('keeps saved hours, charges one cycle, previews to self and emails only an explicitly issued invoice once', async () => {
+    let wall = Date.parse('2026-12-13T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    let tick!: (project: string, owner: string) => Promise<void>
+    const reminder = vi.fn()
+    const send = vi.fn(async (_to: string, _content: { pdf: Buffer; subject: string }) => {})
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingRetainerCents: 300000,
+        billingBaseRateCents: 12500,
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+        billingRecurringExpenses: [
+          { id: 'tools', description: 'Tools', amountCents: 40000, active: true },
+        ],
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        now,
+        mail: { sender: () => OWNER.email, send },
+        schedule: (fn) => {
+          tick = fn
+        },
+        reminder,
+      })
+      const post = (path: string, body: Record<string, unknown>, user = OWNER) =>
+        invoke(router, 'POST', base + path, { body, user })
+      const dates = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+      const setup = {
+        first: dates.range_start,
+        openingPaid: 300000,
+        expenseLimit: 40000,
+        dueDays: 14,
+      }
+      expect((await post('/agreement', setup, NATE)).status).toBe(403)
+      expect((await post('/agreement', setup)).status).toBe(200)
+      expect((await post('/delivery', { to: 'client@example.com' })).status).toBe(200)
+      for (const [started_at, raw_minutes] of [
+        ['2026-12-12T04:59:00Z', 30],
+        ['2026-12-12T05:00:00Z', 720],
+        ['2026-12-13T01:00:00Z', 720],
+        ['2026-12-13T14:00:00Z', 15],
+      ]) {
+        expect(
+          (
+            await post('/entries', {
+              source: 'manual',
+              started_at,
+              raw_minutes,
+              note: 'Owner private project notes',
+            })
+          ).status,
+        ).toBeLessThan(300)
+      }
+      const preview = async () => (await post('/invoices/preview', dates)).body
+      const draft = await preview()
+      expect(draft).toMatchObject({
+        ok: true,
+        invoice: {
+          total_minutes: 1455,
+          expenses_cents: 40000,
+          retainer_cents: 300000,
+          total_cents: 343125,
+          presentation: {
+            cycle: {
+              from: dates.range_start,
+              to: dates.range_end,
+              next: '2027-01-12',
+              due: '2027-01-26',
+              openingPaid: 300000,
+            },
+          },
+        },
+      })
+      expect(
+        JSON.stringify((draft.invoice as { presentation: unknown }).presentation),
+      ).not.toContain('Owner private')
+      expect((await post('/invoices', { ...dates, revision: draft.revision })).status).toBe(409)
+      expect(
+        (
+          await post('/document', {
+            ...dates,
+            revision: draft.revision,
+            kind: 'progress',
+            test: true,
+            to: 'elsewhere@example.com',
+          })
+        ).status,
+      ).toBe(200)
+      expect(send.mock.calls[0][0]).toBe(OWNER.email)
+      expect(send.mock.calls[0][1].pdf.subarray(0, 5).toString()).toBe('%PDF-')
+      expect(store.listInvoices('seeyousunday')).toHaveLength(0)
+      wall = Date.parse('2027-01-12T05:01:00Z')
+      await tick('seeyousunday', OWNER.email!)
+      await tick('seeyousunday', OWNER.email!)
+      expect(reminder).toHaveBeenCalledTimes(1)
+      expect(reminder.mock.calls[0][2]).toContain('ready for review')
+      expect(send).toHaveBeenCalledTimes(1)
+      expect((await post('/invoices', { ...dates, revision: draft.revision })).status).toBe(409)
+      await post('/spending', { from: dates.range_start, extraMinutes: 15 })
+      expect((await post('/invoices', { ...dates, revision: draft.revision })).status).toBe(409)
+      const revision = (await preview()).revision
+      const result = await post('/invoices', { ...dates, revision })
+      expect(result.body).toMatchObject({ invoice: { total_minutes: 1455, total_cents: 343125 } })
+      expect(send.mock.calls[1][0]).toBe('client@example.com')
+      expect((await post('/invoices', { ...dates, revision })).status).toBe(409)
+      expect(send).toHaveBeenCalledTimes(2)
+      expect(store.listInvoices('seeyousunday')).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+})
+
+it('binds Gmail consent to one owner, host and browser, checks Google identity and refuses replay', async () => {
+  const router = new Router()
+  const mail = registerMail(router, 'site.example.com', { AICO_DATA_DIR: makeTempDir('mail-') })
+  const start = '/api/mail/google/start'
+  const callback = '/api/mail/google/callback'
+  const headers = { host: 'site.example.com' }
+  const body = {
+    sender: OWNER.email,
+    project: 'orchard',
+    web: {
+      client_id: 'web.apps.googleusercontent.com',
+      client_secret: 'fixture',
+      redirect_uris: ['https://site.example.com' + callback],
+    },
+  }
+  const begin = (user = OWNER, data = body, responseHeaders: Record<string, string> = {}) =>
+    invoke(router, 'POST', start, { user, body: data, headers, responseHeaders })
+  expect((await begin(NATE)).status).toBe(403)
+  expect((await begin(OWNER, { ...body, sender: NATE.email })).status).toBe(403)
+  expect((await begin(OWNER, { ...body, web: { ...body.web, redirect_uris: [] } })).status).toBe(
+    422,
+  )
+  const response: Record<string, string> = {}
+  const sendScope = 'https://www.googleapis.com/auth/gmail.send'
+  const google = vi.fn()
+  vi.stubGlobal('fetch', google)
+  try {
+    for (const email of [NATE.email, OWNER.email]) {
+      const result = await begin(OWNER, body, response)
+      const oauth = new URL(String(result.body.url))
+      expect(oauth.origin).toBe('https://accounts.google.com')
+      expect(oauth.searchParams.get('scope')?.split(' ')).toEqual([
+        sendScope,
+        'https://www.googleapis.com/auth/userinfo.email',
+      ])
+      expect(oauth.searchParams.get('code_challenge_method')).toBe('S256')
+      expect(oauth.searchParams.has('client_secret')).toBe(false)
+      const cookie = response['set-cookie'].split(';')[0]
+      expect(response['set-cookie']).toContain('Secure; HttpOnly; SameSite=Lax')
+      const url = callback + '?code=fixture&state=' + oauth.searchParams.get('state')
+      const finish = (browser = cookie, user = OWNER) =>
+        invoke(router, 'GET', url, {
+          user,
+          headers: { ...headers, cookie: browser },
+          responseHeaders: response,
+        })
+      expect((await finish('')).status).toBe(400)
+      expect((await finish(cookie, NATE)).status).toBe(403)
+      expect(mail.sender()).toBeNull()
+      google
+        .mockResolvedValueOnce(
+          Response.json({
+            access_token: 'fixture',
+            refresh_token: 'fixture',
+            scope: oauth.searchParams.get('scope'),
+          }),
+        )
+        .mockResolvedValueOnce(Response.json({ email, email_verified: true }))
+      expect((await finish()).status).toBe(email === OWNER.email ? 303 : 422)
+      expect((await finish()).status).toBe(400)
+    }
+    expect(mail.sender()).toBe(OWNER.email)
+    expect(response.location).toBe('/projects?id=orchard&tab=time')
+    google.mockResolvedValueOnce(
+      Response.json({
+        access_token: 'fixture',
+        scope: sendScope + ' https://www.googleapis.com/auth/gmail.readonly',
+      }),
+    )
+    await expect(
+      mail.send(OWNER.email!, {
+        filename: 'test.pdf',
+        pdf: Buffer.from('test'),
+        subject: 'test',
+        message: 'test',
+      }),
+    ).rejects.toThrow('permissions')
+    expect(google).toHaveBeenCalledTimes(5)
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })

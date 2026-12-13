@@ -48,6 +48,7 @@ import {
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
 import { ClientSetup } from './ClientSetup'
 import { InvoiceSheet } from './InvoiceSheet'
+import { AgreementForm, MonthlyBilling, type Section } from './MonthlyBilling'
 import { OwnerBillingPanel } from './OwnerBillingPanel'
 import styles from './ProjectTimeTab.module.css'
 import { reviewLabels, TimeReview } from './TimeReview'
@@ -76,6 +77,7 @@ function periodRange(period: Period, offset: number) {
 function SourceIcon({ kind }: { kind: ActivityEventKind }) {
   switch (kind) {
     case 'ws_input':
+    case 'attention':
     case 'ws_visible':
       return (
         <span title="Session activity">
@@ -259,6 +261,21 @@ function EntryRow({
         </span>
       </div>
 
+      {showReview && entry.sessions && (
+        <details>
+          <summary>Activity evidence</summary>
+          <p>
+            {entry.raw_minutes} recorded minutes · {entry.billable_minutes}{' '}
+            rounded · {entry.adjustment_min} adjustment
+          </p>
+          {!!entry.sessions.length && (
+            <p>Sessions · {entry.sessions.join(', ')}</p>
+          )}
+          {entry.review?.evidence.map((text) => (
+            <p key={text}>{text}</p>
+          ))}
+        </details>
+      )}
       {showReview && !locked && entry.billable && entry.review && (
         <button
           type="button"
@@ -612,6 +629,7 @@ export function ProjectTimeTab(props: TimeTabProps) {
 }
 
 function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
+  const [section, setSection] = useState<Section>('Overview')
   const [selection, setSelection] = useState<Period | null>(null)
   const period = selection ?? 'month'
   const [offset, setOffset] = useState(0)
@@ -644,6 +662,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
   const range = useMemo(() => periodRange(period, offset), [period, offset])
 
   const timeQuery = useProjectTime(project.id, {
+    cycle: isOwner ? offset : undefined,
     from: range.fromDate,
     to: range.toDate,
     person: isOwner && personFilter ? personFilter : undefined,
@@ -745,6 +764,8 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
 
   // Wait for the saved range before opening review or requesting a suggestion batch.
   const data = selection || preference === period ? timeQuery.data : undefined
+  const cycle = data?.cycle
+  const activity = section === 'Activity'
   const entries = data?.entries ?? []
   const expenses = data?.expenses ?? []
   const retainerBurn = data?.retainer_burn ?? null
@@ -762,7 +783,8 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
       setManualError('Enter duration in minutes (1–1440).')
       return
     }
-    const isoStart = `${manualDate}T${manualStart || '09:00'}:00.000Z`
+    const start = `${manualDate}T${manualStart || '09:00'}:00`
+    const isoStart = cycle ? new Date(start).toISOString() : start + 'Z'
     if (Number.isNaN(Date.parse(isoStart))) {
       setManualError('Enter a valid date and start time.')
       return
@@ -856,235 +878,291 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
       className={`${styles.wrap} ${reviewStyles.time}`}
       aria-label="Time"
     >
-      <div className={styles.metaBar}>
-        {client && <span className={styles.metaClient}>{client}</span>}
-        {billingRole && <span className={styles.metaRole}>{billingRole}</span>}
-        {rateText && <span>{rateText}</span>}
-        <span>
-          Rounds up to {roundMin} min · splits after {idleMin} min idle
-        </span>
-        {isOwner && (
-          <button
-            type="button"
-            className="lantern-btn small ghost"
-            onClick={onOpenSettings}
-          >
-            <Settings size={13} aria-hidden="true" />
-            Billing settings
-          </button>
-        )}
-      </div>
-
-      {isOwner && project.settings?.personalHost && (
-        <p className={styles.agentMeta}>
-          Billing settings sync across connected hubs.
-        </p>
+      {!cycle && isOwner && data?.is_owner && retainerCents > 0 && (
+        <AgreementForm data={data} refresh={() => void timeQuery.refetch()} />
       )}
-      {isOwner && (retainerCents > 0 || activeRecurringCents > 0) && (
-        <div
-          className={styles.summaryStrip}
-          data-testid="retainer-summary-strip"
-        >
-          {retainerCents > 0 && (
-            <span className={styles.summaryHighlight}>
-              {formatMoney(retainerCents)}/mo{' '}
-              {(retainerLabel || 'retainer').toLowerCase()}
-            </span>
-          )}
-          {retainerCents > 0 && activeRecurringCents > 0 && <span>·</span>}
-          {activeRecurringCents > 0 && (
-            <span className={styles.summaryHighlight}>
-              {formatMoney(activeRecurringCents)}/mo subscriptions
-            </span>
-          )}
-          {baseRateCents > 0 && baseRateCents !== effectiveRateCents && (
-            <>
-              <span>·</span>
-              <span>
-                {formatMoney(baseRateCents)}/h standard →{' '}
-                {formatMoney(effectiveRateCents)}/h after discounts
-              </span>
-            </>
-          )}
-        </div>
+      {cycle && data && (
+        <MonthlyBilling
+          key={cycle.from}
+          data={data}
+          cycle={cycle}
+          invoices={invoices}
+          section={section}
+          setSection={setSection}
+          offset={offset}
+          navigate={(step) => {
+            setOffset(step)
+            setAddingManual(false)
+            setAddingExpense(false)
+          }}
+          updated={timeQuery.dataUpdatedAt}
+          refresh={() => void timeQuery.refetch()}
+          addTime={() => {
+            setManualDate(
+              offset === 0 ? (data.owner_today ?? cycle.from) : cycle.from,
+            )
+            setAddingManual((v) => !v)
+          }}
+          addExpense={() => {
+            setExpDate(
+              offset === 0 ? (data.owner_today ?? cycle.from) : cycle.from,
+            )
+            setAddingExpense((v) => !v)
+          }}
+          settings={onOpenSettings}
+        />
       )}
-
-      {isOwner && retainerBurn && retainerBurn.available_minutes > 0 && (
-        <div className={styles.retainerCard} data-testid="retainer-burn-card">
-          <div className={styles.retainerHead}>
-            <span className={styles.retainerTitle}>
-              {retainerBurn.retainer_label} ({retainerBurn.month})
+      {!cycle && (
+        <>
+          <div className={styles.metaBar}>
+            {client && <span className={styles.metaClient}>{client}</span>}
+            {billingRole && (
+              <span className={styles.metaRole}>{billingRole}</span>
+            )}
+            {rateText && <span>{rateText}</span>}
+            <span>
+              Rounds up to {roundMin} min · splits after {idleMin} min idle
             </span>
-            <span
-              className={`${styles.retainerStats} ${retainerBurn.overage_minutes > 0 ? styles.retainerOverText : ''}`}
-            >
-              {retainerBurn.overage_minutes > 0
-                ? `${formatHoursDecimal(retainerBurn.used_minutes)} / ${formatHoursDecimal(retainerBurn.available_minutes)} · ${formatHoursDecimal(retainerBurn.overage_minutes)} overage @ ${formatMoney(retainerBurn.overage_rate_cents)}/h (${formatMoney(retainerBurn.overage_cents)})`
-                : `${formatHoursDecimal(retainerBurn.used_minutes)} / ${formatHoursDecimal(retainerBurn.available_minutes)} used · ${formatHoursDecimal(retainerBurn.remaining_minutes)} remaining ${retainerBurn.rollover ? '(rolls over)' : '(no rollover)'}`}
-            </span>
+            {isOwner && (
+              <button
+                type="button"
+                className="lantern-btn small ghost"
+                onClick={onOpenSettings}
+              >
+                <Settings size={13} aria-hidden="true" />
+                Billing settings
+              </button>
+            )}
           </div>
-          <div className={styles.retainerBar} aria-hidden="true">
+
+          {isOwner && project.settings?.personalHost && (
+            <p className={styles.agentMeta}>
+              Billing settings sync across connected hubs.
+            </p>
+          )}
+          {isOwner && (retainerCents > 0 || activeRecurringCents > 0) && (
             <div
-              className={`${styles.retainerBarFill} ${retainerBurn.overage_minutes > 0 ? styles.retainerBarOver : ''}`}
-              style={{ width: `${burnPct}%` }}
-            />
-          </div>
-          {retainerBurn.carryover_minutes > 0 && (
-            <div className={styles.retainerMeta}>
-              <span>
-                Includes {formatHoursDecimal(retainerBurn.carryover_minutes)}{' '}
-                rolled over from prior period
-              </span>
+              className={styles.summaryStrip}
+              data-testid="retainer-summary-strip"
+            >
+              {retainerCents > 0 && (
+                <span className={styles.summaryHighlight}>
+                  {formatMoney(retainerCents)}/mo{' '}
+                  {(retainerLabel || 'retainer').toLowerCase()}
+                </span>
+              )}
+              {retainerCents > 0 && activeRecurringCents > 0 && <span>·</span>}
+              {activeRecurringCents > 0 && (
+                <span className={styles.summaryHighlight}>
+                  {formatMoney(activeRecurringCents)}/mo subscriptions
+                </span>
+              )}
+              {baseRateCents > 0 && baseRateCents !== effectiveRateCents && (
+                <>
+                  <span>·</span>
+                  <span>
+                    {formatMoney(baseRateCents)}/h standard →{' '}
+                    {formatMoney(effectiveRateCents)}/h after discounts
+                  </span>
+                </>
+              )}
             </div>
           )}
-        </div>
-      )}
 
-      <div className={styles.toolbar}>
-        <div className={styles.seg} role="group" aria-label="Time period">
-          {(['week', 'month'] as const).map((unit) => (
-            <button
-              type="button"
-              key={unit}
-              className={styles.segBtn}
-              aria-pressed={unit === period}
-              data-active={unit === period}
-              onClick={() => navigate(unit, unit === period ? offset : 0)}
+          {isOwner && retainerBurn && retainerBurn.available_minutes > 0 && (
+            <div
+              className={styles.retainerCard}
+              data-testid="retainer-burn-card"
             >
-              {unit === 'week' ? 'Week' : 'Month'}
-            </button>
-          ))}
-        </div>
-        <div className={styles.seg} role="group" aria-label="Date range">
-          <button
-            type="button"
-            className={styles.navBtn}
-            aria-label={`Previous ${period}`}
-            onClick={() => navigate(period, offset - 1)}
-          >
-            <ChevronLeft size={15} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className={styles.segBtn}
-            data-active={offset === 0}
-            onClick={() => navigate(period, 0)}
-          >
-            This {period}
-          </button>
-          <button
-            type="button"
-            className={styles.navBtn}
-            aria-label={`Next ${period}`}
-            onClick={() => navigate(period, offset + 1)}
-          >
-            <ChevronRight size={15} aria-hidden="true" />
-          </button>
-        </div>
-
-        <span className={styles.rangeLabel} aria-live="polite">
-          {range.label}
-        </span>
-
-        <span className={styles.spacer} />
-
-        <div className={styles.actions}>
-          <button
-            type="button"
-            className="lantern-btn small"
-            onClick={() => {
-              setManualDate(
-                offset === 0
-                  ? new Date().toISOString().slice(0, 10)
-                  : range.fromDate,
-              )
-              setAddingManual((v) => !v)
-            }}
-          >
-            <Plus size={13} aria-hidden="true" />
-            Add time
-          </button>
-          {isOwner && (
-            <button
-              type="button"
-              className="lantern-btn small primary"
-              disabled={!data}
-              onClick={() => setInvoiceSheetMode({ kind: 'create' })}
-            >
-              <FileText size={13} aria-hidden="true" />
-              Preview invoice
-            </button>
+              <div className={styles.retainerHead}>
+                <span className={styles.retainerTitle}>
+                  {retainerBurn.retainer_label} ({retainerBurn.month})
+                </span>
+                <span
+                  className={`${styles.retainerStats} ${retainerBurn.overage_minutes > 0 ? styles.retainerOverText : ''}`}
+                >
+                  {retainerBurn.overage_minutes > 0
+                    ? `${formatHoursDecimal(retainerBurn.used_minutes)} / ${formatHoursDecimal(retainerBurn.available_minutes)} · ${formatHoursDecimal(retainerBurn.overage_minutes)} overage @ ${formatMoney(retainerBurn.overage_rate_cents)}/h (${formatMoney(retainerBurn.overage_cents)})`
+                    : `${formatHoursDecimal(retainerBurn.used_minutes)} / ${formatHoursDecimal(retainerBurn.available_minutes)} used · ${formatHoursDecimal(retainerBurn.remaining_minutes)} remaining ${retainerBurn.rollover ? '(rolls over)' : '(no rollover)'}`}
+                </span>
+              </div>
+              <div className={styles.retainerBar} aria-hidden="true">
+                <div
+                  className={`${styles.retainerBarFill} ${retainerBurn.overage_minutes > 0 ? styles.retainerBarOver : ''}`}
+                  style={{ width: `${burnPct}%` }}
+                />
+              </div>
+              {retainerBurn.carryover_minutes > 0 && (
+                <div className={styles.retainerMeta}>
+                  <span>
+                    Includes{' '}
+                    {formatHoursDecimal(retainerBurn.carryover_minutes)} rolled
+                    over from prior period
+                  </span>
+                </div>
+              )}
+            </div>
           )}
-        </div>
-      </div>
 
-      {isOwner && people.length > 1 && (
-        <div
-          className={styles.peopleBar}
-          role="group"
-          aria-label="Filter by person"
-        >
-          <button
-            type="button"
-            className={styles.personPill}
-            data-active={personFilter === '' ? 'true' : undefined}
-            aria-pressed={personFilter === ''}
-            onClick={() => setPersonFilter('')}
-          >
-            Everyone
-          </button>
-          {people.map((person) => (
-            <button
-              key={person.email}
-              type="button"
-              className={styles.personPill}
-              data-active={personFilter === person.email ? 'true' : undefined}
-              aria-pressed={personFilter === person.email}
-              title={person.email}
-              onClick={() => setPersonFilter(person.email)}
+          <div className={styles.toolbar}>
+            <div className={styles.seg} role="group" aria-label="Time period">
+              {(['week', 'month'] as const).map((unit) => (
+                <button
+                  type="button"
+                  key={unit}
+                  className={styles.segBtn}
+                  aria-pressed={unit === period}
+                  data-active={unit === period}
+                  onClick={() => navigate(unit, unit === period ? offset : 0)}
+                >
+                  {unit === 'week' ? 'Week' : 'Month'}
+                </button>
+              ))}
+            </div>
+            <div className={styles.seg} role="group" aria-label="Date range">
+              <button
+                type="button"
+                className={styles.navBtn}
+                aria-label={`Previous ${period}`}
+                onClick={() => navigate(period, offset - 1)}
+              >
+                <ChevronLeft size={15} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={styles.segBtn}
+                data-active={offset === 0}
+                onClick={() => navigate(period, 0)}
+              >
+                This {period}
+              </button>
+              <button
+                type="button"
+                className={styles.navBtn}
+                aria-label={`Next ${period}`}
+                onClick={() => navigate(period, offset + 1)}
+              >
+                <ChevronRight size={15} aria-hidden="true" />
+              </button>
+            </div>
+
+            <span className={styles.rangeLabel} aria-live="polite">
+              {range.label}
+            </span>
+
+            <span className={styles.spacer} />
+
+            <div className={styles.actions}>
+              <button
+                type="button"
+                className="lantern-btn small"
+                onClick={() => {
+                  setManualDate(
+                    offset === 0
+                      ? new Date().toISOString().slice(0, 10)
+                      : range.fromDate,
+                  )
+                  setAddingManual((v) => !v)
+                }}
+              >
+                <Plus size={13} aria-hidden="true" />
+                Add time
+              </button>
+              {isOwner && (
+                <button
+                  type="button"
+                  className="lantern-btn small primary"
+                  disabled={!data}
+                  onClick={() => setInvoiceSheetMode({ kind: 'create' })}
+                >
+                  <FileText size={13} aria-hidden="true" />
+                  Preview invoice
+                </button>
+              )}
+            </div>
+          </div>
+
+          {isOwner && people.length > 1 && (
+            <div
+              className={styles.peopleBar}
+              role="group"
+              aria-label="Filter by person"
             >
-              <span className={styles.avatar}>
-                {personInitials(person.name)}
-              </span>
-              {person.name}
-            </button>
-          ))}
-        </div>
-      )}
+              <button
+                type="button"
+                className={styles.personPill}
+                data-active={personFilter === '' ? 'true' : undefined}
+                aria-pressed={personFilter === ''}
+                onClick={() => setPersonFilter('')}
+              >
+                Everyone
+              </button>
+              {people.map((person) => (
+                <button
+                  key={person.email}
+                  type="button"
+                  className={styles.personPill}
+                  data-active={
+                    personFilter === person.email ? 'true' : undefined
+                  }
+                  aria-pressed={personFilter === person.email}
+                  title={person.email}
+                  onClick={() => setPersonFilter(person.email)}
+                >
+                  <span className={styles.avatar}>
+                    {personInitials(person.name)}
+                  </span>
+                  {person.name}
+                </button>
+              ))}
+            </div>
+          )}
 
-      {data && (
-        <dl className={reviewStyles.totals} aria-label="Billable time">
-          <div>
-            <dt>Draft</dt>
-            <dd>{formatDuration(data.totals.draft_minutes)}</dd>
-          </div>
-          <div>
-            <dt>Approved</dt>
-            <dd>{formatDuration(data.totals.approved_minutes)}</dd>
-          </div>
-          <div>
-            <dt>Invoiced</dt>
-            <dd>{formatDuration(data.totals.invoiced_minutes)}</dd>
-          </div>
-        </dl>
+          {data && (
+            <dl className={reviewStyles.totals} aria-label="Billable time">
+              <div>
+                <dt>Draft</dt>
+                <dd>{formatDuration(data.totals.draft_minutes)}</dd>
+              </div>
+              <div>
+                <dt>Approved</dt>
+                <dd>{formatDuration(data.totals.approved_minutes)}</dd>
+              </div>
+              <div>
+                <dt>Invoiced</dt>
+                <dd>{formatDuration(data.totals.invoiced_minutes)}</dd>
+              </div>
+            </dl>
+          )}
+        </>
       )}
-
       {isOwner && data?.is_owner && (
         <>
-          <TimeReview
-            data={data}
-            from={range.fromDate}
-            to={range.toDate}
-            filtered={Boolean(personFilter)}
-          />
-          <ClientSetup key={project.id} projectId={project.id} />
-          <OwnerBillingPanel
-            projectId={project.id}
-            ownerToday={data.owner_today}
-          />
+          <div hidden={!!cycle && !activity}>
+            <TimeReview
+              data={data}
+              from={cycle ? data.range.from : range.fromDate}
+              to={cycle ? data.range.to : range.toDate}
+              filtered={Boolean(personFilter)}
+            />
+          </div>
+          {(!cycle || section === 'Settings') && (
+            <ClientSetup key={project.id} projectId={project.id} />
+          )}
+          {(!cycle || section === 'Invoices') && (
+            <OwnerBillingPanel
+              projectId={project.id}
+              ownerToday={data.owner_today}
+            />
+          )}
         </>
       )}
 
+      {cycle && timeQuery.isError && (
+        <p role="alert">
+          The displayed hours may be out of date. Refresh to check.
+        </p>
+      )}
       {addingManual && (
         <form
           className={styles.addForm}
@@ -1176,448 +1254,475 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
         </form>
       )}
 
-      <div
-        className={`${styles.workspace} ${reviewStyles.workspace}`}
-        data-no-print="true"
-      >
-        <div className={`${styles.entriesCol} ${reviewStyles.entries}`}>
-          {timeQuery.isPending && !data && (
-            <div className={styles.emptyBox} role="status">
-              <Clock size={20} aria-hidden="true" />
-              <span>Loading time entries…</span>
-            </div>
-          )}
+      {(!cycle || activity || addingExpense || section === 'Invoices') && (
+        <div
+          className={`${styles.workspace} ${reviewStyles.workspace}`}
+          data-no-print="true"
+        >
+          <div className={`${styles.entriesCol} ${reviewStyles.entries}`}>
+            {(!cycle || activity) && (
+              <>
+                {timeQuery.isPending && !data && (
+                  <div className={styles.emptyBox} role="status">
+                    <Clock size={20} aria-hidden="true" />
+                    <span>Loading time entries…</span>
+                  </div>
+                )}
 
-          {data && (timeQuery.isError || timeQuery.isFetching) && (
-            <p role="status">
-              Showing time from{' '}
-              {new Date(timeQuery.dataUpdatedAt).toLocaleString()}.
-            </p>
-          )}
-          {timeQuery.isError && (
-            <div className={styles.emptyBox} role="alert">
-              <span>Couldn’t load time entries.</span>
-              <button
-                type="button"
-                className="lantern-btn small"
-                onClick={() => void timeQuery.refetch()}
-              >
-                Retry
-              </button>
-            </div>
-          )}
-
-          {data && !timeQuery.isError && entries.length === 0 && (
-            <div className={styles.emptyBox}>
-              <Clock size={20} aria-hidden="true" />
-              <span>No time logged this {period}.</span>
-            </div>
-          )}
-
-          {entries.map((entry) => {
-            const canEdit =
-              isOwner || entry.user_email.toLowerCase() === currentEmail
-            return (
-              <EntryRow
-                key={entry.id}
-                entry={entry}
-                showReview={Boolean(isOwner && data?.is_owner)}
-                roundMin={roundMin}
-                showPerson={showPerson}
-                canEdit={canEdit}
-                busy={busy}
-                onAdjust={(delta) =>
-                  void updateMut.mutateAsync({
-                    entryId: entry.id,
-                    patch: { adjustment_min: entry.adjustment_min + delta },
-                  })
-                }
-                onToggleBillable={() =>
-                  void updateMut.mutateAsync({
-                    entryId: entry.id,
-                    patch: { billable: !entry.billable },
-                  })
-                }
-                onToggleApprove={() =>
-                  void updateMut.mutateAsync({
-                    entryId: entry.id,
-                    patch: {
-                      status:
-                        entry.status === 'approved' ? 'draft' : 'approved',
-                    },
-                  })
-                }
-                onSaveNote={(note) =>
-                  void updateMut.mutateAsync({
-                    entryId: entry.id,
-                    patch: { note },
-                  })
-                }
-                onDelete={() => void deleteMut.mutateAsync(entry.id)}
-              />
-            )
-          })}
-
-          <section
-            className={styles.expensesSection}
-            aria-label="Expenses and subscriptions"
-          >
-            <div className={styles.sectionHead}>
-              <h3 className={styles.sectionTitle}>
-                <Receipt size={15} aria-hidden="true" />
-                Expenses &amp; subscriptions
-              </h3>
-              <button
-                type="button"
-                className="lantern-btn small"
-                onClick={() => {
-                  setExpDate(range.fromDate)
-                  setAddingExpense((v) => !v)
-                }}
-              >
-                <Plus size={13} aria-hidden="true" />
-                Add expense
-              </button>
-            </div>
-
-            {addingExpense && (
-              <form
-                className={styles.addForm}
-                onSubmit={(e) => void handleExpenseSubmit(e)}
-                aria-label="Add project expense"
-              >
-                <div className={styles.addGrid}>
-                  <label className={styles.field}>
-                    <span className={styles.fieldLabel}>Date</span>
-                    <input
-                      type="date"
-                      className={styles.input}
-                      value={expDate}
-                      onChange={(e) => setExpDate(e.target.value)}
-                      required
-                    />
-                  </label>
-                  <label className={styles.field}>
-                    <span className={styles.fieldLabel}>Description</span>
-                    <input
-                      type="text"
-                      className={styles.input}
-                      value={expDesc}
-                      maxLength={200}
-                      onChange={(e) => setExpDesc(e.target.value)}
-                      placeholder="Domain renewal, hosting, asset…"
-                      required
-                    />
-                  </label>
-                  <label className={styles.field}>
-                    <span className={styles.fieldLabel}>Amount ($)</span>
-                    <input
-                      type="number"
-                      min="0.01"
-                      step="0.01"
-                      className={styles.input}
-                      value={expAmount}
-                      onChange={(e) => setExpAmount(e.target.value)}
-                      placeholder="200"
-                      required
-                    />
-                  </label>
-                  <label className={styles.field}>
-                    <span className={styles.fieldLabel}>
-                      Category (optional)
-                    </span>
-                    <input
-                      type="text"
-                      className={styles.input}
-                      value={expCategory}
-                      maxLength={60}
-                      onChange={(e) => setExpCategory(e.target.value)}
-                      placeholder="AI, Infra, Software…"
-                    />
-                  </label>
-                  <label className={styles.field}>
-                    <span className={styles.fieldLabel}>Private note</span>
-                    <input
-                      type="text"
-                      className={styles.input}
-                      value={expNote}
-                      maxLength={1000}
-                      onChange={(e) => setExpNote(e.target.value)}
-                      placeholder="Optional receipt or note"
-                    />
-                  </label>
-                </div>
-                {expError && (
-                  <p className={styles.errorText} role="alert">
-                    {expError}
+                {data && (timeQuery.isError || timeQuery.isFetching) && (
+                  <p role="status">
+                    Showing time from{' '}
+                    {new Date(timeQuery.dataUpdatedAt).toLocaleString()}.
                   </p>
                 )}
-                <div className={styles.addFoot}>
-                  <label className={styles.checkLabel}>
-                    <input
-                      type="checkbox"
-                      checked={expBillable}
-                      onChange={(e) => setExpBillable(e.target.checked)}
-                    />
-                    Billable
-                  </label>
-                  <span className={styles.spacer} />
-                  <button
-                    type="button"
-                    className="lantern-btn small ghost"
-                    onClick={() => setAddingExpense(false)}
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="lantern-btn small primary"
-                    disabled={createExpMut.isPending}
-                  >
-                    {createExpMut.isPending ? 'Saving…' : 'Save expense'}
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {isOwner && recurringExpenses.length > 0 && (
-              <div
-                className={styles.recurringBox}
-                data-testid="recurring-expenses-list"
-              >
-                {recurringExpenses.map((item) => (
-                  <div key={item.id} className={styles.recurringRow}>
-                    <span className={styles.recurringDesc}>
-                      {item.description}
-                    </span>
-                    {item.category && (
-                      <span className={styles.chip}>{item.category}</span>
-                    )}
-                    <span
-                      className={`${styles.chip} ${item.active ? styles.chipApproved : ''}`}
-                    >
-                      {item.active ? 'monthly' : 'paused'}
-                    </span>
-                    <span className={styles.recurringAmt}>
-                      {formatMoney(item.amountCents)}/mo
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {data &&
-              !timeQuery.isError &&
-              expenses.length === 0 &&
-              (!isOwner || recurringExpenses.length === 0) && (
-                <div className={styles.emptyBox}>
-                  <span>No expenses logged this {period}.</span>
-                </div>
-              )}
-
-            {expenses.map((expense) => {
-              const canEditExp =
-                isOwner || expense.user_email.toLowerCase() === currentEmail
-              return (
-                <ExpenseRow
-                  key={expense.id}
-                  expense={expense}
-                  showPerson={showPerson}
-                  canEdit={canEditExp}
-                  busy={busy}
-                  onSave={(patch) =>
-                    void updateExpMut.mutateAsync({
-                      expenseId: expense.id,
-                      patch,
-                    })
-                  }
-                  onToggleBillable={() =>
-                    void updateExpMut.mutateAsync({
-                      expenseId: expense.id,
-                      patch: { billable: !expense.billable },
-                    })
-                  }
-                  onToggleApprove={() =>
-                    void updateExpMut.mutateAsync({
-                      expenseId: expense.id,
-                      patch: {
-                        status:
-                          expense.status === 'approved' ? 'draft' : 'approved',
-                      },
-                    })
-                  }
-                  onDelete={() => void deleteExpMut.mutateAsync(expense.id)}
-                />
-              )
-            })}
-          </section>
-        </div>
-
-        <aside className={styles.sideCol} aria-label="Agent time and invoices">
-          <div className={styles.sideCard}>
-            <h3 className={styles.sideHead}>
-              <Bot size={15} aria-hidden="true" />
-              Unattended agent time
-            </h3>
-            {data?.agent_incomplete && (
-              <div role="status" className={styles.agentMeta}>
-                Agent time is incomplete.{' '}
-                <button
-                  type="button"
-                  className={styles.miniBtn}
-                  disabled={timeQuery.isFetching}
-                  onClick={() => void timeQuery.refetch()}
-                >
-                  Retry
-                </button>
-              </div>
-            )}
-            {createMut.isError && createMut.variables.source === 'agent' && (
-              <p className={styles.errorText} role="alert">
-                Couldn’t add the draft. {createMut.error.message}
-              </p>
-            )}
-            {!data || (timeQuery.isError && !agentHours.length) ? (
-              <span className={styles.agentMeta}>
-                {timeQuery.isError
-                  ? 'Couldn’t load agent time.'
-                  : 'Checking agent time…'}
-              </span>
-            ) : !data.agent_incomplete && agentHours.length === 0 ? (
-              <span className={styles.agentMeta}>
-                No unattended agent time this {period}.
-              </span>
-            ) : (
-              agentHours.map((item) => (
-                <div
-                  key={`${item.user_email}:${item.day}`}
-                  className={styles.agentRow}
-                >
-                  <div className={styles.agentInfo}>
-                    <span className={styles.agentDay}>
-                      {formatDayShort(item.day)} ·{' '}
-                      {formatDuration(item.unattended_minutes)}
-                    </span>
-                    {showPerson && (
-                      <span className={styles.agentMeta}>
-                        {item.user_email}
-                      </span>
-                    )}
-                    {!item.included && (
-                      <>
-                        <span className={styles.agentMeta}>
-                          Adds {item.rounded_minutes} billable{' '}
-                          {item.rounded_minutes === 1 ? 'minute' : 'minutes'}{' '}
-                          for {item.unattended_minutes}{' '}
-                          {item.unattended_minutes === 1 ? 'minute' : 'minutes'}{' '}
-                          of unattended work.
-                        </span>
-                        {item.projected ? (
-                          <span className={styles.draftPreview}>
-                            With this draft ·{' '}
-                            {formatDuration(item.projected.remaining_minutes)}{' '}
-                            remaining
-                            {' · '}
-                            {formatDuration(item.projected.overage_minutes)}{' '}
-                            overage ({formatMoney(item.projected.overage_cents)}
-                            )
-                          </span>
-                        ) : retainerBurn?.includes_hours ? (
-                          <span className={styles.agentMeta}>
-                            Allowance estimate unavailable.
-                          </span>
-                        ) : null}
-                      </>
-                    )}
-                  </div>
-                  {item.included ? (
-                    <span className={`${styles.chip} ${styles.chipApproved}`}>
-                      <Check size={11} aria-hidden="true" />
-                      Included
-                    </span>
-                  ) : (
+                {timeQuery.isError && (
+                  <div className={styles.emptyBox} role="alert">
+                    <span>Couldn’t load time entries.</span>
                     <button
                       type="button"
-                      className={styles.miniBtn}
-                      onClick={() => handleIncludeAgent(item)}
-                      disabled={createMut.isPending || timeQuery.isFetching}
+                      className="lantern-btn small"
+                      onClick={() => void timeQuery.refetch()}
                     >
-                      <Plus size={12} aria-hidden="true" />
-                      Add billable draft
+                      Retry
                     </button>
-                  )}
-                </div>
-              ))
-            )}
-          </div>
+                  </div>
+                )}
 
-          {isOwner && (
-            <div className={styles.sideCard}>
-              <h3 className={styles.sideHead}>
-                <FileText size={15} aria-hidden="true" />
-                Issued invoices
-              </h3>
-              {invoicesQuery.isFetching && (
-                <span role="status">Checking invoices…</span>
-              )}
-              {invoicesQuery.isError && (
-                <div role="alert">
-                  Couldn’t load invoices ·{' '}
+                {data && !timeQuery.isError && entries.length === 0 && (
+                  <div className={styles.emptyBox}>
+                    <Clock size={20} aria-hidden="true" />
+                    <span>No time logged this {period}.</span>
+                  </div>
+                )}
+
+                {entries.map((entry) => {
+                  const canEdit =
+                    isOwner || entry.user_email.toLowerCase() === currentEmail
+                  return (
+                    <EntryRow
+                      key={entry.id}
+                      entry={entry}
+                      showReview={Boolean(isOwner && data?.is_owner)}
+                      roundMin={roundMin}
+                      showPerson={showPerson}
+                      canEdit={canEdit}
+                      busy={busy}
+                      onAdjust={(delta) =>
+                        void updateMut.mutateAsync({
+                          entryId: entry.id,
+                          patch: {
+                            adjustment_min: entry.adjustment_min + delta,
+                          },
+                        })
+                      }
+                      onToggleBillable={() =>
+                        void updateMut.mutateAsync({
+                          entryId: entry.id,
+                          patch: { billable: !entry.billable },
+                        })
+                      }
+                      onToggleApprove={() =>
+                        void updateMut.mutateAsync({
+                          entryId: entry.id,
+                          patch: {
+                            status:
+                              entry.status === 'approved'
+                                ? 'draft'
+                                : 'approved',
+                          },
+                        })
+                      }
+                      onSaveNote={(note) =>
+                        void updateMut.mutateAsync({
+                          entryId: entry.id,
+                          patch: { note },
+                        })
+                      }
+                      onDelete={() => void deleteMut.mutateAsync(entry.id)}
+                    />
+                  )
+                })}
+              </>
+            )}
+            {(!cycle || activity || addingExpense) && (
+              <section
+                className={styles.expensesSection}
+                aria-label="Expenses and subscriptions"
+              >
+                <div className={styles.sectionHead}>
+                  <h3 className={styles.sectionTitle}>
+                    <Receipt size={15} aria-hidden="true" />
+                    Expenses &amp; subscriptions
+                  </h3>
                   <button
                     type="button"
                     className="lantern-btn small"
-                    onClick={() => void invoicesQuery.refetch()}
+                    onClick={() => {
+                      setExpDate(range.fromDate)
+                      setAddingExpense((v) => !v)
+                    }}
                   >
-                    Retry
+                    <Plus size={13} aria-hidden="true" />
+                    Add expense
                   </button>
                 </div>
-              )}
-              {invoicesQuery.data &&
-                (invoicesQuery.isError || invoicesQuery.isFetching) && (
-                  <span className={styles.agentMeta}>
-                    Showing invoices from{' '}
-                    {new Date(invoicesQuery.dataUpdatedAt).toLocaleString()}.
-                  </span>
-                )}
-              {invoicesQuery.isSuccess &&
-              !invoicesQuery.isFetching &&
-              invoices.length === 0 ? (
-                <span className={styles.agentMeta}>
-                  No invoices issued yet.
-                </span>
-              ) : (
-                invoices.map((inv) => (
-                  <div key={inv.id} className={styles.invoiceRow}>
-                    <div className={styles.agentInfo}>
-                      <span className={styles.agentDay}>
-                        {inv.display_number ?? inv.number}
-                      </span>
-                      <span className={styles.agentMeta}>
-                        {inv.total_minutes > 0
-                          ? `${formatDuration(inv.total_minutes)} · `
-                          : ''}
-                        {formatMoney(
-                          inv.total_cents ?? inv.subtotal_cents,
-                          inv.currency,
-                        )}
-                      </span>
+
+                {addingExpense && (
+                  <form
+                    className={styles.addForm}
+                    onSubmit={(e) => void handleExpenseSubmit(e)}
+                    aria-label="Add project expense"
+                  >
+                    <div className={styles.addGrid}>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Date</span>
+                        <input
+                          type="date"
+                          className={styles.input}
+                          value={expDate}
+                          onChange={(e) => setExpDate(e.target.value)}
+                          required
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Description</span>
+                        <input
+                          type="text"
+                          className={styles.input}
+                          value={expDesc}
+                          maxLength={200}
+                          onChange={(e) => setExpDesc(e.target.value)}
+                          placeholder="Domain renewal, hosting, asset…"
+                          required
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Amount ($)</span>
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="0.01"
+                          className={styles.input}
+                          value={expAmount}
+                          onChange={(e) => setExpAmount(e.target.value)}
+                          placeholder="200"
+                          required
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>
+                          Category (optional)
+                        </span>
+                        <input
+                          type="text"
+                          className={styles.input}
+                          value={expCategory}
+                          maxLength={60}
+                          onChange={(e) => setExpCategory(e.target.value)}
+                          placeholder="AI, Infra, Software…"
+                        />
+                      </label>
+                      <label className={styles.field}>
+                        <span className={styles.fieldLabel}>Private note</span>
+                        <input
+                          type="text"
+                          className={styles.input}
+                          value={expNote}
+                          maxLength={1000}
+                          onChange={(e) => setExpNote(e.target.value)}
+                          placeholder="Optional receipt or note"
+                        />
+                      </label>
                     </div>
+                    {expError && (
+                      <p className={styles.errorText} role="alert">
+                        {expError}
+                      </p>
+                    )}
+                    <div className={styles.addFoot}>
+                      <label className={styles.checkLabel}>
+                        <input
+                          type="checkbox"
+                          checked={expBillable}
+                          onChange={(e) => setExpBillable(e.target.checked)}
+                        />
+                        Billable
+                      </label>
+                      <span className={styles.spacer} />
+                      <button
+                        type="button"
+                        className="lantern-btn small ghost"
+                        onClick={() => setAddingExpense(false)}
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        className="lantern-btn small primary"
+                        disabled={createExpMut.isPending}
+                      >
+                        {createExpMut.isPending ? 'Saving…' : 'Save expense'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {isOwner && recurringExpenses.length > 0 && (
+                  <div
+                    className={styles.recurringBox}
+                    data-testid="recurring-expenses-list"
+                  >
+                    {recurringExpenses.map((item) => (
+                      <div key={item.id} className={styles.recurringRow}>
+                        <span className={styles.recurringDesc}>
+                          {item.description}
+                        </span>
+                        {item.category && (
+                          <span className={styles.chip}>{item.category}</span>
+                        )}
+                        <span
+                          className={`${styles.chip} ${item.active ? styles.chipApproved : ''}`}
+                        >
+                          {item.active ? 'monthly' : 'paused'}
+                        </span>
+                        <span className={styles.recurringAmt}>
+                          {formatMoney(item.amountCents)}/mo
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {data &&
+                  !timeQuery.isError &&
+                  expenses.length === 0 &&
+                  (!isOwner || recurringExpenses.length === 0) && (
+                    <div className={styles.emptyBox}>
+                      <span>No expenses logged this {period}.</span>
+                    </div>
+                  )}
+
+                {expenses.map((expense) => {
+                  const canEditExp =
+                    isOwner || expense.user_email.toLowerCase() === currentEmail
+                  return (
+                    <ExpenseRow
+                      key={expense.id}
+                      expense={expense}
+                      showPerson={showPerson}
+                      canEdit={canEditExp}
+                      busy={busy}
+                      onSave={(patch) =>
+                        void updateExpMut.mutateAsync({
+                          expenseId: expense.id,
+                          patch,
+                        })
+                      }
+                      onToggleBillable={() =>
+                        void updateExpMut.mutateAsync({
+                          expenseId: expense.id,
+                          patch: { billable: !expense.billable },
+                        })
+                      }
+                      onToggleApprove={() =>
+                        void updateExpMut.mutateAsync({
+                          expenseId: expense.id,
+                          patch: {
+                            status:
+                              expense.status === 'approved'
+                                ? 'draft'
+                                : 'approved',
+                          },
+                        })
+                      }
+                      onDelete={() => void deleteExpMut.mutateAsync(expense.id)}
+                    />
+                  )
+                })}
+              </section>
+            )}
+          </div>
+
+          <aside
+            className={styles.sideCol}
+            aria-label="Agent time and invoices"
+          >
+            {(!cycle || activity) && (
+              <div className={styles.sideCard}>
+                <h3 className={styles.sideHead}>
+                  <Bot size={15} aria-hidden="true" />
+                  Unattended agent time
+                </h3>
+                {data?.agent_incomplete && (
+                  <div role="status" className={styles.agentMeta}>
+                    Agent time is incomplete.{' '}
                     <button
                       type="button"
                       className={styles.miniBtn}
-                      onClick={() =>
-                        setInvoiceSheetMode({ kind: 'view', invoice: inv })
-                      }
+                      disabled={timeQuery.isFetching}
+                      onClick={() => void timeQuery.refetch()}
                     >
-                      View / Print
+                      Retry
                     </button>
                   </div>
-                ))
-              )}
-            </div>
-          )}
-        </aside>
-      </div>
+                )}
+                {createMut.isError &&
+                  createMut.variables.source === 'agent' && (
+                    <p className={styles.errorText} role="alert">
+                      Couldn’t add the draft. {createMut.error.message}
+                    </p>
+                  )}
+                {!data || (timeQuery.isError && !agentHours.length) ? (
+                  <span className={styles.agentMeta}>
+                    {timeQuery.isError
+                      ? 'Couldn’t load agent time.'
+                      : 'Checking agent time…'}
+                  </span>
+                ) : !data.agent_incomplete && agentHours.length === 0 ? (
+                  <span className={styles.agentMeta}>
+                    No unattended agent time this {period}.
+                  </span>
+                ) : (
+                  agentHours.map((item) => (
+                    <div
+                      key={`${item.user_email}:${item.day}`}
+                      className={styles.agentRow}
+                    >
+                      <div className={styles.agentInfo}>
+                        <span className={styles.agentDay}>
+                          {formatDayShort(item.day)} ·{' '}
+                          {formatDuration(item.unattended_minutes)}
+                        </span>
+                        {showPerson && (
+                          <span className={styles.agentMeta}>
+                            {item.user_email}
+                          </span>
+                        )}
+                        {!item.included && (
+                          <>
+                            <span className={styles.agentMeta}>
+                              Adds {item.rounded_minutes} billable{' '}
+                              {item.rounded_minutes === 1
+                                ? 'minute'
+                                : 'minutes'}{' '}
+                              for {item.unattended_minutes}{' '}
+                              {item.unattended_minutes === 1
+                                ? 'minute'
+                                : 'minutes'}{' '}
+                              of unattended work.
+                            </span>
+                            {item.projected ? (
+                              <span className={styles.draftPreview}>
+                                With this draft ·{' '}
+                                {formatDuration(
+                                  item.projected.remaining_minutes,
+                                )}{' '}
+                                remaining
+                                {' · '}
+                                {formatDuration(item.projected.overage_minutes)}{' '}
+                                overage (
+                                {formatMoney(item.projected.overage_cents)})
+                              </span>
+                            ) : retainerBurn?.includes_hours ? (
+                              <span className={styles.agentMeta}>
+                                Allowance estimate unavailable.
+                              </span>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                      {item.included ? (
+                        <span
+                          className={`${styles.chip} ${styles.chipApproved}`}
+                        >
+                          <Check size={11} aria-hidden="true" />
+                          Included
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className={styles.miniBtn}
+                          onClick={() => handleIncludeAgent(item)}
+                          disabled={createMut.isPending || timeQuery.isFetching}
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          Add billable draft
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+
+            {isOwner && (!cycle || section === 'Invoices') && (
+              <div className={styles.sideCard}>
+                <h3 className={styles.sideHead}>
+                  <FileText size={15} aria-hidden="true" />
+                  Issued invoices
+                </h3>
+                {invoicesQuery.isFetching && (
+                  <span role="status">Checking invoices…</span>
+                )}
+                {invoicesQuery.isError && (
+                  <div role="alert">
+                    Couldn’t load invoices ·{' '}
+                    <button
+                      type="button"
+                      className="lantern-btn small"
+                      onClick={() => void invoicesQuery.refetch()}
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+                {invoicesQuery.data &&
+                  (invoicesQuery.isError || invoicesQuery.isFetching) && (
+                    <span className={styles.agentMeta}>
+                      Showing invoices from{' '}
+                      {new Date(invoicesQuery.dataUpdatedAt).toLocaleString()}.
+                    </span>
+                  )}
+                {invoicesQuery.isSuccess &&
+                !invoicesQuery.isFetching &&
+                invoices.length === 0 ? (
+                  <span className={styles.agentMeta}>
+                    No invoices issued yet.
+                  </span>
+                ) : (
+                  invoices.map((inv) => (
+                    <div key={inv.id} className={styles.invoiceRow}>
+                      <div className={styles.agentInfo}>
+                        <span className={styles.agentDay}>
+                          {inv.display_number ?? inv.number}
+                        </span>
+                        <span className={styles.agentMeta}>
+                          {inv.total_minutes > 0
+                            ? `${formatDuration(inv.total_minutes)} · `
+                            : ''}
+                          {formatMoney(
+                            inv.total_cents ?? inv.subtotal_cents,
+                            inv.currency,
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className={styles.miniBtn}
+                        onClick={() =>
+                          setInvoiceSheetMode({ kind: 'view', invoice: inv })
+                        }
+                      >
+                        View / Print
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </aside>
+        </div>
+      )}
 
       {invoiceSheetMode && isOwner && (
         <InvoiceSheet

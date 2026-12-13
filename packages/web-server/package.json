@@ -52,6 +52,7 @@
     "@aico/video": "0.1.0",
     "@aico/webtools": "0.1.0",
     "@earendil-works/pi-ai": "1.4.0",
+    "pdf-lib": "1.17.1",
     "ws": "8.23.0"
   },
   "devDependencies": {

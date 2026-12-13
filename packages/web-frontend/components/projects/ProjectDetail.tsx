@@ -8,6 +8,7 @@ import { requestNewSession } from '@/lib/frame/new-session-request'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useProjectDetail } from '@/lib/hooks/use-projects'
+import { useWorkActivity } from '@/lib/hooks/use-work-activity'
 import {
   agentsText,
   type ProjectDetail as Detail,
@@ -215,13 +216,22 @@ export function ProjectDetail({
     !viewChanges && requestedTab === 'changes' ? null : requestedTab,
     billingOn,
   )
+  const activity = useWorkActivity(
+    isOwner && billingOn && activeTab !== 'time' && !settingsOpen,
+    () => {
+      void fetch(
+        '/api/time/projects/' + encodeURIComponent(id) + '/attention',
+        { method: 'POST' },
+      ).catch(() => {})
+    },
+  )
   const canStartSession =
     Boolean(project) &&
     !project?.archived &&
     (isOwner || auth.permissions?.interactiveTerminals === true)
 
   return (
-    <div className={styles.detail}>
+    <div className={styles.detail} ref={activity}>
       <button type="button" className={styles.back} onClick={onBack}>
         <BackIcon />
         Projects
@@ -410,7 +420,7 @@ export function ProjectDetail({
                 }
                 onClick={() => setRequestedTab('time')}
               >
-                Time
+                {isOwner ? 'Billing' : 'Time'}
               </button>
             )}
           </div>

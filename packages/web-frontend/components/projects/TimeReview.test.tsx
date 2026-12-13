@@ -119,6 +119,35 @@ function setup(changes: Partial<ProjectTimeResponse> = {}, owner = true) {
   )
   vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
     const { pathname, searchParams } = new URL(url, 'https://example.com')
+    if (pathname.endsWith('/invoices/preview') && data.cycle)
+      return Response.json({
+        ok: true,
+        revision: 'draft',
+        blockingCount: 0,
+        invoice: {
+          project_id: project.id,
+          project_name: project.name,
+          presentation: {
+            cycle: data.cycle,
+            deliverables: [
+              {
+                title: 'Directory search',
+                description: 'Simplified the filters.',
+                minutes: 60,
+              },
+            ],
+          },
+          total_minutes: 60,
+          retainer_cents: 300000,
+          expenses_cents: 40000,
+          retainer_summary: {
+            available_minutes: 1440,
+            remaining_minutes: 1380,
+            overage_minutes: 0,
+            overage_cents: 0,
+          },
+        },
+      })
     if (options?.body) return writes(pathname, JSON.parse(String(options.body)))
     if (pathname.endsWith('/invoices')) return Response.json({ invoices: [] })
     if (pathname !== '/api/time/projects/orchard')
@@ -150,25 +179,74 @@ afterEach(() => {
 const button = (name: string) => screen.getByRole('button', { name })
 
 describe('Reviewing project time', () => {
+  it('opens monthly billing on outcomes, keeps private time separate and offers owner-only setup', async () => {
+    const first = '2027-12-12'
+    setup({
+      owner_today: '2028-01-01',
+      cycle: {
+        from: first,
+        first,
+        to: '2028-01-11',
+        next: '2028-01-12',
+        nextEnd: '2028-02-11',
+        due: '2028-01-26',
+        openingPaid: 300000,
+        expenseLimit: 40000,
+        plan: {
+          first,
+          openingPaid: 300000,
+          expenseLimit: 40000,
+          dueDays: 14,
+          priorAuthor: source,
+          trackingFrom: 1,
+        },
+        mail: { enabled: false, sender: null, recipient: '', log: [] },
+        approval: { extraMinutes: 0, expenseCents: 0 },
+      },
+    })
+    expect(await screen.findByText('Simplified the filters.')).toBeVisible()
+    expect(screen.getByRole('progressbar')).toHaveAttribute('value', '60')
+    expect(
+      screen.queryByRole('button', { name: /Private.*Keep this note private/ }),
+    ).toBeNull()
+    expect(button('Save progress PDF')).toBeEnabled()
+    expect(button('Preview invoice')).toBeEnabled()
+    fireEvent.click(button('Activity'))
+    expect(
+      screen.getByRole('button', { name: /Private.*Keep this note private/ }),
+    ).toBeVisible()
+    expect(screen.queryByText('Simplified the filters.')).toBeNull()
+    fireEvent.click(button('Settings'))
+    expect(button('Connect Gmail')).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Save delivery' })).toBeNull()
+  })
   it('starts with the UTC month, applies the project week and keeps an explicit range for invoicing', async () => {
     const { ranges } = setup({
       preferences: { period: 'week', appendix: true, aliases: {} },
     })
     await waitFor(() =>
       expect(ranges).toEqual([
-        { from: '2028-01-01', to: '2028-01-31' },
-        { from: '2027-12-27', to: '2028-01-02' },
+        { from: '2028-01-01', to: '2028-01-31', cycle: '0' },
+        { from: '2027-12-27', to: '2028-01-02', cycle: '0' },
       ]),
     )
     expect(button('Week')).toHaveAttribute('aria-pressed', 'true')
     fireEvent.click(button('Previous week'))
     await waitFor(() =>
-      expect(ranges.at(-1)).toEqual({ from: '2027-12-20', to: '2027-12-26' }),
+      expect(ranges.at(-1)).toEqual({
+        from: '2027-12-20',
+        to: '2027-12-26',
+        cycle: '-1',
+      }),
     )
     fireEvent.click(button('Month'))
     fireEvent.click(button('Next month'))
     await waitFor(() => expect(button('Preview invoice')).toBeEnabled())
-    expect(ranges.at(-1)).toEqual({ from: '2028-02-01', to: '2028-02-29' })
+    expect(ranges.at(-1)).toEqual({
+      from: '2028-02-01',
+      to: '2028-02-29',
+      cycle: '1',
+    })
     fireEvent.click(button('Preview invoice'))
     expect(
       screen.getByText('2028-02-01 to 2028-02-29 · with appendix'),

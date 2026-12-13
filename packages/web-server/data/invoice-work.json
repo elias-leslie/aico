@@ -1,4 +1,5 @@
 {
+  "retainerWarningFraction": 0.8,
   "model": "local/qwen3-vl:8b-instruct",
   "batchSize": 24,
   "historyLimit": 500,

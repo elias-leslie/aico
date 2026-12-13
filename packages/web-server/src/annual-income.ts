@@ -130,6 +130,7 @@ export function annualIncome(input: {
   reservePercent: number
   invoices: (Pick<BillingInvoice, 'status' | 'paid_on'> & { invoice: InvoiceSnapshot })[]
   costs: (OwnerCost & { project_id: string })[]
+  advances?: readonly { project_id: string; amount: number; date: string }[]
   taxPayments?: readonly {
     tax_year: number
     paid_on: string
@@ -210,6 +211,21 @@ export function annualIncome(input: {
         note: split.unclassified_cents
           ? 'The invoice details do not explain all charges.'
           : undefined,
+      }),
+    )
+  }
+  for (const advance of input.advances ?? []) {
+    if (!inPeriod(advance.date) || !validCents(advance.amount) || !advance.amount) continue
+    totals.service_cents += advance.amount
+    totals.received_cents += advance.amount
+    rows.push(
+      csvRow({
+        type: 'payment',
+        project_id: advance.project_id,
+        paid_on: advance.date,
+        services_usd: advance.amount,
+        received_usd: advance.amount,
+        description: 'Opening retainer',
       }),
     )
   }

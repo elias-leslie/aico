@@ -25,7 +25,13 @@ import {
 
 export function useProjectTime(
   projectId: string,
-  options: { from: string; to: string; person?: string; enabled?: boolean },
+  options: {
+    from: string
+    to: string
+    person?: string
+    enabled?: boolean
+    cycle?: number
+  },
 ) {
   return useQuery({
     queryKey: [
@@ -35,14 +41,18 @@ export function useProjectTime(
       options.from,
       options.to,
       options.person ?? '',
+      options.cycle,
     ],
     queryFn: () =>
       fetchProjectTime(projectId, {
         from: options.from,
         to: options.to,
         person: options.person,
+        cycle: options.cycle,
       }),
     enabled: options.enabled !== false && Boolean(projectId),
+    refetchInterval: (q) =>
+      q.state.data?.cycle && options.cycle === 0 ? 60_000 : false,
     retry: 1,
   })
 }

@@ -707,7 +707,7 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
     try {
       show('portfolio')
       await screen.findByText('Close VM 180 backup gaps')
-      expect(screen.queryByRole('tab', { name: 'Time' })).toBeNull()
+      expect(screen.queryByRole('tab', { name: 'Billing' })).toBeNull()
 
       fireEvent.click(screen.getByRole('button', { name: 'New session' }))
       expect(events).toEqual(['portfolio'])
@@ -739,7 +739,7 @@ describe('tabs, settings, new project and roadmap quick-edit', () => {
         },
       })
     show('portfolio')
-    const timeTab = await screen.findByRole('tab', { name: 'Time' })
+    const timeTab = await screen.findByRole('tab', { name: 'Billing' })
     fireEvent.click(timeTab)
     expect(await screen.findByText(/Harbor Staffing/)).toBeInTheDocument()
     expect(screen.getByText(/\$125\/h/)).toBeInTheDocument()
