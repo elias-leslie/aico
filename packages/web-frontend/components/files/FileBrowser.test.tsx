@@ -5,6 +5,8 @@ import { FilePreview } from './FileBrowser'
 const content = vi.hoisted(() => ({
   name: 'Contract.docx',
   path: 'Contract.docx',
+  extension: '.docx',
+  content: null as string | null,
   is_binary: true,
   size: 100,
   desktop: { host: 'workstation', path: '/tmp/Contract.docx' } as
@@ -14,13 +16,157 @@ const content = vi.hoisted(() => ({
 vi.mock('@/lib/hooks/use-pane-files', () => ({
   useFileContent: () => ({ data: content }),
 }))
-const preview = () => (
-  <FilePreview source={{ kind: 'location', root: '/tmp' }} selected={content} />
+const preview = (shared = false) => (
+  <FilePreview
+    source={{ kind: 'location', root: '/tmp' }}
+    selected={content}
+    shared={shared}
+  />
 )
+
+function phone(name: string, options = {}) {
+  vi.stubGlobal('innerWidth', 390)
+  vi.stubGlobal('navigator', { userAgent: 'Android', ...options })
+  content.name = content.path = name
+  content.extension = name.slice(name.lastIndexOf('.'))
+  content.is_binary = /\.(pdf|png)$/.test(name)
+  content.content = content.is_binary ? null : 'File contents'
+}
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  content.name = content.path = 'Contract.docx'
+  content.extension = '.docx'
+  content.is_binary = true
+  content.content = null
   content.desktop = { host: 'workstation', path: '/tmp/Contract.docx' }
+})
+
+it.each([true, false])(
+  'opens PDFs on the phone, with embedded viewer support %s',
+  (supported) => {
+    phone('Work log.pdf', { pdfViewerEnabled: supported })
+    render(preview())
+    const link = screen.getByRole('link', { name: 'Open PDF' })
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute(
+      'href',
+      '/api/files/view?root=%2Ftmp&path=Work+log.pdf',
+    )
+    expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute(
+      'download',
+      'Work log.pdf',
+    )
+    expect(screen.queryByRole('button', { name: /Open in app/ })).toBeNull()
+    expect(!!screen.queryByTitle('Rendered: Work log.pdf')).toBe(supported)
+    if (!supported) expect(screen.getByText(/PDF viewer/)).toBeVisible()
+  },
+)
+
+it.each(['index.html', 'Report.md', 'Logo.svg'])(
+  'renders %s on phones with the source one tap away',
+  (name) => {
+    phone(name)
+    render(preview())
+    expect(screen.getByTitle(`Rendered: ${name}`)).toHaveAttribute('sandbox')
+    expect(screen.getByRole('link', { name: /^Open/ })).toHaveAttribute(
+      'href',
+      `/api/files/view?root=%2Ftmp&path=${name}`,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Source' }))
+    expect(screen.getByText('File contents')).toBeVisible()
+  },
+)
+
+it('keeps a shared HTML Source request on the source view', () => {
+  phone('mockup.html')
+  render(preview(true))
+  expect(screen.getByText('File contents')).toBeVisible()
+  expect(screen.getByRole('link', { name: 'Open page' })).toHaveAttribute(
+    'href',
+    '/api/files/page/tmp/mockup.html',
+  )
+})
+
+it('shows photos, delivers a named file to the device only on request and keeps Download', async () => {
+  const share = vi.fn().mockResolvedValue(undefined)
+  phone('Preview.png', { canShare: () => true, share })
+  const get = vi
+    .fn()
+    .mockResolvedValue(
+      new Response('photo', { headers: { 'Content-Type': 'image/png' } }),
+    )
+  vi.stubGlobal('fetch', get)
+  render(preview())
+  const src = '/api/files/raw?root=%2Ftmp&path=Preview.png'
+  expect(screen.getByRole('img')).toHaveAttribute('src', src)
+  expect(get).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+  expect(await screen.findByRole('button', { name: 'Share' })).toBeEnabled()
+  expect(get.mock.calls[0][0]).toBe(src)
+  expect(share).toHaveBeenCalledWith({
+    files: [
+      expect.objectContaining({
+        name: 'Preview.png',
+        type: 'image/png',
+        size: 5,
+      }),
+    ],
+  })
+  expect(screen.getByRole('link', { name: 'Download' })).toBeVisible()
+})
+
+it('leaves plain text readable and downloadable when file sharing is unavailable', () => {
+  phone('Report.txt')
+  render(preview())
+  expect(screen.getByText('File contents')).toBeVisible()
+  expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute(
+    'download',
+    'Report.txt',
+  )
+  expect(screen.queryByRole('button', { name: 'Share' })).toBeNull()
+})
+
+it('offers Download when the device cannot share this file type', async () => {
+  const share = vi.fn()
+  phone('Report.pdf', { canShare: () => false, share })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(
+      new Response('%PDF-1.4', {
+        headers: { 'Content-Type': 'application/pdf' },
+      }),
+    ),
+  )
+  render(preview())
+  fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Download/)
+  expect(share).not.toHaveBeenCalled()
+})
+
+it('does not share a sign-in page when the file request needs authentication', async () => {
+  const share = vi.fn()
+  phone('Report.pdf', { canShare: () => true, share })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue(
+      new Response('Sign in', {
+        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+      }),
+    ),
+  )
+  render(preview())
+  fireEvent.click(screen.getByRole('button', { name: 'Share' }))
+  expect(await screen.findByRole('alert')).toBeVisible()
+  expect(share).not.toHaveBeenCalled()
+})
+
+it('keeps the desktop app action in a narrow Workbench window', () => {
+  vi.stubGlobal('innerWidth', 520)
+  vi.stubGlobal('name', 'aico-workbench')
+  vi.stubGlobal('matchMedia', () => ({ matches: true }))
+  render(preview())
+  expect(screen.getByRole('button', { name: /Open in app/ })).toBeVisible()
 })
 
 it('keeps Download and sends the original to the named desktop only on click', async () => {

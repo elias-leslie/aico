@@ -4,7 +4,7 @@ import {
   LANTERN_TERMINAL_THEME,
   TERMINAL_FONT_FAMILY,
 } from '../constants/terminal'
-import { registerPathLinks } from '../terminal-path-links'
+import { registerPathLinks, terminalLinkHandler } from '../terminal-path-links'
 import { isMobileDevice } from '../utils/device'
 import { applyMobileTerminalTouchStyles } from '../utils/mobile-terminal-touch'
 import { shouldUseWebglRenderer } from '../utils/webgl-renderer'
@@ -114,6 +114,7 @@ export function createTerminalWithAddons(
     fontFamily: TERMINAL_FONT_FAMILY,
     scrollback: opts.scrollback,
     allowProposedApi: true,
+    linkHandler: terminalLinkHandler,
     rightClickSelectsWord: true,
     macOptionClickForcesSelection: true,
     altClickMovesCursor: false,

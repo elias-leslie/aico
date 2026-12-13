@@ -1,12 +1,17 @@
 import type { IBuffer, IBufferLine, ILink, Terminal } from '@xterm/xterm'
-import { sandboxPath } from '@/lib/agent-file-path'
+import {
+  agentFilePath,
+  BARE,
+  isAppPath,
+  isWebLink,
+  MARKDOWN,
+} from '@/lib/agent-file-path'
 import { MAX_LINK_SCAN_CHARS } from '@/lib/constants/terminal'
-import { openFiles } from '@/lib/files-opener'
+import { openFilesAnywhere } from '@/lib/workbench'
 
-/** An absolute or home path, starting where a word starts (so not the `//` of a URL). */
-const PATH = /(?<=^|[\s"'`(<[{=])(?:sandbox:|~)?\/[^\s"'`<>()[\]{}|]+/g
+const LINK = new RegExp(MARKDOWN.source + '|' + BARE.source, 'g')
 /** Trailing punctuation and a `:line:col` suffix are not part of the path. */
-const TRAILING = /(?::\d+){1,2}$|[.,:;!?]+$/
+const TRAILING = /(?::\d+){1,2}$/
 
 export interface FoundPath {
   path: string
@@ -15,26 +20,178 @@ export interface FoundPath {
   end: number
 }
 
-/** The file paths in a line of terminal text. */
-export function findPaths(text: string): FoundPath[] {
+/** A printed Markdown label and its destination are one tap target. */
+function printedLinks(text: string): FoundPath[] {
   const found: FoundPath[] = []
-  for (const match of text.matchAll(PATH)) {
-    let path = match[0]
-    for (let next = path.replace(TRAILING, ''); next !== path; ) {
-      path = next
-      next = path.replace(TRAILING, '')
-    }
-    // A bare `/` or `~/` names nothing worth opening.
-    if (path.replace(/^~/, '').length < 2) continue
-    const local = path.startsWith('sandbox:') ? sandboxPath(path) : path
-    if (local)
-      found.push({
-        path: local,
-        start: match.index,
-        end: match.index + path.length,
-      })
+  for (const match of text.matchAll(LINK)) {
+    const target = match.groups?.target
+    let address = target ?? match[0].replace(/[.,:;!?]+$/, '')
+    if (!target && !isWebLink(address)) address = address.replace(TRAILING, '')
+    const path = destination(address)
+    if (!path) continue
+    const length = target ? match[0].length : address.length
+    found.push({ path, start: match.index, end: match.index + length })
   }
   return found
+}
+
+export function findPaths(text: string): FoundPath[] {
+  return printedLinks(text).filter(({ path }) => !isWebLink(path))
+}
+
+function destination(target: string): string | null {
+  if (!isWebLink(target)) return agentFilePath(target)
+  try {
+    const url = new URL(target)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? target : null
+  } catch {
+    return null
+  }
+}
+
+function openTarget(path: string) {
+  if (isWebLink(path) || isAppPath(path))
+    window.open(path, '_blank', 'noopener,noreferrer')
+  else openFilesAnywhere({ kind: 'path', path })
+}
+
+/** xterm also receives named hyperlinks (OSC 8) with no path in the visible text. */
+export const terminalLinkHandler = {
+  allowNonHttpProtocols: true,
+  activate(_event: MouseEvent, uri: string) {
+    const path = destination(uri)
+    if (path) openTarget(path)
+  },
+}
+
+/** Phones have no hover. xterm exposes the link handler but no public lookup by
+ * cell. Read only the link ID at the tap, leaving ordinary text usable if the
+ * optional OSC metadata is absent. Covered against the installed xterm. */
+function namedLink(term: Terminal, line: IBufferLine, x: number) {
+  const cell = line.getCell?.(x) as
+    | { extended?: { urlId?: number } }
+    | undefined
+  const id = cell?.extended?.urlId
+  if (!id) return
+  const core = (
+    term as unknown as {
+      _core?: {
+        _oscLinkService?: {
+          getLinkData(id: number): { uri: string } | undefined
+        }
+      }
+    }
+  )._core
+  return core?._oscLinkService?.getLinkData(id)?.uri
+}
+
+/** Codex paints "Label (address)" with an underlined address. It can break
+ * that underline across hard newlines and indent the next piece. Follow
+ * only the contiguous underline, never arbitrary neighboring terminal text. */
+function paintedLink(
+  buffer: IBuffer,
+  y: number,
+  x: number,
+): string | undefined {
+  const get = (i: number) =>
+    i >= 0 && i < buffer.length ? buffer.getLine(i) : undefined
+  let line = get(y)
+  if (!line?.getCell) return
+  const ink = (row: IBufferLine, col: number) => row.getCell(col)?.isUnderline()
+  const cols = (row: IBufferLine) => {
+    let last = row.length - 1
+    while (last >= 0 && !row.getCell(last)?.getChars().trim()) last--
+    return last + 1
+  }
+  if (!ink(line, x)) {
+    // The label can end just before the parenthesis or on the previous line.
+    if (!line.getCell(x)?.getChars().trim()) return
+    const tail = line.translateToString(true, x)
+    if (!/^[^()·|]*\(/.test(tail)) {
+      if (/[()·|]/.test(tail)) return
+      line = get(++y)
+      if (!line || !/^\s*\(/.test(line.translateToString(true))) return
+      x = 0
+    }
+    while (x < line.length && line.getCell(x)?.getChars() !== '(') x++
+    if (!ink(line, ++x)) return
+  }
+  let first = x
+  let end = x + 1
+  while (ink(line, first - 1)) first--
+  while (ink(line, end)) end++
+  let address = line.translateToString(false, first, end)
+  let previous = line
+  let top = y
+  while (
+    address.length < MAX_LINK_SCAN_CHARS &&
+    !previous.translateToString(true, 0, first).trim()
+  ) {
+    const prev = get(--top)
+    if (!prev) break
+    const limit = cols(prev)
+    if (
+      !ink(prev, limit - 1) ||
+      /^(?:https?:\/\/|sandbox:\/|~\/)/i.test(address)
+    )
+      break
+    first = limit - 1
+    while (ink(prev, first - 1)) first--
+    address = prev.translateToString(false, first, limit) + address
+    previous = prev
+  }
+  while (
+    address.length < MAX_LINK_SCAN_CHARS &&
+    !line.translateToString(true, end).trim()
+  ) {
+    const next = get(++y)
+    if (!next) break
+    const start = next.translateToString(true).search(/\S/)
+    if (start < 0 || !ink(next, start)) break
+    end = start + 1
+    while (ink(next, end)) end++
+    const piece = next.translateToString(false, start, end)
+    if (/^(?:https?:\/\/|sandbox:\/|~\/)/i.test(piece)) break
+    address += piece
+    line = next
+  }
+  return address
+}
+
+/** Cell coordinates are one-based relative to the current viewport. */
+export function openTappedLink(
+  term: Terminal,
+  column: number,
+  row: number,
+): boolean {
+  const buffer = term.buffer.active
+  const y = buffer.viewportY + row - 1
+  const { first, lines } = wrappedRows(buffer, y, term.cols)
+  const line = lines[y - first]
+  if (!line) return false
+  const uri = namedLink(term, line, column - 1)
+  if (uri) {
+    const path = destination(uri)
+    if (path) openTarget(path)
+    return true
+  }
+  const painted = paintedLink(buffer, y, column - 1)
+  const target = painted && destination(painted)
+  if (target) {
+    openTarget(target)
+    return true
+  }
+  // Columns count cells, while regular expressions index UTF-16 text.
+  const parts = lines.map((l, i) => l.translateToString(i === lines.length - 1))
+  const index =
+    parts.slice(0, y - first).join('').length +
+    line.translateToString(false, 0, column - 1).length
+  const hit = printedLinks(parts.join('')).find(
+    ({ start, end }) => start <= index && index < end,
+  )
+  if (!hit) return false
+  openTarget(hit.path)
+  return true
 }
 
 /**
@@ -90,7 +247,7 @@ export function registerPathLinks(term: Terminal): { dispose(): void } {
           text: text.slice(start, end),
           range: { start: at(start), end: at(end - 1) },
           activate: () => {
-            openFiles({ kind: 'path', path })
+            openTarget(path)
           },
         }))
         .filter(({ range }) => range.start.y <= row && range.end.y >= row)

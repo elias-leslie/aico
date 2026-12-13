@@ -59,28 +59,31 @@ function isPermissionError(error: unknown): boolean {
   return code === 'EACCES' || code === 'EPERM'
 }
 
-function imageType(header: Buffer): string | null {
-  if (header.subarray(0, 8).equals(Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'))) return 'image/png'
-  if (header.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg'
-  const start = header.subarray(0, 6).toString('latin1')
-  if (start === 'GIF87a' || start === 'GIF89a') return 'image/gif'
-  if (
-    header.subarray(0, 4).toString('latin1') === 'RIFF' &&
-    header.subarray(8, 12).toString('latin1') === 'WEBP'
-  )
-    return 'image/webp'
-  return null
-}
-
-/** Images and text open in the browser; anything else downloads. */
+/** Images and text open here. PDFs download here and open inline on the view route. */
 export function rawType(header: Buffer): { type: string; inline: boolean } {
-  const image = imageType(header)
-  if (image) return { type: image, inline: true }
+  const media = sniffMedia(header)
+  if (media) return { type: media.type, inline: media.kind === 'image' }
   if (!header.includes(0)) return { type: 'text/plain; charset=utf-8', inline: true }
   return { type: 'application/octet-stream', inline: false }
 }
 
-async function streamFile(ctx: RequestContext, target: string): Promise<typeof RAW> {
+/** Supply a filename even for inline viewers that pass the file to another app. */
+function disposition(inline: boolean, name: string): string {
+  const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  const header = `${inline ? 'inline' : 'attachment'}; filename="${ascii}"`
+  if (ascii === name) return header
+  const encoded = encodeURIComponent(name).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16)}`,
+  )
+  return header + "; filename*=UTF-8''" + encoded
+}
+
+async function streamFile(
+  ctx: RequestContext,
+  target: string,
+  view: 'raw' | 'pdf' = 'raw',
+): Promise<typeof RAW> {
   let file: FileHandle
   try {
     file = await open(target, constants.O_RDONLY | constants.O_NONBLOCK)
@@ -92,26 +95,39 @@ async function streamFile(ctx: RequestContext, target: string): Promise<typeof R
   try {
     const info = await file.stat()
     if (!info.isFile()) throw new HttpError(404, 'Not a file')
-    const header = Buffer.alloc(SNIFF_BYTES)
-    const { bytesRead: headRead } = await file.read(header, 0, SNIFF_BYTES, 0)
-    const sniffed = rawType(header.subarray(0, headRead))
-    const type = sniffed.type
+    const header = Buffer.alloc(Math.min(SNIFF_BYTES, info.size))
+    const { bytesRead: headRead } = await file.read(header, 0, header.length, 0)
+    const head = header.subarray(0, headRead)
+    const { type, inline } = rawType(head)
+    const pdf = view === 'pdf'
+    if (pdf && type !== 'application/pdf') throw new HttpError(415, 'This is not a PDF')
     // A very large text file or image downloads rather than filling a browser tab.
-    const inline = sniffed.inline && info.size <= MAX_INLINE_BYTES
+    const show = pdf || (inline && info.size <= MAX_INLINE_BYTES)
     const { res } = ctx
-    const name = basename(target).replace(/[^\x20-\x7e]|["\\]/g, '_')
     res.statusCode = 200
     res.setHeader('Content-Type', type)
-    res.setHeader('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="${name}"`)
+    res.setHeader('Content-Disposition', disposition(show, basename(target)))
     res.setHeader('X-Content-Type-Options', 'nosniff')
-    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self'")
+    if (pdf) {
+      res.setHeader('Content-Length', info.size)
+      res.setHeader('Content-Security-Policy', PDF_CSP)
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN')
+      res.setHeader('Referrer-Policy', 'no-referrer')
+    } else {
+      res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'; img-src 'self'")
+    }
     res.setHeader('Cache-Control', 'no-store')
-    // Bounded by the checked size even if the file grows meanwhile.
-    let position = 0
+    // Send the same header bytes we checked. Bound the rest even if the file grows.
+    res.write(head)
+    let position = headRead
     while (position < info.size) {
       const chunk = Buffer.alloc(Math.min(CHUNK_BYTES, info.size - position))
       const { bytesRead } = await file.read(chunk, 0, chunk.length, position)
-      if (bytesRead === 0) break
+      if (bytesRead === 0) {
+        // A truncated PDF can no longer fulfill its advertised Content-Length.
+        if (pdf) res.destroy()
+        break
+      }
       position += bytesRead
       if (!res.write(chunk.subarray(0, bytesRead)))
         await new Promise<void>((resolve) => {
@@ -133,7 +149,7 @@ async function streamFile(ctx: RequestContext, target: string): Promise<typeof R
   }
 }
 
-/** A file shown rendered (the Files preview's Rendered view) is read whole, so it has a bound. */
+/** Rendered text is read whole, so it has a bound. PDFs stream directly. */
 const MAX_RENDERED_BYTES = 8 * 1024 * 1024
 
 /**
@@ -142,7 +158,8 @@ const MAX_RENDERED_BYTES = 8 * 1024 * 1024
  */
 async function sendRendered(ctx: RequestContext, target: string): Promise<typeof RAW> {
   const kind = designKindOf(target)
-  if (kind !== 'html' && kind !== 'svg' && kind !== 'markdown' && kind !== 'pdf')
+  if (kind === 'pdf') return streamFile(ctx, target, 'pdf')
+  if (kind !== 'html' && kind !== 'svg' && kind !== 'markdown')
     throw new HttpError(415, 'This kind of file has no rendered view')
   let bytes: Buffer
   try {
@@ -163,14 +180,6 @@ async function sendRendered(ctx: RequestContext, target: string): Promise<typeof
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Cache-Control', 'no-store')
   res.setHeader('Referrer-Policy', 'no-referrer')
-  if (kind === 'pdf') {
-    if (sniffMedia(bytes)?.kind !== 'pdf') throw new HttpError(415, 'This is not a PDF')
-    res.setHeader('Content-Type', 'application/pdf')
-    res.setHeader('Content-Security-Policy', PDF_CSP)
-    res.setHeader('Content-Disposition', 'inline')
-    res.end(bytes)
-    return RAW
-  }
   const text = bytes.toString('utf8')
   res.setHeader('Content-Type', 'text/html; charset=utf-8')
   res.setHeader('Content-Security-Policy', kind === 'html' ? MOCKUP_CSP : WRAPPED_CSP)

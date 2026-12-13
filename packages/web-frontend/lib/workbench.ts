@@ -4,6 +4,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import { notesHref } from './api/notes'
 import { type FilesRequest, openFiles } from './files-opener'
 import { shownProject } from './frame/shown-project'
+import { renderedFileUrl, renderedKindOf } from './render'
 import {
   type Params,
   readTab,
@@ -175,10 +176,25 @@ export function openFilesWindow(
   })
 }
 
+/** A phone can hand a top-level PDF to its viewer even when it cannot display
+ * one inside a frame. Keep the session in place and fall back to Files if blocked. */
+export function openPhonePdf(request: FilesRequest | null): boolean {
+  if (request?.kind !== 'path') return false
+  const { path } = request
+  if (!path.startsWith('/') || renderedKindOf(path) !== 'pdf') return false
+  const cut = path.lastIndexOf('/')
+  const url = renderedFileUrl(path.slice(0, cut) || '/', path.slice(cut + 1))
+  const tab = window.open(url, '_blank')
+  if (!tab) return false
+  tab.opener = null
+  return true
+}
+
 /** Open a file or a share from wherever the owner is: the open session's Files, else the Files
  * window, else (a phone with no session open) a tab of its own, so a half-typed answer stays. */
 export function openFilesAnywhere(request: FilesRequest): void {
   if (openFiles(request)) return
+  if (!hasSideWindows() && openPhonePdf(request)) return
   const path = request.kind === 'path' ? request.path : undefined
   const showId = request.kind === 'shared' ? request.showId : undefined
   const shared = request.kind === 'shared' ? (showId ?? true) : undefined

@@ -1,6 +1,45 @@
-import { render } from '@testing-library/react'
-import { expect, it } from 'vitest'
+import { fireEvent, render } from '@testing-library/react'
+import { expect, it, vi } from 'vitest'
+import { setFilesOpener } from '@/lib/files-opener'
 import { MessageText } from './MessageText'
+
+it('opens a reply’s documents in Files and web addresses in the browser', () => {
+  const open = vi.fn()
+  setFilesOpener(open)
+  try {
+    const { getByRole, container } = render(
+      <MessageText
+        text={
+          '**[Reviewed invoice](sandbox:/mnt/data/Invoice%20Draft.pdf)** · [Notes](~/notes.md) · ![Photo](/tmp/image.png)\n[Site](https://example.org/) and https://example.org/draft?x=123.'
+        }
+      />,
+    )
+    for (const name of ['Reviewed invoice', 'Notes', 'Photo'])
+      fireEvent.click(getByRole('button', { name }))
+    expect(open.mock.calls).toEqual([
+      [{ kind: 'path', path: '/mnt/data/Invoice Draft.pdf' }],
+      [{ kind: 'path', path: '~/notes.md' }],
+      [{ kind: 'path', path: '/tmp/image.png' }],
+    ])
+    expect(container.querySelector('img')).toBeNull()
+    expect(Array.from(container.querySelectorAll('a'), (a) => a.href)).toEqual([
+      'https://example.org/',
+      'https://example.org/draft?x=123',
+    ])
+  } finally {
+    setFilesOpener(null)
+  }
+})
+
+it('keeps code examples and an unfinished link literal until the link arrives', () => {
+  const text =
+    '`/tmp/demo.txt`\n```txt\nhttps://example.org/\n```\n[Mockup](sandbox:/tmp/view.html'
+  const { container, rerender, getByRole } = render(<MessageText text={text} />)
+  expect(container.querySelector('button,a')).toBeNull()
+  expect(container).toHaveTextContent('[Mockup](sandbox:/tmp/view.html')
+  rerender(<MessageText text={text + ')'} />)
+  expect(getByRole('button', { name: 'Mockup' })).toBeVisible()
+})
 
 it('renders emphasis without changing code or interpreting HTML', () => {
   const { container } = render(

@@ -1,4 +1,5 @@
 import { SCROLL_THRESHOLD } from '../constants/terminal'
+import { openTappedLink } from '../terminal-path-links'
 import { isNativeSelectionActive } from './mobile-native-selection'
 
 type XtermTerminal = InstanceType<typeof import('@xterm/xterm').Terminal>
@@ -271,7 +272,10 @@ export function setupTouchHandlers(
     const terminal = deps.terminalRef.current
     if (!terminal) return
     // Long-press then drag extends the browser's text selection.
-    if (isNativeSelectionActive(container)) return
+    if (isNativeSelectionActive(container) || e.touches.length !== 1) {
+      tap = null
+      return
+    }
     const currentY = e.touches[0].clientY
     if (
       tap &&
@@ -292,6 +296,7 @@ export function setupTouchHandlers(
       const deltaX = lastSentX - e.touches[0].clientX
       lastSentX = e.touches[0].clientX
       if (panViewer(container, terminal, deltaX, lastSentY - currentY)) {
+        tap = null
         lastSentY = currentY
         return
       }
@@ -311,6 +316,7 @@ export function setupTouchHandlers(
         : 0
       const ticks = getMouseWheelTickCount(deltaY, cellHeight)
       if (ticks > 0) {
+        tap = null
         const touch = e.touches[0]
         const { column, row } = pointToCell(
           screen,
@@ -355,6 +361,7 @@ export function setupTouchHandlers(
     )
     if (lineDelta === 0) return
 
+    tap = null
     e.preventDefault()
     e.stopPropagation()
     terminal.scrollLines(lineDelta)
@@ -380,19 +387,25 @@ export function setupTouchHandlers(
     if (
       !started ||
       !terminal ||
-      deps.isReadOnly?.() ||
-      !deps.sendMouseClick ||
       e.touches.length > 0 ||
       Date.now() - started.at > TAP_MAX_DURATION_MS ||
-      isNativeSelectionActive(container) ||
-      !isMouseTrackingActive(terminal) ||
-      !deps.isSgrMouse?.()
+      isNativeSelectionActive(container)
     ) {
       return
     }
     const screen = container.querySelector<HTMLElement>('.xterm-screen')
     const { column, row } = pointToCell(screen, terminal, started.x, started.y)
-    deps.sendMouseClick(column, row)
+    if (screen && openTappedLink(terminal, column, row)) {
+      // Don't let a compatibility mouse click open it a second time.
+      e.preventDefault()
+      return
+    }
+    if (
+      !deps.isReadOnly?.() &&
+      isMouseTrackingActive(terminal) &&
+      deps.isSgrMouse?.()
+    )
+      deps.sendMouseClick?.(column, row)
   }
 
   container.addEventListener('touchstart', handleTouchStart, {
@@ -404,7 +417,7 @@ export function setupTouchHandlers(
     capture: true,
   })
   container.addEventListener('touchend', handleTouchEnd, {
-    passive: true,
+    passive: false,
     capture: true,
   })
   container.addEventListener('touchcancel', resetTouch, {

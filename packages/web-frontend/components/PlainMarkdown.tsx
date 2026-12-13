@@ -1,25 +1,18 @@
 import { clsx } from 'clsx'
 import type { ReactNode } from 'react'
-import { sandboxPath } from '@/lib/agent-file-path'
+import {
+  agentFilePath,
+  BARE,
+  isAppPath,
+  isWebLink,
+  MARKDOWN,
+} from '@/lib/agent-file-path'
 import { readTab, tabLabel } from '@/lib/workbench-tabs'
 import styles from './PlainMarkdown.module.css'
 
-const filePath = (target: string) =>
-  target.startsWith('/') && !target.startsWith('//')
-    ? target
-    : sandboxPath(target)
-const isWebLink = (target: string) => /^https?:\/\//i.test(target)
-
-/** The pages of Aico itself an agent's text may point to (`/workbench?tab=designs…`). */
-const APP_ROUTES =
-  'workbench|needs-you|projects|machines|status|today|history|notes|captures|backups|agents|grants|logins|quota|recovery'
-const APP_PATH = new RegExp(`^/(?:${APP_ROUTES})(?=[/?#]|$)`)
-const isAppPath = (target: string) => APP_PATH.test(target)
-
 /** How the text behind a link is opened. `onOpenPath` opens a local file; `onOpenApp` opens a page of
  * Aico itself (the Workbench in its own window, say), and without it the link just goes there. `buttons`
- * shows every link as a small button (agent text, where a bare underlined link would be the only amber
- * text on the card), finds bare web addresses and Aico paths too, and never shows markup. */
+ * shows web links as small buttons on question cards. Agent replies also link bare addresses. */
 interface LinkOptions {
   onOpenPath?: (path: string) => void
   onOpenApp?: (path: string) => void
@@ -50,92 +43,73 @@ function trimmed(text: string): [string, string] {
   return [text.slice(0, text.length - tail.length), tail]
 }
 
-function LinkButton({
-  href,
-  label,
-  app,
-  onOpenApp,
-}: {
-  href: string
-  label: string
-  app: boolean
-  onOpenApp?: (path: string) => void
-}) {
-  return (
-    <a
-      className={clsx('lantern-btn small', styles.chip)}
-      href={href}
-      title={href}
-      {...(app
-        ? {
-            onClick: (event) => {
-              if (!onOpenApp) return
-              event.preventDefault()
-              onOpenApp(href)
-            },
-          }
-        : { target: '_blank', rel: 'noopener noreferrer' })}
-    >
-      {label}
-    </a>
-  )
-}
+const FORMAT =
+  /\*\*(?<bold>.+?)\*\*|\x60(?<code>[^\x60]+)\x60|(?<![\w*])\*(?<em>[^*\s][^*]*?)\*(?![\w*])/
+const LITERAL_CODE =
+  /\x60{3}[\s\S]*?(?:\x60{3}|$)|~~~[\s\S]*?(?:~~~|$)|\x60[^\x60]+\x60/
 
-/** Bold, italics, code and links in a line, shown as formatted text, never as
- * the markup characters. Anything else stays as written. */
-function inline(text: string, key: string, links: LinkOptions): ReactNode[] {
+// Search shows a hit exactly as written, including a match in a link's destination.
+type RenderLiteral = (text: string, key: string) => ReactNode
+
+export function linkedText(
+  text: string,
+  key: string,
+  links: LinkOptions,
+  literal?: RenderLiteral,
+): ReactNode[] {
   const { onOpenPath, onOpenApp, buttons } = links
   const out: ReactNode[] = []
   const pattern = new RegExp(
     [
-      '\\[(?<label>[^\\]\\n]+)\\]\\((?<target>[^)\\s]+)\\)',
-      ...(onOpenPath
-        ? ['(?<![\\w/:])(?<sandbox>sandbox:/[^\\s<>()\\]`]+)']
-        : []),
-      '\\*\\*(?<bold>.+?)\\*\\*',
-      '`(?<code>[^`]+)`',
-      '(?<![\\w*])\\*(?<em>[^*\\s][^*]*?)\\*(?![\\w*])',
-      // Bare addresses, only where links are buttons.
-      ...(buttons
-        ? [
-            '(?<![\\w/])(?<web>https?:\\/\\/[^\\s<>()\\]]+)',
-            `(?<![\\w/.:-])(?<app>/(?:${APP_ROUTES})(?:[/?#][^\\s<>()]*)?)`,
-          ]
-        : []),
+      MARKDOWN.source,
+      ...(onOpenPath || buttons ? [BARE.source] : []),
+      (literal ? LITERAL_CODE : FORMAT).source,
     ].join('|'),
     'g',
   )
   let last = 0
   let index = 0
   for (const match of text.matchAll(pattern)) {
-    if (match.index > last) out.push(text.slice(last, match.index))
     const id = `${key}-${index++}`
+    if (match.index > last) {
+      const before = text.slice(last, match.index)
+      out.push(literal ? literal(before, id + '-text') : before)
+    }
     let end = match.index + match[0].length
-    const { label, target, sandbox, bold, code, em, web, app } =
-      match.groups ?? {}
-    if (target || sandbox) {
-      const [address, tail] = sandbox ? trimmed(sandbox) : [target, '']
+    const { label, target, bare, bold, code, em } = match.groups ?? {}
+    if (target || bare) {
+      const [address, tail] = bare ? trimmed(bare) : [target, '']
       end -= tail.length
-      const path = filePath(address)
-      const name = label ?? (path?.split('/').pop() || address)
-      if (buttons && (isWebLink(address) || isAppPath(address)))
-        out.push(
-          <LinkButton
-            key={id}
-            href={address}
-            label={name}
-            app={isAppPath(address)}
-            onOpenApp={onOpenApp}
-          />,
-        )
-      else if (isWebLink(address))
+      const original = text.slice(match.index, end)
+      const app = isAppPath(address)
+      const web = isWebLink(address)
+      const path = agentFilePath(address)
+      const name = literal
+        ? literal(original, id)
+        : label ||
+          (bare && buttons && (app || web)
+            ? linkLabel(address)
+            : bare && !address.startsWith('sandbox:')
+              ? address
+              : path?.split('/').pop() || address)
+      if (web || (app && (buttons || onOpenPath)))
         out.push(
           <a
             key={id}
-            className={styles.link}
+            className={
+              buttons ? clsx('lantern-btn small', styles.chip) : styles.link
+            }
             href={address}
-            target="_blank"
-            rel="noreferrer noopener"
+            title={address}
+            {...(app
+              ? {
+                  onClick: (event) => {
+                    if (!onOpenApp) return
+                    event.preventDefault()
+                    onOpenApp(address)
+                  },
+                }
+              : { target: '_blank', rel: 'noopener noreferrer' })}
           >
             {name}
           </a>,
@@ -158,30 +132,18 @@ function inline(text: string, key: string, links: LinkOptions): ReactNode[] {
             {name}
           </span>,
         )
-    } else if (bold !== undefined)
-      out.push(
-        <strong key={id}>
-          {bold.includes('](') ? inline(bold, id, links) : bold}
-        </strong>,
-      )
+    } else if (literal) out.push(literal(match[0], id))
+    else if (bold !== undefined)
+      out.push(<strong key={id}>{linkedText(bold, id, links)}</strong>)
     else if (code !== undefined) out.push(<code key={id}>{code}</code>)
-    else if (em !== undefined) out.push(<em key={id}>{em}</em>)
-    else {
-      const [address, tail] = trimmed(web ?? app)
-      out.push(
-        <LinkButton
-          key={id}
-          href={address}
-          label={linkLabel(address)}
-          app={app !== undefined}
-          onOpenApp={onOpenApp}
-        />,
-      )
-      end -= tail.length
-    }
+    else if (em !== undefined)
+      out.push(<em key={id}>{linkedText(em, id, links)}</em>)
     last = end
   }
-  if (last < text.length) out.push(text.slice(last))
+  if (last < text.length) {
+    const tail = text.slice(last)
+    out.push(literal ? literal(tail, key + '-tail') : tail)
+  }
   return out
 }
 
@@ -216,7 +178,7 @@ export function PlainMarkdown({
     const key = `l${blocks.length}`
     const items = list.map((item, i) => (
       // biome-ignore lint/suspicious/noArrayIndexKey: static text, never reordered
-      <li key={i}>{inline(item, `${key}-${i}`, links)}</li>
+      <li key={i}>{linkedText(item, `${key}-${i}`, links)}</li>
     ))
     blocks.push(
       ordered ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>,
@@ -226,7 +188,7 @@ export function PlainMarkdown({
   const flushParagraph = () => {
     if (!paragraph.length) return
     const key = `p${blocks.length}`
-    blocks.push(<p key={key}>{inline(paragraph.join('\n'), key, links)}</p>)
+    blocks.push(<p key={key}>{linkedText(paragraph.join('\n'), key, links)}</p>)
     paragraph = []
   }
   const flushFence = () => {
@@ -272,7 +234,7 @@ export function PlainMarkdown({
       const key = `h${blocks.length}`
       blocks.push(
         <p key={key}>
-          <strong>{inline(heading[1], key, links)}</strong>
+          <strong>{linkedText(heading[1], key, links)}</strong>
         </p>,
       )
     } else {

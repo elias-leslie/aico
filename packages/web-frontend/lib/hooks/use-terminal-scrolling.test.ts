@@ -1,4 +1,5 @@
 import { renderHook } from '@testing-library/react'
+import { setFilesOpener } from '../files-opener'
 
 type XtermTerminal = InstanceType<typeof import('@xterm/xterm').Terminal>
 
@@ -38,6 +39,8 @@ function createTouchEvent(
 
 afterEach(() => {
   vi.useRealTimers()
+  setFilesOpener(null)
+  vi.restoreAllMocks()
 })
 
 describe('getTouchScrollLineDelta', () => {
@@ -231,11 +234,23 @@ describe('useTerminalScrolling touch taps', () => {
       tracking?: 'any' | 'none'
       sgr?: boolean
       readOnly?: boolean
+      lines?: string[]
     } = {},
   ) {
     const { tracking = 'any', sgr = true } = options
     const terminal = {
-      buffer: { active: { type: 'alternate' } },
+      buffer: {
+        active: {
+          type: 'alternate',
+          viewportY: 3,
+          length: 53,
+          getLine: (y: number) => ({
+            isWrapped: y > 3 && y < 3 + (options.lines?.length ?? 0),
+            translateToString: (_trim: boolean, start?: number, end?: number) =>
+              (options.lines?.[y - 3] ?? '').slice(start, end),
+          }),
+        },
+      },
       modes: { mouseTrackingMode: tracking },
       cols: 100,
       refresh: vi.fn(),
@@ -264,6 +279,50 @@ describe('useTerminalScrolling touch taps', () => {
     const cleanup = result.current.setupScrolling(container)
     return { container, send, cleanup }
   }
+
+  it.each(['any', 'none'] as const)(
+    'opens a tapped invoice label in scrolled output with %s mouse tracking',
+    (tracking) => {
+      const open = vi.fn()
+      setFilesOpener(open)
+      const link = '[Reviewed invoice](sandbox:/mnt/data/Review%20copy.pdf)'
+      const line = ' '.repeat(92) + link
+      const { container, send, cleanup } = setup({
+        tracking,
+        lines: [line.slice(0, 100), line.slice(100)],
+      })
+      container.dispatchEvent(createTouchEvent('touchstart', 15, 25))
+      const end = createTouchEvent('touchend', 15, 25)
+      container.dispatchEvent(end)
+      expect(open).toHaveBeenCalledWith({
+        kind: 'path',
+        path: '/mnt/data/Review copy.pdf',
+      })
+      expect(open).toHaveBeenCalledTimes(1)
+      expect(end.defaultPrevented).toBe(true)
+      expect(send).not.toHaveBeenCalled()
+      cleanup.touchCleanup()
+      cleanup.wheelCleanup()
+    },
+  )
+
+  it('opens the touched URL in a watched session without sending terminal input', () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    const { container, send, cleanup } = setup({
+      readOnly: true,
+      lines: ['Read https://example.com/guide?q=1.'],
+    })
+    container.dispatchEvent(createTouchEvent('touchstart', 5, 125))
+    container.dispatchEvent(createTouchEvent('touchend', 5, 125))
+    expect(open).toHaveBeenCalledWith(
+      'https://example.com/guide?q=1',
+      '_blank',
+      'noopener,noreferrer',
+    )
+    expect(send).not.toHaveBeenCalled()
+    cleanup.touchCleanup()
+    cleanup.wheelCleanup()
+  })
 
   it('pans an oversized watched screen without sending taps, wheel or arrow input', () => {
     const { container, send, cleanup } = setup({ readOnly: true })

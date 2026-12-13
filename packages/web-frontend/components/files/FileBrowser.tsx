@@ -15,6 +15,7 @@ import {
   Folder,
   FolderOpen,
   Monitor,
+  Share2,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -32,6 +33,8 @@ import {
 import { isPermanentRefusal } from '@/lib/api-fetch'
 import { useFileContent, useFileTree } from '@/lib/hooks/use-pane-files'
 import { renderedFileUrl, renderedKindOf } from '@/lib/render'
+import { isMobileDevice } from '@/lib/utils/device'
+import { inWorkbenchWindow } from '@/lib/workbench'
 import { modifiedLabel } from './listing'
 
 const CODE_EXTENSIONS = new Set([
@@ -491,6 +494,58 @@ function OpenInApp({ file }: { file: DesktopFile }) {
   )
 }
 
+/** Give the chosen app a copy of the file, never a private Aico URL. */
+function ShareFile({ url, name }: { url: string; name: string }) {
+  const [busy, setBusy] = useState(false)
+  const [failed, setFailed] = useState(false)
+  if (!navigator.share || !navigator.canShare) return null
+
+  async function share(event: React.MouseEvent<HTMLButtonElement>) {
+    const button = event.currentTarget
+    setBusy(true)
+    setFailed(false)
+    try {
+      const response = await fetch(url, { redirect: 'error' })
+      if (
+        !response.ok ||
+        response.headers.get('Content-Type')?.startsWith('text/html')
+      )
+        throw new Error('File unavailable')
+      const blob = await response.blob()
+      if (!button.isConnected) return
+      const file = new window.File([blob], name, {
+        type: blob.type.split(';')[0],
+      })
+      const data = { files: [file] }
+      if (!navigator.canShare(data)) throw new Error('Unsupported file')
+      await navigator.share(data)
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError'))
+        setFailed(true)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="lantern-btn small"
+        disabled={busy}
+        onClick={share}
+      >
+        <Share2 className="h-3.5 w-3.5" />
+        {busy ? 'Preparing…' : 'Share'}
+      </button>
+      {failed && (
+        <span role="alert" className="basis-full text-xs">
+          Couldn’t share this file. Download it to open it in another app.
+        </span>
+      )}
+    </>
+  )
+}
+
 /**
  * The chosen file of a folder: its name, size and kind, Open / Insert path /
  * Copy, and its text or image. A folder that is not a tab's opens images
@@ -542,19 +597,33 @@ export function FilePreview({
     rawUrl && IMAGE_EXTENSIONS.has(content.data?.extension?.toLowerCase() ?? '')
       ? rawUrl
       : null
-  // HTML, SVG, Markdown and PDF can be shown rendered (in a folder of this computer): text shows
-  // its source until asked, a PDF has no source worth showing.
+  // The desktop Workbench opens in a narrow side window.
+  const mobile =
+    isMobileDevice() &&
+    !(inWorkbenchWindow() && window.matchMedia?.('(pointer: fine)').matches)
   const renderKind =
     root !== null && relativePath !== null && content.data
       ? renderedKindOf(content.data.name)
       : null
+  // The shared page's Source button is an explicit request to see the code.
   const mode =
     pick?.path === selectedPath
       ? pick.mode
-      : renderKind === 'pdf'
+      : renderKind === 'pdf' || (mobile && renderKind && !pageUrl)
         ? 'rendered'
         : 'source'
-  const rendered = renderKind !== null && mode === 'rendered'
+  const viewUrl =
+    renderKind && root !== null && relativePath !== null
+      ? renderedFileUrl(root, relativePath)
+      : null
+  const rendered = mode === 'rendered' && viewUrl !== null
+  const openUrl =
+    pageUrl ??
+    (mobile && rendered
+      ? viewUrl
+      : content.data?.is_binary && !image
+        ? null
+        : rawUrl)
 
   // A file that won't open may have no row to tap again: this is the way out.
   const closeState = onClose && (
@@ -671,32 +740,28 @@ export function FilePreview({
                     ))}
                   </fieldset>
                 )}
-              {content.data.desktop && (
+              {!mobile && content.data.desktop && (
                 <OpenInApp
                   key={content.data.desktop.path}
                   file={content.data.desktop}
                 />
               )}
-              {rawUrl && (
+              {openUrl && (
                 <a
-                  href={pageUrl ?? rawUrl}
+                  href={openUrl}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="lantern-btn small"
                 >
-                  {content.data.is_binary && !image ? (
-                    <Download className="h-3.5 w-3.5" />
-                  ) : (
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  )}
-                  {pageUrl
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  {pageUrl || (rendered && renderKind === 'html' && mobile)
                     ? 'Open page'
-                    : content.data.is_binary && !image
-                      ? 'Download'
+                    : rendered && renderKind === 'pdf' && mobile
+                      ? 'Open PDF'
                       : 'Open'}
                 </a>
               )}
-              {rawUrl && !(content.data.is_binary && !image) && (
+              {rawUrl && (
                 <a
                   href={rawUrl}
                   download={selected.name}
@@ -705,6 +770,13 @@ export function FilePreview({
                   <Download className="h-3.5 w-3.5" />
                   Download
                 </a>
+              )}
+              {mobile && rawUrl && renderKind !== 'html' && (
+                <ShareFile
+                  key={rawUrl}
+                  name={selected.name}
+                  url={renderKind === 'pdf' && viewUrl ? viewUrl : rawUrl}
+                />
               )}
               {onInsertPath && (
                 <button
@@ -767,13 +839,17 @@ export function FilePreview({
             </p>
           )}
 
-          {renderKind !== null &&
-          mode === 'rendered' &&
-          root !== null &&
-          relativePath !== null ? (
+          {rendered &&
+          renderKind === 'pdf' &&
+          mobile &&
+          !navigator.pdfViewerEnabled ? (
+            <p className="files-state m-auto">
+              Tap Open PDF to use your phone’s PDF viewer.
+            </p>
+          ) : rendered && renderKind ? (
             <RenderedView
               kind={renderKind}
-              src={renderedFileUrl(root, relativePath)}
+              src={viewUrl}
               title={`Rendered: ${content.data.name}`}
               className="min-h-0 w-full flex-1"
             />

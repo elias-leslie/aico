@@ -467,6 +467,15 @@ describe('SessionView', () => {
     expect(router.push).toHaveBeenCalledWith(
       '/workbench?tab=files&session=ab12cd34&project=aico',
     )
+    const open = vi.spyOn(window, 'open').mockReturnValue({} as Window)
+    act(() => {
+      openFiles({ kind: 'path', path: '/mnt/data/Invoice.pdf' })
+    })
+    expect(open).toHaveBeenCalledWith(
+      '/api/files/view?root=%2Fmnt%2Fdata&path=Invoice.pdf',
+      '_blank',
+    )
+    open.mockRestore()
   })
 
   it('opens the floating output find bar on Alt+F while leaving Ctrl+F untouched for the session', () => {

@@ -41,6 +41,7 @@ import {
   type SessionRef,
 } from '@/lib/utils/slot'
 import {
+  openPhonePdf,
   resolveWorkbenchTab,
   type WorkbenchTab,
   workbenchHref,
@@ -223,7 +224,8 @@ export function SessionView({
         })
         return
       }
-      openPhoneWorkbench('files', { filesRequest: request })
+      if (!openPhonePdf(request))
+        openPhoneWorkbench('files', { filesRequest: request })
     },
     [canDock, isCollaborator, openPhoneWorkbench, sessionKey],
   )

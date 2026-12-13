@@ -79,6 +79,26 @@ describe('openFilesAnywhere', () => {
     )
   })
 
+  it('opens a linked PDF directly in the phone viewer, keeping Files available if popups are blocked', () => {
+    small()
+    const open = vi
+      .spyOn(window, 'open')
+      .mockReturnValueOnce(popup())
+      .mockReturnValueOnce(null)
+      .mockReturnValue(popup())
+    const req = { kind: 'path', path: '/mnt/data/Draft #1.PDF' } as const
+    openFilesAnywhere(req)
+    expect(open).toHaveBeenCalledWith(
+      '/api/files/view?root=%2Fmnt%2Fdata&path=Draft+%231.PDF',
+      '_blank',
+    )
+    openFilesAnywhere(req)
+    expect(open).toHaveBeenLastCalledWith(
+      '/workbench?tab=files&path=%2Fmnt%2Fdata%2FDraft+%231.PDF',
+      '_blank',
+    )
+  })
+
   it('goes there in this page when the tab is blocked', () => {
     vi.spyOn(window, 'open').mockReturnValue(null)
     const assign = vi.fn()

@@ -1,6 +1,13 @@
 // @vitest-environment node
-import { describe, expect, it } from 'vitest'
-import { findPaths, wrappedRows } from './terminal-path-links'
+import { Terminal } from '@xterm/xterm'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { setFilesOpener } from './files-opener'
+import {
+  findPaths,
+  openTappedLink,
+  terminalLinkHandler,
+  wrappedRows,
+} from './terminal-path-links'
 
 const paths = (text: string) => findPaths(text).map((found) => found.path)
 
@@ -28,6 +35,12 @@ describe('findPaths', () => {
     ])
   })
 
+  it('keeps files in terminal backticks and decodes a labeled image only once', () => {
+    expect(
+      paths('`/tmp/x.png` ![picture](sandbox:/mnt/data/a%2520b.jpg)'),
+    ).toEqual(['/tmp/x.png', '/mnt/data/a%20b.jpg'])
+  })
+
   it('opens a sandbox file by its local name while matching the entire printed link', () => {
     const target = 'sandbox:/mnt/data/Revised%20draft.pdf'
     expect(findPaths(`(${target}),`)).toEqual([
@@ -38,6 +51,94 @@ describe('findPaths', () => {
         'sandbox://server/path sandbox:relative sandbox:/%FF sandbox:/%2fhost',
       ),
     ).toEqual([])
+  })
+})
+
+describe('a tap in a real terminal buffer', () => {
+  async function write(text: string, cols = 26, rows = 4) {
+    const open = vi.fn()
+    setFilesOpener(open)
+    const term = new Terminal({
+      cols,
+      rows,
+      allowProposedApi: true,
+      linkHandler: terminalLinkHandler,
+    })
+    onTestFinished(() => {
+      setFilesOpener(null)
+      term.dispose()
+    })
+    await new Promise<void>((resolve) => term.write(text, resolve))
+    return { open, term }
+  }
+  it('opens either half or the label when the agent prints an underlined address on separate indented lines', async () => {
+    const underline = (v: string) => '\x1b[4m' + v + '\x1b[0m'
+    const { open, term } = await write(
+      [
+        '  Before (' + underline('sandbox:/mnt/data/Before-'),
+        '  ' + underline('Review.pdf') + ') · Reviewed invoice',
+        '  (' + underline('sandbox:/mnt/data/SeeYouSunday-Invoice-'),
+        '  ' + underline('Draft-Reviewed.pdf') + ') · Progress PDF',
+        '  (' + underline('sandbox:/mnt/data/Progress.pdf') + ')',
+      ].join('\r\n'),
+      48,
+      6,
+    )
+    for (const [x, y] of [
+      [6, 1],
+      [5, 2],
+      [22, 2],
+      [16, 3],
+      [8, 4],
+      [28, 4],
+    ])
+      expect(openTappedLink(term, x, y)).toBe(true)
+    const invoice = '/mnt/data/SeeYouSunday-Invoice-Draft-Reviewed.pdf'
+    expect(open.mock.calls.map(([x]) => x.path)).toEqual([
+      '/mnt/data/Before-Review.pdf',
+      '/mnt/data/Before-Review.pdf',
+      invoice,
+      invoice,
+      invoice,
+      '/mnt/data/Progress.pdf',
+    ])
+  })
+
+  it('uses the actual address of a named link even if only its label is visible', async () => {
+    const { open, term } = await write(
+      '\x1b]8;;sandbox:/mnt/data/Bill.pdf\x07Reviewed invoice\x1b]8;;\x07',
+    )
+    expect(openTappedLink(term, 4, 1)).toBe(true)
+    expect(open).toHaveBeenCalledWith({
+      kind: 'path',
+      path: '/mnt/data/Bill.pdf',
+    })
+    expect(openTappedLink(term, 17, 1)).toBe(false)
+  })
+  it('rejects unsupported named links without interpreting their labels as paths', async () => {
+    const { open, term } = await write(
+      '\x1b]8;;javascript:bad\x07/tmp/bad.pdf\x1b]8;;\x07',
+    )
+    openTappedLink(term, 3, 1)
+    expect(open).not.toHaveBeenCalled()
+  })
+  it('leaves underlined terminal controls alone', async () => {
+    const { term, open } = await write('\x1b[4mJump to bottom\x1b[0m')
+    expect(openTappedLink(term, 2, 1)).toBe(false)
+    expect(open).not.toHaveBeenCalled()
+  })
+  it('counts wide cells and wrapped rows when scrolled back', async () => {
+    const { open, term } = await write(
+      'before\r\nbefore\r\n文件 [Report](sandbox:/mnt/data/Draft%20A.md)\r\nend\r\nend\r\nend',
+    )
+    term.scrollLines(-1)
+    expect(openTappedLink(term, 4, 1)).toBe(false)
+    expect(openTappedLink(term, 6, 1)).toBe(true)
+    expect(openTappedLink(term, 3, 2)).toBe(true)
+    expect(open.mock.calls.map(([x]) => x.path)).toEqual([
+      '/mnt/data/Draft A.md',
+      '/mnt/data/Draft A.md',
+    ])
   })
 })
 

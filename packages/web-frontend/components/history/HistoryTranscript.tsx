@@ -3,7 +3,7 @@
 import { ArrowLeft, RefreshCw } from 'lucide-react'
 import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
-import { PlainMarkdown } from '@/components/PlainMarkdown'
+import { linkedText, PlainMarkdown } from '@/components/PlainMarkdown'
 import { TranscriptFold } from '@/components/TranscriptFold'
 import { ApiError } from '@/lib/api-fetch'
 import { useLiveSessions } from '@/lib/frame/live'
@@ -97,7 +97,14 @@ function EventItem({ event, mark }: { event: HistoryEvent; mark?: string }) {
         </code>
       ) : mark ? (
         <pre ref={found}>
-          <Marked text={event.text} query={mark} />
+          {linkedText(
+            event.text,
+            'hit',
+            { onOpenPath: openPath },
+            (text, key) => (
+              <Marked key={key} text={text} query={mark} />
+            ),
+          )}
         </pre>
       ) : event.role === 'assistant' ? (
         // What the agent said is markdown: shown formatted, as in the final reply.

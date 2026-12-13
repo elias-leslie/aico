@@ -80,6 +80,43 @@ it('names a local file when the page cannot open it', () => {
   expect(container.querySelector('button')).toBeNull()
 })
 
+it('opens bare paths and image references, keeping punctuation out and code literal', () => {
+  const opened: string[] = []
+  const { container } = render(
+    <PlainMarkdown
+      text={
+        'Read /tmp/results.txt, ~/files/notes.md. ![](sandbox:/tmp/My%20photo.png) [HTML](/srv/mockups/Front%20Page.html) ![Remote](https://example.org/pic.png). `~/example.txt`'
+      }
+      onOpenPath={(path) => opened.push(path)}
+    />,
+  )
+  expect(container.querySelector('img')).toBeNull()
+  expect(container.querySelector('a')?.href).toBe('https://example.org/pic.png')
+  expect(container.textContent).not.toContain('!')
+  for (const button of container.querySelectorAll('button')) button.click()
+  expect(opened).toEqual([
+    '/tmp/results.txt',
+    '~/files/notes.md',
+    '/tmp/My photo.png',
+    '/srv/mockups/Front Page.html',
+  ])
+})
+
+it('leaves invalid paths and unknown schemes inert and distinguishes Aico routes from files', () => {
+  const { container } = render(
+    <PlainMarkdown
+      text={
+        'sandbox://server/x [x](~/a/../b) [y](/%2Fhost/a) [z](javascript:alert) file:///tmp/p.png //host/dir and /workbench?tab=files'
+      }
+      onOpenPath={() => {}}
+    />,
+  )
+  expect(container.querySelector('button')).toBeNull()
+  expect(
+    Array.from(container.querySelectorAll('a'), (a) => a.getAttribute('href')),
+  ).toEqual(['/workbench?tab=files'])
+})
+
 it('shows web addresses and Aico paths as buttons only where asked, and leaves file paths alone', () => {
   const text =
     'See https://example.com/a. Then /workbench?tab=designs&design=1, and /srv/workspaces/x or `/workbench`.'

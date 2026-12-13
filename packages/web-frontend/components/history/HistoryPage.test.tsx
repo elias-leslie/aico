@@ -849,6 +849,40 @@ describe('search', () => {
 })
 
 describe('opening a search hit', () => {
+  it('keeps the matching file address highlighted and tappable', async () => {
+    api.detail = {
+      ...session(),
+      path: '/x',
+      files: [],
+      subagents: { count: 0 },
+    }
+    api.events = {
+      newest: { items: [], older: null, newer: null, size: 0 },
+      at: {
+        items: [
+          {
+            offset: 340,
+            at: null,
+            role: 'assistant',
+            kind: 'text',
+            text: 'See [Invoice](sandbox:/mnt/data/latest.pdf)',
+          },
+        ],
+        older: null,
+        newer: null,
+        size: 500,
+      },
+    }
+    renderPage('codex:abc', 340, 'latest')
+    const found = await screen.findByTestId('history-match')
+    const match = await within(found).findByText('latest')
+    expect(match.tagName).toBe('MARK')
+    expect(match.closest('button')).toHaveAttribute(
+      'title',
+      'Open /mnt/data/latest.pdf',
+    )
+  })
+
   it('shows the matching message first, marked as found here', async () => {
     api.detail = {
       ...session(),

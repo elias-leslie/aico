@@ -5,13 +5,14 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  truncateSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { MOCKUP_CSP, WRAPPED_CSP } from './design-render'
+import { MOCKUP_CSP, PDF_CSP, WRAPPED_CSP } from './design-render'
 import { filePlaces, rawType, registerFileLocationRoutes } from './file-locations'
 import { serveRoutes } from './testing'
 
@@ -110,9 +111,45 @@ describe('file locations', () => {
     expect(await (await get('view', work, 'logo.svg')).text()).toContain('data:image/svg+xml')
     const pdf = await get('view', work, 'doc.pdf')
     expect(pdf.headers.get('content-type')).toBe('application/pdf')
+    expect(pdf.headers.get('content-disposition')).toBe('inline; filename="doc.pdf"')
+    expect(pdf.headers.get('content-security-policy')).toBe(PDF_CSP)
+    expect(pdf.headers.get('x-content-type-options')).toBe('nosniff')
+    expect(await pdf.text()).toBe('%PDF-1.4 tiny')
     expect((await get('view', work, 'fake.pdf')).status).toBe(415)
     expect((await get('view', work, 'blob.bin')).status).toBe(415)
     expect((await get('view', work, '.env')).status).toBe(403)
+  })
+
+  it('hands a named PDF to the phone reader or downloads it with the original name', async () => {
+    const name = 'Résumé (May).PDF'
+    writeFileSync(join(top, name), '%PDF-1.7')
+    for (const [route, mode] of [
+      ['view', 'inline'],
+      ['raw', 'attachment'],
+    ] as const) {
+      const response = await get(route, top, name)
+      expect(response.headers.get('content-type')).toBe('application/pdf')
+      expect(response.headers.get('content-disposition')).toBe(
+        `${mode}; filename="R_sum_ (May).PDF"; filename*=UTF-8''R%C3%A9sum%C3%A9%20%28May%29.PDF`,
+      )
+      expect(await response.text()).toBe('%PDF-1.7')
+    }
+  })
+
+  it('streams PDFs beyond the rendered text limit and still checks their bytes', async () => {
+    const size = 8 * 1024 * 1024 + 1
+    for (const name of ['large.pdf', 'fake.pdf', 'page.html']) {
+      const path = join(top, name)
+      writeFileSync(path, name === 'large.pdf' ? '%PDF-1.7' : '<html>')
+      truncateSync(path, size)
+    }
+    const response = await get('view', top, 'large.pdf')
+    expect(response.status).toBe(200)
+    expect(response.headers.get('content-length')).toBe(String(size))
+    expect(response.headers.get('content-disposition')).toBe('inline; filename="large.pdf"')
+    expect((await response.arrayBuffer()).byteLength).toBe(size)
+    expect((await get('view', top, 'fake.pdf')).status).toBe(415)
+    expect((await get('view', top, 'page.html')).status).toBe(413)
   })
 
   it('lists newest first with times when asked, and leaves dotfiles out when asked', async () => {
