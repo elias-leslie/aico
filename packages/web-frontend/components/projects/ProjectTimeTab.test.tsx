@@ -595,7 +595,70 @@ describe('ProjectTimeTab', () => {
     expect(previewCalls.at(-1)?.people).toBeUndefined()
   })
 
-  it('updates the open draft when suggestions arrive and reviews them without printing or billing them', async () => {
+  it('offers a printable draft even when no approved work or fixed charges exist', async () => {
+    const entry = timeState.entries[0]
+    const title = 'Signup and forms'
+    const description = 'Reviewed the signup process and contact forms.'
+    previewResponse = {
+      ok: false,
+      error: 'work_review',
+      detail: 'Review before issuing.',
+      draftCount: 1,
+      pending: {
+        minutes: 45,
+        approvedMinutes: 0,
+        unconfirmedCount: 1,
+        summary: '',
+        deliverables: [],
+        entries: [
+          {
+            id: entry.id,
+            started_at: entry.started_at,
+            ended_at: entry.ended_at,
+            minutes: 45,
+            approved: false,
+            outcomeKey: null,
+            state: 'suggested',
+            title,
+            description,
+            groupId: 'signup',
+            revision: 'v1',
+          },
+        ],
+      },
+      draftInvoice: {
+        ...ISSUED_INVOICE,
+        total_minutes: 45,
+        presentation: {
+          summary: '',
+          appendix: false,
+          deliverables: [
+            {
+              title,
+              description,
+              minutes: 45,
+              amount_cents: 11250,
+              details: [],
+            },
+          ],
+        },
+      },
+    }
+    renderTab()
+    await screen.findByTestId('time-entry-e-draft')
+    fireEvent.click(screen.getByRole('button', { name: 'Preview invoice' }))
+    const dialog = within(
+      await screen.findByRole('dialog', { name: 'Preview invoice' }),
+    )
+    expect(await dialog.findByRole('article')).toHaveTextContent(description)
+    expect(dialog.getByRole('button', { name: /Print draft/ })).toBeEnabled()
+    expect(dialog.getByRole('button', { name: 'Issue invoice' })).toBeDisabled()
+    expect(dialog.queryByText('Review before issuing.')).toBeNull()
+  })
+
+  it('prints pending work by default and switches to the approved invoice when leaving drafts off', async () => {
+    const print = vi.fn()
+    vi.stubGlobal('print', print)
     const batch = Promise.withResolvers<Response>()
     const fetcher = vi.mocked(fetch).getMockImplementation()!
     const work = vi.fn(() => Response.json({ updated: 1 }))
@@ -658,7 +721,7 @@ describe('ProjectTimeTab', () => {
     const dialog = within(
       await screen.findByRole('dialog', { name: 'Preview invoice' }),
     )
-    expect(await dialog.findByText(/1 entry needs a description/)).toBeVisible()
+    expect(await dialog.findByText('Individual project work')).toBeVisible()
     const description = 'Guests can change their reservation.'
     const suggestion = {
       ...row,
@@ -671,6 +734,21 @@ describe('ProjectTimeTab', () => {
     entry.review = { ...review, ...suggestion, autoEligible: false }
     previewResponse = {
       ...previewResponse,
+      draftInvoice: {
+        ...invoice,
+        presentation: {
+          ...invoice.presentation,
+          deliverables: [
+            {
+              title: 'Bookings',
+              description,
+              minutes: 45,
+              amount_cents: 11250,
+              details: [],
+            },
+          ],
+        },
+      },
       pending: {
         ...pending,
         summary: description,
@@ -688,10 +766,14 @@ describe('ProjectTimeTab', () => {
     expect(dialog.getByRole('article')).toHaveTextContent(
       invoice.presentation.summary,
     )
-    expect(dialog.getByRole('article')).not.toHaveTextContent(description)
+    expect(dialog.getByRole('article')).toHaveTextContent(description)
+    fireEvent.click(dialog.getByRole('button', { name: /Print draft/ }))
+    expect(print).toHaveBeenCalledOnce()
+    expect(issuedCalls).toHaveLength(0)
     expect(dialog.getByRole('button', { name: 'Issue invoice' })).toBeDisabled()
     const leave = dialog.getByLabelText('Leave pending hours off this invoice')
     fireEvent.click(leave)
+    expect(dialog.getByRole('article')).not.toHaveTextContent(description)
     expect(dialog.getByRole('button', { name: 'Issue invoice' })).toBeEnabled()
     fireEvent.click(leave)
     fireEvent.click(
@@ -823,7 +905,9 @@ describe('ProjectTimeTab', () => {
       reviewCount: 1,
     }
     fireEvent.click(dialog.getByLabelText('Include work appendix'))
-    expect(await dialog.findByText(/item needs review/)).toBeVisible()
+    expect(
+      await dialog.findByText(/separate from the printable draft/),
+    ).toBeVisible()
     expect(issue).toBeDisabled()
     previewResponse = { ok: true, invoice: ISSUED_INVOICE, revision: 'final' }
     fireEvent.click(dialog.getByText('Outcome, charges and people'))

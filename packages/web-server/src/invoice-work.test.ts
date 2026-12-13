@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type TimeEntryRow, WebStore } from './db'
 import {
   commitMetadata,
+  draftReviews,
   pendingEntry,
   pendingWork,
   preferences,
@@ -59,6 +63,63 @@ function sample() {
   return { entry, store, rules, prefs, read, confirm }
 }
 describe('private invoice work review', () => {
+  it('fills gaps from the same session, nearby project work and the active roadmap without changing time', () => {
+    const { store, rules, prefs, entry, read } = sample()
+    const rootPath = mkdtempSync(join(tmpdir(), 'invoice-roadmap-'))
+    try {
+      writeFileSync(
+        join(rootPath, 'ROADMAP.md'),
+        '# Cedar\n\n## Now\n\n- Check signup for private partner\n\n## Next\n\n- Video captions and playback\n',
+      )
+      const block = (minute: number, sessionId: string, note?: string) => {
+        const at = Date.parse('2026-11-15T15:00:00Z') + minute * 60_000
+        store.recordTimeActivity({
+          projectId,
+          userEmail,
+          at,
+          sessionId,
+          kind: 'ws_input',
+          metaJson: note ? JSON.stringify({ workNotes: [note] }) : null,
+        })
+        const date = new Date(at).toISOString()
+        return store.createTimeEntry({
+          projectId,
+          userEmail,
+          startedAt: date,
+          endedAt: date,
+          rawMinutes: 1,
+          billableMinutes: 15,
+          source: 'auto',
+        })
+      }
+      const directory = block(0, 'one', 'Verified directory listings.')
+      const media = block(40, 'two', 'Checked welcome video captions.')
+      const same = block(50, 'one')
+      const nearby = block(55, 'three')
+      const alone = entry(16)
+      const before = read(same)
+      const reviews = draftReviews(
+        store,
+        { id: projectId, rootPath },
+        [alone, nearby, same, directory, media],
+        rules,
+        prefs,
+      )
+      expect(reviews.get(same.id)).toMatchObject({
+        outcomeKey: null,
+        view: { state: 'suggested', title: 'Directory and search', revision: before.revision },
+      })
+      expect(reviews.get(nearby.id)?.view.title).toBe('Content and media')
+      expect(reviews.get(alone.id)?.view).toMatchObject({
+        title: 'Signup and forms',
+        description: 'Reviewed the signup process and contact forms.',
+      })
+      expect(read(same)).toEqual(before)
+      expect(store.getTimeEntry(same.id)).toEqual(same)
+    } finally {
+      rmSync(rootPath, { recursive: true, force: true })
+    }
+  })
   it('keeps tax paperwork and identifiers out of stored suggestion evidence', () => {
     for (const text of ['Signed W-9', 'Tax ID 123-45-6789', '12-3456789'])
       expect(commitMetadata(text)).toBeNull()

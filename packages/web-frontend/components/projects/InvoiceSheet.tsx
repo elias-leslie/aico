@@ -525,9 +525,15 @@ export function InvoiceSheet({
     currentRangeMonths.length > 0 &&
     currentRangeMonths.every((m) => billedClaims.retainerMonths.has(m))
 
-  const previewRetainerSummary = preview?.ok
-    ? (preview.invoice.retainer_summary ?? null)
-    : null
+  const review =
+    preview?.ok || preview?.error === 'work_review' ? preview : null
+  const showPending = !!review?.draftInvoice && approvedOnly !== payload
+  const printable = showPending
+    ? review?.draftInvoice
+    : preview?.ok
+      ? preview.invoice
+      : undefined
+  const previewRetainerSummary = printable?.retainer_summary ?? null
   const previewOverageMinutes = previewRetainerSummary?.overage_minutes ?? 0
   const previewOverageRateCents =
     previewRetainerSummary?.overage_rate_cents ?? effectiveRateCents
@@ -563,8 +569,6 @@ export function InvoiceSheet({
     </button>
   )
 
-  const review =
-    preview?.ok || preview?.error === 'work_review' ? preview : null
   const pending = review?.pending
   const held = (review?.reviewCount ?? 0) + (review?.draftCount ?? 0)
   const blocking = review?.blockingCount ?? held
@@ -953,6 +957,7 @@ export function InvoiceSheet({
                   key={scope}
                   projectId={projectId}
                   pending={pending}
+                  showPending={showPending}
                   approvedOutcomes={review?.approvedOutcomes ?? []}
                   invoice={preview?.ok ? preview.invoice : undefined}
                   range={{ from: rangeStart, to: rangeEnd }}
@@ -962,9 +967,8 @@ export function InvoiceSheet({
               </fieldset>
               {otherHeld > 0 && (
                 <div className={styles.watermarkWarn} role="alert">
-                  {otherHeld} {otherHeld === 1 ? 'item needs' : 'items need'}{' '}
-                  review in Time. Approve the work and confirm its description
-                  or leave it off the invoice.
+                  {otherHeld} {otherHeld === 1 ? 'item is' : 'items are'} kept
+                  separate from the printable draft.
                 </div>
               )}
               {behindPeers && behindPeers.length > 0 && (
@@ -1049,13 +1053,13 @@ export function InvoiceSheet({
                 </p>
               )}
 
-              {preview?.ok &&
+              {printable &&
                 currentPreview &&
                 !issueError &&
                 !previewMut.isPending &&
                 !expensesQuery.isFetching &&
                 !expensesQuery.isError && (
-                  <InvoiceView invoice={preview.invoice} isPreview />
+                  <InvoiceView invoice={printable} isPreview />
                 )}
             </>
           )}

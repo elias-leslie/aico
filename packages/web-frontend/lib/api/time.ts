@@ -378,6 +378,7 @@ export interface PendingWork {
 }
 
 interface InvoiceReview {
+  draftInvoice?: InvoiceSnapshot
   approvedOutcomes?: string[]
   pending?: PendingWork
   reviewCount?: number

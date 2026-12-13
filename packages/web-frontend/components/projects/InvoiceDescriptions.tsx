@@ -48,14 +48,13 @@ function WorkGroup({
   const [title, setTitle] = useState(rows[0].topic || rows[0].title)
   const [edit, setEdit] = useState<string | null>(null)
   const selected = rows.filter((r) => !omit.includes(r.id) && !r.needsRefresh)
-  const descriptions = [...new Set(selected.map((row) => row.description))]
   const description =
     edit ??
     (selected.length === rows.length && brief
       ? brief
-      : descriptions.length === 1
-        ? descriptions[0]
-        : '')
+      : selected.findLast((row) => row.outcomeKey)?.description ||
+        selected[0]?.description ||
+        '')
   const save = useMutation({
     mutationFn: () =>
       saveGroupDescription(projectId, range, selected, title, description),
@@ -103,7 +102,7 @@ function WorkGroup({
                 {row.description ||
                   row.title ||
                   row.topic ||
-                  'Check what you worked on here.'}
+                  'Reviewed project progress and coordinated next steps.'}
               </span>
               <span className={styles.hint}>
                 {duration(row.minutes)} {row.approved ? 'approved' : 'draft'}
@@ -131,7 +130,7 @@ function WorkGroup({
           <textarea
             className="lantern-input"
             rows={3}
-            placeholder="Describe the result in one sentence"
+            placeholder="Project work"
             value={description}
             maxLength={240}
             onChange={(e) => setEdit(e.target.value)}
@@ -187,7 +186,7 @@ export function InvoiceDescriptions({
   const groups = new Map<string, Rows>()
   for (const row of entries) {
     if (row.state === 'ready') continue
-    const label = row.topic || row.title || 'Needs a description'
+    const label = row.topic || row.title || 'Project planning'
     const id = row.groupId ?? label
     const group = groups.get(id) ?? []
     group.push(row)
@@ -227,7 +226,7 @@ export function InvoiceDescriptions({
             notes={notes}
             label={
               (rows[0].person ? rows[0].person + ' · ' : '') +
-              (rows[0].topic || rows[0].title || 'Needs a description')
+              (rows[0].topic || rows[0].title || 'Project planning')
             }
             brief={
               briefs?.find((b) => (b.groupId ?? b.title) === id)?.description

@@ -366,6 +366,21 @@ describe('TimeActivityRecorder & time routes', () => {
           ok: true,
           draftCount: 35,
           reviewCount: 0,
+          draftInvoice: {
+            total_minutes: 525,
+            total_cents: 340000,
+            retainer_summary: { used_minutes: 525, remaining_minutes: 915 },
+            presentation: {
+              deliverables: [
+                { title: 'Reservations', minutes: 45 },
+                {
+                  title: 'Project planning',
+                  minutes: 480,
+                  description: expect.stringContaining('Reviewed'),
+                },
+              ],
+            },
+          },
           behindPeers: [{ email: NATE.email }],
           pending: {
             minutes: 525,
@@ -393,16 +408,22 @@ describe('TimeActivityRecorder & time routes', () => {
         const { body } = await post('/invoices/preview', { ...bill, ...scope })
         expect(body).toMatchObject({ draftCount: 0, reviewCount: 0 })
         expect(body.pending).toBeUndefined()
+        expect(body.draftInvoice).toBeUndefined()
       }
       const scoped = { ...bill, people: [OWNER.email] }
       expect((await post('/invoices/preview', scoped)).body).toMatchObject({
         draftCount: 18,
+        draftInvoice: { total_minutes: 270 },
         pending: { minutes: 270, deliverables: [{ minutes: 15 }] },
       })
       const noEvidence = { ...december, entry_ids: [before[3].id, before[5].id] }
       expect((await post('/invoices/preview', noEvidence)).body).toMatchObject({
         ok: false,
         error: 'work_review',
+        draftInvoice: {
+          total_minutes: 30,
+          presentation: { deliverables: [{ title: 'Project planning', minutes: 30 }] },
+        },
         draftCount: 2,
         pending: { minutes: 30, unconfirmedCount: 2, summary: '', deliverables: [] },
       })
@@ -452,6 +473,8 @@ describe('TimeActivityRecorder & time routes', () => {
         /Booked dates|Guests can change|Restore prior/,
       )
       expect(JSON.stringify(checked.body.pending)).not.toContain(excluded.id)
+      expect(JSON.stringify(checked.body.draftInvoice)).not.toContain(excluded.id)
+      expect(JSON.stringify(checked.body.draftInvoice)).not.toContain(mixed.id)
     } finally {
       store.close()
     }

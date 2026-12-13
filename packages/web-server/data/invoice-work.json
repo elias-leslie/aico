@@ -72,7 +72,10 @@
     "topics": [
       {
         "title": "Directory and search",
+        "review": "Reviewed directory listings and search results.",
         "terms": [
+          "church discovery",
+          "location search",
           "directory",
           "search results",
           "map pins",
@@ -86,6 +89,7 @@
       },
       {
         "title": "Signup and forms",
+        "review": "Reviewed the signup process and contact forms.",
         "terms": [
           "signup",
           "sign up",
@@ -98,6 +102,7 @@
       },
       {
         "title": "Content and media",
+        "review": "Reviewed page content and media for visitors.",
         "terms": [
           "video",
           "recordings",
@@ -111,6 +116,7 @@
       },
       {
         "title": "Website launch",
+        "review": "Reviewed preparations for the website launch.",
         "launchSupport": true,
         "terms": [
           "launch",
@@ -129,6 +135,7 @@
       },
       {
         "title": "Privacy and access",
+        "review": "Reviewed account access and privacy settings.",
         "terms": [
           "security",
           "privacy",
@@ -149,7 +156,13 @@
       },
       {
         "title": "Project planning",
+        "review": "Reviewed project progress and coordinated next steps.",
+        "general": true,
         "terms": [
+          "planning",
+          "coordination",
+          "project documents",
+          "project review",
           "project planning",
           "project requirements",
           "project scope",

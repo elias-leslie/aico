@@ -22,6 +22,7 @@ import {
   type AgentDaySummary,
   type AgentTranscript,
   type BillingDiscount,
+  type BuildInvoiceInput,
   buildInvoiceSnapshot,
   calendarMonthsInRange,
   computeEffectiveHourlyRate,
@@ -80,6 +81,7 @@ import {
 } from './http'
 import {
   commitMetadata,
+  draftReviews,
   fingerprint,
   pendingEntry,
   pendingWork,
@@ -795,6 +797,50 @@ function toTimeEntryRecord(row: TimeEntryRow): TimeEntryRecord {
     source_ref: row.source_ref,
     note: row.note,
     invoice_id: row.invoice_id,
+  }
+}
+
+// Price the preview with the same engine and unmodified minutes. This projection
+// is never used for issuing, locking entries or calculating the issue revision.
+function printableDraft(
+  input: BuildInvoiceInput,
+  rows: TimeEntryRow[],
+  pending: NonNullable<ReturnType<typeof pendingWork>>,
+): InvoiceSnapshot | undefined {
+  if (!input.presentation) return
+  const work = { ...input.presentation.work }
+  const wording = new Map<string, string>()
+  for (const row of pending.entries) {
+    const title = row.topic || row.title
+    work[row.id] = { title, description: row.description }
+    if (row.outcomeKey) wording.set(title, row.description)
+  }
+  // Use one sentence per topic. Prefer a current group summary, then any
+  // confirmed wording. Individual descriptions remain in the optional appendix.
+  for (const brief of pending.briefs) wording.set(brief.title, brief.description)
+  for (const row of pending.entries)
+    if (row.state === 'ready') wording.set(row.title, row.description)
+  for (const item of Object.values(input.presentation.work))
+    wording.set(item.title, item.description)
+  const result = buildInvoiceSnapshot({
+    ...input,
+    preview: true,
+    entries: [...input.entries, ...rows.map(toTimeEntryRecord)],
+    presentation: { ...input.presentation, work },
+  })
+  if (!result.ok) return
+  const { invoice } = result
+  if (!invoice.presentation) return invoice
+  return {
+    ...invoice,
+    presentation: {
+      ...invoice.presentation,
+      summary: input.presentation.summary,
+      deliverables: invoice.presentation.deliverables.map((group) => ({
+        ...group,
+        description: wording.get(group.title) || group.description,
+      })),
+    },
   }
 }
 
@@ -1945,6 +1991,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
       const prefs = preferences(deps.store, project.id)
       const rules = collab ? null : publicTextPolicy(deps.registry, deps.store, project.id)
+      const reviews = rules ? draftReviews(deps.store, project, visibleEntries, rules, prefs) : null
       const formattedEntries = visibleEntries.map((entry) => ({
         ...formatEntry(
           visibleEntry(entry, collab, me.email),
@@ -1952,9 +1999,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           blocksByRef,
           effectiveRate.effective_rate_cents,
         ),
-        ...(rules && entry.status !== 'invoiced'
-          ? { review: reviewFor(deps.store, entry, rules, prefs).view }
-          : {}),
+        ...(reviews?.has(entry.id) ? { review: reviews.get(entry.id)?.view } : {}),
       }))
 
       const { items: rawAgentHours, incomplete: agentIncomplete } = await readAgentHoursForProject(
@@ -3204,6 +3249,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(422, 'Remove private or unrelated details from the outcome summary.')
       const work: Record<string, { title: string; description: string }> = Object.create(null)
       const pendingEntries: ReturnType<typeof pendingEntry>[] = []
+      const draftRows: TimeEntryRow[] = []
+      const previews = preview
+        ? draftReviews(deps.store, project, reconciledCandidates, rules, prefs)
+        : null
       const approvedOutcomes = new Set<string>()
       let reviewCount = 0
       let draftCount = 0
@@ -3219,7 +3268,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           (!selected(entry) && (!preview || entry.source === 'agent'))
         )
           return false
-        const assessment = reviewFor(deps.store, entry, rules, prefs)
+        const assessment = previews?.get(entry.id) ?? reviewFor(deps.store, entry, rules, prefs)
         const { view, mixed, outcomeKey } = assessment
         if (view.state === 'excluded') return false
         if (entry.status === 'approved' && view.state === 'ready' && outcomeKey) {
@@ -3230,10 +3279,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         if (selected(entry)) blockingCount++
         if (entry.status === 'draft') draftCount++
         else reviewCount++
-        if (preview && !mixed && entry.source !== 'agent')
+        if (preview && !mixed && entry.source !== 'agent') {
           pendingEntries.push(
             pendingEntry(entry, assessment, minutes, usersByEmail.get(entry.user_email)),
           )
+          draftRows.push(entry)
+        }
         return false
       })
       const expenses = reconciledExpenses.filter((e) => {
@@ -3253,19 +3304,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           'Work behind this summary changed. Clear the outcome summary and review the latest draft.',
         )
       }
-      const review = {
-        approvedOutcomes: [...approvedOutcomes],
-        reviewCount,
-        draftCount,
-        blockingCount,
-        pending: pendingWork(pendingEntries, rules, deps.store, project.id),
-      }
+      const pending = pendingWork(pendingEntries, rules, deps.store, project.id)
       const publicLabel = (text: string | null | undefined, fallback: string) =>
         text && rules.safe(text) ? text : fallback
       const name = typeof client === 'string' ? client : client?.name
       if (name && !rules.safe(name))
         throw new HttpError(422, 'Check the client name for private or unrelated details.')
-      const result = buildInvoiceSnapshot({
+      const input: BuildInvoiceInput = {
         preview,
         presentation: { summary, appendix, work },
         billingProfile: billingProfile(deps.store, project.id),
@@ -3302,7 +3347,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         issuerEmail: me.email,
         issuedBy: me.name,
         now: now(),
-      })
+      }
+      const result = buildInvoiceSnapshot(input)
+      const draftInvoice =
+        preview && pending && (result.ok || result.error === 'no_billable_entries')
+          ? printableDraft(input, draftRows, pending)
+          : undefined
+      const review = {
+        approvedOutcomes: [...approvedOutcomes],
+        reviewCount,
+        draftCount,
+        blockingCount,
+        pending,
+        draftInvoice,
+      }
 
       if (
         (reviewCount || draftCount) &&
@@ -3381,6 +3439,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       return {
         ok: true,
         invoice: result.invoice,
+        draftInvoice: result.draftInvoice,
         behindPeers: result.behindPeers,
         reviewCount: result.reviewCount,
         draftCount: result.draftCount,

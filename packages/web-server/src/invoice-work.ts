@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
 import { ask } from '@aico/agent'
 import { maskSecrets } from '@aico/shared/secrets'
-import type { Registry } from '@aico/tasks'
+import { readingDay } from '@aico/shared/time'
+import { type Registry, readRoadmap } from '@aico/tasks'
 import { effectiveMinutes } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import type { TimeEntryRow, WebStore } from './db'
@@ -243,7 +244,7 @@ export function reviewFor(
     state === 'excluded'
       ? 'Left off this invoice.'
       : mixed
-        ? 'Other project activity or overlapping identities. Exclude this block and log the relevant time separately.'
+        ? 'Other project activity or overlapping identities. Kept separate from this invoice.'
         : blocked
           ? 'Replace internal details with a client outcome.'
           : stale
@@ -253,7 +254,7 @@ export function reviewFor(
               : stored?.reason ||
                 (evidence.length
                   ? 'Check the outcome before including it.'
-                  : 'No clear outcome found. Describe the result or exclude this work.')
+                  : 'Based on related project work.')
   const revision = fingerprint([
     key,
     attempt,
@@ -273,6 +274,7 @@ export function reviewFor(
         : null,
     key,
     attempt,
+    sessions: new Set(activity.flatMap((e) => (e.session_id ? [e.session_id] : []))),
     topic:
       stored?.manual || mixed
         ? ''
@@ -301,6 +303,85 @@ export function reviewFor(
   }
 }
 
+// Infer only a broad review activity. A roadmap is context, never proof that a
+// planned feature shipped. Never copy strings from other entries into an invoice.
+export function draftReviews(
+  store: WebStore,
+  project: { id: string; rootPath: string | null },
+  entries: TimeEntryRow[],
+  rules: TextPolicy,
+  prefs: Preferences,
+) {
+  const reviews = new Map<string, ReturnType<typeof reviewFor>>()
+  const topics = policy.journal.topics.filter(
+    (t) => rules.safe(t.title) && rules.safe(t.review) && rules.clientCopy(t.review),
+  )
+  type Anchor = {
+    at: number
+    person: string
+    sessions: Set<string>
+    topic: string
+  }
+  const anchors = new Map<number, Anchor[]>()
+  const missing: TimeEntryRow[] = []
+  const person = (entry: TimeEntryRow) => prefs.aliases[entry.user_email] ?? entry.user_email
+  for (const entry of entries) {
+    if (entry.project_id !== project.id || entry.invoice_id || entry.status === 'invoiced') continue
+    const review = reviewFor(store, entry, rules, prefs)
+    reviews.set(entry.id, review)
+    if (!entry.billable || entry.source === 'agent' || review.view.state === 'excluded') continue
+    const at = Date.parse(entry.started_at)
+    const topic =
+      review.topic ||
+      (review.outcomeKey ? workTopic([review.view.title, review.view.description], rules) : '')
+    if (!review.mixed && topic) {
+      const day = readingDay(at)
+      const related = anchors.get(day) ?? []
+      related.push({ at, person: person(entry), sessions: review.sessions, topic })
+      anchors.set(day, related)
+    }
+    if (review.view.state === 'review' && !review.manual) missing.push(entry)
+  }
+  if (!missing.length) return reviews
+  const roadmap = project.rootPath ? readRoadmap(project.rootPath) : null
+  const current = roadmap
+    ? workTopic([roadmap.overview ?? '', ...roadmap.now.map((item) => item.text)], rules)
+    : ''
+  for (const entry of missing) {
+    const review = reviews.get(entry.id)!
+    const at = Date.parse(entry.started_at)
+    const day = readingDay(at)
+    const ids = [...review.sessions]
+    let closest: Anchor | undefined
+    let best = Infinity
+    for (const anchor of anchors.get(day) ?? []) {
+      const samePerson = anchor.person === person(entry)
+      const sameSession = samePerson && ids.some((id) => anchor.sessions.has(id))
+      const score = sameSession ? 0 : samePerson ? 1 : 2
+      if (
+        score < best ||
+        (score === best && closest && Math.abs(anchor.at - at) < Math.abs(closest.at - at))
+      ) {
+        best = score
+        closest = anchor
+      }
+    }
+    const topic =
+      topics.find((t) => t.title === (review.topic || closest?.topic || current)) ??
+      topics.find((t) => t.general)
+    if (!topic) continue
+    // Keep approval, revision, original evidence and model eligibility untouched.
+    // Mixed entries can have a private label, but never enter the printable draft.
+    review.view.title = topic.title
+    review.view.description = topic.review
+    if (review.mixed) continue
+    review.topic = topic.title
+    review.view.state = 'suggested'
+    review.view.reason = 'Suggested from related project work.'
+  }
+  return reviews
+}
+
 // Owner-only proposal. Never copy the review object (private evidence and
 // previous edits can still be present on a review that is no longer valid).
 export function pendingEntry(
@@ -309,6 +390,7 @@ export function pendingEntry(
   minutes: number,
   person?: string,
 ) {
+  const described = Boolean(outcomeKey) || view.state === 'suggested'
   return {
     id: entry.id,
     // Two people can work on the same outcome. Review their hours independently
@@ -328,8 +410,8 @@ export function pendingEntry(
     state: view.state,
     revision: view.revision,
     outcomeKey,
-    title: outcomeKey ? view.title.trim() : '',
-    description: outcomeKey ? view.description.trim() : '',
+    title: described ? view.title.trim() : '',
+    description: described ? view.description.trim() : '',
   }
 }
 
@@ -375,7 +457,9 @@ export function pendingWork(
     else minutes += row.minutes
     if (row.state !== 'ready') unconfirmedCount++
     const { title, description } = row
-    if (!description) continue
+    // The reusable summary goes through approval by source. Inferred text is
+    // available in the draft only until the owner confirms it.
+    if (!description || !row.outcomeKey) continue
     const group = groups.get(title) ?? { title, description, minutes: 0, count: 0 }
     group.minutes += row.minutes
     group.count++
@@ -498,7 +582,7 @@ async function writeOutcomes(evidence: readonly string[][], cwd: string, grouped
   if (outcome.kind !== 'done')
     throw new HttpError(
       503,
-      'Suggestions are unavailable. You can still write descriptions in Time.',
+      'Session review is unavailable. The draft still uses related project work.',
     )
   return outcome.data
 }

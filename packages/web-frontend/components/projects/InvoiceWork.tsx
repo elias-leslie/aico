@@ -103,6 +103,7 @@ function ReviewList({
 export function InvoiceWork({
   projectId,
   pending,
+  showPending,
   approvedOutcomes,
   invoice,
   range,
@@ -111,6 +112,7 @@ export function InvoiceWork({
 }: {
   projectId: string
   pending?: PendingWork
+  showPending?: boolean
   approvedOutcomes: string[]
   invoice?: InvoiceSnapshot
   range: { from: string; to: string }
@@ -162,7 +164,11 @@ export function InvoiceWork({
     >
       <div className={time.addFoot}>
         <h3>Draft work</h3>
-        <span className={styles.hint}>Pending work stays off the PDF</span>
+        <span className={styles.hint}>
+          {showPending
+            ? 'Draft PDF includes pending work'
+            : 'PDF shows approved work only'}
+        </span>
       </div>
       {pending && (
         <>
@@ -283,8 +289,7 @@ export function InvoiceWork({
             <p>
               {described.length} of {entries.length} pending{' '}
               {entries.length === 1 ? 'entry' : 'entries'} described · {ready}{' '}
-              confirmed. Confirm the description and approve the time to include
-              it in charges or retainer usage.
+              confirmed. Approve time separately before issuing.
             </p>
           )}
           <ReviewList
@@ -297,11 +302,7 @@ export function InvoiceWork({
           <ReviewList
             rows={missing}
             projectId={projectId}
-            label={
-              grouped
-                ? 'Edit or exclude individual entries without descriptions'
-                : `${missing.length} ${missing.length === 1 ? 'entry needs a description' : 'entries need descriptions'} · Write or exclude`
-            }
+            label="Individual project work"
           />
           {unsaved > 0 && (
             <div className={time.addFoot}>
