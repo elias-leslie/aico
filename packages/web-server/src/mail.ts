@@ -6,6 +6,22 @@ import { HttpError } from './tether'
 
 const sendScope = 'https://www.googleapis.com/auth/gmail.send'
 const identityScope = 'https://www.googleapis.com/auth/userinfo.email'
+class GrantError extends Error {
+  constructor(
+    readonly reason:
+      | 'missing'
+      | 'permissions'
+      | 'exchange'
+      | 'client'
+      | 'identity'
+      | 'account'
+      | 'offline'
+      | 'storage'
+      | 'network',
+  ) {
+    super('Google permissions or connection failed: ' + reason)
+  }
+}
 const callback = '/api/mail/google/callback'
 const emailPattern = /^[a-z0-9_+.-]+@[a-z0-9.-]+\.[a-z]{2,}$/i
 const random = () => randomBytes(32).toString('base64url')
@@ -75,19 +91,20 @@ async function exchange(client: Client, params: Record<string, string>) {
       ...params,
     }),
   })
-  if (!response.ok) throw new Error('Google sign-in expired')
+  if (!response.ok) {
+    const result = (await response.json().catch(() => null)) as { error?: string } | null
+    throw new GrantError(result?.error === 'invalid_client' ? 'client' : 'exchange')
+  }
   const token = (await response.json()) as {
     access_token: string
     refresh_token?: string
     scope: string
   }
-  const scopes = token.scope.split(' ')
-  if (
-    !token.access_token ||
-    !scopes.includes(sendScope) ||
-    scopes.some((s) => ![sendScope, identityScope, 'openid', 'email'].includes(s))
-  )
-    throw new Error('Check the Google permissions')
+  if (!token.access_token || typeof token.scope !== 'string') throw new GrantError('exchange')
+  const scopes = token.scope.trim().split(/\s+/)
+  if (!scopes.includes(sendScope)) throw new GrantError('missing')
+  if (scopes.some((s) => ![sendScope, identityScope, 'openid', 'email'].includes(s)))
+    throw new GrantError('permissions')
   return token
 }
 
@@ -165,7 +182,7 @@ export function registerMail(router: Router, host: string | null, env = process.
         redirect_uri: redirect,
         response_type: 'code',
         state,
-        scope: sendScope + ' ' + identityScope,
+        scope: 'openid email ' + sendScope,
         access_type: 'offline',
         prompt: 'consent',
         login_hint: expected,
@@ -187,7 +204,6 @@ export function registerMail(router: Router, host: string | null, env = process.
         !host ||
         ctx.req.headers.host !== host ||
         ctx.user?.email?.trim().toLowerCase() !== grant.expected ||
-        !code ||
         grant.expires < Date.now() ||
         ctx.query.get('state') !== grant.state ||
         !ctx.req.headers.cookie?.split(/;\s*/).includes('__Host-aico-mail=' + grant.cookie)
@@ -203,6 +219,19 @@ export function registerMail(router: Router, host: string | null, env = process.
       )
       ctx.res.setHeader('Referrer-Policy', 'no-referrer')
       ctx.res.setHeader('Cache-Control', 'no-store')
+      // Only a fixed outcome crosses back into the app. Never forward the code,
+      // account or provider text to the browser, a referrer or the service logs.
+      const finish = (status: GrantError['reason'] | 'connected' | 'cancelled'): typeof RAW => {
+        ctx.res.statusCode = 303
+        ctx.res.setHeader(
+          'Location',
+          '/projects?id=' + encodeURIComponent(grant.project) + '&tab=time#mail-' + status,
+        )
+        ctx.res.end()
+        return RAW
+      }
+      if (!code || ctx.query.has('error')) return finish('cancelled')
+      let phase: GrantError['reason'] = 'network'
       try {
         const token = await exchange(grant.client, {
           code,
@@ -210,14 +239,16 @@ export function registerMail(router: Router, host: string | null, env = process.
           code_verifier: grant.verifier,
           grant_type: 'authorization_code',
         })
-        if (!token.refresh_token) throw new Error()
+        if (!token.refresh_token) return finish('offline')
+        phase = 'identity'
         const identity = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
           headers: { Authorization: 'Bearer ' + token.access_token },
           redirect: 'error',
         })
         const info = (await identity.json()) as { email: string; email_verified: boolean }
-        if (!identity.ok || !info.email_verified || info.email.toLowerCase() !== grant.expected)
-          throw new Error()
+        if (!identity.ok || !info.email_verified || !info.email) return finish('identity')
+        if (info.email.toLowerCase() !== grant.expected) return finish('account')
+        phase = 'storage'
         writePrivate(
           path,
           JSON.stringify({
@@ -226,19 +257,10 @@ export function registerMail(router: Router, host: string | null, env = process.
             sender: grant.expected,
           }),
         )
-      } catch {
-        throw new HttpError(
-          422,
-          'Could not connect Aico Mail. Check your account and grant only email identity and sending.',
-        )
+      } catch (error) {
+        return finish(error instanceof GrantError ? error.reason : phase)
       }
-      ctx.res.statusCode = 303
-      ctx.res.setHeader(
-        'Location',
-        '/projects?id=' + encodeURIComponent(grant.project) + '&tab=time',
-      )
-      ctx.res.end()
-      return RAW
+      return finish('connected')
     },
     { ownerOnly: true },
   )

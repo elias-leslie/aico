@@ -178,32 +178,44 @@ afterEach(() => {
 
 const button = (name: string) => screen.getByRole('button', { name })
 
-describe('Reviewing project time', () => {
-  it('opens monthly billing on outcomes, keeps private time separate and offers owner-only setup', async () => {
-    const first = '2027-12-12'
-    setup({
-      owner_today: '2028-01-01',
-      cycle: {
-        from: first,
+function setupCycle() {
+  const first = '2027-12-12'
+  return setup({
+    owner_today: '2028-01-01',
+    cycle: {
+      from: first,
+      first,
+      to: '2028-01-11',
+      next: '2028-01-12',
+      nextEnd: '2028-02-11',
+      due: '2028-01-26',
+      openingPaid: 300000,
+      expenseLimit: 40000,
+      plan: {
         first,
-        to: '2028-01-11',
-        next: '2028-01-12',
-        nextEnd: '2028-02-11',
-        due: '2028-01-26',
         openingPaid: 300000,
         expenseLimit: 40000,
-        plan: {
-          first,
-          openingPaid: 300000,
-          expenseLimit: 40000,
-          dueDays: 14,
-          priorAuthor: source,
-          trackingFrom: 1,
-        },
-        mail: { enabled: false, sender: null, recipient: '', log: [] },
-        approval: { extraMinutes: 0, expenseCents: 0 },
+        dueDays: 14,
+        priorAuthor: source,
+        trackingFrom: 1,
       },
-    })
+      mail: { enabled: false, sender: null, recipient: '', log: [] },
+      approval: { extraMinutes: 0, expenseCents: 0 },
+    },
+  })
+}
+describe('Reviewing project time', () => {
+  it('returns from a partial Google grant to the Gmail setting with an actionable message', async () => {
+    window.history.replaceState(null, '', '#mail-missing')
+    setupCycle()
+    expect(
+      await screen.findByText(/Google did not grant permission to send email/),
+    ).toBeVisible()
+    expect(button('Connect Gmail')).toBeVisible()
+    expect(window.location.hash).toBe('')
+  })
+  it('opens monthly billing on outcomes, keeps private time separate and offers owner-only setup', async () => {
+    setupCycle()
     expect(await screen.findByText('Simplified the filters.')).toBeVisible()
     expect(screen.getByRole('progressbar')).toHaveAttribute('value', '60')
     expect(

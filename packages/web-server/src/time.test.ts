@@ -2891,14 +2891,12 @@ it('binds Gmail consent to one owner, host and browser, checks Google identity a
   const google = vi.fn()
   vi.stubGlobal('fetch', google)
   try {
-    for (const email of [NATE.email, OWNER.email]) {
+    for (const scenario of ['missing', 'exchange', 'account', 'connected']) {
+      const email = scenario === 'account' ? NATE.email : OWNER.email
       const result = await begin(OWNER, body, response)
       const oauth = new URL(String(result.body.url))
       expect(oauth.origin).toBe('https://accounts.google.com')
-      expect(oauth.searchParams.get('scope')?.split(' ')).toEqual([
-        sendScope,
-        'https://www.googleapis.com/auth/userinfo.email',
-      ])
+      const scopes = oauth.searchParams.get('scope')?.split(' ')
       expect(oauth.searchParams.get('code_challenge_method')).toBe('S256')
       expect(oauth.searchParams.has('client_secret')).toBe(false)
       const cookie = response['set-cookie'].split(';')[0]
@@ -2913,20 +2911,34 @@ it('binds Gmail consent to one owner, host and browser, checks Google identity a
       expect((await finish('')).status).toBe(400)
       expect((await finish(cookie, NATE)).status).toBe(403)
       expect(mail.sender()).toBeNull()
-      google
-        .mockResolvedValueOnce(
+      if (scenario === 'exchange')
+        google.mockResolvedValueOnce(
+          Response.json(
+            { error: 'invalid_grant', error_description: 'do not expose' },
+            { status: 400 },
+          ),
+        )
+      else {
+        google.mockResolvedValueOnce(
           Response.json({
             access_token: 'fixture',
             refresh_token: 'fixture',
-            scope: oauth.searchParams.get('scope'),
+            scope:
+              'openid https://www.googleapis.com/auth/userinfo.email' +
+              (scenario === 'missing' ? '' : ' ' + sendScope),
           }),
         )
-        .mockResolvedValueOnce(Response.json({ email, email_verified: true }))
-      expect((await finish()).status).toBe(email === OWNER.email ? 303 : 422)
+        if (scenario !== 'missing')
+          google.mockResolvedValueOnce(Response.json({ email, email_verified: true }))
+      }
+      const returned = await finish()
+      expect({ status: returned.status, body: returned.body }).toEqual({ status: 303, body: {} })
+      expect(response.location).toBe('/projects?id=orchard&tab=time#mail-' + scenario)
+      expect(scopes).toEqual(['openid', 'email', sendScope])
       expect((await finish()).status).toBe(400)
     }
     expect(mail.sender()).toBe(OWNER.email)
-    expect(response.location).toBe('/projects?id=orchard&tab=time')
+
     google.mockResolvedValueOnce(
       Response.json({
         access_token: 'fixture',
@@ -2941,7 +2953,7 @@ it('binds Gmail consent to one owner, host and browser, checks Google identity a
         message: 'test',
       }),
     ).rejects.toThrow('permissions')
-    expect(google).toHaveBeenCalledTimes(5)
+    expect(google).toHaveBeenCalledTimes(7)
   } finally {
     vi.unstubAllGlobals()
   }

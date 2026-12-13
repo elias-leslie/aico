@@ -7,7 +7,7 @@ import {
   FileText,
   Plus,
 } from 'lucide-react'
-import { type FormEvent, useState } from 'react'
+import { type FormEvent, useEffect, useState } from 'react'
 import {
   type BillingCycle,
   formatDateLong as date,
@@ -22,6 +22,28 @@ import { useIssueInvoice } from '@/lib/hooks/use-time'
 import { InvoiceView } from './InvoiceView'
 import css from './MonthlyBilling.module.css'
 
+const mailProblems: Record<string, string> = {
+  missing:
+    'Google did not grant permission to send email. Connect again and check the box for sending email on your behalf before continuing.',
+  permissions:
+    'Google returned more access than Aico needs. Use the dedicated Aico Mail web client with only email identity and sending.',
+  exchange:
+    'Google declined the sign-in code. Start a new connection with the latest Google web client file.',
+  client:
+    'Google rejected the web client. Choose the current JSON file for Aico Mail.',
+  identity:
+    'Google did not confirm your email address. Use the same verified account you use to sign in to Aico.',
+  account:
+    'The Google account differs from your Aico sign-in. Connect with the address shown below.',
+  offline:
+    'Google did not grant ongoing access. Reconnect and allow sending to enable invoice delivery.',
+  network:
+    'Aico could not reach Google to finish connecting. Check the server connection.',
+  storage:
+    'Aico could not save the connection privately on the server. Check access to the secrets folder.',
+  cancelled:
+    'Google sign-in was cancelled. Your delivery settings are unchanged.',
+}
 const sections = ['Overview', 'Activity', 'Invoices', 'Settings'] as const
 export type Section = (typeof sections)[number]
 const post = (path: string, body: unknown) =>
@@ -177,6 +199,19 @@ export function MonthlyBilling({
   const before = from < cycle.first
   const saved = invoices.find((i) => i.presentation?.cycle?.from === from)
   const [show, setShow] = useState(false)
+  const [mailProblem, setMailProblem] = useState('')
+  useEffect(() => {
+    if (!window.location.hash.startsWith('#mail-')) return
+    const status = window.location.hash.slice('#mail-'.length)
+    if (status !== 'connected' && !Object.hasOwn(mailProblems, status)) return
+    setMailProblem(mailProblems[status] ?? '')
+    setSection('Settings')
+    window.history.replaceState(
+      window.history.state,
+      '',
+      window.location.pathname + window.location.search,
+    )
+  }, [setSection])
   const [feedback, setFeedback] = useState('')
   const [working, setWorking] = useState(false)
   const issue = useIssueInvoice(data.project_id)
@@ -310,7 +345,8 @@ export function MonthlyBilling({
           </div>
           <AgreementForm data={data} refresh={refresh} />
           <div className={css.panel}>
-            <h3>Aico Mail</h3>
+            <h3 id="aico-mail">Aico Mail</h3>
+            {mailProblem && <p role="alert">{mailProblem}</p>}
             <p>
               {mail.sender
                 ? 'Connected to ' + mail.sender
@@ -339,8 +375,8 @@ export function MonthlyBilling({
                 </button>
               </form>
               <p>
-                Allow Google to confirm your address and send mail. Aico cannot
-                read your inbox.
+                Choose {data.current_user.email} and check the box to send email
+                on your behalf. Aico cannot read your inbox.
               </p>
             </details>
             {mail.sender && (
