@@ -5,6 +5,7 @@
   "historyLimit": 500,
   "journal": {
     "contextMinutes": 5,
+    "toolPhrases": ["in Aico", "using Aico", "via Aico"],
     "maxSentences": 3,
     "sentenceLength": 240,
     "pageSize": 500,

@@ -73,6 +73,7 @@ export function AgreementForm({
     try {
       await post(base(data.project_id) + 'agreement', {
         first: fields.get('first'),
+        includeEarlierWork: fields.has('includeEarlierWork'),
         openingPaid: Math.round(Number(fields.get('paid')) * 100),
         expenseLimit: Math.round(Number(fields.get('expenses')) * 100),
         dueDays: Number(fields.get('days')),
@@ -91,7 +92,7 @@ export function AgreementForm({
       </summary>
       <form onSubmit={save} className={css.form}>
         <label>
-          First day of service
+          First retainer date
           <input
             type="date"
             name="first"
@@ -150,6 +151,14 @@ export function AgreementForm({
                 <option key={email}>{email}</option>
               ))}
           </select>
+        </label>
+        <label className={css.early}>
+          <input
+            type="checkbox"
+            name="includeEarlierWork"
+            defaultChecked={plan?.includeEarlierWork ?? false}
+          />
+          Include earlier work from that month in the first retainer
         </label>
         <button type="submit" className="lantern-btn small">
           Save agreement
@@ -225,6 +234,7 @@ export function MonthlyBilling({
   const ready = result?.ok ? result : undefined
   const invoice = saved ?? ready?.invoice
   const plan = invoice?.retainer_summary
+  const earlier = invoice?.presentation?.cycle?.earlierWork
   const spent = invoice?.expenses_cents ?? 0
   const extra = plan?.overage_minutes ?? 0
   const needsApproval =
@@ -529,6 +539,12 @@ export function MonthlyBilling({
                           <span>Extra time {money(plan.overage_cents)}</span>
                         </div>
                       </div>
+                      {earlier && (
+                        <p>
+                          Includes {hours(earlier.minutes)} of work starting{' '}
+                          {date(earlier.from)}, before the first retainer began.
+                        </p>
+                      )}
                       <div className={css.line}>
                         <h3>Work this period</h3>
                         <span>

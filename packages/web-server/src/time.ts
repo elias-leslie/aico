@@ -2002,6 +2002,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const prior = agreement(deps.store, project.id)
       const first = requiredString(body, 'first', { pattern: DATE_ONLY_RE })
       midnight(first)
+      const includeEarlierWork =
+        body.includeEarlierWork === undefined
+          ? (prior?.includeEarlierWork ?? false)
+          : body.includeEarlierWork
+      if (typeof includeEarlierWork !== 'boolean')
+        throw new HttpError(422, 'Check the first retainer setting.')
       const openingPaid = bounded(body, 'openingPaid', project.settings.billing_retainer_cents)
       const expenseLimit = bounded(body, 'expenseLimit', MAX_EXPENSE_CENTS)
       const dueDays = bounded(body, 'dueDays', 365)
@@ -2027,6 +2033,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (
         prior &&
         (first !== prior.first ||
+          includeEarlierWork !== !!prior.includeEarlierWork ||
           openingPaid !== prior.openingPaid ||
           priorAuthor !== prior.priorAuthor) &&
         listAllProjectInvoices(project.id, project.name).length
@@ -2034,6 +2041,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(409, 'Issued invoices already use this billing schedule.')
       const plan = {
         first,
+        includeEarlierWork,
         openingPaid,
         expenseLimit,
         dueDays,
@@ -2126,11 +2134,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const requestedPerson = ctx.query.get('person')?.trim().toLowerCase() || null
       const effectivePerson = collab ? me.email : requestedPerson
 
-      const allInRange = deps.store.listTimeEntries({
-        projectId: project.id,
-        from: fromIso,
-        to: toIso,
-      })
+      const allInRange = deps.store
+        .listTimeEntries({
+          projectId: project.id,
+          from: fromIso,
+          to: toIso,
+        })
+        .filter((entry) => !cycle || entry.started_at >= fromIso)
       const visibleEntries = effectivePerson
         ? allInRange.filter((e) => e.user_email.toLowerCase() === effectivePerson)
         : allInRange
@@ -3578,6 +3588,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const name = typeof client === 'string' ? client : client?.name
       if (name && !rules.safe(name))
         throw new HttpError(422, 'Check the client name for private or unrelated details.')
+      // Freeze the early portion of the same priced entries, never a second charge.
+      const earlier =
+        cycle && cycle.workFrom < cycle.from
+          ? eligible.filter((entry) => ownerDay(entry.started_at) < cycle.from)
+          : []
+      const earlierWork = earlier.length
+        ? {
+            from: ownerDay(Math.min(...earlier.map((entry) => Date.parse(entry.started_at)))),
+            minutes: earlier.reduce((total, entry) => total + effectiveMinutes(entry), 0),
+          }
+        : undefined
       const input: BuildInvoiceInput = {
         preview,
         presentation: {
@@ -3593,6 +3614,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
                   nextEnd: cycle.nextEnd,
                   due: cycle.due,
                   openingPaid: cycle.openingPaid,
+                  ...(earlierWork ? { earlierWork } : {}),
                 },
               }
             : {}),

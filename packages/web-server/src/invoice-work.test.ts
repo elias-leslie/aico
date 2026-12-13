@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { Registry } from '@aico/tasks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type TimeEntryRow, WebStore } from './db'
 import {
@@ -257,6 +258,35 @@ describe('private invoice work review', () => {
     await expect(
       suggestBatch(store, items, rules, prefs, '/tmp', async () => ({})),
     ).rejects.toThrow(/read the suggested/)
+  })
+  it('distinguishes the project tool from other clients without publishing internal text', () => {
+    const { store, entry, prefs } = sample()
+    const rules = publicTextPolicy(
+      { list: () => [{ id: 'aico', name: 'Aico' }] as ReturnType<Registry['list']> },
+      store,
+      projectId,
+    )
+    const scoped = entry(1, 'Manage Cedar Test in Aico')
+    expect(reviewFor(store, scoped, rules, prefs)).toMatchObject({
+      mixed: false,
+      view: { evidence: [] },
+    })
+    expect(rules.safe('Manage Cedar Test in Aico')).toBe(false)
+    for (const [i, text] of [
+      'Other Lodge in Aico',
+      'Cedar and Other Lodge in Aico',
+      'Update Aico work',
+      'Changes in Aico',
+    ].entries()) {
+      expect(reviewFor(store, entry(2 + i, text), rules, prefs).mixed).toBe(true)
+    }
+    store.recordTimeActivity({
+      projectId: 'other',
+      userEmail,
+      kind: 'ws_input',
+      at: Date.parse(scoped.started_at),
+    })
+    expect(reviewFor(store, scoped, rules, prefs).mixed).toBe(true)
   })
   it('holds mixed activity and same-time aliases without rekeying entries', () => {
     const { store, entry, read, confirm } = sample()

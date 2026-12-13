@@ -99,7 +99,16 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
   y -= 10
   text(title, 25, headline)
   y -= 3
-  text(date(cycle.from) + ' – ' + date(progress && asOf < cycle.to ? asOf : cycle.to), 12, bold)
+  const earlier = cycle.earlierWork
+  const start = progress && earlier ? earlier.from : cycle.from
+  text(
+    (earlier && !progress ? 'Retainer period · ' : '') +
+      date(start) +
+      ' – ' +
+      date(progress && asOf < cycle.to ? asOf : cycle.to),
+    12,
+    bold,
+  )
   if (profile?.payee) text('Prepared by ' + profile.payee, 10, regular, muted)
   if (!progress) {
     text(
@@ -126,9 +135,22 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
       text(group.description, 10, regular, muted)
     y -= 8
   }
-  room(progress ? 96 : 240)
+  room((progress ? 120 : 240) + (earlier ? 15 : 0))
   rule()
   row('Hours worked', hours(invoice.total_minutes), true)
+  if (earlier) {
+    text(
+      'Includes ' +
+        hours(earlier.minutes) +
+        ' of work starting ' +
+        date(earlier.from) +
+        ', before the first retainer began.',
+      10,
+      regular,
+      muted,
+    )
+    y -= 5
+  }
   row('Included in the retainer', hours(plan.available_minutes))
   row(
     plan.overage_minutes ? 'Additional hours' : 'Hours remaining',

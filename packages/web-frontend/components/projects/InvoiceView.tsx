@@ -394,7 +394,9 @@ export function InvoiceView({
               {isPreview ? 'Draft date' : 'Issued'}{' '}
               <strong>{date(invoice.issued_at)}</strong>
             </p>
-            <p>Period</p>
+            <p>
+              {presentation?.cycle?.earlierWork ? 'Retainer period' : 'Period'}
+            </p>
             <strong>
               {date(presentation?.cycle?.from ?? invoice.range_start)} –{' '}
               {date(presentation?.cycle?.to ?? invoice.range_end)}
@@ -447,6 +449,13 @@ export function InvoiceView({
           </table>
         )}
         <Allowance invoice={invoice} />
+        {presentation?.cycle?.earlierWork && (
+          <p>
+            Includes {hours(presentation.cycle.earlierWork.minutes)} of work
+            starting {date(presentation.cycle.earlierWork.from)}, before the
+            first retainer began.
+          </p>
+        )}
         <Charges invoice={invoice} currency={currency} />
         {presentation?.cycle && (
           <p>

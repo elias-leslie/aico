@@ -90,16 +90,26 @@ export function publicTextPolicy(
   store: WebStore,
   project: string,
 ) {
-  const other = registry
-    .list()
-    .filter((p) => p.id !== project)
-    .flatMap((p) => [p.id, p.name])
+  const projects = registry.list()
+  const own = projects.find((p) => p.id === project)
+  const other = projects.filter((p) => p.id !== project).flatMap((p) => [p.id, p.name])
+  const clients: string[] = []
   const client = store.getProjectSettings(project)?.billing_client
   for (const [id, settings] of store.allProjectSettings()) {
     if (id !== project && settings.billing_client && settings.billing_client !== client)
-      other.push(settings.billing_client)
+      clients.push(settings.billing_client)
   }
-  const foreign = (text: string) => mentions(text, other)
+  const foreign = (text: string) => mentions(text, clients) || mentions(text, other)
+  // "Manage [this project] in Aico" names the tool used for the change.
+  // Strip tool phrases for attribution only. Client copy still checks the original.
+  const foreignCommit = (text: string) => {
+    if (mentions(text, clients)) return true
+    if (!mentions(text, other)) return false
+    if (!mentions(text, own ? [project, own.name] : [project])) return true
+    let scope = words(text)
+    for (const phrase of policy.journal.toolPhrases) scope = scope.replaceAll(words(phrase), ' ')
+    return mentions(scope, other)
+  }
   const safe = (text: string) =>
     Boolean(text.trim()) &&
     !containsTaxId(text) &&
@@ -116,7 +126,7 @@ export function publicTextPolicy(
     .filter((part) => part.length > 1 && !mentions(part, policy.journal.commonNameWords))
   const clientCopy = (text: string) =>
     !mentions(text, names) && !mentions(text, policy.journal.technicalTerms)
-  return { safe, foreign, clientCopy }
+  return { safe, foreign, foreignCommit, clientCopy }
 }
 type TextPolicy = ReturnType<typeof publicTextPolicy>
 
@@ -199,7 +209,7 @@ export function reviewFor(
     }
   })
   const overlap = store.invoiceOverlap(entry, identities)
-  const mixed = overlap || subjects.some(policyForProject.foreign)
+  const mixed = overlap || subjects.some(policyForProject.foreignCommit)
   const notes = activity
     .flatMap((event) => (event.session_id ? workNotes(event.meta_json) : []))
     .filter(policyForProject.safe)

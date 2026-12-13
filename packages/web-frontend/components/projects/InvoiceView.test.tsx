@@ -182,6 +182,7 @@ describe('InvoiceView', () => {
       nextEnd: '2027-01-11',
       due: '2026-12-26',
       openingPaid: 300000,
+      earlierWork: { from: '2026-11-07', minutes: 405 },
     }
     render(
       <InvoiceView
@@ -191,6 +192,10 @@ describe('InvoiceView', () => {
     )
     const doc = clientDocument()
     expect(within(doc).getAllByText(/Opening retainer paid/)).toHaveLength(1)
+    expect(doc).toHaveTextContent(
+      /Includes 6h 45m of work starting Nov 7, 2026/,
+    )
+    expect(doc).toHaveTextContent(/Retainer period.*Nov 12, 2026/)
     expect(doc).toHaveTextContent(/Next retainer.*Dec 12, 2026.*Jan 11, 2027/)
     expect(doc).toHaveTextContent(/Project tools and expenses.*\$400.00/)
     expect(doc).toHaveTextContent(/Total \(USD\).*\$3,400.00/)

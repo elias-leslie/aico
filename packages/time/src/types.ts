@@ -341,6 +341,7 @@ export interface InvoicePresentation {
     nextEnd: string
     due: string
     openingPaid: number
+    earlierWork?: { from: string; minutes: number }
   }
   readonly summary: string
   readonly appendix: boolean
@@ -451,6 +452,7 @@ export interface BuildInvoiceInput {
       nextEnd: string
       due: string
       openingPaid: number
+      earlierWork?: { from: string; minutes: number }
     }
     summary: string
     appendix: boolean

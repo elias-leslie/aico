@@ -135,6 +135,16 @@
   border: 1px solid var(--frame-edge);
   padding: 8px;
 }
+.form label.early {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-basis: 100%;
+}
+.form .early input {
+  width: auto;
+  accent-color: var(--lantern);
+}
 .form button,
 .buttons button {
   white-space: normal;

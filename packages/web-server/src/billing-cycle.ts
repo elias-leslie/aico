@@ -7,6 +7,7 @@ const DAY = 86_400_000
 const iso = (date: number) => new Date(date).toISOString().slice(0, 10)
 export interface Agreement {
   first: string
+  includeEarlierWork?: boolean
   openingPaid: number
   expenseLimit: number
   dueDays: number
@@ -47,12 +48,18 @@ export function billingCycle(plan: Agreement, today: string, offset = 0) {
   }
   const index = offset + (month(0) > +d ? -1 : 0)
   const from = iso(month(index))
-  const to = iso(month(index + 1) - DAY)
   const next = iso(month(index + 1))
-  const fromMs = midnight(from)
-  const toMs = midnight(next) - 1
+  // The opening retainer can absorb earlier work in that calendar month.
+  // Leave the payment date, renewal day and expense window on the original schedule.
+  const opening = plan.includeEarlierWork ? plan.first.slice(0, 8) + '01' : plan.first
+  const workFrom = from === plan.first ? opening : from
+  const until = next === plan.first ? opening : next
+  const to = iso(Date.parse(until) - DAY)
+  const fromMs = midnight(workFrom)
+  const toMs = midnight(until) - 1
   return {
     from,
+    workFrom,
     to,
     next,
     nextEnd: iso(month(index + 2) - DAY),

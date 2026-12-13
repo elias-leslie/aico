@@ -2743,6 +2743,125 @@ describe('grouped invoice descriptions', () => {
 })
 
 describe('Owner monthly billing', () => {
+  it('can include early project work once without moving the retainer, billing early expenses or hiding real conflicts', async () => {
+    let wall = Date.parse('2026-12-13T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now: () => wall })
+    const router = new Router()
+    const projectId = 'seeyousunday'
+    try {
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingRetainerCents: 300000,
+        billingBaseRateCents: 12500,
+        billingRetainerHours: 24,
+        billingRecurringExpenses: [
+          { id: 'tools', description: 'Tools', amountCents: 40000, active: true },
+        ],
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        now: () => wall,
+      })
+      const post = (path: string, body: Record<string, unknown>) =>
+        invoke(router, 'POST', base + path, { body, user: OWNER })
+      const period = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+      const setup = {
+        first: period.range_start,
+        openingPaid: 300000,
+        expenseLimit: 40000,
+        dueDays: 14,
+      }
+      const preview = async () => (await post('/invoices/preview', period)).body
+      const activity = async (n: number) =>
+        (await invoke(router, 'GET', base + '?cycle=' + n, { user: OWNER })).body
+      await post('/agreement', setup)
+      await post('/expenses', {
+        incurred_on: '2026-12-11',
+        description: 'Prior cost',
+        amount_cents: 3000,
+      })
+      for (const [startedAt, minutes] of [
+        ['2026-12-01T04:59:00.000Z', 15],
+        ['2026-12-07T17:36:00.000Z', 15],
+        ['2026-12-11T14:00:00.000Z', 375],
+        ['2026-12-12T01:07:50.000Z', 15],
+        ['2026-12-12T05:00:00.000Z', 870],
+        ['2026-12-13T12:00:00.000Z', 15],
+      ] as const) {
+        const commit = startedAt.includes('01:07:50')
+        const userEmail = OWNER.email!
+        store.createTimeEntry({
+          projectId,
+          userEmail,
+          startedAt,
+          endedAt: new Date(Date.parse(startedAt) + minutes * 60000).toISOString(),
+          rawMinutes: minutes,
+          billableMinutes: minutes,
+          source: commit ? 'auto' : 'manual',
+        })
+        if (commit)
+          store.recordTimeActivity({
+            projectId,
+            userEmail,
+            kind: 'git_commit',
+            at: Date.parse(startedAt),
+            ref: 'setup',
+            metaJson: JSON.stringify({ subject: 'Manage SeeYouSunday Test in Aico' }),
+          })
+      }
+      const saved = store.listTimeEntries({ projectId })
+      const initial = await preview()
+      expect(initial).toMatchObject({ ok: true, invoice: { total_minutes: 885 } })
+      expect((await post('/agreement', { ...setup, includeEarlierWork: true })).status).toBe(200)
+      const current = await preview()
+      expect(current).toMatchObject({
+        ok: true,
+        blockingCount: 0,
+        invoice: {
+          total_minutes: 1290,
+          retainer_summary: { remaining_minutes: 150 },
+          expenses_cents: 40000,
+          total_cents: 340000,
+          presentation: {
+            cycle: {
+              from: '2026-12-12',
+              next: '2027-01-12',
+              openingPaid: 300000,
+              earlierWork: { from: '2026-12-07', minutes: 405 },
+            },
+          },
+        },
+      })
+      expect(await activity(0)).toMatchObject({ totals: { billable_minutes: 1290 } })
+      expect(await activity(-1)).toMatchObject({ totals: { billable_minutes: 15 } })
+      expect(store.listTimeEntries({ projectId })).toEqual(saved)
+      wall = Date.parse('2027-01-12T05:01:00Z')
+      expect((await post('/invoices', { ...period, revision: initial.revision })).status).toBe(409)
+      expect(
+        (await post('/invoices', { ...period, revision: current.revision })).body,
+      ).toMatchObject({ invoice: { total_minutes: 1290 } })
+      expect((await post('/agreement', { ...setup, includeEarlierWork: false })).status).toBe(409)
+      expect(store.listTimeEntries({ projectId, status: 'invoiced' })).toHaveLength(5)
+      const next = await post('/invoices/preview', {
+        monthly: true,
+        range_start: '2027-01-12',
+        range_end: '2027-02-11',
+      })
+      expect(next.body).toMatchObject({
+        invoice: {
+          total_minutes: 0,
+          presentation: { cycle: { from: '2027-01-12', openingPaid: 0 } },
+        },
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('keeps saved hours, charges one cycle, previews to self and emails only an explicitly issued invoice once', async () => {
     let wall = Date.parse('2026-12-13T16:00:00Z')
     const now = () => wall

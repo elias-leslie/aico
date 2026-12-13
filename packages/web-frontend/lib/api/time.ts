@@ -152,6 +152,7 @@ export interface BillingCycle {
   first: string
   plan: {
     first: string
+    includeEarlierWork?: boolean
     openingPaid: number
     expenseLimit: number
     dueDays: number
@@ -345,6 +346,7 @@ export interface InvoiceSnapshot {
       nextEnd: string
       due: string
       openingPaid: number
+      earlierWork?: { from: string; minutes: number }
     }
     summary: string
     appendix: boolean
