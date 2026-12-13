@@ -26,12 +26,13 @@ import { workbenchHref, workbenchSession } from '@/lib/workbench-tabs'
 const startAt = (params: ReadonlyURLSearchParams) => ({
   path: params.get('path'),
   shared: params.get('view') === 'shared',
+  source: params.get('view') === 'source',
   show: params.get('show') ?? undefined,
 })
 
 /** Where an address points, to tell an address this tab wrote from Back or Forward. */
-const placeOf = (shared: boolean, path: string | null) =>
-  `${shared ? 'shared' : ''}|${path ?? ''}`
+const placeOf = (view: string | null, path: string | null) =>
+  `${view ?? ''}|${path ?? ''}`
 
 export function FilesTab() {
   const router = useRouter()
@@ -39,7 +40,7 @@ export function FilesTab() {
   const project = params.get('project')
   const { session, host } = workbenchSession(params)
   const [start, setStart] = useState(() => startAt(params))
-  const address = placeOf(params.get('view') === 'shared', params.get('path'))
+  const address = placeOf(params.get('view'), params.get('path'))
   // Back and Forward move the view; an address this tab wrote itself doesn't.
   const wrote = useRef(address)
   // biome-ignore lint/correctness/useExhaustiveDependencies: only a new address moves the view
@@ -62,7 +63,12 @@ export function FilesTab() {
 
   const request = useMemo<FilesRequest | null>(() => {
     if (start.shared) return { kind: 'shared', showId: start.show }
-    if (start.path) return { kind: 'path', path: start.path }
+    if (start.path)
+      return {
+        kind: 'path',
+        path: start.path,
+        ...(start.source ? { source: true } : {}),
+      }
     return root ? { kind: 'path', path: root } : null
   }, [start, root])
 
@@ -76,7 +82,7 @@ export function FilesTab() {
 
   const onLocate = useCallback(
     (folder: string | null) => {
-      wrote.current = placeOf(!folder, folder)
+      wrote.current = placeOf(folder ? null : 'shared', folder)
       const href = workbenchHref('files', {
         project,
         ...workbenchSession(params),

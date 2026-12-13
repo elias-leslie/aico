@@ -5,6 +5,7 @@ import { clsx } from 'clsx'
 import { Check, Copy } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { type ReactNode, useState } from 'react'
+import { isHtmlPath } from '@/lib/api/pane-files'
 import type { AskReply, AttachedFile, OwnerAsk } from '@/lib/hooks/use-asks'
 import { sessionHostLabel } from '@/lib/machines'
 import {
@@ -198,7 +199,14 @@ export function AskHead({
         ask={ask}
         onOpen={
           onOpenFile ??
-          ((file) => openFilesAnywhere({ kind: 'path', path: file.path }))
+          ((file) =>
+            openFilesAnywhere({
+              kind: 'path',
+              path: file.path,
+              ...(file.kind === 'file' && isHtmlPath(file.name)
+                ? { source: true }
+                : {}),
+            }))
         }
       />
       {ask.share && !ask.attached?.length && (

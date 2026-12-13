@@ -27,7 +27,7 @@ function printedLinks(text: string): FoundPath[] {
     const target = match.groups?.target
     let address = target ?? match[0].replace(/[.,:;!?]+$/, '')
     if (!target && !isWebLink(address)) address = address.replace(TRAILING, '')
-    const path = destination(address)
+    const path = destination(address, !target)
     if (!path) continue
     const length = target ? match[0].length : address.length
     found.push({ path, start: match.index, end: match.index + length })
@@ -39,8 +39,8 @@ export function findPaths(text: string): FoundPath[] {
   return printedLinks(text).filter(({ path }) => !isWebLink(path))
 }
 
-function destination(target: string): string | null {
-  if (!isWebLink(target)) return agentFilePath(target)
+function destination(target: string, literal = false): string | null {
+  if (!isWebLink(target)) return agentFilePath(target, literal)
   try {
     const url = new URL(target)
     return url.protocol === 'https:' || url.protocol === 'http:' ? target : null
@@ -175,12 +175,6 @@ export function openTappedLink(
     if (path) openTarget(path)
     return true
   }
-  const painted = paintedLink(buffer, y, column - 1)
-  const target = painted && destination(painted)
-  if (target) {
-    openTarget(target)
-    return true
-  }
   // Columns count cells, while regular expressions index UTF-16 text.
   const parts = lines.map((l, i) => l.translateToString(i === lines.length - 1))
   const index =
@@ -189,8 +183,15 @@ export function openTappedLink(
   const hit = printedLinks(parts.join('')).find(
     ({ start, end }) => start <= index && index < end,
   )
-  if (!hit) return false
-  openTarget(hit.path)
+  // A literal path beats a nearby label. An underline can extend the path
+  // under the finger across hard line breaks.
+  const painted =
+    !hit || line.getCell?.(column - 1)?.isUnderline()
+      ? paintedLink(buffer, y, column - 1)
+      : undefined
+  const target = (painted && destination(painted, true)) || hit?.path
+  if (!target) return false
+  openTarget(target)
   return true
 }
 

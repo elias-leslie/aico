@@ -35,6 +35,13 @@ describe('findPaths', () => {
     ])
   })
 
+  it('keeps literal percent signs in printed filenames', () => {
+    expect(paths('/tmp/100%.md ~/a%20b.png')).toEqual([
+      '/tmp/100%.md',
+      '~/a%20b.png',
+    ])
+  })
+
   it('keeps files in terminal backticks and decodes a labeled image only once', () => {
     expect(
       paths('`/tmp/x.png` ![picture](sandbox:/mnt/data/a%2520b.jpg)'),
@@ -126,6 +133,14 @@ describe('a tap in a real terminal buffer', () => {
     const { term, open } = await write('\x1b[4mJump to bottom\x1b[0m')
     expect(openTappedLink(term, 2, 1)).toBe(false)
     expect(open).not.toHaveBeenCalled()
+  })
+  it('prefers the file under the finger over a later link in the same sentence', async () => {
+    const { term, open } = await write(
+      '/tmp/a.pdf and Report (\x1b[4msandbox:/tmp/b.pdf\x1b[0m)',
+      60,
+    )
+    expect(openTappedLink(term, 5, 1)).toBe(true)
+    expect(open.mock.calls[0][0].path).toBe('/tmp/a.pdf')
   })
   it('counts wide cells and wrapped rows when scrolled back', async () => {
     const { open, term } = await write(

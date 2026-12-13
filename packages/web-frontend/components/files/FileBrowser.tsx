@@ -321,6 +321,7 @@ function joinPath(root: string, path: string): string {
 export interface FileChoice {
   path: string
   name: string
+  source?: true
 }
 
 /**
@@ -440,7 +441,7 @@ export function FileBrowser({
             ? 'flex max-md:fixed max-md:inset-0 max-md:z-50 max-md:m-0 max-md:rounded-none'
             : 'hidden md:flex'
         }
-        shared={shared}
+        shared={shared || selected?.source}
       />
     </div>
   )

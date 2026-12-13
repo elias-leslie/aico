@@ -83,7 +83,7 @@ export function linkedText(
       const original = text.slice(match.index, end)
       const app = isAppPath(address)
       const web = isWebLink(address)
-      const path = agentFilePath(address)
+      const path = agentFilePath(address, !!bare)
       const name = literal
         ? literal(original, id)
         : label ||

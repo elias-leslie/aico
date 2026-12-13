@@ -113,6 +113,30 @@ beforeEach(() => {
 })
 
 describe('SessionAsk', () => {
+  it('distinguishes the source of an attached page from its rendered link', () => {
+    state.asks = [
+      ask({
+        attached: [
+          {
+            kind: 'file',
+            path: '/tmp/demo.html',
+            name: 'demo.html',
+            size: 123,
+          },
+        ],
+      }),
+    ]
+    vi.mocked(openFiles).mockReturnValueOnce(true)
+    render(<SessionAsk sessionId="0123abcd" />)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'View source of demo.html' }),
+    )
+    expect(openFiles).toHaveBeenCalledWith({
+      kind: 'path',
+      path: '/tmp/demo.html',
+      source: true,
+    })
+  })
   it('opens an agent’s sandbox file from the question body in Files', () => {
     state.asks = [ask({ body: '[Draft](sandbox:/mnt/data/contract.pdf)' })]
     vi.mocked(openFiles).mockReturnValueOnce(true)

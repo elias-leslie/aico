@@ -69,12 +69,35 @@ describe('openFilesAnywhere', () => {
     )
   })
 
-  it('on a phone with no session, opens a tab of its own', () => {
+  it('on a phone with no session, opens a tab of its own for a text file', () => {
     const open = vi.spyOn(window, 'open').mockReturnValue(popup())
     small()
-    openFilesAnywhere({ kind: 'path', path: '/srv/a.md' })
+    openFilesAnywhere({ kind: 'path', path: '/srv/a.txt' })
     expect(open).toHaveBeenCalledWith(
-      '/workbench?tab=files&path=%2Fsrv%2Fa.md',
+      '/workbench?tab=files&path=%2Fsrv%2Fa.txt',
+      '_blank',
+    )
+  })
+
+  it.each(['preview.html', 'chart.svg', 'notes.md'])(
+    'uses the full phone width for %s',
+    (name) => {
+      small()
+      const open = vi.spyOn(window, 'open').mockReturnValue(popup())
+      openFilesAnywhere({ kind: 'path', path: `/tmp/${name}` })
+      expect(open).toHaveBeenCalledWith(
+        `/api/files/view?root=%2Ftmp&path=${name}`,
+        '_blank',
+      )
+    },
+  )
+
+  it('keeps an explicit HTML source request in Files', () => {
+    small()
+    const open = vi.spyOn(window, 'open').mockReturnValue(popup())
+    openFilesAnywhere({ kind: 'path', path: '/tmp/preview.html', source: true })
+    expect(open).toHaveBeenCalledWith(
+      '/workbench?tab=files&path=%2Ftmp%2Fpreview.html&view=source',
       '_blank',
     )
   })

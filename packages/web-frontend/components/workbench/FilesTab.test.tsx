@@ -78,3 +78,17 @@ it('moving between folders replaces the address', () => {
   expect(nav.replace).toHaveBeenCalledOnce()
   expect(nav.push).not.toHaveBeenCalled()
 })
+it('opens source only for an explicit source link', () => {
+  nav.params = new URLSearchParams(
+    'tab=files&view=source&path=%2Ftmp%2Fdemo.html',
+  )
+  const view = render(<FilesTab />)
+  expect(panel.request).toEqual({
+    kind: 'path',
+    path: '/tmp/demo.html',
+    source: true,
+  })
+  nav.params.delete('view')
+  view.rerender(<FilesTab />)
+  expect(panel.request).toEqual({ kind: 'path', path: '/tmp/demo.html' })
+})

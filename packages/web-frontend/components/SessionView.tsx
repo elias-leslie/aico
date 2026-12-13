@@ -41,7 +41,7 @@ import {
   type SessionRef,
 } from '@/lib/utils/slot'
 import {
-  openPhonePdf,
+  openPhoneDocument,
   resolveWorkbenchTab,
   type WorkbenchTab,
   workbenchHref,
@@ -198,7 +198,12 @@ export function SessionView({
         host: options?.changesScope?.host ?? session?.host ?? null,
         branch: options?.changesScope?.branch ?? null,
         path: filesReq?.kind === 'path' ? filesReq.path : undefined,
-        view: filesReq?.kind === 'shared' ? 'shared' : undefined,
+        view:
+          filesReq?.kind === 'shared'
+            ? 'shared'
+            : filesReq?.source
+              ? 'source'
+              : undefined,
         show: filesReq?.kind === 'shared' ? filesReq.showId : undefined,
       })
       router.push(href)
@@ -224,7 +229,7 @@ export function SessionView({
         })
         return
       }
-      if (!openPhonePdf(request))
+      if (!openPhoneDocument(request))
         openPhoneWorkbench('files', { filesRequest: request })
     },
     [canDock, isCollaborator, openPhoneWorkbench, sessionKey],

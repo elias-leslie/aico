@@ -5,7 +5,7 @@
  */
 export type FilesRequest =
   | { kind: 'shared'; showId?: string }
-  | { kind: 'path'; path: string }
+  | { kind: 'path'; path: string; source?: true }
 
 let opener: ((request: FilesRequest) => void) | null = null
 

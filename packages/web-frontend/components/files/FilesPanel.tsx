@@ -113,7 +113,7 @@ export function FilesPanel({
       setView({ kind: 'place', root: startAt, select: null, fromShared: false })
   }, [view.kind, projectRoot.isLoading, startAt])
 
-  async function openPath(path: string, fromShared: boolean) {
+  async function openPath(path: string, fromShared: boolean, source?: true) {
     const attempt = ++opening.current
     setView({ kind: 'opening', path })
     try {
@@ -128,7 +128,7 @@ export function FilesPanel({
       setView({
         kind: 'place',
         root: info.path.slice(0, cut) || '/',
-        select: { path: name, name },
+        select: { path: name, name, source },
         fromShared,
       })
     } catch (error) {
@@ -146,7 +146,8 @@ export function FilesPanel({
     if (!isOpen) return
     const next = initialView(request, project)
     setView(next)
-    if (next.kind === 'opening') void openPath(next.path, false)
+    if (next.kind === 'opening' && request?.kind === 'path')
+      void openPath(next.path, false, request.source)
   }, [request, isOpen])
 
   const sort =

@@ -13,13 +13,13 @@ export const BARE =
   /(?<!\]\()(?<![^\s"\x60'(<[{=])(?<bare>(?:https?:\/\/|(?:sandbox:|~)?\/)[^\s<>()\]\x60"'{}|]+)/
 
 /** Resolve local file addresses without treating other schemes or hosts as paths. */
-export function agentFilePath(address: string): string | null {
-  const target = address.startsWith('sandbox:/')
-    ? address.slice('sandbox:'.length)
-    : address
+export function agentFilePath(address: string, literal = false): string | null {
+  const sandbox = address.startsWith('sandbox:/')
+  const target = sandbox ? address.slice('sandbox:'.length) : address
   if (!target.startsWith('/') && !target.startsWith('~/')) return null
   try {
-    const path = decodeURIComponent(target)
+    // Bare filesystem names can contain literal percent signs, even "%20".
+    const path = sandbox || !literal ? decodeURIComponent(target) : target
     const absolute = path.replace(/^~/, '')
     if (
       absolute.length < 2 ||

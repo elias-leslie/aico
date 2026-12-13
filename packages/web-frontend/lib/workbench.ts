@@ -163,6 +163,7 @@ export function openFilesWindow(
     /** A session outside any project: its folder */
     session?: string | null
     path?: string
+    source?: true
     shared?: string | true
   } = {},
 ): boolean {
@@ -171,17 +172,18 @@ export function openFilesWindow(
     project,
     session: project ? null : session,
     path,
-    view: shared ? 'shared' : undefined,
+    view: shared ? 'shared' : options.source ? 'source' : undefined,
     show: typeof shared === 'string' ? shared : undefined,
   })
 }
 
-/** A phone can hand a top-level PDF to its viewer even when it cannot display
- * one inside a frame. Keep the session in place and fall back to Files if blocked. */
-export function openPhonePdf(request: FilesRequest | null): boolean {
+/** A full page gives a mockup the phone's viewport and lets the browser
+ * hand a PDF to the device viewer. Fall back to Files if the tab is blocked. */
+export function openPhoneDocument(request: FilesRequest | null): boolean {
   if (request?.kind !== 'path') return false
   const { path } = request
-  if (!path.startsWith('/') || renderedKindOf(path) !== 'pdf') return false
+  if (request.source || !path.startsWith('/') || !renderedKindOf(path))
+    return false
   const cut = path.lastIndexOf('/')
   const url = renderedFileUrl(path.slice(0, cut) || '/', path.slice(cut + 1))
   const tab = window.open(url, '_blank')
@@ -194,14 +196,15 @@ export function openPhonePdf(request: FilesRequest | null): boolean {
  * window, else (a phone with no session open) a tab of its own, so a half-typed answer stays. */
 export function openFilesAnywhere(request: FilesRequest): void {
   if (openFiles(request)) return
-  if (!hasSideWindows() && openPhonePdf(request)) return
+  if (!hasSideWindows() && openPhoneDocument(request)) return
   const path = request.kind === 'path' ? request.path : undefined
   const showId = request.kind === 'shared' ? request.showId : undefined
   const shared = request.kind === 'shared' ? (showId ?? true) : undefined
-  if (openFilesWindow({ path, shared })) return
+  const source = request.kind === 'path' ? request.source : undefined
+  if (openFilesWindow({ path, shared, source })) return
   const href = workbenchHref('files', {
     path,
-    view: shared ? 'shared' : undefined,
+    view: shared ? 'shared' : source ? 'source' : undefined,
     show: showId,
   })
   if (!window.open(href, '_blank')) window.location.assign(href)
