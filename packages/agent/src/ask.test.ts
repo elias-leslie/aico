@@ -1,6 +1,6 @@
 // `aico prompt-model`: the rules (deny rows, provider allowlist, Claude only as claude -p with no API
 // key), the schema check, the files refusal, wire silence, and the typed failures, with fake
-// claude and agy commands and pi-ai's faux provider. Nothing here calls a real model.
+// claude, agy and pi commands and pi-ai's faux provider. Nothing here calls a real model.
 
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -17,6 +17,7 @@ import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import { describe, expect, it, vi } from 'vitest'
 import { ask, askMain, fileBlocks, publicSearch } from './ask'
 import policyData from './fixtures/policy.json' with { type: 'json' }
+import type { ModelHealth } from './model-health'
 import { HARNESS } from './rules'
 import { jsonIn } from './schema'
 
@@ -128,7 +129,7 @@ describe('rules', () => {
     const provider = fauxProvider({
       provider: 'openai',
       api: 'anthropic-messages',
-      models: [{ id: 'gpt-6.1-sol', reasoning: true }],
+      models: [{ id: 'gpt-6.2-sol', reasoning: true }],
     })
     const models = createModels()
     models.setProvider(provider.provider)
@@ -493,12 +494,126 @@ describe('agy', () => {
   })
 })
 
+describe('Pi Google AI Ultra', () => {
+  const model = 'google-ai-ultra/gemini-4-carbon'
+  const event = (extra: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        provider: 'google-ai-ultra',
+        model: 'gemini-4-carbon',
+        stopReason: 'stop',
+        content: [
+          { type: 'thinking', thinking: 'ignore' },
+          { type: 'text', text: '{"answer":42}' },
+        ],
+        usage: { input: 5, cacheRead: 3, output: 2 },
+        ...extra,
+      },
+    })
+  it('uses the selected Pi account and model, with no tools or session, then checks the final answer', async () => {
+    const pi = fakeBin(
+      'pi-ultra',
+      echoing(
+        [event({ stopReason: 'error' }), event(), JSON.stringify({ type: 'agent_settled' })].join(
+          '\n',
+        ),
+      ),
+    )
+    const req = request(model, { schema: SCHEMA, effort: 'low', role: 'review' })
+    const result = await ask(req, { context, bins: { pi } })
+    expect(result).toMatchObject({
+      outcome: { kind: 'done', model, data: { answer: 42 } },
+      tokens: { input: 8, output: 2 },
+    })
+    const args = readFileSync(`${pi}.args`, 'utf8')
+    expect(args).toContain('--mode\njson\n--provider\ngoogle-ai-ultra\n--model\ngemini-4-carbon\n')
+    expect(args).toContain('--thinking\nlow')
+    for (const flag of [
+      'session',
+      'tools',
+      'mcp',
+      'extensions',
+      'context-files',
+      'skills',
+      'prompt-templates',
+    ])
+      expect(args).toContain('--no-' + flag + '\n')
+    expect(args).toContain('--system-prompt')
+    expect(args).toContain(JSON.stringify(SCHEMA))
+    expect(args).not.toContain(req.question)
+    expect(readFileSync(`${pi}.stdin`, 'utf8')).toBe(req.question)
+  })
+  it('refuses native Pi in restricted roles before launch', async () => {
+    const pi = fakeBin('pi-egress', echoing(event()))
+    const result = await ask(request(model, { role: 'recon' }), { context, bins: { pi } })
+    expect(result.outcome).toMatchObject({ kind: 'refused', reason: 'egress_denied' })
+    expect(existsSync(`${pi}.args`)).toBe(false)
+  })
+  it.each([
+    [{ provider: 'google' }, 'model_swap'],
+    [{ model: 'gemini-4-neon' }, 'model_swap'],
+    [{ responseModel: 'gemini-4-neon' }, 'model_swap'],
+    [{ content: [{ type: 'toolCall' }] }, 'tool_denied'],
+    [{ stopReason: 'error', rawStopReason: 'content_filter' }, 'model_refused'],
+    [{ stopReason: 'aborted' }, 'error'],
+    [{ content: [{ type: 'text', text: 'not JSON' }] }, 'schema_invalid'],
+  ] as const)('does not accept an invalid Pi response %j', async (extra, expected) => {
+    const pi = fakeBin('pi-negative', echoing(event(extra)))
+    expect(kind(await ask(request(model, { schema: SCHEMA }), { context, bins: { pi } }))).toBe(
+      expected,
+    )
+  })
+  it('rejects incomplete output and reports a missing Pi CLI', async () => {
+    const pi = fakeBin('pi-cut-short', echoing(event()) + '\nexit 1')
+    expect(kind(await ask(request(model), { context, bins: { pi } }))).toBe('error')
+    expect(
+      (await ask(request(model), { context, bins: { pi: join(dir, 'pi-missing') } })).outcome,
+    ).toMatchObject({
+      kind: 'error',
+      provider_unavailable: 'transport',
+    })
+  })
+  it.each([
+    ['model not found', 'missing', undefined],
+    ['MODEL_NOT_FOUND', 'missing', undefined],
+    ['HTTP 401', 'auth', 'auth'],
+    ['not logged in', 'auth', 'auth'],
+    ['HTTP 429', 'quota', undefined],
+    ['account usage limit reached', 'quota', 'quota'],
+    ['connection reset', 'transport', undefined],
+  ] as const)('classifies %s before discarding Pi diagnostics', async (reason, issue, shared) => {
+    const health: ModelHealth[] = []
+    const errorMessage = `${reason} private provider details`
+    const pi = fakeBin('pi-failure', echoing(event({ stopReason: 'error', errorMessage })))
+    const result = await ask(request(model, { health }), { context, bins: { pi } })
+    expect(result.outcome.kind).toBe('error')
+    expect(result.outcome.kind === 'error' && result.outcome.provider_unavailable).toBe(shared)
+    expect(health).toMatchObject([{ model, issue }])
+    expect(JSON.stringify([result, health])).not.toContain('private provider details')
+  })
+})
+
+it.each([
+  ['pi', 'google-ai-ultra/gemini-4-carbon'],
+  ['claude', 'haiku'],
+  ['agy', 'gemini-3.8-flash'],
+] as const)('classifies %s stderr even without a final event', async (tool, model) => {
+  const health: ModelHealth[] = []
+  const bin = fakeBin(`${tool}-stderr`, 'echo "401 private provider details" >&2\nexit 1')
+  const result = await ask(request(model, { health }), { context, bins: { [tool]: bin } })
+  expect(result.outcome).toMatchObject({ kind: 'error', provider_unavailable: 'auth' })
+  expect(health).toMatchObject([{ issue: 'auth' }])
+  expect(JSON.stringify([result, health])).not.toContain('private provider details')
+})
+
 describe('pi-ai models', () => {
   function faux() {
     const provider = fauxProvider({
       provider: 'openai',
       api: 'faux-openai',
-      models: [{ id: 'gpt-6.1-sol', reasoning: true }],
+      models: [{ id: 'gpt-6.2-sol', reasoning: true }],
     })
     const models = createModels()
     models.setProvider(provider.provider)
@@ -565,7 +680,7 @@ describe('pi-ai models', () => {
     const result = await ask(request('codex', { schema: SCHEMA }), { context, models })
     expect(result.outcome).toMatchObject({
       kind: 'done',
-      model: 'codex/gpt-6.1-sol',
+      model: 'codex/gpt-6.2-sol',
       data: { answer: 42 },
     })
   })
@@ -588,9 +703,23 @@ describe('pi-ai models', () => {
     expect(kind(await ask(request('codex'), { context, models }))).toBe('model_refused')
   })
 
+  it('classifies a Pi SDK model error without exposing its text', async () => {
+    const { provider, models } = faux()
+    const health: ModelHealth[] = []
+    provider.setResponses([
+      fauxAssistantMessage('', {
+        stopReason: 'error',
+        errorMessage: 'model not found, private provider details',
+      }),
+    ])
+    const result = await ask(request('codex', { health }), { context, models })
+    expect(health).toMatchObject([{ issue: 'missing' }])
+    expect(JSON.stringify([result, health])).not.toContain('private provider details')
+  })
+
   it('aborts a stream with no event inside the silence bound', async () => {
     const models = {
-      getModel: () => ({ api: 'faux', reasoning: true, id: 'gpt-6.1-sol' }),
+      getModel: () => ({ api: 'faux', reasoning: true, id: 'gpt-6.2-sol' }),
       streamSimple: (_model: unknown, _context: unknown, options: { signal: AbortSignal }) => {
         const stream = createAssistantMessageEventStream()
         options.signal.addEventListener('abort', () =>
@@ -601,7 +730,7 @@ describe('pi-ai models', () => {
     } as unknown as Models
     const started = Date.now()
     const result = await ask(request('codex'), { context, models, silenceMs: 300 })
-    expect(result.outcome).toMatchObject({ kind: 'silent', model: 'codex/gpt-6.1-sol' })
+    expect(result.outcome).toMatchObject({ kind: 'silent', model: 'codex/gpt-6.2-sol' })
     expect(Date.now() - started).toBeLessThan(4_500)
   })
 })
@@ -792,3 +921,59 @@ describe('askMain', () => {
 })
 
 void Catalog
+
+describe('Codex text subscription', () => {
+  async function native(scenario: string) {
+    const codex = join(dir, 'codex-' + scenario)
+    writeFileSync(
+      codex,
+      `#!/usr/bin/env node
+const scenario = ${JSON.stringify(scenario)}
+const send = data => console.log(JSON.stringify(data))
+require('readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method,params:p}=JSON.parse(line)
+  const threadId='one'
+  if (method==='initialize') send({id,result:{}})
+  if (method==='account/read') send({id,result:{account:{type:scenario==='key'?'apiKey':'chatgpt'}}})
+  if (method==='thread/start') {
+    if (!p.ephemeral || p.sandbox!=='read-only' || p.environments.length || p.allowProviderModelFallback) process.exit(1)
+    send({id,result:{thread:{id:threadId},model:scenario==='swap'?'other':p.model}})
+  }
+  if (method==='turn/start') {
+    if (!p.outputSchema?.properties.answer || p.effort!=='low') process.exit(1)
+    send({id,result:{}})
+    const event=(method,data)=>send({method,params:{threadId,...data}})
+    if(scenario==='tool') event('item/started',{item:{type:'commandExecution'}})
+    if(scenario==='reroute') event('model/rerouted',{toModel:'something-else'})
+    event('thread/tokenUsage/updated',{tokenUsage:{total:{inputTokens:42,outputTokens:7}}})
+    event('item/completed',{item:{type:'agentMessage',text:JSON.stringify({answer:42})}})
+    event('turn/completed',{turn:scenario==='error'?{status:'failed',error:{codexErrorInfo:'usageLimitExceeded',message:'do not display'}}:{status:'completed'}})
+  }
+})
+`,
+      { mode: 0o700 },
+    )
+    return ask(request('codex', { schema: SCHEMA, role: 'review', effort: 'low' }), {
+      context,
+      bins: { codex },
+    })
+  }
+
+  it('checks the account, disables tools and validates the structured answer', async () => {
+    expect(await native('ok')).toMatchObject({
+      outcome: { kind: 'done', data: { answer: 42 } },
+      tokens: { input: 42, output: 7 },
+    })
+  })
+  it.each([
+    ['key', 'error', 'auth'],
+    ['swap', 'model_swap', null],
+    ['tool', 'tool_denied', null],
+    ['reroute', 'model_swap', null],
+    ['error', 'error', 'quota'],
+  ])('rejects %s', async (scenario, kind, category) => {
+    const { outcome } = await native(scenario!)
+    expect(outcome).toMatchObject({ kind, ...(category ? { provider_unavailable: category } : {}) })
+    expect(JSON.stringify(outcome)).not.toContain('do not display')
+  })
+})

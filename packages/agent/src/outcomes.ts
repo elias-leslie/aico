@@ -3,7 +3,7 @@
 // than the one asked for; the run stops so nothing runs on a model the rules didn't pick).
 
 import type { AssistantMessage } from '@earendil-works/pi-ai'
-import { HARNESS, type Harness } from './rules'
+import { HARNESS, type Harness, type Refused } from './rules'
 
 export interface ModelRefusal {
   kind: 'refusal'
@@ -63,3 +63,16 @@ export function swapOf(message: AssistantMessage, requested: string): ModelSwap 
   if (!served || bareModel(served) === bareModel(requested)) return null
   return { kind: 'model_swap', requested, served }
 }
+
+export type ProviderUnavailable = 'auth' | 'quota' | 'transport'
+
+export type AskOutcome =
+  | { kind: 'done'; model: string; text: string; data?: unknown }
+  | Refused
+  | { kind: 'model_refused'; model: string; refusal: ModelRefusal }
+  | ModelSwap
+  | { kind: 'silent'; model: string; seconds: number }
+  | { kind: 'tool_denied'; model: string; detail: string }
+  | { kind: 'schema_invalid'; model: string; errors: string[]; text: string }
+  | { kind: 'bad_input'; detail: string; too_big?: true }
+  | { kind: 'error'; model: string; detail: string; provider_unavailable?: ProviderUnavailable }

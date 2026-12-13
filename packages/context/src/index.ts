@@ -73,6 +73,7 @@ export {
   NEW_MODEL_BADGE_DAYS,
   NEW_MODEL_BADGE_MS,
   readDiscoveredModels,
+  readModelListings,
   writeDiscoveredModels,
 } from './models'
 export { getPrompt, listPrompts, type Prompt } from './prompts'

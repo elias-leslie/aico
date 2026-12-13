@@ -4,16 +4,21 @@ import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { NO_CHOICES } from '@aico/notify'
+import { type ModelHealth, openAgentDb, readModelHealth, recordModelHealth } from '@aico/agent'
+import { MODELS } from '@aico/context'
+import { NO_CHOICES, typeOf } from '@aico/notify'
 import { StatusStore } from '@aico/status'
 import { TetherError } from '@aico/tether-client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import billing from '../data/invoice-work.json' with { type: 'json' }
 import { privateListen } from './config'
 import { Router } from './http'
+import { modelHealthReporter } from './model-health'
 import { changedAsk, hubKeyAccepted, hubSource, NotifyHub, tetherAsks } from './notify'
 import { createWebServer } from './server'
 import { registerStatusRoutes } from './status'
 import type { TerminalHub } from './terminal'
+import { buildTray } from './tray'
 
 const guard = {
   allowedHostnames: ['localhost', '127.0.0.1', 'aico.example.dev'],
@@ -115,6 +120,166 @@ function call(
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+
+describe('model availability', () => {
+  const problem: ModelHealth = { model: 'remote/fast', issue: 'auth', project: 'site', at: 1 }
+  const reporter = () =>
+    modelHealthReporter({ status, machine: 'here', publicHost: 'aico.example.dev' }, hub)
+  const notices = () => hub.store.list().filter(({ notice }) => typeOf(notice) === 'model-health')
+  const checks = () => status.rows().filter(({ row }) => row.id.startsWith('model-health:'))
+  const tray = () =>
+    buildTray({
+      now: Date.now(),
+      publicHost: 'aico.example.dev',
+      status: status.read(),
+      notices: hub.store.list(),
+      marks: hub.store.readMarks(),
+      asks: [],
+      askError: null,
+      rowAsks: new Set(),
+      approvals: [],
+    })
+
+  it('reports on startup, stays quiet across restarts, clears and re-arms on success', () => {
+    hub.start(() => [problem])
+    const report = reporter()
+    report([problem])
+    expect(notices()).toHaveLength(1)
+    expect(notices()[0]).toMatchObject({
+      repeats: 0,
+      deliveries: [],
+      notice: {
+        title: 'Sign-in failed for remote/fast',
+        severity: 'warning',
+        project: 'site',
+        open: 'https://aico.example.dev/status',
+        push: 'tray',
+        desktop_card: false,
+      },
+    })
+    expect(checks()).toMatchObject([
+      { row: { state: 'warn', project: 'site', meaning: expect.stringContaining('Reconnect') } },
+    ])
+    report([{ ...problem, issue: null, at: 2 }])
+    expect(checks()).toHaveLength(0)
+    expect(
+      notices()
+        .map(({ notice }) => notice.severity)
+        .sort(),
+    ).toEqual(['ok', 'warning'])
+    report([{ ...problem, at: 3 }])
+    expect(notices()).toHaveLength(3)
+    expect(checks()).toHaveLength(1)
+    expect(tetherCalls).toEqual([])
+  })
+
+  it('records a fallback without escalating or declaring the first model healthy', () => {
+    const db = openAgentDb(':memory:')
+    const publish = reporter()
+    const report = (...items: ModelHealth[]) => {
+      recordModelHealth(db, items)
+      publish(readModelHealth(db))
+    }
+    status.upsert([
+      {
+        id: 'here/machine',
+        machine: 'here',
+        kind: 'machine',
+        state: 'ok',
+        what: 'here',
+        meaning: 'Up.',
+        next_run: new Date(Date.now() + 100_000).toISOString(),
+      },
+    ])
+    report(problem)
+    expect(tray()).toMatchObject({ counts: { needs: 1, unread: 0 } })
+    report({ ...problem, at: 2 }, { model: 'other/model', issue: null, at: 2 })
+    expect(checks()).toHaveLength(0)
+    expect(tray()).toMatchObject({ counts: { needs: 0, unread: 0 } })
+    expect(notices().find(({ notice }) => notice.severity === 'ok')?.notice).toMatchObject({
+      title: 'other/model handled the request',
+      body: 'Sign-in failed for remote/fast on site.',
+      severity: 'ok',
+      desktop_card: false,
+      push: 'tray',
+    })
+    expect(notices()[0]?.notice.key).toEqual(notices()[1]?.notice.key)
+    report({ ...problem, at: 3 })
+    expect(checks()).toHaveLength(1)
+    db.close()
+  })
+
+  it('keeps unrecognized models dismissible and provider output out of repair and notices', () => {
+    const report = reporter()
+    const missing: ModelHealth = { ...problem, issue: 'missing', model: 'legacy', at: 1 }
+    report([
+      missing,
+      { ...problem, project: 'private query', model: 'provider error text', issue: 'routing' },
+    ])
+    expect(checks()).toHaveLength(1)
+    expect(status.rows().some(({ row }) => row.state === 'failed')).toBe(false)
+    expect(notices()).toHaveLength(2)
+    expect(notices().find(({ notice }) => notice.kind === 'info')?.notice).toMatchObject({
+      kind: 'info',
+      severity: 'warning',
+      title: 'Model unavailable for legacy',
+    })
+    expect(JSON.stringify([checks(), notices()])).not.toMatch(/private query|provider error text/)
+    expect(notices()[0]?.notice.key).not.toEqual(notices()[1]?.notice.key)
+    expect(tray()).toMatchObject({ counts: { unread: 1 } })
+    report([{ ...missing, issue: 'routing', at: 2 }])
+    expect(tray()).toMatchObject({ counts: { unread: 0 } })
+    report([{ ...missing, at: 3 }])
+    hub.store.markAllRead(Date.now())
+    report([{ ...missing, at: 3 }])
+    expect(tray()).toMatchObject({ counts: { unread: 0 } })
+  })
+
+  it('clears a repair after fallback even when the original notice could not be logged', () => {
+    const report = reporter()
+    const failure = { ...problem, model: MODELS[0].id, issue: 'missing' } as const
+    vi.spyOn(hub.notifier, 'receive').mockImplementationOnce(() => {
+      throw new Error('notice store unavailable')
+    })
+    expect(() => report([failure])).toThrow('notice store unavailable')
+    expect(status.rows()).toHaveLength(1)
+    report([{ ...failure, fallback: 'other/model', at: 2 }])
+    expect(status.rows()).toHaveLength(0)
+    expect(notices()).toMatchObject([{ notice: { severity: 'ok', push: 'tray' } }])
+  })
+
+  it.each([
+    { model: billing.reviewers.entry[0].model, issue: 'missing' },
+    { model: MODELS[0].id, issue: 'routing' },
+    { model: `pi/${MODELS.find((entry) => entry.provider === 'codex')?.id}`, issue: 'missing' },
+  ] as const)('only requests repair for a managed $issue failure on $model', ({ model, issue }) => {
+    const report = reporter()
+    const failure = { ...problem, model, issue }
+    report([failure])
+    expect(status.rows()).toMatchObject([
+      {
+        row: {
+          id: `model-repair:here:${createHash('sha256').update(model).digest('hex')}`,
+          what: model,
+          kind: 'check',
+          state: 'failed',
+          machine: 'here',
+          project: 'aico',
+          meaning: expect.stringContaining('site'),
+        },
+      },
+    ])
+    expect(notices()).toHaveLength(1)
+    report([{ ...failure, issue: 'quota', at: 2 }])
+    expect(status.rows()).toMatchObject([{ row: { state: 'warn', project: 'site' } }])
+    report([{ ...failure, at: 3 }])
+    report([{ ...failure, fallback: 'other/model', at: 4 }])
+    expect(status.rows()).toHaveLength(0)
+    report([{ ...failure, at: 5 }])
+    report([{ ...failure, issue: null, at: 6 }])
+    expect(status.rows()).toHaveLength(0)
+  })
+})
 
 const alert = {
   v: 1,

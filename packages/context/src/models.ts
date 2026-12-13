@@ -61,14 +61,19 @@ export interface DiscoveredModelsFile {
   version: 1
   updatedAt: string
   models: DiscoveredModelEntry[]
+  /** IDs from each successful picker probe, keyed by tool or remote/tool. */
+  listed?: Record<string, string[]>
 }
 
 export interface CatalogModel extends Model {
   /** True when discovered via overlay and within the 7-day `new` badge window. */
   isNew: boolean
+  listed?: Record<string, boolean>
 }
 
 export interface CatalogOptions {
+  /** Tool picker snapshots, independent of whether discovered IDs may be resolved. */
+  listed?: Record<string, string[]>
   /** Explicit discovered overlay entries (takes precedence over reading disk). */
   discovered?: readonly DiscoveredModelEntry[]
   /** Explicit path to `models.discovered.json`; `null` disables disk overlay reads. */
@@ -82,6 +87,21 @@ export const MODELS: readonly Model[] = data.models
 /** Path of the discovered-models overlay in Aico's data directory. */
 export function discoveredModelsPath(dataDir: string): string {
   return join(dataDir, DISCOVERED_MODELS_FILENAME)
+}
+
+/** No listing, including after a failed probe, is not evidence of removal. */
+export function readModelListings(dataDir: string): Record<string, string[]> {
+  try {
+    const { listed } = JSON.parse(readFileSync(discoveredModelsPath(dataDir), 'utf8'))
+    return Object.fromEntries(
+      Object.entries(listed).filter(
+        ([, ids]) =>
+          Array.isArray(ids) && ids.length > 0 && ids.every((id) => typeof id === 'string'),
+      ),
+    ) as Record<string, string[]>
+  } catch {
+    return {}
+  }
 }
 
 /** True iff this model came from a discovered overlay and is within the 7-day `new` badge window. */
@@ -229,11 +249,13 @@ export function writeDiscoveredModels(
   filePath: string,
   models: readonly DiscoveredModelEntry[],
   nowIso: string = new Date().toISOString(),
+  listed?: Record<string, string[]>,
 ): DiscoveredModelsFile {
   const payload: DiscoveredModelsFile = {
     version: 1,
     updatedAt: nowIso,
     models: [...models],
+    ...(listed && { listed }),
   }
   mkdirSync(dirname(filePath), { recursive: true })
   const tempPath = `${filePath}.${process.pid}.tmp`
@@ -263,8 +285,12 @@ function overlayEntriesFor(
 export class Catalog {
   private readonly byId = new Map<string, Model>()
   private readonly aliases = new Map<string, string>()
+  private readonly listings = new Map<string, Set<string>>()
 
   constructor(models: readonly Model[] = MODELS, options?: CatalogOptions) {
+    const listed = options?.listed ?? (options?.dataDir ? readModelListings(options.dataDir) : {})
+    for (const [tool, ids] of Object.entries(listed))
+      if (ids.length) this.listings.set(tool, new Set(ids))
     for (const model of models) {
       this.byId.set(model.id, model)
       for (const alias of model.aliases) this.aliases.set(alias.toLowerCase(), model.id)
@@ -307,11 +333,21 @@ export class Catalog {
     return [...this.byId.values()]
   }
 
+  /** An omitted model can still be an accepted alias or a special access program. */
+  listed(tool: string, name: string): boolean | undefined {
+    return this.listings.get(tool)?.has(this.resolve(name))
+  }
+
   /** All models annotated with their 7-day `isNew` badge state. */
   listWithMeta(now: Date = new Date()): readonly CatalogModel[] {
     return [...this.byId.values()].map((model) => ({
       ...model,
       isNew: isModelNew(model, now),
+      ...(this.listings.size && {
+        listed: Object.fromEntries(
+          [...this.listings].map(([tool, ids]) => [tool, ids.has(model.id)]),
+        ),
+      }),
     }))
   }
 }

@@ -254,6 +254,27 @@ describe('fail closed', () => {
         usage: { facts: given, now },
       })
 
+    it('uses the same listed alternate in chat and keeps its project for health reporting', () => {
+      const scoped = structuredClone(policy)
+      scoped.tools.find((tool) => tool.name === 'codex')!.defaultRow!.alternates = [
+        { model: 'gpt-6.1-terra', effort: 'xhigh', when: 'Alternate' },
+      ]
+      const result = roleRules(scoped, catalog, harness, {
+        role: 'implementation',
+        project: 'test-project',
+        usage: {
+          facts: {
+            ...facts(),
+            codex_models: [{ model: 'gpt-6.1-terra', efforts: ['xhigh'], isDefault: false }],
+          },
+          now,
+        },
+      }) as RoleRules
+      expect(result.project).toBe('test-project')
+      expect(result.chain[0]?.id).toBe('codex/gpt-6.1-terra')
+      expect(result.chain.map((entry) => entry.id)).not.toContain('codex/gpt-6.1-sol')
+    })
+
     it('skips the models of a used-up subscription and says which, with when it frees up', () => {
       const result = withUsage(
         facts(

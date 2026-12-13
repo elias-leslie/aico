@@ -17,7 +17,12 @@ export const date = (s: string) =>
 export const hours = (n: number) =>
   n % 60 ? Math.floor(n / 60) + 'h ' + (n % 60) + 'm' : n / 60 + 'h'
 
-export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, asOf: string) {
+export async function billingPdf(
+  invoice: InvoiceSnapshot,
+  kind: DocumentKind,
+  asOf: string,
+  provisional = false,
+) {
   const { presentation, billing_profile: profile, retainer_summary: plan } = invoice
   const cycle = presentation?.cycle
   if (!presentation || !cycle || !plan) throw new Error('A monthly work summary is required.')
@@ -91,7 +96,9 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
     y -= 5
   }
   const title = progress
-    ? 'Work progress'
+    ? provisional
+      ? 'Work progress (draft)'
+      : 'Work progress'
     : kind === 'draft'
       ? 'Draft invoice'
       : 'Invoice ' + (invoice.display_number ?? '')
@@ -126,11 +133,15 @@ export async function billingPdf(invoice: InvoiceSnapshot, kind: DocumentKind, a
     text(group.title, 11, bold)
     if (group.description && group.description !== group.title)
       text(group.description, 10, regular, muted)
-    y -= 8
+    y -= 6
   }
   room(progress ? 120 : 240)
   rule()
-  row('Hours worked', hours(invoice.total_minutes), true)
+  row(
+    provisional ? 'Recorded hours under review' : 'Hours worked',
+    hours(invoice.total_minutes),
+    true,
+  )
   row('Included hours', hours(plan.available_minutes))
   row(
     plan.overage_minutes ? 'Additional hours' : 'Hours remaining',

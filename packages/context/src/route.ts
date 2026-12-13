@@ -138,10 +138,11 @@ function launchRow(
   job: Job,
   tool: string,
   workRole: string | null,
-  model: string | null,
-  project: string | null,
+  request: RouteRequest,
   choices: Facts['codex_models'],
 ): LaunchRow {
+  const model = request.model ?? null
+  const project = request.project ?? null
   const toolDef = policy.tools.find((entry) => entry.name === tool)
   const base: ToolEntry & { use?: boolean } = job.tools[tool] ??
     toolDef?.defaultRow ?? {
@@ -153,6 +154,18 @@ function launchRow(
   let row = withProjectDefault(base, project) as ToolEntry & {
     use?: boolean
     project_default?: string
+  }
+  // A specific tool and model describe one launch. Show that selection, not the
+  // default model and its fallbacks on what may be a different subscription.
+  // Without a tool, --model is a policy check across the table of defaults.
+  if (request.tool && model && model !== row.model) {
+    row = {
+      ...row,
+      model,
+      why: 'Explicit model selection.',
+      alternates: [],
+      project_default: undefined,
+    }
   }
   // Explicit selections, project overrides and special access programs stay pinned.
   if (
@@ -183,6 +196,46 @@ function launchRow(
       }
     }
   }
+  const listed = (name: string, effort?: string | null) => {
+    if (tool === 'codex' && choices?.length)
+      return choices.some(
+        (choice) =>
+          catalog.resolve(name) === `codex/${choice.model}` &&
+          (!effort || choice.efforts.includes(effort)),
+      )
+    return catalog.listed(tool === 'antigravity' ? 'agy' : tool, name)
+  }
+  let note = toolDef?.note ?? null
+  if (row.model && !row.daybreak && listed(row.model, row.effort) === false) {
+    // Repair only inherited defaults, within the same provider, using an approved
+    // alternate. Missing picker data or a newly discovered ID alone never changes a route.
+    const provider = catalog.get(row.model)?.provider
+    const alternate =
+      !model && !job.tools[tool] && !row.project_default && provider
+        ? row.alternates?.find((alt) => {
+            const entry = alt.model && catalog.get(alt.model)
+            return (
+              entry &&
+              !entry.discovered &&
+              entry.provider === provider &&
+              listed(entry.id, alt.effort)
+            )
+          })
+        : undefined
+    if (alternate?.model) {
+      row = {
+        ...row,
+        model: alternate.model,
+        effort: alternate.effort,
+        why: `The local picker no longer lists ${row.model} at this effort. Using its configured alternate.`,
+        alternates: row.alternates?.filter((alt) => alt !== alternate),
+      }
+    } else {
+      note = [note, `The local picker does not list ${row.model} at this effort.`]
+        .filter(Boolean)
+        .join(' ')
+    }
+  }
   const denied = denyReason(
     policy,
     catalog,
@@ -204,7 +257,7 @@ function launchRow(
     subagent: job.subagent,
     work_roles: job.workRoles,
     why: denied ?? row.why ?? null,
-    note: toolDef?.note ?? null,
+    note,
     allowed: denied === null,
     deny_reason: denied,
     project_default: row.project_default ?? null,
@@ -261,16 +314,7 @@ export function route(
     request.role !== undefined && policy.workRoles.includes(request.role) ? request.role : null
   const rows = jobs.flatMap((job) =>
     tools.map((tool) =>
-      launchRow(
-        policy,
-        catalog,
-        job,
-        tool,
-        workRole,
-        request.model ?? null,
-        request.project ?? null,
-        facts?.codex_models,
-      ),
+      launchRow(policy, catalog, job, tool, workRole, request, facts?.codex_models),
     ),
   )
   const payload: RoutePayload = {
@@ -356,13 +400,9 @@ function attachFacts(
   const windows = windowFacts(facts.readings, now)
   for (const row of payload.rows) {
     // An explicit --model is what would run, so its subscription is the one that counts.
-    row.usage = usageOf(
-      policy,
-      facts,
-      windows,
-      row.tool,
-      (row.allowed ? requestedModel : null) ?? row.model,
-    )
+    const selected = (row.allowed ? requestedModel : null) ?? row.model
+    const model = row.tool === 'pi' && selected ? catalog.resolve(selected) : selected
+    row.usage = usageOf(policy, facts, windows, row.tool, model)
     // A subscription that ended is no default: `st aico create` refuses it too.
     if (row.usage.status === 'no_plan') row.use = false
     row.last_refusal = row.allowed ? lastRefusal(catalog, row.model, facts.refusals) : null

@@ -5,7 +5,14 @@
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
-import { agentDbPath, ChatSessions, openAgentDb, tetherPush } from '@aico/agent'
+import {
+  agentDbPath,
+  ChatSessions,
+  openAgentDb,
+  readModelHealth,
+  refreshModelAuth,
+  tetherPush,
+} from '@aico/agent'
 import { guestAction, guestTask, listGuests, proxmoxFrom, setGuestOnboot } from '@aico/fleet/power'
 import { pveRequest } from '@aico/fleet/proxmox'
 import { loadCaptureTypes } from '@aico/notes/capture-types'
@@ -45,6 +52,7 @@ import { MachinesService, registerMachineRoutes } from './machines'
 import { registerMail } from './mail'
 import { registerMemoryRoutes } from './memory-routes'
 import { registerMockupRoutes } from './mockups'
+import { MODEL_REPAIR_PREFIX } from './model-health'
 import { registerReminderRoutes, reminderNotice } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
@@ -218,7 +226,8 @@ function serve(): void {
     concurrency: config.vision.concurrency,
     extract: (request) => extract(request, config.vision, realRunners),
   })
-  const chats = new ChatSessions(openAgentDb(agentDbPath(config.dataDir)), {
+  const agentDb = openAgentDb(agentDbPath(config.dataDir))
+  const chats = new ChatSessions(agentDb, {
     dataDir: config.dataDir,
     push: tetherPush(process.env, (line) => console.warn('[aico-agent]', line)),
     attachments: (ids) =>
@@ -259,6 +268,10 @@ function serve(): void {
       chats.changed()
     },
     tick: async () => {
+      if (config.ownerTether)
+        void providerUpdates
+          .refreshIfDue()
+          .catch(() => console.warn('[aico-web] Provider catalog check failed'))
       await Promise.all([router.tick(), thermal.tick()])
       if (config.ownerTether && registryRef) {
         const owner = usersRef?.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
@@ -469,7 +482,8 @@ function serve(): void {
   registerCanaryRoutes(api, notify.notifier, canaryFolder, canaryEvents, canaryPoller)
   registerBackupRoutes(api)
   registerRoutineRoutes(api)
-  registerProviderUpdateRoutes(api, {
+  const providerUpdates = registerProviderUpdateRoutes(api, {
+    refreshAuth: config.ownerTether ? () => refreshModelAuth(agentDb) : undefined,
     tether,
     dataDir: config.dataDir,
     localHostName: config.hostName,
@@ -491,7 +505,10 @@ function serve(): void {
   // few minutes, so a backup or machine row that goes late is seen then too. A notice notify
   // refuses throws, and the batch is offered again on the next pass.
   status.onAlert((batch) => {
-    const changes = batch.changes.filter((change) => !change.row.guard)
+    // The model reporter and thermal guard each publish their own keyed notice.
+    const changes = batch.changes.filter(
+      ({ row }) => !row.guard && !row.id.startsWith(MODEL_REPAIR_PREFIX),
+    )
     if (!changes.length) return
     notify.notifier.receive(
       statusNotice({ ...batch, changes }, config.publicHost, config.status.alertCooldownS),
@@ -611,7 +628,7 @@ function serve(): void {
     canary.on('error', () => console.error('[aico-web] canary listener unavailable'))
     canary.listen(Number(port), host)
   }
-  notify.start()
+  notify.start(() => readModelHealth(agentDb))
   canaryPoller.start(
     Number(process.env.AICO_CANARY_POLL_SECONDS) || undefined,
     canaryPrimary ? () => primaryAnswers(canaryPrimary) : undefined,

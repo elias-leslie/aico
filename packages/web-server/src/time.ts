@@ -114,6 +114,7 @@ import {
   type WorkDrafter,
 } from './invoice-work'
 import type { Mail } from './mail'
+import { cycleEntry, monthlyReview, reviewMonthlyWork } from './monthly-review'
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
@@ -1399,6 +1400,54 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     }
   }
 
+  const inReview = new Map<string, ReturnType<typeof reviewMonthlyWork>>()
+  function checkCycle(
+    project: ReturnType<typeof requireBillingProject>,
+    owner: string,
+    range: ReturnType<typeof billingCycle>,
+    plan: NonNullable<ReturnType<typeof agreement>>,
+    materializedAfter: number,
+  ) {
+    const key = project.id + ':' + range.from
+    const active = inReview.get(key)
+    if (active) return active
+    const locked = invoiceEntryIds(project.id, project.name)
+    const rows = deps.store
+      .listTimeEntries({
+        projectId: project.id,
+        from: range.fromIso,
+        to: range.toIso,
+        billableOnly: true,
+      })
+      .filter(
+        (e) =>
+          e.started_at >= range.fromIso &&
+          !locked.has(e.id) &&
+          cycleEntry(e, owner, plan) &&
+          (!e.source_ref?.startsWith('clock:') || Date.parse(e.ended_at) < materializedAfter - 1),
+      )
+    const rules = publicTextPolicy(deps.registry, deps.store, project.id)
+    const reviews = draftReviews(
+      deps.store,
+      project,
+      rows,
+      rules,
+      preferences(deps.store, project.id),
+    )
+    const run = reviewMonthlyWork(
+      deps.store,
+      project,
+      rows,
+      reviews,
+      rules,
+      range.from,
+      deps.draftWork,
+      deps.draftWork,
+    ).finally(() => inReview.delete(key))
+    inReview.set(key, run)
+    return run
+  }
+
   const buildPeopleList = (
     projectId: string,
     entries: readonly TimeEntryRow[],
@@ -2183,6 +2232,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       usersByEmail.set(me.email, me.name)
 
       const shouldRefresh = ctx.query.get('refresh') !== '0'
+      // An open clock ends one millisecond before the materialization time.
+      // Never review its changing tail, even if sync and rendering took time.
+      const materializedAfter = now()
       let blocksByRef = new Map<string, WorkBlock>()
       if (shouldRefresh) {
         if (!collab)
@@ -2241,6 +2293,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const prefs = preferences(deps.store, project.id)
       const rules = collab ? null : publicTextPolicy(deps.registry, deps.store, project.id)
       const reviews = rules ? draftReviews(deps.store, project, visibleEntries, rules, prefs) : null
+      if (plan && cycle && rules && reviews) {
+        const { status } = monthlyReview(
+          deps.store,
+          allInRange.filter((e) => cycleEntry(e, me.email, plan)),
+          reviews,
+          rules,
+          cycle.from,
+        )
+        if (shouldRefresh && deps.schedule && status.pendingMinutes && cycle.from >= plan.first)
+          void checkCycle(project, me.email, cycle, plan, materializedAfter).catch(() =>
+            console.warn('[aico-web] Monthly work review unavailable for', project.id),
+          )
+      }
       const formattedEntries = visibleEntries.map((entry) => ({
         ...formatEntry(
           visibleEntry(entry, collab, me.email),
@@ -3088,6 +3153,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const locked = invoiceEntryIds(project.id, project.name)
       const editable = entries.filter((e) => !locked.has(e.id))
       await journal(project.id, currentUserIdentity(ctx.user, deps.users?.()).email)
+      const plan = agreement(deps.store, project.id)
+      if (plan) {
+        const range = billingCycle(plan, requiredString(body, 'from').slice(0, 10))
+        const me = currentUserIdentity(ctx.user, deps.users?.())
+        const materializedAfter = now()
+        await materializeProjectRange(
+          project,
+          range.fromIso,
+          range.toIso,
+          range.fromMs,
+          range.toMs,
+          new Map([[me.email, me.name]]),
+        )
+        return checkCycle(project, me.email, range, plan, materializedAfter)
+      }
       const result = await suggestBatch(
         deps.store,
         editable,
@@ -3412,15 +3492,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
       // Check monthly retainer & recurring subscription claims against all existing invoices
       // (local DB + mirrored `aico-collab-state`) to prevent double-billing and compute multi-month claims.
-      if (plan)
-        candidates = candidates.filter(
-          (e) =>
-            e.source !== 'agent' &&
-            (e.user_email === me.email ||
-              (e.user_email === plan.priorAuthor &&
-                e.source === 'auto' &&
-                Date.parse(e.started_at) < plan.trackingFrom)),
-        )
+      if (plan) candidates = candidates.filter((e) => cycleEntry(e, me.email, plan))
       const rangeMonths = cycle ? [cycle.next.slice(0, 7)] : calendarMonthsInRange(fromIso, toIso)
       const costMonths = cycle ? [cycle.from.slice(0, 7)] : rangeMonths
       const claimedRetainerMonths = new Map<string, string>()
@@ -3573,7 +3645,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const appendix = typeof body.appendix === 'boolean' ? body.appendix : prefs.appendix
       if (summary && !rules.safe(summary))
         throw new HttpError(422, 'Remove private or unrelated details from the outcome summary.')
-      const work: Record<string, { title: string; description: string }> = Object.create(null)
+      const work: Record<string, { title: string; description: string; brief?: string }> =
+        Object.create(null)
       const pendingEntries: ReturnType<typeof pendingEntry>[] = []
       const draftRows: TimeEntryRow[] = []
       const previews =
@@ -3599,11 +3672,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         const { view, mixed, outcomeKey } = assessment
         if (view.state === 'excluded') return false
         if (cycle) {
-          if (mixed || !view.title || !view.description || view.state === 'review') {
-            blockingCount++
-            return false
-          }
-          pendingEntries.push(pendingEntry(entry, assessment, minutes))
+          if (mixed || (assessment.manual && view.state === 'review')) blockingCount++
           return true
         }
         if (entry.status === 'approved' && view.state === 'ready' && outcomeKey) {
@@ -3639,15 +3708,30 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           'Work behind this summary changed. Clear the outcome summary and review the latest draft.',
         )
       }
-      const proposed = pendingWork(pendingEntries, rules, deps.store, project.id)
-      const pending = cycle ? undefined : proposed
-      if (cycle) {
-        for (const row of pendingEntries) {
-          const group = proposed?.briefs.find((b) => b.groupId === row.groupId)
-          const title = row.state === 'ready' ? row.title : row.topic || row.title
-          work[row.id] = { title, description: group?.description || row.description }
-        }
-        if (!preview && blockingCount)
+      const pending = cycle ? undefined : pendingWork(pendingEntries, rules, deps.store, project.id)
+      const checked =
+        cycle && previews
+          ? monthlyReview(
+              deps.store,
+              reconciledCandidates.filter((e) => e.started_at >= fromIso && e.started_at <= toIso),
+              previews,
+              rules,
+              cycle.from,
+            )
+          : undefined
+      const workReview = checked?.status
+      if (checked) {
+        Object.assign(work, checked.work)
+        if (!preview && (checked.status.pendingMinutes || checked.status.flaggedMinutes))
+          throw new HttpError(
+            409,
+            'Wait for the work review or resolve flagged time before issuing.',
+          )
+        if (
+          !preview &&
+          (blockingCount ||
+            eligible.some((e) => !e.invoice_id && e.status !== 'invoiced' && !checked.work[e.id]))
+        )
           throw new HttpError(
             409,
             'Resolve overlapping or unrelated work in Activity before issuing.',
@@ -3741,6 +3825,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           ? printableDraft(input, draftRows, pending)
           : undefined
       const review = {
+        workReview,
         approvedOutcomes: [...approvedOutcomes],
         reviewCount,
         draftCount,
@@ -3867,6 +3952,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (
         !result.ok ||
         result.revision !== body.revision ||
+        result.workReview?.pendingMinutes ||
+        result.workReview?.flaggedMinutes ||
         result.blockingCount ||
         result.behindPeers?.length
       )
@@ -3999,7 +4086,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         invoices.some((v) => v.presentation?.cycle?.from === range.from)
       )
         continue
-      if (offset === -1 && deps.store.ownerBilling(prefix + 'review')) continue
+      const materializedAfter = now()
       await materializeProjectRange(
         project,
         range.fromIso,
@@ -4008,25 +4095,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         range.toMs,
         names,
       )
-      const settled = deps.store
-        .listTimeEntries({
-          projectId: id,
-          from: range.fromIso,
-          to: range.toIso,
-          userEmail: owner,
-          billableOnly: true,
-        })
-        .filter((e) => !e.invoice_id && Date.parse(e.ended_at) < now() - 1)
-      const rules = publicTextPolicy(deps.registry, deps.store, id)
-      const prefs = preferences(deps.store, id)
-      if (settled.some((e) => reviewFor(deps.store, e, rules, prefs).view.autoEligible)) {
-        const cwd = project.rootPath ?? process.cwd()
-        try {
-          await suggestBatch(deps.store, settled, rules, prefs, cwd, deps.draftWork, true)
-          if (!deps.draftWork) await summarizeGroups(deps.store, id, settled, rules, cwd)
-        } catch {
-          /* Keep scoped fallback wording when the local model is unavailable. */
-        }
+      try {
+        await checkCycle(project, owner, range, plan, materializedAfter)
+      } catch {
+        console.warn('[aico-web] Monthly work review unavailable for', id)
       }
       const { result } = await prepareInvoiceInput(
         project,
@@ -4036,7 +4108,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       )
       if (!result.ok) continue
       if (offset === -1) {
-        note('review', 'Your monthly invoice is ready for review.')
+        if (!result.workReview?.pendingMinutes)
+          note(
+            'review',
+            result.workReview?.flaggedMinutes
+              ? 'The monthly review found time that may belong elsewhere.'
+              : 'Your monthly invoice is ready for review.',
+          )
         continue
       }
       const burn = result.invoice.retainer_summary
@@ -4051,6 +4129,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const destination = delivery(deps.store, id)
       const options = destination.overage
       if (
+        result.workReview?.pendingMinutes ||
+        result.workReview?.flaggedMinutes ||
         !options.enabled ||
         !burn ||
         !burn.available_minutes ||
@@ -4130,6 +4210,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (kind !== 'progress' && kind !== 'draft' && kind !== 'invoice' && kind !== 'request')
         throw new HttpError(422, 'Choose a billing document.')
       let invoice: InvoiceSnapshot
+      let provisional = false
       if (kind === 'invoice') {
         const saved = listAllProjectInvoices(project.id, project.name).find((i) => i.id === body.id)
         if (!saved?.presentation?.cycle) throw new HttpError(404, 'Invoice not found.')
@@ -4140,6 +4221,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         const { result } = await prepareInvoiceInput(project, body, ctx.user, true)
         if (!result.ok || result.revision !== body.revision)
           throw new HttpError(409, 'Work changed. Refresh your overview before exporting.')
+        provisional = Boolean(
+          result.workReview?.pendingMinutes ||
+            result.workReview?.flaggedMinutes ||
+            result.blockingCount,
+        )
         invoice = result.invoice
       }
       if (kind === 'request' && body.test !== true)
@@ -4156,7 +4242,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           : null
       const pdf =
         request?.pdf ??
-        (await billingPdf(invoice, kind === 'request' ? 'progress' : kind, ownerDay(now())))
+        (await billingPdf(
+          invoice,
+          kind === 'request' ? 'progress' : kind,
+          ownerDay(now()),
+          provisional,
+        ))
       const filename = kind + '-' + invoice.presentation?.cycle?.from + '.pdf'
       if (body.test === true) {
         const sender = deps.mail?.sender()
@@ -4230,6 +4321,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         reviewCount: result.reviewCount,
         draftCount: result.draftCount,
         blockingCount: result.blockingCount,
+        workReview: result.workReview,
         approvedOutcomes: result.approvedOutcomes,
         pending: result.pending,
         revision: result.revision,

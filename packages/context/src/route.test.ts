@@ -138,6 +138,68 @@ describe('route', () => {
     })
   })
 
+  it('shows the selected Pi model and its own pool when OpenCode Go has no plan', () => {
+    const scoped = { ...policy, usageProviders: [...policy.usageProviders, 'google-ai-ultra'] }
+    const model = 'google-ai-ultra/gemini-4-neon'
+    const facts: Facts = {
+      readings: [],
+      credits: {},
+      refusals: [],
+      plan_ended: { 'opencode-go': '2026-12-12T10:00:00Z' },
+    }
+    const request = { role: 'review', tool: 'pi' }
+    const explicit = route(scoped, catalog, { ...request, model }, facts)
+    expect(explicit.rows[0]).toMatchObject({
+      model,
+      usage: { provider: 'google-ai-ultra', status: 'unknown' },
+      allowed: true,
+      use: true,
+      alternates: [],
+    })
+    expect(formatLaunch(explicit)).toContain(model)
+    expect(formatLaunch(explicit)).not.toContain('opencode-go')
+    expect(route(scoped, catalog, request, facts).rows[0]).toMatchObject({
+      use: false,
+      usage: { provider: 'opencode-go', status: 'no_plan' },
+    })
+  })
+
+  it('repairs only an inherited default with a listed and approved alternate', () => {
+    const scoped = structuredClone(policy)
+    const tool = scoped.tools.find((row) => row.name === 'codex')!
+    tool.defaultRow = {
+      model: 'gpt-6.2-sol',
+      effort: 'xhigh',
+      why: 'General',
+      alternates: [{ model: 'gpt-6.1-terra', effort: 'xhigh', when: 'Alternate' }],
+      projects: { fixed: { model: 'gpt-6.2-sol', effort: 'high', why: 'Project pin' } },
+    }
+    const checked = new Catalog(undefined, { listed: { codex: ['codex/gpt-6.1-terra'] } })
+    const request = { role: 'implementation', tool: 'codex' }
+    expect(route(scoped, checked, request).rows[0]).toMatchObject({
+      model: 'gpt-6.1-terra',
+      alternates: [],
+    })
+    for (const extra of [{ model: 'gpt-6.2-sol' }, { project: 'fixed' }]) {
+      expect(route(scoped, checked, { ...request, ...extra }).rows[0]).toMatchObject({
+        model: 'gpt-6.2-sol',
+        note: expect.stringContaining('does not list'),
+      })
+    }
+    expect(route(scoped, catalog, request).rows[0]?.model).toBe('gpt-6.2-sol')
+    // A more recent complete account list takes precedence over cached picker data.
+    expect(
+      route(scoped, checked, request, {
+        readings: [],
+        refusals: [],
+        credits: {},
+        codex_models: [{ model: 'gpt-6.2-sol', isDefault: true, efforts: ['xhigh'] }],
+      }).rows[0]?.model,
+    ).toBe('gpt-6.2-sol')
+    scoped.jobs.find((row) => row.name === 'implementation')!.tools.codex = tool.defaultRow
+    expect(route(scoped, checked, request).rows[0]?.model).toBe('gpt-6.2-sol')
+  })
+
   it.each(cases)('%s matches Agent Hub field for field', (name) => {
     const expected = JSON.parse(
       readFileSync(join(DIR, 'route', `${name}.json`), 'utf8'),
@@ -301,6 +363,7 @@ describe('route', () => {
         now,
       ).rows[0]?.usage?.status
     expect(pi('opencode-go/glm-5.3')).toBe('no_plan')
+    expect(pi('go-glm')).toBe('no_plan')
     expect(pi('zai/some-model')).toBe('untracked')
     // A failed collection of one provider leaves the others alone.
     const failed = { ...roomy, unreadable: { claude: 'its last collection failed' } }

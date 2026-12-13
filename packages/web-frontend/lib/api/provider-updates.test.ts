@@ -244,5 +244,9 @@ describe('provider-updates pure state machine', () => {
       'openai/gpt-7-new',
       'claude-sonnet-5-5',
     ])
+    models[1]!.listed = { codex: false, pi: true, 'other/codex': true }
+    expect(modelsForTool(models, 'codex')).toEqual([])
+    expect(modelsForTool(models, 'codex', 'other')).toEqual([models[1]])
+    expect(modelsForTool(models, 'pi')).toContain(models[1])
   })
 })

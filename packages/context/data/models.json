@@ -176,7 +176,7 @@
       "name": "GPT-5.6 Luna",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-luna"],
+      "aliases": ["gpt-5.6-luna"],
       "context_window": 272000,
       "max_output_tokens": 128000
     },
@@ -185,7 +185,7 @@
       "name": "GPT-5.6 Sol",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-sol"],
+      "aliases": ["gpt-5.6-sol"],
       "context_window": 272000,
       "max_output_tokens": 128000
     },
@@ -203,7 +203,7 @@
       "name": "GPT-5.6 Terra",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-terra"],
+      "aliases": ["gpt-5.6-terra"],
       "context_window": 272000,
       "max_output_tokens": 128000
     },
@@ -212,7 +212,7 @@
       "name": "GPT-6 Astra",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-astra"],
+      "aliases": ["gpt-6-astra"],
       "context_window": 272000,
       "max_output_tokens": 128000
     },
@@ -221,7 +221,7 @@
       "name": "GPT-6 Luna",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-6-luna", "gpt-6-luna"],
+      "aliases": ["codex-luna", "codex-6-luna", "gpt-6-luna"],
       "context_window": 272000,
       "max_output_tokens": 128000
     },
@@ -239,7 +239,7 @@
       "name": "GPT-6.1 Sol",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex", "codex-gpt-6.1-sol", "gpt-6.1-sol"],
+      "aliases": ["codex-gpt-6.1-sol", "gpt-6.1-sol"],
       "context_window": 272000,
       "max_output_tokens": 128000
     },
@@ -248,7 +248,7 @@
       "name": "GPT-6.1 Terra",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-gpt-6.1-terra"],
+      "aliases": ["codex-terra", "codex-gpt-6.1-terra", "gpt-6.1-terra"],
       "context_window": 500000,
       "max_output_tokens": 128000
     },
@@ -266,7 +266,7 @@
       "name": "GPT-6.2 Sol",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-6.2-sol", "gpt-6.2-sol"],
+      "aliases": ["codex", "codex-sol", "codex-6.2-sol", "gpt-6.2-sol"],
       "context_window": 500000,
       "max_output_tokens": 128000
     },
@@ -275,9 +275,45 @@
       "name": "GPT-6.3 Astra",
       "provider": "codex",
       "family": "gpt",
-      "aliases": ["codex-6.3-astra", "gpt-6.3-astra"],
+      "aliases": ["codex-astra", "codex-6.3-astra", "gpt-6.3-astra"],
       "context_window": 272000,
       "max_output_tokens": 128000
+    },
+    {
+      "id": "google-ai-ultra/gemini-3.5-flash-lite",
+      "name": "Gemini 3.5 Flash-Lite (Pi Ultra)",
+      "provider": "google-ai-ultra",
+      "family": "gemini-flash-lite",
+      "aliases": [],
+      "context_window": 1048576,
+      "max_output_tokens": 65536
+    },
+    {
+      "id": "google-ai-ultra/gemini-4-carbon",
+      "name": "Gemini 4 Carbon (Pi Ultra)",
+      "provider": "google-ai-ultra",
+      "family": "gemini-carbon",
+      "aliases": [],
+      "context_window": 1048576,
+      "max_output_tokens": 65536
+    },
+    {
+      "id": "google-ai-ultra/gemini-4-hydrogen",
+      "name": "Gemini 4 Hydrogen (Pi Ultra)",
+      "provider": "google-ai-ultra",
+      "family": "gemini-hydrogen",
+      "aliases": [],
+      "context_window": 1048576,
+      "max_output_tokens": 65536
+    },
+    {
+      "id": "google-ai-ultra/gemini-4-neon",
+      "name": "Gemini 4 Neon (Pi Ultra)",
+      "provider": "google-ai-ultra",
+      "family": "gemini-neon",
+      "aliases": [],
+      "context_window": 1048576,
+      "max_output_tokens": 65536
     },
     {
       "id": "gemini-2.5-flash",
@@ -293,7 +329,7 @@
       "name": "Gemini 2.5 Flash-Lite",
       "provider": "gemini",
       "family": "gemini-flash-lite",
-      "aliases": ["flash-lite"],
+      "aliases": ["2.5-flash-lite"],
       "context_window": 1048576,
       "max_output_tokens": 65536
     },
@@ -302,7 +338,7 @@
       "name": "Gemini 3.1 Flash-Lite",
       "provider": "gemini",
       "family": "gemini-flash-lite",
-      "aliases": ["3.1-flash-lite", "gemini"],
+      "aliases": ["3.1-flash-lite"],
       "context_window": 1048576,
       "max_output_tokens": 65536
     },
@@ -320,7 +356,7 @@
       "name": "Gemini 3.5 Flash-Lite",
       "provider": "gemini",
       "family": "gemini-flash-lite",
-      "aliases": ["3.5-flash-lite"],
+      "aliases": ["3.5-flash-lite", "flash-lite"],
       "context_window": 1048576,
       "max_output_tokens": 65536
     },
@@ -377,7 +413,7 @@
       "name": "Gemini 4 Neon (medium)",
       "provider": "gemini",
       "family": "gemini-neon",
-      "aliases": []
+      "aliases": ["gemini", "neon"]
     },
     {
       "id": "gemini-4-neon-high",
@@ -405,7 +441,7 @@
       "name": "Gemini 4 Carbon (medium)",
       "provider": "gemini",
       "family": "gemini-carbon",
-      "aliases": []
+      "aliases": ["carbon"]
     },
     {
       "id": "gemini-4-carbon-high",
@@ -426,7 +462,7 @@
       "name": "Gemini 4 Hydrogen (medium)",
       "provider": "gemini",
       "family": "gemini-hydrogen",
-      "aliases": []
+      "aliases": ["hydrogen"]
     },
     {
       "id": "gemini-4-hydrogen-high",
@@ -483,7 +519,7 @@
       "name": "MiniMax M2.7",
       "provider": "minimax",
       "family": "minimax",
-      "aliases": ["minimax"],
+      "aliases": ["minimax-m2.7"],
       "context_window": 204800,
       "max_output_tokens": 131072
     },
@@ -492,7 +528,7 @@
       "name": "MiniMax M3",
       "provider": "minimax",
       "family": "minimax",
-      "aliases": ["minimax-m3"],
+      "aliases": ["minimax", "minimax-m3"],
       "context_window": 1000000,
       "max_output_tokens": 131072
     },
@@ -558,7 +594,7 @@
       "name": "GPT-6.1 Terra",
       "provider": "openai",
       "family": "gpt",
-      "aliases": ["gpt-6.1-terra"],
+      "aliases": [],
       "context_window": 1050000,
       "max_output_tokens": 128000
     },
@@ -585,7 +621,9 @@
       "name": "GLM-5.3 (OpenCode Go)",
       "provider": "opencode-go",
       "family": "glm",
-      "aliases": []
+      "aliases": [],
+      "context_window": 1000000,
+      "max_output_tokens": 131072
     },
     {
       "id": "opencode-go/glm-5.3-flash",
@@ -595,6 +633,24 @@
       "aliases": ["go-glm-flash"],
       "context_window": 1000000,
       "max_output_tokens": 131072
+    },
+    {
+      "id": "opencode-go/glm-5.4",
+      "name": "GLM-5.4 (OpenCode Go)",
+      "provider": "opencode-go",
+      "family": "glm",
+      "aliases": ["go-glm"],
+      "context_window": 1000000,
+      "max_output_tokens": 131072
+    },
+    {
+      "id": "opencode-go/kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro (OpenCode Go)",
+      "provider": "opencode-go",
+      "family": "kimi",
+      "aliases": ["go-kimi"],
+      "context_window": 1048576,
+      "max_output_tokens": 1048576
     },
     {
       "id": "opencode-go/mimo-v2.6-flash",
@@ -612,7 +668,25 @@
       "family": "minimax",
       "aliases": ["go-minimax-flash"],
       "context_window": 1000000,
-      "max_output_tokens": 512000
+      "max_output_tokens": 524288
+    },
+    {
+      "id": "opencode-go/minimax-m4",
+      "name": "MiniMax M4 (OpenCode Go)",
+      "provider": "opencode-go",
+      "family": "minimax",
+      "aliases": ["go-minimax"],
+      "context_window": 1000000,
+      "max_output_tokens": 262144
+    },
+    {
+      "id": "opencode-go/qwen4-max",
+      "name": "Qwen4 Max (OpenCode Go)",
+      "provider": "opencode-go",
+      "family": "qwen",
+      "aliases": ["go-qwen"],
+      "context_window": 1000000,
+      "max_output_tokens": 262144
     },
     {
       "id": "jev-1.13.0",

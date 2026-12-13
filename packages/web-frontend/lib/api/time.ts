@@ -455,10 +455,18 @@ interface InvoiceReview {
   blockingCount?: number
 }
 
+export interface InvoiceWorkReview {
+  pendingMinutes: number
+  flaggedMinutes: number
+  reviewedMinutes: number
+  flags: { id: string; started_at: string; minutes: number; reason: string }[]
+}
+
 export type InvoicePreviewResult =
   | (InvoiceReview & {
       ok: true
       invoice: InvoiceSnapshot
+      workReview?: InvoiceWorkReview
       behindPeers?: BehindPeer[]
       revision?: string
     })

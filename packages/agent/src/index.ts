@@ -1,6 +1,12 @@
 export { type AskOutcome, type AskResult, ask, askMain, publicSearch } from './ask'
 export { ChatError, type ChatMessage, ChatSessions, type ChatState } from './chats'
 export { dataDir, main, USAGE } from './cli'
+export {
+  type ModelHealth,
+  readModelHealth,
+  recordModelHealth,
+  refreshModelAuth,
+} from './model-health'
 export { type ModelRefusal, type ModelSwap, refusalOf, swapOf } from './outcomes'
 export { allowedModels, PiAuthStore } from './providers'
 export {

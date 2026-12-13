@@ -117,6 +117,9 @@ export const MIGRATIONS = [
   // Existing chats have unknown provenance; new starts record the caller.
   `ALTER TABLE chats ADD COLUMN started_by TEXT;
    ALTER TABLE chats ADD COLUMN testing INTEGER NOT NULL DEFAULT 0;`,
+  `CREATE TABLE model_health (
+     model TEXT PRIMARY KEY, issue TEXT, fallback TEXT, project TEXT, at INTEGER NOT NULL
+   ) STRICT;`,
 ]
 
 export function agentDbPath(dataDir: string): string {

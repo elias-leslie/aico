@@ -118,6 +118,42 @@ describe('semver helpers and transient systemd argv builders', () => {
 })
 
 describe('provider-updates API and workflow', () => {
+  it('automatically refreshes the catalog, preserves history and distinguishes an unavailable probe', async () => {
+    const dataDir = makeTempDir()
+    let now = Date.parse('2026-12-13T15:00:00Z')
+    let calls = 0
+    let model: string | undefined = 'gpt-6.2-sol'
+    const service = registerProviderUpdateRoutes(new Router(), {
+      tether: makeFakeTether({ hostname: 'local', hosts: [], sessions: [], toolVersions: {} }),
+      dataDir,
+      localHostName: 'local',
+      now: () => now,
+      codexModels: () => {
+        calls++
+        return model ? [{ model, isDefault: true, efforts: ['xhigh'] }] : undefined
+      },
+    })
+    const lookup = (id: string) => service.modelCatalog().models.find((item) => item.id === id)
+    await Promise.all([service.refreshIfDue(), service.refreshIfDue()])
+    await service.refreshIfDue()
+    expect(calls).toBe(1)
+    expect(lookup('codex/gpt-6.2-sol')?.listed?.codex).toBe(true)
+    model = 'new-sol'
+    now += 60 * 60 * 1000
+    await service.refreshIfDue()
+    expect(lookup('codex/gpt-6.2-sol')?.listed?.codex).toBe(false)
+    expect(lookup('codex/new-sol')).toMatchObject({
+      discovered: true,
+      isNew: true,
+      listed: { codex: true },
+    })
+    model = undefined
+    now += 60 * 60 * 1000
+    await service.refreshIfDue()
+    expect(lookup('codex/new-sol')?.discovered).toBe(true)
+    expect(lookup('codex/gpt-6.2-sol')?.listed?.codex).toBeUndefined()
+  })
+
   it('tracks behind tools across owned hubs, skips peerHubs, treats off hosts calmly, warns on inPlaceNpm with live sessions, and writes models.discovered.json', async () => {
     const dataDir = makeTempDir()
     const nowMs = Date.parse('2026-12-11T15:00:00.000Z')

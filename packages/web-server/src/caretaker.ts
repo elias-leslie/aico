@@ -13,6 +13,7 @@
 import { maskSecrets } from '@aico/shared/secrets'
 import { type Action, majorOf } from '@aico/status'
 import policyData from '../data/caretaker.json' with { type: 'json' }
+import { MODEL_REPAIR_PREFIX } from './model-health'
 
 export interface CaretakerAction {
   id: string
@@ -62,6 +63,8 @@ export interface FixAgentRequest {
   workRole: string
   /** Earlier request id for this row so the launcher can verify it is not still running. */
   previousRequestId?: string
+  /** Unresolved models on this pass cannot repair themselves or other faults. */
+  failedModels?: string[]
 }
 
 export interface FixAgentResult {
@@ -185,10 +188,22 @@ function isSerious(policy: Policy, row: ProblemRow): boolean {
   return majorOf(row, new Map()) === 'outage' || matches(policy.serious, row.id)
 }
 
+/** Only the model-health reporter's managed catalog and routing failures are repair jobs. */
+export function isModelRepair(row: ProblemRow): boolean {
+  return (
+    row.id.startsWith(MODEL_REPAIR_PREFIX) &&
+    row.project === 'aico' &&
+    row.kind === 'check' &&
+    row.shown === 'failed' &&
+    !row.machine_off
+  )
+}
+
 /** True when a persistent fault may wake a short-lived fixing agent (never for owner-only boundaries). */
 export function canWakeFixAgent(policy: Policy, row: ProblemRow): boolean {
   const cfg = policy.fix_agent
   if (!cfg?.enabled || row.machine_off) return false
+  if (row.id.startsWith(MODEL_REPAIR_PREFIX) && !isModelRepair(row)) return false
   if (row.actions?.some((action) => action.owner_only === true)) return false
   if (matches(cfg.never_rows, row.id)) return false
   return matches(cfg.rows, row.id)
@@ -272,6 +287,7 @@ export const ANSWER_SCHEMA = {
   type: 'object',
   properties: { diagnosis: { type: 'string' }, action: { type: 'string' } },
   required: ['diagnosis', 'action'],
+  additionalProperties: false,
 }
 
 /** Diagnostic inputs stay on the subscription. The synthetic drill can test the free tier. */
@@ -292,7 +308,7 @@ export async function askChain(
     const out = await via.sub(model, text)
     const answer = parseAnswer(out.data ?? out.text)
     if (answer) return { ...answer, model }
-    failures.push(`${model}: ${out.failed ?? 'answer did not fit'}`)
+    failures.push(`${model}: ${maskSecrets(out.failed ?? 'answer did not fit')}`)
     if (out.stop) return { failed: failures.join('; ') }
   }
   for (const model of freeTierDrill ? policy.free_tier_models : []) {
@@ -306,7 +322,7 @@ export async function askChain(
       if (answer) return { ...answer, model }
       failures.push(`${model}: answer did not fit`)
     } catch (error) {
-      failures.push(`${model}: ${(error as Error).message}`)
+      failures.push(`${model}: ${maskSecrets((error as Error).message)}`)
     }
   }
   return { failed: failures.join('; ') }
@@ -358,7 +374,7 @@ export async function routeCheck(
   },
 ): Promise<{ state: 'ok' | 'warn' | 'failed'; meaning: string }> {
   const check = 'Reply with exactly the word ready.'
-  const model = policy.models.at(-1) as string
+  const model = policy.models[0] as string
   const free = policy.free_tier_models.at(-1) as string
   const sub = await via
     .sub(model, check)
@@ -380,7 +396,7 @@ export async function routeCheck(
   if (!freeWhy)
     return {
       state: 'warn',
-      meaning: `Antigravity doesn't answer, so its apps and caretaker diagnoses may fail: ${maskSecrets(sub.failed ?? 'no answer')}. Sign in again with agy.`,
+      meaning: `Antigravity didn't answer (${maskSecrets(sub.failed ?? 'no answer')}). Caretaker can still try other subscriptions.`,
     }
   return {
     state: 'failed',
@@ -407,7 +423,7 @@ export async function pass(
     })
   const say = (event: Omit<CaretakerEvent, 'at'>) => {
     try {
-      deps.log({ at: iso(deps.now()), ...event })
+      deps.log({ at: iso(deps.now()), ...event, text: maskSecrets(event.text) })
     } catch {
       // A full disk must not stop the owner hearing about it.
     }
@@ -507,7 +523,9 @@ export async function pass(
       return false
     }
     const project = projectOf(row)
-    const requestId = fixAgentRequestId(row.id, episode.at)
+    // A lost create response must resolve to the same Tether request on the
+    // next pass, even when no episode could be recorded yet.
+    const requestId = fixAgentRequestId(row.id, state.seen[row.id] ?? episode.at)
     let result: FixAgentResult
     try {
       result = await deps.wakeFixAgent({
@@ -518,6 +536,7 @@ export async function pass(
         ...(attemptedAction ? { attemptedAction } : {}),
         logs,
         workRole: cfg.work_role,
+        failedModels: rows.filter(isModelRepair).map((item) => item.what),
         ...(cooldown?.requestId ? { previousRequestId: cooldown.requestId } : {}),
       })
     } catch (error) {
@@ -635,6 +654,14 @@ export async function pass(
       sayOnce(`skip:${id}`, { row: id, what: 'skipped', text: 'Nothing on the list for this row.' })
       return
     }
+    // The reporter already identified a missing or misrouted model. A text
+    // diagnosis cannot choose a command here and may depend on the broken route.
+    if (!candidates.length && wakeable && isModelRepair(row)) {
+      const episode: Episode = { at: now, action: 'none', verifyAt: now, stage: 'done' }
+      if (await maybeWakeFixAgent(row, episode, maskSecrets(row.meaning ?? row.what), ''))
+        state.episodes[id] = episode
+      return
+    }
     if (state.calls >= policy.max_model_calls_per_day) {
       sayOnce('limit:calls', { what: 'limit', text: 'Daily limit on model calls reached.' })
       if (serious)
@@ -669,7 +696,8 @@ export async function pass(
       if (serious) await tellUntried(row, 'No model answered, so nothing was tried.')
       return
     }
-    const { diagnosis, model } = answer
+    const diagnosis = maskSecrets(answer.diagnosis)
+    const { model } = answer
     state.said = state.said.filter((key) => key !== 'no-model')
     delete state.askAfter
     delete state.unanswered

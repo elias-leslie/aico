@@ -9,7 +9,7 @@ import {
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AskResult, ask } from '@aico/agent'
+import { type AskResult, agentDbPath, type ask, openAgentDb, readModelHealth } from '@aico/agent'
 import { Catalog } from '@aico/context'
 import { secretsDir, writePrivate } from '@aico/fleet/secrets'
 import { NeedsYou, Notifier, NotifyStore, Outbox, parseNotice } from '@aico/notify'
@@ -160,7 +160,7 @@ it('uses subscription Gemini and local fallback for private household vision rol
       fallback_models: [
         { model: 'gemini-4-carbon-low' },
         { model: 'local/qwen3-vl:8b-instruct' },
-        { model: 'codex/gpt-6.1-sol', subscription_only: true },
+        { model: 'codex/gpt-6.2-sol', subscription_only: true },
       ],
     })
     expect(roles?.[slug]?.free_tier).not.toBe(true)
@@ -332,15 +332,21 @@ it('uses the local vision fallback on image provider failure while keeping reque
   const images = [{ data: 'eA==', mimeType: 'image/png' }]
   const schema = { type: 'object' }
   run.mockReset()
-  run.mockResolvedValueOnce({
-    outcome: { kind: 'error', model: 'gemini-3.8-flash', detail: 'unavailable' },
-    tokens: { input: 2, output: 1 },
-    wallMs: 3,
+  run.mockImplementationOnce(async (req) => {
+    req.health!.push({ issue: 'auth', model: req.model, at: 1 })
+    return {
+      outcome: { kind: 'error', model: req.model, detail: 'unavailable' },
+      tokens: { input: 2, output: 1 },
+      wallMs: 3,
+    }
   })
-  run.mockResolvedValueOnce({
-    outcome: { kind: 'done', model: 'local/qwen3-vl:8b-instruct', text: '{}' },
-    tokens: { input: 5, output: 4 },
-    wallMs: 7,
+  run.mockImplementationOnce(async (req) => {
+    req.health!.push({ issue: null, model: req.model, at: 2 })
+    return {
+      outcome: { kind: 'done', model: req.model, text: '{}' },
+      tokens: { input: 5, output: 4 },
+      wallMs: 7,
+    }
   })
   const response = await call('POST', '/v1/ask', {
     agent_slug: 'review',
@@ -348,6 +354,16 @@ it('uses the local vision fallback on image provider failure while keeping reque
     images,
     schema,
   })
+  const healthDb = openAgentDb(agentDbPath(dir))
+  try {
+    expect(readModelHealth(healthDb)[0]).toMatchObject({
+      project: 'portfolio-ai',
+      issue: 'auth',
+      fallback: 'local/qwen3-vl:8b-instruct',
+    })
+  } finally {
+    healthDb.close()
+  }
   expect(response.status).toBe(200)
   expect(await response.json()).toMatchObject({
     provider: 'local',

@@ -11,6 +11,7 @@ import type { ComponentProps } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   BillingCycle,
+  InvoiceWorkReview,
   ProjectTimeResponse,
   TimeEntryView,
 } from '@/lib/api/time'
@@ -77,7 +78,15 @@ const entry: TimeEntryView = {
   },
 }
 
-function setup(changes: Partial<ProjectTimeResponse> = {}, owner = true) {
+function setup(
+  {
+    workReview,
+    ...changes
+  }: Partial<ProjectTimeResponse> & {
+    workReview?: InvoiceWorkReview
+  } = {},
+  owner = true,
+) {
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date('2028-01-01T02:00:00Z'))
   const data: ProjectTimeResponse = {
@@ -128,9 +137,13 @@ function setup(changes: Partial<ProjectTimeResponse> = {}, owner = true) {
         ok: true,
         revision: 'draft',
         blockingCount: 0,
+        workReview,
         invoice: {
           project_id: project.id,
           project_name: project.name,
+          client: { name: data.billing.client },
+          currency: 'USD',
+          issued_at: data.owner_today,
           presentation: {
             cycle: { ...data.cycle, workStart: '2027-12-07' },
             deliverables: [
@@ -183,10 +196,14 @@ afterEach(() => {
 
 const button = (name: string) => screen.getByRole('button', { name })
 
-function setupCycle(mail: Partial<BillingCycle['mail']> = {}) {
+function setupCycle(
+  mail: Partial<BillingCycle['mail']> = {},
+  options: { workReview?: InvoiceWorkReview; owner_today?: string } = {},
+) {
   const first = '2027-12-12'
   return setup({
     owner_today: '2028-01-01',
+    ...options,
     cycle: {
       from: first,
       first,
@@ -247,6 +264,82 @@ describe('Reviewing project time', () => {
     fireEvent.click(button('Settings'))
     expect(button('Connect Gmail')).toBeVisible()
     expect(screen.queryByRole('button', { name: 'Save delivery' })).toBeNull()
+  })
+  it.each(['pending', 'flagged'] as const)(
+    'keeps drafts and private tests available while work is %s',
+    async (state) => {
+      const reason = 'The session covered a different project.'
+      const { writes } = setupCycle(
+        { sender: primary, recipient: 'client@example.com' },
+        {
+          owner_today: '2028-01-12',
+          workReview: {
+            reviewedMinutes: 45,
+            pendingMinutes: state === 'pending' ? 15 : 0,
+            flaggedMinutes: state === 'flagged' ? 15 : 0,
+            flags:
+              state === 'flagged'
+                ? [
+                    {
+                      id: entry.id,
+                      started_at: entry.started_at,
+                      minutes: 15,
+                      reason,
+                    },
+                  ]
+                : [],
+          },
+        },
+      )
+      expect(
+        await screen.findByText(/AI reviewed descriptions for 0h 45m/),
+      ).toBeVisible()
+      expect(screen.getByText(new RegExp('0h 15m ' + state))).toBeVisible()
+      if (state === 'flagged') {
+        expect(screen.getByText(reason)).not.toBeVisible()
+        fireEvent.click(screen.getByText(/Flagged entries/))
+        expect(screen.getByText(reason)).toBeVisible()
+        expect(
+          screen.getByText(reason).closest('details')?.querySelector('time'),
+        ).toHaveAttribute('datetime', entry.started_at)
+      }
+      expect(button('Save draft progress PDF')).toBeEnabled()
+      expect(screen.queryByText('Request approval by email')).toBeNull()
+      fireEvent.click(button('Preview invoice'))
+      const draft = screen.getByRole('article', { name: 'Draft invoice' })
+      expect(within(draft).queryByText(reason)).toBeNull()
+      expect(button('Issue invoice')).toBeDisabled()
+      expect(button('Download draft')).toBeEnabled()
+      fireEvent.click(button('Send test to ' + primary))
+      expect(
+        await screen.findByText('Test sent to ' + primary + '.'),
+      ).toBeVisible()
+      expect(writes).toHaveBeenCalledWith(
+        '/api/time/projects/orchard/document',
+        expect.objectContaining({ kind: 'draft', test: true }),
+      )
+    },
+  )
+  it('makes client actions available after the review without an approval step', async () => {
+    setupCycle(
+      { sender: primary, recipient: 'client@example.com' },
+      {
+        owner_today: '2028-01-12',
+        workReview: {
+          reviewedMinutes: 60,
+          pendingMinutes: 0,
+          flaggedMinutes: 0,
+          flags: [],
+        },
+      },
+    )
+    expect(
+      await screen.findByText(/AI reviewed descriptions for 1h 00m/),
+    ).toBeVisible()
+    expect(button('Save progress PDF')).toBeEnabled()
+    expect(screen.getByText('Request approval by email')).toBeInTheDocument()
+    fireEvent.click(button('Preview invoice'))
+    expect(button('Issue invoice')).toBeEnabled()
   })
   it('separates an emailed proposal from a recorded dollar approval and preserves a verbal note', async () => {
     const { writes } = setupCycle({

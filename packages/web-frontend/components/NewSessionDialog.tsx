@@ -233,8 +233,8 @@ export function NewSessionDialog({
   const toolIsLastUsed =
     !!tool && !pickedToolSlug && tool.slug === rememberedTool?.slug
   const toolModels = useMemo(
-    () => (tool ? modelsForTool(modelCatalog.models, tool.slug) : []),
-    [modelCatalog.models, tool],
+    () => (tool ? modelsForTool(modelCatalog.models, tool.slug, host) : []),
+    [modelCatalog.models, tool, host],
   )
   const activeModelId = toolModels.some((m) => m.id === pickedModelId)
     ? pickedModelId

@@ -101,6 +101,7 @@ export interface CatalogModelItem {
   discovered?: boolean
   firstSeenAt?: string
   discoveredBy?: string
+  listed?: Record<string, boolean>
   isNew: boolean
 }
 
@@ -134,8 +135,9 @@ export const DISMISSED_FINGERPRINT_KEY = 'aico:provider-updates-dismissed'
 const TOOL_MODEL_PROVIDERS: Readonly<Record<string, readonly string[]>> = {
   'claude-code': ['claude'],
   codex: ['codex', 'openai'],
-  agy: ['gemini'],
+  agy: ['gemini', 'antigravity-3p'],
   pi: [
+    'google-ai-ultra',
     'opencode-go',
     'openai',
     'claude',
@@ -263,11 +265,14 @@ export function deriveIndicatorState(input: {
 export function modelsForTool(
   models: readonly CatalogModelItem[],
   toolSlug: string,
+  host = 'local',
 ): CatalogModelItem[] {
   const providers = TOOL_MODEL_PROVIDERS[toolSlug] ?? []
+  const picker = host === 'local' ? toolSlug : `${host}/${toolSlug}`
   const matched = models.filter(
     (model) =>
-      model.discoveredBy === toolSlug || providers.includes(model.provider),
+      model.listed?.[picker] ??
+      (model.discoveredBy === toolSlug || providers.includes(model.provider)),
   )
   return [...matched].sort((a, b) => {
     if (a.isNew !== b.isNew) return a.isNew ? -1 : 1

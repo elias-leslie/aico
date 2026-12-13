@@ -185,6 +185,32 @@ describe('models.discovered.json overlay', () => {
     expect(JSON.stringify(overlayRoute)).not.toContain('gpt-99-untested')
   })
 
+  it('uses current family aliases while preserving explicit model and provider choices', () => {
+    const catalog = new Catalog(MODELS, { overlayPath: null })
+    for (const [alias, id] of Object.entries({
+      codex: 'codex/gpt-6.2-sol',
+      'codex-sol': 'codex/gpt-6.2-sol',
+      'codex-astra': 'codex/gpt-6.3-astra',
+      'codex-luna': 'codex/gpt-6-luna',
+      'codex-terra': 'codex/gpt-6.1-terra',
+      'gpt-6.1-terra': 'codex/gpt-6.1-terra',
+      'gpt-6.1-sol': 'codex/gpt-6.1-sol',
+      'openai/gpt-6.1-terra': 'openai/gpt-6.1-terra',
+      gemini: 'gemini-4-neon-medium',
+      'flash-lite': 'gemini-3.5-flash-lite',
+      'go-glm': 'opencode-go/glm-5.4',
+      'go-minimax': 'opencode-go/minimax-m4',
+      'go-kimi': 'opencode-go/kimi-k3.1-pro',
+      'go-qwen': 'opencode-go/qwen4-max',
+    })) {
+      expect(catalog.get(alias)?.id).toBe(id)
+    }
+    for (const model of MODELS) {
+      expect(catalog.get(model.id)?.id).toBe(model.id)
+      for (const alias of model.aliases) expect(catalog.get(alias)?.id).toBe(model.id)
+    }
+  })
+
   it('registers Codex GPT-6.3 Astra and GPT-6.2 models with expected aliases and context windows', () => {
     const catalog = new Catalog(MODELS, { overlayPath: null })
 

@@ -29,6 +29,7 @@ import {
 import { execArgv } from '@aico/fleet/exec'
 import { shellQuoteMinimal as shellQuote } from '@aico/shared/shell-quote'
 import type { HostInfo, SessionDescriptor, TetherClient } from '@aico/tether-client'
+import { type Facts, routeFacts } from '@aico/usage'
 import { objectBody, RAW, type Router, sendJson } from './http'
 import { HttpError } from './tether'
 
@@ -180,6 +181,8 @@ export interface ProviderUpdatesDeps {
   now?: () => number
   fetchLatestVersion?: LatestVersionFetcher
   runCommand?: StreamingCommandRunner
+  refreshAuth?: () => Promise<void>
+  codexModels?: () => Facts['codex_models']
 }
 
 const HOST_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
@@ -492,6 +495,8 @@ class ProviderUpdatesService {
   private readonly now: () => number
   private readonly fetchLatest: LatestVersionFetcher
   private readonly runCmd: StreamingCommandRunner
+  private readonly refreshAuth?: () => Promise<void>
+  private readonly codexModels: () => Facts['codex_models']
 
   private checkedAt: number | null = null
   private checking = false
@@ -516,6 +521,23 @@ class ProviderUpdatesService {
     this.now = deps.now ?? Date.now
     this.fetchLatest = deps.fetchLatestVersion ?? defaultLatestVersionFetcher
     this.runCmd = deps.runCommand ?? defaultStreamingRunner
+    this.refreshAuth = deps.refreshAuth
+    this.codexModels =
+      deps.codexModels ??
+      (() => {
+        const usage = routeFacts(this.dataDir, new Date(this.now()).toISOString())
+        return 'facts' in usage ? usage.facts.codex_models : undefined
+      })
+  }
+
+  /** Owner maintenance tick. Reuse the normal provider cache and single in-flight check. */
+  async refreshIfDue(): Promise<void> {
+    if (
+      this.activeRunId ||
+      (this.checkedAt !== null && this.now() - this.checkedAt < NPM_CACHE_TTL_MS)
+    )
+      return
+    await this.check()
   }
 
   /** Return the merged static + `models.discovered.json` catalog with 7-day `isNew` flags. */
@@ -555,6 +577,9 @@ class ProviderUpdatesService {
   }
 
   private async performCheck(forceLatest: boolean): Promise<ProviderUpdatesSnapshot> {
+    void this.refreshAuth?.().catch(() =>
+      console.warn('[aico-web] Could not recheck model sign-in'),
+    )
     const overrides = loadProviderUpdatesConfig(this.configFile, this.env)
     const [roster, sessions] = await Promise.all([
       this.tether
@@ -633,10 +658,14 @@ class ProviderUpdatesService {
 
     // Collect discovered models across probed hosts and merge into `models.discovered.json`.
     const discoveredInputs: DiscoveredModelInput[] = []
-    for (const payload of probedByHost.values()) {
+    // Owned remotes contribute names, never evidence that a model is on the local account.
+    const listed: Record<string, string[]> = {}
+    for (const [host, payload] of probedByHost) {
       if (!payload?.items) continue
       for (const item of payload.items) {
         if (!item.discoveredModels?.length) continue
+        const picker = host === 'local' ? item.slug : `${host}/${item.slug}`
+        listed[picker] = item.discoveredModels.map((model) => model.id)
         for (const model of item.discoveredModels) {
           discoveredInputs.push({
             id: model.id,
@@ -651,17 +680,23 @@ class ProviderUpdatesService {
         }
       }
     }
-    if (discoveredInputs.length > 0) {
-      const file = discoveredModelsPath(this.dataDir)
-      const existing = readDiscoveredModels(file)
-      const merged = mergeDiscoveredModels(
-        existing,
-        discoveredInputs,
-        MODELS,
-        new Date(this.now()).toISOString(),
-      )
-      writeDiscoveredModels(file, merged, new Date(this.now()).toISOString())
+    // The usage collector already reads all pages of the account's Codex picker.
+    const choices = this.codexModels()
+    if (choices?.length) {
+      listed.codex = choices.map(({ model }) => `codex/${model}`)
+      for (const { model } of choices)
+        discoveredInputs.push({
+          id: `codex/${model}`,
+          name: model,
+          provider: 'codex',
+          discoveredBy: 'codex',
+        })
     }
+    const file = discoveredModelsPath(this.dataDir)
+    const existing = readDiscoveredModels(file)
+    const checked = new Date(this.now()).toISOString()
+    const merged = mergeDiscoveredModels(existing, discoveredInputs, MODELS, checked)
+    writeDiscoveredModels(file, merged, checked, listed)
 
     // Resolve unique npm packages to query latest versions for.
     const packagesToFetch = new Set<string>()

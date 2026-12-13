@@ -1938,12 +1938,17 @@ export class WebStore {
   /** List local raw activity events for a project (optionally filtered by user and time window). */
   listTimeActivity(filter: {
     projectId: string
+    sessionId?: string
     userEmail?: string
     fromMs?: number
     toMs?: number
   }): TimeActivityRow[] {
     const clauses: string[] = ['project_id = ?']
     const values: Value[] = [filter.projectId.trim().toLowerCase()]
+    if (filter.sessionId) {
+      clauses.push('session_id = ?')
+      values.push(filter.sessionId)
+    }
     if (filter.userEmail) {
       clauses.push('user_email = ?')
       values.push(filter.userEmail.trim().toLowerCase())
@@ -2107,7 +2112,8 @@ export class WebStore {
     return Boolean(
       this.db
         .prepare(`SELECT 1 FROM time_activity
-      WHERE user_email IN (${parameters}) AND project_id!=? AND at BETWEEN ? AND ? LIMIT 1`)
+      WHERE user_email IN (${parameters}) AND project_id!=? AND at BETWEEN ? AND ?
+        ${entry.source_ref?.startsWith('clock:') ? "AND kind NOT IN ('ws_visible','git_commit')" : ''} LIMIT 1`)
         .get(
           ...identities,
           entry.project_id,

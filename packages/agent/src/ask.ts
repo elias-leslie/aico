@@ -1,9 +1,9 @@
 // `aico prompt-model MODEL "question"`: one question to one model, no tools, an answer or a typed
 // failure. The model goes through the same rules as a run (route() deny rows for the
 // role and project, the harness's provider allowlist). Claude runs only as `claude -p`
-// with tools off and never with an Anthropic API key; Gemini runs as `agy -p` with tools
-// locked down, allowing only a staged-image reader for image requests; Codex and
-// the OpenCode Go models run through pi-ai with the harness's providers. The only time
+// with tools off and never with an Anthropic API key; Gemini uses Antigravity or Pi's
+// Google AI Ultra subscription, with the selected CLI handling its own sign-in. Codex uses its native
+// subscription for text. Image requests and OpenCode Go use pi-ai. The only time
 // bound is on wire silence (data/harness.json, `ask`): that long with no bytes from the
 // model means a dead connection and the call stops. With --schema the answer is checked
 // against the schema (src/schema.ts) and a mismatch is a failure, not an answer.
@@ -27,7 +27,9 @@ import { agyAnswerFlags, agyReaderFlags } from '@aico/shared/agy-lockdown'
 import type { AssistantMessage, Models } from '@earendil-works/pi-ai'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import { dataDir } from './cli'
-import { type ModelRefusal, type ModelSwap, refusalOf, swapOf } from './outcomes'
+import { codexAnswer } from './codex-answer'
+import { issueOf, type ModelHealth, observeModel, recordModelHealth } from './model-health'
+import { type AskOutcome, type ProviderUnavailable, refusalOf, swapOf } from './outcomes'
 import { allowedModels, sessionHeaders } from './providers'
 import {
   type ContextRules,
@@ -53,23 +55,12 @@ Asks one model one question, with no tools. The answer goes to stdout.
   --role ROLE     the role whose launch rules and deny rows apply (default: lookup)
   --effort LEVEL  thinking level (default: the model's own; pi-ai models: medium)
   --json          print the whole outcome as JSON
-Claude runs as claude -p with tools off, Gemini as agy, Codex through Aico's harness; the
+Claude runs as claude -p with tools off, Gemini via agy or Pi Ultra, Codex through Aico's harness. The
 Anthropic API is never called. The only time limit is wire silence (5 min with no bytes).
 Exit: 0 answered, 1 error or silent connection, 2 usage, 3 refused by the rules,
 4 the model refused or was swapped, 5 the answer did not fit --schema.`
 
-type ProviderUnavailable = 'auth' | 'quota' | 'transport'
-
-export type AskOutcome =
-  | { kind: 'done'; model: string; text: string; data?: unknown }
-  | Refused
-  | { kind: 'model_refused'; model: string; refusal: ModelRefusal }
-  | ModelSwap
-  | { kind: 'silent'; model: string; seconds: number }
-  | { kind: 'tool_denied'; model: string; detail: string }
-  | { kind: 'schema_invalid'; model: string; errors: string[]; text: string }
-  | { kind: 'bad_input'; detail: string; too_big?: true }
-  | { kind: 'error'; model: string; detail: string; provider_unavailable?: ProviderUnavailable }
+export type { AskOutcome } from './outcomes'
 
 export interface AskResult {
   outcome: AskOutcome
@@ -89,6 +80,10 @@ export interface AskRequest {
   publicSearch?: boolean
   /** Keep agy's no-tool agent even for schema requests. */
   schemaInPrompt?: boolean
+  /** Use the installed Codex subscription for a text-only review. */
+  codexSubscription?: boolean
+  /** A caller with fallbacks publishes the final result of the whole chain. */
+  health?: ModelHealth[]
   cwd: string
 }
 
@@ -98,8 +93,8 @@ export interface AskDeps {
   context?: ContextRules | Refused
   /** The pi-ai providers (default: the harness's allowed ones with Pi's credentials). */
   models?: Models
-  /** The claude and agy commands. */
-  bins?: { claude?: string; agy?: string }
+  /** Native model commands. */
+  bins?: { codex?: string; claude?: string; agy?: string; pi?: string }
   harness?: Harness
   catalog?: Catalog
   /** Wire silence in ms (default: harness.json). */
@@ -324,14 +319,17 @@ async function viaClaude(
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !API_ENV.test(k)))
   const run = await runCli(deps.bins?.claude ?? 'claude', args, prompt, env, scratch, silenceMs)
   if (run.silent) return silentOutcome(entry.id, silenceMs)
-  if (run.missing) return failed(entry.id, 'the claude command is not installed')
-  const result = jsonLines(run.lines)
-    .reverse()
-    .find((line) => line.type === 'result')
+  if (run.missing)
+    return failed(entry.id, 'the claude command is not installed', NO_TOKENS, 'transport')
+  const events = jsonLines(run.lines)
+  const result = events.findLast((line) => line.type === 'result')
   if (!result)
-    return failed(
+    return subscriptionFailure(
       entry.id,
-      `claude -p ended without a result (exit ${run.code}): ${run.stderr.trim()}`,
+      'Claude',
+      NO_TOKENS,
+      events.findLast((e) => e.type === 'error'),
+      run.stderr,
     )
   const usage = (result.usage ?? {}) as Record<string, unknown>
   const tokens = {
@@ -339,10 +337,14 @@ async function viaClaude(
     output: num(usage.output_tokens),
   }
   if (result.is_error || result.subtype !== 'success')
-    return failed(
+    return subscriptionFailure(
       entry.id,
-      `claude -p: ${String(result.result ?? result.subtype ?? 'failed')}`,
+      'Claude',
       tokens,
+      result.errors,
+      result.result,
+      result.subtype,
+      run.stderr,
     )
   if (result.stop_reason === 'refusal')
     return {
@@ -364,21 +366,38 @@ async function viaClaude(
   return { outcome: { text, data: result.structured_output }, tokens }
 }
 
-/** Failures shared by every model on the same Antigravity subscription. */
-function agyUnavailable(detail: string): ProviderUnavailable | undefined {
-  if (
-    /\b(?:unauthenticated|authentication (?:failed|required)|not (?:logged|signed) in|sign[ -]in required|login required|invalid (?:access token|credentials))\b/i.test(
-      detail,
-    )
-  )
-    return 'auth'
-  if (
+/** Raw diagnostics can contain the prompt or credentials. Classify locally before discarding them. */
+function subscriptionFailure(
+  model: string,
+  tool: string,
+  tokens: Answer['tokens'],
+  ...diagnostics: unknown[]
+): Answer {
+  const detail = diagnostics
+    .filter(Boolean)
+    .map((part) => (typeof part === 'string' ? part : JSON.stringify(part)))
+    .join('\n')
+  const issue = issueOf({ kind: 'error', model, detail })
+  if (issue === 'missing')
+    return failed(model, `${tool} model not found or no longer supported.`, tokens)
+  if (issue === 'auth') return failed(model, `${tool} authentication failed.`, tokens, 'auth')
+  // A model rate limit alone must not disqualify other models on this provider.
+  const accountLimit =
     /\b(?:account|subscription|plan)\b.{0,80}\b(?:quota|usage|rate)\b.{0,45}\b(?:limit|exceeded|exhausted|reached)\b|\b(?:quota|usage limit)\b.{0,45}\b(?:account|subscription|plan)\b/i.test(
       detail,
     )
+  if (issue === 'quota' || accountLimit)
+    return failed(
+      model,
+      `${tool} quota or rate limit reached.`,
+      tokens,
+      accountLimit ? 'quota' : undefined,
+    )
+  return failed(
+    model,
+    /\boverloaded\b/i.test(detail) ? `${tool} is overloaded.` : `${tool} is unavailable.`,
+    tokens,
   )
-    return 'quota'
-  return undefined
 }
 
 /** `agy -p` answers from text, or reads only staged images under the existing reader policy. */
@@ -450,11 +469,12 @@ async function viaAgy(
   const found = events.reverse().find((line) => line.event === 'result')
   const result = found?.result as Record<string, unknown> | undefined
   if (!result)
-    return failed(
+    return subscriptionFailure(
       entry.id,
-      `agy ended without a result (exit ${run.code}): ${run.stderr.trim()}`,
+      'Antigravity',
       NO_TOKENS,
-      agyUnavailable(run.stderr),
+      events.find((e) => e.event === 'error'),
+      run.stderr,
     )
   const usage = (result.usage ?? {}) as Record<string, unknown>
   const tokens = { input: num(usage.input_tokens), output: num(usage.output_tokens) }
@@ -482,12 +502,7 @@ async function viaAgy(
       harness,
     )
     if (refusal) return { outcome: { kind: 'model_refused', model: entry.id, refusal }, tokens }
-    return failed(
-      entry.id,
-      `agy: ${detail} ${response}`.trim(),
-      tokens,
-      agyUnavailable(detail) ?? agyUnavailable(run.stderr),
-    )
+    return subscriptionFailure(entry.id, 'Antigravity', tokens, detail, response, run.stderr)
   }
   if (
     req.publicSearch &&
@@ -588,6 +603,97 @@ async function viaOllama(
   }
 }
 
+// Pi owns the Google AI Ultra sign-in. Use its supported JSON interface rather
+// than importing Pi's app-specific OAuth client or reading its credentials.
+async function viaPiCli(
+  entry: { id: string; provider: string },
+  prompt: string,
+  system: string,
+  req: AskRequest,
+  deps: AskDeps,
+  silenceMs: number,
+  scratch: string,
+): Promise<Answer> {
+  const model = entry.id.slice(entry.provider.length + 1)
+  const args = [
+    '--mode',
+    'json',
+    '--provider',
+    entry.provider,
+    '--model',
+    model,
+    '--no-session',
+    '--no-tools',
+    '--no-mcp',
+    '--no-extensions',
+    '--no-context-files',
+    '--no-skills',
+    '--no-prompt-templates',
+    '--system-prompt',
+    system,
+  ]
+  if (req.effort) args.push('--thinking', req.effort)
+  const run = await runCli(deps.bins?.pi ?? 'pi', args, prompt, process.env, scratch, silenceMs)
+  if (run.silent) return silentOutcome(entry.id, silenceMs)
+  if (run.missing)
+    return failed(entry.id, 'The Pi command is not installed.', NO_TOKENS, 'transport')
+  const events = jsonLines(run.lines)
+  const message = events
+    .filter((e) => e.type === 'message_end')
+    .map((e) => e.message as AssistantMessage | undefined)
+    .findLast((m) => m?.role === 'assistant')
+  if (!message)
+    return subscriptionFailure(
+      entry.id,
+      'Pi',
+      NO_TOKENS,
+      events.findLast((e) => e.type === 'error'),
+      run.stderr,
+    )
+  const tokens = {
+    input: num(message.usage?.input) + num(message.usage?.cacheRead),
+    output: num(message.usage?.output),
+  }
+  const refusal = refusalOf(message, deps.harness ?? HARNESS)
+  if (refusal) return { outcome: { kind: 'model_refused', model: entry.id, refusal }, tokens }
+  if (message.stopReason === 'aborted') return failed(entry.id, 'aborted', tokens)
+  if (run.code !== 0 || message.stopReason !== 'stop')
+    return subscriptionFailure(
+      entry.id,
+      'Pi',
+      tokens,
+      message.errorMessage,
+      message.rawStopReason,
+      run.stderr,
+    )
+  if (message.provider !== entry.provider || message.model !== model)
+    return {
+      outcome: {
+        kind: 'model_swap',
+        requested: entry.id,
+        served: `${message.provider}/${message.model}`,
+      },
+      tokens,
+    }
+  const swap = swapOf(message, model)
+  if (swap) return { outcome: swap, tokens }
+  if (
+    events.some((e) => e.type === 'tool_execution_start') ||
+    message.content?.some((p) => p.type === 'toolCall')
+  )
+    return {
+      outcome: { kind: 'tool_denied', model: entry.id, detail: 'Pi requested a tool.' },
+      tokens,
+    }
+  const text = message.content
+    ?.filter((p) => p.type === 'text')
+    .map((p) => p.text)
+    .join('')
+  return text?.trim()
+    ? { outcome: { text }, tokens }
+    : failed(entry.id, 'Pi returned no text.', tokens)
+}
+
 const CLAUDE_API = 'anthropic-messages'
 
 /** pi-ai: a stream with no event for `silenceMs` is aborted. */
@@ -656,8 +762,15 @@ async function viaPi(
     }
     const refusal = refusalOf(message, harness)
     if (refusal) return { outcome: { kind: 'model_refused', model: entry.id, refusal }, tokens }
-    if (message.stopReason === 'error' || message.stopReason === 'aborted')
-      return failed(entry.id, message.errorMessage ?? message.stopReason, tokens)
+    if (message.stopReason === 'aborted') return failed(entry.id, 'aborted', tokens)
+    if (message.stopReason === 'error')
+      return subscriptionFailure(
+        entry.id,
+        'Pi',
+        tokens,
+        message.errorMessage,
+        message.rawStopReason,
+      )
     const swap = swapOf(message, name)
     if (swap) return { outcome: swap, tokens }
     const text = message.content
@@ -667,7 +780,7 @@ async function viaPi(
     return { outcome: { text }, tokens }
   } catch (error) {
     if (watch.silent) return silentOutcome(entry.id, silenceMs)
-    return failed(entry.id, (error as Error).message)
+    return subscriptionFailure(entry.id, 'Pi', NO_TOKENS, (error as Error).message)
   } finally {
     watch.stop()
   }
@@ -733,11 +846,16 @@ export async function ask(
   const started = Date.now()
   const harness = deps.harness ?? HARNESS
   const catalog = deps.catalog ?? new Catalog()
-  const finish = (outcome: AskOutcome, tokens = NO_TOKENS): AskResult => ({
-    outcome,
-    tokens,
-    wallMs: Date.now() - started,
-  })
+  let project: string | undefined
+  let route = req.model
+  const finish = (outcome: AskOutcome, tokens = NO_TOKENS): AskResult => {
+    const item = observeModel(route, outcome, project)
+    if (item) {
+      if (req.health) req.health.push(item)
+      else if (!deps.context && !deps.bins && !deps.models) recordModelHealth(dataDir(env), [item])
+    }
+    return { outcome, tokens, wallMs: Date.now() - started }
+  }
   const bad = (detail: string) => finish({ kind: 'bad_input', detail })
 
   if (req.publicSearch && (req.files?.length || req.images?.length))
@@ -772,13 +890,19 @@ export async function ask(
   const context = deps.context ?? readPolicy(contextDbPath(dataDir(env)))
   if ('kind' in context) return finish(context)
   const role = req.role ?? harness.ask.default_role
-  const project = projectFor(context.projects, req.cwd)
+  project = projectFor(context.projects, req.cwd)
   const resolved = resolveModel(context, catalog, harness, role, project, req.model)
   if ('kind' in resolved) return finish(resolved)
-  const { entry, run } = resolved
+  const { entry } = resolved
   const egress = roleEgress(harness, role)
   if ('kind' in egress) return finish(egress)
-  if (run === 'claude' || run === 'agy') {
+  // Native Codex has its own renewable session. Pi still handles images and
+  // roles that require an endpoint Aico can verify.
+  const native =
+    req.codexSubscription ?? (!deps.models && !req.images?.length && egress.hosts === null)
+  const run = native && entry.provider === 'codex' ? 'codex' : resolved.run
+  route = run === 'pi-ai' && entry.provider === 'codex' ? 'pi/' + entry.id : entry.id
+  if (run === 'codex' || run === 'claude' || run === 'agy' || run === 'pi-cli') {
     const denied = transportRefusal(egress, entry.id)
     if (denied) return finish(denied)
   }
@@ -805,23 +929,50 @@ export async function ask(
   const scratch = mkdtempSync(join(tmpdir(), 'aico-ask-'))
   let answer: Answer
   try {
-    answer =
-      run === 'claude'
-        ? await viaClaude(entry, `${system}\n\n${user}`, req, req.schema, deps, silenceMs, scratch)
-        : run === 'agy'
-          ? await viaAgy(
+    if (run === 'codex') {
+      const watch = silenceWatch(silenceMs)
+      try {
+        answer = await codexAnswer(
+          deps.bins?.codex ?? 'codex',
+          entry.id,
+          system,
+          user,
+          req,
+          scratch,
+          watch,
+        )
+        if (watch.silent) answer = silentOutcome(entry.id, silenceMs)
+      } finally {
+        watch.stop()
+      }
+    } else
+      answer =
+        run === 'claude'
+          ? await viaClaude(
               entry,
               `${system}\n\n${user}`,
               req,
               req.schema,
               deps,
-              harness,
               silenceMs,
               scratch,
             )
-          : run === 'ollama'
-            ? await viaOllama(entry.id, user, system, req, harness, silenceMs, egress, env)
-            : await viaPi(entry, user, system, req, deps, harness, silenceMs, egress)
+          : run === 'agy'
+            ? await viaAgy(
+                entry,
+                `${system}\n\n${user}`,
+                req,
+                req.schema,
+                deps,
+                harness,
+                silenceMs,
+                scratch,
+              )
+            : run === 'pi-cli'
+              ? await viaPiCli(entry, user, system, req, deps, silenceMs, scratch)
+              : run === 'ollama'
+                ? await viaOllama(entry.id, user, system, req, harness, silenceMs, egress, env)
+                : await viaPi(entry, user, system, req, deps, harness, silenceMs, egress)
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

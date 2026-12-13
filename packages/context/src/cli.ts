@@ -44,7 +44,7 @@ import {
   type Tier,
   type Where,
 } from './memory'
-import { Catalog } from './models'
+import { Catalog, readModelListings } from './models'
 import { getPrompt, listPrompts, promptRevisions, putPrompt } from './prompts'
 import {
   applyReplica,
@@ -430,7 +430,7 @@ function models(db: Database, argv: string[], io: ContextCliIo): number {
   try {
     payload = route(
       policy,
-      new Catalog(),
+      new Catalog(undefined, { listed: io.dataDir ? readModelListings(io.dataDir) : {} }),
       { role, ...(tool && { tool }), ...(model && { model }), ...(project && { project }) },
       facts,
       now,

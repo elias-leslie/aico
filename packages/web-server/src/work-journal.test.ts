@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest'
 import { WebStore } from './db'
 import {
   fingerprint,
+  mergeWorkNotes,
   pendingEntry,
   pendingWork,
   preferences,
@@ -11,6 +12,7 @@ import {
   saveWork,
   siteCheckNote,
   suggestBatch,
+  workNotes,
 } from './invoice-work'
 import { collectWorkNotes } from './work-journal'
 
@@ -122,6 +124,8 @@ it('keeps the result of a long turn across refreshes and never creates time for 
     store.upsertProjectSettings(projectId, { billingEnabled: true })
     for (const [kind, offset] of [
       ['ws_input', 0],
+      ['ws_visible', 3],
+      ['attention', 6],
       ['ws_visible', 25],
     ] as const)
       store.recordTimeActivity({ projectId, userEmail, sessionId, kind, at: at + offset * min })
@@ -159,10 +163,100 @@ it('keeps the result of a long turn across refreshes and never creates time for 
     const events = store.listTimeActivity({ projectId })
     expect(events.map((row) => JSON.parse(row.meta_json ?? '{}').workNotes)).toEqual([
       ['Checked Sunday service times.'],
+      undefined,
+      undefined,
       ['Tested the welcome video.'],
     ])
-    expect(events.map((row) => row.at)).toEqual([at, at + 25 * min])
+    expect(events.map((row) => row.at)).toEqual([at, at + 3 * min, at + 6 * min, at + 25 * min])
     expect(store.listTimeEntries()).toEqual([])
+  } finally {
+    store.close()
+  }
+})
+
+it('resumes the same owner’s conversation without replaying it or borrowing another person’s reply', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  try {
+    const projectId = 'booking'
+    const userEmail = 'owner@example.org'
+    const at = Date.parse('2026-12-12T12:00:00Z')
+    store.upsertProjectSettings(projectId, { billingEnabled: true })
+    let sessionId = 'old'
+    store.setSessionOwner(sessionId, userEmail, 'Owner')
+    store.recordTimeActivity({ projectId, userEmail, sessionId, kind: 'ws_input', at })
+    const historyEvents = vi.fn(async (_: string, { from }: { from: number }) => ({
+      size: from === 0 ? 10 : 20,
+      newer: null,
+      items:
+        from === 0
+          ? [{ role: 'user', at, text: 'Private request', kind: 'text' }]
+          : [
+              { role: 'assistant', at: at + 5000, text: 'Another person’s reply.', kind: 'text' },
+              { role: 'user', at: at + 600000, text: 'Resumed request', kind: 'text' },
+              { role: 'assistant', at: at + 720000, text: 'Fixed directory search.', kind: 'text' },
+            ],
+    }))
+    const tether = {
+      history: async () => ({
+        items: [{ id: 'record', sessionId, project: projectId, startedAt: at }],
+      }),
+      historyEvents,
+    } as unknown as TetherClient
+    const run = () => collectWorkNotes(store, tether, { list: () => [] }, projectId, userEmail)
+    await run()
+    sessionId = 'peer'
+    store.setSessionOwner(sessionId, 'peer@example.org', 'Contributor')
+    await run()
+    expect(historyEvents).toHaveBeenCalledTimes(1)
+    sessionId = 'resumed'
+    store.setSessionOwner(sessionId, userEmail, 'Owner')
+    store.recordTimeActivity({ projectId, userEmail, sessionId, kind: 'ws_input', at: at + 600000 })
+    await run()
+    expect(historyEvents.mock.calls.map(([, query]) => query.from)).toEqual([0, 10])
+    expect(store.listTimeActivity({ projectId }).map((row) => workNotes(row.meta_json))).toEqual([
+      [],
+      ['Fixed directory search.'],
+    ])
+  } finally {
+    store.close()
+  }
+})
+
+it('keeps completed work beside site checks without storing private sentences or traffic counts', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  try {
+    const projectId = 'booking'
+    const userEmail = 'owner@example.org'
+    const sessionId = 'review'
+    const at = Date.parse('2026-12-12T12:00:00Z')
+    store.upsertProjectSettings(projectId, { billingEnabled: true })
+    store.recordTimeActivity({ projectId, userEmail, sessionId, kind: 'ws_input', at })
+    const key = fingerprint([projectId, sessionId, 'record', userEmail])
+    store.recordWorkNotes('work-journal:v3:' + key, 100, new Map(), '')
+    const historyEvents = vi.fn(async (_: string, { before }: { before?: number }) => ({
+      size: 100,
+      newer: null,
+      items: before
+        ? [
+            'Reviewed the signup form. Website status checked. Traffic: 39 visits. Backups successful.',
+            'Updated the directory. Private cost was $72. Account number 55555555.',
+            'Do not bill. Added new translations.',
+          ].map((text) => ({ role: 'assistant', kind: 'text', at: at + 1, text }))
+        : [],
+    }))
+    const tether = {
+      history: async () => ({
+        items: [{ id: 'record', sessionId, project: projectId, startedAt: at }],
+      }),
+      historyEvents,
+    } as unknown as TetherClient
+    await collectWorkNotes(store, tether, { list: () => [] }, projectId, userEmail)
+    expect(historyEvents.mock.calls.map(([, query]) => query.before)).toEqual([100, undefined])
+    expect(workNotes(store.listTimeActivity({ projectId })[0].meta_json)).toEqual([
+      'Reviewed the signup form.',
+      'Checked site availability, traffic, and backups.',
+      'Updated the directory.',
+    ])
   } finally {
     store.close()
   }
@@ -266,4 +360,13 @@ it('recovers recent site checks from the previous cursor, groups them and keeps 
   } finally {
     store.close()
   }
+})
+
+it('keeps all checks when later sentences fill the journal', () => {
+  const notes = mergeWorkNotes(
+    ['Checked site availability and traffic.', 'Reviewed the website.', 'Verified the forms.'],
+    ['Checked backups.', 'Tested the signup flow.'],
+  )
+  expect(notes).toContain('Checked site availability, traffic, and backups.')
+  expect(notes).toContain('Tested the signup flow.')
 })

@@ -14,6 +14,7 @@ import {
   formatHoursDecimal,
   formatDuration as hours,
   type InvoiceSnapshot,
+  type InvoiceWorkReview,
   formatMoney as money,
   type ProjectTimeResponse,
   previewInvoice,
@@ -191,6 +192,74 @@ interface Props {
 
 function hasExtraApproval({ approval }: BillingCycle) {
   return (approval.extraCents ?? approval.extraMinutes) > 0
+}
+
+function ReviewStatus({ review }: { review: InvoiceWorkReview }) {
+  const { reviewedMinutes, pendingMinutes, flaggedMinutes, flags } = review
+  const reasons = new Map<string, typeof flags>()
+  for (const flag of flags) {
+    const same = reasons.get(flag.reason) ?? []
+    same.push(flag)
+    reasons.set(flag.reason, same)
+  }
+  return (
+    <div data-no-print="true">
+      <p role="status">
+        {reviewedMinutes
+          ? 'AI reviewed descriptions for ' + hours(reviewedMinutes)
+          : 'AI review'}
+        {pendingMinutes > 0 && ' · ' + hours(pendingMinutes) + ' pending'}
+        {flaggedMinutes > 0 && ' · ' + hours(flaggedMinutes) + ' flagged'}
+      </p>
+      {(pendingMinutes > 0 || flaggedMinutes > 0) && (
+        <p>
+          You can download both drafts. Aico will hold the invoice and any
+          approval emails until{' '}
+          {flaggedMinutes
+            ? 'the flagged time is resolved'
+            : 'AI review finishes'}
+          .
+        </p>
+      )}
+      {flags.length > 0 && (
+        <details className={css.panel}>
+          <summary>Flagged entries · Private</summary>
+          <div className={css.groups}>
+            {Array.from(reasons, ([reason, entries]) => (
+              <div key={reason}>
+                <div>
+                  <p>{reason}</p>
+                  <details>
+                    <summary>
+                      {entries.length === 1
+                        ? 'View entry'
+                        : 'View ' + entries.length + ' entries'}
+                    </summary>
+                    {entries.map((flag) => (
+                      <p key={flag.id}>
+                        <time dateTime={flag.started_at}>
+                          {new Date(flag.started_at).toLocaleString(undefined, {
+                            dateStyle: 'medium',
+                            timeStyle: 'short',
+                          })}
+                        </time>{' '}
+                        · {hours(flag.minutes)}
+                      </p>
+                    ))}
+                  </details>
+                </div>
+                <strong>
+                  {hours(
+                    entries.reduce((total, flag) => total + flag.minutes, 0),
+                  )}
+                </strong>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+    </div>
+  )
 }
 
 function DeliveryForm({
@@ -454,7 +523,10 @@ export function MonthlyBilling({
       ? extra > approval.extraMinutes
       : (plan?.overage_cents ?? 0) > approval.extraCents) ||
     spent > Math.max(cycle.expenseLimit, approval.expenseCents)
-  const blocked = !!ready?.blockingCount || !!ready?.behindPeers?.length
+  const review = ready?.workReview
+  const reviewHold = !!review?.pendingMinutes || !!review?.flaggedMinutes
+  const blocked =
+    reviewHold || !!ready?.blockingCount || !!ready?.behindPeers?.length
   const today = data.owner_today ?? from
   const pendingPrevious =
     current &&
@@ -777,7 +849,12 @@ export function MonthlyBilling({
                   )}
                   {!saved && (
                     <>
-                      {blocked && (
+                      {data.is_owner &&
+                        review &&
+                        (reviewHold || review.reviewedMinutes > 0) && (
+                          <ReviewStatus review={review} />
+                        )}
+                      {blocked && !reviewHold && (
                         <p role="alert">
                           Some records need attention before issue. Check
                           Activity for overlapping work or missing updates.
@@ -803,7 +880,7 @@ export function MonthlyBilling({
                       ) : (
                         !hasExtraApproval(cycle) &&
                         !extra &&
-                        (autoRequest ? (
+                        (autoRequest && !reviewHold ? (
                           <p role="status">
                             Aico will request up to{' '}
                             {formatHoursDecimal(mail.overage.requestMinutes)}{' '}
@@ -874,7 +951,9 @@ export function MonthlyBilling({
                           onClick={() => void documentAction('progress')}
                         >
                           <Download size={14} />
-                          Save progress PDF
+                          {blocked
+                            ? 'Save draft progress PDF'
+                            : 'Save progress PDF'}
                         </button>
                       </>
                     )}
@@ -938,7 +1017,7 @@ export function MonthlyBilling({
                         )}
                         {!saved &&
                           (today < next ? (
-                            <p>Ready to issue {date(next)}.</p>
+                            <p>Invoice date {date(next)}.</p>
                           ) : (
                             <button
                               className="lantern-btn small primary"

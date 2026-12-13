@@ -405,7 +405,11 @@ export function ProviderSignInPanel({
                 onPiChoiceChange={setPiChoice}
                 flowHere={flowHere}
                 versionStatus={versionByTool.get(tool.tool)}
-                toolModels={modelsForTool(catalog.models, tool.tool)}
+                toolModels={modelsForTool(
+                  catalog.models,
+                  tool.tool,
+                  selectedHost,
+                )}
                 isUpdating={updates.activeRun?.status === 'running'}
                 onStartSignIn={(t, opts, label) =>
                   void startSignIn(t, opts, label)

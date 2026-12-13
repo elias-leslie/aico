@@ -126,6 +126,14 @@ const RULES: readonly Rule[] = [
     match: key('aico-model'),
   },
   {
+    id: 'model-health',
+    label: 'Model availability',
+    hint: 'A model failed and Aico has no record of a successful fallback.',
+    phone: false,
+    desktop: false,
+    match: key('model-health'),
+  },
+  {
     id: 'backup',
     label: 'Backup at risk',
     hint: 'A backup stayed failed or late past its retry.',

@@ -333,8 +333,9 @@ const EMPTY_MODEL_STATE: ModelCatalogStoreState = {
 }
 
 let modelState: ModelCatalogStoreState = EMPTY_MODEL_STATE
-let modelLoadedFetch: typeof fetch | null = null
-let modelInFlightFetch: typeof fetch | null = null
+type CatalogFetch = { fetch: typeof fetch; checkedAt: number | null }
+let modelLoadedFetch: CatalogFetch | null = null
+let modelInFlightFetch: CatalogFetch | null = null
 const modelListeners = new Set<() => void>()
 
 function emitModels(): void {
@@ -356,17 +357,19 @@ function getModelServerSnapshot(): ModelCatalogStoreState {
   return EMPTY_MODEL_STATE
 }
 
-function ensureModelsLoaded(): void {
+function ensureModelsLoaded(checkedAt: number | null): void {
   if (typeof globalThis.fetch !== 'function') return
-  const fetchFn = globalThis.fetch
-  if (modelLoadedFetch === fetchFn || modelInFlightFetch === fetchFn) return
-  modelInFlightFetch = fetchFn
+  const current = (entry: CatalogFetch | null) =>
+    entry?.fetch === globalThis.fetch && entry.checkedAt === checkedAt
+  if (current(modelLoadedFetch) || current(modelInFlightFetch)) return
+  const request = { fetch: globalThis.fetch, checkedAt }
+  modelInFlightFetch = request
   modelState = { ...modelState, isLoading: true }
   emitModels()
   void fetchModelCatalog()
     .then((res) => {
-      if (modelInFlightFetch !== fetchFn) return
-      modelLoadedFetch = fetchFn
+      if (modelInFlightFetch !== request) return
+      modelLoadedFetch = request
       modelState = {
         models: Array.isArray(res?.models) ? res.models : [],
         updatedAt: res?.updatedAt ?? null,
@@ -375,23 +378,28 @@ function ensureModelsLoaded(): void {
       emitModels()
     })
     .catch(() => {
-      if (modelInFlightFetch !== fetchFn) return
+      if (modelInFlightFetch !== request) return
       modelState = { ...modelState, isLoading: false }
       emitModels()
     })
     .finally(() => {
-      if (modelInFlightFetch === fetchFn) modelInFlightFetch = null
+      if (modelInFlightFetch === request) modelInFlightFetch = null
     })
 }
 
 export function useModelCatalog(enabled = true): ModelCatalogStoreState {
+  const checkedAt = useSyncExternalStore(
+    subscribe,
+    () => getSnapshot().status?.checkedAt ?? null,
+    () => null,
+  )
   const snap = useSyncExternalStore(
     subscribeModels,
     getModelSnapshot,
     getModelServerSnapshot,
   )
   useEffect(() => {
-    if (enabled) ensureModelsLoaded()
-  }, [enabled])
+    if (enabled) ensureModelsLoaded(checkedAt)
+  }, [enabled, checkedAt])
   return enabled ? snap : EMPTY_MODEL_STATE
 }

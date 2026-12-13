@@ -5,7 +5,14 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { createServer, type IncomingMessage, type RequestListener, type Server } from 'node:http'
 import { join } from 'node:path'
-import { type AskOutcome, type AskResult, ask, dataDir } from '@aico/agent'
+import {
+  type AskOutcome,
+  type AskResult,
+  ask,
+  dataDir,
+  type ModelHealth,
+  recordModelHealth,
+} from '@aico/agent'
 import { Catalog, contextDbPath, getPrompt, openContext } from '@aico/context'
 import { privateFile, secretsDir } from '@aico/fleet/secrets'
 import { NoticeError, parseNotice } from '@aico/notify'
@@ -421,8 +428,10 @@ function serviceAppsRouter(deps: ServiceAppsDeps): Router {
     if (body.effort !== undefined && typeof body.effort !== 'string')
       throw new HttpError(422, 'effort must be a string')
     const prompted = [...profile.prompts.map(readPrompt), question].join('\n\n')
+    const health: ModelHealth[] = []
     const request = {
       model: model.id,
+      health,
       cwd: process.cwd(),
       question: prompted,
       // agy's native schema mode leaves search_web available. Validate the reply here.
@@ -514,6 +523,14 @@ function serviceAppsRouter(deps: ServiceAppsDeps): Router {
           input: previous.tokens.input + result.tokens.input,
           output: previous.tokens.output + result.tokens.output,
         }
+    }
+    if (health.length) {
+      if (result.provider === 'gemini-free-tier' && result.outcome.kind === 'done')
+        health.push({ model: result.provider, issue: null, at: Date.now() })
+      recordModelHealth(
+        dataDir(env),
+        health.map((item) => ({ ...item, project: app })),
+      )
     }
     if (
       result.outcome.kind === 'error' ||

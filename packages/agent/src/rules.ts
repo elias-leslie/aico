@@ -5,7 +5,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { resolve, sep } from 'node:path'
+import { dirname, resolve, sep } from 'node:path'
 import {
   Catalog,
   contextDbPath,
@@ -14,6 +14,7 @@ import {
   loadPolicy,
   modelUsage,
   openContext,
+  readModelListings,
   route,
   routeFacts,
 } from '@aico/context'
@@ -45,7 +46,7 @@ export interface Refused {
 
 /** One model the role may run on, in chain order. */
 export interface ChainModel {
-  /** Aico's catalog id, e.g. codex/gpt-6.1-sol. */
+  /** Aico's catalog id, e.g. codex/gpt-6.2-sol. */
   id: string
   /** The pi-ai provider that serves it. */
   piProvider: string
@@ -66,6 +67,7 @@ export interface SkippedModel {
 
 export interface RoleRules {
   role: string
+  project?: string
   chain: ChainModel[]
   level: string
   tools: string[]
@@ -294,12 +296,18 @@ export function roleRules(
     wanted.push({ model: request.model, effort: null })
   }
   for (const tool of harness.chain_tools) {
-    const row = route(policy, catalog, {
-      role: request.role,
-      tool,
-      ...(request.project && { project: request.project }),
-    }).rows[0]
-    if (!row?.model || !row.allowed) continue
+    const row = route(
+      policy,
+      catalog,
+      {
+        role: request.role,
+        tool,
+        ...(request.project && { project: request.project }),
+      },
+      request.usage?.facts,
+      request.usage?.now,
+    ).rows[0]
+    if (!row?.model || !row.allowed || !row.launchable) continue
     wanted.push({ model: row.model, effort: row.effort, tool })
     for (const alt of row.alternates)
       if (typeof alt.model === 'string')
@@ -366,6 +374,7 @@ export function roleRules(
     )
   return {
     role: request.role,
+    ...(request.project && { project: request.project }),
     chain,
     level: roleData.level,
     tools,
@@ -403,7 +412,7 @@ export function loadRoleRules(
   dbPath: string,
   request: RulesRequest,
   harness: Harness = HARNESS,
-  catalog: Catalog = new Catalog(),
+  catalog: Catalog = new Catalog(undefined, { listed: readModelListings(dirname(dbPath)) }),
 ): RoleRules | Refused {
   const context = readPolicy(dbPath)
   if ('kind' in context) return context

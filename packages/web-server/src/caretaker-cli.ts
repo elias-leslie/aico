@@ -11,8 +11,9 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { allowedModels, ask, HARNESS, PiAuthStore } from '@aico/agent'
+import { ask, type ModelHealth, recordModelHealth } from '@aico/agent'
 import { Catalog, toolId } from '@aico/context'
+import { maskSecrets } from '@aico/shared/secrets'
 import { deleteStatusRow, jobSchedule, machineId, postStatusRows } from '@aico/status'
 import { registryProjects } from '@aico/tasks'
 import { generate, silenceBound } from '@aico/video'
@@ -26,6 +27,7 @@ import {
   type FixAgentRequest,
   type FixAgentResult,
   fixAgentPrompt,
+  isModelRepair,
   type ModelAnswer,
   POLICY,
   type Policy,
@@ -53,6 +55,7 @@ interface CaretakerIo {
   repoRoot: string
   env: NodeJS.ProcessEnv
   run?: Runner
+  projects?: { id: string; root: string }[]
 }
 
 /** Read power independently of the workflow row; this process proves its own host is on. */
@@ -131,11 +134,29 @@ function runCommand(
   })
 }
 
-function routes(policy: Policy, io: CaretakerIo) {
+function projectRoot(
+  io: CaretakerIo,
+  project: string,
+  projects = io.projects ?? registryProjects(io.env),
+) {
+  return projects.find((p) => p.id === project)?.root || (project === 'aico' ? io.repoRoot : '')
+}
+
+function routes(policy: Policy, io: CaretakerIo, cwd = io.repoRoot, health?: ModelHealth[]) {
   return {
-    sub: async (model: string, question: string, schema?: unknown) => {
+    sub: async (model: string, question: string, schema?: unknown, effort?: string) => {
       const { outcome } = await ask(
-        { model, question, schema, schemaInPrompt: true, role: policy.role, cwd: io.dataDir },
+        {
+          model,
+          question,
+          schema,
+          schemaInPrompt: true,
+          role: policy.role,
+          cwd,
+          health,
+          effort,
+          codexSubscription: true,
+        },
         {},
         io.env,
       )
@@ -144,8 +165,16 @@ function routes(policy: Policy, io: CaretakerIo) {
         : {
             // An answer that missed the schema may still hold the object (the model said it twice).
             text: outcome.kind === 'schema_invalid' ? outcome.text : undefined,
-            stop: !['error', 'silent', 'schema_invalid'].includes(outcome.kind),
-            failed: `${outcome.kind}: ${'detail' in outcome ? outcome.detail : 'errors' in outcome ? outcome.errors.join(', ') : ''}`,
+            stop:
+              outcome.kind === 'refused'
+                ? !['model_unknown', 'no_model', 'used_up'].includes(outcome.reason)
+                : !['error', 'silent', 'schema_invalid', 'model_swap'].includes(outcome.kind),
+            failed:
+              outcome.kind === 'refused'
+                ? outcome.reason
+                : outcome.kind === 'error'
+                  ? (outcome.provider_unavailable ?? health?.at(-1)?.issue ?? outcome.kind)
+                  : outcome.kind,
           }
     },
     free: async (model: string, question: string) =>
@@ -165,20 +194,28 @@ async function askModels(
   skipSub: boolean,
   project: string,
 ): Promise<ModelAnswer | { failed: string }> {
-  const via = routes(policy, io)
-  const models = skipSub
+  const health: ModelHealth[] = []
+  const cwd = projectRoot(io, project)
+  if (!cwd && !skipSub) return { failed: 'Cannot verify the local project for diagnosis' }
+  const via = routes(policy, io, cwd, health)
+  const choices = skipSub
     ? []
-    : await diagnosisModels(policy, await availableRoutes(io, policy.role, project))
-  if (!skipSub && !models.length) return { failed: 'No eligible subscription for diagnosis' }
-  return askChain(
-    { ...policy, models },
-    text,
-    {
-      sub: (model, question) => via.sub(model, question, ANSWER_SCHEMA),
-      free: via.free,
-    },
-    skipSub,
-  )
+    : diagnosisModels(policy, await availableRoutes(io, policy.role, project))
+  if (!skipSub && !choices.length) return { failed: 'No eligible subscription for diagnosis' }
+  try {
+    return await askChain(
+      { ...policy, models: choices.map((choice) => choice.model) },
+      text,
+      {
+        sub: (model, question) =>
+          via.sub(model, question, ANSWER_SCHEMA, choices.find((c) => c.model === model)?.effort),
+        free: via.free,
+      },
+      skipSub,
+    )
+  } finally {
+    if (health.length) recordModelHealth(io.dataDir, health)
+  }
 }
 
 type Runner = (argv: string[], cwd?: string) => Promise<{ code: number; output: string }>
@@ -187,7 +224,7 @@ interface Choice {
   tool: string
   model: string
   effort?: string
-  projectDefault: boolean
+  pinned: boolean
 }
 
 function records(value: unknown): Record<string, unknown>[] {
@@ -247,45 +284,36 @@ async function availableRoutes(
     choices.set(row.tool, {
       tool,
       model: row.model,
-      projectDefault: Boolean(row.project_default),
+      pinned: Boolean(row.project_default || row.daybreak),
       ...(typeof row.effort === 'string' && { effort: row.effort }),
     })
   }
   return choices
 }
 
-function repairChoices(choices: Map<string, Choice>): Choice[] {
-  return POLICY.fix_agent.tools.flatMap((key) => choices.get(key) ?? [])
+function repairChoices(choices: Map<string, Choice>, failed: string[] = []): Choice[] {
+  const catalog = new Catalog()
+  const broken = new Set(failed.map((model) => catalog.resolve(model)))
+  return POLICY.fix_agent.tools
+    .flatMap((key) => choices.get(key) ?? [])
+    .filter((choice) => !broken.has(catalog.resolve(choice.model)))
 }
 
-async function diagnosisModels(policy: Policy, choices: Map<string, Choice>): Promise<string[]> {
-  const models: string[] = []
+function diagnosisModels(policy: Policy, choices: Map<string, Choice>): Choice[] {
+  const models: Choice[] = []
   const catalog = new Catalog()
+  const defaults = policy.models.map((model) => catalog.get(model))
   for (const key of policy.diagnosis_tools) {
     const choice = choices.get(key)
     if (!choice) continue
-    let entry = catalog.get(choice.model)
+    const entry = catalog.get(choice.model)
     if (!entry || entry.discovered) continue
-    if (key === 'codex') {
-      // The no-tools prompt uses Pi's OpenAI sign-in, separate from the Codex terminal.
-      // A paid API key there must never stand in for subscription access.
-      const provider = HARNESS.providers.codex
-      const auth = new PiAuthStore(new Set([provider]))
-      const credentials = await auth.list().catch(() => [])
-      if (!credentials.some((credential) => credential.type === 'oauth')) continue
-      // Pi's bundled catalog can lag the CLI. Only the curated Codex alias is a
-      // substitute here, never a guessed version or a replacement for a project pin.
-      const sdk = allowedModels([provider], auth)
-      const supported = (id: string) => sdk.getModel(provider, id.replace(/^codex\//, ''))
-      if (!supported(entry.id)) {
-        const fallback = catalog.get(key)
-        if (choice.projectDefault || fallback?.provider !== key || !supported(fallback.id)) continue
-        entry = fallback
-      }
-    }
-    if (key === 'antigravity' && !choice.projectDefault && choice.model === policy.models[0])
-      models.push(...policy.models)
-    else models.push(entry.id)
+    // A short classification can use a lighter model on the same subscription.
+    // Keep the project's chosen model and effort intact, including special access.
+    const lean =
+      !choice.pinned && defaults.find((m) => m?.provider === entry.provider && !m.discovered)
+    const effort = (policy.diagnosis_effort as Record<string, string>)[key]
+    models.push(lean ? { ...choice, model: lean.id, effort } : { ...choice, model: entry.id })
   }
   return models
 }
@@ -293,7 +321,7 @@ async function diagnosisModels(policy: Policy, choices: Map<string, Choice>): Pr
 async function previewRoutes(io: CaretakerIo, project: string): Promise<number> {
   try {
     const choices = await availableRoutes(io, POLICY.role, project)
-    const models = await diagnosisModels(POLICY, choices)
+    const models = diagnosisModels(POLICY, choices)
     const repairs = repairChoices(
       POLICY.role === POLICY.fix_agent.work_role
         ? choices
@@ -304,7 +332,7 @@ async function previewRoutes(io: CaretakerIo, project: string): Promise<number> 
     )
     io.out(
       models.length
-        ? `Diagnosis first tries ${models.join(', then ')}.\n`
+        ? `Diagnosis first tries ${models.map((c) => c.model).join(', then ')}.\n`
         : 'No eligible diagnosis model.\n',
     )
     io.out(names.length ? `Repair first uses ${names[0]}.\n` : 'No eligible repair model.\n')
@@ -324,8 +352,8 @@ async function previewRoutes(io: CaretakerIo, project: string): Promise<number> 
 export async function wakeCaretakerFixAgent(
   io: CaretakerIo,
   request: FixAgentRequest,
-  run: Runner = (argv, cwd) => runCommand(io, argv, cwd),
-  projects: { id: string; root: string }[] = registryProjects(io.env),
+  run: Runner = io.run ?? ((argv, cwd) => runCommand(io, argv, cwd)),
+  projects: { id: string; root: string }[] = io.projects ?? registryProjects(io.env),
 ): Promise<FixAgentResult> {
   if (request.previousRequestId) {
     const check = await run(['st', 'aico', 'root', 'status', request.previousRequestId])
@@ -352,10 +380,8 @@ export async function wakeCaretakerFixAgent(
     }
   }
 
-  const projectRoot =
-    projects.find((item) => item.id === request.project)?.root ||
-    (request.project === 'aico' ? io.repoRoot : '')
-  if (!projectRoot)
+  const root = projectRoot(io, request.project, projects)
+  if (!root)
     return { woken: false, reason: `project ${request.project} has no local root on this machine` }
 
   let choices: Map<string, Choice>
@@ -364,7 +390,10 @@ export async function wakeCaretakerFixAgent(
   } catch {
     return { woken: false, reason: 'Could not verify model routing and installed tools' }
   }
-  const [picked] = repairChoices(choices)
+  const [picked] = repairChoices(
+    choices,
+    request.failedModels ?? (isModelRepair(request.row) ? [request.row.what] : []),
+  )
   if (!picked)
     return { woken: false, reason: 'No eligible repair tool with available subscription usage' }
   const { tool, model, effort } = picked
@@ -386,12 +415,13 @@ export async function wakeCaretakerFixAgent(
     '--project',
     request.project,
     '--project-root',
-    projectRoot,
+    root,
   ])
   if (created.code !== 0) {
     return {
       woken: false,
-      reason: created.output.trim().slice(-300) || `st aico create exited ${created.code}`,
+      reason:
+        maskSecrets(created.output.trim()).slice(-300) || `st aico create exited ${created.code}`,
     }
   }
   let session: string | null = null
@@ -417,7 +447,7 @@ function deps(
       return ((await response.json()) as { rows: ProblemRow[] }).rows
     },
     ask: (text, project) => askModels(policy, io, text, skipSub, project),
-    run: (argv) => runCommand(io, argv),
+    run: io.run ?? ((argv) => runCommand(io, argv)),
     wakeFixAgent: (request) => wakeCaretakerFixAgent(io, request),
     notify: async (notice) => {
       const response = await fetch(`${io.baseUrl}/api/notices`, {
@@ -447,7 +477,7 @@ function deps(
 
 /** The Caretaker row: its last step, so what it did shows on Status. */
 async function report(io: CaretakerIo, state: CaretakerState, failure?: string): Promise<void> {
-  const log = readLog(io)
+  const log = readLog(io, !state.said.includes('no-model'))
   const last = log.at(-1)
   // Older state kept the daily notice marker even after a successful diagnosis.
   const noModel =
@@ -480,12 +510,10 @@ async function report(io: CaretakerIo, state: CaretakerState, failure?: string):
   )
 }
 
-function readLog(io: CaretakerIo): CaretakerEvent[] {
+function readLog(io: CaretakerIo, latestOnly = false): CaretakerEvent[] {
   if (!existsSync(logFile(io))) return []
-  return readFileSync(logFile(io), 'utf8')
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as CaretakerEvent)
+  const lines = readFileSync(logFile(io), 'utf8').split('\n').filter(Boolean)
+  return (latestOnly ? lines.slice(-1) : lines).map((line) => JSON.parse(line) as CaretakerEvent)
 }
 
 /** The routes row, once per route_check_hours. It must never stop a pass. */
@@ -617,6 +645,7 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
     return command === undefined || command === '--help' || command === 'help' ? 0 : 2
   }
   const state = load(io)
+  const before = JSON.stringify(state)
   try {
     // Earlier releases recorded the affected row only in the daily log.
     if (state.said.includes('no-model') && !state.unanswered) {
@@ -625,14 +654,19 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
       )
       if (last?.what === 'no-model' && last.row) state.unanswered = [last.row]
     }
-    const caretaker = deps(io, POLICY)
+    const projects = io.projects ?? registryProjects(io.env)
+    const caretaker = deps({ ...io, projects }, POLICY)
     const rows = await caretaker.rows()
+    const power = new Map<string, ReturnType<typeof shoppingMachinePower>>()
     await shoppingRepairPass(rows, {
       dataDir: io.dataDir,
-      projectRoot:
-        registryProjects(io.env).find((project) => project.id === 'portfolio-ai')?.root ?? '',
-      projects: registryProjects(io.env),
-      power: (machine) => shoppingMachinePower(io.baseUrl, machine),
+      projectRoot: projectRoot(io, 'portfolio-ai', projects),
+      projects,
+      power: (machine) => {
+        const result = power.get(machine) ?? shoppingMachinePower(io.baseUrl, machine)
+        power.set(machine, result)
+        return result
+      },
       sshAuthSock: io.env.SSH_AUTH_SOCK,
       run: (argv, cwd) => runCommand(io, argv, cwd),
       log: (text) =>
@@ -641,21 +675,23 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
       appendLog(io, POLICY, {
         at: new Date().toISOString(),
         what: 'shopping-repair-error',
-        text: error.message,
+        text: maskSecrets(error.message),
       })
     })
     await pass(POLICY, state, {
       ...caretaker,
       rows: async () => rows.filter((row) => !shoppingRow(row.id)),
     })
-    save(io, state)
+    // Keep any repair records durable before the independent provider check.
+    if (JSON.stringify(state) !== before) save(io, state)
+    const checkedAt = state.routesAt
     await checkRoutes(io, POLICY, state)
-    save(io, state)
+    if (checkedAt !== state.routesAt) save(io, state)
     await report(io, state)
     return 0
   } catch (error) {
     save(io, state)
-    const text = (error as Error).message
+    const text = maskSecrets((error as Error).message)
     io.err(`aico caretaker: ${text}\n`)
     await report(io, state, text).catch(() => {})
     return 1

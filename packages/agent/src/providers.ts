@@ -6,7 +6,8 @@
 // readStoredCredential, and an expiring OAuth token is refreshed by `pi auth check`, which
 // refreshes under Pi's lock and saves it. This code never reads, prints or logs a token.
 
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import type {
   Credential,
   CredentialInfo,
@@ -30,7 +31,7 @@ export class PiAuthStore implements CredentialStore {
   constructor(
     private readonly allowed: ReadonlySet<string>,
     /** Has Pi refresh the provider's OAuth token in its own store. */
-    private readonly refresh: (providerId: string) => void = piRefresh,
+    private readonly refresh: (providerId: string) => void | Promise<void> = piRefresh,
   ) {}
 
   async read(providerId: string): Promise<Credential | undefined> {
@@ -49,7 +50,7 @@ export class PiAuthStore implements CredentialStore {
   /** pi-ai calls this only to refresh an expiring OAuth token: Pi does it and saves it. */
   async modify(providerId: string): Promise<Credential | undefined> {
     if (!this.allowed.has(providerId)) throw new Error(`provider ${providerId} is not allowed`)
-    this.refresh(providerId)
+    await this.refresh(providerId)
     return readStoredCredential(providerId)
   }
 
@@ -58,15 +59,24 @@ export class PiAuthStore implements CredentialStore {
   }
 }
 
-function piRefresh(providerId: string): void {
-  const result = spawnSync('pi', ['auth', 'check', '--provider', providerId, '--json'], {
-    stdio: ['ignore', 'ignore', 'pipe'],
+// Pi owns OAuth renewal and the lock on its store. A failed check can also
+// be rechecked at the next provider refresh without generating model tokens.
+const checking = new Map<string, Promise<void>>()
+export function piRefresh(providerId: string): Promise<void> {
+  const active = checking.get(providerId)
+  if (active) return active
+  const check = promisify(execFile)('pi', ['auth', 'check', '--provider', providerId], {
     timeout: 60_000,
   })
-  if (result.status !== 0)
-    throw new Error(
-      `pi auth check --provider ${providerId} failed (exit ${result.status ?? result.signal})`,
-    )
+    .then(({ stdout }) => {
+      if (stdout.trim() !== 'ready') throw new Error('unavailable')
+    })
+    .catch(() => {
+      throw new Error('pi auth check failed for ' + providerId)
+    })
+    .finally(() => checking.delete(providerId))
+  checking.set(providerId, check)
+  return check
 }
 
 /** A models collection holding only the allowed providers, with Pi's credentials. */

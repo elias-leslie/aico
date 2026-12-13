@@ -5,26 +5,35 @@ import type { Registry } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import type { WebStore } from './db'
-import { fingerprint, publicTextPolicy, siteCheckNote, workNotes } from './invoice-work'
+import {
+  fingerprint,
+  mergeWorkNotes,
+  monitoringLine,
+  publicTextPolicy,
+  siteCheckNote,
+  workNotes,
+} from './invoice-work'
 import { isTestRun } from './test-runs'
 
 const settings = policy.journal
 type History = Pick<TetherClient, 'history' | 'historyEvents'>
 
 function sentences(text: string, rules: ReturnType<typeof publicTextPolicy>) {
-  if (
-    rules.foreign(text) ||
-    /[$£€]|\b(?:\d[\s().-]*){7,}\b/u.test(text) ||
-    settings.privateTerms.some((term) => text.toLowerCase().includes(term))
-  )
-    return []
-  return text
+  const lower = text.toLowerCase()
+  if (rules.foreign(text) || settings.excludeReport.some((term) => lower.includes(term))) return []
+  // A report can contain both completed project work and sensitive site metrics.
+  // Keep the work sentence and replace the metrics with the fixed check labels.
+  const check = siteCheckNote(text, rules)
+  const lines = text
     .replace(/\*\*/g, '')
     .split(/\n|(?<=[.!?])\s+/u)
     .map((line) => line.trim().replace(/^[-•]\s+/, ''))
     .filter(
       (line) =>
         line.length <= settings.sentenceLength &&
+        !/[$£€]|\b(?:\d[\s().-]*){7,}\b/u.test(line) &&
+        !settings.privateTerms.some((term) => line.toLowerCase().includes(term)) &&
+        !((check || /\d/u.test(line)) && monitoringLine(line)) &&
         !/[?{}[\]]|\b(?:I’ll|I'll|going to|plan to|will|would|could|should|next step)\b/iu.test(
           line,
         ) &&
@@ -32,6 +41,8 @@ function sentences(text: string, rules: ReturnType<typeof publicTextPolicy>) {
         rules.safe(line) &&
         /\p{L}+[ ]+\p{L}+/u.test(line),
     )
+  if (check) lines.push(check)
+  return lines
 }
 
 // Read incrementally, including turns that finished after the last interaction.
@@ -53,23 +64,29 @@ export async function collectWorkNotes(
       continue
     const userEmail = store.sessionOwner(session)?.email || owner
     if (!userEmail || userEmail.toLowerCase() !== owner.toLowerCase()) continue
-    const key = fingerprint([project, session, item.id, userEmail])
-    const cursor = 'work-journal:v3:' + key
-    let from = Number(store.meta(cursor))
     const activity = store
       .listTimeActivity({
         projectId: project,
+        sessionId: session,
         userEmail,
         fromMs: item.startedAt,
         toMs: item.endedAt ?? undefined,
       })
-      .filter((row) => row.session_id === session && row.kind !== 'git_commit')
+      .filter((row) => row.kind !== 'git_commit')
     if (!activity.some((row) => row.kind !== 'ws_visible')) continue
-    // Revisit the last page of previously indexed sessions once for status
-    // reports. Keep the existing cursor for all older work and human edits.
-    let replay = from ? 0 : Number(store.meta('work-journal:v2:' + key))
+    // The transcript survives a resume under a different Tether session. Keep
+    // its offset, but only reconnect a prompt to this exact session's activity.
+    const cursor =
+      'work-journal:v4:' + fingerprint([project, item.id, userEmail.toLowerCase()]) + ':offset'
+    let from = Number(store.meta(cursor))
+    // Revisit one page for previously missed work, never the full history.
+    const key = fingerprint([project, session, item.id, userEmail])
+    const legacy = 'work-journal:v3:' + key
+    let replay = from ? 0 : Number(store.meta(legacy) || store.meta('work-journal:v2:' + key))
     let index = -1
-    let turn = store.meta(cursor + ':turn') ?? ''
+    let active = -1
+    const savedTurn = store.meta(cursor + ':turn') ?? store.meta(legacy + ':turn')
+    let turn = activity.find((row) => row.id === savedTurn)
     for (;;) {
       const page = await tether.historyEvents(
         item.id,
@@ -80,27 +97,30 @@ export async function collectWorkNotes(
       const notes = new Map<string, string[]>()
       for (const event of page.items) {
         if (!event.at || event.kind !== 'text') continue
-        while (index + 1 < activity.length && activity[index + 1].at <= event.at) index++
+        while (index + 1 < activity.length && activity[index + 1].at <= event.at) {
+          index++
+          if (activity[index].kind !== 'ws_visible') active = index
+        }
+        const input = activity[active]
+        const recent = input && event.at - input.at <= margin ? input : undefined
         // Only use the timestamp of a prompt. A response that takes longer than
         // the context window can still describe that prompt's original entry.
         if (event.role === 'user') {
-          const input = activity[index]
-          turn =
-            input && input.kind !== 'ws_visible' && event.at - input.at <= margin ? input.id : ''
+          turn = recent
           continue
         }
         if (event.role !== 'assistant') continue
-        const anchor = activity[index]
-        if (!anchor || (event.at - anchor.at > margin && turn !== anchor.id)) continue
-        const check = siteCheckNote(event.text, rules)
-        const lines = check ? [check] : replay ? [] : sentences(event.text, rules)
+        const prompt = turn && turn.at <= event.at ? turn : undefined
+        const anchor = prompt ?? recent ?? activity[index]
+        if (!anchor || (!prompt && event.at - anchor.at > margin)) continue
+        const lines = sentences(event.text, rules)
         if (!lines.length) continue
         const prior = notes.get(anchor.id) ?? workNotes(anchor.meta_json)
-        const merged = [...new Set([...prior, ...lines])].slice(-settings.maxSentences)
+        const merged = mergeWorkNotes(prior, lines)
         notes.set(anchor.id, merged)
         anchor.meta_json = JSON.stringify({ workNotes: merged })
       }
-      store.recordWorkNotes(cursor, next, notes, turn)
+      store.recordWorkNotes(cursor, next, notes, turn?.id ?? '')
       if (!replay && page.newer === null) break
       replay = 0
       from = next

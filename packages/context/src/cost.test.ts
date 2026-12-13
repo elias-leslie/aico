@@ -75,19 +75,40 @@ afterEach(() => {
 
 describe('context inventory and use', () => {
   it.each([false, true])(
-    'upgrades the inherited operations default, preserving a pin (%s)',
+    'upgrades inherited defaults and preserves the operations pin (%s)',
     (pinned) => {
       const dir = mkdtempSync(join(tmpdir(), 'aico-operations-'))
       const path = join(dir, 'context.db')
       try {
         const db = openContext(path)
-        putSetting(db, 'launch', { version: 5, about: '', usage_providers: [], work_roles: [] })
+        putSetting(db, 'launch', {
+          version: 5,
+          about: '',
+          usage_providers: ['opencode-go', ...(pinned ? ['google-ai-ultra'] : [])],
+          work_roles: [],
+        })
         db.prepare(
           'INSERT INTO launch_tools (name, label, default_row, position) VALUES (?, ?, ?, 0)',
         ).run(
           'codex',
           'Codex',
-          JSON.stringify({ model: 'gpt-6.1-sol', effort: 'xhigh', daybreak: false }),
+          JSON.stringify({
+            model: 'gpt-6.1-sol',
+            effort: 'xhigh',
+            daybreak: false,
+            alternates: [{ model: 'gpt-6.1-terra' }],
+            projects: { fixed: { model: 'gpt-6.1-sol' } },
+          }),
+        )
+        db.prepare(
+          'INSERT INTO launch_tools (name, label, default_row, position) VALUES (?, ?, ?, 1)',
+        ).run(
+          'pi',
+          'Pi',
+          JSON.stringify({
+            model: 'opencode-go/deepseek-v4.1-flash',
+            alternates: [{ model: pinned ? 'fixed' : 'opencode-go/glm-5.3', effort: 'high' }],
+          }),
         )
         const tools = {
           'claude-code': { model: 'sonnet' },
@@ -107,7 +128,17 @@ describe('context inventory and use', () => {
               ? { model: 'fixed' }
               : { model: 'gpt-6.3-astra', effort: 'xhigh', follow_provider_default: true },
           })
-          expect(policy.tools[0]?.defaultRow?.model).toBe('gpt-6.1-sol')
+          expect(policy.tools[0]?.defaultRow).toMatchObject({
+            model: 'gpt-6.2-sol',
+            effort: 'xhigh',
+            daybreak: false,
+            alternates: [{ model: 'gpt-6.1-terra' }],
+            projects: { fixed: { model: 'gpt-6.1-sol' } },
+          })
+          expect(policy.tools[1]?.defaultRow?.alternates).toEqual([
+            { model: pinned ? 'fixed' : 'opencode-go/glm-5.4', effort: 'high' },
+          ])
+          expect(policy.usageProviders).toEqual(['opencode-go', 'google-ai-ultra'])
         } finally {
           upgraded.close()
         }
@@ -129,7 +160,7 @@ describe('context inventory and use', () => {
       old.close()
       const upgraded = openContext(path)
       try {
-        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 14 })
+        expect(upgraded.prepare('PRAGMA user_version').get()).toMatchObject({ user_version: 15 })
         expect(
           upgraded
             .prepare("SELECT warn_tokens FROM context_budgets WHERE harness = 'agy' AND role = '*'")
@@ -147,7 +178,7 @@ describe('context inventory and use', () => {
               "SELECT json_extract(default_row, '$.model') AS model FROM launch_tools WHERE name = 'antigravity'",
             )
             .get(),
-        ).toMatchObject({ model: 'gemini-4-neon' })
+        ).toMatchObject({ model: 'gemini-4-neon-medium' })
       } finally {
         upgraded.close()
       }

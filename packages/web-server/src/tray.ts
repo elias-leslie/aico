@@ -389,7 +389,13 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
 
   // Agent reports: warnings and criticals nobody read and that did not end on their own. A notice
   // that asks something is a question (its ask), and a Status alert is the Status row.
+  // Show each model once, as its active check or the newest report on that route.
+  const models = new Set(problems.map(({ id }) => id.replace(/^model-repair:/, 'model-health:')))
   const reports = recent.filter(({ id, notice, askId, receivedAt }) => {
+    if (notice.source === 'aico' && notice.key?.startsWith('model-health:')) {
+      if (models.has(notice.key)) return false
+      models.add(notice.key)
+    }
     return (
       SEVERE.has(notice.severity) &&
       askId === null &&

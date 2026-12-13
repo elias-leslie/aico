@@ -272,6 +272,25 @@ const MIGRATIONS = [
      WHERE roles.name = 'operations' AND json_type(roles.tools, '$.codex') IS NULL
        AND t.name = 'codex' AND json_extract(t.default_row, '$.model') = 'gpt-6.1-sol'
        AND json_extract(t.default_row, '$.daybreak') = 0;`,
+  // Refresh inherited models only. Project and job overrides (including Daybreak and
+  // operations), reasoning effort and the lower-cost Terra alternate stay pinned.
+  `UPDATE launch_tools SET default_row = json_set(default_row,
+       '$.model', 'gpt-6.2-sol', '$.why', 'Use Sol for general Codex work.')
+     WHERE name = 'codex' AND json_extract(default_row, '$.model') = 'gpt-6.1-sol'
+       AND json_extract(default_row, '$.effort') = 'xhigh'
+       AND json_extract(default_row, '$.daybreak') = 0;
+   UPDATE launch_tools SET default_row = json_set(default_row, '$.model', 'gemini-4-neon-medium')
+     WHERE name = 'antigravity' AND json_extract(default_row, '$.model') = 'gemini-4-neon'
+       AND json_extract(default_row, '$.effort') IS NULL;
+   UPDATE launch_tools SET default_row = json_set(default_row,
+       '$.alternates[0].model', 'opencode-go/glm-5.4',
+       '$.why', 'Pi is the last choice outside hunting. Use DeepSeek Flash first and GLM as its alternate.')
+     WHERE name = 'pi' AND json_extract(default_row, '$.model') = 'opencode-go/deepseek-v4.1-flash'
+       AND json_extract(default_row, '$.alternates[0].model') = 'opencode-go/glm-5.3';
+   UPDATE settings SET value = json_insert(value, '$.usage_providers[#]', 'google-ai-ultra')
+     WHERE key = 'launch' AND json_type(value, '$.usage_providers') = 'array'
+       AND NOT EXISTS (SELECT 1 FROM json_each(settings.value, '$.usage_providers')
+                       WHERE json_each.value = 'google-ai-ultra');`,
 ]
 
 /** The context DB file in a data directory. */

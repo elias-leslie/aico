@@ -122,7 +122,7 @@
     "write": "Create or overwrite a file; parent directories are created."
   },
   "ask": {
-    "about": "What `aico prompt-model` may do: one question to one model, no tools. `via` says how each provider's models run (claude and agy through their own CLIs with tools off, agy's by @aico/shared/agy-lockdown, the rest through pi-ai with the harness's providers) and which launch-policy tool the deny rows are checked as. Anthropic's API is never called: Claude runs only as `claude -p`.",
+    "about": "One question without tools. Claude, Antigravity and Pi's Google AI Ultra subscription use their own CLIs. Codex uses its subscription for unrestricted text requests. Codex image requests and OpenCode Go use pi-ai, and local models use Ollama. Claude runs only through the Claude CLI.",
     "default_role": "lookup",
     "wire_silence_seconds": 300,
     "max_file_bytes": 400000,
@@ -138,6 +138,9 @@
       },
       "gemini": {
         "run": "agy"
+      },
+      "google-ai-ultra": {
+        "run": "pi-cli"
       },
       "local": {
         "run": "ollama"

@@ -407,7 +407,12 @@ export const agy: TuiAdapter = {
       // Started with no folder of its own, agy works in a scratch folder of its own.
       workspace: ['--add-dir'],
     },
-    modelSelection: { model: ['--model'], reasoningEffort: { arguments: ['--effort'] } },
+    modelSelection: {
+      model: ['--model'],
+      reasoningEffort: { arguments: ['--effort'] },
+      listModels: ['models'],
+      listFormat: 'agy',
+    },
     versionArgs: ['--version'],
   },
   capabilities: {

@@ -450,7 +450,7 @@ export interface BuildInvoiceInput {
     cycle?: InvoicePresentation['cycle']
     summary: string
     appendix: boolean
-    work: Readonly<Record<string, { title: string; description: string }>>
+    work: Readonly<Record<string, { title: string; description: string; brief?: string }>>
   }
   /** Hourly rates in major currency units (e.g. dollars/hour), keyed by email or `'default'`. */
   rates: Readonly<Record<string, number>>

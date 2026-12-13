@@ -537,6 +537,93 @@ describe('caretaker with no model', () => {
 })
 
 describe('caretaker deploy handling and short-lived fixing-agent wake', () => {
+  const fault = {
+    ...job,
+    id: 'model-repair:here:digest',
+    kind: 'check',
+    project: 'aico',
+    what: 'codex/gpt-6.3-astra',
+    meaning: 'Model unavailable.',
+  }
+
+  it('sends a settled catalog fault straight to one repair agent, without asking the failed model', async () => {
+    const h = harness([fault, { ...fault, id: 'model-health:here:auth' }], () => ({
+      failed: 'diagnosis should not run',
+    }))
+    const wake = vi.fn(async () => ({ woken: true }))
+    h.deps.wakeFixAgent = wake
+    await h.go()
+    expect(wake).not.toHaveBeenCalled()
+    h.advance(POLICY.settle_minutes)
+    await h.go()
+    await h.go()
+    expect(wake).toHaveBeenCalledTimes(1)
+    expect(wake).toHaveBeenCalledWith(
+      expect.objectContaining({ row: fault, project: 'aico', failedModels: [fault.what] }),
+    )
+    expect(h.state.calls).toBe(0)
+    expect(h.state.fixWakes).toBe(1)
+    expect(h.questions).toEqual([])
+    expect(h.ran).toEqual([])
+    expect(h.notices).toEqual([])
+    expect(canWakeFixAgent(POLICY, { ...fault, shown: 'warn' })).toBe(false)
+    expect(canWakeFixAgent(POLICY, { ...fault, machine_off: true })).toBe(false)
+    expect(canWakeFixAgent(POLICY, { ...fault, project: 'myapp' })).toBe(false)
+    expect(
+      canWakeFixAgent(POLICY, {
+        ...fault,
+        actions: [{ kind: 'run', ref: 'sign in', owner_only: true }],
+      }),
+    ).toBe(false)
+  })
+
+  it('keeps one request for an unstarted model repair until a session is confirmed', async () => {
+    const h = harness([fault], () => ({ failed: 'must not diagnose' }))
+    const wake = vi
+      .fn()
+      .mockResolvedValueOnce({ woken: false, reason: 'No eligible tool' })
+      .mockRejectedValueOnce(new Error('Lost response'))
+      .mockResolvedValueOnce({ woken: false, alreadyRunning: true, session: 'live' })
+    h.deps.wakeFixAgent = wake
+    await h.go()
+    h.advance(POLICY.settle_minutes)
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await h.go()
+      expect(h.state.episodes[fault.id]).toBeUndefined()
+      h.advance(5)
+    }
+    await h.go()
+    await h.go()
+    expect(wake).toHaveBeenCalledTimes(3)
+    expect(new Set(wake.mock.calls.map(([request]) => request.requestId)).size).toBe(1)
+    expect(h.state.episodes[fault.id]?.fixAgent?.session).toBe('live')
+    expect(h.state.fixWakes).toBe(0)
+    expect(h.questions).toEqual([])
+  })
+
+  it('repairs a persistent model fault when both the wake budget and cooldown permit it', async () => {
+    const h = harness([fault], () => ({ failed: 'must not diagnose' }))
+    const wake = vi.fn(async () => ({ woken: true }))
+    h.deps.wakeFixAgent = wake
+    await h.go()
+    h.advance(POLICY.settle_minutes)
+    h.state.fixWakes = POLICY.fix_agent.max_wakes_per_day
+    await h.go()
+    expect(h.state.episodes[fault.id]).toBeUndefined()
+    h.advance(24 * 60)
+    h.state.fixCooldowns = { [fault.id]: { at: h.deps.now(), requestId: 'prior' } }
+    await h.go()
+    expect(h.state.episodes[fault.id]).toBeUndefined()
+    expect(wake).not.toHaveBeenCalled()
+    h.advance(POLICY.fix_agent.cooldown_hours * 60)
+    await h.go()
+    await h.go()
+    expect(wake).toHaveBeenCalledTimes(1)
+    expect(wake).toHaveBeenCalledWith(expect.objectContaining({ previousRequestId: 'prior' }))
+    expect(h.state.fixWakes).toBe(1)
+    expect(h.questions).toEqual([])
+  })
+
   const deployRow: ProblemRow = {
     id: 'deploy:seeyousunday',
     what: 'seeyousunday deploy',

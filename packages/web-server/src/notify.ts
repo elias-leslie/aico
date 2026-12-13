@@ -15,6 +15,7 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import type { ModelHealth } from '@aico/agent'
 import {
   ANY_PHONE,
   type AnsweredAsk,
@@ -39,6 +40,7 @@ import type { NotifyConfig } from './config'
 import { fromThisMachine } from './guard'
 import { type RequestContext, Router } from './http'
 import type { HubMachine } from './hub-machines'
+import { modelHealthReporter } from './model-health'
 import { relaySender } from './phone-relay'
 import { frontedBy, primaryUrl } from './service-primary'
 import type { SyncHandle, SyncRow } from './sync/engine'
@@ -370,7 +372,7 @@ export class NotifyHub {
   }
 
   /** Recovers rows a stopped process left mid-send, then runs the outbox every pass. */
-  start(): void {
+  start(readModels?: () => ModelHealth[]): void {
     // Reconcile existing row asks too: an ordinary failed job no longer needs
     // the owner's answer just because it was recorded before this rule.
     void this.needsYou
@@ -381,7 +383,15 @@ export class NotifyHub {
     const recovered = this.outbox.recover()
     if (recovered)
       console.log(`[notify] ${recovered} send(s) left unfinished at the last stop, not resent`)
+    const reportModels = modelHealthReporter(this.deps, this)
     const pass = () => {
+      if (readModels) {
+        try {
+          reportModels(readModels())
+        } catch {
+          console.warn('[notify] Could not update model availability')
+        }
+      }
       this.outbox
         .kick()
         .catch((error) => console.error('[notify] outbox pass failed:', error))

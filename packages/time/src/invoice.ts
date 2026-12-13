@@ -391,7 +391,7 @@ function buildPresentation(
       groups.set(title, group)
     }
     // Lead with the first reviewed description and keep every entry in the appendix.
-    group.description ||= description
+    group.description ||= work?.brief?.trim() || description
     group.minutes += line.minutes
     group.amount_cents += line.amount_cents
     group.details.push({ date: line.date, description, minutes: line.minutes })

@@ -137,9 +137,10 @@ export interface TuiSpec {
     reasoningEffort?: { arguments: string[]; key?: string; values?: string[] }
     /** `environment`: the tool's extension reads it from AICO_ROOT_DAYBREAK; `model`: the only model it is valid with. */
     daybreak?: { arguments: string[]; key: string } | { environment: true; model?: string }
-    /** Fixed flags that print the models this host can run as a table whose
-     * first two columns are provider and model, under a `provider` header. */
+    /** Fixed flags for a read-only picker listing. Default format is a provider/model table. */
     listModels?: string[]
+    /** Agy prints picker IDs and labels, omitting supported bare aliases. */
+    listFormat?: 'agy'
   }
   /** Fixed CLI flags that print the tool's installed version string (e.g. `['--version']`).
    * Pure CLI probe metadata only — never host-specific install paths or update commands. */

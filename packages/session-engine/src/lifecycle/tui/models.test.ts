@@ -71,6 +71,24 @@ describe('model list and version probes', () => {
     expect(parseVersionOutput('no version here')).toBeNull()
   })
 
+  it('collects Agy picker IDs without turning the picker into a launch restriction', async () => {
+    const agy: TuiSpec = {
+      ...pi,
+      command: ['agy'],
+      modelSelection: { model: ['--model'], listModels: ['models'], listFormat: 'agy' },
+    }
+    answer(
+      null,
+      'Fetching available models...\ngemini-4-neon-low\tNeon (Low)\nclaude-opus-5-5-high\tOpus (High)\n',
+    )
+    expect(await probeToolModels(agy)).toEqual([
+      { id: 'gemini-4-neon-low', model: 'Neon (Low)', provider: 'gemini' },
+      { id: 'claude-opus-5-5-high', model: 'Opus (High)', provider: 'antigravity-3p' },
+    ])
+    expect(await listsModel(agy, 'gemini-4-neon')).toBeNull()
+    expect(execFile).toHaveBeenCalledTimes(1)
+  })
+
   it('asks the tool on the pane PATH for version and models', async () => {
     answer(null, '1.9.1\n')
     expect(await probeToolVersion(pi)).toEqual({ version: '1.9.1', raw: '1.9.1' })

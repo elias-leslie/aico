@@ -36,6 +36,7 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import { type CompactionSettings, contextMessages, piCompaction } from './compaction'
 import { recordAgentContext } from './context-cost'
+import { type ModelHealth, observeModel, recordModelHealth } from './model-health'
 import { type ModelRefusal, type ModelSwap, refusalOf, swapOf } from './outcomes'
 import { allowedModels, sessionHeaders } from './providers'
 import { type ChainModel, HARNESS, type Harness, type Refused, type RoleRules } from './rules'
@@ -241,6 +242,15 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
   const runId = transcript.runId
   await options.onStart?.(runId)
   const totals: Tokens = { input: 0, cache_read: 0, cache_write: 0, output: 0 }
+  const health: ModelHealth[] = []
+  const observe = (model: string, outcome: Outcome) => {
+    const event = observeModel(
+      model.startsWith('codex/') ? 'pi/' + model : model,
+      outcome,
+      rules.project,
+    )
+    if (event) health.push(event)
+  }
   const handoffs: HandoffStat[] = []
   const turns: RunResult['turns'] = []
   let compactions = 0
@@ -252,6 +262,11 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
     const wallMs = Date.now() - started
     const detail = outcome.kind === 'done' ? { model: outcome.model } : outcome
     transcript.finish(outcome.kind, detail, totals, toolCalls, wallMs)
+    if (!options.signal?.aborted) {
+      if (outcome.kind === 'done' || outcome.kind === 'model_swap')
+        observe('model' in outcome ? outcome.model : inUse, outcome)
+      recordModelHealth(db, health)
+    }
     recordUse?.finish(outcome.kind === 'done')
     return { runId, outcome, tokens: totals, toolCalls, wallMs, handoffs, turns, compactions }
   }
@@ -267,9 +282,10 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
     for (const entry of rules.chain) {
       const model = models.getModel(entry.piProvider, entry.piModel)
       const host = model && transportHost(model.baseUrl)
-      if (!model)
+      if (!model) {
+        observe(entry.id, { kind: 'refused', reason: 'no_model', detail: '' })
         log(`skip ${entry.id}: provider ${entry.piProvider} has no model ${entry.piModel}`)
-      else if (model.api === CLAUDE_API)
+      } else if (model.api === CLAUDE_API)
         log(`skip ${entry.id}: it speaks ${CLAUDE_API}; Claude runs only through claude -p`)
       else if (transportRefusal(rules, entry.id, model.baseUrl)) {
         outside.push(`${entry.id} at ${host}`)
@@ -594,6 +610,8 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
         continue
       }
       const detail = last.errorMessage ?? last.stopReason
+      if (last.stopReason !== 'aborted')
+        observe(entry.id, { kind: 'error', model: entry.id, detail })
       if (last.stopReason === 'aborted' || !next)
         return finish({ kind: 'error', model: entry.id, detail })
       // A provider error: the next model in the chain takes this same turn.

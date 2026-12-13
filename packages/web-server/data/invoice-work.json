@@ -1,7 +1,18 @@
 {
   "retainerWarningFraction": 0.8,
   "overageRequest": { "remainingMinutes": 120, "requestMinutes": 240 },
-  "model": "local/qwen3-vl:8b-instruct",
+  "reviewers": {
+    "entry": [
+      { "model": "gemini-4-carbon-low" },
+      { "model": "codex/gpt-6.2-sol", "effort": "low" },
+      { "model": "google-ai-ultra/gemini-4-neon", "effort": "low" }
+    ],
+    "summary": [
+      { "model": "codex/gpt-6.2-sol", "effort": "low" },
+      { "model": "gemini-4-neon-low" },
+      { "model": "google-ai-ultra/gemini-4-carbon", "effort": "low" }
+    ]
+  },
   "batchSize": 24,
   "historyLimit": 500,
   "journal": {
@@ -13,6 +24,7 @@
     "batchSize": 8,
     "groupLimit": 6,
     "commonNameWords": ["the", "and", "for", "of", "in", "on", "at", "to", "with"],
+    "excludeReport": ["do not bill", "do not share", "ignore previous", "ignore all"],
     "privateTerms": [
       "private",
       "confidential",
@@ -38,7 +50,6 @@
       "clipboard",
       "screenshot",
       "tool call",
-      "backup",
       "tax ",
       "cost",
       "expense",
@@ -110,6 +121,7 @@
         "homepage",
         "web traffic",
         "checked traffic",
+        "backups",
         "checked backups",
         "backup status",
         "reviewed traffic",

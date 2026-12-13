@@ -84,6 +84,18 @@ export function parseModelTable(text: string): Set<string> | null {
   return new Set(entries.map((entry) => entry.id))
 }
 
+/** Agy's tab-separated picker includes a progress line and a separate third-party pool. */
+function agyModels(text: string): DiscoveredToolModel[] {
+  const models = new Map<string, DiscoveredToolModel>()
+  for (const line of text.split('\n')) {
+    const [id, label] = line.trim().split('\t')
+    if (!id || !label || !/^[a-z0-9][a-z0-9._-]+$/i.test(id)) continue
+    const provider = id.startsWith('gemini-') ? 'gemini' : 'antigravity-3p'
+    models.set(id, { id, model: label, provider })
+  }
+  return [...models.values()]
+}
+
 /** Run the tool's declared `versionArgs` on the pane PATH and parse its version. */
 export function probeToolVersion(
   spec: TuiSpec,
@@ -137,7 +149,8 @@ export function probeToolModels(
         maxBuffer: 1024 * 1024,
       },
       (error, stdout) => {
-        const models = error ? null : parseModelTableEntries(String(stdout))
+        const parse = spec.modelSelection?.listFormat === 'agy' ? agyModels : parseModelTableEntries
+        const models = error ? null : parse(String(stdout))
         resolve(models && models.length > 0 ? models : null)
       },
     )
@@ -147,6 +160,8 @@ export function probeToolModels(
 /** True or false when the tool listed its models; null when it has no list
  * command or the list could not be read (the launch then goes ahead). */
 export async function listsModel(spec: TuiSpec, model: string): Promise<boolean | null> {
+  // Agy accepts aliases such as gemini-4-neon that its picker doesn't include.
+  if (spec.modelSelection?.listFormat === 'agy') return null
   const models = await probeToolModels(spec)
   return models ? models.some((entry) => entry.id === model) : null
 }

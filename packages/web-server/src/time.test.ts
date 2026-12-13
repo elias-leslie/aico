@@ -2743,6 +2743,14 @@ describe('grouped invoice descriptions', () => {
 })
 
 describe('Owner monthly billing', () => {
+  const draftWork = async (inputs: readonly string[][]) => ({
+    items: inputs.map((_, index) => ({
+      index,
+      kind: 'outcome',
+      title: 'Project support',
+      description: 'Reviewed the project.',
+    })),
+  })
   it('can include early project work once without moving the retainer, billing early expenses or hiding real conflicts', async () => {
     let wall = Date.parse('2026-12-13T16:00:00Z')
     const store = new WebStore(':memory:', { hostName: 'test', now: () => wall })
@@ -2764,6 +2772,7 @@ describe('Owner monthly billing', () => {
         registry: makeRegistry(),
         users: makeUsers,
         hostName: 'test',
+        draftWork,
         now: () => wall,
       })
       const post = (path: string, body: Record<string, unknown>) =>
@@ -2817,7 +2826,13 @@ describe('Owner monthly billing', () => {
       const initial = await preview()
       expect(initial).toMatchObject({ ok: true, invoice: { total_minutes: 885 } })
       expect((await post('/agreement', { ...setup, includeEarlierWork: true })).status).toBe(200)
+      expect((await preview()).workReview).toMatchObject({ pendingMinutes: 1290 })
+      const suggest = () =>
+        post('/suggest-work', { from: period.range_start, to: period.range_end })
+      expect((await suggest()).body).toEqual({ updated: 5 })
+      expect((await suggest()).body).toEqual({ updated: 0 })
       const current = await preview()
+      expect(current.workReview).toMatchObject({ pendingMinutes: 0, reviewedMinutes: 1290 })
       expect(current).toMatchObject({
         ok: true,
         blockingCount: 0,
@@ -2871,6 +2886,56 @@ describe('Owner monthly billing', () => {
     }
   })
 
+  it('does not pay for a review on each open-clock refresh, even when time advances during materialization', async () => {
+    let wall = Date.parse('2026-12-13T16:00:00Z')
+    const now = () => wall++
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const projectId = 'seeyousunday'
+    const reviewer = vi.fn(draftWork)
+    const run = () =>
+      invoke(router, 'POST', base + '/suggest-work', {
+        body: { from: '2026-12-12', to: '2027-01-11' },
+        user: OWNER,
+      })
+    try {
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingIdleMin: 5,
+        billingRoundMin: 15,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork: reviewer,
+        now,
+      })
+      await invoke(router, 'POST', base + '/agreement', {
+        body: { first: '2026-12-12', dueDays: 14 },
+        user: OWNER,
+      })
+      store.recordTimeActivity({ projectId, userEmail: OWNER.email!, kind: 'ws_input', at: wall })
+      wall += 60000
+      expect((await run()).body).toEqual({ updated: 0 })
+      expect(store.listTimeEntries({ projectId })[0].billable_minutes).toBe(15)
+      wall += 60000
+      await run()
+      expect(reviewer).not.toHaveBeenCalled()
+      wall += 300000
+      expect((await run()).body).toEqual({ updated: 1 })
+      await run()
+      expect(reviewer).toHaveBeenCalledTimes(1)
+    } finally {
+      store.close()
+    }
+  })
+
   it('sends one progress request at the configured balance, without issuing, charging, or approving', async () => {
     let wall = Date.parse('2026-12-17T16:00:00Z')
     const now = () => wall
@@ -2905,6 +2970,7 @@ describe('Owner monthly billing', () => {
         registry: makeRegistry(),
         users: makeUsers,
         hostName: 'test',
+        draftWork,
         now,
         mail: { sender: () => OWNER.email, send },
         schedule: (fn) => {
@@ -3023,6 +3089,7 @@ describe('Owner monthly billing', () => {
         registry: makeRegistry(),
         users: makeUsers,
         hostName: 'test',
+        draftWork,
         now,
         publicHost: 'billing.example.com',
         mail: { sender: () => OWNER.email, send },
@@ -3040,6 +3107,13 @@ describe('Owner monthly billing', () => {
       expect((await post('/delivery', { ...targets, approver: NATE.email })).body).toMatchObject({
         approver: NATE.email,
       })
+      const notChecked = await preview()
+      expect(
+        (await post('/requests', { ...dates, revision: notChecked.revision, cents: 100_000 }))
+          .status,
+      ).toBe(409)
+      expect(send).not.toHaveBeenCalled()
+      await post('/suggest-work', { from: dates.range_start, to: dates.range_end })
       const view = await preview()
       const proposal = { ...dates, revision: view.revision, cents: 100_000 }
       expect((await post('/requests', proposal, NATE)).status).toBe(403)
@@ -3113,6 +3187,7 @@ describe('Owner monthly billing', () => {
         registry: makeRegistry(),
         users: makeUsers,
         hostName: 'test',
+        draftWork,
         now,
         mail: { sender: () => OWNER.email, send },
         schedule: (fn) => {

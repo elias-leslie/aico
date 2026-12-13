@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { jobEnv, type StatusRow } from '@aico/status'
@@ -6,23 +6,21 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { POLICY } from './caretaker'
 import { runCaretakerCli, shoppingMachinePower, wakeCaretakerFixAgent } from './caretaker-cli'
 
-const credentials = vi.hoisted(() => vi.fn(async () => [{ type: 'oauth' }]))
-vi.mock('@aico/agent', () => ({
-  ask: async () => ({ outcome: { kind: 'done', text: 'ready' } }),
-  HARNESS: { providers: { codex: 'openai' } },
-  allowedModels: () => ({ getModel: (_provider: string, name: string) => name === 'gpt-6.1-sol' }),
-  PiAuthStore: class {
-    list = credentials
-  },
+const { ask, recordModelHealth, generate } = vi.hoisted(() => ({
+  ask: vi.fn().mockResolvedValue({ outcome: { kind: 'done', text: 'ready' } }),
+  recordModelHealth: vi.fn(),
+  generate: vi.fn().mockResolvedValue({ text: 'ready' }),
 }))
+vi.mock('@aico/agent', () => ({ ask, recordModelHealth }))
 vi.mock('@aico/video', () => ({
-  generate: async () => ({ text: 'ready' }),
+  generate,
   silenceBound: () => async () => {},
 }))
 
 const dirs: string[] = []
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.clearAllMocks()
   vi.restoreAllMocks()
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -72,6 +70,7 @@ it('reports the caretaker and route-check deadlines from its scheduled interval'
     baseUrl: 'http://local',
     dataDir,
     repoRoot: dataDir,
+    projects: [],
     env: jobEnv('caretaker', now + 5 * 60_000, 5, 'caretaker-execution'),
   }
   expect(await runCaretakerCli(['run'], io)).toBe(0)
@@ -86,8 +85,14 @@ it('reports the caretaker and route-check deadlines from its scheduled interval'
     run_id: 'caretaker-execution',
   })
   rows.length = 0
+  const stamp = () => statSync(join(dataDir, 'caretaker', 'state.json')).ino
+  const before = stamp()
   expect(await runCaretakerCli(['run'], { ...io, env: {} })).toBe(0)
   expect(rows[0]).not.toHaveProperty('next_run')
+  expect(stamp()).toBe(before)
+  expect(ask).toHaveBeenCalledTimes(1)
+  expect(ask.mock.calls[0][0].model).toBe('gemini-4-carbon-low')
+  expect(generate).toHaveBeenCalledTimes(1)
 })
 
 it('clears a legacy model warning when the original job reports recovery', async () => {
@@ -161,6 +166,7 @@ const io = {
   baseUrl: 'http://local',
   dataDir: '/tmp/data',
   repoRoot: '/srv/workspaces/projects/aico',
+  projects: [],
   env: {},
 }
 const baseReq = {
@@ -219,22 +225,142 @@ it('previews the project routes without launching, ignoring ineligible and unrel
   expect(run.mock.calls).toEqual([
     [['st', 'models', 'route', '--role', 'operations', '--project', 'myapp', '--json']],
   ])
-  expect(text).toContain('Diagnosis first tries gemini-4-neon')
-  expect(text).toContain('then codex/gpt-6.1-sol')
+  expect(text).toContain('Diagnosis first tries gemini-4-carbon-low')
+  expect(text).toContain('then codex/gpt-6.2-sol')
   expect(text).toContain('Repair first uses codex gpt-6.3-astra xhigh')
   expect(text).toContain('pi opencode-go/deepseek-v4.1-flash')
   expect(text).not.toContain('sonnet')
 })
 
-it('keeps an API key out of diagnosis even when a Codex repair session is eligible', async () => {
-  available('codex')
-  credentials.mockResolvedValueOnce([{ type: 'api_key' }])
-  const rows = [choice('codex', 'gpt-6.3-astra')]
+it('honors project model pins and never substitutes for unknown routes', async () => {
+  available('codex', 'agy', 'pi')
+  const rows = [
+    { ...choice('codex', 'gpt-6.3-astra'), project_default: 'aico' },
+    { ...choice('antigravity', 'gemini-4-neon-medium'), project_default: 'aico' },
+    { ...choice('pi', 'unknown'), project_default: 'aico' },
+  ]
   const out = vi.fn()
   const run = async () => ({ code: 0, output: JSON.stringify({ rows }) })
   expect(await runCaretakerCli(['routes'], { ...io, run, out })).toBe(0)
-  expect(out).toHaveBeenCalledWith('No eligible diagnosis model.\n')
+  expect(out).toHaveBeenCalledWith(
+    'Diagnosis first tries gemini-4-neon-medium, then codex/gpt-6.3-astra.\n',
+  )
   expect(out).toHaveBeenCalledWith('Repair first uses codex gpt-6.3-astra.\n')
+})
+
+it.each(['model_unknown', 'no_model', 'used_up', 'model_denied', 'egress_denied'])(
+  'diagnoses within the project and respects %s when choosing another subscription',
+  async (reason) => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'aico-caretaker-fallback-'))
+    dirs.push(dataDir)
+    const job = {
+      id: 'jobs/usage-collect',
+      project: 'myapp',
+      what: 'Usage',
+      kind: 'job',
+      machine: 'ws',
+      shown: 'failed',
+    }
+    const directory = join(dataDir, 'caretaker')
+    mkdirSync(directory)
+    writeFileSync(
+      join(directory, 'state.json'),
+      JSON.stringify({
+        routesAt: Date.now(),
+        seen: { [job.id]: Date.now() - POLICY.settle_minutes * 60_000 },
+      }),
+    )
+    vi.stubGlobal('fetch', async (url: string) =>
+      String(url).includes('/api/agent-tools')
+        ? Response.json(
+            ['codex', 'agy'].map((slug) => ({
+              slug,
+              enabled: true,
+              launchable: true,
+              accepts_first_message: true,
+            })),
+          )
+        : Response.json({ rows: [job] }),
+    )
+    const choices = [
+      choice('antigravity', 'gemini-4-neon-medium'),
+      choice('codex', 'gpt-6.3-astra'),
+    ]
+    const run = vi.fn(async (_argv: string[]) => ({
+      code: 0,
+      output: JSON.stringify({ rows: choices }),
+    }))
+    const stop = reason.endsWith('_denied')
+    ask.mockImplementationOnce(async ({ model, health }) => {
+      if (!stop) health.push({ model, issue: reason === 'used_up' ? 'quota' : 'missing' })
+      return { outcome: { kind: 'refused', reason, detail: 'private provider text' } }
+    })
+    if (!stop)
+      ask.mockImplementationOnce(async ({ model, health }) => {
+        health.push({ model, issue: null })
+        return {
+          outcome: {
+            kind: 'done',
+            data: { diagnosis: 'Retry once.', action: 'rerun-usage-collect' },
+          },
+        }
+      })
+    const out = vi.fn()
+    const projects = [{ id: 'myapp', root: '/tmp/myapp' }]
+    const err = vi.fn()
+    const result = await runCaretakerCli(['run'], { ...io, run, out, projects, dataDir, err })
+    expect(err.mock.calls).toEqual([])
+    expect(result).toBe(0)
+    expect(ask.mock.calls[0][0]).toMatchObject({
+      model: 'gemini-4-carbon-low',
+      cwd: '/tmp/myapp',
+      role: 'operations',
+      schema: { additionalProperties: false },
+    })
+    expect(ask).toHaveBeenCalledTimes(stop ? 1 : 2)
+    expect(generate).not.toHaveBeenCalled()
+    expect(JSON.stringify(out.mock.calls)).not.toContain('private provider text')
+    if (stop) {
+      expect(run).toHaveBeenCalledTimes(1)
+      expect(recordModelHealth).not.toHaveBeenCalled()
+    } else {
+      expect(ask.mock.calls[1][0]).toMatchObject({
+        model: 'codex/gpt-6.2-sol',
+        effort: 'low',
+        codexSubscription: true,
+        cwd: '/tmp/myapp',
+      })
+      expect(run.mock.calls[1][0]).toEqual(['aico', 'routines', 'run', 'usage-collect'])
+      expect(recordModelHealth).toHaveBeenCalledTimes(1)
+      expect(recordModelHealth.mock.calls[0][1]).toHaveLength(2)
+    }
+  },
+)
+
+it('excludes the failing model and its aliases when starting a repair session', async () => {
+  available('codex', 'agy')
+  const rows = [choice('codex', 'gpt-6.3-astra'), choice('antigravity', 'gemini-4-neon-medium')]
+  const run = vi.fn(async (argv: string[]) => ({
+    code: 0,
+    output: argv[1] === 'models' ? JSON.stringify({ rows }) : '{}',
+  }))
+  const request = {
+    ...baseReq,
+    project: 'aico',
+    row: {
+      ...baseReq.row,
+      project: 'aico',
+      id: 'model-repair:ws:digest',
+      kind: 'check',
+      what: 'codex/gpt-6.3-astra',
+    },
+  }
+  expect(await wakeCaretakerFixAgent(io, request, run)).toMatchObject({ woken: true, tool: 'agy' })
+  expect(run.mock.calls[1][0]).toContain('gemini-4-neon-medium')
+  expect(
+    await wakeCaretakerFixAgent(io, { ...request, failedModels: ['codex-astra', 'neon'] }, run),
+  ).toMatchObject({ woken: false })
+  expect(run).toHaveBeenCalledTimes(3)
 })
 
 it('never launches the UI default on missing, disallowed, or unreadable routes', async () => {
