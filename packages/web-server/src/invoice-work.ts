@@ -273,7 +273,13 @@ export function reviewFor(
         : null,
     key,
     attempt,
-    topic: stored?.manual || mixed ? '' : workTopic(evidence, policyForProject),
+    topic:
+      stored?.manual || mixed
+        ? ''
+        : state === 'suggested' &&
+            policy.journal.topics.some((topic) => topic.title === stored?.title)
+          ? (stored?.title ?? '')
+          : workTopic(evidence, policyForProject),
     entryKey,
     mixed,
     launch,
@@ -302,7 +308,6 @@ export function pendingEntry(
   { view, outcomeKey, topic }: ReturnType<typeof reviewFor>,
   minutes: number,
   person?: string,
-  estimate?: { minutes: number; active: number; reason: string; revision: string },
 ) {
   return {
     id: entry.id,
@@ -314,7 +319,6 @@ export function pendingEntry(
       topic || (outcomeKey ? view.title.trim() : ''),
     ]),
     topic: topic || undefined,
-    estimate: entry.status === 'draft' ? estimate : undefined,
     started_at: entry.started_at,
     ended_at: entry.ended_at,
     approved: entry.status === 'approved',
@@ -334,7 +338,7 @@ function proposedGroups(entries: DraftRow[]) {
   const groups = new Map<string, DraftRow[]>()
   for (const row of entries) {
     const title = row.topic || row.title
-    if (!row.estimate?.minutes || !title || row.state === 'ready') continue
+    if (!title || row.state === 'ready') continue
     const rows = groups.get(row.groupId) ?? []
     rows.push(row)
     groups.set(row.groupId, rows)
@@ -343,7 +347,7 @@ function proposedGroups(entries: DraftRow[]) {
     groupId,
     title: rows[0].topic || rows[0].title,
     rows,
-    signature: fingerprint(rows.map((r) => [r.id, r.revision, r.estimate?.revision]).sort()),
+    signature: fingerprint(rows.map((r) => [r.id, r.revision]).sort()),
   }))
 }
 
@@ -717,12 +721,11 @@ async function groupSuggestions(
   }
 }
 
-// Only summarize the proposed minutes. Held evidence and other people's filtered
-// rows cannot supply text for a selection with a different signature.
+// Summaries belong to a specific set of descriptions, independent of time approval.
 export async function summarizeGroups(
   store: WebStore,
   project: string,
-  periods: Map<string, NonNullable<DraftRow['estimate']>>,
+  entries: TimeEntryRow[],
   rules: TextPolicy,
   cwd: string,
   summarize: WorkDrafter = (items, root) => writeOutcomes(items, root, true),
@@ -730,20 +733,21 @@ export async function summarizeGroups(
   const prefs = preferences(store, project)
   const evidence = new Map<string, string[]>()
   const rows: DraftRow[] = []
-  for (const [id, estimate] of periods) {
+  for (const { id } of entries) {
     const row = store.getTimeEntry(id)
     if (
       !row ||
-      !estimate.minutes ||
+      !row.billable ||
+      effectiveMinutes(row) <= 0 ||
       row.invoice_id ||
-      row.status !== 'draft' ||
+      row.status === 'invoiced' ||
       row.project_id !== project
     )
       continue
     const review = reviewFor(store, row, rules, prefs)
     if (review.mixed || review.manual || !review.view.evidence.length) continue
     evidence.set(id, review.view.evidence)
-    rows.push(pendingEntry(row, review, effectiveMinutes(row), undefined, estimate))
+    rows.push(pendingEntry(row, review, effectiveMinutes(row)))
   }
   const groups = proposedGroups(rows).filter(({ rows, groupId, signature }) => {
     if (rows.length === 1 && rows[0].description) return false

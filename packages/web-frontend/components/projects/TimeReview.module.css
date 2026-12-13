@@ -230,29 +230,6 @@ section.time {
   }
 }
 
-.comparison {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-}
-
-.comparison > div {
-  padding: 10px 12px;
-  background: var(--rim);
-  border-radius: 8px;
-  color: var(--mist);
-}
-
-.comparison strong {
-  display: block;
-  color: var(--bone);
-  font: 500 22px var(--font-display);
-}
-
-.comparison > div:last-child strong {
-  color: var(--lantern);
-}
-
 .workItem {
   display: flex;
   gap: 8px;

@@ -53,7 +53,7 @@ export async function collectWorkNotes(
       continue
     const userEmail = store.sessionOwner(session)?.email || owner
     if (!userEmail || userEmail.toLowerCase() !== owner.toLowerCase()) continue
-    const cursor = 'work-journal:' + fingerprint([project, session, item.id, userEmail])
+    const cursor = 'work-journal:v2:' + fingerprint([project, session, item.id, userEmail])
     let from = Number(store.meta(cursor))
     const activity = store
       .listTimeActivity({
@@ -62,22 +62,29 @@ export async function collectWorkNotes(
         fromMs: item.startedAt,
         toMs: item.endedAt ?? undefined,
       })
-      .filter(
-        (row) =>
-          row.session_id === session && row.kind !== 'ws_visible' && row.kind !== 'git_commit',
-      )
-    if (!activity.length) continue
+      .filter((row) => row.session_id === session && row.kind !== 'git_commit')
+    if (!activity.some((row) => row.kind !== 'ws_visible')) continue
     let index = -1
+    let turn = store.meta(cursor + ':turn') ?? ''
     for (;;) {
       const page = await tether.historyEvents(item.id, { from, limit: settings.pageSize })
       const next = page.newer ?? page.size
       if (next <= from || !store.billingEnabled(project)) break
       const notes = new Map<string, string[]>()
       for (const event of page.items) {
-        if (event.role !== 'assistant' || event.kind !== 'text' || !event.at) continue
+        if (!event.at || event.kind !== 'text') continue
         while (index + 1 < activity.length && activity[index + 1].at <= event.at) index++
+        // Only use the timestamp of a prompt. A response that takes longer than
+        // the context window can still describe that prompt's original entry.
+        if (event.role === 'user') {
+          const input = activity[index]
+          turn =
+            input && input.kind !== 'ws_visible' && event.at - input.at <= margin ? input.id : ''
+          continue
+        }
+        if (event.role !== 'assistant') continue
         const anchor = activity[index]
-        if (!anchor || event.at - anchor.at > margin) continue
+        if (!anchor || (event.at - anchor.at > margin && turn !== anchor.id)) continue
         const lines = sentences(event.text, rules)
         if (!lines.length) continue
         const prior = notes.get(anchor.id) ?? workNotes(anchor.meta_json)
@@ -85,7 +92,7 @@ export async function collectWorkNotes(
         notes.set(anchor.id, merged)
         anchor.meta_json = JSON.stringify({ workNotes: merged })
       }
-      store.recordWorkNotes(cursor, next, notes)
+      store.recordWorkNotes(cursor, next, notes, turn)
       if (page.newer === null) break
       from = next
     }

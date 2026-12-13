@@ -374,12 +374,6 @@ export interface PendingWork {
     groupId?: string
     topic?: string
     needsRefresh?: boolean
-    estimate?: {
-      minutes: number
-      active: number
-      reason: string
-      revision: string
-    }
   })[]
 }
 
@@ -710,24 +704,21 @@ export function suggestWork(
   return updateReview(projectId, 'suggest-work', range)
 }
 
-export function reviewWorkGroup(
+export function saveGroupDescription(
   projectId: string,
   range: { from: string; to: string },
   rows: PendingWork['entries'],
-  action: 'approve' | 'exclude',
   title: string,
   description: string,
 ) {
   return updateReview(projectId, 'review-group', {
     ...range,
-    action,
+    action: 'describe',
     title,
     description,
     entries: rows.map((row) => ({
       id: row.id,
       revision: row.revision,
-      minutes: row.estimate?.minutes,
-      periodRevision: row.estimate?.revision,
     })),
   })
 }

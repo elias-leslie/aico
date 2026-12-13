@@ -260,7 +260,7 @@ it('groups different proposed titles across the period without rewriting detail,
   expect(store.listTimeEntries()).toEqual(before)
 })
 
-it('ties the group wording to its exact active sources and invalidates it on a partial selection', async () => {
+it('suggests wording for all recorded entries and invalidates it on a partial selection', async () => {
   const { store, entry, rules, prefs } = sample()
   store.upsertProjectSettings(projectId, { billingEnabled: true })
   const rows = [
@@ -268,21 +268,15 @@ it('ties the group wording to its exact active sources and invalidates it on a p
     entry(2, 'Reviewed signup'),
     entry(3, 'Edited signup fields'),
   ]
-  const estimate = { minutes: 15, active: 10, reason: '', revision: 'period' }
-  const periods = new Map(
-    rows.map((row, i) => [row.id, { ...estimate, minutes: i === 2 ? 0 : 15 }]),
-  )
   const draft = vi.fn(async () => ({
     items: [{ index: 0, kind: 'outcome', description: 'Simplified signup.' }],
   }))
-  await summarizeGroups(store, projectId, periods, rules, '/tmp', draft)
+  await summarizeGroups(store, projectId, rows, rules, '/tmp', draft)
   expect(draft).toHaveBeenCalledWith(
-    [['Signup and forms', 'Updated the signup form', 'Reviewed signup']],
+    [['Signup and forms', 'Updated the signup form', 'Reviewed signup', 'Edited signup fields']],
     '/tmp',
   )
-  const pending = rows.map((r) =>
-    pendingEntry(r, reviewFor(store, r, rules, prefs), 15, undefined, periods.get(r.id)),
-  )
+  const pending = rows.map((r) => pendingEntry(r, reviewFor(store, r, rules, prefs), 15))
   expect(pendingWork(pending, rules, store, projectId)?.briefs).toEqual([
     { groupId: pending[0].groupId, title: 'Signup and forms', description: 'Simplified signup.' },
   ])
@@ -305,18 +299,30 @@ it('keeps names and operational wording out of generated work without hiding the
   expect(rules.safe('Jamie Walker')).toBe(true)
 })
 
+it('keeps a specific suggested heading when an incidental mention matches another topic', async () => {
+  const { store, entry, rules, prefs } = sample()
+  const row = entry(1, 'Check map pins for the welcome video and captions')
+  await suggestBatch(store, [row], rules, prefs, '/tmp', async () => ({
+    items: [
+      {
+        index: 0,
+        kind: 'outcome',
+        title: 'Directory and search',
+        description: 'Checked map locations.',
+      },
+    ],
+  }))
+  expect(reviewFor(store, row, rules, prefs).topic).toBe('Directory and search')
+})
+
 it('uses a launch support summary only for launch work backed by original activity', async () => {
   const { store, entry, rules, prefs } = sample()
   store.upsertProjectSettings(projectId, { billingEnabled: true })
   const rows = [entry(1, 'Checked launch'), entry(2, 'Tested signup')]
-  const estimate = { minutes: 15, active: 10, reason: '', revision: 'period' }
-  const periods = new Map(rows.map((row) => [row.id, estimate]))
-  await summarizeGroups(store, projectId, periods, rules, '/tmp', async () => ({
+  await summarizeGroups(store, projectId, rows, rules, '/tmp', async () => ({
     items: rows.map((_, index) => ({ index, kind: 'support', description: 'Changed DNS.' })),
   }))
-  const pending = rows.map((row) =>
-    pendingEntry(row, reviewFor(store, row, rules, prefs), 15, undefined, estimate),
-  )
+  const pending = rows.map((row) => pendingEntry(row, reviewFor(store, row, rules, prefs), 15))
   expect(pendingWork(pending, rules, store, projectId)?.briefs).toEqual([
     {
       groupId: pending[0].groupId,

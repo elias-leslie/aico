@@ -9,7 +9,6 @@
     "pageSize": 500,
     "batchSize": 8,
     "groupLimit": 6,
-    "relatedGapMinutes": 15,
     "commonNameWords": ["the", "and", "for", "of", "in", "on", "at", "to", "with"],
     "privateTerms": [
       "private",
@@ -140,6 +139,9 @@
           "access settings",
           "account access",
           "authentication",
+          "2fa",
+          "two factor",
+          "two step verification",
           "privacy text",
           "privacy notice",
           "privacy policy"

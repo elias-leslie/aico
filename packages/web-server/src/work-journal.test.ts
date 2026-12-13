@@ -100,3 +100,60 @@ it('uses only scoped assistant updates, resumes pages and keeps the journal out 
     store.close()
   }
 })
+
+it('keeps the result of a long turn across refreshes and never creates time for notes', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  try {
+    const projectId = 'booking'
+    const userEmail = 'owner@example.org'
+    const sessionId = 'review'
+    const at = Date.parse('2026-12-12T12:00:00Z')
+    const min = 60_000
+    store.upsertProjectSettings(projectId, { billingEnabled: true })
+    for (const [kind, offset] of [
+      ['ws_input', 0],
+      ['ws_visible', 25],
+    ] as const)
+      store.recordTimeActivity({ projectId, userEmail, sessionId, kind, at: at + offset * min })
+    const tether = {
+      history: async () => ({
+        items: [{ id: 'record', sessionId, project: projectId, startedAt: at - 1 }],
+      }),
+      historyEvents: async (_: string, { from }: { from: number }) => ({
+        size: from === 0 ? 10 : 20,
+        newer: null,
+        items:
+          from === 0
+            ? [{ role: 'user', kind: 'text', text: 'Do not store my request.', at }]
+            : [
+                {
+                  role: 'assistant',
+                  kind: 'text',
+                  at: at + 12 * min,
+                  text: 'Checked Sunday service times.',
+                },
+                { role: 'user', kind: 'text', at: at + 17 * min, text: 'A separate turn.' },
+                { role: 'assistant', kind: 'text', at: at + 18 * min, text: 'Unanchored reply.' },
+                {
+                  role: 'assistant',
+                  kind: 'text',
+                  at: at + 26 * min,
+                  text: 'Tested the welcome video.',
+                },
+              ],
+      }),
+    } as unknown as TetherClient
+    const run = () => collectWorkNotes(store, tether, { list: () => [] }, projectId, userEmail)
+    await run()
+    await run()
+    const events = store.listTimeActivity({ projectId })
+    expect(events.map((row) => JSON.parse(row.meta_json ?? '{}').workNotes)).toEqual([
+      ['Checked Sunday service times.'],
+      ['Tested the welcome video.'],
+    ])
+    expect(events.map((row) => row.at)).toEqual([at, at + 25 * min])
+    expect(store.listTimeEntries()).toEqual([])
+  } finally {
+    store.close()
+  }
+})

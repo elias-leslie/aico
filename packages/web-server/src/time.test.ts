@@ -2612,8 +2612,8 @@ describe('TimeActivityRecorder & time routes', () => {
   })
 })
 
-describe('invoice work periods', () => {
-  it('separates evidence from duration, shares rounding and only approves an unchanged owner selection', async () => {
+describe('grouped invoice descriptions', () => {
+  it('saves client text without changing time, adjustments, approvals or retainer usage', async () => {
     const store = new WebStore(':memory:', { hostName: 'sample' })
     try {
       const router = new Router()
@@ -2651,61 +2651,61 @@ describe('invoice work periods', () => {
       const load = () =>
         invoke(router, 'GET', base + '?from=2026-12-01&to=2026-12-31', { user: OWNER })
       await load()
+      const original = store.listTimeEntries({ projectId })
+      expect(original.map((e) => e.billable_minutes)).toEqual(Array(7).fill(15))
+      const ownerEntries = original.filter((e) => e.user_email === OWNER.email)
+      store.updateTimeEntry(ownerEntries[0].id, { adjustmentMin: 15 })
+      store.updateTimeEntry(ownerEntries[1].id, { status: 'approved' })
       const first = await preview()
-      type Proposal = {
-        id: string
-        person?: string
-        revision: string
-        estimate: { minutes: number; revision: string }
-      }
-      const entries = (first.body.pending as { entries: Proposal[] }).entries
-      const mine = entries.filter((e) => e.person === OWNER.name && e.estimate.minutes)
-      expect(mine.map((e) => e.estimate.minutes)).toEqual([5, 5, 5])
-      expect(entries.find((e) => e.person === NATE.name)?.estimate.minutes).toBe(15)
-      expect(entries.filter((e) => !e.estimate.minutes)).toHaveLength(3)
-      expect(first.body.invoice).toMatchObject({
-        total_minutes: 0,
-        retainer_summary: { used_minutes: 0 },
-      })
-      const selection = (rows: Proposal[]) => ({
+      type DescriptionRow = { id: string; person?: string; revision: string; minutes: number }
+      const entries = (first.body.pending as { entries: DescriptionRow[] }).entries
+      expect(entries).toHaveLength(7)
+      expect(JSON.stringify(entries)).not.toContain('estimate')
+      const mine = entries.filter((e) => e.person === OWNER.name)
+      expect(mine.map((e) => e.minutes)).toEqual([30, 15, 15, 15, 15])
+      const before = store.listTimeEntries({ projectId })
+      const usage = async () =>
+        (
+          await invoke(router, 'GET', base + '?from=2026-12-01&to=2026-12-31&refresh=0', {
+            user: OWNER,
+          })
+        ).body.retainer_burn
+      const retainer = await usage()
+      expect(retainer).toMatchObject({ used_minutes: 120 })
+      const selection = (rows: DescriptionRow[]) => ({
         from: december.range_start,
         to: december.range_end,
-        action: 'approve',
+        action: 'describe',
         title: 'Service times',
         description: 'Reviewed Sunday service times.',
-        entries: rows.map((row) => ({
-          id: row.id,
-          revision: row.revision,
-          periodRevision: row.estimate.revision,
-          minutes: row.estimate.minutes,
-        })),
+        entries: rows.map(({ id, revision }) => ({ id, revision })),
       })
-      const approval = selection(mine)
-      expect((await post('/review-group', approval, NATE)).status).toBe(403)
+      const request = selection(mine)
+      expect((await post('/review-group', request, NATE)).status).toBe(403)
+      expect((await post('/review-group', { ...request, action: 'approve' })).status).toBe(422)
+      expect((await post('/review-group', { ...request, action: 'exclude' })).status).toBe(422)
       expect((await post('/review-group', selection([...mine, mine[0]]))).status).toBe(409)
-      expect((await post('/review-group', selection(entries))).status).toBe(409)
+      expect((await post('/review-group', selection(entries))).status).toBe(422)
       expect(
-        (await post('/review-group', selection(entries.filter((e) => e.estimate.minutes)))).status,
-      ).toBe(422)
-      expect(
-        (await post('/review-group', { ...approval, title: 'Private server logs' })).status,
+        (await post('/review-group', { ...request, title: 'Private server logs' })).status,
       ).toBe(422)
       const stale = selection(mine)
-      stale.entries[2].revision = 'stale'
+      stale.entries[1].revision = 'stale'
       expect((await post('/review-group', stale)).status).toBe(409)
-      expect(store.listTimeEntries({ status: 'approved' })).toHaveLength(0)
-      expect((await post('/review-group', approval)).body).toEqual({ updated: 3 })
-      expect((await post('/review-group', approval)).status).toBe(409)
-      await load()
-      const second = await preview()
-      expect(second.body.invoice).toMatchObject({
+      expect(store.invoiceReview(projectId, mine[0].id)).toBeNull()
+      expect((await post('/review-group', request)).body).toEqual({ updated: 5 })
+      expect((await post('/review-group', request)).status).toBe(409)
+      expect(await usage()).toEqual(retainer)
+      expect(store.listTimeEntries({ projectId })).toEqual(before)
+      for (const row of mine)
+        expect(JSON.parse(store.invoiceReview(projectId, row.id) ?? 'null')).toMatchObject({
+          state: 'ready',
+          description: request.description,
+        })
+      expect((await preview()).body.invoice).toMatchObject({
         total_minutes: 15,
-        retainer_summary: { used_minutes: 15, remaining_minutes: 1425 },
-        presentation: { deliverables: [{ title: 'Service times', minutes: 15 }] },
+        presentation: { deliverables: [{ title: request.title, minutes: 15 }] },
       })
-      expect(JSON.stringify(second.body.invoice)).not.toMatch(
-        /periodRevision|Based on active|estimate/,
-      )
       expect(store.listInvoices()).toHaveLength(0)
     } finally {
       store.close()

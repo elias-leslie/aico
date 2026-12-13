@@ -103,7 +103,6 @@ import {
   type UserDirectory,
 } from './users'
 import { collectWorkNotes } from './work-journal'
-import { workPeriods } from './work-periods'
 
 const execFileAsync = promisify(execFile)
 
@@ -2661,6 +2660,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     { ownerOnly: true },
   )
 
+  // Reading the invoice locks for copy edits must leave time entries untouched.
+  const invoiceEntryIds = (projectId: string, name: string) =>
+    new Set(
+      listAllProjectInvoices(projectId, name).flatMap((invoice) =>
+        (invoice.line_items ?? []).map((line) => line.entry_id?.trim()),
+      ),
+    )
+
   router.on(
     'POST',
     '/api/time/projects/:projectId/work/:entryId',
@@ -2673,7 +2680,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (
         entry.invoice_id ||
         entry.status === 'invoiced' ||
-        reconcileProjectInvoiceLocks(project.id, project.name).invoicedEntryIds.has(entry.id)
+        invoiceEntryIds(project.id, project.name).has(entry.id)
       )
         throw new HttpError(409, 'Invoiced work is locked.')
       saveWork(deps.store, entry, publicTextPolicy(deps.registry, deps.store, project.id), body)
@@ -2682,7 +2689,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     { ownerOnly: true },
   )
 
-  // One owner action, checked against the same period and source rows as the preview.
+  // A description can cover several entries. It never approves, excludes or adjusts time.
   router.on(
     'POST',
     '/api/time/projects/:projectId/review-group',
@@ -2695,74 +2702,48 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         now(),
       )
       const items = body.entries
-      if (
-        !Array.isArray(items) ||
-        !items.length ||
-        (body.action !== 'approve' && body.action !== 'exclude')
-      )
-        throw new HttpError(422, 'Choose the work to review.')
-      const exclude = body.action === 'exclude'
+      if (!Array.isArray(items) || !items.length || body.action !== 'describe')
+        throw new HttpError(422, 'Select entries to describe.')
       const rules = publicTextPolicy(deps.registry, deps.store, project.id)
       const prefs = preferences(deps.store, project.id)
-      const locked = reconcileProjectInvoiceLocks(project.id, project.name).invoicedEntryIds
-      const periods = workPeriods(deps.store, project.id, range.fromIso, range.toIso)
+      const locked = invoiceEntryIds(project.id, project.name)
       const seen = new Set<string>()
       const changes = items.map((input) => {
         const item = objectBody(input)
         const id = requiredString(item, 'id')
         const row = deps.store.getTimeEntry(id)
-        const estimate = periods.get(id)
         if (
           seen.has(id) ||
           !row ||
-          !estimate ||
           row.project_id !== project.id ||
           row.invoice_id ||
           locked.has(id) ||
           row.started_at < range.fromIso ||
           row.started_at > range.toIso ||
-          row.status !== 'draft' ||
-          estimate.revision !== item.periodRevision ||
-          estimate.minutes !== item.minutes ||
+          row.status === 'invoiced' ||
+          row.source === 'agent' ||
           !row.billable ||
-          (!exclude && estimate.minutes <= 0)
+          effectiveMinutes(row) <= 0
         )
-          throw new HttpError(
-            409,
-            'Time changed. Refresh the comparison before reviewing this group.',
-          )
+          throw new HttpError(409, 'Time changed. Refresh before saving this description.')
         seen.add(id)
         const review = reviewFor(deps.store, row, rules, prefs)
-        if (
-          review.view.revision !== item.revision ||
-          review.mixed ||
-          review.view.state === 'excluded' ||
-          review.manual
-        )
+        if (review.view.revision !== item.revision || review.mixed || review.manual)
           throw new HttpError(409, 'This work changed. Check the latest descriptions.')
-        return { row, review, estimate }
+        return { row, revision: review.view.revision }
       })
-      if (!exclude && changes.some(({ row }) => row.user_email !== changes[0].row.user_email))
-        throw new HttpError(422, 'Review each person’s time separately.')
-      const accepted = deps.store.syncHandle().transaction(() =>
-        changes.map(({ row, review, estimate }) => {
+      if (changes.some(({ row }) => row.user_email !== changes[0].row.user_email))
+        throw new HttpError(422, 'Review each person’s work separately.')
+      deps.store.syncHandle().transaction(() => {
+        for (const { row, revision } of changes)
           saveWork(deps.store, row, rules, {
-            revision: review.view.revision,
-            state: exclude ? 'excluded' : 'ready',
+            revision,
+            state: 'ready',
             title: body.title,
             description: body.description,
           })
-          if (exclude) return row
-          const updated = deps.store.updateTimeEntry(row.id, {
-            status: 'approved',
-            adjustmentMin: estimate.minutes - row.billable_minutes,
-          })
-          if (!updated) throw new HttpError(409, 'Time changed. Refresh this group.')
-          return updated
-        }),
-      )
-      if (!exclude) for (const row of accepted) await mirrorEntryToStateRepo(row)
-      return { updated: accepted.length }
+      })
+      return { updated: changes.length }
     },
     { ownerOnly: true },
   )
@@ -2784,11 +2765,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         to: range.toIso,
         billableOnly: true,
       })
-      const locks = reconcileProjectInvoiceLocks(project.id, project.name)
+      const locked = invoiceEntryIds(project.id, project.name)
+      const editable = entries.filter((e) => !locked.has(e.id))
       await journal(project.id, currentUserIdentity(ctx.user, deps.users?.()).email)
       const result = await suggestBatch(
         deps.store,
-        entries.filter((e) => !locks.invoicedEntryIds.has(e.id)),
+        editable,
         publicTextPolicy(deps.registry, deps.store, project.id),
         preferences(deps.store, project.id),
         project.rootPath ?? process.cwd(),
@@ -2799,7 +2781,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         await summarizeGroups(
           deps.store,
           project.id,
-          workPeriods(deps.store, project.id, range.fromIso, range.toIso),
+          editable,
           publicTextPolicy(deps.registry, deps.store, project.id),
           project.rootPath ?? process.cwd(),
         )
@@ -3221,8 +3203,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (summary && !rules.safe(summary))
         throw new HttpError(422, 'Remove private or unrelated details from the outcome summary.')
       const work: Record<string, { title: string; description: string }> = Object.create(null)
-      const periods =
-        preview && includeTimeEntries ? workPeriods(deps.store, project.id, fromIso, toIso) : null
       const pendingEntries: ReturnType<typeof pendingEntry>[] = []
       const approvedOutcomes = new Set<string>()
       let reviewCount = 0
@@ -3252,13 +3232,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         else reviewCount++
         if (preview && !mixed && entry.source !== 'agent')
           pendingEntries.push(
-            pendingEntry(
-              entry,
-              assessment,
-              minutes,
-              usersByEmail.get(entry.user_email),
-              periods?.get(entry.id),
-            ),
+            pendingEntry(entry, assessment, minutes, usersByEmail.get(entry.user_email)),
           )
         return false
       })

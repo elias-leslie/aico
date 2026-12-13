@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { InvoiceSnapshot, PendingWork } from '@/lib/api/time'
@@ -15,7 +16,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('shows group totals and projected retainer usage, then submits only the reviewed rows', async () => {
+it('shows the recorded minutes and saves only the selected descriptions', async () => {
   const refresh = vi.fn()
   const request = vi.fn(async () => Response.json({ updated: 1 }))
   vi.stubGlobal('fetch', request)
@@ -32,12 +33,6 @@ it('shows group totals and projected retainer usage, then submits only the revie
     groupId: 'owner',
     topic: 'Website launch',
     description: 'Checked page ' + i + '.',
-    estimate: {
-      minutes: [10, 5, 0][i],
-      active: 4,
-      reason: 'Shared rounding.',
-      revision: 'group',
-    },
   }))
   rows.push({
     ...rows[0],
@@ -46,7 +41,6 @@ it('shows group totals and projected retainer usage, then submits only the revie
     revision: 'other',
     groupId: 'peer',
     description: 'Reviewed a different page.',
-    estimate: { ...rows[0].estimate!, minutes: 15 },
   })
   const pending: PendingWork = {
     minutes: 60,
@@ -82,19 +76,25 @@ it('shows group totals and projected retainer usage, then submits only the revie
   )
   const panel = screen.getByRole('region', { name: 'Pending work' })
   expect(panel).toHaveAttribute('data-no-print', 'true')
-  expect(panel).toHaveTextContent('0h left on retainer')
-  expect(panel).toHaveTextContent('30m left on retainer')
+  expect(panel).not.toHaveTextContent(
+    /left on retainer|proposed draft|original draft/i,
+  )
+  expect(panel).toHaveTextContent('Hours and approvals stay unchanged.')
   expect(panel).toHaveTextContent('Contributor · Website launch · 15m')
   expect(panel).not.toHaveTextContent('Unreviewed notes.')
-  fireEvent.click(screen.getByText('Website launch · 15m'))
+  const group = screen.getByText('Website launch · 45m')
+  fireEvent.click(group)
   expect(screen.getByDisplayValue('Reviewed the landing pages.')).toBeVisible()
   fireEvent.click(screen.getByRole('checkbox', { name: /Checked page 1/ }))
   expect(screen.queryByDisplayValue('Reviewed the landing pages.')).toBeNull()
+  fireEvent.click(screen.getByRole('checkbox', { name: /Checked page 2/ }))
   fireEvent.change(screen.getByDisplayValue('Checked page 0.'), {
     target: { value: 'Updated the homepage.' },
   })
   fireEvent.click(
-    screen.getByRole('button', { name: 'Approve 10m and description' }),
+    within(group.closest('details')!).getByRole('button', {
+      name: 'Save description for 1 entry',
+    }),
   )
   await waitFor(() => expect(refresh).toHaveBeenCalled())
   expect(request).toHaveBeenCalledWith(
@@ -103,12 +103,10 @@ it('shows group totals and projected retainer usage, then submits only the revie
       body: JSON.stringify({
         from: '2026-12-01',
         to: '2026-12-31',
-        action: 'approve',
+        action: 'describe',
         title: 'Website launch',
         description: 'Updated the homepage.',
-        entries: [
-          { id: 'id0', revision: 'v0', minutes: 10, periodRevision: 'group' },
-        ],
+        entries: [{ id: 'id0', revision: 'v0' }],
       }),
     }),
   )

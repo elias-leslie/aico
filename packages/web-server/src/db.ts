@@ -1923,13 +1923,14 @@ export class WebStore {
   }
 
   // Keep work notes with their local activity. No new clock event, sync row or time entry.
-  recordWorkNotes(cursor: string, next: number, notes: Map<string, string[]>) {
+  recordWorkNotes(cursor: string, next: number, notes: Map<string, string[]>, turn: string) {
     this.transaction(() => {
       if (Number(this.meta(cursor)) >= next) return
       const save = this.db.prepare(
         "UPDATE time_activity SET meta_json=json_set(COALESCE(meta_json,'{}'),'$.workNotes',json(?)) WHERE id=? AND kind!='git_commit'",
       )
       for (const [id, lines] of notes) save.run(JSON.stringify(lines), id)
+      this.setMeta(cursor + ':turn', turn)
       this.setMeta(cursor, String(next))
     })
   }
