@@ -66,7 +66,9 @@
       "bookkeeping",
       "bank account",
       "estimate of fees",
-      "accounting"
+      "accounting",
+      "expires ",
+      "expiration date"
     ],
     "topics": [
       {
@@ -110,6 +112,7 @@
       },
       {
         "title": "Website launch",
+        "launchSupport": true,
         "terms": [
           "launch",
           "coming soon",
@@ -185,6 +188,10 @@
       "deduplication",
       "implementation",
       "link issued",
+      "across all devices",
+      "ensured compliance",
+      "privacy compliance",
+      "guaranteed",
       "account number"
     ]
   },

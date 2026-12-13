@@ -31,6 +31,7 @@ it('uses only scoped assistant updates, resumes pages and keeps the journal out 
     const historyEvents = vi.fn(async (_id: string, { from }: { from: number }) => {
       const events = [
         ['assistant', 'text', 'Reviewed the signup form.'],
+        ['assistant', 'text', 'Expires Monday at 4:20 PM ET.'],
         ['user', 'text', 'Private request'],
         ['assistant', 'thinking', 'Thoughts on a form.'],
         ['tool', 'tool_result', 'Public looking tool output.'],

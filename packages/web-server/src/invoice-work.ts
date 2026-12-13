@@ -470,7 +470,7 @@ const schema = {
 }
 export type WorkDrafter = (evidence: readonly string[][], cwd: string) => Promise<unknown>
 
-const draft: WorkDrafter = async (evidence, cwd) => {
+async function writeOutcomes(evidence: readonly string[][], cwd: string, grouped = false) {
   if (!policy.model.startsWith('local/'))
     throw new HttpError(503, 'Work review requires a local model.')
   const { outcome } = await ask({
@@ -483,6 +483,11 @@ const draft: WorkDrafter = async (evidence, cwd) => {
       'Translate technical tasks into a benefit. For example: Checked the website was ready for visitors. Verified who can edit listings. Tested signup and video playback. Reviewed privacy wording. Avoid acronyms, technical terms and administrative work.',
       'Write as a consultant who did the work. Start with a short past tense verb and a clear object, e.g. Reviewed the signup flow. Include advice, planning, client feedback and testing even without a code change. Avoid status reports. Describe preparation as preparation. Omit incidental costs, tools, customer names and figures.',
       'Use support for necessary launch preparation. Use unrelated for work outside this project. Mark ambiguous, incomplete or mixed evidence uncertain. Never name internal tools, operations, systems, vendors or other projects.',
+      ...(grouped
+        ? [
+            'Each index is a group. The first line is a topic hint, not evidence. Summarize the common work in the remaining lines in a single short sentence, without claiming success, compliance or completion. When only plans or checks are supported, say what was reviewed. Do not give a separate item for each line.',
+          ]
+        : []),
       JSON.stringify(evidence.map((changes, index) => ({ index, changes }))),
     ].join('\n'),
   })
@@ -493,6 +498,7 @@ const draft: WorkDrafter = async (evidence, cwd) => {
     )
   return outcome.data
 }
+const draft: WorkDrafter = (evidence, cwd) => writeOutcomes(evidence, cwd)
 
 function journalSafe(text: string) {
   return (
@@ -719,7 +725,7 @@ export async function summarizeGroups(
   periods: Map<string, NonNullable<DraftRow['estimate']>>,
   rules: TextPolicy,
   cwd: string,
-  summarize: WorkDrafter = draft,
+  summarize: WorkDrafter = (items, root) => writeOutcomes(items, root, true),
 ) {
   const prefs = preferences(store, project)
   const evidence = new Map<string, string[]>()
@@ -752,10 +758,15 @@ export async function summarizeGroups(
   const items =
     response && typeof response === 'object' && 'items' in response ? response.items : null
   if (!Array.isArray(items) || !store.billingEnabled(project)) return
-  for (const [index, { groupId, signature }] of groups.entries()) {
+  for (const [index, { groupId, title, signature, rows: members }] of groups.entries()) {
     const matches = items.filter((i) => i?.index === index)
-    if (matches.length !== 1 || matches[0].kind !== 'outcome') continue
-    const description = matches[0].description
+    if (matches.length !== 1) continue
+    const support =
+      matches[0].kind === 'support' &&
+      policy.journal.topics.some((topic) => topic.launchSupport && topic.title === title) &&
+      members.every((row) => row.topic === title)
+    if (!support && matches[0].kind !== 'outcome') continue
+    const description = support ? policy.launchDescription : matches[0].description
     if (
       typeof description !== 'string' ||
       description.length > policy.journal.sentenceLength ||

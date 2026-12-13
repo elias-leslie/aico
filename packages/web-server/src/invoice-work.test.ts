@@ -304,3 +304,24 @@ it('keeps names and operational wording out of generated work without hiding the
   expect(result.updated).toBe(0)
   expect(rules.safe('Jamie Walker')).toBe(true)
 })
+
+it('uses a launch support summary only for launch work backed by original activity', async () => {
+  const { store, entry, rules, prefs } = sample()
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  const rows = [entry(1, 'Checked launch'), entry(2, 'Tested signup')]
+  const estimate = { minutes: 15, active: 10, reason: '', revision: 'period' }
+  const periods = new Map(rows.map((row) => [row.id, estimate]))
+  await summarizeGroups(store, projectId, periods, rules, '/tmp', async () => ({
+    items: rows.map((_, index) => ({ index, kind: 'support', description: 'Changed DNS.' })),
+  }))
+  const pending = rows.map((row) =>
+    pendingEntry(row, reviewFor(store, row, rules, prefs), 15, undefined, estimate),
+  )
+  expect(pendingWork(pending, rules, store, projectId)?.briefs).toEqual([
+    {
+      groupId: pending[0].groupId,
+      title: 'Website launch',
+      description: 'Prepared the service for launch.',
+    },
+  ])
+})
