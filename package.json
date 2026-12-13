@@ -47,8 +47,8 @@
     "source-map-js": "^1.2.2",
     "ws": "8.23.0",
     "minimatch": "11.0.10",
-    "cross-spawn": "7.1.1",
-    "undici": "8.12.3"
+    "cross-spawn": "7.1.2",
+    "undici": "8.12.4"
   },
   "workspaces": [
     "packages/*"
