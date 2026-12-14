@@ -9,7 +9,13 @@ import type { monthlyReview } from './monthly-review'
 
 type Work = ReturnType<typeof monthlyReview>['work']
 type Narrative = NonNullable<InvoicePresentation['narrative']>
-type Signed = { signature: string; reviewer: string; at: number; narrative: Narrative }
+type Signed = {
+  instructions: string
+  signature: string
+  reviewer: string
+  at: number
+  narrative: Narrative
+}
 
 // Only signed-off work has a brief. A pending or flagged row has a private
 // placeholder and must never be evidence, even when previewing the rest.
@@ -25,6 +31,7 @@ function source(store: WebStore, id: string, period: string, work: Work) {
     signature,
     rows,
     facts,
+    instructions: cached?.instructions,
     current: cached?.signature === signature ? cached.narrative : undefined,
   }
 }
@@ -74,7 +81,10 @@ export async function reviewNarrative(
   reviews: ReturnType<typeof draftReviews>,
 ): Promise<void> {
   const input = source(store, project.id, period, work)
-  if (!input || input.current) return
+  if (!input) return
+  const prompt = billingPrompt('billing-client-review')
+  const instructions = fingerprint(prompt)
+  if (input.current && instructions === input.instructions) return
   const facts: unknown = JSON.parse(input.facts ?? 'null')
   const verifiedFacts =
     typeof facts === 'string' ? facts.split(/\r?\n/).filter(safe).join('\n') : null
@@ -107,16 +117,14 @@ export async function reviewNarrative(
     {
       cwd: project.rootPath ?? process.cwd(),
       schema,
-      question:
-        billingPrompt('billing-client-review') +
-        '\n' +
-        JSON.stringify({ ...evidence, roadmapContextOnly }),
+      question: prompt + '\n' + JSON.stringify({ ...evidence, roadmapContextOnly }),
     },
     (value) => read(value, supported),
   )
   // An edit or disabling billing while the agent was working voids the answer.
   if (source(store, project.id, period, work)?.signature !== input.signature) return
   store.saveOwnerBilling(input.key, {
+    instructions,
     signature: input.signature,
     at: Date.now(),
     reviewer: response.model,

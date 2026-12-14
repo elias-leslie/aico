@@ -149,3 +149,18 @@ it('does not save a response after evidence changes or billing is disabled', asy
   expect(ask).toHaveBeenCalledTimes(2)
   expect(store.listOwnerBilling('billing-narrative')).toEqual([])
 })
+
+it('refreshes a draft once when the billing review instructions change', async () => {
+  const { run, read } = fixture()
+  ask
+    .mockResolvedValueOnce(reply(copy))
+    .mockResolvedValueOnce(reply({ ...copy, invoice: ['We tested the map with visitors.'] }))
+  await run()
+  billingPrompt
+    .mockReturnValueOnce('Improved review instructions')
+    .mockReturnValueOnce('Improved review instructions')
+  await run()
+  await run()
+  expect(ask).toHaveBeenCalledTimes(2)
+  expect(read()?.invoice).toEqual(['We tested the map with visitors.'])
+})
