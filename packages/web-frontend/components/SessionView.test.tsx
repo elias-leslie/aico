@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openFiles } from '@/lib/files-opener'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
 import type { TerminalSession } from '@/lib/hooks/use-terminal-sessions'
+import { addToDraft } from '@/lib/insert-chat'
 import { type ActiveSession, fromPane, fromSession } from '@/lib/utils/slot'
 import {
   getWorkbenchDockState,
@@ -109,6 +110,8 @@ const sizeHolderHooks = vi.hoisted(() => ({
     found: true,
   })),
   clearSearch: vi.fn(),
+  paste: vi.fn(),
+  inputArrived: vi.fn().mockResolvedValue(true),
 }))
 
 vi.mock('@/lib/frame/live', async (importOriginal) => ({
@@ -149,6 +152,8 @@ vi.mock('@/components/Terminal', async () => {
         setInteractive: sizeHolderHooks.setInteractive,
         search: sizeHolderHooks.search,
         clearSearch: sizeHolderHooks.clearSearch,
+        pasteInput: (text: string) => sizeHolderHooks.paste(sessionId, text),
+        inputArrived: sizeHolderHooks.inputArrived,
         getImagePaths: () => ['/tmp/before.png', '/tmp/after.png'],
       }))
       terminalProps.push({ sessionId, sessionMode, isVisible })
@@ -441,6 +446,75 @@ describe('SessionView', () => {
     ])
     ;(headers[0]?.onReset as () => void)?.()
     expect(onReset).toHaveBeenCalledWith(list[0])
+  })
+
+  it('inserts several references in one paste to the now active session, never sending Enter', async () => {
+    const sessions = [ownSession('one'), ownSession('two')]
+    const statuses = new Map<string, 'connected'>([
+      ['session-one', 'connected'],
+      ['session-two', 'connected'],
+    ])
+    const view = renderView({
+      sessions,
+      activeSessionId: 'session-one',
+      isMobile: true,
+      terminalStatuses: statuses,
+    })
+    await act(async () => {
+      openFiles({ kind: 'path', path: '/one more.png', terminal: true })
+    })
+    fireEvent.click(screen.getByText('Add to chat'))
+    await screen.findByText(/Added to draft/)
+    expect(sizeHolderHooks.paste).toHaveBeenCalledWith(
+      'session-one',
+      ' "/one more.png" ',
+    )
+    fireEvent.click(screen.getByLabelText('Image grid'))
+    fireEvent.click(screen.getByText('Select'))
+    for (const name of ['/tmp/after.png', '/one more.png', '/tmp/before.png']) {
+      fireEvent.click(screen.getByTitle(name))
+    }
+    fireEvent.click(screen.getByText('Add 3 to chat'))
+    await screen.findByText(/Added to draft/)
+    expect(sizeHolderHooks.paste).toHaveBeenLastCalledWith(
+      'session-one',
+      ' /tmp/after.png "/one more.png" /tmp/before.png ',
+    )
+    fireEvent.click(screen.getByText('Chat'))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    view.rerender(
+      <SessionView
+        sessions={sessions}
+        fontSize={14}
+        activeSessionId="session-two"
+        terminalStatuses={statuses}
+      />,
+    )
+    vi.stubGlobal('opener', window)
+    try {
+      await addToDraft(['/other.png'], true)
+      expect(sizeHolderHooks.paste).toHaveBeenLastCalledWith(
+        'session-two',
+        ' /other.png ',
+      )
+      await expect(addToDraft(['/line\nbreak.png'], true)).rejects.toThrow(
+        /inserted/,
+      )
+      view.rerender(
+        <SessionView
+          sessions={sessions}
+          fontSize={14}
+          activeSessionId="session-one"
+          terminalStatuses={new Map([['session-one', 'disconnected']])}
+        />,
+      )
+      await expect(addToDraft(['/offline.png'], true)).rejects.toThrow(
+        /Open a chat/,
+      )
+      expect(sizeHolderHooks.paste).toHaveBeenCalledTimes(3)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('falls back to the same gallery when desktop popups are blocked, with a resume action only for this chat', async () => {

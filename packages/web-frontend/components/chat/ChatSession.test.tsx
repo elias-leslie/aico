@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fetchCapture, uploadCapture } from '@/lib/api/captures'
 import type { ChatView } from '@/lib/chat'
 import { setFilesOpener } from '@/lib/files-opener'
+import { addToDraft } from '@/lib/insert-chat'
 import { ChatSession } from './ChatSession'
 
 vi.mock('@/lib/api/captures', async (original) => ({
@@ -121,6 +122,33 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
+  it('appends image references to an existing draft, preserving its attachments without a send', async () => {
+    vi.mocked(fetchCapture).mockResolvedValueOnce({
+      id: 'abc123def456',
+      name: 'already-attached.jpg',
+    } as Awaited<ReturnType<typeof fetchCapture>>)
+    const chat = view({
+      id: 'insertion-test',
+      draft: 'Compare',
+      draftAttachments: ['abc123def456'],
+    })
+    const { fetcher } = show(chat)
+    await act(async () => {
+      await addToDraft(['/x one.png', '/x2.jpg'], false)
+    })
+    const draft = 'Compare "/x one.png" /x2.jpg '
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue(draft)
+    expect(fetcher).toHaveBeenCalledWith(
+      `/api/chat/${chat.id}/draft`,
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ draft, attachments: ['abc123def456'] }),
+      }),
+    )
+    expect(
+      fetcher.mock.calls.some(([url]) => String(url).endsWith('/send')),
+    ).toBe(false)
+  })
   it('opens a stored chat image at its real block number and offers a shortcut back to it', () => {
     const chat = view()
     chat.messages[0].content = [

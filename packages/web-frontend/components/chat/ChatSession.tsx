@@ -4,6 +4,7 @@ import { useRouter } from 'next/navigation'
 import { Component, type ReactNode, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
 import { type ChatMessage, type ChatView, chatCall } from '@/lib/chat'
+import { useDraftInsertion } from '@/lib/insert-chat'
 import { ChatAttachmentSheet } from './ChatAttachments'
 import { ChatBranchDialog } from './ChatBranchDialog'
 import { ChatComposer } from './ChatComposer'
@@ -85,6 +86,18 @@ function ChatSessionBody({ id, onBack, onImages, reviewing }: ChatOptions) {
     id,
     chat,
     setError,
+  )
+  useDraftInsertion(
+    chat?.title || 'Chat',
+    chat && chat.state !== 'ended' && !busy && !branch && !attaching
+      ? async (text) => {
+          const next = `${draft}${draft && !/\s$/.test(draft) ? ' ' : ''}${text} `
+          setDraft(next)
+          // A desktop viewer can add while the composer is already blurred.
+          saveDraft(next)
+          return true
+        }
+      : undefined,
   )
   useEffect(() => {
     if (chat?.state && chat.state !== 'working') setModel('')

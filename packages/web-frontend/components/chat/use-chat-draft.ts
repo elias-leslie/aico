@@ -19,7 +19,7 @@ export function useChatDraft(
   files: ReturnType<typeof useChatAttachments>
   /** Resolves once every draft write so far has landed. */
   savingDraft: { current: Promise<void> }
-  saveDraft: () => void
+  saveDraft: (text?: string) => void
 } {
   const client = useQueryClient()
   const [draft, setDraft] = useState('')
@@ -74,6 +74,6 @@ export function useChatDraft(
     setDraft,
     files,
     savingDraft,
-    saveDraft: () => persistDraft(draft, files.ids),
+    saveDraft: (text = draft) => persistDraft(text, files.ids),
   }
 }

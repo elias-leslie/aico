@@ -2,14 +2,17 @@
 
 import {
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Circle,
   Copy,
   Download,
   ExternalLink,
   Grid2X2,
   ImageOff,
   Maximize2,
+  MessageSquarePlus,
   ZoomIn,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -23,12 +26,17 @@ import {
   savedImages,
 } from '@/lib/chat-images'
 import { useFileContent } from '@/lib/hooks/use-pane-files'
+import { addToDraft } from '@/lib/insert-chat'
 import { OpenInApp, ShareFile } from './FileBrowser'
 import { ReaderDialog } from './ReaderDialog'
 
+function reference(item: Picture) {
+  return item.path ?? new URL(item.key, window.location.origin).href
+}
+
 function CopyImageReference({ item }: { item: Picture }) {
   const [state, setState] = useState<'copy' | 'copied' | 'manual'>('copy')
-  const value = item.path ?? new URL(item.key, window.location.origin).href
+  const value = reference(item)
   const label = item.path ? 'Copy path' : 'Copy link'
   useEffect(() => {
     if (state !== 'copied') return
@@ -39,7 +47,8 @@ function CopyImageReference({ item }: { item: Picture }) {
     <>
       <button
         type="button"
-        className="lantern-btn ghost h-11!"
+        className="lantern-btn ghost h-11! max-sm:w-11! max-sm:p-0!"
+        aria-label={label}
         title={value}
         onClick={async () => {
           try {
@@ -55,7 +64,9 @@ function CopyImageReference({ item }: { item: Picture }) {
         ) : (
           <Copy className="size-4" />
         )}
-        <span aria-live="polite">{state === 'copied' ? 'Copied' : label}</span>
+        <span className="max-sm:sr-only" aria-live="polite">
+          {state === 'copied' ? 'Copied' : label}
+        </span>
       </button>
       {state === 'manual' && (
         <label className="absolute inset-x-2 top-14 z-10 rounded-lg bg-[var(--rim)] p-3 text-sm shadow-lg">
@@ -196,6 +207,34 @@ export function ImageGallery({
   const [selected, setSelected] = useState<ChatImage | undefined>(set.selected)
   const [grid, setGrid] = useState(!set.selected)
   const [zoom, setZoom] = useState(false)
+  const [picks, setPicks] = useState<Picture[] | null>(null)
+  const [adding, setAdding] = useState(false)
+  const [notice, setNotice] = useState<{
+    message: string
+    error?: boolean
+  } | null>(null)
+  const add = async (items: Picture[]) => {
+    setAdding(true)
+    setNotice(null)
+    try {
+      const name = await addToDraft(items.map(reference), standalone)
+      setPicks(null)
+      setNotice({ message: `Added to draft · ${name}` })
+    } catch (error) {
+      setNotice({
+        error: true,
+        message:
+          error instanceof Error ? error.message : 'Check the chat draft.',
+      })
+    } finally {
+      setAdding(false)
+    }
+  }
+  useEffect(() => {
+    if (!notice || notice.error) return
+    const timer = window.setTimeout(() => setNotice(null), 2500)
+    return () => window.clearTimeout(timer)
+  }, [notice])
   const [missing, setMissing] = useState<Set<string>>(() => new Set())
   const [showMissing, setShowMissing] = useState(false)
   const start = useRef<{ x: number; y: number } | null>(null)
@@ -260,6 +299,7 @@ export function ImageGallery({
   const move = (to: number) => {
     const item = list[to]
     if (!item) return
+    setNotice(null)
     setSelected(item.image)
     setZoom(false)
     setGrid(false)
@@ -301,23 +341,55 @@ export function ImageGallery({
       onClose={onClose}
       pending={grid || !current}
       toolbar={
-        grid
-          ? missing.size > 0 &&
-            available.length > 0 && (
-              <button
-                type="button"
-                className="lantern-btn ghost h-11!"
-                aria-pressed={showMissing}
-                onClick={() => setShowMissing(!showMissing)}
-              >
-                {showMissing ? 'Hide' : 'Show'} {missing.size} unavailable
-              </button>
-            )
-          : current && <CopyImageReference key={current.key} item={current} />
+        <>
+          {grid
+            ? !picks &&
+              missing.size > 0 &&
+              available.length > 0 && (
+                <button
+                  type="button"
+                  className="lantern-btn ghost h-11!"
+                  aria-pressed={showMissing}
+                  onClick={() => setShowMissing(!showMissing)}
+                >
+                  {showMissing ? 'Hide' : 'Show'} {missing.size} unavailable
+                </button>
+              )
+            : current && (
+                <CopyImageReference key={current.key} item={current} />
+              )}
+          {((!grid && current) || picks) && (
+            <button
+              type="button"
+              className="lantern-btn small h-11! shrink-0"
+              onClick={() => void add(picks ?? [current])}
+              title="Insert into the active chat draft"
+              disabled={adding || picks?.length === 0}
+            >
+              <MessageSquarePlus className="size-4 max-sm:hidden" />
+              {adding
+                ? 'Adding…'
+                : picks?.length
+                  ? `Add ${picks.length} to chat`
+                  : 'Add to chat'}
+            </button>
+          )}
+        </>
       }
     >
       {(actions) => (
         <>
+          {notice && (
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              className="absolute inset-x-3 top-[calc(3.5rem+env(safe-area-inset-top))] z-10 mx-auto w-fit max-w-[90%] truncate rounded-lg border border-[var(--frame-edge)] bg-[var(--rim)] px-4 py-2 text-sm shadow-lg"
+            >
+              <span role={notice.error ? 'alert' : 'status'}>
+                {notice.message}
+              </span>
+            </button>
+          )}
           {(load === 'partial' || homeError) && (
             <div
               role="status"
@@ -351,11 +423,33 @@ export function ImageGallery({
                     key={item.key}
                     ref={item.key === key ? active : undefined}
                     type="button"
-                    onClick={() => move(i)}
-                    aria-current={item.key === key ? 'true' : undefined}
+                    onClick={() => {
+                      if (!picks) return move(i)
+                      if (adding) return
+                      setPicks(
+                        picks.some((p) => p.key === item.key)
+                          ? picks.filter((p) => p.key !== item.key)
+                          : [...picks, item],
+                      )
+                    }}
+                    aria-pressed={
+                      picks ? picks.some((p) => p.key === item.key) : undefined
+                    }
+                    aria-current={
+                      !picks && item.key === key ? 'true' : undefined
+                    }
                     title={item.path ?? item.name}
-                    className="min-w-0 overflow-hidden rounded-lg border border-[var(--frame-edge)] bg-[var(--rim)] text-left hover:border-[var(--mist)] focus-visible:outline-2 focus-visible:outline-[var(--lantern)] aria-current:border-[var(--lantern)] aria-current:ring-1 aria-current:ring-[var(--lantern)]"
+                    className="relative aria-pressed:ring-2 aria-pressed:ring-[var(--lantern)] min-w-0 overflow-hidden rounded-lg border border-[var(--frame-edge)] bg-[var(--rim)] text-left hover:border-[var(--mist)] focus-visible:outline-2 focus-visible:outline-[var(--lantern)] aria-current:border-[var(--lantern)] aria-current:ring-1 aria-current:ring-[var(--lantern)]"
                   >
+                    {picks && (
+                      <span className="absolute top-2 right-2 rounded-full bg-[var(--ink)] text-[var(--lantern)]">
+                        {picks.some((p) => p.key === item.key) ? (
+                          <CheckCircle2 />
+                        ) : (
+                          <Circle />
+                        )}
+                      </span>
+                    )}
                     <span className="flex aspect-[4/3] overflow-hidden bg-[var(--ink)]">
                       <Photo
                         item={item}
@@ -445,7 +539,12 @@ export function ImageGallery({
                 className={control}
                 title={grid ? 'Show image' : 'Image grid'}
                 aria-label={grid ? 'Show image' : 'Image grid'}
-                onClick={() => (grid ? move(index) : setGrid(true))}
+                onClick={() => {
+                  setPicks(null)
+                  setNotice(null)
+                  if (grid) move(index)
+                  else setGrid(true)
+                }}
               >
                 <Grid2X2
                   className="size-5"
@@ -488,7 +587,17 @@ export function ImageGallery({
                 )}
               </div>
               {grid ? (
-                <span className="size-11" />
+                <button
+                  type="button"
+                  className="lantern-btn ghost h-11!"
+                  disabled={adding}
+                  onClick={() => {
+                    setPicks(picks ? null : [])
+                    setNotice(null)
+                  }}
+                >
+                  {picks ? 'Cancel' : 'Select'}
+                </button>
               ) : (
                 <button
                   type="button"

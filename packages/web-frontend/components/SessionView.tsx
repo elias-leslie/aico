@@ -41,6 +41,7 @@ import {
   useSignInLink,
 } from '@/lib/hooks/use-host-admin'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
+import { useDraftInsertion } from '@/lib/insert-chat'
 import { openScaledPage } from '@/lib/render'
 import {
   type ActiveSession,
@@ -458,6 +459,17 @@ export function SessionView({
     (authStatus === 'checking' && !access) ||
     (multiUser && !!sessionId && (status !== 'connected' || !access))
   const inputSession = !chat && !readOnly && !awayHere ? sessionId : null
+  useDraftInsertion(
+    session?.title || 'Session',
+    inputSession && !isCollaborator && status === 'connected'
+      ? async (text) => {
+          const handle = handleRef.current
+          if (!handle) return false
+          await handle.pasteInput(` ${text} `)
+          return handle.inputArrived()
+        }
+      : undefined,
+  )
   useEffect(() => {
     onInputSessionChange?.(inputSession)
   }, [inputSession, onInputSessionChange])

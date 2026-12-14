@@ -108,6 +108,8 @@ export function openImageWindow(set: ImageSet, mobile = false): boolean {
   if (!popup) return false
   try {
     popup.sessionStorage.setItem(IMAGE_SET, JSON.stringify(set))
+    // A reused named window must insert into the chat tab that last opened it.
+    popup.opener = window
     if (
       popup.location.pathname === '/images' ||
       popup.location.pathname === '/images/'
