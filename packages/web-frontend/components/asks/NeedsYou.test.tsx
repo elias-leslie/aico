@@ -106,6 +106,21 @@ beforeEach(() => {
 })
 
 describe('NeedsYouSection unified top group', () => {
+  it('leaves waiting sessions in Projects if the open list cannot load', () => {
+    const visible = vi.fn()
+    state.asks = [makeAsk()]
+    const section = () => <NeedsYouSection onListVisibleChange={visible} />
+    const { rerender } = render(section())
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
+    expect(visible).toHaveBeenLastCalledWith(true)
+    state.isError = true
+    rerender(section())
+    expect(visible).toHaveBeenLastCalledWith(false)
+    state.isError = false
+    rerender(section())
+    expect(visible).toHaveBeenLastCalledWith(true)
+  })
+
   it('stays compact on arrival and opens a directly requested question', () => {
     const { rerender } = render(<NeedsYouSection />)
     const toggle = screen.getByRole('button', { name: 'Needs you' })

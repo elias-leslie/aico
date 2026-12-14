@@ -13,7 +13,10 @@ vi.mock('next/navigation', () => ({
   useSearchParams: () => nav.params,
   useRouter: () => ({ push: nav.push, replace: vi.fn() }),
 }))
-vi.mock('@/lib/hooks/use-media-query', () => ({ useMediaQuery: () => true }))
+const media = vi.hoisted(() => ({ docked: true }))
+vi.mock('@/lib/hooks/use-media-query', () => ({
+  useMediaQuery: () => media.docked,
+}))
 const asks = vi.hoisted(() => ({ open: vi.fn() }))
 vi.mock('@/lib/frame/needs-you-request', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/frame/needs-you-request')>()),
@@ -52,6 +55,7 @@ const show = (path: string) => {
 describe('AppFrame', () => {
   beforeEach(() => {
     window.localStorage.clear()
+    media.docked = true
     window.history.replaceState(null, '', '/')
     asks.open.mockClear()
     resetAuthSessionForTest()
@@ -79,6 +83,18 @@ describe('AppFrame', () => {
     window.history.replaceState(null, '', '/?ask=nope')
     show('/')
     expect(asks.open).not.toHaveBeenCalled()
+  })
+
+  it('keeps a question link until the desktop layout has replaced the initial phone layout', () => {
+    media.docked = false
+    vi.stubGlobal('matchMedia', () => ({ matches: true }))
+    window.history.replaceState(null, '', '/?ask=0123456789ab')
+    const view = show('/')
+    expect(asks.open).not.toHaveBeenCalled()
+    media.docked = true
+    view.rerender(<AppFrame>The page</AppFrame>)
+    expect(asks.open).toHaveBeenCalledWith('0123456789ab')
+    expect(window.location.search).toBe('')
   })
 
   it('opens or starts a project session from a home link, first non-empty value', () => {

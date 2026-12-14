@@ -2,7 +2,7 @@
 
 import { Check, ChevronDown, ChevronRight, Inbox } from 'lucide-react'
 import Link from 'next/link'
-import { useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 import { useNeedsYouRequests } from '@/lib/frame/needs-you-request'
 import { useServerReach } from '@/lib/frame/server-reach'
 import {
@@ -283,15 +283,13 @@ function AsOfNote() {
  * Answered asks live in History instead of a tab here. */
 export function NeedsYouSection({
   popout = false,
-  expanded,
-  onExpandedChange,
+  onListVisibleChange,
   slots = [],
   currentId,
   onSelect,
 }: {
   popout?: boolean
-  expanded?: boolean
-  onExpandedChange?: (open: boolean) => void
+  onListVisibleChange?: (visible: boolean) => void
 } & Partial<WaitingSessions>) {
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const attention = useSessionAttention()
@@ -306,9 +304,13 @@ export function NeedsYouSection({
   const ref = useRef<HTMLDivElement>(null)
   const [focus, setFocus] = useState<string | null>(null)
   const [called, setCalled] = useState(false)
-  const [localOpen, setLocalOpen] = useState(false)
-  const open = expanded ?? localOpen
-  const setOpen = onExpandedChange ?? setLocalOpen
+  const [open, setOpen] = useState(false)
+  // Only deduplicate rows that are actually on screen. A loading or failed
+  // request replaces the list even when the section itself is expanded.
+  const listRef = useCallback(
+    (node: HTMLUListElement | null) => onListVisibleChange?.(!!node),
+    [onListVisibleChange],
+  )
   const [sent, setSent] = useSentNote()
   const now = useClock(30_000)
   const waiting = orderFocused(openAsks(asks, now), focus)
@@ -360,7 +362,11 @@ export function NeedsYouSection({
             <span>{sent ? 'Nothing else waiting.' : 'Nothing waiting'}</span>
           </div>
         ) : (
-          <ul className={styles.list} aria-label="Needs you items">
+          <ul
+            ref={listRef}
+            className={styles.list}
+            aria-label="Needs you items"
+          >
             {taps.map((tap) => (
               <ApprovalCard key={tap.id} tap={tap} />
             ))}

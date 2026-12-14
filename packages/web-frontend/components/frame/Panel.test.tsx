@@ -27,15 +27,16 @@ vi.mock('./FrameContext', () => ({
 
 vi.mock('../asks/NeedsYou', () => ({
   NeedsYouSection: ({
-    expanded,
-    onExpandedChange,
+    onListVisibleChange,
   }: {
-    expanded: boolean
-    onExpandedChange: (open: boolean) => void
+    onListVisibleChange: (visible: boolean) => void
   }) => (
     <section aria-label="Needs you">
-      <button type="button" onClick={() => onExpandedChange(!expanded)}>
-        Needs you
+      <button type="button" onClick={() => onListVisibleChange(true)}>
+        Show list
+      </button>
+      <button type="button" onClick={() => onListVisibleChange(false)}>
+        Hide list
       </button>
     </section>
   ),
@@ -114,11 +115,10 @@ describe('Panel', () => {
         .map((section) => section.getAttribute('aria-label')),
     ).toEqual(['Needs you', 'Projects'])
     const projects = screen.getByRole('region', { name: 'Projects' })
-    const needs = screen.getByRole('button', { name: 'Needs you' })
     expect(projects).toHaveAttribute('data-dedupe', 'false')
-    fireEvent.click(needs)
+    fireEvent.click(screen.getByRole('button', { name: 'Show list' }))
     expect(projects).toHaveAttribute('data-dedupe', 'true')
-    fireEvent.click(needs)
+    fireEvent.click(screen.getByRole('button', { name: 'Hide list' }))
     expect(projects).toHaveAttribute('data-dedupe', 'false')
 
     // Footer: [System•] [Changes] [History] [Usage] [Settings] + reserved P4a update slot.

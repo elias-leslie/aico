@@ -241,12 +241,13 @@ export function FrameProvider({
     { replay: false },
   )
 
-  // A push link (?ask=ID) opens Needs you on that question, once.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: on load only
+  // The first render uses the phone layout even on desktop. Leave the link
+  // intact until the right side can receive it, especially with a saved rail.
   useEffect(() => {
+    if (!docked && window.matchMedia?.(DOCKED_QUERY).matches) return
     const id = takeAskFromUrl()
     if (id) openNeedsYou(id)
-  }, [])
+  }, [docked])
 
   // Opening the docked Workbench below 1600px folds the left Panel to the 64px Rail
   // so the active session retains usable width.
