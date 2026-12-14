@@ -57,7 +57,13 @@ import { registerReminderRoutes, reminderNotice } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
 import { phoneLocalOff, registerNotificationRoutes } from './notifications'
-import { holdingFor, NOTICE_FIRST_SYNC_MS, NOTICE_PEER_ALIVE_PASSES, NotifyHub } from './notify'
+import {
+  holdingFor,
+  NOTICE_FIRST_SYNC_MS,
+  NOTICE_PEER_ALIVE_PASSES,
+  NotifyHub,
+  tetherAsks,
+} from './notify'
 import { NotesOwner } from './owners/notes'
 import { PortfolioAiOwner } from './owners/portfolio-ai'
 import type { OwnerAdapter } from './owners/types'
@@ -438,6 +444,7 @@ function serve(): void {
     },
   })
   registerTimeApi(api, {
+    asks: tetherAsks(tether),
     publicHost: config.publicHost,
     mail: registerMail(api, config.publicHost),
     schedule: (run) => {

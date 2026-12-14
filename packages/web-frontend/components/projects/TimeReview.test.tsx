@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -11,6 +12,7 @@ import type { ComponentProps } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type {
   BillingCycle,
+  BillingMailDraft,
   InvoiceWorkReview,
   ProjectTimeResponse,
   TimeEntryView,
@@ -81,9 +83,11 @@ const entry: TimeEntryView = {
 function setup(
   {
     workReview,
+    periods,
     ...changes
   }: Partial<ProjectTimeResponse> & {
     workReview?: InvoiceWorkReview
+    periods?: Record<string, Pick<BillingCycle, 'from' | 'to' | 'next'>>
   } = {},
   owner = true,
 ) {
@@ -127,12 +131,46 @@ function setup(
     ...changes,
   }
   const ranges: Record<string, string>[] = []
-  const writes = vi.fn((_path: string, _body: unknown) =>
-    Response.json({ updated: 1 }),
-  )
+  let cycle = data.cycle
+  const writes = vi.fn((path: string, body: unknown) => {
+    if (path.endsWith('/mail-draft')) {
+      const { draft, action, estimate } = body as {
+        draft?: BillingMailDraft
+        action: string
+        estimate?: boolean
+      }
+      return Response.json({
+        subject: 'Progress update',
+        message:
+          action === 'refine'
+            ? 'A revised email.'
+            : (draft?.message ?? 'Our first email.'),
+        note: draft?.note ?? '',
+        requestMinutes: draft?.requestMinutes ?? 0,
+        version: action + '-version',
+        revision: 'draft',
+        link: !!data.cycle?.mail.approver,
+        reviewed: true,
+        warnings: action === 'review' ? ['Check the estimate.'] : [],
+        conversation:
+          action === 'discuss'
+            ? [
+                {
+                  role: 'assistant',
+                  text: estimate
+                    ? 'Compare eight hours or two hours per month.'
+                    : 'Plan for three months.',
+                },
+              ]
+            : [],
+      })
+    }
+    if (path.endsWith('/requests')) return Response.json({ status: 'sent' })
+    return Response.json({ updated: 1 })
+  })
   vi.stubGlobal('fetch', async (url: string, options?: RequestInit) => {
     const { pathname, searchParams } = new URL(url, 'https://example.com')
-    if (pathname.endsWith('/invoices/preview') && data.cycle)
+    if (pathname.endsWith('/invoices/preview') && cycle)
       return Response.json({
         ok: true,
         revision: 'draft',
@@ -145,7 +183,7 @@ function setup(
           currency: 'USD',
           issued_at: data.owner_today,
           presentation: {
-            cycle: { ...data.cycle, workStart: '2027-12-07' },
+            cycle: { ...cycle, workStart: '2027-12-07' },
             deliverables: [
               {
                 title: 'Directory search',
@@ -171,7 +209,9 @@ function setup(
     if (pathname !== '/api/time/projects/orchard')
       throw new Error('Unexpected request')
     ranges.push(Object.fromEntries(searchParams))
-    return Response.json(data)
+    const dates = periods?.[searchParams.get('cycle') ?? '']
+    cycle = data.cycle && dates ? { ...data.cycle, ...dates } : data.cycle
+    return Response.json({ ...data, cycle })
   })
   const client = new QueryClient({
     defaultOptions: { queries: { retryDelay: 0 } },
@@ -185,11 +225,12 @@ function setup(
       />
     </QueryClientProvider>,
   )
-  return { data, ranges, writes }
+  return { data, ranges, writes, client }
 }
 
 afterEach(() => {
   cleanup()
+  window.history.replaceState(null, '', '/')
   vi.unstubAllGlobals()
   vi.useRealTimers()
 })
@@ -198,7 +239,11 @@ const button = (name: string) => screen.getByRole('button', { name })
 
 function setupCycle(
   mail: Partial<BillingCycle['mail']> = {},
-  options: { workReview?: InvoiceWorkReview; owner_today?: string } = {},
+  options: {
+    workReview?: InvoiceWorkReview
+    owner_today?: string
+    periods?: Record<string, Pick<BillingCycle, 'from' | 'to' | 'next'>>
+  } = {},
 ) {
   const first = '2027-12-12'
   return setup({
@@ -304,7 +349,14 @@ describe('Reviewing project time', () => {
         ).toHaveAttribute('datetime', entry.started_at)
       }
       expect(button('Save draft progress PDF')).toBeEnabled()
-      expect(screen.queryByText('Request approval by email')).toBeNull()
+      fireEvent.click(button('Request more hours'))
+      expect(
+        await screen.findByRole('button', { name: 'Approve & send' }),
+      ).toBeDisabled()
+      expect(button('Estimate hours')).toBeEnabled()
+      expect(screen.getByText(/Sending is on hold/)).toBeVisible()
+      fireEvent.click(button('Close draft'))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
       fireEvent.click(button('Preview invoice'))
       const draft = screen.getByRole('article', { name: 'Draft invoice' })
       expect(within(draft).queryByText(reason)).toBeNull()
@@ -320,7 +372,7 @@ describe('Reviewing project time', () => {
       )
     },
   )
-  it('makes client actions available after the review without an approval step', async () => {
+  it('keeps issue-only billing available when delivery is turned off', async () => {
     setupCycle(
       { sender: primary, recipient: 'client@example.com' },
       {
@@ -337,9 +389,34 @@ describe('Reviewing project time', () => {
       await screen.findByText(/AI reviewed descriptions for 1h 00m/),
     ).toBeVisible()
     expect(button('Save progress PDF')).toBeEnabled()
-    expect(screen.getByText('Request approval by email')).toBeInTheDocument()
+    expect(button('Request more hours')).toBeEnabled()
     fireEvent.click(button('Preview invoice'))
     expect(button('Issue invoice')).toBeEnabled()
+  })
+  it('shows the draft while the client summary still needs review after all hours are reviewed', async () => {
+    setupCycle(
+      { sender: primary, recipient: 'client@example.com' },
+      {
+        workReview: {
+          reviewedMinutes: 60,
+          pendingMinutes: 0,
+          flaggedMinutes: 0,
+          narrativePending: true,
+          flags: [],
+        },
+      },
+    )
+    expect(
+      await screen.findByText(/Client summary awaiting AI review/),
+    ).toBeVisible()
+    fireEvent.click(button('Request more hours'))
+    expect(
+      await screen.findByRole('button', { name: 'Approve & send' }),
+    ).toBeDisabled()
+    expect(
+      screen.getByText(/AI finishes reviewing the client summary/),
+    ).toBeVisible()
+    expect(button('Send test to ' + primary)).toBeEnabled()
   })
   it('separates an emailed proposal from a recorded dollar approval and preserves a verbal note', async () => {
     const { writes } = setupCycle({
@@ -348,18 +425,37 @@ describe('Reviewing project time', () => {
       approver: 'alex@example.com',
     })
     await screen.findByText('Simplified the filters.')
-    fireEvent.click(screen.getByText(/Client approvals/))
-    fireEvent.click(screen.getByText('Request approval by email'))
+    fireEvent.click(button('Request more hours'))
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByLabelText('Subject')).toHaveValue(
+      'Progress update',
+    )
+    fireEvent.click(within(dialog).getByText(/Client chooses the limit/))
     fireEvent.change(
-      screen.getByLabelText('Total extra labor to request ($)'),
-      { target: { value: '1000' } },
+      screen.getByLabelText(/Suggested hours on approval page/),
+      { target: { value: '8' } },
     )
-    fireEvent.click(button('Send $1,000.00 request'))
-    expect(writes).toHaveBeenCalledWith(
+    expect(screen.queryByRole('button', { name: 'Approve & send' })).toBeNull()
+    fireEvent.click(button('Review edits'))
+    expect(await screen.findByText('Check the estimate.')).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({
+        action: 'review',
+        draft: expect.objectContaining({ requestMinutes: 480 }),
+      }),
+    )
+    fireEvent.click(button('Approve & send'))
+    expect(await screen.findByText(/Request sent to client/)).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
       '/api/time/projects/orchard/requests',
-      expect.objectContaining({ cents: 100000, revision: 'draft' }),
+      expect.objectContaining({
+        draftVersion: 'review-version',
+        approveSend: true,
+        revision: 'draft',
+      }),
     )
-    expect(writes).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByText(/Client approvals/))
     fireEvent.change(screen.getByLabelText('Private note or email link'), {
       target: { value: 'Agreed by phone' },
     })
@@ -378,7 +474,7 @@ describe('Reviewing project time', () => {
       }),
     )
   })
-  it('tests a request privately before saving recipients and a start date, independently of invoices', async () => {
+  it('prepares one draft at a chosen threshold without automatic sending or a fixed limit', async () => {
     const { writes } = setupCycle({
       sender: primary,
       recipient: 'client@example.com',
@@ -392,37 +488,24 @@ describe('Reviewing project time', () => {
     expect(recipients).toHaveValue('client@example.com')
     const to = 'client@example.com\naccounts@example.com'
     fireEvent.change(recipients, { target: { value: to } })
-    fireEvent.click(screen.getByLabelText('Email invoices when I issue them'))
-    fireEvent.click(screen.getByLabelText('Ask for extra hours automatically'))
-    expect(screen.getByText(/Up to \$500.00 at \$125.00/)).toBeVisible()
-    const threshold = screen.getByLabelText('Hours left when Aico asks')
+    fireEvent.click(
+      screen.getByLabelText('Review and email invoices when I issue them'),
+    )
+    fireEvent.click(
+      screen.getByLabelText('Prepare an extra hours request in Needs you'),
+    )
+    expect(screen.queryByLabelText('Extra hours to request')).toBeNull()
+    const threshold = screen.getByLabelText(
+      'Hours left when Aico prepares the draft',
+    )
     fireEvent.change(threshold, { target: { value: '23' } })
-    expect(screen.getByText(/The threshold has been reached/)).toBeVisible()
+    expect(
+      screen.getByText(/Nothing is sent until you approve it/),
+    ).toBeVisible()
     fireEvent.click(screen.getByLabelText(/Start next period on Jan 12, 2028/))
     expect(screen.queryByText(/The threshold has been reached/)).toBeNull()
     fireEvent.change(threshold, { target: { value: '1.5' } })
-    fireEvent.change(screen.getByLabelText('Extra hours to request'), {
-      target: { value: '3.25' },
-    })
-    expect(screen.getByText(/Up to \$406.25/)).toBeVisible()
-    fireEvent.click(button('Send test request to ' + primary))
-    expect(
-      await screen.findByText('Test sent to ' + primary + '.'),
-    ).toBeVisible()
-    expect(writes.mock.calls).toEqual([
-      [
-        '/api/time/projects/orchard/document',
-        {
-          monthly: true,
-          range_start: '2027-12-12',
-          range_end: '2028-01-11',
-          revision: 'draft',
-          kind: 'request',
-          requestMinutes: 195,
-          test: true,
-        },
-      ],
-    ])
+    expect(writes).not.toHaveBeenCalled()
     fireEvent.click(button('Save delivery'))
     expect(await screen.findByText('Delivery updated.')).toBeVisible()
     expect(writes).toHaveBeenLastCalledWith(
@@ -433,10 +516,283 @@ describe('Reviewing project time', () => {
         overage: {
           enabled: true,
           remainingMinutes: 90,
-          requestMinutes: 195,
+          requestMinutes: 0,
           startFrom: '2028-01-12',
         },
       },
+    )
+  })
+  it('allows drafting before Gmail setup and directs the owner to settings', async () => {
+    setupCycle()
+    await screen.findByText('Simplified the filters.')
+    fireEvent.click(button('Request more hours'))
+    expect(
+      await screen.findByRole('button', { name: 'Approve & send' }),
+    ).toBeDisabled()
+    expect(screen.queryByRole('button', { name: /Send test to/ })).toBeNull()
+    expect(button('Save draft')).toBeEnabled()
+    fireEvent.click(button('Open email settings'))
+    expect(
+      await screen.findByRole('button', { name: 'Connect Gmail' }),
+    ).toBeVisible()
+  })
+  it('can skip a scheduled request without losing the ability to reopen it manually', async () => {
+    const { writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+      overage: { enabled: true, remainingMinutes: 240, requestMinutes: 0 },
+    })
+    await screen.findByText('Simplified the filters.')
+    fireEvent.click(button('Request more hours'))
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Skip this period' }),
+    )
+    await screen.findByText(/Skipped this period/)
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({ action: 'dismiss' }),
+    )
+    expect(button('Request more hours')).toBeEnabled()
+    expect(
+      writes.mock.calls.every(([path]) => path.endsWith('/mail-draft')),
+    ).toBe(true)
+  })
+  it('keeps edits on a revision conflict and requires fresh review before sending', async () => {
+    const { writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+    })
+    await screen.findByText('Simplified the filters.')
+    fireEvent.click(button('Request more hours'))
+    fireEvent.change(await screen.findByLabelText('Email'), {
+      target: { value: 'The pilot is ready for review.' },
+    })
+    writes.mockImplementationOnce(() =>
+      Response.json({ detail: 'The draft changed.' }, { status: 409 }),
+    )
+    fireEvent.click(button('Review edits'))
+    await screen.findByText('The draft changed.')
+    expect(button('Review edits')).toBeDisabled()
+    await waitFor(() => expect(button('Refresh draft')).toBeEnabled())
+    fireEvent.click(button('Refresh draft'))
+    await screen.findByText(
+      'Billing updated. Check your edits against the new work summary.',
+    )
+    expect(screen.getByLabelText('Email')).toHaveValue(
+      'The pilot is ready for review.',
+    )
+    expect(button('Review edits')).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Approve & send' })).toBeNull()
+    fireEvent.click(button('Close draft'))
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({
+        action: 'save',
+        draft: expect.objectContaining({
+          message: 'The pilot is ready for review.',
+        }),
+      }),
+    )
+    expect(
+      writes.mock.calls.every(([path]) => path.endsWith('/mail-draft')),
+    ).toBe(true)
+  })
+  it('opens the prior invoice from Needs you and keeps it unsent', async () => {
+    window.history.replaceState(null, '', '#billing-invoice-previous')
+    const { writes, ranges } = setupCycle(
+      { sender: primary, recipient: 'client@example.com', enabled: true },
+      { owner_today: '2028-01-12' },
+    )
+    expect(
+      await screen.findByRole('button', { name: 'Issue & send invoice' }),
+    ).toBeEnabled()
+    expect(window.location.hash).toBe('')
+    expect(ranges.at(-1)).toEqual(expect.objectContaining({ cycle: '-1' }))
+    expect(writes).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({
+        action: 'open',
+        kind: 'invoice',
+      }),
+    )
+  })
+  it('opens the exact closed invoice from a dated reminder across two renewals', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/projects?id=orchard&tab=time&billingFrom=2027-12-12#billing-invoice-previous',
+    )
+    const { writes, ranges } = setupCycle(
+      { sender: primary, recipient: 'client@example.com', enabled: true },
+      {
+        owner_today: '2028-02-15',
+        periods: {
+          '0': { from: '2028-02-12', to: '2028-03-11', next: '2028-03-12' },
+        },
+      },
+    )
+    expect(
+      await screen.findByRole('button', { name: 'Issue & send invoice' }),
+    ).toBeEnabled()
+    expect(ranges.map((range) => range.cycle)).toEqual(['0', '-2'])
+    expect(window.location.search).toBe('?id=orchard&tab=time')
+    expect(window.location.hash).toBe('')
+    expect(writes).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveBeenCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({
+        action: 'open',
+        kind: 'invoice',
+        range_start: '2027-12-12',
+        range_end: '2028-01-11',
+      }),
+    )
+  })
+  it.each([
+    ['2027-12-12', 'billing-request', /request has expired/],
+    [
+      '2027-12-13',
+      'billing-invoice-previous',
+      /doesn’t match a billing period/,
+    ],
+    ['2028-02-31', 'billing-request', /doesn’t match a billing period/],
+    ['2028-03-12', 'billing-request', /doesn’t match a billing period/],
+  ] as const)(
+    'rejects a stale or mismatched period %s for %s without creating a draft',
+    async (from, hash, message) => {
+      window.history.replaceState(
+        null,
+        '',
+        '/projects?id=orchard&tab=time&billingFrom=' + from + '#' + hash,
+      )
+      const { writes } = setupCycle(
+        {},
+        {
+          owner_today: '2028-02-15',
+          periods: {
+            '0': { from: '2028-02-12', to: '2028-03-11', next: '2028-03-12' },
+          },
+        },
+      )
+      expect(await screen.findByText(message)).toBeVisible()
+      expect(window.location.search).toBe('?id=orchard&tab=time')
+      expect(window.location.hash).toBe('')
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(writes).not.toHaveBeenCalled()
+    },
+  )
+  it('keeps unsaved email edits visible across a failed background refresh and recovery', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/projects?id=orchard&tab=time&billingFrom=2027-12-12#billing-request',
+    )
+    const { client, writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+    })
+    fireEvent.change(await screen.findByLabelText('Email'), {
+      target: { value: 'Please check the pilot.' },
+    })
+    const fetch = globalThis.fetch
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        ok: false,
+        error: 'work_review',
+        detail: 'Check the work summary.',
+      }),
+    )
+    await act(async () => {
+      await client.refetchQueries({ queryKey: ['time', 'monthly'] })
+    })
+    await screen.findByText(/Couldn’t update billing/)
+    expect(screen.getByLabelText('Email')).toHaveValue(
+      'Please check the pilot.',
+    )
+    expect(button('Review edits')).toBeDisabled()
+    vi.stubGlobal('fetch', fetch)
+    fireEvent.click(button('Refresh draft'))
+    await waitFor(() => expect(button('Review edits')).toBeEnabled())
+    expect(screen.getByLabelText('Email')).toHaveValue(
+      'Please check the pilot.',
+    )
+    expect(writes).toHaveBeenCalledTimes(1)
+  })
+  it('opens from Needs you, keeps estimates private, refines and tests without contacting the client', async () => {
+    window.history.replaceState(null, '', '#billing-request')
+    const { writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+    })
+    expect(await screen.findByRole('dialog')).toBeVisible()
+    expect(window.location.hash).toBe('')
+    const email = await screen.findByLabelText('Email')
+    fireEvent.click(button('Estimate hours'))
+    expect(await screen.findByText(/Compare eight hours/)).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({ action: 'discuss', estimate: true }),
+    )
+    expect(email).toHaveValue('Our first email.')
+    fireEvent.change(screen.getByLabelText('Message to AI'), {
+      target: { value: 'How about over 3 months?' },
+    })
+    fireEvent.click(button('Ask AI'))
+    expect(await screen.findByText(/Plan for three months/)).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({
+        action: 'discuss',
+        question: 'How about over 3 months?',
+      }),
+    )
+    fireEvent.change(screen.getByLabelText('Private note for AI (optional)'), {
+      target: { value: 'Add the proposed timing.' },
+    })
+    fireEvent.click(button('Refine with AI'))
+    expect(await screen.findByDisplayValue('A revised email.')).toBeVisible()
+    fireEvent.click(button('Send test to ' + primary))
+    expect(
+      await screen.findByText('Test sent to ' + primary + '.'),
+    ).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({
+        action: 'test',
+        draft: expect.objectContaining({ message: 'A revised email.' }),
+      }),
+    )
+    expect(
+      writes.mock.calls.every(([path]) => path.endsWith('/mail-draft')),
+    ).toBe(true)
+  })
+  it('requires the final invoice email preview and a distinct owner action to issue and send', async () => {
+    const { writes } = setupCycle(
+      { sender: primary, recipient: 'client@example.com', enabled: true },
+      { owner_today: '2028-01-12' },
+    )
+    await screen.findByText('Simplified the filters.')
+    fireEvent.click(button('Preview invoice'))
+    fireEvent.click(button('Review invoice email'))
+    const final = await screen.findByRole('button', {
+      name: 'Issue & send invoice',
+    })
+    expect(writes).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveBeenCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({ action: 'open', kind: 'invoice' }),
+    )
+    fireEvent.click(final)
+    expect(await screen.findByText('Invoice issued.')).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/invoices',
+      expect.objectContaining({
+        approveSend: true,
+        draftVersion: 'open-version',
+        revision: 'draft',
+      }),
     )
   })
   it('distinguishes a request from approval and shows unconfirmed delivery', async () => {
@@ -461,7 +817,7 @@ describe('Reviewing project time', () => {
     expect(
       screen.getByRole('textbox', { name: /Billing recipients/ }),
     ).toHaveValue('client@example.com\naccounts@example.com')
-    expect(screen.getByText(/won’t send another request/)).toBeVisible()
+    expect(screen.getByText(/won’t prepare another request/)).toBeVisible()
   })
   it('starts with the UTC month, applies the project week and keeps an explicit range for invoicing', async () => {
     const { ranges } = setup({

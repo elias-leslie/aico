@@ -1,0 +1,432 @@
+import { dataDir } from '@aico/agent'
+import { contextDbPath, getPrompt, openContext } from '@aico/context'
+import type { AskPort } from '@aico/notify'
+import { maskSecrets } from '@aico/shared/secrets'
+import { readRoadmap } from '@aico/tasks'
+import type { InvoiceRetainerSummary, InvoiceSnapshot } from '@aico/time'
+import { APPROVAL_LINK, requestCopy, requestDetails, requestedMinutes } from './billing-mail'
+import { date, hours, money } from './billing-pdf'
+import type { WebStore } from './db'
+import { objectBody, requiredString } from './http'
+import { billingResponse, fingerprint } from './invoice-work'
+import { HttpError } from './tether'
+
+export function billingPrompt(slug: string) {
+  const db = openContext(contextDbPath(dataDir(process.env)))
+  try {
+    const content = getPrompt(db, slug)?.content
+    if (!content) throw new HttpError(503, 'Missing billing review instructions: ' + slug)
+    return content
+  } finally {
+    db.close()
+  }
+}
+
+type Kind = 'request' | 'invoice'
+interface Copy {
+  subject: string
+  message: string
+  note: string
+  requestMinutes: number
+}
+export interface MailDraft extends Copy {
+  version: string
+  revision: string
+  link: boolean
+  template?: string
+  reviewed: boolean
+  warnings: string[]
+  conversation: { role: 'user' | 'assistant'; text: string }[]
+  reviewer?: string
+}
+interface Feedback {
+  conflict: boolean
+  subject: string
+  message: string
+  warnings: string[]
+  reply: string
+  lowHours: number
+  highHours: number
+  futurePeriods: number
+}
+export type MailReviewer = (
+  input: Record<string, unknown>,
+  cwd: string,
+) => Promise<{ result: Feedback; model: string }>
+const fields = {
+  conflict: { type: 'boolean' },
+  subject: { type: 'string' },
+  message: { type: 'string' },
+  warnings: { type: 'array', items: { type: 'string' } },
+  reply: { type: 'string' },
+  lowHours: { type: 'number' },
+  highHours: { type: 'number' },
+  futurePeriods: { type: 'integer' },
+}
+const review: MailReviewer = (input, cwd) =>
+  billingResponse(
+    'summary',
+    {
+      cwd,
+      question: billingPrompt('billing-mail-review') + '\n' + maskSecrets(JSON.stringify(input)),
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: Object.keys(fields),
+        properties: fields,
+      },
+    },
+    (value) => {
+      const v = value as Feedback
+      if (
+        !v ||
+        typeof v.conflict !== 'boolean' ||
+        typeof v.subject !== 'string' ||
+        typeof v.message !== 'string' ||
+        typeof v.reply !== 'string' ||
+        !Array.isArray(v.warnings) ||
+        !v.warnings.every((w) => typeof w === 'string') ||
+        ![v.lowHours, v.highHours, v.futurePeriods].every(Number.isFinite)
+      )
+        return
+      if (input.action === 'discuss' && !v.reply.trim()) return
+      if (maskSecrets(JSON.stringify(v)) !== JSON.stringify(v)) return
+      return v
+    },
+  )
+
+// Estimates are private planning scenarios. The agent estimates scope; only this
+// calculation converts effort to additional time and money under the agreement.
+function compareRetainers(
+  plan: InvoiceRetainerSummary,
+  low: number,
+  high: number,
+  periods: number,
+  approved: number,
+) {
+  if (
+    !(low > 0 && high >= low && Number.isSafeInteger(periods) && periods >= 0) ||
+    !Number.isSafeInteger(Math.ceil(high * 4) * 15 * plan.overage_rate_cents)
+  )
+    return ''
+  const capacity = plan.included_minutes
+  if (!capacity || !plan.overage_rate_cents) return ''
+  const cost = (minutes: number) => money(Math.round((minutes * plan.overage_rate_cents) / 60))
+  const range = (lo: number, hi: number, format: (m: number) => string) =>
+    lo === hi ? format(lo) : format(lo) + ' to ' + format(hi)
+  const first = Math.ceil(low * 4) * 15,
+    last = Math.ceil(high * 4) * 15
+  const scenario = (months: number) => {
+    const available = plan.remaining_minutes + capacity * months
+    const min = Math.max(0, first - available),
+      max = Math.max(0, last - available)
+    return range(min, max, hours) + ' extra (' + range(min, max, cost) + ')'
+  }
+  const months = periods || Math.max(1, Math.ceil((last - plan.remaining_minutes) / capacity))
+  if (!Number.isSafeInteger(months * plan.amount_cents)) return ''
+  const cap = (minutes: number) =>
+    Math.round(
+      ((plan.overage_minutes + Math.max(0, minutes - plan.remaining_minutes)) *
+        plan.overage_rate_cents) /
+        60,
+    )
+  const renewals = months * plan.amount_cents
+  return [
+    'Estimated remaining work: ' +
+      range(first, last, hours) +
+      '. ' +
+      hours(plan.remaining_minutes) +
+      ' included hours left.',
+    'Finish this period: ' + scenario(0) + '.',
+    ...(approved || plan.overage_minutes
+      ? [
+          'Already used beyond the retainer: ' +
+            hours(plan.overage_minutes) +
+            ' (' +
+            cost(plan.overage_minutes) +
+            '). Current limit: ' +
+            money(approved) +
+            '.',
+          cap(last) <= approved
+            ? 'The current approval covers this estimate.'
+            : 'Total period limit needed: ' +
+              range(Math.max(approved, cap(first)), cap(last), money) +
+              ' including the existing approval.',
+        ]
+      : []),
+    'Use this period plus ' +
+      months +
+      ' more retainer' +
+      (months === 1 ? '' : 's') +
+      ': ' +
+      scenario(months) +
+      '.',
+    'Assumes ' +
+      hours(capacity) +
+      ' free for this work each future period. Those renewals cost ' +
+      money(renewals) +
+      ' before expenses, whether or not this work uses them. No time or approval recorded.',
+  ].join('\n')
+}
+
+export function draftKey(project: string, period: string, kind: Kind) {
+  return 'mail-draft:' + project + ':' + period + ':' + kind
+}
+function readDraft(store: WebStore, key: string): MailDraft | undefined {
+  const json = store.ownerBilling(key)
+  return json ? JSON.parse(json) : undefined
+}
+const changed = () =>
+  new HttpError(409, 'The draft or billing details changed. Reopen the draft before sending.')
+function copyOf(value: Copy): Copy {
+  return {
+    subject: value.subject,
+    message: value.message,
+    note: value.note,
+    requestMinutes: value.requestMinutes,
+  }
+}
+function validate(copy: Copy, link: boolean) {
+  if (!copy.subject.trim() || /[\r\n]/.test(copy.subject) || !copy.message.trim())
+    throw new HttpError(422, 'Include a subject and a message.')
+  if (
+    copy.message.split(APPROVAL_LINK).length !== (link ? 2 : 1) ||
+    (link && !copy.message.split(/\r?\n/).some((line) => line.trim() === APPROVAL_LINK))
+  )
+    throw new HttpError(
+      422,
+      link ? 'Keep [Approval link] on its own line.' : 'Remove [Approval link] from this email.',
+    )
+}
+
+export function approvedCopy(
+  store: WebStore,
+  key: string,
+  revision: string,
+  body: Record<string, unknown>,
+) {
+  const fresh = readDraft(store, key)
+  if (
+    !fresh ||
+    body.approveSend !== true ||
+    !fresh.reviewed ||
+    fresh.revision !== revision ||
+    body.draftVersion !== fresh.version
+  )
+    throw new HttpError(409, 'Review the latest email and attachment, then approve sending.')
+  validate(fresh, fresh.link)
+  return fresh
+}
+
+type DraftInput = {
+  store: WebStore
+  invoice: InvoiceSnapshot
+  revision: string
+  kind: Kind
+  link: boolean
+  cwd: string | null
+  approvedCents?: number
+  reviewer?: MailReviewer
+}
+
+export async function editDraft(
+  { store, invoice, revision, kind, link, cwd, approvedCents = 0, reviewer = review }: DraftInput,
+  body: Record<string, unknown>,
+) {
+  const cycle = invoice.presentation!.cycle!
+  const plan = invoice.retainer_summary!
+  const key = draftKey(invoice.project_id, cycle.from, kind)
+  const existing = readDraft(store, key)
+  const action = requiredString(body, 'action')
+  if (!['open', 'save', 'discuss', 'refine', 'review', 'test', 'dismiss'].includes(action))
+    throw new HttpError(422, 'Choose a draft action.')
+  if (action === 'open' && existing?.revision === revision && existing.link === link)
+    return existing
+  const baseline =
+    kind === 'request'
+      ? requestCopy(invoice, requestDetails(invoice, 0, approvedCents), link)
+      : {
+          subject: invoice.project_name + ' invoice for the period ending ' + date(cycle.to),
+          message: [
+            'Hi,',
+            'I’ve attached the invoice for ' +
+              invoice.project_name +
+              ' for the period ending ' +
+              date(cycle.to) +
+              '.',
+            'Thank you,',
+            invoice.billing_profile?.payee,
+          ]
+            .filter(Boolean)
+            .join('\n\n'),
+        }
+  const draft: MailDraft = existing ?? {
+    ...baseline,
+    template: fingerprint(baseline),
+    link,
+    note: '',
+    requestMinutes: 0,
+    reviewed: false,
+    warnings: [],
+    revision,
+    version: '',
+    conversation: [],
+  }
+  const before = existing?.version
+  const untouched =
+    existing?.template === fingerprint({ subject: draft.subject, message: draft.message })
+  if (action !== 'open') {
+    const form = objectBody(body.draft)
+    if (!existing || form.version !== before || draft.revision !== revision || draft.link !== link)
+      throw changed()
+    const copy: Copy = {
+      subject: requiredString(form, 'subject'),
+      message: requiredString(form, 'message'),
+      note: requiredString(form, 'note'),
+      requestMinutes: kind === 'request' ? requestedMinutes(form) : 0,
+    }
+    if (fingerprint(copy) !== fingerprint(copyOf(draft)))
+      Object.assign(draft, copy, { reviewed: false, warnings: [] })
+  } else if (existing) {
+    if (untouched) Object.assign(draft, baseline, { link })
+    else if (link !== draft.link) {
+      draft.message = link
+        ? draft.message + '\n\n' + APPROVAL_LINK
+        : draft.message.replace(APPROVAL_LINK, '')
+      draft.link = link
+    }
+    draft.template = fingerprint(baseline)
+    draft.revision = revision
+    draft.reviewed = false
+    draft.warnings = ['Billing details changed. Check the email against the current summary.']
+  }
+  if (
+    action === 'discuss' ||
+    action === 'refine' ||
+    action === 'review' ||
+    (action === 'open' && (!existing || untouched))
+  ) {
+    const question = action === 'discuss' ? requiredString(body, 'question').trim() : ''
+    if (action === 'discuss' && !question)
+      throw new HttpError(422, 'Enter a question about this draft.')
+    const roadmap = cwd ? readRoadmap(cwd) : null
+    const input = {
+      action: action === 'open' ? 'review' : action,
+      kind,
+      project: invoice.project_name,
+      period: cycle,
+      retainer: plan,
+      approvedExtraLaborCents: approvedCents,
+      invoiceTotalCents: invoice.total_cents,
+      work:
+        invoice.presentation?.narrative ??
+        invoice.presentation?.deliverables.map((d) => d.description),
+      planOnly: roadmap
+        ? [roadmap.overview, ...[...roadmap.now, ...roadmap.next].map((i) => i.text)]
+        : [],
+      draft: copyOf(draft),
+      conversation: draft.conversation,
+      question,
+      estimate: body.estimate === true,
+    }
+    const ai = await reviewer(input, cwd ?? process.cwd()).catch((err: unknown) => {
+      if (action === 'open') return null
+      throw err
+    })
+    if (ai) {
+      const { result, model } = ai
+      if (action === 'refine') {
+        if (result.subject.trim()) draft.subject = result.subject.trim()
+        if (result.message.trim()) draft.message = result.message.trim()
+      }
+      if (question) {
+        const comparison = compareRetainers(
+          plan,
+          result.lowHours,
+          result.highHours,
+          result.futurePeriods,
+          approvedCents,
+        )
+        draft.conversation.push(
+          { role: 'user', text: question },
+          { role: 'assistant', text: [result.reply, comparison].filter(Boolean).join('\n\n') },
+        )
+      }
+      if (!question) {
+        draft.reviewer = model
+        draft.warnings = result.warnings
+        draft.reviewed = !result.conflict
+        if (result.conflict && !draft.warnings.length)
+          draft.warnings.push(
+            'The email conflicts with the billing details. Check the text or refine it with AI.',
+          )
+        try {
+          validate(draft, link)
+        } catch (e) {
+          draft.reviewed = false
+          draft.warnings.push((e as Error).message)
+        }
+      }
+    } else {
+      draft.warnings = [
+        'AI review is unavailable. The draft is saved. Try reviewing again before sending.',
+      ]
+    }
+  }
+  if (action === 'test') validate(draft, link)
+  if (readDraft(store, key)?.version !== before) throw changed()
+  draft.version = fingerprint({ ...draft, version: undefined })
+  if (draft.version !== before) store.saveOwnerBilling(key, draft)
+  return draft
+}
+
+export async function finishDraftNotice(
+  store: WebStore,
+  asks: AskPort | undefined,
+  key: string,
+  how: 'done' | 'withdraw',
+) {
+  const id = store.ownerBilling('notice:' + key)
+  if (id && asks) await asks.close(JSON.parse(id), how)
+  store.saveOwnerBilling('notice:' + key, null)
+}
+
+export async function draftNotice(
+  store: WebStore,
+  asks: AskPort,
+  host: string,
+  invoice: InvoiceSnapshot,
+  kind: Kind,
+  held: boolean,
+) {
+  const cycle = invoice.presentation!.cycle!
+  const key = draftKey(invoice.project_id, cycle.from, kind)
+  if (store.ownerBilling('notice:' + key) || store.ownerBilling('skip:' + key)) return
+  const request = kind === 'request'
+  const url = new URL('/projects', 'https://' + host)
+  url.searchParams.set('id', invoice.project_id)
+  url.searchParams.set('tab', 'time')
+  url.searchParams.set('billingFrom', cycle.from)
+  url.hash = request ? 'billing-request' : 'billing-invoice-previous'
+  const id = await asks.create({
+    origin: 'notice',
+    requester: 'Aico Billing',
+    options: [],
+    command: null,
+    open: url.href,
+    question:
+      'Review ' +
+      invoice.project_name +
+      (request ? ' extra hours request' : ' invoice') +
+      ' through ' +
+      date(cycle.to) +
+      '?',
+    body:
+      (request
+        ? 'Check remaining hours, add a note or discuss the estimate. '
+        : 'Check the invoice and the email. ') +
+      (held ? 'Some time needs review before sending. ' : '') +
+      'Nothing goes to the client until you approve.',
+  })
+  store.saveOwnerBilling('notice:' + key, id)
+}

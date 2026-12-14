@@ -39,14 +39,15 @@ it('opens and edits the request without approving until the explicit confirmatio
       Response.json({ ...request, decision: { cents: 62500, at: 1 } }),
     )
   openRequest()
-  const amount = await screen.findByLabelText('Maximum extra spend ($)')
+  const amount = await screen.findByLabelText('Spend limit ($)')
   expect(amount).toHaveValue('500')
+  expect(screen.getByLabelText('Extra hours')).toHaveValue('4')
   expect(screen.getByText('Orchard')).toBeVisible()
   expect(screen.getByText(/through May 11, 2028/)).toBeVisible()
   expect(screen.getByText('$125.00/hour')).toBeVisible()
   expect(screen.getByText(/4 extra hours/)).toBeVisible()
   fireEvent.change(amount, { target: { value: '1.999' } })
-  expect(screen.getByRole('button')).toBeDisabled()
+  expect(screen.getByRole('button', { name: 'Confirm limit' })).toBeDisabled()
   fireEvent.change(amount, { target: { value: '625' } })
   expect(screen.getByText(/5 extra hours/)).toBeVisible()
   expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -65,6 +66,153 @@ it('opens and edits the request without approving until the explicit confirmatio
   expect(screen.queryByRole('button')).toBeNull()
 })
 
+it('leaves an open request blank and lets the client change presets or enter quarter hours', async () => {
+  const open = { ...request, requestedCents: 0, openChoice: true }
+  fetchMock
+    .mockResolvedValueOnce(Response.json(open))
+    .mockResolvedValueOnce(
+      Response.json({ ...open, decision: { cents: 128125, at: 1 } }),
+    )
+  openRequest()
+  const hours = await screen.findByLabelText('Extra hours')
+  const amount = screen.getByLabelText('Spend limit ($)')
+  expect(amount).toHaveValue('')
+  expect(hours).toHaveValue('')
+  expect(screen.getByRole('button', { name: 'Confirm limit' })).toBeDisabled()
+  expect(screen.queryByRole('button', { pressed: true })).toBeNull()
+  for (const n of [4, 8, 16, 24]) {
+    const choice = screen.getByRole('button', { name: n + ' hours' })
+    fireEvent.click(choice)
+    expect(choice).toHaveAttribute('aria-pressed', 'true')
+    expect(hours).toHaveValue(String(n))
+    expect(amount).toHaveValue(String(n * 125))
+  }
+  fireEvent.change(hours, { target: { value: '10.2' } })
+  expect(screen.getByText(/Enter hours in 15-minute/)).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Confirm limit' })).toBeDisabled()
+  fireEvent.change(hours, { target: { value: '10.25' } })
+  expect(amount).toHaveValue('1281.25')
+  expect(screen.queryByRole('button', { pressed: true })).toBeNull()
+  expect(fetchMock).toHaveBeenCalledTimes(1)
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Approve up to $1,281.25' }),
+  )
+  expect(await screen.findByText(/Decision recorded.*\$1,281.25/)).toBeVisible()
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    endpoint,
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ cents: 128125 }),
+    }),
+  )
+})
+
+it('keeps the exact spending cap and shows only quarter hours the cap can cover', async () => {
+  fetchMock
+    .mockResolvedValueOnce(Response.json(request))
+    .mockResolvedValueOnce(
+      Response.json({ ...request, decision: { cents: 49999, at: 1 } }),
+    )
+  openRequest()
+  const amount = await screen.findByLabelText('Spend limit ($)')
+  fireEvent.change(amount, { target: { value: '499.99' } })
+  expect(screen.getByLabelText('Extra hours')).toHaveValue('3.75')
+  expect(screen.getByText(/3.75 extra hours.*\$468.75/)).toBeVisible()
+  expect(screen.queryByRole('button', { pressed: true })).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Approve up to $499.99' }))
+  expect(await screen.findByText(/Decision recorded.*\$499.99/)).toBeVisible()
+  expect(screen.getByText(/3.75 extra hours.*\$468.75/)).toBeVisible()
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    endpoint,
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ cents: 49999 }),
+    }),
+  )
+})
+
+it('shows the previous limit, work already used and the increase, then submits the new total', async () => {
+  const repeat = {
+    ...request,
+    requestedCents: 0,
+    openChoice: true,
+    approvedCents: 75000,
+    usedMinutes: 1845,
+  }
+  fetchMock
+    .mockResolvedValueOnce(Response.json(repeat))
+    .mockResolvedValueOnce(
+      Response.json({ ...repeat, decision: { cents: 100000, at: 1 } }),
+    )
+  openRequest()
+  const amount = await screen.findByLabelText('Total limit ($)')
+  const hours = screen.getByLabelText('Total extra hours')
+  expect(screen.getByText('6h · $750.00')).toBeVisible()
+  expect(screen.getByText('6.75h · $843.75')).toBeVisible()
+  expect(screen.getByText(/includes the existing approval/)).toBeVisible()
+  expect(amount).toHaveValue('')
+  expect(screen.queryByRole('button', { name: '4 hours' })).toBeNull()
+  fireEvent.change(hours, { target: { value: '4' } })
+  expect(screen.getByRole('button', { name: 'Confirm limit' })).toBeDisabled()
+  expect(screen.getByText(/cannot be lower than \$750.00/)).toBeVisible()
+  fireEvent.change(amount, { target: { value: '749.99' } })
+  expect(screen.getByRole('button', { name: 'Confirm limit' })).toBeDisabled()
+  fireEvent.click(screen.getByRole('button', { name: '8 hours' }))
+  expect(amount).toHaveValue('1000')
+  expect(screen.getByText(/\$250.00 increase/)).toBeVisible()
+  expect(fetchMock).toHaveBeenCalledOnce()
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Approve up to $1,000.00' }),
+  )
+  expect(await screen.findByText(/Decision recorded.*\$1,000.00/)).toBeVisible()
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    endpoint,
+    expect.objectContaining({ body: JSON.stringify({ cents: 100000 }) }),
+  )
+})
+
+it('declines only the increase and confirms the original approval remains in place', async () => {
+  const repeat = { ...request, requestedCents: 100000, approvedCents: 50000 }
+  fetchMock
+    .mockResolvedValueOnce(Response.json(repeat))
+    .mockResolvedValueOnce(
+      Response.json({ ...repeat, decision: { cents: 0, at: 1 } }),
+    )
+  openRequest()
+  const amount = await screen.findByLabelText('Total limit ($)')
+  expect(amount).toHaveValue('1000')
+  fireEvent.change(amount, { target: { value: '0' } })
+  expect(screen.getByText(/\$500.00 limit stays in place/)).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Keep current limit' }))
+  expect(amount).toHaveValue('500')
+  expect(fetchMock).toHaveBeenCalledOnce()
+  fireEvent.click(screen.getByRole('button', { name: 'Decline increase' }))
+  expect(
+    await screen.findByText(/Decision recorded.*\$500.00 limit stays in place/),
+  ).toBeVisible()
+  expect(screen.queryByText(/No extra hours approved/)).toBeNull()
+  expect(fetchMock).toHaveBeenLastCalledWith(
+    endpoint,
+    expect.objectContaining({ body: JSON.stringify({ cents: 0 }) }),
+  )
+})
+
+it('rounds the total once like the invoice when the rate has fractional cents per quarter', async () => {
+  fetchMock.mockResolvedValueOnce(
+    Response.json({ ...request, rateCents: 12501 }),
+  )
+  openRequest()
+  const amount = await screen.findByLabelText('Spend limit ($)')
+  fireEvent.change(amount, { target: { value: '31.25' } })
+  expect(screen.getByLabelText('Extra hours')).toHaveValue('0.25')
+  fireEvent.change(amount, { target: { value: '62.50' } })
+  expect(screen.getByLabelText('Extra hours')).toHaveValue('0.25')
+  fireEvent.change(screen.getByLabelText('Extra hours'), {
+    target: { value: '.5' },
+  })
+  expect(amount).toHaveValue('62.51')
+})
+
 it('identifies a test, allows declining and checks status without resubmitting after a dropped response', async () => {
   const testRequest = { ...request, test: true }
   fetchMock
@@ -75,9 +223,9 @@ it('identifies a test, allows declining and checks status without resubmitting a
     )
   openRequest()
   expect(await screen.findByText(/Test only/)).toBeVisible()
-  fireEvent.change(screen.getByLabelText('Maximum extra spend ($)'), {
-    target: { value: '0' },
-  })
+  fireEvent.click(screen.getByRole('button', { name: 'No extra hours' }))
+  expect(screen.getByLabelText('Spend limit ($)')).toHaveValue('0')
+  expect(fetchMock).toHaveBeenCalledTimes(1)
   fireEvent.click(screen.getByRole('button', { name: 'Decline extra hours' }))
   const check = await screen.findByRole('button', { name: 'Check status' })
   expect(fetchMock).toHaveBeenLastCalledWith(

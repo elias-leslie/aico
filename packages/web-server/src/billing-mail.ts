@@ -29,14 +29,21 @@ export function delivery(store: WebStore, id: string): Delivery {
     sender: prior?.sender ?? null,
     to: prior?.to ?? '',
     enabled: prior?.enabled ?? !!prior?.to,
-    overage: prior?.overage ?? { enabled: false, ...policy.overageRequest },
+    overage: prior?.overage
+      ? {
+          enabled: prior.overage.prepare ?? prior.overage.enabled,
+          remainingMinutes: prior.overage.remainingMinutes,
+          requestMinutes: prior.overage.requestMinutes,
+          startFrom: prior.overage.startFrom,
+        }
+      : { enabled: false, ...policy.overageRequest },
   }
 }
 
 export function requestedMinutes(body: Record<string, unknown>) {
   const minutes = optionalInt(body, 'requestMinutes') ?? policy.overageRequest.requestMinutes
-  if (minutes <= 0 || minutes > 31 * 24 * 60)
-    throw new HttpError(422, 'Enter a positive number of extra hours within one month.')
+  if (minutes < 0 || minutes > 31 * 24 * 60 || minutes % 15 !== 0)
+    throw new HttpError(422, 'Use quarter hours or leave the choice to the client.')
   return minutes
 }
 
@@ -78,6 +85,8 @@ export function deliverySettings(
 }
 
 export interface RequestDetails {
+  approvedCents?: number
+  openChoice?: boolean
   id: string
   project: string
   through: string
@@ -88,19 +97,21 @@ export interface RequestDetails {
   decision?: { cents: number; at: number }
 }
 
-export function requestDetails(invoice: InvoiceSnapshot, requestedCents: number): RequestDetails {
+export function requestDetails(
+  invoice: InvoiceSnapshot,
+  requestedCents: number,
+  approvedCents = 0,
+): RequestDetails {
   const cycle = invoice.presentation?.cycle
   const plan = invoice.retainer_summary
   if (!cycle || !plan || !plan.overage_rate_cents)
     throw new HttpError(422, 'Set an hourly rate before requesting extra time.')
-  if (
-    !Number.isInteger(requestedCents) ||
-    requestedCents <= 0 ||
-    requestedCents > MAX_EXPENSE_CENTS
-  )
+  if (!Number.isInteger(requestedCents) || requestedCents < 0 || requestedCents > MAX_EXPENSE_CENTS)
     throw new HttpError(422, 'Enter the total amount of extra labor to request.')
   return {
     id: randomUUID(),
+    approvedCents,
+    ...(requestedCents === 0 ? { openChoice: true } : {}),
     project: invoice.project_name,
     through: cycle.to,
     rateCents: plan.overage_rate_cents,
@@ -110,23 +121,10 @@ export function requestDetails(invoice: InvoiceSnapshot, requestedCents: number)
   }
 }
 
-export async function requestEmail(
-  invoice: InvoiceSnapshot,
-  request: RequestDetails,
-  today: string,
-  host?: string | null,
-  test = false,
-): Promise<Attachment> {
+export const APPROVAL_LINK = '[Approval link]'
+
+export function requestCopy(invoice: InvoiceSnapshot, request: RequestDetails, withLink: boolean) {
   const { project, through, requestedCents, usedMinutes, includedMinutes, rateCents } = request
-  const id = test ? 'test-' + requestedCents : request.id
-  const link = host
-    ? 'https://' +
-      host +
-      '/approve-hours?project=' +
-      encodeURIComponent(invoice.project_id) +
-      '&id=' +
-      id
-    : ''
   const minutes = (requestedCents * 60) / rateCents
   const amount =
     money(requestedCents) + (Number.isInteger(minutes) ? ' (' + hours(minutes) + ')' : '')
@@ -140,26 +138,52 @@ export async function requestEmail(
       ' included for ' +
       project +
       '. I’ve attached the latest work summary.',
-    'Would you approve up to ' +
-      amount +
-      ' in total extra work through ' +
+    request.approvedCents
+      ? 'The current limit for extra work this period is ' +
+        money(request.approvedCents) +
+        '. If you decline an increase, that limit stays in place.'
+      : '',
+    (request.openChoice
+      ? 'How many extra hours would you like to authorize in total through '
+      : 'Would you approve up to ' + amount + ' in total extra work through ') +
       date(through) +
       ' at ' +
       money(rateCents) +
       ' per hour? I’ll bill only the extra time used.',
-    link
-      ? 'Sign in with your Aico account to confirm or change the limit.\n' + link
-      : 'Please reply with your approval or a different limit.',
+    withLink
+      ? 'Sign in to choose a limit in hours or dollars, or decline.\n' + APPROVAL_LINK
+      : 'Please reply with your preferred limit in hours or dollars, or decline.',
     'No payment is due now.',
     invoice.billing_profile?.payee,
   ]
     .filter(Boolean)
     .join('\n\n')
+  return { subject, message }
+}
+
+export async function requestEmail(
+  invoice: InvoiceSnapshot,
+  request: RequestDetails,
+  today: string,
+  host?: string | null,
+  test = false,
+  copy = requestCopy(invoice, request, !!host),
+  provisional = false,
+): Promise<Attachment> {
+  const id = test ? 'test-' + request.requestedCents : request.id
+  const link = host
+    ? 'https://' +
+      host +
+      '/approve-hours?project=' +
+      encodeURIComponent(invoice.project_id) +
+      '&id=' +
+      id
+    : ''
   return {
-    pdf: await billingPdf(invoice, 'progress', today),
+    pdf: await billingPdf(invoice, 'progress', today, provisional),
     filename: 'work-progress.pdf',
-    subject,
-    message,
+    subject: copy.subject,
+    message: copy.message.replace(APPROVAL_LINK, () => link),
   }
 }
 
@@ -188,7 +212,10 @@ export async function sendOnce(
 ) {
   const key = 'sent:' + project + ':' + id
   const prior = store.ownerBilling(key)
-  if (prior && (!replace || JSON.parse(prior).request?.id !== replace)) return
+  if (prior) {
+    const previous = JSON.parse(prior)
+    if (previous.status === 'sending' || !replace || previous.request?.id !== replace) return
+  } else if (replace) return
   if (!destination.sender || destination.sender !== mail.sender()) return
   const record = { project, id, to: destination.to, at: now, ...request }
   store.saveOwnerBilling(key, { ...record, status: 'sending' })

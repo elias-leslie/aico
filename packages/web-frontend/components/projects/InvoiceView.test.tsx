@@ -205,6 +205,41 @@ describe('InvoiceView', () => {
     expect(within(doc).getByRole('table')).not.toHaveTextContent('4h 30m')
   })
 
+  it('prints reviewed invoice paragraphs instead of legacy groups or private progress text', () => {
+    render(
+      <InvoiceView
+        invoice={{
+          ...invoice,
+          presentation: {
+            ...presentation,
+            cycle: {
+              from: '2026-11-12',
+              to: '2026-12-11',
+              next: '2026-12-12',
+              nextEnd: '2027-01-11',
+              due: '2026-12-26',
+            },
+            narrative: {
+              progress: ['Progress only'],
+              invoice: [
+                'Viewers can book from a phone.',
+                'We tested card payments.',
+              ],
+            },
+          },
+        }}
+        isPreview
+      />,
+    )
+    const doc = clientDocument()
+    expect(doc).toHaveTextContent('Viewers can book from a phone.')
+    expect(doc).toHaveTextContent('We tested card payments.')
+    expect(doc).not.toHaveTextContent(
+      /Progress only|Booking calendar|Customers can now/,
+    )
+    expect(doc).toHaveTextContent('9h 30m recorded')
+  })
+
   it('prints every monthly description including monitoring and shows extra hours', () => {
     const cycle = {
       from: '2026-11-12',

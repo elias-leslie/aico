@@ -330,6 +330,7 @@ export function InvoiceView({
   const currency = /^[a-z]{3}$/i.test(invoice.currency)
     ? invoice.currency.toUpperCase()
     : '—'
+  const narrative = cycle && presentation?.narrative?.invoice
   const groups = presentation?.deliverables ?? []
   const workLabel = cycle ? 'Work summary' : 'Work completed'
   const appendix = presentation?.appendix
@@ -422,11 +423,21 @@ export function InvoiceView({
             </strong>
           </div>
         </header>
-        {presentation?.summary && (
-          <p className={styles.summary}>{presentation.summary}</p>
+        {narrative?.length ? (
+          <section aria-label={workLabel}>
+            {narrative.map((paragraph) => (
+              <p key={paragraph} className={styles.summary}>
+                {paragraph}
+              </p>
+            ))}
+          </section>
+        ) : (
+          presentation?.summary && (
+            <p className={styles.summary}>{presentation.summary}</p>
+          )
         )}
 
-        {groups.length > 0 && (
+        {!narrative?.length && groups.length > 0 && (
           <table className={styles.table} aria-label={workLabel}>
             <thead>
               <tr>

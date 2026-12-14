@@ -1,0 +1,87 @@
+import type { InvoiceSnapshot } from '@aico/time'
+import { expect, it, onTestFinished } from 'vitest'
+import { editDraft, type MailReviewer } from './billing-drafts'
+import { WebStore } from './db'
+
+function fixture() {
+  const store = new WebStore(':memory:', { hostName: 'test' })
+  onTestFinished(() => store.close())
+  const reviewer: MailReviewer = async (input) => ({
+    model: 'test',
+    result: {
+      subject: 'Proposed version',
+      message: 'A revised message.\n[Approval link]',
+      reply: 'Pilot and review.',
+      conflict: (input.draft as { message: string }).message.startsWith('Contradiction'),
+      warnings: [],
+      lowHours: 4,
+      highHours: 4,
+      futurePeriods: 1,
+    },
+  })
+  return (used: number, approvedCents = 0) => ({
+    store,
+    reviewer,
+    approvedCents,
+    kind: 'request' as const,
+    revision: String(used),
+    link: true,
+    cwd: null,
+    invoice: {
+      project_id: 'pilot',
+      project_name: 'Pilot',
+      presentation: { cycle: { from: '2026-12-12', to: '2027-01-11' }, deliverables: [] },
+      retainer_summary: {
+        used_minutes: used * 60,
+        included_minutes: 1440,
+        available_minutes: 1440,
+        amount_cents: 300000,
+        remaining_minutes: Math.max(0, 24 - used) * 60,
+        overage_minutes: Math.max(0, used - 24) * 60,
+        overage_rate_cents: 12500,
+      },
+    } as unknown as InvoiceSnapshot,
+  })
+}
+
+it('refreshes untouched hours and retains owner text without carrying the old review forward', async () => {
+  const at = fixture()
+  const draft = await editDraft(at(20), { action: 'open' })
+  expect(draft.message).toContain('20h of the 24h')
+  const fresh = await editDraft(at(22), { action: 'open' })
+  expect(fresh.message).toContain('22h of the 24h')
+  expect(fresh.reviewed).toBe(true)
+  await editDraft(at(22), {
+    action: 'save',
+    draft: { ...fresh, message: 'Contradiction\n[Approval link]' },
+  })
+  const updated = await editDraft(at(23), { action: 'open' })
+  expect(updated.message).toContain('Contradiction')
+  expect(updated.reviewed).toBe(false)
+  const check = await editDraft(at(23), { action: 'review', draft: updated })
+  expect(check.reviewed).toBe(false)
+  expect(check.warnings.length).toBeGreaterThan(0)
+})
+
+it('keeps estimates and follow-ups private and counts prior overage toward the total cap', async () => {
+  const input = fixture()(28, 50000)
+  const draft = await editDraft(input, { action: 'open' })
+  const chat = await editDraft(input, {
+    action: 'discuss',
+    question: 'What if we do this now?',
+    draft,
+  })
+  expect(chat.message).toBe(draft.message)
+  expect(chat.subject).toBe(draft.subject)
+  expect(chat.conversation[1].text).toContain('Total period limit needed: $1,000.00')
+  const next = await editDraft(input, {
+    action: 'discuss',
+    question: 'And later?',
+    draft: { ...chat, note: 'Private detail' },
+  })
+  expect(next.reviewed).toBe(false)
+  const refined = await editDraft(input, { action: 'refine', draft: next })
+  expect(refined.message).toContain('A revised message.')
+  expect(refined.reviewed).toBe(true)
+  expect(refined.conversation).toEqual(next.conversation)
+})

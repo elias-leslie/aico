@@ -334,7 +334,9 @@ export interface InvoicePersonSummary {
 }
 
 export interface InvoicePresentation {
+  readonly narrative?: { progress: string[]; invoice: string[]; highlight?: string }
   readonly cycle?: {
+    readonly paid?: boolean
     from: string
     to: string
     next: string
@@ -447,6 +449,7 @@ export interface BuildInvoiceInput {
   preview?: boolean
   /** Reviewed client text keyed by the original time entry ID. */
   presentation?: {
+    narrative?: InvoicePresentation['narrative']
     cycle?: InvoicePresentation['cycle']
     summary: string
     appendix: boolean

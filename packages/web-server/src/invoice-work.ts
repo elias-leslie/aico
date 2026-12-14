@@ -666,7 +666,7 @@ export type WorkDrafter = (evidence: readonly string[][], cwd: string) => Promis
 
 // A complete answer can say the work is uncertain or unrelated. Keep that
 // judgment. Only unavailable reviewers and unusable replies need another route.
-async function billingResponse<T>(
+export async function billingResponse<T>(
   stage: keyof typeof policy.reviewers,
   input: { cwd: string; schema: unknown; question: string | (() => string) },
   read: (value: unknown, model: string) => T | undefined,

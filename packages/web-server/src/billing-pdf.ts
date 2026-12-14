@@ -27,159 +27,356 @@ export async function billingPdf(
   const cycle = presentation?.cycle
   if (!presentation || !cycle || !plan) throw new Error('A monthly work summary is required.')
   const progress = kind === 'progress'
+  const issued = kind === 'invoice'
+  const start = cycle.workStart ?? cycle.earlierWork?.from ?? cycle.from
+  const through = issued || asOf > cycle.to ? cycle.to : asOf
+  const title = progress ? 'Work summary' : issued ? 'Invoice' : 'Draft invoice'
+  const issuedOn = issued ? 'Issued ' + date(ownerDay(invoice.issued_at)) : ''
   const doc = await PDFDocument.create()
+  // A second render of an approved attachment must not change just because the clock ticked.
+  const stamp = new Date(issued ? ownerDay(invoice.issued_at) : asOf)
+  doc.setCreationDate(stamp)
+  doc.setModificationDate(stamp)
+  doc.setTitle(invoice.project_name + ' | ' + title)
+  if (profile?.payee) doc.setAuthor(profile.payee)
+
   const regular = await doc.embedFont(StandardFonts.Helvetica)
   const bold = await doc.embedFont(StandardFonts.HelveticaBold)
-  const headline = await doc.embedFont(StandardFonts.TimesRomanBold)
-  const ink = rgb(0.09, 0.15, 0.21),
-    muted = rgb(0.27, 0.34, 0.4),
-    accent = rgb(0.01, 0.36, 0.36)
-  const pageSize: [number, number] = [612, 792]
-  let page = doc.addPage(pageSize)
-  let y = 736
+  const serif = await doc.embedFont(StandardFonts.TimesRomanBold)
+  const ink = rgb(0.098, 0.184, 0.227)
+  const muted = rgb(0.275, 0.369, 0.412)
+  const teal = rgb(0.02, 0.376, 0.353)
+  const hairline = rgb(0.78, 0.84, 0.84)
+  const tint = rgb(0.918, 0.96, 0.945)
   const allowed = new Set(regular.getCharacterSet())
-  const safe = (s: string) =>
-    Array.from(s.replace(/\s+/gu, ' '), (c) => (allowed.has(c.codePointAt(0)!) ? c : '?')).join('')
-  const room = (n: number) => {
-    if (y - n < 52) {
-      page = doc.addPage(pageSize)
-      y = 736
-    }
-  }
-  function text(value: string, size = 11, font = regular, color = ink, width = 500) {
-    const lines: string[] = []
-    let line = ''
-    for (const word of safe(value).split(' ')) {
-      const candidate = (line + ' ' + word).trim()
-      if (font.widthOfTextAtSize(candidate, size) <= width) {
-        line = candidate
-        continue
-      }
-      if (line) lines.push(line)
-      line = ''
-      for (const c of word) {
-        if (font.widthOfTextAtSize(line + c, size) > width) {
-          lines.push(line)
-          line = ''
-        }
-        line += c
-      }
-    }
-    if (line) lines.push(line)
-    for (const item of lines) {
-      room(size + 4)
-      page.drawText(item, { x: 54, y, size, font, color })
-      y -= size + 4
-    }
-  }
-  function rule() {
-    room(24)
-    page.drawLine({
-      start: { x: 54, y },
-      end: { x: 558, y },
-      color: rgb(0.77, 0.83, 0.84),
-      thickness: 0.7,
-    })
-    y -= 20
-  }
-  function row(label: string, value: string, strong = false) {
-    const size = strong ? 14 : 11
-    room(size + 10)
-    page.drawText(safe(value), {
-      x: 558 - bold.widthOfTextAtSize(safe(value), size),
+  const safe = (value: string) =>
+    Array.from(value.replace(/\s/gu, ' ').trim(), (c) =>
+      allowed.has(c.codePointAt(0)!) ? c : '?',
+    ).join('')
+  const paper: [number, number] = [612, 792]
+  const left = 48
+  const right = paper[0] - left
+  const width = right - left
+  let page = doc.addPage(paper)
+  let y = 739
+
+  // Standard fonts draw plain glyphs. Measuring a word with kerning would let the
+  // next run overlap the bold lead and make some words merge when copied.
+  const measure = (text: string, font: typeof regular, size: number) =>
+    Array.from(text).reduce((sum, c) => sum + font.widthOfTextAtSize(c, size), 0)
+
+  function draw(
+    value: string,
+    x: number,
+    size: number,
+    font = regular,
+    color = ink,
+    alignEnd = false,
+    max = width,
+  ) {
+    const text = safe(value)
+    if (!text) return
+    const units = measure(text, font, 1)
+    const fit = Math.min(size, max / units)
+    page.drawText(text, {
+      x: alignEnd ? x - units * fit : x,
       y,
-      size,
-      font: bold,
-      color: strong ? accent : ink,
+      size: fit,
+      font,
+      color,
     })
-    text(label, size, strong ? bold : regular, ink, 370)
-    y -= 5
   }
-  const title = progress
-    ? provisional
-      ? 'Work progress (draft)'
-      : 'Work progress'
-    : kind === 'draft'
-      ? 'Draft invoice'
-      : 'Invoice ' + (invoice.display_number ?? '')
-  doc.setTitle(invoice.project_name + ' - ' + title)
-  text(invoice.project_name, 12, bold, accent)
-  y -= 10
-  text(title, 25, headline)
-  y -= 3
-  const start = cycle.workStart ?? cycle.earlierWork?.from ?? cycle.from
-  text(date(start) + ' – ' + date(progress && asOf < cycle.to ? asOf : cycle.to), 12, bold)
-  if (profile?.payee) text('Prepared by ' + profile.payee, 10, regular, muted)
-  if (!progress) {
-    text(
-      'Bill to ' +
-        invoice.client.name +
-        '   /   ' +
-        (kind === 'draft'
-          ? 'Scheduled ' + date(cycle.next)
-          : 'Issued ' + date(ownerDay(invoice.issued_at))),
-      10,
-      regular,
-      muted,
-    )
+
+  function rule(color = hairline, thickness = 0.7) {
+    page.drawLine({ start: { x: left, y }, end: { x: right, y }, color, thickness })
   }
-  y -= 9
-  rule()
-  text('Work summary', 14, bold, accent)
-  y -= 6
-  if (!presentation.deliverables.length) text('No work recorded yet.', 11, regular, muted)
-  for (const group of presentation.deliverables) {
-    room(43)
-    text(group.title, 11, bold)
-    if (group.description && group.description !== group.title)
-      text(group.description, 10, regular, muted)
-    y -= 6
+
+  // The final 86 points are reserved for the payment status and page footer.
+  function room(height: number) {
+    if (y - height >= 86) return false
+    page = doc.addPage(paper)
+    y = 739
+    draw(invoice.project_name, left, 14, serif, teal, false, 385)
+    draw(title, right, 10, bold, muted, true, 118)
+    y -= 14
+    rule(teal)
+    y -= 25
+    return true
   }
-  room(progress ? 120 : 240)
-  rule()
-  row(
-    provisional ? 'Recorded hours under review' : 'Hours worked',
-    hours(invoice.total_minutes),
-    true,
-  )
-  row('Included hours', hours(plan.available_minutes))
-  row(
-    plan.overage_minutes ? 'Additional hours' : 'Hours remaining',
-    hours(plan.overage_minutes || plan.remaining_minutes),
-  )
-  y -= 7
-  rule()
-  if (progress) {
-    text('For information only. No payment requested.', 11, bold, accent)
-    text('Current service period ends ' + date(cycle.to) + '.', 10, regular, muted)
+
+  function label(value: string, x = left, end = false) {
+    draw(value.toUpperCase(), x, 9.5, bold, teal, end)
+  }
+
+  // Wrap the lead sentence and body as one paragraph, measuring each in its actual face.
+  function paragraph(value: string, size: number, lead = '', color = ink) {
+    const step = size * 1.48
+    room(step * 2)
+    let x = left
+    for (const [part, font] of [
+      [lead, bold],
+      [value, regular],
+    ] as const) {
+      if (!part) continue
+      let line = ''
+      function emit() {
+        draw(line, x, size, font, color)
+        line = ''
+        x = left
+        y -= step
+        room(step)
+      }
+      const fits = (text: string) => measure(text, font, size) <= right - x
+      for (const word of safe(part).split(/ +/)) {
+        const next = line ? line + ' ' + word : word
+        if (fits(next)) {
+          line = next
+          continue
+        }
+        if (line || x > left) emit()
+        for (const char of word) {
+          if (!fits(line + char)) emit()
+          line += char
+        }
+      }
+      draw(line, x, size, font, color)
+      x += measure(line + ' ', font, size)
+    }
+    y -= step
+  }
+
+  const payee = [profile?.payee, profile?.business].filter(Boolean).join('  /  ')
+  if (
+    measure(safe(invoice.project_name), serif, 12) > 240 ||
+    measure(safe(payee), regular, 9) > 260
+  ) {
+    paragraph('', 14, invoice.project_name, teal)
+    if (payee) paragraph(payee, 10, '', muted)
   } else {
-    row(
-      plan.overage_minutes
-        ? 'Additional labor at ' + money(plan.overage_rate_cents) + '/h'
-        : 'Additional labor',
-      money(plan.overage_cents),
+    draw(invoice.project_name, left, 17, serif, teal, false, 240)
+    draw(payee, right, 10, regular, muted, true, 260)
+    y -= 16
+  }
+  rule(teal, 1.4)
+  y -= 47
+  draw(title, left, 32, serif)
+  if (measure(safe(invoice.client.name), bold, 10) > 266) {
+    y -= 23
+    paragraph('', 11, invoice.client.name)
+  } else {
+    draw(invoice.client.name, right, 12, bold, ink, true, 266)
+    y -= 17
+  }
+  draw(
+    progress ? date(start) + ' – ' + date(through) : issuedOn || 'Planned for ' + date(cycle.next),
+    right,
+    10.5,
+    regular,
+    muted,
+    true,
+    260,
+  )
+  if (!progress) {
+    y -= 25
+    draw('Work period    ' + date(start) + ' – ' + date(cycle.to), left, 11, bold)
+    // The immutable internal invoice number includes the private hub name.
+    const number = invoice.display_number ?? /(?:^|-)(\d{4}-\d+)$/.exec(invoice.number)?.[1]
+    draw(
+      issued ? (number ?? '') : 'Estimates as of ' + date(asOf),
+      right,
+      10.5,
+      regular,
+      muted,
+      true,
+      207,
     )
-    if (invoice.expenses_cents) row('Project tools and expenses', money(invoice.expenses_cents))
-    row(
-      'Next retainer · ' + date(cycle.next) + ' – ' + date(cycle.nextEnd),
-      money(invoice.retainer_cents),
+    y -= 17
+  } else y -= 15
+
+  const duration = (n: number) =>
+    n % 60 ? (n < 60 ? n + 'm' : hours(n)) : n === 60 ? '1 hour' : n / 60 + ' hours'
+  const extra = plan.overage_minutes
+  const allowance = plan.available_minutes
+  const counted = invoice.total_minutes
+  const logged =
+    allowance && !extra
+      ? (counted % 60 ? duration(counted) : counted / 60) + ' of ' + duration(allowance)
+      : duration(counted)
+  const balance = extra || plan.remaining_minutes
+  const paid = cycle.paid ? 'The current retainer is paid. ' : ''
+  const bar = progress ? 87 : 58
+  page.drawRectangle({ x: left, y: y - bar, width, height: bar, color: tint })
+  if (progress) {
+    function metric(x: number, max: number, value: string, caption: string) {
+      draw(value, x, 20, bold, teal, false, max)
+      y -= 29
+      draw(caption, x, 10.5, regular, ink, false, max)
+      y += 29
+    }
+    y -= 35
+    metric(
+      64,
+      195,
+      logged,
+      extra ? 'Logged · ' + duration(allowance) + ' included' : 'Logged so far',
     )
-    if (invoice.discount_cents) row('Discount', '−' + money(invoice.discount_cents))
-    y -= 3
-    row(kind === 'draft' ? 'Projected total' : 'Total due', money(invoice.total_cents), true)
-    text(
-      'Retainer due ' +
-        date(cycle.next) +
+    if (allowance) metric(273, 137, duration(balance), extra ? 'Extra time' : 'Time remaining')
+    metric(
+      427,
+      121,
+      invoice.labor_cents ? money(invoice.labor_cents) : '$0',
+      plan.overage_waived ? 'Extra time waived' : plan.includes_hours ? 'Extra labor' : 'Labor',
+    )
+    y -= 76
+    draw(
+      (cycle.paid ? 'The current retainer is paid through ' : 'The current period ends ') +
+        date(cycle.to) +
         '.' +
-        (plan.overage_cents || invoice.expenses_cents
-          ? ' Other charges due ' + date(cycle.due) + '.'
-          : ''),
-      10,
+        (provisional ? ' Hours are preliminary.' : ''),
+      left,
+      10.8,
       regular,
       muted,
     )
-    if (invoice.expenses_cents) text('Receipts available upon request.', 10, regular, muted)
-    if (profile?.instructions) text(profile.instructions, 10, regular, muted)
+    y -= 30
+  } else {
+    y -= 23
+    const balanceLabel = allowance
+      ? '   /   ' + duration(balance) + (extra ? ' extra' : issued ? ' unused' : ' left')
+      : ''
+    draw(
+      logged + (issued ? ' worked' : ' logged so far') + balanceLabel,
+      left + 15,
+      13,
+      bold,
+      teal,
+      false,
+      width - 30,
+    )
+    y -= 21
+    let note = paid
+    if (extra) note += 'The retainer covers ' + duration(allowance) + '. '
+    if (!issued) note += 'Hours and expenses are preliminary.'
+    else if (plan.remaining_minutes)
+      note += plan.rollover ? 'Unused time rolls over.' : 'Unused time does not roll over.'
+    draw(note, left + 15, 10.5, regular, muted, false, width - 30)
+    y -= 40
+  }
+
+  const narrative = presentation.narrative
+  const paragraphs = (progress ? narrative?.progress : narrative?.invoice)?.filter((p) => p.trim())
+  if (progress && narrative?.highlight?.trim()) {
+    label('Progress at a glance')
+    y -= 20
+    paragraph('', 12, narrative.highlight)
+    rule()
+    y -= 25
+  } else {
+    label(through < cycle.to ? 'Work through ' + date(through) : 'Work delivered')
+    y -= 22
+  }
+  if (paragraphs?.length) {
+    const sentences = new Intl.Segmenter('en', { granularity: 'sentence' })
+    for (const text of paragraphs) {
+      const first = sentences.segment(text).containing(0)?.segment ?? ''
+      paragraph(text.slice(first.length), progress ? 12 : 11.2, first)
+      y -= progress ? 15 : 10
+    }
+  } else if (presentation.deliverables.length) {
+    for (const group of presentation.deliverables) {
+      const detail = group.description !== group.title ? group.description : ''
+      paragraph(detail, 11.2, group.title + (detail ? '  —' : ''))
+      y -= 6
+    }
+  } else {
+    paragraph('No work recorded yet.', 11, '', muted)
+  }
+
+  if (!progress) {
+    const rows = [
+      [
+        'Next retainer  ·  ' + date(cycle.next) + ' – ' + date(cycle.nextEnd),
+        date(cycle.next),
+        money(invoice.retainer_cents),
+      ],
+    ]
+    if (invoice.expenses_cents)
+      rows.push([
+        'Project tools and expenses' + (issued ? '' : '  ·  estimate'),
+        date(cycle.due),
+        money(invoice.expenses_cents),
+      ])
+    const labor = plan.includes_hours
+      ? 'Extra time  ·  ' +
+        duration(extra) +
+        (plan.overage_waived ? ' waived' : ' at ' + money(plan.overage_rate_cents) + ' per hour')
+      : 'Labor'
+    rows.push([labor, invoice.labor_cents ? date(cycle.due) : '—', money(invoice.labor_cents)])
+    if (invoice.discount_cents) rows.push(['Discount', '—', '-' + money(invoice.discount_cents)])
+    const notes = [
+      !issued &&
+        'The final invoice will reflect actual project expenses and any approved extra hours used.',
+      invoice.expenses_cents && 'Receipts are available on request.',
+      issued && profile?.terms,
+      issued && profile?.instructions,
+      issued && profile?.contact,
+    ]
+      .filter(Boolean)
+      .join(' ')
+    // Keep payment details with the charge table when the narrative runs long.
+    const noteLines = notes
+      ? Math.max(2, Math.ceil(measure(safe(notes), regular, 10.5) / width))
+      : 0
+    if (!room(99 + rows.length * 35 + noteLines * 16)) {
+      rule()
+      y -= 24
+    }
+    label(issued ? 'Charges' : 'Projected charges')
+    label('Due date', 363)
+    label('Amount', right, true)
+    y -= 26
+    for (const [item, due, amount] of rows) {
+      draw(item, left, 11, regular, ink, false, 297)
+      draw(due, 363, 10.5, regular, muted)
+      draw(amount, right, 11, bold, ink, true, 108)
+      y -= 14
+      rule()
+      y -= 21
+    }
+    y -= 11
+    draw(issued ? 'Total due' : 'Projected total', left, 18, serif)
+    draw(money(invoice.total_cents), right, 21, serif, teal, true, 255)
+    y -= 38
+    if (notes) paragraph(notes, 10.5, '', muted)
+  }
+
+  const pages = doc.getPages()
+  for (const [i, sheet] of pages.entries()) {
+    page = sheet
+    y = 86
+    rule(teal, 1.1)
+    y -= 25
+    draw(
+      issued ? (profile?.payee ? 'Pay to ' + profile.payee : 'Invoice') : 'No payment requested.',
+      left,
+      11,
+      bold,
+      teal,
+      false,
+      250,
+    )
+    const status = progress
+      ? 'Next invoice  ·  ' + date(cycle.next)
+      : issuedOn || 'Draft for review'
+    draw(
+      status + (pages.length > 1 ? '  /  ' + (i + 1) + ' of ' + pages.length : ''),
+      right,
+      10.5,
+      regular,
+      muted,
+      true,
+      245,
+    )
   }
   return Buffer.from(await doc.save())
 }

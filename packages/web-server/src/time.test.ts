@@ -2936,7 +2936,20 @@ describe('Owner monthly billing', () => {
     }
   })
 
-  it('sends one progress request at the configured balance, without issuing, charging, or approving', async () => {
+  const mailReviewer = async () => ({
+    model: 'reviewer',
+    result: {
+      subject: '',
+      message: '',
+      reply: 'Scope includes the pilot.',
+      conflict: false,
+      warnings: [],
+      lowHours: 10,
+      highHours: 20,
+      futurePeriods: 2,
+    },
+  })
+  it('prepares a single private request at the configured balance and sends only an approved draft', async () => {
     let wall = Date.parse('2026-12-17T16:00:00Z')
     const now = () => wall
     const store = new WebStore(':memory:', { hostName: 'test', now })
@@ -2944,6 +2957,7 @@ describe('Owner monthly billing', () => {
     let tick!: (project: string, owner: string) => Promise<void>
     const project = 'seeyousunday'
     const run = () => tick(project, OWNER.email!)
+    const asks = { create: vi.fn(async () => 'draft-notice'), close: vi.fn(async () => {}) }
     const send = vi.fn(
       async (_to: string, _content: { pdf: Buffer; subject: string; message: string }) => {},
     )
@@ -2970,7 +2984,10 @@ describe('Owner monthly billing', () => {
         registry: makeRegistry(),
         users: makeUsers,
         hostName: 'test',
+        asks,
+        publicHost: 'billing.example.com',
         draftWork,
+        mailReviewer,
         now,
         mail: { sender: () => OWNER.email, send },
         schedule: (fn) => {
@@ -3017,18 +3034,87 @@ describe('Owner monthly billing', () => {
       )
       expect(send.mock.calls[0][0]).toBe(OWNER.email)
       expect(send.mock.calls[0][1].message).toContain('$375.00')
+      const early = (await post('/mail-draft', { ...test, action: 'open' })).body
+      expect(early.message).toContain('21h 45m')
+      expect(
+        (
+          await post('/mail-draft', {
+            ...test,
+            action: 'test',
+            draft: { ...early, message: 'My edited test copy', note: 'private discussion' },
+          })
+        ).status,
+      ).toBe(200)
+      expect(send.mock.calls[1][0]).toBe(OWNER.email)
+      expect(send.mock.calls[1][1].message).toBe('My edited test copy')
+      expect(send.mock.calls[1][1].subject).toContain('[TEST]')
+      send.mockClear()
+      await post('/mail-draft', {
+        ...test,
+        action: 'save',
+        draft: {
+          ...early,
+          version: (await post('/mail-draft', { ...test, action: 'open' })).body.version,
+        },
+      })
       await work('2026-12-14', 15)
       await post('/delivery', { ...mail, overage: { ...mail.overage, startFrom: '2027-01-12' } })
       await run()
-      expect(send).toHaveBeenCalledTimes(1)
+      expect(send).not.toHaveBeenCalled()
       await post('/delivery', mail)
       await Promise.all([run(), run()])
       await run()
-      expect(send).toHaveBeenCalledTimes(2)
-      const [to, content] = send.mock.calls[1]
+      expect(send).not.toHaveBeenCalled()
+      expect(asks.create).toHaveBeenCalledTimes(1)
+      expect(asks.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          open: 'https://billing.example.com/projects?id=seeyousunday&tab=time&billingFrom=2026-12-12#billing-request',
+        }),
+      )
+      const rev = (await preview()).revision
+      const input = { ...dates, kind: 'request', revision: rev }
+      expect((await post('/mail-draft', { ...input, action: 'open' }, NATE)).status).toBe(403)
+      const draft = (await post('/mail-draft', { ...input, action: 'open' })).body
+      expect(draft).toMatchObject({ reviewed: true, link: false })
+      const discussion = (
+        await post('/mail-draft', {
+          ...input,
+          action: 'discuss',
+          question: 'What if we take two months?',
+          estimate: true,
+          draft: { ...draft, note: 'Internal scope' },
+        })
+      ).body
+      expect(discussion.reviewed).toBe(false)
+      expect(JSON.stringify(discussion.conversation)).toContain('8h to 18h extra')
+      expect(JSON.stringify(discussion.conversation)).toContain('0h extra')
+      expect(JSON.stringify(discussion.conversation)).toContain('$6,000.00')
+      expect(
+        (await post('/requests', { ...input, approveSend: true, draftVersion: discussion.version }))
+          .status,
+      ).toBe(409)
+      const updated = (await post('/mail-draft', { ...input, action: 'review', draft: discussion }))
+        .body
+      expect(updated.reviewed).toBe(true)
+      expect(
+        (await post('/requests', { ...input, approveSend: true, draftVersion: draft.version }))
+          .status,
+      ).toBe(409)
+      expect((await post('/requests', { ...input, draftVersion: updated.version })).status).toBe(
+        409,
+      )
+      expect(
+        (await post('/requests', { ...input, approveSend: true, draftVersion: updated.version }))
+          .status,
+      ).toBe(200)
+      expect(asks.close).toHaveBeenCalledWith('draft-notice', 'done')
+      expect(send).toHaveBeenCalledTimes(1)
+      const [to, content] = send.mock.calls[0]
+      expect(content.message).not.toMatch(/Internal scope|8h to 18h/)
+
       expect(to).toBe('first@example.com, second@example.org')
       expect(content.message).toContain('22h of the 24h')
-      expect(content.message).toContain('$500.00 (4h)')
+      expect(content.message).toContain('How many extra hours')
       expect(content.message).toContain('Jan 11, 2027')
       expect(content.pdf.subarray(0, 5).toString()).toBe('%PDF-')
       expect(store.listInvoices(project)).toHaveLength(0)
@@ -3053,12 +3139,21 @@ describe('Owner monthly billing', () => {
       await work('2027-01-12', 720)
       await work('2027-01-13', 600)
       await run()
-      expect(send).toHaveBeenCalledTimes(2)
+      expect(send).toHaveBeenCalledTimes(1)
       await post('/spending', { from: '2027-01-12', extraCents: 0, scope: 'monthly' })
       send.mockRejectedValueOnce(new Error('interrupted'))
       await run()
       await run()
-      expect(send).toHaveBeenCalledTimes(3)
+      expect(send).toHaveBeenCalledTimes(1)
+      const next = { range_start: '2027-01-12', range_end: '2027-02-11', monthly: true }
+      const revision = (await post('/invoices/preview', next)).body.revision
+      const nextDraft = (
+        await post('/mail-draft', { ...next, revision, kind: 'request', action: 'open' })
+      ).body
+      const approved = { ...next, revision, draftVersion: nextDraft.version, approveSend: true }
+      expect((await post('/requests', approved)).body).toMatchObject({ status: 'unconfirmed' })
+      expect((await post('/requests', approved)).status).toBe(409)
+      expect(send).toHaveBeenCalledTimes(2)
       expect(store.ownerBilling('sent:seeyousunday:request:2027-01-12')).toContain('unconfirmed')
     } finally {
       store.close()
@@ -3091,6 +3186,7 @@ describe('Owner monthly billing', () => {
         hostName: 'test',
         draftWork,
         now,
+        mailReviewer,
         publicHost: 'billing.example.com',
         mail: { sender: () => OWNER.email, send },
       })
@@ -3115,27 +3211,44 @@ describe('Owner monthly billing', () => {
       expect(send).not.toHaveBeenCalled()
       await post('/suggest-work', { from: dates.range_start, to: dates.range_end })
       const view = await preview()
-      const proposal = { ...dates, revision: view.revision, cents: 100_000 }
+      const open = { ...dates, revision: view.revision, kind: 'request', action: 'open' }
+      const draft = (await post('/mail-draft', open)).body
+      const proposal = {
+        ...dates,
+        revision: view.revision,
+        draftVersion: draft.version,
+        approveSend: true,
+      }
       expect((await post('/requests', proposal, NATE)).status).toBe(403)
       expect((await post('/requests', proposal)).body).toMatchObject({ status: 'sent' })
       expect((await post('/requests', proposal)).status).toBe(409)
       expect(send).toHaveBeenCalledTimes(1)
       expect(send.mock.calls[0][0]).toBe(targets.to)
       const email = send.mock.calls[0][1].message
-      expect(email).toContain('$1,000.00 (8h)')
+      expect(email).toContain('choose a limit in hours or dollars')
       expect(email).toContain('https://billing.example.com/approve-hours?project=seeyousunday&id=')
       const id = email.split('id=')[1].split('\n')[0]
       const url = '/requests/' + id
       expect((await read(url, OWNER)).status).toBe(403)
       expect((await read(url, { ...NATE, email: 'first@example.com' })).status).toBe(403)
-      expect((await read(url)).body).toMatchObject({ requestedCents: 100000 })
+      expect((await read(url)).body).toMatchObject({ requestedCents: 0, openChoice: true })
       expect(store.listOwnerBilling('spending')).toHaveLength(0)
       expect((await post('/requests/test-100000', { cents: 50000 })).body).toMatchObject({
         test: true,
         decision: { cents: 50000 },
       })
       expect(store.listOwnerBilling('spending')).toHaveLength(0)
-      expect((await post('/requests', { ...proposal, replace: id, cents: 75000 })).status).toBe(200)
+      const review = (
+        await post('/mail-draft', {
+          ...open,
+          action: 'review',
+          draft: { ...draft, requestMinutes: 360 },
+        })
+      ).body
+      expect(
+        (await post('/requests', { ...proposal, draftVersion: review.version, replace: id }))
+          .status,
+      ).toBe(200)
       expect((await post(url, { cents: 100000 }, NATE)).status).toBe(403)
       const active = '/requests/' + send.mock.calls[1][1].message.split('id=')[1].split('\n')[0]
       store.upsertProjectSettings(project, { billingRetainerHours: 40 })
@@ -3149,6 +3262,29 @@ describe('Owner monthly billing', () => {
       expect((await post(active, { cents: 300000 }, NATE)).status).toBe(409)
       expect((await read('?cycle=0', OWNER)).body).toMatchObject({
         cycle: { approval: { scope: 'period', extraCents: 100000, extraMinutes: 480 } },
+      })
+      const revised = (await preview()).revision
+      const repeat = (await post('/mail-draft', { ...open, revision: revised })).body
+      expect(repeat.message).toContain('$1,000.00')
+      const latest = active.slice('/requests/'.length)
+      expect(
+        (
+          await post('/requests', {
+            ...proposal,
+            revision: revised,
+            replace: latest,
+            draftVersion: repeat.version,
+          })
+        ).status,
+      ).toBe(200)
+      const increase = '/requests/' + send.mock.calls[2][1].message.split('id=')[1].split('\n')[0]
+      expect((await read(increase)).body).toMatchObject({ approvedCents: 100000 })
+      expect((await post(increase, { cents: 50000 }, NATE)).status).toBe(422)
+      expect((await post(increase, { cents: 0 }, NATE)).body).toMatchObject({
+        decision: { cents: 0 },
+      })
+      expect((await read('?cycle=0', OWNER)).body).toMatchObject({
+        cycle: { approval: { extraCents: 100000 } },
       })
       expect(JSON.stringify((await preview()).invoice)).not.toContain(NATE.email)
       expect(store.listInvoices(project)).toHaveLength(0)
@@ -3188,6 +3324,7 @@ describe('Owner monthly billing', () => {
         users: makeUsers,
         hostName: 'test',
         draftWork,
+        mailReviewer,
         now,
         mail: { sender: () => OWNER.email, send },
         schedule: (fn) => {
@@ -3272,7 +3409,19 @@ describe('Owner monthly billing', () => {
       await post('/spending', { from: dates.range_start, extraMinutes: 15 })
       expect((await post('/invoices', { ...dates, revision: draft.revision })).status).toBe(409)
       const revision = (await preview()).revision
-      const result = await post('/invoices', { ...dates, revision })
+      const opened = (
+        await post('/mail-draft', { ...dates, revision, action: 'open', kind: 'invoice' })
+      ).body
+      expect(
+        (await post('/invoices', { ...dates, revision, approveSend: true, draftVersion: 'stale' }))
+          .status,
+      ).toBe(409)
+      const result = await post('/invoices', {
+        ...dates,
+        revision,
+        approveSend: true,
+        draftVersion: opened.version,
+      })
       expect(result.body).toMatchObject({ invoice: { total_minutes: 1455, total_cents: 343125 } })
       expect(send.mock.calls[1][0]).toBe('client@example.com')
       expect((await post('/invoices', { ...dates, revision })).status).toBe(409)

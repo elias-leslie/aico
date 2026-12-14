@@ -53,10 +53,16 @@
   margin-top: 8px;
 }
 .panel dd,
-.amount {
+.amounts {
   font-weight: 600;
 }
-.amount input {
+.amounts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+.amounts input {
   display: block;
   background: var(--ink);
   border: 1px solid var(--frame-edge);
@@ -66,6 +72,13 @@
   font-size: 20px;
   width: 100%;
 }
+.amounts input[aria-invalid="true"] {
+  border-color: var(--term-error-text);
+}
+.panel .explanation {
+  margin-bottom: 12px;
+  color: var(--bone);
+}
 .panel button {
   margin-top: 20px;
   min-height: 48px;
@@ -73,6 +86,21 @@
   width: 100%;
   font-size: 16px;
   white-space: normal;
+}
+.choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  gap: 6px;
+  margin-bottom: 14px;
+}
+.choices button {
+  margin-top: 0;
+  padding: 0;
+}
+.choices button[aria-pressed="true"] {
+  color: var(--lantern);
+  border-color: var(--lantern);
+  background: var(--term-accent-soft);
 }
 .panel :is(input, button):focus-visible {
   outline: 2px solid var(--lantern);

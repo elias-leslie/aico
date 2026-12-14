@@ -29,7 +29,6 @@ export function ClientApprovals({
   project,
   needsApproval,
   frozen,
-  requestRevision,
 }: {
   cycle: BillingCycle
   rateCents: number
@@ -37,7 +36,6 @@ export function ClientApprovals({
   project: string
   needsApproval: boolean
   frozen?: boolean
-  requestRevision?: string
 }) {
   const { approval, from, to } = cycle
   const limit =
@@ -113,15 +111,6 @@ export function ClientApprovals({
             </>
           )}
         </p>
-      )}
-      {requestRevision && cycle.mail.sender && cycle.mail.recipient && (
-        <RequestForm
-          cycle={cycle}
-          refresh={refresh}
-          rateCents={rateCents}
-          project={project}
-          revision={requestRevision}
-        />
       )}
       {!frozen && (
         <form
@@ -210,112 +199,6 @@ export function ClientApprovals({
           {saved && <p role="status">Approval recorded.</p>}
         </form>
       )}
-    </details>
-  )
-}
-
-function RequestForm({
-  cycle,
-  rateCents,
-  refresh,
-  project,
-  revision,
-}: {
-  cycle: BillingCycle
-  rateCents: number
-  refresh: () => void
-  project: string
-  revision: string
-}) {
-  const { from, to, mail } = cycle
-  const last = mail.log.find((item) => item.id === 'request:' + from)
-  const [amount, setAmount] = useState(
-    String(Math.round((mail.overage.requestMinutes * rateCents) / 60) / 100),
-  )
-  const [working, setWorking] = useState(false)
-  const [feedback, setFeedback] = useState('')
-  const cents = Math.round(Number(amount) * 100)
-  async function request(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault()
-    setWorking(true)
-    setFeedback('')
-    try {
-      const result = await apiFetch<{ status: string }>(
-        '/api/time/projects/' + encodeURIComponent(project) + '/requests',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            range_start: from,
-            range_end: to,
-            revision,
-            cents,
-            replace: last?.request?.id,
-          }),
-        },
-        'Could not send the request.',
-      )
-      setFeedback(
-        result.status === 'sent'
-          ? 'Request sent.'
-          : 'Delivery unconfirmed. Check Sent in Gmail.',
-      )
-      refresh()
-    } catch (err) {
-      setFeedback((err as Error).message)
-    } finally {
-      setWorking(false)
-    }
-  }
-  return (
-    <details className={css.request}>
-      <summary>Request approval by email</summary>
-      <form onSubmit={(e) => void request(e)} className={css.form}>
-        <p className={css.full}>
-          Send the latest work summary to {mail.recipient}.{' '}
-          {mail.approver
-            ? 'Only ' + mail.approver + ' can confirm the limit online.'
-            : 'Record their reply below.'}
-          {last?.request && ' A new request replaces the previous link.'}
-        </p>
-        <label>
-          Total extra labor to request ($)
-          <input
-            type="number"
-            min="0.01"
-            step="0.01"
-            required
-            value={amount}
-            onChange={(e) => setAmount(e.target.value)}
-          />
-        </label>
-        <button
-          type="submit"
-          disabled={working || cents <= 0}
-          className="lantern-btn small"
-        >
-          Send {money(cents || 0)} request
-        </button>
-        {mail.approver && cents > 0 && (
-          <a
-            target="_blank"
-            rel="noreferrer"
-            href={
-              '/approve-hours?project=' +
-              encodeURIComponent(project) +
-              '&id=test-' +
-              cents
-            }
-          >
-            Preview approval page
-          </a>
-        )}
-        <p className={css.full}>
-          Through {date(to)}. Sending a request leaves the approved amount
-          unchanged.
-        </p>
-        {feedback && <p role="status">{feedback}</p>}
-      </form>
     </details>
   )
 }

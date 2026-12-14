@@ -21,6 +21,7 @@ import {
 } from '@/lib/api/time'
 import { apiFetch } from '@/lib/api-fetch'
 import { useIssueInvoice } from '@/lib/hooks/use-time'
+import { BillingMailEditor, type DraftKind } from './BillingMailEditor'
 import { ClientApprovals } from './ClientApprovals'
 import { InvoiceView } from './InvoiceView'
 import css from './MonthlyBilling.module.css'
@@ -61,6 +62,8 @@ const post = (path: string, body: unknown) =>
   )
 const base = (id: string) =>
   '/api/time/projects/' + encodeURIComponent(id) + '/'
+const monthIndex = (day: string) =>
+  Number(day.slice(0, 4)) * 12 + Number(day.slice(5, 7))
 export function AgreementForm({
   data,
   refresh,
@@ -195,7 +198,13 @@ function hasExtraApproval({ approval }: BillingCycle) {
 }
 
 function ReviewStatus({ review }: { review: InvoiceWorkReview }) {
-  const { reviewedMinutes, pendingMinutes, flaggedMinutes, flags } = review
+  const {
+    reviewedMinutes,
+    pendingMinutes,
+    flaggedMinutes,
+    narrativePending,
+    flags,
+  } = review
   const reasons = new Map<string, typeof flags>()
   for (const flag of flags) {
     const same = reasons.get(flag.reason) ?? []
@@ -210,8 +219,9 @@ function ReviewStatus({ review }: { review: InvoiceWorkReview }) {
           : 'AI review'}
         {pendingMinutes > 0 && ' · ' + hours(pendingMinutes) + ' pending'}
         {flaggedMinutes > 0 && ' · ' + hours(flaggedMinutes) + ' flagged'}
+        {narrativePending && ' · Client summary awaiting AI review'}
       </p>
-      {(pendingMinutes > 0 || flaggedMinutes > 0) && (
+      {(pendingMinutes > 0 || flaggedMinutes > 0 || narrativePending) && (
         <p>
           You can download both drafts. Aico will hold the invoice and any
           approval emails until{' '}
@@ -267,7 +277,6 @@ function DeliveryForm({
   plan,
   working,
   save,
-  test,
 }: {
   cycle: BillingCycle
   plan: InvoiceSnapshot['retainer_summary']
@@ -278,7 +287,6 @@ function DeliveryForm({
     enabled: boolean
     overage: BillingCycle['mail']['overage']
   }) => void
-  test?: (minutes: number) => void
 }) {
   const { mail, next } = cycle
   const { overage } = mail
@@ -291,11 +299,8 @@ function DeliveryForm({
   const [threshold, setThreshold] = useState(
     String(overage.remainingMinutes / 60),
   )
-  const [amount, setAmount] = useState(String(overage.requestMinutes / 60))
   const [defer, setDefer] = useState(overage.startFrom === next)
   const remainingMinutes = Number(threshold) * 60
-  const requestMinutes = Number(amount) * 60
-  const validAmount = requestMinutes > 0 && requestMinutes % 15 === 0
   const sent = mail.log.find((m) => m.id === 'request:' + cycle.from)
   const approved = hasExtraApproval(cycle)
   const submit = (e: FormEvent<HTMLFormElement>) => {
@@ -311,7 +316,7 @@ function DeliveryForm({
         remainingMinutes: automatic
           ? remainingMinutes
           : overage.remainingMinutes,
-        requestMinutes: automatic ? requestMinutes : overage.requestMinutes,
+        requestMinutes: 0,
         startFrom: automatic && defer ? next : undefined,
       },
     })
@@ -366,7 +371,7 @@ function DeliveryForm({
           checked={invoices}
           onChange={(e) => setInvoices(e.target.checked)}
         />
-        Email invoices when I issue them
+        Review and email invoices when I issue them
       </label>
       <label className={css.early}>
         <input
@@ -374,16 +379,17 @@ function DeliveryForm({
           checked={automatic}
           onChange={(e) => setAutomatic(e.target.checked)}
         />
-        Ask for extra hours automatically
+        Prepare an extra hours request in Needs you
       </label>
       {automatic && (
         <>
           <p className={css.full}>
-            Aico asks once per period unless extra time is already approved. The
-            email includes a current progress PDF. No payment is requested.
+            Aico prepares one draft per period unless extra time is already
+            approved. Review the email and work summary before sending. The
+            client chooses the limit.
           </p>
           <label>
-            Hours left when Aico asks
+            Hours left when Aico prepares the draft
             <input
               type="number"
               min="0"
@@ -398,29 +404,11 @@ function DeliveryForm({
               onChange={(e) => setThreshold(e.target.value)}
             />
           </label>
-          <label>
-            Extra hours to request
-            <input
-              type="number"
-              min=".25"
-              step=".25"
-              required
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-            />
-          </label>
-          {plan && validAmount && (
-            <p className={css.full}>
-              Up to{' '}
-              {money(Math.round(Number(amount) * plan.overage_rate_cents))} at{' '}
-              {money(plan.overage_rate_cents)}/h. Only hours worked are billed.
-            </p>
-          )}
           {approved || sent ? (
             <p className={css.full}>
               {approved
                 ? 'Extra time is already approved for this period.'
-                : 'Aico won’t send another request this period.'}
+                : 'Aico won’t prepare another request this period.'}
             </p>
           ) : (
             <>
@@ -434,9 +422,8 @@ function DeliveryForm({
               </label>
               {!defer && plan && plan.remaining_minutes <= remainingMinutes && (
                 <p className={css.full} role="alert">
-                  {plan.overage_minutes
-                    ? 'The retainer is already over budget. Aico will skip this period. Check Client approvals.'
-                    : 'The threshold has been reached. Aico may email the recipients as soon as you save.'}
+                  The threshold has been reached. Aico can prepare a draft now.
+                  Nothing is sent until you approve it.
                 </p>
               )}
             </>
@@ -447,16 +434,6 @@ function DeliveryForm({
         <button type="submit" disabled={working} className="lantern-btn small">
           Save delivery
         </button>
-        {automatic && (
-          <button
-            type="button"
-            className="lantern-btn small"
-            disabled={working || !test || !validAmount}
-            onClick={() => test?.(requestMinutes)}
-          >
-            Send test request to {mail.sender}
-          </button>
-        )}
       </div>
     </form>
   )
@@ -483,6 +460,74 @@ export function MonthlyBilling({
   const before = from < cycle.first
   const saved = invoices.find((i) => i.presentation?.cycle?.from === from)
   const [show, setShow] = useState(false)
+  const [editor, setEditor] = useState<DraftKind>()
+  const [linkProblem, setLinkProblem] = useState('')
+  useEffect(() => {
+    const openDraft = () => {
+      const { hash, searchParams, pathname } = new URL(window.location.href)
+      if (
+        editor ||
+        (searchParams.has('id') &&
+          searchParams.get('id') !== data.project_id) ||
+        (hash !== '#billing-request' &&
+          hash !== '#billing-invoice' &&
+          hash !== '#billing-invoice-previous')
+      )
+        return
+      const isRequest = hash === '#billing-request'
+      const target = searchParams.get('billingFrom')
+      // Older bookmarks use the relative hash. For dated reminders, navigate
+      // by month but only trust the exact cycle returned by the server.
+      let periodOffset = hash === '#billing-invoice-previous' ? -1 : 0
+      let problem = ''
+      if (target !== null) {
+        periodOffset = offset + monthIndex(target) - monthIndex(from)
+        if (
+          !/^\d{4}-\d{2}-\d{2}$/.test(target) ||
+          !Number.isFinite(Date.parse(target)) ||
+          new Date(target).toISOString().slice(0, 10) !== target ||
+          target < cycle.first ||
+          periodOffset > 0 ||
+          (periodOffset === offset && target !== from)
+        )
+          problem =
+            'This link doesn’t match a billing period. Check the dates in Overview.'
+        else if (isRequest && periodOffset !== 0)
+          problem =
+            'That request has expired. Extra hours can only be requested for the current period.'
+        else if (hash === '#billing-invoice-previous' && periodOffset === 0)
+          problem = 'That invoice period is still open.'
+      }
+      if (!problem && offset !== periodOffset) {
+        navigate(periodOffset)
+        return
+      }
+      searchParams.delete('billingFrom')
+      window.history.replaceState(
+        window.history.state,
+        '',
+        pathname + (searchParams.size ? '?' + searchParams : ''),
+      )
+      setSection('Overview')
+      setLinkProblem(problem)
+      if (!problem) {
+        if (saved) setShow(true)
+        else setEditor(isRequest ? 'request' : 'invoice')
+      }
+    }
+    openDraft()
+    window.addEventListener('hashchange', openDraft)
+    return () => window.removeEventListener('hashchange', openDraft)
+  }, [
+    cycle.first,
+    data.project_id,
+    editor,
+    from,
+    navigate,
+    offset,
+    saved,
+    setSection,
+  ])
   const [mailProblem, setMailProblem] = useState('')
   useEffect(() => {
     if (!window.location.hash.startsWith('#mail-')) return
@@ -512,9 +557,18 @@ export function MonthlyBilling({
   })
   const result = preview.data
   const ready = result?.ok ? result : undefined
+  // A failed background refresh must not unmount a draft with unsaved edits.
+  const [draftPreview, setDraftPreview] = useState<typeof ready>()
+  useEffect(() => {
+    if (!editor) setDraftPreview(undefined)
+    else if (ready?.revision) setDraftPreview(ready)
+  }, [editor, ready])
+  const editorPreview = ready ?? draftPreview
+  const previewUnavailable = preview.isError || !ready
   const invoice = saved ?? ready?.invoice
   const plan = invoice?.retainer_summary
   const period = invoice?.presentation?.cycle
+  const narrative = invoice?.presentation?.narrative
   const workStart = period?.workStart ?? period?.earlierWork?.from ?? from
   const spent = invoice?.expenses_cents ?? 0
   const extra = plan?.overage_minutes ?? 0
@@ -524,7 +578,10 @@ export function MonthlyBilling({
       : (plan?.overage_cents ?? 0) > approval.extraCents) ||
     spent > Math.max(cycle.expenseLimit, approval.expenseCents)
   const review = ready?.workReview
-  const reviewHold = !!review?.pendingMinutes || !!review?.flaggedMinutes
+  const reviewHold =
+    !!review?.pendingMinutes ||
+    !!review?.flaggedMinutes ||
+    !!review?.narrativePending
   const blocked =
     reviewHold || !!ready?.blockingCount || !!ready?.behindPeers?.length
   const today = data.owner_today ?? from
@@ -550,9 +607,8 @@ export function MonthlyBilling({
     }
   }
   const documentAction = (
-    kind: 'draft' | 'invoice' | 'progress' | 'request',
+    kind: 'draft' | 'invoice' | 'progress',
     test = false,
-    requestMinutes?: number,
   ) =>
     action(async () => {
       const res = await fetch(endpoint + 'document', {
@@ -564,7 +620,6 @@ export function MonthlyBilling({
           revision: ready?.revision,
           test,
           kind,
-          requestMinutes,
         }),
       })
       if (!res.ok)
@@ -579,16 +634,34 @@ export function MonthlyBilling({
       setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
       return 'PDF prepared.'
     })
-  const send = () =>
+  const issueInvoice = async (draftVersion?: string) => {
+    const response = await issue.mutateAsync({
+      ...request,
+      revision: ready?.revision,
+      ...(draftVersion ? { draftVersion, approveSend: true } : {}),
+    })
+    if (!response.ok) throw new Error(response.detail)
+  }
+  const issueOnly = () =>
     action(async () => {
-      const response = await issue.mutateAsync({
-        ...request,
-        revision: ready?.revision,
-      })
-      if (!response.ok) throw new Error(response.detail)
+      await issueInvoice()
       refresh()
       return 'Invoice issued.'
     })
+  const hold = reviewHold
+    ? 'You can edit and test your draft. Sending is on hold until ' +
+      (review?.flaggedMinutes
+        ? 'the flagged time is resolved.'
+        : review?.narrativePending
+          ? 'AI finishes reviewing the client summary.'
+          : 'AI review finishes.')
+    : blocked
+      ? 'Review missing updates or overlapping work in Activity before sending.'
+      : editor === 'invoice' && needsApproval
+        ? 'Record the client’s approval before issuing this invoice.'
+        : editor === 'invoice' && today < next
+          ? 'This invoice can be issued on ' + date(next) + '.'
+          : ''
   const connect = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const fields = new FormData(e.currentTarget)
@@ -629,6 +702,7 @@ export function MonthlyBilling({
             onClick={() => {
               if (name === 'Settings' && !current) navigate(0)
               setSection(name)
+              setLinkProblem('')
               setShow(false)
               setFeedback('')
             }}
@@ -637,6 +711,7 @@ export function MonthlyBilling({
           </button>
         ))}
       </nav>
+      {linkProblem && <p role="alert">{linkProblem}</p>}
       {section === 'Settings' ? (
         <>
           <div className={css.line}>
@@ -703,11 +778,6 @@ export function MonthlyBilling({
                     refresh()
                     return 'Delivery updated.'
                   })
-                }
-                test={
-                  current && ready?.revision && !preview.isFetching
-                    ? (minutes) => void documentAction('request', true, minutes)
-                    : undefined
                 }
               />
             )}
@@ -825,26 +895,63 @@ export function MonthlyBilling({
                           </span>
                         </div>
                       </div>
+                      {current && !saved && (
+                        <div className={css.buttons}>
+                          <button
+                            className="lantern-btn small"
+                            type="button"
+                            disabled={!ready?.revision}
+                            onClick={() => setEditor('request')}
+                          >
+                            Request more hours
+                          </button>
+                          {!hasExtraApproval(cycle) &&
+                            !requestDelivery &&
+                            autoRequest && (
+                              <span>
+                                {plan.remaining_minutes <=
+                                mail.overage.remainingMinutes
+                                  ? 'The retainer is at the request threshold.'
+                                  : 'Aico will prepare the draft at ' +
+                                    formatHoursDecimal(
+                                      mail.overage.remainingMinutes,
+                                    ) +
+                                    ' remaining.'}
+                              </span>
+                            )}
+                        </div>
+                      )}
                       <div className={css.line}>
                         <h3>Work this period</h3>
                         <span>
                           {saved ? 'Invoiced' : 'Next invoice ' + date(next)}
                         </span>
                       </div>
-                      <div className={css.groups}>
-                        {invoice.presentation?.deliverables.map((g) => (
-                          <div key={g.title}>
-                            <div>
-                              <b>{g.title}</b>
-                              <p>{g.description}</p>
+                      {narrative?.progress.length ? (
+                        <div className={css.narrative}>
+                          {narrative.highlight && (
+                            <strong>{narrative.highlight}</strong>
+                          )}
+                          {narrative.progress.map((paragraph) => (
+                            <p key={paragraph}>{paragraph}</p>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className={css.groups}>
+                          {invoice.presentation?.deliverables.map((g) => (
+                            <div key={g.title}>
+                              <div>
+                                <b>{g.title}</b>
+                                <p>{g.description}</p>
+                              </div>
+                              <strong>{hours(g.minutes)}</strong>
                             </div>
-                            <strong>{hours(g.minutes)}</strong>
-                          </div>
-                        ))}
-                        {!invoice.total_minutes && (
-                          <p>Work will appear as you use this project.</p>
-                        )}
-                      </div>
+                          ))}
+                          {!invoice.total_minutes && (
+                            <p>Work will appear as you use this project.</p>
+                          )}
+                        </div>
+                      )}
                     </>
                   )}
                   {!saved && (
@@ -877,27 +984,7 @@ export function MonthlyBilling({
                                 ? ' Waiting for confirmation.'
                                 : ' Record the agreed limit in Client approvals after the client responds.')}
                         </p>
-                      ) : (
-                        !hasExtraApproval(cycle) &&
-                        !extra &&
-                        (autoRequest && !reviewHold ? (
-                          <p role="status">
-                            Aico will request up to{' '}
-                            {formatHoursDecimal(mail.overage.requestMinutes)}{' '}
-                            extra at{' '}
-                            {formatHoursDecimal(mail.overage.remainingMinutes)}{' '}
-                            remaining.
-                          </p>
-                        ) : (
-                          plan.remaining_minutes <=
-                            plan.available_minutes / 5 && (
-                            <p role="status">
-                              The retainer is almost used up. Check approval for
-                              additional hours.
-                            </p>
-                          )
-                        ))
-                      )}
+                      ) : null}
                       {needsApproval && (
                         <p role="alert">
                           Extra time or expenses exceed the recorded approval.
@@ -919,11 +1006,6 @@ export function MonthlyBilling({
                       project={data.project_id}
                       needsApproval={needsApproval}
                       frozen={!!saved}
-                      requestRevision={
-                        current && !saved && !blocked
-                          ? ready?.revision
-                          : undefined
-                      }
                     />
                   )}
                   <div className={css.buttons}>
@@ -1024,15 +1106,18 @@ export function MonthlyBilling({
                               type="button"
                               disabled={
                                 working ||
-                                blocked ||
-                                needsApproval ||
+                                (!mail.enabled && (blocked || needsApproval)) ||
                                 !ready?.revision ||
                                 preview.isFetching
                               }
-                              onClick={() => void send()}
+                              onClick={() =>
+                                mail.enabled
+                                  ? setEditor('invoice')
+                                  : void issueOnly()
+                              }
                             >
                               {mail.enabled
-                                ? 'Issue and email ' + mail.recipient
+                                ? 'Review invoice email'
                                 : 'Issue invoice'}
                             </button>
                           ))}
@@ -1044,6 +1129,33 @@ export function MonthlyBilling({
             </>
           )}
         </>
+      )}
+      {!saved && editorPreview?.revision && editor && (
+        <BillingMailEditor
+          kind={editor}
+          project={data.project_id}
+          name={data.project_name}
+          cycle={cycle}
+          revision={editorPreview.revision}
+          rate={
+            editorPreview.invoice.retainer_summary?.overage_rate_cents ??
+            data.billing.effective_rate_cents ??
+            0
+          }
+          unavailable={previewUnavailable}
+          hold={hold}
+          refreshing={preview.isFetching}
+          refresh={previewUnavailable ? () => void preview.refetch() : refresh}
+          issue={issueInvoice}
+          close={(result) => {
+            setEditor(undefined)
+            if (result) setFeedback(result)
+          }}
+          settings={() => {
+            setEditor(undefined)
+            setSection('Settings')
+          }}
+        />
       )}
       {feedback && <p role="status">{feedback}</p>}
     </section>

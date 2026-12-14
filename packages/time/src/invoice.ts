@@ -403,6 +403,7 @@ function buildPresentation(
   ].slice(0, 2)
   const lead = outcomes.join(' ')
   return {
+    ...(input.narrative ? { narrative: input.narrative } : {}),
     ...(input.cycle ? { cycle: input.cycle } : {}),
     summary: input.cycle
       ? ''

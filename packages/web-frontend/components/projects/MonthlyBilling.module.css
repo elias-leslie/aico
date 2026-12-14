@@ -165,8 +165,7 @@
   max-width: 100%;
 }
 @media (max-width: 560px) {
-  .form label:has(input[type="file"], input[name="note"]),
-  .request .form label {
+  .form label:has(input[type="file"], input[name="note"]) {
     flex-basis: 100%;
   }
   .tabs {
@@ -191,13 +190,139 @@
   }
 }
 
-.request {
-  margin-block: 14px;
+.panel a,
+.editor a {
+  color: var(--lantern);
+}
+.narrative {
+  display: grid;
+  gap: 12px;
+}
+.narrative p {
   color: var(--bone);
-  padding-block: 10px;
+  line-height: 1.6;
+}
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  background: var(--scrim);
+}
+.editor {
+  position: fixed;
+  z-index: 10001;
+  inset: 0;
+  width: min(700px, 100% - 32px);
+  height: fit-content;
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 0;
+  background: var(--paper);
+  border: 1px solid var(--frame-edge);
+  border-radius: 14px;
+  overflow: hidden;
+}
+.editor > :is(header, footer, [role], .editorBody) {
+  padding: 16px 21px;
+  min-width: 0;
+}
+.editor > header {
+  border-bottom: 1px solid var(--frame-edge);
+  flex-wrap: nowrap;
+}
+.editor h2 {
+  margin: 0;
+  font: 500 20px / 1.3 var(--font-display);
+}
+.editor > footer {
+  border-top: 1px solid var(--frame-edge);
+  display: grid;
+  gap: 9px;
+  max-height: 32dvh;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.editor footer .buttons {
+  justify-content: flex-end;
+}
+.editorBody {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.editorBody .form {
+  border: 0;
+  margin: 12px 0;
+  padding: 0;
+  width: 100%;
+}
+.editor .form label {
+  font-size: 14px;
+}
+.editor .form :is(input, textarea) {
+  padding: 10px;
+}
+.editor small {
+  display: block;
+  font-size: 13px;
+}
+.editor summary {
+  color: var(--lantern);
+  cursor: pointer;
+}
+.editor details > * + * {
+  margin-top: 8px;
+}
+.envelope strong {
+  color: var(--bone);
+  font-weight: 500;
+}
+.attachment {
+  flex: 1 0 100%;
+  max-width: 100%;
+  height: min(70dvh, 750px);
+  display: flex;
+}
+.discussion {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  width: 100%;
+  padding: 12px 0;
   border-block: 1px solid var(--frame-edge);
 }
-.request summary,
-.panel a {
+.discussion p {
+  color: var(--bone);
+  white-space: pre-wrap;
+}
+.discussion p strong {
   color: var(--lantern);
+}
+.discussion button {
+  justify-self: end;
+}
+@media (max-width: 620px), (max-height: 480px) {
+  .editor {
+    width: 100%;
+    height: 100dvh;
+    max-height: 100dvh;
+    border: 0;
+    border-radius: 0;
+    padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom);
+    box-sizing: border-box;
+  }
+  .editor > :is(header, footer, [role], .editorBody) {
+    padding: 12px 14px;
+  }
+  .editor .form :is(input, textarea) {
+    font-size: 16px;
+  }
+  .editor button {
+    min-height: 42px;
+    height: auto;
+  }
+  .editor > footer {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

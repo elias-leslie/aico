@@ -147,6 +147,19 @@ interface Approval {
   at?: number
 }
 
+export interface BillingMailDraft {
+  subject: string
+  message: string
+  note: string
+  requestMinutes: number
+  version: string
+  revision: string
+  link: boolean
+  reviewed: boolean
+  warnings: string[]
+  conversation: { role: 'user' | 'assistant'; text: string }[]
+}
+
 export interface BillingCycle {
   mail: {
     sender: string | null
@@ -370,7 +383,9 @@ export interface InvoiceSnapshot {
   display_number?: string
   client_name_confirmed?: boolean
   presentation?: {
+    narrative?: { progress: string[]; invoice: string[]; highlight?: string }
     cycle?: {
+      paid?: boolean
       from: string
       to: string
       next: string
@@ -456,6 +471,7 @@ interface InvoiceReview {
 }
 
 export interface InvoiceWorkReview {
+  narrativePending?: boolean
   pendingMinutes: number
   flaggedMinutes: number
   reviewedMinutes: number
@@ -544,6 +560,8 @@ export interface UpdateTimeEntryPatch {
 }
 
 export interface InvoiceRequestInput {
+  draftVersion?: string
+  approveSend?: boolean
   monthly?: boolean
   summarySources?: string[]
   summary?: string
