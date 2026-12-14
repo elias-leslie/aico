@@ -119,10 +119,12 @@ function ImageOptions({
 function Photo({
   item,
   thumbnail = false,
+  onMissing,
   zoom = false,
 }: {
   item: Picture
   thumbnail?: boolean
+  onMissing?: () => void
   zoom?: boolean
 }) {
   const [state, setState] = useState<'loading' | 'loaded' | 'missing'>(
@@ -159,7 +161,10 @@ function Photo({
           loading={thumbnail ? 'lazy' : 'eager'}
           decoding="async"
           onLoad={() => setState('loaded')}
-          onError={() => setState('missing')}
+          onError={() => {
+            setState('missing')
+            onMissing?.()
+          }}
           className={
             zoom
               ? 'm-auto max-w-none! shrink-0'
@@ -191,6 +196,8 @@ export function ImageGallery({
   const [selected, setSelected] = useState<ChatImage | undefined>(set.selected)
   const [grid, setGrid] = useState(!set.selected)
   const [zoom, setZoom] = useState(false)
+  const [missing, setMissing] = useState<Set<string>>(() => new Set())
+  const [showMissing, setShowMissing] = useState(false)
   const start = useRef<{ x: number; y: number } | null>(null)
   const active = useRef<HTMLButtonElement>(null)
   const gridScroll = useRef(0)
@@ -216,8 +223,8 @@ export function ImageGallery({
     void read()
     return () => stop.abort()
   }, [set, load])
-  const list = pictures(set, saved, home)
-  const expand = list.some((item) => !item.src)
+  const all = pictures(set, saved, home)
+  const expand = all.some((item) => !item.src)
   useEffect(() => {
     if (!expand || homeError) return
     let live = true
@@ -237,6 +244,13 @@ export function ImageGallery({
     }
   }, [expand, homeError])
   const key = selected && picture(selected, home).key
+  // Old working files can disappear. Keep them accessible by request without
+  // filling the grid and the arrow sequence with empty frames.
+  const available = all.filter((item) => !missing.has(item.key))
+  const list =
+    showMissing || !available.length || (!grid && key && missing.has(key))
+      ? all
+      : available
   const index = Math.max(
     0,
     list.findIndex((item) => item.key === key),
@@ -287,8 +301,19 @@ export function ImageGallery({
       onClose={onClose}
       pending={grid || !current}
       toolbar={
-        !grid &&
-        current && <CopyImageReference key={current.key} item={current} />
+        grid
+          ? missing.size > 0 &&
+            available.length > 0 && (
+              <button
+                type="button"
+                className="lantern-btn ghost h-11!"
+                aria-pressed={showMissing}
+                onClick={() => setShowMissing(!showMissing)}
+              >
+                {showMissing ? 'Hide' : 'Show'} {missing.size} unavailable
+              </button>
+            )
+          : current && <CopyImageReference key={current.key} item={current} />
       }
     >
       {(actions) => (
@@ -319,7 +344,7 @@ export function ImageGallery({
                   gridScroll.current = e.currentTarget.scrollTop
                 }}
                 aria-label="Chat image grid"
-                className="grid min-h-0 flex-1 grid-cols-[repeat(auto-fill,minmax(min(148px,100%),1fr))] content-start gap-3 overflow-auto p-3 sm:grid-cols-[repeat(auto-fill,minmax(185px,1fr))] sm:p-5"
+                className="grid min-h-0 flex-1 auto-rows-max grid-cols-[repeat(auto-fill,minmax(min(148px,100%),1fr))] content-start gap-3 overflow-auto p-3 sm:grid-cols-[repeat(auto-fill,minmax(185px,1fr))] sm:p-5"
               >
                 {list.map((item, i) => (
                   <button
@@ -332,7 +357,17 @@ export function ImageGallery({
                     className="min-w-0 overflow-hidden rounded-lg border border-[var(--frame-edge)] bg-[var(--rim)] text-left hover:border-[var(--mist)] focus-visible:outline-2 focus-visible:outline-[var(--lantern)] aria-current:border-[var(--lantern)] aria-current:ring-1 aria-current:ring-[var(--lantern)]"
                   >
                     <span className="flex aspect-[4/3] overflow-hidden bg-[var(--ink)]">
-                      <Photo item={item} thumbnail />
+                      <Photo
+                        item={item}
+                        thumbnail
+                        onMissing={() => {
+                          setMissing((known) =>
+                            known.has(item.key)
+                              ? known
+                              : new Set(known).add(item.key),
+                          )
+                        }}
+                      />
                     </span>
                     <span className="flex items-center gap-2 px-2.5 py-2 text-xs">
                       <span className="font-mono text-[var(--mist)]">

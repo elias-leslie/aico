@@ -12,11 +12,7 @@ export function useImageViewer(owner: string, mobile = false) {
   } | null>(null)
   const here = gallery?.owner === owner ? gallery : null
   function show(set: ImageSet) {
-    if (
-      (!mobile || window.matchMedia?.('(pointer: fine)').matches) &&
-      openImageWindow(set)
-    )
-      return
+    if (openImageWindow(set, mobile)) return
     setGallery((last) => ({
       set,
       key: (last?.key ?? 0) + 1,

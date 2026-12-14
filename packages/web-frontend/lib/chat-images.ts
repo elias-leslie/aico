@@ -3,6 +3,7 @@ import { rawFileUrl } from './api/pane-files'
 import { apiFetch } from './api-fetch'
 import type { HistorySession } from './history'
 import { currentConversation } from './hooks/use-session-context'
+import { isMobileDevice } from './utils/device'
 
 export { type ChatImage, isImagePath } from '@aico/shared/agent-file-path'
 
@@ -94,8 +95,15 @@ const IMAGE_SET = 'aico:chat-images'
 
 /** The same window follows subsequent clicks, even from a narrow desktop chat.
  * The list stays in that window's session storage, out of URLs and browser history. */
-export function openImageWindow(set: ImageSet): boolean {
-  if (window.matchMedia?.('(pointer: coarse)').matches) return false
+export function openImageWindow(set: ImageSet, mobile = false): boolean {
+  // Android and some webviews report no pointer at all. Use the same
+  // device fallback from History, even without the live session's layout.
+  if (
+    window.matchMedia?.('(pointer: coarse)').matches ||
+    ((mobile || isMobileDevice()) &&
+      !window.matchMedia?.('(pointer: fine)').matches)
+  )
+    return false
   const popup = window.open('', IMAGE_WINDOW, 'popup,width=880,height=860')
   if (!popup) return false
   try {

@@ -38,6 +38,41 @@ describe('images in one chat', () => {
       '/api/files/raw?root=%2F&path=new.png',
     )
   })
+  it('scrolls long grids, skips unavailable thumbnails and keeps a way to see them', async () => {
+    render(
+      <ImageGallery
+        set={{ paths: uploads.paths }}
+        onClose={vi.fn()}
+        standalone
+      />,
+    )
+    await screen.findByText('3 images')
+    expect(screen.getByLabelText('Chat image grid')).toHaveClass(
+      'auto-rows-max',
+    )
+    fireEvent.error(screen.getByTitle('/x/a.png').querySelector('img')!)
+    expect(screen.queryByTitle('/x/a.png')).toBeNull()
+    expect(screen.getByText('2 images')).toBeVisible()
+    fireEvent.click(screen.getByText('Show 1 unavailable'))
+    expect(screen.getByTitle('/x/a.png')).toBeVisible()
+    fireEvent.click(screen.getByText('Hide 1 unavailable'))
+    fireEvent.click(screen.getByTitle('/y/a.png'))
+    expect(screen.getByText('1 of 2')).toBeVisible()
+  })
+  it('keeps History on a phone with no pointer but pops out a narrow desktop with a mouse', () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Android')
+    vi.stubGlobal('matchMedia', () => ({ matches: false }))
+    expect(openImageWindow(uploads)).toBe(false)
+    expect(open).not.toHaveBeenCalled()
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Linux')
+    vi.stubGlobal('innerWidth', 495)
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query === '(pointer: fine)',
+    }))
+    openImageWindow(uploads, true)
+    expect(open).toHaveBeenCalledOnce()
+  })
   it('switches with keys, grid, arrows and swipes, and keeps the image across a return to chat', async () => {
     const props = { set: uploads, onClose: vi.fn() }
     const { rerender } = render(<ImageGallery {...props} />)
