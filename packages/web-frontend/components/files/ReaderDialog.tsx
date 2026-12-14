@@ -1,7 +1,7 @@
 'use client'
 
 import * as Dialog from '@radix-ui/react-dialog'
-import { Ellipsis, X } from 'lucide-react'
+import { ChevronDown, Ellipsis, X } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 // Wait for the history entry to be removed before opening anything else.
@@ -23,12 +23,18 @@ export function ReaderDialog({
   onClose,
   children,
   pending,
+  standalone,
+  backLabel,
+  toolbar,
 }: {
   name: string
   path: string
   onClose: () => void
   children: (actions: boolean) => ReactNode
   pending?: boolean
+  standalone?: boolean
+  backLabel?: string
+  toolbar?: ReactNode
 }) {
   const [actions, setActions] = useState(false)
   const [opener] = useState(() => document.activeElement)
@@ -36,20 +42,21 @@ export function ReaderDialog({
   close.current = onClose
 
   useEffect(() => {
+    if (standalone) return
     // No filename in the address or a new page load. Next keeps its own
     // router state when pushState is used alongside it.
     if (!history.state?.aicoReader) history.pushState({ aicoReader: true }, '')
     const back = () => close.current()
     window.addEventListener('popstate', back)
     return () => window.removeEventListener('popstate', back)
-  }, [])
+  }, [standalone])
 
   return (
     <Dialog.Root
       open
       onOpenChange={(open) => {
         if (open) return
-        if (history.state?.aicoReader) leaveReader()
+        if (!standalone && history.state?.aicoReader) leaveReader()
         else onClose()
       }}
     >
@@ -75,6 +82,15 @@ export function ReaderDialog({
           }}
         >
           <header className="flex shrink-0 items-center gap-1 border-b border-[var(--frame-edge)] bg-[var(--rim)] pr-1 pl-4">
+            {backLabel && (
+              <Dialog.Close
+                className="lantern-btn ghost -ml-3 h-11!"
+                title="Return to chat"
+              >
+                <ChevronDown className="size-4" />
+                {backLabel}
+              </Dialog.Close>
+            )}
             <Dialog.Title
               className="m-0 min-w-0 flex-1 truncate text-sm font-medium"
               title={path}
@@ -82,6 +98,7 @@ export function ReaderDialog({
             >
               {name}
             </Dialog.Title>
+            {toolbar}
             {!pending && (
               <button
                 type="button"
@@ -94,13 +111,15 @@ export function ReaderDialog({
                 <Ellipsis className="size-5" />
               </button>
             )}
-            <Dialog.Close
-              className="lantern-icon-btn size-11!"
-              aria-label="Close file"
-              title="Close file · Esc"
-            >
-              <X className="size-5" strokeWidth={1.7} />
-            </Dialog.Close>
+            {!backLabel && (
+              <Dialog.Close
+                className="lantern-icon-btn size-11!"
+                aria-label="Close file"
+                title="Close file · Esc"
+              >
+                <X className="size-5" strokeWidth={1.7} />
+              </Dialog.Close>
+            )}
           </header>
           {children(actions)}
         </Dialog.Content>

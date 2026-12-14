@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { fetchCapture, uploadCapture } from '@/lib/api/captures'
 import type { ChatView } from '@/lib/chat'
+import { setFilesOpener } from '@/lib/files-opener'
 import { ChatSession } from './ChatSession'
 
 vi.mock('@/lib/api/captures', async (original) => ({
@@ -87,7 +88,7 @@ const view = (extra: Partial<ChatView> = {}): ChatView => ({
   ],
   ...extra,
 })
-function show(chat: ChatView) {
+function show(chat: ChatView, onImages?: () => void) {
   vi.stubGlobal('EventSource', Stream)
   vi.stubGlobal('matchMedia', () => ({
     matches: false,
@@ -111,7 +112,7 @@ function show(chat: ChatView) {
   vi.stubGlobal('fetch', fetcher)
   const rendered = render(
     <QueryClientProvider client={client}>
-      <ChatSession id={chat.id} />
+      <ChatSession id={chat.id} onImages={onImages} reviewing={!!onImages} />
     </QueryClientProvider>,
   )
   return { client, fetcher, rendered }
@@ -120,6 +121,28 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
+  it('opens a stored chat image at its real block number and offers a shortcut back to it', () => {
+    const chat = view()
+    chat.messages[0].content = [
+      { type: 'text', text: 'Check this' },
+      { type: 'image', mimeType: 'image/png' },
+    ]
+    const onImages = vi.fn()
+    const open = vi.fn()
+    setFilesOpener(open)
+    try {
+      show(chat, onImages)
+      fireEvent.click(screen.getByRole('button', { name: 'View image 1' }))
+      expect(open).toHaveBeenCalledWith({
+        kind: 'images',
+        selected: { chat: chat.id, seq: chat.messages[0].seq, index: 1 },
+      })
+      fireEvent.click(screen.getByLabelText('Return to images'))
+      expect(onImages).toHaveBeenCalledOnce()
+    } finally {
+      setFilesOpener(null)
+    }
+  })
   it('explains that an unfinished branch keeps received text and starts from the last complete reply', () => {
     const chat = view()
     chat.messages = chat.messages.map((message) =>

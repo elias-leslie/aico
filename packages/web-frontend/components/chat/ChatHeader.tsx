@@ -1,5 +1,5 @@
 'use client'
-import { ArrowLeft, Info } from 'lucide-react'
+import { ArrowLeft, Images, Info } from 'lucide-react'
 import type { RefObject } from 'react'
 import { CHAT_STATE, type ChatView } from '@/lib/chat'
 import { SideEdgeButton } from '../frame/SideEdgeButton'
@@ -17,6 +17,8 @@ export function ChatHeader({
   onStop,
   onResume,
   onDetails,
+  onImages,
+  reviewing,
 }: {
   chat: ChatView
   disconnected: boolean
@@ -28,6 +30,8 @@ export function ChatHeader({
   onStop: () => void
   onResume: () => void
   onDetails: () => void
+  onImages?: () => void
+  reviewing?: boolean
 }) {
   return (
     <header className="chat-head">
@@ -84,6 +88,25 @@ export function ChatHeader({
           {chat.state === 'failed' ? 'Try again' : 'Finish the reply'}
         </button>
       ) : null}
+      {onImages && (
+        <button
+          type="button"
+          className="lantern-icon-btn chat-images"
+          onClick={onImages}
+          aria-label={reviewing ? 'Return to images' : 'Chat images'}
+          title={reviewing ? 'Return to images' : 'Chat images'}
+          style={
+            reviewing
+              ? {
+                  color: 'var(--lantern)',
+                  backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)',
+                }
+              : undefined
+          }
+        >
+          <Images size={18} />
+        </button>
+      )}
       <button
         className="lantern-icon-btn chat-info"
         type="button"

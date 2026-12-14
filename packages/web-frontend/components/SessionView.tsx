@@ -6,6 +6,7 @@ import { ContinueNotice } from '@/components/ContinueNotice'
 import { ChatSession } from '@/components/chat/ChatSession'
 import { EmptySessionState } from '@/components/EmptySessionState'
 import { LinkedFile, type Reading } from '@/components/files/LinkedFile'
+import { useImageViewer } from '@/components/files/useImageViewer'
 import { useFrame } from '@/components/frame/FrameContext'
 import { TerminalComponent, type TerminalHandle } from '@/components/Terminal'
 import {
@@ -26,7 +27,12 @@ import {
   OutputFindBar,
   UnifiedTerminalHeaderContent as UnifiedTerminalHeader,
 } from '@/components/terminal-header'
-import { type FilesRequest, setFilesOpener } from '@/lib/files-opener'
+import { isImagePath } from '@/lib/chat-images'
+import {
+  type FilesRequest,
+  type OpenRequest,
+  setFilesOpener,
+} from '@/lib/files-opener'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
@@ -236,8 +242,24 @@ export function SessionView({
   )
 
   const [reading, setReading] = useState<Reading | null>(null)
-  const showFiles = (request: FilesRequest | null) => {
+  const images = useImageViewer(sessionKey, isMobile)
+  const showImages = (request: Extract<OpenRequest, { kind: 'images' }>) => {
+    const current = sessionId && !session?.host
+    images.show({
+      selected: request.selected,
+      history: current && chat ? `aico-agent:${sessionId}` : undefined,
+      session: current && !chat ? sessionId : undefined,
+      mode: session?.mode,
+      paths: current ? (handleRef.current?.getImagePaths?.() ?? []) : [],
+    })
+  }
+  const openImages =
+    !session?.host && !isCollaborator
+      ? () => showImages({ kind: 'images' })
+      : undefined
+  const showFiles = (request: OpenRequest | null) => {
     if (isCollaborator) return
+    if (request?.kind === 'images') return showImages(request)
     if (request?.kind !== 'path') return browseFiles(request)
     if (request.origin) {
       const { host, session: id } = request.origin
@@ -257,20 +279,27 @@ export function SessionView({
           workingDir: session.workingDir,
         },
       })
+    } else if (!request.source && isImagePath(request.path)) {
+      showImages({ kind: 'images', selected: request.path })
     } else if (request.source || !openScaledPage(request.path, request.page)) {
       setReading(request)
     }
   }
-  const reader = !isCollaborator && reading && (
-    <LinkedFile
-      key={JSON.stringify([reading.remote, reading.path])}
-      request={reading}
-      onClose={() => setReading(null)}
-      onFolder={(path) => {
-        setReading(null)
-        browseFiles({ kind: 'path', path })
-      }}
-    />
+  const reader = !isCollaborator && (
+    <>
+      {images.viewer}
+      {reading && (
+        <LinkedFile
+          key={JSON.stringify([reading.remote, reading.path])}
+          request={reading}
+          onClose={() => setReading(null)}
+          onFolder={(path) => {
+            setReading(null)
+            browseFiles({ kind: 'path', path })
+          }}
+        />
+      )}
+    </>
   )
   const showFilesRef = useRef(showFiles)
   showFilesRef.current = showFiles
@@ -451,7 +480,13 @@ export function SessionView({
     return (
       <>
         {reader}
-        <ChatSession key={sessionId} id={sessionId} onBack={onChatBack} />
+        <ChatSession
+          key={sessionId}
+          id={sessionId}
+          onBack={onChatBack}
+          onImages={openImages && (images.resume ?? openImages)}
+          reviewing={!!images.resume}
+        />
       </>
     )
 
@@ -518,6 +553,8 @@ export function SessionView({
             onUpload && inputSession ? () => onUpload(inputSession) : undefined
           }
           onOpenFind={sessionId && !chat ? openFind : undefined}
+          onOpenImages={openImages}
+          onResumeImages={!isCollaborator ? images.resume : undefined}
           onToggleWorkbench={handleToggleWorkbench}
           workbenchOpen={canDock && dock.open}
           onOpenChanges={handleOpenChanges}
@@ -581,7 +618,6 @@ export function SessionView({
               onClearSearch={() => handleRef.current?.clearSearch()}
             />
           )}
-          {sessionId && chat && <ChatSession key={sessionId} id={sessionId} />}
           {sessionId && !chat && (
             <TerminalComponent
               key={`${sessionId}:${refreshVersion}`}

@@ -5,6 +5,7 @@
 import type { ChatSessions } from '@aico/agent'
 import { maskKnownSecrets } from '@aico/shared/secrets'
 import type { HistoryEvent, HistoryEventPage, TetherClient } from '@aico/tether-client'
+import { eventImages, historyImages } from './history-images'
 import type { Router } from './http'
 import { tetherCall } from './lifecycle'
 import { SHELL_MODE } from './sessions'
@@ -133,6 +134,19 @@ export function registerHistoryRoutes(
   router.on('GET', '/api/history/:id', (ctx) =>
     tetherCall(() => tether.historySession(ctx.params.id)),
   )
+  router.on('GET', '/api/history/:id/images', async (ctx) => {
+    const id = ctx.params.id
+    const chat = id.startsWith('aico-agent:') ? id.slice('aico-agent:'.length) : null
+    if (chat && chats?.has(chat)) {
+      const items = chatEventList(chats.get(chat).messages, chat).flatMap(eventImages)
+      return { items: [...new Set(items)] }
+    }
+    const items = await historyImages(
+      (before) => tetherCall(() => tether.historyEvents(id, { before, limit: 500 })),
+      () => ctx.res.destroyed,
+    )
+    return { items }
+  })
   router.on('GET', '/api/history/:id/events', (ctx) => {
     const options = {
       limit: number(ctx.query.get('limit')),
@@ -155,7 +169,12 @@ export function chatEvents(
   messages: ReturnType<ChatSessions['get']>['messages'],
   options: { limit?: number; before?: number; from?: number },
 ): HistoryEventPage {
-  const all: HistoryEvent[] = []
+  const all = chatEventList(messages)
+  return chatEventPage(all, options)
+}
+
+function chatEventList(messages: ReturnType<ChatSessions['get']>['messages'], chat?: string) {
+  const all: (HistoryEvent & { attachment?: { chat: string; seq: number; index: number } })[] = []
   for (const message of messages) {
     const role =
       message.role === 'user' || message.role === 'assistant'
@@ -169,7 +188,7 @@ export function chatEvents(
         : Array.isArray(message.content)
           ? message.content
           : []
-    for (const value of blocks) {
+    for (const [index, value] of blocks.entries()) {
       if (!value || typeof value !== 'object') continue
       const block = value as Record<string, unknown>
       let kind: HistoryEvent['kind'] = role === 'tool' ? 'tool_result' : 'text'
@@ -187,6 +206,9 @@ export function chatEvents(
       } else continue
       all.push({
         offset: all.length,
+        ...(chat && block.type === 'image'
+          ? { attachment: { chat, seq: message.seq, index } }
+          : {}),
         at: Date.parse(message.at),
         role,
         kind,
@@ -196,6 +218,13 @@ export function chatEvents(
       })
     }
   }
+  return all
+}
+
+function chatEventPage(
+  all: HistoryEvent[],
+  options: { limit?: number; before?: number; from?: number },
+): HistoryEventPage {
   const limit = Math.max(1, Math.min(options.limit ?? 100, 1000))
   const end = Math.min(options.before ?? all.length, all.length)
   const start =

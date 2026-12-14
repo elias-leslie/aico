@@ -149,6 +149,7 @@ vi.mock('@/components/Terminal', async () => {
         setInteractive: sizeHolderHooks.setInteractive,
         search: sizeHolderHooks.search,
         clearSearch: sizeHolderHooks.clearSearch,
+        getImagePaths: () => ['/tmp/before.png', '/tmp/after.png'],
       }))
       terminalProps.push({ sessionId, sessionMode, isVisible })
       sizeHolderHooks.change = onSizeHolderChange ?? null
@@ -440,6 +441,41 @@ describe('SessionView', () => {
     ])
     ;(headers[0]?.onReset as () => void)?.()
     expect(onReset).toHaveBeenCalledWith(list[0])
+  })
+
+  it('falls back to the same gallery when desktop popups are blocked, with a resume action only for this chat', async () => {
+    const popup = vi.spyOn(window, 'open').mockReturnValue(null)
+    const sessions = [ownSession('one'), ownSession('two')]
+    const view = renderView({ sessions, activeSessionId: 'session-one' })
+    try {
+      await act(async () => {
+        openFiles({ kind: 'path', path: '/tmp/after.png', terminal: true })
+      })
+      expect(popup).toHaveBeenCalledWith(
+        '',
+        'aico-images',
+        expect.stringContaining('popup'),
+      )
+      expect(await screen.findByText('2 of 2')).toBeVisible()
+      fireEvent.click(screen.getByLabelText('Previous image'))
+      fireEvent.click(screen.getByText('Chat'))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      const resume = headerProps.at(-1)?.onResumeImages as () => void
+      act(() => resume())
+      expect(screen.getByRole('img', { name: 'before.png' })).toBeVisible()
+      fireEvent.click(screen.getByText('Chat'))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      view.rerender(
+        <SessionView
+          sessions={sessions}
+          fontSize={14}
+          activeSessionId="session-two"
+        />,
+      )
+      expect(headerProps.at(-1)?.onResumeImages).toBeUndefined()
+    } finally {
+      popup.mockRestore()
+    }
   })
 
   it('reads links without moving the dock, and keeps the explicit Workbench toggle', async () => {

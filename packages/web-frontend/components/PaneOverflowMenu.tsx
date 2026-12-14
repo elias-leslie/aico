@@ -4,6 +4,7 @@ import {
   ArrowLeftRight,
   Camera,
   Clock,
+  Images,
   Link2,
   MoreHorizontal,
   Paperclip,
@@ -31,6 +32,7 @@ export interface PaneOverflowMenuProps {
   onChooseMode?: () => void
   isModeSwitching?: boolean
   onFind?: () => void
+  onImages?: () => void
   onCapture?: () => void
   captureWaiting?: number
   onCloseSession?: () => void
@@ -63,6 +65,7 @@ export function PaneOverflowMenu({
   onChooseMode,
   isModeSwitching,
   onFind,
+  onImages,
   onCapture,
   captureWaiting = 0,
   onCloseSession,
@@ -201,6 +204,14 @@ export function PaneOverflowMenu({
                   onClick={run(onFind)}
                   isMobile={isMobile}
                   title={isMobile ? 'Find in output' : 'Find in output · Alt+F'}
+                />
+              )}
+              {onImages && (
+                <MenuItemButton
+                  icon={<Images className={ICON} strokeWidth={1.7} />}
+                  label="Chat images"
+                  onClick={run(onImages)}
+                  isMobile={isMobile}
                 />
               )}
               {sessionLink && (

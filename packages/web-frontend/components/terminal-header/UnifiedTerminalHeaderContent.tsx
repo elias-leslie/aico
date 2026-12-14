@@ -1,7 +1,7 @@
 'use client'
 
 import { clsx } from 'clsx'
-import { PanelsTopLeft } from 'lucide-react'
+import { Images, PanelsTopLeft } from 'lucide-react'
 import { memo, useCallback, useState } from 'react'
 import { captureQueueLeft, useCaptureQueue } from '@/lib/capture-queue'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
@@ -44,6 +44,8 @@ export const UnifiedTerminalHeaderContent = memo(
     onRefresh,
     onUpload,
     onOpenFind,
+    onOpenImages,
+    onResumeImages,
     onToggleWorkbench,
     workbenchOpen = false,
     onOpenChanges,
@@ -195,6 +197,21 @@ export const UnifiedTerminalHeaderContent = memo(
               </span>
             )}
 
+            {onResumeImages && (
+              <button
+                type="button"
+                aria-label="Return to images"
+                title="Return to images"
+                className="lantern-icon-btn"
+                style={{
+                  color: 'var(--lantern)',
+                  backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)',
+                }}
+                onClick={onResumeImages}
+              >
+                <Images className="size-5" />
+              </button>
+            )}
             {onToggleWorkbench && hasWorkbenchTabs && (
               <button
                 type="button"
@@ -234,6 +251,7 @@ export const UnifiedTerminalHeaderContent = memo(
                 }
                 isModeSwitching={isModeSwitching}
                 onFind={onOpenFind}
+                onImages={onOpenImages}
                 onCapture={
                   !isCollaborator ? () => setCaptureOpen(true) : undefined
                 }

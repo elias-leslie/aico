@@ -7,6 +7,7 @@ import type {
   TerminalSearchOptions,
   TerminalSearchResult,
 } from '../../components/terminal.types'
+import { terminalImagePaths } from '../terminal-path-links'
 import { getTerminalContent } from '../utils/terminal-buffer'
 import { useBracketedPaste } from './use-bracketed-paste'
 
@@ -57,6 +58,7 @@ export function useTerminalHandle(
       reconnectHost,
       setInteractive,
       getContent: () => getTerminalContent(terminalRef.current),
+      getImagePaths: () => terminalImagePaths(terminalRef.current),
       sendInput,
       pasteInput,
       inputArrived,

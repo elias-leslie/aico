@@ -229,6 +229,19 @@ export class ChatSessions {
     this.shown.set(`${role}\n${cwd}`, { key, rules })
     return rules
   }
+  /** Read one image on demand, using the same block index as the chat returned by get(). */
+  image(id: string, seq: number, index: number): Buffer {
+    const row = this.db
+      .prepare(
+        'SELECT content FROM messages JOIN chats USING (run_id) WHERE run_id = ? AND seq = ?',
+      )
+      .get(id, seq) as { content: string } | undefined
+    const blocks = row && parse<unknown>(row.content, null)
+    const block = Array.isArray(blocks) ? blocks[index] : null
+    if (block?.type !== 'image' || typeof block.data !== 'string')
+      throw new ChatError(404, 'This image is not available in the chat.')
+    return Buffer.from(block.data, 'base64')
+  }
   get(id: string) {
     const row = this.row(id)
     const run = findRun(this.db, id)

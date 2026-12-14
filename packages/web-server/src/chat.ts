@@ -4,6 +4,7 @@ import type { TetherClient } from '@aico/tether-client'
 import type { Ask, Asks } from './asks'
 import type { CaptureDeps } from './captures'
 import { chatAttachmentIds } from './chat-attachments'
+import { sniffMedia } from './design-render'
 import { API_CSP } from './guard'
 import { objectBody, optionalString, RAW, type Router, requiredString } from './http'
 import { HttpError } from './tether'
@@ -149,6 +150,26 @@ export function registerChatRoutes(
     handle(() => {
       void asks.list().catch(() => {})
       return view(ctx.params.id)
+    }),
+  )
+  router.on('GET', '/api/chat/:id/images/:seq/:index', (ctx) =>
+    handle(() => {
+      const { id, seq, index } = ctx.params
+      if (![seq, index].every((n) => /^\d+$/.test(n) && Number.isSafeInteger(Number(n))))
+        throw new HttpError(400, 'Invalid chat image.')
+      const bytes = chats.image(id, Number(seq), Number(index))
+      const media = sniffMedia(bytes)
+      if (media?.kind !== 'image') throw new HttpError(415, 'This image format is not supported.')
+      ctx.res.writeHead(200, {
+        'Content-Type': media.type,
+        'Content-Length': bytes.length,
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': API_CSP,
+        'X-Content-Type-Options': 'nosniff',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+      })
+      ctx.res.end(bytes)
+      return RAW
     }),
   )
   router.on('POST', '/api/chat/:id/send', async (ctx) =>

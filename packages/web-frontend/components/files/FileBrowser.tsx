@@ -1,5 +1,6 @@
 'use client'
 
+import { isImagePath } from '@aico/shared/agent-file-path'
 import { clsx } from 'clsx'
 import {
   Binary,
@@ -310,8 +311,6 @@ function MoreRow({
   )
 }
 
-const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp'])
-
 /** A path inside a folder, as one absolute path. */
 function joinPath(root: string, path: string): string {
   if (!path) return root
@@ -442,7 +441,7 @@ export function FileBrowser({
   )
 }
 
-function OpenInApp({ file }: { file: DesktopFile }) {
+export function OpenInApp({ file }: { file: DesktopFile }) {
   const [state, setState] = useState<'ready' | 'opening' | 'sent'>('ready')
   const [error, setError] = useState('')
   useEffect(() => {
@@ -491,7 +490,7 @@ function OpenInApp({ file }: { file: DesktopFile }) {
 }
 
 /** Give the chosen app a copy of the file, never a private Aico URL. */
-function ShareFile({ url, name }: { url: string; name: string }) {
+export function ShareFile({ url, name }: { url: string; name: string }) {
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   if (!navigator.share || !navigator.canShare) return null
@@ -597,10 +596,7 @@ export function FileContents({
     isHtmlPath(selectedPath)
       ? sharedPageUrl(selectedPath)
       : null
-  const image =
-    rawUrl && IMAGE_EXTENSIONS.has(content.data?.extension?.toLowerCase() ?? '')
-      ? rawUrl
-      : null
+  const image = rawUrl && isImagePath(content.data?.name ?? '') ? rawUrl : null
   // The desktop Workbench opens in a narrow side window.
   const mobile =
     isMobileDevice() &&

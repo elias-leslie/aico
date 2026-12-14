@@ -1,75 +1,18 @@
-import type { IBuffer, IBufferLine, ILink, Terminal } from '@xterm/xterm'
 import {
-  agentFilePath,
-  BARE,
+  destination,
+  fileScheme,
+  findPaths,
   isAppPath,
+  isImagePath,
   isWebLink,
-  MARKDOWN,
-} from '@/lib/agent-file-path'
+  printedLinks,
+} from '@aico/shared/agent-file-path'
+import type { IBuffer, IBufferLine, ILink, Terminal } from '@xterm/xterm'
+
+export { findPaths } from '@aico/shared/agent-file-path'
+
 import { MAX_LINK_SCAN_CHARS } from '@/lib/constants/terminal'
 import { openFilesAnywhere } from '@/lib/workbench'
-
-// Terminal tools can print the address or use it as an invisible OSC 8
-// destination. Keep file: handling local to the terminal.
-const FILE_URI = /(?<![^\s"\x60'(<[{=])file:\/[^\s<>()\]\x60"'{}|]+/
-const LINK = new RegExp(
-  [MARKDOWN, FILE_URI, BARE].map((re) => re.source).join('|'),
-  'gi',
-)
-const fileScheme = (value: string) => /^file:/i.test(value)
-/** Trailing punctuation and a `:line:col` suffix are not part of the path. */
-const TRAILING = /(?::\d+){1,2}$/
-
-export interface FoundPath {
-  path: string
-  /** Offsets into the text, end exclusive. */
-  start: number
-  end: number
-  /** A file URI remains a file even if its path matches an Aico route. */
-  fileUri?: true
-}
-
-/** A printed Markdown label and its destination are one tap target. */
-function printedLinks(text: string): FoundPath[] {
-  const found: FoundPath[] = []
-  for (const match of text.matchAll(LINK)) {
-    const target = match.groups?.target
-    let address = target ?? match[0].replace(/[.,:;!?]+$/, '')
-    if (!target && !isWebLink(address)) address = address.replace(TRAILING, '')
-    const path = destination(address, !target)
-    if (!path) continue
-    const length = target ? match[0].length : address.length
-    found.push({
-      path,
-      start: match.index,
-      end: match.index + length,
-      ...(fileScheme(address) ? { fileUri: true } : {}),
-    })
-  }
-  return found
-}
-
-export function findPaths(text: string): FoundPath[] {
-  return printedLinks(text).filter(({ path }) => !isWebLink(path))
-}
-
-function destination(target: string, literal = false): string | null {
-  if (fileScheme(target)) {
-    // Work with the original path so URL normalization can't hide "..".
-    // Strip URI queries/fragments before decoding escaped filename bytes once.
-    const path = /^file:(?:\/\/(?:localhost)?)?(\/(?!\/)[^?#]*)/i.exec(
-      target,
-    )?.[1]
-    return path ? agentFilePath(path) : null
-  }
-  if (!isWebLink(target)) return agentFilePath(target, literal)
-  try {
-    const url = new URL(target)
-    return url.protocol === 'https:' || url.protocol === 'http:' ? target : null
-  } catch {
-    return null
-  }
-}
 
 function openTarget(path: string, fileUri = false) {
   if (isWebLink(path) || (!fileUri && isAppPath(path)))
@@ -178,6 +121,72 @@ function paintedLink(
     line = next
   }
   return address
+}
+
+/** Read once when opening the gallery. OSC 8 puts a marker on its rows, so
+ * ordinary prose needs no cell scan. A named address always replaces its
+ * label, including when that label looks like a local filename. */
+export function terminalImagePaths(term: Terminal | null): string[] {
+  if (!term) return []
+  const buffer = term.buffer.active
+  const marked = new Set(term.markers.map((marker) => marker.line))
+  const images = new Set<string>()
+  const add = (path: string | null, fileUri = false) => {
+    if (
+      path &&
+      isImagePath(path) &&
+      !isWebLink(path) &&
+      (fileUri || !isAppPath(path))
+    )
+      images.add(path)
+  }
+  let text = ''
+  const flush = () => {
+    if (text.includes('/'))
+      for (const hit of findPaths(text)) add(hit.path, hit.fileUri)
+    text = ''
+  }
+  const cell = buffer.getNullCell()
+  let named = false
+  for (let y = 0; y < buffer.length; y++) {
+    const line = buffer.getLine(y)
+    if (!line) continue
+    if (!line.isWrapped) flush()
+    const soft = y + 1 < buffer.length && buffer.getLine(y + 1)?.isWrapped
+    const row = line.translateToString(!soft)
+    // Resizing can move a link onto a continuation of its marked row.
+    named =
+      marked.has(y) || buffer.type === 'alternate' || (line.isWrapped && named)
+    if (!named && !row.includes('/')) {
+      text += row
+      continue
+    }
+    let start = 0
+    for (let x = 0; x < line.length; x++) {
+      const uri = named && namedLink(term, line, x)
+      if (!uri && !line.getCell(x, cell)?.isUnderline()) continue
+      const first = x
+      while (x + 1 < line.length) {
+        const next = named && namedLink(term, line, x + 1)
+        if (
+          uri ? next !== uri : next || !line.getCell(x + 1, cell)?.isUnderline()
+        )
+          break
+        x++
+      }
+      const address = uri || paintedLink(buffer, y, first)
+      if (!address) continue
+      const path = destination(address, !uri)
+      if (!uri && !path) continue
+      text += line.translateToString(false, start, first)
+      flush()
+      add(path, fileScheme(address))
+      start = x + 1
+    }
+    text += start ? line.translateToString(!soft, start) : row
+  }
+  flush()
+  return [...images]
 }
 
 /** Cell coordinates are one-based relative to the current viewport. */

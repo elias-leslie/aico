@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ChatSessions, openAgentDb, type RoleRules } from '@aico/agent'
+import { ChatSessions, openAgentDb, type RoleRules, Transcript } from '@aico/agent'
 import { putOriginal } from '@aico/notes/blobs'
 import { NotesStore } from '@aico/notes/db'
 import {
@@ -195,6 +195,45 @@ const start = async () => {
   return res.body.id as string
 }
 describe('Aico chat routes', () => {
+  it('reads a retained image by chat, message and block without embedding it in chat JSON', async () => {
+    const id = await start()
+    const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+    const data = bytes.toString('base64')
+    const transcript = Transcript.open(db, id)
+    for (const role of ['user', 'toolResult']) {
+      transcript.message({
+        role,
+        content: [
+          { type: 'text', text: 'Screenshot' },
+          { type: 'image', data, mimeType: 'image/gif' },
+          { type: 'image', data: Buffer.from('<svg/>').toString('base64'), mimeType: 'image/png' },
+        ],
+      })
+    }
+    const { messages } = (await call('GET', `/api/chat/${id}`)).body
+    expect(JSON.stringify(messages)).not.toContain(data)
+    const gallery = await call('GET', `/api/history/aico-agent%3A${id}/images`)
+    expect(gallery.body.items).toEqual(
+      messages.slice(-2).flatMap(({ seq }: { seq: number }) => [
+        { chat: id, seq, index: 1 },
+        { chat: id, seq, index: 2 },
+      ]),
+    )
+    for (const message of messages.slice(-2)) {
+      const path = `/api/chat/${id}/images/${message.seq}`
+      const response = await fetch(`${base}${path}/1`)
+      expect(response.status).toBe(200)
+      expect(response.headers.get('content-type')).toBe('image/gif')
+      expect(response.headers.get('cache-control')).toBe('no-store')
+      expect(response.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes)
+      expect((await call('GET', `${path}/0`)).status).toBe(404)
+      expect((await call('GET', `${path}/2`)).status).toBe(415)
+      expect((await call('GET', `${path}/3`)).status).toBe(404)
+      expect((await call('GET', `${path}/1e0`)).status).toBe(400)
+      expect((await call('GET', `/api/chat/missing/images/${message.seq}/1`)).status).toBe(404)
+    }
+  })
   it.each(['chat', 'asks'])(
     'keeps an unrelated composer draft when an option is answered through %s',
     async (surface) => {

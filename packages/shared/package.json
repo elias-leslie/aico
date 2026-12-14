@@ -10,6 +10,7 @@
   },
   "type": "module",
   "exports": {
+    "./agent-file-path": "./src/agent-file-path.ts",
     "./agent-activity": "./src/agent-activity.ts",
     "./agy-lockdown": "./src/agy-lockdown.ts",
     "./backup-targets": "./src/backup-targets.ts",

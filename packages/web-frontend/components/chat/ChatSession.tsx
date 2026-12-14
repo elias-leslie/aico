@@ -41,20 +41,20 @@ class ChatGuard extends Component<
     )
   }
 }
-export function ChatSession({
-  id,
-  onBack,
-}: {
+interface ChatOptions {
   id: string
   onBack?: () => void
-}) {
+  onImages?: () => void
+  reviewing?: boolean
+}
+export function ChatSession(props: ChatOptions) {
   return (
-    <ChatGuard key={id}>
-      <ChatSessionBody id={id} onBack={onBack} />
+    <ChatGuard key={props.id}>
+      <ChatSessionBody {...props} />
     </ChatGuard>
   )
 }
-function ChatSessionBody({ id, onBack }: { id: string; onBack?: () => void }) {
+function ChatSessionBody({ id, onBack, onImages, reviewing }: ChatOptions) {
   const client = useQueryClient()
   const router = useRouter()
   const opened = useQuery({
@@ -198,6 +198,8 @@ function ChatSessionBody({ id, onBack }: { id: string; onBack?: () => void }) {
   return (
     <div className="aico-chat" data-typing={typing || undefined}>
       <ChatHeader
+        onImages={onImages}
+        reviewing={reviewing}
         chat={chat}
         disconnected={disconnected}
         busy={busy}

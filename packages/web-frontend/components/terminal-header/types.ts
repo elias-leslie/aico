@@ -16,6 +16,8 @@ export interface UnifiedTerminalHeaderProps {
   onUpload?: () => void
   /** Open the floating output find bar (Alt+F or menu). */
   onOpenFind?: () => void
+  onOpenImages?: () => void
+  onResumeImages?: () => void
   /** Toggle docked Workbench (desktop) or open full-screen /workbench (phone). */
   onToggleWorkbench?: () => void
   /** Whether the docked Workbench is currently open for this session. */

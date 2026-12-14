@@ -1,6 +1,8 @@
 'use client'
-import { Copy, GitBranch } from 'lucide-react'
+import { Copy, GitBranch, ImageIcon } from 'lucide-react'
 import { type ChatMessage, type ChatView, chatText } from '@/lib/chat'
+import { attachmentUrl } from '@/lib/chat-images'
+import { openFiles } from '@/lib/files-opener'
 import { TranscriptFold } from '../TranscriptFold'
 import { clock } from './chat-format'
 import { MessageText } from './MessageText'
@@ -101,12 +103,14 @@ function Handoff({
 }
 
 function Message({
+  chatId,
   message: m,
   messages,
   text,
   onBranch,
   onCopy,
 }: {
+  chatId: string
   message: ChatMessage
   messages: ChatMessage[]
   text: string
@@ -154,6 +158,23 @@ function Message({
         </div>
       </div>
       <Tools message={m} messages={messages} />
+      {Array.isArray(m.content) &&
+        m.content
+          .flatMap((block, index) =>
+            block?.type === 'image'
+              ? [{ chat: chatId, seq: m.seq, index }]
+              : [],
+          )
+          .map((selected, order) => (
+            <button
+              key={attachmentUrl(selected)}
+              type="button"
+              className="lantern-btn small"
+              onClick={() => openFiles({ kind: 'images', selected })}
+            >
+              <ImageIcon className="size-4" /> View image {order + 1}
+            </button>
+          ))}
       <MessageText text={text} />
     </article>
   )
@@ -341,6 +362,7 @@ export function ChatTranscript({
           if (m.stop_reason === 'error' && !text) return null
           return (
             <Message
+              chatId={chat.id}
               key={m.seq}
               message={m}
               messages={chat.messages}

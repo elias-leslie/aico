@@ -18,6 +18,7 @@ const STANDALONE = [
   '/invite',
   '/notes',
   '/workbench',
+  '/images',
   '/captures',
   '/mockups',
 ]

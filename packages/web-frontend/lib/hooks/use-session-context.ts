@@ -22,12 +22,18 @@ export function contextTokensOf(
   items: HistorySummary[],
   mode?: string,
 ): number | null {
+  return currentConversation(items, mode)?.contextTokens ?? null
+}
+
+export function currentConversation<T extends HistorySummary>(
+  items: T[],
+  mode?: string,
+): T | undefined {
   // A session can also own side runs of other tools (an agent's `codex exec`); prefer its own tool's.
   const own = mode ? items.filter((i) => sameTool(i.tool, mode)) : []
-  const newest = [...(own.length ? own : items)].sort(
+  return [...(own.length ? own : items)].sort(
     (a, b) => lastWrite(b) - lastWrite(a),
   )[0]
-  return newest?.contextTokens ?? null
 }
 function lastWrite(item: HistorySummary): number {
   return item.endedAt ?? item.startedAt ?? 0

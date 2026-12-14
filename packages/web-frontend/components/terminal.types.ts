@@ -60,6 +60,8 @@ export interface TerminalHandle {
   /** Switch a shared session between watch-only and interactive typing. */
   setInteractive?: (interactive: boolean) => void
   getContent: () => string
+  /** Pictures still present in this session's loaded output, in reading order. */
+  getImagePaths?: () => string[]
   sendInput: (data: string) => void
   /** Send text wrapped in bracketed paste sequences — needed for TUI apps like Claude Code */
   pasteInput: (data: string) => Promise<void>

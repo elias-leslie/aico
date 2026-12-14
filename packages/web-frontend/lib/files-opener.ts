@@ -1,3 +1,4 @@
+import type { ChatImage } from '@aico/shared/agent-file-path'
 /**
  * Opens the Files viewer from anywhere: an ask's attached file, or a file path
  * clicked in the terminal. The open session's view registers the opener; with
@@ -14,16 +15,19 @@ export type FilesRequest =
       origin?: { host: string; session: string | null }
     }
 
-let opener: ((request: FilesRequest) => void) | null = null
+export type OpenRequest =
+  | FilesRequest
+  | { kind: 'images'; selected?: ChatImage }
+let opener: ((request: OpenRequest) => void) | null = null
 
 export function setFilesOpener(
-  next: ((request: FilesRequest) => void) | null,
+  next: ((request: OpenRequest) => void) | null,
 ): void {
   opener = next
 }
 
 /** False when no session view is open to show it. */
-export function openFiles(request: FilesRequest): boolean {
+export function openFiles(request: OpenRequest): boolean {
   if (!opener) return false
   opener(request)
   return true

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import type { HistoryEvent } from '@aico/tether-client'
+import { describe, expect, it, vi } from 'vitest'
 import { chatEvents } from './history'
+import { eventImages, historyImages } from './history-images'
 
 const message = (role: string, content: unknown) => ({
   seq: 0,
@@ -57,3 +59,47 @@ describe('retained chat history', () => {
     expect(JSON.stringify(page)).not.toContain('Fake0123456789')
   })
 })
+
+describe('images in the transcript', () => {
+  it('preserves the order across pages without treating tool listings as links', async () => {
+    const read = vi.fn(async (before?: number) => ({
+      size: 100,
+      newer: null,
+      older: before === undefined ? 40 : null,
+      items:
+        before === undefined
+          ? [
+              event('tool_result', '/skip.png'),
+              event('tool_call', '/repo/screen 1.jpg', 'Read'),
+              event('text', '[final](sandbox:/out/ready%20now.png)'),
+            ]
+          : [
+              event('text', '~/a.png and https://other.net/unrelated.png and /notes/one.jpg'),
+              event('tool_call', '{"path":"/tmp/demo.webp"}', 'view_image'),
+              event('text', '~/a.png'),
+              event('thinking', '/skip.png'),
+              event('tool_call', 'image(await tools.view_image({path:"/x/test.png"}))', 'exec'),
+            ],
+    }))
+    expect(await historyImages(read, () => false)).toEqual([
+      '~/a.png',
+      '/tmp/demo.webp',
+      '/x/test.png',
+      '/repo/screen 1.jpg',
+      '/out/ready now.png',
+    ])
+    expect(read).toHaveBeenLastCalledWith(40)
+  })
+  it('never resolves a dynamic suffix as a path or follows an external file URL', () => {
+    expect(
+      eventImages(
+        event('tool_call', 'image(await tools.view_image({path:folder+"/tmp.png"}))', 'exec'),
+      ),
+    ).toEqual([])
+    expect(eventImages(event('text', 'file://other/private.png'))).toEqual([])
+    expect(eventImages(event('tool_call', 'cat /wrong.png', 'shell'))).toEqual([])
+  })
+})
+function event(kind: HistoryEvent['kind'], text: string, tool?: string): HistoryEvent {
+  return { kind, text, tool, role: 'assistant', offset: 0, at: null }
+}

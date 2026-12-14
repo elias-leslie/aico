@@ -5,6 +5,7 @@ import { setFilesOpener } from './files-opener'
 import {
   findPaths,
   openTappedLink,
+  terminalImagePaths,
   terminalLinkHandler,
   wrappedRows,
 } from './terminal-path-links'
@@ -78,6 +79,77 @@ describe('a tap in a real terminal buffer', () => {
     await new Promise<void>((resolve) => term.write(text, resolve))
     return { open, term }
   }
+  it('collects the loaded pictures once, in reading order, even above the viewport', async () => {
+    const link = (uri: string, label: string) =>
+      `\x1b]8;;${uri}\x07${label}\x1b]8;;\x07`
+    const { term, open } = await write(
+      [
+        '文件 /tmp/a.png ' +
+          link('file:///tmp/first%20folder/a.png', 'a.png') +
+          ' ~/b.JPG',
+        '![Picture](sandbox:/mnt/data/a%20long%20wrapped%20name.gif)',
+        link('https://example.com/pic.png', '/tmp/private.png'),
+        link('file://remote/pic.png', '/tmp/another.png'),
+        link('file:///notes/c.png', 'Picture'),
+        '/tmp/a.png /tmp/text.md https://example.com/test.webp',
+        '/tmp/other/a.png',
+        'Done',
+      ].join('\r\n'),
+      20,
+      3,
+    )
+    expect(terminalImagePaths(term)).toEqual([
+      '/tmp/a.png',
+      '/tmp/first folder/a.png',
+      '~/b.JPG',
+      '/mnt/data/a long wrapped name.gif',
+      '/notes/c.png',
+      '/tmp/other/a.png',
+    ])
+    expect(terminalImagePaths(null)).toEqual([])
+    expect(open).not.toHaveBeenCalled()
+  })
+
+  it('follows underlines across indented hard wraps without adding the partial path', async () => {
+    const underline = (v: string) => '\x1b[4m' + v + '\x1b[0m'
+    const { term } = await write(
+      [
+        '  Before (' + underline('sandbox:/mnt/data/Before-'),
+        '  ' + underline('Review.webp') + ') · After',
+        '  (' + underline('sandbox:/mnt/data/After'),
+        '  ' + underline('/Review.webp') + ')',
+      ].join('\r\n'),
+      48,
+      6,
+    )
+    expect(terminalImagePaths(term)).toEqual([
+      '/mnt/data/Before-Review.webp',
+      '/mnt/data/After/Review.webp',
+    ])
+  })
+  it('reads the active screen only and ignores replaced links after a redraw', async () => {
+    const { term } = await write(
+      '\x1b]8;;file:///old.png\x07stale\x1b]8;;\x07\r\x1b[2K/tmp/new.png',
+    )
+    const send = (s: string) =>
+      new Promise<void>((resolve) => term.write(s, resolve))
+    expect(terminalImagePaths(term)).toEqual(['/tmp/new.png'])
+    await send(
+      '\x1b[?1049h\x1b[H\x1b]8;;file:///alt.png\x07alternate\x1b]8;;\x07',
+    )
+    expect(terminalImagePaths(term)).toEqual(['/alt.png'])
+    await send('\x1b[?1049l')
+    expect(terminalImagePaths(term)).toEqual(['/tmp/new.png'])
+  })
+
+  it('keeps the named target when the visible filename reflows across rows', async () => {
+    const { term } = await write(
+      'This is a long caption \x1b]8;;file:///right.png\x07/wrong.png\x1b]8;;\x07\r\nend',
+      52,
+    )
+    term.resize(22, 4)
+    expect(terminalImagePaths(term)).toEqual(['/right.png'])
+  })
   it('opens either half or the label when the agent prints an underlined address on separate indented lines', async () => {
     const underline = (v: string) => '\x1b[4m' + v + '\x1b[0m'
     const { open, term } = await write(

@@ -1,8 +1,10 @@
 'use client'
 
-import { ArrowLeft, RefreshCw } from 'lucide-react'
+import { isImagePath } from '@aico/shared/agent-file-path'
+import { ArrowLeft, Images, RefreshCw } from 'lucide-react'
 import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
+import { useImageViewer } from '@/components/files/useImageViewer'
 import { linkedText, PlainMarkdown } from '@/components/PlainMarkdown'
 import { TranscriptFold } from '@/components/TranscriptFold'
 import { ApiError } from '@/lib/api-fetch'
@@ -29,9 +31,6 @@ import { openFilesAnywhere } from '@/lib/workbench'
 import { Marked } from './Marked'
 import { ReopenSession } from './ReopenSession'
 
-/** Use the session's Files panel when present, or the standalone Workbench. */
-const openPath = (path: string) => openFilesAnywhere({ kind: 'path', path })
-
 const ROLE: Record<HistoryEvent['role'], string> = {
   user: 'You',
   assistant: 'Assistant',
@@ -47,7 +46,15 @@ function refusal(error: unknown, what: string): string {
   return `${what}: ${(error as Error)?.message || 'the Aico server didn’t answer'}.`
 }
 
-function EventItem({ event, mark }: { event: HistoryEvent; mark?: string }) {
+function EventItem({
+  event,
+  mark,
+  openPath,
+}: {
+  event: HistoryEvent
+  mark?: string
+  openPath: (path: string) => void
+}) {
   // The message a search found: its text as written with the match marked, and the box
   // scrolled to the first match (a long message would otherwise hide it below the fold).
   const found = useRef<HTMLPreElement>(null)
@@ -135,6 +142,26 @@ export function HistoryTranscript({
   /** Inside a row of the side's Recent section: no page header or totals (the row has them), just the reply and the messages. */
   embedded?: boolean
 }) {
+  const images = useImageViewer(id)
+  const openPath = (path: string) => {
+    if (isImagePath(path))
+      images.show({ history: id, selected: path, paths: [] })
+    else openFilesAnywhere({ kind: 'path', path })
+  }
+  const imageButton = (
+    <button
+      type="button"
+      className="lantern-icon-btn"
+      title={images.resume ? 'Return to images' : 'Chat images'}
+      aria-label={images.resume ? 'Return to images' : 'Chat images'}
+      onClick={images.resume ?? (() => images.show({ history: id, paths: [] }))}
+    >
+      <Images
+        className="size-5"
+        style={images.resume ? { color: 'var(--lantern)' } : undefined}
+      />
+    </button>
+  )
   const detail = useHistorySession(id)
   const newest = useHistoryEvents(id)
   const match = useHistoryEventAt(id, at)
@@ -185,6 +212,7 @@ export function HistoryTranscript({
 
   return (
     <>
+      {images.viewer}
       {embedded ? (
         <div
           style={{
@@ -193,6 +221,7 @@ export function HistoryTranscript({
             marginBottom: 8,
           }}
         >
+          {imageButton}
           <button
             type="button"
             className="lantern-btn ghost small"
@@ -229,6 +258,7 @@ export function HistoryTranscript({
               {STANDING_TEXT[state]}
             </span>
           )}
+          {imageButton}
           {session && (
             <ReopenSession
               session={session}
@@ -377,7 +407,9 @@ export function HistoryTranscript({
               That message is no longer in the transcript.
             </p>
           )}
-          {matched && <EventItem event={matched} mark={mark.trim()} />}
+          {matched && (
+            <EventItem openPath={openPath} event={matched} mark={mark.trim()} />
+          )}
         </section>
       )}
 
@@ -433,6 +465,7 @@ export function HistoryTranscript({
         )}
         {events.map((event) => (
           <EventItem
+            openPath={openPath}
             key={event.offset + event.kind + event.text.length}
             event={event}
           />
