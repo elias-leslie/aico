@@ -162,9 +162,10 @@ export function BillingMailEditor({
   async function run(
     action: Action | 'open' | 'send',
     after?: () => void,
-    estimate = false,
+    intent?: 'estimate' | 'dates',
   ) {
     if (!draft || busy) return
+    const estimate = intent === 'estimate'
     setBusy(action)
     setError('')
     setFeedback('')
@@ -206,6 +207,7 @@ export function BillingMailEditor({
           action === 'open'
             ? undefined
             : { subject, message, note, requestMinutes, version },
+        ...(intent === 'dates' ? { askAboutDates: true } : {}),
         ...(action === 'discuss'
           ? {
               question: estimate
@@ -275,7 +277,7 @@ export function BillingMailEditor({
   const repeats = new Map<string, number>()
   const discuss = (estimate = false) => {
     setChat(true)
-    if (estimate) void run('discuss', undefined, true)
+    if (estimate) void run('discuss', undefined, 'estimate')
   }
   return (
     <Dialog.Root
@@ -489,6 +491,14 @@ export function BillingMailEditor({
                       onClick={() => void run('refine')}
                     >
                       <Sparkles size={15} /> Refine with AI
+                    </button>
+                    <button
+                      type="button"
+                      className="lantern-btn small"
+                      disabled={stale || invalidHours}
+                      onClick={() => void run('refine', undefined, 'dates')}
+                    >
+                      Ask about dates
                     </button>
                     <button
                       type="button"

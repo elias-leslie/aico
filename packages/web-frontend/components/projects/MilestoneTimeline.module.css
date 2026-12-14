@@ -1,0 +1,119 @@
+.chart {
+  container-type: inline-size;
+  margin: 0;
+  padding: 12px 0 4px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--mist) 65%, var(--bone));
+}
+.chart figcaption {
+  display: flex;
+  align-items: baseline;
+  gap: 4px 18px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.chart figcaption span {
+  color: var(--lantern);
+  font-weight: 600;
+}
+.axis {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 22px 0 calc(34% + 22px);
+}
+.row {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 34% minmax(0, 1fr);
+}
+.label {
+  display: grid;
+  line-height: 1.4;
+}
+.label span {
+  color: var(--bone);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.track {
+  position: relative;
+  height: 44px;
+  margin-inline: 22px;
+}
+.track::before {
+  content: "";
+  position: absolute;
+  inset: 50% 0 auto;
+  height: 2px;
+  background: var(--paper-veil);
+}
+.today {
+  position: absolute;
+  inset-block: 0;
+  border-left: 1px dashed var(--lantern);
+}
+.handle {
+  position: absolute;
+  transform: translateX(-50%);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+}
+.handle::before {
+  content: "";
+  width: 15px;
+  height: 15px;
+  transform: rotate(45deg);
+  border-radius: 3px;
+  border: 2px solid var(--lantern);
+  background: var(--ink);
+}
+.row[data-confirmed="true"] .handle::before {
+  border-color: var(--jade);
+  background: var(--jade);
+}
+.row[data-done="true"] .handle::before {
+  border-radius: 50%;
+  border-color: var(--jade);
+  background: var(--jade);
+}
+.handle svg {
+  position: absolute;
+  color: var(--ink);
+}
+.row[data-done="false"] .handle:is(:hover, :focus-within)::before {
+  box-shadow: 0 0 0 4px var(--lantern-glow);
+}
+.handle input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: grab;
+  touch-action: pan-y pinch-zoom;
+}
+.handle input:active {
+  cursor: grabbing;
+}
+.handle input:disabled {
+  cursor: default;
+}
+@container (max-width: 480px) {
+  .axis {
+    margin-left: 22px;
+  }
+  .row {
+    display: block;
+  }
+  .label {
+    margin-top: 10px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px;
+  }
+}

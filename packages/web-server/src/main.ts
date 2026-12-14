@@ -51,6 +51,7 @@ import { registerLoginRoutes } from './logins'
 import { MachinesService, registerMachineRoutes } from './machines'
 import { registerMail } from './mail'
 import { registerMemoryRoutes } from './memory-routes'
+import { milestoneReminders, reviewMilestone } from './milestone-review'
 import { registerMockupRoutes } from './mockups'
 import { MODEL_REPAIR_PREFIX } from './model-health'
 import { registerReminderRoutes, reminderNotice } from './note-reminders'
@@ -74,6 +75,7 @@ import {
   registerPreviewRoutes,
   resolvePersonalAgentBrowserUrl,
 } from './previews'
+import { projectMilestones, registerMilestones } from './project-milestones'
 import { registerProjectSetupRoutes } from './project-setup'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerProviderUpdateRoutes } from './provider-updates'
@@ -279,6 +281,10 @@ function serve(): void {
           .refreshIfDue()
           .catch(() => console.warn('[aico-web] Provider catalog check failed'))
       await Promise.all([router.tick(), thermal.tick()])
+      if (config.ownerTether && !standby)
+        await runDueMilestones().catch(() =>
+          console.warn('[aico-web] Could not prepare project milestone reminders'),
+        )
       if (config.ownerTether && registryRef) {
         const owner = usersRef?.list().find((user) => user.role === 'owner')?.email ?? 'owner@local'
         for (const [project, settings] of store.allProjectSettings()) {
@@ -401,20 +407,30 @@ function serve(): void {
     pollMs: config.projects.pollMs,
     busyMs: config.projects.busyMs,
   })
-  registerProjectRoutes(
-    api,
-    new ProjectsService({
-      registry,
-      status,
-      tether,
-      asks,
-      places,
-      store,
-      users: () => users,
-      hostName: config.hostName,
-      activityMs: config.projects.activityMs,
-    }),
-  )
+  const projects = new ProjectsService({
+    registry,
+    status,
+    tether,
+    asks,
+    places,
+    store,
+    users: () => users,
+    hostName: config.hostName,
+    activityMs: config.projects.activityMs,
+  })
+  registerProjectRoutes(api, projects)
+  const runDueMilestones = registerMilestones(api, {
+    registry,
+    store,
+    publicHost: config.publicHost,
+    asks: milestoneReminders(tetherAsks(tether), notify.notifier, config.publicHost),
+    review: async (id, phase) => {
+      const project = registry.get(id)
+      if (!project) throw new Error('Project unavailable')
+      const { days } = await projects.timeline(id, undefined)
+      return reviewMilestone(phase, project, days, projectMilestones(store, id))
+    },
+  })
   registerPreviewRoutes(api, {
     projectTemplate: (id) => registry.get(id)?.preview_hostname_template,
     store,

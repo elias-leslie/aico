@@ -1511,7 +1511,7 @@ export class ProjectsService {
     })
   }
 
-  async timeline(id: string, before: string | undefined, limit: number) {
+  async timeline(id: string, before: string | undefined, limit = DEFAULT_TIMELINE) {
     const project = this.project(id)
     if (!project.root_path) return { days: [], end: true, available: false }
     return timeline(this.git, project.root_path, before, limit)

@@ -67,6 +67,7 @@ import {
   finishDraftNotice,
   type MailDraft,
   type MailReviewer,
+  milestoneDates,
 } from './billing-drafts'
 import {
   delivery,
@@ -3931,6 +3932,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         ...(cycle
           ? [
               delivery(deps.store, project.id),
+              milestoneDates(deps.store, project.id),
               deps.mail?.sender(),
               approval,
               snapshot.display_number,

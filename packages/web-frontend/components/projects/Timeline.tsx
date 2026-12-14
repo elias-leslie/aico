@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react'
 import { useProjectTimeline } from '@/lib/hooks/use-projects'
 import { clip, joinDays, type ProjectDetail, timelineDay } from '@/lib/projects'
+import { Milestones } from './Milestones'
 import styles from './ProjectsPage.module.css'
 import { Roadmap } from './Roadmap'
 
@@ -41,6 +42,7 @@ export function Timeline({
 
   return (
     <>
+      {canEdit && <Milestones key={project.id} project={project.id} />}
       <Roadmap project={project} canEdit={canEdit} />
       <h2 className={styles.laneHead}>
         Done

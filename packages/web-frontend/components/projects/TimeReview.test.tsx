@@ -720,6 +720,24 @@ describe('Reviewing project time', () => {
     )
     expect(writes).toHaveBeenCalledTimes(1)
   })
+  it('adds a timing question to the draft without contacting the client', async () => {
+    window.history.replaceState(null, '', '#billing-request')
+    const { writes } = setupCycle({
+      sender: primary,
+      recipient: 'client@example.com',
+    })
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Ask about dates' }),
+    )
+    expect(await screen.findByDisplayValue('A revised email.')).toBeVisible()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/mail-draft',
+      expect.objectContaining({ action: 'refine', askAboutDates: true }),
+    )
+    expect(
+      writes.mock.calls.every(([path]) => path.endsWith('/mail-draft')),
+    ).toBe(true)
+  })
   it('opens from Needs you, keeps estimates private, refines and tests without contacting the client', async () => {
     window.history.replaceState(null, '', '#billing-request')
     const { writes } = setupCycle({

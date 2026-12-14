@@ -1,0 +1,162 @@
+.root {
+  min-width: 0;
+  margin-bottom: 14px;
+  scroll-margin-top: 12px;
+  color: var(--bone);
+  font: 14px / 1.5 var(--font-ui);
+  overflow-wrap: anywhere;
+}
+.root:focus-visible,
+.root :is(button, summary):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+.root p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.row {
+  border-bottom: 1px solid rgb(var(--glass-rgb) / 0.08);
+}
+.summary {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 9px;
+  padding: 10px 0;
+  background: none;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.summary svg {
+  flex: none;
+  color: var(--mist);
+}
+.summary[aria-expanded="true"] svg:first-child {
+  transform: rotate(90deg);
+}
+.summary:hover strong,
+.summary[aria-expanded="true"] svg:first-child,
+.root [data-due="true"],
+.root [data-outlook="at-risk"],
+.root [role="alert"] {
+  color: var(--lantern);
+}
+.summaryText {
+  flex: 1;
+  min-width: 0;
+}
+.summaryText strong {
+  font-weight: 600;
+}
+.meta,
+.actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.meta {
+  column-gap: 14px;
+  color: var(--mist);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+.outlook {
+  flex: none;
+  color: var(--mist);
+  font-size: 12px;
+  font-weight: 600;
+}
+.root [data-outlook="blocked"] {
+  color: var(--term-error-text);
+}
+.root [data-outlook="on-track"] {
+  color: var(--bone);
+}
+.details,
+.review {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.details {
+  padding: 0 0 12px 24px;
+}
+.details strong {
+  font-weight: 600;
+}
+.review {
+  padding: 6px 0 6px 12px;
+  border-left: 2px solid var(--frame-edge);
+}
+.review ol {
+  margin: 0;
+  padding-left: 20px;
+  list-style: decimal;
+}
+.review li + li {
+  margin-top: 4px;
+}
+.question {
+  font-weight: 600;
+}
+.actions {
+  gap: 4px;
+}
+.fields {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  border: 1px solid var(--frame-edge);
+  border-radius: 10px;
+  margin-top: 10px;
+  padding: 14px;
+  background: var(--paper);
+}
+.fields label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: 13px;
+}
+.fields textarea {
+  height: auto;
+  padding: 8px 10px;
+  resize: vertical;
+}
+.dates {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 12px;
+}
+.fields .confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  accent-color: var(--lantern);
+}
+.fields small,
+.review small,
+.finished > summary {
+  color: var(--mist);
+  font-size: 12.5px;
+}
+.finished > summary {
+  padding: 10px 0;
+  cursor: pointer;
+}
+@media (max-width: 1023px) {
+  .fields :is(input, textarea) {
+    font-size: 16px;
+  }
+  .fields .confirm {
+    min-height: 44px;
+  }
+  .finished > summary {
+    min-height: 44px;
+  }
+}

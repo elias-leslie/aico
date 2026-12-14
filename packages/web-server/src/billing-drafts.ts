@@ -9,17 +9,26 @@ import { date, hours, money } from './billing-pdf'
 import type { WebStore } from './db'
 import { objectBody, requiredString } from './http'
 import { billingResponse, fingerprint } from './invoice-work'
+import { projectMilestones } from './project-milestones'
 import { HttpError } from './tether'
 
 export function billingPrompt(slug: string) {
   const db = openContext(contextDbPath(dataDir(process.env)))
   try {
     const content = getPrompt(db, slug)?.content
-    if (!content) throw new HttpError(503, 'Missing billing review instructions: ' + slug)
+    if (!content) throw new HttpError(503, 'Missing review instructions: ' + slug)
     return content
   } finally {
     db.close()
   }
+}
+
+// Only timing facts are eligible for drafting. Private scope notes, review
+// verdicts, reminder dates and names of blockers stay in Roadmap.
+export function milestoneDates(store: WebStore, id: string) {
+  return projectMilestones(store, id)
+    .filter((m) => !m.done)
+    .map(({ title, target, confirmed }) => ({ title, target, confirmed }))
 }
 
 type Kind = 'request' | 'invoice'
@@ -329,6 +338,8 @@ export async function editDraft(
       action: action === 'open' ? 'review' : action,
       kind,
       project: invoice.project_name,
+      dates: milestoneDates(store, invoice.project_id),
+      askAboutDates: action === 'refine' && body.askAboutDates === true,
       period: cycle,
       retainer: plan,
       approvedExtraLaborCents: approvedCents,

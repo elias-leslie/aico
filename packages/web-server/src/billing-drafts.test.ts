@@ -110,3 +110,35 @@ it('asks for missing scope even if a reviewer supplied numbers and refuses to si
   expect(checked.reviewed).toBe(false)
   expect(checked.warnings.join(' ')).toContain('fixed price')
 })
+
+it('uses open project dates to ask a client without disclosing internal readiness notes', async () => {
+  const input = fixture()(12)
+  const marker = { title: 'Pilot', target: '2027-02-02', confirmed: false }
+  for (const [id, projectId, done] of [
+    ['a', 'pilot', false],
+    ['b', 'pilot', true],
+    ['c', 'other', false],
+  ]) {
+    input.store.saveOwnerBilling('project-milestone:' + id, {
+      projectId,
+      milestone: {
+        ...marker,
+        id,
+        done,
+        scope: 'Private assumptions',
+        waitingOn: 'Unconfirmed partners',
+        review: { why: 'Internal assessment' },
+      },
+    })
+  }
+  const draft = await editDraft(input, { action: 'open' })
+  const reviewer: MailReviewer = async (data, cwd) => {
+    expect(data.askAboutDates).toBe(true)
+    expect(data.dates).toEqual([marker])
+    expect(JSON.stringify(data)).not.toMatch(
+      /Internal assessment|Private assumptions|Unconfirmed partners/,
+    )
+    return input.reviewer(data, cwd)
+  }
+  await editDraft({ ...input, reviewer }, { action: 'refine', draft, askAboutDates: true })
+})
