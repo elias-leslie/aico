@@ -48,7 +48,7 @@ function post(path: string, body: unknown) {
 }
 
 function Attachment({ url, body }: { url: string; body: string }) {
-  const [src, setSrc] = useState('')
+  const [file, setFile] = useState<{ src: string; blob: Blob }>()
   const [error, setError] = useState('')
   useEffect(() => {
     const controller = new AbortController()
@@ -67,7 +67,7 @@ function Attachment({ url, body }: { url: string; body: string }) {
       const blob = await response.blob()
       if (!controller.signal.aborted) {
         source = URL.createObjectURL(blob)
-        setSrc(source)
+        setFile({ src: source, blob })
       }
     }
     void load().catch((err: Error) => {
@@ -79,9 +79,9 @@ function Attachment({ url, body }: { url: string; body: string }) {
     }
   }, [url, body])
   if (error) return <p role="alert">{error}</p>
-  return src ? (
+  return file ? (
     <div className={css.attachment}>
-      <PdfPages src={src} />
+      <PdfPages {...file} />
     </div>
   ) : (
     <p role="status">Preparing PDF…</p>

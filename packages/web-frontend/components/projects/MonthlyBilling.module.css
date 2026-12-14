@@ -218,7 +218,8 @@
   margin: auto;
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: 0;
-  background: var(--paper);
+  background: var(--rim);
+  box-shadow: var(--shadow-soft);
   border: 1px solid var(--frame-edge);
   border-radius: 14px;
   overflow: hidden;
@@ -262,6 +263,10 @@
 }
 .editor .form :is(input, textarea) {
   padding: 10px;
+}
+.editor .form textarea {
+  field-sizing: content;
+  min-height: 4.5em;
 }
 .editor small {
   display: block;

@@ -6,7 +6,7 @@ import { useEffect, useRef, useState } from 'react'
 
 /** Show the pages directly without browser sidebars or external viewers.
  * Load the viewer only for a PDF. Both it and its worker run on this origin. */
-export function PdfPages({ src }: { src: string }) {
+export function PdfPages({ src, blob }: { src: string; blob?: Blob }) {
   const container = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
   useEffect(() => {
@@ -23,6 +23,7 @@ export function PdfPages({ src }: { src: string }) {
       const { EventBus, PDFViewer } = await import(
         'pdfjs-dist/legacy/web/pdf_viewer.mjs'
       )
+      const source = blob ? { data: await blob.arrayBuffer() } : { url: src }
       if (closed) return
       pdf.GlobalWorkerOptions.workerSrc = '/vendor/pdfjs/pdf.worker.min.mjs'
       const events = new EventBus()
@@ -38,7 +39,9 @@ export function PdfPages({ src }: { src: string }) {
       })
       window.addEventListener('resize', fit)
       task = pdf.getDocument({
-        url: src,
+        // An attachment from a POST is already in memory. Pass fresh bytes
+        // to PDF.js instead of re-fetching a blob URL under connect-src 'self'.
+        ...source,
         useWasm: false,
         standardFontDataUrl: '/vendor/pdfjs/standard_fonts/',
         cMapUrl: '/vendor/pdfjs/cmaps/',
@@ -56,7 +59,7 @@ export function PdfPages({ src }: { src: string }) {
       viewer?.setDocument(null)
       void task?.destroy()
     }
-  }, [src])
+  }, [src, blob])
 
   return (
     <div className="relative min-h-0 flex-1">
