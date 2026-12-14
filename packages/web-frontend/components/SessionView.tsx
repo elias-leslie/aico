@@ -495,6 +495,7 @@ export function SessionView({
         <ChatSession
           key={sessionId}
           id={sessionId}
+          project={session.projectLabel}
           onBack={onChatBack}
           onImages={openImages && (images.resume ?? openImages)}
           reviewing={!!images.resume}

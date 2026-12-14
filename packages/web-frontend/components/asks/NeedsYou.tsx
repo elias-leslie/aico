@@ -283,10 +283,16 @@ function AsOfNote() {
  * Answered asks live in History instead of a tab here. */
 export function NeedsYouSection({
   popout = false,
+  expanded,
+  onExpandedChange,
   slots = [],
   currentId,
   onSelect,
-}: { popout?: boolean } & Partial<WaitingSessions>) {
+}: {
+  popout?: boolean
+  expanded?: boolean
+  onExpandedChange?: (open: boolean) => void
+} & Partial<WaitingSessions>) {
   const { asks, known, isLoading, isError, refetch } = useOwnerAsks()
   const attention = useSessionAttention()
   const waitingSessions = useMemo(
@@ -300,7 +306,9 @@ export function NeedsYouSection({
   const ref = useRef<HTMLDivElement>(null)
   const [focus, setFocus] = useState<string | null>(null)
   const [called, setCalled] = useState(false)
-  const [folded, setFolded] = useState<boolean | null>(null)
+  const [localOpen, setLocalOpen] = useState(false)
+  const open = expanded ?? localOpen
+  const setOpen = onExpandedChange ?? setLocalOpen
   const [sent, setSent] = useSentNote()
   const now = useClock(30_000)
   const waiting = orderFocused(openAsks(asks, now), focus)
@@ -311,7 +319,7 @@ export function NeedsYouSection({
 
   useNeedsYouRequests((request) => {
     setFocus(request.focus)
-    setFolded(false)
+    setOpen(true)
     setCalled(true)
     window.setTimeout(() => setCalled(false), 1400)
     window.requestAnimationFrame(() =>
@@ -328,8 +336,6 @@ export function NeedsYouSection({
       : total > 0
         ? { value: `${total} waiting`, tone: 'warn' }
         : { value: 'Nothing waiting', tone: null }
-  const open =
-    popout || (folded === null ? total > 0 || problem || !!sent : !folded)
   const body = (
     <>
       {sent && (
@@ -427,8 +433,7 @@ export function NeedsYouSection({
           type="button"
           className={styles.head}
           aria-expanded={open}
-          onClick={() => setFolded(open)}
-          title="Only you can do these. Each one also reaches your phone."
+          onClick={() => setOpen(!open)}
         >
           <Chevron
             className={styles.chevron}
@@ -447,28 +452,7 @@ export function NeedsYouSection({
           )}
         </button>
       </h2>
-      {open ? (
-        body
-      ) : total === 0 && !problem ? (
-        <>
-          <div className={styles.quiet}>
-            <Check
-              className="h-3.5 w-3.5 flex-none"
-              strokeWidth={1.8}
-              aria-hidden="true"
-            />
-            <span>Nothing waiting</span>
-          </div>
-          {snoozed.length > 0 && (
-            <SnoozedFold
-              asks={snoozed}
-              now={now}
-              defaultOpen={focusedSnoozed}
-              onWoke={setSent}
-            />
-          )}
-        </>
-      ) : null}
+      {open && body}
     </section>
   )
 }

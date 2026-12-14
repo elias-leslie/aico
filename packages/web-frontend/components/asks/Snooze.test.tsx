@@ -148,6 +148,11 @@ describe('Local ask-only snooze UI', () => {
     )
 
     // Initially 1 active ask in Needs you and Rail badge count = 1.
+    fireEvent.click(
+      within(screen.getByTestId('needs-you-section')).getByRole('button', {
+        name: /^Needs you/,
+      }),
+    )
     await screen.findByTestId('ask-card')
     expect(screen.getByTestId('needs-you-pill')).toHaveAttribute(
       'data-count',
@@ -223,6 +228,7 @@ describe('Local ask-only snooze UI', () => {
   it('supports custom Pick a time… and rejects past timestamps without calling the API', async () => {
     asksState = [makeAsk(now)]
     renderWithQuery(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
 
     await screen.findByTestId('ask-card')
     fireEvent.click(

@@ -1,5 +1,6 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { openNeedsYou } from '@/lib/frame/needs-you-request'
 import type { Approvals, OwnerAsk } from '@/lib/hooks/use-asks'
 import { NeedsYouLauncher, NeedsYouPage, NeedsYouSection } from './NeedsYou'
 
@@ -105,6 +106,22 @@ beforeEach(() => {
 })
 
 describe('NeedsYouSection unified top group', () => {
+  it('stays compact on arrival and opens a directly requested question', () => {
+    const { rerender } = render(<NeedsYouSection />)
+    const toggle = screen.getByRole('button', { name: 'Needs you' })
+    expect(screen.queryByText('Nothing waiting')).toBeNull()
+    state.asks = [makeAsk()]
+    rerender(<NeedsYouSection />)
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle).toHaveTextContent('1')
+    expect(screen.queryByTestId('ask-card')).toBeNull()
+    act(() => openNeedsYou(state.asks[0].id))
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(screen.getByTestId('ask-card')).toBeVisible()
+    fireEvent.click(toggle)
+    expect(screen.queryByTestId('ask-card')).toBeNull()
+  })
+
   it('lists FIDO key taps first, then open asks inline, with no Waiting/Answered tabs', () => {
     state.approvals = {
       state: 'ok',
@@ -119,6 +136,7 @@ describe('NeedsYouSection unified top group', () => {
     }
     state.asks = [makeAsk()]
     render(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
 
     // Waiting/Answered segmented tabs are removed (Answered lives in History).
     expect(screen.queryByTestId('needs-you-waiting')).toBeNull()
@@ -140,6 +158,7 @@ describe('NeedsYouSection unified top group', () => {
   it('offers Dismiss in the ask card action menu and sends the dismiss reply', () => {
     state.asks = [makeAsk()]
     render(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
 
     fireEvent.click(
       screen.getByRole('button', { name: 'Actions for harness-trim' }),
@@ -153,6 +172,7 @@ describe('NeedsYouSection unified top group', () => {
 
   it('shows honest empty, loading, and error states', () => {
     const { rerender } = render(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: 'Needs you' }))
     expect(screen.getByText('Nothing waiting')).toBeVisible()
 
     state.isLoading = true

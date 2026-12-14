@@ -1,37 +1,37 @@
-/**
- * A session title, `Project — Task`. When space runs out the project
- * truncates first, so the task (what tells sessions apart) stays readable.
- * It gives up width before the host chip beside it (HostBadge).
- */
+/** Give the project and the task their own line so neither can push the other off screen. */
 export function SessionTitle({
   name,
+  project,
   task,
 }: {
   name: string
+  project?: string | null
   task?: string | null
 }) {
-  const separator = ' — '
-  if (!task || !name.endsWith(`${separator}${task}`)) {
-    return (
-      <span
-        className="truncate"
-        style={{ flex: '1 100 auto', minWidth: '4ch' }}
-      >
-        {name}
-      </span>
-    )
-  }
-  const project = name.slice(0, -(task.length + separator.length))
+  const legacy = task && name.endsWith(` — ${task}`)
+  const label =
+    project?.trim() || (legacy ? name.slice(0, -(task.length + 3)) : '')
+  const prefix =
+    label && [' — ', ' · ', ' - '].find((sep) => name.startsWith(label + sep))
+  const title = prefix ? name.slice(label.length + prefix.length) : name
+  const distinct = label && label.toLowerCase() !== title.toLowerCase()
   return (
-    <span
-      className="flex items-baseline"
-      style={{ flex: '1 100 auto', minWidth: '6ch' }}
-    >
-      <span className="truncate" style={{ flexShrink: 4, minWidth: '2ch' }}>
-        {project}
+    <>
+      {distinct && (
+        <span
+          className="block truncate"
+          style={{
+            color: 'var(--lantern)',
+            font: '650 12px/16px var(--font-ui)',
+          }}
+          title={label}
+        >
+          {label}
+        </span>
+      )}
+      <span className="block truncate" title={name}>
+        {title}
       </span>
-      <span className="shrink-0 whitespace-pre">{separator}</span>
-      <span className="min-w-0 truncate">{task}</span>
-    </span>
+    </>
   )
 }

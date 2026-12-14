@@ -26,7 +26,19 @@ vi.mock('./FrameContext', () => ({
 }))
 
 vi.mock('../asks/NeedsYou', () => ({
-  NeedsYouSection: () => <section aria-label="Needs you" />,
+  NeedsYouSection: ({
+    expanded,
+    onExpandedChange,
+  }: {
+    expanded: boolean
+    onExpandedChange: (open: boolean) => void
+  }) => (
+    <section aria-label="Needs you">
+      <button type="button" onClick={() => onExpandedChange(!expanded)}>
+        Needs you
+      </button>
+    </section>
+  ),
   waitingSessionPanelIds: () => new Set<string>(),
 }))
 
@@ -95,16 +107,19 @@ describe('Panel', () => {
     expect(onNew).toHaveBeenCalledTimes(1)
     expect(screen.getByTestId('global-search-input')).toBeVisible()
 
-    // Body: Needs you then Projects (with Needs you dedupe enabled), no SystemSection in body.
+    // Only suppress waiting sessions in Projects while their rows are visible above it.
     expect(
       screen
         .getAllByRole('region')
         .map((section) => section.getAttribute('aria-label')),
     ).toEqual(['Needs you', 'Projects'])
-    expect(screen.getByRole('region', { name: 'Projects' })).toHaveAttribute(
-      'data-dedupe',
-      'true',
-    )
+    const projects = screen.getByRole('region', { name: 'Projects' })
+    const needs = screen.getByRole('button', { name: 'Needs you' })
+    expect(projects).toHaveAttribute('data-dedupe', 'false')
+    fireEvent.click(needs)
+    expect(projects).toHaveAttribute('data-dedupe', 'true')
+    fireEvent.click(needs)
+    expect(projects).toHaveAttribute('data-dedupe', 'false')
 
     // Footer: [System•] [Changes] [History] [Usage] [Settings] + reserved P4a update slot.
     const foot = screen.getByTestId('sidebar-footer')

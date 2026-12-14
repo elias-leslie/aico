@@ -85,7 +85,7 @@ describe('the switcher list', () => {
     const list = buildActiveSessions(
       [pane('p1', [shell, agent])],
       [shell, agent, view, loose],
-      new Map([['aico', 'Aico']]),
+      [{ id: 'aico', name: 'Aico', root_path: null }],
     )
     expect(list.map((s) => s.id)).toEqual([
       'pane-p1',
@@ -198,7 +198,7 @@ describe('session actions', () => {
     const [external] = buildActiveSessions(
       [],
       [session('linked', { is_external: true, project_id: 'aico' })],
-      new Map(),
+      [],
     )
     expect(() => modeChangeTarget(fromPane(owned), 'codex', [other])).toThrow()
     expect(() => modeChangeTarget(external, 'codex', [other])).toThrow()

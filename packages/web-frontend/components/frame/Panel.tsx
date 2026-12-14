@@ -37,6 +37,7 @@ export function Panel({
   const startNewSession = onNewSession ?? sideNewSession ?? undefined
   const sheet = frame !== null && !frame.docked
   const [settings, setSettings] = useState(false)
+  const [needsOpen, setNeedsOpen] = useState(false)
 
   if (!auth.isCollaborator && sheet && settings) {
     return (
@@ -56,6 +57,8 @@ export function Panel({
       <div className={styles.scroll}>
         {!auth.isCollaborator && (
           <NeedsYouSection
+            expanded={needsOpen}
+            onExpandedChange={setNeedsOpen}
             slots={slots}
             currentId={currentId}
             onSelect={onSelect}
@@ -66,7 +69,7 @@ export function Panel({
           currentId={currentId}
           onSelect={onSelect}
           onOpenWorkbench={onOpenWorkbench}
-          dedupeNeedsYou={!auth.isCollaborator}
+          dedupeNeedsYou={!auth.isCollaborator && needsOpen}
         />
       </div>
       <SidebarFooter

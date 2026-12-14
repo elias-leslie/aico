@@ -395,7 +395,7 @@ describe('buildActiveSessions and selectors', () => {
     const list = buildActiveSessions(
       [makePane('project', [shell, agent], { id: 'p1', active_mode: 'shell' })],
       [shell, agent, view, loose],
-      new Map([['neri', 'Neri']]),
+      [{ id: 'neri', name: 'Neri', root_path: null }],
     )
     expect(list.map((s) => s.id)).toEqual([
       'pane-p1',
@@ -405,6 +405,8 @@ describe('buildActiveSessions and selectors', () => {
     expect(list[0]?.companions).toEqual([
       { sessionId: 'agent', mode: 'claude' },
     ])
+    expect(list[0].projectLabel).toBe('Neri')
+    expect(list[1].projectLabel).toBe('Neri')
     expect(list[1]).toMatchObject({
       canSwitchMode: true,
       isExternal: true,
@@ -414,6 +416,31 @@ describe('buildActiveSessions and selectors', () => {
       canSwitchMode: false,
       isExternal: false,
     })
+  })
+
+  it('matches native chats to the nearest project without treating a similar directory as a child', () => {
+    const chat = (path: string) =>
+      makeSession('tether', {
+        id: path,
+        backend: 'aico-agent',
+        project_id: null,
+        working_dir: path,
+      })
+    const [inside, other] = buildActiveSessions(
+      [],
+      [chat('/work/site/web/app'), chat('/work/site-old')],
+      [
+        { id: 'web', name: 'Website', root_path: '/work/site/web/' },
+        { id: 'site', name: 'Site', root_path: '/work/site' },
+      ],
+    )
+    expect(inside).toMatchObject({
+      projectKey: 'web',
+      projectLabel: 'Website',
+      projectId: null,
+      canSwitchMode: false,
+    })
+    expect(other.projectLabel).toBeNull()
   })
 
   it('getShownSession picks the active id, else first container session, never an external View unasked', () => {
@@ -489,7 +516,7 @@ it('keeps a linked live companion visible when the other viewer switches modes',
   const shell = makeSession('tether', { mode: 'shell', id: 'shell-id' })
   const agent = makeSession('tether', { id: 'agent-id' })
   const pane = makePane('project', [shell, agent])
-  const rows = buildActiveSessions([pane], [shell, agent], new Map(), agent.id)
+  const rows = buildActiveSessions([pane], [shell, agent], [], agent.id)
   expect(rows).toHaveLength(1)
   expect(rows[0]).toMatchObject({
     sessionId: agent.id,
@@ -497,7 +524,7 @@ it('keeps a linked live companion visible when the other viewer switches modes',
     companions: [{ sessionId: shell.id, mode: 'shell' }],
   })
   expect(pane.active_mode).toBe('shell')
-  expect(
-    buildActiveSessions([pane], [shell, agent], new Map())[0].sessionId,
-  ).toBe(shell.id)
+  expect(buildActiveSessions([pane], [shell, agent], [])[0].sessionId).toBe(
+    shell.id,
+  )
 })

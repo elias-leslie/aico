@@ -14,6 +14,7 @@
  * sidebar/asks modules until they migrate directly to `ActiveSession`.
  */
 
+import type { ProjectSetting } from '@/lib/hooks/use-project-settings'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
 import type {
   SessionCheckIn,
@@ -49,7 +50,7 @@ export interface SessionCompanion {
 interface SessionMetadata {
   /** Tether's name alone (the rename input), without the project. */
   task?: string | null
-  /** The project it belongs to, when its name does not already say it. */
+  /** Display name shared by the project list and active session header. */
   projectLabel?: string | null
   /** The id of the project the session belongs to (`project_id`); null when none. */
   projectKey?: string | null
@@ -390,9 +391,10 @@ export function fromPane(pane: TerminalPane): ActiveSession {
 export function buildActiveSessions(
   panes: readonly TerminalPane[],
   sessions: readonly TerminalSession[],
-  projectNames: ReadonlyMap<string, string>,
+  projects: readonly Pick<ProjectSetting, 'id' | 'name' | 'root_path'>[],
   chosenSessionId?: string | null,
 ): ActiveSession[] {
+  const projectNames = new Map(projects.map((p) => [p.id, p.name]))
   const coveredIds = new Set(
     panes.flatMap((pane) => pane.sessions.map((session) => session.id)),
   )
@@ -419,7 +421,31 @@ export function buildActiveSessions(
         : undefined
     return fromPane(chosen ? { ...pane, active_mode: chosen.mode } : pane)
   })
-  return [...rows, ...standalone]
+  const all = [...rows, ...standalone]
+  for (const slot of all) {
+    const id = slot.projectKey ?? slot.projectId
+    if (id) {
+      slot.projectLabel =
+        projectNames.get(id) || slot.projectLabel?.trim() || id
+    } else if (slot.chat && slot.workingDir && !slot.host) {
+      // Native chats carry only a directory. Use its closest registered parent
+      // for display and grouping, without changing the session's launch target.
+      let best = 0
+      for (const project of projects) {
+        const root = project.root_path?.replace(/\/+$/, '')
+        if (!root || root.length <= best) continue
+        if (
+          slot.workingDir === root ||
+          slot.workingDir.startsWith(root + '/')
+        ) {
+          slot.projectKey = project.id
+          slot.projectLabel = project.name
+          best = root.length
+        }
+      }
+    }
+  }
+  return all
 }
 
 /**

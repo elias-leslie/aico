@@ -3,11 +3,13 @@ import { ArrowLeft, Images, Info } from 'lucide-react'
 import type { RefObject } from 'react'
 import { CHAT_STATE, type ChatView } from '@/lib/chat'
 import { SideEdgeButton } from '../frame/SideEdgeButton'
+import { SessionTitle } from '../SessionTitle'
 import { clock } from './chat-format'
 
 /** The chat's title bar: state, title, facts, the one action that fits the state, and the details toggle. */
 export function ChatHeader({
   chat,
+  project,
   disconnected,
   busy,
   working,
@@ -21,6 +23,7 @@ export function ChatHeader({
   reviewing,
 }: {
   chat: ChatView
+  project?: string | null
   disconnected: boolean
   busy: boolean
   working: boolean
@@ -47,10 +50,16 @@ export function ChatHeader({
       <span className={`chat-chip ${chat.state}`}>
         {CHAT_STATE[chat.state] ?? chat.state}
       </span>
-      <h1 title={chat.title}>{chat.title}</h1>
+      <h1>
+        <SessionTitle
+          name={chat.title}
+          project={
+            project || chat.cwd.split('/').filter(Boolean).pop() || chat.cwd
+          }
+        />
+      </h1>
       <span className="chat-facts" title={chat.cwd}>
-        {chat.role} · {chat.cwd.split('/').pop()} · since{' '}
-        {clock(chat.startedAt)}
+        {chat.role} · since {clock(chat.startedAt)}
       </span>
       <span className="chat-grow" />
       {disconnected ? (

@@ -122,6 +122,14 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
+  it('keeps the working folder in the heading for chats outside a project', () => {
+    const chat = view({ cwd: '/scratch/Letters/' })
+    show(chat)
+    const heading = screen.getByRole('heading', { level: 1 })
+    expect(heading).toHaveTextContent('Letters')
+    expect(heading).toHaveTextContent(chat.title)
+  })
+
   it('appends image references to an existing draft, preserving its attachments without a send', async () => {
     vi.mocked(fetchCapture).mockResolvedValueOnce({
       id: 'abc123def456',

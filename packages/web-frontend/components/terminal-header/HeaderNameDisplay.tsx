@@ -109,15 +109,20 @@ export const HeaderNameDisplay = memo(function HeaderNameDisplay({
         <HostBadge host={session.host} state={session.hostState} />
       )}
       <span
-        className="flex min-w-0 max-w-[320px] items-center overflow-hidden px-1.5 py-0.5"
+        className="min-w-0 max-w-[320px] overflow-hidden px-1.5 py-0.5"
         style={{
           flexShrink: 100,
           color: textColor,
           font: '450 15px/1.2 var(--font-display)',
         }}
-        title={name}
       >
-        <SessionTitle name={name} task={session.task} />
+        <SessionTitle
+          name={name}
+          task={session.task}
+          project={
+            session.projectLabel || session.projectKey || session.projectId
+          }
+        />
       </span>
     </span>
   )
