@@ -1,3 +1,5 @@
+import { sharedPageUrl } from './api/pane-files'
+
 // How a file is shown rendered: which kinds Aico can render, where the web server serves the
 // rendered page, and what the frame holding it may do. One place for the Designs tab and the
 // Files preview, so both frame a file the same way.
@@ -49,4 +51,27 @@ export function renderedKindOf(
 /** The web server's rendered page of a file in a folder. */
 export function renderedFileUrl(root: string, path: string): string {
   return `/api/files/view?${new URLSearchParams({ root, path })}`
+}
+
+/** Isolated frames can be clipped at the unscaled pixel bounds on a
+ * scaled display. Give rendered pages the browser viewport in that case.
+ * A blocked tab falls back to the reader, preserving the conversation. */
+export function openScaledPage(path: string, shared = false): boolean {
+  if (
+    !path.startsWith('/') ||
+    !window.devicePixelRatio ||
+    window.devicePixelRatio === 1
+  )
+    return false
+  const kind = renderedKindOf(path)
+  if (!kind || kind === 'pdf') return false
+  const cut = path.lastIndexOf('/')
+  const href =
+    shared && kind === 'html'
+      ? sharedPageUrl(path)
+      : renderedFileUrl(path.slice(0, cut) || '/', path.slice(cut + 1))
+  const tab = window.open(href, '_blank')
+  if (!tab) return false
+  tab.opener = null
+  return true
 }

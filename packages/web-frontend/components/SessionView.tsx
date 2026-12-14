@@ -35,6 +35,7 @@ import {
   useSignInLink,
 } from '@/lib/hooks/use-host-admin'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
+import { openScaledPage } from '@/lib/render'
 import {
   type ActiveSession,
   getShownSession,
@@ -256,7 +257,7 @@ export function SessionView({
           workingDir: session.workingDir,
         },
       })
-    } else {
+    } else if (request.source || !openScaledPage(request.path, request.page)) {
       setReading(request)
     }
   }

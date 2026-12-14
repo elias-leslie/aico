@@ -123,6 +123,47 @@ describe('a tap in a real terminal buffer', () => {
     })
     expect(openTappedLink(term, 17, 1)).toBe(false)
   })
+  it.each(['\x1b\\', '\x07'])(
+    'follows the actual Viewed image link with either OSC terminator %j',
+    async (end) => {
+      const uri = 'file:///tmp/reader%20folder/pixel.png'
+      const { open, term } = await write(
+        '\x1b[2m• \x1b[0;1mViewed image \x1b[0;2m\x1b]8;;' +
+          uri +
+          end +
+          'pixel.png\x1b[0m\x1b]8;;' +
+          end,
+      )
+      expect(openTappedLink(term, 18, 1)).toBe(true)
+      terminalLinkHandler.activate({} as MouseEvent, uri)
+      expect(open.mock.calls.map(([request]) => request.path)).toEqual([
+        '/tmp/reader folder/pixel.png',
+        '/tmp/reader folder/pixel.png',
+      ])
+    },
+  )
+  it('keeps identically labeled files distinct, including names under app routes', async () => {
+    const { open, term } = await write(
+      '\x1b]8;;file://localhost/notes/%E2%98%83%23%3F%2520.png#L9\x07pixel.png\x1b]8;;\x07 ' +
+        '\x1b]8;;file:/other/pixel.png\x07pixel.png\x1b]8;;\x07',
+    )
+    openTappedLink(term, 3, 1)
+    openTappedLink(term, 12, 1)
+    expect(open.mock.calls.map(([request]) => request.path)).toEqual([
+      '/notes/☃#?%20.png',
+      '/other/pixel.png',
+    ])
+  })
+  it('recognizes file addresses in plain output and Markdown without adopting an external authority', () => {
+    expect(
+      paths('See file:///tmp/log%20file.txt or [Demo](file:///opt/view.html)'),
+    ).toEqual(['/tmp/log file.txt', '/opt/view.html'])
+    expect(
+      paths(
+        'file://host/report file:////mounted/file file:///tmp/%2e%2e/secret file:///tmp/%00.png file:///tmp/%FF file://user@localhost/x',
+      ),
+    ).toEqual([])
+  })
   it('rejects unsupported named links without interpreting their labels as paths', async () => {
     const { open, term } = await write(
       '\x1b]8;;javascript:bad\x07/tmp/bad.pdf\x1b]8;;\x07',

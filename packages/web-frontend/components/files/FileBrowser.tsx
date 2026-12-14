@@ -31,7 +31,7 @@ import {
 } from '@/lib/api/pane-files'
 import { isPermanentRefusal } from '@/lib/api-fetch'
 import { useFileContent, useFileTree } from '@/lib/hooks/use-pane-files'
-import { renderedFileUrl, renderedKindOf } from '@/lib/render'
+import { openScaledPage, renderedFileUrl, renderedKindOf } from '@/lib/render'
 import { isMobileDevice } from '@/lib/utils/device'
 import { inWorkbenchWindow } from '@/lib/workbench'
 import { modifiedLabel } from './listing'
@@ -372,9 +372,14 @@ export function FileBrowser({
   }
   const entries = withOpenFolders(tree.entries, '', open, view)
 
-  const pick = useCallback((entry: PaneFileTreeEntry) => {
-    setSelected((current) => (current?.path === entry.path ? null : entry))
-  }, [])
+  const root = source.kind === 'location' ? source.root : localRoot
+  const pick = useCallback(
+    (entry: PaneFileTreeEntry) => {
+      if (root && openScaledPage(joinPath(root, entry.path), shared)) return
+      setSelected(entry)
+    },
+    [root, shared],
+  )
 
   const reader = selected && (
     <FilePreview
@@ -800,9 +805,7 @@ export function FileContents({
             </p>
           )}
 
-          {rendered &&
-          renderKind === 'pdf' &&
-          (mobile || navigator.pdfViewerEnabled === false) ? (
+          {rendered && renderKind === 'pdf' ? (
             <PdfPages key={viewUrl} src={viewUrl} />
           ) : rendered && renderKind ? (
             <RenderedView

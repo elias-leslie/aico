@@ -289,6 +289,9 @@ export const pi: TuiAdapter = {
   },
   launch: { ensureArgs: ['--approve'] },
   spec: {
+    // The control-mode client streams OSC 8 to xterm, but it has no
+    // client_termfeatures for Pi's automatic terminal probe.
+    env: { PI_HYPERLINKS: '1' },
     blankSlateNative: { kind: 'command', command: 'pi' },
     resume: {
       sessionIdPattern: UUID_RE,

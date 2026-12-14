@@ -196,7 +196,7 @@ describe('registry', () => {
       '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 agy --dangerously-skip-permissions',
     )
     expect(pi && launchLine(pi)).toBe(
-      '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 pi --approve',
+      '/usr/bin/env -u NO_COLOR COLORTERM=truecolor CLICOLOR=1 PI_HYPERLINKS=1 pi --approve',
     )
     expect(getTui('claude')?.slug).toBe('claude-code')
     expect(getTui('shell') && launchLine(getTui('shell') as TuiSpec)).toBeNull()

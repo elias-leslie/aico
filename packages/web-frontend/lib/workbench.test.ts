@@ -92,6 +92,32 @@ describe('openFilesAnywhere', () => {
     },
   )
 
+  it.each([1.5, 2.625])(
+    'gives isolated pages the whole viewport at %sx without changing source links or PDFs',
+    (scale) => {
+      vi.stubGlobal('devicePixelRatio', scale)
+      const open = vi.spyOn(window, 'open').mockReturnValue(popup())
+      openFilesAnywhere({ kind: 'path', path: '/tmp/My report.md' })
+      expect(open).toHaveBeenCalledWith(
+        '/api/files/view?root=%2Ftmp&path=My+report.md',
+        '_blank',
+      )
+      openFilesAnywhere({
+        kind: 'path',
+        path: '/tmp/My report.md',
+        source: true,
+      })
+      expect(open).toHaveBeenLastCalledWith(
+        '/workbench?tab=files&path=%2Ftmp%2FMy+report.md&view=source',
+        '_blank',
+      )
+      openFilesAnywhere({ kind: 'path', path: '/tmp/bill.pdf' })
+      expect(open).toHaveBeenLastCalledWith(
+        '/workbench?tab=files&path=%2Ftmp%2Fbill.pdf',
+        '_blank',
+      )
+    },
+  )
   it('keeps an explicit HTML source request in Files', () => {
     small()
     const open = vi.spyOn(window, 'open').mockReturnValue(popup())

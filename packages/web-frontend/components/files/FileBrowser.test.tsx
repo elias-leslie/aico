@@ -236,7 +236,9 @@ it.each(['report.md', 'demo.html', 'chart.svg', 'bill.pdf'])(
       />,
     )
     expect(screen.getByRole('dialog', { name })).toBeVisible()
-    expect(screen.getByTitle(`Rendered: ${name}`)).toBeVisible()
+    if (name.endsWith('.pdf'))
+      expect(screen.getByTestId('pdf-pages')).toBeVisible()
+    else expect(screen.getByTitle(`Rendered: ${name}`)).toBeVisible()
     expect(screen.queryByRole('link', { name: 'Download' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Source' })).toBeNull()
     expect(screen.queryByText('File contents')).toBeNull()

@@ -11,6 +11,7 @@ import {
 import type { FilesRequest } from '@/lib/files-opener'
 import { useFilePlaces, useProjectRoot } from '@/lib/hooks/use-pane-files'
 import { sessionHostLabel } from '@/lib/machines'
+import { openScaledPage } from '@/lib/render'
 import { FileBrowser, type FileChoice, FilePreview } from './FileBrowser'
 import {
   defaultSort,
@@ -118,6 +119,12 @@ export function FilesPanel({
     fromShared: boolean,
     mode?: 'source' | 'page',
   ) {
+    if (
+      mode !== 'source' &&
+      navigator.userActivation?.isActive &&
+      openScaledPage(path, fromShared)
+    )
+      return
     const attempt = ++opening.current
     setView({ kind: 'opening', path })
     try {

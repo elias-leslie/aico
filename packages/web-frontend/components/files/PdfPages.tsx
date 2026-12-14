@@ -4,8 +4,8 @@ import type { PDFDocumentLoadingTask } from 'pdfjs-dist'
 import type { PDFViewer } from 'pdfjs-dist/legacy/web/pdf_viewer.mjs'
 import { useEffect, useRef, useState } from 'react'
 
-/** Browsers on phones may download a PDF or embed only the first page.
- * Load the page viewer only here. Both it and its worker run on this origin. */
+/** Show the pages directly without browser sidebars or external viewers.
+ * Load the viewer only for a PDF. Both it and its worker run on this origin. */
 export function PdfPages({ src }: { src: string }) {
   const container = useRef<HTMLDivElement>(null)
   const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
@@ -62,7 +62,7 @@ export function PdfPages({ src }: { src: string }) {
     <div className="relative min-h-0 flex-1">
       <link rel="stylesheet" href="/vendor/pdfjs/pdf_viewer.css" />
       <div
-        className="absolute inset-0 overflow-auto overscroll-contain"
+        className="absolute inset-0 mx-auto max-w-[960px] overflow-auto overscroll-contain"
         ref={container}
       >
         <div className="pdfViewer" />

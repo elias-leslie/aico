@@ -143,6 +143,7 @@ export interface TuiAdapter {
   /** Fields of the TuiSpec this tool declares (resume, flags, input line, probe metadata). */
   spec: Pick<
     TuiSpec,
+    | 'env'
     | 'resume'
     | 'instructions'
     | 'contextDelivery'

@@ -5,6 +5,7 @@ import { isHtmlPath, sharedPageUrl } from '@/lib/api/pane-files'
 import { formatBytes } from '@/lib/capture-format'
 import type { AttachedFile, OwnerAsk } from '@/lib/hooks/use-asks'
 import { sessionHostLabel } from '@/lib/machines'
+import { openScaledPage } from '@/lib/render'
 import { FileBrowser, FilePreview } from '../files/FileBrowser'
 
 /** What a file is, from its name: a short word the owner knows. */
@@ -121,7 +122,10 @@ export function AttachedFiles({
                     ? `${file.path} (on ${ask.host ? sessionHostLabel(ask.host) : 'another computer'}, not here)`
                     : file.path
                 }
-                onClick={() => onOpen(file)}
+                onClick={() => {
+                  if (file.kind !== 'file' || !openScaledPage(file.path, true))
+                    onOpen(file)
+                }}
               >
                 <Icon
                   aria-hidden="true"

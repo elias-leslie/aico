@@ -4,6 +4,7 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import { notesHref } from './api/notes'
 import { type FilesRequest, openFiles } from './files-opener'
 import { shownProject } from './frame/shown-project'
+import { openScaledPage } from './render'
 import {
   type Params,
   readTab,
@@ -186,6 +187,7 @@ export function openFilesAnywhere(request: FilesRequest): void {
   const showId = request.kind === 'shared' ? request.showId : undefined
   const shared = request.kind === 'shared' ? (showId ?? true) : undefined
   const source = request.kind === 'path' ? request.source : undefined
+  if (path && !source && openScaledPage(path)) return
   if (!path && openFilesWindow({ shared })) return
   const href = workbenchHref('files', {
     path,

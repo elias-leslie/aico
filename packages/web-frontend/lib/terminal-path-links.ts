@@ -9,7 +9,14 @@ import {
 import { MAX_LINK_SCAN_CHARS } from '@/lib/constants/terminal'
 import { openFilesAnywhere } from '@/lib/workbench'
 
-const LINK = new RegExp(MARKDOWN.source + '|' + BARE.source, 'g')
+// Terminal tools can print the address or use it as an invisible OSC 8
+// destination. Keep file: handling local to the terminal.
+const FILE_URI = /(?<![^\s"\x60'(<[{=])file:\/[^\s<>()\]\x60"'{}|]+/
+const LINK = new RegExp(
+  [MARKDOWN, FILE_URI, BARE].map((re) => re.source).join('|'),
+  'gi',
+)
+const fileScheme = (value: string) => /^file:/i.test(value)
 /** Trailing punctuation and a `:line:col` suffix are not part of the path. */
 const TRAILING = /(?::\d+){1,2}$/
 
@@ -18,6 +25,8 @@ export interface FoundPath {
   /** Offsets into the text, end exclusive. */
   start: number
   end: number
+  /** A file URI remains a file even if its path matches an Aico route. */
+  fileUri?: true
 }
 
 /** A printed Markdown label and its destination are one tap target. */
@@ -30,7 +39,12 @@ function printedLinks(text: string): FoundPath[] {
     const path = destination(address, !target)
     if (!path) continue
     const length = target ? match[0].length : address.length
-    found.push({ path, start: match.index, end: match.index + length })
+    found.push({
+      path,
+      start: match.index,
+      end: match.index + length,
+      ...(fileScheme(address) ? { fileUri: true } : {}),
+    })
   }
   return found
 }
@@ -40,6 +54,14 @@ export function findPaths(text: string): FoundPath[] {
 }
 
 function destination(target: string, literal = false): string | null {
+  if (fileScheme(target)) {
+    // Work with the original path so URL normalization can't hide "..".
+    // Strip URI queries/fragments before decoding escaped filename bytes once.
+    const path = /^file:(?:\/\/(?:localhost)?)?(\/(?!\/)[^?#]*)/i.exec(
+      target,
+    )?.[1]
+    return path ? agentFilePath(path) : null
+  }
   if (!isWebLink(target)) return agentFilePath(target, literal)
   try {
     const url = new URL(target)
@@ -49,8 +71,8 @@ function destination(target: string, literal = false): string | null {
   }
 }
 
-function openTarget(path: string) {
-  if (isWebLink(path) || isAppPath(path))
+function openTarget(path: string, fileUri = false) {
+  if (isWebLink(path) || (!fileUri && isAppPath(path)))
     window.open(path, '_blank', 'noopener,noreferrer')
   else openFilesAnywhere({ kind: 'path', path, terminal: true })
 }
@@ -60,7 +82,7 @@ export const terminalLinkHandler = {
   allowNonHttpProtocols: true,
   activate(_event: MouseEvent, uri: string) {
     const path = destination(uri)
-    if (path) openTarget(path)
+    if (path) openTarget(path, fileScheme(uri))
   },
 }
 
@@ -172,7 +194,7 @@ export function openTappedLink(
   const uri = namedLink(term, line, column - 1)
   if (uri) {
     const path = destination(uri)
-    if (path) openTarget(path)
+    if (path) openTarget(path, fileScheme(uri))
     return true
   }
   // Columns count cells, while regular expressions index UTF-16 text.
@@ -191,7 +213,7 @@ export function openTappedLink(
       : undefined
   const target = (painted && destination(painted, true)) || hit?.path
   if (!target) return false
-  openTarget(target)
+  openTarget(target, hit?.fileUri || (!!painted && fileScheme(painted)))
   return true
 }
 
@@ -244,11 +266,11 @@ export function registerPathLinks(term: Terminal): { dispose(): void } {
         y: first + Math.floor(offset / cols) + 1,
       })
       const links: ILink[] = findPaths(text)
-        .map(({ path, start, end }) => ({
+        .map(({ path, start, end, fileUri }) => ({
           text: text.slice(start, end),
           range: { start: at(start), end: at(end - 1) },
           activate: () => {
-            openTarget(path)
+            openTarget(path, fileUri)
           },
         }))
         .filter(({ range }) => range.start.y <= row && range.end.y >= row)
