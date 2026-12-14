@@ -87,6 +87,15 @@
   justify-content: space-between;
   min-height: 34px;
 }
+.content .row button {
+  color: var(--lantern);
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+}
+.content .row label {
+  flex: none;
+}
 .content label,
 .content strong {
   font-weight: 550;
@@ -140,12 +149,15 @@
   display: flex;
   align-items: center;
   color: var(--mist);
-  width: 86px;
+  width: 96px;
+  white-space: nowrap;
+  flex: none;
   gap: 4px;
   font-size: 13px;
   padding: 0 8px;
 }
 .duration input[type="number"] {
+  flex: 1;
   border: none;
   padding: 0;
   text-align: center;
