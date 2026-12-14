@@ -1,7 +1,12 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { FilePreview } from './FileBrowser'
 
+vi.mock('./PdfPages', () => ({
+  PdfPages: ({ src }: { src: string }) => (
+    <div data-testid="pdf-pages">{src}</div>
+  ),
+}))
 const content = vi.hoisted(() => ({
   name: 'Contract.docx',
   path: 'Contract.docx',
@@ -19,10 +24,17 @@ vi.mock('@/lib/hooks/use-pane-files', () => ({
 const preview = (shared = false) => (
   <FilePreview
     source={{ kind: 'location', root: '/tmp' }}
-    selected={content}
+    selected={{ ...content, source: shared ? true : undefined }}
+    onClose={vi.fn()}
     shared={shared}
   />
 )
+
+function withOptions(shared = false) {
+  const view = render(preview(shared))
+  fireEvent.click(screen.getByRole('button', { name: 'File options' }))
+  return view
+}
 
 function phone(name: string, options = {}) {
   vi.stubGlobal('innerWidth', 390)
@@ -46,8 +58,8 @@ it.each([true, false])(
   'opens PDFs on the phone, with embedded viewer support %s',
   (supported) => {
     phone('Work log.pdf', { pdfViewerEnabled: supported })
-    render(preview())
-    const link = screen.getByRole('link', { name: 'Open PDF' })
+    withOptions()
+    const link = screen.getAllByRole('link', { name: 'Open PDF' })[0]
     expect(link).toHaveAttribute('target', '_blank')
     expect(link).toHaveAttribute(
       'href',
@@ -58,8 +70,9 @@ it.each([true, false])(
       'Work log.pdf',
     )
     expect(screen.queryByRole('button', { name: /Open in app/ })).toBeNull()
-    expect(!!screen.queryByTitle('Rendered: Work log.pdf')).toBe(supported)
-    if (!supported) expect(screen.getByText(/PDF viewer/)).toBeVisible()
+    expect(screen.getByTestId('pdf-pages')).toHaveTextContent(
+      '/api/files/view?root=%2Ftmp&path=Work+log.pdf',
+    )
   },
 )
 
@@ -67,7 +80,7 @@ it.each(['index.html', 'Report.md', 'Logo.svg'])(
   'renders %s on phones with the source one tap away',
   (name) => {
     phone(name)
-    render(preview())
+    withOptions()
     expect(screen.getByTitle(`Rendered: ${name}`)).toHaveAttribute('sandbox')
     expect(screen.getByRole('link', { name: /^Open/ })).toHaveAttribute(
       'href',
@@ -80,7 +93,7 @@ it.each(['index.html', 'Report.md', 'Logo.svg'])(
 
 it('keeps a shared HTML Source request on the source view', () => {
   phone('mockup.html')
-  render(preview(true))
+  withOptions(true)
   expect(screen.getByText('File contents')).toBeVisible()
   expect(screen.getByRole('link', { name: 'Open page' })).toHaveAttribute(
     'href',
@@ -97,7 +110,7 @@ it('shows photos, delivers a named file to the device only on request and keeps 
       new Response('photo', { headers: { 'Content-Type': 'image/png' } }),
     )
   vi.stubGlobal('fetch', get)
-  render(preview())
+  withOptions()
   const src = '/api/files/raw?root=%2Ftmp&path=Preview.png'
   expect(screen.getByRole('img')).toHaveAttribute('src', src)
   expect(get).not.toHaveBeenCalled()
@@ -118,7 +131,7 @@ it('shows photos, delivers a named file to the device only on request and keeps 
 
 it('leaves plain text readable and downloadable when file sharing is unavailable', () => {
   phone('Report.txt')
-  render(preview())
+  withOptions()
   expect(screen.getByText('File contents')).toBeVisible()
   expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute(
     'download',
@@ -138,7 +151,7 @@ it('offers Download when the device cannot share this file type', async () => {
       }),
     ),
   )
-  render(preview())
+  withOptions()
   fireEvent.click(screen.getByRole('button', { name: 'Share' }))
   expect(await screen.findByRole('alert')).toHaveTextContent(/Download/)
   expect(share).not.toHaveBeenCalled()
@@ -155,7 +168,7 @@ it('does not share a sign-in page when the file request needs authentication', a
       }),
     ),
   )
-  render(preview())
+  withOptions()
   fireEvent.click(screen.getByRole('button', { name: 'Share' }))
   expect(await screen.findByRole('alert')).toBeVisible()
   expect(share).not.toHaveBeenCalled()
@@ -165,14 +178,14 @@ it('keeps the desktop app action in a narrow Workbench window', () => {
   vi.stubGlobal('innerWidth', 520)
   vi.stubGlobal('name', 'aico-workbench')
   vi.stubGlobal('matchMedia', () => ({ matches: true }))
-  render(preview())
+  withOptions()
   expect(screen.getByRole('button', { name: /Open in app/ })).toBeVisible()
 })
 
 it('keeps Download and sends the original to the named desktop only on click', async () => {
   const send = vi.fn().mockResolvedValue(new Response('{}'))
   vi.stubGlobal('fetch', send)
-  render(preview())
+  withOptions()
   expect(screen.getByRole('link', { name: 'Download' })).toBeVisible()
   const button = screen.getByRole('button', { name: /Open in app/ })
   expect(button).toHaveTextContent('workstation')
@@ -198,7 +211,7 @@ it('explains an unavailable app, clearing the message when the preview changes',
       }),
     ),
   )
-  const view = render(preview())
+  const view = withOptions()
   fireEvent.click(screen.getByRole('button', { name: /Open in app/ }))
   expect(await screen.findByRole('alert')).toHaveTextContent(
     'No app available.',
@@ -208,3 +221,26 @@ it('explains an unavailable app, clearing the message when the preview changes',
   expect(screen.queryByRole('alert')).toBeNull()
   expect(screen.queryByRole('button', { name: /Open in app/ })).toBeNull()
 })
+
+it.each(['report.md', 'demo.html', 'chart.svg', 'bill.pdf'])(
+  'opens %s as a document on desktop, with just its title, options and Close',
+  async (name) => {
+    phone(name, { userAgent: 'Desktop', pdfViewerEnabled: true })
+    vi.stubGlobal('innerWidth', 1550)
+    const onClose = vi.fn()
+    render(
+      <FilePreview
+        selected={content}
+        source={{ kind: 'location', root: '/tmp' }}
+        onClose={onClose}
+      />,
+    )
+    expect(screen.getByRole('dialog', { name })).toBeVisible()
+    expect(screen.getByTitle(`Rendered: ${name}`)).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'Download' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Source' })).toBeNull()
+    expect(screen.queryByText('File contents')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Close file' }))
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce())
+  },
+)

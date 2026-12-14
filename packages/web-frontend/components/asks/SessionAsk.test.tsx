@@ -135,6 +135,7 @@ describe('SessionAsk', () => {
       kind: 'path',
       path: '/tmp/demo.html',
       source: true,
+      page: true,
     })
   })
   it('opens an agent’s sandbox file from the question body in Files', () => {

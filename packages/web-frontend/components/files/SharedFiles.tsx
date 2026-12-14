@@ -2,6 +2,7 @@
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Code, File, Folder, Globe, Link, X } from 'lucide-react'
+import { useEffect, useRef } from 'react'
 import { isHtmlPath, sharedPageUrl } from '@/lib/api/pane-files'
 import { removeShow, useShareList } from '@/lib/hooks/use-agent-shows'
 import { sessionHostLabel } from '@/lib/machines'
@@ -49,10 +50,10 @@ export function SharedFiles({
   sessionName,
   onOpenPath,
 }: {
-  /** The share to point out, from a notice or a push link */
+  /** A link to a specific share opens its one local file, or points out the available choices. */
   highlight?: string
   sessionName?: (session: string) => string | null
-  onOpenPath: (path: string) => void
+  onOpenPath: (path: string, mode?: 'page' | 'source') => void
 }) {
   const client = useQueryClient()
   const remove = useMutation({
@@ -61,6 +62,25 @@ export function SharedFiles({
       client.invalidateQueries({ queryKey: ['agent-shows', 'all'] }),
   })
   const shares = useShareList()
+  // An explicit link is a single request. Refreshing the list mustn't reopen the file.
+  const opened = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (highlight === opened.current) return
+    opened.current = undefined
+    if (!highlight || shares.isError) return
+    const share = shares.data?.find((item) => item.id === highlight)
+    if (
+      share?.kind !== 'files' ||
+      share.host !== undefined ||
+      share.paths.length !== 1
+    )
+      return
+    const path = share.paths[0]
+    if (path.endsWith('/')) return
+    opened.current = highlight
+    if (isHtmlPath(path)) onOpenPath(path, 'page')
+    else onOpenPath(path)
+  }, [highlight, shares.data, shares.isError, onOpenPath])
 
   if (shares.isLoading) return <p className="files-state">Loading shares</p>
   if (shares.isError)
@@ -174,7 +194,7 @@ export function SharedFiles({
                         type="button"
                         className="lantern-btn small flex-none"
                         aria-label={`View source of ${baseName(path)}`}
-                        onClick={() => onOpenPath(path)}
+                        onClick={() => onOpenPath(path, 'source')}
                       >
                         <Code className="h-3.5 w-3.5" strokeWidth={1.7} />
                         Source

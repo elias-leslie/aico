@@ -79,14 +79,14 @@ describe('openFilesAnywhere', () => {
     )
   })
 
-  it.each(['preview.html', 'chart.svg', 'notes.md'])(
+  it.each(['preview.html', 'chart.svg', 'notes.md', 'report.pdf'])(
     'uses the full phone width for %s',
     (name) => {
       small()
       const open = vi.spyOn(window, 'open').mockReturnValue(popup())
       openFilesAnywhere({ kind: 'path', path: `/tmp/${name}` })
       expect(open).toHaveBeenCalledWith(
-        `/api/files/view?root=%2Ftmp&path=${name}`,
+        `/workbench?tab=files&path=%2Ftmp%2F${name}`,
         '_blank',
       )
     },
@@ -102,21 +102,11 @@ describe('openFilesAnywhere', () => {
     )
   })
 
-  it('opens a linked PDF directly in the phone viewer, keeping Files available if popups are blocked', () => {
-    small()
-    const open = vi
-      .spyOn(window, 'open')
-      .mockReturnValueOnce(popup())
-      .mockReturnValueOnce(null)
-      .mockReturnValue(popup())
-    const req = { kind: 'path', path: '/mnt/data/Draft #1.PDF' } as const
-    openFilesAnywhere(req)
+  it('uses a full tab instead of a narrow side window on desktop without a session', () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true }) as MediaQueryList)
+    const open = vi.spyOn(window, 'open').mockReturnValue(popup())
+    openFilesAnywhere({ kind: 'path', path: '/mnt/data/Draft #1.PDF' })
     expect(open).toHaveBeenCalledWith(
-      '/api/files/view?root=%2Fmnt%2Fdata&path=Draft+%231.PDF',
-      '_blank',
-    )
-    openFilesAnywhere(req)
-    expect(open).toHaveBeenLastCalledWith(
       '/workbench?tab=files&path=%2Fmnt%2Fdata%2FDraft+%231.PDF',
       '_blank',
     )

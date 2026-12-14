@@ -52,7 +52,7 @@ function destination(target: string, literal = false): string | null {
 function openTarget(path: string) {
   if (isWebLink(path) || isAppPath(path))
     window.open(path, '_blank', 'noopener,noreferrer')
-  else openFilesAnywhere({ kind: 'path', path })
+  else openFilesAnywhere({ kind: 'path', path, terminal: true })
 }
 
 /** xterm also receives named hyperlinks (OSC 8) with no path in the visible text. */

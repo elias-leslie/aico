@@ -4,7 +4,6 @@ import { useEffect, useState, useSyncExternalStore } from 'react'
 import { notesHref } from './api/notes'
 import { type FilesRequest, openFiles } from './files-opener'
 import { shownProject } from './frame/shown-project'
-import { renderedFileUrl, renderedKindOf } from './render'
 import {
   type Params,
   readTab,
@@ -177,31 +176,17 @@ export function openFilesWindow(
   })
 }
 
-/** A full page gives a mockup the phone's viewport and lets the browser
- * hand a PDF to the device viewer. Fall back to Files if the tab is blocked. */
-export function openPhoneDocument(request: FilesRequest | null): boolean {
-  if (request?.kind !== 'path') return false
-  const { path } = request
-  if (request.source || !path.startsWith('/') || !renderedKindOf(path))
-    return false
-  const cut = path.lastIndexOf('/')
-  const url = renderedFileUrl(path.slice(0, cut) || '/', path.slice(cut + 1))
-  const tab = window.open(url, '_blank')
-  if (!tab) return false
-  tab.opener = null
-  return true
-}
-
 /** Open a file or a share from wherever the owner is: the open session's Files, else the Files
- * window, else (a phone with no session open) a tab of its own, so a half-typed answer stays. */
+ * window for folders, or a full tab for a linked file. Keep the original page and draft intact. */
 export function openFilesAnywhere(request: FilesRequest): void {
   if (openFiles(request)) return
-  if (!hasSideWindows() && openPhoneDocument(request)) return
+  // Never resolve a peer's path against the local filesystem.
+  if (request.kind === 'path' && request.origin) return
   const path = request.kind === 'path' ? request.path : undefined
   const showId = request.kind === 'shared' ? request.showId : undefined
   const shared = request.kind === 'shared' ? (showId ?? true) : undefined
   const source = request.kind === 'path' ? request.source : undefined
-  if (openFilesWindow({ path, shared, source })) return
+  if (!path && openFilesWindow({ shared })) return
   const href = workbenchHref('files', {
     path,
     view: shared ? 'shared' : source ? 'source' : undefined,

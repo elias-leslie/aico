@@ -5,7 +5,14 @@
  */
 export type FilesRequest =
   | { kind: 'shared'; showId?: string }
-  | { kind: 'path'; path: string; source?: true }
+  | {
+      kind: 'path'
+      path: string
+      source?: true
+      page?: true
+      terminal?: true
+      origin?: { host: string; session: string | null }
+    }
 
 let opener: ((request: FilesRequest) => void) | null = null
 

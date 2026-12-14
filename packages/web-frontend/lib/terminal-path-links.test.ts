@@ -118,6 +118,7 @@ describe('a tap in a real terminal buffer', () => {
     expect(openTappedLink(term, 4, 1)).toBe(true)
     expect(open).toHaveBeenCalledWith({
       kind: 'path',
+      terminal: true,
       path: '/mnt/data/Bill.pdf',
     })
     expect(openTappedLink(term, 17, 1)).toBe(false)

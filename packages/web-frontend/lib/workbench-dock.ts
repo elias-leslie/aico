@@ -319,6 +319,16 @@ function setState(sessionKey: string, next: WorkbenchDockState): void {
     tab: next.tab,
     width: clampDockWidth(next.width),
   }
+  // The share ID selects an item once. Returning to Files later should show
+  // the list, not reopen a document the owner already closed.
+  const runtime = runtimeBySession.get(key)
+  if (
+    (!normalized.open || normalized.tab !== 'files') &&
+    runtime?.filesRequest?.kind === 'shared' &&
+    runtime.filesRequest.showId
+  ) {
+    runtime.filesRequest = { kind: 'shared' }
+  }
   stateBySession.set(key, normalized)
   writeSessionDockState(key, normalized)
   emit()

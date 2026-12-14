@@ -3,7 +3,7 @@
 // Both are generated from @aico/ui-kit, never edited copies. The fonts are inlined as data: URLs:
 // a shared page runs sandboxed in an opaque origin, where a font file is a cross-origin load the
 // Access gate refuses, while a stylesheet loads like any other file.
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -30,3 +30,23 @@ for (const part of fonts.split(/(url\("\.\/[^"]+\.woff2"\))/)) {
 }
 await writeFile(path.join(outDir, 'fonts.css'), inlined.join(''))
 console.log(`ui-kit assets written to ${path.relative(process.cwd(), outDir)}`)
+
+// Serve the unmodified browser worker, viewer styles and fonts from the
+// same PDF.js package as the app. No private document is sent elsewhere.
+const pdf = path.dirname(
+  fileURLToPath(import.meta.resolve('pdfjs-dist/package.json')),
+)
+const reader = path.resolve(outDir, '..', 'vendor', 'pdfjs')
+await mkdir(reader, { recursive: true })
+for (const asset of [
+  'legacy/build/pdf.worker.min.mjs',
+  'legacy/web/pdf_viewer.css',
+  'legacy/web/images',
+  'standard_fonts',
+  'cmaps',
+  'LICENSE',
+]) {
+  await cp(path.join(pdf, asset), path.join(reader, path.basename(asset)), {
+    recursive: true,
+  })
+}

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openFiles } from '@/lib/files-opener'
 import type { TerminalPane } from '@/lib/hooks/use-terminal-panes'
@@ -172,6 +172,12 @@ vi.mock('@/components/terminal-header', async (importOriginal) => {
   }
 })
 
+const files = vi.hoisted(() => ({ stat: vi.fn(), content: vi.fn() }))
+vi.mock('@/lib/api/pane-files', async (original) => ({
+  ...(await original<typeof import('@/lib/api/pane-files')>()),
+  fetchPathInfo: files.stat,
+}))
+vi.mock('@/lib/hooks/use-pane-files', () => ({ useFileContent: files.content }))
 vi.mock('./KeptCheckIns', () => ({ KeptCheckIns: () => null }))
 vi.mock('./ContinueNotice', () => ({ ContinueNotice: () => null }))
 const auth = vi.hoisted(() => ({ isCollaborator: false, multiUser: false }))
@@ -436,7 +442,11 @@ describe('SessionView', () => {
     expect(onReset).toHaveBeenCalledWith(list[0])
   })
 
-  it('routes openFiles and Workbench toggle to the docked Workbench on desktop and full-screen /workbench on phone', () => {
+  it('reads links without moving the dock, and keeps the explicit Workbench toggle', async () => {
+    files.stat.mockResolvedValue({ kind: 'file', path: '/tmp/out.md' })
+    files.content.mockReturnValue({
+      data: { name: 'out.md', path: 'out.md', content: '# Hi', size: 4 },
+    })
     const free = fromSession(
       session('ab12cd34', { mode: 'pi', project_id: 'aico' }),
       { as: 'project', place: 'free' },
@@ -445,14 +455,24 @@ describe('SessionView', () => {
       sessions: [free],
       activeSessionId: 'ab12cd34',
     })
-    act(() => {
-      openFiles({ kind: 'path', path: '/tmp/out.txt' })
+    await act(async () => {
+      openFiles({ kind: 'path', path: '/tmp/out.md' })
     })
-    expect(getWorkbenchDockState('ab12cd34')).toMatchObject({
-      open: true,
-      tab: 'files',
-      filesRequest: { kind: 'path', path: '/tmp/out.txt' },
+    expect(screen.getByTitle('Rendered: out.md')).toBeVisible()
+    expect(getWorkbenchDockState('ab12cd34').open).toBe(false)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    files.stat.mockResolvedValueOnce({ kind: 'folder', path: '/tmp' })
+    await act(async () => {
+      openFiles({ kind: 'path', path: '/tmp' })
     })
+    await waitFor(() =>
+      expect(getWorkbenchDockState('ab12cd34')).toMatchObject({
+        open: true,
+        tab: 'files',
+        filesRequest: { kind: 'path', path: '/tmp' },
+      }),
+    )
     unmount()
 
     renderView({
@@ -467,15 +487,73 @@ describe('SessionView', () => {
     expect(router.push).toHaveBeenCalledWith(
       '/workbench?tab=files&session=ab12cd34&project=aico',
     )
-    const open = vi.spyOn(window, 'open').mockReturnValue({} as Window)
-    act(() => {
-      openFiles({ kind: 'path', path: '/mnt/data/Invoice.pdf' })
+    const open = vi.spyOn(window, 'open')
+    await act(async () => {
+      openFiles({ kind: 'path', path: '/tmp/out.md' })
     })
-    expect(open).toHaveBeenCalledWith(
-      '/api/files/view?root=%2Fmnt%2Fdata&path=Invoice.pdf',
-      '_blank',
-    )
+    expect(open).not.toHaveBeenCalled()
+    expect(screen.getByTitle('Rendered: out.md')).toBeVisible()
     open.mockRestore()
+  })
+
+  it('reads remote terminal paths from that session while local history stays local', async () => {
+    const free = fromSession(
+      session('aabbccdd', { host: 'studio', working_dir: '/work/site' }),
+      { as: 'project', place: 'free' },
+    )
+    files.stat
+      .mockClear()
+      .mockResolvedValue({ kind: 'file', path: '/work/site/report.txt' })
+    files.content.mockReturnValue({
+      data: {
+        name: 'report.txt',
+        path: 'report.txt',
+        size: 6,
+        content: 'Report',
+      },
+    })
+    renderView({ sessions: [free], activeSessionId: 'aabbccdd' })
+    act(() => {
+      openFiles({ kind: 'path', path: '/work/site/report.txt', terminal: true })
+    })
+    expect(files.content).toHaveBeenCalledWith(
+      { kind: 'session', sessionId: 'aabbccdd' },
+      'report.txt',
+    )
+    expect(files.stat).not.toHaveBeenCalled()
+    act(() => {
+      openFiles({
+        kind: 'path',
+        path: '/work/site-old/report.txt',
+        terminal: true,
+      })
+    })
+    expect(screen.getByText(/Only files in the session folder/)).toBeVisible()
+    expect(files.stat).not.toHaveBeenCalled()
+    await act(async () => {
+      openFiles({ kind: 'path', path: '/work/site/report.txt' })
+    })
+    expect(files.stat).toHaveBeenCalledWith('/work/site/report.txt')
+    expect(files.content).toHaveBeenCalledWith(
+      { kind: 'location', root: '/work/site' },
+      'report.txt',
+    )
+  })
+
+  it('Back dismisses a missing file and a pending file without leaving the conversation', async () => {
+    files.stat
+      .mockRejectedValueOnce(new Error('File has moved'))
+      .mockReturnValueOnce(new Promise(() => {}))
+    renderView({ sessions: [ownSession('1')], activeSessionId: 'session-1' })
+    for (const label of ['File has moved', 'Opening file…']) {
+      await act(async () => {
+        openFiles({ kind: 'path', path: '/tmp/draft.pdf' })
+      })
+      expect(screen.getByText(label)).toBeVisible()
+      fireEvent.popState(window)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(screen.getByTestId('terminal-session-1')).toBeVisible()
+    }
   })
 
   it('opens the floating output find bar on Alt+F while leaving Ctrl+F untouched for the session', () => {

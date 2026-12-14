@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { ContinueNotice } from '@/components/ContinueNotice'
 import { ChatSession } from '@/components/chat/ChatSession'
 import { EmptySessionState } from '@/components/EmptySessionState'
+import { LinkedFile, type Reading } from '@/components/files/LinkedFile'
 import { useFrame } from '@/components/frame/FrameContext'
 import { TerminalComponent, type TerminalHandle } from '@/components/Terminal'
 import {
@@ -41,7 +42,6 @@ import {
   type SessionRef,
 } from '@/lib/utils/slot'
 import {
-  openPhoneDocument,
   resolveWorkbenchTab,
   type WorkbenchTab,
   workbenchHref,
@@ -218,8 +218,8 @@ export function SessionView({
     ],
   )
 
-  // Shares and clicked paths open in Workbench -> Files (docked on desktop, full-screen on phone).
-  const showFiles = useCallback(
+  // Only directories and lists of shares need a file browser.
+  const browseFiles = useCallback(
     (request: FilesRequest | null) => {
       if (isCollaborator) return
       if (canDock) {
@@ -229,12 +229,48 @@ export function SessionView({
         })
         return
       }
-      if (!openPhoneDocument(request))
-        openPhoneWorkbench('files', { filesRequest: request })
+      openPhoneWorkbench('files', { filesRequest: request })
     },
     [canDock, isCollaborator, openPhoneWorkbench, sessionKey],
   )
 
+  const [reading, setReading] = useState<Reading | null>(null)
+  const showFiles = (request: FilesRequest | null) => {
+    if (isCollaborator) return
+    if (request?.kind !== 'path') return browseFiles(request)
+    if (request.origin) {
+      const { host, session: id } = request.origin
+      const origin = sessions.find(
+        (item) => item.host === host && item.sessionId === id,
+      )
+      setReading({
+        ...request,
+        remote: { host, sessionId: id ?? '', workingDir: origin?.workingDir },
+      })
+    } else if (request.terminal && session?.host && sessionId) {
+      setReading({
+        ...request,
+        remote: {
+          sessionId,
+          host: session.host,
+          workingDir: session.workingDir,
+        },
+      })
+    } else {
+      setReading(request)
+    }
+  }
+  const reader = !isCollaborator && reading && (
+    <LinkedFile
+      key={JSON.stringify([reading.remote, reading.path])}
+      request={reading}
+      onClose={() => setReading(null)}
+      onFolder={(path) => {
+        setReading(null)
+        browseFiles({ kind: 'path', path })
+      }}
+    />
+  )
   const showFilesRef = useRef(showFiles)
   showFilesRef.current = showFiles
   useEffect(() => {
@@ -398,17 +434,25 @@ export function SessionView({
 
   if (!session) {
     return (
-      <EmptySessionState
-        slots={sessions}
-        onOpen={onSwitch}
-        onNewSession={onNewSession}
-        onFiles={isCollaborator ? undefined : () => showFiles(null)}
-      />
+      <>
+        {reader}
+        <EmptySessionState
+          slots={sessions}
+          onOpen={onSwitch}
+          onNewSession={onNewSession}
+          onFiles={isCollaborator ? undefined : () => showFiles(null)}
+        />
+      </>
     )
   }
 
   if (session.chat && sessionId)
-    return <ChatSession key={sessionId} id={sessionId} onBack={onChatBack} />
+    return (
+      <>
+        {reader}
+        <ChatSession key={sessionId} id={sessionId} onBack={onChatBack} />
+      </>
+    )
 
   const watchHere =
     !chat && !awayHere && access?.mode === 'watch' && status === 'connected'
@@ -450,6 +494,7 @@ export function SessionView({
 
   return (
     <div className="h-full w-full" style={{ backgroundColor: 'var(--rim)' }}>
+      {reader}
       <div className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
         <UnifiedTerminalHeader
           key={session.sessionId}

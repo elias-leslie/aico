@@ -3,10 +3,13 @@ import { describe, expect, it } from 'vitest'
 import {
   AUTO_FOLD_VIEWPORT_PX,
   clampDockWidth,
+  getWorkbenchDockState,
   isOutputFindKey,
+  openDockedWorkbench,
   readSessionDockState,
   resolveModeSwitchAction,
   type StorageLike,
+  setDockedWorkbenchTab,
   shouldAutoFoldPanel,
   WORKBENCH_DEFAULT_WIDTH,
   WORKBENCH_DOCK_STORAGE_KEY,
@@ -297,4 +300,18 @@ describe('ModeToggle <-> Shell focus rule (SizeHolder safety)', () => {
       }),
     ).toEqual({ kind: 'switch-session-mode' })
   })
+})
+
+it('returns to Shared without replaying the last file link', () => {
+  const key = 'shared-reader'
+  openDockedWorkbench(key, 'files', {
+    filesRequest: { kind: 'shared', showId: 'demo' },
+  })
+  expect(getWorkbenchDockState(key).filesRequest).toEqual({
+    kind: 'shared',
+    showId: 'demo',
+  })
+  setDockedWorkbenchTab(key, 'changes')
+  setDockedWorkbenchTab(key, 'files')
+  expect(getWorkbenchDockState(key).filesRequest).toEqual({ kind: 'shared' })
 })

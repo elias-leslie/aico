@@ -296,6 +296,7 @@ describe('useTerminalScrolling touch taps', () => {
       container.dispatchEvent(end)
       expect(open).toHaveBeenCalledWith({
         kind: 'path',
+        terminal: true,
         path: '/mnt/data/Review copy.pdf',
       })
       expect(open).toHaveBeenCalledTimes(1)

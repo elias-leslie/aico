@@ -16,9 +16,8 @@ import {
   FolderOpen,
   Monitor,
   Share2,
-  X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { RenderedView } from '@/components/render/RenderedView'
 import {
   type DesktopFile,
@@ -36,6 +35,8 @@ import { renderedFileUrl, renderedKindOf } from '@/lib/render'
 import { isMobileDevice } from '@/lib/utils/device'
 import { inWorkbenchWindow } from '@/lib/workbench'
 import { modifiedLabel } from './listing'
+import { PdfPages } from './PdfPages'
+import { ReaderDialog } from './ReaderDialog'
 
 const CODE_EXTENSIONS = new Set([
   '.ts',
@@ -322,31 +323,33 @@ export interface FileChoice {
   path: string
   name: string
   source?: true
+  /** A page shared with its supporting files. */
+  page?: true
 }
 
 /**
- * A folder's files beside a preview of the chosen one. A tab's folder gives
+ * A folder list stays in place behind a file opened from it. A tab's folder gives
  * paths relative to it; any other folder gives absolute paths, opens images
  * inline and opens the file by itself.
  */
 export function FileBrowser({
   source,
-  initialSelected = null,
   onInsertPath,
   shared = false,
   view,
+  localRoot,
 }: {
+  localRoot?: string | null
   source: FilesSource
-  initialSelected?: FileChoice | null
   /** Types the path into the session; without it there is no Insert path. */
   onInsertPath?: (path: string) => void
-  /** A shared or attached folder: a web page's Open shows it rendered. */
+  /** A shared or attached folder can include assets for its pages. */
   shared?: boolean
   /** Order and dotfiles of a listing of any folder. */
   view?: ListingView
 }) {
+  const [selected, setSelected] = useState<FileChoice | null>(null)
   const tree = useFileTree(source, '', true, view)
-  const [selected, setSelected] = useState<FileChoice | null>(initialSelected)
   const [open, setOpen] = useState<OpenFolders>(new Map())
   const finding = findText(view)
   const toggle = useCallback(
@@ -368,23 +371,26 @@ export function FileBrowser({
     setOpen(new Map([...open].filter(([, folder]) => folder.open)))
   }
   const entries = withOpenFolders(tree.entries, '', open, view)
-  const list = useRef<HTMLDivElement>(null)
-  // Tapping the file that's showing closes it, as the preview's own X does.
+
   const pick = useCallback((entry: PaneFileTreeEntry) => {
     setSelected((current) => (current?.path === entry.path ? null : entry))
   }, [])
 
+  const reader = selected && (
+    <FilePreview
+      source={localRoot ? { kind: 'location', root: localRoot } : source}
+      selected={selected}
+      shared={shared}
+      onInsertPath={
+        onInsertPath &&
+        ((path) => onInsertPath(localRoot ? selected.path : path))
+      }
+      onClose={() => setSelected(null)}
+    />
+  )
   return (
-    // Keep room for results below the controls when a phone keyboard is open.
-    <div className="min-h-0 flex-1 max-md:flex max-md:min-h-32 max-md:flex-col md:grid md:grid-cols-[320px_minmax(0,1fr)] md:grid-rows-[minmax(0,1fr)]">
-      <div
-        ref={list}
-        tabIndex={-1}
-        className={clsx(
-          'min-h-0 overflow-auto overscroll-contain px-2 pb-2 outline-none',
-          selected ? 'max-h-[42%] flex-none md:max-h-none' : 'flex-1',
-        )}
-      >
+    <>
+      <div className="min-h-0 flex-1 overflow-auto overscroll-contain px-2 pb-2">
         {tree.isLoading ? (
           <p className="files-state">Loading files</p>
         ) : tree.isError ? (
@@ -426,24 +432,8 @@ export function FileBrowser({
         )}
       </div>
 
-      <FilePreview
-        source={source}
-        selected={selected}
-        onInsertPath={onInsertPath}
-        onClose={() => {
-          setSelected(null)
-          // The X goes with the preview; Escape and Tab need focus still in here.
-          list.current?.focus()
-        }}
-        // On a phone the file takes the whole screen; its X returns to the list.
-        className={
-          selected
-            ? 'flex max-md:fixed max-md:inset-0 max-md:z-50 max-md:m-0 max-md:rounded-none'
-            : 'hidden md:flex'
-        }
-        shared={shared || selected?.source}
-      />
-    </div>
+      {reader}
+    </>
   )
 }
 
@@ -547,29 +537,39 @@ function ShareFile({ url, name }: { url: string; name: string }) {
   )
 }
 
-/**
- * The chosen file of a folder: its name, size and kind, Open / Insert path /
- * Copy, and its text or image. A folder that is not a tab's opens images
- * inline and the file by itself.
- */
+interface PreviewProps {
+  source: FilesSource
+  selected: FileChoice
+  onInsertPath?: (path: string) => void
+  shared?: boolean
+}
+
 export function FilePreview({
+  onClose,
+  ...props
+}: PreviewProps & { onClose: () => void }) {
+  return (
+    <ReaderDialog
+      name={props.selected.name}
+      path={
+        props.source.kind === 'location'
+          ? joinPath(props.source.root, props.selected.path)
+          : props.selected.path
+      }
+      onClose={onClose}
+    >
+      {(actions) => <FileContents {...props} actions={actions} />}
+    </ReaderDialog>
+  )
+}
+
+export function FileContents({
   source,
   selected,
   onInsertPath,
-  onClose,
-  className,
+  actions,
   shared = false,
-}: {
-  source: FilesSource
-  selected: FileChoice | null
-  /** Types the path into the session; without it there is no Insert path. */
-  onInsertPath?: (path: string) => void
-  /** Puts the preview away; without it there is no close button. */
-  onClose?: () => void
-  className?: string
-  /** A shared or attached file: a web page's Open shows it rendered. */
-  shared?: boolean
-}) {
+}: PreviewProps & { actions: boolean }) {
   const [copiedThing, setCopiedThing] = useState<'path' | 'content' | null>(
     null,
   )
@@ -578,20 +578,18 @@ export function FilePreview({
     path: string
     mode: 'rendered' | 'source'
   } | null>(null)
-  const content = useFileContent(source, selected?.path ?? null)
+  const content = useFileContent(source, selected.path)
   const root = source.kind === 'location' ? source.root : null
-  const relativePath = content.data?.path ?? selected?.path ?? null
+  const relativePath = content.data?.path ?? selected.path
   const selectedPath =
-    relativePath === null || root === null
-      ? relativePath
-      : joinPath(root, relativePath)
-  const rawUrl =
-    root !== null && relativePath !== null
-      ? rawFileUrl(root, relativePath)
-      : null
+    root === null ? relativePath : joinPath(root, relativePath)
+  const rawUrl = root !== null ? rawFileUrl(root, relativePath) : null
   // A shared web page's Open shows it rendered, in its own tab (only shared files are served so).
   const pageUrl =
-    shared && selectedPath && root !== null && isHtmlPath(selectedPath)
+    (shared || selected.page) &&
+    selectedPath &&
+    root !== null &&
+    isHtmlPath(selectedPath)
       ? sharedPageUrl(selectedPath)
       : null
   const image =
@@ -603,35 +601,22 @@ export function FilePreview({
     isMobileDevice() &&
     !(inWorkbenchWindow() && window.matchMedia?.('(pointer: fine)').matches)
   const renderKind =
-    root !== null && relativePath !== null && content.data
-      ? renderedKindOf(content.data.name)
-      : null
+    root !== null && content.data ? renderedKindOf(content.data.name) : null
   // The shared page's Source button is an explicit request to see the code.
   const mode =
     pick?.path === selectedPath
       ? pick.mode
-      : renderKind === 'pdf' || (mobile && renderKind && !pageUrl)
+      : renderKind === 'pdf' || (renderKind && !selected.source)
         ? 'rendered'
         : 'source'
   const viewUrl =
-    renderKind && root !== null && relativePath !== null
-      ? renderedFileUrl(root, relativePath)
+    renderKind && root !== null
+      ? (pageUrl ?? renderedFileUrl(root, relativePath))
       : null
   const rendered = mode === 'rendered' && viewUrl !== null
   const openUrl =
     pageUrl ??
-    (mobile && rendered
-      ? viewUrl
-      : content.data?.is_binary && !image
-        ? null
-        : rawUrl)
-
-  // A file that won't open may have no row to tap again: this is the way out.
-  const closeState = onClose && (
-    <button type="button" className="lantern-btn mt-3 ml-2" onClick={onClose}>
-      Close
-    </button>
-  )
+    (rendered ? viewUrl : content.data?.is_binary && !image ? null : rawUrl)
 
   const handleCopy = useCallback(
     async (kind: 'path' | 'content') => {
@@ -665,22 +650,12 @@ export function FilePreview({
 
   return (
     <section
-      aria-label={selected?.name ?? 'Preview'}
-      className={clsx(
-        'mx-1 mb-1 min-h-0 flex-1 flex-col overflow-hidden rounded',
-        className ?? 'flex',
-      )}
-      style={{
-        backgroundColor: 'var(--ink)',
-        boxShadow: 'inset 0 0 0 1px var(--frame-edge)',
-      }}
+      aria-label="File contents"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden"
     >
-      {!selected ? (
-        <p className="files-state m-auto">Pick a file to preview it.</p>
-      ) : content.isLoading ? (
+      {content.isLoading ? (
         <div className="files-state m-auto">
           <p>Loading the file</p>
-          {closeState}
         </div>
       ) : content.isError ? (
         <div className="files-state m-auto">
@@ -694,24 +669,20 @@ export function FilePreview({
               Try again
             </button>
           )}
-          {closeState}
         </div>
       ) : content.data ? (
         <>
           <div
-            className="flex flex-none flex-wrap items-center gap-x-2 gap-y-1.5 py-2 pr-2 pl-3"
+            className={clsx(
+              'max-h-[50%] flex-none flex-wrap items-center gap-2 overflow-auto px-3 py-2',
+              actions && 'flex',
+            )}
+            hidden={!actions}
             style={{
               borderBottom: '1px solid rgb(var(--glass-rgb) / 0.06)',
             }}
           >
             <div className="min-w-0 flex-[1_1_12rem]">
-              <p
-                className="m-0 truncate text-[12.5px]"
-                style={{ fontFamily: 'var(--font-mono)' }}
-                title={content.data.path}
-              >
-                {content.data.name}
-              </p>
               <p
                 className="m-0 truncate text-[11.5px]"
                 style={{
@@ -755,9 +726,9 @@ export function FilePreview({
                   className="lantern-btn small"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />
-                  {pageUrl || (rendered && renderKind === 'html' && mobile)
+                  {pageUrl || (rendered && renderKind === 'html')
                     ? 'Open page'
-                    : rendered && renderKind === 'pdf' && mobile
+                    : rendered && renderKind === 'pdf'
                       ? 'Open PDF'
                       : 'Open'}
                 </a>
@@ -814,17 +785,6 @@ export function FilePreview({
                   {copiedThing === 'content' ? 'Copied' : 'Copy contents'}
                 </button>
               )}
-              {onClose && (
-                <button
-                  type="button"
-                  className="lantern-icon-btn compact"
-                  aria-label="Close preview"
-                  title="Close preview"
-                  onClick={onClose}
-                >
-                  <X className="h-3.5 w-3.5" strokeWidth={1.7} />
-                </button>
-              )}
             </div>
           </div>
 
@@ -842,11 +802,8 @@ export function FilePreview({
 
           {rendered &&
           renderKind === 'pdf' &&
-          mobile &&
-          !navigator.pdfViewerEnabled ? (
-            <p className="files-state m-auto">
-              Tap Open PDF to use your phone’s PDF viewer.
-            </p>
+          (mobile || navigator.pdfViewerEnabled === false) ? (
+            <PdfPages key={viewUrl} src={viewUrl} />
           ) : rendered && renderKind ? (
             <RenderedView
               kind={renderKind}
@@ -870,14 +827,18 @@ export function FilePreview({
                 className="mx-auto mb-2 h-8 w-8"
                 strokeWidth={1.5}
               />
-              <p>Binary file, {formatSize(content.data.size)}</p>
+              <p>
+                {root === null
+                  ? 'This computer only shares text previews for this session.'
+                  : 'This file can’t be previewed here. See File options for available actions.'}
+              </p>
             </div>
           ) : (
             <pre
-              className="m-0 min-h-0 flex-1 overflow-auto px-3 py-2 text-xs whitespace-pre-wrap"
+              className="m-0 min-h-0 flex-1 overflow-auto px-4 py-4 text-[15px] whitespace-pre-wrap [overflow-wrap:anywhere] md:px-8"
               style={{
                 fontFamily: 'var(--font-mono)',
-                lineHeight: 1.45,
+                lineHeight: 1.6,
                 color: 'var(--bone)',
               }}
             >

@@ -11,7 +11,7 @@ import {
 import type { FilesRequest } from '@/lib/files-opener'
 import { useFilePlaces, useProjectRoot } from '@/lib/hooks/use-pane-files'
 import { sessionHostLabel } from '@/lib/machines'
-import { FileBrowser, type FileChoice } from './FileBrowser'
+import { FileBrowser, type FileChoice, FilePreview } from './FileBrowser'
 import {
   defaultSort,
   readShowHidden,
@@ -113,7 +113,11 @@ export function FilesPanel({
       setView({ kind: 'place', root: startAt, select: null, fromShared: false })
   }, [view.kind, projectRoot.isLoading, startAt])
 
-  async function openPath(path: string, fromShared: boolean, source?: true) {
+  async function openPath(
+    path: string,
+    fromShared: boolean,
+    mode?: 'source' | 'page',
+  ) {
     const attempt = ++opening.current
     setView({ kind: 'opening', path })
     try {
@@ -128,7 +132,12 @@ export function FilesPanel({
       setView({
         kind: 'place',
         root: info.path.slice(0, cut) || '/',
-        select: { path: name, name, source },
+        select: {
+          path: name,
+          name,
+          source: mode === 'source' ? true : undefined,
+          page: mode === 'page' ? true : undefined,
+        },
         fromShared,
       })
     } catch (error) {
@@ -147,7 +156,7 @@ export function FilesPanel({
     const next = initialView(request, project)
     setView(next)
     if (next.kind === 'opening' && request?.kind === 'path')
-      void openPath(next.path, false, request.source)
+      void openPath(next.path, false, request.source ? 'source' : undefined)
   }, [request, isOpen])
 
   const sort =
@@ -168,7 +177,8 @@ export function FilesPanel({
       }
     : undefined
 
-  const shownFolder = view.kind === 'place' ? view.root : null
+  const selected = view.kind === 'place' ? view.select : null
+  const shownFolder = view.kind === 'place' && !selected ? view.root : null
   // Going anywhere else starts unfiltered, before the new place is asked for.
   const place =
     view.kind === 'place' ? `${view.root}:${view.select?.path ?? ''}` : null
@@ -180,8 +190,25 @@ export function FilesPanel({
   }
   // biome-ignore lint/correctness/useExhaustiveDependencies: only a new folder is reported
   useEffect(() => {
-    if (view.kind === 'place' || view.kind === 'shared') onLocate?.(shownFolder)
-  }, [shownFolder, view.kind])
+    if (!selected && (view.kind === 'place' || view.kind === 'shared'))
+      onLocate?.(shownFolder)
+  }, [shownFolder, view.kind, selected])
+
+  // Do not load the folder or replace a file's address just to read it.
+  if (view.kind === 'place' && selected) {
+    return (
+      <FilePreview
+        source={{ kind: 'location', root: view.root }}
+        selected={selected}
+        onInsertPath={insert}
+        shared={view.fromShared}
+        onClose={() => {
+          if (view.fromShared) setView({ kind: 'shared' })
+          else goFolder(view.root)
+        }}
+      />
+    )
+  }
 
   return (
     <>
@@ -222,6 +249,7 @@ export function FilesPanel({
             <FileBrowser
               key={sourceKey(project)}
               source={project}
+              localRoot={projectRoot.data?.root}
               onInsertPath={insert}
             />
           )}
@@ -251,7 +279,7 @@ export function FilesPanel({
             <SharedFiles
               highlight={view.highlight}
               sessionName={sessionName}
-              onOpenPath={(path) => void openPath(path, true)}
+              onOpenPath={(path, mode) => void openPath(path, true, mode)}
             />
           ) : view.kind === 'start' ? (
             <p className="files-state">
@@ -300,7 +328,6 @@ export function FilesPanel({
               <FileBrowser
                 key={`at:${view.root}:${view.select?.path ?? ''}`}
                 source={{ kind: 'location', root: view.root }}
-                initialSelected={view.select}
                 onInsertPath={insert}
                 shared={view.fromShared}
                 view={{ sort, showHidden, match: shownMatch }}

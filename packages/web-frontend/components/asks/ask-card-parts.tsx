@@ -88,7 +88,15 @@ function awayText(state: string | undefined): string {
 
 /** The question's text as the agent wrote it (markdown shown formatted); in
  * the side's list it folds to a few lines, with the rest one click away. */
-function AskBody({ text, clamp }: { text: string; clamp: boolean }) {
+function AskBody({
+  text,
+  clamp,
+  ask,
+}: {
+  text: string
+  clamp: boolean
+  ask: OwnerAsk
+}) {
   const [open, setOpen] = useState(false)
   const router = useRouter()
   const long = clamp && (text.length > 220 || text.split('\n').length > 4)
@@ -97,7 +105,15 @@ function AskBody({ text, clamp }: { text: string; clamp: boolean }) {
       <PlainMarkdown
         text={text}
         buttons
-        onOpenPath={(path) => openFilesAnywhere({ kind: 'path', path })}
+        onOpenPath={(path) =>
+          openFilesAnywhere({
+            kind: 'path',
+            path,
+            ...(ask.host
+              ? { origin: { host: ask.host, session: ask.session } }
+              : {}),
+          })
+        }
         onOpenApp={(path) => openAppPath(path, (to) => router.push(to))}
         className={clsx(
           'lantern-ask-body text-[13.5px]',
@@ -193,7 +209,7 @@ export function AskHead({
       <p className="mb-1.5 font-semibold" style={{ overflowWrap: 'anywhere' }}>
         {askTitle(ask)}
       </p>
-      {ask.body && <AskBody text={ask.body} clamp={compact} />}
+      {ask.body && <AskBody ask={ask} text={ask.body} clamp={compact} />}
       {ask.command && <CommandBox command={ask.command} />}
       <AttachedFiles
         ask={ask}
@@ -204,7 +220,7 @@ export function AskHead({
               kind: 'path',
               path: file.path,
               ...(file.kind === 'file' && isHtmlPath(file.name)
-                ? { source: true }
+                ? { source: true, page: true }
                 : {}),
             }))
         }

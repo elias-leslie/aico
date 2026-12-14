@@ -165,6 +165,19 @@ export function AttachedFileView({
   onBack: () => void
 }) {
   const { root, name } = splitPath(file.path)
+  if (file.kind !== 'folder')
+    return (
+      <FilePreview
+        source={{ kind: 'location', root }}
+        selected={{
+          path: name,
+          name,
+          source: isHtmlPath(name) ? true : undefined,
+        }}
+        shared
+        onClose={onBack}
+      />
+    )
   return (
     <section
       aria-label={file.name}
@@ -196,18 +209,10 @@ export function AttachedFileView({
           dir="rtl"
         >
           {/* Right to left so a long path keeps its end; the path itself reads left to right. */}
-          <bdi dir="ltr">{file.kind === 'folder' ? file.path : root}</bdi>
+          <bdi dir="ltr">{file.path}</bdi>
         </p>
       </div>
-      {file.kind === 'folder' ? (
-        <FileBrowser source={{ kind: 'location', root: file.path }} shared />
-      ) : (
-        <FilePreview
-          source={{ kind: 'location', root }}
-          selected={{ path: name, name }}
-          shared
-        />
-      )}
+      <FileBrowser source={{ kind: 'location', root: file.path }} shared />
     </section>
   )
 }
