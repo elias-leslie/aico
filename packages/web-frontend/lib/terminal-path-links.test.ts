@@ -1,10 +1,11 @@
 // @vitest-environment node
-import { Terminal } from '@xterm/xterm'
+import { type ILink, Terminal } from '@xterm/xterm'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { setFilesOpener } from './files-opener'
 import {
   findPaths,
   openTappedLink,
+  registerPathLinks,
   terminalImagePaths,
   terminalLinkHandler,
   wrappedRows,
@@ -63,6 +64,22 @@ describe('findPaths', () => {
 })
 
 describe('a tap in a real terminal buffer', () => {
+  function desktop(term: Terminal) {
+    const registered = vi.spyOn(term, 'registerLinkProvider')
+    registerPathLinks(term)
+    const [provider] = registered.mock.calls[0]
+    return (column: number, row: number) => {
+      let hit: ILink | undefined
+      provider.provideLinks(term.buffer.active.viewportY + row, (links) => {
+        hit = links?.find(
+          ({ range }) => range.start.x <= column && range.end.x >= column,
+        )
+      })
+      hit?.activate({} as MouseEvent, hit.text)
+      return !!hit
+    }
+  }
+
   async function write(text: string, cols = 26, rows = 4) {
     const open = vi.fn()
     setFilesOpener(open)
@@ -181,6 +198,109 @@ describe('a tap in a real terminal buffer', () => {
       invoice,
       '/mnt/data/Progress.pdf',
     ])
+  })
+
+  it('opens the label, address and identical endings of side-by-side PDFs in the right column', async () => {
+    const ink = (s: string) => '\x1b[4m' + s + '\x1b[0m'
+    const a = 'sandbox:/mnt/data/SeeYouSunday-Aico-Work-Summary-2026-12-'
+    const b = 'sandbox:/mnt/data/SeeYouSunday-Proposed-Work-Summary-2026-12-'
+    const { term, open } = await write(
+      [
+        '   Work summary     PDF (' + ink(a) + '          PDF (' + ink(b),
+        '                    ' +
+          ink('14.pdf') +
+          ')                                                                 ' +
+          ink('14.pdf') +
+          ')',
+      ].join('\r\n'),
+      166,
+    )
+    for (const click of [
+      desktop(term),
+      (x: number, y: number) => openTappedLink(term, x, y),
+    ]) {
+      for (const [start, path] of [
+        [21, a],
+        [93, b],
+      ] as const) {
+        for (const [x, y] of [
+          [start, 1],
+          [start + 10, 1],
+          [start + 2, 2],
+        ]) {
+          expect(click(x, y)).toBe(true)
+          expect(open).toHaveBeenLastCalledWith({
+            kind: 'path',
+            terminal: true,
+            path: path.slice(8) + '14.pdf',
+          })
+        }
+      }
+    }
+    expect(open).toHaveBeenCalledTimes(12)
+  })
+
+  it('opens an indented filename after a single caption in ordinary text', async () => {
+    const { term, open } = await write(
+      'See report (\x1b[4msandbox:/tmp/bill-\x1b[0m\r\n  \x1b[4m14.pdf\x1b[0m)',
+      48,
+    )
+    expect(desktop(term)(15, 1)).toBe(true)
+    expect(openTappedLink(term, 4, 2)).toBe(true)
+    expect(open.mock.calls.map(([r]) => r.path)).toEqual([
+      '/tmp/bill-14.pdf',
+      '/tmp/bill-14.pdf',
+    ])
+  })
+  it('keeps columns separate across several continuations and when a shorter link ends', async () => {
+    const ink = (s: string) => '\x1b[4m' + s + '\x1b[0m'
+    const { term, open } = await write(
+      [
+        '  A (' +
+          ink('sandbox:/tmp/left-') +
+          '    B (' +
+          ink('sandbox:/tmp/right-'),
+        '  ' + ink('a.png') + ')                   ' + ink('b-'),
+        '                           ' + ink('c.png') + ')',
+      ].join('\r\n'),
+      60,
+    )
+    expect(terminalImagePaths(term)).toEqual([
+      '/tmp/left-a.png',
+      '/tmp/right-b-c.png',
+    ])
+    const click = desktop(term)
+    expect(click(29, 3)).toBe(true)
+    expect(open.mock.calls[0][0].path).toBe('/tmp/right-b-c.png')
+    expect(click(12, 2)).toBe(false)
+  })
+
+  it('retains column positions when long table rows also wrap at the screen edge', async () => {
+    const ink = (s: string) => '\x1b[4m' + s + '\x1b[0m'
+    const { term, open } = await write(
+      [
+        'PDF (' +
+          ink('sandbox:/tmp/first-') +
+          '      PDF (' +
+          ink('sandbox:/tmp/second-'),
+        ink('one.pdf') + ')                      ' + ink('two.pdf') + ')',
+      ].join('\r\n'),
+      22,
+      8,
+    )
+    for (const click of [
+      desktop(term),
+      (x: number, y: number) => openTappedLink(term, x, y),
+    ]) {
+      for (const [x, y] of [
+        [10, 2],
+        [5, 3],
+        [11, 5],
+      ]) {
+        expect(click(x, y)).toBe(true)
+        expect(open.mock.calls.at(-1)?.[0].path).toBe('/tmp/second-two.pdf')
+      }
+    }
   })
 
   it('uses the actual address of a named link even if only its label is visible', async () => {

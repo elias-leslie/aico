@@ -149,7 +149,7 @@ export function fetchPathInfo(path: string): Promise<PathInfo> {
   return apiFetch<PathInfo>(
     `/api/files/stat${buildQueryString({ path })}`,
     undefined,
-    'This file was moved or deleted',
+    'Couldn’t check this file. Try opening it again.',
   )
 }
 

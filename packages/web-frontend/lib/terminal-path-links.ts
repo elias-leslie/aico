@@ -50,75 +50,101 @@ function namedLink(term: Terminal, line: IBufferLine, x: number) {
   return core?._oscLinkService?.getLinkData(id)?.uri
 }
 
-/** Codex paints "Label (address)" with an underlined address. It can break
- * that underline across hard newlines and indent the next piece. Follow
- * only the contiguous underline, never arbitrary neighboring terminal text. */
-function paintedLink(
-  buffer: IBuffer,
-  y: number,
-  x: number,
-): string | undefined {
-  const get = (i: number) =>
-    i >= 0 && i < buffer.length ? buffer.getLine(i) : undefined
-  let line = get(y)
-  if (!line?.getCell) return
-  const ink = (row: IBufferLine, col: number) => row.getCell(col)?.isUnderline()
-  const cols = (row: IBufferLine) => {
-    let last = row.length - 1
-    while (last >= 0 && !row.getCell(last)?.getChars().trim()) last--
-    return last + 1
-  }
-  if (!ink(line, x)) {
-    // The label can end just before the parenthesis or on the previous line.
-    if (!line.getCell(x)?.getChars().trim()) return
-    const tail = line.translateToString(true, x)
-    if (!/^[^()·|]*\(/.test(tail)) {
-      if (/[()·|]/.test(tail)) return
-      line = get(++y)
-      if (!line || !/^\s*\(/.test(line.translateToString(true))) return
-      x = 0
+/** Keep logical columns across xterm soft wraps. An agent can also hard-wrap
+ * the underlined part of "PDF (address)" within each individual table cell. */
+function paintedRow(buffer: IBuffer, y: number, cols: number) {
+  const { first, lines } = wrappedRows(buffer, y, cols)
+  const parts = []
+  const width = lines.length * cols
+  const cell = (x: number) => lines[Math.floor(x / cols)]?.getCell?.(x % cols)
+  const char = (x: number) => cell(x)?.getChars() ?? ''
+  const read = (from: number, to: number) => {
+    let value = ''
+    for (let x = from; x < to; ) {
+      const n = Math.min(to - x, cols - (x % cols))
+      value += lines[Math.floor(x / cols)].translateToString(
+        false,
+        x % cols,
+        (x % cols) + n,
+      )
+      x += n
     }
-    while (x < line.length && line.getCell(x)?.getChars() !== '(') x++
-    if (!ink(line, ++x)) return
+    return value
   }
-  let first = x
-  let end = x + 1
-  while (ink(line, first - 1)) first--
-  while (ink(line, end)) end++
-  let address = line.translateToString(false, first, end)
-  let previous = line
-  let top = y
-  while (
-    address.length < MAX_LINK_SCAN_CHARS &&
-    !previous.translateToString(true, 0, first).trim()
-  ) {
-    const prev = get(--top)
-    if (!prev) break
-    const limit = cols(prev)
-    if (
-      !ink(prev, limit - 1) ||
-      /^(?:https?:\/\/|sandbox:\/|~\/)/i.test(address)
-    )
-      break
-    first = limit - 1
-    while (ink(prev, first - 1)) first--
-    address = prev.translateToString(false, first, limit) + address
-    previous = prev
+  for (let x = 0; x < width; x++) {
+    if (!cell(x)?.isUnderline()) continue
+    const start = x
+    while (cell(x + 1)?.isUnderline()) x++
+    const end = x + 1
+    const value = read(start, end)
+    if (!value.trim()) continue
+    let left = start
+    if (char(start - 1) === '(') {
+      // Stop at a column gutter, a previous link or a printed separator.
+      left--
+      while (left > 0) {
+        const c = char(left - 1)
+        if (cell(left - 1)?.isUnderline() || /[()·│|]/.test(c)) break
+        if (!c.trim() && !char(left - 2).trim()) break
+        left--
+      }
+      while (left < start && !char(left).trim()) left++
+    }
+    parts.push({
+      start,
+      end,
+      left,
+      value,
+      before: read(0, start),
+      after: read(end, width).trimEnd(),
+    })
   }
-  while (
-    address.length < MAX_LINK_SCAN_CHARS &&
-    !line.translateToString(true, end).trim()
-  ) {
-    const next = get(++y)
-    if (!next) break
-    const start = next.translateToString(true).search(/\S/)
-    if (start < 0 || !ink(next, start)) break
-    end = start + 1
-    while (ink(next, end)) end++
-    const piece = next.translateToString(false, start, end)
-    if (/^(?:https?:\/\/|sandbox:\/|~\/)/i.test(piece)) break
-    address += piece
-    line = next
+  return { first, lines, next: first + lines.length, parts }
+}
+
+type PaintedRow = ReturnType<typeof paintedRow>
+type PaintedPart = PaintedRow['parts'][number]
+
+function continues(above: PaintedPart, below: PaintedPart, single: boolean) {
+  if (
+    below.start !== below.left ||
+    /^(?:https?:\/\/|sandbox:\/|file:\/|~\/)/i.test(below.value)
+  )
+    return false
+  if (above.after && !/^(?:\s{2}|\s*[│|])/.test(above.after)) return false
+  return (
+    above.left === below.start ||
+    (single &&
+      !above.after &&
+      !below.before.trim() &&
+      below.start <= above.start)
+  )
+}
+
+function paintedAddress(term: Terminal, row: PaintedRow, part: PaintedPart) {
+  const buffer = term.buffer.active
+  let address = part.value
+  let current = part
+  let cursor = row
+  while (cursor.first > 0 && address.length < MAX_LINK_SCAN_CHARS) {
+    const prev = paintedRow(buffer, cursor.first - 1, term.cols)
+    const single = cursor.parts.length === 1 && prev.parts.length === 1
+    const above = prev.parts.find((p) => continues(p, current, single))
+    if (!above) break
+    address = above.value + address
+    current = above
+    cursor = prev
+  }
+  current = part
+  cursor = row
+  while (cursor.next < buffer.length && address.length < MAX_LINK_SCAN_CHARS) {
+    const next = paintedRow(buffer, cursor.next, term.cols)
+    const single = cursor.parts.length === 1 && next.parts.length === 1
+    const below = next.parts.find((p) => continues(current, p, single))
+    if (!below) break
+    address += below.value
+    current = below
+    cursor = next
   }
   return address
 }
@@ -162,6 +188,7 @@ export function terminalImagePaths(term: Terminal | null): string[] {
       continue
     }
     let start = 0
+    let painted: PaintedRow | undefined
     for (let x = 0; x < line.length; x++) {
       const uri = named && namedLink(term, line, x)
       if (!uri && !line.getCell(x, cell)?.isUnderline()) continue
@@ -174,7 +201,13 @@ export function terminalImagePaths(term: Terminal | null): string[] {
           break
         x++
       }
-      const address = uri || paintedLink(buffer, y, first)
+      let address = uri
+      if (!address) {
+        painted ??= paintedRow(buffer, y, term.cols)
+        const col = (y - painted.first) * term.cols + first
+        const part = painted.parts.find((p) => p.start <= col && col < p.end)
+        if (part) address = paintedAddress(term, painted, part)
+      }
       if (!address) continue
       const path = destination(address, !uri)
       if (!uri && !path) continue
@@ -197,8 +230,7 @@ export function openTappedLink(
 ): boolean {
   const buffer = term.buffer.active
   const y = buffer.viewportY + row - 1
-  const { first, lines } = wrappedRows(buffer, y, term.cols)
-  const line = lines[y - first]
+  const line = y >= 0 && y < buffer.length ? buffer.getLine(y) : undefined
   if (!line) return false
   const uri = namedLink(term, line, column - 1)
   if (uri) {
@@ -206,24 +238,34 @@ export function openTappedLink(
     if (path) openTarget(path, fileScheme(uri))
     return true
   }
-  // Columns count cells, while regular expressions index UTF-16 text.
-  const parts = lines.map((l, i) => l.translateToString(i === lines.length - 1))
-  const index =
-    parts.slice(0, y - first).join('').length +
-    line.translateToString(false, 0, column - 1).length
-  const hit = printedLinks(parts.join('')).find(
-    ({ start, end }) => start <= index && index < end,
+  const hit = linksOnRow(term, y).find(
+    (link) => link.start < column && column <= link.end,
   )
-  // A literal path beats a nearby label. An underline can extend the path
-  // under the finger across hard line breaks.
-  const painted =
-    !hit || line.getCell?.(column - 1)?.isUnderline()
-      ? paintedLink(buffer, y, column - 1)
-      : undefined
-  const target = (painted && destination(painted, true)) || hit?.path
-  if (!target) return false
-  openTarget(target, hit?.fileUri || (!!painted && fileScheme(painted)))
-  return true
+  if (hit) {
+    openTarget(hit.path, hit.fileUri)
+    return true
+  }
+  // A label can also sit on its own line above "(address)".
+  if (
+    line
+      .getCell?.(column - 1)
+      ?.getChars()
+      .trim() &&
+    !/[()·│|]/.test(line.translateToString(true, column - 1)) &&
+    y + 1 < buffer.length
+  ) {
+    const below = paintedRow(buffer, y + 1, term.cols)
+    const next = below.parts[0]
+    if (next && /^\s*\($/.test(next.before)) {
+      const address = paintedAddress(term, below, next)
+      const path = destination(address, true)
+      if (path) {
+        openTarget(path, fileScheme(address))
+        return true
+      }
+    }
+  }
+  return false
 }
 
 /**
@@ -256,33 +298,68 @@ export function wrappedRows(
   return { first, lines }
 }
 
-/**
- * Makes file paths in the terminal clickable: a click opens the path in the
- * Files viewer. Rows wrapped from one long line are read as one line.
- */
+/** The mouse and touch use the same row ranges. A complete painted address
+ * replaces a plain-text match for just one fragment of that address. */
+function linksOnRow(term: Terminal, y: number) {
+  const buffer = term.buffer.active
+  const painted = paintedRow(buffer, y, term.cols)
+  const { first, lines } = painted
+  const line = lines[y - first]
+  if (!line) return []
+  const parts = lines.map((l, i) => l.translateToString(i === lines.length - 1))
+  const offset = parts.slice(0, y - first).join('').length
+  const limit = offset + parts[y - first].length
+  // Printed offsets count UTF-16 units. Terminal cells can contain a wide
+  // character, a combined character or an empty space.
+  const column = (pos: number) => {
+    const index = pos - offset
+    if (!line.getCell) return Math.max(0, Math.min(index, term.cols))
+    let x = 0
+    for (let n = 0; x < line.length && n < index; x++) {
+      const cell = line.getCell(x)
+      n += cell?.getChars().length || 1
+      if (cell?.getWidth() === 2) x++
+    }
+    return x
+  }
+  const hits = printedLinks(parts.join(''))
+    .filter((p) => p.start < limit && p.end > offset)
+    .map((p) => ({ ...p, start: column(p.start), end: column(p.end) }))
+  const left = (y - first) * term.cols
+  for (const part of painted.parts) {
+    if (part.end <= left || part.left >= left + term.cols) continue
+    const ink = Math.max(0, part.start - left)
+    if (namedLink(term, line, ink)) continue
+    const address = paintedAddress(term, painted, part)
+    const path = destination(address, true)
+    if (!path) continue
+    let start = Math.max(0, part.left - left)
+    const end = Math.min(term.cols, part.end - left)
+    for (let i = hits.length - 1; i >= 0; i--) {
+      const hit = hits[i]
+      if (hit.start < end && hit.end > ink) hits.splice(i, 1)
+      else if (hit.end > start && hit.end <= ink) start = ink
+    }
+    hits.push({
+      path,
+      start,
+      end,
+      ...(fileScheme(address) ? { fileUri: true as const } : {}),
+    })
+  }
+  return hits
+}
+
 export function registerPathLinks(term: Terminal): { dispose(): void } {
   return term.registerLinkProvider({
     provideLinks(row, callback) {
-      const cols = term.cols
-      const { first, lines } = wrappedRows(term.buffer.active, row - 1, cols)
-      const text = lines
-        .map((line, index) =>
-          line.translateToString(index === lines.length - 1),
-        )
-        .join('')
-      const at = (offset: number) => ({
-        x: (offset % cols) + 1,
-        y: first + Math.floor(offset / cols) + 1,
-      })
-      const links: ILink[] = findPaths(text)
+      const links: ILink[] = linksOnRow(term, row - 1)
+        .filter(({ path }) => !isWebLink(path))
         .map(({ path, start, end, fileUri }) => ({
-          text: text.slice(start, end),
-          range: { start: at(start), end: at(end - 1) },
-          activate: () => {
-            openTarget(path, fileUri)
-          },
+          text: path,
+          range: { start: { x: start + 1, y: row }, end: { x: end, y: row } },
+          activate: () => openTarget(path, fileUri),
         }))
-        .filter(({ range }) => range.start.y <= row && range.end.y >= row)
       callback(links.length ? links : undefined)
     },
   })
