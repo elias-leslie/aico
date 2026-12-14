@@ -264,3 +264,29 @@ it('recovers Needs you notices without losing the saved decision or adding a sec
   expect(plan().filter((m) => m.title === 'Review')).toHaveLength(1)
   expect((await manage()).body.feedback).toEqual([])
 })
+
+it('makes the latest copy discoverable only to the invited project account, with or without email', async () => {
+  const { manage, call, sendText, publish } = fixture()
+  const latest = async (who: RequestUser) => (await call('invitation', who)).body.id
+  expect(await latest(contact)).toBeNull()
+  const { version } = (await manage()).body
+  expect((await manage({ action: 'share', version })).status).toBe(422)
+  const result = await manage({ action: 'share', version, approveShare: true })
+  expect(result.body.status).toBe('shared')
+  expect(sendText).not.toHaveBeenCalled()
+  for (const who of [
+    owner,
+    other,
+    { ...contact, mode: 'local' as const },
+    { ...contact, permissions: { ...contact.permissions, projects: [] } },
+  ]) {
+    expect(await latest(who)).toBeNull()
+  }
+  const id = await latest(contact)
+  expect(id).toBeTruthy()
+  expect((await call('shared/' + id, contact)).body.milestones).toEqual([visible])
+  expect(await publish()).toBe('shared/' + (await latest(contact)))
+  expect((await call('shared/' + id, contact)).status).toBe(403)
+  await manage({ action: 'revoke', version: (await manage()).body.version })
+  expect(await latest(contact)).toBeNull()
+})

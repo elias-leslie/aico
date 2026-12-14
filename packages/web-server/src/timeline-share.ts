@@ -33,7 +33,7 @@ interface Share {
   id: string
   recipient: string
   snapshot: Copy
-  sent: boolean
+  status: 'sent' | 'shared' | 'unconfirmed'
 }
 interface Feedback {
   id: string
@@ -152,13 +152,7 @@ export function registerTimelineShare(router: Router, deps: Deps) {
         milestoneId: original?.id,
         applicable: applicable({ ...reply, original }, copy.milestones),
       }))
-    const status = !prior
-      ? undefined
-      : sending.has(prior.id)
-        ? 'sending'
-        : prior.sent
-          ? 'sent'
-          : 'unconfirmed'
+    const status = prior && sending.has(prior.id) ? 'sending' : prior?.status
     return {
       milestoneVersions: Object.fromEntries(items.map((m) => [m.id, m.version])),
       version: fingerprint([sender, recipient, copy, prior?.id, status, feedback]),
@@ -232,9 +226,24 @@ export function registerTimelineShare(router: Router, deps: Deps) {
       const current = state(id)
       if (current.version !== input.version || current.status === 'sending') throw conflict()
       const { action } = input
-      if (action === 'send') {
+      if (action === 'send' || action === 'share') {
         const { recipient, sender } = current
-        if (input.approveSend !== true || !recipient || !publicHost || !sender || !mail.sendText)
+        if (!recipient || !publicHost)
+          throw new HttpError(422, 'Choose a project contact with access.')
+        const share: Share = {
+          id: randomUUID(),
+          recipient,
+          snapshot: snapshot(id),
+          status: 'shared',
+        }
+        if (!share.snapshot.milestones.length) throw new HttpError(422, 'Add a milestone first.')
+        if (action === 'share') {
+          if (input.approveShare !== true)
+            throw new HttpError(422, 'Review the timeline before sharing.')
+          store.saveOwnerBilling(key(id), share)
+          return state(id)
+        }
+        if (input.approveSend !== true || !sender || !mail.sendText)
           throw new HttpError(
             422,
             'Review the sender, contact and timeline before approving delivery.',
@@ -248,8 +257,6 @@ export function registerTimelineShare(router: Router, deps: Deps) {
           !message.split(/\r?\n/).some((l) => l.trim() === marker)
         )
           throw new HttpError(422, 'Enter a subject and keep [Timeline link] once on its own line.')
-        const share: Share = { id: randomUUID(), recipient, snapshot: snapshot(id), sent: false }
-        if (!share.snapshot.milestones.length) throw new HttpError(422, 'Add a milestone first.')
         const link =
           'https://' +
           publicHost +
@@ -259,11 +266,12 @@ export function registerTimelineShare(router: Router, deps: Deps) {
           share.id
         // Publish exactly the approved copy before sending. If Gmail loses the
         // response, keep the link revocable and never retry the send automatically.
-        store.saveOwnerBilling(key(id), share)
+        store.saveOwnerBilling(key(id), { ...share, status: 'unconfirmed' })
         sending.add(share.id)
         try {
           await mail.sendText(recipient, { subject, message: message.replace(marker, link) })
-          if (shared(id)?.id === share.id) store.saveOwnerBilling(key(id), { ...share, sent: true })
+          if (shared(id)?.id === share.id)
+            store.saveOwnerBilling(key(id), { ...share, status: 'sent' })
         } catch {
           throw new HttpError(502, 'Couldn’t confirm delivery. Check Gmail before sending again.')
         } finally {
@@ -292,12 +300,11 @@ export function registerTimelineShare(router: Router, deps: Deps) {
     owner,
   )
 
-  function authorized({ user, params: { id, shareId } }: RequestContext) {
+  function invitation({ user, params: { id } }: RequestContext) {
     project(id)
     const share = shared(id)
     if (
       !share ||
-      share.id !== shareId ||
       user?.mode !== 'cloudflare-access' ||
       !user.multiUser ||
       user.role !== 'collaborator' ||
@@ -305,7 +312,18 @@ export function registerTimelineShare(router: Router, deps: Deps) {
       user.email !== share.recipient ||
       share.recipient !== recipientFor(id)
     )
-      throw denied()
+      return null
+    return share
+  }
+  router.on(
+    'GET',
+    '/api/projects/:id/milestones/invitation',
+    (ctx) => ({ id: invitation(ctx)?.id ?? null }),
+    reviewer,
+  )
+  function authorized(ctx: RequestContext) {
+    const share = invitation(ctx)
+    if (!share || share.id !== ctx.params.shareId) throw denied()
     return share
   }
   router.on(

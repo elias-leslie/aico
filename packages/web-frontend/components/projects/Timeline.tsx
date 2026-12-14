@@ -1,6 +1,11 @@
 'use client'
 
+import { useQuery } from '@tanstack/react-query'
+import { CalendarDays } from 'lucide-react'
+import Link from 'next/link'
 import { useEffect, useRef } from 'react'
+import { apiFetch } from '@/lib/api-fetch'
+import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useProjectTimeline } from '@/lib/hooks/use-projects'
 import { clip, joinDays, type ProjectDetail, timelineDay } from '@/lib/projects'
 import { Milestones } from './Milestones'
@@ -43,6 +48,9 @@ export function Timeline({
   return (
     <>
       {canEdit && <Milestones key={project.id} project={project.id} />}
+      {!canEdit && !project.archived && (
+        <TimelineInvitation key={project.id} project={project.id} />
+      )}
       <Roadmap project={project} canEdit={canEdit} />
       <h2 className={styles.laneHead}>
         Done
@@ -114,6 +122,43 @@ export function Timeline({
         )}
       </ul>
     </>
+  )
+}
+
+function TimelineInvitation({ project }: { project: string }) {
+  const auth = useAuthSession()
+  const collaborator = auth.status === 'ready' && auth.isCollaborator
+  const id = encodeURIComponent(project)
+  const invitation = useQuery({
+    queryKey: ['projects', 'timeline-invitation', project, auth.email],
+    enabled: collaborator,
+    queryFn: ({ signal }) =>
+      apiFetch<{ id: string | null }>(
+        '/api/projects/' + id + '/milestones/invitation',
+        { signal, cache: 'no-store' },
+      ),
+    retry: false,
+    gcTime: 0,
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+  })
+  if (!collaborator || !invitation.isSuccess || !invitation.data.id) return null
+  return (
+    <div className={styles.lane}>
+      <Link
+        className="lantern-btn primary"
+        href={
+          '/review-timeline?project=' +
+          id +
+          '&id=' +
+          encodeURIComponent(invitation.data.id)
+        }
+        prefetch={false}
+      >
+        <CalendarDays size={17} aria-hidden="true" />
+        Review shared timeline
+      </Link>
+    </div>
   )
 }
 

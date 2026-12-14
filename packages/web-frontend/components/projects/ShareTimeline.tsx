@@ -6,7 +6,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
-import { ChevronRight, ExternalLink, Mail, Send } from 'lucide-react'
+import { ChevronRight, ExternalLink, Send, Share2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { formatDateLong as date } from '@/lib/api/time'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
@@ -39,10 +39,11 @@ interface Share {
   subject: string
   message: string
   active: boolean
-  status?: 'sending' | 'sent' | 'unconfirmed'
+  status?: 'shared' | 'sending' | 'sent' | 'unconfirmed'
   feedback: Suggestion[]
 }
 type Change =
+  | { action: 'share'; approveShare: true }
   | { action: 'send'; subject: string; message: string; approveSend: true }
   | { action: 'revoke' }
   | { action: 'apply' | 'dismiss'; id: string }
@@ -185,10 +186,14 @@ export function ShareTimeline({
       if (input.action === 'apply') {
         await refresh()
         setNotice(
-          'Applied to your private roadmap. Send an update to share the change.',
+          'Applied to your private roadmap. Share an update to show the change.',
         )
       }
       if (input.action === 'revoke') setNotice('Timeline link revoked.')
+      if (input.action === 'share' && next.status === 'shared') {
+        setNotice('Shared in Aico with ' + next.recipient + '. No email sent.')
+        setOpen(false)
+      }
       if (input.action === 'send' && next.status === 'sent') {
         setNotice('Timeline sent to ' + next.recipient + '.')
         setOpen(false)
@@ -197,6 +202,7 @@ export function ShareTimeline({
     onError: async (error, input) => {
       if (
         input.action === 'send' ||
+        input.action === 'share' ||
         (error instanceof ApiError && error.status === 409)
       )
         await Promise.all([refresh(), query.refetch()])
@@ -250,17 +256,12 @@ export function ShareTimeline({
     query.isFetching ||
     query.isError ||
     status === 'sending'
-  const sendable = !!(
-    sender &&
-    recipient &&
-    !stale &&
-    milestones.length &&
-    subject.trim() &&
-    validLink
-  )
+  const shareable = !!recipient && !stale && milestones.length > 0
+  const sendable = shareable && !!sender && !!subject.trim() && validLink
   const act = (input: Change) => {
     if (
       busy ||
+      (input.action === 'share' && !shareable) ||
       (input.action === 'send' && !sendable) ||
       (input.action === 'apply' && stale)
     )
@@ -277,9 +278,13 @@ export function ShareTimeline({
         onClick={() => setOpen(!open)}
       >
         <ChevronRight size={15} aria-hidden="true" />
-        <Mail size={15} aria-hidden="true" />
+        <Share2 size={15} aria-hidden="true" />
         Share timeline
-        {active && <small>Shared copy active</small>}
+        {active && (
+          <small>
+            {status === 'shared' ? 'Shared in Aico' : 'Shared copy active'}
+          </small>
+        )}
       </button>
       {query.error && (
         <p role="alert">
@@ -338,49 +343,81 @@ export function ShareTimeline({
         <fieldset
           className={css.fields}
           disabled={change.isPending}
-          aria-label="Timeline email"
+          aria-label="Share in Aico or email"
         >
-          <div>
-            <p>
-              From <strong>{sender || 'Gmail not connected'}</strong>
-            </p>
-            <p>
-              To <strong>{recipient || 'No contact selected'}</strong>
-            </p>
-          </div>
-          {!sender && (
-            <p>Connect Gmail in Billing settings to send the timeline.</p>
-          )}
           {!recipient ? (
             <p>
               Choose an approval contact with project access in Billing
               settings.
             </p>
           ) : (
-            <p>Only {recipient} can open the link after signing in.</p>
+            <p>
+              Only <strong>{recipient}</strong> can open this copy on their Aico
+              Roadmap after signing in.{' '}
+              {active && 'Each update replaces the previous link.'}
+            </p>
           )}
           {milestones.length ? (
+            <div>
+              <p>
+                The timeline shows every milestone’s title, date and status
+                (tentative, confirmed or completed). Notes, check-ins and AI
+                reviews stay private.
+              </p>
+              <a
+                className={css.preview}
+                href={
+                  '/review-timeline?project=' +
+                  encodeURIComponent(project) +
+                  '&id=preview'
+                }
+                target="_blank"
+                rel="noreferrer"
+              >
+                Preview shared timeline{' '}
+                <ExternalLink size={14} aria-hidden="true" />
+              </a>
+            </div>
+          ) : (
+            <p>Add a milestone to share an updated timeline.</p>
+          )}
+          <div className={css.actions}>
+            {!!milestones.length && (
+              <button
+                type="button"
+                className="lantern-btn small"
+                disabled={busy || !shareable}
+                onClick={() => act({ action: 'share', approveShare: true })}
+              >
+                {change.isPending && change.variables.action === 'share'
+                  ? 'Sharing…'
+                  : active
+                    ? 'Update in Aico'
+                    : 'Share in Aico'}
+              </button>
+            )}
+            {!!milestones.length && <small>Shares without email</small>}
+            {active && (
+              <button
+                type="button"
+                className="lantern-btn small ghost"
+                title="Remove access in Aico and by link"
+                disabled={busy}
+                onClick={() => act({ action: 'revoke' })}
+              >
+                Revoke link
+              </button>
+            )}
+          </div>
+          {!!milestones.length && (
             <>
-              <div>
+              {sender ? (
                 <p>
-                  The timeline shows every milestone’s title, date and status
-                  (tentative, confirmed or completed). Notes, check-ins and AI
-                  reviews stay private.
+                  Email from <strong>{sender}</strong>
                 </p>
-                <a
-                  className={css.preview}
-                  href={
-                    '/review-timeline?project=' +
-                    encodeURIComponent(project) +
-                    '&id=preview'
-                  }
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Preview shared timeline{' '}
-                  <ExternalLink size={14} aria-hidden="true" />
-                </a>
-              </div>
+              ) : (
+                <p>Connect Gmail in Billing settings to send an email.</p>
+              )}
               <label>
                 Subject
                 <input
@@ -411,43 +448,23 @@ export function ShareTimeline({
               ) : (
                 <p role="alert">Keep [Timeline link] once, on its own line.</p>
               )}
-              {active && (
-                <p>
-                  Sending an update replaces the previous link with a copy of
-                  the current timeline.
-                </p>
-              )}
+              <div className={css.actions}>
+                <button
+                  type="button"
+                  className="lantern-btn small primary"
+                  disabled={busy || !sendable}
+                  onClick={() =>
+                    act({ action: 'send', subject, message, approveSend: true })
+                  }
+                >
+                  <Send size={14} aria-hidden="true" />
+                  {change.isPending && change.variables.action === 'send'
+                    ? 'Sending…'
+                    : 'Approve & send'}
+                </button>
+              </div>
             </>
-          ) : (
-            <p>Add a milestone to share an updated timeline.</p>
           )}
-          <div className={css.actions}>
-            {!!milestones.length && (
-              <button
-                type="button"
-                className="lantern-btn small primary"
-                disabled={busy || !sendable}
-                onClick={() =>
-                  act({ action: 'send', subject, message, approveSend: true })
-                }
-              >
-                <Send size={14} aria-hidden="true" />
-                {change.isPending && change.variables.action === 'send'
-                  ? 'Sending…'
-                  : 'Approve & send'}
-              </button>
-            )}
-            {active && (
-              <button
-                type="button"
-                className="lantern-btn small ghost"
-                disabled={busy}
-                onClick={() => act({ action: 'revoke' })}
-              >
-                Revoke link
-              </button>
-            )}
-          </div>
         </fieldset>
       )}
       {!!feedback.length && (
@@ -455,7 +472,7 @@ export function ShareTimeline({
           <h3>Timeline feedback</h3>
           {feedback.some((f) => f.applicable && f.kind !== 'note') && (
             <small>
-              Changes stay private until you send an update. New dates stay
+              Changes stay private until you share an update. New dates stay
               tentative.{' '}
               {feedback.some((f) =>
                 confirmsDate(

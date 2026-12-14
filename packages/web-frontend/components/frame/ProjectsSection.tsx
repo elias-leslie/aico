@@ -17,6 +17,7 @@ import { useClock } from '@/lib/hooks/use-clock'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useSessionAttention } from '@/lib/hooks/use-session-attention'
 import { plural } from '@/lib/status'
+import { canOpenSideWindow } from '@/lib/utils/device'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { waitingSessionPanelIds } from '../asks/NeedsYou'
 import { KeptCheckIns } from '../KeptCheckIns'
@@ -67,7 +68,7 @@ function countIn(
 /** Give each project its own reusable window. Refocusing an open settings
  * sheet must not reload the form or discard edits to another project. */
 function openSettingsWindow(projectId: string): boolean {
-  if (!window.matchMedia?.('(pointer: fine)').matches) return false
+  if (!canOpenSideWindow()) return false
   const id = encodeURIComponent(projectId)
   const href = `/projects/window?id=${id}&settings=1`
   try {

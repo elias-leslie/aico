@@ -126,12 +126,15 @@ it('prevents a share refresh from sending a different version than the roadmap o
   })
   await screen.findByRole('button', { name: 'Refresh timeline' })
   expect(button('Approve & send')).toBeDisabled()
+  expect(button('Share in Aico')).toBeDisabled()
+  fireEvent.click(button('Share in Aico'))
   fireEvent.click(button('Approve & send'))
   expect(change).not.toHaveBeenCalled()
   state.milestones = [{ ...pilot, title: 'New pilot', version: 'two' }]
   fireEvent.click(button('Refresh timeline'))
   await screen.findByRole('button', { name: /New pilot/ })
   await waitFor(() => expect(button('Approve & send')).toBeEnabled())
+  expect(button('Share in Aico')).toBeEnabled()
   expect(screen.getByLabelText('Subject')).toHaveValue('Draft stays mine')
   expect(change).not.toHaveBeenCalled()
 })
@@ -194,6 +197,44 @@ it('can check delivery without resending when the server still shows a send in p
   expect(change).not.toHaveBeenCalled()
 })
 
+it('shares, updates and revokes an in-app timeline without Gmail or email content', async () => {
+  const { change } = show({ sender: null })
+  const active = { ...defaults, sender: null, status: 'shared', active: true }
+  change
+    .mockReturnValueOnce(Response.json({ ...active, version: 'v2' }))
+    .mockReturnValueOnce(Response.json({ ...active, version: 'v3' }))
+    .mockReturnValueOnce(
+      Response.json({ ...defaults, sender: null, version: 'v4' }),
+    )
+  await openShare()
+  expect(screen.getByText(/Aico Roadmap/)).toBeVisible()
+  expect(screen.getByText('Shares without email')).toBeVisible()
+  fill('Subject', 'Private draft')
+  fill('Message', 'Not ready to send')
+  expect(button('Approve & send')).toBeDisabled()
+  expect(change).not.toHaveBeenCalled()
+  fireEvent.click(button('Share in Aico'))
+  expect(
+    await screen.findByText(
+      /Shared in Aico with client@example.com. No email sent/,
+    ),
+  ).toBeVisible()
+  await openShare()
+  expect(screen.getByText(/replaces the previous link/)).toBeVisible()
+  expect(screen.getByLabelText('Subject')).toHaveValue('Private draft')
+  fireEvent.click(button('Update in Aico'))
+  await screen.findByText(
+    /Shared in Aico with client@example.com. No email sent/,
+  )
+  await openShare()
+  fireEvent.click(button('Revoke link'))
+  expect(await screen.findByText('Timeline link revoked.')).toBeVisible()
+  expect(change.mock.calls).toEqual([
+    [{ action: 'share', approveShare: true, version: 'v1' }],
+    [{ action: 'share', approveShare: true, version: 'v2' }],
+    [{ action: 'revoke', version: 'v3' }],
+  ])
+})
 it('previews the limited snapshot and requires an explicit send with a single standalone link', async () => {
   const { change } = show()
   change
@@ -207,7 +248,9 @@ it('previews the limited snapshot and requires an explicit send with a single st
     )
     .mockReturnValueOnce(Response.json({ ...defaults, version: 'v3' }))
   await openShare()
-  const email = within(screen.getByRole('group', { name: 'Timeline email' }))
+  const email = within(
+    screen.getByRole('group', { name: 'Share in Aico or email' }),
+  )
   expect(email.getByText(defaults.sender)).toBeVisible()
   expect(email.getByText(defaults.recipient)).toBeVisible()
   expect(
@@ -387,6 +430,7 @@ it('requires a configured recipient and still allows an old link to be revoked',
   await openShare()
   expect(screen.getByText(/Choose an approval contact/)).toBeVisible()
   expect(button('Approve & send')).toBeDisabled()
+  expect(button('Update in Aico')).toBeDisabled()
   expect(button('Revoke link')).toBeEnabled()
   expect(change).not.toHaveBeenCalled()
 })

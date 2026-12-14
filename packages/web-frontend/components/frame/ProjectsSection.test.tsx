@@ -128,14 +128,15 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   resetAuthSessionForTest()
 })
 
 describe('ProjectsSection', () => {
-  function settingsMenu(desktop: boolean) {
+  function settingsMenu(pointer: 'fine' | 'coarse' | 'none') {
     vi.stubGlobal('matchMedia', (query: string) =>
       Object.assign(new EventTarget(), {
-        matches: query === '(pointer: fine)' ? desktop : !desktop,
+        matches: query === `(pointer: ${pointer})`,
       }),
     )
     const open = vi.fn()
@@ -157,49 +158,71 @@ describe('ProjectsSection', () => {
     return { open, select }
   }
 
-  it('reuses the desktop settings window without reloading edits or navigating chat', () => {
-    const { open, select } = settingsMenu(true)
-    const location = { pathname: 'blank', search: '', replace: vi.fn() }
-    const popup = { location, focus: vi.fn() }
-    open.mockReturnValue(popup)
-    select('Aico')
-    expect(open).toHaveBeenCalledWith(
-      '',
-      'aico-project-aico',
-      expect.stringContaining('popup'),
-    )
-    expect(location.replace).toHaveBeenCalledWith(
-      '/projects/window?id=aico&settings=1',
-    )
-    location.pathname = '/projects/window/'
-    location.search = '?id=aico&settings=1'
-    select('Aico')
-    expect(location.replace).toHaveBeenCalledTimes(1)
-    expect(popup.focus).toHaveBeenCalledTimes(2)
-    expect(screen.queryByRole('menu')).toBeNull()
-    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
-    select('Docs')
-    expect(open).toHaveBeenLastCalledWith(
-      '',
-      'aico-project-docs',
-      expect.stringContaining('popup'),
-    )
-    expect(location.replace).toHaveBeenLastCalledWith(
-      '/projects/window?id=docs&settings=1',
-    )
-    expect(hooks.openFrame).not.toHaveBeenCalled()
-  })
+  it.each(['fine', 'none'] as const)(
+    'reuses the desktop settings window without reloading edits or navigating chat (pointer: %s)',
+    (pointer) => {
+      const { open, select } = settingsMenu(pointer)
+      const location = { pathname: 'blank', search: '', replace: vi.fn() }
+      const popup = { location, focus: vi.fn() }
+      open.mockReturnValue(popup)
+      select('Aico')
+      expect(open).toHaveBeenCalledWith(
+        '',
+        'aico-project-aico',
+        expect.stringContaining('popup'),
+      )
+      expect(location.replace).toHaveBeenCalledWith(
+        '/projects/window?id=aico&settings=1',
+      )
+      location.pathname = '/projects/window/'
+      location.search = '?id=aico&settings=1'
+      select('Aico')
+      expect(location.replace).toHaveBeenCalledTimes(1)
+      expect(popup.focus).toHaveBeenCalledTimes(2)
+      expect(screen.queryByRole('menu')).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
+      select('Docs')
+      expect(open).toHaveBeenLastCalledWith(
+        '',
+        'aico-project-docs',
+        expect.stringContaining('popup'),
+      )
+      expect(location.replace).toHaveBeenLastCalledWith(
+        '/projects/window?id=docs&settings=1',
+      )
+      expect(hooks.openFrame).not.toHaveBeenCalled()
+    },
+  )
 
   it.each(['phone', 'blocked', 'restricted'])(
     'keeps project settings inline when %s',
     (reason) => {
-      const { open, select } = settingsMenu(reason !== 'phone')
+      const { open, select } = settingsMenu(
+        reason === 'phone' ? 'coarse' : 'fine',
+      )
       open.mockImplementation(() => {
         if (reason === 'restricted') throw new Error('Window unavailable')
         return null
       })
       select('Aico')
       expect(open).toHaveBeenCalledTimes(reason === 'phone' ? 0 : 1)
+      expect(hooks.openFrame).toHaveBeenCalledWith(
+        '/projects?id=aico&settings=1',
+      )
+    },
+  )
+
+  it.each([
+    { width: 390, agent: 'WebView' },
+    { width: 960, agent: 'Android' },
+  ])(
+    'keeps a phone reporting no pointer inline at $width px',
+    ({ width, agent }) => {
+      vi.stubGlobal('innerWidth', width)
+      vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(agent)
+      const { open, select } = settingsMenu('none')
+      select('Aico')
+      expect(open).not.toHaveBeenCalled()
       expect(hooks.openFrame).toHaveBeenCalledWith(
         '/projects?id=aico&settings=1',
       )
@@ -237,6 +260,10 @@ describe('ProjectsSection', () => {
   })
 
   it('offers New session here, Open project, and owner-only Project settings in project heading menus', async () => {
+    vi.stubGlobal(
+      'open',
+      vi.fn(() => null),
+    )
     setAttention({ a: state('working') })
     render(
       <ProjectsSection
