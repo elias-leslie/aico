@@ -73,7 +73,7 @@ export function projectMilestones(store: WebStore, projectId: string): Milestone
     )
 }
 
-function date(input: Record<string, unknown>, key: string) {
+export function milestoneDate(input: Record<string, unknown>, key: string) {
   const value = optionalString(input, key, { pattern: /^\d{4}-\d\d-\d\d$/ })
   if (!value) return null
   const day = Date.parse(value)
@@ -86,10 +86,15 @@ function date(input: Record<string, unknown>, key: string) {
   return value
 }
 
-function edit(input: Record<string, unknown>, id: string, done: boolean): Milestone {
+export function milestoneTitle(input: Record<string, unknown>) {
   const title = requiredString(input, 'title', { max: 160 }).trim()
   if (!title || /[\r\n]/.test(title)) throw new HttpError(422, 'Enter a one-line milestone name.')
-  const target = date(input, 'target')
+  return title
+}
+
+function edit(input: Record<string, unknown>, id: string, done: boolean): Milestone {
+  const title = milestoneTitle(input)
+  const target = milestoneDate(input, 'target')
   if (typeof input.confirmed !== 'boolean' || (input.confirmed && !target))
     throw new HttpError(422, 'Only a milestone with a date can have a confirmed date.')
   return {
@@ -99,10 +104,27 @@ function edit(input: Record<string, unknown>, id: string, done: boolean): Milest
     title,
     target,
     confirmed: input.confirmed,
-    checkOn: date(input, 'checkOn'),
+    checkOn: milestoneDate(input, 'checkOn'),
     scope: optionalString(input, 'scope', { max: 4000 })?.trim() ?? '',
     waitingOn: optionalString(input, 'waitingOn', { max: 4000 })?.trim() ?? '',
   }
+}
+
+// Apply only the proposed title/date. Preserve private fields and let the
+// normal reminder pass reconcile any open card for the old date.
+export function applyTimelineChange(
+  store: WebStore,
+  projectId: string,
+  id: string,
+  title: string,
+  target: string | null,
+) {
+  const key = kind + ':' + id
+  const prior = read(store, key)
+  if (prior && (prior.projectId !== projectId || prior.milestone.done)) throw changed()
+  const confirmed = !!target && prior?.milestone.target === target
+  const milestone = edit({ ...prior?.milestone, title, target, confirmed }, id, false)
+  store.saveOwnerBilling(key, { ...prior, projectId, milestone })
 }
 
 // A missed check-in and a due target need one current card, even after downtime.

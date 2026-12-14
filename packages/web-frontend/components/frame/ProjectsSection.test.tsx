@@ -132,6 +132,80 @@ afterEach(() => {
 })
 
 describe('ProjectsSection', () => {
+  function settingsMenu(desktop: boolean) {
+    vi.stubGlobal('matchMedia', (query: string) =>
+      Object.assign(new EventTarget(), {
+        matches: query === '(pointer: fine)' ? desktop : !desktop,
+      }),
+    )
+    const open = vi.fn()
+    vi.stubGlobal('open', open)
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Live', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    const select = (project: string) => {
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Actions for ' + project }),
+      )
+      fireEvent.click(
+        screen.getByRole('menuitem', { name: 'Project settings' }),
+      )
+    }
+    return { open, select }
+  }
+
+  it('reuses the desktop settings window without reloading edits or navigating chat', () => {
+    const { open, select } = settingsMenu(true)
+    const location = { pathname: 'blank', search: '', replace: vi.fn() }
+    const popup = { location, focus: vi.fn() }
+    open.mockReturnValue(popup)
+    select('Aico')
+    expect(open).toHaveBeenCalledWith(
+      '',
+      'aico-project-aico',
+      expect.stringContaining('popup'),
+    )
+    expect(location.replace).toHaveBeenCalledWith(
+      '/projects/window?id=aico&settings=1',
+    )
+    location.pathname = '/projects/window/'
+    location.search = '?id=aico&settings=1'
+    select('Aico')
+    expect(location.replace).toHaveBeenCalledTimes(1)
+    expect(popup.focus).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('menu')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
+    select('Docs')
+    expect(open).toHaveBeenLastCalledWith(
+      '',
+      'aico-project-docs',
+      expect.stringContaining('popup'),
+    )
+    expect(location.replace).toHaveBeenLastCalledWith(
+      '/projects/window?id=docs&settings=1',
+    )
+    expect(hooks.openFrame).not.toHaveBeenCalled()
+  })
+
+  it.each(['phone', 'blocked', 'restricted'])(
+    'keeps project settings inline when %s',
+    (reason) => {
+      const { open, select } = settingsMenu(reason !== 'phone')
+      open.mockImplementation(() => {
+        if (reason === 'restricted') throw new Error('Window unavailable')
+        return null
+      })
+      select('Aico')
+      expect(open).toHaveBeenCalledTimes(reason === 'phone' ? 0 : 1)
+      expect(hooks.openFrame).toHaveBeenCalledWith(
+        '/projects?id=aico&settings=1',
+      )
+    },
+  )
+
   it.each(['Subagents working', 'Swarm active'] as const)(
     'shows %s on the parent row',
     (workerActivity) => {

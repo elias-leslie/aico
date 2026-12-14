@@ -109,9 +109,9 @@ export async function billingPdf(
   }
 
   // Wrap the lead sentence and body as one paragraph, measuring each in its actual face.
-  function paragraph(value: string, size: number, lead = '', color = ink) {
-    const step = size * 1.48
-    room(step * 2)
+  function layout(value: string, size: number, lead = '') {
+    type Run = { text: string; x: number; font: typeof regular }
+    const lines: Run[][] = [[]]
     let x = left
     for (const [part, font] of [
       [lead, bold],
@@ -120,11 +120,10 @@ export async function billingPdf(
       if (!part) continue
       let line = ''
       function emit() {
-        draw(line, x, size, font, color)
+        if (line) lines.at(-1)!.push({ text: line, x, font })
+        lines.push([])
         line = ''
         x = left
-        y -= step
-        room(step)
       }
       const fits = (text: string) => measure(text, font, size) <= right - x
       for (const word of safe(part).split(/ +/)) {
@@ -139,10 +138,23 @@ export async function billingPdf(
           line += char
         }
       }
-      draw(line, x, size, font, color)
+      if (line) lines.at(-1)!.push({ text: line, x, font })
       x += measure(line + ' ', font, size)
     }
-    y -= step
+    return { lines, size, step: size * 1.48 }
+  }
+
+  function printParagraph({ lines, size, step }: ReturnType<typeof layout>, color = ink) {
+    for (const [i, runs] of lines.entries()) {
+      // Keep the first and last pair of lines together across page breaks.
+      room(step * (i === 0 || i === lines.length - 2 ? Math.min(2, lines.length) : 1))
+      for (const { text, x, font } of runs) draw(text, x, size, font, color)
+      y -= step
+    }
+  }
+
+  function paragraph(value: string, size: number, lead = '', color = ink) {
+    printParagraph(layout(value, size, lead), color)
   }
 
   const payee = [profile?.payee, profile?.business].filter(Boolean).join('  /  ')
@@ -277,10 +289,24 @@ export async function billingPdf(
   }
   if (paragraphs?.length) {
     const sentences = new Intl.Segmenter('en', { granularity: 'sentence' })
-    for (const text of paragraphs) {
-      const first = sentences.segment(text).containing(0)?.segment ?? ''
-      paragraph(text.slice(first.length), progress ? 12 : 11.2, first)
-      y -= progress ? 15 : 10
+    const gap = progress ? 15 : 10
+    const wrap = (size: number) =>
+      paragraphs.map((text) => {
+        const first = sentences.segment(text).containing(0)?.segment ?? ''
+        return layout(text.slice(first.length), size, first)
+      })
+    // If a summary just spills over, use the invoice's body size. Never
+    // truncate reviewed text or keep shrinking type for a longer report.
+    const fits = (blocks: ReturnType<typeof wrap>) =>
+      y - blocks.reduce((total, b) => total + b.lines.length * b.step + gap, -gap) >= 86
+    let blocks = wrap(progress ? 12 : 11.2)
+    if (progress && !fits(blocks)) {
+      const compact = wrap(11.2)
+      if (fits(compact)) blocks = compact
+    }
+    for (const block of blocks) {
+      printParagraph(block)
+      y -= gap
     }
   } else if (presentation.deliverables.length) {
     for (const group of presentation.deliverables) {

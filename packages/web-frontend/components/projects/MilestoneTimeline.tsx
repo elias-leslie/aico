@@ -15,6 +15,7 @@ type Item = {
 interface Props {
   milestones: readonly Item[]
   today: string
+  shared?: boolean
   onMove: (id: string, target: string) => void
   disabled: boolean
 }
@@ -30,6 +31,7 @@ const position = (value: number, start: number, end: number) =>
 export function MilestoneTimeline({
   milestones,
   today,
+  shared = false,
   onMove,
   disabled,
 }: Props) {
@@ -47,9 +49,14 @@ export function MilestoneTimeline({
   return (
     <figure className={css.chart} aria-label="Milestone timeline">
       <figcaption>
-        <span>Today · {formatDateLong(today)}</span>
+        <span>
+          {shared ? 'As of ' : 'Today · '}
+          {formatDateLong(today)}
+        </span>
         {rows.some((row) => !row.done) &&
-          'Drag a marker or use arrow keys. Confirmed dates open for review.'}
+          (shared
+            ? 'Drag a marker or use the arrow keys to suggest a date.'
+            : 'Drag a marker or use arrow keys. Confirmed dates open for review.')}
       </figcaption>
       <div className={css.axis} aria-hidden="true">
         <span>{formatDateLong(iso(start))}</span>
@@ -59,6 +66,7 @@ export function MilestoneTimeline({
         <Marker
           key={item.id}
           item={item}
+          shared={shared}
           start={start}
           end={end}
           now={now}
@@ -72,12 +80,13 @@ export function MilestoneTimeline({
 
 function Marker({
   item,
+  shared,
   start,
   end,
   now,
   disabled,
   onMove,
-}: Pick<Props, 'disabled' | 'onMove'> & {
+}: Pick<Props, 'disabled' | 'onMove' | 'shared'> & {
   item: Item & { target: string }
   start: number
   end: number
@@ -132,10 +141,16 @@ function Marker({
   const label = formatDateLong(date)
   return (
     <div className={css.row} data-confirmed={confirmed} data-done={item.done}>
-      <div className={css.label}>
+      <div className={css.label} data-shared={shared}>
         <span title={item.title}>{item.title}</span>
         <time dateTime={date}>
-          {item.done && 'Done · '}
+          {item.done
+            ? 'Done · '
+            : shared
+              ? confirmed
+                ? 'Confirmed · '
+                : 'Tentative · '
+              : ''}
           {label}
         </time>
       </div>
@@ -157,7 +172,9 @@ function Marker({
               max={end}
               value={value}
               disabled={disabled}
-              aria-label={'Move ' + item.title}
+              aria-label={
+                (shared ? 'Suggest a date for ' : 'Move ') + item.title
+              }
               aria-valuetext={label + (confirmed ? ' confirmed' : ' tentative')}
               title={item.title + ' · ' + label}
               onChange={(event) => {

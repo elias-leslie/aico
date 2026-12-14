@@ -64,6 +64,33 @@ function countIn(
     .filter((member) => member.entry.state?.group === group).length
 }
 
+/** Give each project its own reusable window. Refocusing an open settings
+ * sheet must not reload the form or discard edits to another project. */
+function openSettingsWindow(projectId: string): boolean {
+  if (!window.matchMedia?.('(pointer: fine)').matches) return false
+  const id = encodeURIComponent(projectId)
+  const href = `/projects/window?id=${id}&settings=1`
+  try {
+    const popup = window.open(
+      '',
+      'aico-project-' + id,
+      'popup,width=720,height=860',
+    )
+    if (!popup || popup.closed) return false
+    popup.opener = window
+    if (
+      popup.location.pathname.replace(/\/$/, '') + popup.location.search !==
+      href
+    )
+      popup.location.replace(href)
+    popup.focus()
+    return true
+  } catch {
+    // A restricted browser or a window now at another origin. Keep settings inline.
+    return false
+  }
+}
+
 /** The active and quiet project menus offer the same permitted actions. */
 function useProjectMenu(projectId: string) {
   const frame = useFrame()
@@ -117,6 +144,7 @@ function useProjectMenu(projectId: string) {
         ),
         onSelect: () => {
           closePopover?.()
+          if (openSettingsWindow(projectId)) return
           if (frame) frame.open(settingsHref)
           else window.location.assign(settingsHref)
         },

@@ -172,3 +172,24 @@ it('paginates long paragraphs and unbroken words without dropping final charges 
   expect(doc.text).toContain('Total due')
   expect(doc.text).toContain('$3,400.00')
 })
+
+it('keeps two substantial progress paragraphs on one page without losing the closing outcome', async () => {
+  const invoice = snapshot()
+  const copy = invoice.presentation.narrative
+  copy.highlight =
+    'By noon on launch day, ten visitors and three community groups had signed up. All thirteen records were backed up.'
+  copy.progress = [
+    'We launched the new site ahead of the Sunday event. ' +
+      'We tested the sign-up forms on phones and desktops, reviewed the results and improved the design. '.repeat(
+        7,
+      ),
+    'We checked traffic, backups and service availability. ' +
+      'We verified the listings, handled questions from the team and planned what to test next. '.repeat(
+        10,
+      ) +
+      'The pilot is ready for team review.',
+  ]
+  const doc = await render(invoice, 'progress', true)
+  expect(doc.text).toContain('The pilot is ready for team review.')
+  expect(doc.pages).toBe(1)
+})

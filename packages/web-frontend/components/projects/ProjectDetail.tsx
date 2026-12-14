@@ -167,6 +167,7 @@ export function ProjectDetail({
   onSettingsClosed,
   initialTab,
   onBack,
+  onNewSession = requestNewSession,
 }: {
   id: string
   /** A badge tapped in the list opens its rows here once they arrive. */
@@ -176,7 +177,8 @@ export function ProjectDetail({
   editEnvironments?: boolean
   onSettingsClosed?: () => void
   initialTab?: string | null
-  onBack: () => void
+  onBack?: () => void
+  onNewSession?: (id: string) => void
 }) {
   const auth = useAuthSession()
   const isOwner = !auth.isCollaborator
@@ -232,10 +234,12 @@ export function ProjectDetail({
 
   return (
     <div className={styles.detail} ref={activity}>
-      <button type="button" className={styles.back} onClick={onBack}>
-        <BackIcon />
-        Projects
-      </button>
+      {onBack && (
+        <button type="button" className={styles.back} onClick={onBack}>
+          <BackIcon />
+          Projects
+        </button>
+      )}
       {!project && query.isPending && <DetailSkeleton />}
       {!project && query.isError && (
         <div className={styles.problem} role="alert">
@@ -263,7 +267,7 @@ export function ProjectDetail({
                 <button
                   type="button"
                   className="lantern-btn small"
-                  onClick={() => requestNewSession(project.id)}
+                  onClick={() => onNewSession(project.id)}
                 >
                   <Plus size={14} aria-hidden="true" />
                   New session

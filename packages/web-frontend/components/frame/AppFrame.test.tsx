@@ -144,6 +144,8 @@ describe('AppFrame', () => {
     '/notes?new=note',
     '/invite?id=one',
     '/approve-hours?project=sample&id=one',
+    '/review-timeline?project=sample&id=one',
+    '/projects/window?id=sample&settings=1',
   ])('shows %s without mounting the session frame', (path) => {
     show(path)
     expect(screen.getByText('The page')).toBeInTheDocument()

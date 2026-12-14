@@ -39,8 +39,10 @@ export interface Attachment {
   pdf: Buffer
   filename: string
 }
+type TextMessage = Pick<Attachment, 'subject' | 'message'>
 export interface Mail {
   sender: () => string | null
+  sendText?: (to: string, content: TextMessage) => Promise<void>
   send: (to: string, content: Attachment) => Promise<void>
 }
 
@@ -72,23 +74,31 @@ const encoded = (data: Buffer) =>
     .toString('base64')
     .match(/.{1,76}/g)
     ?.join('\r\n') ?? ''
-export function compose(sender: string, to: string, content: Attachment) {
-  const boundary = random()
-  const { subject, pdf, message, filename } = content
+export function compose(sender: string, to: string, content: Attachment | TextMessage) {
+  const headers = [
+    'From: ' + address(sender),
+    'To: ' + to.split(', ').map(address).join(',\r\n '),
+    'Subject: =?utf-8?B?' + Buffer.from(content.subject).toString('base64') + '?=',
+    'MIME-Version: 1.0',
+  ]
+  const text = [
+    'Content-Type: text/plain; charset=utf-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    encoded(Buffer.from(content.message)),
+  ]
+  if (!('pdf' in content))
+    return Buffer.from([...headers, ...text, ''].join('\r\n')).toString('base64url')
+  const { pdf, filename } = content
   if (!/^[a-z\d_-]+\.pdf$/i.test(filename)) throw new Error('Invalid attachment name')
+  const boundary = random()
   return Buffer.from(
     [
-      'From: ' + address(sender),
-      'To: ' + to.split(', ').map(address).join(',\r\n '),
-      'Subject: =?utf-8?B?' + Buffer.from(subject).toString('base64') + '?=',
-      'MIME-Version: 1.0',
+      ...headers,
       'Content-Type: multipart/mixed; boundary="' + boundary + '"',
       '',
       '--' + boundary,
-      'Content-Type: text/plain; charset=utf-8',
-      'Content-Transfer-Encoding: base64',
-      '',
-      encoded(Buffer.from(message)),
+      ...text,
       '--' + boundary,
       'Content-Type: application/pdf',
       'Content-Disposition: attachment; filename="' + filename + '"',
@@ -283,23 +293,20 @@ export function registerMail(router: Router, host: string | null, env = process.
     },
     { ownerOnly: true },
   )
-  return {
-    sender: () => saved()?.sender ?? null,
-    async send(to, content) {
-      const connection = saved()
-      if (!connection) throw new HttpError(409, 'Connect your Gmail account in Settings.')
-      const { access_token } = await exchange(connection, {
-        refresh_token: connection.refresh_token,
-        grant_type: 'refresh_token',
-      })
-      const sent = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-        method: 'POST',
-        redirect: 'error',
-        headers: { Authorization: 'Bearer ' + access_token, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ raw: compose(connection.sender, to, content) }),
-      })
-      if (!sent.ok)
-        throw new HttpError(502, 'Gmail did not accept the email. Check the connection.')
-    },
+  async function send(to: string, content: Attachment | TextMessage) {
+    const connection = saved()
+    if (!connection) throw new HttpError(409, 'Connect your Gmail account in Settings.')
+    const { access_token } = await exchange(connection, {
+      refresh_token: connection.refresh_token,
+      grant_type: 'refresh_token',
+    })
+    const sent = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+      method: 'POST',
+      redirect: 'error',
+      headers: { Authorization: 'Bearer ' + access_token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ raw: compose(connection.sender, to, content) }),
+    })
+    if (!sent.ok) throw new HttpError(502, 'Gmail did not accept the email. Check the connection.')
   }
+  return { sender: () => saved()?.sender ?? null, send, sendText: send }
 }

@@ -38,6 +38,10 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.label[data-shared="true"] span {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .track {
   position: relative;
   height: 44px;
@@ -115,5 +119,9 @@
     margin-top: 10px;
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 8px;
+  }
+  .label[data-shared="true"] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
   }
 }

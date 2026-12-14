@@ -73,3 +73,12 @@ it('validates each delivery address and encodes the attachment and subject', () 
   expect(mime).toContain('application/pdf')
   expect(mime).toContain('c2FtcGxl')
 })
+
+it('sends a timeline link as text without a billing attachment', () => {
+  const message = 'Review dates\nhttps://app.example.org/review-timeline?id=test'
+  const raw = compose('from@example.com', 'to@example.org', { subject: 'Review dates', message })
+  const mime = Buffer.from(raw, 'base64url').toString()
+  expect(mime).not.toContain('multipart')
+  expect(mime).not.toContain('application/pdf')
+  expect(Buffer.from(mime.split('\r\n\r\n')[1], 'base64').toString()).toBe(message)
+})

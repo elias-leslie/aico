@@ -5,8 +5,8 @@ import { useEffect, useRef } from 'react'
 const EVENT = 'aico:new-session'
 
 /** Ask for the New session dialog with a project already picked ("New session here"). */
-export function requestNewSession(projectId: string): void {
-  window.dispatchEvent(new CustomEvent(EVENT, { detail: { projectId } }))
+export function requestNewSession(projectId: string, target = window): void {
+  target.dispatchEvent(new CustomEvent(EVENT, { detail: { projectId } }))
 }
 
 /** Hear those requests; the session side opens its dialog on the project. */

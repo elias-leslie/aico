@@ -45,6 +45,8 @@ function show(milestones: unknown[] = [pilot], owner = true) {
   const api = vi.fn(async (url: string, init?: RequestInit) => {
     if (url.startsWith('/api/projects/orchard/timeline'))
       return Response.json({ days: [], end: true })
+    if (url.endsWith('/milestones/share'))
+      return new Response(null, { status: 404 })
     if (url !== '/api/projects/orchard/milestones') throw new Error(url)
     return init?.method === 'POST'
       ? post(JSON.parse(String(init.body)))

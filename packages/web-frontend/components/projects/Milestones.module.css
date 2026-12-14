@@ -149,6 +149,63 @@
   padding: 10px 0;
   cursor: pointer;
 }
+.sharing {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  margin: 4px 0;
+}
+.shareButton,
+.preview {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 7px;
+  min-height: 32px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--lantern);
+  cursor: pointer;
+  flex-wrap: wrap;
+}
+.shareButton {
+  background: none;
+  border: 0;
+  padding: 0;
+}
+.shareButton[aria-expanded="true"] svg:first-child {
+  transform: rotate(90deg);
+}
+.preview:hover,
+.shareButton:hover {
+  text-decoration: underline;
+}
+.sharing .fields {
+  margin-top: 0;
+}
+.sharing small {
+  color: var(--mist);
+  font-size: 12.5px;
+  font-weight: 400;
+}
+.feedback {
+  padding: 10px 0 0 12px;
+  border-left: 2px solid var(--lantern);
+}
+.feedback h3 {
+  font-weight: 600;
+  font-size: 14px;
+  margin: 0;
+}
+.reply {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 12px 0;
+}
+.reply + .reply {
+  border-top: 1px solid var(--frame-edge);
+}
 @media (max-width: 1023px) {
   .fields :is(input, textarea) {
     font-size: 16px;
@@ -156,7 +213,9 @@
   .fields .confirm {
     min-height: 44px;
   }
-  .finished > summary {
+  .finished > summary,
+  .shareButton,
+  .preview {
     min-height: 44px;
   }
 }

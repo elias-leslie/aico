@@ -101,6 +101,7 @@ import { registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
 import { ThermalGuardDelivery } from './thermal-guard'
 import { TimeActivityRecorder } from './time'
+import { registerTimelineShare } from './timeline-share'
 import { registerTrayRoutes } from './tray'
 import { registerUsageRoutes } from './usage-routes'
 import { loadUsersConfig, UserDirectory } from './users'
@@ -282,7 +283,7 @@ function serve(): void {
           .catch(() => console.warn('[aico-web] Provider catalog check failed'))
       await Promise.all([router.tick(), thermal.tick()])
       if (config.ownerTether && !standby)
-        await runDueMilestones().catch(() =>
+        await Promise.all([runDueMilestones(), syncFeedbackNotices()]).catch(() =>
           console.warn('[aico-web] Could not prepare project milestone reminders'),
         )
       if (config.ownerTether && registryRef) {
@@ -459,10 +460,19 @@ function serve(): void {
       timeRecorder.record(event)
     },
   })
+  const mail = registerMail(api, config.publicHost)
+  const syncFeedbackNotices = registerTimelineShare(api, {
+    registry,
+    store,
+    mail,
+    users: () => users,
+    publicHost: config.publicHost,
+    asks: tetherAsks(tether),
+  })
   registerTimeApi(api, {
     asks: tetherAsks(tether),
     publicHost: config.publicHost,
-    mail: registerMail(api, config.publicHost),
+    mail,
     schedule: (run) => {
       if (!standby) monthly = run
     },

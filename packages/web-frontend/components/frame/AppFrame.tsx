@@ -15,6 +15,8 @@ import { settingsPlaceAt } from './settings-places'
  * offline captures and mockups (they work from the saved copy). */
 const STANDALONE = [
   '/approve-hours',
+  '/review-timeline',
+  '/projects/window',
   '/invite',
   '/notes',
   '/workbench',

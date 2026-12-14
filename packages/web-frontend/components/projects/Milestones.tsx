@@ -1,6 +1,11 @@
 'use client'
 
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  useIsMutating,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { Check, ChevronRight, Plus, Sparkles } from 'lucide-react'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { formatDateLong as date } from '@/lib/api/time'
@@ -8,6 +13,7 @@ import { ApiError, apiFetch } from '@/lib/api-fetch'
 import css from './Milestones.module.css'
 import { MilestoneTimeline } from './MilestoneTimeline'
 import shared from './ProjectsPage.module.css'
+import { ShareTimeline, sharingKey } from './ShareTimeline'
 
 const outlook = {
   unknown: 'Uncertain',
@@ -373,6 +379,7 @@ export function Milestones({ project }: { project: string }) {
   })
   const [expanded, setExpanded] = useState<string>()
   const [editing, setEditing] = useState<Edit>()
+  const sharing = useIsMutating({ mutationKey: sharingKey(project) }) > 0
   const milestones = query.data?.milestones ?? []
   const active = milestones.filter((m) => !m.done)
   const finished = milestones.filter((m) => m.done)
@@ -409,8 +416,19 @@ export function Milestones({ project }: { project: string }) {
   const data = query.data
   useEffect(() => {
     if (!data) return
-    const visit = () => {
+    const visit = (event?: HashChangeEvent) => {
       if (window.location.hash !== '#milestones') return
+      const linkedProject = new URLSearchParams(window.location.search).get(
+        'id',
+      )
+      if (linkedProject && linkedProject !== project) return
+      if (event) {
+        // Needs you can return to a roadmap that's already on screen.
+        void client.invalidateQueries({ queryKey: sharingKey(project) })
+        void client.invalidateQueries({
+          queryKey: ['projects', 'milestones', project],
+        })
+      }
       const pending = data.milestones.find(
         (m) => due(m, m.checkOn, data.today) || due(m, m.target, data.today),
       )
@@ -426,7 +444,7 @@ export function Milestones({ project }: { project: string }) {
     visit()
     window.addEventListener('hashchange', visit)
     return () => window.removeEventListener('hashchange', visit)
-  }, [data])
+  }, [client, data, project])
   if (
     !data &&
     (!query.error ||
@@ -441,7 +459,7 @@ export function Milestones({ project }: { project: string }) {
     )
   const move = (id: string, target: string) => {
     const item = active.find((m) => m.id === id)
-    if (!item || item.target === target || update.isPending) return
+    if (!item || item.target === target || update.isPending || sharing) return
     if (item.confirmed) {
       update.reset()
       setEditing({ item, proposed: target })
@@ -476,7 +494,7 @@ export function Milestones({ project }: { project: string }) {
           setEditing({ item })
         }}
         run={(action) => update.mutate({ action, milestone: { id, version } })}
-        busy={update.isPending}
+        busy={update.isPending || sharing}
         reviewing={
           update.isPending &&
           update.variables.milestone.id === id &&
@@ -495,14 +513,14 @@ export function Milestones({ project }: { project: string }) {
     >
       <div className={shared.laneHeadRow}>
         <h2 className={shared.laneHead}>
-          Milestones<span className={shared.laneHint}>Private</span>
+          Milestones<span className={shared.laneHint}>Private plan</span>
         </h2>
         {data && editing === undefined && (
           <button
             type="button"
             className={shared.laneAddBtn}
             aria-label="Add milestone"
-            disabled={update.isPending}
+            disabled={update.isPending || sharing}
             onClick={() => {
               update.reset()
               setEditing({ item: null })
@@ -524,6 +542,16 @@ export function Milestones({ project }: { project: string }) {
             Try again
           </button>
         </p>
+      )}
+      {data && (
+        <ShareTimeline
+          key={project}
+          project={project}
+          milestones={milestones}
+          editing={!!editing}
+          disabled={update.isPending || query.isFetching || query.isError}
+          refresh={query.refetch}
+        />
       )}
       {changed ? (
         <p role="alert">
@@ -569,7 +597,7 @@ export function Milestones({ project }: { project: string }) {
             <MilestoneTimeline
               milestones={milestones}
               today={data.today}
-              disabled={update.isPending}
+              disabled={update.isPending || sharing}
               onMove={move}
             />
           )}

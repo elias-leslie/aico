@@ -1,0 +1,119 @@
+.page {
+  display: flex;
+  height: var(--terminal-viewport-height, 100dvh);
+  overflow-y: auto;
+  padding: max(16px, env(safe-area-inset-top)) 12px
+    max(16px, env(safe-area-inset-bottom));
+  background: var(--ink);
+  color: var(--bone);
+  font: 16px / 1.5 var(--font-ui);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.panel {
+  margin: auto;
+  width: min(100%, 50rem);
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: clamp(16px, 4vw, 32px);
+  background: var(--rim);
+  border: 1px solid var(--frame-edge);
+  border-radius: 16px;
+}
+.panel h1 {
+  font: 600 clamp(26px, 5vw, 34px) / 1.25 var(--font-display);
+}
+.panel h2 {
+  font: 500 21px / 1.25 var(--font-display);
+}
+.panel header strong {
+  color: var(--lantern);
+  display: block;
+  margin-bottom: 5px;
+}
+.panel p,
+.panel small {
+  color: color-mix(in srgb, var(--mist) 60%, var(--bone));
+}
+.panel p {
+  font-size: 15px;
+}
+.panel .preview,
+.panel p[role="status"] {
+  background: var(--term-accent-soft);
+  padding: 10px 14px;
+  border-radius: 8px;
+  color: var(--bone);
+}
+.panel p[role="status"] {
+  color: var(--jade);
+}
+.panel p[role="alert"] {
+  color: var(--lantern);
+}
+.panel figure,
+.editor {
+  border-top: 1px solid var(--frame-edge);
+  padding-top: 16px;
+}
+.unscheduled {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 14px;
+}
+.unscheduled small {
+  white-space: nowrap;
+}
+.editor fieldset {
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  margin: 14px 0 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.editor label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+}
+.editor :is(input, select, textarea) {
+  background: var(--ink);
+  border: 1px solid var(--paper-veil);
+  border-radius: 8px;
+  padding: 10px 12px;
+  width: 100%;
+  min-width: 0;
+  font: inherit;
+}
+.editor textarea {
+  resize: vertical;
+}
+.editor small {
+  line-height: 1.4;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.panel button {
+  min-height: 44px;
+  white-space: normal;
+  height: auto;
+  flex: 1 1 auto;
+}
+.panel :is(input, select, textarea, button):focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+@media (max-width: 540px) {
+  .panel > .actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
