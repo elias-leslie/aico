@@ -61,6 +61,7 @@ import {
 import { activeBlocks, agreement, billingCycle, midnight } from './billing-cycle'
 import {
   approvedCopy,
+  cleanBillingNote,
   draftKey,
   draftNotice,
   editDraft,
@@ -81,6 +82,7 @@ import {
 } from './billing-mail'
 import { reviewNarrative, savedNarrative } from './billing-narrative'
 import { billingPdf, money } from './billing-pdf'
+import { type Adjustment, invoiceTime, resolveTime } from './billing-reconciliation'
 import {
   type CollabStateSync,
   personIdForEmail,
@@ -1744,6 +1746,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     return Math.max(0, Math.round(prior.retainer_summary.remaining_minutes))
   }
 
+  // Issued cycles are frozen. A logged entry left off that bill (including
+  // a change covered by another line) must not start consuming hours again.
+  const frozenMinutes = (project: { id: string; name: string }, entries: TimeEntryRow[]) => {
+    const frozen = new Map<string, number>()
+    for (const invoice of listAllProjectInvoices(project.id, project.name)) {
+      if (!invoice.presentation?.cycle) continue
+      const minutes = new Map(invoice.line_items.map((line) => [line.entry_id, line.minutes]))
+      for (const e of entries) {
+        if (e.started_at >= invoice.range_start && e.started_at <= invoice.range_end)
+          frozen.set(e.id, minutes.get(e.id) ?? 0)
+      }
+    }
+    return frozen
+  }
+
   const computeMonthlyRetainerBurn = (
     project: { id: string; name: string; settings: ProjectSettings },
     monthRaw: string,
@@ -1760,11 +1777,22 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     })
     const prefs = preferences(deps.store, project.id)
     const rules = publicTextPolicy(deps.registry, deps.store, project.id)
-    const billableMinutes = entries.reduce((sum, entry) => {
+    const plan = agreement(deps.store, project.id)
+    const owner = plan?.owner
+    const scoped = plan && owner ? entries.filter((e) => cycleEntry(e, owner, plan)) : entries
+    const frozen = plan ? frozenMinutes(project, scoped) : new Map<string, number>()
+    const reviews = plan
+      ? draftReviews(deps.store, { ...project, rootPath: null }, scoped, rules, prefs)
+      : null
+    const choices = reviews
+      ? monthlyReview(deps.store, scoped, reviews, rules, bounds.fromDate).status.reconciled
+      : []
+    const billableMinutes = invoiceTime(scoped, choices).reduce((sum, entry) => {
       if (entry.started_at < bounds.fromIso || entry.started_at > bounds.toIso) return sum
+      if (frozen.has(entry.id)) return sum + frozen.get(entry.id)!
       if (entry.status !== 'invoiced') {
-        const review = reviewFor(deps.store, entry, rules, prefs)
-        if (review.mixed || review.view.state === 'excluded') return sum
+        const review = reviews?.get(entry.id) ?? reviewFor(deps.store, entry, rules, prefs)
+        if ((!plan && review.mixed) || review.view.state === 'excluded') return sum
       }
       return sum + effectiveMinutes(entry)
     }, 0)
@@ -2323,15 +2351,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
       const prefs = preferences(deps.store, project.id)
       const rules = collab ? null : publicTextPolicy(deps.registry, deps.store, project.id)
-      const reviews = rules ? draftReviews(deps.store, project, visibleEntries, rules, prefs) : null
+      const reviews = rules
+        ? draftReviews(deps.store, project, cycle ? allInRange : visibleEntries, rules, prefs)
+        : null
+      let allocations: Adjustment[] = []
+      const frozen = plan && cycle ? frozenMinutes(project, allInRange) : new Map<string, number>()
       if (plan && cycle && rules && reviews) {
         const { status, work } = monthlyReview(
           deps.store,
-          allInRange.filter((e) => cycleEntry(e, me.email, plan)),
+          allInRange.filter((e) => !frozen.has(e.id) && cycleEntry(e, me.email, plan)),
           reviews,
           rules,
           cycle.from,
         )
+        allocations = status.reconciled
         if (
           shouldRefresh &&
           deps.schedule &&
@@ -2431,13 +2464,19 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       let approvedMinutes = 0
       let invoicedMinutes = 0
       let billableCents = 0
+      const charged = new Map(
+        allocations.map((a) => [a.id, a.action === 'include' ? a.minutes : 0]),
+      )
       for (const entry of formattedEntries) {
         if (!entry.billable) continue
-        billableMinutes += entry.effective_minutes
-        billableCents += entry.amount_cents
-        if (entry.status === 'draft') draftMinutes += entry.effective_minutes
-        else if (entry.status === 'approved') approvedMinutes += entry.effective_minutes
-        else if (entry.status === 'invoiced') invoicedMinutes += entry.effective_minutes
+        const minutes = frozen.get(entry.id) ?? charged.get(entry.id) ?? entry.effective_minutes
+        billableMinutes += minutes
+        billableCents += entry.effective_minutes
+          ? Math.round((entry.amount_cents * minutes) / entry.effective_minutes)
+          : 0
+        if (entry.status === 'draft') draftMinutes += minutes
+        else if (entry.status === 'approved') approvedMinutes += minutes
+        else if (entry.status === 'invoiced') invoicedMinutes += minutes
       }
       const unattendedAgentMinutes = agentHours
         .filter((a) => !a.included)
@@ -3696,7 +3735,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       let reviewCount = 0
       let draftCount = 0
       let blockingCount = 0
-      const eligible = reconciledCandidates.filter((entry) => {
+      let eligible = reconciledCandidates.filter((entry) => {
         if (entry.invoice_id || entry.status === 'invoiced') return true
         const minutes = effectiveMinutes(entry)
         if (
@@ -3711,7 +3750,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         const { view, mixed, outcomeKey } = assessment
         if (view.state === 'excluded') return false
         if (cycle) {
-          if (mixed || (assessment.manual && view.state === 'review')) blockingCount++
+          // Monthly review handles evidence conflicts and any explicit owner allocations.
           return true
         }
         if (entry.status === 'approved' && view.state === 'ready' && outcomeKey) {
@@ -3771,6 +3810,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           }
         : undefined
       if (checked) {
+        eligible = invoiceTime(eligible, checked.status.reconciled)
+        blockingCount = checked.status.flags.filter((f) => {
+          const review = previews?.get(f.id)
+          return review?.mixed || (review?.manual && review.view.state === 'review')
+        }).length
         Object.assign(work, checked.work)
         if (
           !preview &&
@@ -3931,6 +3975,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const revision = fingerprint([
         ...(cycle
           ? [
+              checked?.status,
               delivery(deps.store, project.id),
               milestoneDates(deps.store, project.id),
               deps.mail?.sender(),
@@ -3969,6 +4014,57 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     }
     return preview ? deps.store.previewBilling(calculate) : calculate()
   }
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/clean-note',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const body = objectBody(await ctx.body())
+      return cleanBillingNote(
+        requiredString(body, 'note', { max: 2000 }),
+        project.rootPath ?? process.cwd(),
+      )
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/reconcile',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      const body = objectBody(await ctx.body())
+      const plan = agreement(deps.store, project.id)
+      if (!plan || body.monthly !== true)
+        throw new HttpError(422, 'Choose a monthly billing period.')
+      const { result } = await prepareInvoiceInput(
+        project,
+        { range_start: body.range_start, range_end: body.range_end, monthly: true },
+        ctx.user,
+        true,
+      )
+      if (!result.ok || !result.workReview || body.revision !== result.revision)
+        throw new HttpError(409, 'Billing changed. Refresh to see the current entries.')
+      const saved = resolveTime(
+        deps.store,
+        project.id,
+        result.workReview,
+        body.entries,
+        project.settings.billing_round_min || DEFAULT_BILLING_ROUND_MIN,
+        now(),
+      )
+      if (deps.schedule) {
+        const range = billingCycle(plan, requiredString(body, 'range_start'))
+        const owner = currentUserIdentity(ctx.user, deps.users?.()).email
+        void checkCycle(project, owner, range, plan, now())
+          .then(() => queueDrafts(project.id, owner))
+          .catch(() => console.warn('[aico-web] Monthly work review unavailable for', project.id))
+      }
+      return saved
+    },
+    { ownerOnly: true },
+  )
 
   function requestedCost(invoice: InvoiceSnapshot, minutes: number) {
     return Math.round((minutes * (invoice.retainer_summary?.overage_rate_cents ?? 0)) / 60)
@@ -4189,7 +4285,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   async function closeDraft(
     id: string,
     period: string,
-    kind: 'request' | 'invoice',
+    kind: 'request' | 'invoice' | 'review',
     how: 'done' | 'withdraw',
   ) {
     const key = draftKey(id, period, kind)
@@ -4348,9 +4444,21 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         result.behindPeers?.length
       )
       const kind = offset === -1 ? 'invoice' : 'request'
+      if (
+        kind === 'request' &&
+        result.invoice.expenses_cents > Math.max(plan.expenseLimit, approved.expenseCents)
+      )
+        note('costs', 'Project expenses exceed the recorded approval.')
+      // One actionable reminder, even below the extra-hours threshold. Reuse
+      // the draft itself when the hold clears so owner edits aren't lost.
+      if (deps.asks && deps.publicHost && result.workReview?.flaggedMinutes) {
+        await closeDraft(id, range.from, 'request', 'withdraw')
+        await closeDraft(id, range.from, 'invoice', 'withdraw')
+        await draftNotice(deps.store, deps.asks, deps.publicHost, result.invoice, 'review', true)
+        continue
+      }
+      await closeDraft(id, range.from, 'review', 'done')
       if (kind === 'request') {
-        if (result.invoice.expenses_cents > Math.max(plan.expenseLimit, approved.expenseCents))
-          note('costs', 'Project expenses exceed the recorded approval.')
         if (
           !options.enabled &&
           burn &&

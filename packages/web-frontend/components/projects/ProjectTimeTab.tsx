@@ -46,6 +46,7 @@ import {
   useUpdateTimeEntry,
 } from '@/lib/hooks/use-time'
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
+import { CleanUpNote } from './CleanUpNote'
 import { ClientSetup } from './ClientSetup'
 import { InvoiceSheet } from './InvoiceSheet'
 import { AgreementForm, MonthlyBilling, type Section } from './MonthlyBilling'
@@ -369,6 +370,7 @@ function EntryRow({
 
 function ExpenseRow({
   expense,
+  ownerProject,
   showPerson,
   canEdit,
   busy,
@@ -378,6 +380,7 @@ function ExpenseRow({
   onDelete,
 }: {
   expense: ProjectExpenseView
+  ownerProject?: string
   showPerson: boolean
   canEdit: boolean
   busy: boolean
@@ -501,6 +504,15 @@ function ExpenseRow({
               />
             </label>
           </div>
+          {ownerProject && (
+            <CleanUpNote
+              project={ownerProject}
+              note={editNote}
+              max={1000}
+              apply={setEditNote}
+              disabled={busy}
+            />
+          )}
           {editError && (
             <p className={styles.errorText} role="alert">
               {editError}
@@ -1221,6 +1233,15 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
               />
             </div>
           </div>
+          {isOwner && data?.is_owner && (
+            <CleanUpNote
+              project={project.id}
+              note={manualNote}
+              apply={setManualNote}
+              max={1000}
+              disabled={createMut.isPending}
+            />
+          )}
           {manualError && (
             <p className={styles.errorText} role="alert">
               {manualError}
@@ -1434,6 +1455,15 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
                         />
                       </label>
                     </div>
+                    {isOwner && data?.is_owner && (
+                      <CleanUpNote
+                        project={project.id}
+                        note={expNote}
+                        apply={setExpNote}
+                        max={1000}
+                        disabled={createExpMut.isPending}
+                      />
+                    )}
                     {expError && (
                       <p className={styles.errorText} role="alert">
                         {expError}
@@ -1509,6 +1539,9 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
                     <ExpenseRow
                       key={expense.id}
                       expense={expense}
+                      ownerProject={
+                        isOwner && data?.is_owner ? project.id : undefined
+                      }
                       showPerson={showPerson}
                       canEdit={canEditExp}
                       busy={busy}

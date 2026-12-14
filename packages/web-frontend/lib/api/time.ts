@@ -470,12 +470,34 @@ interface InvoiceReview {
   blockingCount?: number
 }
 
+interface ReviewedTime {
+  id: string
+  started_at: string
+  minutes: number
+  reason: string
+}
+
+export interface BillingDecision {
+  id: string
+  action: 'include' | 'omit' | 'reopen'
+  minutes?: number
+  reason?: string
+}
+
 export interface InvoiceWorkReview {
   narrativePending?: boolean
   pendingMinutes: number
   flaggedMinutes: number
   reviewedMinutes: number
-  flags: { id: string; started_at: string; minutes: number; reason: string }[]
+  flags: (ReviewedTime & {
+    suggestion?: string
+    evidence?: string[]
+    canInclude?: boolean
+  })[]
+  reconciled?: (ReviewedTime & {
+    action: 'covered' | 'omit' | 'include'
+    recordedMinutes?: number
+  })[]
 }
 
 export type InvoicePreviewResult =

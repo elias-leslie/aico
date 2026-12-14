@@ -114,6 +114,50 @@
 .panel summary {
   cursor: pointer;
 }
+.review,
+.cleanup,
+.decision {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+.cleanup {
+  flex-basis: 100%;
+  justify-items: start;
+  overflow-wrap: anywhere;
+}
+.cleanup p {
+  white-space: pre-wrap;
+}
+.selectTime {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.selectTime input {
+  accent-color: var(--lantern);
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+}
+.editorBody .review {
+  margin-bottom: 14px;
+}
+.decision {
+  border-top: 1px solid var(--frame-edge);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.decision .form {
+  margin: 0;
+}
+.decision strong {
+  font-weight: 600;
+}
+.decision details {
+  color: var(--mist);
+  font-size: 13px;
+}
 .form {
   margin: 14px 0;
   align-items: end;

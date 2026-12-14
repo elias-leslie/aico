@@ -763,8 +763,20 @@ export class History {
   list(
     options: { limit?: number; tool?: string; project?: string; session?: string } = {},
   ): SessionSummary[] {
-    const where = ['ignored = 0', 'parent_id IS NULL', 'cwd IS NOT NULL']
+    const where = ['ignored = 0', 'parent_id IS NULL']
     const args: (string | number)[] = []
+    // Antigravity transcripts have no cwd. Only an explicit tool + session
+    // lookup may use the observed binding below instead. Never assign a project
+    // from the current pane, which may have resumed an older conversation.
+    if (options.tool === 'agy' && options.session) {
+      const owner = this.db
+        .prepare('SELECT project_id, project_root FROM sessions WHERE id = ?')
+        .get(options.session) as
+        | { project_id: string | null; project_root: string | null }
+        | undefined
+      if (owner && (this.blocked(owner.project_id ?? '') || this.blocked(owner.project_root ?? '')))
+        return []
+    } else where.push('cwd IS NOT NULL')
     if (options.tool) {
       where.push('tool = ?')
       args.push(options.tool)

@@ -652,6 +652,73 @@ describe('routes and command', () => {
     expect(JSON.parse(dump.out).items).toHaveLength(1)
   })
 
+  it('reads Antigravity events through an explicit owner binding without inferring a project', async () => {
+    const h = history()
+    for (const id of ['pilot', 'unbound', 'neri']) {
+      const logs = join(home, '.gemini/antigravity-cli/brain', id, '.system_generated/logs')
+      mkdirSync(logs, { recursive: true })
+      writeFileSync(
+        join(logs, 'transcript_full.jsonl'),
+        jsonl(
+          {
+            type: 'USER_INPUT',
+            created_at: '2026-11-04T10:00:00Z',
+            content: '<USER_REQUEST>Check the signup</USER_REQUEST>',
+          },
+          {
+            type: 'PLANNER_RESPONSE',
+            created_at: '2026-11-04T10:00:01Z',
+            content: 'Verified the signup.',
+          },
+        ),
+      )
+    }
+    await h.scan()
+    const session = 'abcdef12'
+    const list = async (query: string) =>
+      (await callSocket(socket, 'GET', '/v1/history?' + query)).body
+    const scoped = 'tool=agy&session=' + session
+    expect(await list(scoped)).toEqual({ items: [] })
+    h.seenInPane(session, 'agy', 'pilot')
+    h.seenInPane(session, 'agy', 'neri')
+    expect(await list('tool=agy')).toEqual({ items: [] })
+    expect(await list('session=' + session)).toEqual({ items: [] })
+    expect(await list('tool=agy&session=ffff0000')).toEqual({ items: [] })
+    expect(await list(scoped + '&project=pilot')).toEqual({ items: [] })
+    const expected = {
+      items: [
+        expect.objectContaining({
+          id: 'agy:pilot',
+          sessionId: session,
+          tool: 'agy',
+          project: null,
+          cwd: null,
+        }),
+      ],
+    }
+    expect(await list(scoped)).toEqual(expected)
+    store.db
+      .prepare(
+        'INSERT INTO sessions (id, seq, created_at, tool, project_root) VALUES (?, 1, ?, ?, ?)',
+      )
+      .run(session, now, 'agy', '/work/neri')
+    expect(await list(scoped)).toEqual({ items: [] })
+    store.db.prepare('UPDATE sessions SET project_root = ? WHERE id = ?').run('/work/demo', session)
+    expect(await list(scoped)).toEqual(expected)
+    store.db.prepare('DELETE FROM sessions WHERE id = ?').run(session)
+    h.endOwned(session)
+    expect(await list(scoped)).toEqual(expected)
+    const page = await callSocket(socket, 'GET', '/v1/history/agy%3Apilot/events?from=0')
+    expect(page.status).toBe(200)
+    expect(page.body).toMatchObject({
+      items: [
+        { role: 'user', kind: 'text', text: 'Check the signup' },
+        { role: 'assistant', kind: 'text', text: 'Verified the signup.' },
+      ],
+    })
+    expect((await callSocket(socket, 'GET', '/v1/history/agy%3Aneri/events')).status).toBe(404)
+  })
+
   it('answers plainly for a missing or ambiguous id', async () => {
     expect((await run('show', 'nope')).err).toBe(
       'No session nope (aico recent list shows the recent ones).',

@@ -8,6 +8,7 @@ import {
   formatMoney as money,
 } from '@/lib/api/time'
 import { apiFetch } from '@/lib/api-fetch'
+import { CleanUpNote } from './CleanUpNote'
 import css from './MonthlyBilling.module.css'
 
 async function readFile(file: File) {
@@ -51,6 +52,7 @@ export function ClientApprovals({
   const same = cents === limit && (!monthly || approval.scope === 'monthly')
   const file = approval.attachment
   const [note, setNote] = useState<string>()
+  const currentNote = note ?? (same ? (approval.note ?? '') : '')
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const fields = new FormData(e.currentTarget)
@@ -175,10 +177,16 @@ export function ClientApprovals({
               name="note"
               maxLength={2000}
               placeholder="Optional, including verbal approval"
-              value={note ?? (same ? (approval.note ?? '') : '')}
+              value={currentNote}
               onChange={(e) => setNote(e.target.value)}
             />
           </label>
+          <CleanUpNote
+            project={project}
+            note={currentNote}
+            apply={setNote}
+            disabled={working}
+          />
           <label>
             Attach approval (optional)
             <input

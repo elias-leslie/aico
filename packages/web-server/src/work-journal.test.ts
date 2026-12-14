@@ -1,5 +1,6 @@
+import type { Project } from '@aico/tasks'
 import type { TetherClient } from '@aico/tether-client'
-import { expect, it, vi } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebStore } from './db'
 import {
   fingerprint,
@@ -15,6 +16,131 @@ import {
   workNotes,
 } from './invoice-work'
 import { collectWorkNotes } from './work-journal'
+
+it('recovers only owner-linked Antigravity updates missing a working directory', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  onTestFinished(() => store.close())
+  const projectId = 'orchard'
+  const userEmail = 'owner@example.org'
+  const at = Date.parse('2026-12-12T12:00:00Z')
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  store.upsertProjectSettings('other', { billingClient: 'Other Lodge' })
+  const activity = (sessionId: string, kind = 'ws_input', email = userEmail) => {
+    if (email) store.setSessionOwner(sessionId, email, 'User')
+    store.recordTimeActivity({ projectId, userEmail, sessionId, kind, at })
+  }
+  activity('ours')
+  activity('unowned', 'ws_input', '')
+  activity('peer', 'ws_input', 'someone@example.org')
+  activity('visible', 'ws_visible')
+  activity('commit', 'git_commit')
+  activity('moved')
+  const pane = store.createPane({ projectId: 'other', name: 'Other', activeMode: 'agy' })
+  store.link('moved', pane.id, 'agy')
+  store.recordTimeActivity({
+    projectId,
+    userEmail,
+    sessionId: 'ours',
+    kind: 'ws_visible',
+    at: at + 600_000,
+  })
+  const record = {
+    id: 'agy:one',
+    tool: 'agy',
+    project: null,
+    cwd: null,
+    sessionId: 'ours',
+    startedAt: at - 1,
+    endedAt: at + 700_000,
+  }
+  const history = vi.fn(async ({ session }: { session?: string }) => ({
+    items: session
+      ? [
+          record,
+          { ...record, id: 'agy:peer', sessionId: 'peer' },
+          { ...record, id: 'agy:old', startedAt: at - 200, endedAt: at - 100 },
+        ]
+      : [],
+  }))
+  const historyEvents = vi.fn(async () => ({
+    size: 10,
+    newer: null,
+    items: [
+      { at, role: 'user', kind: 'text', text: 'Keep this request out.' },
+      { at, role: 'tool', kind: 'tool_result', text: 'Built the dashboard.' },
+      { at, role: 'assistant', kind: 'thinking', text: 'Reviewed the video.' },
+      {
+        at: at + 1000,
+        role: 'assistant',
+        kind: 'text',
+        text: 'Updated Orchard signup forms. Updated Other Lodge. Changed their logo. Orchard private costs were $200. Checked Other Lodge backups.',
+      },
+      { at, role: 'assistant', kind: 'text', text: 'Do not bill. Updated Orchard photos.' },
+      { at: at + 600_000, role: 'user', kind: 'text', text: 'Another request.' },
+      { at: at + 600_010, role: 'assistant', kind: 'text', text: 'Checked the gallery.' },
+    ],
+  }))
+  await collectWorkNotes(
+    store,
+    { history, historyEvents } as unknown as TetherClient,
+    { list: () => [] },
+    projectId,
+    userEmail,
+  )
+  expect(history.mock.calls.map(([request]) => request)).toEqual([
+    { project: projectId, limit: expect.any(Number) },
+    { session: 'ours', tool: 'agy', limit: expect.any(Number) },
+  ])
+  expect(historyEvents).toHaveBeenCalledTimes(1)
+  expect(historyEvents).toHaveBeenCalledWith('agy:one', expect.objectContaining({ from: 0 }))
+  const rows = store.listTimeActivity({ projectId })
+  expect(rows.flatMap((row) => workNotes(row.meta_json))).toEqual(['Updated Orchard signup forms.'])
+  expect(store.listTimeEntries()).toEqual([])
+})
+
+it('does not read conflicting, ambiguous or unanchored Antigravity transcripts', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  onTestFinished(() => store.close())
+  const projectId = 'orchard'
+  const userEmail = 'owner@example.org'
+  const at = Date.parse('2026-12-12T12:00:00Z')
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  const replies = {
+    ambiguous: [{}, { id: 'agy:two' }],
+    conflict: [{ project: 'other' }],
+    cwd: [{ cwd: '/other' }],
+    peer: [{ sessionId: 'someone-else' }],
+    wrong: [{ tool: 'codex' }],
+    earlier: [{ startedAt: at - 10, endedAt: at - 5 }],
+    child: [{ parentId: 'another' }],
+  }
+  for (const sessionId of Object.keys(replies)) {
+    store.setSessionOwner(sessionId, userEmail, 'Owner')
+    store.recordTimeActivity({ projectId, userEmail, kind: 'ws_input', at, sessionId })
+  }
+  const history = vi.fn(async ({ session }: { session?: keyof typeof replies }) => ({
+    items: session
+      ? replies[session].map((overrides) => ({
+          id: 'agy:one',
+          sessionId: session,
+          tool: 'agy',
+          startedAt: at - 1,
+          endedAt: at + 1,
+          ...overrides,
+        }))
+      : [],
+  }))
+  const historyEvents = vi.fn()
+  await collectWorkNotes(
+    store,
+    { history, historyEvents } as unknown as TetherClient,
+    { list: () => [] },
+    projectId,
+    userEmail,
+  )
+  expect(history).toHaveBeenCalledTimes(1 + Object.keys(replies).length)
+  expect(historyEvents).not.toHaveBeenCalled()
+})
 
 it('uses only scoped assistant updates, resumes pages and keeps the journal out of synced time and manual text', async () => {
   const store = new WebStore(':memory:', { hostName: 'sample' })
@@ -260,6 +386,52 @@ it('keeps completed work beside site checks without storing private sentences or
   } finally {
     store.close()
   }
+})
+
+it('rechecks one previous page for project-specific tooling without borrowing another project’s results', async () => {
+  const store = new WebStore(':memory:', { hostName: 'sample' })
+  onTestFinished(() => store.close())
+  const projectId = 'orchard'
+  const userEmail = 'owner@example.org'
+  const at = Date.parse('2026-12-12T12:00:00Z')
+  const sessionId = 'ours'
+  store.upsertProjectSettings(projectId, { billingEnabled: true })
+  store.recordTimeActivity({ projectId, userEmail, kind: 'ws_input', at, sessionId })
+  const suffix = fingerprint([projectId, 'record', userEmail]) + ':offset'
+  store.recordWorkNotes('work-journal:v4:' + suffix, 80, new Map(), '')
+  const registry = {
+    list: () =>
+      [
+        { id: projectId, name: 'Orchard Studio' },
+        { id: 'aico', name: 'Aico' },
+        { id: 'other', name: 'Other Lodge' },
+      ] as Project[],
+  }
+  const historyEvents = vi.fn(async (_: string, { before }: { before?: number }) => ({
+    size: 80,
+    newer: null,
+    items: before
+      ? [
+          'Configured Orchard preview in Aico. Fixed the Aico sidebar.',
+          'Orchard website status checked. Other Lodge backups failed. Changed their settings.',
+          'Reviewed Orchard and Other Lodge together. Checked the calendar.',
+          'Tested Other Lodge. Reviewed Orchard billing. Orchard owner jane@example.org.',
+        ].map((text) => ({ at, role: 'assistant', kind: 'text', text }))
+      : [],
+  }))
+  const tether = {
+    history: async () => ({
+      items: [{ id: 'record', project: projectId, sessionId, startedAt: at }],
+    }),
+    historyEvents,
+  } as unknown as TetherClient
+  await collectWorkNotes(store, tether, registry, projectId, userEmail)
+  await collectWorkNotes(store, tether, registry, projectId, userEmail)
+  expect(historyEvents.mock.calls.filter(([, query]) => query.before === 80)).toHaveLength(1)
+  expect(workNotes(store.listTimeActivity({ projectId })[0].meta_json)).toEqual([
+    'Configured Orchard preview.',
+    'Checked site availability.',
+  ])
 })
 
 it('recovers recent site checks from the previous cursor, groups them and keeps private numbers out of work notes', async () => {

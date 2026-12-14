@@ -1,6 +1,13 @@
 import type { InvoiceSnapshot } from '@aico/time'
-import { expect, it, onTestFinished } from 'vitest'
-import { editDraft, type MailReviewer } from './billing-drafts'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import {
+  cleanBillingNote,
+  draftKey,
+  draftNotice,
+  editDraft,
+  finishDraftNotice,
+  type MailReviewer,
+} from './billing-drafts'
 import { WebStore } from './db'
 
 function fixture() {
@@ -141,4 +148,35 @@ it('uses open project dates to ask a client without disclosing internal readines
     return input.reviewer(data, cwd)
   }
   await editDraft({ ...input, reviewer }, { action: 'refine', draft, askAboutDates: true })
+})
+
+const ask = vi.hoisted(() => vi.fn())
+vi.mock('@aico/agent', () => ({ ask }))
+vi.mock('./billing-prompt', () => ({ billingPrompt: (slug: string) => slug }))
+
+it('returns a proposed note without accepting changed amounts or a blank rewrite', async () => {
+  for (const note of ['Change to 80 hours.', 'Review the next 8 hours.']) {
+    ask.mockResolvedValueOnce({ outcome: { kind: 'done', model: 'editor', data: { note } } })
+  }
+  await expect(cleanBillingNote('review next 8 hours', '/tmp')).resolves.toEqual({
+    note: 'Review the next 8 hours.',
+  })
+  expect(ask.mock.calls[0][0].question).toContain('billing-note-cleanup')
+  expect(ask).toHaveBeenCalledTimes(2)
+})
+
+it('links one time notice directly to the affected billing period and closes it independently of draft edits', async () => {
+  const { invoice, store } = fixture()(6)
+  const asks = { create: vi.fn(async () => 'review-1'), close: vi.fn(async () => {}) }
+  const notify = () => draftNotice(store, asks, 'billing.example.com', invoice, 'review', true)
+  await notify()
+  await notify()
+  expect(asks.create).toHaveBeenCalledTimes(1)
+  expect(asks.create).toHaveBeenCalledWith(
+    expect.objectContaining({
+      open: 'https://billing.example.com/projects?id=pilot&tab=time&billingFrom=2026-12-12#billing-review',
+    }),
+  )
+  await finishDraftNotice(store, asks, draftKey('pilot', '2026-12-12', 'review'), 'done')
+  expect(asks.close).toHaveBeenCalledWith('review-1', 'done')
 })

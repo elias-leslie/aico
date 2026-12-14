@@ -4,6 +4,7 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { useQuery } from '@tanstack/react-query'
 import {
   ChevronDown,
+  Download,
   FileText,
   MessageCircle,
   Send,
@@ -15,6 +16,8 @@ import type { BillingCycle, BillingMailDraft } from '@/lib/api/time'
 import { formatDateLong as date, formatMoney as money } from '@/lib/api/time'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import { PdfPages } from '../files/PdfPages'
+import { BillingReview, type ReviewControls } from './BillingReview'
+import { CleanUpNote } from './CleanUpNote'
 import css from './MonthlyBilling.module.css'
 
 export type DraftKind = 'request' | 'invoice'
@@ -27,6 +30,8 @@ interface Props {
   revision: string
   rate: number
   hold: string
+  reviewControls?: ReviewControls
+  download: () => Promise<string>
   unavailable: boolean
   refreshing: boolean
   refresh: () => void
@@ -96,6 +101,8 @@ export function BillingMailEditor({
   revision,
   rate,
   hold,
+  reviewControls,
+  download,
   unavailable,
   refreshing,
   refresh,
@@ -114,7 +121,7 @@ export function BillingMailEditor({
   const base = { ...range, kind, replace }
   const [edited, setEdited] = useState<BillingMailDraft>()
   const [dirty, setDirty] = useState(false)
-  const [busy, setBusy] = useState<Action | 'send' | 'open'>()
+  const [busy, setBusy] = useState<Action | 'send' | 'open' | 'download'>()
   const [error, setError] = useState('')
   const [feedback, setFeedback] = useState('')
   const [question, setQuestion] = useState('')
@@ -122,6 +129,7 @@ export function BillingMailEditor({
   const [pdf, setPdf] = useState(false)
   const [conflict, setConflict] = useState(false)
   const email = useRef<HTMLTextAreaElement>(null)
+  const flags = useRef<HTMLDetailsElement>(null)
   const discussion = useRef<HTMLElement>(null)
   // The project refreshes in the background. Never replace the text under the owner's cursor.
   const initial = useQuery({
@@ -160,16 +168,21 @@ export function BillingMailEditor({
     setFeedback('')
   }
   async function run(
-    action: Action | 'open' | 'send',
+    action: Action | 'open' | 'send' | 'download',
     after?: () => void,
     intent?: 'estimate' | 'dates',
   ) {
-    if (!draft || busy) return
+    if (busy) return
     const estimate = intent === 'estimate'
     setBusy(action)
     setError('')
     setFeedback('')
     try {
+      if (action === 'download') {
+        setFeedback(await download())
+        return
+      }
+      if (!draft) return
       const { subject, message, note, requestMinutes, version } = draft
       if (action === 'send') {
         if (!canSend || needsReview || invalid) return
@@ -279,6 +292,26 @@ export function BillingMailEditor({
     setChat(true)
     if (estimate) void run('discuss', undefined, 'estimate')
   }
+  const privateReview =
+    reviewControls &&
+    (reviewControls.review.flags.length ||
+    reviewControls.review.reconciled?.length ? (
+      <BillingReview
+        {...reviewControls}
+        flagsRef={flags}
+        disabled={!!busy || reviewControls.disabled}
+      />
+    ) : null)
+  const summaryDownload = (
+    <button
+      type="button"
+      className="lantern-btn small"
+      disabled={!!busy || refreshing || unavailable}
+      onClick={() => void run('download')}
+    >
+      <Download size={15} /> Download work summary PDF
+    </button>
+  )
   return (
     <Dialog.Root
       open
@@ -311,22 +344,29 @@ export function BillingMailEditor({
               <X size={18} />
             </Dialog.Close>
           </header>
-          {initial.isError && (
-            <div role="alert">
-              {initial.error.message}{' '}
-              <button
-                type="button"
-                className="lantern-btn small"
-                onClick={() => void initial.refetch()}
-              >
-                Try again
-              </button>
+          {initial.isError && !draft && (
+            <div className={css.editorBody}>
+              <p role="alert">{initial.error.message}</p>
+              {privateReview}
+              <div className={css.buttons}>
+                {summaryDownload}
+                <button
+                  type="button"
+                  className="lantern-btn small"
+                  onClick={() => void initial.refetch()}
+                >
+                  Try again
+                </button>
+              </div>
+              {error && <p role="alert">{error}</p>}
+              {feedback && <p role="status">{feedback}</p>}
             </div>
           )}
           {initial.isPending && <p role="status">Preparing your draft…</p>}
           {draft && (
             <>
               <div className={css.editorBody}>
+                {privateReview}
                 <div className={css.envelope}>
                   <p>
                     From <strong>{mail.sender || 'Gmail not connected'}</strong>
@@ -454,6 +494,7 @@ export function BillingMailEditor({
                     {request ? 'work summary' : 'invoice'} PDF{' '}
                     <ChevronDown size={14} />
                   </button>
+                  {summaryDownload}
                   {pdf && !stale && (
                     <Attachment
                       key={revision}
@@ -477,6 +518,11 @@ export function BillingMailEditor({
                       onChange={(e) => update({ note: e.target.value })}
                     />
                   </label>
+                  <CleanUpNote
+                    project={project}
+                    note={draft.note}
+                    apply={(note) => update({ note })}
+                  />
                   {draft.note.trim() && !chat && (
                     <small>
                       Choose Refine with AI to work this note into the email.
@@ -591,7 +637,9 @@ export function BillingMailEditor({
                   <p role="alert">
                     {unavailable
                       ? 'Couldn’t update billing. Your edits are still here.'
-                      : 'Billing or the draft changed.'}{' '}
+                      : dirty
+                        ? 'Billing changed. Refresh to update the summary and keep your edits.'
+                        : 'Billing or the draft changed.'}{' '}
                     <button
                       type="button"
                       className="lantern-btn small"
@@ -604,7 +652,26 @@ export function BillingMailEditor({
                     </button>
                   </p>
                 )}
-                {hold && <p>{hold}</p>}
+                {hold && (
+                  <div className={css.line}>
+                    <p>{hold}</p>
+                    {!!reviewControls?.review.flags.length && (
+                      <button
+                        type="button"
+                        className="lantern-btn small"
+                        onClick={() => {
+                          const list = flags.current
+                          if (!list) return
+                          list.open = true
+                          list.querySelector('summary')?.focus()
+                          list.scrollIntoView?.({ block: 'start' })
+                        }}
+                      >
+                        Review time
+                      </button>
+                    )}
+                  </div>
+                )}
                 {draft.warnings.map((w) => (
                   <p key={w} role="alert">
                     {w}

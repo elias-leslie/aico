@@ -1,5 +1,6 @@
 import type { ask } from '@aico/agent'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { resolveTime } from './billing-reconciliation'
 import { type TimeEntryRow, WebStore } from './db'
 import {
   draftReviews,
@@ -10,6 +11,8 @@ import {
   writeOutcomes,
 } from './invoice-work'
 import { monthlyReview, reviewMonthlyWork } from './monthly-review'
+
+vi.mock('./billing-prompt', () => ({ billingPrompt: (slug: string) => slug }))
 
 const title = 'Directory and search'
 const search = 'Checked searches by location.'
@@ -289,4 +292,63 @@ it('counts conflicting work in the draft without asking a model to resolve ident
   const { work, status } = read([row])
   expect(status).toMatchObject({ flaggedMinutes: 15, pendingMinutes: 0, reviewedMinutes: 0 })
   expect(work[row.id].title).toBe('Time under review')
+})
+
+it('folds a legacy author change into an intersecting paid block, never a nearby change or a second person', async () => {
+  const { store, block, read, run } = sample()
+  const owner = block(13, search).row
+  const prior = 'prior@example.test'
+  store.saveOwnerBilling('agreement:cedar', {
+    owner: owner.user_email,
+    priorAuthor: prior,
+    trackingFrom: Date.parse(owner.ended_at) + 3600000,
+  })
+  function change(minute: number, userEmail = prior) {
+    const at = Date.parse(owner.started_at) + minute * 60000
+    const startedAt = new Date(at).toISOString()
+    store.recordTimeActivity({
+      projectId: 'cedar',
+      userEmail,
+      kind: 'git_commit',
+      at,
+      metaJson: JSON.stringify({ subject: map }),
+    })
+    return store.createTimeEntry({
+      projectId: 'cedar',
+      userEmail,
+      startedAt,
+      endedAt: startedAt,
+      rawMinutes: 0,
+      billableMinutes: 15,
+      source: 'auto',
+      sourceRef: 'change:' + minute,
+    })
+  }
+  const same = change(9),
+    nearby = change(13),
+    other = change(10, 'other@example.test')
+  const rows = [same, nearby, owner, other]
+  const before = store.listTimeEntries()
+  expect(read(rows).status).toMatchObject({
+    pendingMinutes: 45,
+    reconciled: [{ id: same.id, minutes: 15, action: 'covered' }],
+  })
+  await run(rows, async (batch) => {
+    expect(batch).toHaveLength(3)
+    expect(batch.find((lines) => lines.includes(search))).toContain(map)
+    return { items: batch.map((_, i) => answer(brief, i)) }
+  })
+  expect(read(rows).status.reviewedMinutes).toBe(45)
+  expect(read([{ ...owner, adjustment_min: 15 }, same]).status.reconciled).toEqual([])
+  expect(read([{ ...owner, status: 'approved' }, same]).status.reconciled).toEqual([])
+  // A separate review of the underlying session must not unmerge a change.
+  const changed = [owner, same]
+  store.saveOwnerBilling('work-check:cedar:' + owner.id, null)
+  await run(changed, async () => ({ items: [{ index: 0, kind: 'uncertain' }] }))
+  const flagged = read([owner, same]).status
+  if (!flagged.flags.length) throw Error('Expected the owner block to be flagged')
+  resolveTime(store, 'cedar', flagged, [{ id: owner.id, action: 'include' }], 15, Date.now())
+  expect(read([owner, same]).status.reconciled.map((c) => c.action)).toEqual(['include', 'covered'])
+
+  expect(store.listTimeEntries()).toEqual(before)
 })

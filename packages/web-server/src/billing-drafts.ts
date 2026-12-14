@@ -1,26 +1,51 @@
-import { dataDir } from '@aico/agent'
-import { contextDbPath, getPrompt, openContext } from '@aico/context'
 import type { AskPort } from '@aico/notify'
 import { maskSecrets } from '@aico/shared/secrets'
 import { readRoadmap } from '@aico/tasks'
 import type { InvoiceRetainerSummary, InvoiceSnapshot } from '@aico/time'
 import { APPROVAL_LINK, requestCopy, requestDetails, requestedMinutes } from './billing-mail'
 import { date, hours, money } from './billing-pdf'
+import { billingPrompt } from './billing-prompt'
 import type { WebStore } from './db'
 import { objectBody, requiredString } from './http'
-import { billingResponse, fingerprint } from './invoice-work'
+import { billingResponse, containsTaxId, fingerprint } from './invoice-work'
 import { projectMilestones } from './project-milestones'
 import { HttpError } from './tether'
 
-export function billingPrompt(slug: string) {
-  const db = openContext(contextDbPath(dataDir(process.env)))
-  try {
-    const content = getPrompt(db, slug)?.content
-    if (!content) throw new HttpError(503, 'Missing review instructions: ' + slug)
-    return content
-  } finally {
-    db.close()
-  }
+export { billingPrompt } from './billing-prompt'
+
+export async function cleanBillingNote(note: string, cwd: string) {
+  const text = note.trim()
+  if (!text || maskSecrets(text) !== text || containsTaxId(text))
+    throw new HttpError(422, 'Enter a note without secrets or tax identifiers.')
+  const { result } = await billingResponse(
+    'summary',
+    {
+      cwd,
+      question: billingPrompt('billing-note-cleanup') + '\n' + JSON.stringify({ note: text }),
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['note'],
+        properties: { note: { type: 'string' } },
+      },
+    },
+    (value) => {
+      const edited = value && typeof value === 'object' && 'note' in value ? value.note : null
+      if (
+        typeof edited !== 'string' ||
+        !edited.trim() ||
+        edited.length > 2000 ||
+        maskSecrets(edited) !== edited ||
+        containsTaxId(edited)
+      )
+        return
+      const numbers = (s: string) =>
+        (s.replaceAll(',', '').match(/\d+(?:\.\d+)?/gu) ?? []).sort().join('|')
+      if (numbers(text) !== numbers(edited)) return
+      return { note: edited.trim() }
+    },
+  )
+  return result
 }
 
 // Only timing facts are eligible for drafting. Private scope notes, review
@@ -188,7 +213,7 @@ function compareRetainers(
   ].join('\n')
 }
 
-export function draftKey(project: string, period: string, kind: Kind) {
+export function draftKey(project: string, period: string, kind: Kind | 'review') {
   return 'mail-draft:' + project + ':' + period + ':' + kind
 }
 function readDraft(store: WebStore, key: string): MailDraft | undefined {
@@ -440,7 +465,7 @@ export async function draftNotice(
   asks: AskPort,
   host: string,
   invoice: InvoiceSnapshot,
-  kind: Kind,
+  kind: Kind | 'review',
   held: boolean,
 ) {
   const cycle = invoice.presentation!.cycle!
@@ -451,7 +476,8 @@ export async function draftNotice(
   url.searchParams.set('id', invoice.project_id)
   url.searchParams.set('tab', 'time')
   url.searchParams.set('billingFrom', cycle.from)
-  url.hash = request ? 'billing-request' : 'billing-invoice-previous'
+  const time = kind === 'review'
+  url.hash = time ? 'billing-review' : request ? 'billing-request' : 'billing-invoice-previous'
   const id = await asks.create({
     origin: 'notice',
     requester: 'Aico Billing',
@@ -461,16 +487,17 @@ export async function draftNotice(
     question:
       'Review ' +
       invoice.project_name +
-      (request ? ' extra hours request' : ' invoice') +
+      (time ? ' flagged time' : request ? ' extra hours request' : ' invoice') +
       ' through ' +
       date(cycle.to) +
       '?',
-    body:
-      (request
-        ? 'Check remaining hours, add a note or discuss the estimate. '
-        : 'Check the invoice and the email. ') +
-      (held ? 'Some time needs review before sending. ' : '') +
-      'Nothing goes to the client until you approve.',
+    body: time
+      ? 'Check the activity and suggested action for each entry. Include the project time, adjust it or leave it off the bill. Sending stays on hold until the time is settled.'
+      : (request
+          ? 'Check remaining hours, add a note or discuss the estimate. '
+          : 'Check the invoice and the email. ') +
+        (held ? 'Open the draft to see what’s holding up sending. ' : '') +
+        'Nothing goes to the client until you approve.',
   })
   store.saveOwnerBilling('notice:' + key, id)
 }

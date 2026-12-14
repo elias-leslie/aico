@@ -2751,6 +2751,129 @@ describe('Owner monthly billing', () => {
       description: 'Reviewed the project.',
     })),
   })
+  it('keeps owner choices private, reversible and bound to current monthly work', async () => {
+    let wall = Date.parse('2026-12-16T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const projectId = 'seeyousunday'
+    try {
+      store.upsertProjectSettings(projectId, {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingRoundMin: 15,
+      })
+      const reviewer = vi.fn(async (inputs: readonly string[][]) => ({
+        items: inputs.map((lines, index) =>
+          lines.some((s) => s.includes('Owner-confirmed'))
+            ? { index, kind: 'outcome', title: 'Consulting', description: 'Reviewed the project.' }
+            : { index, kind: 'uncertain' },
+        ),
+      }))
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork: reviewer,
+        now,
+      })
+      const post = (path: string, body: Record<string, unknown>) =>
+        invoke(router, 'POST', base + path, { body, user: OWNER })
+      const period = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+      const preview = async () =>
+        (await post('/invoices/preview', period)).body as {
+          revision: string
+          workReview: { flaggedMinutes: number; reconciled: unknown[] }
+          invoice: { retainer_summary: { used_minutes: number } }
+        }
+      for (const route of ['/clean-note', '/reconcile']) {
+        expect((await invoke(router, 'POST', base + route, { user: NATE, body: {} })).status).toBe(
+          403,
+        )
+      }
+      expect((await post('/clean-note', { note: '  ' })).status).toBe(422)
+
+      await post('/agreement', { first: period.range_start, dueDays: 14 })
+      const rows = [13, 14].map((d) =>
+        store.createTimeEntry({
+          projectId,
+          userEmail: OWNER.email!,
+          startedAt: new Date(Date.UTC(2026, 11, d, 13)).toISOString(),
+          endedAt: new Date(Date.UTC(2026, 11, d, 13, 30)).toISOString(),
+          rawMinutes: 30,
+          billableMinutes: 30,
+          source: 'manual',
+        }),
+      )
+      const run = () => post('/suggest-work', { from: period.range_start, to: period.range_end })
+      await run()
+      const original = await preview()
+      expect(original.workReview.flaggedMinutes).toBe(60)
+      const resolve = (revision: string, entries: unknown[]) =>
+        post('/reconcile', { ...period, revision, entries })
+      const include = {
+        action: 'include',
+        minutes: 15,
+        id: rows[0].id,
+        reason: 'Research and private consulting',
+      }
+      const omit = { action: 'omit', id: rows[1].id }
+      const before = store.listTimeEntries()
+      for (const invalid of [
+        { ...include, minutes: 16 },
+        { ...include, minutes: 45 },
+        { ...include, id: 'other' },
+        omit,
+      ]) {
+        expect((await resolve(original.revision, [omit, invalid])).status).toBe(422)
+      }
+      expect((await preview()).workReview.flaggedMinutes).toBe(60)
+      expect((await resolve(original.revision, [omit, include])).body).toEqual({ updated: 2 })
+      expect((await resolve(original.revision, [include])).status).toBe(409)
+      await run()
+      const after = await preview()
+      expect(after.workReview).toMatchObject({
+        reviewedMinutes: 15,
+        flaggedMinutes: 0,
+        pendingMinutes: 0,
+      })
+      expect(after.invoice.retainer_summary.used_minutes).toBe(15)
+      expect(JSON.stringify(after.invoice)).not.toContain('private consulting')
+      expect(after.workReview.reconciled).toHaveLength(2)
+      expect(
+        (
+          await resolve(
+            after.revision,
+            rows.map(({ id }) => ({ id, action: 'reopen' })),
+          )
+        ).body,
+      ).toEqual({ updated: 2 })
+      expect((await preview()).workReview.flaggedMinutes).toBe(60)
+      expect(store.listTimeEntries()).toEqual(before)
+      await resolve((await preview()).revision, [omit, include])
+      await run()
+      const activity = async (offset: number) =>
+        (await invoke(router, 'GET', base + '?cycle=' + offset, { user: OWNER })).body
+      expect(await activity(0)).toMatchObject({
+        totals: { billable_minutes: 15 },
+        retainer_burn: { used_minutes: 15 },
+      })
+      wall = Date.parse('2027-01-12T16:00:00Z')
+      const invoice = await post('/invoices', { ...period, revision: (await preview()).revision })
+      expect(invoice.body).toMatchObject({ invoice: { total_minutes: 15 } })
+      expect(await activity(-1)).toMatchObject({
+        totals: { billable_minutes: 15, invoiced_minutes: 15 },
+        retainer_burn: { used_minutes: 15 },
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('can include early project work once without moving the retainer, billing early expenses or hiding real conflicts', async () => {
     let wall = Date.parse('2026-12-13T16:00:00Z')
     const store = new WebStore(':memory:', { hostName: 'test', now: () => wall })

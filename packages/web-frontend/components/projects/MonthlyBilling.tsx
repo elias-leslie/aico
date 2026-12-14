@@ -14,7 +14,6 @@ import {
   formatHoursDecimal,
   formatDuration as hours,
   type InvoiceSnapshot,
-  type InvoiceWorkReview,
   formatMoney as money,
   type ProjectTimeResponse,
   previewInvoice,
@@ -22,6 +21,7 @@ import {
 import { apiFetch } from '@/lib/api-fetch'
 import { useIssueInvoice } from '@/lib/hooks/use-time'
 import { BillingMailEditor, type DraftKind } from './BillingMailEditor'
+import { BillingReview, type ReviewControls } from './BillingReview'
 import { ClientApprovals } from './ClientApprovals'
 import { InvoiceView } from './InvoiceView'
 import css from './MonthlyBilling.module.css'
@@ -195,81 +195,6 @@ interface Props {
 
 function hasExtraApproval({ approval }: BillingCycle) {
   return (approval.extraCents ?? approval.extraMinutes) > 0
-}
-
-function ReviewStatus({ review }: { review: InvoiceWorkReview }) {
-  const {
-    reviewedMinutes,
-    pendingMinutes,
-    flaggedMinutes,
-    narrativePending,
-    flags,
-  } = review
-  const reasons = new Map<string, typeof flags>()
-  for (const flag of flags) {
-    const same = reasons.get(flag.reason) ?? []
-    same.push(flag)
-    reasons.set(flag.reason, same)
-  }
-  return (
-    <div data-no-print="true">
-      <p role="status">
-        {reviewedMinutes
-          ? 'AI reviewed descriptions for ' + hours(reviewedMinutes)
-          : 'AI review'}
-        {pendingMinutes > 0 && ' · ' + hours(pendingMinutes) + ' pending'}
-        {flaggedMinutes > 0 && ' · ' + hours(flaggedMinutes) + ' flagged'}
-        {narrativePending && ' · Client summary awaiting AI review'}
-      </p>
-      {(pendingMinutes > 0 || flaggedMinutes > 0 || narrativePending) && (
-        <p>
-          You can download both drafts. Aico will hold the invoice and any
-          approval emails until{' '}
-          {flaggedMinutes
-            ? 'the flagged time is resolved'
-            : 'AI review finishes'}
-          .
-        </p>
-      )}
-      {flags.length > 0 && (
-        <details className={css.panel}>
-          <summary>Flagged entries · Private</summary>
-          <div className={css.groups}>
-            {Array.from(reasons, ([reason, entries]) => (
-              <div key={reason}>
-                <div>
-                  <p>{reason}</p>
-                  <details>
-                    <summary>
-                      {entries.length === 1
-                        ? 'View entry'
-                        : 'View ' + entries.length + ' entries'}
-                    </summary>
-                    {entries.map((flag) => (
-                      <p key={flag.id}>
-                        <time dateTime={flag.started_at}>
-                          {new Date(flag.started_at).toLocaleString(undefined, {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })}
-                        </time>{' '}
-                        · {hours(flag.minutes)}
-                      </p>
-                    ))}
-                  </details>
-                </div>
-                <strong>
-                  {hours(
-                    entries.reduce((total, flag) => total + flag.minutes, 0),
-                  )}
-                </strong>
-              </div>
-            ))}
-          </div>
-        </details>
-      )}
-    </div>
-  )
 }
 
 function DeliveryForm({
@@ -462,6 +387,7 @@ export function MonthlyBilling({
   const [show, setShow] = useState(false)
   const [editor, setEditor] = useState<DraftKind>()
   const [linkProblem, setLinkProblem] = useState('')
+  const [reviewLink, setReviewLink] = useState(false)
   useEffect(() => {
     const openDraft = () => {
       const { hash, searchParams, pathname } = new URL(window.location.href)
@@ -470,6 +396,7 @@ export function MonthlyBilling({
         (searchParams.has('id') &&
           searchParams.get('id') !== data.project_id) ||
         (hash !== '#billing-request' &&
+          hash !== '#billing-review' &&
           hash !== '#billing-invoice' &&
           hash !== '#billing-invoice-previous')
       )
@@ -512,6 +439,7 @@ export function MonthlyBilling({
       setLinkProblem(problem)
       if (!problem) {
         if (saved) setShow(true)
+        else if (hash === '#billing-review') setReviewLink(true)
         else setEditor(isRequest ? 'request' : 'invoice')
       }
     }
@@ -543,6 +471,7 @@ export function MonthlyBilling({
   }, [setSection])
   const [feedback, setFeedback] = useState('')
   const [working, setWorking] = useState(false)
+  const [resolving, setResolving] = useState(false)
   const issue = useIssueInvoice(data.project_id)
   const preview = useQuery({
     queryKey: ['time', 'monthly', data.project_id, from, updated],
@@ -578,6 +507,18 @@ export function MonthlyBilling({
       : (plan?.overage_cents ?? 0) > approval.extraCents) ||
     spent > Math.max(cycle.expenseLimit, approval.expenseCents)
   const review = ready?.workReview
+  useEffect(() => {
+    if (!reviewLink || !ready || section !== 'Overview') return
+    const area = document.getElementById('billing-review')
+    const details = area?.querySelector('details')
+    if (details) details.open = true
+    const target = details?.querySelector('summary') ?? area
+    target?.focus()
+    target?.scrollIntoView?.({ block: 'start' })
+    if (!details && !review?.pendingMinutes && !review?.narrativePending)
+      setLinkProblem('No time entries need review for this period.')
+    setReviewLink(false)
+  }, [reviewLink, ready, review, section])
   const reviewHold =
     !!review?.pendingMinutes ||
     !!review?.flaggedMinutes ||
@@ -606,34 +547,72 @@ export function MonthlyBilling({
       setWorking(false)
     }
   }
+  const reviewControls: ReviewControls | undefined =
+    data.is_owner && editorPreview?.workReview
+      ? {
+          project: data.project_id,
+          step: data.billing.round_min,
+          review: editorPreview.workReview,
+          entries: data.entries,
+          disabled:
+            resolving ||
+            preview.isFetching ||
+            previewUnavailable ||
+            !ready?.revision,
+          decide: async (entries) => {
+            if (!ready?.revision || resolving) return
+            setResolving(true)
+            try {
+              await apiFetch(
+                endpoint + 'reconcile',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    ...request,
+                    revision: ready.revision,
+                    entries,
+                  }),
+                },
+                'Couldn’t confirm this time decision. Check the updated statement.',
+              )
+            } finally {
+              // Decisions affect the statement only. Recheck it even after a stale revision.
+              await preview.refetch()
+              setResolving(false)
+            }
+          },
+        }
+      : undefined
+  const prepareDocument = async (
+    kind: 'draft' | 'invoice' | 'progress',
+    test = false,
+  ) => {
+    const res = await fetch(endpoint + 'document', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...request,
+        id: saved?.id,
+        revision: ready?.revision,
+        test,
+        kind,
+      }),
+    })
+    if (!res.ok)
+      throw new Error((await res.json()).detail ?? 'Could not prepare the PDF.')
+    if (test) return 'Test sent to ' + mail.sender + '.'
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await res.blob())
+    a.download = data.project_name + '-' + kind + '-' + from + '.pdf'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
+    return 'PDF prepared.'
+  }
   const documentAction = (
     kind: 'draft' | 'invoice' | 'progress',
     test = false,
-  ) =>
-    action(async () => {
-      const res = await fetch(endpoint + 'document', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...request,
-          id: saved?.id,
-          revision: ready?.revision,
-          test,
-          kind,
-        }),
-      })
-      if (!res.ok)
-        throw new Error(
-          (await res.json()).detail ?? 'Could not prepare the PDF.',
-        )
-      if (test) return 'Test sent to ' + mail.sender + '.'
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(await res.blob())
-      a.download = data.project_name + '-' + kind + '-' + from + '.pdf'
-      a.click()
-      setTimeout(() => URL.revokeObjectURL(a.href), 60_000)
-      return 'PDF prepared.'
-    })
+  ) => action(() => prepareDocument(kind, test))
   const issueInvoice = async (draftVersion?: string) => {
     const response = await issue.mutateAsync({
       ...request,
@@ -649,12 +628,15 @@ export function MonthlyBilling({
       return 'Invoice issued.'
     })
   const hold = reviewHold
-    ? 'You can edit and test your draft. Sending is on hold until ' +
-      (review?.flaggedMinutes
-        ? 'the flagged time is resolved.'
-        : review?.narrativePending
-          ? 'AI finishes reviewing the client summary.'
-          : 'AI review finishes.')
+    ? review?.flaggedMinutes
+      ? 'Sending is on hold for ' +
+        hours(review.flaggedMinutes) +
+        ' of flagged time.'
+      : review?.pendingMinutes
+        ? 'Sending is on hold while AI checks ' +
+          hours(review.pendingMinutes) +
+          ' of work.'
+        : 'Sending is on hold until AI finishes reviewing the client summary.'
     : blocked
       ? 'Review missing updates or overlapping work in Activity before sending.'
       : editor === 'invoice' && needsApproval
@@ -956,11 +938,12 @@ export function MonthlyBilling({
                   )}
                   {!saved && (
                     <>
-                      {data.is_owner &&
-                        review &&
-                        (reviewHold || review.reviewedMinutes > 0) && (
-                          <ReviewStatus review={review} />
-                        )}
+                      {reviewControls &&
+                        (reviewHold ||
+                        review?.reviewedMinutes ||
+                        review?.reconciled?.length ? (
+                          <BillingReview {...reviewControls} />
+                        ) : null)}
                       {blocked && !reviewHold && (
                         <p role="alert">
                           Some records need attention before issue. Check
@@ -1106,6 +1089,7 @@ export function MonthlyBilling({
                               type="button"
                               disabled={
                                 working ||
+                                resolving ||
                                 (!mail.enabled && (blocked || needsApproval)) ||
                                 !ready?.revision ||
                                 preview.isFetching
@@ -1144,7 +1128,9 @@ export function MonthlyBilling({
           }
           unavailable={previewUnavailable}
           hold={hold}
-          refreshing={preview.isFetching}
+          reviewControls={reviewControls}
+          download={() => prepareDocument('progress')}
+          refreshing={preview.isFetching || resolving}
           refresh={previewUnavailable ? () => void preview.refetch() : refresh}
           issue={issueInvoice}
           close={(result) => {

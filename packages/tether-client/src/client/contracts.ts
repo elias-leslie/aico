@@ -426,7 +426,7 @@ export interface HistorySession {
   id: string
   /** Tether session bound to this conversation, if supplied by the history list. */
   sessionId?: string
-  tool: 'claude-code' | 'codex' | 'pi' | 'aico-agent'
+  tool: 'claude-code' | 'codex' | 'pi' | 'aico-agent' | 'agy'
   parentId: string | null
   project: string | null
   cwd: string | null

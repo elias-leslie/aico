@@ -1,10 +1,12 @@
 // Only the owner's monthly work descriptions pass through here. The reviewer has
 // no authority to add time, change prices, approve an overage or send anything.
+import { maskSecrets } from '@aico/shared/secrets'
 import { readingDay } from '@aico/shared/time'
 import { readRoadmap } from '@aico/tasks'
 import { effectiveMinutes } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
-import type { Agreement } from './billing-cycle'
+import { type Agreement, agreement } from './billing-cycle'
+import { type Adjustment, allocation, type Flag } from './billing-reconciliation'
 import type { TimeEntryRow, WebStore } from './db'
 import {
   type draftReviews,
@@ -27,6 +29,7 @@ type Item = {
   key: string
   decision?: Decision
   conflict?: string
+  choice?: ReturnType<typeof allocation>
 }
 export function cycleEntry(e: TimeEntryRow, owner: string, plan: Agreement) {
   return (
@@ -47,6 +50,8 @@ function saved(store: WebStore, key: string, signature: string, rules: Rules) {
 // A later block covered by a previous quarter still contributes to its description.
 function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rules: Rules) {
   const items: Item[] = []
+  const reconciled: Adjustment[] = []
+  const plan = entries.length ? agreement(store, entries[0].project_id) : null
   const paid = new Map<string, Item>()
   for (const entry of [...entries].sort((a, b) => a.started_at.localeCompare(b.started_at))) {
     const review = reviews.get(entry.id)
@@ -74,24 +79,93 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
       }
       continue
     }
+    const choice = allocation(store, entry)
+    if (choice) {
+      reconciled.push({
+        id: entry.id,
+        started_at: entry.started_at,
+        action: choice.action,
+        recordedMinutes: effectiveMinutes(entry),
+        minutes: choice.minutes || effectiveMinutes(entry),
+        reason:
+          choice.reason ||
+          (choice.action === 'omit' ? 'Left off this bill.' : 'Confirmed as project work.'),
+      })
+      if (choice.action === 'omit') continue
+    }
+    // Imported change-only rows used an earlier identity. Require an actual
+    // intersection with the owner's activity, and room for the whole change
+    // in the paid interval. Rounding alone is never evidence of overlap.
+    if (
+      !choice &&
+      plan?.owner &&
+      entry.user_email === plan.priorAuthor &&
+      entry.user_email !== plan.owner &&
+      Date.parse(entry.started_at) < plan.trackingFrom &&
+      entry.source === 'auto' &&
+      entry.status === 'draft' &&
+      !entry.adjustment_min &&
+      !review.mixed &&
+      !review.manual &&
+      review.signals.length === 1 &&
+      review.signals[0] === 'git_commit'
+    ) {
+      const host = items.findLast(
+        (i) =>
+          i.entry.user_email === plan.owner &&
+          i.entry.source === 'auto' &&
+          i.entry.status === 'draft' &&
+          !i.conflict &&
+          !i.entry.adjustment_min &&
+          !i.review.manual &&
+          i.review.signals.some((k) => k !== 'ws_visible' && k !== 'git_commit') &&
+          i.entry.started_at <= entry.started_at &&
+          i.entry.ended_at >= entry.started_at &&
+          Date.parse(entry.ended_at) <=
+            Date.parse(i.entry.started_at) +
+              (i.choice?.minutes ?? effectiveMinutes(i.entry)) * 60000,
+      )
+      if (host) {
+        host.evidence = [...new Set([...host.evidence, ...evidence])]
+        host.signature = fingerprint([host.signature, review.attempt, evidence])
+        reconciled.push({
+          id: entry.id,
+          started_at: entry.started_at,
+          action: 'covered',
+          minutes: effectiveMinutes(entry),
+          recordedMinutes: effectiveMinutes(entry),
+          reason:
+            'The same change falls inside a paid work session. Its details are included there.',
+        })
+        continue
+      }
+    }
     const item: Item = {
+      choice,
       entry,
       review,
-      conflict: review.mixed
-        ? 'This interval includes other project activity or overlapping identities.'
-        : review.manual && review.view.state === 'review'
-          ? 'The saved description no longer matches this activity.'
-          : undefined,
+      conflict: choice
+        ? undefined
+        : review.mixed
+          ? 'This interval includes other project activity or overlapping identities.'
+          : review.manual && review.view.state === 'review'
+            ? 'The saved description no longer matches this activity.'
+            : undefined,
       evidence,
-      key: 'work-check:' + entry.project_id + ':' + entry.id,
-      signature: fingerprint([review.view.revision, review.signals, evidence]),
+      key: (choice ? 'confirmed-work:' : 'work-check:') + entry.project_id + ':' + entry.id,
+      signature: fingerprint([
+        review.view.revision,
+        review.signals,
+        evidence,
+        ...(choice ? [choice] : []),
+      ]),
     }
     if (clock) paid.set(day, item)
     items.push(item)
   }
   for (const item of items)
     if (!item.conflict) item.decision = saved(store, item.key, item.signature, rules)
-  return items
+  return { items, reconciled }
 }
 
 function groupsFor(store: WebStore, items: Item[], rules: Rules, period: string) {
@@ -122,22 +196,36 @@ export function monthlyReview(
   rules: Rules,
   period: string,
 ) {
-  const items = inputs(store, entries, reviews, rules)
+  const { items, reconciled } = inputs(store, entries, reviews, rules)
   const work: Record<string, Copy & { brief?: string }> = Object.create(null)
   const status = {
     pendingMinutes: 0,
     reviewedMinutes: 0,
     flaggedMinutes: 0,
-    flags: [] as { id: string; started_at: string; minutes: number; reason: string }[],
+    flags: [] as Flag[],
+    reconciled,
   }
   const groups = groupsFor(store, items, rules, period)
-  for (const { entry, decision, review, conflict } of items) {
-    const minutes = effectiveMinutes(entry)
+  for (const { entry, decision, review, conflict, evidence, choice } of items) {
+    const minutes = choice?.minutes ?? effectiveMinutes(entry)
     const group = groups.find((g) => g.title === decision?.title)
-    const reason = conflict || decision?.reason || group?.decision?.reason
+    const reason = conflict || decision?.reason || (!choice && group?.decision?.reason) || undefined
     if (reason) {
       status.flaggedMinutes += minutes
-      status.flags.push({ id: entry.id, started_at: entry.started_at, minutes, reason })
+      const passive = review.signals.length === 1 && review.signals[0] === 'ws_visible'
+      status.flags.push({
+        id: entry.id,
+        started_at: entry.started_at,
+        minutes,
+        reason,
+        evidence,
+        canInclude: true,
+        suggestion: passive
+          ? 'Only an open window was recorded. Leave it off the bill unless you worked on the project then.'
+          : conflict
+            ? 'Include only the time spent on this project. You can adjust the minutes.'
+            : 'Include project work even if the session also covered another topic. Leave out any unrelated time.',
+      })
       work[entry.id] = {
         title: 'Time under review',
         description: 'Included in this draft total pending reconciliation.',
@@ -147,7 +235,7 @@ export function monthlyReview(
       work[entry.id] = {
         title: decision.title,
         description: decision.description,
-        brief: group.decision.description,
+        brief: group.decision.reason ? decision.description : group.decision.description,
       }
     } else {
       status.pendingMinutes += minutes
@@ -156,7 +244,8 @@ export function monthlyReview(
         description: 'Recorded time awaiting review.',
       }
     }
-    if (!review.manual) {
+    if (!review.manual || choice) {
+      review.view.evidence = evidence
       const { title, description } = decision && !reason ? decision : work[entry.id]
       Object.assign(review.view, {
         title,
@@ -168,7 +257,14 @@ export function monthlyReview(
   return { status, work }
 }
 
-type Check = { key: string; signature: string; lines: string[]; fixed?: Copy; heading?: string }
+type Check = {
+  confirmed?: boolean
+  key: string
+  signature: string
+  lines: string[]
+  fixed?: Copy
+  heading?: string
+}
 
 export async function reviewMonthlyWork(
   store: WebStore,
@@ -180,7 +276,7 @@ export async function reviewMonthlyWork(
   reviewer: WorkDrafter = (input, cwd) => writeOutcomes(input, cwd, 'review', undefined, rules),
   grouper: WorkDrafter = (input, cwd) => writeOutcomes(input, cwd, true, undefined, rules),
 ) {
-  const items = inputs(store, entries, reviews, rules)
+  const { items } = inputs(store, entries, reviews, rules)
   let updated = 0
   async function run(checks: Check[], agent: WorkDrafter) {
     for (let offset = 0; offset < checks.length; offset += policy.journal.batchSize) {
@@ -207,6 +303,8 @@ export async function reviewMonthlyWork(
                   (copy.title !== check.fixed.title || copy.description !== check.fixed.description)
                 ? 'The saved description differs from the work the agent found.'
                 : ''
+        // An agent may edit copy, never reverse an explicit time decision.
+        if (reason && check.confirmed) continue
         if (!reason && !validWording(copy, rules)) continue
         const source = response as { model?: string; reviewers?: Record<number, string> }
         const reviewer = source.reviewers?.[index] ?? source.model
@@ -240,10 +338,16 @@ export async function reviewMonthlyWork(
       ...new Set(items.flatMap((i) => (i.decision?.title ? [i.decision.title] : []))),
     ]
     await run(
-      missing.map(({ key, signature, review, entry, evidence }) => {
+      missing.map(({ key, signature, review, entry, evidence, choice }) => {
         const { title, description } = review.view
-        const fixed = review.manual ? { title, description } : undefined
+        const fixed = review.manual && !choice ? { title, description } : undefined
         const lines = [
+          ...(choice
+            ? [
+                'Owner-confirmed project work',
+                ...(choice.reason ? ['Owner context: ' + maskSecrets(choice.reason)] : []),
+              ]
+            : []),
           'Activity: ' +
             (entry.source === 'manual' ? 'owner logged project time' : review.signals.join(', ')),
           ...(fixed
@@ -256,7 +360,7 @@ export async function reviewMonthlyWork(
           'Direct evidence:',
           ...evidence,
         ]
-        return { key, signature, fixed, lines }
+        return { key, signature, fixed, lines, confirmed: !!choice }
       }),
       reviewer,
     )
