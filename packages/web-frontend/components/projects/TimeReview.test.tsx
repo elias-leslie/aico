@@ -731,6 +731,9 @@ describe('Reviewing project time', () => {
     const email = await screen.findByLabelText('Email')
     fireEvent.click(button('Estimate hours'))
     expect(await screen.findByText(/Compare eight hours/)).toBeVisible()
+    expect(
+      screen.getByText(/Estimates are for planning only/),
+    ).toHaveTextContent(/stay out of the email.*ask about scope/)
     expect(writes).toHaveBeenLastCalledWith(
       '/api/time/projects/orchard/mail-draft',
       expect.objectContaining({ action: 'discuss', estimate: true }),

@@ -11,6 +11,12 @@ function fixture() {
     result: {
       subject: 'Proposed version',
       message: 'A revised message.\n[Approval link]',
+      planning: input.question === 'Estimate the whole backlog' ? 'unclear' : 'scenario',
+      basis:
+        input.question === 'Estimate the whole backlog'
+          ? 'Which pilot flow should we test?'
+          : 'Test assumption',
+      commitment: (input.draft as { message: string }).message.includes('guarantee'),
       reply: 'Pilot and review.',
       conflict: (input.draft as { message: string }).message.startsWith('Contradiction'),
       warnings: [],
@@ -84,4 +90,23 @@ it('keeps estimates and follow-ups private and counts prior overage toward the t
   expect(refined.message).toContain('A revised message.')
   expect(refined.reviewed).toBe(true)
   expect(refined.conversation).toEqual(next.conversation)
+})
+
+it('asks for missing scope even if a reviewer supplied numbers and refuses to sign off a fixed quote', async () => {
+  const input = fixture()(20)
+  const draft = await editDraft(input, { action: 'open' })
+  const discussion = await editDraft(input, {
+    action: 'discuss',
+    estimate: true,
+    question: 'Estimate the whole backlog',
+    draft,
+  })
+  expect(discussion.conversation[1].text).toBe('Which pilot flow should we test?')
+  expect(discussion.message).toBe(draft.message)
+  const checked = await editDraft(input, {
+    action: 'review',
+    draft: { ...discussion, message: 'I guarantee the whole project for $500.\n[Approval link]' },
+  })
+  expect(checked.reviewed).toBe(false)
+  expect(checked.warnings.join(' ')).toContain('fixed price')
 })

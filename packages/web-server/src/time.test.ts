@@ -2941,6 +2941,9 @@ describe('Owner monthly billing', () => {
     result: {
       subject: '',
       message: '',
+      planning: 'scope' as const,
+      basis: 'One design pass and mobile testing.',
+      commitment: false,
       reply: 'Scope includes the pilot.',
       conflict: false,
       warnings: [],

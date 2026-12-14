@@ -475,7 +475,7 @@ export function BillingMailEditor({
                       onChange={(e) => update({ note: e.target.value })}
                     />
                   </label>
-                  {draft.note.trim() && (
+                  {draft.note.trim() && !chat && (
                     <small>
                       Choose Refine with AI to work this note into the email.
                       The private note itself stays here.
@@ -517,9 +517,10 @@ export function BillingMailEditor({
                       aria-live="polite"
                     >
                       <small>
-                        This conversation stays private. Choose Refine with AI
-                        to apply changes from your note or this discussion to
-                        the email.
+                        {request &&
+                          'Estimates are for planning only and stay out of the email. AI will ask about scope if needed. '}
+                        Choose Refine with AI to apply edits from your private
+                        chat or note.
                       </small>
                       {draft.conversation.map((turn) => {
                         const occurrence = (repeats.get(turn.text) ?? 0) + 1

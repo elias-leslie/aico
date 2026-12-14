@@ -149,7 +149,7 @@ export function requestCopy(invoice: InvoiceSnapshot, request: RequestDetails, w
       date(through) +
       ' at ' +
       money(rateCents) +
-      ' per hour? I’ll bill only the extra time used.',
+      ' per hour? I’ll bill only the time I work, up to that limit. If there’s work left at that point, I’ll check with you before going further.',
     withLink
       ? 'Sign in to choose a limit in hours or dollars, or decline.\n' + APPROVAL_LINK
       : 'Please reply with your preferred limit in hours or dollars, or decline.',

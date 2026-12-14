@@ -307,7 +307,8 @@ function Approval({ endpoint }: { endpoint: string }) {
         </>
       )}
       <p className={styles.note}>
-        Only extra hours worked will be billed. No payment is due here.
+        Approval covers extra time worked up to your limit. It doesn’t guarantee
+        completion of any specific task. No payment is due here.
       </p>
     </>
   )

@@ -39,7 +39,11 @@ export interface MailDraft extends Copy {
   conversation: { role: 'user' | 'assistant'; text: string }[]
   reviewer?: string
 }
+const planningModes = ['none', 'scope', 'scenario', 'unclear'] as const
 interface Feedback {
+  planning: (typeof planningModes)[number]
+  basis: string
+  commitment: boolean
   conflict: boolean
   subject: string
   message: string
@@ -54,6 +58,9 @@ export type MailReviewer = (
   cwd: string,
 ) => Promise<{ result: Feedback; model: string }>
 const fields = {
+  planning: { type: 'string', enum: planningModes },
+  basis: { type: 'string' },
+  commitment: { type: 'boolean' },
   conflict: { type: 'boolean' },
   subject: { type: 'string' },
   message: { type: 'string' },
@@ -80,6 +87,9 @@ const review: MailReviewer = (input, cwd) =>
       const v = value as Feedback
       if (
         !v ||
+        !planningModes.includes(v.planning) ||
+        typeof v.commitment !== 'boolean' ||
+        typeof v.basis !== 'string' ||
         typeof v.conflict !== 'boolean' ||
         typeof v.subject !== 'string' ||
         typeof v.message !== 'string' ||
@@ -89,7 +99,7 @@ const review: MailReviewer = (input, cwd) =>
         ![v.lowHours, v.highHours, v.futurePeriods].every(Number.isFinite)
       )
         return
-      if (input.action === 'discuss' && !v.reply.trim()) return
+      if (input.action === 'discuss' && !v.reply.trim() && !v.basis.trim()) return
       if (maskSecrets(JSON.stringify(v)) !== JSON.stringify(v)) return
       return v
     },
@@ -132,11 +142,11 @@ function compareRetainers(
     )
   const renewals = months * plan.amount_cents
   return [
-    'Estimated remaining work: ' +
+    'Remaining work in this scenario: ' +
       range(first, last, hours) +
       '. ' +
       hours(plan.remaining_minutes) +
-      ' included hours left.',
+      ' left in this retainer.',
     'Finish this period: ' + scenario(0) + '.',
     ...(approved || plan.overage_minutes
       ? [
@@ -163,7 +173,7 @@ function compareRetainers(
       '.',
     'Assumes ' +
       hours(capacity) +
-      ' free for this work each future period. Those renewals cost ' +
+      ' available for this work each future period. Retainer cost: ' +
       money(renewals) +
       ' before expenses, whether or not this work uses them. No time or approval recorded.',
   ].join('\n')
@@ -240,8 +250,6 @@ export async function editDraft(
   const action = requiredString(body, 'action')
   if (!['open', 'save', 'discuss', 'refine', 'review', 'test', 'dismiss'].includes(action))
     throw new HttpError(422, 'Choose a draft action.')
-  if (action === 'open' && existing?.revision === revision && existing.link === link)
-    return existing
   const baseline =
     kind === 'request'
       ? requestCopy(invoice, requestDetails(invoice, 0, approvedCents), link)
@@ -260,6 +268,13 @@ export async function editDraft(
             .filter(Boolean)
             .join('\n\n'),
         }
+  if (
+    action === 'open' &&
+    existing?.revision === revision &&
+    existing.link === link &&
+    existing.template === fingerprint(baseline)
+  )
+    return existing
   const draft: MailDraft = existing ?? {
     ...baseline,
     template: fingerprint(baseline),
@@ -340,22 +355,40 @@ export async function editDraft(
         if (result.message.trim()) draft.message = result.message.trim()
       }
       if (question) {
-        const comparison = compareRetainers(
-          plan,
-          result.lowHours,
-          result.highHours,
-          result.futurePeriods,
-          approvedCents,
-        )
+        // A backlog alone isn't a forecast. Don't show a guessed number
+        // just because the model happened to populate numeric output fields.
+        const { planning, basis, lowHours, highHours, futurePeriods } = result
+        const scoped = planning === 'scope' && highHours > lowHours
+        const comparison =
+          (scoped || planning === 'scenario') && basis.trim()
+            ? compareRetainers(plan, lowHours, highHours, futurePeriods, approvedCents)
+            : ''
+        const answer = comparison
+          ? [
+              planning === 'scenario' ? 'Planning example only.' : 'Planning range only.',
+              basis,
+              result.reply,
+              comparison,
+            ]
+              .filter(Boolean)
+              .join('\n\n')
+          : planning === 'none' && !input.estimate
+            ? result.reply
+            : (planning === 'unclear' && basis.trim()) ||
+              'What specific work should the next round cover, and what would count as done?'
         draft.conversation.push(
           { role: 'user', text: question },
-          { role: 'assistant', text: [result.reply, comparison].filter(Boolean).join('\n\n') },
+          { role: 'assistant', text: answer },
         )
       }
       if (!question) {
         draft.reviewer = model
         draft.warnings = result.warnings
-        draft.reviewed = !result.conflict
+        draft.reviewed = !result.conflict && !result.commitment
+        if (result.commitment)
+          draft.warnings.push(
+            'This could read as a promise to deliver for a fixed price or date. Ask for a limit on actual hours and leave the outcome open.',
+          )
         if (result.conflict && !draft.warnings.length)
           draft.warnings.push(
             'The email conflicts with the billing details. Check the text or refine it with AI.',

@@ -45,6 +45,9 @@ it('opens and edits the request without approving until the explicit confirmatio
   expect(screen.getByText('Orchard')).toBeVisible()
   expect(screen.getByText(/through May 11, 2028/)).toBeVisible()
   expect(screen.getByText('$125.00/hour')).toBeVisible()
+  expect(
+    screen.getByText(/extra time worked up to your limit/),
+  ).toHaveTextContent(/doesn’t guarantee completion of any specific task/)
   expect(screen.getByText(/4 extra hours/)).toBeVisible()
   fireEvent.change(amount, { target: { value: '1.999' } })
   expect(screen.getByRole('button', { name: 'Confirm limit' })).toBeDisabled()
