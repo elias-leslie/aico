@@ -384,6 +384,43 @@ describe('row names', () => {
     expect(screen.queryByText(/demo/)).toBeNull()
     expect(screen.getByText('Failed')).toBeTruthy()
   })
+  it('lists a range total separately from today’s actual clock blocks', async () => {
+    api.list = { items: [] }
+    const client = new QueryClient()
+    const block = {
+      project_id: 'demo',
+      project_name: 'Demo',
+      status: 'draft',
+      started_at: '2026-12-14T12:00:00Z',
+      ended_at: '2026-12-14T13:00:00Z',
+    }
+    client.setQueryData(['time', 'today'], {
+      day_start: Date.parse('2026-12-14'),
+      total_minutes: 300,
+      items: [
+        { ...block, id: 'timed', effective_minutes: 60 },
+        {
+          ...block,
+          id: 'total',
+          effective_minutes: 240,
+          work_range: { from: '2026-12-07', to: '2026-12-14' },
+        },
+      ],
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <HistoryPage />
+      </QueryClientProvider>,
+    )
+    const bar = within(await screen.findByTestId('history-billable-overlay'))
+    expect(bar.getAllByRole('link')).toHaveLength(1)
+    expect(bar.getByText('1h 00m')).toBeVisible()
+    expect(
+      screen.getByRole('link', {
+        name: 'Demo · Dec 7–14, 2026 · 4h 00m total',
+      }),
+    ).toHaveAttribute('href', '/projects?id=demo&tab=time')
+  })
   it('keeps search in reach on a phone and still opens the full day timeline', async () => {
     api.compact = true
     api.list = { items: [session({ endedAt: Date.now() })] }

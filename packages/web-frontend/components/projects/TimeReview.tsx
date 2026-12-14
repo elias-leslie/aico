@@ -3,9 +3,7 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
 import {
-  formatDayShort,
   formatDuration,
-  formatTimeSpan,
   type InvoicePreferences,
   type ProjectTimeResponse,
   saveInvoicePreferences,
@@ -14,6 +12,7 @@ import {
   type TimeEntryView,
   type WorkReview,
 } from '@/lib/api/time'
+import { formatWorkWhen } from '@/lib/work-range'
 import projectStyles from './ProjectsPage.module.css'
 import time from './ProjectTimeTab.module.css'
 import styles from './TimeReview.module.css'
@@ -306,9 +305,7 @@ function DescriptionRow({
     >
       <summary>
         <span className={styles.date}>
-          {formatDayShort(entry.started_at)} ·{' '}
-          {formatTimeSpan(entry.started_at, entry.ended_at)} ·{' '}
-          {formatDuration(entry.effective_minutes)}
+          {formatWorkWhen(entry)} · {formatDuration(entry.effective_minutes)}
         </span>
         {' · '}
         {person}

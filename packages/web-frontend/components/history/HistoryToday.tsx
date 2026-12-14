@@ -15,6 +15,7 @@ import { askCounts, useOwnerAsks } from '@/lib/hooks/use-asks'
 import { useClock } from '@/lib/hooks/use-clock'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { useTodayTime } from '@/lib/hooks/use-time'
+import { formatWorkRange } from '@/lib/work-range'
 import { TodayTimeline } from '../today/TodayTimeline'
 
 const DAY_MS = 86_400_000
@@ -28,7 +29,14 @@ export function HistoryToday() {
   const { digest, loading, failed, refetch } = useDigest(start)
   const { asks, isLoading: asksLoading, isError: asksFailed } = useOwnerAsks()
   const { data: todayTime } = useTodayTime()
-  const billableBlocks = todayTime?.items ?? []
+  // Range totals have no position on a 24-hour clock. Keep them separate
+  // from the timed hours for today, even when their posted date is today.
+  const items = todayTime?.items ?? []
+  const billableBlocks = items.filter((block) => !block.work_range)
+  const timedMinutes = billableBlocks.reduce(
+    (sum, block) => sum + block.effective_minutes,
+    0,
+  )
   const billableDayStart =
     todayTime?.day_start ||
     (() => {
@@ -164,10 +172,23 @@ export function HistoryToday() {
                   flex: 'none',
                 }}
               >
-                {formatDuration(todayTime?.total_minutes ?? 0)}
+                {formatDuration(timedMinutes)}
               </span>
             </div>
           </div>
+        )}
+        {items.map(
+          (item) =>
+            item.work_range && (
+              <Link
+                key={item.id}
+                className="mt-2 block text-[13px] underline"
+                href={`/projects?id=${encodeURIComponent(item.project_id)}&tab=time`}
+              >
+                {item.project_name} · {formatWorkRange(item.work_range)} ·{' '}
+                {formatDuration(item.effective_minutes)} total
+              </Link>
+            ),
         )}
       </details>
     </section>

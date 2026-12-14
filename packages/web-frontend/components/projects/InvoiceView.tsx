@@ -9,6 +9,7 @@ import {
   formatSyncTimestamp,
   type InvoiceSnapshot,
 } from '@/lib/api/time'
+import { formatWorkRange } from '@/lib/work-range'
 import styles from './InvoiceView.module.css'
 
 type WorkGroup = NonNullable<
@@ -87,7 +88,11 @@ function AppendixGroup({ group }: { group: WorkGroup }) {
         occurrences.set(detail.date, occurrence)
         return (
           <tr key={`${detail.date}-${occurrence}`}>
-            <td>{date(detail.date)}</td>
+            <td>
+              {detail.work_range
+                ? formatWorkRange(detail.work_range)
+                : date(detail.date)}
+            </td>
             <td>{detail.description}</td>
             <td className={styles.figure}>{hours(detail.minutes)}</td>
           </tr>

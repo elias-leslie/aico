@@ -6,7 +6,7 @@ import { billingPrompt } from './billing-drafts'
 import { allocation } from './billing-reconciliation'
 import type { WebStore } from './db'
 import { billingResponse, containsTaxId, type draftReviews, fingerprint } from './invoice-work'
-import type { monthlyReview } from './monthly-review'
+import { type monthlyReview, usesWorkNote } from './monthly-review'
 
 type Work = ReturnType<typeof monthlyReview>['work']
 type Narrative = NonNullable<InvoicePresentation['narrative']>
@@ -96,7 +96,7 @@ export async function reviewNarrative(
     const entry = store.getTimeEntry(id)
     if (entry?.project_id !== project.id) continue
     const choice = allocation(store, entry)
-    if (choice?.action === 'include' && choice.reason) {
+    if ((choice?.action === 'include' && choice.reason) || usesWorkNote(store, entry)) {
       // When the owner describes work outside the captured session, use
       // the approved wording once, without the private note or side topics.
       ownerConfirmed.add(item.description)

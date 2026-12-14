@@ -82,7 +82,10 @@ export interface WorkReview {
   revision: string
 }
 
+export type WorkRange = { from: string; to: string }
 export interface TimeEntryView {
+  work_range?: WorkRange
+  use_note_for_review?: boolean
   sessions?: string[]
   review?: WorkReview
   id: string
@@ -254,6 +257,7 @@ export interface ProjectTimeResponse {
 }
 
 export interface TodayTimeBlock {
+  work_range?: WorkRange
   id: string
   project_id: string
   project_name: string
@@ -290,6 +294,7 @@ export interface InvoiceClientSnapshot {
 }
 
 export interface InvoiceLineItem {
+  work_range?: WorkRange
   entry_id: string
   date: string
   started_at: string
@@ -401,7 +406,12 @@ export interface InvoiceSnapshot {
       description: string
       minutes: number
       amount_cents: number
-      details: readonly { date: string; description: string; minutes: number }[]
+      details: readonly {
+        date: string
+        description: string
+        minutes: number
+        work_range?: WorkRange
+      }[]
     }[]
   }
   schema_version: 1
@@ -448,6 +458,7 @@ export interface PendingWork {
     count: number
   }[]
   entries: (Pick<WorkReview, 'title' | 'description' | 'state' | 'revision'> & {
+    work_range?: WorkRange
     id: string
     started_at: string
     ended_at: string
@@ -562,7 +573,9 @@ export interface ProjectExpensesResponse {
 }
 
 export interface CreateTimeEntryInput {
-  started_at: string
+  use_note_for_review?: boolean
+  work_range?: WorkRange
+  started_at?: string
   ended_at?: string
   raw_minutes?: number
   adjustment_min?: number

@@ -21,7 +21,10 @@ const MANIFEST: MetadataRoute.Manifest = {
   display: 'standalone',
   background_color: LANTERN_RIM,
   theme_color: LANTERN_RIM,
-  shortcuts: [{ name: 'Notes', url: '/notes' }],
+  shortcuts: [
+    { name: 'Log time', url: '/billing/log' },
+    { name: 'Notes', url: '/notes' },
+  ],
   icons: [
     {
       src: '/icons/icon-192.png',

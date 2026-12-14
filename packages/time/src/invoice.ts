@@ -1,4 +1,4 @@
-import { effectiveMinutes, parseTimestampMs } from './sessionize'
+import { effectiveMinutes, parseTimestampMs, workRange } from './sessionize'
 import {
   type BehindPeer,
   type BillingDiscount,
@@ -377,7 +377,12 @@ function buildPresentation(
       description: string
       minutes: number
       amount_cents: number
-      details: { date: string; description: string; minutes: number }[]
+      details: {
+        date: string
+        description: string
+        minutes: number
+        work_range?: InvoiceLineItem['work_range']
+      }[]
     }
   >()
   // Use each priced line once, in invoice order. Retainer and overage stay separate.
@@ -394,7 +399,12 @@ function buildPresentation(
     group.description ||= work?.brief?.trim() || description
     group.minutes += line.minutes
     group.amount_cents += line.amount_cents
-    group.details.push({ date: line.date, description, minutes: line.minutes })
+    group.details.push({
+      date: line.date,
+      description,
+      minutes: line.minutes,
+      ...(line.work_range && { work_range: line.work_range }),
+    })
   }
   const outcomes = [
     ...new Set(
@@ -758,9 +768,11 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     )
     const amountCents = hoursIncludedInRetainer ? 0 : Math.round((minutes * rateCents) / 60)
 
+    const range = workRange(entry)
     const item: InvoiceLineItem = {
       entry_id: entry.id,
-      date: entry.started_at.slice(0, 10),
+      date: range?.to ?? entry.started_at.slice(0, 10),
+      ...(range && { work_range: range }),
       started_at: entry.started_at,
       ended_at: entry.ended_at,
       user_email: email,

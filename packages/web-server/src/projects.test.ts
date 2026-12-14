@@ -815,6 +815,10 @@ describe('PATCH /api/projects/:id (Project Settings)', () => {
         },
       })
       expect(tetherRefreshes).toBe(1)
+      expect((await service.overview(currentUser)).find((p) => p.id === 'one')).toMatchObject({
+        billingEnabled: true,
+        billingRoundMin: 15,
+      })
       expect(store.getProjectSettings('one')).toMatchObject({
         billing_enabled: true,
         billing_client: 'Acme Corp',

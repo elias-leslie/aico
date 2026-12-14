@@ -210,3 +210,32 @@ it('uses the approved shared description once and excludes private notes and inc
   expect(question.match(/Reviewed launch priorities/g)).toHaveLength(1)
   expect(question).not.toMatch(/Private context|mobile map|1250 addresses|Pending edit/)
 })
+
+it('uses only reviewed wording for opted-in manual work, without forwarding the work note or incidental activity', async () => {
+  const { store, project, entries } = fixture()
+  const entry = store.createTimeEntry({
+    projectId: project.id,
+    userEmail: entries[0].user_email,
+    source: 'manual',
+    startedAt: entries[0].started_at,
+    endedAt: entries[0].ended_at,
+    rawMinutes: 1,
+    billableMinutes: 15,
+    note: 'Private call with the project director.',
+  })
+  store.saveOwnerBilling('manual-work:orchard:' + entry.id, 'submission')
+  const rules = publicTextPolicy({ list: () => [] }, store, project.id)
+  const reviews = draftReviews(store, project, [entry], rules, preferences(store, project.id))
+  const description = 'Advised on launch priorities.'
+  ask.mockResolvedValue(reply({ progress: [description], invoice: [description], highlight: '' }))
+  await reviewNarrative(
+    store,
+    project,
+    period,
+    { [entry.id]: { title: 'Consulting', description, brief: description } },
+    reviews,
+  )
+  const { question } = ask.mock.calls[0][0]
+  expect(question).toContain('"ownerConfirmed":["Advised on launch priorities."]')
+  expect(question).not.toMatch(/Private call|project director|1250 addresses|mobile map/)
+})

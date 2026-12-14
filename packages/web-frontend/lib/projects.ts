@@ -32,6 +32,7 @@ export interface ProjectSummary {
   agents: number
   lastActivity: string | null
   billingEnabled?: boolean
+  billingRoundMin?: number
   mergeMode?: MergeMode
 }
 

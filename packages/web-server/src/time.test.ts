@@ -2760,6 +2760,291 @@ describe('Owner monthly billing', () => {
       description: 'Reviewed the project.',
     })),
   })
+  it('books one total on the end date and preserves the actual span without clock conflicts', async () => {
+    const now = () => Date.parse('2026-12-16T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    try {
+      for (const project of ['seeyousunday', 'aico'])
+        store.upsertProjectSettings(project, {
+          billingEnabled: true,
+          billingClient: 'Cameron',
+          billingBaseRateCents: 12500,
+          billingRetainerCents: 300000,
+          billingRetainerHours: 24,
+          billingRoundMin: 15,
+        })
+      const reviewer = vi.fn(draftWork)
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork: reviewer,
+        now,
+      })
+      const post = (path: string, body: unknown, user = OWNER) =>
+        invoke(router, 'POST', base + path, { body, user })
+      const period = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+      await post('/agreement', { first: period.range_start, dueDays: 14 })
+      const work_range = { from: '2026-12-07', to: '2026-12-14' }
+      const input = {
+        source: 'manual',
+        source_ref: 'manual:range',
+        work_range,
+        raw_minutes: 46,
+        use_note_for_review: true,
+        note: 'General consulting and communication',
+      }
+      const create = (changes = {}) => post('/entries', { ...input, ...changes })
+      for (const suffix of ['', ' ', 'key/next', 'extra:field', 'two words', 'x\ny', 'x\n']) {
+        expect((await create({ source_ref: 'manual:' + suffix })).status).toBe(422)
+      }
+      expect((await create({ work_range: { ...work_range, from: '2026-12-17' } })).status).toBe(422)
+      expect((await create({ work_range: { ...work_range, from: '2026-11-31' } })).status).toBe(422)
+      expect((await create({ started_at: '2026-12-14T07:00:00Z' })).status).toBe(422)
+      expect((await create({ raw_minutes: 1440 * 8 + 1 })).status).toBe(422)
+      expect((await post('/entries', input, NATE)).status).toBe(403)
+      const first = await create()
+      expect(first.body).toMatchObject({
+        work_range,
+        raw_minutes: 46,
+        billable_minutes: 60,
+        status: 'draft',
+      })
+      expect(first.body.started_at).toBe(first.body.ended_at)
+      expect((await create()).body.id).toBe(first.body.id)
+      expect((await create({ work_range: { ...work_range, from: '2026-12-08' } })).status).toBe(409)
+      // The posting day can already contain work here and on other projects.
+      for (const project of ['aico', 'seeyousunday']) {
+        store.createTimeEntry({
+          projectId: project,
+          userEmail: OWNER.email as string,
+          source: 'manual',
+          startedAt: String(first.body.started_at),
+          endedAt: new Date(Date.parse(String(first.body.started_at)) + 60000).toISOString(),
+          rawMinutes: 1,
+          billableMinutes: 15,
+          billable: project === 'aico',
+        })
+      }
+      const response = await invoke(router, 'GET', base + '?cycle=0', { user: OWNER })
+      expect(response.body.entries).toContainEqual(
+        expect.objectContaining({ id: first.body.id, work_range }),
+      )
+      await post('/suggest-work', { from: period.range_start, to: period.range_end })
+      const preview = (await post('/invoices/preview', period)).body
+      expect(preview.workReview).toMatchObject({ reviewedMinutes: 60, flaggedMinutes: 0 })
+      expect(preview.invoice).toMatchObject({
+        total_minutes: 60,
+        line_items: [{ work_range, minutes: 60, date: work_range.to }],
+        presentation: { deliverables: [{ minutes: 60, details: [{ work_range, minutes: 60 }] }] },
+      })
+      expect(JSON.stringify(preview.invoice)).not.toContain(input.note)
+      const larger = await create({ source_ref: 'manual:large', raw_minutes: 1600 })
+      expect(larger.body).toMatchObject({ raw_minutes: 1600, billable_minutes: 1605 })
+      expect(store.listInvoices()).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
+  it('keeps the full work span on a regular statement and rejects new billable posts only to the issued period', async () => {
+    const now = () => Date.parse('2027-01-12T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    try {
+      store.upsertProjectSettings('seeyousunday', {
+        billingEnabled: true,
+        billingClient: 'Cameron',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingRoundMin: 15,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork,
+        now,
+      })
+      const post = (path: string, body: unknown) =>
+        invoke(router, 'POST', base + path, { user: OWNER, body })
+      const period = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+      await post('/agreement', { first: '2026-11-12', dueDays: 14 })
+      const input = {
+        source: 'manual',
+        source_ref: 'manual:range',
+        raw_minutes: 45,
+        use_note_for_review: true,
+        note: 'Client review',
+        work_range: { from: '2026-12-10', to: '2026-12-14' },
+      }
+      const first = await post('/entries', input)
+      expect(first.status).toBe(200)
+      await post('/suggest-work', { from: period.range_start, to: period.range_end })
+      const preview = (await post('/invoices/preview', period)).body
+      expect(preview.invoice).toMatchObject({
+        range_start: '2026-12-12T05:00:00.000Z',
+        total_minutes: 45,
+        presentation: {
+          cycle: { from: period.range_start, to: period.range_end, workStart: '2026-12-10' },
+        },
+      })
+      const issued = await post('/invoices', { ...period, revision: preview.revision })
+      expect(issued.status).toBe(200)
+      expect((await post('/entries', input)).body).toMatchObject({
+        id: first.body.id,
+        status: 'invoiced',
+      })
+      const late = await post('/entries', { ...input, source_ref: 'manual:new' })
+      expect(late.status).toBe(409)
+      expect(late.body.detail).toMatch(/issued.*nonbillable/)
+      const clock = {
+        ...input,
+        work_range: undefined,
+        source_ref: 'manual:clock',
+        started_at: '2027-01-12T04:59:59Z',
+      }
+      expect((await post('/entries', clock)).status).toBe(409)
+      expect(store.listTimeEntries()).toHaveLength(1)
+      expect((await post('/entries', { ...clock, billable: false })).body).toMatchObject({
+        billable: false,
+      })
+      // An overlapping display range neither freezes the previous cycle nor
+      // prevents posting a new total whose billing date is in the next one.
+      expect(
+        (
+          await post('/entries', {
+            ...clock,
+            source_ref: 'manual:before',
+            started_at: '2026-12-10T12:00:00Z',
+          })
+        ).status,
+      ).toBe(200)
+      expect(
+        (
+          await post('/entries', {
+            ...input,
+            source_ref: 'manual:next',
+            work_range: { from: '2027-01-10', to: '2027-01-12' },
+          })
+        ).status,
+      ).toBe(200)
+      expect(store.listInvoices()).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+  it('reviews only opted-in manual work, deduplicates submission retries and rechecks edited notes', async () => {
+    const now = () => Date.parse('2026-12-16T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    try {
+      for (const project of ['seeyousunday', 'aico'])
+        store.upsertProjectSettings(project, {
+          billingEnabled: true,
+          billingClient: 'Cameron',
+          billingBaseRateCents: 12500,
+          billingRetainerCents: 300000,
+          billingRetainerHours: 24,
+          billingRoundMin: 15,
+        })
+      const reviewer = vi.fn(draftWork)
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork: reviewer,
+        now,
+      })
+      const post = (path: string, body: unknown, user = OWNER) =>
+        invoke(router, 'POST', base + path, { body, user })
+      const period = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+      await post('/agreement', { first: period.range_start, dueDays: 14 })
+      const input = {
+        source: 'manual',
+        source_ref: 'manual:73e6640e-dc39-46cc-947e-1587f76ad934',
+        started_at: '2026-12-13T13:30:00Z',
+        raw_minutes: 16,
+        use_note_for_review: true,
+        note: 'Discussed pilot options. password: example-only',
+      }
+      const create = (changes = {}) => post('/entries', { ...input, ...changes })
+      expect((await post('/entries', input, NATE)).status).toBe(403)
+      expect((await create({ user_email: NATE.email })).status).toBe(403)
+      expect((await create({ source: 'agent' })).status).toBe(422)
+      const [first, retry] = await Promise.all([create(), create()])
+      expect(first.body).toMatchObject({
+        source: 'manual',
+        status: 'draft',
+        raw_minutes: 16,
+        billable_minutes: 30,
+        use_note_for_review: true,
+      })
+      expect(retry.body.id).toBe(first.body.id)
+      expect((await create({ raw_minutes: 31 })).status).toBe(409)
+      expect((await create({ note: 'Different work' })).status).toBe(409)
+      const other = await invoke(router, 'POST', '/api/time/projects/aico/entries', {
+        user: OWNER,
+        body: { ...input, started_at: '2026-12-13T17:00:00Z' },
+      })
+      expect(other.status).toBe(200)
+      expect(other.body.id).not.toBe(first.body.id)
+      const off = await create({ source_ref: 'manual:other', note: '', billable: false })
+      expect(off.body).toMatchObject({ note: '', billable: false, use_note_for_review: true })
+      expect(off.body.id).not.toBe(first.body.id)
+      const privateEntry = await post('/entries', {
+        source: 'manual',
+        started_at: '2026-12-14T13:30:00Z',
+        raw_minutes: 12,
+        note: 'Private personal reminder',
+      })
+      expect(privateEntry.body.use_note_for_review).toBeUndefined()
+      const response = await invoke(router, 'GET', base + '?cycle=0', { user: OWNER })
+      const entries = response.body.entries as { id: string; use_note_for_review?: true }[]
+      expect(entries).toHaveLength(3)
+      expect(
+        entries
+          .filter((e) => e.use_note_for_review)
+          .map((e) => e.id)
+          .sort(),
+      ).toEqual([first.body.id, off.body.id].sort())
+      const run = () => post('/suggest-work', { from: period.range_start, to: period.range_end })
+      const preview = async () => (await post('/invoices/preview', period)).body
+      await run()
+      const sent = JSON.stringify(reviewer.mock.calls)
+      expect(sent).toContain('Owner context: Discussed pilot options.')
+      expect(sent).not.toMatch(/example-only|Private personal reminder/)
+      const current = await preview()
+      expect(current.workReview).toMatchObject({ reviewedMinutes: 45, flaggedMinutes: 0 })
+      expect(JSON.stringify(current.invoice)).not.toMatch(
+        /pilot options|example-only|Private personal reminder/,
+      )
+      reviewer.mockClear()
+      const path = '/api/time/entries/' + first.body.id
+      const note = 'Reviewed the launch plan with the client.'
+      const edited = await invoke(router, 'PATCH', path, { user: OWNER, body: { note } })
+      expect(edited.body).toMatchObject({ note, use_note_for_review: true })
+      expect((await create()).body).toMatchObject({ id: first.body.id, note })
+      expect((await preview()).workReview).toMatchObject({
+        pendingMinutes: 30,
+        reviewedMinutes: 15,
+      })
+      await run()
+      expect(reviewer.mock.calls).toEqual([
+        [[['Owner-confirmed project work', 'Owner context: ' + note]], expect.any(String)],
+      ])
+      expect((await preview()).workReview).toMatchObject({ reviewedMinutes: 45 })
+      await invoke(router, 'DELETE', path, { user: OWNER })
+      expect((await create()).status).toBe(409)
+      expect(store.listInvoices()).toHaveLength(0)
+    } finally {
+      store.close()
+    }
+  })
   it('keeps owner choices private, reversible and bound to current monthly work', async () => {
     let wall = Date.parse('2026-12-16T16:00:00Z')
     const now = () => wall
@@ -3001,6 +3286,17 @@ describe('Owner monthly billing', () => {
         (await post('/invoices', { ...period, revision: current.revision })).body,
       ).toMatchObject({ invoice: { total_minutes: 1290 } })
       expect((await post('/agreement', { ...setup, includeEarlierWork: false })).status).toBe(409)
+      expect(
+        (
+          await post('/entries', {
+            source: 'manual',
+            source_ref: 'manual:early-work',
+            use_note_for_review: true,
+            started_at: '2026-12-03T17:00:00Z',
+            raw_minutes: 15,
+          })
+        ).status,
+      ).toBe(409)
       expect(store.listTimeEntries({ projectId, status: 'invoiced' })).toHaveLength(5)
       const next = await post('/invoices/preview', {
         monthly: true,

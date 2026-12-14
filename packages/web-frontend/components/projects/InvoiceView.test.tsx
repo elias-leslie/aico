@@ -49,6 +49,7 @@ const presentation = {
         },
         {
           date: '2026-11-04',
+          work_range: { from: '2026-11-02', to: '2026-11-04' },
           description: 'Blocked reserved dates.',
           minutes: 135,
         },
@@ -398,6 +399,7 @@ describe('InvoiceView', () => {
     expect(appendix).toHaveTextContent(
       /Booking calendar.*Nov 3, 2026.*Added a date picker.*2h 15m/,
     )
+    expect(appendix).toHaveTextContent(/Nov 2–4, 2026.*Blocked reserved dates/)
     expect(appendix).toHaveTextContent('Updated receipt layout.')
     expect(
       screen.getByRole('link', { name: 'Printable page' }),

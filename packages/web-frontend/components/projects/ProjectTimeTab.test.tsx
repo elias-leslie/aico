@@ -476,7 +476,7 @@ describe('ProjectTimeTab', () => {
     fireEvent.change(within(form).getByLabelText(/Minutes/), {
       target: { value: '40' },
     })
-    fireEvent.change(within(form).getByLabelText('Note'), {
+    fireEvent.change(within(form).getByLabelText('Work note'), {
       target: { value: 'Client kickoff call' },
     })
     fireEvent.submit(form)
@@ -486,6 +486,8 @@ describe('ProjectTimeTab', () => {
           source: 'manual',
           raw_minutes: 40,
           note: 'Client kickoff call',
+          use_note_for_review: true,
+          source_ref: expect.stringMatching(/^manual:/),
         }),
       )
     })

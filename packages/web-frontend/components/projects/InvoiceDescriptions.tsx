@@ -3,13 +3,12 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import {
   fetchProjectTime,
-  formatDayShort,
   formatDuration,
-  formatTimeSpan,
   type PendingWork,
   saveGroupDescription,
   suggestWork,
 } from '@/lib/api/time'
+import { formatWorkWhen } from '@/lib/work-range'
 import styles from './TimeReview.module.css'
 
 type Rows = PendingWork['entries']
@@ -95,8 +94,7 @@ function WorkGroup({
             <span>
               <strong>
                 {row.person && row.person + ' · '}
-                {formatDayShort(row.started_at)} ·{' '}
-                {formatTimeSpan(row.started_at, row.ended_at)}
+                {formatWorkWhen(row)}
               </strong>
               <span>
                 {row.description ||

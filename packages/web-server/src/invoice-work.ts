@@ -3,7 +3,7 @@ import { ask, dataDir, type ModelHealth, recordModelHealth } from '@aico/agent'
 import { maskSecrets } from '@aico/shared/secrets'
 import { readingDay } from '@aico/shared/time'
 import { type Registry, readRoadmap } from '@aico/tasks'
-import { effectiveMinutes } from '@aico/time'
+import { effectiveMinutes, workRange } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import { agreement } from './billing-cycle'
 import { billingPrompt } from './billing-prompt'
@@ -235,12 +235,15 @@ export function reviewFor(
       ...Object.keys(prefs.aliases).filter((a) => belongsTo(a) === belongsTo(email)),
     ]),
   ]
-  const activity = store.listTimeActivity({
-    projectId: project,
-    userEmail: email,
-    fromMs: Date.parse(entry.started_at),
-    toMs: Date.parse(entry.ended_at),
-  })
+  const range = workRange(entry)
+  const activity = range
+    ? []
+    : store.listTimeActivity({
+        projectId: project,
+        userEmail: email,
+        fromMs: Date.parse(entry.started_at),
+        toMs: Date.parse(entry.ended_at),
+      })
   // Keep changes as evidence for active work without starting a clock for a commit.
   const clock = entry.source_ref?.startsWith('clock:')
   const plan = clock ? agreement(store, project) : null
@@ -263,35 +266,38 @@ export function reviewFor(
       return []
     }
   })
-  const overlap = store.invoiceOverlap(entry, identities, (other) => {
-    // Legacy drafts can represent only a restored tab in a different project.
-    // Respect real activity, manual edits and reviewed work on that project.
-    if (
-      other.status !== 'draft' ||
-      other.source !== 'auto' ||
-      other.adjustment_min ||
-      other.note.trim()
-    )
-      return true
-    const events = store.listTimeActivity({
-      projectId: other.project_id,
-      userEmail: other.user_email,
-      fromMs: Date.parse(other.started_at),
-      toMs: Date.parse(other.ended_at),
+  const overlap =
+    !range &&
+    store.invoiceOverlap(entry, identities, (other) => {
+      if (workRange(other)) return false
+      // Legacy drafts can represent only a restored tab in a different project.
+      // Respect real activity, manual edits and reviewed work on that project.
+      if (
+        other.status !== 'draft' ||
+        other.source !== 'auto' ||
+        other.adjustment_min ||
+        other.note.trim()
+      )
+        return true
+      const events = store.listTimeActivity({
+        projectId: other.project_id,
+        userEmail: other.user_email,
+        fromMs: Date.parse(other.started_at),
+        toMs: Date.parse(other.ended_at),
+      })
+      if (
+        !events.length ||
+        events.some((e) => e.kind !== 'ws_visible' || workNotes(e.meta_json).length)
+      )
+        return true
+      const suffix = other.project_id + ':' + other.id
+      if (store.ownerBilling('time-resolution:' + suffix)) return true
+      const decision = store.ownerBilling('work-check:' + suffix)
+      return (
+        !!(decision && !JSON.parse(decision).reason) ||
+        !!JSON.parse(store.invoiceReview(other.project_id, other.id) ?? 'null')?.manual
+      )
     })
-    if (
-      !events.length ||
-      events.some((e) => e.kind !== 'ws_visible' || workNotes(e.meta_json).length)
-    )
-      return true
-    const suffix = other.project_id + ':' + other.id
-    if (store.ownerBilling('time-resolution:' + suffix)) return true
-    const decision = store.ownerBilling('work-check:' + suffix)
-    return (
-      !!(decision && !JSON.parse(decision).reason) ||
-      !!JSON.parse(store.invoiceReview(other.project_id, other.id) ?? 'null')?.manual
-    )
-  })
   const mixed = overlap || subjects.some(policyForProject.foreignCommit)
   const scoped = activity
     .flatMap((event) => (event.session_id ? workNotes(event.meta_json) : []))
@@ -534,6 +540,7 @@ export function pendingEntry(
       topic || (outcomeKey ? view.title.trim() : ''),
     ]),
     topic: topic || undefined,
+    work_range: workRange(entry),
     started_at: entry.started_at,
     ended_at: entry.ended_at,
     approved: entry.status === 'approved',

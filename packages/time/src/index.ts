@@ -13,6 +13,7 @@ export {
   parseTimestampMs,
   roundUpMinutes,
   sessionizeActivity,
+  workRange,
 } from './sessionize'
 export {
   ACTIVITY_EVENT_KINDS,

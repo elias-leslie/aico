@@ -247,6 +247,7 @@ function setupCycle(
   mail: Partial<BillingCycle['mail']> = {},
   options: {
     workReview?: InvoiceWorkReview
+    entries?: TimeEntryView[]
     owner_today?: string
     periods?: Record<string, Pick<BillingCycle, 'from' | 'to' | 'next'>>
   } = {},
@@ -285,6 +286,56 @@ function setupCycle(
   })
 }
 describe('Reviewing project time', () => {
+  it('uses the recorded date range for flagged and reconciled totals matched by entry', async () => {
+    const row = {
+      started_at: entry.started_at,
+      minutes: 30,
+      reason: 'Review the first total.',
+    }
+    setupCycle(
+      {},
+      {
+        entries: [
+          {
+            ...entry,
+            id: 'approved',
+            work_range: { from: '2027-12-20', to: '2027-12-24' },
+          },
+          {
+            ...entry,
+            id: 'flagged',
+            work_range: { from: '2027-12-26', to: '2027-12-31' },
+          },
+        ],
+        workReview: {
+          reviewedMinutes: 30,
+          flaggedMinutes: 30,
+          pendingMinutes: 0,
+          flags: [{ ...row, id: 'flagged' }],
+          reconciled: [
+            { ...row, id: 'approved', action: 'include', reason: 'Confirmed.' },
+          ],
+        },
+      },
+    )
+    fireEvent.click(await screen.findByText(/Flagged entries/))
+    expect(screen.getByText('Dec 26–31, 2027 · 30m')).toBeVisible()
+    fireEvent.click(screen.getByText(/Time decisions/))
+    expect(screen.getByText('Dec 20–24, 2027 · 30m approved')).toBeVisible()
+  })
+
+  it('shows the dates and total together when reviewing client descriptions', async () => {
+    setup({
+      entries: [
+        { ...entry, work_range: { from: '2027-12-27', to: '2028-01-01' } },
+      ],
+    })
+    fireEvent.click(await screen.findByText(/Client descriptions/))
+    expect(
+      screen.getByText('Needs review').closest('summary'),
+    ).toHaveTextContent('Dec 27, 2027–Jan 1, 2028 · 1h 00m')
+  })
+
   it('returns from a partial Google grant to the Gmail setting with an actionable message', async () => {
     window.history.replaceState(null, '', '#mail-missing')
     setupCycle()

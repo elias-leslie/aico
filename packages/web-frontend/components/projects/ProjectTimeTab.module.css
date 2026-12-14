@@ -533,6 +533,11 @@
   font: 11.5px var(--font-mono);
   white-space: nowrap;
 }
+.entryDates {
+  grid-column: span 2;
+  font: 11.5px var(--font-mono);
+  color: var(--mist);
+}
 
 .entryRange {
   color: var(--mist);
@@ -921,6 +926,9 @@
 
   .entryRange {
     display: none;
+  }
+  .entryDates {
+    grid-column: auto;
   }
 
   .entryNoteCell {

@@ -126,6 +126,7 @@ export interface OverviewRow {
   agents: number
   lastActivity: string | null
   billingEnabled: boolean
+  billingRoundMin?: number
   mergeMode: MergeMode
 }
 
@@ -1137,6 +1138,7 @@ export class ProjectsService {
     const result = await Promise.all(
       projects.map(async (project): Promise<OverviewRow> => {
         const roadmap = project.root_path ? readRoadmap(project.root_path) : null
+        const settings = settingsByProject?.get(project.id)
         return {
           id: project.id,
           name: project.name,
@@ -1151,7 +1153,10 @@ export class ProjectsService {
           })),
           agents: agents.get(project.id)?.length ?? 0,
           lastActivity: await this.lastActivity(project.root_path),
-          billingEnabled: settingsByProject?.get(project.id)?.billing_enabled ?? false,
+          billingEnabled: settings?.billing_enabled ?? false,
+          ...(settings?.billing_enabled && (!user?.multiUser || user.role === 'owner')
+            ? { billingRoundMin: settings.billing_round_min ?? DEFAULT_BILLING_ROUND_MIN }
+            : {}),
           mergeMode: project.merge_mode,
         }
       }),

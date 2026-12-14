@@ -544,3 +544,194 @@ it('does not conflict with an old automatic reconnect in another project', () =>
   store.recordTimeActivity({ ...event, kind: 'ws_input' })
   expect(drafts([row]).get(row.id)?.mixed).toBe(true)
 })
+
+it('checks actual manual intersections, permits a partial owner decision, and ignores padding and time already excluded', async () => {
+  const { store, block, read, run } = sample()
+  const { row: clock } = block(13, search)
+  const minute = (n: number) => new Date(Date.parse(clock.started_at) + n * 60_000).toISOString()
+  const manual = store.createTimeEntry({
+    projectId: clock.project_id,
+    userEmail: clock.user_email,
+    source: 'manual',
+    startedAt: minute(11),
+    endedAt: minute(31),
+    rawMinutes: 20,
+    billableMinutes: 30,
+    note: 'Discussed launch timing.',
+  })
+  store.saveOwnerBilling('manual-work:cedar:' + manual.id, 'submission')
+  const rows = [manual, clock]
+  expect(read(rows).status).toMatchObject({
+    flaggedMinutes: 30,
+    pendingMinutes: 15,
+    flags: [
+      {
+        id: manual.id,
+        reason: expect.stringMatching(/overlaps/),
+        recommendation: { action: 'omit', minutes: 0 },
+      },
+    ],
+  })
+  // The auto entry lasted 12 minutes, despite a 15-minute billing increment.
+  const span = { ...manual, source_ref: 'manual-range:2026-12-10:2026-12-13:sample' }
+  expect(read([clock, span]).status.flags).toEqual([])
+  expect(read([manual, { ...span, id: 'other' }]).status.flags).toEqual([])
+  expect(
+    read([clock, { ...manual, source_ref: 'manual-range:malformed' }]).status.flaggedMinutes,
+  ).toBe(30)
+  for (const other of [
+    { ...clock, ended_at: minute(11) },
+    { ...clock, billable_minutes: 0 },
+    { ...clock, billable: false },
+    { ...clock, project_id: 'elsewhere' },
+    { ...clock, user_email: 'someone@example.test' },
+  ])
+    expect(read([manual, other]).status.flags).toEqual([])
+  const reviewer = vi.fn<WorkDrafter>(async (inputs) => ({
+    items: inputs.map((_, index) => answer(search, index)),
+  }))
+  await run(rows, reviewer)
+  expect(reviewer.mock.calls[0][0]).toHaveLength(1)
+  expect(JSON.stringify(reviewer.mock.calls)).not.toContain(manual.note)
+  resolveTime(
+    store,
+    'cedar',
+    read(rows).status,
+    [{ id: manual.id, action: 'include', minutes: 15 }],
+    15,
+    Date.now(),
+  )
+  await run(rows, reviewer)
+  expect(reviewer.mock.calls[1][0]).toEqual([
+    ['Owner-confirmed project work', 'Owner context: ' + manual.note],
+  ])
+  expect(read(rows).status).toMatchObject({ reviewedMinutes: 30, flaggedMinutes: 0 })
+  resolveTime(
+    store,
+    'cedar',
+    read(rows).status,
+    [{ id: manual.id, action: 'reopen' }],
+    15,
+    Date.now(),
+  )
+  expect(read(rows).status.flaggedMinutes).toBe(30)
+  store.saveOwnerBilling('work-check:cedar:' + clock.id, null)
+  await run(rows, async () => ({ items: [{ index: 0, kind: 'uncertain' }] }))
+  resolveTime(store, 'cedar', read(rows).status, [{ id: clock.id, action: 'omit' }], 15, Date.now())
+  expect(read(rows).status).toMatchObject({ pendingMinutes: 30, flaggedMinutes: 0 })
+  expect(store.getTimeEntry(manual.id)).toEqual(manual)
+})
+
+it('detects a quick entry during actual work covered by earlier rounding, but not during idle gaps or excluded time', async () => {
+  const { store, block, read, run } = sample()
+  const earlier = block(12, search).row
+  const paid = block(13, search).row
+  const covered = block(14, '', 0).row
+  const manual = store.createTimeEntry({
+    projectId: paid.project_id,
+    userEmail: paid.user_email,
+    source: 'manual',
+    startedAt: covered.started_at,
+    endedAt: covered.ended_at,
+    rawMinutes: 1,
+    billableMinutes: 15,
+    note: 'Reviewed launch notes.',
+  })
+  store.saveOwnerBilling('manual-work:cedar:' + manual.id, 'submission')
+  const rows = [earlier, paid, covered, manual]
+  expect(read(rows).status).toMatchObject({
+    pendingMinutes: 30,
+    flaggedMinutes: 15,
+    flags: [{ id: manual.id }],
+  })
+  const gap = {
+    ...manual,
+    started_at: '2026-12-13T13:30:00.000Z',
+    ended_at: '2026-12-13T13:31:00.000Z',
+  }
+  for (const test of [
+    [paid, covered, gap],
+    [covered, manual],
+    [paid, { ...covered, billable: false }, manual],
+    [paid, { ...covered, adjustment_min: -15, billable_minutes: 15 }, manual],
+    [paid, { ...covered, user_email: 'other@example.test' }, manual],
+  ])
+    expect(read(test).status.flags).toEqual([])
+  await run([paid], async () => ({ items: [{ index: 0, kind: 'uncertain' }] }))
+  resolveTime(
+    store,
+    'cedar',
+    read([paid]).status,
+    [{ id: paid.id, action: 'omit' }],
+    15,
+    Date.now(),
+  )
+  expect(read(rows).status.flags).toEqual([])
+})
+
+it('does not let an owner work note bypass other project activity or flag an inactive session', async () => {
+  const { store, read, run } = sample()
+  const userEmail = 'owner@example.test'
+  const projectId = 'cedar'
+  const at = Date.UTC(2026, 11, 13, 13)
+  const interval = {
+    projectId,
+    userEmail,
+    startedAt: new Date(at).toISOString(),
+    endedAt: new Date(at + 60_000).toISOString(),
+    rawMinutes: 1,
+    billableMinutes: 15,
+  }
+  store.recordTimeActivity({ projectId, userEmail, kind: 'ws_visible', at })
+  const inactive = store.createTimeEntry({ ...interval, source: 'auto' })
+  const manual = store.createTimeEntry({ ...interval, source: 'manual', note: 'Client research.' })
+  store.saveOwnerBilling('manual-work:cedar:' + manual.id, 'submission')
+  const rows = [inactive, manual]
+  expect(read(rows).status).toMatchObject({
+    pendingMinutes: 15,
+    flaggedMinutes: 0,
+    reconciled: [{ action: 'inactive' }],
+  })
+  store.recordTimeActivity({ projectId: 'other', userEmail, kind: 'ws_input', at })
+  const reviewer = vi.fn<WorkDrafter>()
+  await run([manual], reviewer)
+  expect(reviewer).not.toHaveBeenCalled()
+  expect(read([manual]).status.flags).toMatchObject([
+    { id: manual.id, reason: expect.stringMatching(/other project/) },
+  ])
+})
+
+it('flags only the later manual submission, even if its description was already reviewed', async () => {
+  const { store, read, run } = sample()
+  const log = (minute: number) => {
+    const entry = store.createTimeEntry({
+      projectId: 'cedar',
+      userEmail: 'owner@example.test',
+      source: 'manual',
+      startedAt: '2026-12-13T14:00:00.000Z',
+      endedAt: '2026-12-13T14:20:00.000Z',
+      rawMinutes: 20,
+      billableMinutes: 30,
+      createdAt: new Date(Date.UTC(2026, 11, 14, 12, minute)).toISOString(),
+      note: 'Checked pilot progress.',
+    })
+    store.saveOwnerBilling('manual-work:cedar:' + entry.id, 'submission')
+    return entry
+  }
+  const earlier = log(1),
+    later = log(2)
+  await run([later], async () => ({ items: [answer(search)] }))
+  expect(read([later]).status.reviewedMinutes).toBe(30)
+  for (const rows of [
+    [later, earlier],
+    [earlier, later],
+  ]) {
+    const { status, work } = read(rows)
+    expect(status).toMatchObject({
+      flaggedMinutes: 30,
+      pendingMinutes: 30,
+      flags: [{ id: later.id }],
+    })
+    expect(work[later.id].brief).toBeUndefined()
+  }
+})

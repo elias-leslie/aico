@@ -42,6 +42,7 @@ it('shows the recorded minutes and saves only the selected descriptions', async 
     groupId: 'peer',
     description: 'Reviewed a different page.',
   })
+  rows[0].work_range = { from: '2026-12-07', to: '2026-12-11' }
   const pending: PendingWork = {
     minutes: 60,
     approvedMinutes: 0,
@@ -84,15 +85,21 @@ it('shows the recorded minutes and saves only the selected descriptions', async 
   expect(panel).not.toHaveTextContent('Unreviewed notes.')
   const group = screen.getByText('Website launch · 45m')
   fireEvent.click(group)
+  const editor = within(group.closest('details')!)
+  expect(screen.getByText('Dec 7–11, 2026')).toBeVisible()
+  fireEvent.click(
+    screen.getByText('Individual descriptions and time approvals'),
+  )
+  expect(await screen.findByText('Dec 7–11, 2026 · 15m pending')).toBeVisible()
   expect(screen.getByDisplayValue('Reviewed the landing pages.')).toBeVisible()
   fireEvent.click(screen.getByRole('checkbox', { name: /Checked page 1/ }))
   expect(screen.queryByDisplayValue('Reviewed the landing pages.')).toBeNull()
   fireEvent.click(screen.getByRole('checkbox', { name: /Checked page 2/ }))
-  fireEvent.change(screen.getByDisplayValue('Checked page 0.'), {
+  fireEvent.change(editor.getByDisplayValue('Checked page 0.'), {
     target: { value: 'Updated the homepage.' },
   })
   fireEvent.click(
-    within(group.closest('details')!).getByRole('button', {
+    editor.getByRole('button', {
       name: 'Save description for 1 entry',
     }),
   )

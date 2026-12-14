@@ -27,11 +27,12 @@ import {
 const OVERVIEW_POLL_MS = 30_000
 const DETAIL_POLL_MS = 15_000
 
-export function useProjectOverview() {
+export function useProjectOverview(live = true) {
   return useQuery({
     queryKey: ['projects', 'overview'],
     queryFn: fetchOverview,
-    refetchInterval: OVERVIEW_POLL_MS,
+    refetchInterval: live ? OVERVIEW_POLL_MS : false,
+    staleTime: live ? 0 : OVERVIEW_POLL_MS,
     refetchOnWindowFocus: true,
     retry: 1,
   })

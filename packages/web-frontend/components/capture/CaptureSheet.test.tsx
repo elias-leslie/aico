@@ -73,13 +73,46 @@ beforeEach(() => {
   URL.revokeObjectURL = vi.fn()
   setCaptureLimits({ max_bytes: 1000, max_files: 3 })
 })
-afterEach(() => resetCaptureQueue())
+afterEach(() => {
+  resetCaptureQueue()
+  vi.unstubAllGlobals()
+})
 
 describe('CaptureSheet', () => {
   it('starts empty with nothing to send', () => {
     render(<CaptureSheet open onOpenChange={() => {}} />)
     expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
     expect(screen.queryByRole('list', { name: 'Files to send' })).toBeNull()
+  })
+
+  it('keeps edits and every dictated segment, including words finalized after Stop', () => {
+    const recognition = {
+      start: vi.fn(),
+      stop: vi.fn(),
+      onresult: vi.fn(),
+      onend: vi.fn(),
+    }
+    vi.stubGlobal('webkitSpeechRecognition', function SpeechRecognition() {
+      return recognition
+    })
+    render(<CaptureSheet open onOpenChange={() => {}} />)
+    choose(file('a.jpg'))
+    fireEvent.click(screen.getByRole('button', { name: 'Dictate the caption' }))
+    fireEvent.change(screen.getByLabelText(/Caption/), {
+      target: { value: 'Review' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Stop dictating' }))
+    const send = screen.getByRole('button', { name: 'Send' })
+    expect(send).toBeDisabled()
+    act(() => {
+      recognition.onresult({ results: [[{ transcript: 'this' }]] })
+      recognition.onresult({
+        results: [[{ transcript: 'this' }], [{ transcript: 'receipt' }]],
+      })
+      recognition.onend()
+    })
+    expect(screen.getByLabelText(/Caption/)).toHaveValue('Review this receipt')
+    expect(send).toBeEnabled()
   })
 
   it('queues files, sends them one at a time with the caption, and ends sent', async () => {

@@ -2,9 +2,9 @@
 
 import * as Dialog from '@radix-ui/react-dialog'
 import { clsx } from 'clsx'
-import { Check, Mic, RotateCw, X } from 'lucide-react'
+import { Check, RotateCw, X } from 'lucide-react'
 import Link from 'next/link'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { formatBytes } from '@/lib/capture-format'
 import {
   addCaptureFiles,
@@ -21,88 +21,9 @@ import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { SheetHandle } from '../SheetChrome'
 import { CapturePicker } from './CapturePicker'
 import { FileThumb } from './CaptureThumb'
+import { DictationButton } from './DictationButton'
 
 const CAPTION_MAX = 4000
-
-interface Recognition {
-  lang: string
-  interimResults: boolean
-  continuous: boolean
-  onresult:
-    | ((event: {
-        results: ArrayLike<ArrayLike<{ transcript: string }>> & {
-          length: number
-        }
-      }) => void)
-    | null
-  onend: (() => void) | null
-  onerror: (() => void) | null
-  start: () => void
-  stop: () => void
-}
-type RecognitionCtor = new () => Recognition
-
-function recognitionCtor(): RecognitionCtor | null {
-  if (typeof window === 'undefined') return null
-  const scope = window as unknown as {
-    SpeechRecognition?: RecognitionCtor
-    webkitSpeechRecognition?: RecognitionCtor
-  }
-  return scope.SpeechRecognition ?? scope.webkitSpeechRecognition ?? null
-}
-
-/** Dictation into the caption where the browser offers it. The phone
- * keyboard's own dictation works regardless. */
-function DictationButton({ onText }: { onText: (text: string) => void }) {
-  const [listening, setListening] = useState(false)
-  const [available, setAvailable] = useState(false)
-  const active = useRef<Recognition | null>(null)
-  useEffect(() => {
-    setAvailable(recognitionCtor() !== null)
-    return () => active.current?.stop()
-  }, [])
-  if (!available) return null
-  const toggle = () => {
-    if (active.current) {
-      active.current.stop()
-      return
-    }
-    const Ctor = recognitionCtor()
-    if (!Ctor) return
-    const recognition = new Ctor()
-    recognition.lang = navigator.language || 'en-US'
-    recognition.interimResults = false
-    recognition.continuous = false
-    recognition.onresult = (event) => {
-      const parts: string[] = []
-      for (let i = 0; i < event.results.length; i += 1)
-        parts.push(event.results[i][0].transcript)
-      onText(parts.join(' ').trim())
-    }
-    const done = () => {
-      active.current = null
-      setListening(false)
-    }
-    recognition.onend = done
-    recognition.onerror = done
-    active.current = recognition
-    setListening(true)
-    recognition.start()
-  }
-  return (
-    <button
-      type="button"
-      className="lantern-icon-btn compact"
-      aria-pressed={listening}
-      aria-label={listening ? 'Stop dictating' : 'Dictate the caption'}
-      title={listening ? 'Stop dictating' : 'Dictate the caption'}
-      onClick={toggle}
-      style={listening ? { color: 'var(--lantern)' } : undefined}
-    >
-      <Mic className="h-[18px] w-[18px]" strokeWidth={1.7} />
-    </button>
-  )
-}
 
 function Row({ item, locked }: { item: QueueItem; locked: boolean }) {
   const status =
@@ -199,9 +120,21 @@ export function CaptureSheet({
 }) {
   const isMobile = useMediaQuery('(max-width: 767px)')
   const captionId = useId()
+  const [dictating, setDictating] = useState(false)
   const { items, caption, notice, sending } = useCaptureQueue()
   const { limits, isError: limitsFailed } = useCaptureLimits()
   const refresh = useRefreshCaptures()
+
+  // The queue accepts strings. Two speech results can arrive before React
+  // renders the first, so always append to the most recently written caption.
+  const latestCaption = useRef(caption)
+  useLayoutEffect(() => {
+    latestCaption.current = caption
+  }, [caption])
+  const writeCaption = (text: string) => {
+    latestCaption.current = text
+    setCaptureCaption(text)
+  }
 
   // The list behind the sheet reloads when a send finishes.
   const wasSending = useRef(false)
@@ -286,7 +219,11 @@ export function CaptureSheet({
                 style={{ borderColor: 'var(--paper-veil)' }}
               >
                 {items.map((item) => (
-                  <Row key={item.key} item={item} locked={sending} />
+                  <Row
+                    key={item.key}
+                    item={item}
+                    locked={sending || dictating}
+                  />
                 ))}
               </ul>
             )}
@@ -302,8 +239,13 @@ export function CaptureSheet({
                   {items.length > 1 ? ', added to each file' : ''})
                 </label>
                 <DictationButton
+                  label="Dictate the caption"
+                  disabled={sending}
+                  onListeningChange={setDictating}
                   onText={(text) =>
-                    setCaptureCaption(`${caption}${caption ? ' ' : ''}${text}`)
+                    writeCaption(
+                      [latestCaption.current, text].filter(Boolean).join(' '),
+                    )
                   }
                 />
               </div>
@@ -313,7 +255,7 @@ export function CaptureSheet({
                 maxLength={CAPTION_MAX}
                 value={caption}
                 disabled={sending}
-                onChange={(event) => setCaptureCaption(event.target.value)}
+                onChange={(event) => writeCaption(event.target.value)}
                 className="w-full resize-none rounded-md px-3 py-2 text-[14px] outline-none focus-visible:border-[var(--lantern)] disabled:opacity-50"
                 style={{
                   background: 'rgb(var(--ink-rgb) / 0.86)',
@@ -339,6 +281,7 @@ export function CaptureSheet({
                 <button
                   type="button"
                   className="lantern-btn min-h-11"
+                  disabled={dictating}
                   onClick={resetCaptureQueue}
                 >
                   Add more
@@ -347,7 +290,7 @@ export function CaptureSheet({
                 <button
                   type="button"
                   className="lantern-btn primary min-h-11"
-                  disabled={sending || left === 0}
+                  disabled={sending || dictating || left === 0}
                   onClick={() => void sendCaptureQueue()}
                 >
                   {left > 1 ? `Send ${left} files` : 'Send'}

@@ -12,6 +12,21 @@ import {
 const VALID_KINDS: ReadonlySet<string> = new Set(ACTIVITY_EVENT_KINDS)
 const MINUTE_MS = 60_000
 
+// A total logged over dates has no clock interval. Keep the inclusive dates
+// in the same source reference that already follows entries between hubs.
+export function workRange(entry: Pick<TimeEntryRecord, 'source' | 'source_ref'>) {
+  if (entry.source !== 'manual') return
+  const match = /^manual-range:(\d{4}-\d{2}-\d{2}):(\d{4}-\d{2}-\d{2}):.+$/.exec(
+    entry.source_ref ?? '',
+  )
+  if (!match || match[1] > match[2]) return
+  for (const day of [match[1], match[2]]) {
+    const stamp = Date.parse(day)
+    if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 10) !== day) return
+  }
+  return { from: match[1], to: match[2] }
+}
+
 /** Parse an epoch-ms number or ISO string into finite epoch ms, or null if invalid. */
 export function parseTimestampMs(value: number | string | null | undefined): number | null {
   if (typeof value === 'number') {

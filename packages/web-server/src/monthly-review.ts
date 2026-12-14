@@ -3,7 +3,7 @@
 import { maskSecrets } from '@aico/shared/secrets'
 import { readingDay } from '@aico/shared/time'
 import { readRoadmap } from '@aico/tasks'
-import { effectiveMinutes } from '@aico/time'
+import { effectiveMinutes, workRange } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import { type Agreement, agreement } from './billing-cycle'
 import { type Adjustment, allocation, type Flag } from './billing-reconciliation'
@@ -39,7 +39,20 @@ type Item = {
   decision?: Decision
   conflict?: string
   choice?: ReturnType<typeof allocation>
+  manualNote?: string
+  manualOverlap?: boolean
+  continuations?: TimeEntryRow[]
 }
+
+// Only a manual entry explicitly marked by its owner can supply context.
+// Read the current note from the entry so a later correction takes effect.
+export const manualWorkKey = (entry: TimeEntryRow) =>
+  'manual-work:' + entry.project_id + ':' + entry.id
+
+export function usesWorkNote(store: WebStore, entry: TimeEntryRow) {
+  return entry.source === 'manual' && !!store.ownerBilling(manualWorkKey(entry))
+}
+
 export function cycleEntry(e: TimeEntryRow, owner: string, plan: Agreement) {
   return (
     e.source !== 'agent' &&
@@ -63,6 +76,14 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
   const plan = entries.length ? agreement(store, entries[0].project_id) : null
   const paid = new Map<string, Item>()
   for (const entry of [...entries].sort((a, b) => a.started_at.localeCompare(b.started_at))) {
+    const day = JSON.stringify([
+      entry.project_id,
+      entry.user_email,
+      readingDay(Date.parse(entry.started_at)),
+    ])
+    const clock = entry.source === 'auto' && entry.source_ref?.startsWith('clock:')
+    // A new paid block starts a new quarter, even when the owner excludes it.
+    if (clock && entry.billable_minutes > 0) paid.delete(day)
     const review = reviews.get(entry.id)
     if (
       !review ||
@@ -74,17 +95,23 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
     )
       continue
     const evidence = [...new Set([...review.view.evidence, ...review.changes])]
-    const day = JSON.stringify([
-      entry.project_id,
-      entry.user_email,
-      readingDay(Date.parse(entry.started_at)),
-    ])
-    const clock = entry.source_ref?.startsWith('clock:')
     if (effectiveMinutes(entry) <= 0) {
       const prior = paid.get(day)
-      if (clock && prior && !entry.billable_minutes && !entry.adjustment_min && evidence.length) {
-        prior.evidence.push(...evidence)
-        prior.signature = fingerprint([prior.signature, review.attempt])
+      if (clock && prior && !entry.billable_minutes && !entry.adjustment_min) {
+        // Daily rounding may assign no additional minutes to a real interval.
+        // Keep it with the paying row without turning the gap into worked time.
+        if (
+          entry.raw_minutes > 0 &&
+          (!review.signals.length ||
+            review.signals.some((kind) => kind !== 'ws_visible' && kind !== 'git_commit'))
+        ) {
+          prior.continuations ??= []
+          prior.continuations.push(entry)
+        }
+        if (evidence.length) {
+          prior.evidence.push(...evidence)
+          prior.signature = fingerprint([prior.signature, review.attempt])
+        }
       }
       continue
     }
@@ -150,7 +177,9 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
         continue
       }
     }
+    const manualNote = usesWorkNote(store, entry) ? entry.note.trim() : undefined
     const item: Item = {
+      manualNote,
       choice,
       entry,
       review,
@@ -168,6 +197,7 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
         review.signals,
         evidence,
         ...(choice ? [choice] : []),
+        ...(manualNote !== undefined ? [manualNote] : []),
       ]),
     }
     if (clock) paid.set(day, item)
@@ -210,6 +240,40 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
     }
     return true
   })
+  // Check only actual work intervals still on the bill. Rounding never extends
+  // an interval. Between two quick entries, flag only the later submission.
+  for (const item of billable) {
+    if (item.manualNote === undefined || item.choice || item.conflict || workRange(item.entry))
+      continue
+    const { entry } = item
+    const start = Date.parse(entry.started_at)
+    const end = Date.parse(entry.ended_at)
+    const intersects = (row: TimeEntryRow) =>
+      Math.max(start, Date.parse(row.started_at)) < Math.min(end, Date.parse(row.ended_at))
+    if (
+      billable.some((other) => {
+        const row = other.entry
+        if (
+          row.project_id !== entry.project_id ||
+          row.user_email !== entry.user_email ||
+          workRange(row) ||
+          row.id === entry.id
+        )
+          return false
+        if (
+          other.manualNote !== undefined &&
+          (row.created_at > entry.created_at ||
+            (row.created_at === entry.created_at && row.id > entry.id))
+        )
+          return false
+        return intersects(row) || other.continuations?.some(intersects)
+      })
+    ) {
+      item.conflict = 'This entry overlaps other billable work on this project.'
+      item.manualOverlap = true
+      item.decision = undefined
+    }
+  }
   return { items: billable, reconciled }
 }
 
@@ -255,7 +319,7 @@ export function monthlyReview(
     ? (store.getProjectSettings(items[0].entry.project_id)?.billing_round_min ??
       DEFAULT_BILLING_ROUND_MIN)
     : DEFAULT_BILLING_ROUND_MIN
-  for (const { entry, decision, review, conflict, evidence, choice } of items) {
+  for (const { entry, decision, review, conflict, evidence, choice, manualOverlap } of items) {
     const minutes = choice?.minutes ?? effectiveMinutes(entry)
     const group = groups.find((g) => g.title === decision?.title)
     const reason = conflict || decision?.reason || (!choice && group?.decision?.reason) || undefined
@@ -265,7 +329,8 @@ export function monthlyReview(
       // an invalid model response into a charge.
       const full =
         entry.source === 'manual' || entry.status === 'approved' || !!(decision && !decision.reason)
-      const suggested = decision?.recommendedMinutes ?? (!review.mixed && full ? minutes : 0)
+      const suggested =
+        decision?.recommendedMinutes ?? (!review.mixed && !manualOverlap && full ? minutes : 0)
       const charge =
         Number.isInteger(suggested) &&
         suggested > 0 &&
@@ -281,7 +346,9 @@ export function monthlyReview(
         evidence,
         canInclude: true,
         recommendation: { action: charge ? 'include' : 'omit', minutes: charge },
-        suggestion: reason,
+        suggestion: manualOverlap
+          ? 'Leave this off if already counted, or adjust it to just the additional time.'
+          : reason,
       })
       work[entry.id] = {
         title: 'Time under review',
@@ -407,15 +474,16 @@ export async function reviewMonthlyWork(
     ]
     await run(
       [...new Map(missing.map((i) => [i.key, i])).values()].map(
-        ({ key, signature, review, entry, evidence, choice }) => {
-          if (choice?.reason)
+        ({ key, signature, review, entry, evidence, choice, manualNote }) => {
+          const ownerContext = choice?.reason || (!review.manual || choice ? manualNote : undefined)
+          if (ownerContext)
             return {
               key,
               signature,
-              confirmed: true,
+              confirmed: !!choice,
               lines: [
                 'Owner-confirmed project work',
-                'Owner context: ' + maskSecrets(choice.reason),
+                'Owner context: ' + maskSecrets(ownerContext),
               ],
             }
           const { title, description } = review.view

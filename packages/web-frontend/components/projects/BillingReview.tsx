@@ -5,6 +5,7 @@ import {
   type InvoiceWorkReview,
   type TimeEntryView,
 } from '@/lib/api/time'
+import { formatWorkRange } from '@/lib/work-range'
 import { CleanUpNote } from './CleanUpNote'
 import css from './MonthlyBilling.module.css'
 
@@ -66,7 +67,8 @@ function proposalFor(
   }
 }
 
-function Timestamp({ start }: { start: string }) {
+function Timestamp({ start, entry }: { start: string; entry?: TimeEntryView }) {
+  if (entry?.work_range) return formatWorkRange(entry.work_range)
   return (
     <time dateTime={start}>
       {new Date(start).toLocaleString(undefined, {
@@ -79,13 +81,17 @@ function Timestamp({ start }: { start: string }) {
 
 function DecisionLine({
   row: { id, started_at, minutes, recordedMinutes, action },
+  entry,
   disabled,
   decide,
-}: Pick<ReviewControls, 'disabled' | 'decide'> & { row: Decision }) {
+}: Pick<ReviewControls, 'disabled' | 'decide'> & {
+  row: Decision
+  entry?: TimeEntryView
+}) {
   return (
     <div className={css.line}>
       <strong>
-        <Timestamp start={started_at} /> · {hours(minutes)}
+        <Timestamp start={started_at} entry={entry} /> · {hours(minutes)}
         {action === 'include' && recordedMinutes && recordedMinutes !== minutes
           ? ' of ' + hours(recordedMinutes)
           : ''}
@@ -161,7 +167,7 @@ function FlaggedTime({
     ])
   const heading = (
     <strong>
-      <Timestamp start={flag.started_at} /> · {hours(minutes)}
+      <Timestamp start={flag.started_at} entry={entry} /> · {hours(minutes)}
       {flag.canInclude === false && ' · Locked'}
     </strong>
   )
@@ -323,6 +329,7 @@ export function BillingReview({
     flags,
     reconciled,
   } = review
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
   const [error, setError] = useState('')
   const [selected, setSelected] = useState<string[]>([])
   const [adjusting, setAdjusting] = useState<string>()
@@ -512,7 +519,7 @@ export function BillingReview({
               }
               selected={selected.includes(flag.id)}
               toggle={multi ? () => toggleSelection(flag.id) : undefined}
-              entry={entries.find((e) => e.id === flag.id)}
+              entry={byId.get(flag.id)}
               disabled={disabled}
               decide={submit}
             />
@@ -527,6 +534,7 @@ export function BillingReview({
               <DecisionLine
                 key={row.id}
                 row={row}
+                entry={byId.get(row.id)}
                 disabled={disabled}
                 decide={submit}
               />

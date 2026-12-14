@@ -246,6 +246,7 @@ export interface InvoiceClientSnapshot {
 }
 
 export interface InvoiceLineItem {
+  readonly work_range?: { from: string; to: string }
   readonly entry_id: string
   readonly date: string
   readonly started_at: string
@@ -355,6 +356,7 @@ export interface InvoicePresentation {
     readonly minutes: number
     readonly amount_cents: number
     readonly details: readonly {
+      readonly work_range?: InvoiceLineItem['work_range']
       readonly date: string
       readonly description: string
       readonly minutes: number

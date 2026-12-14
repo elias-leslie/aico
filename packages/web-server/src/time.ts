@@ -49,6 +49,7 @@ import {
   summarizeAgentHours,
   type TimeEntryRecord,
   type WorkBlock,
+  workRange,
 } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import {
@@ -128,7 +129,13 @@ import {
   type WorkDrafter,
 } from './invoice-work'
 import type { Mail } from './mail'
-import { cycleEntry, monthlyReview, reviewMonthlyWork } from './monthly-review'
+import {
+  cycleEntry,
+  manualWorkKey,
+  monthlyReview,
+  reviewMonthlyWork,
+  usesWorkNote,
+} from './monthly-review'
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
@@ -302,6 +309,7 @@ export interface TimeRoutesDeps {
 }
 
 interface TimeEntryView {
+  work_range?: ReturnType<typeof workRange>
   id: string
   project_id: string
   user_email: string
@@ -318,6 +326,7 @@ interface TimeEntryView {
   source_ref: string | null
   sources: ActivityEventKind[]
   note: string
+  use_note_for_review?: true
   invoice_id: string | null
   rate_cents: number
   amount_cents: number
@@ -1644,7 +1653,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   // someone else's work belong only to the private owner hubs.
   const noteKey = (entry: TimeEntryRow) => 'note:' + entry.project_id + ':' + entry.id
   const visibleEntry = (entry: TimeEntryRow, collab: boolean, email: string) => {
-    if (collab || entry.user_email.toLowerCase() === email) return entry
+    if (collab) return entry
+    if (entry.user_email.toLowerCase() === email)
+      return usesWorkNote(deps.store, entry)
+        ? { ...entry, use_note_for_review: true as const }
+        : entry
     const saved = deps.store.ownerBilling(noteKey(entry))
     return saved === null ? entry : { ...entry, note: JSON.parse(saved) as string }
   }
@@ -1661,6 +1674,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const sources = entry.source_ref ? (blocksByRef.get(entry.source_ref)?.sources ?? []) : []
     return {
       ...entry,
+      work_range: workRange(entry),
       effective_minutes: mins,
       sources,
       rate_cents: rateCents,
@@ -1996,6 +2010,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       usersByEmail.set(me.email, me.name)
 
       const items: {
+        work_range?: ReturnType<typeof workRange>
         id: string
         project_id: string
         project_name: string
@@ -2036,6 +2051,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             id: entry.id,
             project_id: projectId,
             project_name: projectName,
+            work_range: workRange(entry),
             user_email: entry.user_email,
             user_name: entry.user_name || usersByEmail.get(entry.user_email) || entry.user_email,
             started_at: entry.started_at,
@@ -2386,7 +2402,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           effectiveRate.effective_rate_cents,
         ),
         ...(reviews?.has(entry.id) ? { review: reviews.get(entry.id)?.view } : {}),
-        ...(cycle
+        ...(cycle && !workRange(entry)
           ? {
               sessions: [
                 ...new Set(
@@ -2873,6 +2889,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (sourceRaw !== 'manual' && sourceRaw !== 'agent') {
         throw new HttpError(422, "source must be 'manual' or 'agent'")
       }
+      const useNote = body.use_note_for_review === true
+      if (useNote && (collab || userEmail !== me.email))
+        throw new HttpError(403, 'Only the owner can add their own work note to monthly review.')
+      if (useNote && sourceRaw !== 'manual')
+        throw new HttpError(422, 'Only manual time can use a work note.')
       const statusRaw = optionalString(body, 'status') ?? 'draft'
       if (statusRaw !== 'draft' && statusRaw !== 'approved') {
         throw new HttpError(422, "status must be 'draft' or 'approved'")
@@ -2880,8 +2901,31 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
 
       if (sourceRaw === 'agent' && statusRaw !== 'draft')
         throw new HttpError(422, 'Add agent time as a draft for review first.')
-      const startedAtRaw = requiredString(body, 'started_at', { max: 64 })
-      const startedMs = Date.parse(startedAtRaw)
+      const range = body.work_range === undefined ? undefined : objectBody(body.work_range)
+      const ref =
+        optionalString(
+          body,
+          'source_ref',
+          range ? { max: 160, pattern: /^manual:[A-Za-z0-9._-]+$/ } : { max: 200 },
+        )?.trim() || null
+      if (ref?.startsWith('manual-range:')) throw new HttpError(422, 'Use dates for a work range.')
+      let startedMs: number
+      let maxMinutes = 1440
+      let sourceRef = ref
+      if (range) {
+        if (!useNote || !ref || body.started_at !== undefined || body.ended_at !== undefined)
+          throw new HttpError(422, 'Use one manual total for the date range, without clock times.')
+        const from = requiredString(range, 'from', { pattern: DATE_ONLY_RE })
+        const to = requiredString(range, 'to', { pattern: DATE_ONLY_RE })
+        midnight(from)
+        const last = midnight(to)
+        if (from > to) throw new HttpError(422, 'Choose an end date on or after the start date.')
+        // A single posting on the last day, including across billing periods.
+        // No clock time is claimed and no hours are distributed across days.
+        startedMs = Math.max(last, Date.parse(to))
+        maxMinutes *= 1 + (Date.parse(to) - Date.parse(from)) / DAY_MS
+        sourceRef = 'manual-range:' + from + ':' + to + ':' + ref.slice('manual:'.length)
+      } else startedMs = Date.parse(requiredString(body, 'started_at', { max: 64 }))
       if (Number.isNaN(startedMs))
         throw new HttpError(422, 'started_at must be a valid ISO timestamp')
 
@@ -2891,12 +2935,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       let endedMs: number
       let rawMinutes: number
       if (rawMinutesOpt !== undefined) {
-        if (rawMinutesOpt < 1 || rawMinutesOpt > 24 * 60) {
-          throw new HttpError(422, 'raw_minutes must be between 1 and 1440')
+        if (rawMinutesOpt < 1 || rawMinutesOpt > maxMinutes) {
+          throw new HttpError(422, 'raw_minutes must be between 1 and ' + maxMinutes)
         }
         rawMinutes = rawMinutesOpt
-        endedMs =
-          endedAtRaw && !Number.isNaN(Date.parse(endedAtRaw))
+        endedMs = range
+          ? startedMs
+          : endedAtRaw && !Number.isNaN(Date.parse(endedAtRaw))
             ? Date.parse(endedAtRaw)
             : startedMs + rawMinutes * 60_000
       } else if (endedAtRaw) {
@@ -2919,7 +2964,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
       const billable = body.billable !== false
       const note = optionalString(body, 'note', { max: 1000 }) ?? ''
-      const sourceRef = optionalString(body, 'source_ref', { max: 200 }) ?? null
 
       const effectiveRate = projectEffectiveRate(project.settings)
 
@@ -2937,24 +2981,82 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
 
       const separateNote = !collab && userEmail !== me.email
-      const created = deps.store.createTimeEntry({
-        projectId: project.id,
-        userEmail,
-        userName,
-        startedAt: new Date(startedMs).toISOString(),
-        endedAt: new Date(endedMs).toISOString(),
-        rawMinutes,
-        billableMinutes,
-        adjustmentMin,
-        billable,
-        status: statusRaw,
-        source: sourceRaw,
-        sourceRef,
-        note: separateNote ? '' : note,
-      })
+      const create = (id?: string) =>
+        deps.store.createTimeEntry({
+          id,
+          projectId: project.id,
+          userEmail,
+          userName,
+          startedAt: new Date(startedMs).toISOString(),
+          endedAt: new Date(endedMs).toISOString(),
+          rawMinutes,
+          billableMinutes,
+          adjustmentMin,
+          billable,
+          status: statusRaw,
+          source: sourceRaw,
+          sourceRef,
+          note: separateNote ? '' : note,
+        })
+      // A retry identifies one submission, never all entries with similar times.
+      // Keep the original fingerprint so edits cannot be undone by a late retry.
+      const { created, replay } = useNote
+        ? deps.store.syncHandle().transaction(() => {
+            const id = ref?.startsWith('manual:')
+              ? 'manual-' + fingerprint([project.id, userEmail, ref])
+              : undefined
+            const submission = fingerprint([
+              startedMs,
+              endedMs,
+              rawMinutes,
+              adjustmentMin,
+              billable,
+              statusRaw,
+              note.trim(),
+            ])
+            const prior = id && deps.store.getTimeEntryRecord(id)
+            if (prior) {
+              const { row, deleted } = prior
+              if (
+                deleted ||
+                row.source !== 'manual' ||
+                row.project_id !== project.id ||
+                row.user_email !== userEmail ||
+                row.source_ref !== sourceRef ||
+                deps.store.ownerBilling(manualWorkKey(row)) !== JSON.stringify(submission)
+              )
+                throw new HttpError(
+                  409,
+                  'This submission already belongs to a different or deleted time entry.',
+                )
+              return { created: row, replay: true }
+            }
+            // A work span posts on its last day. Never add new billable work
+            // behind an immutable statement, or reject a retry of its own row.
+            if (billable) {
+              const day = ownerDay(startedMs)
+              const plan = agreement(deps.store, project.id)
+              const opening = plan?.includeEarlierWork ? billingCycle(plan, plan.first) : null
+              const issued = listAllProjectInvoices(project.id, project.name).some((invoice) => {
+                const cycle = invoice.presentation?.cycle
+                if (!cycle) return false
+                const start = opening?.from === cycle.from ? opening.workFrom : cycle.from
+                return day >= start && day <= cycle.to
+              })
+              if (issued)
+                throw new HttpError(
+                  409,
+                  'An invoice has already been issued for this billing period. Check the work date or save the time as nonbillable.',
+                )
+            }
+            const row = create(id)
+            deps.store.saveOwnerBilling(manualWorkKey(row), submission)
+            return { created: row, replay: false }
+          })
+        : { created: create(), replay: false }
       if (separateNote && note) deps.store.saveOwnerBilling(noteKey(created), note.trim())
 
-      await mirrorEntryToStateRepo(created)
+      if (!replay) await mirrorEntryToStateRepo(created)
       return formatEntry(
         visibleEntry(created, collab, me.email),
         project.settings.billing_rates,
@@ -3843,13 +3945,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(422, 'Check the client name for private or unrelated details.')
       // Use one work period in the document. Renewals and expense claims
       // still use the regular billing day, regardless of when payment arrived.
-      const workStart =
-        cycle && cycle.workFrom < cycle.from
-          ? eligible.reduce((start, entry) => {
-              const day = ownerDay(entry.started_at)
-              return day < start ? day : start
-            }, cycle.from)
-          : cycle?.from
+      const workStart = cycle
+        ? eligible.reduce((start, entry) => {
+            if (entry.invoice_id || entry.status === 'invoiced') return start
+            const day = workRange(entry)?.from ?? ownerDay(entry.started_at)
+            return day < start ? day : start
+          }, cycle.from)
+        : undefined
       const input: BuildInvoiceInput = {
         preview,
         presentation: {
@@ -3887,7 +3989,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         range: cycle
           ? {
               start:
-                workStart && workStart !== cycle.workFrom
+                workStart && workStart > cycle.workFrom
                   ? new Date(midnight(workStart)).toISOString()
                   : cycle.fromIso,
               end: cycle.toIso,

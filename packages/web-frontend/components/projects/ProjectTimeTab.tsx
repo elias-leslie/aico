@@ -46,9 +46,11 @@ import {
   useUpdateTimeEntry,
 } from '@/lib/hooks/use-time'
 import { formatHourlyRate, type ProjectDetail } from '@/lib/projects'
+import { formatWorkRange } from '@/lib/work-range'
 import { CleanUpNote } from './CleanUpNote'
 import { ClientSetup } from './ClientSetup'
 import { InvoiceSheet } from './InvoiceSheet'
+import { TimeEntrySheet } from './LogTime'
 import { AgreementForm, MonthlyBilling, type Section } from './MonthlyBilling'
 import { OwnerBillingPanel } from './OwnerBillingPanel'
 import styles from './ProjectTimeTab.module.css'
@@ -136,6 +138,7 @@ function EntryRow({
 }) {
   const [editingNote, setEditingNote] = useState(false)
   const [draftNote, setDraftNote] = useState(entry.note)
+  const noteLabel = entry.use_note_for_review ? 'Work note' : 'Private note'
   const noteInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -176,12 +179,20 @@ function EntryRow({
       data-testid={`time-entry-${entry.id}`}
     >
       <div className={styles.entryMain}>
-        <span className={styles.entryDate}>
-          {formatDayShort(entry.started_at)}
-        </span>
-        <span className={styles.entryRange}>
-          {formatTimeSpan(entry.started_at, entry.ended_at)}
-        </span>
+        {entry.work_range ? (
+          <span className={styles.entryDates}>
+            {formatWorkRange(entry.work_range)}
+          </span>
+        ) : (
+          <>
+            <span className={styles.entryDate}>
+              {formatDayShort(entry.started_at)}
+            </span>
+            <span className={styles.entryRange}>
+              {formatTimeSpan(entry.started_at, entry.ended_at)}
+            </span>
+          </>
+        )}
         <span className={styles.entryDur} title={durTip}>
           {formatDuration(entry.effective_minutes)}
         </span>
@@ -215,8 +226,12 @@ function EntryRow({
                 className={styles.noteInput}
                 value={draftNote}
                 onChange={(e) => setDraftNote(e.target.value)}
-                placeholder="Private note"
-                aria-label="Private time entry note"
+                placeholder={noteLabel}
+                aria-label={
+                  entry.use_note_for_review
+                    ? 'Work note for monthly summary'
+                    : 'Private time entry note'
+                }
                 maxLength={1000}
                 onBlur={submitNote}
               />
@@ -231,18 +246,20 @@ function EntryRow({
                 setDraftNote(entry.note)
                 setEditingNote(true)
               }}
-              title={
-                entry.note ? `Private note · ${entry.note}` : 'Private note'
-              }
+              title={entry.note ? noteLabel + ' · ' + entry.note : noteLabel}
             >
               {entry.note ? (
                 <>
-                  <span className={styles.notePlaceholder}>Private · </span>
+                  <span className={styles.notePlaceholder}>
+                    {entry.use_note_for_review ? 'Work' : 'Private'} ·{' '}
+                  </span>
                   {entry.note}
                 </>
               ) : (
                 <span className={styles.notePlaceholder}>
-                  {editable ? 'Add private note…' : 'No private note'}
+                  {editable
+                    ? 'Add ' + noteLabel.toLowerCase() + '…'
+                    : 'No ' + noteLabel.toLowerCase()}
                 </span>
               )}
             </button>
@@ -647,15 +664,6 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
   const [offset, setOffset] = useState(0)
   const [personFilter, setPersonFilter] = useState<string>('')
   const [addingManual, setAddingManual] = useState(false)
-  const [manualDate, setManualDate] = useState(() =>
-    new Date().toISOString().slice(0, 10),
-  )
-  const [manualStart, setManualStart] = useState('09:00')
-  const [manualMinutes, setManualMinutes] = useState('30')
-  const [manualNote, setManualNote] = useState('')
-  const [manualBillable, setManualBillable] = useState(true)
-  const [manualError, setManualError] = useState<string | null>(null)
-
   const [addingExpense, setAddingExpense] = useState(false)
   const [expDate, setExpDate] = useState(() =>
     new Date().toISOString().slice(0, 10),
@@ -787,37 +795,6 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
   const currentEmail = data?.current_user.email.toLowerCase() ?? ''
   const showPerson = isOwner && people.length > 1
 
-  const handleManualSubmit = async (e: FormEvent) => {
-    e.preventDefault()
-    setManualError(null)
-    const mins = Number(manualMinutes)
-    if (!Number.isInteger(mins) || mins < 1 || mins > 1440) {
-      setManualError('Enter duration in minutes (1–1440).')
-      return
-    }
-    const start = `${manualDate}T${manualStart || '09:00'}:00`
-    const isoStart = cycle ? new Date(start).toISOString() : start + 'Z'
-    if (Number.isNaN(Date.parse(isoStart))) {
-      setManualError('Enter a valid date and start time.')
-      return
-    }
-    try {
-      await createMut.mutateAsync({
-        started_at: isoStart,
-        raw_minutes: mins,
-        billable: manualBillable,
-        source: 'manual',
-        note: manualNote.trim(),
-      })
-      setManualNote('')
-      setAddingManual(false)
-    } catch (err) {
-      setManualError(
-        err instanceof Error ? err.message : 'Couldn’t save time entry',
-      )
-    }
-  }
-
   const handleIncludeAgent = (item: AgentHoursDay) => {
     createMut.mutate({
       started_at: item.started_at,
@@ -909,12 +886,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
           }}
           updated={timeQuery.dataUpdatedAt}
           refresh={() => void timeQuery.refetch()}
-          addTime={() => {
-            setManualDate(
-              offset === 0 ? (data.owner_today ?? cycle.from) : cycle.from,
-            )
-            setAddingManual((v) => !v)
-          }}
+          addTime={() => setAddingManual(true)}
           addExpense={() => {
             setExpDate(
               offset === 0 ? (data.owner_today ?? cycle.from) : cycle.from,
@@ -1068,14 +1040,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
               <button
                 type="button"
                 className="lantern-btn small"
-                onClick={() => {
-                  setManualDate(
-                    offset === 0
-                      ? new Date().toISOString().slice(0, 10)
-                      : range.fromDate,
-                  )
-                  setAddingManual((v) => !v)
-                }}
+                onClick={() => setAddingManual(true)}
               >
                 <Plus size={13} aria-hidden="true" />
                 Add time
@@ -1175,105 +1140,15 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
           The displayed hours may be out of date. Refresh to check.
         </p>
       )}
-      {addingManual && (
-        <form
-          className={styles.addForm}
-          data-no-print="true"
-          onSubmit={(e) => void handleManualSubmit(e)}
-          aria-label="Add manual time entry"
-        >
-          <div className={styles.addGrid}>
-            <label className={styles.field}>
-              <span className={styles.fieldLabel}>Date</span>
-              <input
-                type="date"
-                className={styles.input}
-                value={manualDate}
-                onChange={(e) => setManualDate(e.target.value)}
-                required
-              />
-            </label>
-            <label className={styles.field}>
-              <span className={styles.fieldLabel}>Start (UTC)</span>
-              <input
-                type="time"
-                className={styles.input}
-                value={manualStart}
-                onChange={(e) => setManualStart(e.target.value)}
-                required
-              />
-            </label>
-            <label className={styles.field}>
-              <span className={styles.fieldLabel}>
-                Minutes (rounds up to {roundMin}m)
-              </span>
-              <input
-                type="number"
-                min={1}
-                max={1440}
-                step={1}
-                className={styles.input}
-                value={manualMinutes}
-                onChange={(e) => setManualMinutes(e.target.value)}
-                required
-              />
-            </label>
-            <div className={styles.field}>
-              <span className={styles.fieldLabel}>
-                <label htmlFor="manual-time-note">Note</label> · Private
-              </span>
-              <input
-                id="manual-time-note"
-                type="text"
-                className={styles.input}
-                value={manualNote}
-                maxLength={1000}
-                onChange={(e) => setManualNote(e.target.value)}
-                placeholder="Client call, review, design…"
-              />
-            </div>
-          </div>
-          {isOwner && data?.is_owner && (
-            <CleanUpNote
-              project={project.id}
-              note={manualNote}
-              apply={setManualNote}
-              max={1000}
-              disabled={createMut.isPending}
-            />
-          )}
-          {manualError && (
-            <p className={styles.errorText} role="alert">
-              {manualError}
-            </p>
-          )}
-          <div className={styles.addFoot}>
-            <label className={styles.checkLabel}>
-              <input
-                type="checkbox"
-                checked={manualBillable}
-                onChange={(e) => setManualBillable(e.target.checked)}
-              />
-              Billable
-            </label>
-            <span className={styles.spacer} />
-            <button
-              type="button"
-              className="lantern-btn small ghost"
-              onClick={() => setAddingManual(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="lantern-btn small primary"
-              disabled={createMut.isPending}
-            >
-              {createMut.isPending ? 'Saving…' : 'Save entry'}
-            </button>
-          </div>
-        </form>
-      )}
+      <TimeEntrySheet
+        open={addingManual}
+        close={() => setAddingManual(false)}
+        projects={[
+          { id: project.id, name: project.name, billingRoundMin: roundMin },
+        ]}
+        initialDate={offset === 0 ? undefined : (cycle?.from ?? range.fromDate)}
+        owner={isOwner}
+      />
 
       {(!cycle || activity || addingExpense || section === 'Invoices') && (
         <div

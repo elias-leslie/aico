@@ -4,13 +4,12 @@ import { useMutation } from '@tanstack/react-query'
 import { useState } from 'react'
 import {
   fetchProjectTime,
-  formatDayShort,
   formatDuration,
-  formatTimeSpan,
   type InvoiceSnapshot,
   type PendingWork,
 } from '@/lib/api/time'
 import { useUpdateTimeEntry } from '@/lib/hooks/use-time'
+import { formatWorkWhen } from '@/lib/work-range'
 import { InvoiceDescriptions } from './InvoiceDescriptions'
 import time from './ProjectTimeTab.module.css'
 import { DescriptionEditor } from './TimeReview'
@@ -25,14 +24,11 @@ function hours(minutes: number) {
 
 function ReviewEntry({ row, projectId }: { row: Entry; projectId: string }) {
   const approve = useUpdateTimeEntry(projectId)
-  const span = formatTimeSpan(row.started_at, row.ended_at)
   return (
     <div className={styles.row}>
       <p className={styles.date}>
         {row.person && row.person + ' · '}
-        {formatDayShort(row.started_at)} ·{' '}
-        {row.started_at === row.ended_at ? span.split('–')[0] : span} ·{' '}
-        {hours(row.minutes)}
+        {formatWorkWhen(row, true)} · {hours(row.minutes)}
         {row.approved ? ' approved' : ' pending'}
       </p>
       {row.needsRefresh ? (

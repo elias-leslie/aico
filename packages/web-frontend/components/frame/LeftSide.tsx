@@ -22,6 +22,7 @@ import {
   WIDEN_PX,
   WIDEN_SHARE,
 } from '@/lib/frame/tiers'
+import { LogTimeButton } from '../projects/LogTime'
 import styles from './Frame.module.css'
 import { type Frame, useFrame } from './FrameContext'
 import { SideList } from './SideList'
@@ -179,6 +180,9 @@ function DockedSide({
             <NewSessionButton onClick={onNewSession} />
           )}
           <span className={styles.spacer} />
+          {tier !== 'rail' && frame.pathname !== '/billing/log' && (
+            <LogTimeButton />
+          )}
           {full && (
             <button
               type="button"
@@ -385,6 +389,9 @@ function SheetSide({
           />
         )}
         <span className={styles.spacer} />
+        {frame.sheetOpen && frame.pathname !== '/billing/log' && (
+          <LogTimeButton />
+        )}
         <button
           type="button"
           className="lantern-icon-btn"
