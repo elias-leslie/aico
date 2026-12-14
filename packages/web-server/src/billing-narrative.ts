@@ -3,6 +3,7 @@ import { readingDay } from '@aico/shared/time'
 import { readRoadmap } from '@aico/tasks'
 import type { InvoicePresentation } from '@aico/time'
 import { billingPrompt } from './billing-drafts'
+import { allocation } from './billing-reconciliation'
 import type { WebStore } from './db'
 import { billingResponse, containsTaxId, type draftReviews, fingerprint } from './invoice-work'
 import type { monthlyReview } from './monthly-review'
@@ -90,12 +91,20 @@ export async function reviewNarrative(
     typeof facts === 'string' ? facts.split(/\r?\n/).filter(safe).join('\n') : null
   const reviewed = new Map<string, Work[string]>()
   const supportingEvidence = new Set<string>()
+  const ownerConfirmed = new Set<string>()
   for (const [id, item] of input.rows) {
+    const entry = store.getTimeEntry(id)
+    if (entry?.project_id !== project.id) continue
+    const choice = allocation(store, entry)
+    if (choice?.action === 'include' && choice.reason) {
+      // When the owner describes work outside the captured session, use
+      // the approved wording once, without the private note or side topics.
+      ownerConfirmed.add(item.description)
+      continue
+    }
     reviewed.set(fingerprint(item), item)
     const review = reviews.get(id)
     if (!review || review.mixed) continue
-    const entry = store.getTimeEntry(id)
-    if (entry?.project_id !== project.id) continue
     const date = new Date(readingDay(entry.started_at)).toISOString().slice(0, 10)
     for (const line of [...review.view.evidence, ...review.changes]) {
       if (safe(line)) supportingEvidence.add(date + ' ' + line)
@@ -103,6 +112,7 @@ export async function reviewNarrative(
   }
   const evidence = {
     reviewed: [...reviewed.values()],
+    ...(ownerConfirmed.size ? { ownerConfirmed: [...ownerConfirmed] } : {}),
     supportingEvidence: [...supportingEvidence].sort(),
     verifiedFacts,
   }

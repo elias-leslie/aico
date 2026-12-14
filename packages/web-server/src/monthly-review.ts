@@ -7,7 +7,7 @@ import { effectiveMinutes } from '@aico/time'
 import policy from '../data/invoice-work.json' with { type: 'json' }
 import { type Agreement, agreement } from './billing-cycle'
 import { type Adjustment, allocation, type Flag } from './billing-reconciliation'
-import type { TimeEntryRow, WebStore } from './db'
+import { DEFAULT_BILLING_ROUND_MIN, type TimeEntryRow, type WebStore } from './db'
 import {
   type draftReviews,
   fingerprint,
@@ -20,7 +20,16 @@ import {
 type Rules = ReturnType<typeof publicTextPolicy>
 type Reviews = ReturnType<typeof draftReviews>
 type Copy = { title: string; description: string }
-type Decision = Copy & { signature: string; reason?: string; reviewer: string; at: number }
+type Decision = Copy & {
+  signature: string
+  reason?: string
+  reviewer: string
+  at: number
+  recommendedMinutes?: number
+  candidate?: Copy
+  // Historical presence-only events verified against the session timeline.
+  inactive?: boolean
+}
 type Item = {
   entry: TimeEntryRow
   review: NonNullable<ReturnType<Reviews['get']>>
@@ -85,6 +94,7 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
         id: entry.id,
         started_at: entry.started_at,
         action: choice.action,
+        ...(choice.group ? { group: choice.group } : {}),
         recordedMinutes: effectiveMinutes(entry),
         minutes: choice.minutes || effectiveMinutes(entry),
         reason:
@@ -163,9 +173,44 @@ function inputs(store: WebStore, entries: TimeEntryRow[], reviews: Reviews, rule
     if (clock) paid.set(day, item)
     items.push(item)
   }
-  for (const item of items)
+  const billable = items.filter((item) => {
+    const { entry, review, evidence, choice } = item
+    // Attach the shared review after all covered evidence has been merged.
+    // Every member must read and write the same decision and signature.
+    if (choice?.group) {
+      item.key = 'confirmed-group:' + entry.project_id + ':' + choice.group
+      item.signature = fingerprint([choice.group, choice.reason])
+    }
     if (!item.conflict) item.decision = saved(store, item.key, item.signature, rules)
-  return { items, reconciled }
+    // Earlier clocks made a draft just because a terminal attached. Preserve
+    // signed work, disputed entries and owner edits. A verified reconnect or
+    // a mere presence event with no other evidence needs no time decision.
+    if (
+      entry.source === 'auto' &&
+      entry.status === 'draft' &&
+      !choice &&
+      !review.manual &&
+      !entry.adjustment_min &&
+      !entry.note?.trim() &&
+      !evidence.length &&
+      review.signals.length === 1 &&
+      review.signals[0] === 'ws_visible' &&
+      (!item.decision || item.decision.inactive)
+    ) {
+      const minutes = effectiveMinutes(entry)
+      reconciled.push({
+        id: entry.id,
+        started_at: entry.started_at,
+        minutes,
+        recordedMinutes: minutes,
+        action: 'inactive',
+        reason: item.decision?.reason || 'The session opened without any recorded project work.',
+      })
+      return false
+    }
+    return true
+  })
+  return { items: billable, reconciled }
 }
 
 function groupsFor(store: WebStore, items: Item[], rules: Rules, period: string) {
@@ -206,13 +251,28 @@ export function monthlyReview(
     reconciled,
   }
   const groups = groupsFor(store, items, rules, period)
+  const step = items.length
+    ? (store.getProjectSettings(items[0].entry.project_id)?.billing_round_min ??
+      DEFAULT_BILLING_ROUND_MIN)
+    : DEFAULT_BILLING_ROUND_MIN
   for (const { entry, decision, review, conflict, evidence, choice } of items) {
     const minutes = choice?.minutes ?? effectiveMinutes(entry)
     const group = groups.find((g) => g.title === decision?.title)
     const reason = conflict || decision?.reason || (!choice && group?.decision?.reason) || undefined
     if (reason) {
       status.flaggedMinutes += minutes
-      const passive = review.signals.length === 1 && review.signals[0] === 'ws_visible'
+      // A recommendation is private advice. Never guess a split or round
+      // an invalid model response into a charge.
+      const full =
+        entry.source === 'manual' || entry.status === 'approved' || !!(decision && !decision.reason)
+      const suggested = decision?.recommendedMinutes ?? (!review.mixed && full ? minutes : 0)
+      const charge =
+        Number.isInteger(suggested) &&
+        suggested > 0 &&
+        suggested <= minutes &&
+        (suggested === minutes || suggested % step === 0)
+          ? suggested
+          : 0
       status.flags.push({
         id: entry.id,
         started_at: entry.started_at,
@@ -220,11 +280,8 @@ export function monthlyReview(
         reason,
         evidence,
         canInclude: true,
-        suggestion: passive
-          ? 'Only an open window was recorded. Leave it off the bill unless you worked on the project then.'
-          : conflict
-            ? 'Include only the time spent on this project. You can adjust the minutes.'
-            : 'Include project work even if the session also covered another topic. Leave out any unrelated time.',
+        recommendation: { action: charge ? 'include' : 'omit', minutes: charge },
+        suggestion: reason,
       })
       work[entry.id] = {
         title: 'Time under review',
@@ -316,6 +373,16 @@ export async function reviewMonthlyWork(
             ? {
                 title: '',
                 description: '',
+                ...(answer.kind === 'uncertain' &&
+                answer.recommendedMinutes > 0 &&
+                validWording(copy, rules)
+                  ? { candidate: copy }
+                  : {}),
+                ...(answer.kind === 'unrelated'
+                  ? { recommendedMinutes: 0 }
+                  : !check.fixed && Number.isInteger(answer.recommendedMinutes)
+                    ? { recommendedMinutes: answer.recommendedMinutes }
+                    : {}),
                 reason:
                   typeof answer.reason === 'string' && rules.safe(answer.reason)
                     ? answer.reason
@@ -329,6 +396,7 @@ export async function reviewMonthlyWork(
     }
   }
   const missing = items.filter((i) => !i.decision && !i.conflict)
+  const step = store.getProjectSettings(project.id)?.billing_round_min ?? DEFAULT_BILLING_ROUND_MIN
   if (missing.length) {
     const roadmap = project.rootPath ? readRoadmap(project.rootPath) : null
     const context = [roadmap?.overview, ...(roadmap?.now.map((r) => r.text) ?? [])]
@@ -338,30 +406,60 @@ export async function reviewMonthlyWork(
       ...new Set(items.flatMap((i) => (i.decision?.title ? [i.decision.title] : []))),
     ]
     await run(
-      missing.map(({ key, signature, review, entry, evidence, choice }) => {
-        const { title, description } = review.view
-        const fixed = review.manual && !choice ? { title, description } : undefined
-        const lines = [
-          ...(choice
-            ? [
+      [...new Map(missing.map((i) => [i.key, i])).values()].map(
+        ({ key, signature, review, entry, evidence, choice }) => {
+          if (choice?.reason)
+            return {
+              key,
+              signature,
+              confirmed: true,
+              lines: [
                 'Owner-confirmed project work',
-                ...(choice.reason ? ['Owner context: ' + maskSecrets(choice.reason)] : []),
-              ]
-            : []),
-          'Activity: ' +
-            (entry.source === 'manual' ? 'owner logged project time' : review.signals.join(', ')),
-          ...(fixed
-            ? ['Owner wording. Return both fields unchanged if supported: ' + JSON.stringify(fixed)]
-            : evidence.length
-              ? ['Unverified proposal: ' + title + ' — ' + description]
+                'Owner context: ' + maskSecrets(choice.reason),
+              ],
+            }
+          const { title, description } = review.view
+          const fixed = review.manual && !choice ? { title, description } : undefined
+          // Keep the supported work behind an accepted split, without passing
+          // the private explanation of the excluded portion to the writer.
+          const prior =
+            choice &&
+            saved(
+              store,
+              'work-check:' + entry.project_id + ':' + entry.id,
+              fingerprint([review.view.revision, review.signals, evidence]),
+              rules,
+            )
+          const lines = [
+            ...(choice ? ['Owner-confirmed project work'] : []),
+            ...(prior?.candidate &&
+            prior.recommendedMinutes === choice?.minutes &&
+            validWording(prior.candidate, rules)
+              ? ['Proposed description for the included work: ' + prior.candidate.description]
               : []),
-          ...(headings.length ? ['Previous headings only: ' + headings.join(', ')] : []),
-          ...(context.length ? ['Plan for context only: ' + context.join(' ')] : []),
-          'Direct evidence:',
-          ...evidence,
-        ]
-        return { key, signature, fixed, lines, confirmed: !!choice }
-      }),
+            'Recorded: ' +
+              (choice?.minutes ?? effectiveMinutes(entry)) +
+              ' minutes. Increment: ' +
+              step +
+              ' minutes.',
+            'Activity: ' +
+              (entry.source === 'manual' ? 'owner logged project time' : review.signals.join(', ')),
+            ...(fixed
+              ? [
+                  'Owner wording. Return both fields unchanged if supported: ' +
+                    JSON.stringify(fixed),
+                ]
+              : evidence.length
+                ? ['Unverified proposal: ' + title + ' — ' + description]
+                : []),
+            ...(headings.length ? ['Previous headings only: ' + headings.join(', ')] : []),
+            ...(context.length ? ['Plan for context only: ' + context.join(' ')] : []),
+            'Direct evidence:',
+            ...evidence,
+          ]
+          return { key, signature, fixed, lines, confirmed: !!choice }
+        },
+      ),
       reviewer,
     )
     for (const item of missing) item.decision = saved(store, item.key, item.signature, rules)

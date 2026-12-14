@@ -91,6 +91,7 @@ class FakeLink {
 let tether: FakeTether
 let hub: TerminalHub
 let links: FakeLink[]
+let activity: string[]
 /** What tmux says of the session's window: unclaimed unless a test says so. */
 let windowState: { cols: number; rows: number; pinned: boolean; clients: number[] } | null
 let server: Server
@@ -100,11 +101,13 @@ const ORIGIN = 'http://127.0.0.1:3002'
 beforeEach(async () => {
   tether = new FakeTether()
   links = []
+  activity = []
   windowState = { cols: 80, rows: 24, pinned: false, clients: [4242] }
   hub = new TerminalHub({
     tether: tether.client,
     historyLines: 123,
     touched: () => {},
+    onActivity: ({ kind }) => activity.push(kind),
     retryDelay: () => 5,
     openLink: (argv, _env, size, options) => {
       const link = new FakeLink(argv, size, options)
@@ -320,6 +323,42 @@ describe('what the owner sent to an agent session', () => {
     await until(() => links.length === 1)
     return { session, view, link: links[0] as FakeLink }
   }
+
+  it.each(['codex', 'claude', 'agy', 'pi', 'shell'])(
+    'forwards automatic terminal reports for %s without recording human input',
+    async (tool) => {
+      const { view, link } = await started(tool)
+      const reports = [
+        '\x1b[I',
+        '\x1b[O',
+        '\x1b[0n\x1b[21;48R\x1b[?1;2c',
+        '\x1b[?3;8R\x1b[>0;276;0c',
+        '\x1b[?2004;1$y\x1b[8;24;80t\x1b[?0u',
+        '\x1b]11;rgb:0000/0000/0000\x07',
+        '\x1b]4;1;rgb:ffff/ffff/ffff\x1b\\',
+        '\x1bP1$r0m\x1b\\\x1b[I',
+      ]
+      view.ws.send(ctrl({ probe: true }))
+      for (const report of reports) view.ws.send(report)
+      view.ws.send(Buffer.from('\x01\x1b[O'))
+      await until(() => link.written.length === reports.length + 1)
+      expect(link.written).toEqual([...reports, '\x1b[O'])
+      expect(activity).toEqual(['ws_visible', 'ws_visible'])
+    },
+  )
+
+  it('keeps keys, mouse actions, text mixed with reports, explicit pastes and attention', async () => {
+    const { view, link } = await started('codex')
+    const keys = ['\x1b', '\x1b[A', '\x1b[<64;2;3M', '\x1b[Ihello', 'ok\x1b[O', '\r']
+    for (const key of keys) view.ws.send(key)
+    view.ws.send(ctrl({ paste: '\x1b[I' }))
+    view.ws.send(ctrl({ paste: '' }))
+    view.ws.send(ctrl({ attention: true }))
+    await until(() => activity.includes('attention'))
+    expect(link.written).toEqual(keys)
+    expect(link.pasted).toEqual(['\x1b[I'])
+    expect(activity).toEqual(['ws_visible', ...keys.map(() => 'ws_input'), 'ws_input', 'attention'])
+  })
 
   it('records a sent line and a composer paste, and still relays them', async () => {
     const { session, view, link } = await started('claude')

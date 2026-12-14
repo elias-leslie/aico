@@ -169,6 +169,31 @@ export function parseClientMessage(data: Buffer, isBinary: boolean): ClientMessa
   return text ? { kind: 'data', text } : null
 }
 
+// A terminal can report focus immediately on restoring DECSET 1004. These
+// reports and query replies travel on the same wire as keystrokes. Only
+// discount complete report-only frames, never a frame containing actual input.
+function terminalReportsOnly(text: string): boolean {
+  if (text[0] !== '\x1b') return false
+  // Focus, cursor, device attributes/status, window, mode and keyboard reports.
+  const csi = /\[(?:[IO]|\??\d+;\d+R|[?>=][\d;]+c|\??\d+n|\d+(?:;\d+)*t|\??\d+;\d+\$y|\?\d+u)/y
+  let at = 0
+  while (at < text.length) {
+    if (text[at++] !== '\x1b') return false
+    csi.lastIndex = at
+    if (csi.test(text)) {
+      at = csi.lastIndex
+      continue
+    }
+    // OSC (e.g. colour) and DCS (e.g. terminal state) end in BEL or ST.
+    if (text[at] !== ']' && text[at] !== 'P') return false
+    while (at < text.length && text[at] !== '\x07' && text[at] !== '\x1b') at++
+    if (text[at] === '\x07') at++
+    else if (text.startsWith('\x1b\\', at)) at += 2
+    else return false
+  }
+  return true
+}
+
 const clamp = (value: number, max: number) => Math.min(max, Math.max(1, Math.trunc(value)))
 
 /** A resize message's size (clamped), or null when it is malformed. */
@@ -906,7 +931,7 @@ export class TerminalHub {
       // Before the live-link check: what's dropped below is what most needs keeping.
       if (message.kind === 'data') {
         for (const sent of line?.feed(message.text) ?? []) remember(sent, 'sent')
-        if (!automated) {
+        if (!automated && message.text && !terminalReportsOnly(message.text)) {
           this.deps.onActivity?.({
             projectId: descriptor.projectId ?? null,
             userEmail: user?.email ?? null,
@@ -914,7 +939,7 @@ export class TerminalHub {
             sessionId,
           })
         }
-      } else if (typeof control?.paste === 'string') {
+      } else if (typeof control?.paste === 'string' && control.paste) {
         line?.paste(control.paste)
         if (!automated) {
           this.deps.onActivity?.({

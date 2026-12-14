@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react'
+import { isAutomatedBrowser } from './use-websocket-connection'
 
 // No heartbeat: a page left open or scrolling itself cannot keep the clock running.
 export function useWorkActivity(
@@ -14,7 +15,7 @@ export function useWorkActivity(
   const element = ref ?? local
   useEffect(() => {
     const target = element.current
-    if (!enabled || !target) return
+    if (!enabled || !target || isAutomatedBrowser(navigator)) return
     let next = 0
     const mark = (e: Event) => {
       if (

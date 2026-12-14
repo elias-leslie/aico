@@ -438,7 +438,7 @@ describe('Reviewing project time', () => {
     fireEvent.change(dialog.getByLabelText('Email'), {
       target: { value: 'Can we plan the next sprint?' },
     })
-    fireEvent.click(button('Adjust'))
+    fireEvent.click(button('Adjust or add note'))
     const minutes = dialog.getByLabelText('Billable minutes')
     for (const value of ['0', '16', '75']) {
       fireEvent.change(minutes, { target: { value } })
@@ -462,7 +462,7 @@ describe('Reviewing project time', () => {
         },
       ],
     })
-    fireEvent.click(button('Approve 0h 45m'))
+    fireEvent.click(button('Approve 45m with note'))
     await dialog.findByText(/AI checks 0h 45m/)
     expect(writes).toHaveBeenLastCalledWith(
       '/api/time/projects/orchard/reconcile',
@@ -483,7 +483,7 @@ describe('Reviewing project time', () => {
     )
     expect(dialog.getByText('Rollout check')).not.toBeVisible()
     fireEvent.click(dialog.getByText(/Time decisions/))
-    expect(dialog.getByText(/0h 45m of 1h 00m approved/)).toBeVisible()
+    expect(dialog.getByText(/45m of 1h 00m approved/)).toBeVisible()
     expect(button('Review edits')).toBeDisabled()
     fireEvent.click(button('Refresh draft'))
     await waitFor(() => expect(button('Review edits')).toBeEnabled())
@@ -563,6 +563,142 @@ describe('Reviewing project time', () => {
       expect(writes).toHaveBeenCalledTimes(2)
     },
   )
+  it.each(['single', 'selected', 'all'] as const)(
+    'applies %s recommendations from the draft and shows partial time on both sides',
+    async (mode) => {
+      window.history.replaceState(null, '', '#billing-request')
+      const flags: InvoiceWorkReview['flags'] = [15, 45, 30].map(
+        (minutes, i) => ({
+          id: 'entry-' + i,
+          started_at: '2027-12-1' + (i + 3) + 'T09:00:00Z',
+          minutes,
+          reason: 'Please check these hours.',
+          suggestion: [
+            'Checked backups.',
+            'Part of this session was unrelated.',
+            'Setup for another project.',
+          ][i],
+          recommendation:
+            i === 2
+              ? { action: 'omit', minutes: 0 }
+              : { action: 'include', minutes: i === 0 ? 15 : 30 },
+        }),
+      )
+      const workReview: InvoiceWorkReview = {
+        flags,
+        reviewedMinutes: 0,
+        flaggedMinutes: 90,
+        pendingMinutes: 0,
+      }
+      const { writes } = setupCycle({}, { workReview })
+      const dialog = within(await screen.findByRole('dialog'))
+      expect(
+        await dialog.findByText('3 entries · 45m to bill · 45m off bill'),
+      ).toBeVisible()
+      expect(dialog.getByText('Recommended · Bill 15m')).toBeVisible()
+      expect(
+        dialog.getByText('Recommended · Bill 30m · 15m off bill'),
+      ).toBeVisible()
+      expect(dialog.getByText('Recommended · Leave 30m off bill')).toBeVisible()
+      expect(
+        dialog.getByText('Part of this session was unrelated.'),
+      ).toBeVisible()
+      expect(writes).toHaveBeenCalledTimes(1)
+      const full = { id: 'entry-0', action: 'include' }
+      const partial = { id: 'entry-1', action: 'include', minutes: 30 }
+      const omit = { id: 'entry-2', action: 'omit' }
+      let apply: HTMLElement
+      if (mode === 'selected') {
+        fireEvent.click(dialog.getByLabelText('Select all entries'))
+        fireEvent.click(dialog.getAllByRole('checkbox')[1])
+        expect(
+          dialog.getByText(/2 selected · 30m to bill · 45m off bill/),
+        ).toBeVisible()
+        apply = button('Accept selected recommendations')
+      } else if (mode === 'single') {
+        const row = within(
+          dialog.getByText('Part of this session was unrelated.')
+            .parentElement!,
+        )
+        expect(row.getByRole('button', { name: 'Approve 45m' })).toBeEnabled()
+        fireEvent.click(row.getByRole('button', { name: 'Adjust or add note' }))
+        expect(
+          dialog.queryByRole('button', { name: 'Accept all recommendations' }),
+        ).toBeNull()
+        fireEvent.click(row.getByRole('button', { name: 'Cancel adjustment' }))
+        apply = row.getByRole('button', { name: 'Accept recommendation' })
+      } else apply = button('Accept all recommendations')
+      const expected =
+        mode === 'all'
+          ? [full, partial, omit]
+          : mode === 'single'
+            ? [partial]
+            : [partial, omit]
+      const remaining = flags.filter(
+        (f) => !expected.some((e) => e.id === f.id),
+      )
+      Object.assign(workReview, {
+        flags: remaining,
+        flaggedMinutes: remaining.reduce((sum, f) => sum + f.minutes, 0),
+        pendingMinutes: mode === 'all' ? 45 : 30,
+      })
+      fireEvent.click(apply)
+      await waitFor(() =>
+        expect(
+          dialog.queryByText('Part of this session was unrelated.'),
+        ).toBeNull(),
+      )
+      expect(writes).toHaveBeenLastCalledWith(
+        '/api/time/projects/orchard/reconcile',
+        expect.objectContaining({ revision: 'draft', entries: expected }),
+      )
+      expect(writes).toHaveBeenCalledTimes(2)
+      expect(button('Approve & send')).toBeDisabled()
+    },
+  )
+  it('lets the owner restore automatically excluded time and undo that decision', async () => {
+    const inactive = {
+      id: entry.id,
+      started_at: entry.started_at,
+      minutes: 15,
+      recordedMinutes: 15,
+      reason: 'No interaction was recorded.',
+      action: 'inactive' as const,
+    }
+    const workReview: InvoiceWorkReview = {
+      flags: [],
+      reviewedMinutes: 0,
+      flaggedMinutes: 0,
+      pendingMinutes: 0,
+      reconciled: [inactive],
+    }
+    const { writes } = setupCycle({}, { workReview })
+    expect(await screen.findByText(inactive.reason)).not.toBeVisible()
+    fireEvent.click(screen.getByText(/Time decisions/))
+    expect(screen.getByText(/15m automatically left off bill/)).toBeVisible()
+    workReview.reconciled = [
+      { ...inactive, action: 'include', reason: 'Confirmed as project work.' },
+    ]
+    fireEvent.click(button('Restore'))
+    await screen.findByText('Confirmed as project work.')
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/reconcile',
+      expect.objectContaining({
+        entries: [{ id: entry.id, action: 'include' }],
+      }),
+    )
+    workReview.reconciled = [inactive]
+    fireEvent.click(button('Undo'))
+    expect(await screen.findByRole('button', { name: 'Restore' })).toBeEnabled()
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/reconcile',
+      expect.objectContaining({
+        revision: 'draft-resolved',
+        entries: [{ id: entry.id, action: 'reopen' }],
+      }),
+    )
+    expect(writes).toHaveBeenCalledTimes(2)
+  })
   it('opens a dated time review and applies an accepted suggestion to only the selected entries', async () => {
     window.history.replaceState(
       null,
@@ -594,7 +730,9 @@ describe('Reviewing project time', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(writes).not.toHaveBeenCalled()
     const area = within(heading.closest('details')!)
-    fireEvent.click(area.getAllByRole('button', { name: 'Adjust' })[0])
+    fireEvent.click(
+      area.getAllByRole('button', { name: 'Adjust or add note' })[0],
+    )
     expect(area.queryByRole('checkbox')).toBeNull()
     fireEvent.click(area.getByRole('button', { name: 'Cancel adjustment' }))
     fireEvent.click(area.getByLabelText('Select all entries'))
@@ -602,7 +740,7 @@ describe('Reviewing project time', () => {
     expect(area.queryByRole('button', { name: /Approve selected/ })).toBeNull()
     fireEvent.click(area.getAllByRole('checkbox').at(-1)!)
     expect(area.getByText(/2 selected/)).toBeVisible()
-    const note = area.getByLabelText('Shared note (optional)')
+    const note = area.getByLabelText('Shared work note (optional)')
     fireEvent.change(note, { target: { value: 'research + consulting' } })
     fireEvent.click(area.getByRole('button', { name: 'Clean up with AI' }))
     const suggestion = 'Researched development options and advised the team.'
@@ -620,7 +758,7 @@ describe('Reviewing project time', () => {
     expect(note).toHaveValue(suggestion)
     expect(writes).toHaveBeenCalledTimes(2)
     fireEvent.click(
-      area.getByRole('button', { name: /Approve selected · 1h 00m/ }),
+      area.getByRole('button', { name: /Approve 1h 00m with one note/ }),
     )
     expect(writes).toHaveBeenLastCalledWith(
       '/api/time/projects/orchard/reconcile',
@@ -633,6 +771,86 @@ describe('Reviewing project time', () => {
       }),
     )
     await waitFor(() => expect(area.queryByText(/2 selected/)).toBeNull())
+  })
+  it('approves all remaining time with one private description, preserves it after individual undo and supports a note on the last flag', async () => {
+    const flags: InvoiceWorkReview['flags'] = [15, 30].map((minutes, i) => ({
+      id: 'entry-' + i,
+      started_at: '2027-12-1' + (i + 3) + 'T09:00:00Z',
+      minutes,
+      reason: 'Check the client assignment.',
+      recommendation: { action: 'omit', minutes: 0 },
+    }))
+    const workReview: InvoiceWorkReview = {
+      flags,
+      pendingMinutes: 0,
+      reviewedMinutes: 0,
+      flaggedMinutes: 45,
+    }
+    const { writes } = setupCycle({}, { workReview })
+    fireEvent.click(await screen.findByText(/Flagged entries/))
+    fireEvent.click(screen.getByLabelText('Select all entries'))
+    expect(button('Accept selected recommendations')).toBeEnabled()
+    const reason = 'Consulting and project planning outside Aico.'
+    fireEvent.change(screen.getByLabelText('Shared work note (optional)'), {
+      target: { value: reason },
+    })
+    expect(screen.getByText(/one description for all the time/)).toBeVisible()
+    expect(
+      screen.queryByRole('button', {
+        name: /Accept selected recommendations|Leave selected off bill/,
+      }),
+    ).toBeNull()
+    const rows = flags.map((flag) => ({
+      ...flag,
+      reason,
+      action: 'include' as const,
+      group: 'shared-work',
+    }))
+    Object.assign(workReview, {
+      flags: [],
+      flaggedMinutes: 0,
+      reviewedMinutes: 45,
+      reconciled: rows,
+    })
+    fireEvent.click(button('Approve 45m with one note'))
+    fireEvent.click(await screen.findByText(/Time decisions/))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/reconcile',
+      expect.objectContaining({
+        entries: flags.map(({ id }) => ({ id, action: 'include', reason })),
+      }),
+    )
+    expect(screen.getByText(reason)).toBeVisible()
+    expect(screen.getByText(/45m approved together/)).toBeVisible()
+    fireEvent.click(screen.getByText('View 2 entries'))
+    Object.assign(workReview, {
+      flags: [flags[1]],
+      flaggedMinutes: 30,
+      reviewedMinutes: 15,
+      reconciled: [rows[0]],
+    })
+    fireEvent.click(screen.getAllByRole('button', { name: 'Undo' })[1])
+    fireEvent.click(await screen.findByText(/Flagged entries/))
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/reconcile',
+      expect.objectContaining({
+        entries: [{ id: 'entry-1', action: 'reopen' }],
+      }),
+    )
+    expect(screen.getByText(reason)).toBeVisible()
+    expect(screen.queryByText('View 2 entries')).toBeNull()
+    fireEvent.click(button('Adjust or add note'))
+    fireEvent.change(screen.getByLabelText('Private note (optional)'), {
+      target: { value: 'Project call' },
+    })
+    fireEvent.click(button('Approve 30m with note'))
+    expect(writes).toHaveBeenLastCalledWith(
+      '/api/time/projects/orchard/reconcile',
+      expect.objectContaining({
+        entries: [{ id: 'entry-1', action: 'include', reason: 'Project call' }],
+      }),
+    )
+    expect(writes).toHaveBeenCalledTimes(3)
   })
   it('keeps time review and the PDF available if the AI email could not open', async () => {
     const flag = {

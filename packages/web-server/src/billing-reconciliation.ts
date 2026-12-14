@@ -10,13 +10,15 @@ type Allocation = {
   minutes: number
   reason: string
   at: number
+  group?: string
 }
 export type Adjustment = {
   id: string
   started_at: string
   minutes: number
   recordedMinutes: number
-  action: Allocation['action'] | 'covered'
+  action: Allocation['action'] | 'covered' | 'inactive'
+  group?: string
   reason: string
 }
 export type Flag = {
@@ -27,6 +29,7 @@ export type Flag = {
   evidence: string[]
   suggestion: string
   canInclude: boolean
+  recommendation: { action: Allocation['action']; minutes: number }
 }
 
 const key = (e: TimeEntryRow) => 'time-resolution:' + e.project_id + ':' + e.id
@@ -63,7 +66,8 @@ export function resolveTime(
     const id = requiredString(item, 'id')
     const action = item.action
     const row = store.getTimeEntry(id)
-    const previous = review.reconciled.find((a) => a.id === id && a.action !== 'covered')
+    const prior = review.reconciled.find((a) => a.id === id && a.action !== 'covered')
+    const previous = prior?.action === 'inactive' ? undefined : prior
     const flag = review.flags.find((f) => f.id === id)
     if (
       !row ||
@@ -73,21 +77,21 @@ export function resolveTime(
       row.status === 'invoiced' ||
       !row.billable ||
       row.source === 'agent' ||
-      (!previous && !flag)
+      (!prior && !flag)
     )
       throw new HttpError(422, 'Choose a current flagged entry or a previous decision.')
     seen.add(id)
     const recorded = effectiveMinutes(row)
     if (
-      row.started_at !== (previous ?? flag)!.started_at ||
-      recorded !== (previous?.recordedMinutes ?? flag?.minutes)
+      row.started_at !== (prior ?? flag)!.started_at ||
+      recorded !== (prior?.recordedMinutes ?? flag?.minutes)
     )
       throw new HttpError(409, 'Time changed. Refresh Billing and review the latest entries.')
     if (action === 'reopen' && previous) return { key: key(row), value: null }
     if (
       (action !== 'include' && action !== 'omit') ||
-      !flag ||
-      (action === 'include' && !flag.canInclude)
+      (!flag && !(prior?.action === 'inactive' && action === 'include')) ||
+      (action === 'include' && flag?.canInclude === false)
     )
       throw new HttpError(422, 'Choose a valid action for this entry.')
     const minutes = item.minutes === undefined ? recorded : item.minutes
@@ -113,6 +117,13 @@ export function resolveTime(
     }
     return { key: key(row), value }
   })
+  // A single shared note describes the included work in this selection.
+  // Separate saves using similar words must never merge unrelated tasks.
+  const noted = changes.filter((c) => c.value?.action === 'include' && c.value.reason)
+  if (noted.length > 1 && noted.every((c) => c.value?.reason === noted[0].value?.reason)) {
+    const group = fingerprint([project, now, noted.map((c) => c.key), noted[0].value?.reason])
+    for (const change of noted) change.value!.group = group
+  }
   store.syncHandle().transaction(() => {
     for (const change of changes) store.saveOwnerBilling(change.key, change.value)
   })

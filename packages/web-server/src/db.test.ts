@@ -866,3 +866,29 @@ describe('WebStore', () => {
     })
   })
 })
+
+it('preserves nonbillable time if a former leading visibility event no longer starts a block', () => {
+  const store = new WebStore(':memory:', { hostName: 'test' })
+  try {
+    const data = {
+      projectId: 'paper',
+      userEmail: 'owner@example.test',
+      startedAt: '2026-12-12T10:00:00.000Z',
+      endedAt: '2026-12-12T10:04:00.000Z',
+      rawMinutes: 4,
+      billableMinutes: 15,
+      sourceRef: 'leading-attach',
+    }
+    const entry = store.createTimeEntry({ ...data, billable: false, source: 'auto' })
+    const result = store.upsertAutoTimeEntryWithStatus({
+      ...data,
+      startedAt: '2026-12-12T10:01:00.000Z',
+      rawMinutes: 3,
+      sourceRef: 'first-input',
+    })
+    expect(result.superseded).toEqual([])
+    expect(store.listTimeEntries()).toEqual([entry])
+  } finally {
+    store.close()
+  }
+})

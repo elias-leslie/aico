@@ -140,6 +140,23 @@
   height: 18px;
   flex-shrink: 0;
 }
+.proposals {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.proposals strong,
+.recommended {
+  color: var(--lantern);
+}
+.proposals button {
+  max-width: 100%;
+  white-space: normal;
+  min-height: 36px;
+}
 .editorBody .review {
   margin-bottom: 14px;
 }

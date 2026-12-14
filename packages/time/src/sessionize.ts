@@ -77,7 +77,9 @@ export function sessionizeActivity(
   const groups = new Map<string, NormalizedEvent[]>()
 
   for (const event of events) {
-    if (!event || !VALID_KINDS.has(event.kind)) continue
+    // A reconnect (including a restored tab after reboot) is not work.
+    // Filter before grouping so probes cannot bridge an idle gap either.
+    if (!event || event.kind === 'ws_visible' || !VALID_KINDS.has(event.kind)) continue
     const projectId = event.project_id.trim().toLowerCase()
     const userEmail = event.user_email.trim().toLowerCase()
     const at = parseTimestampMs(event.at)

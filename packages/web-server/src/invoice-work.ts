@@ -263,7 +263,35 @@ export function reviewFor(
       return []
     }
   })
-  const overlap = store.invoiceOverlap(entry, identities)
+  const overlap = store.invoiceOverlap(entry, identities, (other) => {
+    // Legacy drafts can represent only a restored tab in a different project.
+    // Respect real activity, manual edits and reviewed work on that project.
+    if (
+      other.status !== 'draft' ||
+      other.source !== 'auto' ||
+      other.adjustment_min ||
+      other.note.trim()
+    )
+      return true
+    const events = store.listTimeActivity({
+      projectId: other.project_id,
+      userEmail: other.user_email,
+      fromMs: Date.parse(other.started_at),
+      toMs: Date.parse(other.ended_at),
+    })
+    if (
+      !events.length ||
+      events.some((e) => e.kind !== 'ws_visible' || workNotes(e.meta_json).length)
+    )
+      return true
+    const suffix = other.project_id + ':' + other.id
+    if (store.ownerBilling('time-resolution:' + suffix)) return true
+    const decision = store.ownerBilling('work-check:' + suffix)
+    return (
+      !!(decision && !JSON.parse(decision).reason) ||
+      !!JSON.parse(store.invoiceReview(other.project_id, other.id) ?? 'null')?.manual
+    )
+  })
   const mixed = overlap || subjects.some(policyForProject.foreignCommit)
   const scoped = activity
     .flatMap((event) => (event.session_id ? workNotes(event.meta_json) : []))
@@ -669,6 +697,24 @@ const schema = {
     },
   },
 }
+const entryFields = schema.properties.items.items
+const reviewSchema = {
+  ...schema,
+  properties: {
+    items: {
+      ...schema.properties.items,
+      items: {
+        ...entryFields,
+        required: [...entryFields.required, 'reason', 'recommendedMinutes'],
+        properties: {
+          ...entryFields.properties,
+          reason: { type: 'string' },
+          recommendedMinutes: { type: 'integer' },
+        },
+      },
+    },
+  },
+}
 export type WorkDrafter = (evidence: readonly string[][], cwd: string) => Promise<unknown>
 
 // A complete answer can say the work is uncertain or unrelated. Keep that
@@ -762,7 +808,7 @@ export async function writeOutcomes(
   try {
     await billingResponse(
       grouped === true ? 'summary' : 'entry',
-      { cwd, schema, question },
+      { cwd, schema: grouped === 'review' ? reviewSchema : schema, question },
       (value, model) => {
         const items = value && typeof value === 'object' && 'items' in value ? value.items : null
         if (!Array.isArray(items)) return

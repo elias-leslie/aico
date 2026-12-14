@@ -175,6 +175,14 @@ describe('TimeActivityRecorder & time routes', () => {
       ).toBe(false)
       expect(store.listTimeActivity({ projectId: 'aico' })).toHaveLength(0)
 
+      expect(
+        recorder.record({
+          projectId: 'seeyousunday',
+          userEmail: OWNER.email,
+          kind: 'ws_visible',
+          sessionId: 's1',
+        }),
+      ).toBe(false)
       // Billing-enabled project records and throttles rapid ws_input bursts.
       expect(
         recorder.record({
@@ -2672,7 +2680,8 @@ describe('grouped invoice descriptions', () => {
       for (const m of [0, 4, 10, 14, 20, 24]) event(m, 'ws_input')
       for (const m of [0, 4]) event(m, 'ws_input', NATE.email)
       event(1, 'git_commit', 'alias@example.com')
-      event(45, 'ws_visible')
+      event(40, 'ws_visible')
+      event(45, 'chat_send')
       event(60, 'ask_answered')
       const post = (path: string, body: unknown, user = OWNER) =>
         invoke(router, 'POST', base + path, { user, body })

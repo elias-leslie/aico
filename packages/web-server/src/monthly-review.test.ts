@@ -352,3 +352,195 @@ it('folds a legacy author change into an intersecting paid block, never a nearby
 
   expect(store.listTimeEntries()).toEqual(before)
 })
+
+it('keeps passive restores out of a draft, preserves corroborated work and lets the owner restore and undo', async () => {
+  const { store, read, run } = sample()
+  const projectId = 'cedar'
+  const userEmail = 'owner@example.test'
+  function passive(hour: number, detail?: string) {
+    const at = Date.UTC(2026, 11, 13, hour)
+    store.recordTimeActivity({
+      projectId,
+      userEmail,
+      kind: 'ws_visible',
+      sessionId: 'restored',
+      at,
+      metaJson: detail ? JSON.stringify({ workNotes: [detail] }) : null,
+    })
+    const time = new Date(at).toISOString()
+    return store.createTimeEntry({
+      projectId,
+      userEmail,
+      startedAt: time,
+      endedAt: time,
+      rawMinutes: 1,
+      billableMinutes: 15,
+      source: 'auto',
+      sourceRef: 'legacy:' + hour,
+    })
+  }
+  const restored = passive(13)
+  const supported = passive(14, search)
+  const rows = [restored, supported]
+  const before = store.listTimeEntries()
+  const review = read(rows)
+  expect(review.status).toMatchObject({
+    flaggedMinutes: 0,
+    pendingMinutes: 15,
+    reconciled: [{ id: restored.id, action: 'inactive', minutes: 15 }],
+  })
+  expect(review.work[restored.id]).toBeUndefined()
+  for (const changed of [
+    { ...restored, note: 'Client planning' },
+    { ...restored, adjustment_min: 15 },
+    { ...restored, status: 'approved' as const },
+    { ...restored, source: 'manual' as const },
+  ])
+    expect(read([changed]).status.reconciled).toEqual([])
+  await run(rows, async (lines) => {
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain(search)
+    return { items: [answer(search)] }
+  })
+  expect(read(rows).status.reviewedMinutes).toBe(15)
+  resolveTime(
+    store,
+    projectId,
+    read(rows).status,
+    [{ id: restored.id, action: 'include' }],
+    15,
+    Date.now(),
+  )
+  await run(rows, async (lines) => {
+    expect(lines[0]).toContain('Owner-confirmed project work')
+    return { items: [answer(search)] }
+  })
+  expect(read(rows).status.reviewedMinutes).toBe(30)
+  resolveTime(
+    store,
+    projectId,
+    read(rows).status,
+    [{ id: restored.id, action: 'reopen' }],
+    15,
+    Date.now(),
+  )
+  expect(read(rows).status).toMatchObject({
+    reviewedMinutes: 15,
+    reconciled: [{ id: restored.id, action: 'inactive' }],
+  })
+  store.recordTimeActivity({
+    projectId,
+    userEmail,
+    at: Date.parse(restored.started_at),
+    kind: 'ws_input',
+  })
+  expect(read(rows).status.reconciled).toEqual([])
+  expect(store.listTimeEntries()).toEqual(before)
+})
+
+it('offers bounded per-entry recommendations without charging for a recommendation or leaking its reason', async () => {
+  const { block, store, run, read } = sample()
+  const rows = [13, 14, 15, 16, 17].map((hour) => block(hour, search, 30).row)
+  const before = store.listTimeEntries()
+  await run(rows, async (lines) => {
+    expect(lines[0].join(' ')).toContain('30 minutes')
+    return {
+      items: [15, 30, 90, 14, 30].map((recommendedMinutes, index) => ({
+        ...answer(map, index),
+        kind: index === 4 ? 'unrelated' : 'uncertain',
+        reason: 'Only the project review is supported.',
+        recommendedMinutes,
+      })),
+    }
+  })
+  const { status, work } = read(rows)
+  expect(status.flaggedMinutes).toBe(150)
+  expect(status.flags.map((f) => f.recommendation)).toEqual([
+    { action: 'include', minutes: 15 },
+    { action: 'include', minutes: 30 },
+    { action: 'omit', minutes: 0 },
+    { action: 'omit', minutes: 0 },
+    { action: 'omit', minutes: 0 },
+  ])
+  expect(JSON.stringify(work)).not.toContain('Only the project')
+  expect(JSON.stringify(work)).not.toContain(map)
+  expect(store.listTimeEntries()).toEqual(before)
+  resolveTime(
+    store,
+    'cedar',
+    status,
+    status.flags.slice(0, 3).map(({ id, recommendation: r }) => ({
+      id,
+      action: r.action,
+      ...(r.action === 'include' ? { minutes: r.minutes } : {}),
+    })),
+    15,
+    Date.now(),
+  )
+  expect(read(rows).status).toMatchObject({ pendingMinutes: 45, flaggedMinutes: 60 })
+  await run(rows, async (lines) => {
+    expect(lines[0].join(' ')).toContain(map)
+    expect(lines[0].join(' ')).not.toContain('Only the project')
+    return { items: lines.map((_, index) => answer(map, index)) }
+  })
+  expect(store.listTimeEntries()).toEqual(before)
+})
+
+it('signs one owner note once per selection and keeps the remaining group when one entry is undone', async () => {
+  const { store, block, read, run } = sample()
+  const rows = [13, 14, 15].map((h) => block(h, search).row)
+  await run(rows, async (batch) => ({
+    items: batch.map((_, index) => ({ index, kind: 'uncertain' })),
+  }))
+  const reason = 'Research and consulting outside of recorded sessions'
+  const actions = rows.map(({ id }) => ({ id, action: 'include', reason }))
+  resolveTime(store, 'cedar', read(rows).status, actions.slice(0, 2), 15, Date.now())
+  const grouped = read(rows).status.reconciled
+  expect(grouped[0].group).toBeTruthy()
+  expect(grouped[1].group).toBe(grouped[0].group)
+  const reviewer = vi.fn<WorkDrafter>(async (inputs) => {
+    expect(inputs).toHaveLength(1)
+    expect(inputs[0].join(' ')).toContain(reason)
+    expect(inputs[0]).not.toContain(search)
+    return { items: [answer('Researched project options and provided advice.')] }
+  })
+  const later = block(16, map, 0).row
+  await run([rows[0], rows[1], later], reviewer)
+  expect(read([rows[0], rows[1], later]).status.reviewedMinutes).toBe(30)
+  await run(rows, reviewer)
+  expect(read(rows).status).toMatchObject({ flaggedMinutes: 15, reviewedMinutes: 30 })
+  expect(read(rows).work[rows[0].id]).toEqual(read(rows).work[rows[1].id])
+  resolveTime(
+    store,
+    'cedar',
+    read(rows).status,
+    [{ id: rows[1].id, action: 'reopen' }],
+    15,
+    Date.now(),
+  )
+  expect(read(rows).status).toMatchObject({ flaggedMinutes: 30, reviewedMinutes: 15 })
+  resolveTime(store, 'cedar', read(rows).status, [actions[2]], 15, Date.now())
+  await run(rows, reviewer)
+  expect(reviewer).toHaveBeenCalledTimes(2)
+  expect(read(rows).status.reconciled[1].group).toBeUndefined()
+})
+
+it('does not conflict with an old automatic reconnect in another project', () => {
+  const { block, store, drafts } = sample()
+  const { row } = block(13, search)
+  const event = { userEmail: row.user_email, projectId: 'other', at: Date.parse(row.started_at) }
+  store.recordTimeActivity({ ...event, kind: 'ws_visible' })
+  store.createTimeEntry({
+    projectId: event.projectId,
+    userEmail: event.userEmail,
+    startedAt: row.started_at,
+    endedAt: row.started_at,
+    rawMinutes: 1,
+    billableMinutes: 15,
+    source: 'auto',
+    sourceRef: 'old-connection',
+  })
+  expect(drafts([row]).get(row.id)?.mixed).toBe(false)
+  store.recordTimeActivity({ ...event, kind: 'ws_input' })
+  expect(drafts([row]).get(row.id)?.mixed).toBe(true)
+})

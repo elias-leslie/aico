@@ -53,6 +53,24 @@ describe('roundUpMinutes & effectiveMinutes', () => {
 describe('sessionizeActivity', () => {
   const base = Date.parse('2026-12-08T10:00:00.000Z')
 
+  it('never starts, lengthens, or bridges work on a restored connection or visibility probe', () => {
+    const at = (minutes: number, kind: ActivityEvent['kind']): ActivityEvent => ({
+      project_id: 'p',
+      user_email: 'owner',
+      at: base + minutes * MIN,
+      kind,
+    })
+    const probes = [
+      at(0, 'ws_visible'),
+      at(5, 'ws_visible'),
+      at(11, 'ws_visible'),
+      at(15, 'ws_visible'),
+    ]
+    expect(sessionizeActivity(probes)).toEqual([])
+    const work = [at(7, 'ws_input'), at(16, 'chat_send')]
+    expect(sessionizeActivity([...work, ...probes])).toEqual(sessionizeActivity(work))
+  })
+
   it('merges contiguous mixed human events per (project, user) and closes blocks past idleMin', () => {
     const events: ActivityEvent[] = [
       // Out of chronological order on purpose
@@ -97,11 +115,11 @@ describe('sessionizeActivity', () => {
         user_email: 'nate@example.com',
         kind: 'ws_input',
         at: base + 18 * MIN,
-      }, // 16m gap > 5m -> 2 blocks
+      }, // only the deliberate input starts a block
     ]
 
     const blocks = sessionizeActivity(events, { idleMin: 5, roundMin: 15 })
-    expect(blocks).toHaveLength(4)
+    expect(blocks).toHaveLength(3)
 
     const k1 = blocks[0]
     expect(k1).toMatchObject({
@@ -132,7 +150,7 @@ describe('sessionizeActivity', () => {
     })
 
     const nateBlocks = blocks.filter((b) => b.user_email === 'nate@example.com')
-    expect(nateBlocks).toHaveLength(2)
+    expect(nateBlocks).toHaveLength(1)
   })
 
   it('respects custom idleMin and roundMin settings without hardcoded constants', () => {

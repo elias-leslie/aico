@@ -2093,13 +2093,17 @@ export class WebStore {
     return [...byId.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
   }
 
-  invoiceOverlap(entry: TimeEntryRow, identities: string[]): boolean {
+  invoiceOverlap(
+    entry: TimeEntryRow,
+    identities: string[],
+    counts: (other: TimeEntryRow) => boolean,
+  ): boolean {
     const parameters = identities.map(() => '?').join(',')
-    const conflict = this.db
-      .prepare(`SELECT 1 FROM time_entries
+    const conflicts = this.db
+      .prepare(`SELECT * FROM time_entries
       WHERE deleted=0 AND id!=? AND user_email IN (${parameters})
-        AND (project_id!=? OR user_email!=?) AND (started_at = ? OR (started_at < ? AND ended_at > ?)) LIMIT 1`)
-      .get(
+        AND (project_id!=? OR user_email!=?) AND (started_at = ? OR (started_at < ? AND ended_at > ?))`)
+      .all(
         entry.id,
         ...identities,
         entry.project_id,
@@ -2108,12 +2112,12 @@ export class WebStore {
         entry.ended_at,
         entry.started_at,
       )
-    if (conflict) return true
+    if (conflicts.some((row) => counts(this.timeEntryFromRow(row)))) return true
     return Boolean(
       this.db
         .prepare(`SELECT 1 FROM time_activity
       WHERE user_email IN (${parameters}) AND project_id!=? AND at BETWEEN ? AND ?
-        ${entry.source_ref?.startsWith('clock:') ? "AND kind NOT IN ('ws_visible','git_commit')" : ''} LIMIT 1`)
+        AND kind!='ws_visible' ${entry.source_ref?.startsWith('clock:') ? "AND kind!='git_commit'" : ''} LIMIT 1`)
         .get(
           ...identities,
           entry.project_id,
@@ -2396,10 +2400,10 @@ export class WebStore {
       ).map((r) => this.timeEntryFromRow(r))
 
       const lockedOverlap = overlappingRows.find(
-        (r) => r.status !== 'draft' || r.invoice_id !== null,
+        (r) => !r.billable || r.status !== 'draft' || r.invoice_id !== null,
       )
       if (!existing && lockedOverlap) {
-        // An overlapping auto block is already approved or invoiced; never create duplicate billable work.
+        // Preserve exclusions as well as approved or invoiced time when the first event changes.
         return {
           entry: lockedOverlap,
           changed: false,
@@ -2423,7 +2427,7 @@ export class WebStore {
       let inheritedAdj = 0
       const at = new Date(this.wall()).toISOString()
       for (const stale of overlappingRows) {
-        if (stale.status !== 'draft' || stale.invoice_id !== null) continue
+        if (!stale.billable || stale.status !== 'draft' || stale.invoice_id !== null) continue
         if (!inheritedNote && stale.note.trim()) inheritedNote = stale.note.trim()
         if (inheritedAdj === 0 && stale.adjustment_min !== 0) inheritedAdj = stale.adjustment_min
         if (this.edit('time_entries', 'id', stale.id, { deleted: 1 })) {

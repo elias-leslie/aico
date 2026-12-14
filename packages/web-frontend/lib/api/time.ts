@@ -490,13 +490,15 @@ export interface InvoiceWorkReview {
   flaggedMinutes: number
   reviewedMinutes: number
   flags: (ReviewedTime & {
+    recommendation?: { action: 'include' | 'omit'; minutes: number }
     suggestion?: string
     evidence?: string[]
     canInclude?: boolean
   })[]
   reconciled?: (ReviewedTime & {
-    action: 'covered' | 'omit' | 'include'
+    action: 'covered' | 'omit' | 'include' | 'inactive'
     recordedMinutes?: number
+    group?: string
   })[]
 }
 

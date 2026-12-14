@@ -231,12 +231,12 @@ export class TimeActivityRecorder {
   record(input: TimeActivityInput): boolean {
     try {
       const projectId = input.projectId?.trim().toLowerCase()
-      if (!projectId) return false
+      if (!projectId || input.kind === 'ws_visible') return false
       const userEmail = this.resolveEmail(input.userEmail)
       const at = input.at ?? this.now()
 
       let key: string | undefined
-      if (input.kind === 'ws_input' || input.kind === 'ws_visible' || input.kind === 'attention') {
+      if (input.kind === 'ws_input' || input.kind === 'attention') {
         key = `${projectId}\0${userEmail}\0${input.kind}\0${input.sessionId ?? ''}`
         const prev = this.lastRecorded.get(key)
         if (prev !== undefined && at - prev < this.throttleMs) {

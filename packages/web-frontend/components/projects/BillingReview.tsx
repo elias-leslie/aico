@@ -1,7 +1,7 @@
 import { type Ref, useState } from 'react'
 import {
   type BillingDecision,
-  formatDuration as hours,
+  formatDuration,
   type InvoiceWorkReview,
   type TimeEntryView,
 } from '@/lib/api/time'
@@ -17,6 +17,55 @@ export interface ReviewControls {
   decide: (decisions: BillingDecision[]) => Promise<void>
 }
 
+type Flag = InvoiceWorkReview['flags'][number]
+type Decision = NonNullable<InvoiceWorkReview['reconciled']>[number]
+
+function decisionGroups(rows: Decision[]) {
+  const groups = new Map<string, Decision[]>()
+  for (const row of rows) {
+    const key =
+      row.group && row.action === 'include'
+        ? 'group:' + row.group
+        : row.action + ':' + row.id
+    const group = groups.get(key)
+    if (group) group.push(row)
+    else groups.set(key, [row])
+  }
+  return groups
+}
+
+const hours = (minutes: number) =>
+  minutes < 60 ? minutes + 'm' : formatDuration(minutes)
+
+const validCharge = (amount: number, recorded: number, step: number) =>
+  amount === recorded ||
+  (amount >= step && amount < recorded && amount % step === 0)
+
+function proposalFor(
+  { id, minutes, canInclude, recommendation }: Flag,
+  step: number,
+) {
+  if (!recommendation) return
+  const { action, minutes: charge } = recommendation
+  if (
+    action === 'omit'
+      ? charge !== 0
+      : canInclude === false || !validCharge(charge, minutes, step)
+  )
+    return
+  return {
+    decision: {
+      id,
+      action,
+      ...(action === 'include' && charge !== minutes
+        ? { minutes: charge }
+        : {}),
+    },
+    charge,
+    off: minutes - charge,
+  }
+}
+
 function Timestamp({ start }: { start: string }) {
   return (
     <time dateTime={start}>
@@ -25,6 +74,44 @@ function Timestamp({ start }: { start: string }) {
         timeStyle: 'short',
       })}
     </time>
+  )
+}
+
+function DecisionLine({
+  row: { id, started_at, minutes, recordedMinutes, action },
+  disabled,
+  decide,
+}: Pick<ReviewControls, 'disabled' | 'decide'> & { row: Decision }) {
+  return (
+    <div className={css.line}>
+      <strong>
+        <Timestamp start={started_at} /> · {hours(minutes)}
+        {action === 'include' && recordedMinutes && recordedMinutes !== minutes
+          ? ' of ' + hours(recordedMinutes)
+          : ''}
+        {action === 'include'
+          ? ' approved'
+          : action === 'covered'
+            ? ' already counted'
+            : action === 'inactive'
+              ? ' automatically left off bill'
+              : ' left off bill'}
+      </strong>
+      {action !== 'covered' && (
+        <button
+          type="button"
+          className="lantern-btn small"
+          disabled={disabled}
+          onClick={() =>
+            void decide([
+              { id, action: action === 'inactive' ? 'include' : 'reopen' },
+            ])
+          }
+        >
+          {action === 'inactive' ? 'Restore' : 'Undo'}
+        </button>
+      )}
+    </div>
   )
 }
 
@@ -46,16 +133,15 @@ function FlaggedTime({
   groupMode: boolean
   selected: boolean
   toggle?: () => void
-  flag: InvoiceWorkReview['flags'][number]
+  flag: Flag
   entry?: TimeEntryView
 }) {
   const { id, minutes, reason, suggestion } = flag
   const [amount, setAmount] = useState(String(minutes))
   const [note, setNote] = useState('')
   const charge = Number(amount)
-  const valid =
-    charge === minutes ||
-    (charge >= step && charge < minutes && charge % step === 0)
+  const valid = validCharge(charge, minutes, step)
+  const proposal = proposalFor(flag, step)
   const evidence = new Set([
     ...(flag.evidence ?? []),
     ...(entry?.review?.evidence ?? []),
@@ -68,7 +154,9 @@ function FlaggedTime({
         ...(action === 'include' && adjust && charge !== minutes
           ? { minutes: charge }
           : {}),
-        ...(adjust && note.trim() ? { reason: note.trim() } : {}),
+        ...(action === 'include' && adjust && note.trim()
+          ? { reason: note.trim() }
+          : {}),
       },
     ])
   const heading = (
@@ -93,6 +181,17 @@ function FlaggedTime({
         heading
       )}
       <p>{reason}</p>
+      {proposal && (
+        <strong className={css.recommended}>
+          Recommended ·{' '}
+          {proposal.charge
+            ? 'Bill ' + hours(proposal.charge)
+            : 'Leave ' + hours(proposal.off) + ' off bill'}
+          {!!proposal.charge &&
+            !!proposal.off &&
+            ' · ' + hours(proposal.off) + ' off bill'}
+        </strong>
+      )}
       {suggestion && suggestion !== reason && <p>{suggestion}</p>}
       {(entry || evidence.size > 0) && (
         <details>
@@ -137,6 +236,7 @@ function FlaggedTime({
                   rows={2}
                   maxLength={2000}
                   value={note}
+                  placeholder="Research, client calls or planning outside Aico"
                   onChange={(e) => setNote(e.target.value)}
                 />
               </label>
@@ -148,13 +248,24 @@ function FlaggedTime({
               />
               <small className={css.full}>
                 Use {step}-minute steps up to {minutes} minutes. Increase logged
-                time in Activity.
+                time in Activity. AI uses your private note to describe the
+                work.
               </small>
             </div>
           )}
           <div className={css.buttons}>
-            {flag.canInclude !== false && (
-              <>
+            {proposal && !adjust && (
+              <button
+                type="button"
+                className="lantern-btn small primary"
+                disabled={disabled}
+                onClick={() => void decide([proposal.decision])}
+              >
+                Accept recommendation
+              </button>
+            )}
+            {flag.canInclude !== false &&
+              (adjust || !proposal || !!proposal.off) && (
                 <button
                   type="button"
                   className="lantern-btn small"
@@ -163,26 +274,31 @@ function FlaggedTime({
                 >
                   Approve
                   {(!adjust || valid) && ' ' + hours(adjust ? charge : minutes)}
+                  {adjust && valid && note.trim() && ' with note'}
                 </button>
+              )}
+            {flag.canInclude !== false && (
+              <button
+                type="button"
+                className="lantern-btn small"
+                disabled={disabled}
+                aria-expanded={adjust}
+                onClick={toggleAdjust}
+              >
+                {adjust ? 'Cancel adjustment' : 'Adjust or add note'}
+              </button>
+            )}
+            {(!adjust || !note.trim()) &&
+              (adjust || !proposal || !!proposal.charge) && (
                 <button
                   type="button"
-                  className="lantern-btn small"
+                  className="lantern-btn small ghost"
                   disabled={disabled}
-                  aria-expanded={adjust}
-                  onClick={toggleAdjust}
+                  onClick={() => void resolve('omit')}
                 >
-                  {adjust ? 'Cancel adjustment' : 'Adjust'}
+                  Leave off bill
                 </button>
-              </>
-            )}
-            <button
-              type="button"
-              className="lantern-btn small ghost"
-              disabled={disabled}
-              onClick={() => void resolve('omit')}
-            >
-              Leave off bill
-            </button>
+              )}
           </div>
         </>
       )}
@@ -212,14 +328,26 @@ export function BillingReview({
   const [adjusting, setAdjusting] = useState<string>()
   const [note, setNote] = useState('')
   const group = flags.filter((flag) => selected.includes(flag.id))
+  const sharedNote = group.length ? note.trim() : ''
   const total = group.reduce((sum, flag) => sum + flag.minutes, 0)
   // Never let a bulk decision silently supersede an open adjustment.
   const multi =
     flags.length > 1 &&
     !flags.some((flag) => flag.id === adjusting && flag.canInclude !== false)
+  const scope = group.length ? group : flags
+  const proposals = scope
+    .map((flag) => proposalFor(flag, step))
+    .filter((p) => p !== undefined)
+  const charge = proposals.reduce((sum, p) => sum + p.charge, 0)
+  const off = proposals.reduce((sum, p) => sum + p.off, 0)
   const clear = () => {
     setSelected([])
     setNote('')
+  }
+  const toggleSelection = (id: string) => {
+    if (!selected.includes(id)) setSelected([...selected, id])
+    else if (group.length === 1) clear()
+    else setSelected(selected.filter((item) => item !== id))
   }
   const submit = async (decisions: BillingDecision[]) => {
     setError('')
@@ -236,7 +364,7 @@ export function BillingReview({
       group.map(({ id }) => ({
         id,
         action,
-        ...(note.trim() ? { reason: note.trim() } : {}),
+        ...(action === 'include' && sharedNote ? { reason: sharedNote } : {}),
       })),
     )
   return (
@@ -249,10 +377,12 @@ export function BillingReview({
       {!flagsRef && (
         <p role="status">
           {reviewedMinutes
-            ? 'AI reviewed descriptions for ' + hours(reviewedMinutes)
+            ? 'AI reviewed descriptions for ' + formatDuration(reviewedMinutes)
             : 'AI review'}
-          {pendingMinutes > 0 && ' · ' + hours(pendingMinutes) + ' pending'}
-          {flaggedMinutes > 0 && ' · ' + hours(flaggedMinutes) + ' flagged'}
+          {pendingMinutes > 0 &&
+            ' · ' + formatDuration(pendingMinutes) + ' pending'}
+          {flaggedMinutes > 0 &&
+            ' · ' + formatDuration(flaggedMinutes) + ' flagged'}
           {narrativePending && ' · Client summary awaiting AI review'}
         </p>
       )}
@@ -261,8 +391,8 @@ export function BillingReview({
         <details className={css.panel} ref={flagsRef} open={!!flagsRef}>
           <summary>Flagged entries · {hours(flaggedMinutes)} · Private</summary>
           <small>
-            Approve project work here. AI checks the description before sending.
-            Your time log stays intact.
+            {flags.length > 1 && 'Select entries to describe them together. '}
+            AI checks the summary before sending. Your time log stays intact.
           </small>
           {multi && (
             <label className={css.selectTime}>
@@ -279,6 +409,27 @@ export function BillingReview({
               Select all entries
             </label>
           )}
+          {!sharedNote && (multi || !!group.length) && proposals.length > 0 && (
+            <div className={css.proposals}>
+              <strong>
+                {proposals.length !== scope.length && proposals.length + ' of '}
+                {scope.length} {group.length ? 'selected' : 'entries'} ·{' '}
+                {hours(charge)} to bill · {hours(off)} off bill
+              </strong>
+              <button
+                type="button"
+                className="lantern-btn small primary"
+                disabled={disabled}
+                onClick={() =>
+                  void submit(proposals.map(({ decision }) => decision))
+                }
+              >
+                {group.length
+                  ? 'Accept selected recommendations'
+                  : 'Accept all recommendations'}
+              </button>
+            </div>
+          )}
           {!!group.length && (
             <div className={css.decision}>
               <strong>
@@ -286,14 +437,19 @@ export function BillingReview({
               </strong>
               <div className={css.form}>
                 <label className={css.full}>
-                  Shared note (optional)
+                  Shared work note (optional)
                   <textarea
                     rows={2}
                     maxLength={2000}
                     value={note}
+                    placeholder="Consulting, research, client calls and project planning outside Aico"
                     onChange={(e) => setNote(e.target.value)}
                   />
                 </label>
+                <small className={css.full}>
+                  AI uses this private note to write one description for all the
+                  time you approve here.
+                </small>
                 <CleanUpNote
                   project={project}
                   note={note}
@@ -305,23 +461,33 @@ export function BillingReview({
                 {group.every((flag) => flag.canInclude !== false) ? (
                   <button
                     type="button"
-                    className="lantern-btn small"
+                    className={
+                      sharedNote
+                        ? 'lantern-btn small primary'
+                        : 'lantern-btn small'
+                    }
                     disabled={disabled}
                     onClick={() => void resolveGroup('include')}
                   >
-                    Approve selected · {hours(total)}
+                    {sharedNote
+                      ? 'Approve ' +
+                        hours(total) +
+                        (group.length > 1 ? ' with one note' : ' with note')
+                      : 'Approve selected · ' + hours(total)}
                   </button>
                 ) : (
                   <small>Deselect locked entries to approve the others.</small>
                 )}
-                <button
-                  type="button"
-                  className="lantern-btn small"
-                  disabled={disabled}
-                  onClick={() => void resolveGroup('omit')}
-                >
-                  Leave selected off bill
-                </button>
+                {!sharedNote && (
+                  <button
+                    type="button"
+                    className="lantern-btn small"
+                    disabled={disabled}
+                    onClick={() => void resolveGroup('omit')}
+                  >
+                    Leave selected off bill
+                  </button>
+                )}
                 <button
                   type="button"
                   className="lantern-btn small ghost"
@@ -345,16 +511,7 @@ export function BillingReview({
                 setAdjusting(adjusting === flag.id ? undefined : flag.id)
               }
               selected={selected.includes(flag.id)}
-              toggle={
-                multi
-                  ? () =>
-                      setSelected(
-                        selected.includes(flag.id)
-                          ? selected.filter((id) => id !== flag.id)
-                          : [...selected, flag.id],
-                      )
-                  : undefined
-              }
+              toggle={multi ? () => toggleSelection(flag.id) : undefined}
               entry={entries.find((e) => e.id === flag.id)}
               disabled={disabled}
               decide={submit}
@@ -365,38 +522,35 @@ export function BillingReview({
       {!!reconciled?.length && (
         <details className={css.panel}>
           <summary>Time decisions ({reconciled.length}) · Private</summary>
-          {reconciled.map(
-            ({ id, started_at, minutes, recordedMinutes, action, reason }) => (
-              <div key={id + ':' + action} className={css.decision}>
-                <div className={css.line}>
+          {Array.from(decisionGroups(reconciled), ([key, rows]) => {
+            const lines = rows.map((row) => (
+              <DecisionLine
+                key={row.id}
+                row={row}
+                disabled={disabled}
+                decide={submit}
+              />
+            ))
+            return (
+              <div key={key} className={css.decision}>
+                {rows.length === 1 ? (
+                  lines
+                ) : (
                   <strong>
-                    <Timestamp start={started_at} /> · {hours(minutes)}
-                    {action === 'include' &&
-                    recordedMinutes &&
-                    recordedMinutes !== minutes
-                      ? ' of ' + hours(recordedMinutes)
-                      : ''}
-                    {action === 'include'
-                      ? ' approved'
-                      : action === 'covered'
-                        ? ' already counted'
-                        : ' left off bill'}
+                    {hours(rows.reduce((sum, row) => sum + row.minutes, 0))}{' '}
+                    approved together
                   </strong>
-                  {action !== 'covered' && (
-                    <button
-                      type="button"
-                      className="lantern-btn small"
-                      disabled={disabled}
-                      onClick={() => void submit([{ id, action: 'reopen' }])}
-                    >
-                      Undo
-                    </button>
-                  )}
-                </div>
-                <p>{reason}</p>
+                )}
+                <p>{rows[0].reason}</p>
+                {rows.length > 1 && (
+                  <details>
+                    <summary>View {rows.length} entries</summary>
+                    {lines}
+                  </details>
+                )}
               </div>
-            ),
-          )}
+            )
+          })}
         </details>
       )}
     </div>

@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { reviewNarrative, savedNarrative } from './billing-narrative'
+import { resolveTime } from './billing-reconciliation'
 import { WebStore } from './db'
 import { draftReviews, preferences, publicTextPolicy } from './invoice-work'
 import type { monthlyReview } from './monthly-review'
@@ -163,4 +164,49 @@ it('refreshes a draft once when the billing review instructions change', async (
   await run()
   expect(ask).toHaveBeenCalledTimes(2)
   expect(read()?.invoice).toEqual(['We tested the map with visitors.'])
+})
+
+it('uses the approved shared description once and excludes private notes and incidental session work', async () => {
+  const { store, project, work, entries, run } = fixture()
+  const selection = entries.slice(0, 2)
+  const flags = selection.map(({ id, started_at }) => ({
+    id,
+    started_at,
+    minutes: 15,
+    evidence: [],
+    reason: 'Unclear',
+    canInclude: true,
+    suggestion: '',
+    recommendation: { action: 'omit' as const, minutes: 0 },
+  }))
+  resolveTime(
+    store,
+    project.id,
+    { flags, reconciled: [] },
+    selection.map(({ id }) => ({
+      id,
+      action: 'include',
+      reason: 'Private context for consulting',
+    })),
+    15,
+    Date.now(),
+  )
+  for (const { id } of selection)
+    work[id] = {
+      title: 'Planning',
+      description: 'Reviewed launch priorities.',
+      brief: 'Reviewed launch priorities.',
+    }
+  ask.mockResolvedValue(
+    reply({
+      progress: ['We reviewed launch priorities.'],
+      invoice: ['We reviewed launch priorities.'],
+      highlight: '',
+    }),
+  )
+  await run()
+  const { question } = ask.mock.calls[0][0]
+  expect(question).toContain('"ownerConfirmed":["Reviewed launch priorities."]')
+  expect(question.match(/Reviewed launch priorities/g)).toHaveLength(1)
+  expect(question).not.toMatch(/Private context|mobile map|1250 addresses|Pending edit/)
 })
