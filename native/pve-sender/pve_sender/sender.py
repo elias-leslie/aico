@@ -78,7 +78,10 @@ def deliver(cfg: dict, item: dict, delivery_id: str, now: float | None = None) -
     cache_path = Path(cfg["token_cache"])
     cache = read(cache_path, {})
     close = "close" in item
-    severity = "critical" if close else item["severity"]  # keep the clear as long as the longest-lived item
+    # FCM must retain a watchdog recovery as long as its alarm while the phone is
+    # offline. This selects only the transport lifetime, never the phone channel.
+    watchdog_recovery = item.get("severity") == "ok" and item.get("tag", "").startswith("pve-sender:")
+    ttl_class = "critical" if close or watchdog_recovery else item["severity"]
     try:
         if (cache.get("key_id") != account.get("private_key_id")
                 or float(cache.get("expires_at", 0)) - now <= 300):
@@ -98,7 +101,7 @@ def deliver(cfg: dict, item: dict, delivery_id: str, now: float | None = None) -
             device_id = hashlib.sha256(device["fcm_token"].encode()).hexdigest()
             code = event.get(device_id)
             if code is None:
-                code = fcm.fcm_push(device, plain, severity, account["project_id"], token, close=close)
+                code = fcm.fcm_push(device, plain, ttl_class, account["project_id"], token, close=close)
                 if 200 <= code < 300 or code in (404, 410):
                     event[device_id] = code
                     write(receipts_path, receipts)

@@ -69,6 +69,7 @@ import dev.summitflow.nightshift.BuildConfig
 import dev.summitflow.nightshift.R
 import dev.summitflow.nightshift.DeviceState
 import dev.summitflow.nightshift.alarm.OutageAlarm
+import dev.summitflow.nightshift.data.ProbeLog
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Action
 import dev.summitflow.nightshift.model.Health
@@ -123,10 +124,15 @@ fun Screens(
     // The live feed runs while the lists or an item view show in the foreground, and only then.
     val cfg by vm.config.collectAsState()
     val ui by vm.items.collectAsState()
+    val online by vm.phoneOnline.collectAsState()
+    LifecycleStartEffect(Unit) {
+        val stop = vm.observeNetwork()
+        onStopOrDispose { stop() }
+    }
     val checkKey = route == "status" || route.startsWith("item:a:") || openItem?.startsWith("a:") == true ||
         ui.snapshot?.needsYou?.any { it.mobileApproval } == true
-    LifecycleStartEffect(cfg?.deviceId, checkKey, route == "status") {
-        if (cfg != null && checkKey) vm.approvals.registration()
+    LifecycleStartEffect(cfg?.deviceId, checkKey && online, route == "status") {
+        if (cfg != null && checkKey && vm.phoneOnline.value) vm.approvals.registration()
         onStopOrDispose { }
     }
     val wantLive = cfg != null && (route == "main" || route.startsWith("item:"))
@@ -174,6 +180,12 @@ internal fun TopBar(route: String, onRoute: (String) -> Unit) {
 // ---------------------------------------------------------------- main
 
 private fun clock(sec: Long?): String = if (sec == null || sec <= 0L) "unknown" else OutageAlarm.clock(sec)
+
+@Composable
+private fun OfflineLine(ui: ItemsUi) {
+    val saved = ui.snapshot?.let { " · Last updated ${clock(it.fetchedAt)}" }.orEmpty()
+    Text("This phone is offline$saved", color = Ns.dim, fontSize = 14.sp)
+}
 
 private fun healthLine(h: Health?, fetchedAt: Long?, stale: Boolean): String {
     val base = when {
@@ -235,6 +247,7 @@ private fun RefreshProblem(vm: MainViewModel, ui: ItemsUi) {
 @Composable
 internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -> Unit) {
     val cfg by vm.config.collectAsState()
+    val online by vm.phoneOnline.collectAsState()
     val ui by vm.items.collectAsState()
     val live by vm.live.collectAsState()
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -250,18 +263,20 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
     }
     val snap = ui.snapshot
     val partial = !snap?.unavailable.isNullOrEmpty()
-    val stale = ui.error != null || live !is LiveState.Live || !ui.current
-    val firstApproval = snap?.needsYou?.firstOrNull { it.grantId != null }?.id
+    val stale = !online || live !is LiveState.Live || !ui.current
+    val firstApproval = snap?.takeIf { online && ui.current }?.needsYou?.firstOrNull { it.grantId != null }?.id
     LaunchedEffect(firstApproval) {
         if (firstApproval != null) { tab = 0; needsState.scrollToItem(0) }
     }
     Column(Modifier.fillMaxSize()) {
-        val healthProblem = extraHealthLine(snap?.health?.line)
-        if (stale || partial || healthProblem != null) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            if (stale && snap != null) Text("Saved at ${clock(snap.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
-            healthProblem?.let { Text(it, color = Ns.amber, fontSize = 12.sp) }
-            LiveLine(live, ui.error)
-            if (ui.error != null || partial) RefreshProblem(vm, ui)
+        val healthProblem = extraHealthLine(snap?.health?.line).takeUnless { stale }
+        if (stale || partial || healthProblem != null || ui.error != null) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            if (!online) OfflineLine(ui) else {
+                if (stale && snap != null) Text("Saved results from ${clock(snap.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
+                healthProblem?.let { Text(it, color = Ns.amber, fontSize = 12.sp) }
+                LiveLine(live, ui.error)
+                if (ui.error != null || partial && ui.current) RefreshProblem(vm, ui)
+            }
         }
         PrimaryTabRow(selectedTabIndex = tab, containerColor = Ns.bg, contentColor = Ns.accent) {
             val count = snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" }.orEmpty()
@@ -274,7 +289,7 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
             }
         }
         if (tab == 2) {
-            MonitoringTab(vm, ui, monitorState)
+            MonitoringTab(vm, ui, monitorState, online, ui.monitoringCurrent(online, live))
             return@Column
         }
         val rows = if (tab == 0) snap?.needsYou?.sortedBy { it.grantId == null } else snap?.recent
@@ -282,8 +297,8 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
             LazyColumn(Modifier.fillMaxSize(), state = if (tab == 0) needsState else recentState) {
                 when {
                     rows == null -> item {
-                        Note(if (ui.error == null) "Loading…" else "No saved list on this phone.")
-                        if (!ui.refreshing && ui.error == null) TextButton(onClick = vm::refresh) { Text("Refresh") }
+                        Note(if (online && ui.error == null) "Loading…" else "No saved list on this phone.")
+                        if (online && !ui.refreshing && ui.error == null) TextButton(onClick = vm::refresh) { Text("Refresh") }
                     }
                     rows.isEmpty() -> item {
                         Note(when {
@@ -294,7 +309,7 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
                         })
                     }
                     else -> items(rows, key = { it.id }) {
-                        if (tab == 0 && it.grantId != null) ApprovalCard(vm, it, ui.current, onSetup)
+                        if (tab == 0 && it.grantId != null) ApprovalCard(vm, it, online && ui.current, onSetup)
                         else RowItem(it, stale, onClick = { onOpen(it) })
                     }
                 }
@@ -311,7 +326,7 @@ private fun Note(text: String) {
 @Composable
 private fun RowItem(item: Item, stale: Boolean, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 18.dp, vertical = 14.dp)) {
-        Box(Modifier.padding(top = 7.dp).size(8.dp).background(Ns.severity(item.severity), CircleShape))
+        Box(Modifier.padding(top = 7.dp).size(8.dp).background(if (stale) Ns.dim else Ns.severity(item.severity), CircleShape))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(item.title, color = Ns.text, fontWeight = FontWeight.Medium, maxLines = 2, lineHeight = 21.sp, overflow = TextOverflow.Ellipsis)
@@ -329,19 +344,20 @@ private fun RowItem(item: Item, stale: Boolean, onClick: () -> Unit) {
 @Composable
 internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, consumeShortcut: () -> Unit, onSetup: () -> Unit) {
     val ui by vm.items.collectAsState()
+    val online by vm.phoneOnline.collectAsState()
     val cfg by vm.config.collectAsState()
     val answers by vm.answers.collectAsState()
     val acting by vm.acting.collectAsState()
     val live by vm.live.collectAsState()
     val ctx = LocalContext.current
     val current = if (id.startsWith("a:")) ui.snapshot?.needsYou?.find { it.id == id } else ui.snapshot?.find(id)
-    LaunchedEffect(shortcut, ui) {
-        if (shortcut == id && vm.items.value.discardShortcut(id)) consumeShortcut()
+    LaunchedEffect(shortcut, ui, online) {
+        if (shortcut == id && (!online || vm.items.value.discardShortcut(id))) consumeShortcut()
     }
     if (current?.grantId != null) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            if (ui.error != null) RefreshProblem(vm, ui)
-            ApprovalCard(vm, current, ui.current, onSetup, shortcut == id && !ui.refreshing, consumeShortcut)
+            if (!online) OfflineLine(ui) else if (ui.error != null) RefreshProblem(vm, ui)
+            ApprovalCard(vm, current, online && ui.current, onSetup, shortcut == id && !ui.refreshing, consumeShortcut)
         }
         return
     }
@@ -354,28 +370,32 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
     val incomplete = ui.error != null || !ui.snapshot?.unavailable.isNullOrEmpty()
     if (item == null) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
-            if (incomplete) RefreshProblem(vm, ui)
+            if (!online) OfflineLine(ui) else if (incomplete) RefreshProblem(vm, ui)
             Note(answer ?: when {
+                !online -> "This item isn’t saved on this phone."
                 ui.refreshing || !ui.current && ui.error == null -> "Loading…"
                 incomplete -> "Couldn’t find this item in the saved list."
                 id.startsWith("a:") -> "This request is no longer pending."
                 else -> "This item is no longer on the list."
             })
-            if (!incomplete) TextButton(onClick = vm::refresh, enabled = !ui.refreshing) { Text("Refresh") }
+            if (online && !incomplete) TextButton(onClick = vm::refresh, enabled = !ui.refreshing) { Text("Refresh") }
         }
         return
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.width(8.dp).height(8.dp).background(Ns.severity(item.severity)))
+            val saved = !online || current == null || !ui.current || live !is LiveState.Live
+            Box(Modifier.width(8.dp).height(8.dp).background(if (saved) Ns.dim else Ns.severity(item.severity)))
             Spacer(Modifier.width(8.dp))
             val age = item.age.takeIf { current != null && ui.current && live is LiveState.Live }
             Text(listOfNotNull(item.state, age, if (item.ts > 0) OutageAlarm.clock(item.ts) else null).joinToString(" · "), color = Ns.dim, fontSize = 12.sp)
         }
-        LiveLine(live, ui.error)
-        if (incomplete) RefreshProblem(vm, ui)
+        if (!online) OfflineLine(ui) else {
+            LiveLine(live, ui.error)
+            if (incomplete) RefreshProblem(vm, ui)
+        }
         if (current == null) Text("Saved notification", color = Ns.dim, fontSize = 13.sp)
-        else if (!ui.current || live !is LiveState.Live) Text("Saved at ${clock(ui.snapshot?.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
+        else if (online && (!ui.current || live !is LiveState.Live)) Text("Saved at ${clock(ui.snapshot?.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
         Text(item.title, color = Ns.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         if (item.body.isNotBlank()) Text(item.body, color = Ns.text)
         item.detail?.let { Text(it, color = Ns.dim, fontSize = 13.sp, fontFamily = FontFamily.Monospace) }
@@ -383,7 +403,7 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
         else answer?.let { Text(it, color = Ns.accent) }
         val actions = item.usableActions(cfg?.origins ?: emptyList())
         if (actions.size < item.actions.size) Text("Some links are outside this phone’s paired sites.", color = Ns.amber)
-        for (a in actions) ActionButton(a, enabled = acting == null) {
+        for (a in actions) ActionButton(a, enabled = online && acting == null) {
             if (a.url != null) OpenLinkActivity.launchTab(ctx, a.url) else vm.act(item, a.id)
         }
     }
@@ -450,12 +470,24 @@ private fun KeyValue(k: String, v: String) {
 
 // ---------------------------------------------------------------- status
 
+/** A failed public check is inconclusive about home. Keep successful and planned results intact. */
+internal fun ProbeLog.historyLine(planned: Long?): Pair<String, Boolean> {
+    val homeOff = planned != null && at >= planned
+    return when {
+        homeOk -> "Home OK" to false
+        homeOff -> "Home off as planned" to false
+        !publicOk -> "Check skipped · Phone connection unconfirmed" to false
+        else -> "Home unavailable ($homeNote)" to true
+    }
+}
+
 @Composable
 internal fun StatusScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) { tick++; onPauseOrDispose { } }
     val cfg by vm.config.collectAsState()
+    val online by vm.phoneOnline.collectAsState()
     val st = remember(tick, cfg) { DeviceState.read(ctx) }
     val probes = remember(tick, cfg) { Store.get(ctx).probes() }
     val outage = remember(tick, cfg) { Store.get(ctx).outage() }
@@ -465,10 +497,15 @@ internal fun StatusScreen(vm: MainViewModel) {
         Pairing(vm)
         HorizontalDivider(color = Ns.line)
         if (cfg != null) {
-            ApprovalSettings(vm)
-            HorizontalDivider(color = Ns.line)
             val ui by vm.items.collectAsState()
-            Text(healthLine(ui.snapshot?.health, ui.snapshot?.fetchedAt, !ui.current), fontSize = 13.sp, color = Ns.dim)
+            if (online) {
+                ApprovalSettings(vm)
+                HorizontalDivider(color = Ns.line)
+                Text(healthLine(ui.snapshot?.health, ui.snapshot?.fetchedAt, !ui.current), fontSize = 13.sp, color = Ns.dim)
+            } else {
+                OfflineLine(ui)
+                Text("Approval settings will refresh when this phone reconnects.", color = Ns.dim)
+            }
         }
         Section("Notifications")
         StatusRow(if (st.notifications) "Allowed" else "Android is blocking notifications", st.notifications) {
@@ -510,11 +547,11 @@ internal fun StatusScreen(vm: MainViewModel) {
         Section("Outage alarm")
         if (cfg == null) Text("Pair this phone to check home.", color = Ns.dim)
         else if (planned != null) Text("Home shut down at ${clock(planned)}. Alerts are paused until it answers.", color = Ns.dim)
+        else if (!online) Text("Checks resume when this phone reconnects.", color = Ns.dim)
         else if (probes.isEmpty()) Text("No check yet. Home is checked every ${OutageAlarm.INTERVAL_MIN} minutes.", color = Ns.dim)
         for (p in probes) {
-            val home = if (p.homeOk) "Home OK" else if (planned != null && p.at >= planned) "Home off" else "Home unavailable (${p.homeNote})"
-            val net = if (p.publicOk) "internet ok" else "internet unreachable"
-            Text("${OutageAlarm.clock(p.at)}  $home · $net", color = if (planned != null || p.homeOk && p.publicOk) Ns.text else Ns.amber, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+            val (line, failed) = p.historyLine(planned)
+            Text("${OutageAlarm.clock(p.at)}  $line", color = if (failed) Ns.amber else Ns.text, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
         }
         if (planned == null && outage.fails > 0) Text(
             "${outage.fails} failed checks in a row since ${OutageAlarm.clock(outage.firstFailAt)}" + if (outage.alarmed) " · alarm raised" else "",

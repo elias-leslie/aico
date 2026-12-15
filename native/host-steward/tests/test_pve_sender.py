@@ -349,6 +349,27 @@ def test_fcm_route_uses_existing_cache_and_app_protocol(cfg, monkeypatch):
     assert captured[0]["actions"] == []
 
 
+def test_watchdog_recovery_stays_deliverable_as_long_as_its_alarm_without_changing_its_channel(cfg, monkeypatch):
+    write(Path(cfg["credentials"]), {"fcm": {"service_account": {"project_id": "fixture", "private_key_id": "fixture"},
+          "devices": [{"fcm_token": "fixture"}]}})
+    write(Path(cfg["token_cache"]), {"access_token": "fixture", "key_id": "fixture", "expires_at": 9999})
+    deliveries = []
+
+    def transport(_dev, plain, ttl_class, _project, _token, *, close):
+        item = json.loads(plain)
+        deliveries.append((ttl_class, item["severity"], item["channel"], close))
+        return 200
+
+    monkeypatch.setattr(sender.fcm, "fcm_push", transport)
+    for key, severity in [("pve-sender:outage", "critical"), ("pve-sender:outage", "ok"), ("aico:other", "ok")]:
+        assert sender.send(cfg, notice(key=key, severity=severity), now=100)["ok"]
+    assert deliveries == [
+        ("critical", "critical", "critical", False),
+        ("critical", "ok", "info", False),
+        ("ok", "ok", "info", False),
+    ]
+
+
 def test_no_credentials_are_failure_and_exceptions_do_not_echo_secrets(cfg, monkeypatch, capsys):
     assert not sender.send(cfg, notice(), now=100)["ok"]
     write(Path(cfg["credentials"]), {"fcm": {"service_account": {"project_id": "fixture"}, "devices": [{"fcm_token": "fixture"}]}})

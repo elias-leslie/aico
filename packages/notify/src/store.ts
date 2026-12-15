@@ -518,7 +518,10 @@ export class NotifyStore {
   }
 
   /** Current state of one keyed notice, without loading its full delivery history. */
-  latestForKey(source: string, key: string): { notice: Notice; pushed: boolean } | null {
+  latestForKey(
+    source: string,
+    key: string,
+  ): { id: string; notice: Notice; pushed: boolean } | null {
     const row = this.db
       .prepare(
         'SELECT id, doc FROM notices WHERE source = ? AND key = ? ORDER BY received_at DESC, rowid DESC LIMIT 1',
@@ -526,7 +529,19 @@ export class NotifyStore {
       .get(source, key) as { id: string; doc: string } | undefined
     if (!row) return null
     const notice = JSON.parse(row.doc) as Notice
-    return { notice, pushed: notice.push === 'phone' && this.pushRecorded(row.id) }
+    return { id: row.id, notice, pushed: notice.push === 'phone' && this.pushRecorded(row.id) }
+  }
+
+  /** The exact warning that the newest ok closed, even if both arrived in one millisecond. */
+  recoveredId(source: string, key: string): string | null {
+    const recent = this.db
+      .prepare(
+        `SELECT id, json_extract(doc, '$.severity') AS severity FROM notices
+       WHERE source = ? AND key = ? ORDER BY received_at DESC, rowid DESC LIMIT 2`,
+      )
+      .all(source, key) as { id: string; severity: string }[]
+    const [latest, previous] = recent
+    return latest?.severity === 'ok' && previous && previous.severity !== 'ok' ? previous.id : null
   }
 
   /** Notices for one sender's standing condition, newest first. */

@@ -12,6 +12,7 @@ import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Health
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.net.ApiResult
+import dev.summitflow.nightshift.net.PhoneConnection
 import dev.summitflow.nightshift.push.Channels
 import dev.summitflow.nightshift.push.Notifier
 import java.time.ZoneId
@@ -64,6 +65,11 @@ object OutageAlarm {
     fun runOnce(ctx: Context) {
         val store = Store.get(ctx)
         val cfg = store.config() ?: return
+        val network = PhoneConnection.alarmNetwork(ctx)
+        fun skipped() {
+            round(store, HomeProbe(HomeCause.Unreachable, false, null, "Check skipped"), false, System.currentTimeMillis() / 1000)
+        }
+        if (network == null) return skipped()
         val pool = Executors.newFixedThreadPool(2)
         try {
             val home = pool.submit<HomeProbe> {
@@ -73,9 +79,12 @@ object OutageAlarm {
             val probe = home.get(PROBE_TIMEOUT_SEC + 5, TimeUnit.SECONDS)
             // a public probe that can't finish is an offline round, not a lost one: home's answer is still recorded
             val publicOk = try { net.get(PROBE_TIMEOUT_SEC + 5, TimeUnit.SECONDS) } catch (e: Exception) { false }
-            apply(ctx, round(store, probe, publicOk, System.currentTimeMillis() / 1000))
+            // Don't combine a successful public probe on Wi-Fi with a failed home probe on cellular.
+            val verified = publicOk && network == PhoneConnection.alarmNetwork(ctx)
+            apply(ctx, round(store, probe, verified, System.currentTimeMillis() / 1000, network))
         } catch (e: Exception) {
-            // a home probe that can't even finish (no answer known) is a lost round; leave the count alone
+            // A lost probe also breaks the evidence for consecutive failures.
+            skipped()
         } finally {
             pool.shutdownNow()
         }
@@ -85,10 +94,10 @@ object OutageAlarm {
      * The rule over one finished round, with what it keeps: count, probe log, last answer, the planned-off mark.
      * One Store step, so a home-off arriving meanwhile is judged against this round's answer (Store.recordRound).
      */
-    fun round(store: Store, probe: HomeProbe, publicOk: Boolean, now: Long): OutageEffect {
+    fun round(store: Store, probe: HomeProbe, publicOk: Boolean, now: Long, network: Long? = null): OutageEffect {
         val homeOk = probe.cause == null
         return store.recordRound(ProbeLog(now, homeOk, probe.note, publicOk), if (probe.answered) probe.serverNow ?: now else null) {
-            s, planned -> OutageRule.step(s, homeOk, publicOk, now, probe.cause ?: HomeCause.Unreachable, planned, probe.answered)
+            s, planned -> OutageRule.step(s, homeOk, publicOk, now, probe.cause ?: HomeCause.Unreachable, planned, probe.answered, network)
         }
     }
 

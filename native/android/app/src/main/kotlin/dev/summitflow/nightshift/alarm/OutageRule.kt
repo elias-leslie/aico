@@ -6,7 +6,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 
-data class OutageState(val fails: Int = 0, val firstFailAt: Long = 0, val alarmed: Boolean = false)
+data class OutageState(val fails: Int = 0, val firstFailAt: Long = 0, val alarmed: Boolean = false, val network: Long? = null)
 
 /** Why the home probe failed. */
 sealed interface HomeCause {
@@ -69,22 +69,26 @@ object OutageRule {
         s: OutageState, homeOk: Boolean, publicOk: Boolean, now: Long,
         cause: HomeCause = HomeCause.Unreachable, plannedOff: Boolean = false,
         answered: Boolean = homeOk || cause != HomeCause.Unreachable,
+        network: Long? = null,
     ): Pair<OutageState, OutageEffect> {
-        if (!publicOk) return s to OutageEffect.None // the phone is offline: no alarm, the count stays
+        // Unverified connectivity proves neither a problem nor a recovery.
+        if (!publicOk) return (if (s.alarmed) s else OutageState()) to OutageEffect.None
         if (homeOk) {
             val effect = if (!s.alarmed) OutageEffect.None else if (plannedOff) OutageEffect.Clear else OutageEffect.Recover
             return OutageState() to effect
         }
         if (plannedOff) {
-            if (answered) return step(OutageState(), false, true, now, cause)
-            return OutageState(s.fails + 1, if (s.fails == 0) now else s.firstFailAt, s.alarmed) to OutageEffect.None
+            if (answered) return step(OutageState(), false, true, now, cause, network = network)
+            return OutageState(s.fails + 1, if (s.fails == 0) now else s.firstFailAt, s.alarmed, network) to OutageEffect.None
         }
-        val fails = s.fails + 1
-        val first = if (s.fails == 0) now else s.firstFailAt
+        // Even a brief disconnect between alarm rounds can replace the default network.
+        val fresh = !s.alarmed && s.network != network
+        val fails = if (fresh) 1 else s.fails + 1
+        val first = if (fails == 1) now else s.firstFailAt
         if (fails >= FAILS_TO_ALARM && !s.alarmed) {
-            return OutageState(fails, first, true) to OutageEffect.Raise(first, cause)
+            return OutageState(fails, first, true, network) to OutageEffect.Raise(first, cause)
         }
-        return OutageState(fails, first, s.alarmed) to OutageEffect.None
+        return OutageState(fails, first, s.alarmed, network) to OutageEffect.None
     }
 
     /**

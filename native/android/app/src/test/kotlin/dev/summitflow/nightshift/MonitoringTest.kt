@@ -1,12 +1,17 @@
 package dev.summitflow.nightshift
 
 import dev.summitflow.nightshift.model.ItemsSnapshot
+import dev.summitflow.nightshift.data.ProbeLog
 import dev.summitflow.nightshift.model.bool
 import dev.summitflow.nightshift.model.parseObject
 import dev.summitflow.nightshift.model.str
 import dev.summitflow.nightshift.net.ApiResult
+import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.net.MonitorAlerts
+import dev.summitflow.nightshift.ui.ItemsUi
+import dev.summitflow.nightshift.ui.historyLine
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -29,6 +34,31 @@ class MonitoringTest {
         assertEquals(423L, check.nextAt)
         assertTrue(check.alerts)
         assertEquals(snap.monitoring, ItemsSnapshot.fromCache(snap.toJson()).monitoring)
+    }
+
+    @Test fun switchesRequireAFreshListAndAnOnlinePhoneWithLiveUpdates() {
+        val snapshot = inbox(""","monitoring":[$active]""")
+        val ui = ItemsUi(snapshot, false, null, current = true)
+        val live = LiveState.Live(200)
+        assertTrue(ui.monitoringCurrent(true, live))
+        assertFalse(ui.monitoringCurrent(false, live))
+        assertFalse(ui.monitoringCurrent(true, LiveState.Down(300, "Lost connection")))
+        assertFalse(ui.monitoringCurrent(true, LiveState.Connecting))
+        assertFalse(ui.monitoringCurrent(true, LiveState.Off))
+        // The stream may reconnect before the first new list arrives.
+        assertFalse(ui.copy(current = false).monitoringCurrent(true, live))
+        assertFalse(ui.copy(snapshot = snapshot.copy(unavailable = listOf("Status"))).monitoringCurrent(true, live))
+        assertTrue(ui.copy(snapshot = snapshot.copy(unavailable = listOf("questions"))).monitoringCurrent(true, live))
+        assertFalse(ui.copy(snapshot = null).monitoringCurrent(true, live))
+    }
+
+    @Test fun offlineHistoryNeverCallsAnUnconfirmedCheckAnOutage() {
+        val probe = ProbeLog(at = 55, homeOk = false, homeNote = "Timed out", publicOk = false)
+        assertEquals("Check skipped · Phone connection unconfirmed" to false, probe.historyLine(null))
+        assertEquals("Home OK" to false, probe.copy(homeOk = true).historyLine(null))
+        assertEquals("Home off as planned" to false, probe.historyLine(54))
+        assertEquals("Home unavailable (Timed out)" to true, probe.copy(publicOk = true).historyLine(null))
+        assertTrue(probe.copy(publicOk = true).historyLine(56).second)
     }
 
     @Test fun oldOrMalformedMonitoringNeverBreaksTheInboxOrLooksLikeAnEmptyList() {

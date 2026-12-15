@@ -1,6 +1,11 @@
 package dev.summitflow.nightshift.ui
 
 import android.app.Application
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Handler
+import android.os.Looper
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.summitflow.nightshift.PairFlow
@@ -18,6 +23,7 @@ import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveFeed
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.net.MonitorAlerts
+import dev.summitflow.nightshift.net.PhoneConnection
 import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.push.OpenLinkActivity
 import java.io.IOException
@@ -36,6 +42,11 @@ data class ItemsUi(
     val error: String?,
     val current: Boolean = false,
 ) {
+    /** A cached list, or a stream that lost contact, never authorizes a site preference change. */
+    fun monitoringCurrent(online: Boolean, live: LiveState): Boolean =
+        online && current && live is LiveState.Live && snapshot?.monitoring != null &&
+            !snapshot.unavailable.contains("Status")
+
     /** Require a live request to start. Once authenticated, a dropped connection is not a rejection. */
     fun accepts(item: Item, now: Long, authenticated: Boolean = false): Boolean {
         if (!item.mobileApproval || (item.ends ?: 0) <= now || (!current && !authenticated)) return false
@@ -81,8 +92,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val justPaired = MutableStateFlow(false)
     /** The live feed (/api/app/stream), held while the lists or an item view show. */
     val live = MutableStateFlow<LiveState>(LiveState.Off)
+    val phoneOnline = MutableStateFlow(PhoneConnection.online(app))
 
     @Volatile private var feed: LiveFeed? = null
+    private var wantLive = false
     private var lastEventId: String? = null
     /** A refresh asked for while one was in flight: run once more after it (the event may be newer than its read). */
     private var again = false
@@ -96,9 +109,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Only while the app is visible. Reconnect immediately, without waiting for the old stream's timeout. */
+    fun observeNetwork(): () -> Unit {
+        val app = getApplication<Application>()
+        val manager = app.getSystemService(ConnectivityManager::class.java)
+        var active = manager.activeNetwork
+        fun update(network: Network?, online: Boolean) {
+            if (phoneOnline.value == online && active == network) return
+            // A direct switch from Wi-Fi to mobile data can skip the offline state entirely.
+            active = network
+            disconnect()
+            phoneOnline.value = online
+            if (online && wantLive) startLive()
+        }
+        // Android's activeNetwork query can still return the old connection during onLost.
+        // Use the event itself, including the capabilities of a replacement network.
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                update(network, PhoneConnection.usable(caps))
+            override fun onLost(network: Network) {
+                if (active == network) update(null, false)
+            }
+        }
+        manager.registerDefaultNetworkCallback(callback, Handler(Looper.getMainLooper()))
+        update(manager.activeNetwork, PhoneConnection.online(app))
+        return { manager.unregisterNetworkCallback(callback) }
+    }
+
     /** The lists or an item view came up: hold the live feed. Main thread. */
     fun startLive() {
-        if (feed != null) return
+        wantLive = true
+        if (feed != null || !phoneOnline.value) return
         val cfg = config.value ?: return
         // Fetch immediately, in parallel with the stream. A reconnect still needs a fresh list.
         var initial = true
@@ -110,8 +151,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 initial = false
             },
             onState = { state ->
-                if (feed === f) live.value = state
                 if (state is LiveState.Down) initial = false
+                viewModelScope.launch {
+                    if (feed !== f) return@launch
+                    // A reconnected feed gets a fresh list on hello before saved results are current.
+                    if (state is LiveState.Live && live.value is LiveState.Down)
+                        items.update { it.copy(current = false) }
+                    live.value = state
+                }
             },
             lastEventId = lastEventId,
         )
@@ -122,9 +169,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** They left the screen (or the app left the foreground): drop the feed. Main thread. */
     fun stopLive() {
+        wantLive = false
+        disconnect()
+    }
+
+    private fun disconnect() {
         val f = feed ?: return
         feed = null
-        items.update { it.copy(current = false) }
+        items.update { it.copy(current = false, refreshing = false, error = null) }
         pendingRefresh?.cancel()
         again = false
         lastEventId = f.lastEventId
@@ -149,6 +201,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refresh() {
         val cfg = config.value ?: return
+        if (!phoneOnline.value) return
+        val source = feed
         if (items.value.refreshing) { again = true; return }
         again = false
         val before = items.value.snapshot?.monitoring
@@ -158,7 +212,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 // A push arriving after this read can be newer than the server's response.
                 val now = System.currentTimeMillis() / 1000
                 val delivered = store.received().filter { it.approvalId != null && (it.ends == null || it.ends > now) }
-                when (val r = ApiClient(cfg).get("/api/app/items")) {
+                val response = ApiClient(cfg).get("/api/app/items")
+                // Late replies from a previous connection must not replace a newer snapshot.
+                if ((source != null && source !== feed) || cfg !== config.value) return@withContext null
+                when (val r = response) {
                     is ApiResult.Err -> ItemsUi(null, false, r.message)
                     is ApiResult.Ok -> try {
                         val snap = ItemsSnapshot.parse(r.json, System.currentTimeMillis() / 1000)
@@ -177,13 +234,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             }
-            if (cfg !== config.value) return@launch
+            if (cfg !== config.value || (source != null && source !== feed) || result == null) return@launch
             items.update {
                 // A confirmed switch change may have arrived while this GET was in flight.
                 val updated = it.snapshot?.monitoring
                 val fresh = if (before != null && updated !== before) result.snapshot?.copy(monitoring = updated)
                     else result.snapshot
-                result.copy(snapshot = fresh ?: it.snapshot, current = fresh != null && feed != null)
+                result.copy(snapshot = fresh ?: it.snapshot, current = fresh != null && source != null)
             }
             if (again) refresh()
         }
@@ -191,17 +248,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun setSiteAlerts(id: String, enabled: Boolean) {
         val cfg = config.value ?: return
+        val source = feed ?: return
         val ui = items.value
         val row = ui.snapshot?.monitoring?.find { it.id == id } ?: return
-        if (!ui.current || alertChange.value.saving != null || row.alerts == enabled) return
+        if (!ui.monitoringCurrent(phoneOnline.value, live.value) || alertChange.value.saving != null || row.alerts == enabled) return
         alertChange.value = AlertChange(saving = id)
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { MonitorAlerts.save(id, enabled, ApiClient(cfg)::post) }
             if (cfg !== config.value) return@launch
-            result.rows?.let { rows ->
+            result.rows?.takeIf { source === feed }?.let { rows ->
                 items.update { it.copy(snapshot = it.snapshot?.copy(monitoring = rows)) }
             }
-            alertChange.value = AlertChange(error = result.error)
+            alertChange.value = AlertChange(error = result.error.takeIf { source === feed })
             // Reconcile uncertain writes and persist via the usual snapshot path.
             refresh()
         }
@@ -256,7 +314,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 answers.value = emptyMap()
                 acting.value = null
                 // a running feed belongs to the old pairing: start over with the new keys
-                val wasLive = feed != null
+                val wasLive = wantLive
                 stopLive()
                 lastEventId = null
                 if (wasLive) startLive()

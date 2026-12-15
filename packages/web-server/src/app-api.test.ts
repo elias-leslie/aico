@@ -5,9 +5,9 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { NotifyStore, parseNotice } from '@aico/notify'
+import { NOTIFY_SCHEMA_VERSION, NotifyStore, parseNotice } from '@aico/notify'
 import { type StatusRow, StatusStore } from '@aico/status'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppApi, feedRevision, setDrill } from './app-api'
 import { AppError, canonical, deviceIdOf, PhoneRegistry } from './app-phones'
 import { publishApk } from './app-release'
@@ -15,6 +15,8 @@ import { type Approval, type Ask, askNotice } from './asks'
 import { WebStore } from './db'
 import { Router } from './http'
 import { createWebServer } from './server'
+import { applyPage, changesSince } from './sync/engine'
+import { NOTIFY_SYNC_TABLES } from './sync/registry'
 import type { TerminalHub } from './terminal'
 import { buildTray } from './tray'
 
@@ -31,6 +33,7 @@ let server: Server
 let port: number
 let status: StatusStore
 let notify: NotifyStore
+const syncNotices = vi.fn(async () => {})
 let monitoring: WebStore
 let phones: PhoneRegistry
 let grants: Approval[] | null
@@ -124,6 +127,7 @@ beforeEach(async () => {
   clock = NOW
   status = new StatusStore(':memory:', () => clock)
   notify = new NotifyStore(':memory:')
+  syncNotices.mockReset()
   monitoring = new WebStore(':memory:')
   grants = []
   asks = []
@@ -138,6 +142,7 @@ beforeEach(async () => {
     phones,
     status,
     notify,
+    syncNotices,
     monitoring,
     asks: {
       list: async () => asks,
@@ -870,6 +875,114 @@ describe('the phone host', () => {
 })
 
 describe('token and ack', () => {
+  it('catches up once when deferred site pushes reach a standby before the notices do', async () => {
+    const peer = new NotifyStore(':memory:', { hostName: 'primary' })
+    const handle = (store: NotifyStore) => ({
+      ...store.syncParts(),
+      set: 'notify',
+      tables: NOTIFY_SYNC_TABLES,
+      schemaVersion: () => NOTIFY_SCHEMA_VERSION,
+    })
+    try {
+      const ids = ['site:port', 'site:jobs'].map((key) => {
+        monitoring.setNoticeChoice(key, 'phone', true)
+        return peer.accept(
+          {
+            ...parseNotice({
+              v: 1,
+              source: 'aico',
+              key,
+              title: 'Check',
+              body: 'Problem',
+              severity: 'warning',
+            }),
+            push: 'phone',
+          },
+          'local',
+          [device],
+          NOW - MINUTE,
+        ).id
+      })
+      syncNotices.mockImplementationOnce(async () => {
+        applyPage(handle(notify), changesSince(handle(peer), 0, 100).rows)
+      })
+      const ack = async (nonce: number, pending_sites?: string[]) =>
+        (
+          await call('POST', '/api/app/ack', {
+            body: {
+              nonce,
+              pending_sites,
+              acks: ids.map((id) => ({ t: 'm', shown: false, id, received_at: NOW / 1000 })),
+            },
+          })
+        ).body
+      await ack(1)
+      await ack(2, ['000000000000'])
+      expect(syncNotices).not.toHaveBeenCalled()
+      expect((await ack(3, ids)).active_site_ids).toEqual(ids)
+      expect((await ack(4, ids)).active_site_ids).toEqual(ids)
+      expect(syncNotices).toHaveBeenCalledTimes(1)
+    } finally {
+      peer.close()
+    }
+  })
+  it('confirms only the current site incident after reconnect, even with a full recent list', async () => {
+    const key = 'site:port'
+    const later = `${key}:recovered`
+    monitoring.setNoticeChoice(key, 'phone', true)
+    const post = (key: string, severity: 'warning' | 'ok' | 'info' = 'warning') =>
+      notify.accept(
+        {
+          ...parseNotice({
+            v: 1,
+            source: 'aico',
+            key,
+            title: 'Site check',
+            body: 'Result',
+            severity,
+            cooldown: 0,
+          }),
+          push: severity === 'ok' ? 'tray' : 'phone',
+        },
+        'local',
+        [device],
+        NOW - MINUTE,
+      ).id
+    let nonce = 0
+    const ack = async (ids: string[], shown = false) =>
+      (
+        await call('POST', '/api/app/ack', {
+          body: {
+            nonce: ++nonce,
+            acks: ids.map((id) => ({ t: 'm', id, shown, received_at: NOW / 1000 })),
+          },
+        })
+      ).body
+    const warning = post(key)
+    for (let i = 0; i < 201; i++) post(`other:${i}`)
+    expect((await ack([warning, warning])).active_site_ids).toEqual([warning])
+    expect(await ack([warning], true)).toEqual({ ok: true })
+    expect(phones.get(device)?.last_message_ack).toMatchObject({ id: warning, shown: true })
+
+    post(key, 'ok')
+    const recovery = post(later, 'info')
+    expect(await ack([warning, recovery])).toEqual({
+      ok: true,
+      active_site_ids: [recovery],
+      site_recoveries: { [recovery]: warning },
+    })
+    const next = post(key)
+    expect(await ack([warning, recovery, next])).toEqual({
+      ok: true,
+      active_site_ids: [next],
+      site_recoveries: {},
+    })
+    monitoring.setNoticeChoice(key, 'phone', false)
+    expect((await ack([next])).active_site_ids).toEqual([])
+    monitoring.setNoticeChoice(key, 'phone', true)
+    notify.markRead([next], 'owner', NOW)
+    expect((await ack([next])).active_site_ids).toEqual([])
+  })
   it('keeps the rotated FCM token and what the phone last said', async () => {
     const token = await call('POST', '/api/app/token', { body: { fcm_token: 'fresh' } })
     expect(token.body).toEqual({ ok: true })

@@ -50,10 +50,10 @@ class OutageRuleTest {
         assertEquals(OutageEffect.None, e3)
     }
 
-    @Test fun offlinePhoneNeitherAlarmsNorRecoversAndKeepsTheCount() {
+    @Test fun unverifiedPhoneBreaksAPartialStreakButKeepsConfirmedIncidents() {
         val one = OutageState(1, 100, false)
         val (s, e) = OutageRule.step(one, false, false, 500)
-        assertEquals(one, s)
+        assertEquals(OutageState(), s)
         assertEquals(OutageEffect.None, e)
         val raised = OutageState(2, 100, true)
         val (s2, e2) = OutageRule.step(raised, true, false, 600)
@@ -67,13 +67,25 @@ class OutageRuleTest {
         assertEquals(OutageEffect.Recover, e)
     }
 
-    @Test fun failureAfterOfflineGapStillReachesTwo() {
+    @Test fun firstFailureAfterAnOfflineGapDoesNotRaise() {
         var s = OutageState()
         s = OutageRule.step(s, false, true, 100).first
         s = OutageRule.step(s, false, false, 1000).first // offline round
         val (s3, e3) = OutageRule.step(s, false, true, 1900)
-        assertEquals(OutageEffect.Raise(100), e3)
-        assertEquals(2, s3.fails)
+        assertEquals(OutageEffect.None, e3)
+        assertEquals(OutageState(1, 1900), s3)
+        assertEquals(OutageEffect.Raise(1900), OutageRule.step(s3, false, true, 2800).second)
+    }
+
+    @Test fun wifiToMobileBetweenRoundsNeedsTwoConfirmedFailuresOnTheNewConnection() {
+        val first = OutageRule.step(OutageState(), false, true, 100, network = 10).first
+        val (next, effect) = OutageRule.step(first, false, true, 1000, network = 11)
+        assertEquals(OutageEffect.None, effect)
+        val (confirmed, raised) = OutageRule.step(next, false, true, 1900, network = 11)
+        assertEquals(OutageEffect.Raise(1000), raised)
+        val (stillOpen, quiet) = OutageRule.step(confirmed, false, true, 2800, network = 12)
+        assertEquals(OutageEffect.None, quiet)
+        assertEquals(OutageEffect.Recover, OutageRule.step(stillOpen, true, true, 3700, network = 12).second)
     }
 
     // --- a planned power-off (home sent "home-off") ---
@@ -110,9 +122,9 @@ class OutageRuleTest {
         assertEquals(OutageEffect.Raise(30_000, stale), e2)
     }
 
-    @Test fun anOfflineRoundWhilePlannedOffKeepsTheCount() {
+    @Test fun anOfflineRoundWhilePlannedOffCannotCarryFailuresIntoReconnection() {
         val (s, e) = OutageRule.step(OutageState(2, 100, false), true, false, 500, plannedOff = true)
-        assertEquals(OutageState(2, 100, false), s)
+        assertEquals(OutageState(), s)
         assertEquals(OutageEffect.None, e)
     }
 

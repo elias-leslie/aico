@@ -578,6 +578,7 @@ function serve(): void {
   const app = new AppApi({
     pairing: config.pairing,
     monitoring: store,
+    syncNotices: () => sync.loop.run(),
     phoneLocalOff: () => phoneLocalOff(store),
     phones,
     status,

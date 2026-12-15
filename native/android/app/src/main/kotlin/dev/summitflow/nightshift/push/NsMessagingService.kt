@@ -57,11 +57,12 @@ class NsMessagingService : FirebaseMessagingService() {
             Notifier.cancel(this, tags)
             store.closeNotices(tags, received, message.sentTime / 1000 + message.ttl)
         }
+        val site = (push as? Push.ItemPush)?.item?.takeIf { it.kind == "site" }
         var shown = false
         when (push) {
             is Push.ItemPush -> {
                 close(push.item.close)
-                shown = store.addReceived(push.item, received) { Notifier.show(this, push.item) }
+                if (site == null) shown = store.addReceived(push.item, received) { Notifier.show(this, push.item) }
             }
             is Push.Close -> close(push.tags)
             is Push.Ping -> if (push.homeOff) {
@@ -69,7 +70,7 @@ class NsMessagingService : FirebaseMessagingService() {
                 store.homeOff(push.ts ?: received)
             }
         }
-        store.addAck(PendingAck(push.id, t!!, received, shown))
+        store.addAck(PendingAck(push.id, t!!, received, shown, site = site))
         Sync.enqueue(this)
     }
 

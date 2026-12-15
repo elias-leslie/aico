@@ -39,11 +39,20 @@ class PlannedOffStoreTest {
     private val ok = HomeProbe(null, true, null, "ok")
     private val down = HomeProbe(HomeCause.Unreachable, false, null, "No answer")
 
+    @Test fun networkChangesAreRecognizedEvenWhenAndroidRestartsTheApp() {
+        val dir = tmp.newFolder()
+        assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), down, true, 100, 10))
+        assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), down, true, 1000, 11))
+        assertEquals(OutageEffect.Raise(1000), OutageAlarm.round(Store(dir), down, true, 1900, 11))
+        assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), down, false, 2800))
+        assertEquals(OutageEffect.Recover, OutageAlarm.round(Store(dir), ok, true, 3700, 12))
+    }
+
     @Test fun anOldHomeOffAfterManyFailedRoundsIsIgnoredAndTheOutageAlarms() {
         val store = Store(tmp.newFolder())
         assertEquals(OutageEffect.None, OutageAlarm.round(store, ok.copy(serverNow = 1_000), true, 1_005))
         assertEquals(1_000L, store.lastAnsweredAt()) // home's clock
-        // home goes down for real while the phone is offline: eight rounds, no alarm, the count kept
+        // home goes down for real while the phone is offline: eight rounds without an alarm
         var t = 1_005L
         repeat(8) { t += 900; assertEquals(OutageEffect.None, OutageAlarm.round(store, down, false, t)) }
         assertTrue(store.probes().none { it.homeOk }) // the log forgot the good round...

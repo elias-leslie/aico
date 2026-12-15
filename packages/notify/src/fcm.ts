@@ -10,6 +10,8 @@
 import { createCipheriv, createECDH, hkdfSync, randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { asksOwner, type Notice } from './notice'
+import { siteType } from './sites'
+import { typeOf } from './types'
 
 const FCM_URL = 'https://fcm.googleapis.com/v1/projects/{project}/messages:send'
 /** Plaintext bytes: FCM data is 4096 bytes, less base64 and the record overhead. */
@@ -184,7 +186,9 @@ export function itemPlaintext(
     ...(approval
       ? { approval_id: approval, mobile_approval: notice.mobile_approval === true }
       : {}),
-    kind: 'manual',
+    // A site alert can clear while the handset is offline. The app checks it
+    // against the signed receipt response before displaying a stale push.
+    kind: siteType(typeOf(notice)) ? 'site' : 'manual',
     ts,
     ...(url ? { url } : {}),
     actions: url ? [{ id: 'open', label: 'Open', tier: 'view', url }] : [],

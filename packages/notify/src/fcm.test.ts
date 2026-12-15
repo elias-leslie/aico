@@ -120,6 +120,19 @@ describe('encrypt', () => {
 })
 
 describe('itemPlaintext', () => {
+  it.each([
+    ['aico', 'site:port', 'site'],
+    ['aico', 'site:port:recovered', 'site'],
+    ['seeyousunday', 'seeyousunday-launch', 'site'],
+    ['seeyousunday', 'seeyousunday-launch:recovered', 'site'],
+    ['seeyousunday', 'other', 'manual'],
+    ['aico', 'status:site:port', 'manual'],
+  ])('defers only site messages from %s with key %s', (source, key, kind) => {
+    const item = JSON.parse(
+      itemPlaintext('abc', { ...notice, source, key }, 1_700_000_000_000, null).toString(),
+    )
+    expect(item).toMatchObject({ id: 'abc', tag: 'n-abc', kind })
+  })
   it('is the app item: channel, tag, group, a tap to Aico, the detail without the body', () => {
     const item = JSON.parse(
       itemPlaintext('a1b2', notice, 1_700_000_000_000, 'aico.example').toString(),

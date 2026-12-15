@@ -38,7 +38,7 @@ import dev.summitflow.nightshift.model.SiteCheck
 /** Reuses the foreground inbox feed and its offline snapshot. The server performs all site checks. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState) {
+internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState, online: Boolean, current: Boolean) {
     val rows = ui.snapshot?.monitoring
     val change by vm.alertChange.collectAsState()
     val refresh = {
@@ -52,23 +52,27 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Site checks", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 20.sp,
                             modifier = Modifier.weight(1f).semantics { heading() })
-                        TextButton(onClick = refresh, enabled = !ui.refreshing) { Text("Refresh") }
+                        TextButton(onClick = refresh, enabled = online && !ui.refreshing) { Text("Refresh") }
                     }
                     val hint = when {
+                        !online && rows.isNullOrEmpty() -> "No site checks are saved on this phone."
+                        !online -> "Showing saved checks. You can change alerts after this phone reconnects."
                         ui.snapshot == null && ui.error == null -> "Loading site checks…"
-                        rows == null -> "Site checks are unavailable. Refresh to try again."
+                        rows == null || "Status" in ui.snapshot?.unavailable.orEmpty() ->
+                            "No current checks available. Refresh to try again."
+                        !current -> "Waiting for current checks before you can change alerts."
                         rows.isEmpty() -> "No sites are being monitored yet."
                         else -> "Alerts go to all paired phones when a check fails or recovers."
                     }
                     Text(hint, color = Ns.dim, fontSize = 14.sp, lineHeight = 20.sp)
-                    change.error?.let {
+                    change.error?.takeIf { current }?.let {
                         Text(it, color = Ns.amber, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp)
                             .semantics { liveRegion = LiveRegionMode.Polite })
                     }
                 }
             }
             items(rows.orEmpty(), key = { it.id }) { row ->
-                SiteRow(row, busy = change.saving == row.id, enabled = ui.current && change.saving == null) {
+                SiteRow(row, busy = current && change.saving == row.id, current = current, enabled = current && change.saving == null) {
                     vm.setSiteAlerts(row.id, it)
                 }
             }
@@ -77,7 +81,7 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
 }
 
 @Composable
-private fun SiteRow(row: SiteCheck, busy: Boolean, enabled: Boolean, toggle: (Boolean) -> Unit) {
+private fun SiteRow(row: SiteCheck, busy: Boolean, current: Boolean, enabled: Boolean, toggle: (Boolean) -> Unit) {
     val (status, color) = when (row.state) {
         "ok" -> "Passed" to Ns.green
         "warn" -> "Warning" to Ns.amber
@@ -93,8 +97,8 @@ private fun SiteRow(row: SiteCheck, busy: Boolean, enabled: Boolean, toggle: (Bo
                 Text(row.title, color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 17.sp,
                     modifier = Modifier.semantics { heading() })
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    Box(Modifier.size(9.dp).background(color, CircleShape))
-                    Text(status, color = Ns.text, fontSize = 14.sp)
+                    Box(Modifier.size(9.dp).background(if (current) color else Ns.dim, CircleShape))
+                    Text(if (current) status else "Saved · $status", color = if (current) Ns.text else Ns.dim, fontSize = 14.sp)
                 }
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -105,7 +109,7 @@ private fun SiteRow(row: SiteCheck, busy: Boolean, enabled: Boolean, toggle: (Bo
         }
         if (row.detail.isNotBlank()) Text(row.detail, color = Ns.text, fontSize = 14.sp, lineHeight = 19.sp)
         val last = row.checkedAt?.let { "Last check ${OutageAlarm.clock(it)}" } ?: "No check recorded"
-        val next = row.nextAt?.let { "Due ${OutageAlarm.clock(it)}" }
+        val next = row.nextAt?.takeIf { current }?.let { "Due ${OutageAlarm.clock(it)}" }
         Text(listOfNotNull(last, next).joinToString(" · "), color = Ns.dim, fontSize = 13.sp)
     }
 }

@@ -14,7 +14,9 @@ import androidx.work.WorkerParameters
 import dev.summitflow.nightshift.DeviceState
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.push.Fcm
+import dev.summitflow.nightshift.push.Notifier
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.concurrent.TimeUnit
@@ -46,10 +48,14 @@ object Sync {
             if (acks.isEmpty()) return true
             val body = buildJsonObject {
                 put("acks", JsonArray(acks.map { it.toJson() }))
+                val sites = acks.filter { it.site != null }.map { JsonPrimitive(it.id) }
+                if (sites.isNotEmpty()) put("pending_sites", JsonArray(sites))
                 put("state", DeviceState.read(ctx).toJson())
             }
             when (val r = api.post("/api/app/ack", body)) {
-                is ApiResult.Ok -> store.dropAcks(acks)
+                is ApiResult.Ok -> store.confirmAcks(acks, r.json, System.currentTimeMillis() / 1000) {
+                    Notifier.show(ctx, it)
+                }
                 is ApiResult.Err -> {
                     Log.w(TAG, "ack: ${r.code}")
                     if (r.code == 400) { store.dropAcks(acks); continue } // the server can't take it; retrying won't help

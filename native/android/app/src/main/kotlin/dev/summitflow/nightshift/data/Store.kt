@@ -192,13 +192,39 @@ class Store internal constructor(private val dir: File) {
         val closed = read("closed.json")
         if (item.openId != item.id && (closed?.long(item.openId) ?: 0) > now) return@synchronized false
         val previous = received()
+        fun record() {
+            val list = (listOf(item) + previous.filter { it.id != item.id }).take(MAX_RECEIVED)
+            write("received.json", buildJsonObject { put("items", JsonArray(list.map { it.toJson() })) })
+        }
+        // Proxmox reuses a tag for both sides of a watchdog incident. FCM can
+        // deliver them in either order. Even a silent recovery closes the
+        // incident so a late warning cannot reopen it after reconnecting.
+        val tag = item.tag
+        if (tag != null && tag.startsWith("pve-sender:")) {
+            val seen = read("pve-seen.json")
+            val last = seen?.obj(tag)
+            val latest = last?.long("ts") ?: previous.filter { it.tag == tag }.maxOfOrNull { it.ts } ?: 0
+            if (item.ts <= latest || last?.str("id") == item.id || previous.any { it.tag == tag && it.id == item.id })
+                return@synchronized false
+            val shown = (item.severity != "ok" || last?.bool("warning") == true) && post()
+            val state = buildJsonObject {
+                put("ts", item.ts)
+                put("id", item.id)
+                put("warning", shown && (item.severity == "critical" || item.severity == "warning"))
+            }
+            write("pve-seen.json", JsonObject(seen.orEmpty() + (tag to state)))
+            if (shown) record()
+            return@synchronized shown
+        }
         if (item.tag == "n-${item.id}") {
             if ((closed?.long(item.tag) ?: 0) > now) return@synchronized false
             if (previous.any { it.id == item.id && it.tag == item.tag }) return@synchronized false
         }
-        val list = (listOf(item) + previous.filter { it.id != item.id }).take(MAX_RECEIVED)
-        write("received.json", buildJsonObject { put("items", JsonArray(list.map { it.toJson() })) })
-        post()
+        // Only a posted site warning can justify a later recovery on this phone.
+        val site = item.kind == "site"
+        if (site && !post()) return@synchronized false
+        record()
+        site || post()
     }
 
     /** Finds an item by raw id or row id, in the last list first (it carries the server's state word). */
@@ -217,7 +243,7 @@ class Store internal constructor(private val dir: File) {
         } ?: emptyList()
 
     private fun writeAcks(list: List<PendingAck>) = write("acks.json", buildJsonObject {
-        put("acks", JsonArray(list.map { it.toJson() }))
+        put("acks", JsonArray(list.map { it.toCache() }))
     })
 
     fun addAck(a: PendingAck) = synchronized(lock) { writeAcks((pendingAcks() + a).takeLast(MAX_ACKS)) }
@@ -225,10 +251,27 @@ class Store internal constructor(private val dir: File) {
     /** Drops exactly the acks just [sent]; acks added (or trimmed) meanwhile don't shift what goes. */
     fun dropAcks(sent: List<PendingAck>) = synchronized(lock) { writeAcks(PendingAck.without(pendingAcks(), sent)) }
 
+    /** A push may have waited for internet access. Check it against the live incident in the usual receipt response. */
+    fun confirmAcks(sent: List<PendingAck>, response: JsonObject, now: Long, post: (Item) -> Boolean) = synchronized(lock) {
+        val pending = pendingAcks()
+        val current = response.strings("active_site_ids").toSet()
+        val recoveries = response["site_recoveries"] as? JsonObject
+        val shown = sent.mapNotNull { ack ->
+            val item = ack.site ?: return@mapNotNull null
+            if (ack !in pending || ack.shown || item.id != ack.id || item.id !in current || item.kind != "site")
+                return@mapNotNull null
+            val warning = recoveries?.str(item.id)
+            if (warning != null && findReceived(warning)?.kind != "site") return@mapNotNull null
+            if (!addReceived(item, now) { post(item) }) return@mapNotNull null
+            ack.copy(shown = true, site = null)
+        }
+        writeAcks((PendingAck.without(pending, sent) + shown).takeLast(MAX_ACKS))
+    }
+
     // --- outage alarm ---
 
     fun outage(): OutageState = read("outage.json")?.let {
-        OutageState(it.long("fails")?.toInt() ?: 0, it.long("first_fail_at") ?: 0, it.bool("alarmed") ?: false)
+        OutageState(it.long("fails")?.toInt() ?: 0, it.long("first_fail_at") ?: 0, it.bool("alarmed") ?: false, it.long("network"))
     } ?: OutageState()
 
     /** [answeredAt]: home answered this round (home's clock when it sent one), else null to keep the last one. */
@@ -237,6 +280,7 @@ class Store internal constructor(private val dir: File) {
         val lastAnswered = answeredAt ?: lastAnsweredAt()
         write("outage.json", buildJsonObject {
             put("fails", s.fails); put("first_fail_at", s.firstFailAt); put("alarmed", s.alarmed)
+            s.network?.let { put("network", it) }
             lastAnswered?.let { put("answered_at", it) }
             put("probes", JsonArray(probes.map {
                 buildJsonObject { put("at", it.at); put("home_ok", it.homeOk); put("home_note", it.homeNote); put("public_ok", it.publicOk) }

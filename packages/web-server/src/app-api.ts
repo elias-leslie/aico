@@ -7,7 +7,7 @@
 //   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site]}
 //   POST /api/app/act/monitoring  {id, alerts, nonce}      change a site's phone alerts
 //   POST /api/app/token           {fcm_token}              the phone's FCM token changed
-//   POST /api/app/ack             {acks: [...], state}     what the phone got, and what it can do
+//   POST /api/app/ack             {acks: [...], state}     receipt, plus current site IDs before display
 //   POST /api/app/items/:item/act {action}                 a button without a link
 //   POST /api/app/act             {row, action}            the same, by row id (older builds)
 //   GET  /api/app/update          {version_code, version_name, sha256, size, download}
@@ -23,7 +23,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
-import type { NotifyStore, StoredNotice } from '@aico/notify'
+import { type NotifyStore, type StoredNotice, siteType, typeOf } from '@aico/notify'
 import { ago, shortAgo } from '@aico/shared/time'
 import { counted, type ShownRow, type StatusStore } from '@aico/status'
 import { Pairing, type PairingConfig } from './app-pairing'
@@ -55,7 +55,8 @@ export interface AppApiDeps {
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
   monitoring: ChoiceStore
-  notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead' | 'shown' | 'readMarks'>
+  notify: NotifyStore
+  syncNotices(): Promise<void>
   asks: {
     list(): Promise<Ask[]>
     answer(id: string, reply: { option: number }): Promise<Ask>
@@ -375,6 +376,42 @@ export class AppApi {
     }
   }
 
+  /** A push accepted by FCM can be hours old by the time the phone connects.
+   * Recheck the exact incident, independent of the recent list's size or age.
+   * Only the phone knows whether it actually displayed the warning that ended. */
+  private siteReceipts(ids: string[]) {
+    const { notify, monitoring } = this.deps
+    const settings = monitoring.noticeChoices()
+    const pending = [...new Set(ids)].flatMap((id) => notify.get(id) ?? [])
+    const active_site_ids: string[] = []
+    const site_recoveries: Record<string, string> = {}
+    const live = currentNotices(
+      pending,
+      this.now(),
+      new Set(),
+      notify.readMarks(),
+      ({ id, notice }) => {
+        const type = typeOf(notice)
+        return (
+          siteType(type) &&
+          settings.get(type)?.phone === true &&
+          notice.push === 'phone' &&
+          !!notice.key &&
+          notify.latestForKey(notice.source, notice.key)?.id === id
+        )
+      },
+    )
+    for (const { id, notice } of live) {
+      if (notice.key?.endsWith(':recovered')) {
+        const warning = notify.recoveredId(notice.source, notice.key.slice(0, -':recovered'.length))
+        if (!warning) continue
+        site_recoveries[id] = warning
+      }
+      active_site_ids.push(id)
+    }
+    return { active_site_ids, site_recoveries }
+  }
+
   /** The button a row's `item` and action id name, done now. Answers `{ok, text}` or throws an AppError. */
   private async act(
     phone: Phone,
@@ -598,6 +635,23 @@ export class AppApi {
           if (shown.length) this.deps.notify.shown(phone.id, shown)
           const cleared = data.acks.filter((ack) => ack?.t === 'c').length
           if (cleared) console.log(`[notify] phone acknowledged ${cleared} clear message(s)`)
+          const pending = data.acks.flatMap((ack) =>
+            ack?.t === 'm' && ack.shown === false && typeof ack.id === 'string' ? [ack.id] : [],
+          )
+          if (pending.length) {
+            // The phone can reach a different Aico before the sender's sync
+            // nudge arrives. Catch up once for that batch, never for ordinary acks.
+            if (Array.isArray(data.pending_sites)) {
+              const sites = new Set(data.pending_sites)
+              if (
+                pending.some(
+                  (id) => sites.has(id) && /^[a-f0-9]{12}$/.test(id) && !this.deps.notify.get(id),
+                )
+              )
+                await this.deps.syncNotices()
+            }
+            return { ok: true, ...this.siteReceipts(pending) }
+          }
         }
         return { ok: true }
       }),
