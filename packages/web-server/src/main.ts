@@ -45,7 +45,7 @@ import { registerContextRoutes } from './context'
 import { WebStore } from './db'
 import { registerDigestRoutes } from './digest'
 import { ExtractWorker } from './extract-worker'
-import { registerGrantRoutes } from './grants'
+import { registerGrantRoutes, syncPhoneApprovals } from './grants'
 import { hubMachines } from './hub-machines'
 import { registerLoginRoutes } from './logins'
 import { MachinesService, registerMachineRoutes } from './machines'
@@ -124,7 +124,7 @@ function serve(): void {
 
   const tether = new TetherClient(config.tetherSocket)
   // The paired phones: the sender and the app's API share the file.
-  const phones = new PhoneRegistry(config.notify.devicesFile)
+  const phones = new PhoneRegistry(config.notify.devicesFile, undefined, syncPhoneApprovals)
   const noticeChoices = { choice: store.noticeChoice.bind(store) }
   const notify = new NotifyHub({
     choices: noticeChoices,
@@ -250,7 +250,6 @@ function serve(): void {
       timeRecorder.record({ projectId, userEmail, kind: 'chat_send', sessionId })
     }
   })
-  asks.onChange = () => chats.changed()
   const background = new Background({
     tether,
     store,
@@ -282,6 +281,7 @@ function serve(): void {
         void providerUpdates
           .refreshIfDue()
           .catch(() => console.warn('[aico-web] Provider catalog check failed'))
+      if (config.ownerTether && !standby) await phones.reconcileApprovals()
       await Promise.all([router.tick(), thermal.tick()])
       if (config.ownerTether && !standby)
         await Promise.all([runDueMilestones(), syncFeedbackNotices()]).catch(() =>
@@ -561,7 +561,6 @@ function serve(): void {
     for (const id of ended)
       void resolveNotice(notify.notifier, sustainedKey(id), "It's off now, so this has ended.")
   })
-  notify.register(api)
   registerTrayRoutes(api, {
     status,
     notify: notify.store,
@@ -587,6 +586,11 @@ function serve(): void {
     publicHost: config.publicHost,
     dataDir: config.dataDir,
   })
+  asks.onChange = () => {
+    chats.changed()
+    app.changed()
+  }
+  notify.register(api, () => app.changed())
   app.register(api)
   registerExportRoutes(api, config, sync.loop)
   const users = new UserDirectory(loadUsersConfig(config.usersFile))

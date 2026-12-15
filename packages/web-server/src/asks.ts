@@ -308,6 +308,12 @@ const askKey = (id: string) => `ask:${id}`
 
 /** A host grant waiting for the owner, as a link. */
 export interface Approval {
+  reason?: string
+  requester?: string
+  grant?: string
+  expires?: number
+  minutes?: number
+  mobile_approval?: boolean
   id: string
   title: string
   url: string
@@ -673,7 +679,7 @@ export function registerAskRoutes(
     ask: await asks.act(ctx.params.askId, 'withdraw'),
   }))
 
-  // Links only: approving happens in the desktop tray with the security key.
+  // Live requests only. Decisions use the signed grant routes.
   router.on('GET', '/api/approvals', async () => {
     const taps = await asks.approvals()
     return taps === null ? { state: 'unavailable', taps: [] } : { state: 'ok', taps }

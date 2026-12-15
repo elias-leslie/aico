@@ -29,7 +29,10 @@ import { Pairing, type PairingConfig } from './app-pairing'
 import { AppError, cantBuzz, type Phone, type PhoneRegistry } from './app-phones'
 import { apkPath, currentRelease, releaseDir } from './app-release'
 import type { Approval, Ask } from './asks'
+import { APPROVAL_OPERATIONS, type GrantCall, remoteApproval } from './grants'
 import { RAW, type RequestContext, type Router, sendJson } from './http'
+import { currentNotices, liveCardKeys } from './inbox'
+import { HttpError } from './tether'
 
 const MAX_BODY = 16 * 1024
 const DAY_MS = 86_400_000
@@ -43,11 +46,12 @@ const DRILL_MAX_MIN = 120
 const NOT_FOUND = 'not found'
 
 export interface AppApiDeps {
+  grantCall?: GrantCall
   pairing?: PairingConfig
   phoneLocalOff(): string[]
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
-  notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead' | 'shown'>
+  notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead' | 'shown' | 'readMarks'>
   asks: {
     list(): Promise<Ask[]>
     answer(id: string, reply: { option: number }): Promise<Ask>
@@ -108,6 +112,11 @@ interface Row {
   /** What /api/app/items/<item>/act takes; null when the row has no button that posts. */
   item: string | null
   actions: Action[]
+  requester?: string
+  mobile_approval?: boolean
+  grant?: string
+  minutes?: number
+  ends?: number
 }
 
 const choiceId = (index: number, option: string) =>
@@ -162,8 +171,13 @@ function askRow(ask: Ask, host: string | null, nowMs: number): Row {
 function approvalRow(tap: Approval): Row {
   return {
     id: `a:${tap.id}`,
-    title: cut(tap.title, 200),
-    body: 'Approve or deny with your security key in the Aico tray on your computer.',
+    title: tap.title,
+    body: tap.reason || 'Approve or deny with your security key in the Aico tray on your computer.',
+    ...(tap.requester ? { requester: tap.requester } : {}),
+    ...(tap.expires ? { ends: tap.expires } : {}),
+    ...(tap.mobile_approval && tap.grant && tap.minutes
+      ? { mobile_approval: true, grant: tap.grant, minutes: tap.minutes }
+      : {}),
     severity: 'warning',
     state: 'Access request',
     ts: 0,
@@ -257,9 +271,21 @@ interface Snapshot {
   recent: Row[]
 }
 
+// Age labels are presentation only. A minute passing must not wake every phone for a new list.
+export function feedRevision(snapshot: Snapshot) {
+  return createHash('sha256')
+    .update(JSON.stringify(snapshot, (key, value) => (key === 'age' ? undefined : value)))
+    .digest('hex')
+    .slice(0, 12)
+}
+
 export class AppApi {
   /** Each live feed with the device that opened it. */
-  private readonly streams = new Map<ServerResponse, string>()
+  private readonly streams = new Map<ServerResponse, { device: string; watch: () => void }>()
+
+  changed() {
+    for (const { watch } of this.streams.values()) watch()
+  }
 
   constructor(private readonly deps: AppApiDeps) {}
 
@@ -313,19 +339,23 @@ export class AppApi {
     if (approvals === null) unavailable.push('approvals')
     if (asks === null) unavailable.push('questions')
     const needs_you = [
-      ...(approvals ?? []).map(approvalRow),
-      ...rows.filter(counted).map((row) => problemRow(row, host, nowMs)),
+      ...(approvals ?? [])
+        .filter((tap) => tap.grant !== 'phone-enroll' && tap.grant !== 'browser-enroll')
+        .map(approvalRow),
       ...open.map((ask) => askRow(ask, host, nowMs)),
+      ...rows.filter(counted).map((row) => problemRow(row, host, nowMs)),
     ]
     const asked = new Set(open.map((ask) => ask.id))
-    const recent = this.deps.notify
-      .list(200)
-      .filter(
-        (stored) =>
-          stored.receivedAt >= nowMs - RECENT_MS &&
-          (stored.notice.push === 'phone' || stored.notice.phone_silenced !== undefined) &&
-          !(stored.askId && asked.has(stored.askId)),
-      )
+    const recent = currentNotices(
+      this.deps.notify.list(200),
+      nowMs,
+      liveCardKeys(asks, approvals),
+      this.deps.notify.readMarks(),
+      (stored) =>
+        stored.receivedAt >= nowMs - RECENT_MS &&
+        stored.notice.push === 'phone' &&
+        !(stored.askId && asked.has(stored.askId)),
+    )
       .slice(0, RECENT_MAX)
       .map((stored) => noticeRow(stored, nowMs))
     return { needs_you, recent, ...(unavailable.length ? { unavailable } : {}) }
@@ -387,7 +417,8 @@ export class AppApi {
         if (out === RAW) return RAW
         sendJson(ctx.res, 200, out)
       } catch (error) {
-        if (error instanceof AppError) sendJson(ctx.res, error.status, { error: error.message })
+        if (error instanceof AppError || error instanceof HttpError)
+          sendJson(ctx.res, error.status, { error: error.message })
         else {
           console.error(`[app] ${ctx.req.method} ${ctx.req.url} failed:`, error)
           sendJson(ctx.res, 500, { error: 'unexpected error' })
@@ -398,6 +429,19 @@ export class AppApi {
   }
 
   register(router: Router): void {
+    for (const op of APPROVAL_OPERATIONS) {
+      router.on(
+        'POST',
+        `/api/app/approvals/${op}`,
+        this.wrap(async (_ctx, phone, body) => {
+          const result = await this.deps.phones.withPairing(phone, () =>
+            remoteApproval(op, jsonObject(body), phone, this.deps.grantCall),
+          )
+          if (op === 'answer' || op === 'revoke') this.changed()
+          return result
+        }),
+      )
+    }
     const pairing = this.deps.pairing ? new Pairing(this.deps.phones, this.deps.pairing) : null
     const unsigned =
       (handler: (ctx: RequestContext) => Promise<unknown>) => async (ctx: RequestContext) => {
@@ -598,7 +642,6 @@ export class AppApi {
       'Cache-Control': 'no-store',
       'X-Accel-Buffering': 'no',
     })
-    this.streams.set(res, device)
     const send = (event: string, data: unknown) =>
       res.write(`id: ${this.now()}\nevent: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
     res.write('retry: 3000\n\n')
@@ -611,12 +654,17 @@ export class AppApi {
     let rev = ''
     let line = ''
     let reading = false
+    let changedDuringRead = false
     const watch = async () => {
-      if (reading) return
+      if (reading) {
+        changedDuringRead = true
+        return
+      }
       reading = true
       try {
         const snap = await this.snapshot()
-        const next = createHash('sha256').update(JSON.stringify(snap)).digest('hex').slice(0, 12)
+        if (!this.streams.has(res)) return
+        const next = feedRevision(snap)
         const all = this.deps.phones.all()
         // A phone that was unpaired (or whose file entry is gone) loses its feeds at the next tick.
         if (all && !all.some((phone) => phone.id === device)) {
@@ -633,8 +681,13 @@ export class AppApi {
         console.error('[app] live feed check failed:', error)
       } finally {
         reading = false
+        if (changedDuringRead && this.streams.has(res)) {
+          changedDuringRead = false
+          void watch()
+        }
       }
     }
+    this.streams.set(res, { device, watch })
     void watch()
     const keep = setInterval(() => res.write(': keepalive\n\n'), KEEPALIVE_MS)
     const poll = setInterval(() => void watch(), this.deps.watchMs ?? WATCH_MS)
@@ -650,7 +703,7 @@ export class AppApi {
   /** Ends every live feed `device` has open. */
   private closeStreams(device: string): void {
     for (const [res, owner] of this.streams) {
-      if (owner !== device) continue
+      if (owner.device !== device) continue
       this.streams.delete(res)
       res.end()
     }

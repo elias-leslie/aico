@@ -51,14 +51,19 @@ class NsMessagingService : FirebaseMessagingService() {
             return
         }
 
+        // Close messages use the sender's longest FCM lifetime. Remember only that delivery window.
+        fun close(tags: List<String>) {
+            if (tags.isEmpty()) return
+            Notifier.cancel(this, tags)
+            store.closeNotices(tags, received, message.sentTime / 1000 + message.ttl)
+        }
         var shown = false
         when (push) {
             is Push.ItemPush -> {
-                Notifier.cancel(this, push.item.close)
-                store.addReceived(push.item)
-                shown = Notifier.show(this, push.item)
+                close(push.item.close)
+                shown = store.addReceived(push.item, received) { Notifier.show(this, push.item) }
             }
-            is Push.Close -> Notifier.cancel(this, push.tags)
+            is Push.Close -> close(push.tags)
             is Push.Ping -> if (push.homeOff) {
                 // home is going off on purpose: the outage alarm stays quiet until home answers (nothing shown)
                 store.homeOff(push.ts ?: received)

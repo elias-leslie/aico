@@ -60,15 +60,23 @@ object Notifier {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setShowWhen(true)
-            .setContentIntent(openApp(ctx, item.id))
+            .setContentIntent(openApp(ctx, item.openId))
             .setCategory(Notification.CATEGORY_STATUS)
             // A button's answer redraws the same notification: no second ring. It doesn't affect expanding.
             .setOnlyAlertOnce(answer != null)
         if (item.ts > 0) b.setWhen(item.ts * 1000)
         if (ends != null) b.setTimeoutAfter((ends - nowSec) * 1000)
-        item.group?.let { b.setGroup(it) }
+        // Keep the approval visible even when Android collapses the other alerts from this source.
+        val approval = item.openId != item.id
+        val group = item.group?.takeUnless { approval }
+        group?.let { b.setGroup(it) }
 
-        if (keepButtons) {
+        if (keepButtons && approval) {
+            if (item.mobileApproval) {
+                b.addAction(Notification.Action.Builder(null, "Approve", approvalShortcut(ctx, item.openId)).build())
+            }
+            b.addAction(Notification.Action.Builder(null, "Review", openApp(ctx, item.openId)).build())
+        } else if (keepButtons) {
             val origins = Store.get(ctx).config()?.origins ?: emptyList()
             for (a in item.usableActions(origins, MAX_BUTTONS)) {
                 val pi = if (a.url != null) openLink(ctx, a.url) else act(ctx, item, a.id)
@@ -77,7 +85,7 @@ object Notifier {
         }
         val tag = tagFor(item)
         nm.notify(tag, ID, b.build())
-        item.group?.let { refreshSummary(ctx, nm, it, GroupSummary.Child(tag, chId), emptySet()) }
+        group?.let { refreshSummary(ctx, nm, it, GroupSummary.Child(tag, chId), emptySet()) }
         return true
     }
 
@@ -140,12 +148,19 @@ object Notifier {
     }
 
 
+    private fun approvalShortcut(ctx: Context, id: String): PendingIntent {
+        val intent = Intent().setClassName(ctx, MainActivity.APPROVAL_SHORTCUT)
+            .setIdentifier("approve:$id").putExtra(MainActivity.EXTRA_ITEM, id)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        return PendingIntent.getActivity(ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE)
+    }
+
     private fun openApp(ctx: Context, itemId: String?, screen: String? = null): PendingIntent {
         val i = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         itemId?.let { i.putExtra(MainActivity.EXTRA_ITEM, it) }
         screen?.let { i.putExtra(MainActivity.EXTRA_SCREEN, it) }
         val key = "open:" + itemId + (screen?.let { ":$it" } ?: "")
-        return PendingIntent.getActivity(ctx, key.hashCode(), i, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return PendingIntent.getActivity(ctx, key.hashCode(), i.setIdentifier(key), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 
     private fun openLink(ctx: Context, url: String): PendingIntent {

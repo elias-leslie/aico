@@ -153,6 +153,7 @@ export class PhoneRegistry {
   constructor(
     readonly path: string,
     private readonly startedAt = Math.floor(Date.now() / 1000),
+    private readonly syncApprovals?: (pairings: Record<string, string>) => Promise<unknown>,
   ) {}
 
   /** The paired phones; null when the file exists but cannot be read. A missing file is no phones. */
@@ -165,10 +166,45 @@ export class PhoneRegistry {
     return this.all()?.find((phone) => phone.id === id) ?? null
   }
 
+  // The durable pairing list is authoritative, including changes from peer sync.
+  // Removal must work even while the local grant service is restarting.
+  private async reconcile(phones: Phone[]) {
+    if (!this.syncApprovals) return
+    try {
+      await this.syncApprovals(
+        Object.fromEntries(phones.map((p) => [p.id, p.pairing_id ?? 'legacy'])),
+      )
+    } catch {
+      console.warn(
+        '[app] Could not synchronize phone approvals. Maintenance will reconcile the paired phones.',
+      )
+    }
+  }
+
+  async reconcileApprovals() {
+    if (!this.syncApprovals || !existsSync(this.path)) return
+    await withFileLock(this.path, async () => {
+      const phones = readPhones(this.path)
+      if (phones) await this.reconcile(phones)
+    })
+  }
+
+  /** An approval verified before an unpair must not race past that unpair. */
+  withPairing<T>(phone: Phone, act: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(() => {
+      const current = this.get(phone.id)
+      if (!current || current.pairing_id !== phone.pairing_id)
+        throw new AppError(401, 'Phone pairing changed. Open the app again.')
+      return act()
+    })
+    this.tail = run.catch(() => {})
+    return run
+  }
+
   /** Pairing replaces this installation's record, preserving every other phone. */
   register(phone: Phone): Promise<void> {
     const run = this.tail.then(() =>
-      withFileLock(this.path, () => {
+      withFileLock(this.path, async () => {
         const current = this.all()
         if (!current) throw new AppError(503, 'the phone file cannot be read')
         const phones = current.filter(
@@ -177,6 +213,7 @@ export class PhoneRegistry {
         phones.push({ ...phone, pairing_id: randomUUID() })
         mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 })
         writeFileDurable(this.path, JSON.stringify(phones), { mode: 0o600 })
+        if (current.length) await this.reconcile(phones)
       }),
     )
     this.tail = run.catch(() => {})
@@ -185,12 +222,13 @@ export class PhoneRegistry {
 
   remove(id: string): Promise<boolean> {
     const run = this.tail.then(() =>
-      withFileLock(this.path, () => {
+      withFileLock(this.path, async () => {
         const phones = this.all()
         if (!phones) throw new AppError(503, 'the phone file cannot be read')
         const keep = phones.filter((phone) => phone.id !== id)
         if (keep.length === phones.length) return false
         writeFileDurable(this.path, JSON.stringify(keep), { mode: 0o600 })
+        await this.reconcile(keep)
         return true
       }),
     )

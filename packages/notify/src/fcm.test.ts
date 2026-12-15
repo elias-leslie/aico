@@ -64,6 +64,53 @@ const notice = parseNotice({
   actions: ['expected', 'not-expected'],
 })
 
+describe('phone priority', () => {
+  it.each([
+    { kind: 'info', key: `approve:elevate:${'a'.repeat(32)}`, open: 'https://aico.example/grants' },
+    { kind: 'question', key: 'ask:abcdef012345', open: 'https://aico.example/?ask=abcdef012345' },
+    { kind: 'alert', key: 'aico-waiting:agent' },
+  ])('separates a live $key from routine warnings', (fields) => {
+    const payload = (interrupt?: string) =>
+      JSON.parse(
+        itemPlaintext(
+          'a1',
+          parseNotice({
+            v: 1,
+            source: 'aico',
+            title: 'Review request',
+            body: 'Waiting for you.',
+            severity: 'warning',
+            ...fields,
+            interrupt,
+          }),
+          0,
+          null,
+        ).toString(),
+      )
+    expect(payload('needs-you')).toMatchObject({ channel: 'needs_you', group: 'needs_you' })
+    expect(payload()).toMatchObject({ channel: 'warning', group: 'aico' })
+  })
+  it('addresses only the live grant when opening a timed approval', () => {
+    const id = 'b'.repeat(32)
+    const request = parseNotice({
+      v: 1,
+      source: 'aico',
+      title: 'Review request',
+      body: 'Review this.',
+      kind: 'info',
+      severity: 'warning',
+      key: `approve:elevate:${id}`,
+      interrupt: 'needs-you',
+      mobile_approval: true,
+    })
+    expect(JSON.parse(itemPlaintext('notice', request, 0, null).toString())).toMatchObject({
+      approval_id: id,
+      mobile_approval: true,
+      id: 'notice',
+    })
+  })
+})
+
 describe('encrypt', () => {
   it('makes one record the app can read', () => {
     const p = phone()

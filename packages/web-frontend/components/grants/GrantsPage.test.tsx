@@ -22,6 +22,11 @@ vi.mock('@/lib/api-fetch', () => ({
       if (api.fail) throw new Error('Couldn’t read grants')
       return api.view
     }
+    if (url === '/api/grants/keys')
+      return {
+        browser: { rp: 'aico.example', keys: [] },
+        phones: { keys: [{ phone: 'test', fingerprint: 'AABBCC' }] },
+      }
     return {}
   }),
 }))
@@ -57,6 +62,41 @@ describe('GrantsPage', () => {
   beforeEach(() => {
     api.fail = false
     api.calls = []
+  })
+
+  it('opens key settings from a link and starts only the no-access drill', async () => {
+    api.view = view()
+    window.history.replaceState(null, '', '/grants#approval-keys')
+    try {
+      renderPage()
+      fireEvent.click(
+        await screen.findByRole('button', { name: 'Test an approval' }),
+      )
+      await waitFor(() =>
+        expect(api.calls).toContainEqual({
+          url: '/api/grants/test',
+          method: 'POST',
+        }),
+      )
+    } finally {
+      window.history.replaceState(null, '', '/grants')
+    }
+  })
+  it('shows the secure setup link for eligible requests on an unregistered browser', async () => {
+    api.view = view({
+      requests: [
+        {
+          ...request('a'.repeat(32), 'pending', nowS + 60),
+          grant: 'test',
+          minutes: 10,
+          mobile_approval: true,
+        },
+      ],
+    })
+    renderPage()
+    expect(
+      await screen.findByRole('link', { name: 'Set up a security key' }),
+    ).toHaveAttribute('href', 'https://aico.example/grants#approval-keys')
   })
 
   it('opens and focuses the linked request even if it has since expired', async () => {

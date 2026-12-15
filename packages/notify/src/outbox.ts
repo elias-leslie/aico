@@ -200,7 +200,11 @@ export class Outbox {
         store.rewriteNotice(stored.id, keptOffPhone(notice))
         continue
       }
-      if (notice.expires && now > stored.receivedAt + notice.expires * 1000) {
+      const remaining =
+        notice.expires === undefined
+          ? Infinity
+          : Math.floor((stored.receivedAt + notice.expires * 1000 - now) / 1000)
+      if (remaining <= 0) {
         // It ended while the phone or this machine was away: nothing to send, and nothing failed.
         store.dropOutboxRow(row.id)
         continue
@@ -213,8 +217,8 @@ export class Outbox {
       try {
         result = await sender.send(
           device,
-          itemPlaintext(stored.id, notice, now, this.options.publicHost),
-          TTL_S[notice.severity],
+          itemPlaintext(stored.id, notice, stored.receivedAt, this.options.publicHost),
+          Math.min(TTL_S[notice.severity], remaining),
         )
       } catch (error) {
         result = 'retry'

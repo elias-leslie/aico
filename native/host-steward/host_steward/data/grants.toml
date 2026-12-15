@@ -17,16 +17,19 @@ what = "repo settings, visibility, deploy keys, Actions secrets and your profile
 env = ["GH_TOKEN", "GITHUB_TOKEN"]
 
 [kinds.owner-chrome]
+mobile_approval = true
 label = "your main Chrome"
 what = "tabs in your main Chrome profile; Gmail needs its own grant"
 env = []
 
 [kinds.owner-email]
+mobile_approval = true
 label = "your email inbox"
 what = "reading and using Gmail in your main Chrome"
 env = []
 
 [kinds.test]
+mobile_approval = true
 label = "test access"
 what = "a drill only; no credential or access to anything"
 env = []

@@ -22,6 +22,7 @@ class MainActivity : ComponentActivity() {
 
     /** A notification tap asks the screen to open this item; the screen clears it once shown. */
     private val openItem = mutableStateOf<String?>(null)
+    private val shortcut = mutableStateOf<String?>(null)
     private val openStatus = mutableStateOf(false)
 
     private val askNotifications =
@@ -38,6 +39,8 @@ class MainActivity : ComponentActivity() {
                     vm = vm,
                     openItem = openItem.value,
                     onItemOpened = { openItem.value = null },
+                    shortcut = shortcut.value,
+                    consumeShortcut = { shortcut.value = null },
                     wantStatus = openStatus.value,
                     onStatusShown = { openStatus.value = false },
                     onRequestNotifications = ::requestNotifications,
@@ -57,9 +60,19 @@ class MainActivity : ComponentActivity() {
         handle(intent)
     }
 
+    override fun onStop() {
+        // Never launch a delayed prompt when the owner next opens the app.
+        shortcut.value = null
+        super.onStop()
+    }
+
     /** Acts on a pairing link or a notification tap once, then leaves a plain intent behind so nothing replays it. */
     private fun handle(i: Intent?) {
         i ?: return
+        // Extras on this exported activity can never themselves initiate authentication.
+        shortcut.value = i.getStringExtra(EXTRA_ITEM)?.takeIf {
+            i.component?.className == APPROVAL_SHORTCUT && i.identifier == "approve:$it"
+        }
         val data = i.data
         if (data != null && PairLink.isFresh(data.scheme, data.host, i.flags)) {
             openStatus.value = true
@@ -79,6 +92,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val APPROVAL_SHORTCUT = "dev.summitflow.nightshift.ui.ApprovalShortcut"
         const val EXTRA_ITEM = "item"
         const val EXTRA_SCREEN = "screen"
     }

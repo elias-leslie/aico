@@ -61,6 +61,8 @@ export interface Notice {
   desktop_card?: boolean
   /** The machine this is about is a lab machine (the OmniNull hub says so); it files under its own type. */
   lab?: boolean
+  /** Presentation hint only. Opening always fetches a live challenge. */
+  mobile_approval?: boolean
   /** The machine this is about; the door fills it in when the sender doesn't say. */
   machine?: string
   /** The project this is about; the door fills it in when the sender doesn't say. */
@@ -112,6 +114,7 @@ const FIELDS = new Set([
   'expires',
   'if_ignored',
   'lab',
+  'mobile_approval',
   'machine',
   'project',
 ])
@@ -267,6 +270,11 @@ export function parseNotice(value: unknown): Notice {
       ? undefined
       : oneOf(body.interrupt, 'interrupt', INTERRUPTS)
   if (interrupt) notice.interrupt = interrupt
+  if (body.mobile_approval !== undefined) {
+    if (typeof body.mobile_approval !== 'boolean')
+      throw new NoticeError('mobile_approval', 'mobile_approval is true or false')
+    if (body.mobile_approval) notice.mobile_approval = true
+  }
   if (body.lab !== undefined && body.lab !== null) {
     if (typeof body.lab !== 'boolean') throw new NoticeError('lab', 'lab is true or false')
     if (body.lab) notice.lab = true

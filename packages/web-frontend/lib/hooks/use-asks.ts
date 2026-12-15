@@ -78,12 +78,18 @@ export interface OwnerAsk {
   snoozedUntil?: number
 }
 
-/** A host access request waiting for the owner; approved in the desktop tray with the security key, never here. */
+/** A host access request waiting for the owner; eligible requests support enrolled keys. */
 export interface Approval {
   id: string
   title: string
   url: string
   expiresInS: number
+  expires?: number
+  reason?: string
+  requester?: string
+  grant?: string
+  minutes?: number
+  mobile_approval?: boolean
 }
 
 export interface Approvals {
@@ -210,7 +216,7 @@ export function useApprovals() {
     enabled: useOwnerQueries(),
     queryFn: ({ signal }) =>
       apiFetch<Approvals>('/api/approvals', { signal, cache: 'no-store' }),
-    refetchInterval: 30_000,
+    refetchInterval: POLL_MS,
     refetchOnWindowFocus: true,
   })
   return {

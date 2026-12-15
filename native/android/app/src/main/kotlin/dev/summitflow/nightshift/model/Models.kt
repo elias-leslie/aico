@@ -46,9 +46,17 @@ data class Item(
     val close: List<String> = emptyList(),
     /** The Row's `item`: what /api/app/items/<item>/act takes. Null on a row no item holds yet, and on a push. */
     val itemId: String? = null,
+    val approvalId: String? = null,
+    val mobileApproval: Boolean = false,
+    val requester: String? = null,
+    val grant: String? = null,
+    val minutes: Long? = null,
 ) {
     /** The id /api/app/act expects: rows carry k:/n:/a:/q: already, a pushed item's id is a log id. */
     val rowId: String get() = rowIdOf(id)
+    /** Keep the push receipt id for acknowledgements. Only navigation uses the live approval's id. */
+    val openId: String get() = approvalId?.takeIf(GRANT_ID::matches)?.let { "a:$it" } ?: id
+    val grantId: String? get() = if (id.startsWith("a:")) id.drop(2).takeIf(GRANT_ID::matches) else null
 
     fun toJson(): JsonObject = buildJsonObject {
         put("id", id); put("title", title); put("body", body)
@@ -67,10 +75,16 @@ data class Item(
         publicText?.let { put("public", it) }
         put("close", JsonArray(close.map { JsonPrimitive(it) }))
         itemId?.let { put("item", it) }
+        approvalId?.let { put("approval_id", it) }
+        if (mobileApproval) put("mobile_approval", true)
+        requester?.let { put("requester", it) }
+        grant?.let { put("grant", it) }
+        minutes?.let { put("minutes", it) }
     }
 
     companion object {
         private val ROW_ID = Regex("^[knaq]:.+")
+        private val GRANT_ID = Regex("^[a-f0-9]{32}$")
 
         fun rowIdOf(id: String): String = if (ROW_ID.matches(id)) id else "n:$id"
 
@@ -97,6 +111,11 @@ data class Item(
                 publicText = o.str("public"),
                 close = o.strings("close"),
                 itemId = o.str("item")?.takeIf { it.isNotBlank() },
+                approvalId = o.str("approval_id"),
+                mobileApproval = o.bool("mobile_approval") == true,
+                requester = o.str("requester"),
+                grant = o.str("grant"),
+                minutes = o.long("minutes"),
             )
         }
     }

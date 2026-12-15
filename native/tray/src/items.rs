@@ -62,22 +62,22 @@ pub mod tests {
             crate::panel::Line::Head(h) => Some(h.clone()),
             _ => None,
         }).collect();
-        assert_eq!(heads, ["NEEDS YOU (2)", "APPROVALS (1)", "QUESTIONS (1)", "NOTIFICATIONS (1 NEW)"]);
+        assert_eq!(heads, ["APPROVALS (1)", "QUESTIONS (1)", "STATUS (2)", "NOTIFICATIONS (1 NEW)"]);
         let titles: Vec<&str> = lines.iter().filter_map(|l| match l {
             crate::panel::Line::Item(i) => Some(i.title.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(titles, ["Trends failed", "Sudo use warning", "Open GitHub admin for 30 min?", "Ship it?", "Disk full"]);
+        assert_eq!(titles, ["Open GitHub admin for 30 min?", "Ship it?", "Trends failed", "Sudo use warning", "Disk full"]);
         // a problem's Open goes to the Status page; the approval keeps its key action
         let acts = |n: usize| match &lines.iter().filter(|l| matches!(l, crate::panel::Line::Item(_))).nth(n) {
             Some(crate::panel::Line::Item(i)) => i.actions.clone(),
             _ => vec![],
         };
-        assert_eq!(acts(0)[0]["id"], "open");
-        assert!(acts(0)[0]["url"].as_str().unwrap().ends_with("/status"));
-        assert_eq!(acts(2)[0]["id"], "approve");
-        assert_eq!(acts(2)[0]["tier"], "key");
-        assert_eq!(crate::panel::summary(&d, &crate::panel::questions(&d)), "2 problems · 1 approval waiting · 1 question · 1 unread");
+        assert_eq!(acts(2)[0]["id"], "open");
+        assert!(acts(2)[0]["url"].as_str().unwrap().ends_with("/status"));
+        assert_eq!(acts(0)[0]["id"], "approve");
+        assert_eq!(acts(0)[0]["tier"], "key");
+        assert_eq!(crate::panel::summary(&d, &crate::panel::questions(&d)), "1 approval waiting · 1 question · 2 problems · 1 unread");
     }
 
     #[test]

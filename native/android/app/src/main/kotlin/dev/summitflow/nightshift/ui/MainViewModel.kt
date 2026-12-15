@@ -8,6 +8,7 @@ import dev.summitflow.nightshift.data.Config
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Item
 import dev.summitflow.nightshift.model.ItemsSnapshot
+import dev.summitflow.nightshift.model.closedApprovalTags
 import dev.summitflow.nightshift.model.PairingException
 import dev.summitflow.nightshift.model.PairingParser
 import dev.summitflow.nightshift.net.Act
@@ -16,6 +17,7 @@ import dev.summitflow.nightshift.model.Origins
 import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveFeed
 import dev.summitflow.nightshift.net.LiveState
+import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.push.OpenLinkActivity
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -32,7 +34,21 @@ data class ItemsUi(
     val refreshing: Boolean,
     val error: String?,
     val current: Boolean = false,
-)
+) {
+    /** Require a live request to start. Once authenticated, a dropped connection is not a rejection. */
+    fun accepts(item: Item, now: Long, authenticated: Boolean = false): Boolean {
+        if (!item.mobileApproval || (item.ends ?: 0) <= now || (!current && !authenticated)) return false
+        val live = snapshot?.needsYou?.find { it.id == item.id }
+        if (live != null) return live.copy(age = item.age) == item
+        return authenticated && (!current || snapshot?.unavailable?.contains("approvals") == true)
+    }
+
+    fun discardShortcut(id: String): Boolean {
+        if (refreshing) return false
+        if (!current) return error != null
+        return snapshot?.needsYou?.any { it.id == id && it.mobileApproval } != true
+    }
+}
 
 sealed interface PairUi {
     data object Idle : PairUi
@@ -56,6 +72,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Server answers to buttons, by row id. */
     val answers = MutableStateFlow<Map<String, String>>(emptyMap())
     val acting = MutableStateFlow<String?>(null)
+    val approvals = ApprovalFlow(this)
     /** True right after a pairing went through: the screen moves to Status, then clears it. */
     val justPaired = MutableStateFlow(false)
     /** The live feed (/api/app/stream), held while the lists or an item view show. */
@@ -79,21 +96,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun startLive() {
         if (feed != null) return
         val cfg = config.value ?: return
-        // The stream sends hello on connect. Read once on hello (or the first failure if
-        // streaming is unavailable), not once each for creation, resume and hello.
-        var first = true
+        // Fetch immediately, in parallel with the stream. A reconnect still needs a fresh list.
+        var initial = true
         lateinit var f: LiveFeed
         f = LiveFeed(
             open = { ApiClient(cfg).openStream("/api/app/stream", it) },
-            onEvent = { if (it.type in LiveFeed.REFRESH_ON) requestRefresh(f) },
+            onEvent = {
+                if (it.type in LiveFeed.REFRESH_ON && !(initial && it.type == "hello")) requestRefresh(f)
+                initial = false
+            },
             onState = { state ->
                 if (feed === f) live.value = state
-                if (first && state is LiveState.Down) requestRefresh(f)
-                if (state !is LiveState.Connecting) first = false
+                if (state is LiveState.Down) initial = false
             },
             lastEventId = lastEventId,
         )
         feed = f
+        refresh()
         viewModelScope.launch(Dispatchers.IO) { f.run() }
     }
 
@@ -111,6 +130,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() = stopLive()
 
+    fun openApproval() {
+        // A cold start already launched its read. On a foreground tap, fetch even if SSE is down.
+        if (feed != null && (items.value.current || !items.value.refreshing)) refresh()
+    }
+
     /** From the feed (any thread): re-read the list once a burst of events settles. */
     private fun requestRefresh(source: LiveFeed) {
         viewModelScope.launch {
@@ -126,10 +150,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         items.update { it.copy(refreshing = true) }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
+                // A push arriving after this read can be newer than the server's response.
+                val now = System.currentTimeMillis() / 1000
+                val delivered = store.received().filter { it.approvalId != null && (it.ends == null || it.ends > now) }
                 when (val r = ApiClient(cfg).get("/api/app/items")) {
                     is ApiResult.Err -> ItemsUi(null, false, r.message)
                     is ApiResult.Ok -> try {
                         val snap = ItemsSnapshot.parse(r.json, System.currentTimeMillis() / 1000)
+                        if (cfg === config.value && delivered.isNotEmpty()) runCatching {
+                            Notifier.cancel(getApplication(), snap.closedApprovalTags(delivered))
+                        }
                         try {
                             store.updateLocalAlerts(cfg.deviceId, r.json)
                             store.saveSnapshot(snap, cfg.deviceId)
@@ -143,7 +173,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (cfg !== config.value) return@launch
-            items.update { result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null) }
+            items.update { result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && feed != null) }
             if (again) refresh()
         }
     }
@@ -191,6 +221,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             pairing.value = if (err == null) PairUi.Idle else PairUi.Failed(err)
             if (err == null) {
                 config.value = withContext(Dispatchers.IO) { store.config() }
+                approvals.state.value = ApprovalState()
                 items.value = ItemsUi(null, false, null)
                 answers.value = emptyMap()
                 acting.value = null
@@ -209,6 +240,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         lastEventId = null
         PairFlow.unpair(getApplication())
         config.value = null
+        approvals.state.value = ApprovalState()
         items.value = ItemsUi(null, false, null)
         pairing.value = PairUi.Idle
     }

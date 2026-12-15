@@ -68,7 +68,7 @@
    "title": "Open GitHub admin for 30 min?",
    "body": "Use your security key to approve or deny this request.",
    "left": 780,
-   "left_text": "13 min left",
+   "left_text": "Expires in 13 min",
    "open": "https://approve.example/grants?request=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
    "notice": null,
    "actions": [

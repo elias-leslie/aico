@@ -51,6 +51,23 @@ function setup(results: SendResult[] = [], devices: Device[] | null = [device]) 
 }
 
 describe('the outbox', () => {
+  it('retains the original deadline and shortens delivery time on a delayed alert', async () => {
+    const store = new NotifyStore(':memory:')
+    const sent: number[][] = []
+    const sender: PhoneSender = {
+      devices: () => [device],
+      send: async (_phone, plaintext, ttl) => {
+        sent.push([JSON.parse(plaintext.toString()).ends, ttl])
+        return 'sent'
+      },
+    }
+    store.accept({ ...warning, expires: 60 }, 'local', [device.id], 1000000)
+    const outbox = new Outbox({ store, sender, publicHost: null, now: () => 1040000 })
+    await outbox.kick()
+    expect(sent).toEqual([[1060, 20]])
+    store.close()
+  })
+
   it('clears the phone notification when a Chrome request is handled on desktop', async () => {
     const store = new NotifyStore(':memory:')
     const visible = new Set<string>()

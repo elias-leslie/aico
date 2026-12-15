@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
@@ -29,6 +31,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
@@ -53,12 +56,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.LifecycleStartEffect
 import dev.summitflow.nightshift.BuildConfig
+import dev.summitflow.nightshift.R
 import dev.summitflow.nightshift.DeviceState
 import dev.summitflow.nightshift.alarm.OutageAlarm
 import dev.summitflow.nightshift.data.Store
@@ -77,13 +83,26 @@ fun Screens(
     vm: MainViewModel,
     openItem: String?,
     onItemOpened: () -> Unit,
+    shortcut: String?,
+    consumeShortcut: () -> Unit,
     wantStatus: Boolean,
     onStatusShown: () -> Unit,
     onRequestNotifications: () -> Unit,
 ) {
     var route by rememberSaveable { mutableStateOf("main") }
     LaunchedEffect(openItem) {
-        if (openItem != null) { route = "item:$openItem"; onItemOpened() }
+        if (openItem != null) {
+            // A notification can outlive its pairing. Never carry its shortcut through setup.
+            if (vm.config.value == null) {
+                consumeShortcut()
+                route = "main"
+            } else {
+                route = "item:$openItem"
+                // The push can beat the live event when Aico is already open.
+                if (openItem.startsWith("a:")) vm.openApproval()
+            }
+            onItemOpened()
+        }
     }
     LaunchedEffect(wantStatus) {
         if (wantStatus) { route = "status"; onStatusShown() }
@@ -98,24 +117,34 @@ fun Screens(
         }
     }
     val saved = rememberSaveableStateHolder()
-    BackHandler(enabled = route != "main") { route = "main" }
+    BackHandler(enabled = route != "main") { consumeShortcut(); route = "main" }
     // The live feed runs while the lists or an item view show in the foreground, and only then.
     val cfg by vm.config.collectAsState()
+    val ui by vm.items.collectAsState()
+    val checkKey = route == "status" || route.startsWith("item:a:") || openItem?.startsWith("a:") == true ||
+        ui.snapshot?.needsYou?.any { it.mobileApproval } == true
+    LifecycleStartEffect(cfg?.deviceId, checkKey, route == "status") {
+        if (cfg != null && checkKey) vm.approvals.registration()
+        onStopOrDispose { }
+    }
     val wantLive = cfg != null && (route == "main" || route.startsWith("item:"))
-    LifecycleResumeEffect(wantLive) {
+    LifecycleStartEffect(wantLive) {
         if (wantLive) vm.startLive()
-        onPauseOrDispose { vm.stopLive() }
+        onStopOrDispose { vm.stopLive() }
     }
 
     Column(Modifier.fillMaxSize().background(Ns.bg).statusBarsPadding().navigationBarsPadding()) {
-        TopBar(route, onRoute = { route = it })
+        TopBar(route, onRoute = { consumeShortcut(); route = it })
         HorizontalDivider(color = Ns.line)
         Box(Modifier.weight(1f)) {
             when {
                 route == "status" -> StatusScreen(vm)
-                route.startsWith("item:") -> androidx.compose.runtime.key(route) { DetailScreen(vm, route.removePrefix("item:")) }
+                route.startsWith("item:") -> androidx.compose.runtime.key(route) {
+                    DetailScreen(vm, route.removePrefix("item:"), shortcut.takeIf { openItem == null }, consumeShortcut,
+                        onSetup = { consumeShortcut(); route = "status" })
+                }
                 else -> saved.SaveableStateProvider("inbox") {
-                    MainScreen(vm, onOpen = { route = "item:${it.id}" })
+                    MainScreen(vm, onOpen = { route = "item:${it.id}" }, onSetup = { route = "status" })
                 }
             }
         }
@@ -123,10 +152,12 @@ fun Screens(
 }
 
 @Composable
-private fun TopBar(route: String, onRoute: (String) -> Unit) {
+internal fun TopBar(route: String, onRoute: (String) -> Unit) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         if (route == "main") {
-            Text("Aico Alerts", color = Ns.accent, fontWeight = FontWeight.SemiBold, fontSize = 18.sp,
+            Icon(painterResource(R.drawable.ic_stat), null, tint = Ns.accent, modifier = Modifier.size(27.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Aico", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 22.sp,
                 modifier = Modifier.weight(1f).semantics { heading() })
             TextButton(onClick = { onRoute("status") }) { Text("This phone") }
         } else {
@@ -177,7 +208,7 @@ private fun extraHealthLine(line: String?): String? =
 private fun PairHint() {
     val ctx = LocalContext.current
     Text("Pair this phone", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
-    Text("Get alerts and answer questions here. Use the Aico tray on your computer for security key approvals.", color = Ns.text)
+    Text("Get alerts and answer questions here. After pairing, you can set up biometric approvals with your desktop security key.", color = Ns.text)
     Text("In Aico, choose “Pair this phone”, then “Open in the app”.", color = Ns.dim)
     Button(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/app") }) {
         Text("Open pairing in Aico")
@@ -200,7 +231,7 @@ private fun RefreshProblem(vm: MainViewModel, ui: ItemsUi) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit) {
+internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -> Unit) {
     val cfg by vm.config.collectAsState()
     val ui by vm.items.collectAsState()
     val live by vm.live.collectAsState()
@@ -217,18 +248,24 @@ private fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit) {
     val snap = ui.snapshot
     val partial = !snap?.unavailable.isNullOrEmpty()
     val stale = ui.error != null || live !is LiveState.Live || !ui.current
+    val firstApproval = snap?.needsYou?.firstOrNull { it.grantId != null }?.id
+    LaunchedEffect(firstApproval) {
+        if (firstApproval != null) { tab = 0; needsState.scrollToItem(0) }
+    }
     Column(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-            Text(healthLine(snap?.health, snap?.fetchedAt, stale), color = Ns.text, fontSize = 13.sp)
-            extraHealthLine(snap?.health?.line)?.let { Text(it, color = Ns.amber, fontSize = 12.sp) }
+        val healthProblem = extraHealthLine(snap?.health?.line)
+        if (stale || partial || healthProblem != null) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            if (stale && snap != null) Text("Saved at ${clock(snap.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
+            healthProblem?.let { Text(it, color = Ns.amber, fontSize = 12.sp) }
             LiveLine(live, ui.error)
             if (ui.error != null || partial) RefreshProblem(vm, ui)
         }
         PrimaryTabRow(selectedTabIndex = tab, containerColor = Ns.bg, contentColor = Ns.accent) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Needs you" + (snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" } ?: "")) })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recent") })
+            Tab(selected = tab == 0, onClick = { tab = 0 }, unselectedContentColor = Ns.dim,
+                text = { Text("Needs you" + (snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" } ?: "")) })
+            Tab(selected = tab == 1, onClick = { tab = 1 }, unselectedContentColor = Ns.dim, text = { Text("Recent") })
         }
-        val rows = if (tab == 0) snap?.needsYou else snap?.recent
+        val rows = if (tab == 0) snap?.needsYou?.sortedBy { it.grantId == null } else snap?.recent
         PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = { vm.refresh() }, modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize(), state = if (tab == 0) needsState else recentState) {
                 when {
@@ -244,7 +281,10 @@ private fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit) {
                             else -> "Nothing needs you."
                         })
                     }
-                    else -> items(rows, key = { it.id }) { RowItem(it, stale, onClick = { onOpen(it) }) }
+                    else -> items(rows, key = { it.id }) {
+                        if (tab == 0 && it.grantId != null) ApprovalCard(vm, it, ui.current, onSetup)
+                        else RowItem(it, stale, onClick = { onOpen(it) })
+                    }
                 }
             }
         }
@@ -258,12 +298,12 @@ private fun Note(text: String) {
 
 @Composable
 private fun RowItem(item: Item, stale: Boolean, onClick: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp)) {
-        Box(Modifier.width(3.dp).height(36.dp).background(Ns.severity(item.severity)))
+    Row(Modifier.fillMaxWidth().clickable(onClick = onClick).padding(horizontal = 18.dp, vertical = 14.dp)) {
+        Box(Modifier.padding(top = 7.dp).size(8.dp).background(Ns.severity(item.severity), CircleShape))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(item.title, color = Ns.text, fontWeight = FontWeight.Medium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (item.body.isNotBlank()) Text(item.body, color = Ns.dim, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Text(item.title, color = Ns.text, fontWeight = FontWeight.Medium, maxLines = 2, lineHeight = 21.sp, overflow = TextOverflow.Ellipsis)
+            if (item.body.isNotBlank()) Text(item.body, color = Ns.dim, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val time = if (!stale) item.age else item.ts.takeIf { it > 0 }?.let { clock(it) }
             val meta = listOfNotNull(item.state, time).filter { it.isNotBlank() }.joinToString(" · ")
             if (meta.isNotEmpty()) Text(meta, color = Ns.dim, fontSize = 12.sp)
@@ -275,17 +315,27 @@ private fun RowItem(item: Item, stale: Boolean, onClick: () -> Unit) {
 // ---------------------------------------------------------------- detail
 
 @Composable
-private fun DetailScreen(vm: MainViewModel, id: String) {
+internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, consumeShortcut: () -> Unit, onSetup: () -> Unit) {
     val ui by vm.items.collectAsState()
     val cfg by vm.config.collectAsState()
     val answers by vm.answers.collectAsState()
     val acting by vm.acting.collectAsState()
     val live by vm.live.collectAsState()
     val ctx = LocalContext.current
-    val current = ui.snapshot?.find(id)
+    val current = if (id.startsWith("a:")) ui.snapshot?.needsYou?.find { it.id == id } else ui.snapshot?.find(id)
+    LaunchedEffect(shortcut, ui) {
+        if (shortcut == id && vm.items.value.discardShortcut(id)) consumeShortcut()
+    }
+    if (current?.grantId != null) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            if (ui.error != null) RefreshProblem(vm, ui)
+            ApprovalCard(vm, current, ui.current, onSetup, shortcut == id && !ui.refreshing, consumeShortcut)
+        }
+        return
+    }
     // Pushes can arrive before the list. Only read the push file when the current list misses.
     val pushed by produceState<Item?>(null, id, current == null) {
-        if (current == null) value = vm.received(id)
+        if (current == null && !id.startsWith("a:")) value = vm.received(id)
     }
     val item = current ?: pushed
     val answer = answers[Item.rowIdOf(id)]
@@ -296,6 +346,7 @@ private fun DetailScreen(vm: MainViewModel, id: String) {
             Note(answer ?: when {
                 ui.refreshing || !ui.current && ui.error == null -> "Loading…"
                 incomplete -> "Couldn’t find this item in the saved list."
+                id.startsWith("a:") -> "This request is no longer pending."
                 else -> "This item is no longer on the list."
             })
             if (!incomplete) TextButton(onClick = vm::refresh, enabled = !ui.refreshing) { Text("Refresh") }
@@ -388,7 +439,7 @@ private fun KeyValue(k: String, v: String) {
 // ---------------------------------------------------------------- status
 
 @Composable
-private fun StatusScreen(vm: MainViewModel) {
+internal fun StatusScreen(vm: MainViewModel) {
     val ctx = LocalContext.current
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) { tick++; onPauseOrDispose { } }
@@ -401,6 +452,12 @@ private fun StatusScreen(vm: MainViewModel) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Pairing(vm)
         HorizontalDivider(color = Ns.line)
+        if (cfg != null) {
+            ApprovalSettings(vm)
+            HorizontalDivider(color = Ns.line)
+            val ui by vm.items.collectAsState()
+            Text(healthLine(ui.snapshot?.health, ui.snapshot?.fetchedAt, !ui.current), fontSize = 13.sp, color = Ns.dim)
+        }
         Section("Notifications")
         StatusRow(if (st.notifications) "Allowed" else "Android is blocking notifications", st.notifications) {
             if (!st.notifications) TextButton(onClick = {

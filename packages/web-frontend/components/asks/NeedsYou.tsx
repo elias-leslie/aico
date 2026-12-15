@@ -97,6 +97,20 @@ export function NeedsYouLauncher(props: Partial<WaitingSessions>) {
   )
 }
 
+function PendingGrants({
+  taps,
+}: {
+  taps: React.ComponentProps<typeof ApprovalCard>['tap'][]
+}) {
+  return taps.length ? (
+    <ul className="flex flex-col gap-2.5" aria-label="Pending approvals">
+      {taps.map((tap) => (
+        <ApprovalCard key={tap.id} tap={tap} />
+      ))}
+    </ul>
+  ) : null
+}
+
 /** Needs you as a standalone page (`/needs-you`): FIDO key taps first, then open asks inline.
  * Answered asks now live in History (`/history?tab=answered`). */
 export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
@@ -212,6 +226,7 @@ export function NeedsYouPage({ focus = null }: { focus?: string | null }) {
           isLoading={isLoading}
           isError={isError}
           refetch={refetch}
+          fallback={<PendingGrants taps={taps} />}
         >
           {taps.length === 0 && waiting.length === 0 ? (
             <Note>
@@ -331,13 +346,14 @@ export function NeedsYouSection({
 
   const total = waiting.length + taps.length + waitingSessions.length
   const problem = unreachable || isError
-  const head: GlanceHead = problem
-    ? { value: unreachable ? 'Can’t reach' : 'Couldn’t read', tone: 'failed' }
-    : isLoading && !known
-      ? { value: 'Checking…', tone: null }
-      : total > 0
-        ? { value: `${total} waiting`, tone: 'warn' }
-        : { value: 'Nothing waiting', tone: null }
+  const head: GlanceHead =
+    problem && !taps.length
+      ? { value: unreachable ? 'Can’t reach' : 'Couldn’t read', tone: 'failed' }
+      : isLoading && !known && !taps.length
+        ? { value: 'Checking…', tone: null }
+        : total > 0
+          ? { value: `${total} waiting`, tone: 'warn' }
+          : { value: 'Nothing waiting', tone: null }
   const body = (
     <>
       {sent && (
@@ -351,6 +367,7 @@ export function NeedsYouSection({
         isLoading={isLoading}
         isError={isError}
         refetch={refetch}
+        fallback={<PendingGrants taps={taps} />}
       >
         {total === 0 ? (
           <div className={styles.quiet}>

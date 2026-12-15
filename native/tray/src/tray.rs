@@ -183,12 +183,15 @@ fn needs_text(n: usize) -> String {
     if n == 1 { "1 needs you".into() } else { format!("{n} need you") }
 }
 
+pub(crate) fn approval_count(n: usize) -> String {
+    if n == 1 { "1 approval".into() } else { format!("{n} approvals") }
+}
+
 fn tooltip_at(v: &View, now: f64) -> String {
     let asks = match v.asks.len() {
         _ if v.grants_unknown => "approvals unavailable".to_string(),
         0 => "no approvals waiting".to_string(),
-        1 => "1 approval waiting".to_string(),
-        n => format!("{n} approvals waiting"),
+        n => format!("{} waiting", approval_count(n)),
     };
     let needs = needs_count(v, now).filter(|n| *n > 0).map(|n| format!("{}, ", needs_text(n))).unwrap_or_default();
     let questions = match v.aico.open {
@@ -198,7 +201,8 @@ fn tooltip_at(v: &View, now: f64) -> String {
         n => format!("{n} questions, "),
     };
     let quiet = if v.quiet_until > 0.0 { format!(", quiet until {}", clock(v.quiet_until)) } else { String::new() };
-    capital(&format!("{needs}{questions}{asks}, {}{quiet}", new_text(v.unread)))
+    let waiting = if v.asks.is_empty() { format!("{questions}{needs}{asks}, ") } else { format!("{asks}, {questions}{needs}") };
+    capital(&format!("{waiting}{}{quiet}", new_text(v.unread)))
 }
 
 fn capital(t: &str) -> String {
@@ -257,10 +261,14 @@ pub(crate) fn is_sep(id: i32) -> bool {
     id == SEP_ID
 }
 
-/// The menu at `now`, in order: health, what waits (an unknown part says unknown, never zero), Open inbox (the panel
-/// lists and answers everything), Aico's asks, open access with its End button, then the board and the quiet hour.
+/// Lead with approval review when a request is live. It opens the inbox, never grants access itself.
 pub fn rows_at(v: &View, now: f64) -> Vec<Row> {
     let mut out = Vec::new();
+    let asks = v.asks.iter().filter(|a| a.expires > now).count();
+    let review = asks > 0 && !v.grants_unknown;
+    if review {
+        out.push(row(INBOX_ID, format!("Review {}", approval_count(asks))));
+    }
     let current = now - v.needs_you_at <= crate::published::SUMMARY_MAX_AGE_S;
     let health = v.health.as_deref().filter(|_| current).unwrap_or("Health unknown: no current status");
     out.push(note(HEALTH_ID, health.to_string()));
@@ -269,18 +277,17 @@ pub fn rows_at(v: &View, now: f64) -> Vec<Row> {
         out.push(note(QUIET_NOTE_ID, format!("Quiet until {}: only approvals about to expire come up", clock(v.quiet_until))));
     }
     let needs = needs_count(v, now);
-    // what the board waits on leads, so the header never reads as all clear while something needs the owner
     let lead = needs.filter(|n| *n > 0).map(|n| format!("{} · ", needs_text(n))).unwrap_or_default();
-    let asks = v.asks.iter().filter(|a| a.expires > now).count();
-    let waiting = match asks {
-        _ if v.grants_unknown => "approvals unavailable".to_string(),
-        0 => "no approvals waiting".to_string(),
-        1 => "1 approval waiting".to_string(),
-        n => format!("{n} approvals waiting"),
-    };
-    out.push(note(HEAD_ID, capital(&format!("{lead}{waiting} · {}", new_text(v.unread)))));
-    let n = label_at(v, now); // the number beside the icon
-    out.push(row(INBOX_ID, if n.is_empty() { "Open inbox".into() } else { format!("Open inbox ({n})") }));
+    if review {
+        if !lead.is_empty() || v.unread != Some(0) {
+            out.push(note(HEAD_ID, capital(&format!("{lead}{}", new_text(v.unread)))));
+        }
+    } else {
+        let waiting = if v.grants_unknown { "approvals unavailable" } else { "no approvals waiting" };
+        out.push(note(HEAD_ID, capital(&format!("{lead}{waiting} · {}", new_text(v.unread)))));
+        let n = label_at(v, now);
+        out.push(row(INBOX_ID, if n.is_empty() { "Open inbox".into() } else { format!("Open inbox ({n})") }));
+    }
     // Aico's own asks (questions agents put to the owner there): hidden at 0, unknown when Tether stopped writing
     if now - v.aico.at > crate::published::AICO_MAX_AGE_S {
         out.push(note(AICO_ID, "Questions unknown (Tether not reporting)"));
@@ -658,11 +665,13 @@ mod tests {
         v.needs_you_at = NOW - 30.0;
         let rows = rows_at(&v, NOW);
         let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
-        assert_eq!(ids, vec![HEALTH_ID, HEAD_ID, INBOX_ID, GRANT_BASE, END_BASE, SEP_ID, BOARD_ID, QUIET_ID]);
+        assert_eq!(ids, vec![INBOX_ID, HEALTH_ID, HEAD_ID, GRANT_BASE, END_BASE, SEP_ID, BOARD_ID, QUIET_ID]);
         assert!(rows.iter().all(|r| r.kids.is_empty())); // no submenus: GNOME's tray never opened them
-        assert_eq!(rows[1].label, "4 need you · 2 approvals waiting · 1 new notification");
-        assert!(!rows[1].enabled);
-        assert_eq!(rows[2].label, "Open inbox (7)"); // the number beside the icon: 2 approvals, 4 problems, 1 report
+        assert_eq!(rows[0].label, "Review 2 approvals");
+        assert!(rows[0].enabled);
+        assert_eq!(rows[2].label, "4 need you · 1 new notification");
+        assert!(!rows[2].enabled);
+        assert_eq!(tooltip_at(&v, NOW), "2 approvals waiting, 4 need you, 1 new notification");
         assert!(rows[3].label.starts_with("GitHub admin access open until ") && !rows[3].enabled);
         assert_eq!(rows[4].label, "End access now");
         assert_eq!(rows[6].label, "Status: 4 need you");

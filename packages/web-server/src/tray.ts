@@ -26,6 +26,7 @@ import { counted, type ShownRow, type StatusStore, type StatusView } from '@aico
 import type { Approval, Ask } from './asks'
 import { fromThisMachine } from './guard'
 import { objectBody, type Router } from './http'
+import { currentNotices, liveCardKeys } from './inbox'
 import { HttpError } from './tether'
 
 const HEX12 = /^[0-9a-f]{12}$/
@@ -260,9 +261,10 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
         id: tap.id,
         kind,
         title: tap.title,
-        body: 'Use your security key to approve or deny this request.',
+        body: tap.reason || 'Use your security key to approve or deny this request.',
+        ...(tap.requester ? { requester: tap.requester } : {}),
         left: tap.expiresInS,
-        left_text: `${Math.max(1, Math.round(tap.expiresInS / 60))} min left`,
+        left_text: `Expires in ${Math.max(1, Math.round(tap.expiresInS / 60))} min`,
         open: tap.url,
         notice: null,
         actions: [
@@ -327,10 +329,12 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
   // The notice log the corner cards and the unread count read, oldest first.
   // Every notice in the lookback decides what is unread and what ended; only the log is cut.
   const recent = input.notices.filter((stored) => stored.receivedAt >= now - LOOKBACK_MS)
+  const cards = liveCardKeys(input.asks, input.approvals)
   const log: Record<string, unknown>[] = []
   const ended = new Map<string, number | null>()
   for (const stored of recent) {
     const { notice } = stored
+    if (notice.source === 'aico' && notice.key && cards.has(notice.key)) continue
     ended.set(stored.id, expired(stored, now) ? now : endedAt(stored, recent))
     // The log is what the corner cards and the unread count read, so it holds only what pops up
     // (popsUp in packages/notify phone.ts). An info or ok notice, such as "nothing left to do",
@@ -391,19 +395,21 @@ export function buildTray(input: TrayInput): Record<string, unknown> {
   // that asks something is a question (its ask), and a Status alert is the Status row.
   // Show each model once, as its active check or the newest report on that route.
   const models = new Set(problems.map(({ id }) => id.replace(/^model-repair:/, 'model-health:')))
-  const reports = recent.filter(({ id, notice, askId, receivedAt }) => {
-    if (notice.source === 'aico' && notice.key?.startsWith('model-health:')) {
-      if (models.has(notice.key)) return false
-      models.add(notice.key)
-    }
-    return (
-      SEVERE.has(notice.severity) &&
-      askId === null &&
-      !isStatusAlert(notice, host) &&
-      !readAt(id, receivedAt) &&
-      ended.get(id) === null
-    )
-  })
+  const reports = currentNotices(recent, now, cards, marks).filter(
+    ({ id, notice, askId, receivedAt }) => {
+      if (notice.source === 'aico' && notice.key?.startsWith('model-health:')) {
+        if (models.has(notice.key)) return false
+        models.add(notice.key)
+      }
+      return (
+        SEVERE.has(notice.severity) &&
+        askId === null &&
+        !isStatusAlert(notice, host) &&
+        !readAt(id, receivedAt) &&
+        ended.get(id) === null
+      )
+    },
+  )
   const notifications = reports.map((stored) => {
     const card = noticeCard(stored)
     return {

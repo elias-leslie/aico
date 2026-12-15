@@ -191,6 +191,15 @@ describe('the tray read', () => {
 })
 
 describe('agent reports', () => {
+  it('keeps a critical issue visible through quieter updates until it recovers', () => {
+    const key = 'disk:root'
+    const critical = send({ severity: 'critical', key, title: 'Disk full' }, NOW - 600000)
+    send({ severity: 'info', key, title: 'Checking disk' }, NOW - 400000)
+    expect(read().notifications.map((n: { id: string }) => n.id)).toContain(critical)
+    send({ severity: 'ok', key, title: 'Disk recovered' }, NOW - 100000)
+    expect(read().notifications).toEqual([])
+  })
+
   it('lists unread warnings and criticals, not info, and counts them as new', () => {
     const warn = send({ severity: 'warning' })
     send({ severity: 'info', title: 'FYI', body: 'x' })
@@ -330,6 +339,29 @@ describe('agent reports', () => {
 })
 
 describe('questions and approvals', () => {
+  it('uses one card and one popup per live approval or blocking question', () => {
+    const id = 'e'.repeat(32)
+    const question = ask('abcdef012345', { blocking: true })
+    for (const key of [`approve:elevate:${id}`, `ask:${question.id}`])
+      send({ source: 'aico', key, interrupt: 'needs-you', severity: 'warning' })
+    const tray = read({
+      asks: [question],
+      approvals: [
+        {
+          id,
+          title: 'Open Chrome?',
+          reason: 'Review billing',
+          url: `https://aico.example/grants?request=${id}`,
+          expiresInS: 60,
+        },
+      ],
+    })
+    expect(tray.notifications).toEqual([])
+    expect(tray.read_marks.pushes).toHaveLength(2)
+    expect(tray.approvals[0].body).toBe('Review billing')
+    expect(read({ asks: null, approvals: null }).notifications).toHaveLength(2)
+  })
+
   it('lists the open Tether asks, blocking first, but not the ask a failing row raised', () => {
     const rowAsk = ask('aaaaaaaaaaaa', { question: 'Trends failed on here' })
     const older = ask('bbbbbbbbbbbb', { createdAt: NOW - 3_600_000 })
@@ -369,7 +401,7 @@ describe('questions and approvals', () => {
       ],
     })
     expect(tray.approvals).toHaveLength(1)
-    expect(tray.approvals[0]).toMatchObject({ id, kind: 'elevate', left_text: '10 min left' })
+    expect(tray.approvals[0]).toMatchObject({ id, kind: 'elevate', left_text: 'Expires in 10 min' })
     expect(tray.approvals[0].actions[0]).toMatchObject({
       id: 'approve',
       tier: 'key',

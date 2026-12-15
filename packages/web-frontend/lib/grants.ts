@@ -8,6 +8,9 @@ export interface GrantRequest {
   reason: string
   agent: string
   state: string
+  mobile_approval?: boolean
+  minutes?: number
+  grant?: string
   /** Seconds since the epoch. */
   expires: number
   /** When it was ended or withdrawn, in seconds. */
@@ -78,6 +81,8 @@ function classify(
     live: isLive,
   })
   switch (request.state) {
+    case 'applied':
+      return make('ended', 'Enrolled', `Enrolled ${formatWhen(endedMs, now)}`)
     case 'approved':
       return live
         ? make('open', 'Open', `Ends ${formatWhen(expiresMs, now)}`, true)
@@ -87,7 +92,9 @@ function classify(
         ? make(
             'waiting',
             'Waiting',
-            `Approve or deny with your security key in the Aico tray on your computer. Expires ${formatWhen(expiresMs, now)}`,
+            request.mobile_approval
+              ? `Expires ${formatWhen(expiresMs, now)}`
+              : `Approve or deny with your security key in the Aico tray on your computer. Expires ${formatWhen(expiresMs, now)}`,
             true,
           )
         : make(
@@ -166,6 +173,8 @@ export function grantUseLine(
   uses: readonly GrantUse[],
   now: number,
 ): string | null {
+  if (item.request.state === 'applied' || item.request.grant === 'test')
+    return null
   const mine = uses
     .filter((u) => u.event === 'use' && u.id === item.request.id)
     .map((u) => u.at * 1000)

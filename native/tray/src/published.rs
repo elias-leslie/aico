@@ -34,7 +34,8 @@ pub struct Waiting {
     pub titled: bool,
 }
 
-/// Still-open access requests the service pushed (a quiet repeat of a still-open one is skipped), soonest deadline last.
+/// Open requests, soonest deadline first. The host list is authoritative for elevation, including
+/// device enrollments that intentionally never receive a phone push.
 pub fn waiting(public: &Value, log: &Value, now: f64) -> Vec<Waiting> {
     let mut out = Vec::new();
     let empty = Vec::new();
@@ -42,7 +43,8 @@ pub fn waiting(public: &Value, log: &Value, now: f64) -> Vec<Waiting> {
     for r in public["requests"].as_array().unwrap_or(&empty) {
         let id = r["id"].as_str().unwrap_or("");
         let kind = r["kind"].as_str().unwrap_or("");
-        if r["state"] != "pending" || !KINDS.contains(&kind) || !crate::proto::valid_id(id) || r["pushed"] == false {
+        if r["state"] != "pending" || !KINDS.contains(&kind) || !crate::proto::valid_id(id)
+            || (kind != "elevate" && r["pushed"] == false) {
             continue;
         }
         let expires = r["expires"].as_f64().unwrap_or(r["created"].as_f64().unwrap_or(0.0) + TTL_S);
@@ -57,7 +59,7 @@ pub fn waiting(public: &Value, log: &Value, now: f64) -> Vec<Waiting> {
         let body = e.and_then(|e| e["body"].as_str()).unwrap_or("").to_string();
         out.push(Waiting { id: id.into(), kind: kind.into(), expires, title, body, titled: e.is_some() });
     }
-    out.sort_by(|a, b| b.expires.total_cmp(&a.expires));
+    out.sort_by(|a, b| a.expires.total_cmp(&b.expires));
     out
 }
 
@@ -207,6 +209,31 @@ mod tests {
         assert_eq!((w[0].title.as_str(), w[0].titled), ("Run sh as root?", true));
         let w = waiting(&public, &json!([]), 1000.0);
         assert_eq!((w[0].title.as_str(), w[0].titled), ("Approve: sh", false));
+    }
+
+    #[test]
+    fn local_grants_including_device_enrollment_do_not_depend_on_a_phone_push() {
+        for grant in ["phone-enroll", "browser-enroll", "owner-chrome"] {
+            let mut host = json!({"requests": [{
+                "id": "a".repeat(32), "kind": "elevate", "grant": grant, "title": "Review this request",
+                "pushed": false, "state": "pending", "expires": 2000.0
+            }]});
+            let w = waiting(&host, &json!([]), 1000.0);
+            assert_eq!(w.len(), 1);
+            assert_eq!(w[0].title, "Review this request");
+            assert!(waiting(&host, &json!([]), 2000.0).is_empty());
+            host["requests"][0]["state"] = json!("applied");
+            assert!(waiting(&host, &json!([]), 1000.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn the_first_automatic_card_is_the_first_approval_to_expire() {
+        let public = json!({"requests": [
+            {"id": "a".repeat(32), "kind": "elevate", "state": "pending", "expires": 2000.0},
+            {"id": "b".repeat(32), "kind": "elevate", "state": "pending", "expires": 1500.0}]});
+        let w = waiting(&public, &json!([]), 1000.0);
+        assert_eq!(w[0].id, "b".repeat(32));
     }
 
     #[test]

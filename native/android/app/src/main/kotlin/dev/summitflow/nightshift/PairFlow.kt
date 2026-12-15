@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Build
 import dev.summitflow.nightshift.alarm.OutageAlarm
 import dev.summitflow.nightshift.crypto.B64
+import dev.summitflow.nightshift.crypto.ApprovalKey
 import dev.summitflow.nightshift.crypto.DeviceKeys
 import dev.summitflow.nightshift.data.Config
 import dev.summitflow.nightshift.data.Store
@@ -64,6 +65,7 @@ object PairFlow {
             is ApiResult.Ok -> {
                 store.replaceConfig(cfg.copy(deviceId = r.json.str("device_id") ?: cfg.deviceId, name = r.json.str("name") ?: ""))
                 old?.let { if (it.keySlot != slot) dropQuietly(it.keySlot) }
+                old?.let { runCatching { ApprovalKey.forget(it.deviceId) } }
                 OutageAlarm.schedule(ctx)
                 Updater.schedule(ctx)
                 null
@@ -75,7 +77,9 @@ object PairFlow {
 
     fun unpair(ctx: Context) {
         OutageAlarm.cancel(ctx)
-        Store.get(ctx).wipe()
+        val store = Store.get(ctx)
+        store.config()?.let { runCatching { ApprovalKey.forget(it.deviceId) } }
+        store.wipe()
         try { DeviceKeys.dropAll() } catch (_: Exception) { }
     }
 }

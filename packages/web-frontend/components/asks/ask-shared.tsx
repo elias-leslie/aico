@@ -103,28 +103,45 @@ export function AsksState({
   isLoading,
   isError,
   refetch,
+  fallback,
   children,
 }: {
   unreachable: boolean
   isLoading: boolean
   isError: boolean
+  fallback?: ReactNode
   refetch: () => unknown
   children: ReactNode
 }) {
-  if (unreachable) return <Note>Questions show here once it answers.</Note>
-  if (isLoading) return <Note>Loading questions…</Note>
+  if (unreachable)
+    return (
+      <>
+        {fallback}
+        <Note>Questions show here once it answers.</Note>
+      </>
+    )
+  if (isLoading)
+    return (
+      <>
+        {fallback}
+        <Note>Loading questions…</Note>
+      </>
+    )
   if (isError)
     return (
-      <Note>
-        Couldn’t load questions.{' '}
-        <button
-          type="button"
-          className="lantern-btn ghost small"
-          onClick={() => void refetch()}
-        >
-          Try again
-        </button>
-      </Note>
+      <>
+        {fallback}
+        <Note>
+          Couldn’t load questions.{' '}
+          <button
+            type="button"
+            className="lantern-btn ghost small"
+            onClick={() => void refetch()}
+          >
+            Try again
+          </button>
+        </Note>
+      </>
     )
   return <>{children}</>
 }

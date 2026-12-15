@@ -1,13 +1,13 @@
 //! The inbox panel (`aico-tray panel`): one scrollable window above the tray, in the approval card's place and
-//! style, so problems, approvals and questions need no website. Sections: Needs you (the open Status problems),
-//! Approvals (open asks), Questions (agents' Tether asks), Notifications (agent reports nobody has read). Everything
-//! comes from aico-web's tray door (`GET /api/tray`, items.rs), whose words the Status page shows too, so both say
+//! style, so problems, approvals and questions need no website. Approvals first, then agent questions, open Status
+//! problems and unread notifications. Everything comes from aico-web's tray door (`GET /api/tray`, items.rs),
+//! whose words the Status page shows too, so both say
 //! the same: the panel adds no wording of its own to a row. A choice is answered here over Tether's socket (ask.rs).
-//! A row shows severity, title, two or three lines and its age and source; Enter or a click expands it in place (the
+//! Enter or a click opens the full security-key review for an approval. Other rows expand in place (the
 //! notification card's own parts: notice.rs) with its actions, which come with the data (id, label, tier). Approve is
 //! the only key-tier action: it opens the approval card. Open goes to the item's own place; Mark read is view state.
 //! Header: Status, Mark all read, close. Escape closes; the arrows move between rows. It re-reads every 15 seconds
-//! while open, and at once when Tether's feed changes.
+//! while open, and at once when grants or Tether's feed change.
 
 use crate::notice::{self, label, s};
 use crate::{ask, browser, notices, published};
@@ -24,6 +24,11 @@ const CSS: &str = "
 .ns-panel list { background-color: transparent; }
 .ns-panel row.ns-item { border-radius: 10px; padding: 10px 12px; margin: 2px 0; background-color: #15171b; }
 .ns-panel row.ns-item:hover { background-color: #23262c; }
+.ns-panel row.ns-item.ns-approval { background-color: #272118; border: 1px solid #936925; padding: 14px; }
+.ns-panel row.ns-item.ns-approval:hover { background-color: #332b1e; }
+.ns-panel row.ns-approval label.ns-row-t { font-size: 1.15em; }
+.ns-panel row.ns-approval label.ns-meta { color: #ffce83; }
+.ns-panel row.ns-approval button.ns-go { padding: 5px 12px; font-weight: bold; }
 .ns-panel row.ns-item:focus { outline: 2px solid #ffbd52; outline-offset: -2px; }
 .ns-panel button:focus-visible { outline: 2px solid #ffbd52; outline-offset: 1px; }
 .ns-panel button.ns-quick { padding: 0 8px; min-height: 0; }
@@ -87,12 +92,6 @@ fn sev_word(s: &str) -> &'static str {
 pub fn summary(data: &Value, questions: &Result<Vec<Value>, String>) -> String {
     let c = &data["counts"];
     let mut parts = Vec::new();
-    match c["needs"].as_u64() {
-        _ if data["snapshot"] == "missing" => parts.push("status unavailable".into()),
-        Some(0) => {}
-        Some(n) => parts.push(count(n as usize, "problem", "problems")),
-        None => parts.push("status unavailable".into()),
-    }
     match c["approvals"].as_u64() {
         Some(0) => {}
         Some(n) => parts.push(count(n as usize, "approval waiting", "approvals waiting")),
@@ -106,6 +105,12 @@ pub fn summary(data: &Value, questions: &Result<Vec<Value>, String>) -> String {
             }
         }
         Err(_) => parts.push("questions unknown".into()),
+    }
+    match c["needs"].as_u64() {
+        _ if data["snapshot"] == "missing" => parts.push("status unavailable".into()),
+        Some(0) => {}
+        Some(n) => parts.push(count(n as usize, "problem", "problems")),
+        None => parts.push("status unavailable".into()),
     }
     // the Notifications the tray rule keeps: problems still open, and what the owner hasn't read
     if let Some(n) = c["open"].as_u64().filter(|n| *n > 0) {
@@ -140,10 +145,59 @@ pub fn lines(data: &Value, questions: &Result<Vec<Value>, String>, now: f64, lin
     // A section that is known to be empty says nothing (one line below covers all four); one that may not be says
     // unknown, never nothing.
     let mut quiet = 0;
-    match (known, needs.len()) {
-        (false, _) => out.push(Line::Head("NEEDS YOU · UNKNOWN".into())),
+    let mut asks: Vec<_> = data["approvals"].as_array().unwrap_or(&empty).iter().collect();
+    asks.sort_by_key(|a| a["left"].as_u64().unwrap_or(u64::MAX));
+    let available = data["approvals"].is_array() && data["counts"].get("approvals") != Some(&Value::Null);
+    match (available, asks.len()) {
+        (false, _) => out.push(Line::Head("APPROVALS · UNKNOWN".into())),
         (true, 0) => quiet += 1,
-        (true, n) => out.push(Line::Head(format!("NEEDS YOU ({n})"))),
+        (true, n) => out.push(Line::Head(format!("APPROVALS ({n})"))),
+    }
+    for a in asks {
+        let meta = [s(a, "left_text"), s(a, "requester")].into_iter()
+            .filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        out.push(Line::Item(Item {
+            key: format!("ask:{}", s(a, "id")), severity: "warning".into(), title: s(a, "title").into(),
+            text: s(a, "body").into(), meta, pills: vec![],
+            unread: true, actions: a["actions"].as_array().cloned().unwrap_or_default(), card: Value::Null, more: vec![],
+            question: Value::Null,
+        }));
+    }
+    // the door lists open asks only
+    let live: Result<Vec<&Value>, &String> = questions.as_ref().map(|qs| qs.iter().filter(|q| s(q, "state") == "open").collect());
+    match live {
+        Err(e) => out.push(Line::Head(format!("QUESTIONS · UNKNOWN ({e})"))),
+        Ok(qs) if qs.is_empty() => quiet += 1,
+        Ok(mut qs) => {
+            qs.sort_by_key(|q| q["blocking"] != true);
+            out.push(Line::Head(format!("QUESTIONS ({})", qs.len())));
+            for q in qs {
+                let who = q["requester"].as_str().unwrap_or("An agent"); // no session id: the owner reads it
+                let age = notices::ago(now - q["createdAt"].as_f64().unwrap_or(0.0) / 1000.0);
+                let meta = if q["blocking"] == true { format!("{who} · {age} · the agent is waiting") } else { format!("{who} · {age}") };
+                let mut actions = Vec::new();
+                if let Some(url) = link(s(q, "id")) {
+                    actions.push(json!({"id": "open", "label": "Open in Aico", "tier": "view", "url": url,
+                                        "hint": "The question in Aico, where the agent asked it."}));
+                }
+                // Only the form's actual inputs. The server updates age and age_text on every refresh;
+                // including those in the row identity would discard an unsent answer and its selection.
+                let form = json!({"id": q["id"], "question": "", "body": q["body"], "command": q["command"],
+                                  "state": q["state"], "answer": q["answer"], "note": q["note"],
+                                  "options": q["options"], "recommended": q["recommended"]});
+                out.push(Line::Item(Item {
+                    key: format!("q:{}", s(q, "id")), severity: if q["blocking"] == true { "warning" } else { "info" }.into(),
+                    title: s(q, "question").into(), text: s(q, "body").into(), meta,
+                    pills: vec![], unread: s(q, "state") == "open", actions, card: Value::Null,
+                    more: vec![], question: form,
+                }));
+            }
+        }
+    }
+    match (known, needs.len()) {
+        (false, _) => out.push(Line::Head("STATUS · UNKNOWN".into())),
+        (true, 0) => quiet += 1,
+        (true, n) => out.push(Line::Head(format!("STATUS ({n})"))),
     }
     for n in needs {
         let opened = match s(n, "age_text") {
@@ -161,50 +215,6 @@ pub fn lines(data: &Value, questions: &Result<Vec<Value>, String>, now: f64, lin
             more: [text, vec![s(n, "answered").to_string()]].concat().into_iter().filter(|l| !l.is_empty()).collect(),
             question: Value::Null,
         }));
-    }
-    let asks = data["approvals"].as_array().unwrap_or(&empty);
-    let available = data["approvals"].is_array() && data["counts"].get("approvals") != Some(&Value::Null);
-    match (available, asks.len()) {
-        (false, _) => out.push(Line::Head("APPROVALS · UNKNOWN".into())),
-        (true, 0) => quiet += 1,
-        (true, n) => out.push(Line::Head(format!("APPROVALS ({n})"))),
-    }
-    for a in asks {
-        out.push(Line::Item(Item {
-            key: format!("ask:{}", s(a, "id")), severity: "warning".into(), title: s(a, "title").into(),
-            text: notices::desk_body(s(a, "body"), false), meta: s(a, "left_text").into(), pills: vec![],
-            unread: true, actions: a["actions"].as_array().cloned().unwrap_or_default(), card: Value::Null, more: vec![],
-            question: Value::Null,
-        }));
-    }
-    // the door lists open asks only
-    let live: Result<Vec<&Value>, &String> = questions.as_ref().map(|qs| qs.iter().filter(|q| s(q, "state") == "open").collect());
-    match live {
-        Err(e) => out.push(Line::Head(format!("QUESTIONS · UNKNOWN ({e})"))),
-        Ok(qs) if qs.is_empty() => quiet += 1,
-        Ok(qs) => {
-            out.push(Line::Head(format!("QUESTIONS ({})", qs.len())));
-            for q in qs {
-                let who = q["requester"].as_str().unwrap_or("An agent"); // no session id: the owner reads it
-                let age = notices::ago(now - q["createdAt"].as_f64().unwrap_or(0.0) / 1000.0);
-                let state = match s(q, "state") {
-                    "answered" => format!("you answered: {}", q["answer"].as_str().or(q["note"].as_str()).unwrap_or("a note")),
-                    _ if q["blocking"] == true => "the agent is waiting".into(),
-                    _ => "waiting for your answer".into(),
-                };
-                let mut actions = Vec::new();
-                if let Some(url) = link(s(q, "id")) {
-                    actions.push(json!({"id": "open", "label": "Open in Aico", "tier": "view", "url": url,
-                                        "hint": "The question in Aico, where the agent asked it."}));
-                }
-                out.push(Line::Item(Item {
-                    key: format!("q:{}", s(q, "id")), severity: if q["blocking"] == true { "warning" } else { "info" }.into(),
-                    title: s(q, "question").into(), text: s(q, "body").into(), meta: format!("{who} · {age} · {state}"),
-                    pills: vec![], unread: s(q, "state") == "open", actions, card: Value::Null,
-                    more: vec![], question: (*q).clone(),
-                }));
-            }
-        }
     }
     let rows = data["notifications"].as_array().unwrap_or(&empty);
     // the rows here that are new (pushes listed under Needs you or past the website's cap count in the summary only)
@@ -248,6 +258,7 @@ struct Panel {
     win: gtk::Window,
     list: gtk::ListBox,
     scroll: gtk::ScrolledWindow,
+    brand: gtk::Stack,
     summary: gtk::Label,
     health: gtk::Label,
     mark: gtk::Button,
@@ -261,12 +272,14 @@ struct Panel {
     shown: RefCell<Vec<String>>, // what each listed row was built from, in order
     rows: RefCell<HashMap<String, (String, gtk::ListBoxRow)>>, // rows kept while unchanged (an answer being picked)
     loading: Cell<bool>,
+    last_read: Cell<f64>,
     again: Cell<bool>,
     busy: Cell<bool>,
     sig: RefCell<Vec<f64>>,
     cap: Cell<i32>, // the list's tallest before it scrolls
     hover: Cell<bool>, // the pointer is over the panel: rows are not added, removed or moved under it
-    held: RefCell<Option<(Value, Questions)>>, // a read that would move rows, shown once the pointer leaves
+    held: RefCell<Option<(Value, Questions)>>, // a read that would move rows during a click or reply
+    after_review: Cell<Option<u64>>, // the first read started after the security-key card closes
     then: RefCell<Option<(String, String)>>,
     tx: async_channel::Sender<Msg>,
     main: glib::MainLoop,
@@ -304,6 +317,7 @@ fn load(p: &Shared) {
         return;
     }
     p.again.set(false);
+    p.last_read.set(crate::daemon::now());
     *p.sig.borrow_mut() = signature();
     let (tx, g) = (p.tx.clone(), p.gen.get() + 1);
     p.gen.set(g);
@@ -323,7 +337,7 @@ pub fn questions(data: &Value) -> Result<Vec<Value>, String> {
     data["questions"].as_array().cloned().ok_or_else(|| "Aico has no question list yet".to_string())
 }
 
-/// Whether the owner is typing in a row (an answer to a question): a re-read then waits, so nothing they typed is lost.
+/// Keep the focused form in place while typing. Fetches continue so new approvals reach the header.
 fn typing(p: &Shared) -> bool {
     gtk::prelude::GtkWindowExt::focus(&p.win).is_some_and(|w| w.is::<gtk::Text>() || w.is::<gtk::Entry>())
 }
@@ -346,8 +360,11 @@ fn render(p: &Shared) {
         health = if health.is_empty() { t.clone() } else { format!("{t} · {health}") };
     }
     p.health.set_text(&health);
-    p.health.set_visible(!health.is_empty());
-    p.mark.set_sensitive(data["counts"]["unread"].as_u64().is_some_and(|n| n > 0) && data["at"].as_f64().is_some_and(|t| t > 0.0));
+    // Keep stale/error messages visible. Routine health is already available from Status.
+    p.health.set_visible(!health.is_empty() && (data["snapshot"] != "fresh" || p.status.borrow().contains_key("")));
+    p.dash.set_tooltip_text(Some(&health));
+    p.mark.set_visible(data["counts"]["unread"].as_u64().is_some_and(|n| n > 0));
+    p.mark.set_sensitive(data["at"].as_f64().is_some_and(|t| t > 0.0));
     p.dash.set_sensitive(!crate::status_host().is_empty());
     drop(data);
     drop(qs);
@@ -398,7 +415,12 @@ fn render(p: &Shared) {
             }
         }
         (Some(w), _) => {
-            w.grab_focus();
+            // GTK's default focus handler selects all. Reattaching the same draft must leave its caret alone.
+            if let Some(field) = w.downcast_ref::<gtk::Text>() {
+                field.grab_focus_without_selecting();
+            } else {
+                w.grab_focus();
+            }
         }
         (None, Some(r)) => {
             r.grab_focus();
@@ -456,6 +478,23 @@ fn moves(shown: &[String], all: &[Line]) -> bool {
     !shown.is_empty() && was != now
 }
 
+fn new_approval(shown: &Value, incoming: &Value) -> bool {
+    incoming["approvals"].as_array().is_some_and(|rows| rows.iter().any(|a| {
+        let id = s(a, "id");
+        !id.is_empty() && !shown["approvals"].as_array().is_some_and(|old| old.iter().any(|r| r["id"] == id))
+    }))
+}
+
+fn show_held(p: &Shared) {
+    p.brand.set_visible_child_name("brand");
+    let held = p.held.borrow_mut().take();
+    if let Some((v, q)) = held.filter(|_| p.main.is_running()) {
+        *p.data.borrow_mut() = v;
+        *p.questions.borrow_mut() = q;
+        render(p);
+    }
+}
+
 fn quick_action(actions: &[Value]) -> Option<&Value> {
     actions.iter().find(|a| s(a, "id") == "approve")
         .or_else(|| actions.iter().find(|a| s(a, "id") == "open"))
@@ -468,19 +507,24 @@ fn item_row(p: &Shared, it: &Item) -> gtk::ListBoxRow {
     let open = p.expanded.borrow().contains(&it.key);
     let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
     let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    if it.unread {
+    let approval = it.key.starts_with("ask:");
+    if approval {
+        row.add_css_class("ns-approval");
+    } else if it.unread && it.question.is_null() {
         let dot = gtk::Label::new(Some("●"));
         dot.add_css_class("ns-dot");
         dot.set_valign(gtk::Align::Start);
         dot.set_tooltip_text(Some("Not read yet"));
         top.append(&dot);
     }
-    let sev = gtk::Label::new(Some(sev_word(&it.severity)));
-    sev.add_css_class("ns-sev");
-    sev.add_css_class(&format!("ns-{}", if matches!(it.severity.as_str(), "critical" | "warning" | "ok") { &it.severity } else { "info" }));
-    sev.set_valign(gtk::Align::Start);
-    top.append(&sev);
-    let title = wrapped(&it.title, "ns-row-t", if open { 0 } else { 2 });
+    if !approval && it.question.is_null() {
+        let sev = gtk::Label::new(Some(sev_word(&it.severity)));
+        sev.add_css_class("ns-sev");
+        sev.add_css_class(&format!("ns-{}", if matches!(it.severity.as_str(), "critical" | "warning" | "ok") { &it.severity } else { "info" }));
+        sev.set_valign(gtk::Align::Start);
+        top.append(&sev);
+    }
+    let title = wrapped(&it.title, "ns-row-t", if open || approval { 0 } else { 2 });
     title.set_hexpand(true);
     top.append(&title);
     col.append(&top);
@@ -502,9 +546,13 @@ fn item_row(p: &Shared, it: &Item) -> gtk::ListBoxRow {
     // Access requests go straight to the local review card. Browser links are secondary.
     if let Some(btn) = (!open).then(|| quick_action(&it.actions)).flatten()
         .and_then(|a| action_button(p, it, a)) {
-        btn.remove_css_class("ns-go");
-        btn.add_css_class("ns-flat");
-        btn.add_css_class("ns-quick");
+        if approval {
+            btn.add_css_class("ns-go");
+        } else {
+            btn.remove_css_class("ns-go");
+            btn.add_css_class("ns-flat");
+            btn.add_css_class("ns-quick");
+        }
         btn.set_valign(gtk::Align::Center);
         meta.append(&btn);
     }
@@ -590,10 +638,7 @@ fn detail(p: &Shared, it: &Item) -> gtk::Box {
             true
         });
         // the question's own text is the row's title already
-        let q = json!({"question": "", "body": it.question["body"], "command": it.question["command"],
-                       "state": it.question["state"], "answer": it.question["answer"], "note": it.question["note"],
-                       "options": it.question["options"], "recommended": it.question["recommended"]});
-        notice::ask_form(&qb, &q, || log("command copied"), send);
+        notice::ask_form(&qb, &it.question, || log("command copied"), send);
         if let Some(first) = qb.first_child() {
             qb.remove(&first); // the empty question heading
         }
@@ -638,6 +683,9 @@ fn action_button(p: &Shared, it: &Item, a: &Value) -> Option<gtk::Button> {
         return None;
     }
     let btn = gtk::Button::with_label(s(a, "label"));
+    if id == "approve" {
+        btn.set_focus_on_click(false);
+    }
     if a["primary"] == true {
         btn.add_css_class("ns-go");
     }
@@ -753,6 +801,35 @@ fn say_until_read(p: &Shared, key: &str, text: &str) {
 }
 
 fn become_card(p: &Shared, id: String, kind: String) {
+    // A review card owns its process while it uses the security key. If a reply is open,
+    // keep its widgets alive in this process. No draft text crosses the process boundary.
+    if p.expanded.borrow().iter().any(|k| k.starts_with("q:") && p.rows.borrow().contains_key(k)) {
+        let cmd = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+            .args(["window", &id, "--review", "--url", &crate::ask_url(&kind, &id)]).spawn());
+        let Ok(child) = cmd else {
+            say(p, &format!("ask:{id}"), "Couldn't open the security key prompt. Your reply is still here.");
+            return;
+        };
+        p.win.set_visible(false);
+        let p = p.clone();
+        glib::child_watch_add_local(glib::Pid(child.id() as i32), move |_, _| {
+            p.win.present();
+            if std::env::var_os(crate::anchor::POPOVER).is_some() {
+                // GNOME forgets a hidden popover. Have the tray place this same panel under its icon again.
+                glib::spawn_future_local(async {
+                    use crate::shell;
+                    use gtk::gio;
+                    if let Ok(bus) = gio::bus_get_future(gio::BusType::Session).await {
+                        let _ = bus.call_future(Some(shell::NAME), shell::PATH, shell::IFACE, "Open",
+                                                None, None, gio::DBusCallFlags::NO_AUTO_START, -1).await;
+                    }
+                });
+            }
+            p.after_review.set(Some(p.gen.get() + 1));
+            load(&p);
+        });
+        return;
+    }
     *p.then.borrow_mut() = Some((id, kind));
     p.main.quit();
 }
@@ -770,15 +847,24 @@ fn on_msg(p: &Shared, m: Msg) {
         Msg::Data(g, d, q) => {
             p.loading.set(false);
             p.status.borrow_mut().retain(|_, (_, until)| *until > g);
+            let returning = p.after_review.get() == Some(g);
+            if returning {
+                p.after_review.set(None);
+            }
+            p.brand.set_visible_child_name("brand");
+            p.held.borrow_mut().take();
             match d {
                 Ok(v) => {
                     log(format!("loaded: {}", summary(&v, &q)));
-                    if p.hover.get() && moves(&p.shown.borrow(), &lines(&v, &q, crate::daemon::now(), aico_link)) {
-                        // a click aimed at one row must not land on another: shown once the pointer leaves
+                    if !returning && (typing(p) || (p.hover.get() && moves(&p.shown.borrow(), &lines(&v, &q, crate::daemon::now(), aico_link)))) {
+                        // A click aimed at one row must not land on another. The daemon also holds popups
+                        // while the inbox is open, so surface a new request in the fixed header immediately.
+                        if new_approval(&p.data.borrow(), &v) {
+                            p.brand.set_visible_child_name("new");
+                        }
                         *p.held.borrow_mut() = Some((v, q));
                         return;
                     }
-                    p.held.borrow_mut().take();
                     *p.data.borrow_mut() = v;
                 }
                 Err(e) => {
@@ -790,17 +876,17 @@ fn on_msg(p: &Shared, m: Msg) {
                     } else {
                         // what is listed is the last read: say so, never pass it off as current
                         let at = d["at"].as_f64().map_or("earlier".into(), |t| format!("at {}", notice::hhmm(t)));
+                        d["snapshot"] = json!("stale");
                         d["health"] = json!(format!("Couldn't refresh ({e}). This is what Aico said {at}."));
                     }
                 }
             }
-            *p.questions.borrow_mut() = q;
-            if typing(p) {
-                p.again.set(true); // the owner is typing an answer: re-read once they are done
-            } else {
-                render(p);
+            // A failed read should show its warning without erasing an answer still being typed.
+            if !typing(p) || q.is_ok() {
+                *p.questions.borrow_mut() = q;
             }
-            if p.again.replace(false) && !typing(p) {
+            render(p);
+            if p.again.replace(false) {
                 load(p);
             }
         }
@@ -849,9 +935,16 @@ pub fn run() -> i32 {
     outer.set_margin_end(16);
     outer.set_size_request(WIDTH - 32, -1);
     let head = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    let brand = label("AICO INBOX", "ns-brand"); // the window title says Aico; the buttons need the width
-    brand.set_wrap(false); // never broken mid-word next to the buttons
+    let brand = gtk::Stack::new();
     brand.set_hexpand(true);
+    let title = label("AICO INBOX", "ns-brand");
+    title.set_wrap(false);
+    brand.add_named(&title, Some("brand"));
+    let show_new = gtk::Button::with_label("Show new approval");
+    show_new.set_focus_on_click(false);
+    show_new.set_halign(gtk::Align::Start);
+    show_new.add_css_class("ns-go");
+    brand.add_named(&show_new, Some("new"));
     let mark = gtk::Button::with_label("Mark all read");
     mark.add_css_class("ns-flat");
     mark.set_sensitive(false);
@@ -879,11 +972,12 @@ pub fn run() -> i32 {
     win.set_child(Some(&outer));
     let (tx, rx) = async_channel::unbounded::<Msg>();
     let p: Shared = Rc::new(Panel {
-        win: win.clone(), list: list.clone(), scroll: scroll.clone(), summary: summary_l, health, mark: mark.clone(), dash: dash.clone(),
+        win: win.clone(), list: list.clone(), scroll: scroll.clone(), brand, summary: summary_l, health, mark: mark.clone(), dash: dash.clone(),
         data: RefCell::new(Value::Null), questions: RefCell::new(Ok(vec![])), expanded: RefCell::new(HashSet::new()),
         status: RefCell::new(HashMap::new()), gen: Cell::new(0), shown: RefCell::new(vec![]),
-        rows: RefCell::new(HashMap::new()), loading: Cell::new(false), again: Cell::new(false), busy: Cell::new(false),
-        sig: RefCell::new(vec![]), cap: Cell::new(400), hover: Cell::new(false), held: RefCell::new(None), then: RefCell::new(None), tx, main: main.clone(),
+        rows: RefCell::new(HashMap::new()), loading: Cell::new(false), last_read: Cell::new(0.), again: Cell::new(false), busy: Cell::new(false),
+        sig: RefCell::new(vec![]), cap: Cell::new(400), hover: Cell::new(false), held: RefCell::new(None), after_review: Cell::new(None),
+        then: RefCell::new(None), tx, main: main.clone(),
     });
     {
         let p2 = p.clone();
@@ -897,6 +991,17 @@ pub fn run() -> i32 {
             let key = row.widget_name().to_string();
             if key.is_empty() {
                 return;
+            }
+            // Opening an approval is review only. The signed card checks the host again before signing.
+            if let Some(id) = key.strip_prefix("ask:") {
+                let action = p2.data.borrow()["approvals"].as_array()
+                    .and_then(|rows| rows.iter().find(|r| r["id"] == id))
+                    .and_then(|r| r["actions"].as_array())
+                    .and_then(|actions| actions.iter().find(|a| a["id"] == "approve" && a["approve"]["request"] == id)).cloned();
+                if let Some(a) = action {
+                    act(&p2, &key, "approve", &a);
+                    return;
+                }
             }
             let opened = {
                 let mut e = p2.expanded.borrow_mut();
@@ -938,8 +1043,10 @@ pub fn run() -> i32 {
         let p2 = p.clone();
         close.connect_clicked(move |_| quit(&p2, "Close pressed"));
         let p2 = p.clone();
-        win.connect_close_request(move |_| {
-            quit(&p2, "window closed");
+        win.connect_close_request(move |w| {
+            if w.is_visible() {
+                quit(&p2, "window closed");
+            }
             glib::Propagation::Stop
         });
         let keys = gtk::EventControllerKey::new();
@@ -960,27 +1067,30 @@ pub fn run() -> i32 {
         let p2 = p.clone();
         hover.connect_leave(move |_| {
             p2.hover.set(false);
-            let held = p2.held.borrow_mut().take();
-            if let Some((v, q)) = held.filter(|_| p2.main.is_running()) {
-                *p2.data.borrow_mut() = v;
-                *p2.questions.borrow_mut() = q;
-                render(&p2);
+            if !typing(&p2) {
+                show_held(&p2);
             }
         });
         win.add_controller(hover);
+        let p2 = p.clone();
+        show_new.connect_clicked(move |_| {
+            p2.scroll.vadjustment().set_value(0.);
+            show_held(&p2);
+        });
         // re-read at once when Tether's feed changes (a question came or was answered), and every 15 seconds for the rest
         let p2 = p.clone();
-        let last = Cell::new(crate::daemon::now());
         glib::timeout_add_seconds_local(2, move || {
             if !p2.main.is_running() {
                 return glib::ControlFlow::Break; // the approval card in its place reads nothing of this
             }
+            if !p2.win.is_visible() {
+                return glib::ControlFlow::Continue; // a review is in front of the saved draft
+            }
             let t = crate::daemon::now();
-            if signature() != *p2.sig.borrow() || t - last.get() > 15.0 || p2.again.get() {
-                last.set(t);
-                if !typing(&p2) {
-                    load(&p2);
-                }
+            if signature() != *p2.sig.borrow() || t - p2.last_read.get() > crate::daemon::ITEMS_EVERY_S as f64 || p2.again.get() {
+                load(&p2);
+            } else if p2.held.borrow().is_some() && !p2.hover.get() && !typing(&p2) {
+                show_held(&p2);
             }
             glib::ControlFlow::Continue
         });
@@ -998,6 +1108,12 @@ pub fn run() -> i32 {
     let popover = std::env::var_os(crate::anchor::POPOVER).is_some();
     crate::anchor::place(&win, crate::anchor::Opts { popover, ..Default::default() });
     win.set_focus_visible(true); // the focused row or button shows it from the start, before any key
+    let p2 = p.clone();
+    let _approval_watch = crate::shell::watch_approvals(move || {
+        if p2.main.is_running() && p2.win.is_visible() {
+            load(&p2);
+        }
+    });
     win.present();
     load(&p);
     log("shown");
@@ -1041,6 +1157,36 @@ mod tests {
     }
 
     #[test]
+    fn a_held_update_announces_only_new_requests_even_if_the_count_is_unchanged() {
+        let shown = sample();
+        assert!(!new_approval(&shown, &shown));
+        let mut next = shown.clone();
+        next["approvals"][0]["id"] = json!("a".repeat(32));
+        assert!(new_approval(&shown, &next));
+        next["approvals"] = json!([]);
+        assert!(!new_approval(&shown, &next));
+        assert!(new_approval(&next, &shown));
+    }
+
+    #[test]
+    fn incoming_approval_and_changing_age_preserve_the_open_reply_form() {
+        let mut before = sample();
+        before["approvals"] = json!([]);
+        let mut next = sample();
+        next["questions"][0]["age"] = json!(99);
+        next["questions"][0]["age_text"] = json!("2 min ago");
+        let form = |data: &Value| lines(data, &questions(data), 9000.0, |_| None).into_iter()
+            .find_map(|l| match l {
+                Line::Item(it) if it.key.starts_with("q:") => Some(it),
+                _ => None,
+            }).unwrap();
+        assert!(new_approval(&before, &next));
+        assert_eq!(form(&before), form(&next));
+        next["questions"][0]["options"] = json!(["Changed option"]);
+        assert_ne!(form(&before), form(&next));
+    }
+
+    #[test]
     fn rows_say_what_the_data_says() {
         let data = sample();
         let qs = Ok(vec![json!({"id": "e0062e61c89f", "question": "Ship it?", "body": "Tests pass.", "state": "open",
@@ -1048,22 +1194,20 @@ mod tests {
                                 "options": ["Yes", "No"], "recommended": 0})]);
         let ls = lines(&data, &qs, 1000.0 + 600.0, |id| Some(format!("https://aico.example/?ask={id}")));
         let heads: Vec<&str> = ls.iter().filter_map(|l| if let Line::Head(h) = l { Some(h.as_str()) } else { None }).collect();
-        assert_eq!(heads[0], format!("NEEDS YOU ({})", data["needs"].as_array().unwrap().len()));
-        assert!(heads[1].starts_with("APPROVALS"));
-        assert_eq!(heads[2], "QUESTIONS (1)");
+        assert!(heads[0].starts_with("APPROVALS"));
+        assert_eq!(heads[1], "QUESTIONS (1)");
+        assert_eq!(heads[2], format!("STATUS ({})", data["needs"].as_array().unwrap().len()));
         assert!(heads[3].starts_with("NOTIFICATIONS"));
         let items: Vec<&Item> = ls.iter().filter_map(|l| if let Line::Item(i) = l { Some(i) } else { None }).collect();
         // every row's title and actions are the data's own, in the data's order
         let mut want: Vec<(String, Vec<Value>)> = Vec::new();
-        for list in ["needs", "approvals"] {
-            for r in data[list].as_array().unwrap() {
-                want.push((s(r, "title").into(), r["actions"].as_array().unwrap().clone()));
-            }
+        for r in data["approvals"].as_array().unwrap() {
+            want.push((s(r, "title").into(), r["actions"].as_array().unwrap().clone()));
         }
         want.push(("Ship it?".into(), vec![json!({"id": "open", "label": "Open in Aico", "tier": "view",
                                                   "url": "https://aico.example/?ask=e0062e61c89f",
                                                   "hint": "The question in Aico, where the agent asked it."})]));
-        for r in data["notifications"].as_array().unwrap() {
+        for r in data["needs"].as_array().unwrap().iter().chain(data["notifications"].as_array().unwrap()) {
             want.push((s(r, "title").into(), r["actions"].as_array().unwrap().clone()));
         }
         let got: Vec<(String, Vec<Value>)> = items.iter().map(|i| (i.title.clone(), i.actions.clone())).collect();
@@ -1077,10 +1221,36 @@ mod tests {
     }
 
     #[test]
+    fn pending_decisions_lead_with_the_soonest_deadline_and_blocked_questions_first() {
+        let mut data = sample();
+        let mut urgent = data["approvals"][0].clone();
+        urgent["id"] = json!("a".repeat(32));
+        urgent["title"] = json!("Open Chrome for 10 min?");
+        urgent["body"] = json!("Review the billing page.");
+        urgent["requester"] = json!("Project review");
+        urgent["left"] = json!(120);
+        urgent["left_text"] = json!("Expires in 2 min");
+        data["approvals"].as_array_mut().unwrap().push(urgent);
+        let qs = Ok(vec![json!({"state":"open","id":"later","blocking":false}),
+                         json!({"state":"answered","id":"done"}),
+                         json!({"state":"open","id":"now","blocking":true})]);
+        let items: Vec<Item> = lines(&data, &qs, 9000.0, |_| None).into_iter()
+            .filter_map(|l| if let Line::Item(i) = l { Some(i) } else { None }).collect();
+        assert_eq!(items[0].title, "Open Chrome for 10 min?");
+        assert_eq!(items[0].text, "Review the billing page.");
+        assert_eq!(items[0].meta, "Expires in 2 min · Project review");
+        assert_eq!(items[1].title, "Open GitHub admin for 30 min?");
+        assert_eq!(items[2].key, "q:now");
+        assert_eq!(items[3].key, "q:later");
+        assert!(items[4].key.starts_with("need:"));
+        assert!(!items.iter().any(|i| i.key == "q:done"));
+    }
+
+    #[test]
     fn unread_state_reads_unknown_never_nothing() {
         let heads: Vec<String> = lines(&json!({}), &Ok(vec![]), 1000.0, |_| None).into_iter()
             .filter_map(|l| if let Line::Head(h) = l { Some(h) } else { None }).collect();
-        assert_eq!(heads, ["NEEDS YOU · UNKNOWN", "APPROVALS · UNKNOWN", "NOTIFICATIONS · UNKNOWN"]);
+        assert_eq!(heads, ["APPROVALS · UNKNOWN", "STATUS · UNKNOWN", "NOTIFICATIONS · UNKNOWN"]);
     }
 
     #[test]
@@ -1153,20 +1323,20 @@ mod tests {
     fn unknown_is_never_zero() {
         let missing = json!({"needs": [], "snapshot": "missing", "counts": {"needs": 0, "approvals": null, "unread": 0},
                              "approvals": [], "notifications": []});
-        assert_eq!(summary(&missing, &Ok(vec![])), "Status unavailable · approvals unknown");
+        assert_eq!(summary(&missing, &Ok(vec![])), "Approvals unknown · status unavailable");
         let output = lines(&missing, &Ok(vec![]), 1000.0, |_| None);
         assert!(output.contains(&Line::Head("APPROVALS · UNKNOWN".into())));
         assert!(!output.contains(&Line::Head("NOTHING WAITING".into())));
         let data = json!({"counts": {"needs": 4, "approvals": 0, "unread": 10}});
         assert_eq!(summary(&data, &Ok(vec![])), "4 problems · 10 unread");
-        assert_eq!(summary(&data, &Err("Tether isn't reachable".into())), "4 problems · questions unknown · 10 unread");
+        assert_eq!(summary(&data, &Err("Tether isn't reachable".into())), "Questions unknown · 4 problems · 10 unread");
         // the tray rule's header: what still needs anything, nothing else
         assert_eq!(summary(&json!({"counts": {"needs": 0, "approvals": 0, "unread": 1, "open": 0}}), &Ok(vec![])),
                    "1 unread");
         assert_eq!(summary(&json!({"counts": {"needs": 0, "approvals": 1, "unread": 0, "open": 2}}), &Ok(vec![])),
                    "1 approval waiting · 2 still open");
         assert_eq!(summary(&json!({"counts": {}}), &Ok(vec![])),
-                   "Status unavailable · approvals unknown · notifications unknown");
+                   "Approvals unknown · status unavailable · notifications unknown");
         let ls = lines(&json!({}), &Err("Tether isn't reachable".into()), 0.0, |_| None);
         assert!(ls.contains(&Line::Head("QUESTIONS · UNKNOWN (Tether isn't reachable)".into())));
     }

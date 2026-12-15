@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import pwd
 import re
@@ -17,20 +18,38 @@ import socket
 import socketserver
 import stat
 import struct
+import threading
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 import aico_status
-from host_steward import core, webauthn
+from host_steward import core, grant_keys, webauthn
+
+ENROLLMENTS = ("phone-enroll", "browser-enroll")
+
+
+def mobile_approval(cfg: dict[str, Any], kind: str) -> bool:
+    spec = cfg["kinds"].get(kind, {})
+    return bool(spec.get("mobile_approval") and not spec.get("env")
+                and kind != "github-admin" and kind not in ENROLLMENTS)
 
 
 def config() -> dict[str, Any]:
     with (core.DATA_DIR / "grants.toml").open("rb") as handle:
         return tomllib.load(handle)
+
+
+def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate grant request field")
+    return fields
 
 
 def call(msg: dict[str, Any], path: str | None = None) -> dict[str, Any]:
@@ -46,19 +65,31 @@ def call(msg: dict[str, Any], path: str | None = None) -> dict[str, Any]:
 
 
 def post_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
+    if req["grant"] in ENROLLMENTS:
+        return False
+    eligible = mobile_approval(cfg, req["grant"])
+    where = "Review on your enrolled phone or in the Aico tray." if eligible else "Review in the Aico tray."
     body = {
         "v": 1, "source": "aico", "kind": "info", "severity": "warning",
-        "title": req["title"], "body": f"{req['reason']} Approve in the Aico tray or deny.",
+        "title": req["title"], "body": f"{req['reason']} {where}",
         "key": f"approve:elevate:{req['id']}", "push": "phone", "interrupt": "needs-you",
+        "expires": max(60, int(req["expires"] - time.time())),
         "open": f"{cfg['public_url']}?request={req['id']}",
     }
-    try:
-        request = urllib.request.Request(cfg["notice_url"], json.dumps(body).encode(),
-                                         {"Content-Type": "application/json"})
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5):
-            return True
-    except OSError:
-        return False
+    if eligible:
+        body["mobile_approval"] = True
+    while True:
+        try:
+            request = urllib.request.Request(cfg["notice_url"], json.dumps(body).encode(),
+                                             {"Content-Type": "application/json"})
+            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5):
+                return True
+        except urllib.error.HTTPError as exc:
+            # The host service can be upgraded a moment before the notice receiver.
+            if exc.code not in (400, 422) or not body.pop("mobile_approval", False):
+                return False
+        except OSError:
+            return False
 
 
 def resolve_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
@@ -87,8 +118,11 @@ class Grants:
         self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = self.folder / "state.json"
         # An unreadable existing state must never become a fresh empty grant store.
-        self.state = json.loads(path.read_text()) if path.exists() else {"requests": []}
+        self.state: dict[str, Any] = json.loads(path.read_text()) if path.exists() else {"requests": []}
         self.owner = pwd.getpwnam(cfg["owner"]).pw_uid
+        self._lock = threading.RLock()
+        self._publish_due = threading.Event()
+        self._removed: list[str] = []
 
     def save(self) -> None:
         core.write_json(self.folder / "state.json", self.state, mode=0o600)
@@ -99,37 +133,83 @@ class Grants:
         with os.fdopen(fd, "a") as handle:
             handle.write(json.dumps(entry) + "\n")
 
-    def refresh(self) -> None:
+    def refresh(self, *, changed: bool = False, periodic: bool = False) -> None:
+        # Commit before waking the publisher. A slow notice receiver cannot block approval,
+        # expiration or revocation. Polls only wake it if the clock changed state.
+        with self._lock:
+            now = self.now()
+            for req in self.state["requests"]:
+                if req["state"] in ("pending", "approved") and req["expires"] <= now:
+                    req["state"] = "expired"
+                    changed = True
+                if req["state"] not in ("pending", "approved") and "ended" not in req:
+                    req["ended"] = min(now, req["expires"])
+                    changed = True
+            old = [r for r in self.state["requests"] if "ended" in r and now - r["ended"] > FINISHED_KEEP_S]
+            if old:
+                self.state["requests"] = [r for r in self.state["requests"] if r not in old]
+                self._removed.extend(r["id"] for r in old)
+                changed = True
+            if changed:
+                self.save()
+            if changed or periodic:
+                self._publish_due.set()
+
+    def publisher(self) -> None:
+        while self._publish_due.wait():
+            try:
+                self.publish()
+            except (OSError, ValueError):
+                logging.getLogger(__name__).error("Grant notices or Status could not be delivered. Retrying on refresh.")
+
+    def publish(self) -> None:
+        with self._lock:
+            self._publish_due.clear()
+            requests = list(self.state["requests"])
+            removed, self._removed = self._removed, []
+        for req in requests:
+            # Enrollment is between the initiating device and the local security-key
+            # window. Neither the code nor an approval notification goes to other phones.
+            if req["grant"] in ENROLLMENTS:
+                continue
+            with self._lock:
+                snapshot = req.copy()
+            if snapshot["state"] == "pending" and snapshot["expires"] > self.now() and not snapshot["pushed"]:
+                mark, send = "pushed", self.notify
+            elif snapshot["state"] != "pending" and snapshot["pushed"] and not snapshot.get("resolved"):
+                mark, send = "resolved", self.resolve
+            else:
+                continue
+            if send(self.cfg, snapshot):
+                with self._lock:
+                    req[mark] = True
+                    self.save()
+                    if mark == "pushed" and req["state"] != "pending":
+                        self._publish_due.set()
+        for rid in removed:
+            self.remove(f"{aico_status.machine_id()}/grant-{rid}")
+        with self._lock:
+            current = [r.copy() for r in self.state["requests"]]
         now = self.now()
-        for req in self.state["requests"]:
-            if req["state"] in ("pending", "approved") and req["expires"] <= now:
-                req["state"] = "expired"
-            if req["state"] == "pending" and not req.get("pushed"):
-                req["pushed"] = self.notify(self.cfg, req)
-            if req["state"] not in ("pending", "approved"):
-                req.setdefault("ended", min(now, req["expires"]))
-            # Nothing is left to answer once it is not pending: its notice ends (retried until it does).
-            if req["state"] != "pending" and req.get("pushed") and not req.get("resolved"):
-                req["resolved"] = self.resolve(self.cfg, req)
-        # A finished request stays a day for the record, then its row and entry go.
-        old = [r for r in self.state["requests"] if "ended" in r and now - r["ended"] > FINISHED_KEEP_S]
-        self.state["requests"] = [r for r in self.state["requests"] if r not in old]
-        self.save()
-        for r in old:
-            self.remove(f"{aico_status.machine_id()}/grant-{r['id']}")
         rows = [{
             "id": f"{aico_status.machine_id()}/grant-{r['id']}", "what": r["title"], "kind": "grant",
             "machine": aico_status.machine_id(), "state": "ok" if r["state"] == "approved" else "off",
-            "meaning": {"pending": "Waiting for your security key in the Aico tray.",
+            "meaning": {"pending": "Waiting for your approval." if mobile_approval(self.cfg, r["grant"])
+                                     else "Waiting for your security key in the Aico tray.",
+                        "applied": "Approval key enrolled.",
                         "approved": "Access is open until " + core.iso_time(r["expires"])}.get(r["state"], f"Access {r['state']}."),
             "last_run": core.iso_time(now), "next_run": core.iso_time(now + self.cfg["refresh_seconds"] * 2),
             "actions": [{"kind": "detail", "ref": self.cfg["public_url"]}],
-        } for r in self.state["requests"]]
+        } for r in current]
         if rows:
             self.report(rows)
 
     def public(self) -> dict[str, Any]:
-        requests = [{k: v for k, v in req.items() if k != "challenge"} for req in self.state["requests"]]
+        requests = [
+            {**{k: v for k, v in req.items() if k not in ("challenge", "enroll", "approved_by")},
+             "mobile_approval": mobile_approval(self.cfg, req["grant"])}
+            for req in self.state["requests"]
+        ]
         uses = []
         with contextlib.suppress(FileNotFoundError), (self.folder / "uses.jsonl").open() as handle:
             uses = [json.loads(line) for line in deque(handle, maxlen=200)]
@@ -140,7 +220,7 @@ class Grants:
 
     def request(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
         kind = msg.get("kind")
-        if kind not in self.cfg["kinds"]:
+        if kind in ENROLLMENTS or kind not in self.cfg["kinds"]:
             raise ValueError("unknown grant kind")
         reason = " ".join(str(msg.get("reason", "")).split())[:300]
         if not reason:
@@ -150,14 +230,20 @@ class Grants:
         minutes = msg.get("minutes", self.cfg["default_minutes"])
         if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= self.cfg["max_minutes"]:
             raise ValueError("minutes outside the grant limit")
+        return self.new_request(kind, reason, minutes, " ".join(str(msg.get("requester", "")).split())[:80] or "agent",
+                                f"Open {self.cfg['kinds'][kind]['label']} for {minutes} min?", uid)
+
+    def new_request(self, kind: str, reason: str, minutes: int, agent: str, title: str, uid: int,
+                    enroll: dict[str, str] | None = None) -> dict[str, Any]:
         now = self.now()
         req = {"id": secrets.token_hex(16), "kind": "elevate", "grant": kind, "reason": reason,
-               "agent": " ".join(str(msg.get("requester", "agent")).split())[:80],
-               "title": f"Open {self.cfg['kinds'][kind]['label']} for {minutes} min?",
+               "agent": agent, "title": title,
                "created": now, "expires": now + self.cfg["request_seconds"], "minutes": minutes,
                "state": "pending", "challenge": secrets.token_hex(32), "pushed": False}
+        if enroll:
+            req["enroll"] = enroll
         self.state["requests"].append(req)
-        self.save()
+        self.refresh(changed=True)
         self.audit("request", req, uid)
         return {"id": req["id"], "state": req["state"], "approve_url": f"{self.cfg['public_url']}?request={req['id']}"}
 
@@ -168,8 +254,12 @@ class Grants:
     def ask(self, req: dict[str, Any]) -> dict[str, Any]:
         site = json.loads(Path(self.cfg["site_file"]).read_text())
         rp = site["approve_host"]
-        return {"id": req["id"], "kind": "elevate", "title": req["title"], "lead": req["reason"],
-                "details": [["Access", self.cfg["kinds"][req["grant"]]["what"]], ["Requested by", req["agent"]]],
+        if req["grant"] in ENROLLMENTS:
+            details = [["Key fingerprint", req["enroll"]["fingerprint"]], ["Duration", "Until you revoke this key"]]
+        else:
+            details = [["Access", self.cfg["kinds"][req["grant"]]["what"]], ["Requested by", req["agent"]]]
+        return {"id": req["id"], "kind": "elevate", "grant": req["grant"], "title": req["title"], "lead": req["reason"],
+                "details": details,
                 "state": req["state"], "label": req["state"].capitalize(), "text": "", "yes": "Approve",
                 "final": req["state"] != "pending", "expires": req["expires"], "now": self.now(),
                 "url": f"{self.cfg['public_url']}?request={req['id']}", "rp": rp,
@@ -177,9 +267,9 @@ class Grants:
                 "creds": [cred["credential_id"] for cred in self.credentials()],
                 "challenges": {d: hashlib.sha256(f"{req['challenge']}:{d}".encode()).hexdigest() for d in ("approve", "deny")}}
 
-    def answer(self, req: dict[str, Any], msg: dict[str, Any]) -> None:
+    def answer(self, req: dict[str, Any], msg: dict[str, Any], uid: int) -> None:
         decision, assertion = msg.get("decision"), msg.get("assertion", {})
-        if req["state"] != "pending" or decision not in ("approve", "deny"):
+        if req["state"] != "pending" or req["expires"] <= self.now() or decision not in ("approve", "deny"):
             raise ValueError("this tap is no longer pending or the decision is invalid")
         shown = self.ask(req)
         creds = self.credentials()
@@ -190,21 +280,152 @@ class Grants:
             cred, webauthn.unb64url(assertion["authenticatorData"]), webauthn.unb64url(assertion["clientDataJSON"]),
             webauthn.unb64url(assertion["signature"]), bytes.fromhex(shown["challenges"][decision]), shown["origin"], shown["rp"])
         core.write_json(self.cfg["credentials_file"], {"v": 2, "credentials": creds}, mode=0o600)
+        if decision == "approve" and req["grant"] in ENROLLMENTS:
+            # Never turn an enrollment into an open grant. Only this desktop FIDO path
+            # installs an approval key, including replacement after biometric changes.
+            self.check_pending(req)
+            req["state"] = "applied"
+            data = req["enroll"]
+            self.revoke_key(data["ref"], uid)
+            self.state.setdefault("approvers", {})[data["ref"]] = {
+                **data, "enrollment": req["id"], "sign_count": 0,
+            }
+            return
+        self.finish(req, decision)
+
+    def check_pending(self, req: dict[str, Any]) -> float:
+        now = self.now()
+        if req["state"] != "pending" or req["expires"] <= now:
+            raise ValueError("request is no longer pending")
+        return now
+
+    def finish(self, req: dict[str, Any], decision: str) -> None:
+        now = self.check_pending(req)
         req["state"] = "approved" if decision == "approve" else "denied"
         if decision == "approve":
-            req["expires"] = self.now() + req["minutes"] * 60
+            req["expires"] = now + req["minutes"] * 60
+
+    def cancel_enrollment(self, ref: str, uid: int, match: dict[str, str] | None = None) -> None:
+        for req in self.state["requests"]:
+            data = req.get("enroll", {})
+            if req["state"] == "pending" and data.get("ref") == ref and (match is None or data == match):
+                req["state"] = "revoked"
+                self.audit("revoke", req, uid)
+
+    def revoke_key(self, ref: str, uid: int, *, cancel_pending: bool = True) -> None:
+        if cancel_pending:
+            self.cancel_enrollment(ref, uid)
+        registered = self.state.get("approvers", {}).pop(ref, None)
+        if registered:
+            self.audit("unenroll", {"id": registered["enrollment"], "grant": ref.split(":")[0] + "-enroll"}, uid)
+        for req in self.state["requests"]:
+            if req["state"] == "approved" and req.get("approved_by") == ref:
+                req["state"] = "revoked"
+                self.audit("revoke", req, uid)
+
+    def sync_phones(self, pairings: Any, uid: int) -> dict[str, bool]:
+        # Validate the entire snapshot first. A current pairing may have a pending
+        # replacement while an older pairing is registered, or vice versa.
+        if not isinstance(pairings, dict):
+            raise TypeError("expected phone pairings")
+        current = {f"phone:{grant_keys.phone_id(phone)}": grant_keys.pairing_id(pairing)
+                   for phone, pairing in pairings.items()}
+        registered = self.state.get("approvers", {})
+        stale = [ref for ref, entry in registered.items() if ref.startswith("phone:")
+                 and (ref not in current or entry.get("pairing_id") != current[ref])]
+        for ref in stale:
+            self.revoke_key(ref, uid, cancel_pending=False)
+        for req in self.state["requests"]:
+            if req["state"] != "pending" or req["grant"] != "phone-enroll":
+                continue
+            entry = req["enroll"]
+            ref = entry["ref"]
+            if ref not in current or entry.get("pairing_id") != current[ref]:
+                req["state"] = "revoked"
+                self.audit("revoke", req, uid)
+        self.refresh(changed=bool(stale))
+        return {"ok": True}
+
+    def remote(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
+        source, op = msg["op"].split("-", 1)
+        if source == "phone" and op == "sync":
+            if set(msg) != {"op", "pairings"}:
+                raise ValueError("expected a full pairing snapshot")
+            return self.sync_phones(msg["pairings"], uid)
+        registered = self.state.get("approvers", {})
+        if op == "keys":
+            if source == "browser":
+                return {"rp": urlsplit(self.cfg["public_url"]).hostname, "keys": [
+                    {"credential_id": ref.split(":", 1)[1], "public_key": entry["public_key"],
+                     "fingerprint": entry["fingerprint"]}
+                    for ref, entry in registered.items() if ref.startswith("browser:")]}
+            return {"keys": [{"phone": ref.split(":", 1)[1], "fingerprint": entry["fingerprint"]}
+                             for ref, entry in registered.items() if ref.startswith("phone:")]}
+        device = grant_keys.device_id(source, msg)
+        ref = f"{source}:{device}"
+        saved = registered.get(ref)
+        # An owner can revoke a lost device without its public key.
+        if op == "revoke" and "public_key" not in msg:
+            self.revoke_key(ref, uid)
+            self.refresh(changed=bool(saved))
+            return {"state": "unregistered", "fingerprint": saved["fingerprint"] if saved else ""}
+        key = grant_keys.SigningKey.read(source, device, msg)
+        entry = {"ref": ref, "public_key": key.encoded, "fingerprint": key.fingerprint}
+        if source == "phone":
+            entry["pairing_id"] = grant_keys.pairing_id(msg.get("pairing_id"))
+        trusted = saved and all(saved.get(k) == v for k, v in entry.items())
+        if op == "revoke":
+            if trusted:
+                self.revoke_key(ref, uid)
+            else:
+                self.cancel_enrollment(ref, uid, entry)
+            self.refresh(changed=bool(trusted))
+            return {"state": "unregistered", "fingerprint": key.fingerprint}
+        if op in ("status", "enroll"):
+            pending = any(req["state"] == "pending" and req.get("enroll") == entry for req in self.state["requests"])
+            if op == "enroll" and not trusted and not pending:
+                self.cancel_enrollment(ref, uid)
+                name = "phone" if source == "phone" else "browser security key"
+                where = "on your phone" if source == "phone" else "in your browser"
+                self.new_request(f"{source}-enroll",
+                                 f"Compare the key fingerprint below with the code {where}. "
+                                 "This key can approve timed Chrome and email access until you revoke it.",
+                                 0, "Aico", f"Trust this {name}?", uid, entry)
+                pending = True
+            return {"state": "registered" if trusted else "pending" if pending else "unregistered",
+                    "fingerprint": key.fingerprint}
+        decision = msg.get("decision")
+        if not trusted or not saved or decision not in ("approve", "deny") or op not in ("challenge", "answer"):
+            raise ValueError("invalid approval request")
+        req = next((r for r in self.state["requests"] if r["id"] == msg.get("id")), None)
+        if not req or req["state"] != "pending" or req["expires"] <= self.now() or not mobile_approval(self.cfg, req["grant"]):
+            raise ValueError("no eligible pending grant")
+        challenge = key.challenge(req, decision, saved["enrollment"])
+        if op == "challenge":
+            return {"id": req["id"], "decision": decision, "title": req["title"], "reason": req["reason"],
+                    "agent": req["agent"], "expires": int(req["expires"]), "challenge": webauthn.b64url(challenge)}
+        key.verify(msg, challenge, saved, self.cfg["public_url"])
+        self.finish(req, decision)
+        req["approved_by"] = ref
+        self.audit(req["state"], req, uid)
+        self.refresh(changed=True)
+        return {"state": req["state"]}
 
     def handle(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
+        with self._lock:
+            return self._handle(msg, uid)
+
+    def _handle(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
         if uid not in (0, self.owner):
             raise ValueError("not allowed for this user")
         self.refresh()
         op = msg.get("op")
         if op in ("list", "open"):
             return self.public() if op == "list" else {"ids": [r["id"] for r in self.state["requests"] if r["state"] == "pending"]}
+        if isinstance(op, str) and op.startswith(("phone-", "browser-")):
+            return self.remote(msg, uid)
         if op == "request":
-            out = self.request(msg, uid)
-            self.refresh()
-            return out
+            return self.request(msg, uid)
         selected = [r for r in self.state["requests"] if r["id"] == msg.get("id") or r["grant"] == msg.get("kind")]
         if op == "revoke":
             count = 0
@@ -213,7 +434,7 @@ class Grants:
                     req["state"] = "revoked"
                     self.audit("revoke", req, uid)
                     count += 1
-            self.refresh()
+            self.refresh(changed=bool(count))
             return {"revoked": count}
         if not selected:
             raise ValueError("grant not found")
@@ -223,15 +444,15 @@ class Grants:
         if op == "status":
             return {"state": req["state"], "expires": req["expires"]}
         if op == "answer":
-            self.answer(req, msg)
+            self.answer(req, msg, uid)
             self.audit(req["state"], req, uid)
         elif op == "test-approve":
             if uid != 0 or req["grant"] != "test" or req["state"] != "pending":
                 raise ValueError("root may approve only pending test access in a drill")
-            req.update(state="approved", expires=self.now() + req["minutes"] * 60)
+            self.finish(req, "approve")
             self.audit("approved", req, uid)
         elif op == "use":
-            live = [r for r in selected if r["state"] == "approved"]
+            live = [r for r in selected if r["state"] == "approved" and r["expires"] > self.now()]
             if not live:
                 raise ValueError("no open grant")
             req = max(live, key=lambda r: r["expires"])
@@ -248,11 +469,27 @@ class Grants:
                     if not token:
                         raise ValueError("credential file is empty")
             self.audit("use", req, uid)
+            if req["expires"] <= self.now():
+                raise ValueError("no open grant")
             return {"id": req["id"], "open": True, "expires": req["expires"], "env": env, "token": token}
         else:
             raise ValueError("unknown operation")
-        self.refresh()
+        self.refresh(changed=True)
         return {"code": 200, "state": req["state"], "expires": req["expires"]}
+
+
+def serve_requests(server, grants: Grants) -> NoReturn:
+    """Keep status updates on schedule whether the socket is busy or idle."""
+    interval = grants.cfg["refresh_seconds"]
+    grants.refresh(periodic=True)
+    deadline = time.monotonic() + interval
+    while True:
+        server.timeout = max(0.0, deadline - time.monotonic())
+        server.handle_request()
+        now = time.monotonic()
+        if now >= deadline:
+            grants.refresh(periodic=True)
+            deadline = now + interval
 
 
 def serve() -> int:
@@ -264,7 +501,7 @@ def serve() -> int:
             self.request.settimeout(5)
             try:
                 _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-                msg = json.loads(self.rfile.readline(16385))
+                msg = json.loads(self.rfile.readline(16385), object_pairs_hook=unique_fields)
                 if not isinstance(msg, dict):
                     raise TypeError("expected an object")
                 out = grants.handle(msg, uid)
@@ -277,7 +514,5 @@ def serve() -> int:
     path.unlink(missing_ok=True)
     with socketserver.UnixStreamServer(str(path), Handler) as server:
         path.chmod(0o666)  # SO_PEERCRED authorizes callers; assertions authorize real approvals.
-        server.timeout = cfg["refresh_seconds"]
-        while True:
-            server.handle_request()
-            grants.refresh()
+        threading.Thread(target=grants.publisher, name="grant-notices", daemon=True).start()
+        serve_requests(server, grants)

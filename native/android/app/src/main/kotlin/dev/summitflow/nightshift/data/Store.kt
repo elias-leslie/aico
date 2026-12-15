@@ -163,9 +163,42 @@ class Store internal constructor(private val dir: File) {
     fun received(): List<Item> =
         read("received.json")?.arr("items")?.mapNotNull { (it as? JsonObject)?.let(Item::parse) } ?: emptyList()
 
-    fun addReceived(item: Item) = synchronized(lock) {
-        val list = (listOf(item) + received().filter { it.id != item.id }).take(MAX_RECEIVED)
+    /** FCM can deliver the cancellation first. Each n- tag identifies one notice, unlike reusable legacy tags. */
+    fun closeNotices(tags: List<String>, now: Long, until: Long) =
+        rememberClosed(tags.filter { it.startsWith("n-") }, now, until)
+
+    /** The app can answer before the first push arrives. Suppress that exact grant through its expiry. */
+    fun closeApproval(item: Item, now: Long): List<String> = synchronized(lock) {
+        if (item.grantId == null || item.ends == null) return@synchronized emptyList()
+        rememberClosed(listOf(item.id), now, item.ends)
+        received().filter { it.openId == item.id }.mapNotNull { it.tag }
+    }
+
+    private fun rememberClosed(closed: List<String>, now: Long, until: Long) = synchronized(lock) {
+        if (closed.isEmpty() || until <= now) return@synchronized
+        val previous = read("closed.json")
+        write("closed.json", buildJsonObject {
+            previous?.keys?.forEach { key ->
+                val end = previous.long(key) ?: return@forEach
+                if (end > now) put(key, end)
+            }
+            for (tag in closed) put(tag, maxOf(previous?.long(tag) ?: 0, until))
+        })
+    }
+
+    /** Record and post under the same lock so closing a grant cannot race its notification. */
+    fun addReceived(item: Item, now: Long, post: () -> Boolean = { true }): Boolean = synchronized(lock) {
+        if (item.ends != null && item.ends <= now) return@synchronized false
+        val closed = read("closed.json")
+        if (item.openId != item.id && (closed?.long(item.openId) ?: 0) > now) return@synchronized false
+        val previous = received()
+        if (item.tag == "n-${item.id}") {
+            if ((closed?.long(item.tag) ?: 0) > now) return@synchronized false
+            if (previous.any { it.id == item.id && it.tag == item.tag }) return@synchronized false
+        }
+        val list = (listOf(item) + previous.filter { it.id != item.id }).take(MAX_RECEIVED)
         write("received.json", buildJsonObject { put("items", JsonArray(list.map { it.toJson() })) })
+        post()
     }
 
     /** Finds an item by raw id or row id, in the last list first (it carries the server's state word). */

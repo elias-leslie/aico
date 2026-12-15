@@ -22,6 +22,7 @@ import {
   Row,
   SectionHead,
 } from '../settings/kit'
+import { ApprovalKeySettings, GrantDecision } from './ApprovalKeys'
 
 const GRANTS_KEY = ['grants']
 /** A request can arrive or run out while the page is open. */
@@ -168,6 +169,7 @@ export function GrantsPage() {
             )}
           </Group>
 
+          <ApprovalKeySettings />
           <Group title="History" count={split.history.length}>
             {split.history.length === 0 ? (
               <Quiet>Nothing has expired or ended yet.</Quiet>
@@ -219,6 +221,7 @@ function GrantRow({
       {used && <small>{used}</small>}
       {item.live ? (
         <Actions>
+          {item.kind === 'waiting' && <GrantDecision request={request} />}
           <button
             type="button"
             className="lantern-btn small"

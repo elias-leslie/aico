@@ -45,6 +45,12 @@ def main(argv=None) -> int:
     status.add_argument("--json", action="store_true", help="every request and logged use")
     revoke = sub.add_parser("revoke", help="end a request or a kind of access now")
     revoke.add_argument("kind")
+    sub.add_parser("phones", help="list phone approval fingerprints and device IDs")
+    phone = sub.add_parser("revoke-phone", help="remove approval rights for a phone")
+    phone.add_argument("phone")
+    sub.add_parser("browsers", help="list browser approval key fingerprints")
+    browser = sub.add_parser("revoke-browser", help="remove approval rights for a browser security key")
+    browser.add_argument("fingerprint")
     active = sub.add_parser("active", help="check and log a use of permission-only access")
     active.add_argument("kind")
     active.add_argument("--json", action="store_true")
@@ -71,6 +77,20 @@ def main(argv=None) -> int:
                     print(json.dumps(out))
                     return 0 if out["state"] == "approved" else 3
                 time.sleep(2)
+        elif args.op == "phones":
+            out = call({"op": "phone-keys"})
+        elif args.op == "revoke-phone":
+            out = call({"op": "phone-revoke", "phone": args.phone})
+        elif args.op in ("browsers", "revoke-browser"):
+            keys = call({"op": "browser-keys"})["keys"]
+            if args.op == "browsers":
+                out = {"fingerprints": [key["fingerprint"] for key in keys]}
+            else:
+                matches = [key for key in keys if key["fingerprint"] == args.fingerprint.upper()]
+                if len(matches) != 1:
+                    raise ValueError("use a unique full fingerprint from aico grants browsers")
+                key = matches[0]
+                out = call({"op": "browser-revoke", "credential_id": key["credential_id"], "public_key": key["public_key"]})
         elif args.op == "revoke":
             out = call({"op": "revoke", "kind": args.kind, "id": args.kind})
         elif args.op == "active":

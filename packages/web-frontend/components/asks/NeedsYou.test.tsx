@@ -185,6 +185,22 @@ describe('NeedsYouSection unified top group', () => {
     ])
   })
 
+  it('still shows approvals on the page and in the sidebar when questions fail', () => {
+    state.isError = true
+    state.approvals = {
+      state: 'ok',
+      taps: [
+        { id: 'tap', title: 'Check email?', url: '/grants', expiresInS: 300 },
+      ],
+    }
+    const { unmount } = render(<NeedsYouSection />)
+    fireEvent.click(screen.getByRole('button', { name: /^Needs you/ }))
+    expect(screen.getByText('Check email?')).toBeVisible()
+    unmount()
+    render(<NeedsYouPage />)
+    expect(screen.getByText('Check email?')).toBeVisible()
+  })
+
   it('shows honest empty, loading, and error states', () => {
     const { rerender } = render(<NeedsYouSection />)
     fireEvent.click(screen.getByRole('button', { name: 'Needs you' }))

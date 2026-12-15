@@ -476,11 +476,13 @@ export class NotifyHub {
     }
   }
 
-  register(router: Router): void {
+  register(router: Router, changed?: () => void): void {
     router.on('POST', '/api/notices', async (ctx) => {
       if (!fromThisMachine(ctx.req))
         throw new HttpError(403, 'Notices are sent only by programs on this machine (loopback)')
-      return this.receive(await ctx.body(), 'local')
+      const received = this.receive(await ctx.body(), 'local')
+      changed?.()
+      return received
     })
     // A program on this machine ends its own notice (`aico notify resolve`): the owner
     // question it filed is withdrawn, an `ok` follows.
@@ -495,12 +497,14 @@ export class NotifyHub {
         if (pattern && !pattern.test(value)) throw new HttpError(422, `${name}: not allowed`)
         return value
       }
-      return this.notifier.resolve(
+      const resolved = await this.notifier.resolve(
         // The notice contract's source and key patterns (contracts/notice.schema.json).
         text('source', 40, /^[a-z0-9][a-z0-9-]{0,39}$/),
         text('key', 200, /^[A-Za-z0-9][A-Za-z0-9_.:/@+=,-]{0,199}$/),
         text('text', 1000),
       )
+      changed?.()
+      return resolved
     })
     router.on('GET', '/api/notices', (ctx) => {
       const limit = Math.min(Math.max(Number(ctx.query.get('limit')) || 50, 1), 500)

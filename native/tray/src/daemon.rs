@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const GRANTS_EVERY_S: u32 = 5; // how often the grants service is asked for new access requests (it publishes no file)
-const ITEMS_EVERY_S: u32 = 15; // how often Aico is read for the badge, the pushes and the read marks (published::SUMMARY_MAX_AGE_S is the floor it must beat)
+pub(crate) const ITEMS_EVERY_S: u32 = 15; // badge, inbox, pushes and read marks (published::SUMMARY_MAX_AGE_S is the floor it must beat)
 
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)

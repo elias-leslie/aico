@@ -1,4 +1,4 @@
-// One JSON line to root. The web API reads metadata and revokes access; approval stays in the FIDO tray.
+// One JSON line to root. The web API reads metadata and revokes access; remote decisions require a separately enrolled authenticator.
 import { createConnection } from 'node:net'
 import { objectBody, type Router, requiredString } from './http'
 import { HttpError } from './tether'
@@ -10,6 +10,8 @@ interface GrantRequest {
   reason: string
   agent: string
   state: string
+  mobile_approval?: boolean
+  minutes: number
   created: number
   expires: number
 }
@@ -50,9 +52,7 @@ const grantCall: GrantCall = (msg) =>
     })
   })
 
-export async function pendingGrants(
-  run: GrantCall = grantCall,
-): Promise<{ id: string; title: string; url: string; expiresInS: number }[] | null> {
+export async function pendingGrants(run: GrantCall = grantCall) {
   try {
     const result = (await run({ op: 'list' })) as GrantView
     return result.requests
@@ -60,6 +60,12 @@ export async function pendingGrants(
       .map((r) => ({
         id: r.id,
         title: r.title,
+        reason: r.reason,
+        requester: r.agent,
+        grant: r.grant,
+        minutes: r.minutes,
+        expires: Math.floor(r.expires),
+        mobile_approval: r.mobile_approval === true,
         url: `${result.public_url}?request=${r.id}`,
         expiresInS: Math.max(0, Math.ceil(r.expires - Date.now() / 1000)),
       }))
@@ -68,7 +74,97 @@ export async function pendingGrants(
   }
 }
 
+export function syncPhoneApprovals(pairings: Record<string, string>) {
+  return grantCall({ op: 'phone-sync', pairings })
+}
+
+function revokePhoneApproval(phone: string, run: GrantCall = grantCall) {
+  return run({ op: 'phone-revoke', phone })
+}
+
+// Only these operations can cross either bridge. The host always verifies the
+// signed decision. Never forward arbitrary JSON to the local grant socket.
+export const APPROVAL_OPERATIONS = ['status', 'enroll', 'revoke', 'challenge', 'answer'] as const
+export async function remoteApproval(
+  operation: (typeof APPROVAL_OPERATIONS)[number],
+  input: Record<string, unknown>,
+  phone: { id: string; pairing_id?: string } | null,
+  run: GrantCall = grantCall,
+) {
+  const binary = (obj: Record<string, unknown>, key: string) =>
+    requiredString(obj, key, { pattern: /^[a-zA-Z0-9_-]+$/, max: 8192 })
+  const device =
+    phone === null
+      ? { credential_id: binary(input, 'credential_id') }
+      : { phone: phone.id, pairing_id: phone.pairing_id ?? 'legacy' }
+  const request = {
+    op: (phone === null ? 'browser-' : 'phone-') + operation,
+    ...device,
+    public_key: binary(input, 'public_key'),
+  }
+  if (operation !== 'answer' && operation !== 'challenge') return run(request)
+  const id = requiredString(input, 'id', { pattern: /^[a-f0-9]{32}$/ })
+  const decision = requiredString(input, 'decision', { pattern: /^(approve|deny)$/ })
+  const challenge = { ...request, id, decision }
+  if (operation === 'challenge') return run(challenge)
+  if (phone !== null) return run({ ...challenge, signature: binary(input, 'signature') })
+  const assertion = objectBody(input.assertion)
+  return run({
+    ...challenge,
+    assertion: {
+      credentialId: binary(assertion, 'credentialId'),
+      authenticatorData: binary(assertion, 'authenticatorData'),
+      clientDataJSON: binary(assertion, 'clientDataJSON'),
+      signature: binary(assertion, 'signature'),
+    },
+  })
+}
+
 export function registerGrantRoutes(router: Router, run: GrantCall = grantCall): void {
+  router.on(
+    'GET',
+    '/api/grants/keys',
+    async () => {
+      const [browser, phones] = await Promise.all([
+        run({ op: 'browser-keys' }),
+        run({ op: 'phone-keys' }),
+      ])
+      return { browser, phones }
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'POST',
+    '/api/grants/phones/revoke',
+    async (ctx) => {
+      const phone = requiredString(objectBody(await ctx.body()), 'phone', {
+        pattern: /^[a-zA-Z0-9_-]{22}$/,
+      })
+      return revokePhoneApproval(phone, run)
+    },
+    { ownerOnly: true },
+  )
+  // Deliberately ignore any client-supplied kind or privileges. The drill has no authority.
+  router.on(
+    'POST',
+    '/api/grants/test',
+    () =>
+      run({
+        op: 'request',
+        kind: 'test',
+        requester: 'Aico',
+        reason: 'Practice approving on a phone or security key. This test gives no access.',
+      }),
+    { ownerOnly: true },
+  )
+  for (const operation of APPROVAL_OPERATIONS) {
+    router.on(
+      'POST',
+      `/api/grants/browser/${operation}`,
+      async (ctx) => remoteApproval(operation, objectBody(await ctx.body()), null, run),
+      { ownerOnly: true },
+    )
+  }
   router.on('GET', '/api/grants', () => run({ op: 'list' }))
   router.on('POST', '/api/grants/revoke', async (ctx) => {
     const body = objectBody(await ctx.body())

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { NotifyStore, parseNotice } from '@aico/notify'
 import { type StatusRow, StatusStore } from '@aico/status'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { AppApi, setDrill } from './app-api'
+import { AppApi, feedRevision, setDrill } from './app-api'
 import { AppError, canonical, deviceIdOf, PhoneRegistry } from './app-phones'
 import { publishApk } from './app-release'
 import { type Approval, type Ask, askNotice } from './asks'
@@ -34,6 +34,7 @@ let phones: PhoneRegistry
 let grants: Approval[] | null
 let asks: Ask[]
 let answered: { id: string; option: number }[]
+let grantMessages: Record<string, unknown>[]
 let clock: number
 let device: string
 let privateKey: KeyObject
@@ -115,14 +116,21 @@ beforeEach(async () => {
     file,
     JSON.stringify([{ id: device, sig_pub: sigPub, enc_pub: 'x', auth: 'y', fcm_token: 'old' }]),
   )
-  phones = new PhoneRegistry(file, NOW / 1000 - 3600)
+  phones = new PhoneRegistry(file, NOW / 1000 - 3600, async (pairings) =>
+    grantMessages.push({ op: 'phone-sync', pairings }),
+  )
   clock = NOW
   status = new StatusStore(':memory:', () => clock)
   notify = new NotifyStore(':memory:')
   grants = []
   asks = []
   answered = []
+  grantMessages = []
   const api = new AppApi({
+    grantCall: async (msg) => {
+      grantMessages.push(msg as Record<string, unknown>)
+      return { state: 'pending' }
+    },
     phoneLocalOff: () => ['phone-update'],
     phones,
     status,
@@ -222,11 +230,30 @@ describe('signed calls', () => {
     expect(reply.status).toBe(200)
     expect(reply.body).toEqual({ removed: true })
     expect(phones.get(device)).toBeNull()
+    expect(grantMessages.at(-1)).toEqual({
+      op: 'phone-sync',
+      pairings: { [other.id]: phones.get(other.id)?.pairing_id },
+    })
     expect(phones.get(other.id)).toMatchObject(other)
     expect(phones.get(other.id)?.pairing_id).toEqual(expect.any(String))
     expect((await call('DELETE', `/api/phone-app/${device}`)).body).toEqual({ removed: false })
   })
 
+  it('removes a phone during a host outage and reconciles the authoritative list on the next pass', async () => {
+    let online = false
+    const offline = new PhoneRegistry(phones.path, NOW / 1000, async (pairings) => {
+      if (!online) throw new Error('unavailable')
+      grantMessages.push(pairings)
+    })
+    expect(await offline.remove(device)).toBe(true)
+    expect(phones.get(device)).toBeNull()
+    online = true
+    await offline.reconcileApprovals()
+    expect(grantMessages).toEqual([{}])
+    writeFileSync(phones.path, 'broken')
+    await offline.reconcileApprovals()
+    expect(grantMessages).toHaveLength(1)
+  })
   it('reports phone receipt metadata to the owner without pairing keys or tokens', async () => {
     const ack = { id: 'test-message', received_at: NOW / 1000, shown: true }
     await phones.ack(device, { acks: [{ t: 'm', ...ack }] }, NOW / 1000)
@@ -377,18 +404,18 @@ describe('items', () => {
     const reply = await call('GET', '/api/app/items')
     expect(reply.status).toBe(200)
     const needs = reply.body.needs_you
-    expect(needs.map((r: { id: string }) => r.id)).toEqual(['k:here/check-bad', 'q:a1b2c3d4e5f6'])
-    expect(needs[0]).toMatchObject({
+    expect(needs.map((r: { id: string }) => r.id)).toEqual(['q:a1b2c3d4e5f6', 'k:here/check-bad'])
+    expect(needs[1]).toMatchObject({
       title: 'Backups failed',
       severity: 'critical',
       state: 'Failed',
       item: null,
     })
-    expect(needs[0].actions[0]).toMatchObject({
+    expect(needs[1].actions[0]).toMatchObject({
       id: 'open',
       url: 'https://aico.example.dev/status',
     })
-    const question = needs[1]
+    const question = needs[0]
     expect(question).toMatchObject({
       item: 'a1b2c3d4e5f6',
       state: 'Needs your answer',
@@ -409,6 +436,59 @@ describe('items', () => {
       url: 'https://aico.example.dev/status',
     })
     expect(reply.body.health.ok).toBe(true)
+  })
+
+  it('keeps only current unread messages and separates phone grants from ordinary actions', async () => {
+    const id = 'e'.repeat(32)
+    grants = [
+      {
+        id,
+        title: 'Open Chrome?',
+        url: `https://aico.example/grants?request=${id}`,
+        reason: 'Review billing',
+        requester: 'desktop',
+        expiresInS: 90,
+        expires: NOW / 1000 + 90,
+        mobile_approval: true,
+        grant: 'owner-chrome',
+        minutes: 10,
+      },
+    ]
+    asks = [ask()]
+    const push = (key: string, fields = {}, at = NOW - 1000) =>
+      notify.accept(
+        parseNotice({
+          v: 1,
+          source: 'aico',
+          title: 'Check request',
+          body: 'Review.',
+          severity: 'warning',
+          interrupt: 'needs-you',
+          key,
+          ...fields,
+        }),
+        'local',
+        [device],
+        at,
+      ).id
+    push(`approve:elevate:${id}`)
+    push('ask:' + asks[0]?.id)
+    const done = push('read')
+    notify.markRead([done], 'desktop', NOW)
+    push('closed')
+    push('closed', { severity: 'ok', interrupt: undefined }, NOW)
+    push('timeout', { expires: 60 }, NOW - 61000)
+    push('new')
+    const { body } = await call('GET', '/api/app/items')
+    expect(body.needs_you[0]).toMatchObject({
+      id: 'a:' + id,
+      item: null,
+      body: 'Review billing',
+      mobile_approval: true,
+      requester: 'desktop',
+      ends: NOW / 1000 + 90,
+    })
+    expect(body.recent).toHaveLength(1)
   })
 
   it('keeps snoozes and directs approvals to the tray, with a review link on the phone', async () => {
@@ -438,6 +518,50 @@ describe('items', () => {
   })
 })
 
+describe('signed phone approval bridge', () => {
+  it('keeps desktop-only enrollments off unrelated phones', async () => {
+    grants = ['phone-enroll', 'browser-enroll'].map((grant) => ({
+      id: grant,
+      grant,
+      title: 'Add key?',
+      url: 'https://aico.example/grants',
+      expiresInS: 60,
+    }))
+    expect((await call('GET', '/api/app/items')).body.needs_you).toEqual([])
+  })
+  it('revokes the old approval on replacement and binds to the new pairing', async () => {
+    const old = phones.get(device)!
+    await phones.register(old)
+    await expect(phones.withPairing(old, async () => true)).rejects.toThrow(/pairing changed/)
+    const body = { public_key: 'AQID', pairing_id: 'spoofed' }
+    expect((await call('POST', '/api/app/approvals/status', { body })).status).toBe(200)
+    expect(grantMessages).toEqual([
+      { op: 'phone-sync', pairings: { [device]: phones.get(device)?.pairing_id } },
+      {
+        op: 'phone-status',
+        phone: device,
+        public_key: 'AQID',
+        pairing_id: phones.get(device)?.pairing_id,
+      },
+    ])
+  })
+
+  it('uses the paired device and selected operation only, never authority from the payload', async () => {
+    const url = '/api/app/approvals/enroll'
+    const body = { op: 'answer', phone: 'different', public_key: 'AQID', grant: 'owner-chrome' }
+    expect(
+      (await call('POST', url, { headers: { 'x-nightshift-sig': 'AAAA' }, body })).status,
+    ).not.toBe(200)
+    expect(grantMessages).toEqual([])
+    expect((await call('POST', url, { body })).status).toBe(200)
+    expect(grantMessages).toEqual([
+      { op: 'phone-enroll', phone: device, pairing_id: 'legacy', public_key: 'AQID' },
+    ])
+    expect((await call('POST', '/api/app/approvals/use', { body })).status).not.toBe(200)
+    expect((await call('POST', '/api/app/approvals/answer', { body })).status).not.toBe(200)
+    expect(grantMessages).toHaveLength(1)
+  })
+})
 describe('act', () => {
   async function choiceFor(index: number): Promise<string> {
     asks = [ask()]
@@ -465,18 +589,16 @@ describe('act', () => {
         rowAsks: new Set(),
         approvals: [],
       })
-    expect(tray().summary).toMatchObject({ unread_rows: [[id]] })
+    expect(tray().summary).toMatchObject({ unread_rows: [] })
     const reply = await call('POST', '/api/app/items/a1b2c3d4e5f6/act', { body: { action } })
     expect(reply.status).toBe(200)
     expect(reply.body).toMatchObject({ ok: true, text: 'Answered: Later.' })
     expect(answered).toEqual([{ id: 'a1b2c3d4e5f6', option: 1 }])
-    // Even before Tether's change arrives both copies have left the desktop unread list.
+    // Keep the single live ask, and still mark the stored copy read.
     expect(tray().summary).toMatchObject({ unread_rows: [] })
+    expect(notify.readMarks().reads.has(id)).toBe(true)
     expect(tray().read_marks).toMatchObject({
-      pushes: [
-        expect.objectContaining({ id: ask().id, read_at: NOW / 1000 }),
-        expect.objectContaining({ id, read_at: NOW / 1000 }),
-      ],
+      pushes: [expect.objectContaining({ id: ask().id, read_at: NOW / 1000 })],
     })
   })
 
@@ -782,6 +904,18 @@ function openFeed(): Promise<{ closed: Promise<void>; open: () => boolean; drop:
 }
 
 describe('live feeds', () => {
+  it('ignores the ticking age label but refreshes a changed approval', async () => {
+    grants = [
+      { id: 'tap', title: 'Test request', url: 'https://aico.example/grants', expiresInS: 90 },
+    ]
+    const { body } = await call('GET', '/api/app/items')
+    const first = feedRevision(body)
+    body.needs_you[0].age = '1 min left'
+    expect(feedRevision(body)).toBe(first)
+    body.needs_you[0].title = 'Changed request'
+    expect(feedRevision(body)).not.toBe(first)
+  })
+
   it('keeps one feed per phone: a new one closes the oldest', async () => {
     const first = await openFeed()
     const second = await openFeed()
@@ -902,7 +1036,7 @@ describe('the phone API contract', () => {
     expect(shape(items)).toEqual(shape(fixtures.items))
     await call('POST', '/api/app/ack', { body: { acks: [] } })
     expect(shape((await call('GET', '/api/app/health')).body)).toEqual(shape(fixtures.health))
-    const choice = items.needs_you[1].actions[0].id
+    const choice = items.needs_you[0].actions[0].id
     const act = (
       await call('POST', '/api/app/act', { body: { row: 'q:a1b2c3d4e5f6', action: choice } })
     ).body

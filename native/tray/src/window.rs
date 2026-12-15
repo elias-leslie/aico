@@ -47,11 +47,13 @@ pub fn log(msg: impl AsRef<str>) {
 // Aico's palette (status and approve page tokens): dark, low glare, whatever the desktop theme is.
 const CSS: &str = "
 window.ns-win { background-color: #0b0d11; color: #e7e2d6; }
+window.ns-win.ns-approval-card { border-top: 3px solid #e5a647; }
 window.ns-win.ns-popover { border-radius: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6), 0 0 0 1px #2b2f36; }
 window.ns-popover .titlebar { min-height: 0; padding: 0; border: none; background: none; box-shadow: none; }
 .ns-win label { color: #e7e2d6; }
 .ns-win label.ns-brand { color: #e5a647; font-size: 0.82em; font-weight: 600; letter-spacing: 1px; }
 .ns-win label.ns-left { color: #aaa9a6; font-size: 0.9em; }
+.ns-approval-card label.ns-left { color: #ffd185; background-color: #312719; border-radius: 8px; padding: 4px 8px; }
 .ns-win label.ns-left-low { color: #ffbd52; font-weight: bold; }
 .ns-win label.ns-title { font-size: 1.55em; font-weight: bold; }
 .ns-win label.ns-lead { color: #d1cec7; }
@@ -59,6 +61,7 @@ window.ns-popover .titlebar { min-height: 0; padding: 0; border: none; backgroun
 .ns-win expander-widget title expander { color: #aaa9a6; }
 .ns-win label.ns-dt { color: #aaa9a6; font-size: 0.92em; }
 .ns-win label.ns-dd { font-size: 0.92em; }
+.ns-win label.ns-fingerprint { font-family: monospace; font-size: 1.18em; font-weight: bold; letter-spacing: 1px; color: #ffd185; }
 .ns-key { background-color: #1c1f24; border: 1px solid #2b2f36; border-radius: 10px; padding: 14px 16px; }
 .ns-key.ns-wait { background-color: #152238; border-color: #35507f; }
 .ns-key.ns-ok { background-color: #12291d; border-color: #2f6b49; }
@@ -194,18 +197,13 @@ fn left_secs(ask: &Value) -> f64 {
     ask["expires"].as_f64().unwrap_or(0.0) - now()
 }
 
-fn left_text(ask: &Value) -> String {
-    let left = left_secs(ask);
+fn left_text(left: f64) -> String {
     if left <= 0.0 {
-        return "Time is up".into();
-    }
-    let m = (left / 60.0).floor() as i64;
-    if m >= 120 {
-        format!("{} h left", m / 60)
-    } else if m >= 1 {
-        format!("{m} min left")
+        "Expired".into()
+    } else if left < 60.0 {
+        format!("Expires in {} s", left.ceil() as i64)
     } else {
-        format!("{} s left", left as i64)
+        format!("Expires in {} min", (left / 60.0).round() as i64)
     }
 }
 
@@ -341,6 +339,9 @@ fn render(app: &Shared) {
         k.set_yalign(0.0);
         k.set_max_width_chars(22);
         let v = label(row[1].as_str().unwrap_or(""), "ns-dd");
+        if i == 0 && s(a, "grant").ends_with("-enroll") {
+            v.add_css_class("ns-fingerprint");
+        }
         v.set_hexpand(true);
         ui.details.attach(&k, 0, i as i32, 1, 1);
         ui.details.attach(&v, 1, i as i32, 1, 1);
@@ -365,8 +366,10 @@ fn render(app: &Shared) {
 }
 
 fn tick_left(ui: &Ui, ask: &Value) {
-    ui.left.set_text(&left_text(ask));
-    let low = left_secs(ask) < 120.0;
+    ui.left.set_visible(ask["state"] == "pending");
+    let left = left_secs(ask);
+    ui.left.set_text(&left_text(left));
+    let low = left < 120.0;
     classes(&ui.left, if low { &["ns-left-low"] } else { &[] }, &["ns-left-low"]);
 }
 
@@ -491,7 +494,7 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     };
     // The grants service returns the verified decision directly. Older services may
     // acknowledge receipt first, in which case follow the existing status protocol.
-    if matches!(s(&posted, "state"), "approved" | "denied") {
+    if matches!(s(&posted, "state"), "approved" | "denied" | "applied") {
         let _ = tx.send_blocking(Msg::Outcome(posted));
         return;
     }
@@ -646,6 +649,7 @@ fn outcome_label(st: &Value) -> String {
         "revoked" => "Withdrawn".into(),
         "expired" => "Expired".into(),
         "approved" => "Approved".into(),
+        "applied" => "Applied".into(),
         "denied" => "Denied".into(),
         _ if !s(st, "label").is_empty() => s(st, "label").into(),
         _ => "Request closed".into(),
@@ -706,6 +710,7 @@ pub fn run(id: &str, review: bool, fallback_url: &str, passive: bool) -> i32 {
     let main = glib::MainLoop::new(None, false);
     let win = gtk::Window::new();
     win.add_css_class("ns-win");
+    win.add_css_class("ns-approval-card");
     win.set_default_size(WIDTH, -1);
     crate::icons::set_default_window_icon();
     let outer = gtk::Box::new(gtk::Orientation::Vertical, 14);
@@ -886,6 +891,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_deadline_is_distinct_from_the_requested_access_duration() {
+        assert_eq!(left_text(779.0), "Expires in 13 min");
+        assert_eq!(left_text(0.3), "Expires in 1 s");
+        assert_eq!(left_text(0.), "Expired");
+    }
+
+    #[test]
     fn the_pin_prompt_names_the_selected_decision() {
         assert_eq!(super::pin_instruction(Some("deny")), "Press Enter to deny this request.");
         assert_eq!(super::pin_instruction(Some("approve")), "Press Enter to approve this request.");
@@ -893,9 +905,19 @@ mod tests {
 
     #[test]
     fn status_without_display_text_still_explains_why_the_card_closed() {
+        assert_eq!(super::outcome_label(&serde_json::json!({"state":"applied"})), "Applied");
         assert_eq!(super::outcome_label(&serde_json::json!({"state":"revoked"})), "Withdrawn");
         assert_eq!(super::outcome_label(&serde_json::json!({"state":"expired"})), "Expired");
         assert!(outcome_label(&serde_json::json!({"error":"unavailable"})).contains("Reopen"));
+    }
+
+    #[test]
+    fn a_changed_key_fingerprint_requires_another_review() {
+        let shown = serde_json::json!({"state": "pending", "kind": "elevate", "title": "Trust this phone?",
+            "details": [["Key fingerprint", "0000000000000000"]], "challenges": {}});
+        let mut fresh = shown.clone();
+        fresh["details"][0][1] = "1111111111111111".into();
+        assert!(!same_card(&shown, &fresh));
     }
 
     #[test]

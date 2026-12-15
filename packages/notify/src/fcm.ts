@@ -131,7 +131,8 @@ export type Channel = keyof typeof CHANNEL_TEXT
 
 export function channelOf(notice: Notice): Channel {
   if (notice.severity === 'critical') return 'critical'
-  if (asksOwner(notice)) return 'needs_you'
+  // A linked question and an existing grant already have a card, so asksOwner alone misses them.
+  if (notice.interrupt === 'needs-you' || asksOwner(notice)) return 'needs_you'
   return notice.severity === 'warning' ? 'warning' : 'info'
 }
 
@@ -146,6 +147,10 @@ export function itemPlaintext(
   publicHost: string | null,
 ): Buffer {
   const channel = channelOf(notice)
+  const approval =
+    notice.source === 'aico' && notice.interrupt === 'needs-you'
+      ? /^approve:elevate:([a-f0-9]{32})$/.exec(notice.key ?? '')?.[1]
+      : undefined
   const url = notice.open ?? (publicHost ? `https://${publicHost}/` : undefined)
   const body = notice.body.trim()
   let detail = (notice.detail ?? '').trim()
@@ -175,7 +180,10 @@ export function itemPlaintext(
     channel,
     // A key can reopen. An old cancellation arriving late must only remove its own item.
     tag: phoneTag(id),
-    group: notice.source,
+    group: notice.interrupt === 'needs-you' ? 'needs_you' : notice.source,
+    ...(approval
+      ? { approval_id: approval, mobile_approval: notice.mobile_approval === true }
+      : {}),
     kind: 'manual',
     ts,
     ...(url ? { url } : {}),

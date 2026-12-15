@@ -122,6 +122,10 @@
       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}$",
       "description": "the project this is about; Aico fills in the source when it's left out"
     },
+    "mobile_approval": {
+      "type": "boolean",
+      "description": "Offer the phone approval shortcut for a supported live access request"
+    },
     "lab": {
       "type": "boolean",
       "description": "the machine this is about is a lab machine (the OmniNull hub's rule); it files under its own type in Settings"

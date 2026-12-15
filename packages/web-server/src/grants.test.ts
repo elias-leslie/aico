@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { pendingGrants } from './grants'
+import { pendingGrants, remoteApproval } from './grants'
 
 describe('grant taps', () => {
   it('lists only pending requests using the root-owned link', async () => {
@@ -25,5 +25,37 @@ describe('grant taps', () => {
       }),
     ).toBeNull()
     expect(await pendingGrants(async () => ({ requests: [] }))).toEqual([])
+  })
+})
+
+describe('browser decision bridge', () => {
+  it('passes a single WebAuthn assertion without forwarding extra request fields', async () => {
+    const id = 'e'.repeat(32)
+    const body = {
+      op: 'use',
+      phone: 'other',
+      decision: 'approve',
+      id,
+      public_key: 'AQ',
+      credential_id: 'aw',
+      assertion: {
+        credentialId: 'aw',
+        authenticatorData: 'AA',
+        clientDataJSON: 'e30',
+        signature: 'Yg',
+      },
+    }
+    const result = await remoteApproval('answer', body, null, async (msg) => msg)
+    expect(result).toEqual({
+      op: 'browser-answer',
+      decision: 'approve',
+      id,
+      public_key: 'AQ',
+      credential_id: 'aw',
+      assertion: body.assertion,
+    })
+    await expect(
+      remoteApproval('answer', { ...body, decision: 'use' }, null, async (msg) => msg),
+    ).rejects.toThrow()
   })
 })
