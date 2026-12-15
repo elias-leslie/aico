@@ -1,6 +1,5 @@
 // st cloudflare: a small client for Cloudflare's official MCP server (code mode).
-// The OAuth grant is the Aico login `cloudflare-mcp-oauth` (JSON), injected as
-// CLOUDFLARE_MCP_OAUTH by st-cloudflare. Tokens are never printed or logged.
+// One Aico login per approved profile. Only the requested grant reaches the client.
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -9,23 +8,30 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-const LOGIN_NAME = 'cloudflare-mcp-oauth'
+import profiles from './profiles.json' with { type: 'json' }
+
+const accountId = (value) => typeof value === 'string' && /^[a-f0-9]{32}$/i.test(value)
+const loginHint = (profile) => `st cloudflare login${profile.name ? ` --profile ${profile.name} --account ID` : ''}`
 const DEFAULT_MCP_URL = 'https://mcp.cloudflare.com/mcp'
-// Narrow grant: DNS records, Access apps/policies, Tunnels. Cloudflare asks for more on demand.
-export const DEFAULT_SCOPES =
-  'offline_access user:read account:read zone.read dns.read dns.write access-app.read access-app.write access-policy.read access-policy.write access-group.read argotunnel.read argotunnel.write'
+export const DEFAULT_SCOPES = profiles.personal.scopes
+
+function checkScopes(profile, scopes) {
+  if (!profile.name) return
+  const allowed = profile.scopes.split(' ')
+  if (typeof scopes !== 'string' || !scopes.split(/\s+/).every((s) => allowed.includes(s)))
+    throw new Error('The selected profile accepts only its approved read permissions.')
+}
 
 const mcpUrl = () => process.env.CLOUDFLARE_MCP_URL || DEFAULT_MCP_URL
 const origin = () => new URL(mcpUrl()).origin
-const pendingFile = () =>
-  join(process.env.XDG_RUNTIME_DIR || tmpdir(), 'st-cloudflare-login.json')
+const pendingFile = (profile) => join(process.env.XDG_RUNTIME_DIR || tmpdir(), profile.file)
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url')
 export const challengeFor = (verifier) => b64url(createHash('sha256').update(verifier).digest())
 
 /** Parse a Streamable HTTP reply (JSON or SSE) and return the JSON-RPC message for `id`. */
 export function parseRpc(text, contentType, id) {
-  if (!String(contentType).includes('text/event-stream')) return JSON.parse(text)
+  if (!String(contentType).includes('text/event-stream')) return readJson(text)
   let found
   for (const block of text.split(/\r?\n\r?\n/)) {
     const data = block
@@ -34,7 +40,7 @@ export function parseRpc(text, contentType, id) {
       .map((l) => l.slice(5).trimStart())
       .join('\n')
     if (!data) continue
-    const msg = JSON.parse(data)
+    const msg = readJson(data)
     if (msg.id === id) found = msg
   }
   if (!found) throw new Error('No reply for the request in the event stream')
@@ -58,61 +64,93 @@ export const projections = {
 }
 
 function parseArgs(argv) {
-  const out = { _: [], flags: {} }
+  const out = { _: [], flags: Object.create(null) }
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i]
+    const a = argv[i] === '-h' ? '--help' : argv[i]
     if (a.startsWith('--')) {
       const [k, inline] = a.slice(2).split(/=(.*)/s)
-      if (inline !== undefined) out.flags[k] = inline
-      else if (['raw', 'help', 'no-truncate'].includes(k)) out.flags[k] = true
-      else out.flags[k] = argv[++i]
+      if (k in out.flags) throw new Error('Use each Cloudflare option only once.')
+      if (['raw', 'help', 'no-truncate'].includes(k)) {
+        if (inline !== undefined) throw new Error('This Cloudflare flag does not accept a value.')
+        out.flags[k] = true
+      } else {
+        if (!['profile', 'account', 'zone', 'scopes', 'type', 'name', 'json'].includes(k))
+          throw new Error('Unknown Cloudflare option. Use st cloudflare --help.')
+        const value = inline ?? argv[++i]
+        if (!value?.trim() || value.startsWith('--')) throw new Error(`Missing value for --${k}.`)
+        out.flags[k] = value
+      }
     } else out._.push(a)
   }
-  return out
+  const { profile, account } = out.flags
+  const selected = profile === undefined ? profiles.personal : profiles.named.find((p) => p.name === profile)
+  if (!selected)
+    throw new Error('Unknown profile. Use st cloudflare --help to see the available profiles.')
+  if (account !== undefined && !accountId(account)) throw new Error('Use a 32-digit hexadecimal account ID.')
+  return { ...out, profile: selected }
 }
 
 // ---- login storage -------------------------------------------------------------------------
 
-function loadGrant() {
+function injected(profile, argv) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.env.AICO_BIN || 'aico', [
+      'logins', 'run', '--with', `${profile.login}=CLOUDFLARE_MCP_OAUTH`, '--',
+      process.execPath, '--disable-warning=ExperimentalWarning', process.argv[1], ...argv,
+    ], { stdio: 'inherit' })
+    child.on('error', reject)
+    child.on('close', (code) => resolve(code ?? 1))
+  })
+}
+
+function readJson(raw) {
+  try { return JSON.parse(raw) }
+  catch { throw new Error('Invalid JSON.') }
+}
+
+function checkProfile(profile, data, flags) {
+  if (!data || data.profile !== profile.name || (profile.name && !accountId(data.account_id)))
+    throw new Error(`Wrong or unbound Cloudflare profile. Run: ${loginHint(profile)}`)
+  checkScopes(profile, data.scope)
+  if (profile.name && flags.account && flags.account !== data.account_id)
+    throw new Error('This account does not match the selected Cloudflare profile.')
+}
+
+function loadGrant(profile, flags) {
   const raw = process.env.CLOUDFLARE_MCP_OAUTH
-  if (!raw) throw new Error('Not signed in. Run: st cloudflare login')
-  return JSON.parse(raw)
+  if (!raw) throw new Error(`Not signed in. Run: ${loginHint(profile)}`)
+  const grant = readJson(raw)
+  checkProfile(profile, grant, flags)
+  return grant
 }
 
 function run(cmd, args, input) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'pipe'] })
-    let err = ''
-    child.stderr.on('data', (d) => {
-      err += d
-    })
+    const env = { ...process.env }
+    delete env.CLOUDFLARE_MCP_OAUTH
+    const child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'], env })
     child.on('error', reject)
-    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `exit ${code}`))))
+    child.stdin.on('error', reject)
+    child.on('close', (code) => (code === 0 ? resolve() : reject(new Error('Could not access the Aico login.'))))
     child.stdin.end(input)
   })
 }
 
-async function saveGrant(grant, exists) {
+async function saveGrant(profile, grant, exists) {
+  checkProfile(profile, grant, {})
   const aico = process.env.AICO_BIN || 'aico'
   const args = exists
-    ? ['logins', 'rotate', LOGIN_NAME]
-    : ['logins', 'set', LOGIN_NAME, '--kind', 'tool login', '--notes', 'Cloudflare MCP OAuth grant for st cloudflare']
+    ? ['logins', 'rotate', profile.login]
+    : ['logins', 'set', profile.login, '--kind', 'tool login', '--notes', `Cloudflare MCP OAuth grant for ${profile.name || 'personal use'}`]
   await run(aico, args, JSON.stringify(grant))
 }
 
 // ---- OAuth ---------------------------------------------------------------------------------
 
 async function json(url, init) {
-  const res = await fetch(url, init)
-  const text = await res.text()
-  let data
-  try {
-    data = JSON.parse(text)
-  } catch {
-    data = { error: text.slice(0, 200) }
-  }
-  if (!res.ok) throw new Error(`${new URL(url).pathname} ${res.status}: ${data.error_description || data.error || 'failed'}`)
-  return data
+  const res = await fetch(url, { ...init, redirect: 'error' })
+  if (!res.ok) throw new Error(`Cloudflare authorization failed (HTTP ${res.status})`)
+  return readJson(await res.text())
 }
 
 const metadata = () => json(`${origin()}/.well-known/oauth-authorization-server`)
@@ -126,6 +164,7 @@ async function tokenRequest(meta, params) {
 }
 
 function grantFrom(tokens, previous) {
+  if (!tokens.access_token) throw new Error('Cloudflare did not return a grant.')
   return {
     ...previous,
     access_token: tokens.access_token,
@@ -135,7 +174,7 @@ function grantFrom(tokens, previous) {
   }
 }
 
-async function exchange(pending, code) {
+async function exchange(profile, pending, code) {
   const meta = await metadata()
   const tokens = await tokenRequest(meta, {
     grant_type: 'authorization_code',
@@ -146,32 +185,51 @@ async function exchange(pending, code) {
     resource: mcpUrl(),
   })
   const grant = grantFrom(tokens, {
+    profile: profile.name,
     client_id: pending.client_id,
     account_id: pending.account_id,
     scope: pending.scope,
   })
-  const exists = await run(process.env.AICO_BIN || 'aico', ['logins', 'show', LOGIN_NAME], '').then(
+  checkProfile(profile, grant, {})
+  if (profile.name) await verifyAccount(profile, grant)
+  const exists = await run(process.env.AICO_BIN || 'aico', ['logins', 'show', profile.login], '').then(
     () => true,
     () => false,
   )
-  await saveGrant(grant, exists)
-  rmSync(pendingFile(), { force: true })
+  const path = pendingFile(profile)
+  if (!existsSync(path) || readJson(readFileSync(path, 'utf8')).state !== pending.state)
+    throw new Error('This Cloudflare sign-in was already completed or replaced.')
+  await saveGrant(profile, grant, exists)
+  rmSync(path, { force: true })
   return grant
 }
 
+export function callbackUrl(req, redirect, state) {
+  if (req.method !== 'GET' || req.headers.host !== new URL(redirect).host ||
+      !req.url?.startsWith('/callback?')) return null
+  const url = URL.parse(req.url, redirect)
+  if (!url || url.searchParams.get('state') !== state ||
+      (!url.searchParams.get('code') && !url.searchParams.get('error'))) return null
+  return url.href
+}
+
 function codeFromUrl(pending, urlText) {
-  const url = new URL(urlText)
+  const url = URL.parse(urlText)
+  if (!url || url.origin + url.pathname !== pending.redirect_uri)
+    throw new Error('The callback does not match this Cloudflare sign-in.')
   if (url.searchParams.get('state') !== pending.state) throw new Error('State mismatch')
   const err = url.searchParams.get('error')
-  if (err) throw new Error(`Cloudflare refused: ${err} ${url.searchParams.get('error_description') || ''}`)
+  if (err) throw new Error('Cloudflare refused the sign-in.')
   const code = url.searchParams.get('code')
   if (!code) throw new Error('No authorization code in the URL')
   return code
 }
 
-async function login(flags) {
+async function login(profile, flags) {
+  if (profile.name && !flags.account) throw new Error(`The named profile requires --account ID. Run: ${loginHint(profile)}`)
+  const scope = flags.scopes || profile.scopes
+  checkScopes(profile, scope)
   const meta = await metadata()
-  const scope = flags.scopes || DEFAULT_SCOPES
   const verifier = b64url(randomBytes(48))
   const state = b64url(randomBytes(16))
   let finish
@@ -179,14 +237,14 @@ async function login(flags) {
     finish = { resolve, reject }
   })
   const server = createServer((req, res) => {
-    const url = new URL(req.url, 'http://127.0.0.1')
-    if (url.pathname !== '/callback') {
+    const url = callbackUrl(req, redirect_uri, state)
+    if (!url) {
       res.writeHead(404).end()
       return
     }
     res.writeHead(200, { 'content-type': 'text/plain' })
-    res.end('Cloudflare is connected to Aico. You can close this tab.')
-    finish.resolve(`http://127.0.0.1${req.url}`)
+    res.end('Aico received the response. Check the terminal for the sign-in result.')
+    finish.resolve(url)
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const redirect_uri = `http://127.0.0.1:${server.address().port}/callback`
@@ -194,7 +252,7 @@ async function login(flags) {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      client_name: 'Aico st cloudflare',
+      client_name: profile.name ? `Aico st cloudflare (${profile.name})` : 'Aico st cloudflare',
       redirect_uris: [redirect_uri],
       grant_types: ['authorization_code', 'refresh_token'],
       response_types: ['code'],
@@ -202,9 +260,9 @@ async function login(flags) {
       scope,
     }),
   })
-  const pending = { client_id: reg.client_id, redirect_uri, verifier, state, scope, account_id: flags.account }
-  writeFileSync(pendingFile(), JSON.stringify(pending), { mode: 0o600 })
-  chmodSync(pendingFile(), 0o600)
+  const pending = { profile: profile.name, client_id: reg.client_id, redirect_uri, verifier, state, scope, account_id: flags.account }
+  writeFileSync(pendingFile(profile), JSON.stringify(pending), { mode: 0o600 })
+  chmodSync(pendingFile(profile), 0o600)
   const auth = new URL(meta.authorization_endpoint)
   for (const [k, v] of Object.entries({
     response_type: 'code',
@@ -217,24 +275,28 @@ async function login(flags) {
     resource: mcpUrl(),
   }))
     auth.searchParams.set(k, v)
-  process.stdout.write(`Open this URL in your browser and approve:\n${auth}\n\nWaiting for the approval (Ctrl-C to stop)...\n`)
+  const instruction = profile.name ? `Select only the ${profile.label} account and approve the read permissions.` : 'Approve in your browser.'
+  process.stdout.write(`${instruction}\n${auth}\n\nWaiting for approval (Ctrl-C to stop)...\n`)
   const timer = setTimeout(() => finish.reject(new Error('No approval within 60 minutes')), 3600_000)
   try {
     const url = await done
-    await exchange(pending, codeFromUrl(pending, url))
-    process.stdout.write(`Signed in. Grant saved as the Aico login ${LOGIN_NAME}.\n`)
+    await exchange(profile, pending, codeFromUrl(pending, url))
+    process.stdout.write(`Signed in. Grant saved as the Aico login ${profile.login}.\n`)
   } finally {
     clearTimeout(timer)
     server.close()
   }
 }
 
-async function finishLogin(urlText) {
-  if (!urlText) throw new Error('Usage: st cloudflare finish <callback-url>')
-  if (!existsSync(pendingFile())) throw new Error('No login in progress. Run: st cloudflare login')
-  const pending = JSON.parse(readFileSync(pendingFile(), 'utf8'))
-  await exchange(pending, codeFromUrl(pending, urlText))
-  process.stdout.write(`Signed in. Grant saved as the Aico login ${LOGIN_NAME}.\n`)
+async function finishLogin(profile, flags, urlText, readInput) {
+  if (profile.name && urlText !== '-') throw new Error('Use finish - with the callback on standard input.')
+  if (!urlText) throw new Error('Usage: st cloudflare finish - (read the callback on standard input)')
+  if (!existsSync(pendingFile(profile))) throw new Error(`No login in progress. Run: ${loginHint(profile)}`)
+  const pending = readJson(readFileSync(pendingFile(profile), 'utf8'))
+  checkProfile(profile, pending, flags)
+  if (urlText === '-') urlText = readInput().trim()
+  await exchange(profile, pending, codeFromUrl(pending, urlText))
+  process.stdout.write(`Signed in. Grant saved as the Aico login ${profile.login}.\n`)
 }
 
 // ---- MCP client ----------------------------------------------------------------------------
@@ -242,7 +304,7 @@ async function finishLogin(urlText) {
 async function accessToken(state) {
   const grant = state.grant
   if (grant.access_token && grant.expires_at - Date.now() > 60_000 && !state.forceRefresh) return grant.access_token
-  if (!grant.refresh_token) throw new Error('The grant expired. Run: st cloudflare login')
+  if (!grant.refresh_token || state.verifying) throw new Error(`The grant expired. Run: ${loginHint(state.profile)}`)
   const meta = await metadata()
   const tokens = await tokenRequest(meta, {
     grant_type: 'refresh_token',
@@ -250,11 +312,14 @@ async function accessToken(state) {
     client_id: grant.client_id,
     resource: mcpUrl(),
   }).catch((e) => {
-    throw new Error(`${e.message}. Run: st cloudflare login`)
+    throw new Error(`${e.message}. Run: ${loginHint(state.profile)}`)
   })
-  state.grant = grantFrom(tokens, grant)
+  const refreshed = grantFrom(tokens, grant)
+  checkProfile(state.profile, refreshed, {})
+  if (state.profile.name) await verifyAccount(state.profile, refreshed)
+  state.grant = refreshed
   state.forceRefresh = false
-  await saveGrant(state.grant, true).catch(() => {
+  await saveGrant(state.profile, state.grant, true).catch(() => {
     process.stderr.write('Warning: could not save the refreshed grant.\n')
   })
   return state.grant.access_token
@@ -271,6 +336,7 @@ async function rpc(state, method, params, id) {
     const res = await fetch(mcpUrl(), {
       method: 'POST',
       headers,
+      redirect: 'error',
       body: JSON.stringify({ jsonrpc: '2.0', ...(id === undefined ? {} : { id }), method, params }),
     })
     if (res.status === 401 && attempt === 0) {
@@ -279,21 +345,20 @@ async function rpc(state, method, params, id) {
     }
     const text = await res.text()
     if (res.status === 403) {
-      const hint = res.headers.get('www-authenticate') || ''
-      throw new Error(`Cloudflare says the grant lacks a permission. ${hint.match(/scope="([^"]*)"/)?.[0] ?? ''} Run: st cloudflare login --scopes "<current scopes + the missing one>"`)
+      throw new Error(`Cloudflare says the grant lacks a permission. Run: ${loginHint(state.profile)}`)
     }
-    if (!res.ok) throw new Error(`MCP ${res.status}: ${text.slice(0, 300)}`)
+    if (!res.ok) throw new Error(`Cloudflare MCP failed (HTTP ${res.status}).`)
     if (id === undefined) return undefined
     state.session = res.headers.get('mcp-session-id') || state.session
     const msg = parseRpc(text, res.headers.get('content-type'), id)
-    if (msg.error) throw new Error(`MCP error ${msg.error.code}: ${msg.error.message}`)
+    if (msg.error) throw new Error('Cloudflare MCP rejected the request.')
     return msg.result
   }
-  throw new Error('Cloudflare refused the grant. Run: st cloudflare login')
+  throw new Error(`Cloudflare refused the grant. Run: ${loginHint(state.profile)}`)
 }
 
-async function connect() {
-  const state = { grant: loadGrant() }
+async function connect(profile, grant, verifying = false) {
+  const state = { profile, grant, verifying }
   await rpc(state, 'initialize', {
     protocolVersion: '2025-06-18',
     capabilities: {},
@@ -307,12 +372,50 @@ const textOf = (result) => (result.content || []).map((c) => c.text ?? '').join(
 
 async function callTool(state, name, args) {
   const result = await rpc(state, 'tools/call', { name, arguments: args }, 2)
-  if (result.isError) throw new Error(textOf(result) || 'Tool error')
+  if (result.isError) throw new Error('Cloudflare could not complete the tool request.')
   return result
+}
+
+// The MCP account selector alone is not proof that the grant excludes other
+// accounts. Ask for two, without an account filter, before storing the grant.
+async function verifyAccount(profile, grant) {
+  const state = await connect(profile, grant, true)
+  const result = await callTool(state, 'execute', {
+    code: requestCode({path: '/accounts?per_page=2'}),
+    account_id: grant.account_id,
+    truncate: false,
+  })
+  const response = readJson(textOf(result))
+  const info = response.result_info ?? {}
+  if (!response.success || !Array.isArray(response.result) || response.result.length !== 1 ||
+      response.result[0]?.id !== grant.account_id || (info.total_count ?? 1) !== 1 ||
+      (info.count ?? 1) !== 1 || (info.total_pages ?? 1) !== 1 || (info.page ?? 1) !== 1 ||
+      (info.total_count == null && info.total_pages == null && (info.per_page ?? 2) < 2))
+    throw new Error('Choose only the requested Cloudflare account. No grant was saved.')
+}
+
+/** Write-capable and arbitrary-code tools remain on the personal profile. */
+function scopedPath(account, {method = 'GET', path, body}) {
+  if (method !== 'GET' || body !== undefined)
+    throw new Error('The selected profile supports read-only GET requests.')
+  const [route, query] = path.split(/\?(.*)/s)
+  const suffix = route.slice(`/accounts/${account}`.length)
+  const allowedAccount = route.startsWith(`/accounts/${account}`) &&
+    /^(?:\/(?:cfd_tunnel|access\/(?:apps|policies|groups))(?:\/[\da-f-]+)?)?$/i.test(suffix)
+  const allowedZone = /^\/zones(?:\/[\da-f]{32}(?:\/dns_records(?:\/[\da-f]{32})?)?)?$/i.test(route)
+  if (!accountId(account) || (!allowedAccount && !allowedZone) || path.includes('#'))
+    throw new Error('Use the selected account’s metadata, DNS, Access or tunnel read endpoints.')
+  const params = new URLSearchParams(query)
+  for (const [key, value] of params)
+    if (/^account/i.test(key) && (key !== 'account.id' || value !== account))
+      throw new Error('This request does not match the selected Cloudflare account.')
+  if (route === '/zones') params.set('account.id', account)
+  return route + (params.size ? `?${params}` : '')
 }
 
 async function api(state, flags, request) {
   const account = flags.account || state.grant.account_id
+  if (state.profile.name) request = { ...request, path: scopedPath(account, request) }
   const args = { code: requestCode(request), truncate: false }
   if (account) args.account_id = account
   const out = textOf(await callTool(state, 'execute', args))
@@ -330,17 +433,28 @@ function accountOr(state, flags) {
 }
 
 async function zoneId(state, flags, name) {
-  const found = JSON.parse(
+  const found = readJson(
     await api(state, { ...flags, raw: true }, { path: `/zones?name=${encodeURIComponent(name)}`, project: projections.zones }),
   )
-  const zone = found.zones?.[0]
+  const zone = found.zones?.find((item) => item.name?.toLowerCase() === name.toLowerCase())
   if (!zone) throw new Error(`No zone named ${name} visible to this grant`)
   return zone.id
 }
 
-const HELP = `Usage: st cloudflare <command>
-  login [--account ID] [--scopes "A B"]  one-time OAuth in your browser; saves the Aico login ${LOGIN_NAME}
-  finish URL                             complete a login from the callback URL if the browser could not reach this host
+async function verifyZone(state, flags, path) {
+  const id = /^\/zones\/([a-f\d]{32})(?:[/?]|$)/i.exec(path)?.[1]
+  if (!id) return
+  const zone = readJson(await api(state, { ...flags, raw: true }, {
+    path: `/zones/${id}`,
+    project: '(r) => ({ id: r.result?.id, account: r.result?.account?.id, success: r.success })',
+  }))
+  if (!zone.success || zone.id !== id || zone.account !== state.grant.account_id)
+    throw new Error('This zone does not belong to the selected account.')
+}
+
+const HELP = `Usage: st cloudflare <command> [--profile ${profiles.named.map((p) => p.name).join('|')}]
+  login [--account ID] [--scopes "A B"]  one-time OAuth in your browser
+  finish -                               read the callback URL from standard input if the browser could not reach this host
   status                                 who the grant is, scopes, expiry (no secrets)
   tunnels [--account ID]                 list Cloudflare Tunnels (read-only)
   access-apps [--account ID]             list Access apps and their policies (read-only)
@@ -350,14 +464,34 @@ const HELP = `Usage: st cloudflare <command>
   api METHOD PATH [--json BODY]          any Cloudflare API call, e.g. api GET /accounts/ID/cfd_tunnel
   tools                                  the server's tools (docs, search, execute, whoami)
   call TOOL --json '{"code":"..."}'      raw MCP tool call (search spec.paths, then execute)
-Options: --raw for compact JSON. Writes go through api/call and are limited to the granted scopes.`
+Use --raw for compact JSON. Without --profile, commands use the existing personal login.
+For a named profile use login --profile NAME --account ID and select only that account.
+Use the same --profile with every command. DNS requires --zone DOMAIN.
+This profile allows metadata, DNS, Access and tunnel reads. Use api GET instead of raw execute.`
 
-async function main(argv) {
-  const { _: [cmd, ...rest], flags } = parseArgs(argv)
+export async function main(argv, launch = false, readInput = () => readFileSync(0, 'utf8')) {
+  const { _: [cmd, ...rest], flags, profile } = parseArgs(argv)
   if (!cmd || cmd === 'help' || flags.help) return process.stdout.write(`${HELP}\n`)
-  if (cmd === 'login') return login(flags)
-  if (cmd === 'finish') return finishLogin(rest[0])
-  const state = await connect()
+  if (profile.name && mcpUrl() !== DEFAULT_MCP_URL)
+    throw new Error('The named profile requires the official Cloudflare MCP server.')
+  if (cmd === 'login') return login(profile, flags)
+  if (cmd === 'finish') return finishLogin(profile, flags, rest[0], readInput)
+  if (profile.name && cmd === 'dns' && !flags.zone)
+    throw new Error('Use --zone DOMAIN with a named profile.')
+  if (profile.name && cmd === 'call' && !['search', 'docs', 'whoami'].includes(rest[0]))
+    throw new Error('Use api GET for a scoped read instead of raw execution.')
+  if (launch) return injected(profile, argv)
+  const grant = loadGrant(profile, flags)
+  const args = flags.json !== undefined ? readJson(flags.json) : undefined
+  const [method, path] = rest
+  const request = { method: method?.toUpperCase(), path, body: args }
+  if (cmd === 'api') {
+    if (!method || !path) throw new Error('Usage: st cloudflare api METHOD PATH [--json BODY]')
+    if (profile.name) scopedPath(grant.account_id, request)
+  }
+  if (profile.name && cmd === 'call' && args?.account_id !== undefined && args.account_id !== grant.account_id)
+    throw new Error('This request does not match the selected Cloudflare account.')
+  const state = await connect(profile, grant)
   const print = (s) => process.stdout.write(`${s}\n`)
   if (cmd === 'tools') {
     const { tools } = await rpc(state, 'tools/list', {}, 3)
@@ -370,12 +504,11 @@ async function main(argv) {
   }
   if (cmd === 'call') {
     if (!rest[0]) throw new Error('Usage: st cloudflare call TOOL --json ARGS')
-    return print(textOf(await callTool(state, rest[0], flags.json ? JSON.parse(flags.json) : {})))
+    return print(textOf(await callTool(state, rest[0], args ?? {})))
   }
   if (cmd === 'api') {
-    const [method, path] = rest
-    if (!method || !path) throw new Error('Usage: st cloudflare api METHOD PATH [--json BODY]')
-    return print(await api(state, flags, { method: method.toUpperCase(), path, body: flags.json ? JSON.parse(flags.json) : undefined }))
+    if (profile.name) await verifyZone(state, flags, path)
+    return print(await api(state, flags, request))
   }
   if (cmd === 'tunnels')
     return print(await api(state, flags, { path: `/accounts/${accountOr(state, flags)}/cfd_tunnel?is_deleted=false&per_page=100`, project: projections.tunnels }))
@@ -392,12 +525,13 @@ async function main(argv) {
     if (flags.name) query.set('name', flags.name)
     return print(await api(state, flags, { path: `/zones/${id}/dns_records?${query}`, project: projections.dns }))
   }
-  throw new Error(`Unknown command: ${cmd}\n${HELP}`)
+  throw new Error(`Unknown command.\n${HELP}`)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main(process.argv.slice(2)).then(
-    () => process.exit(0),
+  const launch = process.argv[2] === '--launcher'
+  main(process.argv.slice(launch ? 3 : 2), launch).then(
+    (result) => process.exit(typeof result === 'number' ? result : 0),
     (e) => {
       process.stderr.write(`st cloudflare: ${e.message}\n`)
       process.exit(1)

@@ -1417,21 +1417,23 @@ it("keeps an account login's username, password and login page out of an agent's
   expect(store.set(name, bundle({ ...saved, totp_secret: 'x' }), {}, agent, true).name).toBe(name)
 })
 
-it("lets a tool save and refresh its own grant, and no other tool's", () => {
-  const agent = { role: 'job', machine: loginMachine(), session: 'a1b2c3d4' }
-  const saved = store.set('cloudflare-mcp-oauth', '{"a":1}', { kind: 'tool login' }, agent)
-  expect(saved.name).toBe('cloudflare-mcp-oauth')
-  store.grant('cloudflare-mcp-oauth', 'role', 'job', true, owner)
-  expect(store.set('cloudflare-mcp-oauth', '{"a":2}', {}, agent, true).name).toBe(
-    'cloudflare-mcp-oauth',
-  )
-  expect(() =>
-    store.set('cloudflare-mcp-oauth', '{"a":3}', { provider: 'claude-code' }, agent, true),
-  ).toThrow(/not a site login/)
-  expect(() =>
-    store.set('cloudflare-mcp-oauth', '{"a":3}', {}, { ...agent, role: 'hunting' }, true),
-  ).toThrow()
-})
+it.each(['cloudflare-mcp-oauth', 'cloudflare-mcp-oauth-seeyousunday'])(
+  'lets a tool save and refresh only its own grant for %s',
+  (name) => {
+    const agent = { role: 'job', machine: loginMachine(), session: 'a1b2c3d4' }
+    const saved = store.set(name, '{"a":1}', { kind: 'tool login' }, agent)
+    expect(saved.name).toBe(name)
+    store.grant(name, 'role', 'job', true, owner)
+    expect(store.set(name, '{"a":2}', {}, agent, true).name).toBe(name)
+    expect(() => store.set(name, '{"a":3}', { provider: 'claude-code' }, agent, true)).toThrow(
+      /not a site login/,
+    )
+    expect(() => store.set(name, '{"a":3}', {}, { ...agent, role: 'hunting' }, true)).toThrow()
+    expect(() => store.set(`${name}-other`, '{}', { kind: 'tool login' }, agent)).toThrow(
+      /not a site login/,
+    )
+  },
+)
 
 it('a key named like a site does not hide the site login from an agent', () => {
   const { identity, value, metadata } = lab('canvas', 'default')

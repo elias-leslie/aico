@@ -1,0 +1,16 @@
+{
+  "personal": {
+    "login": "cloudflare-mcp-oauth",
+    "file": "st-cloudflare-login.json",
+    "scopes": "offline_access user:read account:read zone.read dns.read dns.write access-app.read access-app.write access-policy.read access-policy.write access-group.read argotunnel.read argotunnel.write"
+  },
+  "named": [
+    {
+      "name": "seeyousunday",
+      "label": "SeeYouSunday",
+      "login": "cloudflare-mcp-oauth-seeyousunday",
+      "file": "st-cloudflare-login-seeyousunday.json",
+      "scopes": "offline_access user:read account:read zone.read dns.read access-app.read access-policy.read access-group.read argotunnel.read"
+    }
+  ]
+}

@@ -4,7 +4,7 @@
   "restrictedTools": ["claude", "claude-code", "anthropic"],
   "restrictedRoles": ["hunting", "recon", "verification"],
   "coordinatorRoles": ["coordinator"],
-  "toolGrants": ["cloudflare-mcp-oauth"],
+  "toolGrants": ["cloudflare-mcp-oauth", "cloudflare-mcp-oauth-seeyousunday"],
   "revealSeconds": 30,
   "maxValueBytes": 65536,
   "labPrograms": [
