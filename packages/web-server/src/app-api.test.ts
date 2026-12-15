@@ -264,6 +264,10 @@ describe('signed site monitoring', () => {
     reports(1, 1)
     status.upsert([launch()])
     monitoring.setNoticeChoice(id, 'desktop', true)
+    monitoring.setNoticeChoice('approval', 'phone', true)
+    const phoneSites = async () =>
+      (await call('GET', '/api/app/health', { headers: { host } })).body.site_alerts
+    expect(await phoneSites()).toEqual([])
     const first = (await call('GET', '/api/app/items', { headers: { host } })).body
     expect(first.monitoring).toEqual([
       {
@@ -281,11 +285,13 @@ describe('signed site monitoring', () => {
     expect(reply.status).toBe(200)
     expect(reply.body).toMatchObject({ ok: true, monitoring: [{ id, alerts: true }] })
     expect(monitoring.noticeChoice(id, 'phone')).toBe(true)
+    expect(await phoneSites()).toEqual([id])
     expect((await call('POST', path, options)).status).toBe(409)
     const second = (await call('GET', '/api/app/items')).body
     expect(feedRevision(second)).not.toBe(feedRevision(first))
     const off = await call('POST', path, { body: { id, alerts: false, nonce: 'second' } })
     expect(off.body.monitoring[0].alerts).toBe(false)
+    expect(await phoneSites()).toEqual([])
     expect(monitoring.noticeChoice(id, 'desktop')).toBe(true)
   })
   it('refuses unsigned edits, other notice types, absent sites and nonboolean settings', async () => {
@@ -380,6 +386,15 @@ describe('signed calls', () => {
 })
 
 describe('health', () => {
+  it('reports just the enabled site switches without waiting for site reports', async () => {
+    monitoring.setNoticeChoice('site:port', 'phone', true)
+    monitoring.setNoticeChoice('site:jobs', 'phone', false)
+    monitoring.setNoticeChoice('site:aico', 'phone', true)
+    const read = vi.spyOn(status, 'read')
+    const { body } = await call('GET', '/api/app/health')
+    expect(body.site_alerts).toEqual(['site:aico', 'site:port'])
+    expect(read).toHaveBeenCalledTimes(1)
+  })
   it('sends the local alert choices with the existing background check and foreground read', async () => {
     for (const path of ['/api/app/health', '/api/app/items']) {
       expect((await call('GET', path)).body.phone_local_off).toEqual(['phone-update'])

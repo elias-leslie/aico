@@ -3,7 +3,7 @@
 // part of it): errors are `{error}`; the rows are Status problems, open Tether asks, the pending
 // host grants and the notice log.
 //
-//   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line}; 503 {drill:true} in a drill
+//   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line, phone_local_off, site_alerts}; 503 {drill:true} in a drill
 //   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site]}
 //   POST /api/app/act/monitoring  {id, alerts, nonce}      change a site's phone alerts
 //   POST /api/app/token           {fcm_token}              the phone's FCM token changed
@@ -593,7 +593,11 @@ export class AppApi {
           sendJson(ctx.res, 503, { drill: true })
           return RAW
         }
-        return { ...this.health(phones), phone_local_off: this.deps.phoneLocalOff() }
+        // Keep the phone's fallback choices current even without a full inbox or local site reports.
+        const site_alerts = [...this.deps.monitoring.noticeChoices()]
+          .flatMap(([id, choice]) => (siteType(id) && choice.phone === true ? [id] : []))
+          .sort()
+        return { ...this.health(phones), phone_local_off: this.deps.phoneLocalOff(), site_alerts }
       }),
     )
     router.on(
