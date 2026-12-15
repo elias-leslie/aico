@@ -223,6 +223,7 @@ export function reviewFor(
   entry: TimeEntryRow,
   policyForProject: TextPolicy,
   prefs: Preferences,
+  publishContext = false,
 ) {
   const { project_id: project, user_email: email } = entry
   const source = store.invoiceReview(project, entry.id)
@@ -298,7 +299,7 @@ export function reviewFor(
         !!JSON.parse(store.invoiceReview(other.project_id, other.id) ?? 'null')?.manual
       )
     })
-  const mixed = overlap || subjects.some(policyForProject.foreignCommit)
+  const localMixed = overlap || subjects.some(policyForProject.foreignCommit)
   const scoped = activity
     .flatMap((event) => (event.session_id ? workNotes(event.meta_json) : []))
     .filter(policyForProject.safe)
@@ -309,11 +310,11 @@ export function reviewFor(
       !canonical.includes(line) &&
       !policy.journal.privateTerms.some((term) => line.toLowerCase().includes(term)),
   )
-  const checks =
+  const localChecks =
     clock &&
     entry.source === 'auto' &&
     !stored?.manual &&
-    !mixed &&
+    !localMixed &&
     !subjects.length &&
     !notes.length &&
     policyForProject.safe(monitoring.title) &&
@@ -322,9 +323,9 @@ export function reviewFor(
       : ''
   const updates = [...new Set(notes)].slice(-policy.journal.maxSentences)
   if (canonical.length) updates.push(combinedChecks(canonical))
-  const launch = subjects.some((s) => mentions(s, policy.launchTerms))
-  const evidence =
-    mixed || entry.source !== 'auto'
+  const localLaunch = subjects.some((s) => mentions(s, policy.launchTerms))
+  const localEvidence =
+    localMixed || entry.source !== 'auto'
       ? []
       : [
           ...updates,
@@ -346,15 +347,38 @@ export function reviewFor(
     entry.raw_minutes,
     entry.source_ref,
   ])
-  // Owner hubs sync reviews, but raw activity is local. A missing local copy
-  // does not invalidate a human decision about an unchanged entry.
-  const key = fingerprint([entryKey, subjects, mixed])
-  // A new note can unlock a suggestion, never invalidate an owner's decision.
-  const attempt = updates.length ? fingerprint([key, updates]) : key
+  // Owner hubs share time rows and review decisions, but terminal activity is
+  // local. Keep only the scoped evidence that drove the review. In particular
+  // a replicated commit must not add time a second time on the standby.
+  const localKey = fingerprint([entryKey, subjects, localMixed])
+  const local = {
+    host: store.hostName,
+    basis: fingerprint([entryKey, prefs.aliases, author, !!stored?.manual]),
+    key: localKey,
+    attempt: updates.length ? fingerprint([localKey, updates]) : localKey,
+    mixed: localMixed,
+    hasSubjects: subjects.length > 0,
+    changes: localMixed ? [] : subjects.filter(policyForProject.safe),
+    signals: [...new Set(activity.map((event) => event.kind))],
+    checks: localChecks,
+    evidence: localEvidence,
+    launch: localLaunch,
+  }
+  const contextKey = 'billing-context:' + project + ':' + entry.id
+  const raw = store.ownerBilling(contextKey)
+  let context = local
+  if (publishContext) {
+    if (raw !== JSON.stringify(local)) store.saveOwnerBilling(contextKey, local)
+  } else if (raw) {
+    const shared: typeof local = JSON.parse(raw)
+    if (shared.host !== store.hostName && shared.basis === local.basis) context = shared
+  }
+  const { key, attempt, mixed, checks, launch, signals, hasSubjects } = context
+  const evidence = context.evidence.filter(policyForProject.safe)
   const stale =
     stored &&
     (stored.entryKey !== entryKey ||
-      ((subjects.length > 0 || !stored.manual) && stored.fingerprint !== key))
+      ((hasSubjects || !stored.manual) && stored.fingerprint !== key))
   const blocked =
     mixed ||
     ((stored?.state === 'ready' || stored?.state === 'suggested') &&
@@ -420,8 +444,8 @@ export function reviewFor(
     entryKey,
     mixed,
     // Send only scoped descriptions. Never include private change metadata.
-    changes: mixed ? [] : subjects.filter(policyForProject.safe),
-    signals: [...new Set(activity.map((event) => event.kind))],
+    changes: context.changes.filter(policyForProject.safe),
+    signals,
     launch,
     manual: stored?.manual ?? false,
     stale,
@@ -449,6 +473,7 @@ export function draftReviews(
   entries: TimeEntryRow[],
   rules: TextPolicy,
   prefs: Preferences,
+  publishContext = false,
 ) {
   const reviews = new Map<string, ReturnType<typeof reviewFor>>()
   const topics = policy.journal.topics.filter(
@@ -465,7 +490,7 @@ export function draftReviews(
   const person = (entry: TimeEntryRow) => prefs.aliases[entry.user_email] ?? entry.user_email
   for (const entry of entries) {
     if (entry.project_id !== project.id || entry.invoice_id || entry.status === 'invoiced') continue
-    const review = reviewFor(store, entry, rules, prefs)
+    const review = reviewFor(store, entry, rules, prefs, publishContext)
     reviews.set(entry.id, review)
     if (!entry.billable || entry.source === 'agent' || review.view.state === 'excluded') continue
     const at = Date.parse(entry.started_at)

@@ -288,6 +288,7 @@ export class TimeActivityRecorder {
 }
 
 export interface TimeRoutesDeps {
+  standby?: boolean
   publicHost?: string | null
   mail?: Mail
   asks?: AskPort
@@ -1467,6 +1468,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       rows,
       rules,
       preferences(deps.store, project.id),
+      !deps.standby,
     )
     const run = reviewMonthlyWork(
       deps.store,
@@ -2570,6 +2572,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         allocations = status.reconciled
         if (
           shouldRefresh &&
+          !deps.standby &&
           deps.schedule &&
           (status.pendingMinutes ||
             (!deps.draftWork &&

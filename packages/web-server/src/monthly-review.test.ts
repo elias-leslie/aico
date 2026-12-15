@@ -353,6 +353,66 @@ it('folds a legacy author change into an intersecting paid block, never a nearby
   expect(store.listTimeEntries()).toEqual(before)
 })
 
+it('keeps reviewed overlap, passive restores and the brief on a hub without the local activity log', async () => {
+  const { store, block, run, rules, read } = sample()
+  const standby = new WebStore(':memory:', { hostName: 'standby' })
+  onTestFinished(() => standby.close())
+  const project = { id: 'cedar', rootPath: null }
+  const owner = block(13, search).row
+  const author = 'history@example.test'
+  store.saveOwnerBilling('agreement:cedar', {
+    owner: owner.user_email,
+    priorAuthor: author,
+    trackingFrom: Date.parse(owner.ended_at) + 3600000,
+  })
+  const rows = [owner]
+  for (const [kind, userEmail, minute] of [
+    ['git_commit', author, 4],
+    ['ws_visible', owner.user_email, 75],
+  ] as const) {
+    const at = Date.parse(owner.started_at) + minute * 60000
+    const startedAt = new Date(at).toISOString()
+    store.recordTimeActivity({
+      projectId: project.id,
+      userEmail,
+      kind,
+      at,
+      metaJson: kind === 'git_commit' ? JSON.stringify({ subject: map }) : undefined,
+    })
+    rows.push(
+      store.createTimeEntry({
+        projectId: project.id,
+        userEmail,
+        startedAt,
+        endedAt: startedAt,
+        rawMinutes: 0,
+        billableMinutes: 15,
+        source: 'auto',
+        sourceRef: 'source:' + minute,
+      }),
+    )
+  }
+  draftReviews(store, project, rows, rules, preferences(store, project.id), true)
+  await run(rows, async () => ({ items: [answer(brief)] }))
+  for (const kind of ['agreement', 'work-check', 'billing-context']) {
+    for (const { id, data } of store.listOwnerBilling(kind)) {
+      expect(data).not.toContain('Personal reminder')
+      standby.saveOwnerBilling(id, JSON.parse(data))
+    }
+  }
+  function mirror(entries: TimeEntryRow[]) {
+    const reviews = draftReviews(standby, project, entries, rules, preferences(standby, project.id))
+    return monthlyReview(standby, entries, reviews, rules, '2026-12-12')
+  }
+  expect(read(rows).status).toMatchObject({
+    reviewedMinutes: 15,
+    reconciled: [{ action: 'covered' }, { action: 'inactive' }],
+  })
+  expect(mirror(rows)).toEqual(read(rows))
+  expect(mirror([{ ...owner, ended_at: owner.started_at }, rows[1]]).status.reconciled).toEqual([])
+  expect(mirror([{ ...owner, adjustment_min: 15 }]).status.reviewedMinutes).toBe(0)
+})
+
 it('keeps passive restores out of a draft, preserves corroborated work and lets the owner restore and undo', async () => {
   const { store, read, run } = sample()
   const projectId = 'cedar'

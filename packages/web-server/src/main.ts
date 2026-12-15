@@ -472,6 +472,7 @@ function serve(): void {
     asks: tetherAsks(tether),
   })
   registerTimeApi(api, {
+    standby,
     asks: tetherAsks(tether),
     publicHost: config.publicHost,
     mail,
