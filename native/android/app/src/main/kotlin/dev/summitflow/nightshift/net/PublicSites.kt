@@ -29,7 +29,7 @@ object PublicSites {
     private val titleTag = Regex("""<title\b[^>]*>([^<]*)</title\s*>""", RegexOption.IGNORE_CASE)
     private val bodyTag = Regex("""<body\b[^>]*>""", RegexOption.IGNORE_CASE)
 
-    fun supports(id: String): Boolean = PublicSiteConfig.pages.any { it.id == id }
+    fun supports(id: String): Boolean = PhoneSites.supports(id)
 
     fun check(): List<PhoneCheck> = check(client)
     fun check(enabled: Set<String>): List<PhoneCheck> = check(background, enabled)

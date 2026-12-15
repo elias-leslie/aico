@@ -163,9 +163,11 @@ export function MonitorEditor({
                 {checkLabel(initial)} · {builtin.description}
               </p>
               <p>
-                Status checks every {builtin.intervalMin} min. The history
-                interval groups chart points. Every pass or failure counts
-                toward uptime.
+                {builtin.paused
+                  ? 'Status check paused.'
+                  : `Status check every ${builtin.intervalMin} min.`}{' '}
+                The history interval groups chart points. Every pass or failure
+                counts toward uptime.
               </p>
             </div>
           )}
@@ -193,7 +195,9 @@ export function MonitorEditor({
               Name (optional)
               <input
                 maxLength={80}
-                placeholder="Use the address"
+                placeholder={
+                  builtin ? 'Use the default name' : 'Use the address'
+                }
                 value={draft.title}
                 onChange={(event) => patch({ title: event.target.value })}
               />

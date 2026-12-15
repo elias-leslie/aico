@@ -3,6 +3,7 @@ export interface BuiltinSource {
   source: 'launch' | 'public' | 'access' | 'group'
   description: string
   intervalMin: number
+  paused?: boolean
   phone: boolean
 }
 export interface MonitorConfig {
@@ -62,6 +63,8 @@ export interface MonitorList {
   removedBuiltins?: Monitor[]
 }
 export interface MonitorHistory {
+  start?: number
+  columns?: number
   uptime: number | null // percent successful availability, includes reachable but slow
   count: number
   points: { at: number; ms: number | null; state: Observation['state'] }[]

@@ -13,6 +13,7 @@ import dev.summitflow.nightshift.data.Config
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Item
 import dev.summitflow.nightshift.model.Monitor
+import dev.summitflow.nightshift.model.MonitorList
 import dev.summitflow.nightshift.model.ItemsSnapshot
 import dev.summitflow.nightshift.model.closedApprovalTags
 import dev.summitflow.nightshift.model.PairingException
@@ -94,9 +95,12 @@ internal fun ItemsSnapshot.keepConfirmedAlerts(
 data class PhoneChecksUi(
     val rows: List<PhoneCheck> = emptyList(),
     val checking: Boolean = false,
+    val targetId: String? = null,
     val error: String? = null,
+    val revision: Long = 0,
 ) {
     fun canCheck(online: Boolean) = online && !checking
+    fun forRules(current: Long) = if (revision == current) this else PhoneChecksUi(revision = current)
 }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -246,9 +250,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (items.value.refreshing) { again = true; return }
         again = false
         val before = items.value.snapshot?.monitoring
-        val revision = store.monitorRevision
+        val request = store.beginSettingsRead()
         items.update { it.copy(refreshing = true) }
         viewModelScope.launch {
+            var superseded = false
             val (delivered, response) = withContext(Dispatchers.IO) {
                 // A push arriving after this read can be newer than the server's response.
                 val now = System.currentTimeMillis() / 1000
@@ -267,12 +272,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                             return@withContext ItemsUi(null, false, "Couldn’t read the list from home.")
                         }
                         val (fresh, settings) = parsed.keepConfirmedAlerts(before, latest, response.json)
-                        val snap = if (revision != store.monitorRevision) fresh.copy(monitors = items.value.snapshot?.monitors) else fresh
+                        val current = items.value.snapshot
+                        superseded = !store.updateLocalAlerts(cfg.deviceId, settings, request) &&
+                            store.config()?.deviceId == cfg.deviceId
+                        val snap = if (superseded) fresh.copy(
+                            monitoring = latest,
+                            monitors = current?.monitors, builtins = current?.builtins,
+                            removedBuiltins = current?.removedBuiltins.orEmpty(),
+                        ) else fresh
                         if (cfg === config.value && delivered.isNotEmpty()) runCatching {
                             Notifier.cancel(getApplication(), snap.closedApprovalTags(delivered))
                         }
                         try {
-                            store.updateLocalAlerts(cfg.deviceId, settings, revision)
                             store.saveSnapshot(snap, cfg.deviceId)
                             ItemsUi(snap, false, null)
                         } catch (_: IOException) {
@@ -281,49 +292,66 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 if (cfg !== config.value || (source != null && source !== feed)) return@launch
+                if (phoneChecks.value.revision != store.monitorRevision) loadPhoneChecks()
                 items.update {
                     result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && source != null)
                 }
             }
-            if (again) refresh()
+            // A newer health reply has the rules but not the full list or its latest observations.
+            if (again || superseded) refresh()
         }
     }
 
-    internal suspend fun installMonitors(cfg: Config, rows: List<Monitor>): Boolean = snapshotEdit.withLock {
+    internal suspend fun installMonitors(cfg: Config, rows: MonitorList): Boolean = snapshotEdit.withLock {
         if (cfg !== config.value) return@withLock false
-        val updated = items.value.snapshot?.copy(monitors = rows) ?: return@withLock false
+        val updated = items.value.snapshot?.copy(
+            monitors = rows.monitors, builtins = rows.builtins, removedBuiltins = rows.removedBuiltins,
+        ) ?: return@withLock false
         val saved = withContext(Dispatchers.IO) {
             try {
-                store.saveMonitors(cfg.deviceId, rows)
+                store.saveMonitors(cfg.deviceId, rows.monitors, builtins = rows.builtins)
                 store.saveSnapshot(updated, cfg.deviceId)
                 true
             } catch (_: IOException) { false }
         }
-        if (cfg === config.value) items.update { it.copy(snapshot = updated) }
+        if (cfg === config.value) {
+            phoneChecks.update { it.forRules(store.monitorRevision) }
+            items.update { it.copy(snapshot = updated) }
+        }
         saved
     }
 
     /** Opening Monitoring only reads the last local run. An explicit tap checks public sites directly. */
     fun loadPhoneChecks(checkNow: Boolean = false, id: String? = null) {
         val cfg = config.value ?: return
-        val before = phoneChecks.value
+        val revision = store.monitorRevision
+        val before = phoneChecks.value.forRules(revision)
         if (before.checking || (checkNow && !phoneOnline.value)) return
-        if (checkNow) phoneChecks.value = before.copy(checking = true, error = null)
+        val shown: Monitor? = if (checkNow && id != null) {
+            val snapshot = items.value.snapshot ?: return
+            snapshot.monitors?.find { it.id == id } ?: snapshot.builtins?.find { it.id == id } ?: return
+        } else null
+        phoneChecks.value = if (checkNow) before.copy(checking = true, error = null, targetId = id) else before
+        val pending = phoneChecks.value
         viewModelScope.launch {
             val rows = withContext(Dispatchers.IO) {
                 try {
                     val app = getApplication<Application>()
-                    if (checkNow) PhoneSites.run(app, id) else PhoneSites.latest(app)
+                    if (checkNow) PhoneSites.run(app, shown, revision) else PhoneSites.latest(app)
                 } catch (_: Exception) {
                     null
                 }
             }
             // A delayed cache read must not replace a manual result or a new pairing.
-            if (cfg !== config.value || (!checkNow && phoneChecks.value !== before)) return@launch
+            if (cfg !== config.value || phoneChecks.value !== pending) return@launch
+            if (revision != store.monitorRevision) {
+                loadPhoneChecks()
+                return@launch
+            }
             phoneChecks.value = when {
                 rows == null || checkNow && rows.isEmpty() ->
-                    before.copy(error = if (checkNow) "Couldn’t confirm the sites from this phone." else "Couldn’t read saved phone checks.")
-                else -> PhoneChecksUi(rows)
+                    before.copy(targetId = id, error = if (checkNow) "Couldn’t confirm this check from the phone." else "Couldn’t read saved phone checks.")
+                else -> PhoneChecksUi(rows, revision = revision)
             }
         }
     }

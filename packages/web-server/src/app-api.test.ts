@@ -269,9 +269,19 @@ describe('signed site monitoring', () => {
     expect(
       (await post({ op: 'save', monitor: { ...edited, enabled: false }, nonce: 'pause' })).status,
     ).toBe(200)
-    expect((await read()).site_alerts).not.toContain(id)
+    const paused = await read()
+    expect(paused.site_alerts).not.toContain(id)
+    expect(paused.monitoring).toMatchObject([
+      { id, title: 'Pilot', alerts: false, state: 'off', next_at: null },
+    ])
+    expect((await post({ id, alerts: false, nonce: 'paused' })).status).toBe(409)
+    expect(monitoring.noticeChoice(id, 'phone')).toBe(true)
     expect((await post({ op: 'delete', id, nonce: 'delete' })).status).toBe(200)
+    // A stale choice from a peer must not bring back the removed check.
+    monitoring.setNoticeChoice(id, 'phone', true)
     const removed = await read()
+    expect(removed.site_alerts).not.toContain(id)
+    expect((await call('GET', '/api/app/health')).body.site_alerts).not.toContain(id)
     expect(removed.builtins).not.toContainEqual(expect.objectContaining({ id }))
     expect(removed.removedBuiltins).toMatchObject([{ id }])
     expect(removed.monitoring).toEqual([])
@@ -284,6 +294,23 @@ describe('signed site monitoring', () => {
     expect((await read()).builtins).toContainEqual(
       expect.objectContaining({ id, enabled: true, alerts: false, phoneMin: 0, title: item.title }),
     )
+  })
+  it('separates phone alerts from legacy public fallback and keeps unrelated switches', async () => {
+    reports(1, 1)
+    status.upsert([launch()])
+    const post = (body: Record<string, unknown>) => call('POST', path, { headers: { host }, body })
+    const monitor = { ...monitoring.monitorSetting(id), phoneMin: 0, alerts: false }
+    expect((await post({ op: 'save', monitor, nonce: 'no-fallback' })).status).toBe(200)
+    expect((await post({ id, alerts: true, nonce: 'alerts' })).status).toBe(200)
+    monitoring.setNoticeChoice('site:legacy', 'phone', true)
+    monitoring.setNoticeChoice('site:port', 'phone', true)
+    for (const url of ['/api/app/health', '/api/app/items']) {
+      const { body } = await call('GET', url, { headers: { host } })
+      expect(body.builtins).toContainEqual(
+        expect.objectContaining({ id, alerts: true, phoneMin: 0 }),
+      )
+      expect(body.site_alerts).toEqual(['site:legacy', 'site:port'])
+    }
   })
   it('shares signed monitor edits, checks, histories and deletion with the home settings', async () => {
     // An empty standby can answer before it has any built-in site or host reports.

@@ -180,7 +180,7 @@ function extractInvoiceMonthlyClaims(row: {
   }
 }
 
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -416,6 +416,9 @@ const MIGRATIONS: Record<number, string> = {
       CREATE INDEX IF NOT EXISTS monitor_hours_seq ON monitor_hours (seq);
       CREATE INDEX IF NOT EXISTS monitor_hours_recent ON monitor_hours (monitor, deleted, observed DESC);
       CREATE INDEX IF NOT EXISTS monitor_hours_run ON monitor_hours (monitor, deleted, scheduled DESC);`,
+  // The row format changes even though the SQL columns stay the same.
+  // Version 14 peers would actively probe every built-in as a custom URL.
+  14: '-- Monitors now include source-backed Status checks.',
 }
 
 /**
@@ -824,6 +827,7 @@ export interface MonitorSample extends Observation {
   incident: boolean
   outage?: boolean
   reset?: boolean
+  lastReading?: Observation
 }
 export class WebStore {
   private readonly db: Database
@@ -1566,12 +1570,16 @@ export class WebStore {
       const data = value ? (JSON.parse(String(value)) as MonitorSample) : null
       return data?.reset ? null : data
     }
-    return rows.map((row) => ({
-      config: JSON.parse(String(row.data)) as MonitorConfig,
-      unedited: row.sync_at === 0,
-      latest: sample(row.latest),
-      last: sample(row.last),
-    }))
+    return rows.map((row) => {
+      const config = JSON.parse(String(row.data)) as MonitorConfig
+      const latest = row.latest ? (JSON.parse(String(row.latest)) as MonitorSample) : null
+      return {
+        config,
+        unedited: row.sync_at === 0,
+        latest: latest?.reset ? (config.enabled ? null : (latest.lastReading ?? null)) : latest,
+        last: sample(row.last),
+      }
+    })
   }
 
   monitorPolicy(id: string): string | null {
@@ -1607,7 +1615,11 @@ export class WebStore {
       const fields = {
         data: JSON.stringify(config),
         series: !current || reset ? randomUUID() : String(current.series),
-        policy: !current || reset || restart ? randomUUID() : String(current.policy),
+        // Claim the seeded policy even if the owner's first save equals the defaults.
+        policy:
+          !current || current.policy === id || reset || restart
+            ? randomUUID()
+            : String(current.policy),
       }
       if (current) this.edit('monitors', 'id', id, fields)
       else this.insertRow('monitors', { id, ...fields })
@@ -1617,12 +1629,14 @@ export class WebStore {
   }
 
   private resetMonitor(id: string) {
+    const latest = this.latestMonitorSample(id)
     this.appendMonitorSample(id, {
       at: Math.floor(this.wall() / 1000),
       manual: false,
       streak: 0,
       incident: false,
       reset: true,
+      ...(latest && { lastReading: latest }),
       state: 'unknown',
       detail: 'Check changed or paused.',
       ms: null,

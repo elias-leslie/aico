@@ -67,6 +67,10 @@ const sources = new Map(
   ].map((s) => [s.config.id, s]),
 )
 
+export function builtinSource(id: string) {
+  return sources.get(id)?.builtin
+}
+
 // Legacy public fallback followed the alert switch. Resolve it at read time
 // until the owner explicitly saves a rule, including after a peer first syncs.
 export function effectiveBuiltin<T extends MonitorConfig>(
@@ -99,6 +103,7 @@ export function restoreBuiltin(store: WebStore, id: unknown) {
 
 /** Record existing diagnostics once. Tracking never requests a URL or starts another scheduler. */
 export class BuiltinMonitors {
+  private readonly schedules = new Map<string, { paused: boolean; next: number | null }>()
   constructor(
     private readonly store: WebStore,
     initial: Site[] = [],
@@ -108,7 +113,13 @@ export class BuiltinMonitors {
   }
 
   source(id: string) {
-    return sources.get(id)?.builtin
+    const builtin = builtinSource(id)
+    if (!builtin) return
+    const schedule = this.schedules.get(id)
+    return {
+      builtin: schedule?.paused ? { ...builtin, paused: true } : builtin,
+      next: schedule?.next,
+    }
   }
 
   choice = (id: string, channel: NoticeChannel) => {
@@ -138,6 +149,7 @@ export class BuiltinMonitors {
 
   record(site: Site) {
     if (!sources.has(site.id)) return
+    this.schedules.set(site.id, { paused: site.state === 'off', next: site.next_at })
     const config = this.store.monitorSetting(site.id)
     if (!config) return { enabled: false, recovery: false, title: site.title }
     const at = site.checked_at

@@ -2,6 +2,7 @@ import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { BuiltinMonitors } from '../builtin-monitors'
 import {
   applyPage,
   changesSince,
@@ -438,6 +439,21 @@ describe('view state', () => {
 })
 
 describe('a different build', () => {
+  it('keeps built-in settings away from an older peer that probes every monitor as a URL', async () => {
+    const a = host('workstation')
+    const b = host('standby')
+    const link = new Link()
+    new BuiltinMonitors(a.web)
+    const id = 'site:aico'
+    a.web.saveMonitor({ ...a.web.monitorSetting(id)!, title: 'Login' }, false)
+    const old = { ...b.handles.web, schemaVersion: () => 14 }
+    const source = transport(b, a, link)
+    expect((await pullSet(old, source)).status).toBe('schema_mismatch')
+    expect(b.web.monitorSettings()).toEqual([])
+    new BuiltinMonitors(b.web)
+    expect((await pullSet(b.handles.web, source)).status).toBe('ok')
+    expect(b.web.monitorSetting(id)?.title).toBe('Login')
+  })
   it('pauses sync on a schema mismatch and local use goes on', async () => {
     const a = host('workstation')
     const b = host('gem')

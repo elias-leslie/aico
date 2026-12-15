@@ -31,6 +31,7 @@ import { Pairing, type PairingConfig } from './app-pairing'
 import { AppError, cantBuzz, type Phone, type PhoneRegistry } from './app-phones'
 import { apkPath, currentRelease, releaseDir } from './app-release'
 import type { Approval, Ask } from './asks'
+import { builtinSource } from './builtin-monitors'
 import { APPROVAL_OPERATIONS, type GrantCall, remoteApproval } from './grants'
 import { RAW, type RequestContext, type Router, sendJson } from './http'
 import { currentNotices, liveCardKeys } from './inbox'
@@ -288,19 +289,34 @@ function legacySites(
   list: MonitorList,
 ) {
   const removed = new Set(list.removedBuiltins?.map((m) => m.id))
-  return monitoredSites(rows, choices).filter((s) => !removed.has(s.id))
+  const sites = monitoredSites(rows, choices).filter((s) => !removed.has(s.id))
+  for (const site of sites) {
+    const rule = list.builtins?.find((m) => m.id === site.id)
+    if (!rule) continue
+    site.title = rule.title
+    if (!rule.enabled) {
+      site.state = 'off'
+      site.alerts = false
+      site.next_at = null
+      site.detail = 'Paused in Monitoring.'
+    }
+  }
+  return sites
 }
 
-// A standby may have only some site reports. Always send all enabled settings.
+// Older phones also use this list to run their own public checks when home is offline.
 function siteAlerts(
   choices: ReturnType<ChoiceStore['noticeChoices']>,
-  builtins?: { id: string; enabled: boolean }[],
+  builtins?: { id: string; enabled: boolean; phoneMin: number }[],
 ) {
-  const blocked = new Set(builtins?.filter((m) => !m.enabled).map((m) => m.id))
   return [...choices]
-    .flatMap(([id, choice]) =>
-      siteType(id) && !blocked.has(id) && choice.phone === true ? [id] : [],
-    )
+    .flatMap(([id, choice]) => {
+      if (!choice.phone || !siteType(id)) return []
+      const source = builtinSource(id)
+      if (!source || !builtins) return [id]
+      const rule = builtins.find((m) => m.id === id)
+      return rule?.enabled && (!source.phone || rule.phoneMin > 0) ? [id] : []
+    })
     .sort()
 }
 
@@ -538,9 +554,12 @@ export class AppApi {
           const rows = this.deps.status.read().rows
           // The signed app can change only the phone setting of a site we actually monitor.
           const saved = choices.noticeChoices()
-          const monitoring = legacySites(rows, saved, monitors.list(saved))
+          const list = monitors.list(saved)
+          const monitoring = legacySites(rows, saved, list)
           const site = monitoring.find((item) => item.id === id)
           if (!site) throw new AppError(404, 'This site is no longer monitored.')
+          if (list.builtins?.some((m) => m.id === id && !m.enabled))
+            throw new AppError(409, 'Resume this check in Monitoring to change alerts.')
           choices.setNoticeChoice(site.id, 'phone', alerts)
           site.alerts = alerts
           this.changed()

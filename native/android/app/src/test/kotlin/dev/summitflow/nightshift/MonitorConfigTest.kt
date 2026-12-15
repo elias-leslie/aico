@@ -15,6 +15,7 @@ import dev.summitflow.nightshift.model.str
 import dev.summitflow.nightshift.net.MonitorProbe
 import dev.summitflow.nightshift.net.PhoneSites
 import dev.summitflow.nightshift.ui.MonitorFlow
+import dev.summitflow.nightshift.ui.PhoneChecksUi
 import java.net.InetAddress
 import kotlinx.serialization.json.JsonObject
 import okhttp3.Dns
@@ -126,14 +127,56 @@ class MonitorConfigTest {
         assertTrue(Store(dir).allowsSite(monitor.id))
         store.mergePhoneChecks("dev", listOf(check))
         store.mergePhoneChecks("dev", listOf(check.copy(id = "site:public")))
-        val initial = store.monitorRevision
+        val initial = store.beginSettingsRead()
         store.saveMonitors("dev", emptyList())
         store.updateLocalAlerts("dev", reply, initial)
-        assertTrue(store.monitors().isEmpty())
+        assertTrue(store.monitorList().active.isEmpty())
         assertFalse(store.allowsSite(monitor.id))
         assertEquals("site:public", store.phoneChecks().single().id)
         store.updateLocalAlerts("other", reply)
-        assertTrue(store.monitors().isEmpty())
+        assertTrue(store.monitorList().active.isEmpty())
+    }
+
+    @Test fun signedReadsKeepTheMostRecentSuccessfulSettingsAcrossInboxAndAlarm() {
+        val dir = tmp.newFolder()
+        val store = Store(dir)
+        store.saveConfig(Config("https://example.invalid", "cid", "csec", emptyList(), "", FcmConfig("p", "a", "k", "s"),
+            "dev", "phone", "au", "enc", "sig", null, false))
+        fun reply(row: Monitor) = JsonObject(mapOf("monitors" to listOf(row).asRows()))
+        val oldHealth = store.beginSettingsRead()
+        val inbox = store.beginSettingsRead()
+        val paused = monitor.copy(enabled = false)
+        assertTrue(store.updateLocalAlerts("dev", reply(paused), inbox))
+        assertFalse(store.updateLocalAlerts("dev", reply(monitor), oldHealth))
+        assertEquals(paused, Store(dir).monitorList().active.single())
+        val oldInbox = store.beginSettingsRead()
+        val health = store.beginSettingsRead()
+        val moved = monitor.copy(target = "https://example.org/new", phoneMin = 60)
+        store.beginSettingsRead() // A newer request that never succeeds must not block this reply.
+        assertTrue(store.updateLocalAlerts("dev", reply(moved), health))
+        assertFalse(store.updateLocalAlerts("dev", reply(paused), oldInbox))
+        assertEquals(moved, Store(dir).monitorList().active.single())
+    }
+
+    @Test fun obsoleteManualResultCannotReplaceTheNewAddressOrItsPhoneResults() {
+        val store = Store(tmp.newFolder())
+        store.saveConfig(Config("https://example.invalid", "cid", "csec", emptyList(), "", FcmConfig("p", "a", "k", "s"),
+            "dev", "phone", "au", "enc", "sig", null, false))
+        store.saveMonitors("dev", listOf(monitor))
+        val revision = store.monitorRevision
+        val pending = PhoneChecksUi(listOf(check), checking = true, targetId = monitor.id, revision = revision)
+        val observation = monitor.copy(latest = check)
+        store.updateLocalAlerts("dev", JsonObject(mapOf("monitors" to listOf(observation).asRows())))
+        assertSame(pending, pending.forRules(store.monitorRevision))
+        assertEquals(listOf(check), store.mergePhoneChecks("dev", listOf(check), revision = revision))
+        val moved = monitor.copy(target = "https://example.org/new")
+        store.updateLocalAlerts("dev", JsonObject(mapOf("monitors" to listOf(moved).asRows())))
+        assertEquals(PhoneChecksUi(revision = store.monitorRevision), pending.forRules(store.monitorRevision))
+        assertTrue(store.phoneChecks().isEmpty())
+        val fresh = check.copy(checkedAt = 555, elapsedMs = 88)
+        store.mergePhoneChecks("dev", listOf(fresh), revision = store.monitorRevision)
+        assertTrue(store.mergePhoneChecks("dev", listOf(check), revision = revision).isEmpty())
+        assertEquals(listOf(fresh), store.phoneChecks())
     }
 
     @Test fun phoneUsesOnlySafePublicAddressesIncludingIpv6() {

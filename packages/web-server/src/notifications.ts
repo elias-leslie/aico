@@ -20,12 +20,14 @@ import {
   typeOf,
   validTypeId,
 } from '@aico/notify'
+import { builtinSource } from './builtin-monitors'
 import { fromThisMachine } from './guard'
 import { objectBody, type Router } from './http'
 import { HttpError } from './tether'
 
 const WEEK_MS = 7 * 86_400_000
 const RECENT_MAX = 20
+const PAUSED = 'Paused. Resume this check in Monitoring to change alerts.'
 
 // The phone raises these itself. Keep the existing "fixed" response field for old web clients.
 const PHONE_LOCAL = [
@@ -59,7 +61,7 @@ export interface ChoiceStore {
 export interface NotificationDeps {
   notify: Pick<NotifyStore, 'since'>
   choices: ChoiceStore
-  sites?: (saved: ReturnType<ChoiceStore['noticeChoices']>) => { id: string; title: string }[]
+  sites: () => { id: string; title: string; enabled: boolean }[]
   now?: () => number
 }
 
@@ -83,23 +85,26 @@ function typeRows(deps: NotificationDeps, now: number, saved = deps.choices.noti
     byType.set(id, [...(byType.get(id) ?? []), stored])
   }
   const named = NOTICE_TYPES.map((type) => type.id)
-  const sites = new Map(deps.sites?.(saved).map(({ id, title }) => [id, title]))
+  const sites = new Map(deps.sites().map((site) => [site.id, site]))
   const senders = [...new Set([...byType.keys(), ...saved.keys(), ...sites.keys()])]
-    // A choice saved for a type since retired is no row of its own.
+    // An old warning or a choice from a standby must not revive a removed check.
+    .filter((id) => !builtinSource(id) || sites.has(id))
     .filter((id) => !named.includes(id) && validTypeId(id))
     .sort()
   return [...named, ...senders].map((id) => {
     const type = describeType(id)
+    const site = sites.get(id)
+    const paused = site?.enabled === false && !!builtinSource(id)
     const week = byType.get(id) ?? []
     const switchFor = (channel: NoticeChannel) => {
       const chosen = saved.get(id)?.[channel] ?? null
-      return { on: chosen ?? ruleDefault(id, week, channel), chosen: chosen !== null }
+      return { on: !paused && (chosen ?? ruleDefault(id, week, channel)), chosen: chosen !== null }
     }
     const firing = week.filter(fired)
     return {
       id,
-      label: sites.has(id) ? `Site checks · ${sites.get(id)}` : type.label,
-      hint: type.hint,
+      label: site ? `Site checks · ${site.title}` : type.label,
+      hint: paused ? PAUSED : type.hint,
       phone: switchFor('phone'),
       desktop: switchFor('desktop'),
       fired: firing.length,
@@ -174,6 +179,11 @@ export function registerNotificationRoutes(router: Router, deps: NotificationDep
     if (!(CHANNELS as readonly unknown[]).includes(channel))
       throw new HttpError(422, 'channel: phone or desktop')
     if (typeof on !== 'boolean') throw new HttpError(422, 'on: true or false')
+    if (builtinSource(type)) {
+      const site = deps.sites().find((m) => m.id === type)
+      if (!site) throw new HttpError(404, 'This site is no longer monitored.')
+      if (!site.enabled) throw new HttpError(409, PAUSED)
+    }
     deps.choices.setNoticeChoice(type, channel as NoticeChannel, on)
     return list()
   })

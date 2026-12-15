@@ -171,6 +171,7 @@ describe('built-in monitor preferences', () => {
     outage()
     await outbox.kick()
     expect(sent).toEqual(['Jobs check reported a problem'])
+    expect(store.latestForKey('aico', 'site:jobs')?.notice.body).toContain('SummitFlow sites')
     expect(store.list()).toHaveLength(1)
     write(row('port', 'ok'), row('jobs', 'ok'), row('summitflow', 'ok'))
     await outbox.kick()

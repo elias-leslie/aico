@@ -210,11 +210,10 @@
 }
 
 .plot {
-  display: flex;
+  display: grid;
+  isolation: isolate;
   align-items: end;
   height: 96px;
-  gap: 2px;
-  padding: 0 4px;
   background: var(--ink);
   border-block: 1px solid var(--paper-veil);
 }
@@ -224,29 +223,33 @@
 }
 
 .plot span {
-  flex: 1;
+  min-width: 1px;
   border-radius: 2px 2px 0 0;
-}
-
-.plot [data-selected] {
-  height: 100%;
-  outline: 2px solid var(--bone);
 }
 
 .plot [data-state="ok"] {
   background-color: var(--jade);
 }
 
+/* On narrow screens, a subpixel column can share a pixel with its neighbor. */
 .plot [data-state="warn"] {
+  z-index: 1;
   background-color: var(--beacon);
 }
 
 .plot [data-state="failed"] {
+  z-index: 2;
   background-color: var(--ember);
 }
 
 .plot [data-state="unknown"] {
   background-color: var(--mist);
+}
+
+.plot [data-selected] {
+  z-index: 3;
+  height: 100%;
+  outline: 2px solid var(--bone);
 }
 
 .incidents li {

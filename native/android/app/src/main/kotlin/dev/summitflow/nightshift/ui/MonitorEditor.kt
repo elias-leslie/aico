@@ -15,6 +15,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -70,13 +71,20 @@ private fun Setting(label: String, enabled: Boolean, set: (Boolean) -> Unit) {
     }
 }
 
+@Composable
+internal fun MonitorChip(selected: Boolean, label: String, choose: () -> Unit) {
+    FilterChip(selected, onClick = choose, label = { Text(label) },
+        colors = FilterChipDefaults.filterChipColors(labelColor = Ns.text,
+            selectedContainerColor = Ns.accent.copy(alpha = .16f), selectedLabelColor = Ns.amber))
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun <T> MonitorOptions(label: String, values: List<T>, current: T, text: (T) -> String, choose: (T) -> Unit) {
     Column {
         Text(label, color = Ns.text, fontWeight = FontWeight.Medium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-            for (value in values) FilterChip(current == value, onClick = { choose(value) }, label = { Text(text(value)) })
+            for (value in values) MonitorChip(current == value, text(value)) { choose(value) }
         }
     }
 }
@@ -119,15 +127,21 @@ internal fun MonitorEditor(
     var remove by rememberSaveable { mutableStateOf(false) }
     var warning by rememberSaveable { mutableStateOf<String?>(null) }
 
+    val builtin = initial.builtin
     val web = kind == "web"
     val http = web && target.trim().startsWith("http://", true)
-    val homeOnly = privateNetwork || http
+    val homeOnly = privateNetwork || http || builtin?.phone == false
     val tls = kind != "tcp" && !http
     val creating = initial.id.isEmpty()
     val changedTarget = !creating && (initial.kind != kind || initial.target != target.trim() ||
         initial.privateNetwork != privateNetwork || !web && initial.port != port.toIntOrNull())
     val busy = ui.busy != null
     fun save() {
+        if (builtin != null) {
+            flow.run("save", initial.copy(title = title.trim(), project = project.trim(), enabled = enabled,
+                alerts = alerts, recovery = recovery, homeMin = homeMin, phoneMin = if (homeOnly) 0 else phoneMin))
+            return
+        }
         warning = when {
             target.isBlank() -> "Enter an address."
             !web && port.toIntOrNull() !in 1..65535 -> "Enter a port from 1 to 65535."
@@ -153,29 +167,48 @@ internal fun MonitorEditor(
         if (access.offerRefresh) Button(onClick = refresh) { Text("Refresh") }
         else Button(onClick = ::save, enabled = connected && !busy) { Text(if (busy) "Saving…" else "Save") }
     }) {
-        MonitorOptions("Check", Monitor.kinds, kind, {
-            when (it) { "web" -> "Website"; "tcp" -> "TCP port"; else -> "TLS" }
-        }) { kind = it }
-        Field(if (web) "URL, hostname or IP" else "Hostname or IP", target,
-            hint = if (web) "https://example.org/health" else "service.example.org") { target = it }
-        if (!web) Field("Port", port, numeric = true) { port = it }
+        if (builtin == null) {
+            MonitorOptions("Check", Monitor.kinds, kind, {
+                when (it) { "web" -> "Website"; "tcp" -> "TCP port"; else -> "TLS" }
+            }) { kind = it }
+            Field(if (web) "URL, hostname or IP" else "Hostname or IP", target,
+                hint = if (web) "https://example.org/health" else "service.example.org") { target = it }
+            if (!web) Field("Port", port, numeric = true) { port = it }
+        } else {
+            Text(initial.target, fontWeight = FontWeight.SemiBold)
+            Text(builtin.description, color = Ns.dim, fontSize = 14.sp)
+        }
         Field("Name (optional)", title) { title = it }
-        Setting("Private network", privateNetwork) { privateNetwork = it }
-        MonitorOptions("Home interval", Monitor.homeMinutes, homeMin, ::minutesLabel) { homeMin = it }
-        if (homeOnly) {
+        if (builtin == null) {
+            Setting("Private network", privateNetwork) { privateNetwork = it }
+            MonitorOptions("Home interval", Monitor.homeMinutes, homeMin, ::minutesLabel) { homeMin = it }
+        } else {
+            Field("Project (optional)", project) { project = it }
+            MonitorOptions("History interval", Monitor.homeMinutes.filter { it >= builtin.intervalMin },
+                homeMin, ::minutesLabel) { homeMin = it }
+            Text(if (builtin.paused) "Source paused. Charts will update when the Status check resumes."
+                else "Status checks every ${minutesLabel(builtin.intervalMin)}. The chart groups results but keeps each incident.",
+                color = Ns.dim, fontSize = 14.sp)
+        }
+        if (builtin?.phone == true && !initial.phoneSupported) {
+            Text("Update the Aico app to run this check from your phone.", color = Ns.dim, fontSize = 14.sp)
+        } else if (!homeOnly) {
+            MonitorOptions("Phone fallback", Monitor.phoneMinutes, phoneMin, ::minutesLabel) { phoneMin = it }
+            val scope = if (builtin != null) "Checks the public homepage" else "Checks this service"
+            Text("$scope only when Aico is unreachable. Battery Saver doubles the interval.", color = Ns.dim, fontSize = 14.sp)
+        } else if (builtin == null) {
             Text("Only home systems check private addresses and HTTP sites.", color = Ns.dim)
         } else {
-            MonitorOptions("Phone fallback", Monitor.phoneMinutes, phoneMin, ::minutesLabel) { phoneMin = it }
-            Text("Only when Aico is unreachable. Battery Saver doubles the interval.", color = Ns.dim, fontSize = 14.sp)
+            Text("This check runs at home. You can still get alerts on your phone.", color = Ns.dim, fontSize = 14.sp)
         }
         Setting("Send phone alerts", alerts) { alerts = it }
-        if (alerts) Setting("Notify on recovery", recovery) { recovery = it }
-        Setting("Scheduled checks", enabled) { enabled = it }
+        Setting("Notify on recovery", recovery) { recovery = it }
+        Setting(if (builtin == null) "Scheduled checks" else "Track results", enabled) { enabled = it }
         HorizontalDivider(color = Ns.line)
-        TextButton(onClick = { advanced = !advanced }) {
+        if (builtin == null) TextButton(onClick = { advanced = !advanced }) {
             Text(if (advanced) "Hide advanced settings" else "Advanced settings")
         }
-        if (advanced) {
+        if (advanced && builtin == null) {
             Field("Project (optional)", project) { project = it }
             Field("Checks before alert (1–10)", failures, numeric = true) { failures = it }
             Field("Slow response at home (ms)", slow, numeric = true) { slow = it }
@@ -191,7 +224,10 @@ internal fun MonitorEditor(
         }
     }
     if (remove) AlertDialog(onDismissRequest = { remove = false }, title = { Text("Remove ${initial.title}?") },
-        text = { Text("Aico will stop checking this monitor and remove its history.") },
+        text = {
+            Text(if (builtin == null) "Aico will stop checking this monitor and remove its history."
+                else "Aico will remove the history and turn off alerts. The Status check keeps running. You can restore this monitor with its default settings.")
+        },
         confirmButton = { TextButton(onClick = { remove = false; flow.run("delete", initial) }) { Text("Remove") } },
         dismissButton = { TextButton(onClick = { remove = false }) { Text("Cancel") } })
 }

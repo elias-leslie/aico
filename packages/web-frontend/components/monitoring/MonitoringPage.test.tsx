@@ -1,6 +1,7 @@
 import {
   type Monitor,
   type MonitorAction,
+  type MonitorHistory,
   newMonitor,
 } from '@aico/shared/monitors'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -51,7 +52,11 @@ const launch: Monitor = {
     days: null,
   },
 }
-function open(initial: Monitor[] = [], sources: Monitor[] = []) {
+function open(
+  initial: Monitor[] = [],
+  sources: Monitor[] = [],
+  history?: (days: 1 | 7) => MonitorHistory,
+) {
   let monitors = initial
   let builtins = sources
   let removedBuiltins: Monitor[] = []
@@ -113,6 +118,7 @@ function open(initial: Monitor[] = [], sources: Monitor[] = []) {
           )
           break
         case 'history':
+          if (history) return Response.json(history(action.days))
           if (builtins.some((item) => item.id === action.id))
             return Response.json({
               count: 1,
@@ -237,6 +243,7 @@ describe('Monitoring', () => {
     expect(actions).toEqual([{ op: 'list' }, { op: 'check', id: check.id }])
     click('History')
     await screen.findByText('99.9% uptime')
+    expect(screen.getByText(/30 min peaks/)).toBeVisible()
     expect(screen.getByText('HTTP 503')).toBeVisible()
     expect(
       screen
@@ -258,10 +265,42 @@ describe('Monitoring', () => {
     )
     click('7 days')
     await screen.findByText('99% uptime')
+    expect(screen.getByText(/3 hr peaks/)).toBeVisible()
     expect(actions.slice(2)).toEqual([
       { op: 'history', id: check.id, days: 1 },
       { op: 'history', id: check.id, days: 7 },
     ])
+  })
+
+  it('keeps hourly results aligned to the server despite clock skew', async () => {
+    open([], [{ ...launch, homeMin: 60 }], (days) => {
+      const columns = days * 24
+      const start = Math.floor(Date.now() / 1000) - columns * 3600 - 90
+      return {
+        start,
+        columns,
+        count: columns,
+        uptime: 100,
+        points: Array.from({ length: columns }, (_, i) => ({
+          at: start + i * 3600,
+          ms: null,
+          state: i === 0 ? 'warn' : 'ok',
+        })),
+        incidents: [],
+      }
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'History' }))
+    for (const [period, bins] of [
+      ['24 hours', 24],
+      ['7 days', 168],
+    ] as const) {
+      if (period === '7 days') click(period)
+      const plot = await screen.findByRole('img', { name: new RegExp(period) })
+      expect(plot.children).toHaveLength(bins)
+      expect(plot.querySelectorAll('[data-state]')).toHaveLength(bins)
+      expect(plot.firstElementChild).toHaveAttribute('data-state', 'warn')
+      expect(screen.getByText(/1 hr intervals/)).toBeVisible()
+    }
   })
 
   it('pauses and resumes without sending results or removing anything before confirmation', async () => {
@@ -282,6 +321,7 @@ describe('Monitoring', () => {
     await screen.findByText('Waiting')
     click('Remove')
     click('Cancel')
+    expect(screen.getByRole('button', { name: 'Remove' })).toHaveFocus()
     expect(actions).toHaveLength(3)
     click('Remove')
     click('Remove monitor')
@@ -304,6 +344,11 @@ describe('Monitoring', () => {
     ).toBeVisible()
     click('Edit')
     expect(screen.getByText(/Homepage and signup form/)).toBeVisible()
+    expect(screen.getByText(/Status check every 5 min/)).toBeVisible()
+    expect(screen.getByLabelText('Name (optional)')).toHaveAttribute(
+      'placeholder',
+      'Use the default name',
+    )
     expect(screen.queryByLabelText('Check')).toBeNull()
     expect(screen.queryByLabelText('Website address')).toBeNull()
     expect(
@@ -318,7 +363,10 @@ describe('Monitoring', () => {
     fireEvent.click(screen.getByRole('switch', { name: 'Phone alerts' }))
     click('Save changes')
     await screen.findByText('Launch')
-    expect(actions.at(-1)).toEqual({
+    await waitFor(() =>
+      expect(actions.at(-1)).toEqual({ op: 'history', id: launch.id, days: 1 }),
+    )
+    expect(actions.at(-2)).toEqual({
       op: 'save',
       monitor: {
         ...newMonitor,
@@ -341,8 +389,20 @@ describe('Monitoring', () => {
     expect(
       await screen.findByText('No monitors match these filters.'),
     ).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Clear filters' })).toHaveFocus()
     click('Clear filters')
     expect(screen.getByText('Example')).toBeVisible()
+  })
+
+  it('distinguishes a paused source from a warning or a paused tracker', async () => {
+    open([], [{ ...launch, builtin: { ...launch.builtin!, paused: true } }])
+    expect(await screen.findByText('Source paused')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Attention 0' })).toBeVisible()
+    click('Paused 1')
+    expect(screen.getByRole('button', { name: 'Pause' })).toBeVisible()
+    click('Edit')
+    expect(screen.getByText(/Status check paused/)).toBeVisible()
+    expect(screen.queryByText(/Status check every/)).toBeNull()
   })
 
   it('keeps sign-in checks at home and allows confirmed removal and restoration', async () => {

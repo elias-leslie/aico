@@ -3,7 +3,7 @@
 import { LAUNCH_SITE, type Notifier, type NotifyStore, siteType } from '@aico/notify'
 import { siteChecks } from '@aico/shared/site-checks'
 import type { Shown, ShownRow, StatusRow, StatusStore } from '@aico/status'
-import type { ChoiceStore } from './notifications'
+import type { WebStore } from './db'
 
 export interface Site {
   id: string
@@ -32,7 +32,7 @@ const seconds = (time?: string) => (time ? Math.floor(Date.parse(time) / 1000) :
 
 export function monitoredSites(
   rows: readonly ShownRow[],
-  settings: ReturnType<ChoiceStore['noticeChoices']>,
+  settings: ReturnType<WebStore['noticeChoices']>,
 ): Site[] {
   const latest = new Map<string, ShownRow>()
   for (const row of rows) {
@@ -105,7 +105,7 @@ export function monitoredSites(
 export function reportSiteChanges(
   written: readonly StatusRow[],
   status: Pick<StatusStore, 'read'>,
-  choices: Pick<ChoiceStore, 'noticeChoices'>,
+  choices: Pick<WebStore, 'noticeChoices'>,
   notify: { store: NotifyStore; notifier: Notifier },
   tracking?: {
     record(site: Site): { enabled: boolean; title: string; recovery: boolean } | undefined
@@ -143,7 +143,9 @@ export function reportSiteChanges(
     )
     if (subscriber) {
       subscriber.state = 'warn'
-      subscriber.detail = shared.detail
+      subscriber.detail = `${shared.title} · ${shared.detail}`
+        .replaceAll('{', '(')
+        .replaceAll('}', ')')
       affected.add(subscriber.id)
       if (!settings.get(GROUP)?.desktop) shared.state = 'unknown'
     }

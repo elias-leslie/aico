@@ -16,7 +16,7 @@ class Memory implements ChoiceStore {
 
 const NOW = 1_800_000_000_000
 
-function harness(sites: { id: string; title: string }[] = []) {
+function harness(sites: { id: string; title: string; enabled: boolean }[] = []) {
   const notify = new NotifyStore(':memory:')
   const choices = new Memory()
   const routes = new Map<string, (ctx: never) => unknown>()
@@ -53,7 +53,7 @@ const take = (h: ReturnType<typeof harness>, value: object, devices: string[] = 
 describe('Settings > Notifications', () => {
   it('shows the phone’s monitored site by title before it has ever fired', async () => {
     const id = 'site:abc123'
-    const h = harness([{ id, title: 'Public page' }])
+    const h = harness([{ id, title: 'Public page', enabled: true }])
     expect((await h.list()).types.find((row) => row.id === id)).toMatchObject({
       label: 'Site checks · Public page',
       phone: { on: false, chosen: false },
@@ -61,6 +61,32 @@ describe('Settings > Notifications', () => {
     })
     await h.put(id, 'phone', true)
     expect(h.choices.noticeChoices().get(id)).toEqual({ phone: true, desktop: null })
+  })
+  it('shows paused switches as off without overwriting either preference', async () => {
+    const site = { id: 'site:jobs', title: 'Jobs', enabled: false }
+    const h = harness([site])
+    const read = async () => (await h.list()).types.find((row) => row.id === site.id)
+    for (const channel of ['phone', 'desktop'] as const) {
+      h.choices.setNoticeChoice(site.id, channel, true)
+      await expect(h.put(site.id, channel, false)).rejects.toMatchObject({ status: 409 })
+    }
+    expect(await read()).toMatchObject({
+      hint: expect.stringContaining('Paused'),
+      phone: { on: false },
+      desktop: { on: false },
+    })
+    site.enabled = true
+    expect(await read()).toMatchObject({ phone: { on: true }, desktop: { on: true } })
+  })
+  it('keeps removed checks out of Settings even with recent alerts and preserves legacy sites', async () => {
+    const h = harness()
+    take(h, { source: 'aico', key: 'site:jobs' })
+    h.choices.setNoticeChoice('site:port', 'phone', true)
+    await h.put('site:legacy', 'phone', true)
+    const sites = (await h.list()).types.filter((row) => row.id.startsWith('site:'))
+    expect(sites.map((row) => row.id)).toEqual(['site:legacy'])
+    await expect(h.put('site:jobs', 'phone', true)).rejects.toMatchObject({ status: 404 })
+    expect(h.choices.noticeChoices().has('site:jobs')).toBe(false)
   })
   it('lists every type with its rule default, and counts what fired this week', async () => {
     const h = harness()

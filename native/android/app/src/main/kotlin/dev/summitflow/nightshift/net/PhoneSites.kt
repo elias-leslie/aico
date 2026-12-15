@@ -5,6 +5,7 @@ import android.os.PowerManager
 import dev.summitflow.nightshift.alarm.OutageAlarm
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Monitor
+import dev.summitflow.nightshift.model.MonitorList
 import dev.summitflow.nightshift.model.PhoneCheck
 import dev.summitflow.nightshift.model.bool
 import dev.summitflow.nightshift.model.long
@@ -17,20 +18,28 @@ import kotlinx.serialization.json.put
 
 /** Manual observations don't vote in an outage or change Aico's shared status. */
 object PhoneSites {
-    fun supports(id: String) = PublicSites.supports(id)
+    fun supports(id: String) = PublicSiteConfig.pages.any { it.id == id }
     fun latest(ctx: Context) = Store.get(ctx).phoneChecks()
 
-    fun run(ctx: Context, id: String? = null): List<PhoneCheck> {
+    fun run(ctx: Context, shown: Monitor?, revision: Long): List<PhoneCheck> {
         val store = Store.get(ctx)
         val device = store.config()?.deviceId ?: return emptyList()
         if (!PhoneConnection.online(ctx)) return emptyList()
-        val revision = store.monitorRevision
-        val rows = if (id == null) PublicSites.check() else {
-            val target = store.monitors().find { it.id == id && !it.homeOnly } ?: return emptyList()
-            MonitorProbe.check(listOf(target))
+        val list = store.monitorList()
+        if (revision != store.monitorRevision) return emptyList()
+        val rows = if (shown == null) {
+            if (list.builtins != null) return emptyList()
+            PublicSites.check()
+        } else {
+            val target = list.active.find { it.id == shown.id } ?: return emptyList()
+            if (target.homeOnly || !target.samePhoneRule(shown)) return emptyList()
+            val id = target.id
+            if (target.builtin == null) MonitorProbe.check(listOf(target))
+            else if (supports(id)) PublicSites.check(setOf(id)).map { it.copy(title = target.title) }
+            else return emptyList()
         }
-        if (!PhoneConnection.online(ctx) || store.config()?.deviceId != device || revision != store.monitorRevision) return emptyList()
-        return store.mergePhoneChecks(device, rows)
+        if (!PhoneConnection.online(ctx)) return emptyList()
+        return store.mergePhoneChecks(device, rows, revision = revision)
     }
 
     internal fun due(last: Long?, now: Long, minutes: Int, saver: Boolean): Boolean {
@@ -45,6 +54,15 @@ object PhoneSites {
     ) = monitors.filter { it.fallback && due(last[it.id]?.scheduledAt, now, it.phoneMin, saver) }
         .sortedBy { last[it.id]?.scheduledAt }
 
+    // New servers specify built-in fallback separately from notification delivery.
+    // Only a legacy list can schedule by saved alert ID, never by a second path.
+    internal fun builtinRules(list: MonitorList, saved: Set<String>): Map<String, Monitor> {
+        val rows = list.builtins ?: saved.filter(::supports).map {
+            Monitor(id = it, phoneMin = OutageAlarm.INTERVAL_MIN.toInt(), alerts = true)
+        }
+        return rows.filter { it.fallback && supports(it.id) }.associateBy { it.id }
+    }
+
     /** Called from the existing home probe, never from an extra timer. */
     fun background(
         ctx: Context, device: String, network: Long?, unavailable: Boolean, startedAt: Long, notify: (PhoneCheck) -> Boolean,
@@ -53,17 +71,19 @@ object PhoneSites {
         val revision = store.fallbackRevision
         val old = store.phoneIncidents() ?: JsonObject(emptyMap())
         if (old.isEmpty() && (network == null || !unavailable)) return
-        val monitors = store.monitors().filter { it.fallback }.associateBy { it.id }
-        val builtin = store.siteAlerts().filterTo(mutableSetOf(), ::supports)
-        val enabled = builtin + monitors.filterValues { it.alerts }.keys
-        val rows = if (network != null && unavailable && (builtin.isNotEmpty() || monitors.isNotEmpty())) {
+        val list = store.monitorList()
+        val builtin = builtinRules(list, if (list.builtins == null) store.siteAlerts() else emptySet())
+        val monitors = list.monitors.filter { it.fallback }.associateBy { it.id } + builtin
+        val enabled = monitors.filterValues { it.alerts }.keys
+        val rows = if (network != null && unavailable && monitors.isNotEmpty()) {
             val last = store.phoneChecks().associateBy { it.id }
             val saver = ctx.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
-            val pages = builtin.filterTo(mutableSetOf()) {
-                due(last[it]?.scheduledAt, startedAt, OutageAlarm.INTERVAL_MIN.toInt(), saver)
+            val pages = dueTargets(builtin.values, last, startedAt, saver).mapTo(mutableSetOf()) { it.id }
+            val targets = dueTargets(list.monitors, last, startedAt, saver)
+            val observed = if (pages.isEmpty()) emptyList() else PublicSites.check(pages).map { row ->
+                val title = builtin[row.id]?.title?.takeIf { it.isNotBlank() }
+                if (title != null) row.copy(title = title) else row
             }
-            val targets = dueTargets(monitors.values, last, startedAt, saver)
-            val observed = if (pages.isEmpty()) emptyList() else PublicSites.check(pages)
             if (targets.isEmpty() || network != PhoneConnection.alarmNetwork(ctx)) observed else observed + MonitorProbe.check(targets)
         } else emptyList()
         val verified = network != null && network == PhoneConnection.alarmNetwork(ctx)

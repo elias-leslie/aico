@@ -30,13 +30,14 @@ const words = {
   unknown: 'Unconfirmed',
 }
 
+const paused = (item: Monitor) => !item.enabled || !!item.builtin?.paused
 const attention = (item: Monitor) =>
-  item.enabled && item.latest !== null && item.latest.state !== 'ok'
+  !paused(item) && item.latest !== null && item.latest.state !== 'ok'
 
 const filters = {
   All: () => true,
   Attention: attention,
-  Paused: (item: Monitor) => !item.enabled,
+  Paused: paused,
 }
 type Filter = keyof typeof filters
 
@@ -52,16 +53,22 @@ function MonitorRow({
   item: Monitor
   now: number
   edit: (button: HTMLButtonElement) => void
-  remove: () => void
-  change: (action: ListAction) => void
+  remove: (button: HTMLButtonElement) => void
+  change: (button: HTMLButtonElement, action: ListAction) => void
   busy: boolean
   checking: boolean
 }) {
   const [history, showHistory] = useState(false)
   const heading = useId()
   const { id, title, latest, next, enabled, builtin } = item
-  const state = enabled ? (latest?.state ?? 'unknown') : 'off'
-  const caption = !enabled ? 'Paused' : latest ? words[latest.state] : 'Waiting'
+  const state = paused(item) ? 'off' : (latest?.state ?? 'unknown')
+  const caption = builtin?.paused
+    ? 'Source paused'
+    : !enabled
+      ? 'Paused'
+      : latest
+        ? words[latest.state]
+        : 'Waiting'
   return (
     <li className={styles.row} aria-labelledby={heading}>
       <div className={styles.overview}>
@@ -111,7 +118,9 @@ function MonitorRow({
                 aria-label={checking ? 'Checking…' : 'Check now'}
                 title="Check now"
                 disabled={busy}
-                onClick={() => change({ op: 'check', id })}
+                onClick={(event) =>
+                  change(event.currentTarget, { op: 'check', id })
+                }
               >
                 <Play
                   className={styles.checkIcon}
@@ -127,8 +136,8 @@ function MonitorRow({
               type="button"
               className="lantern-btn ghost"
               disabled={busy}
-              onClick={() =>
-                change({
+              onClick={(event) =>
+                change(event.currentTarget, {
                   op: 'save',
                   monitor: { ...configuration(item), enabled: !enabled },
                 })
@@ -142,7 +151,7 @@ function MonitorRow({
               aria-label="Remove"
               title={`Remove ${title}`}
               disabled={busy}
-              onClick={remove}
+              onClick={(event) => remove(event.currentTarget)}
             >
               <Trash2 size={16} aria-hidden="true" />
             </button>
@@ -155,7 +164,7 @@ function MonitorRow({
                 <span>{latest.detail}</span>
                 {latest.ms !== null && <strong>{latest.ms} ms</strong>}
                 <span>
-                  {enabled ? 'Checked' : 'Last check'}{' '}
+                  {paused(item) ? 'Last check' : 'Checked'}{' '}
                   {at(latest.at * 1000, now)}
                 </span>
                 {latest.days !== null && latest.state === 'ok' && (
@@ -176,7 +185,7 @@ function MonitorRow({
             )}
           </div>
           <div className={styles.meta}>
-            {enabled && (
+            {!paused(item) && (
               <>
                 {builtin ? 'History' : 'Home'} every {item.homeMin} min ·{' '}
                 {(builtin
@@ -185,15 +194,26 @@ function MonitorRow({
                   `Phone fallback ${item.phoneMin ? `every ${item.phoneMin} min` : 'off'} · `}
               </>
             )}
-            {enabled
-              ? `Phone alerts ${item.alerts ? 'on' : 'off'}`
-              : builtin
-                ? 'Tracking paused. The Status check continues.'
-                : 'Scheduled checks paused.'}
+            {builtin?.paused
+              ? enabled
+                ? 'Tracking resumes with the Status check.'
+                : 'Tracking is also paused.'
+              : enabled
+                ? `Phone alerts ${item.alerts ? 'on' : 'off'}`
+                : builtin
+                  ? 'Tracking paused. The Status check continues.'
+                  : 'Scheduled checks paused.'}
           </div>
         </div>
       </div>
-      {history && <MonitorHistory id={id} latestAt={latest?.at} now={now} />}
+      {history && (
+        <MonitorHistory
+          id={id}
+          latestAt={latest?.at}
+          interval={item.homeMin}
+          now={now}
+        />
+      )}
     </li>
   )
 }
@@ -206,6 +226,7 @@ export function MonitoringPage() {
   const [filter, setFilter] = useState<Filter>('All')
   const [query, setQuery] = useState('')
   const heading = useRef<HTMLHeadingElement>(null)
+  const clearFilters = useRef<HTMLButtonElement>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
   function resetFilters() {
     setFilter('All')
@@ -225,15 +246,15 @@ export function MonitoringPage() {
     },
   })
   const busy = action.isPending
-  // The sheet lives outside its opener. Restore the keyboard position after
-  // the dialog closes and the save completes, when its button is enabled.
+  // Wait for a dialog to close and its opener to be enabled. A row can
+  // disappear from the active filter after a pause, resume or check.
   useEffect(() => {
     if (editing || deleting || busy || !returnFocus.current) return
     const opener = returnFocus.current
     returnFocus.current = null
     if (opener.isConnected) opener.focus()
-    else heading.current?.focus()
-  }, [editing, deleting, busy])
+    else (clearFilters.current ?? heading.current)?.focus()
+  })
   const { data, isError, isFetching, refetch } = useQuery({
     queryKey: key,
     queryFn: ({ signal }) => request({ op: 'list' }, signal),
@@ -367,6 +388,7 @@ export function MonitoringPage() {
             <button
               type="button"
               className="lantern-btn"
+              ref={clearFilters}
               onClick={resetFilters}
             >
               Clear filters
@@ -385,11 +407,15 @@ export function MonitoringPage() {
                   action.reset()
                   edit(item)
                 }}
-                remove={() => {
+                remove={(button) => {
+                  returnFocus.current = button
                   action.reset()
                   remove(item)
                 }}
-                change={action.mutate}
+                change={(button, operation) => {
+                  returnFocus.current = button
+                  action.mutate(operation)
+                }}
                 busy={busy}
                 checking={
                   busy &&
@@ -454,7 +480,7 @@ export function MonitoringPage() {
             title={`Remove ${deleting.title}?`}
             message={
               deleting.builtin
-                ? 'Aico will turn off alerts and delete this monitor’s history. Its Status check will continue. You can restore the monitor later with default settings.'
+                ? `Aico will turn off alerts and delete this monitor’s history. Its Status check will ${deleting.builtin.paused ? 'stay paused' : 'continue'}. You can restore the monitor later with default settings.`
                 : 'Aico will stop checking this monitor and delete its history.'
             }
             confirmText="Remove monitor"

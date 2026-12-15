@@ -2,7 +2,7 @@ import { LAUNCH_SITE, NotifyStore } from '@aico/notify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BuiltinMonitors } from './builtin-monitors'
 import { WebStore } from './db'
-import { Monitors } from './monitors'
+import { Monitors, summarize } from './monitors'
 import { applyPage, changesSince, purgeTombstones } from './sync/engine'
 
 describe('built-in monitoring', () => {
@@ -18,11 +18,11 @@ describe('built-in monitoring', () => {
   const current = () => monitors.list().builtins!.find((m) => m.id === id)!
   const save = (changes: Record<string, unknown>) =>
     monitors.action({ op: 'save', monitor: { ...current(), ...changes } })
-  const record = (state: 'ok' | 'warn' | 'unknown' = 'ok') =>
+  const record = (state: 'ok' | 'warn' | 'unknown' | 'off' = 'ok', next = 300) =>
     tracking.record({
       id,
       checked_at: at(),
-      next_at: at() + 300,
+      next_at: state === 'off' ? null : at() + next,
       title: 'Aico',
       detail: 'Login',
       alerts: false,
@@ -88,6 +88,41 @@ describe('built-in monitoring', () => {
     expect(settings().phoneMin).toBe(0)
     expect(settings().alerts).toBe(true)
   })
+  it('preserves an explicit fallback opt-out even when the first save matches the seeded defaults', async () => {
+    const launch = LAUNCH_SITE.id
+    store.setNoticeChoice(launch, 'phone', true)
+    await monitors.action({ op: 'save', monitor: store.monitorSetting(launch)! })
+    store.setNoticeChoice(launch, 'phone', true)
+    expect(monitors.preferences().builtins!.find((m) => m.id === launch)?.phoneMin).toBe(0)
+  })
+  it('honors the source deadline and distinguishes a paused job from missing results', async () => {
+    record('ok', 1800)
+    now += 900_000
+    expect(current().latest?.state).toBe('ok')
+    record('off')
+    now += 3600_000
+    expect(current().builtin?.paused).toBe(true)
+    expect(current().next).toBeNull()
+    record()
+    expect(current().builtin?.paused).toBeUndefined()
+    expect(current().latest?.state).toBe('ok')
+  })
+  it('keeps earlier response peaks when an unknown is resolved, in either arrival order', () => {
+    record()
+    const sample = store.latestMonitorSample(id)!
+    const high = { ...sample, at: at() - 300, ms: 900 }
+    const provisional = { ...sample, state: 'unknown' as const, ms: null }
+    for (const pair of [
+      [sample, provisional],
+      [provisional, sample],
+    ]) {
+      expect(summarize([high, ...pair], at() - 86400, 86400, 60)).toMatchObject({
+        count: 2,
+        columns: 24,
+        points: [{ state: 'ok', ms: 900 }],
+      })
+    }
+  })
   it('accepts a completed result after a provisional one and counts a shared round only once', async () => {
     record('unknown')
     record('ok')
@@ -111,6 +146,11 @@ describe('built-in monitoring', () => {
     expect(standby.choice(id, 'phone')).toBe(true)
     now += 1000
     await save({ enabled: false })
+    expect(current()).toMatchObject({
+      enabled: false,
+      next: null,
+      latest: { state: 'ok', ms: 142 },
+    })
     sync()
     expect(standby.choice(id, 'phone')).toBe(false)
     expect(standby.choice(id, 'desktop')).toBe(false)

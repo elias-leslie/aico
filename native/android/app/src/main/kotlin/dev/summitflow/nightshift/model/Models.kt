@@ -148,6 +148,8 @@ data class ItemsSnapshot(
     val unavailable: List<String> = emptyList(),
     val monitoring: List<SiteCheck>? = null,
     val monitors: List<Monitor>? = null,
+    val builtins: List<Monitor>? = null,
+    val removedBuiltins: List<Monitor> = emptyList(),
 ) {
     fun find(id: String): Item? {
         val row = Item.rowIdOf(id)
@@ -161,6 +163,10 @@ data class ItemsSnapshot(
         put("needs_you", JsonArray(needsYou.map { it.toJson() }))
         put("recent", JsonArray(recent.map { it.toJson() }))
         monitors?.let { put("monitors", it.asRows()) }
+        builtins?.let {
+            put("builtins", it.asRows())
+            put("removedBuiltins", removedBuiltins.asRows())
+        }
         monitoring?.let { put("monitoring", JsonArray(it.map { row -> row.toJson() })) }
     }
 
@@ -170,15 +176,20 @@ data class ItemsSnapshot(
             requireNotNull(o.arr(key)).map { requireNotNull((it as? JsonObject)?.let(Item::parse)) }
                 .also { list -> require(list.distinctBy { it.id }.size == list.size) }
 
-        fun parse(o: JsonObject, fetchedAt: Long) = ItemsSnapshot(
-            fetchedAt = fetchedAt,
-            health = o.obj("health")?.let(Health::parse),
-            needsYou = rows(o, "needs_you"),
-            recent = rows(o, "recent"),
-            unavailable = o.strings("unavailable"),
-            monitoring = SiteCheck.read(o),
-            monitors = Monitor.read(o),
-        )
+        fun parse(o: JsonObject, fetchedAt: Long): ItemsSnapshot {
+            val list = MonitorList.read(o)
+            return ItemsSnapshot(
+                fetchedAt = fetchedAt,
+                health = o.obj("health")?.let(Health::parse),
+                needsYou = rows(o, "needs_you"),
+                recent = rows(o, "recent"),
+                unavailable = o.strings("unavailable"),
+                monitoring = SiteCheck.read(o),
+                monitors = list?.monitors,
+                builtins = list?.builtins,
+                removedBuiltins = list?.removedBuiltins.orEmpty(),
+            )
+        }
 
         fun fromCache(o: JsonObject): ItemsSnapshot = parse(o, o.long("fetched_at") ?: 0)
     }

@@ -99,7 +99,7 @@ function sameService(a: MonitorConfig, b: MonitorConfig) {
   return a.target === b.target && a.port === b.port && a.kind === b.kind && a.private === b.private
 }
 
-function visible(sample: MonitorSample | null): Observation | null {
+function visible(sample: Observation | null): Observation | null {
   if (!sample) return null
   const { at, state, detail, ms, days } = sample
   return { at, state, detail, ms, days }
@@ -116,7 +116,7 @@ export function summarize(
   // Keep every source observation in the denominator. The owner's history
   // interval groups the display only. A brief failure survives even in a long interval.
   const columns = intervalMin
-    ? Math.min(chartColumns * 2, Math.ceil(span / (intervalMin * 60)))
+    ? Math.ceil(span / (Math.max(intervalMin, span > DAY ? 30 : 0) * 60))
     : chartColumns
   let count = 0
   let down = 0
@@ -124,8 +124,20 @@ export function summarize(
   let wasDown = false
   const incidents: MonitorHistory['incidents'] = []
   const rank = { ok: 0, unknown: 1, warn: 2, failed: 3 }
-  let lastResultAt: number | undefined
-  for (const sample of samples) {
+  for (let i = 0; i < samples.length; i++) {
+    let sample = samples[i]!
+    // Shared results are sorted by time. Resolve provisional readings and
+    // duplicates from both hubs before combining different rounds in one bar.
+    if (intervalMin && !sample.reset) {
+      while (samples[i + 1]?.at === sample.at && !samples[i + 1]?.reset) {
+        const other = samples[++i]!
+        if (
+          sample.state === 'unknown' ||
+          (other.state !== 'unknown' && rank[other.state] > rank[sample.state])
+        )
+          sample = other
+      }
+    }
     const { at, ms, state } = sample
     if (at < start || at > start + span) continue
     if (sample.reset) {
@@ -133,15 +145,8 @@ export function summarize(
       if (open?.end === null) open.end = at
       continue
     }
-    // A handover can replicate the same diagnostic from both hubs. A
-    // provisional unknown can also arrive before the schedule is available.
-    if (intervalMin) {
-      if (at === lastResultAt) continue
-      if (state !== 'unknown') lastResultAt = at
-    }
     const column = Math.min(columns - 1, Math.floor(((at - start) * columns) / span))
-    const prior = points.get(column)
-    const earlier = prior?.at === at && prior.state === 'unknown' ? undefined : prior
+    const earlier = points.get(column)
     const worst = earlier && rank[earlier.state] > rank[state] ? earlier.state : state
     const peak = earlier?.ms != null && (ms == null || ms < earlier.ms) ? earlier.ms : ms
     points.set(column, { at, ms: peak, state: worst })
@@ -158,6 +163,8 @@ export function summarize(
     if (!sample.incident && state === 'ok' && open?.end === null) open.end = at
   }
   return {
+    start,
+    columns,
     points: [...points.values()],
     uptime: count ? (100 * (count - down)) / count : null,
     count,
@@ -181,9 +188,8 @@ export class Monitors {
     const builtins = []
     for (const { config: row, unedited } of this.store.monitorRules()) {
       const config = { ...row, alerts: choices.get(row.id)?.phone === true }
-      const builtin = this.builtins?.source(row.id)
-      if (builtin && this.builtins)
-        builtins.push({ ...effectiveBuiltin(config, unedited, builtin), builtin })
+      const builtin = this.builtins?.source(row.id)?.builtin
+      if (builtin) builtins.push({ ...effectiveBuiltin(config, unedited, builtin), builtin })
       else if (row.id.startsWith('site:custom-')) monitors.push(config)
     }
     return { monitors, ...(this.builtins && { builtins }) }
@@ -200,9 +206,15 @@ export class Monitors {
         latest: visible(latest),
         next: config.enabled && last ? last.at + config.homeMin * 60 : null,
       }
-      const builtin = this.builtins?.source(m.id)
-      if (builtin && this.builtins) {
-        m.next = config.enabled && last ? last.at + builtin.intervalMin * 60 : null
+      const source = this.builtins?.source(m.id)
+      if (source) {
+        const { builtin, next } = source
+        m.next =
+          config.enabled && !builtin.paused && last
+            ? next && next > last.at
+              ? next
+              : last.at + builtin.intervalMin * 60
+            : null
         if (m.latest && m.next && now >= m.next + builtin.intervalMin * 60) {
           m.latest = {
             at: m.latest.at,

@@ -79,9 +79,9 @@ object OutageAlarm {
             PhoneSites.background(ctx, cfg.deviceId, null, false, startedAt) { false }
         }
         if (network == null) return skipped()
-        val revision = store.monitorRevision
+        val request = store.beginSettingsRead()
         val probe = try {
-            probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it, revision) }
+            probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it, request) }
         } catch (e: Exception) {
             // A lost probe also breaks the evidence for consecutive failures.
             return skipped()

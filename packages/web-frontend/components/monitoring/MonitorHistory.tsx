@@ -17,16 +17,23 @@ const label = {
   failed: 'Failed',
 }
 
-// Use real time on the horizontal axis. An empty slot stays empty when home was offline.
-function chart(points: Point[], days: Days, end: number) {
+// Keep the server's time boundaries even when the browser clock differs.
+// Older servers didn't send bounds, so group their points as before.
+function chart(history: History, days: Days, now: number) {
+  const { points } = history
   const span = days * 86400
-  const slots = days === 1 ? 48 : 56
-  const start = end - span
+  const slots = history.columns ?? (days === 1 ? 48 : 56)
+  const start =
+    history.start ??
+    Math.max(...points.map((p) => p.at), Math.floor(now / 1000)) - span
   const step = span / slots
   const bars = Array<Point | null>(slots).fill(null)
   for (const point of points) {
-    if (point.at < start || point.at > end) continue
-    const index = Math.min(Math.floor((point.at - start) / step), slots - 1)
+    if (point.at < start || point.at > start + span) continue
+    const index = Math.min(
+      Math.floor(((point.at - start) * slots) / span),
+      slots - 1,
+    )
     const last = bars[index]
     const state =
       last && severity[last.state] > severity[point.state]
@@ -51,8 +58,9 @@ function ResponseChart({
   now: number
 }) {
   const { uptime, count, points } = history
-  const end = Math.max(...points.map((p) => p.at), Math.floor(now / 1000))
-  const bars = chart(points, days, end)
+  const bars = chart(history, days, now)
+  const minutes = (days * 1440) / bars.length
+  const interval = minutes % 60 ? `${minutes} min` : `${minutes / 60} hr`
   const peak = Math.max(0, ...bars.map(({ point }) => point?.ms ?? 0))
   const hasTimings = points.some((point) => point.ms !== null)
   const chartLabel = hasTimings ? 'Response times' : 'Check results'
@@ -81,6 +89,10 @@ function ResponseChart({
           <div className={styles.chart}>
             <div
               className={styles.plot}
+              style={{
+                gridTemplateColumns: `repeat(${bars.length}, minmax(0, 1fr))`,
+                gap: `clamp(0px, ${100 / bars.length}% - 2px, 2px)`,
+              }}
               role="img"
               aria-label={`${chartLabel} over ${days === 1 ? '24 hours' : '7 days'}. ${hasTimings ? `Peak ${peak} ms.` : 'No timings recorded.'}`}
             >
@@ -139,8 +151,7 @@ function ResponseChart({
               <span>{reading}</span>
             ) : (
               <span>
-                {hasTimings ? 'Response time' : 'Check results'} ·{' '}
-                {days === 1 ? '30 min' : '3 hr'}{' '}
+                {hasTimings ? 'Response time' : 'Check results'} · {interval}{' '}
                 {hasTimings ? 'peaks' : 'intervals'}
               </span>
             )}
@@ -155,15 +166,17 @@ function ResponseChart({
 export function MonitorHistory({
   id,
   latestAt,
+  interval,
   now,
 }: {
   id: string
   latestAt?: number
+  interval?: number
   now: number
 }) {
   const [days, setDays] = useState<Days>(1)
   const { data, isError, refetch } = useQuery({
-    queryKey: ['monitor-history', id, days, latestAt],
+    queryKey: ['monitor-history', id, days, latestAt, interval],
     queryFn: ({ signal }) => request({ op: 'history', id, days }, signal),
     retry: false,
     gcTime: 0,

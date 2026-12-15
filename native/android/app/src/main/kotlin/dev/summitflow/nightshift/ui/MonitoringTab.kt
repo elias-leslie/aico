@@ -21,8 +21,12 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -43,8 +47,24 @@ import dev.summitflow.nightshift.model.SiteCheck
 @Composable
 internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState, online: Boolean, current: Boolean) {
     val rows = ui.snapshot?.monitoring
-    val configured = ui.snapshot?.monitors
+    val unified = ui.snapshot?.builtins != null
+    val configured = ui.snapshot?.monitors.orEmpty() + ui.snapshot?.builtins.orEmpty()
+    val removed = ui.snapshot?.removedBuiltins.orEmpty()
+    var query by rememberSaveable { mutableStateOf("") }
+    var selected by rememberSaveable { mutableStateOf(MonitorFilter.ALL) }
+    val filter = if (removed.isEmpty() && selected == MonitorFilter.REMOVED) MonitorFilter.ALL else selected
+    val candidates = if (filter == MonitorFilter.REMOVED) removed else configured
+    val visible = candidates.filter { it.matches(filter, query) }
     val management by vm.monitors.state.collectAsState()
+    LaunchedEffect(management.revealId) {
+        val id = management.revealId ?: return@LaunchedEffect
+        // After a rename, add or restore the saved row may no longer match this view.
+        query = ""
+        selected = MonitorFilter.ALL
+        val index = configured.indexOfFirst { it.id == id }
+        scroll.requestScrollToItem(if (index <= 0 || management.error != null) 0 else index + 1)
+        vm.monitors.state.compareAndSet(management, management.copy(revealId = null))
+    }
     val access = ui.monitorAccess(online)
     val connected = access == MonitorAccess.READY
     management.editor?.let { MonitorEditor(it, management, vm.monitors, access, vm::refresh) }
@@ -62,10 +82,28 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
     }
     PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = refresh, modifier = Modifier.fillMaxSize()) {
         LazyColumn(state = scroll, modifier = Modifier.fillMaxSize()) {
-            item("monitor-heading") { MonitorHeading(vm.monitors, management, access, configured.isNullOrEmpty(), refresh) }
-            items(configured.orEmpty(), key = { it.id }) { row ->
-                MonitorCard(vm, management, row, connected, local.rows.find { it.id == row.id }, local.canCheck(online))
+            item("monitor-heading") {
+                val refreshProblem = online && ui.error != null
+                MonitorHeading(vm.monitors, management, access, configured.isEmpty(), refreshProblem, refresh)
+                if (refreshProblem) RefreshProblem(vm, ui)
+                if (configured.size > 1 || removed.isNotEmpty() || query.isNotEmpty() || filter != MonitorFilter.ALL) {
+                    MonitorFilters(query, filter, removed.size, { query = it }, { selected = it })
+                    if (filter == MonitorFilter.REMOVED) Text("Restore a built-in with default settings and alerts off.",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = Ns.dim, fontSize = 14.sp)
+                    if (visible.isEmpty()) Text(when {
+                        query.isNotBlank() -> "No matching monitors."
+                        filter == MonitorFilter.ATTENTION -> "No monitors need attention."
+                        filter == MonitorFilter.PAUSED -> "No paused monitors."
+                        else -> "No active monitors."
+                    }, modifier = Modifier.padding(16.dp), color = Ns.dim)
+                }
             }
+            items(visible, key = { it.id }) { row ->
+                if (filter == MonitorFilter.REMOVED) RestoreCard(vm.monitors, management, row, connected)
+                else MonitorCard(vm, management, row, connected, local, online)
+            }
+            // Older Aico servers offer only a read-only Status feed with site alert switches.
+            if (unified) return@LazyColumn
             item("phone-checks") {
                 HorizontalDivider(color = Ns.line)
                 PhoneResults(local, online) { vm.loadPhoneChecks(checkNow = true) }
@@ -76,7 +114,7 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("From home", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 19.sp,
                             modifier = Modifier.weight(1f).semantics { heading() })
-                        if (ui.error == null) TextButton(onClick = refresh, enabled = online && !ui.refreshing) { Text("Refresh") }
+                        if (ui.error == null && !access.offerRefresh) TextButton(onClick = refresh, enabled = online && !ui.refreshing) { Text("Refresh") }
                     }
                     val hint = when {
                         rows == null && online && ui.refreshing -> "Loading home checks…"
@@ -86,7 +124,6 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
                         else -> "Alerts go to all paired phones when a check fails or recovers."
                     }
                     Text(hint, color = Ns.dim, fontSize = 14.sp, lineHeight = 20.sp)
-                    if (online && ui.error != null) RefreshProblem(vm, ui)
                     change.error?.takeIf { current }?.let {
                         Text(it, color = Ns.amber, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp)
                             .semantics { liveRegion = LiveRegionMode.Polite })
