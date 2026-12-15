@@ -2,6 +2,7 @@
 Aico is a Linux companion for people working with terminal AI tools. Agent sessions keep running in the background and open in a browser or on the phone, owned by Tether, the session daemon. It also runs the owner's status, backups, notes and project tooling.
 
 ## Now
+- Agent Cloudflare reads and approved changes (plan: docs/plans/cloudflare-profiles.md)
 - Make the paired phone dependable away from home (plan: docs/plans/phone-away.md)
 - Collab Aico: symmetric dual-hub collaboration across Linux/Proxmox and isolated Mac Lima VMs with Gmail auth, multi-account Logins, previews and a universal Changes feed (plan: docs/plans/collab-aico.md)
 - Family Shopping: model fallback, fault repair and Dadbot handoff (plan: docs/plans/family-shopping.md)
