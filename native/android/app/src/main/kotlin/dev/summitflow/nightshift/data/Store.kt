@@ -11,6 +11,7 @@ import dev.summitflow.nightshift.model.ItemsSnapshot
 import dev.summitflow.nightshift.model.NsJson
 import dev.summitflow.nightshift.model.Origins
 import dev.summitflow.nightshift.model.PendingAck
+import dev.summitflow.nightshift.model.PhoneCheck
 import dev.summitflow.nightshift.model.arr
 import dev.summitflow.nightshift.model.bool
 import dev.summitflow.nightshift.model.long
@@ -138,6 +139,9 @@ class Store internal constructor(private val dir: File) {
     // The phone needs these choices even when home is unreachable. An older server
     // or an incomplete answer leaves them alone. Pairing again clears the file.
     fun updateLocalAlerts(deviceId: String, response: JsonObject) {
+        response.arr("site_alerts")?.let { ids ->
+            if (ids.all { it is JsonPrimitive && it.isString }) saveSiteAlerts(deviceId, ids)
+        }
         val off = response.arr("phone_local_off") ?: return
         if (off.any { it !is JsonPrimitive || !it.isString }) return
         synchronized(lock) {
@@ -151,6 +155,37 @@ class Store internal constructor(private val dir: File) {
     }
 
     fun allows(alert: LocalAlert): Boolean = alert.id !in read("alerts.json")?.strings("off").orEmpty()
+
+    fun saveSiteChoice(deviceId: String, id: String, enabled: Boolean) = synchronized(lock) {
+        val choices = if (enabled) siteAlerts() + id else siteAlerts() - id
+        saveSiteAlerts(deviceId, JsonArray(choices.sorted().map { JsonPrimitive(it) }))
+    }
+
+    private fun saveSiteAlerts(deviceId: String, ids: JsonArray) = synchronized(lock) {
+        if (config()?.deviceId != deviceId || read("site-alerts.json")?.arr("ids") == ids) return@synchronized
+        try { write("site-alerts.json", buildJsonObject { put("ids", ids) }) } catch (_: IOException) {
+            // A full disk must not turn a successful home check into an outage.
+        }
+    }
+
+    fun siteAlerts(): Set<String> = read("site-alerts.json")?.strings("ids")?.toSet().orEmpty()
+
+    fun phoneChecks(): List<PhoneCheck> = read("phone-sites.json")?.arr("checks")?.mapNotNull {
+        (it as? JsonObject)?.let(PhoneCheck::parse)
+    }.orEmpty()
+
+    fun savePhoneChecks(deviceId: String, rows: List<PhoneCheck>) = synchronized(lock) {
+        if (config()?.deviceId == deviceId) write("phone-sites.json", buildJsonObject {
+            put("checks", JsonArray(rows.map { it.toJson() }))
+        })
+    }
+
+    fun phoneIncidents(): JsonObject? = read("phone-incidents.json")
+
+    fun savePhoneIncidents(deviceId: String, state: JsonObject) = synchronized(lock) {
+        if (config()?.deviceId != deviceId) return@synchronized
+        if (state.isEmpty()) delete("phone-incidents.json") else write("phone-incidents.json", state)
+    }
 
     // --- cache of the last list, and received pushes ---
 
@@ -270,14 +305,13 @@ class Store internal constructor(private val dir: File) {
 
     // --- outage alarm ---
 
-    fun outage(): OutageState = read("outage.json")?.let {
+    fun outage(): OutageState = outage(read("outage.json"))
+    private fun outage(doc: JsonObject?): OutageState = doc?.let {
         OutageState(it.long("fails")?.toInt() ?: 0, it.long("first_fail_at") ?: 0, it.bool("alarmed") ?: false, it.long("network"))
     } ?: OutageState()
 
     /** [answeredAt]: home answered this round (home's clock when it sent one), else null to keep the last one. */
-    fun saveOutage(s: OutageState, probe: ProbeLog, answeredAt: Long? = null) = synchronized(lock) {
-        val probes = (listOf(probe) + probes()).take(MAX_PROBES)
-        val lastAnswered = answeredAt ?: lastAnsweredAt()
+    private fun saveOutage(s: OutageState, probes: List<ProbeLog>, lastAnswered: Long?) {
         write("outage.json", buildJsonObject {
             put("fails", s.fails); put("first_fail_at", s.firstFailAt); put("alarmed", s.alarmed)
             s.network?.let { put("network", it) }
@@ -292,7 +326,10 @@ class Store internal constructor(private val dir: File) {
      * When home last answered at all, or null. Kept apart from the probe log, which keeps only [MAX_PROBES] rounds:
      * a late "home-off" is judged against this. Builds before 0.2.7 kept no such value: their newest good probe.
      */
-    fun lastAnsweredAt(): Long? = read("outage.json")?.long("answered_at") ?: probes().firstOrNull { it.homeOk }?.at
+    fun lastAnsweredAt(): Long? {
+        val doc = read("outage.json")
+        return doc?.long("answered_at") ?: probes(doc).firstOrNull { it.homeOk }?.at
+    }
 
     /**
      * A "home-off" sent at [at] (home's clock): keep the planned-off mark unless home answered after it was sent.
@@ -310,9 +347,11 @@ class Store internal constructor(private val dir: File) {
         probe: ProbeLog, answeredAt: Long?, rule: (OutageState, Boolean) -> Pair<OutageState, OutageEffect>,
     ): OutageEffect = synchronized(lock) {
         val mark = plannedOff()
-        val (next, effect) = rule(outage(), mark != null)
-        saveOutage(next, probe, answeredAt)
-        val last = lastAnsweredAt()
+        val doc = read("outage.json")
+        val previous = probes(doc)
+        val (next, effect) = rule(outage(doc), mark != null)
+        val last = answeredAt ?: doc?.long("answered_at") ?: previous.firstOrNull { it.homeOk }?.at
+        saveOutage(next, (listOf(probe) + previous).take(MAX_PROBES), last)
         if (mark != null && last != null && mark < last) delete("planned-off.json")
         effect
     }
@@ -323,7 +362,8 @@ class Store internal constructor(private val dir: File) {
 
     private fun setPlannedOff(at: Long) = write("planned-off.json", buildJsonObject { put("at", at) })
 
-    fun probes(): List<ProbeLog> = read("outage.json")?.arr("probes")?.mapNotNull {
+    fun probes(): List<ProbeLog> = probes(read("outage.json"))
+    private fun probes(doc: JsonObject?): List<ProbeLog> = doc?.arr("probes")?.mapNotNull {
         val o = it as? JsonObject ?: return@mapNotNull null
         ProbeLog(o.long("at") ?: 0, o.bool("home_ok") ?: false, o.str("home_note") ?: "", o.bool("public_ok") ?: false)
     } ?: emptyList()

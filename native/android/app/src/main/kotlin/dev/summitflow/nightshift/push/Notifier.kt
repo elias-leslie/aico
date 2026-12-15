@@ -126,9 +126,10 @@ object Notifier {
      */
     fun local(
         ctx: Context, alert: LocalAlert?, channel: String, tag: String, title: String, text: String, alarm: Boolean,
-        screen: String? = null,
+        screen: String? = null, siteId: String? = null,
     ): Boolean {
-        // Only a manually requested test has no alert type.
+        // Only a manually requested test has neither a local type nor a site preference.
+        if (siteId != null && siteId !in Store.get(ctx).siteAlerts()) return false
         if (alert != null && !Store.get(ctx).allows(alert)) return false
         val nm = ctx.getSystemService(NotificationManager::class.java)
         if (!nm.areNotificationsEnabled()) return false

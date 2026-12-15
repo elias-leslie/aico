@@ -4,7 +4,7 @@
 // host grants and the notice log.
 //
 //   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line, phone_local_off, site_alerts}; 503 {drill:true} in a drill
-//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site]}
+//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site], phone_local_off, site_alerts}
 //   POST /api/app/act/monitoring  {id, alerts, nonce}      change a site's phone alerts
 //   POST /api/app/token           {fcm_token}              the phone's FCM token changed
 //   POST /api/app/ack             {acks: [...], state}     receipt, plus current site IDs before display
@@ -273,8 +273,16 @@ function jsonObject(body: Buffer): Record<string, unknown> {
 interface Snapshot {
   unavailable?: string[]
   monitoring?: Site[]
+  site_alerts: string[]
   needs_you: Row[]
   recent: Row[]
+}
+
+// A standby may have only some site reports. Always send all enabled settings.
+function siteAlerts(choices: ReturnType<ChoiceStore['noticeChoices']>) {
+  return [...choices]
+    .flatMap(([id, choice]) => (siteType(id) && choice.phone === true ? [id] : []))
+    .sort()
 }
 
 // Age labels are presentation only. A minute passing must not wake every phone for a new list.
@@ -368,10 +376,12 @@ export class AppApi {
     )
       .slice(0, RECENT_MAX)
       .map((stored) => noticeRow(stored, nowMs))
+    const choices = this.deps.monitoring.noticeChoices()
     return {
       needs_you,
       recent,
-      monitoring: monitoredSites(rows, this.deps.monitoring.noticeChoices()),
+      monitoring: monitoredSites(rows, choices),
+      site_alerts: siteAlerts(choices),
       ...(unavailable.length ? { unavailable } : {}),
     }
   }
@@ -593,11 +603,11 @@ export class AppApi {
           sendJson(ctx.res, 503, { drill: true })
           return RAW
         }
-        // Keep the phone's fallback choices current even without a full inbox or local site reports.
-        const site_alerts = [...this.deps.monitoring.noticeChoices()]
-          .flatMap(([id, choice]) => (siteType(id) && choice.phone === true ? [id] : []))
-          .sort()
-        return { ...this.health(phones), phone_local_off: this.deps.phoneLocalOff(), site_alerts }
+        return {
+          ...this.health(phones),
+          phone_local_off: this.deps.phoneLocalOff(),
+          site_alerts: siteAlerts(this.deps.monitoring.noticeChoices()),
+        }
       }),
     )
     router.on(

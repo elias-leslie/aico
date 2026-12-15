@@ -1,6 +1,8 @@
 package dev.summitflow.nightshift
 
 import dev.summitflow.nightshift.model.ItemsSnapshot
+import dev.summitflow.nightshift.model.Item
+import dev.summitflow.nightshift.model.PhoneCheck
 import dev.summitflow.nightshift.data.ProbeLog
 import dev.summitflow.nightshift.model.bool
 import dev.summitflow.nightshift.model.parseObject
@@ -9,7 +11,10 @@ import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.net.MonitorAlerts
 import dev.summitflow.nightshift.ui.ItemsUi
+import dev.summitflow.nightshift.ui.PhoneChecksUi
 import dev.summitflow.nightshift.ui.historyLine
+import dev.summitflow.nightshift.ui.keepConfirmedAlerts
+import dev.summitflow.nightshift.ui.resultLabel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -34,6 +39,42 @@ class MonitoringTest {
         assertEquals(423L, check.nextAt)
         assertTrue(check.alerts)
         assertEquals(snap.monitoring, ItemsSnapshot.fromCache(snap.toJson()).monitoring)
+    }
+
+    @Test fun aLateInboxReplyCannotUndoAConfirmedSwitchInEitherCache() {
+        val original = inbox(""","monitoring":[$site]""")
+        val confirmed = inbox(""","monitoring":[$active]""").monitoring
+        val response = parseObject("""{"site_alerts":[],"phone_local_off":["updates"]}""")
+        val incoming = original.copy(fetchedAt = 999)
+        val (snapshot, settings) = incoming.keepConfirmedAlerts(original.monitoring, confirmed, response)
+        assertEquals(confirmed, ItemsSnapshot.fromCache(snapshot.toJson()).monitoring)
+        assertEquals(999L, snapshot.fetchedAt)
+        assertFalse("site_alerts" in settings)
+        assertEquals(response["phone_local_off"], settings["phone_local_off"])
+        // An ordinary later read still syncs the complete preferences from home.
+        assertEquals(incoming to response, incoming.keepConfirmedAlerts(confirmed, confirmed, response))
+    }
+
+    @Test fun manualPhoneChecksDoNotNeedAHomeFeedOrSavedRows() {
+        val local = PhoneChecksUi()
+        assertTrue(local.canCheck(online = true))
+        assertFalse(local.canCheck(online = false))
+        assertFalse(local.copy(checking = true).canCheck(online = true))
+        val check = PhoneCheck("demo", "example.org", 123, "ok", 88, "HTTP 200")
+        assertEquals("Passed · Response 88 ms", check.resultLabel())
+        assertEquals("Check failed · Response 88 ms", check.copy(state = "failed").resultLabel())
+        assertEquals("Couldn’t confirm", check.copy(state = "unknown", elapsedMs = null).resultLabel())
+        assertEquals("Couldn’t confirm", check.copy(state = "new", elapsedMs = -1).resultLabel())
+    }
+
+    @Test fun onlyACurrentPendingApprovalTakesPriorityOverTheMonitoringLink() {
+        val pending = Item("a:" + "f".repeat(32), "Practice", "", ends = 400)
+        val snap = inbox("").copy(needsYou = listOf(pending.copy(ends = 100), pending))
+        val current = ItemsUi(snap, false, null, current = true)
+        assertEquals(pending.id, current.pendingApproval(200))
+        assertNull(current.copy(current = false).pendingApproval(200))
+        assertNull(current.pendingApproval(400))
+        assertNull(current.copy(snapshot = inbox("")).pendingApproval(200))
     }
 
     @Test fun switchesRequireAFreshListAndAnOnlinePhoneWithLiveUpdates() {

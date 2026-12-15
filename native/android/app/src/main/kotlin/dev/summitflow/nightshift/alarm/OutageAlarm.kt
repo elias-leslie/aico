@@ -6,6 +6,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.Worker
+import androidx.work.WorkerParameters
 import dev.summitflow.nightshift.data.ProbeLog
 import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
@@ -13,13 +18,12 @@ import dev.summitflow.nightshift.model.Health
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.PhoneConnection
+import dev.summitflow.nightshift.net.PhoneSites
 import dev.summitflow.nightshift.push.Channels
 import dev.summitflow.nightshift.push.Notifier
+import dev.summitflow.nightshift.ui.MainActivity
 import java.time.ZoneId
 import java.util.Locale
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
-import kotlin.concurrent.thread
 import kotlinx.serialization.json.JsonObject
 
 /**
@@ -61,32 +65,37 @@ object OutageAlarm {
         pending(ctx, PendingIntent.FLAG_NO_CREATE)?.let { am.cancel(it); it.cancel() }
     }
 
-    /** One round: both probes in parallel, the rule, the notification. Blocking. */
+    /** A fresh signed health check already establishes connectivity. Verify failures independently. */
+    internal fun hasInternet(probe: HomeProbe, confirm: () -> Boolean) = probe.cause == null || confirm()
+
+    /** One round on the existing alarm schedule. Never block the broadcast receiver on network I/O. */
     fun runOnce(ctx: Context) {
         val store = Store.get(ctx)
         val cfg = store.config() ?: return
         val network = PhoneConnection.alarmNetwork(ctx)
         fun skipped() {
             round(store, HomeProbe(HomeCause.Unreachable, false, null, "Check skipped"), false, System.currentTimeMillis() / 1000)
+            PhoneSites.background(ctx, cfg.deviceId, null, false) { false }
         }
         if (network == null) return skipped()
-        val pool = Executors.newFixedThreadPool(2)
-        try {
-            val home = pool.submit<HomeProbe> {
-                probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it) }
-            }
-            val net = pool.submit<Boolean> { ApiClient.publicProbe(PUBLIC_URL, PROBE_TIMEOUT_SEC) }
-            val probe = home.get(PROBE_TIMEOUT_SEC + 5, TimeUnit.SECONDS)
-            // a public probe that can't finish is an offline round, not a lost one: home's answer is still recorded
-            val publicOk = try { net.get(PROBE_TIMEOUT_SEC + 5, TimeUnit.SECONDS) } catch (e: Exception) { false }
-            // Don't combine a successful public probe on Wi-Fi with a failed home probe on cellular.
-            val verified = publicOk && network == PhoneConnection.alarmNetwork(ctx)
-            apply(ctx, round(store, probe, verified, System.currentTimeMillis() / 1000, network))
+        val probe = try {
+            probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it) }
         } catch (e: Exception) {
             // A lost probe also breaks the evidence for consecutive failures.
-            skipped()
-        } finally {
-            pool.shutdownNow()
+            return skipped()
+        }
+        val verified = hasInternet(probe) {
+            network == PhoneConnection.alarmNetwork(ctx) && ApiClient.publicProbe(PUBLIC_URL, PROBE_TIMEOUT_SEC)
+        } && network == PhoneConnection.alarmNetwork(ctx)
+        if (store.config()?.deviceId != cfg.deviceId) return
+        apply(ctx, round(store, probe, verified, System.currentTimeMillis() / 1000, network))
+        PhoneSites.background(ctx, cfg.deviceId, network.takeIf { verified }, probe.cause == HomeCause.Unreachable) { site ->
+            val ok = site.state == "ok"
+            Notifier.local(
+                ctx, null, if (ok) Channels.INFO else Channels.WARNING, "phone-${site.id}",
+                if (ok) "${site.title} responded normally again" else "${site.title} failed two checks",
+                "Checked from this phone. ${site.detail}", alarm = false, screen = MainActivity.SCREEN_MONITORING, siteId = site.id,
+            )
         }
     }
 
@@ -161,10 +170,18 @@ class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
         OutageAlarm.schedule(app) // next one first, so a slow probe can't lose the chain
-        val pending = goAsync()
-        thread(name = "ns-outage") {
-            try { OutageAlarm.runOnce(app) } finally { pending.finish() }
-        }
+        // A slow home request followed by the public checks can outlast a receiver.
+        // Keep one pass, without a second repeating schedule or a retry chain.
+        WorkManager.getInstance(app).enqueueUniqueWork(
+            "home-check", ExistingWorkPolicy.KEEP, OneTimeWorkRequestBuilder<HomeCheckWorker>().build(),
+        )
+    }
+}
+
+class HomeCheckWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
+        OutageAlarm.runOnce(applicationContext)
+        return Result.success()
     }
 }
 

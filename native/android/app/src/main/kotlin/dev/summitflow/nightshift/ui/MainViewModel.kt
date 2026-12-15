@@ -16,6 +16,8 @@ import dev.summitflow.nightshift.model.ItemsSnapshot
 import dev.summitflow.nightshift.model.closedApprovalTags
 import dev.summitflow.nightshift.model.PairingException
 import dev.summitflow.nightshift.model.PairingParser
+import dev.summitflow.nightshift.model.PhoneCheck
+import dev.summitflow.nightshift.model.SiteCheck
 import dev.summitflow.nightshift.net.Act
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.model.Origins
@@ -24,6 +26,7 @@ import dev.summitflow.nightshift.net.LiveFeed
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.net.MonitorAlerts
 import dev.summitflow.nightshift.net.PhoneConnection
+import dev.summitflow.nightshift.net.PhoneSites
 import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.push.OpenLinkActivity
 import java.io.IOException
@@ -33,7 +36,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 
 /** [snapshot] is what we last heard (from disk until the first refresh lands); [error] is why the newest try failed. */
 data class ItemsUi(
@@ -46,6 +52,12 @@ data class ItemsUi(
     fun monitoringCurrent(online: Boolean, live: LiveState): Boolean =
         online && current && live is LiveState.Live && snapshot?.monitoring != null &&
             !snapshot.unavailable.contains("Status")
+
+    /** A real pending request takes priority over a site notification. */
+    fun pendingApproval(now: Long): String? =
+        snapshot?.takeIf { current }?.needsYou?.firstOrNull {
+            it.grantId != null && (it.ends == null || it.ends > now)
+        }?.id
 
     /** Require a live request to start. Once authenticated, a dropped connection is not a rejection. */
     fun accepts(item: Item, now: Long, authenticated: Boolean = false): Boolean {
@@ -70,6 +82,22 @@ sealed interface PairUi {
 
 data class AlertChange(val saving: String? = null, val error: String? = null)
 
+/** Keep the rest of an older inbox response, without rolling back a locally confirmed switch. */
+internal fun ItemsSnapshot.keepConfirmedAlerts(
+    before: List<SiteCheck>?, latest: List<SiteCheck>?, response: JsonObject,
+): Pair<ItemsSnapshot, JsonObject> =
+    if (before != null && latest !== before)
+        copy(monitoring = latest) to JsonObject(response - "site_alerts")
+    else this to response
+
+data class PhoneChecksUi(
+    val rows: List<PhoneCheck> = emptyList(),
+    val checking: Boolean = false,
+    val error: String? = null,
+) {
+    fun canCheck(online: Boolean) = online && !checking
+}
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         /** Events come in bursts (one per changed item): re-read once they settle. */
@@ -77,6 +105,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private val store = Store.get(app)
+    // Network calls can overlap. Apply their results to disk and memory in one order.
+    private val snapshotEdit = Mutex()
 
     val config = MutableStateFlow<Config?>(store.config())
     val items = MutableStateFlow(ItemsUi(null, false, null))
@@ -88,6 +118,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val acting = MutableStateFlow<String?>(null)
     val approvals = ApprovalFlow(this)
     val alertChange = MutableStateFlow(AlertChange())
+    val phoneChecks = MutableStateFlow(PhoneChecksUi())
     /** True right after a pairing went through: the screen moves to Status, then clears it. */
     val justPaired = MutableStateFlow(false)
     /** The live feed (/api/app/stream), held while the lists or an item view show. */
@@ -208,41 +239,67 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val before = items.value.snapshot?.monitoring
         items.update { it.copy(refreshing = true) }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
+            val (delivered, response) = withContext(Dispatchers.IO) {
                 // A push arriving after this read can be newer than the server's response.
                 val now = System.currentTimeMillis() / 1000
-                val delivered = store.received().filter { it.approvalId != null && (it.ends == null || it.ends > now) }
-                val response = ApiClient(cfg).get("/api/app/items")
-                // Late replies from a previous connection must not replace a newer snapshot.
-                if ((source != null && source !== feed) || cfg !== config.value) return@withContext null
-                when (val r = response) {
-                    is ApiResult.Err -> ItemsUi(null, false, r.message)
-                    is ApiResult.Ok -> try {
-                        val snap = ItemsSnapshot.parse(r.json, System.currentTimeMillis() / 1000)
+                val received = store.received().filter { it.approvalId != null && (it.ends == null || it.ends > now) }
+                received to ApiClient(cfg).get("/api/app/items")
+            }
+            snapshotEdit.withLock {
+                if (cfg !== config.value || (source != null && source !== feed)) return@launch
+                val latest = items.value.snapshot?.monitoring
+                val result = when (response) {
+                    is ApiResult.Err -> ItemsUi(null, false, response.message)
+                    is ApiResult.Ok -> withContext(Dispatchers.IO) {
+                        val parsed = try {
+                            ItemsSnapshot.parse(response.json, System.currentTimeMillis() / 1000)
+                        } catch (_: IllegalArgumentException) {
+                            return@withContext ItemsUi(null, false, "Couldn’t read the list from home.")
+                        }
+                        val (snap, settings) = parsed.keepConfirmedAlerts(before, latest, response.json)
                         if (cfg === config.value && delivered.isNotEmpty()) runCatching {
                             Notifier.cancel(getApplication(), snap.closedApprovalTags(delivered))
                         }
                         try {
-                            store.updateLocalAlerts(cfg.deviceId, r.json)
+                            store.updateLocalAlerts(cfg.deviceId, settings)
                             store.saveSnapshot(snap, cfg.deviceId)
                             ItemsUi(snap, false, null)
                         } catch (_: IOException) {
                             ItemsUi(snap, false, "Couldn’t save this list for offline use.")
                         }
-                    } catch (_: IllegalArgumentException) {
-                        ItemsUi(null, false, "Couldn’t read the list from home.")
                     }
                 }
-            }
-            if (cfg !== config.value || (source != null && source !== feed) || result == null) return@launch
-            items.update {
-                // A confirmed switch change may have arrived while this GET was in flight.
-                val updated = it.snapshot?.monitoring
-                val fresh = if (before != null && updated !== before) result.snapshot?.copy(monitoring = updated)
-                    else result.snapshot
-                result.copy(snapshot = fresh ?: it.snapshot, current = fresh != null && source != null)
+                if (cfg !== config.value || (source != null && source !== feed)) return@launch
+                items.update {
+                    result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && source != null)
+                }
             }
             if (again) refresh()
+        }
+    }
+
+    /** Opening Monitoring only reads the last local run. An explicit tap checks public sites directly. */
+    fun loadPhoneChecks(checkNow: Boolean = false) {
+        val cfg = config.value ?: return
+        val before = phoneChecks.value
+        if (before.checking || (checkNow && !phoneOnline.value)) return
+        if (checkNow) phoneChecks.value = before.copy(checking = true, error = null)
+        viewModelScope.launch {
+            val rows = withContext(Dispatchers.IO) {
+                try {
+                    val app = getApplication<Application>()
+                    if (checkNow) PhoneSites.run(app) else PhoneSites.latest(app)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            // A delayed cache read must not replace a manual result or a new pairing.
+            if (cfg !== config.value || (!checkNow && phoneChecks.value !== before)) return@launch
+            phoneChecks.value = when {
+                rows == null || checkNow && rows.isEmpty() ->
+                    before.copy(error = if (checkNow) "Couldn’t confirm the sites from this phone." else "Couldn’t read saved phone checks.")
+                else -> PhoneChecksUi(rows)
+            }
         }
     }
 
@@ -256,12 +313,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { MonitorAlerts.save(id, enabled, ApiClient(cfg)::post) }
             if (cfg !== config.value) return@launch
-            result.rows?.takeIf { source === feed }?.let { rows ->
-                items.update { it.copy(snapshot = it.snapshot?.copy(monitoring = rows)) }
+            if (result.rows == null) {
+                alertChange.value = AlertChange(error = result.error.takeIf { source === feed })
+                refresh()
+                return@launch
             }
-            alertChange.value = AlertChange(error = result.error.takeIf { source === feed })
-            // Reconcile uncertain writes and persist via the usual snapshot path.
-            refresh()
+            // A confirmed reply already contains the current rows. The live feed handles later updates.
+            snapshotEdit.withLock {
+                if (cfg !== config.value) return@launch
+                val snapshot = items.value.snapshot
+                if (snapshot == null || (source !== feed && snapshot !== ui.snapshot)) {
+                    alertChange.value = AlertChange()
+                    return@launch
+                }
+                // If the live refresh arrived first, keep its newer site observations.
+                val rows = if (snapshot === ui.snapshot) result.rows else snapshot.monitoring?.map {
+                    if (it.id == id) it.copy(alerts = enabled) else it
+                }
+                val updated = snapshot.copy(monitoring = rows)
+                val error = withContext(Dispatchers.IO) {
+                    store.saveSiteChoice(cfg.deviceId, id, enabled)
+                    try {
+                        if (updated != snapshot) store.saveSnapshot(updated, cfg.deviceId)
+                        null
+                    } catch (_: IOException) {
+                        "Couldn’t save this list for offline use."
+                    }
+                }
+                if (cfg !== config.value) return@launch
+                items.update { if (it.snapshot === snapshot) it.copy(snapshot = updated) else it }
+                alertChange.value = AlertChange(error = error)
+            }
         }
     }
 
@@ -309,6 +391,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (err == null) {
                 config.value = withContext(Dispatchers.IO) { store.config() }
                 alertChange.value = AlertChange()
+                phoneChecks.value = PhoneChecksUi()
                 approvals.state.value = ApprovalState()
                 items.value = ItemsUi(null, false, null)
                 answers.value = emptyMap()
@@ -329,6 +412,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         PairFlow.unpair(getApplication())
         config.value = null
         alertChange.value = AlertChange()
+        phoneChecks.value = PhoneChecksUi()
         approvals.state.value = ApprovalState()
         items.value = ItemsUi(null, false, null)
         pairing.value = PairUi.Idle

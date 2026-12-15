@@ -39,6 +39,14 @@ class PlannedOffStoreTest {
     private val ok = HomeProbe(null, true, null, "ok")
     private val down = HomeProbe(HomeCause.Unreachable, false, null, "No answer")
 
+    @Test fun onlyUnhealthyRoundsNeedASeparateInternetRequest() {
+        var calls = 0
+        assertTrue(OutageAlarm.hasInternet(ok) { calls++; true })
+        assertEquals(0, calls)
+        assertFalse(OutageAlarm.hasInternet(down) { calls++; false })
+        assertEquals(1, calls)
+    }
+
     @Test fun networkChangesAreRecognizedEvenWhenAndroidRestartsTheApp() {
         val dir = tmp.newFolder()
         assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), down, true, 100, 10))
@@ -142,6 +150,26 @@ class PlannedOffStoreTest {
             null, false)
 
     private fun client(base: String) = ApiClient(config(base), sign = { ByteArray(64) }, clock = { 1_000 })
+
+    @Test fun siteAlertsRemainOptInWhenHomeIsOfflineAndFollowTheLatestSettings() {
+        val dir = tmp.newFolder()
+        val store = Store(dir)
+        val cfg = config("https://example.invalid")
+        store.saveConfig(cfg)
+        assertTrue(store.siteAlerts().isEmpty())
+        store.updateLocalAlerts(cfg.deviceId, parseObject("""{"site_alerts":["site:example"]}"""))
+        assertEquals(setOf("site:example"), Store(dir).siteAlerts())
+        store.updateLocalAlerts("another phone", parseObject("""{"site_alerts":[]}"""))
+        assertEquals(setOf("site:example"), store.siteAlerts())
+        store.saveSiteChoice(cfg.deviceId, "site:second", true)
+        store.saveSiteChoice(cfg.deviceId, "site:example", false)
+        assertEquals(setOf("site:second"), Store(dir).siteAlerts())
+        store.updateLocalAlerts(cfg.deviceId, parseObject("""{"site_alerts":[]}"""))
+        assertTrue(Store(dir).siteAlerts().isEmpty())
+        store.updateLocalAlerts(cfg.deviceId, parseObject("""{"site_alerts":["site:example"]}"""))
+        store.replaceConfig(cfg.copy(deviceId = "new"))
+        assertTrue(store.siteAlerts().isEmpty())
+    }
 
     @Test fun homeChecksKeepPhoneChoicesOfflineAndOnlyForThisPairing() {
         val dir = tmp.newFolder()

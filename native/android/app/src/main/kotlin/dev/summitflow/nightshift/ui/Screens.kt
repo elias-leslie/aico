@@ -78,6 +78,7 @@ import dev.summitflow.nightshift.model.usableActions
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.push.Channels
+import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.push.OpenLinkActivity
 import dev.summitflow.nightshift.update.Updater
 
@@ -88,8 +89,8 @@ fun Screens(
     onItemOpened: () -> Unit,
     shortcut: String?,
     consumeShortcut: () -> Unit,
-    wantStatus: Boolean,
-    onStatusShown: () -> Unit,
+    openScreen: String?,
+    onScreenShown: () -> Unit,
     onRequestNotifications: () -> Unit,
 ) {
     var route by rememberSaveable { mutableStateOf("main") }
@@ -107,8 +108,14 @@ fun Screens(
             onItemOpened()
         }
     }
-    LaunchedEffect(wantStatus) {
-        if (wantStatus) { route = "status"; onStatusShown() }
+    LaunchedEffect(openScreen) {
+        when (openScreen) {
+            Notifier.SCREEN_STATUS -> { route = "status"; onScreenShown() }
+            MainActivity.SCREEN_MONITORING -> {
+                route = "main"
+                if (vm.config.value == null) onScreenShown()
+            }
+        }
     }
     // A pairing that just went through lands on Status, where the setup rows to fix are.
     val justPaired by vm.justPaired.collectAsState()
@@ -152,7 +159,8 @@ fun Screens(
                         onSetup = { consumeShortcut(); route = "status" })
                 }
                 else -> saved.SaveableStateProvider("inbox") {
-                    MainScreen(vm, onOpen = { route = "item:${it.id}" }, onSetup = { route = "status" })
+                    MainScreen(vm, onOpen = { route = "item:${it.id}" }, onSetup = { route = "status" },
+                        openMonitoring = openScreen == MainActivity.SCREEN_MONITORING, onScreenShown = onScreenShown)
                 }
             }
         }
@@ -230,7 +238,7 @@ private fun PairHint() {
 }
 
 @Composable
-private fun RefreshProblem(vm: MainViewModel, ui: ItemsUi) {
+internal fun RefreshProblem(vm: MainViewModel, ui: ItemsUi) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(ui.error ?: "Unavailable · ${ui.snapshot?.unavailable?.joinToString()}", color = Ns.amber,
             fontSize = 14.sp, modifier = Modifier.weight(1f))
@@ -245,7 +253,10 @@ private fun RefreshProblem(vm: MainViewModel, ui: ItemsUi) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -> Unit) {
+internal fun MainScreen(
+    vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -> Unit,
+    openMonitoring: Boolean, onScreenShown: () -> Unit,
+) {
     val cfg by vm.config.collectAsState()
     val online by vm.phoneOnline.collectAsState()
     val ui by vm.items.collectAsState()
@@ -264,13 +275,17 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
     val snap = ui.snapshot
     val partial = !snap?.unavailable.isNullOrEmpty()
     val stale = !online || live !is LiveState.Live || !ui.current
-    val firstApproval = snap?.takeIf { online && ui.current }?.needsYou?.firstOrNull { it.grantId != null }?.id
-    LaunchedEffect(firstApproval) {
+    val firstApproval = if (online) ui.pendingApproval(System.currentTimeMillis() / 1000) else null
+    LaunchedEffect(firstApproval, openMonitoring) {
         if (firstApproval != null) { tab = 0; needsState.scrollToItem(0) }
+        else if (openMonitoring) { tab = 2; monitorState.scrollToItem(0) }
+        if (openMonitoring) onScreenShown()
     }
     Column(Modifier.fillMaxSize()) {
         val healthProblem = extraHealthLine(snap?.health?.line).takeUnless { stale }
-        if (stale || partial || healthProblem != null || ui.error != null) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        // Monitoring labels its independent sources separately. A lost home connection
+        // does not prevent the phone from reaching public sites.
+        if (tab != 2 && (stale || partial || healthProblem != null || ui.error != null)) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             if (!online) OfflineLine(ui) else {
                 if (stale && snap != null) Text("Saved results from ${clock(snap.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
                 healthProblem?.let { Text(it, color = Ns.amber, fontSize = 12.sp) }

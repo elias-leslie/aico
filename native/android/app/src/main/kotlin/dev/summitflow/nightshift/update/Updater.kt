@@ -21,6 +21,7 @@ import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.data.UpdateState
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.net.ApiResult
+import dev.summitflow.nightshift.net.PhoneConnection
 import dev.summitflow.nightshift.push.Channels
 import dev.summitflow.nightshift.push.Notifier
 import kotlinx.coroutines.CoroutineScope
@@ -110,7 +111,7 @@ object Updater {
 
     /** App opened: check unless a check ran within the hour. */
     fun checkOnOpen(ctx: Context) {
-        if (now() - flowFor(ctx).value.checkedAt < OPEN_CHECK_EVERY_SEC) return
+        if (now() - flowFor(ctx).value.checkedAt < OPEN_CHECK_EVERY_SEC || !PhoneConnection.online(ctx)) return
         checkNow(ctx)
     }
 
@@ -202,7 +203,12 @@ object Updater {
     /** What the check found; null when the install path already recorded it. */
     private fun check(ctx: Context, api: ApiClient, manual: Boolean): Outcome? {
         val m = when (val r = api.get("/api/app/update")) {
-            is ApiResult.Err -> return UpdateRules.checkFailed(r.code, r.message, r.message == ApiClient.SIGN_FAILED)
+            is ApiResult.Err -> {
+                val signFailed = r.message == ApiClient.SIGN_FAILED
+                // The phone can lose its connection after checkOnOpen. Leave the last real result intact.
+                if (!manual && r.code == 0 && !signFailed && !PhoneConnection.online(ctx)) return null
+                return UpdateRules.checkFailed(r.code, r.message, signFailed)
+            }
             is ApiResult.Ok -> try { UpdateRules.parse(r.json) } catch (e: BadManifest) {
                 return UpdateRules.badNotice(e.message ?: "")
             }

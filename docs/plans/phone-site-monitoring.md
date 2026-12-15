@@ -20,4 +20,8 @@ Use the same home checks regardless of a phone’s connection. On Android, disti
 
 ## When both home systems are off
 
-Let the owner check the two public websites from a paired phone. Keep phone results separate from checks done at home. Use the existing outage alarm for automatic checks while home is unreachable, with no new recurring wakeup. Use the last synced per-site choices. Never send account credentials, sign into a site, or submit a form. Review network cost, wakeups and performance with Gemini.
+Tap **Check from phone** to test the SeeYouSunday and SummitFlow Backups public homepages directly. Response time measures how long this phone waited for the response headers. It varies with the phone's connection. The check reads the opening HTML and skips images, scripts, sign-in and form submissions.
+
+Turn on Alerts for each public site you want the phone to check automatically while Aico is unreachable. The phone remembers those choices. It uses the existing home check, normally about every 15 minutes, subject to Android scheduling. It skips automatic requests in airplane mode and on unverified connections. Two consecutive explicit failures on one connection can trigger a quiet warning. An inconclusive connection or sign-in screen cannot. The phone hands monitoring back when Aico answers.
+
+The private SummitFlow sign-in checks normally run on either home system. SeeYouSunday’s full launch check, including server logs, requires the workstation. The phone cannot check private services, logs or backups independently.

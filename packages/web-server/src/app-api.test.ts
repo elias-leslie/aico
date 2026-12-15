@@ -260,6 +260,21 @@ describe('signed site monitoring', () => {
       { id: 'site:jobs', state: 'warn' },
     ])
   })
+  it('keeps all enabled phone switches when this server has only some site reports', async () => {
+    reports(1, 1)
+    status.upsert([launch()])
+    monitoring.setNoticeChoice(id, 'phone', true)
+    monitoring.setNoticeChoice('site:jobs', 'phone', true)
+    const read = vi.spyOn(monitoring, 'noticeChoices')
+    const { body } = await call('GET', '/api/app/items')
+    expect(body.monitoring).toMatchObject([{ id, alerts: true }])
+    expect(body.site_alerts).toEqual(['site:jobs', id])
+    expect(read).toHaveBeenCalledTimes(1)
+    monitoring.setNoticeChoice('site:jobs', 'phone', false)
+    const next = (await call('GET', '/api/app/items')).body
+    expect(next.site_alerts).toEqual([id])
+    expect(feedRevision(next)).not.toBe(feedRevision(body))
+  })
   it('saves the same owner switch as Settings and wakes the feed without changing other switches', async () => {
     reports(1, 1)
     status.upsert([launch()])

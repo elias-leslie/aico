@@ -34,11 +34,15 @@ object Sync {
     fun run(ctx: Context): Boolean {
         val store = Store.get(ctx)
         val cfg = store.config() ?: return true
+        if (!cfg.tokenPending && store.pendingAcks().isEmpty()) return true
+        if (!PhoneConnection.online(ctx)) return false
         val api = ApiClient(cfg)
 
         if (cfg.tokenPending && cfg.fcmToken != null) {
             when (val r = api.post("/api/app/token", buildJsonObject { put("fcm_token", cfg.fcmToken) })) {
-                is ApiResult.Ok -> store.updateConfig { it.copy(tokenPending = false) }
+                is ApiResult.Ok -> store.updateConfig {
+                    if (it.deviceId == cfg.deviceId && it.fcmToken == cfg.fcmToken) it.copy(tokenPending = false) else it
+                }
                 is ApiResult.Err -> { Log.w(TAG, "token: ${r.code}"); return !retryable(r.code) }
             }
         }
@@ -72,8 +76,11 @@ object Sync {
         val store = Store.get(ctx)
         val cfg = store.config() ?: return true
         if (!Fcm.init(ctx, cfg.fcm)) return true
-        val token = Fcm.token() ?: cfg.fcmToken
-        store.updateConfig { it.copy(fcmToken = token, tokenPending = token != null) }
+        val token = Fcm.token()
+        if (token != null && token != cfg.fcmToken) store.updateConfig {
+            if (it.deviceId == cfg.deviceId && it.fcmToken == cfg.fcmToken)
+                it.copy(fcmToken = token, tokenPending = true) else it
+        }
         return run(ctx)
     }
 
@@ -92,7 +99,7 @@ object Sync {
         WorkManager.getInstance(ctx).enqueueUniqueWork("sync", ExistingWorkPolicy.APPEND_OR_REPLACE, req)
     }
 
-    /** App start. Not expedited: every process start (FCM wakes included) runs this, and acks need the quota more. */
+    /** Foreground launch or missing token. Leave expedited quota for receipts. */
     fun enqueueAnnounce(ctx: Context) {
         val req = OneTimeWorkRequestBuilder<AnnounceWorker>()
             .setConstraints(online)

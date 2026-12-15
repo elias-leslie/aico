@@ -14,6 +14,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import dev.summitflow.nightshift.model.PairLink
+import dev.summitflow.nightshift.net.Sync
 import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.update.Updater
 
@@ -23,7 +24,7 @@ class MainActivity : ComponentActivity() {
     /** A notification tap asks the screen to open this item; the screen clears it once shown. */
     private val openItem = mutableStateOf<String?>(null)
     private val shortcut = mutableStateOf<String?>(null)
-    private val openStatus = mutableStateOf(false)
+    private val openScreen = mutableStateOf<String?>(null)
 
     private val askNotifications =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -32,7 +33,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val dark = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = dark, navigationBarStyle = dark)
-        if (savedInstanceState == null) handle(intent)
+        if (savedInstanceState == null) {
+            handle(intent)
+            // Reconcile a missed token rotation when the owner opens the app.
+            if (vm.config.value != null) Sync.enqueueAnnounce(this)
+        }
         setContent {
             NsTheme {
                 Screens(
@@ -41,8 +46,8 @@ class MainActivity : ComponentActivity() {
                     onItemOpened = { openItem.value = null },
                     shortcut = shortcut.value,
                     consumeShortcut = { shortcut.value = null },
-                    wantStatus = openStatus.value,
-                    onStatusShown = { openStatus.value = false },
+                    openScreen = openScreen.value,
+                    onScreenShown = { openScreen.value = null },
                     onRequestNotifications = ::requestNotifications,
                 )
             }
@@ -75,11 +80,14 @@ class MainActivity : ComponentActivity() {
         }
         val data = i.data
         if (data != null && PairLink.isFresh(data.scheme, data.host, i.flags)) {
-            openStatus.value = true
+            openScreen.value = Notifier.SCREEN_STATUS
             vm.pairLink(data.getQueryParameter("p"))
         }
         i.getStringExtra(EXTRA_ITEM)?.let { openItem.value = it }
-        if (i.getStringExtra(EXTRA_SCREEN) == Notifier.SCREEN_STATUS) openStatus.value = true
+        when (i.getStringExtra(EXTRA_SCREEN)) {
+            Notifier.SCREEN_STATUS -> openScreen.value = Notifier.SCREEN_STATUS
+            SCREEN_MONITORING -> if (openItem.value == null && data == null) openScreen.value = SCREEN_MONITORING
+        }
         setIntent(Intent(this, MainActivity::class.java))
     }
 
@@ -95,5 +103,6 @@ class MainActivity : ComponentActivity() {
         const val APPROVAL_SHORTCUT = "dev.summitflow.nightshift.ui.ApprovalShortcut"
         const val EXTRA_ITEM = "item"
         const val EXTRA_SCREEN = "screen"
+        const val SCREEN_MONITORING = "monitoring"
     }
 }

@@ -10,6 +10,7 @@
     "line": "last check 11:40, phone confirmed 11:50"
   },
   "items": {
+    "site_alerts": [],
     "phone_local_off": ["phone-update"],
     "monitoring": [
       {
