@@ -15,7 +15,8 @@
 // withdraw its still-queued wait lines, just as they do its lane reports.
 //
 // Kind `session`: another session (here or relayed from a host) finished a
-// turn since `since`, is idle, is blocked on a prompt, or ended. The pull
+// turn since `since`, is idle, is blocked on a prompt, or ended. An explicit
+// turn error can end a wait for completion or idle early. The pull
 // kinds (src/wait-kinds.ts: job, reply, ask, host, cmd) read their
 // owner's state at arm, when it changes (a file watch, an event, a nudge),
 // every 60 s and at start. Lines are built from typed values only: never
@@ -25,6 +26,7 @@
 // unit under a ref it makes (src/wait-readers.ts), stopped once the wait is over.
 
 import { randomBytes } from 'node:crypto'
+import { AGY_TURN_FAILED } from '@aico/session-engine/agent-state'
 import type { Db } from '@aico/session-engine/store'
 import { BACKGROUND_SHELLS } from '@aico/session-engine/tui/adapters/contract'
 import { HttpError, onlyFields, type Router, readJsonObject, sendJson } from '@aico/shared/http'
@@ -56,6 +58,9 @@ const SESSION_UNTILS = ['finished', 'idle', 'blocked', 'ended'] as const
 type SessionUntil = (typeof SESSION_UNTILS)[number]
 export type WaitState = 'armed' | 'fired' | 'timed_out' | 'cancelled'
 export type WaitOutcome = 'until' | 'timeout' | 'gone'
+// A session error uses the existing non-success outcome on disk and on the wire.
+type SessionVerdict = WaitOutcome | 'error'
+const SESSION_ERROR_LINE_PREFIX = `[Wait over] ${AGY_TURN_FAILED} in session `
 
 const WAIT_ID = /^[0-9a-f]{12}$/
 const SESSION_ID = /^[0-9a-f]{8}$/
@@ -423,7 +428,7 @@ export class WaitStore {
     const marks = sessions.map(() => '?').join(', ')
     const rows = this.db
       .prepare(
-        `SELECT id, waiter, armed_by, until, since, state, outcome, fired_at FROM waits
+        `SELECT id, waiter, armed_by, until, since, state, outcome, fired_at, line FROM waits
            WHERE kind = 'session' AND ref = ? AND host = ? AND state IN ('armed', 'fired')
              AND (waiter IN (${marks}) OR armed_by IN (${marks}))`,
       )
@@ -436,6 +441,7 @@ export class WaitStore {
       state: 'armed' | 'fired'
       outcome: WaitOutcome | null
       fired_at: number | null
+      line: string | null
     }[]
     const wanted = new Set(sessions)
     for (const row of rows) {
@@ -446,7 +452,8 @@ export class WaitStore {
         covers =
           armed ||
           (firedOnIt &&
-            (row.outcome === 'gone' || (row.until === 'ended' && row.outcome === 'until')))
+            ((row.outcome === 'gone' && !row.line?.startsWith(SESSION_ERROR_LINE_PREFIX)) ||
+              (row.until === 'ended' && row.outcome === 'until')))
       else if (event.outcome === 'blocked')
         covers = row.until === 'blocked' && (armed || (firedOnIt && row.outcome === 'until'))
       else if (row.until === 'idle' || (row.until === 'finished' && event.agentAt > row.since))
@@ -480,10 +487,9 @@ export type WaitPolicy = Pick<
 >
 
 /**
- * Whether a session wait's condition holds now: `until`, `gone` (the target
- * ended before it held), or null with when to look again (a state that has
- * not held long enough yet). `target` null means no such session any more;
- * `exited` that its agent left its pane for good.
+ * A session wait can reach its condition, end early on End or a turn error,
+ * or remain armed. `recheckAt` is when a settling state would become ready.
+ * `target` null means the session is gone. `exited` means its agent left for good.
  */
 export function sessionVerdict(
   wait: { until: string; since: number },
@@ -491,9 +497,15 @@ export function sessionVerdict(
   exited: boolean,
   policy: WaitPolicy,
   now: number,
-): { outcome: WaitOutcome | null; recheckAt: number | null } {
+): { outcome: SessionVerdict | null; recheckAt: number | null } {
   if (!target || exited)
     return { outcome: wait.until === 'ended' ? 'until' : 'gone', recheckAt: null }
+  if (
+    target.state === 'blocked' &&
+    target.stateDetail === AGY_TURN_FAILED &&
+    (wait.until === 'idle' || (wait.until === 'finished' && target.stateAgentAt > wait.since))
+  )
+    return { outcome: 'error', recheckAt: null }
   const settle = (holdSeconds: number, from = target.stateAt) => {
     const at = from + holdSeconds * 1000
     return at <= now
@@ -549,7 +561,7 @@ const UNTIL_WORDS: Record<SessionUntil, { ready: string; not: string; gone: stri
  * cleaned last message (`closing`, on `until` of finished or idle). */
 export function waitLine(
   wait: Pick<Wait, 'ref' | 'host' | 'until' | 'note' | 'armedAt' | 'cursor'>,
-  outcome: WaitOutcome,
+  outcome: SessionVerdict,
   now: number,
   closing: string | null = null,
 ): string {
@@ -570,6 +582,7 @@ export function waitLine(
     head = `[Ready] session ${name} ${until === 'idle' ? 'is idle' : 'went idle'}; background shells still running`
   else if (outcome === 'until')
     head = `[Ready] session ${name} ${until === 'blocked' ? `is blocked: ${detail}` : words.ready}`
+  else if (outcome === 'error') head = `${SESSION_ERROR_LINE_PREFIX}${name}`
   else if (outcome === 'gone') head = `[Wait over] session ${name} ${words.gone}`
   else {
     const state =
@@ -1183,14 +1196,15 @@ export class WaitService {
 
   private fire(
     wait: Wait,
-    outcome: WaitOutcome,
+    verdict: SessionVerdict,
     now: number,
     reading?: PullRead,
     quiet = false,
   ): void {
+    const outcome = verdict === 'error' ? 'gone' : verdict
     const line = isPullKind(wait.kind)
       ? pullWaitLine(wait, outcome, reading, now)
-      : waitLine(wait, outcome, now, this.closingOf(wait, outcome))
+      : waitLine(wait, verdict, now, this.closingOf(wait, outcome))
     const fired = this.store.transaction(() => {
       if (
         !this.store.settle(wait, outcome === 'timeout' ? 'timed_out' : 'fired', outcome, line, now)
@@ -1213,7 +1227,7 @@ export class WaitService {
       : wait.kept
         ? `kept (${wait.endedSession?.id ?? '?'})`
         : (wait.waiter ?? 'a blocking client')
-    this.ops.log(`wait=${wait.id} on ${where(wait)} ${outcome} -> ${to}`)
+    this.ops.log(`wait=${wait.id} on ${where(wait)} ${verdict} -> ${to}`)
     this.notify(wait.id)
     this.ops.changed(wait.waiter)
   }

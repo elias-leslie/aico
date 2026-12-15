@@ -161,6 +161,22 @@ describe('waiting notices', () => {
     expect(h.sent).toHaveLength(1)
   })
 
+  it('does not send an answer prompt for an Antigravity turn failure', () => {
+    const h = harness()
+    h.waiting.session(
+      blocked(h.now(), {
+        tool: 'agy',
+        stateSource: 'agy-conversation',
+        stateDetail: 'Antigravity turn failed',
+      }),
+    )
+    h.advance(WAIT_NOTICE_MS)
+    expect(h.sent).toEqual([])
+    h.waiting.session(blocked(h.now(), { tool: 'agy', stateDetail: 'input needed' }))
+    h.advance(WAIT_NOTICE_MS)
+    expect(h.sent).toHaveLength(1)
+  })
+
   it('leaves a session on a host with its own Aico to that host, so one session sends one notice', () => {
     // The hub and the standby both see the workstation's session; the standby is the workstation's peer.
     const hub = harness(undefined, (host) => host !== 'aico')

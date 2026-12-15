@@ -11,7 +11,7 @@
 import { existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { AgentSignal } from '../../../agent-signal'
+import { AGY_TURN_FAILED, type AgentSignal } from '../../../agent-signal'
 import { type ProcFs, UUID_RE } from '../../../proc-fs'
 import type { ContextStatus } from '../spec'
 import { type AgentProbe, SUBAGENTS_WORKING, SWARM_ACTIVE, type TuiAdapter } from './contract'
@@ -24,6 +24,9 @@ import { type AgentProbe, SUBAGENTS_WORKING, SWARM_ACTIVE, type TuiAdapter } fro
  * ERROR 7, INTERRUPTED 12 are over. Whether a turn is going is read from the
  * executor runs, not these (a step can stay RUNNING after its turn ends). */
 const AGY_STEP_WAITING = 9
+// CortexStepType.ERROR_MESSAGE and ExecutorTerminationReason.ERROR, from agy's descriptor.
+const AGY_STEP_ERROR_MESSAGE = 17
+const AGY_EXECUTOR_ERROR = 1
 
 /** What one look at an agy conversation database finds. */
 export interface AgySnapshot {
@@ -33,10 +36,13 @@ export interface AgySnapshot {
   open: { idx: number; status: number; metadata: Uint8Array | null }[]
   /** The newest step's metadata (CortexStepMetadata). */
   lastMetadata: Uint8Array | null
+  lastStepType: number | null
   /** The newest executor run's `last_step_idx` (ExecutorMetadata field 3):
    * agy writes the row when the run ends, so it covering the newest step means
    * the turn is over. Null with no run yet. */
   executorLastStep: number | null
+  /** ExecutorMetadata.termination_reason (field 1). */
+  executorTerminationReason: number | null
 }
 
 export type AgyRead = (path: string) => AgySnapshot
@@ -154,19 +160,27 @@ function agyTime(metadata: Uint8Array | null, field: number): number | null {
 const AGY_CREATED_AT = 1
 const AGY_COMPLETED_AT = 8
 
-/** agy's state from its conversation. agy writes an executor run row when a
- * turn ends; a run covering the newest step means the turn is over and agy is
- * idle, even with an older step left RUNNING (a background command, or a row
- * an interrupted turn abandoned). A step waiting on the user (its ask_question
- * tool) that is the newest or after the last run is blocked; a newest step no
- * run covers yet is working (a step going, or the model thinking between
- * steps). A conversation with no steps is agy fresh at its input. Tether runs
- * agy with --dangerously-skip-permissions, so it never waits on a permission
- * prompt. */
+/** A run covering the latest step ends the turn, even with abandoned RUNNING
+ * rows. An executor error may append its ERROR_MESSAGE one step past the
+ * recorded end. Other uncovered work is still running unless ask_question is
+ * waiting on the user. A conversation with no steps is agy fresh at its input. */
 export function agySignal(snapshot: AgySnapshot, conversationId: string): AgentSignal {
   const base = { source: 'agy-conversation', agentSessionId: conversationId }
   if (snapshot.maxIdx === null) return { ...base, state: 'idle', detail: null, at: null }
   const covered = snapshot.executorLastStep ?? -1
+  if (
+    snapshot.executorTerminationReason === AGY_EXECUTOR_ERROR &&
+    (covered >= snapshot.maxIdx ||
+      (covered + 1 === snapshot.maxIdx && snapshot.lastStepType === AGY_STEP_ERROR_MESSAGE))
+  )
+    return {
+      ...base,
+      state: 'blocked',
+      detail: AGY_TURN_FAILED,
+      at:
+        agyTime(snapshot.lastMetadata, AGY_COMPLETED_AT) ??
+        agyTime(snapshot.lastMetadata, AGY_CREATED_AT),
+    }
   const waiting = snapshot.open.find(
     (step) =>
       step.status === AGY_STEP_WAITING && (step.idx > covered || step.idx === snapshot.maxIdx),
@@ -215,32 +229,31 @@ export function agyRecentSteps(
 export const nodeAgyRead: AgyRead = (path) => {
   const db = new DatabaseSync(path, { readOnly: true, timeout: 50 })
   try {
-    // One read transaction: the four looks see the same snapshot.
+    // One read transaction: the steps and the executor see the same snapshot.
     db.exec('BEGIN')
-    const top = db.prepare('SELECT max(idx) AS idx FROM steps').get() as { idx: number | null }
-    const maxIdx = typeof top?.idx === 'number' ? top.idx : null
+    const last = db
+      .prepare('SELECT idx, step_type, metadata FROM steps ORDER BY idx DESC LIMIT 1')
+      .get() as { idx: number; step_type: number; metadata: Uint8Array | null } | undefined
     const open = db
       .prepare(
         `SELECT idx, status, metadata FROM steps WHERE status = ${AGY_STEP_WAITING} ORDER BY idx`,
       )
       .all() as { idx: number; status: number; metadata: Uint8Array | null }[]
-    const last =
-      maxIdx === null
-        ? null
-        : (db.prepare('SELECT metadata FROM steps WHERE idx = ?').get(maxIdx) as
-            | { metadata: Uint8Array | null }
-            | undefined)
     const run = db.prepare('SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1').get() as
       | { data: Uint8Array | null }
       | undefined
-    const lastStep = run?.data ? protoFields(run.data).get(3) : undefined
+    const executor = run?.data ? protoFields(run.data) : null
+    const lastStep = executor?.get(3)
+    const reason = executor?.get(1)
     db.exec('COMMIT')
     return {
-      maxIdx,
+      maxIdx: last?.idx ?? null,
       open,
       lastMetadata: last?.metadata ?? null,
+      lastStepType: last?.step_type ?? null,
       // An executor that ended at step 0 encodes no field 3 (proto3 default).
-      executorLastStep: run?.data ? (typeof lastStep === 'number' ? lastStep : 0) : null,
+      executorLastStep: executor ? (typeof lastStep === 'number' ? lastStep : 0) : null,
+      executorTerminationReason: typeof reason === 'number' ? reason : null,
     }
   } finally {
     db.close()

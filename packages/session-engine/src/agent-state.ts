@@ -15,7 +15,7 @@
 // A hook's `blocked` holds until the user answers: a UserPromptSubmit report,
 // or a poll whose status changed after the hook fired and is no longer waiting.
 
-import type { AgentSignal, AgentState } from './agent-signal'
+import { AGY_TURN_FAILED, type AgentSignal, type AgentState } from './agent-signal'
 import { findEntryProcess } from './continuity'
 import { entryReaders } from './entry-files'
 import type {
@@ -29,7 +29,7 @@ import type { ModelSource } from './model-record'
 import { type FileTail, type ProcFs, processTree } from './proc-fs'
 
 export type { AgentSignal, AgentState } from './agent-signal'
-export { AGENT_STATES } from './agent-signal'
+export { AGENT_STATES, AGY_TURN_FAILED } from './agent-signal'
 
 export interface AgentStateRecord {
   state: AgentState
@@ -144,8 +144,9 @@ export class AgentStateTracker {
       const agentAt =
         state !== 'unknown' && at !== null && at > before.stateAgentAt ? at : before.stateAgentAt
       entry.record = { ...before, stateSource: source, stateAgentAt: agentAt }
-      // Idle again, later by the agent's own clock: a turn ended between polls.
-      if (state === 'idle' && agentAt !== before.stateAgentAt) this.onChange(id, entry.record)
+      // A turn can end or fail again between polls without a visible state change.
+      if ((state === 'idle' || detail === AGY_TURN_FAILED) && agentAt !== before.stateAgentAt)
+        this.onChange(id, entry.record)
       return
     }
     entry.record = {

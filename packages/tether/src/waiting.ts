@@ -15,6 +15,7 @@
 // A remote host with an Aico of its own (a standby hub) tells its own owner, so
 // the hub leaves its sessions to it: one session, one notice.
 
+import { AGY_TURN_FAILED } from '@aico/session-engine/agent-state'
 import { HttpError, type Router, readJsonObject, sendJson } from '@aico/shared/http'
 import { type WaitingNotice, waitingNotice } from './aico-notice'
 import { AICO_WEB_DEFAULT_URL } from './config'
@@ -36,6 +37,7 @@ export interface WaitingSession {
   displayTitle?: string
   state?: string
   stateAt?: number
+  stateDetail?: string | null
   stateSource?: string
 }
 
@@ -146,7 +148,7 @@ export class WaitingNotices {
   /** A session's latest descriptor. */
   session(session: WaitingSession): void {
     if (!(this.deps.covers?.(session.host) ?? true)) this.over(session.id)
-    else if (session.state === 'blocked')
+    else if (session.state === 'blocked' && session.stateDetail !== AGY_TURN_FAILED)
       this.wait(session.id, session.stateAt ?? null, { session })
     else this.over(session.id)
   }

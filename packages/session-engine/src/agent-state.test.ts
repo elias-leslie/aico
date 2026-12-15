@@ -863,7 +863,9 @@ describe('agy conversation', () => {
     maxIdx: 7,
     open: [],
     lastMetadata: stepMeta(1_800_000_010, 1_800_000_020),
+    lastStepType: 15,
     executorLastStep: 7,
+    executorTerminationReason: 4,
     ...over,
   })
 
@@ -963,6 +965,54 @@ describe('agy conversation', () => {
     }
   })
 
+  it('reads an executor error followed by its rendered error step as a failed turn', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-error-'))
+    const path = join(dir, `${AGY}.db`)
+    const db = new DatabaseSync(path)
+    try {
+      db.exec(
+        'CREATE TABLE steps(idx integer PRIMARY KEY, step_type integer, status integer, metadata blob); CREATE TABLE executor_metadata(idx integer PRIMARY KEY, data blob)',
+      )
+      const step = db.prepare('INSERT INTO steps VALUES (?, ?, ?, ?)')
+      const run = db.prepare('INSERT INTO executor_metadata VALUES (?, ?)')
+      const reader = new AgyConversation(path, AGY)
+      step.run(0, 14, 3, stepMeta(1_800_000_000))
+      step.run(1, 15, 8, stepMeta(1_800_000_001))
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: null })
+      // A tool error does not end a turn. The model can continue from it.
+      step.run(2, 21, 7, stepMeta(1_800_000_002))
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: null })
+      run.run(0, executor(2))
+      expect(reader.poll()).toMatchObject({ state: 'idle', detail: null })
+      step.run(3, 14, 3, stepMeta(1_800_000_003))
+      run.run(1, executor(3, 2))
+      expect(reader.poll()).toMatchObject({ state: 'idle', detail: null })
+
+      step.run(4, 132, 3, stepMeta(1_800_000_004))
+      run.run(2, executor(4, 1))
+      // agy adds the ERROR_MESSAGE after the executor recorded where it stopped.
+      step.run(5, 17, 3, stepMeta(1_800_000_005))
+      expect(reader.poll()).toMatchObject({
+        state: 'blocked',
+        detail: 'Antigravity turn failed',
+        at: 1_800_000_005_500,
+      })
+      step.run(6, 14, 3, stepMeta(1_800_000_006))
+      step.run(7, 15, 8, stepMeta(1_800_000_007))
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: null })
+      run.run(3, executor(7))
+      expect(reader.poll()).toMatchObject({ state: 'idle', detail: null })
+      step.run(8, 132, 3, stepMeta(1_800_000_008))
+      run.run(4, executor(8, 1))
+      expect(reader.poll()).toMatchObject({ state: 'blocked', detail: 'Antigravity turn failed' })
+      step.run(9, 14, 3, stepMeta(1_800_000_009))
+      expect(reader.poll()).toMatchObject({ state: 'working', detail: null })
+    } finally {
+      db.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('keeps an idle Antigravity parent busy until its swarm settles', () => {
     const dir = mkdtempSync(join(tmpdir(), 'agy-swarm-'))
     const summary = new DatabaseSync(join(dir, 'conversation_summaries.db'))
@@ -971,7 +1021,7 @@ describe('agy conversation', () => {
       const path = join(dir, 'conversations', AGY + '.db')
       const db = new DatabaseSync(path)
       db.exec(
-        'CREATE TABLE steps(idx integer, status integer, metadata blob); CREATE TABLE executor_metadata(idx integer,data blob); INSERT INTO steps VALUES(7,3,NULL)',
+        'CREATE TABLE steps(idx integer, step_type integer, status integer, metadata blob); CREATE TABLE executor_metadata(idx integer,data blob); INSERT INTO steps VALUES(7,15,3,NULL)',
       )
       db.prepare('INSERT INTO executor_metadata VALUES(1,?)').run(executor(7))
       db.close()
@@ -1079,10 +1129,12 @@ describe('agy conversation', () => {
       maxIdx: 0,
       open: [],
       lastMetadata: stepMeta(1_800_000_000, 1_800_000_000),
+      lastStepType: 14,
       executorLastStep: null,
+      executorTerminationReason: null,
     }
     const reads: string[] = []
-    const { t } = tracker()
+    const { t, changes } = tracker()
     let now = 0
     const poller = new AgentStatePoller(
       t,
@@ -1111,8 +1163,31 @@ describe('agy conversation', () => {
     await poller.poll()
     expect(t.get('g').state).toBe('working')
     expect(reads).toEqual([AGY_DB])
-    snapshot = { ...snapshot, executorLastStep: 0 }
+    snapshot = { ...snapshot, executorLastStep: 0, executorTerminationReason: 4 }
     await poller.poll()
     expect(t.get('g')).toMatchObject({ state: 'idle', stateAgentAt: 1_800_000_000_500 })
+    snapshot = {
+      ...snapshot,
+      maxIdx: 1,
+      lastMetadata: stepMeta(1_800_000_001),
+      lastStepType: 17,
+      executorTerminationReason: 1,
+    }
+    await poller.poll()
+    expect(t.get('g')).toMatchObject({
+      state: 'blocked',
+      stateDetail: 'Antigravity turn failed',
+      stateAgentAt: 1_800_000_001_500,
+    })
+    const afterError = changes.length
+    snapshot = {
+      ...snapshot,
+      maxIdx: 3,
+      executorLastStep: 2,
+      lastMetadata: stepMeta(1_800_000_003),
+    }
+    await poller.poll()
+    expect(changes).toHaveLength(afterError + 1)
+    expect(t.get('g').stateAgentAt).toBe(1_800_000_003_500)
   })
 })

@@ -131,7 +131,9 @@ const FIXTURES: Record<string, (phase: Phase) => StateContext> = {
       maxIdx: phase === 'busy' ? 8 : 7,
       open: [],
       lastMetadata: null,
+      lastStepType: 15,
       executorLastStep: 7,
+      executorTerminationReason: 4,
     }
     return {
       fs: procfs(

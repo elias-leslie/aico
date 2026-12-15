@@ -479,6 +479,67 @@ describe('WaitService', () => {
     expect(h.waits.waitingOn(WAITER)).toBeNull()
   })
 
+  it.each(['finished', 'idle'] as const)(
+    'ends a %s wait with one Antigravity error and keeps End armed',
+    async (until) => {
+      const h = harness({ closing: () => 'An earlier turn reply' })
+      const { wait } = await h.arm({ until })
+      const ended = await h.arm({ waiter: OTHER, until: 'ended' })
+      const elapsed = 90 * 60_000
+      h.set({ tool: 'agy', state: 'working', stateAgentAt: T0 })
+      await vi.advanceTimersByTimeAsync(elapsed)
+      expect(h.waits.store.get(wait.id)?.state).toBe('armed')
+      expect(h.delivered).toEqual([])
+
+      const at = T0 + elapsed
+      h.set({
+        tool: 'agy',
+        state: 'blocked',
+        stateDetail: 'Antigravity turn failed',
+        stateAgentAt: at,
+      })
+      h.waits.check()
+      expect(h.waits.store.get(wait.id)).toMatchObject({ state: 'fired', outcome: 'gone' })
+      expect(h.delivered).toEqual([
+        {
+          to: WAITER,
+          source: `wait:${wait.id}`,
+          line: '[Wait over] Antigravity turn failed in session "TEST lane" (req test-lane) · st aico root status test-lane',
+        },
+      ])
+      expect(h.waits.store.get(ended.wait.id)?.state).toBe('armed')
+      h.set(null)
+      expect(h.waits.store.get(ended.wait.id)).toMatchObject({ state: 'fired', outcome: 'until' })
+      expect(h.delivered.at(-1)?.line).toContain('ended')
+      // A failure notification cannot cover a separate End in the same millisecond.
+      expect(
+        h.waits.heardFrom(LANE, '', [WAITER, OTHER], { outcome: 'ended', at, agentAt: at }),
+      ).toEqual(new Set([OTHER]))
+    },
+  )
+
+  it('leaves a fresh finished wait armed while the previous Antigravity error is still visible', async () => {
+    const h = harness()
+    h.set({
+      tool: 'agy',
+      state: 'blocked',
+      stateDetail: 'Antigravity turn failed',
+      stateAgentAt: T0,
+    })
+    vi.setSystemTime(T0 + 1_000)
+    h.waits.store.recordSend(WAITER, LANE, Date.now())
+    const { wait } = await h.arm()
+    expect(wait.since).toBe(T0 + 1_000)
+    expect(wait.state).toBe('armed')
+    expect(h.delivered).toEqual([])
+    h.set({ tool: 'agy', state: 'idle', stateAgentAt: Date.now() + 1 })
+    await vi.advanceTimersByTimeAsync(SETTLE + 100)
+    expect(h.waits.store.get(wait.id)?.outcome).toBe('until')
+    expect(h.delivered.map(({ line }) => line)).toEqual([
+      '[Ready] session "TEST lane" (req test-lane) finished its turn · st aico root status test-lane',
+    ])
+  })
+
   it('a deadline fires timeout with the last state, never silent', async () => {
     const h = harness()
     const { wait } = await h.arm({ timeoutMinutes: 2, note: 'store lane' })
@@ -531,7 +592,15 @@ describe('WaitService', () => {
     await expect(h.arm({ waiter: null, key: 'x' })).rejects.toMatchObject({ code: 'invalid_body' })
   })
 
-  it('a kept wait that fires while its End still runs relaunches, never pastes', async () => {
+  it.each([
+    ['a successful turn', { state: 'idle' }, 'until', 1],
+    [
+      'an Antigravity error',
+      { state: 'blocked', stateDetail: 'Antigravity turn failed', tool: 'agy' },
+      'gone',
+      0,
+    ],
+  ] as const)('a kept wait fires on %s without pasting', async (_, result, outcome, relaunches) => {
     const h = harness()
     const { wait } = await h.arm({ key: 'k' })
     const ended = {
@@ -549,8 +618,9 @@ describe('WaitService', () => {
     h.waits.keep(WAITER, ended)
     expect(h.waits.store.keptFor(WAITER)).toEqual(ended)
     expect(h.waits.store.get(wait.id)?.key).toBeNull()
-    h.set({ state: 'idle', stateAt: T0 - SETTLE, stateAgentAt: T0 + 1 })
-    expect(h.relaunched).toHaveLength(1)
+    h.set({ ...result, stateAt: T0 - SETTLE, stateAgentAt: T0 + 1 })
+    expect(h.waits.store.get(wait.id)?.outcome).toBe(outcome)
+    expect(h.relaunched).toHaveLength(relaunches)
     expect(h.delivered).toHaveLength(0)
     expect(h.waits.store.keptFor(WAITER)).toBeNull()
   })
