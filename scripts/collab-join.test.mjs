@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { parseHosts } from '../packages/fleet/src/hosts'
 import { publicKeyOf } from '../packages/fleet/src/identity'
@@ -69,6 +69,7 @@ function fixture() {
     guest,
     join(guest, 'tmp'),
     join(repo, 'scripts'),
+    join(repo, 'native/hook'),
     join(repo, 'native/lima-host'),
   ]) {
     mkdirSync(directory, { recursive: true })
@@ -138,7 +139,7 @@ case "$1" in
   hostnamectl|systemctl) exit 0 ;;
   test) [[ "$2" == -f && "$3" == /etc/cloud/cloud.cfg.d/99-aico-hostname.cfg && -z "\${FOREIGN_VM:-}" ]] ;;
   bash)
-    [[ "$2" == */scripts/collab-guest.sh ]]
+    [[ "$2" == */scripts/collab-guest.sh && "$4" == 1.26 ]]
     echo "$3" > "$ROOT/guest-tools"
     [[ -z "\${TOOLS_FAIL:-}" ]] ;;
   install)
@@ -157,6 +158,13 @@ echo '{"name":"collab-mac","role":"collaborator"}'`,
   )
   copyFileSync(join(import.meta.dirname, 'collab-join.sh'), join(repo, 'scripts/collab-join.sh'))
   writeFileSync(join(repo, 'scripts/collab-guest.sh'), 'exit 0')
+  writeFileSync(join(repo, 'native/hook/go.mod'), 'module aico/hook\n\ngo 1.26.1\n')
+  writeFileSync(
+    join(repo, 'native/hook/install.sh'),
+    `set -eu
+[[ "$1" == --binary-only && "$AICO_HOOK_GO" == /usr/lib/go-1.26/bin/go ]]
+echo "$AICO_HOOK_REL" > "$ROOT/hook-revision"`,
+  )
   for (const name of ['lima-host.mjs', 'server.mjs', 'aico-vm.5s.sh']) {
     writeFileSync(join(repo, 'native/lima-host', name), 'placeholder')
   }
@@ -213,6 +221,7 @@ it('joins from an unmounted Mac directory and produces settings readable by Flee
   expect(readdirSync(join(guest, 'tmp'))).toEqual([])
   expect(read(join(root, 'token-input'))).toBe(bundle.cloudflare.tunnelToken)
   expect(read(join(root, 'guest-tools')).trim()).toBe('tunnel')
+  expect(read(join(root, 'hook-revision')).trim()).toBe(basename(release))
   expect(readJson(join(config, 'identity.json'))).toEqual(bundle.identity)
   expect(readJson(join(config, 'users.json'))).toEqual(bundle.users)
   const settings = readSettings({ ...env, HOME: guest }, '/control.sock')
@@ -342,7 +351,7 @@ it('uses an isolated Ubuntu guest with syntactically valid provisioning', () => 
   execFileSync('bash', ['-n'], { input: provision })
 })
 
-it('supplies missing GitHub tools and skips package downloads on a prepared local guest', () => {
+it('repairs missing GitHub and Go tools and avoids package downloads on a prepared guest', () => {
   const bin = mkdtempSync(join(tmpdir(), 'collab-tools-'))
   roots.push(bin)
   const stub = (name, script = 'exit 0') =>
@@ -364,12 +373,15 @@ it('supplies missing GitHub tools and skips package downloads on a prepared loca
     stub(tool)
   stub('apt-get', 'echo "$*"')
   const prepare = () =>
-    execFileSync('/bin/bash', [join(import.meta.dirname, 'collab-guest.sh'), 'local'], {
+    execFileSync('/bin/bash', [join(import.meta.dirname, 'collab-guest.sh'), 'local', '1.26'], {
       env: { PATH: bin },
       encoding: 'utf8',
     })
   expect(prepare()).toContain('git gh ripgrep')
   stub('gh')
   stub('rg')
+  stub('dpkg-query', 'echo "deinstall ok config-files"')
+  expect(prepare()).toContain('golang-1.26-go')
+  stub('dpkg-query', '[[ "$3" == golang-1.26-go ]] && echo "install ok installed"')
   expect(prepare()).toBe('')
 })

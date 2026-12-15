@@ -156,7 +156,11 @@ NODE
         release="$HOME/.local/lib/aico/releases/$1"
         mkdir -p "$release"
         tar -xf - -C "$release"
-        sudo bash "$release/scripts/collab-guest.sh" "$2" < /dev/null
+        # Use the signed Ubuntu package for the module, even if /usr/bin/go is older.
+        go_series=$(sed -nE "s/^go ([0-9]+\.[0-9]+).*$/\1/p" "$release/native/hook/go.mod")
+        sudo bash "$release/scripts/collab-guest.sh" "$2" "$go_series" < /dev/null
+        AICO_HOOK_REL="$1" AICO_HOOK_GO="/usr/lib/go-$go_series/bin/go" \
+          bash "$release/native/hook/install.sh" --binary-only < /dev/null
       ' bash "$SOURCE_SHA" "$NETWORK"
   "${guest[@]}" '
     bundle=$(mktemp)

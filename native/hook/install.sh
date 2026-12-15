@@ -20,7 +20,7 @@ export PATH=/usr/bin:/bin:$PATH GOTOOLCHAIN=local
 dest=$base/releases/$rel
 if [ ! -x "$dest/aico-hook" ] || [ "${rel%-dirty}" != "$rel" ]; then
   rm -rf "$dest.tmp" && install -d "$dest.tmp/data" "$dest.tmp/pi"
-  (cd "$here" && go build -trimpath -o "$dest.tmp/aico-hook" .)
+  (cd "$here" && "${AICO_HOOK_GO:-go}" build -trimpath -o "$dest.tmp/aico-hook" .)
   install -m 0644 "$here"/data/*.json "$dest.tmp/data/"
   install -m 0644 "$here/pi/aico-hook.ts" "$dest.tmp/pi/"
   rm -rf "$dest" && mv -T "$dest.tmp" "$dest"
@@ -35,6 +35,8 @@ for d in "$base"/releases/*/; do # keep this release and the one before it
 done
 install -d "$HOME/.local/bin"
 ln -sfn "$base/current/aico-hook" "$HOME/.local/bin/aico-hook.tmp" && mv -T "$HOME/.local/bin/aico-hook.tmp" "$HOME/.local/bin/aico-hook"
-# Antigravity reads its shared guard and coordination hooks from one config file.
-"$base/current/aico-hook" agy-install
+# Standalone CLI installs need leases and coordination without configuring Antigravity.
+if [ "${1:-}" != --binary-only ]; then
+  "$base/current/aico-hook" agy-install
+fi
 echo "aico-hook $rel installed: $HOME/.local/bin/aico-hook -> $base/current/aico-hook"

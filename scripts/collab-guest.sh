@@ -3,6 +3,9 @@
 # Keep this with the installer so reruns can repair an older, partially prepared VM.
 set -euo pipefail
 
+[[ "${2:-}" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "collab-join: missing Go version for aico-hook" >&2; exit 1; }
+go_package="golang-$2-go"
+
 node_ready() {
   command -v npm >/dev/null && node -e '
     const [major, minor] = process.versions.node.split(".").map(Number)
@@ -16,13 +19,13 @@ ready=true
 for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || ready=false
 done
-if "$ready" && node_ready; then exit 0; fi
+if "$ready" && node_ready && [[ "$(dpkg-query -W -f='${Status}' "$go_package" 2>/dev/null)" = 'install ok installed' ]]; then exit 0; fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates curl git gh ripgrep jq tmux openssl build-essential python3 python3-venv \
-  caddy gnupg lsb-release
+  caddy gnupg lsb-release "$go_package"
 # Only the user service in collab-join.sh should be serving previews.
 systemctl --no-ask-password disable --now caddy.service
 if ! node_ready; then
