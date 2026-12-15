@@ -11,6 +11,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { baseOf, metaClock } from '@aico/shared/hlc'
+import type { MonitorConfig, Observation } from '@aico/shared/monitors'
 import { type Database, openPrivateDb, readMeta, transactor, writeMeta } from '@aico/store'
 import {
   type BillingDiscount,
@@ -179,7 +180,7 @@ function extractInvoiceMonthlyClaims(row: {
   }
 }
 
-export const SCHEMA_VERSION = 13
+export const SCHEMA_VERSION = 14
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -395,6 +396,26 @@ const MIGRATIONS: Record<number, string> = {
         seq INTEGER NOT NULL DEFAULT 0
       );
       CREATE INDEX IF NOT EXISTS owner_billing_seq ON owner_billing (seq);`,
+  // Settings and observations have separate clocks. A scheduled run must
+  // never overwrite a change made to an alert or address on another hub.
+  13: `CREATE TABLE IF NOT EXISTS monitors (
+        id TEXT PRIMARY KEY, data TEXT NOT NULL, series TEXT NOT NULL, policy TEXT NOT NULL,
+        sync_at INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '',
+        prev INTEGER, prev_origin TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS monitors_seq ON monitors (seq);
+      CREATE TABLE IF NOT EXISTS monitor_hours (
+        id TEXT PRIMARY KEY, monitor TEXT NOT NULL, hour INTEGER NOT NULL,
+        observed INTEGER NOT NULL, scheduled INTEGER, data TEXT NOT NULL,
+        latest TEXT NOT NULL, last_round TEXT,
+        sync_at INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '',
+        prev INTEGER, prev_origin TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS monitor_hours_seq ON monitor_hours (seq);
+      CREATE INDEX IF NOT EXISTS monitor_hours_recent ON monitor_hours (monitor, deleted, observed DESC);
+      CREATE INDEX IF NOT EXISTS monitor_hours_run ON monitor_hours (monitor, deleted, scheduled DESC);`,
 }
 
 /**
@@ -797,6 +818,12 @@ export interface WebStoreOptions {
 
 type Value = string | number | null
 
+export interface MonitorSample extends Observation {
+  manual: boolean
+  streak: number
+  incident: boolean
+  reset?: boolean
+}
 export class WebStore {
   private readonly db: Database
   private readonly clock: ReturnType<typeof metaClock>
@@ -1475,6 +1502,149 @@ export class WebStore {
       .prepare('SELECT * FROM project_settings WHERE project_id = ? AND deleted = 0')
       .get(projectId) as Row | undefined
     return row ? settings(row) : null
+  }
+
+  // Monitors are owner-only on all surfaces, including peer replication.
+  monitorSettings(): MonitorConfig[] {
+    const rows = this.db.prepare('SELECT data FROM monitors WHERE deleted = 0 ORDER BY id').all()
+    return rows.map((row) => JSON.parse(String(row.data)) as MonitorConfig)
+  }
+
+  monitorSetting(id: string): MonitorConfig | null {
+    const row = this.db.prepare('SELECT data FROM monitors WHERE id=? AND deleted=0').get(id)
+    return row ? (JSON.parse(String(row.data)) as MonitorConfig) : null
+  }
+
+  // A phone can ask for this at each signed health check. Read only the two
+  // indexed summary values per target, without parsing any hourly history.
+  monitorHeads() {
+    const rows = this.db
+      .prepare(`SELECT m.data,
+       (SELECT latest FROM monitor_hours WHERE monitor=m.series AND deleted=0 ORDER BY observed DESC LIMIT 1) AS latest,
+       (SELECT last_round FROM monitor_hours WHERE monitor=m.series AND deleted=0 AND scheduled IS NOT NULL ORDER BY scheduled DESC LIMIT 1) AS last
+       FROM monitors m WHERE m.deleted=0 ORDER BY m.id`)
+      .all()
+    const sample = (value: unknown): MonitorSample | null => {
+      const data = value ? (JSON.parse(String(value)) as MonitorSample) : null
+      return data?.reset ? null : data
+    }
+    return rows.map((row) => ({
+      config: JSON.parse(String(row.data)) as MonitorConfig,
+      latest: sample(row.latest),
+      last: sample(row.last),
+    }))
+  }
+
+  monitorPolicy(id: string): string | null {
+    const row = this.db.prepare('SELECT policy FROM monitors WHERE id=? AND deleted=0').get(id)
+    return row ? String(row.policy) : null
+  }
+
+  saveMonitor(config: MonitorConfig, reset: boolean, remove = false, restart = false) {
+    this.transaction(() => {
+      const { id } = config
+      const current = this.db
+        .prepare('SELECT series, policy FROM monitors WHERE id=? AND deleted=0')
+        .get(id)
+      // A standby can have older observations we haven't seen. A replacement
+      // address gets a new series, even if we later switch back to the first one.
+      if (current && (remove || reset)) {
+        for (const row of this.db
+          .prepare('SELECT id FROM monitor_hours WHERE monitor = ? AND deleted = 0')
+          .all(current.series))
+          this.edit('monitor_hours', 'id', String(row.id), {
+            deleted: 1,
+            data: '[]',
+            last_round: null,
+            latest: '{}',
+          })
+      }
+      if (remove) {
+        this.edit('monitors', 'id', id, { deleted: 1, data: '{}' })
+        for (const channel of ['phone', 'desktop'])
+          this.edit('notice_choices', 'choice', `${channel}:${id}`, { deleted: 1 })
+        return
+      }
+      const fields = {
+        data: JSON.stringify(config),
+        series: !current || reset ? randomUUID() : String(current.series),
+        policy: !current || reset || restart ? randomUUID() : String(current.policy),
+      }
+      if (current) this.edit('monitors', 'id', id, fields)
+      else this.insertRow('monitors', { id, ...fields })
+      if (restart && !reset) {
+        this.appendMonitorSample(id, {
+          at: Math.floor(this.wall() / 1000),
+          manual: false,
+          streak: 0,
+          incident: false,
+          reset: true,
+          state: 'unknown',
+          detail: 'Check changed or paused.',
+          ms: null,
+          days: null,
+        })
+      }
+      this.setNoticeChoice(id, 'phone', config.alerts)
+    })
+  }
+
+  latestMonitorSample(id: string, scheduled = false): MonitorSample | null {
+    const row = this.db
+      .prepare(
+        scheduled
+          ? 'SELECT last_round AS data FROM monitor_hours WHERE monitor=(SELECT series FROM monitors WHERE id=? AND deleted=0) AND deleted=0 AND scheduled IS NOT NULL ORDER BY scheduled DESC LIMIT 1'
+          : 'SELECT latest AS data FROM monitor_hours WHERE monitor=(SELECT series FROM monitors WHERE id=? AND deleted=0) AND deleted=0 ORDER BY observed DESC LIMIT 1',
+      )
+      .get(id)
+    if (!row) return null
+    const sample = JSON.parse(String(row.data)) as MonitorSample
+    return sample.reset ? null : sample
+  }
+
+  monitorSamples(id: string, since: number): MonitorSample[] {
+    const rows = this.db
+      .prepare(
+        'SELECT data FROM monitor_hours WHERE monitor=(SELECT series FROM monitors WHERE id=? AND deleted=0) AND deleted=0 AND observed >= ?',
+      )
+      .all(id, since)
+    return rows
+      .flatMap((row) => JSON.parse(String(row.data)) as MonitorSample[])
+      .filter((s) => s.at >= since)
+      .sort((a, b) => a.at - b.at)
+  }
+
+  appendMonitorSample(target: string, sample: MonitorSample) {
+    // A week plus the current partial hour, per worker. Sync one small
+    // bucket per change, with separate keys across a handover.
+    const hour = Math.floor(sample.at / 3600)
+    this.transaction(() => {
+      const active = this.db
+        .prepare('SELECT series FROM monitors WHERE id=? AND deleted=0')
+        .get(target)
+      if (!active) return
+      const monitor = String(active.series)
+      const id = `${monitor}/${this.hostName}/${hour % (7 * 24 + 1)}`
+      const row = this.db.prepare('SELECT hour,data FROM monitor_hours WHERE id=?').get(id)
+      const samples: MonitorSample[] = row?.hour === hour ? JSON.parse(String(row.data)) : []
+      // A burst of manual checks shouldn't grow the synced row without bound.
+      const last = samples.at(-1)
+      if (last?.manual && sample.manual && Math.floor(last.at / 60) === Math.floor(sample.at / 60))
+        samples.pop()
+      samples.push(sample)
+      const scheduled = samples.findLast((s) => !s.manual)
+      const fields = {
+        monitor,
+        hour,
+        observed: sample.at,
+        scheduled: scheduled?.at ?? null,
+        last_round: scheduled ? JSON.stringify(scheduled) : null,
+        latest: JSON.stringify(sample),
+        data: JSON.stringify(samples),
+      }
+      if (row) this.edit('monitor_hours', 'id', id, { ...fields, deleted: 0 })
+      else this.insertRow('monitor_hours', { id, ...fields })
+    })
   }
 
   // -- Notification choices ----------------------------------------------------

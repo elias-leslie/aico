@@ -1,0 +1,230 @@
+import { Notifier, NotifyStore } from '@aico/notify'
+import { newMonitor, type Observation } from '@aico/shared/monitors'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { WebStore } from './db'
+import { Monitors, summarize } from './monitors'
+import { applyPage, changesSince, createCollaboratorWebFilter } from './sync/engine'
+
+describe('owner monitors', () => {
+  let web: WebStore
+  let notices: NotifyStore
+  let service: Monitors
+  let now = 1800000000000
+  let state: Observation['state']
+  const target = 'example.com'
+  const save = (patch: Record<string, unknown> = {}) =>
+    service.action({ op: 'save', monitor: { ...newMonitor, target, ...patch } })
+  const first = () => service.list().monitors[0]!
+  const probe = vi.fn(
+    async (): Promise<Observation> => ({
+      at: now / 1000,
+      state,
+      detail: 'sample',
+      ms: 110,
+      days: 20,
+    }),
+  )
+  const round = async (s: Observation['state']) => {
+    state = s
+    await service.due()
+    now += 300000
+  }
+  beforeEach(() => {
+    state = 'ok'
+    probe.mockClear()
+    web = new WebStore(':memory:', { hostName: 'main', now: () => now })
+    notices = new NotifyStore(':memory:')
+    const notifier = new Notifier({
+      store: notices,
+      choices: { choice: web.noticeChoice.bind(web) },
+      now: () => now,
+      sender: { devices: () => [], send: vi.fn() },
+      outbox: { kick: async () => 0 } as never,
+      needsYou: { noticeAccepted: async () => {} } as never,
+      log: () => {},
+    })
+    service = new Monitors(web, { store: notices, notifier }, probe, () => now)
+  })
+  afterEach(() => {
+    web.close()
+    notices.close()
+  })
+  it('validates signed and desktop inputs identically before scheduling', async () => {
+    for (const patch of [
+      { homeMin: 2 },
+      { phoneMin: 1 },
+      { slowMs: -10 },
+      { failures: 0 },
+      { alerts: 'yes' },
+      { certDays: 500 },
+      { target: 'http://localhost' },
+      { target: '127.0.0.1' },
+      { target: '192.168.1.9' },
+    ])
+      await expect(save(patch)).rejects.toMatchObject({ status: 422 })
+    await save({ target: '10.1.0.5', private: true, kind: 'tcp', port: 443 })
+    expect(first()).toMatchObject({ phoneMin: 0, port: 443 })
+    await expect(
+      save({ target: '10.1.0.5', private: true, kind: 'tcp', port: 443 }),
+    ).rejects.toMatchObject({ status: 409 })
+    expect(probe).not.toHaveBeenCalled()
+  })
+  it('deduplicates overlapping checks, honors schedule and pause, manual work does not change uptime', async () => {
+    await save()
+    const { id } = first()
+    await Promise.all([service.due(), service.due()])
+    now += 60000
+    await service.due()
+    expect(probe).toHaveBeenCalledTimes(1)
+    const next = first().next
+    state = 'failed'
+    await service.action({ op: 'check', id })
+    expect(first().next).toBe(next)
+    expect(first().latest?.state).toBe('failed')
+    expect(await service.action({ op: 'history', id, days: 1 })).toMatchObject({
+      count: 1,
+      uptime: 100,
+    })
+    await save({ id, enabled: false })
+    now += 600000
+    await service.due()
+    expect(probe).toHaveBeenCalledTimes(2)
+    await service.action({ op: 'check', id })
+    expect(probe).toHaveBeenCalledTimes(3)
+    await save({ id, enabled: true, homeMin: 1 })
+    await service.due()
+    expect(probe).toHaveBeenCalledTimes(4)
+  })
+  it('uses the notification switch and consecutive evidence, clears once and honors disabled recovery', async () => {
+    await save({ alerts: true })
+    const { id } = first()
+    web.setNoticeChoice(id, 'phone', false)
+    expect(first().alerts).toBe(false)
+    await round('failed')
+    await round('unknown')
+    await round('warn')
+    expect(notices.latestForKey('aico', id)).toBeFalsy()
+    await round('warn')
+    const warn = notices.latestForKey('aico', id)
+    expect(warn?.notice.severity).toBe('warning')
+    await round('unknown')
+    await round('failed')
+    expect(notices.latestForKey('aico', id)?.id).toEqual(warn?.id)
+    await round('ok')
+    expect(notices.latestForKey('aico', id)?.notice.severity).toBe('ok')
+    expect(await service.action({ op: 'history', id, days: 7 })).toMatchObject({
+      count: 5,
+      uptime: 60,
+      incidents: [{ end: now / 1000 - 300 }],
+    })
+    await save({ id, recovery: false, alerts: true })
+    await round('failed')
+    await round('failed')
+    await round('ok')
+    expect(notices.latestForKey('aico', id + ':recovered')).toBeFalsy()
+  })
+  it('shares hourly history with its standby, never collaborators, and clears obsolete histories', async () => {
+    const peer = new WebStore(':memory:', { hostName: 'standby', now: () => now })
+    try {
+      await save({ alerts: true })
+      const { id } = first()
+      await round('ok')
+      const filter = createCollaboratorWebFilter({ allowedProjects: 'all' })
+      expect(changesSince(web.syncHandle(), 0, 100, filter).rows).toHaveLength(0)
+      const sync = () => applyPage(peer.syncHandle(), changesSince(web.syncHandle(), 0, 100).rows)
+      sync()
+      expect(peer.latestMonitorSample(id)).toMatchObject({ state: 'ok' })
+      expect(peer.monitorSettings()).toHaveLength(1)
+      await save({ id, target: 'changed.example.org' })
+      sync()
+      expect(peer.latestMonitorSample(id)).toBeNull()
+      await round('ok')
+      await service.action({ op: 'delete', id })
+      sync()
+      expect(peer.monitorSettings()).toEqual([])
+      expect(peer.monitorSamples(id, 0)).toEqual([])
+    } finally {
+      peer.close()
+    }
+  })
+  it('does not import an old address from an offline worker after replacing it', async () => {
+    const peer = new WebStore(':memory:', { hostName: 'offline', now: () => now })
+    try {
+      await save()
+      const { id } = first()
+      applyPage(peer.syncHandle(), changesSince(web.syncHandle(), 0, 100).rows)
+      await save({ id, target: 'new.example.com' })
+      now += 3600000
+      peer.appendMonitorSample(id, {
+        at: now / 1000,
+        manual: false,
+        incident: true,
+        streak: 3,
+        state: 'failed',
+        detail: 'old',
+        ms: 12,
+        days: null,
+      })
+      applyPage(web.syncHandle(), changesSince(peer.syncHandle(), 0, 100).rows)
+      expect(first()).toMatchObject({
+        target: 'https://new.example.com/',
+        latest: null,
+        next: null,
+      })
+      expect(web.monitorSamples(id, 0)).toEqual([])
+    } finally {
+      peer.close()
+    }
+  })
+  it('starts fresh evidence after pausing or changing expected content but keeps the graph', async () => {
+    await save()
+    const { id } = first()
+    await round('failed')
+    await save({ id, enabled: false })
+    now += 1000
+    await save({ id, enabled: true })
+    now += 1000
+    await round('failed')
+    expect(notices.latestForKey('aico', id)).toBeFalsy()
+    await save({ id, contains: 'New content' })
+    now += 1000
+    await round('failed')
+    expect(notices.latestForKey('aico', id)).toBeFalsy()
+    expect(await service.action({ op: 'history', id, days: 1 })).toMatchObject({ count: 3 })
+    await round('failed')
+    expect(notices.latestForKey('aico', id)?.notice.severity).toBe('warning')
+  })
+  it('counts a scheduled check even when a manual probe started it', async () => {
+    await save()
+    const { id } = first()
+    await Promise.all([service.action({ op: 'check', id }), service.due()])
+    expect(probe).toHaveBeenCalledTimes(1)
+    expect(first().next).toBe(now / 1000 + 300)
+    expect(await service.action({ op: 'history', id, days: 1 })).toMatchObject({ count: 1 })
+  })
+  it('discards results which crossed a pause and resume', async () => {
+    await save()
+    const { id } = first()
+    const pending = service.due()
+    await save({ id, enabled: false })
+    await save({ id, enabled: true })
+    await pending
+    expect(first().latest).toBeNull()
+  })
+  it('keeps peaks and full counts when reducing a week of minute observations', () => {
+    const many = Array.from({ length: 7 * 1440 }, (_, i) => ({
+      at: i * 60,
+      ms: i === 23 ? 940 : 120,
+      state: 'ok' as const,
+      manual: false,
+      incident: false,
+      days: null,
+      streak: 0,
+      detail: 'OK',
+    }))
+    const summary = summarize(many, 0, 7 * 86400)
+    expect(summary.count).toBe(many.length)
+    expect(summary.points).toHaveLength(144)
+    expect(summary.points[0]?.ms).toBe(940)
+  })
+})

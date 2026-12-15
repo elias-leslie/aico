@@ -54,6 +54,7 @@ import { registerMemoryRoutes } from './memory-routes'
 import { milestoneReminders, reviewMilestone } from './milestone-review'
 import { registerMockupRoutes } from './mockups'
 import { MODEL_REPAIR_PREFIX } from './model-health'
+import { Monitors, registerMonitorRoutes } from './monitors'
 import { registerReminderRoutes, reminderNotice } from './note-reminders'
 import { registerExportRoutes } from './notes-export'
 import { resolveNotice } from './notice'
@@ -570,14 +571,16 @@ function serve(): void {
     publicHost: config.publicHost,
     choices: noticeChoices,
   })
+  const monitors = new Monitors(store, notify)
   registerNotificationRoutes(api, {
     notify: notify.store,
     choices: store,
-    sites: (saved) => monitoredSites(status.read().rows, saved),
+    sites: (saved) => [...monitoredSites(status.read().rows, saved), ...store.monitorSettings()],
   })
   const app = new AppApi({
     pairing: config.pairing,
     monitoring: store,
+    monitors,
     syncNotices: () => sync.loop.run(),
     phoneLocalOff: () => phoneLocalOff(store),
     phones,
@@ -594,6 +597,7 @@ function serve(): void {
   }
   notify.register(api, () => app.changed())
   app.register(api)
+  registerMonitorRoutes(api, monitors, () => app.changed())
   registerExportRoutes(api, config, sync.loop)
   const users = new UserDirectory(loadUsersConfig(config.usersFile))
   usersRef = users

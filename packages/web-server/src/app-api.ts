@@ -33,6 +33,7 @@ import type { Approval, Ask } from './asks'
 import { APPROVAL_OPERATIONS, type GrantCall, remoteApproval } from './grants'
 import { RAW, type RequestContext, type Router, sendJson } from './http'
 import { currentNotices, liveCardKeys } from './inbox'
+import type { Monitors } from './monitors'
 import type { ChoiceStore } from './notifications'
 import { monitoredSites, type Site, siteId } from './site-monitoring'
 import { HttpError } from './tether'
@@ -55,6 +56,7 @@ export interface AppApiDeps {
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
   monitoring: ChoiceStore
+  monitors?: Pick<Monitors, 'list' | 'action'>
   notify: NotifyStore
   syncNotices(): Promise<void>
   asks: {
@@ -382,6 +384,7 @@ export class AppApi {
       recent,
       monitoring: monitoredSites(rows, choices),
       site_alerts: siteAlerts(choices),
+      ...this.deps.monitors?.list(choices),
       ...(unavailable.length ? { unavailable } : {}),
     }
   }
@@ -493,10 +496,22 @@ export class AppApi {
     router.on(
       'POST',
       '/api/app/act/monitoring',
-      this.wrap(async (_ctx, phone, body) =>
-        this.deps.phones.withPairing(phone, async () => {
+      this.wrap(async (_ctx, phone, body) => {
+        const action = jsonObject(body)
+        const monitors = this.deps.monitors
+        if (action.op !== undefined && monitors) {
+          // Verify the current pairing before starting the action. Network
+          // latency on a manual check must not hold the approval queue.
+          const { result } = await this.deps.phones.withPairing(phone, async () => ({
+            result: monitors.action(action),
+          }))
+          const reply = await result
+          if (action.op !== 'history' && action.op !== 'list') this.changed()
+          return reply
+        }
+        return this.deps.phones.withPairing(phone, async () => {
           const choices = this.deps.monitoring
-          const { id, alerts } = jsonObject(body)
+          const { id, alerts } = action
           if (typeof id !== 'string' || typeof alerts !== 'boolean')
             throw new AppError(400, 'A site and an on or off setting are required.')
           const rows = this.deps.status.read().rows
@@ -506,8 +521,8 @@ export class AppApi {
           choices.setNoticeChoice(site.id, 'phone', alerts)
           this.changed()
           return { ok: true, monitoring: monitoredSites(rows, choices.noticeChoices()) }
-        }),
-      ),
+        })
+      }),
     )
     for (const op of APPROVAL_OPERATIONS) {
       router.on(
@@ -603,10 +618,12 @@ export class AppApi {
           sendJson(ctx.res, 503, { drill: true })
           return RAW
         }
+        const choices = this.deps.monitoring.noticeChoices()
         return {
           ...this.health(phones),
           phone_local_off: this.deps.phoneLocalOff(),
-          site_alerts: siteAlerts(this.deps.monitoring.noticeChoices()),
+          site_alerts: siteAlerts(choices),
+          ...this.deps.monitors?.list(choices),
         }
       }),
     )

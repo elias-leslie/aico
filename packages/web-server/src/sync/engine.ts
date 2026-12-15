@@ -32,6 +32,8 @@ const COLLAB_EXCLUDED_WEB_TABLES: ReadonlySet<string> = new Set([
   'project_expenses',
   'invoices',
   'notice_choices',
+  'monitors',
+  'monitor_hours',
   'session_seen',
 ])
 
@@ -185,7 +187,7 @@ export function isCollabSyncPeer(
 /**
  * Row-level web.db filter for collaborator peers (enforced on BOTH outbound serve and inbound apply):
  * - Completely excludes private billing tables (`owner_billing`, `invoice_reviews`, `time_entries`, `project_expenses`, `invoices`)
- *   and owner-personal tables (`notice_choices`, `session_seen`).
+ *   and owner-personal tables (`notice_choices`, `monitors`, `monitor_hours`, `session_seen`).
  * - Strictly restricts project-bearing tables (`panes`, `session_links`, `project_settings`,
  *   `previews`, `change_reviews`, `session_owners`, `user_session_seen`) to explicitly granted projects.
  * - Strips all owner-only `billing_*` columns from `project_settings`.

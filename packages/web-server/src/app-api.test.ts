@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { NOTIFY_SCHEMA_VERSION, NotifyStore, parseNotice } from '@aico/notify'
+import { newMonitor } from '@aico/shared/monitors'
 import { type StatusRow, StatusStore } from '@aico/status'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AppApi, feedRevision, setDrill } from './app-api'
@@ -14,6 +15,7 @@ import { publishApk } from './app-release'
 import { type Approval, type Ask, askNotice } from './asks'
 import { WebStore } from './db'
 import { Router } from './http'
+import { Monitors } from './monitors'
 import { createWebServer } from './server'
 import { applyPage, changesSince } from './sync/engine'
 import { NOTIFY_SYNC_TABLES } from './sync/registry'
@@ -144,6 +146,12 @@ beforeEach(async () => {
     notify,
     syncNotices,
     monitoring,
+    monitors: new Monitors(
+      monitoring,
+      { store: notify, notifier: { receive: vi.fn() } },
+      async () => ({ at: NOW / 1000, state: 'ok', days: 45, detail: 'Passed.', ms: 106 }),
+      () => NOW,
+    ),
     asks: {
       list: async () => asks,
       answer: async (id, reply) => {
@@ -241,6 +249,38 @@ describe('signed site monitoring', () => {
   const path = '/api/app/act/monitoring'
   const id = 'site:seeyousunday'
   const host = 'phone.example.dev'
+  it('shares signed monitor edits, checks, histories and deletion with the home settings', async () => {
+    reports(1, 1)
+    const post = (body: Record<string, unknown>) => call('POST', path, { headers: { host }, body })
+    const saved = await post({
+      op: 'save',
+      monitor: { ...newMonitor, target: 'example.com', alerts: true },
+      nonce: 'new',
+    })
+    expect(saved.status).toBe(200)
+    const config = saved.body.monitors[0]
+    expect(config).toMatchObject({
+      target: 'https://example.com/',
+      phoneMin: 30,
+      homeMin: 5,
+      alerts: true,
+    })
+    expect(monitoring.noticeChoice(config.id, 'phone')).toBe(true)
+    const updated = { ...config, phoneMin: 15, homeMin: 1 }
+    await post({ op: 'save', monitor: updated, nonce: 'edited' })
+    const checked = await post({ op: 'check', id: config.id, nonce: 'checked' })
+    expect(checked.body.monitors[0].latest.ms).toBe(106)
+    for (const url of ['/api/app/health', '/api/app/items']) {
+      const { body } = await call('GET', url, { headers: { host } })
+      expect(body.monitors).toMatchObject([{ id: config.id, phoneMin: 15, homeMin: 1 }])
+    }
+    const history = await post({ op: 'history', id: config.id, days: 7, nonce: 'history' })
+    expect(history.body.points).toHaveLength(1)
+    expect((await post({ op: 'delete', id: config.id, nonce: 'removed' })).body.monitors).toEqual(
+      [],
+    )
+    expect(monitoring.noticeChoice(config.id, 'phone')).toBeNull()
+  })
   it('keeps existing job failures in Needs you without duplicating the per-site checks', async () => {
     reports(1, 1)
     status.upsert([
