@@ -78,8 +78,9 @@ object OutageAlarm {
             PhoneSites.background(ctx, cfg.deviceId, null, false) { false }
         }
         if (network == null) return skipped()
+        val revision = store.monitorRevision
         val probe = try {
-            probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it) }
+            probeHome(ApiClient(cfg)) { store.updateLocalAlerts(cfg.deviceId, it, revision) }
         } catch (e: Exception) {
             // A lost probe also breaks the evidence for consecutive failures.
             return skipped()
@@ -93,7 +94,7 @@ object OutageAlarm {
             val ok = site.state == "ok"
             Notifier.local(
                 ctx, null, if (ok) Channels.INFO else Channels.WARNING, "phone-${site.id}",
-                if (ok) "${site.title} responded normally again" else "${site.title} failed two checks",
+                if (ok) "${site.title} responded normally again" else "${site.title} needs attention",
                 "Checked from this phone. ${site.detail}", alarm = false, screen = MainActivity.SCREEN_MONITORING, siteId = site.id,
             )
         }

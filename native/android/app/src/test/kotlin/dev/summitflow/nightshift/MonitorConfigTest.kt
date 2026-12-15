@@ -1,0 +1,169 @@
+package dev.summitflow.nightshift
+
+import dev.summitflow.nightshift.data.Config
+import dev.summitflow.nightshift.data.Store
+import dev.summitflow.nightshift.model.FcmConfig
+import dev.summitflow.nightshift.model.ItemsSnapshot
+import dev.summitflow.nightshift.model.Monitor
+import dev.summitflow.nightshift.model.MonitorHistory
+import dev.summitflow.nightshift.model.PhoneCheck
+import dev.summitflow.nightshift.model.asRows
+import dev.summitflow.nightshift.model.long
+import dev.summitflow.nightshift.model.obj
+import dev.summitflow.nightshift.model.parseObject
+import dev.summitflow.nightshift.model.str
+import dev.summitflow.nightshift.net.MonitorProbe
+import dev.summitflow.nightshift.net.PhoneSites
+import dev.summitflow.nightshift.ui.MonitorFlow
+import java.net.InetAddress
+import kotlinx.serialization.json.JsonObject
+import okhttp3.Dns
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class MonitorConfigTest {
+    @get:Rule val tmp = TemporaryFolder()
+    private val monitor = Monitor(id = "site:custom-fed012", title = "Public", target = "https://example.org/health", alerts = true)
+    private val check = PhoneCheck(monitor.id, monitor.title, 123, "ok", 23, "HTTP 200", 60)
+
+    @Test fun readsTheSharedListAndKeepsHistoryOutOfEditRequests() {
+        val m = monitor.copy(latest = check, next = 3456)
+        val snapshot = ItemsSnapshot(222, null, emptyList(), emptyList(), monitors = listOf(m))
+        assertEquals(snapshot, ItemsSnapshot.fromCache(snapshot.toJson()))
+        val request = MonitorFlow.request("save", m)
+        assertEquals("save", request.str("op"))
+        assertFalse(request.obj("monitor")!!.containsKey("latest"))
+        assertNotEquals(request.str("nonce"), MonitorFlow.request("save", m).str("nonce"))
+        assertEquals(7L, MonitorFlow.request("history", m, 7).long("days"))
+        assertEquals(m.id, MonitorFlow.request("check", m).str("id"))
+        assertEquals(m.id, MonitorFlow.request("delete", m).str("id"))
+        val malformed = JsonObject(mapOf("monitors" to listOf(m, m).asRows()))
+        assertNull(Monitor.read(malformed))
+        assertNull(Monitor.read(JsonObject(mapOf("monitors" to listOf(m.copy(phoneMin = 1)).asRows()))))
+    }
+
+    @Test fun observationDoesNotRequireRepeatedNameOrId() {
+        val o = parseObject("""{"monitors":[{"id":"site:custom-fed012","title":"Public","target":"https://example.org/health",
+          "kind":"web","homeMin":5,"phoneMin":30,"private":false,"enabled":true,"alerts":true,"recovery":true,
+          "failures":2,"slowMs":2000,"certDays":14,"latest":{"at":123,"ms":23,"state":"ok","detail":"HTTP 200","days":60}}]}""")
+        assertEquals(monitor.copy(latest = check), Monitor.read(o)?.single())
+    }
+
+    @Test fun historyReadsOpenIncidentsAndUnknownSamples() {
+        val history = MonitorHistory.read(parseObject("""{"uptime":99.75,"count":38,
+            "points":[{"at":20,"state":"unknown","ms":null}],
+            "incidents":[{"start":21,"detail":"HTTP 503","end":null}]}"""))!!
+        assertEquals(99.75, history.uptime!!, 0.01)
+        assertNull(history.points.single().ms)
+        assertNull(history.incidents.single().end)
+    }
+
+    @Test fun scheduledIntervalsSkipOffAndBackOffInBatterySaver() {
+        assertFalse(PhoneSites.due(null, 40, 0, false))
+        assertTrue(PhoneSites.due(null, 40, 15, true))
+        for (interval in listOf(15, 30, 60)) {
+            assertFalse(PhoneSites.due(0, interval * 60L - 1, interval, false))
+            assertTrue(PhoneSites.due(0, interval * 60L, interval, false))
+            assertFalse(PhoneSites.due(0, interval * 60L, interval, true))
+            assertTrue(PhoneSites.due(0, interval * 120L, interval, true))
+        }
+        assertFalse(monitor.copy(privateNetwork = true).fallback)
+        assertFalse(monitor.copy(enabled = false).fallback)
+        assertTrue(monitor.copy(alerts = false).fallback)
+    }
+
+    @Test fun manualResultsCannotMoveTheNextAutomaticCheckForAnyTarget() {
+        val dir = tmp.newFolder()
+        val store = Store(dir)
+        store.saveConfig(Config("https://example.invalid", "cid", "csec", emptyList(), "", FcmConfig("p", "a", "k", "s"),
+            "dev", "phone", "au", "enc", "sig", null, false))
+        val targets = listOf(check.copy(id = "site:seeyousunday"), check)
+        store.mergePhoneChecks("dev", targets)
+        assertTrue(store.phoneChecks().all { it.scheduledAt == null })
+        store.mergePhoneChecks("dev", targets, scheduled = true)
+        store.mergePhoneChecks("dev", targets.map { it.copy(checkedAt = 1020) })
+        val reloaded = Store(dir).phoneChecks()
+        assertEquals(2, reloaded.size)
+        for (row in reloaded) {
+            assertEquals(1020L, row.checkedAt)
+            assertEquals(check.checkedAt, row.scheduledAt)
+            val interval = if (row.id == monitor.id) monitor.phoneMin else 15
+            val expected = check.checkedAt + interval * 60L
+            assertTrue(PhoneSites.due(row.scheduledAt, expected, interval, false))
+            assertFalse(PhoneSites.due(row.checkedAt, expected, interval, false))
+        }
+    }
+
+    @Test fun countFailuresAcrossIdleSlotsButNeverAcrossNetworkChanges() {
+        val rows = mapOf(monitor.id to monitor.copy(failures = 3, recovery = false))
+        var old = parseObject("{}")
+        val notices = mutableListOf<String>()
+        fun sample(state: String?, network: Long = 1) {
+            val observations = state?.let { listOf(check.copy(state = it)) }.orEmpty()
+            old = PhoneSites.incidents(old, network, true, observations, rows.keys, rows) {
+                notices.add(it.state)
+                true
+            }
+        }
+        sample("warn", 2); sample("warn"); sample(null); sample("warn")
+        assertTrue(notices.isEmpty())
+        sample("warn"); sample("warn"); sample("ok")
+        assertEquals(listOf("warn"), notices)
+        assertTrue(old.isEmpty())
+    }
+
+    @Test fun aDelayedHealthResponseCannotResurrectADeletedMonitorOrItsSavedResult() {
+        val dir = tmp.newFolder()
+        val store = Store(dir)
+        val config = Config("https://example.invalid", "cid", "csec", emptyList(), "", FcmConfig("p", "a", "k", "s"),
+            "dev", "phone", "au", "enc", "sig", null, false)
+        store.saveConfig(config)
+        val reply = JsonObject(mapOf("monitors" to listOf(monitor).asRows()))
+        store.updateLocalAlerts(config.deviceId, reply)
+        assertTrue(Store(dir).allowsSite(monitor.id))
+        store.mergePhoneChecks("dev", listOf(check))
+        store.mergePhoneChecks("dev", listOf(check.copy(id = "site:public")))
+        val initial = store.monitorRevision
+        store.saveMonitors("dev", emptyList())
+        store.updateLocalAlerts("dev", reply, initial)
+        assertTrue(store.monitors().isEmpty())
+        assertFalse(store.allowsSite(monitor.id))
+        assertEquals("site:public", store.phoneChecks().single().id)
+        store.updateLocalAlerts("other", reply)
+        assertTrue(store.monitors().isEmpty())
+    }
+
+    @Test fun phoneUsesOnlySafePublicAddressesIncludingIpv6() {
+        for (host in listOf("127.0.0.1", "169.254.169.254", "10.0.0.4", "172.16.1.1", "192.168.1.1",
+            "0.0.0.0", "168.63.129.16", "100.64.0.1", "198.18.0.1", "239.255.1.2", "::1", "fc00::1",
+            "fe80::1", "2002:0808:0808::", "2001:db8::", "3ffe::1", "::ffff:127.0.0.1"))
+            assertFalse(host, MonitorProbe.publicAddress(InetAddress.getByName(host)))
+        for (host in listOf("1.1.1.1", "2606:4700:4700::1111"))
+            assertTrue(host, MonitorProbe.publicAddress(InetAddress.getByName(host)))
+        val mixed = object : Dns {
+            override fun lookup(hostname: String) = listOf("1.1.1.1", "127.0.0.1").map { InetAddress.getByName(it) }
+        }
+        assertEquals("unknown", MonitorProbe(monitor).measure(mixed).state)
+    }
+
+    @Test fun ambiguousTransportErrorsNeverCountAsAServiceFailure() {
+        val probe = MonitorProbe(monitor)
+        assertEquals("unknown", probe.connectionFailure(java.net.SocketTimeoutException()).state)
+        assertEquals("unknown", probe.connectionFailure(java.net.ConnectException("Network unreachable")).state)
+        assertEquals("failed", probe.connectionFailure(java.net.ConnectException("Connection refused")).state)
+        assertEquals("failed", probe.connectionFailure(javax.net.ssl.SSLPeerUnverifiedException("wrong host")).state)
+    }
+
+    @Test fun refusesNonPublicSchemesAndProtectsCredentials() {
+        for (url in listOf("http://example.org/", "https://example.org/?token=x", "https://user:pass@example.org/",
+            "file:///etc/passwd", "https://example.org/#fragment", "localhost"))
+            assertNull(url, MonitorProbe.address(monitor.copy(target = url)))
+        assertNull(MonitorProbe.address(monitor.copy(privateNetwork = true)))
+        assertEquals(8443, MonitorProbe.address(monitor.copy(kind = "tls", target = "example.org", port = 8443))?.port)
+        assertEquals(22, MonitorProbe.address(monitor.copy(kind = "tcp", target = "2606:4700:4700::1111", port = 22))?.port)
+        assertEquals("warn", MonitorProbe(monitor).passed(2001, null, "HTTP 200").state)
+        assertEquals("ok", MonitorProbe(monitor.copy(slowMs = 0)).passed(4000, null, "HTTP 200").state)
+    }
+}

@@ -12,6 +12,7 @@ import dev.summitflow.nightshift.PairFlow
 import dev.summitflow.nightshift.data.Config
 import dev.summitflow.nightshift.data.Store
 import dev.summitflow.nightshift.model.Item
+import dev.summitflow.nightshift.model.Monitor
 import dev.summitflow.nightshift.model.ItemsSnapshot
 import dev.summitflow.nightshift.model.closedApprovalTags
 import dev.summitflow.nightshift.model.PairingException
@@ -117,6 +118,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val answers = MutableStateFlow<Map<String, String>>(emptyMap())
     val acting = MutableStateFlow<String?>(null)
     val approvals = ApprovalFlow(this)
+    internal val monitors = MonitorFlow(this)
     val alertChange = MutableStateFlow(AlertChange())
     val phoneChecks = MutableStateFlow(PhoneChecksUi())
     /** True right after a pairing went through: the screen moves to Status, then clears it. */
@@ -237,6 +239,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (items.value.refreshing) { again = true; return }
         again = false
         val before = items.value.snapshot?.monitoring
+        val revision = store.monitorRevision
         items.update { it.copy(refreshing = true) }
         viewModelScope.launch {
             val (delivered, response) = withContext(Dispatchers.IO) {
@@ -256,12 +259,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         } catch (_: IllegalArgumentException) {
                             return@withContext ItemsUi(null, false, "Couldn’t read the list from home.")
                         }
-                        val (snap, settings) = parsed.keepConfirmedAlerts(before, latest, response.json)
+                        val (fresh, settings) = parsed.keepConfirmedAlerts(before, latest, response.json)
+                        val snap = if (revision != store.monitorRevision) fresh.copy(monitors = items.value.snapshot?.monitors) else fresh
                         if (cfg === config.value && delivered.isNotEmpty()) runCatching {
                             Notifier.cancel(getApplication(), snap.closedApprovalTags(delivered))
                         }
                         try {
-                            store.updateLocalAlerts(cfg.deviceId, settings)
+                            store.updateLocalAlerts(cfg.deviceId, settings, revision)
                             store.saveSnapshot(snap, cfg.deviceId)
                             ItemsUi(snap, false, null)
                         } catch (_: IOException) {
@@ -278,8 +282,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    internal suspend fun installMonitors(cfg: Config, rows: List<Monitor>): Boolean = snapshotEdit.withLock {
+        if (cfg !== config.value) return@withLock false
+        val updated = items.value.snapshot?.copy(monitors = rows) ?: return@withLock false
+        val saved = withContext(Dispatchers.IO) {
+            try {
+                store.saveMonitors(cfg.deviceId, rows)
+                store.saveSnapshot(updated, cfg.deviceId)
+                true
+            } catch (_: IOException) { false }
+        }
+        if (cfg === config.value) items.update { it.copy(snapshot = updated) }
+        saved
+    }
+
     /** Opening Monitoring only reads the last local run. An explicit tap checks public sites directly. */
-    fun loadPhoneChecks(checkNow: Boolean = false) {
+    fun loadPhoneChecks(checkNow: Boolean = false, id: String? = null) {
         val cfg = config.value ?: return
         val before = phoneChecks.value
         if (before.checking || (checkNow && !phoneOnline.value)) return
@@ -288,7 +306,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val rows = withContext(Dispatchers.IO) {
                 try {
                     val app = getApplication<Application>()
-                    if (checkNow) PhoneSites.run(app) else PhoneSites.latest(app)
+                    if (checkNow) PhoneSites.run(app, id) else PhoneSites.latest(app)
                 } catch (_: Exception) {
                     null
                 }
@@ -392,6 +410,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 config.value = withContext(Dispatchers.IO) { store.config() }
                 alertChange.value = AlertChange()
                 phoneChecks.value = PhoneChecksUi()
+                monitors.reset()
                 approvals.state.value = ApprovalState()
                 items.value = ItemsUi(null, false, null)
                 answers.value = emptyMap()
@@ -413,6 +432,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         config.value = null
         alertChange.value = AlertChange()
         phoneChecks.value = PhoneChecksUi()
+        monitors.reset()
         approvals.state.value = ApprovalState()
         items.value = ItemsUi(null, false, null)
         pairing.value = PairUi.Idle

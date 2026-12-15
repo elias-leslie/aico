@@ -13,6 +13,9 @@ internal object PublicSiteConfig {
     )
 
     const val SAMPLE_BYTES = 8192L
+    const val CONTENT_BYTES = 65536L
+    const val PARALLEL_TARGETS = 4
+    const val SAVER_MULTIPLIER = 2
     val interstitials = listOf(
         "sign in", "log in", "login", "captive portal", "network access", "connect to wi-fi",
         "just a moment", "cloudflare access", "verify you are human", "attention required",

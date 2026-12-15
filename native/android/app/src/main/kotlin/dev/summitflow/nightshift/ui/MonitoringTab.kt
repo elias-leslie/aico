@@ -43,6 +43,11 @@ import dev.summitflow.nightshift.model.SiteCheck
 @Composable
 internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState, online: Boolean, current: Boolean) {
     val rows = ui.snapshot?.monitoring
+    val configured = ui.snapshot?.monitors
+    val management by vm.monitors.state.collectAsState()
+    val connected = online && ui.current && configured != null
+    management.editor?.let { MonitorEditor(it, management, vm.monitors, connected) }
+    management.detail?.let { HistorySheet(it, management, vm.monitors) }
     val change by vm.alertChange.collectAsState()
     val local by vm.phoneChecks.collectAsState()
     LifecycleResumeEffect(vm) {
@@ -56,7 +61,12 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
     }
     PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = refresh, modifier = Modifier.fillMaxSize()) {
         LazyColumn(state = scroll, modifier = Modifier.fillMaxSize()) {
+            item("monitor-heading") { MonitorHeading(vm.monitors, management, connected, configured.isNullOrEmpty()) }
+            items(configured.orEmpty(), key = { it.id }) { row ->
+                MonitorCard(vm, management, row, connected, local.rows.find { it.id == row.id }, local.canCheck(online))
+            }
             item("phone-checks") {
+                HorizontalDivider(color = Ns.line)
                 PhoneResults(local, online) { vm.loadPhoneChecks(checkNow = true) }
                 HorizontalDivider(color = Ns.line)
             }
@@ -94,6 +104,7 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
 internal fun PhoneCheck.resultLabel(): String {
     val result = when (state) {
         "ok" -> "Passed"
+        "warn" -> "Warning"
         "failed" -> "Check failed"
         else -> "Couldn’t confirm"
     }
@@ -113,12 +124,12 @@ private fun PhoneResults(local: PhoneChecksUi, online: Boolean, check: () -> Uni
             }
         }
         val hint = if (online)
-            "When Aico is unavailable, this phone checks public sites with alerts on every ${OutageAlarm.INTERVAL_MIN} min."
+            "Built-in public sites with alerts on are checked when home is unavailable, about every ${OutageAlarm.INTERVAL_MIN} min. Battery Saver doubles this."
         else "This phone is offline. Checks resume when it reconnects."
         Text(hint, color = Ns.dim, fontSize = 14.sp, lineHeight = 20.sp)
         local.error?.let { Text(it, color = Ns.dim, fontSize = 14.sp) }
         Column(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-            for (row in local.rows) {
+            for (row in local.rows.filter { dev.summitflow.nightshift.net.PhoneSites.supports(it.id) }) {
                 val color = when {
                     !online || local.checking || local.error != null -> Ns.dim
                     row.state == "failed" -> Ns.amber
