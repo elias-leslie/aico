@@ -494,6 +494,17 @@ describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mo
     expect(partnerSession.json.owner_email).toBe('owner@gmail.com')
   })
 
+  it('shows the local session host once on an interactive collaboration hub', async () => {
+    tether.hostRows = [{ name: 'collab-gem', state: 'connected', ssh: 'other', sessions: 1 }]
+    const partner = edgeHeaders(jwt({ email: 'partner@gmail.com' }))
+    expect(await httpRequest(port, 'GET', '/api/session-hosts', partner)).toEqual({
+      status: 200,
+      json: { hostname: 'collab-gem', items: [] },
+    })
+    const unconfigured = edgeHeaders(jwt({ email: 'unconfigured@gmail.com' }))
+    expect((await httpRequest(port, 'GET', '/api/session-hosts', unconfigured)).status).toBe(403)
+  })
+
   it('exposes verified identity on /api/auth/session, refuses unlisted emails, and enforces ownerOnly routes', async () => {
     const ownerJwt = jwt({ email: 'owner@gmail.com' })
     const partnerJwt = jwt({ email: 'partner@gmail.com' })
@@ -793,6 +804,46 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
     await new Promise<void>((resolve) => server.close(() => resolve()))
     store.close()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('lists only permitted session hosts and starts Codex on an explicit choice', async () => {
+    const multi = edgeHeaders(jwt({ email: 'multi@gmail.com' }))
+    const pane = {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'SeeYouSunday',
+      agent_tool_slug: 'codex',
+    }
+    expect((await httpRequest(port, 'GET', '/api/hosts', multi)).status).toBe(403)
+    const ambiguous = await httpRequest(port, 'POST', '/api/panes', multi, pane)
+    expect(ambiguous.status).toBe(403)
+    expect(ambiguous.json.detail).toBe('Explicit host is required when host access is restricted')
+
+    const sessionHosts = await httpRequest(port, 'GET', '/api/session-hosts', multi)
+    expect(sessionHosts.status).toBe(200)
+    expect(sessionHosts.json).toEqual({
+      hostname: null,
+      items: [
+        { name: 'collab-kasadis-gem', state: 'connected' },
+        { name: 'collab-nate-mbp', state: 'connected' },
+      ],
+    })
+    const [choice] = sessionHosts.json.items as { name: string }[]
+    const created = await httpRequest(port, 'POST', '/api/panes', multi, {
+      ...pane,
+      host: choice?.name,
+    })
+    expect(created.status).toBe(200)
+    expect(created.json.sessions).toMatchObject([
+      { mode: 'codex', host: 'collab-kasadis-gem' },
+      { mode: 'shell', host: 'collab-kasadis-gem' },
+    ])
+
+    const single = edgeHeaders(jwt({ email: 'nate@gmail.com' }))
+    expect((await httpRequest(port, 'GET', '/api/session-hosts', single)).json).toEqual({
+      hostname: null,
+      items: [{ name: 'collab-kasadis-gem', state: 'connected' }],
+    })
   })
 
   it('blocks collaborator on davion-sidarli and aico while allowing collab-kasadis-gem across HTTP, files, uploads, and WS', async () => {
@@ -1253,6 +1304,19 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
 
   it('enforces davion-sidarli OS boundary: refuses interactive join/spawn even when yourSessions is join, while allowing join on collab-kasadis-gem', async () => {
     const joinerJwt = jwt({ email: 'joiner@gmail.com' })
+
+    // Even an allowed peer alias cannot offer a personal machine as a session host.
+    tether.hostRows = [
+      {
+        name: 'collab-kasadis-gem',
+        hostname: 'davion-gem',
+        state: 'connected',
+        ssh: 'peer',
+        sessions: 0,
+      },
+    ]
+    const choices = await httpRequest(port, 'GET', '/api/session-hosts', edgeHeaders(joinerJwt))
+    expect(choices.json).toEqual({ hostname: null, items: [] })
 
     // Cannot spawn a new pane on personal workstation davion-sidarli.
     const spawnLocal = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(joinerJwt), {

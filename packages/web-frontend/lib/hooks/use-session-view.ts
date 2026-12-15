@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ConnectionStatus, TerminalHandle } from '@/components/Terminal'
+import { requestNewSession } from '@/lib/frame/new-session-request'
 import { getAgentState } from '@/lib/utils/agent-state'
 import {
   type ActiveSession,
@@ -14,6 +15,7 @@ import {
 } from '@/lib/utils/slot'
 import { useAgentPolling } from './use-agent-polling'
 import { useAgentTools } from './use-agent-tools'
+import { useAuthSession } from './use-auth-session'
 import { useLocalStorageState } from './use-local-storage-state'
 import { useMediaQuery } from './use-media-query'
 import { useProjectSettings } from './use-project-settings'
@@ -252,6 +254,7 @@ export function useSessionView({
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const queryClient = useQueryClient()
+  const { status, isCollaborator, permissions } = useAuthSession()
   const isMobile = useMediaQuery(
     '(max-width: 767px), (hover: none) and (pointer: coarse)',
   )
@@ -396,16 +399,15 @@ export function useSessionView({
     [createProjectPane],
   )
 
-  // A project link (`?project=`) opens the user's own session there, or
-  // starts one. A failed pane list can't show which sessions exist: start
-  // nothing.
+  // A project link opens an existing session first. A new collaborator
+  // session needs the host picker to resolve the project on that machine.
   const startupKeyRef = useRef<string | null>(null)
   useEffect(() => {
     if (!projectId) {
       startupKeyRef.current = null
       return
     }
-    if (isLoading || isPaneCreating || panesFailed) return
+    if (isLoading || isPaneCreating || panesFailed || status !== 'ready') return
     const startupKey = `${projectId}:${projectPath ?? ''}`
     if (startupKeyRef.current === startupKey) return
     startupKeyRef.current = startupKey
@@ -414,6 +416,13 @@ export function useSessionView({
     const existing = projectLinkSessionId(project, sessions)
     if (existing) {
       if (existing !== chosenSessionId) switchToSession(existing)
+      return
+    }
+    if (isCollaborator) {
+      if (project && permissions?.interactiveTerminals) {
+        // TerminalTabs subscribes later in this same mount.
+        queueMicrotask(() => requestNewSession(projectId))
+      }
       return
     }
     // A failed start is not retried: each retry would start sessions again.
@@ -434,14 +443,17 @@ export function useSessionView({
   }, [
     chosenSessionId,
     createDetachedPane,
+    isCollaborator,
     isLoading,
     isPaneCreating,
     panes,
     panesFailed,
+    permissions?.interactiveTerminals,
     projectId,
     projectPath,
     projects,
     sessions,
+    status,
     switchToSession,
   ])
 

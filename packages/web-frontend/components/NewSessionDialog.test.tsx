@@ -43,8 +43,15 @@ vi.mock('@/lib/hooks/use-project-setup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/hooks/use-project-setup')>()),
   useProjectSetup: () => projectSetup,
 }))
+const auth = vi.hoisted(() => ({
+  status: 'ready',
+  isCollaborator: false,
+  email: 'partner@example.test',
+}))
+vi.mock('@/lib/hooks/use-auth-session', () => ({ useAuthSession: () => auth }))
 const hostState = vi.hoisted(() => ({
-  hostname: 'davion-sidarli',
+  hostname: 'davion-sidarli' as string | null,
+  refetch: vi.fn(),
   hosts: [] as Array<{
     name: string
     hostname?: string
@@ -144,6 +151,10 @@ describe('NewSessionDialog', () => {
     projectState.isLoading = false
     projectState.isError = false
     hostState.hosts = []
+    auth.isCollaborator = false
+    auth.status = 'ready'
+    hostState.refetch.mockClear()
+    hostState.isLoading = false
     hostState.hostname = 'davion-sidarli'
     hostState.isError = false
     guestState.guests = []
@@ -307,6 +318,90 @@ describe('NewSessionDialog', () => {
     expect(pi).toHaveTextContent('opencode-go used up')
     expect(pi).toHaveAttribute('title', 'opencode-go answer')
     usage.report = null
+  })
+
+  it.each([false, true])(
+    'routes a collaborator to the permitted peer and its own checkout (mobile %s)',
+    (isMobile) => {
+      auth.isCollaborator = true
+      hostState.hostname = null
+      hostState.hosts = [{ name: 'lab', state: 'connected' }]
+      const onStart = vi.fn<Start>()
+      render(
+        <NewSessionDialog
+          isOpen
+          isMobile={isMobile}
+          onClose={vi.fn()}
+          onStart={onStart}
+          defaultProjectId="neri"
+        />,
+      )
+      expect(screen.queryByText('This server')).toBeNull()
+      expect(screen.queryByText('New project')).toBeNull()
+      expect(screen.getByRole('button', { name: 'lab' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Codex' }))
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Start Codex in Neri on lab' }),
+      )
+      expect(onStart).toHaveBeenCalledWith(
+        'neri',
+        '/home/u/neri',
+        'codex',
+        'lab',
+      )
+    },
+  )
+
+  it('does not silently redirect a collaborator or guess a host on a failed lookup', () => {
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.isError = true
+    const { onStart } = renderDialog('neri')
+    expect(screen.queryByText('This server')).toBeNull()
+    fireEvent.click(screen.getByText('Retry hosts'))
+    expect(hostState.refetch).toHaveBeenCalledOnce()
+    fireEvent.click(screen.getByRole('button', { name: 'Shell' }))
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    expect(onStart).not.toHaveBeenCalled()
+  })
+
+  it('sends a permitted local host explicitly for collaborators', () => {
+    auth.isCollaborator = true
+    hostState.hostname = 'collab-hub'
+    const { onStart } = renderDialog('neri')
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri' }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'neri',
+      '/srv/neri',
+      'claude-code',
+      'collab-hub',
+    )
+  })
+
+  it('requires a choice between two peers when the server is excluded', () => {
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.hosts = [
+      { name: 'lab', state: 'connected' },
+      { name: 'agent-work', state: 'connected' },
+    ]
+    const { onStart } = renderDialog('neri')
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'lab' }))
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri on lab' }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'neri',
+      '/home/u/neri',
+      'claude-code',
+      'lab',
+    )
   })
 
   it('shows the standalone host’s own hostname even without any links', () => {

@@ -62,12 +62,14 @@ export const HOST_STATE_LABELS: Record<HostChoice['state'], string> = {
 
 /** The hosts Tether links to; empty when it links to none. */
 /** `watch`: poll as if starting, e.g. while a create waits on a host. */
-export function useHosts(enabled = true, watch = false) {
+export function useHosts(enabled = true, watch = false, collaborator?: string) {
+  // A launch picker must never reuse the owner's cached management roster.
+  const scoped = collaborator !== undefined
   const query = useQuery({
-    queryKey: ['hosts'],
+    queryKey: scoped ? ['session-hosts', collaborator] : ['hosts'],
     queryFn: () =>
-      apiFetch<{ hostname?: string; items: HostChoice[] }>(
-        '/api/hosts',
+      apiFetch<{ hostname?: string | null; items: HostChoice[] }>(
+        scoped ? '/api/session-hosts' : '/api/hosts',
         undefined,
         'Couldn’t load hosts',
       ),
@@ -79,7 +81,7 @@ export function useHosts(enabled = true, watch = false) {
         : false,
   })
   return {
-    hostname: query.data?.hostname,
+    hostname: query.data?.hostname ?? undefined,
     hosts: query.data?.items ?? [],
     isLoading: query.isLoading,
     isError: query.isError,

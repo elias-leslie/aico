@@ -24,6 +24,7 @@ import {
   type AgentTool,
   useSessionAgentTools,
 } from '@/lib/hooks/use-agent-tools'
+import { retryAuthSession, useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
   HOST_STATE_LABELS,
   startingLabel,
@@ -179,20 +180,42 @@ export function NewSessionDialog({
   const [startError, setStartError] = useState<string | null>(null)
   const [newProjectName, setNewProjectName] = useState<string | null>(null)
   const [newProject, setNewProject] = useState<NewProject | null>(null)
+  const auth = useAuthSession()
+  const identified = auth.status === 'ready'
+  const owner = identified && !auth.isCollaborator
   const {
-    hosts,
+    hosts: roster,
     hostname,
     isLoading: hostsLoading,
     isError: hostsError,
-  } = useHosts(isOpen, starting && !!pickedHost)
-  const selectedHost = hosts.find((candidate) => candidate.name === pickedHost)
+    refetch: retryHosts,
+  } = useHosts(
+    isOpen && identified,
+    starting,
+    auth.isCollaborator ? (auth.email ?? '') : undefined,
+  )
+  // An absent local hostname on a scoped roster means local launches are forbidden.
+  const usableRoster = identified && (owner || (!hostsError && !hostsLoading))
+  const hosts = usableRoster ? roster : []
+  const localAllowed = usableRoster && (owner || !!hostname)
+  const singlePeer =
+    !localAllowed && hosts.length === 1 ? hosts[0]?.name : undefined
+  const selectedName = pickedHost ?? singlePeer ?? null
+  const selectedHost = hosts.find(
+    (candidate) => candidate.name === selectedName,
+  )
   const hostMissing = !!pickedHost && !selectedHost
   const host = selectedHost?.name
+  const needsHost = hostMissing || (!localAllowed && !host)
+  const launchHost = host ?? (owner ? undefined : hostname)
   const localHostname = hostname || 'This server'
   const targetHostname = selectedHost?.hostname || host || localHostname
-  const { guests } = useMachineGuests(false, isOpen && !!hostname)
+  const { guests } = useMachineGuests(false, isOpen && owner && !!hostname)
   const hostConnected = !selectedHost || selectedHost.state === 'connected'
-  const localTools = useSessionAgentTools(undefined, isOpen)
+  const localTools = useSessionAgentTools(
+    undefined,
+    isOpen && (owner || localAllowed || (!!host && !hostConnected)),
+  )
   const remoteTools = useSessionAgentTools(
     host,
     isOpen && !!host && hostConnected,
@@ -205,8 +228,10 @@ export function NewSessionDialog({
   const defaultTool =
     selectableTools.find((t) => t.is_default) ?? selectableTools[0]
   // Usage describes the local sign-in.
-  const glances = quotaGlances(useUsage(isOpen && !host).report)
-  const modelCatalog = useModelCatalog(isOpen && supportsModelSelection)
+  const glances = quotaGlances(useUsage(isOpen && owner && !host).report)
+  const modelCatalog = useModelCatalog(
+    isOpen && owner && supportsModelSelection,
+  )
 
   // The pick, else the agent this device started last, else the newest
   // session's, else the registry's default; past one with no plan to the next
@@ -239,7 +264,7 @@ export function NewSessionDialog({
   const activeModelId = toolModels.some((m) => m.id === pickedModelId)
     ? pickedModelId
     : null
-  const setup = useProjectSetup(isOpen && !host)
+  const setup = useProjectSetup(isOpen && owner && !host)
   const creating = newProjectName !== null
   const newProjectId = projectIdForName(newProjectName ?? '')
   const searchInput = useRef<HTMLInputElement>(null)
@@ -300,7 +325,7 @@ export function NewSessionDialog({
     project?.id === preparedProject?.id ? preparedProject : null
   const verifying = creating || !!checkProject
   const canVerify = tool?.accepts_first_message === true
-  const canStart = !hostMissing && (kind === 'shell' || !!tool)
+  const canStart = !needsHost && (kind === 'shell' || !!tool)
 
   const close = () => {
     setQuery('')
@@ -350,13 +375,13 @@ export function NewSessionDialog({
           ? firstMessage.trim()
           : ''
       const extra: [string?, string?, string?, string?] = activeModelId
-        ? [host, named || undefined, message || undefined, activeModelId]
+        ? [launchHost, named || undefined, message || undefined, activeModelId]
         : message
-          ? [host, named || undefined, message]
+          ? [launchHost, named || undefined, message]
           : named
-            ? [host, named]
-            : host
-              ? [host]
+            ? [launchHost, named]
+            : launchHost
+              ? [launchHost]
               : []
       const started = onStart(
         target.id,
@@ -381,7 +406,7 @@ export function NewSessionDialog({
     }
   }
 
-  const startLabel = hostMissing
+  const startLabel = needsHost
     ? 'Pick a host'
     : !canStart
       ? pickedToolSlug
@@ -515,7 +540,7 @@ export function NewSessionDialog({
                       className="text-sm"
                     />
                   </label>
-                  {!pickedHost && setup.root && (
+                  {owner && !pickedHost && setup.root && (
                     <button
                       type="button"
                       className="lantern-btn shrink-0"
@@ -605,7 +630,7 @@ export function NewSessionDialog({
                       <span aria-hidden="true" className="radio" />
                       <span className="min-w-0">
                         <span className="block truncate text-sm">{p.name}</span>
-                        {p.root_path && !away && (
+                        {p.root_path && !away && !needsHost && (
                           <span className="path block truncate">
                             {p.root_path}
                           </span>
@@ -630,11 +655,15 @@ export function NewSessionDialog({
                   data-testid="new-session-hosts"
                 >
                   {[
-                    {
-                      name: null,
-                      hostname: localHostname,
-                      state: 'connected' as const,
-                    },
+                    ...(localAllowed
+                      ? [
+                          {
+                            name: null,
+                            hostname: localHostname,
+                            state: 'connected' as const,
+                          },
+                        ]
+                      : []),
                     ...hosts,
                   ].map((candidate) => {
                     const label =
@@ -657,9 +686,9 @@ export function NewSessionDialog({
                         key={candidate.name ?? ''}
                         type="button"
                         disabled={(creating && !!candidate.name) || starting}
-                        aria-pressed={candidate.name === pickedHost}
+                        aria-pressed={candidate.name === selectedName}
                         onClick={() => {
-                          if (candidate.name === pickedHost) return
+                          if (candidate.name === selectedName) return
                           setPickedHost(candidate.name)
                           setAllModels(false)
                           setPickedModelId(null)
@@ -702,12 +731,42 @@ export function NewSessionDialog({
                     )
                   })}
                 </fieldset>
-                {hostsError && <Note>Couldn’t load other hosts.</Note>}
-                {hostMissing && (
+                {auth.status === 'failed' ? (
+                  <Note>
+                    Couldn’t check session access.{' '}
+                    <button
+                      type="button"
+                      className="underline"
+                      onClick={retryAuthSession}
+                    >
+                      Try again
+                    </button>
+                  </Note>
+                ) : !identified || (hostsLoading && !owner) ? (
+                  <Note>Checking available hosts…</Note>
+                ) : hostsError ? (
+                  <Note>
+                    {owner
+                      ? 'Couldn’t load other hosts.'
+                      : 'Couldn’t load your session hosts.'}{' '}
+                    <button
+                      type="button"
+                      className="underline"
+                      onClick={() => void retryHosts()}
+                    >
+                      Retry hosts
+                    </button>
+                  </Note>
+                ) : !localAllowed && !hosts.length ? (
+                  <Note>
+                    No session hosts are available for your account. Ask the
+                    project owner to check your access.
+                  </Note>
+                ) : hostMissing ? (
                   <Note>
                     {pickedHost} is no longer listed. Pick a host to continue.
                   </Note>
-                )}
+                ) : null}
               </div>
 
               <div className="flex-none pb-1">

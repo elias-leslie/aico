@@ -152,16 +152,12 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
+  const interactiveBoundary = { localHostName, allowLocalInteractiveCollab }
   const requireInteractiveHost = (
     user: RequestUser | undefined,
     host: string | null | undefined,
   ) => {
-    if (
-      !canCollaboratorInteractOnHost(user, host, {
-        localHostName,
-        allowLocalInteractiveCollab,
-      })
-    ) {
+    if (!canCollaboratorInteractOnHost(user, host, interactiveBoundary)) {
       const target = host?.trim() || localHostName?.trim() || 'this host'
       throw new HttpError(
         403,
@@ -875,6 +871,40 @@ export function buildApi(deps: ApiDeps): Router {
   )
 
   registerHostRoutes(router, tether)
+
+  // Session placement uses the same permissions as POST /api/panes. The full
+  // host roster (session counts, errors and administration) stays owner-only.
+  router.on(
+    'GET',
+    '/api/session-hosts',
+    async (ctx) => {
+      requireInteractive(ctx.user)
+      const roster = await tetherCall(() => tether.hostRoster())
+      const localNames = new Set([
+        'local',
+        localHostName?.toLowerCase(),
+        roster.hostname?.toLowerCase(),
+      ])
+      const localAllowed =
+        canAccessHost(ctx.user, null, localHostName) &&
+        canCollaboratorInteractOnHost(ctx.user, null, interactiveBoundary)
+      const isPeer = (name: string) =>
+        !localNames.has(name.toLowerCase()) &&
+        canCollaboratorInteractOnHost(ctx.user, name, interactiveBoundary)
+      return {
+        hostname: localAllowed && localHostName ? localHostName : null,
+        items: roster.items
+          .filter(
+            ({ name, hostname }) =>
+              canAccessHost(ctx.user, name, localHostName) &&
+              isPeer(name) &&
+              (!hostname || isPeer(hostname)),
+          )
+          .map(({ name, state, canWake }) => ({ name, state, canWake })),
+      }
+    },
+    { collaborator: true },
+  )
 
   router.on(
     'GET',
