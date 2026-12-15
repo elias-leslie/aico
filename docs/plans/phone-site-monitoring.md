@@ -17,3 +17,7 @@ Run `aico backups cloudflare sites` for a read-only check. The scheduled job rep
 ## Disconnected phones
 
 Use the same home checks regardless of a phone’s connection. On Android, distinguish cached results from live ones. Skip the local outage alarm when internet access is unverified, the network changes mid-check or airplane mode is on. Break a partial failure streak on disconnect. Preserve a confirmed incident until verified recovery. Exercise reconnects, including delayed messages, without sending the owner test warnings.
+
+## When both home systems are off
+
+Let the owner check the two public websites from a paired phone. Keep phone results separate from checks done at home. Use the existing outage alarm for automatic checks while home is unreachable, with no new recurring wakeup. Use the last synced per-site choices. Never send account credentials, sign into a site, or submit a form. Review network cost, wakeups and performance with Gemini.
