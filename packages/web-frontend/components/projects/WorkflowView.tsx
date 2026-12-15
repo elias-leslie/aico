@@ -636,6 +636,11 @@ export function WorkflowView({
                 }
                 selected={selected}
                 onSelect={editing && !path ? selectEditor : setSelection}
+                onChoose={
+                  path
+                    ? (index, via) => walk([...path, { index, via }])
+                    : undefined
+                }
                 onChange={editing && !path && !busy ? changeDiagram : undefined}
                 path={indices}
                 pathBranches={pathBranches}

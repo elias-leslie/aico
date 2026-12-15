@@ -341,6 +341,10 @@ it('keeps the actual route through a loop, a merge and a terminal step across vi
   expect(diagram().pathBranches).toEqual([null, 0, null, 0, 1])
   act(() => diagram().onSelect(0))
   click('Resume at step 4')
+  click(/Choice Change answer to step 2/)
+  expect(diagram().path).toEqual([0, 1, 2, 3, 1, 3, 1])
+  expect(diagram().pathBranches?.at(-1)).toBe(0)
+  click('Back')
   fireEvent.click(
     within(screen.getByRole('region', { name: 'Walkthrough' })).getByRole(
       'button',

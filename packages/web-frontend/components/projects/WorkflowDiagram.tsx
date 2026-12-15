@@ -33,6 +33,7 @@ export interface WorkflowDiagramProps {
   steps: WorkflowStep[]
   selected: number | null
   onSelect: (index: number) => void
+  onChoose?: (index: number, branch: number | null) => void
   onChange?: (steps: WorkflowStep[]) => void
   path?: number[]
   pathBranches?: (number | null)[]
@@ -223,6 +224,7 @@ export function WorkflowDiagram({
   steps,
   selected,
   onSelect,
+  onChoose,
   onChange,
   path,
   pathBranches,
@@ -1608,6 +1610,8 @@ export function WorkflowDiagram({
                       fromIndex: edge.from,
                       branchIndex: edge.branchIndex,
                     })
+                  } else if (onChoose && edge.from === currentPathIndex) {
+                    onChoose(edge.to, edge.branchIndex)
                   } else {
                     onSelect(edge.to)
                   }
