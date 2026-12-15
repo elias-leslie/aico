@@ -1,4 +1,10 @@
-// Owner's configured targets. Specialized service checks remain visible separately.
+// Built-ins track a specialized Status source. Only the server assigns its identity.
+export interface BuiltinSource {
+  source: 'launch' | 'public' | 'access' | 'group'
+  description: string
+  intervalMin: number
+  phone: boolean
+}
 export interface MonitorConfig {
   id: string // '' for a new check
   title: string
@@ -46,11 +52,14 @@ export interface Observation {
   days: number | null
 }
 export interface Monitor extends MonitorConfig {
+  builtin?: BuiltinSource
   latest: Observation | null
   next: number | null
 }
 export interface MonitorList {
   monitors: Monitor[]
+  builtins?: Monitor[]
+  removedBuiltins?: Monitor[]
 }
 export interface MonitorHistory {
   uptime: number | null // percent successful availability, includes reachable but slow
@@ -61,7 +70,7 @@ export interface MonitorHistory {
 export type MonitorAction =
   | { op: 'list' }
   | { op: 'save'; monitor: MonitorConfig }
-  | { op: 'delete' | 'check'; id: string }
+  | { op: 'delete' | 'check' | 'restore'; id: string }
   | { op: 'history'; id: string; days: 1 | 7 }
 // POST /api/monitors or signed POST /api/app/act/monitoring with the above action.
 // All return MonitorList except history (MonitorHistory). On Android /items
