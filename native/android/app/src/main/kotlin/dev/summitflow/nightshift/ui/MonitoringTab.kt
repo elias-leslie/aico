@@ -45,13 +45,14 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
     val rows = ui.snapshot?.monitoring
     val configured = ui.snapshot?.monitors
     val management by vm.monitors.state.collectAsState()
-    val connected = online && ui.current && configured != null
-    management.editor?.let { MonitorEditor(it, management, vm.monitors, connected) }
+    val access = ui.monitorAccess(online)
+    val connected = access == MonitorAccess.READY
+    management.editor?.let { MonitorEditor(it, management, vm.monitors, access, vm::refresh) }
     management.detail?.let { HistorySheet(it, management, vm.monitors) }
     val change by vm.alertChange.collectAsState()
     val local by vm.phoneChecks.collectAsState()
     LifecycleResumeEffect(vm) {
-        vm.loadPhoneChecks()
+        vm.openMonitoring()
         onPauseOrDispose { }
     }
     val refresh = {
@@ -61,7 +62,7 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
     }
     PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = refresh, modifier = Modifier.fillMaxSize()) {
         LazyColumn(state = scroll, modifier = Modifier.fillMaxSize()) {
-            item("monitor-heading") { MonitorHeading(vm.monitors, management, connected, configured.isNullOrEmpty()) }
+            item("monitor-heading") { MonitorHeading(vm.monitors, management, access, configured.isNullOrEmpty(), refresh) }
             items(configured.orEmpty(), key = { it.id }) { row ->
                 MonitorCard(vm, management, row, connected, local.rows.find { it.id == row.id }, local.canCheck(online))
             }

@@ -6,6 +6,7 @@ import dev.summitflow.nightshift.model.MonitorHistory
 import dev.summitflow.nightshift.model.str
 import dev.summitflow.nightshift.net.ApiClient
 import dev.summitflow.nightshift.net.ApiResult
+import dev.summitflow.nightshift.net.LiveState
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +15,26 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+/** A signed current list is enough to edit. Live events and built-in status rows are independent. */
+internal enum class MonitorAccess(val hint: String?, val offerRefresh: Boolean = false) {
+    READY(null),
+    OFFLINE("This phone is offline. Connect to cellular or Wi-Fi to edit monitors."),
+    LOADING("Loading monitors from Aico…"),
+    UNAVAILABLE("This phone is online but couldn’t reach Aico. Cellular or Wi-Fi works.", true),
+    MISSING("Aico replied without a monitor list. If the server is updating, refresh when it finishes.", true),
+}
+
+internal fun ItemsUi.monitorAccess(online: Boolean): MonitorAccess = when {
+    !online -> MonitorAccess.OFFLINE
+    current && snapshot?.monitors != null -> MonitorAccess.READY
+    refreshing -> MonitorAccess.LOADING
+    current -> MonitorAccess.MISSING
+    else -> MonitorAccess.UNAVAILABLE
+}
+
+internal fun ItemsUi.needsMonitorRefresh(online: Boolean, live: LiveState) =
+    online && !refreshing && (!current || snapshot?.monitors == null || live is LiveState.Down)
 
 internal data class MonitorUi(
     val editor: Monitor? = null,
@@ -37,8 +58,9 @@ internal class MonitorFlow(private val vm: MainViewModel) {
     fun run(op: String, row: Monitor) {
         val cfg = vm.config.value ?: return
         if (state.value.busy != null) return
-        if (!vm.phoneOnline.value || !vm.items.value.current) {
-            state.update { it.copy(error = "Reconnect to Aico to continue.") }
+        val access = vm.items.value.monitorAccess(vm.phoneOnline.value)
+        if (access != MonitorAccess.READY) {
+            state.update { it.copy(error = access.hint) }
             return
         }
         val job = state.value.copy(busy = op, error = null)

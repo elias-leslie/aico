@@ -11,6 +11,9 @@ import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.net.MonitorAlerts
 import dev.summitflow.nightshift.ui.ItemsUi
+import dev.summitflow.nightshift.ui.MonitorAccess
+import dev.summitflow.nightshift.ui.monitorAccess
+import dev.summitflow.nightshift.ui.needsMonitorRefresh
 import dev.summitflow.nightshift.ui.PhoneChecksUi
 import dev.summitflow.nightshift.ui.historyLine
 import dev.summitflow.nightshift.ui.keepConfirmedAlerts
@@ -29,6 +32,33 @@ class MonitoringTest {
     private fun inbox(section: String) = ItemsSnapshot.parse(parseObject(
         """{"needs_you":[{"id":"q:1","title":"A question"}],"recent":[]$section}""",
     ), 456)
+
+    @Test fun signedMonitorListWorksWithoutLiveEventsOrBuiltInStatus() {
+        val ready = ItemsUi(inbox(""","monitors":[],"unavailable":["Status"]"""), false, null, current = true)
+        val down = LiveState.Down(300, "Lost connection")
+        assertEquals(MonitorAccess.READY, ready.monitorAccess(true))
+        assertTrue(ready.needsMonitorRefresh(true, down))
+        assertFalse(ready.needsMonitorRefresh(true, LiveState.Live(300)))
+        assertFalse(ready.copy(refreshing = true).needsMonitorRefresh(true, down))
+        assertEquals(MonitorAccess.READY, ready.copy(refreshing = true).monitorAccess(true))
+        assertEquals(MonitorAccess.OFFLINE, ready.monitorAccess(false))
+        assertFalse(ready.needsMonitorRefresh(false, down))
+    }
+
+    @Test fun missingServerFeatureAndUnreachableServerHaveDifferentRecoveryStates() {
+        val oldServer = ItemsUi(inbox(""","monitoring":[$site]"""), false, null, current = true)
+        val cached = oldServer.copy(current = false)
+        assertEquals(MonitorAccess.MISSING, oldServer.monitorAccess(true))
+        assertTrue(oldServer.monitorAccess(true).offerRefresh)
+        assertTrue(oldServer.needsMonitorRefresh(true, LiveState.Live(300)))
+        assertEquals(MonitorAccess.UNAVAILABLE, cached.monitorAccess(true))
+        assertTrue(cached.monitorAccess(true).offerRefresh)
+        assertFalse(cached.monitorAccess(false).offerRefresh)
+        val loading = cached.copy(refreshing = true)
+        assertEquals(MonitorAccess.LOADING, loading.monitorAccess(true))
+        assertFalse(loading.needsMonitorRefresh(true, LiveState.Connecting))
+        assertFalse(loading.monitorAccess(true).offerRefresh)
+    }
 
     @Test fun offlineSnapshotKeepsSiteChecksAndAlertChoices() {
         val snap = inbox(""","monitoring":[$active]""")

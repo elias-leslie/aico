@@ -36,15 +36,19 @@ private val stamp = DateTimeFormatter.ofPattern("MMM d, HH:mm").withZone(ZoneId.
 private fun at(sec: Long) = stamp.format(Instant.ofEpochSecond(sec))
 
 @Composable
-internal fun MonitorHeading(flow: MonitorFlow, ui: MonitorUi, current: Boolean, empty: Boolean) {
+internal fun MonitorHeading(
+    flow: MonitorFlow, ui: MonitorUi, access: MonitorAccess, empty: Boolean, refresh: () -> Unit,
+) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("My monitors", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 19.sp,
                 modifier = Modifier.weight(1f).semantics { heading() })
-            OutlinedButton(onClick = { flow.edit(Monitor()) }, enabled = current && ui.busy == null) { Text("Add monitor") }
+            if (access.offerRefresh) OutlinedButton(onClick = refresh) { Text("Refresh") }
+            else OutlinedButton(onClick = { flow.edit(Monitor()) },
+                enabled = access == MonitorAccess.READY && ui.busy == null) { Text("Add monitor") }
         }
-        if (!current || empty) Text(if (!current) "Reconnect to Aico to edit monitors."
-            else "Track a website, service port or certificate.", color = Ns.dim, fontSize = 14.sp)
+        if (access.hint != null || empty) Text(access.hint ?: "Track a website, service port or certificate.",
+            color = Ns.dim, fontSize = 14.sp)
         if (ui.detail == null && ui.editor == null) ui.error?.let { Text(it, color = Ns.amber) }
     }
 }

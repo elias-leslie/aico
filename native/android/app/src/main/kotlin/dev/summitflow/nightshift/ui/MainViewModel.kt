@@ -219,6 +219,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() = stopLive()
 
+    /** One check on entry or resume, sharing any existing inbox read or queued live update. */
+    internal fun openMonitoring() {
+        loadPhoneChecks()
+        if (feed != null && pendingRefresh?.isActive != true &&
+            items.value.needsMonitorRefresh(phoneOnline.value, live.value)) refresh()
+    }
+
     fun openApproval() {
         // A cold start already launched its read. On a foreground tap, fetch even if SSE is down.
         if (feed != null && (items.value.current || !items.value.refreshing)) refresh()

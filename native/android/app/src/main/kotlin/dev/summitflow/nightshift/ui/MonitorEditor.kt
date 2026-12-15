@@ -96,7 +96,10 @@ internal fun minutesLabel(minutes: Int): String = when (minutes) {
 }
 
 @Composable
-internal fun MonitorEditor(initial: Monitor, ui: MonitorUi, flow: MonitorFlow, connected: Boolean) {
+internal fun MonitorEditor(
+    initial: Monitor, ui: MonitorUi, flow: MonitorFlow, access: MonitorAccess, refresh: () -> Unit,
+) {
+    val connected = access == MonitorAccess.READY
     var kind by rememberSaveable { mutableStateOf(initial.kind) }
     var target by rememberSaveable { mutableStateOf(initial.target) }
     var title by rememberSaveable { mutableStateOf(initial.title) }
@@ -141,13 +144,14 @@ internal fun MonitorEditor(initial: Monitor, ui: MonitorUi, flow: MonitorFlow, c
             contains = if (web) contains else ""))
     }
     val error = when {
-        !connected -> "Reconnect to Aico to save."
+        !connected -> access.hint
         warning != null || ui.error != null -> warning ?: ui.error
         changedTarget -> "Changing the check type, address, port or network starts a new history. Add a separate monitor to keep the old history."
         else -> null
     }
     MonitorSheet(if (creating) "New monitor" else "Edit monitor", flow::reset, busy, error, action = {
-        Button(onClick = ::save, enabled = connected && !busy) { Text(if (busy) "Saving…" else "Save") }
+        if (access.offerRefresh) Button(onClick = refresh) { Text("Refresh") }
+        else Button(onClick = ::save, enabled = connected && !busy) { Text(if (busy) "Saving…" else "Save") }
     }) {
         MonitorOptions("Check", Monitor.kinds, kind, {
             when (it) { "web" -> "Website"; "tcp" -> "TCP port"; else -> "TLS" }
