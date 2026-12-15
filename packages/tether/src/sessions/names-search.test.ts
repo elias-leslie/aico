@@ -1,4 +1,12 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Store } from '@aico/session-engine/store'
@@ -452,6 +460,203 @@ describe('session names for running sessions', () => {
 describe('history search', () => {
   const claude = (id: string, ...lines: unknown[]) =>
     write(['.claude', 'projects', '-work-demo', `${id}.jsonl`], jsonl(...lines))
+
+  it('keeps the original message through compaction and a later literal typo, globally and in its owner', async () => {
+    const id = '01a1b4b5-6ff4-75a3-b7a1-bbc777d614ff'
+    const message = (text: string) => ({
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] },
+    })
+    const start = jsonl({ type: 'session_meta', payload: { cwd: '/work/demo' } }, message('café'))
+    const file = write(
+      ['.codex', 'sessions', '2026', '11', '04', `rollout-2026-11-04T10-00-00-${id}.jsonl`],
+      start +
+        jsonl(
+          message(`${'word '.repeat(1000)}Significance Movement, Inc.`),
+          { type: 'compacted', payload: { message: 'Significance' } },
+          { type: 'response_item', payload: { type: 'function_call', arguments: 'Significance' } },
+          message('signifigance'),
+          message('<div>Invoice widget</div> please adjust'),
+        ),
+    )
+    const h = history()
+    h.bind('abcd1234', 'codex', id)
+    await h.scan()
+    for (const session of [undefined, 'abcd1234']) {
+      for (const query of ['signifigance', 'Significance Movement', 'signifigance movement']) {
+        const page = await h.search(query, { messages: true, session })
+        const original = page.items[0]?.hits.find((hit) => hit.offset === Buffer.byteLength(start))
+        expect(original?.snippet).toContain('Significance Movement, Inc.')
+        expect(original?.match).toBe(query.includes(' ') ? 'Significance Movement' : 'Significance')
+        expect(page.items[0]?.matches).toBe(query.includes(' ') ? 1 : 2)
+        expect(page.items[0]?.session.sessionId).toBe('abcd1234')
+        if (session) expect(page.searched.bytes).toBe(0)
+      }
+    }
+    expect((await h.search('Invoice widget', { messages: true })).items).toHaveLength(1)
+    expect((await h.search('signifigance', { messages: true, session: 'bbbb0000' })).items).toEqual(
+      [],
+    )
+    expect((await h.search('signifigance', { messages: true, project: 'other' })).items).toEqual([])
+    appendFileSync(file, jsonl(message('after appending')))
+    await h.scan()
+    const appended = await h.search('after appending', { messages: true })
+    expect(appended.items).toHaveLength(1)
+    expect(appended.searched.bytes).toBeLessThan(500)
+    writeFileSync(file, start + jsonl(message('rewritten')))
+    await h.scan()
+    expect((await h.search('signifigance', { messages: true })).items).toEqual([])
+  })
+
+  it('invalidates a same-size edit between unchanged file edges even before the next scan', async () => {
+    const body = (word: string) => jsonl(user('a'.repeat(512)), user(word), user('b'.repeat(512)))
+    const file = write(['.claude', 'projects', '-work-demo', 'replace.jsonl'], body('before'))
+    const h = history()
+    await h.scan()
+    const options = { messages: true }
+    expect((await h.search('before', options)).items).toHaveLength(1)
+    const changed = new Date(statSync(file).mtimeMs + 3000)
+    writeFileSync(file, body('change'))
+    utimesSync(file, changed, changed)
+    expect((await h.search('before', options)).items).toHaveLength(0)
+    await h.scan()
+    expect((await h.search('before', options)).items).toHaveLength(0)
+    expect((await h.search('change', options)).items).toHaveLength(1)
+    const again = new Date(changed.getTime() + 3000)
+    writeFileSync(file, body('revert'))
+    utimesSync(file, again, again)
+    await h.scan()
+    expect((await h.search('change', options)).items).toHaveLength(0)
+    expect((await h.search('revert', options)).items).toHaveLength(1)
+  })
+
+  it('pages once across cold chunks and bound transcripts in the same order as a warm query', async () => {
+    const session = 'abcd1234'
+    const lines = (start: number, count: number, at: string) =>
+      Array.from({ length: count }, (_, i) =>
+        user(`${(start + i) % 2 ? 'signifigance' : 'Significance'} ${start + i}`, at),
+      )
+    claude(
+      'first',
+      ...lines(0, 15, '2026-11-04T10:00:00Z'),
+      { type: 'tool', content: 'x'.repeat(2 << 20) },
+      ...lines(15, 18, '2026-11-04T10:00:00Z'),
+    )
+    claude('second', ...lines(33, 9, '2026-11-03T10:00:00Z'))
+    const h = history({ searchBytes: 1 })
+    for (const id of ['first', 'second']) h.bind(session, 'claude', id)
+    await h.scan()
+    const read = async (skip: number) => {
+      let cursor: string | undefined
+      const hits: string[] = []
+      do {
+        const page = await h.search('signifigance', {
+          messages: true,
+          session,
+          hits: 20,
+          skip,
+          cursor,
+        })
+        hits.push(...page.items.flatMap((item) => item.hits.map((hit) => hit.snippet)))
+        cursor = page.next
+      } while (cursor)
+      return hits
+    }
+    const cold = await read(0)
+    expect(cold).toHaveLength(20)
+    expect(await read(0)).toEqual(cold)
+    const next = await read(20)
+    expect(next).toHaveLength(20)
+    const last = await read(40)
+    expect(last).toHaveLength(2)
+    expect(new Set([...cold, ...next, ...last]).size).toBe(42)
+  })
+
+  it('filters throwaway runs before the result limit and stops at enough exact hits', async () => {
+    claude('old', user('widget', '2026-11-01T10:00:00Z'))
+    claude('current', user('widget', '2026-11-02T10:00:00Z'))
+    claude('temp', user('widget', undefined, { cwd: '/tmp/temp' }))
+    const h = history()
+    await h.scan()
+    const page = await h.search('widget', { messages: true, limit: 1 })
+    expect(page.items.map((item) => item.session.id)).toEqual(['claude-code:current'])
+    expect(page.stop).toBe('limit')
+    expect(page.searched.sessions).toBe(1)
+    expect((await h.search('widget')).items).toHaveLength(3)
+  })
+
+  it('continues after eviction and an oversized tool line, without rereading newer files', async () => {
+    claude('current', user('newer'))
+    claude(
+      'long',
+      user('first', '2026-11-01T10:00:00Z'),
+      { type: 'tool', content: 'x'.repeat(2 << 20) },
+      user('needle', '2026-11-01T10:01:00Z'),
+    )
+    const h = history({ searchBytes: 1, searchCacheBytes: 1 })
+    await h.scan()
+    let page = await h.search('needle', { messages: true })
+    expect(page.next).toBe('0,0:claude-code:long')
+    expect(
+      (await h.search('needle', { messages: true, session: 'aaaa1111', cursor: page.next })).items,
+    ).toEqual([])
+    page = await h.search('needle', { messages: true, cursor: page.next })
+    expect(page.stop).toBe('budget')
+    expect(page.next).toMatch(/^[1-9]\d*,0:claude-code:long$/)
+    page = await h.search('needle', { messages: true, cursor: page.next })
+    expect(page.next).toBeUndefined()
+    expect(page.items[0]?.hits[0]?.offset).toBeGreaterThan(2 << 20)
+  })
+
+  it('shares complete chunks across concurrent queries and reads only new complete lines', async () => {
+    const file = claude(
+      'long',
+      user('before'),
+      { type: 'tool', content: 'x'.repeat(2 << 20) },
+      user('after'),
+    )
+    const h = history()
+    await h.scan()
+    const [a, b] = await Promise.all(
+      ['before', 'after'].map((q) => h.search(q, { messages: true })),
+    )
+    expect(a?.items).toHaveLength(1)
+    expect(b?.items).toHaveLength(1)
+    expect((a?.searched.bytes ?? 0) + (b?.searched.bytes ?? 0)).toBe(statSync(file).size)
+    appendFileSync(file, '{"type":')
+    await h.scan()
+    expect((await h.search('after', { messages: true })).searched.bytes).toBe(0)
+  })
+
+  it('only matches masked conversation text, with an exact result ahead of close spellings', async () => {
+    const token = `ghp_${'Fake0123456789abcdefghijklmnopqrstuv'}`
+    claude('a', user('signifigance', '2026-11-01T10:00:00Z'))
+    claude(
+      'b',
+      user('Significance', undefined, { isMeta: true }),
+      user('Significance', undefined, { isCompactSummary: true }),
+      user('<system-reminder>Significance</system-reminder>'),
+      assistant([
+        { type: 'thinking', thinking: 'Significance' },
+        { type: 'tool_use', name: 'Bash', input: { command: 'Significance' } },
+        { type: 'text', text: `Significance ${token}` },
+      ]),
+    )
+    claude('c', { ...user('Significance'), cwd: '/work/neri' })
+    const h = history()
+    await h.scan()
+    const found = await h.search('signifigance', { messages: true })
+    expect(found.items.map((item) => item.session.id)).toEqual(['claude-code:a', 'claude-code:b'])
+    expect(found.items[1]?.matches).toBe(1)
+    expect(found.items[1]?.hits[0]).toMatchObject({
+      kind: 'text',
+      role: 'assistant',
+      match: 'Significance',
+      part: 2,
+    })
+    expect(JSON.stringify(found)).not.toContain('Fake0123456789')
+    expect((await h.search('Fake0123456789', { messages: true })).items).toEqual([])
+  })
 
   it('finds a phrase case-blind in what was said and run, newest session first', async () => {
     claude(

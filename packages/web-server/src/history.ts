@@ -3,8 +3,24 @@
 // answer on.
 
 import type { ChatSessions } from '@aico/agent'
+import {
+  CONVERSATION_LIMIT,
+  type ConversationMessage,
+  conversationMatcher,
+  conversationMessage,
+  MESSAGE_PAGE_SIZE,
+  MessageCache,
+  messageBytes,
+  searchMessages,
+} from '@aico/shared/conversation-search'
 import { maskKnownSecrets } from '@aico/shared/secrets'
-import type { HistoryEvent, HistoryEventPage, TetherClient } from '@aico/tether-client'
+import type {
+  HistoryEvent,
+  HistoryEventPage,
+  HistorySearchPage,
+  HistorySearchResult,
+  TetherClient,
+} from '@aico/tether-client'
 import { eventImages, historyImages } from './history-images'
 import type { Router } from './http'
 import { tetherCall } from './lifecycle'
@@ -69,10 +85,17 @@ export function registerHistoryRoutes(
   chats?: ChatSessions,
   now: () => number = Date.now,
 ) {
+  const chatIndex = new MessageCache<{
+    messages: ConversationMessage[]
+    testing: boolean
+    bytes: number
+    dispose: () => void
+  }>(16 << 20)
   let live: { at: number; answer: Promise<{ items: Omit<LiveSession, 'asking'>[] }> } | null = null
   const number = (value: string | null) => {
     if (value === null) return undefined
-    if (!/^\d{1,9}$/.test(value)) throw new HttpError(400, 'Invalid request')
+    if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+      throw new HttpError(400, 'Invalid request')
     return Number(value)
   }
   router.on('GET', '/api/history', async (ctx) => {
@@ -89,6 +112,113 @@ export function registerHistoryRoutes(
     return {
       ...page,
       items: page.items.map((item) => ({ ...item, test: isTestRun(item) })),
+    }
+  })
+  // Only the owner can open history. Use a distinct route so an older server can never
+  // silently turn a pane search into a global one by ignoring its session parameter.
+  router.on('GET', '/api/history/search/messages', async (ctx) => {
+    const query = (ctx.query.get('q') ?? '').trim().replace(/\s+/g, ' ')
+    if (query.length < 2 || query.length > 200)
+      throw new HttpError(400, 'Search for 2 to 200 characters')
+    const session = ctx.query.get('session') ?? undefined
+    if (session !== undefined && !/^[0-9a-f]{8}$/.test(session))
+      throw new HttpError(400, 'Invalid session')
+    const tool = ctx.query.get('tool') ?? undefined
+    const project = ctx.query.get('project') ?? undefined
+    const limit = Math.max(1, Math.min(number(ctx.query.get('limit')) ?? CONVERSATION_LIMIT, 200))
+    const hits = session ? MESSAGE_PAGE_SIZE : 3
+    const gone = new AbortController()
+    ctx.res.once('close', () => gone.abort())
+    const cursor = ctx.query.get('cursor') ?? undefined
+    const skip = session ? (number(ctx.query.get('skip')) ?? 0) : undefined
+    const options = {
+      messages: true,
+      tool,
+      project,
+      session,
+      limit,
+      hits,
+      signal: gone.signal,
+      cursor,
+      skip,
+    }
+    const start = now()
+    const page = await tetherCall(() => tether.historySearch(query, options))
+    const items = page.items.filter((item) => session || !isTestRun(item.session))
+    const covers = new Set(page.covers)
+    const searched = { ...page.searched }
+    // Only retained history rows are eligible. The chat owner supplies the bodies,
+    // using exactly the event ordering (including non-text blocks) of the jump route.
+    const testing = new Set<string>()
+    if (
+      !cursor &&
+      chats &&
+      (!tool || tool === 'aico-agent') &&
+      (!session || tool === 'aico-agent')
+    ) {
+      covers.add('aico-agent')
+      const match = conversationMatcher(query)
+      const eligible = page.chats ?? []
+      if (!session && !project) {
+        const kept = new Set(eligible.map((row) => row.id))
+        chatIndex.prune((key) => kept.has(key))
+      }
+      let slice = performance.now()
+      for (const row of eligible) {
+        if (performance.now() - slice > 12) {
+          await new Promise<void>((resolve) => setImmediate(resolve))
+          slice = performance.now()
+        }
+        if (gone.signal.aborted) break
+        if (!session && isTestRun(row)) continue
+        const id = row.id.slice('aico-agent:'.length)
+        if ((session && session !== id) || !chats.has(id)) continue
+        let cached = chatIndex.get(row.id)
+        if (!cached) {
+          const chat = chats.get(id)
+          if (!session && chat.testing) continue
+          const messages = chatEventList(chat.messages).flatMap(
+            ({ offset, at, role, kind, text }) =>
+              kind === 'text' && (role === 'user' || role === 'assistant')
+                ? [conversationMessage({ offset, at, role, kind, text })]
+                : [],
+          )
+          const bytes = messages.reduce((sum, msg) => sum + messageBytes(msg), 256)
+          const dispose = chats.subscribe(id, () => chatIndex.remove(row.id))
+          cached = { messages, testing: chat.testing, dispose, bytes }
+          chatIndex.put(row.id, cached)
+        }
+        if (!session && cached.testing) continue
+        searched.sessions++
+        if (row.startedAt !== null)
+          searched.since = Math.min(searched.since ?? Infinity, row.startedAt)
+        const found = searchMessages(cached.messages, match, hits, skip)
+        if (cached.testing) testing.add(row.id)
+        if (found.matches) items.push({ session: row, ...found })
+      }
+    }
+    const exact = (item: HistorySearchResult) =>
+      Number(item.hits[0]?.match?.toLowerCase() === query.toLowerCase())
+    if (!session)
+      items.sort(
+        (a, b) =>
+          exact(b) - exact(a) ||
+          (b.session.endedAt ?? b.session.startedAt ?? 0) -
+            (a.session.endedAt ?? a.session.startedAt ?? 0),
+      )
+    const stop = page.stop ?? (!session && items.length > limit ? 'limit' : null)
+    searched.ms = now() - start
+    return {
+      query,
+      ...(page.next && { next: page.next }),
+      searched,
+      covers: [...covers],
+      stop,
+      more: !!stop,
+      items: (session ? items : items.slice(0, limit)).map((item) => ({
+        ...item,
+        session: { ...item.session, test: testing.has(item.session.id) || isTestRun(item.session) },
+      })),
     }
   })
   // Before '/api/history/:id', which would take "search" for an id.
@@ -152,6 +282,7 @@ export function registerHistoryRoutes(
       limit: number(ctx.query.get('limit')),
       before: number(ctx.query.get('before')),
       from: number(ctx.query.get('from')),
+      ...(ctx.query.get('full') === '1' && { full: 1 as const }),
     }
     const id = ctx.params.id.startsWith('aico-agent:')
       ? ctx.params.id.slice('aico-agent:'.length)

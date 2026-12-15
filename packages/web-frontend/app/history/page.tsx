@@ -20,6 +20,7 @@ function History() {
     <HistoryPage
       session={params.get('session') ?? ''}
       at={offsetOf(params.get('at'))}
+      part={offsetOf(params.get('part'))}
       search={params.get('q') ?? ''}
       failedOnly={params.get('standing') === 'failed'}
       initialTab={tab}

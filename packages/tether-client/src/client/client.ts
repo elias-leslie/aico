@@ -215,13 +215,32 @@ export class TetherClient {
   /** Text search through past Claude Code, Codex and Pi sessions, newest first. */
   historySearch(
     text: string,
-    options: { limit?: number; tool?: string; project?: string; signal?: AbortSignal } = {},
+    options: {
+      limit?: number
+      tool?: string
+      project?: string
+      session?: string
+      messages?: boolean
+      cursor?: string
+      skip?: number
+      hits?: number
+      signal?: AbortSignal
+    } = {},
   ): Promise<HistorySearchPage> {
     const query = new URLSearchParams({ q: text })
     if (options.limit) query.set('limit', String(options.limit))
     if (options.tool) query.set('tool', options.tool)
     if (options.project) query.set('project', options.project)
-    return this.json('GET', `/v1/history/search?${query}`, undefined, {
+    if (options.session !== undefined) query.set('session', options.session)
+    if (options.cursor) query.set('cursor', options.cursor)
+    if (options.skip) query.set('skip', String(options.skip))
+    if (options.hits) query.set('hits', String(options.hits))
+    // A separate path fails closed on an older daemon that would ignore a session filter.
+    const path =
+      options.messages || options.session !== undefined
+        ? '/v1/history/search/messages'
+        : '/v1/history/search'
+    return this.json('GET', `${path}?${query}`, undefined, {
       timeoutMs: 60_000,
       signal: options.signal,
     })
@@ -240,7 +259,7 @@ export class TetherClient {
 
   historyEvents(
     id: string,
-    options: { limit?: number; before?: number; from?: number } = {},
+    options: { limit?: number; before?: number; from?: number; full?: 1 } = {},
   ): Promise<HistoryEventPage> {
     const query = new URLSearchParams()
     for (const [key, value] of Object.entries(options)) {

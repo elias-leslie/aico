@@ -14,6 +14,7 @@
     "./agent-activity": "./src/agent-activity.ts",
     "./agy-lockdown": "./src/agy-lockdown.ts",
     "./backup-targets": "./src/backup-targets.ts",
+    "./conversation-search": "./src/conversation-search.ts",
     "./data-dir": "./src/data-dir.ts",
     "./durable-file": "./src/durable-file.ts",
     "./hlc": "./src/hlc.ts",
@@ -28,6 +29,7 @@
     "./status-order": "./src/status-order.ts",
     "./backup-count": "./src/backup-count.ts",
     "./suggest": "./src/suggest.ts",
+    "./test-runs": "./src/test-runs.ts",
     "./time": "./src/time.ts",
     "./tool-login": "./src/tool-login.ts"
   },

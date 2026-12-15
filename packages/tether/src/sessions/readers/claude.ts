@@ -131,7 +131,7 @@ function read(
         at: at ?? null,
         role: result ? 'tool' : 'user',
         kind: result ? 'tool_result' : 'text',
-        text: clip(text),
+        text: clip(text, result ? undefined : textMax),
       })
     }
     return { fold, events }

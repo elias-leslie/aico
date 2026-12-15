@@ -158,6 +158,24 @@ export function SessionView({
     ? signInToolOf(session.task ?? session.title)
     : null
   const chat = session?.chat === true
+  const canSearchMessages =
+    sessionId &&
+    /^[0-9a-f]{8}$/.test(sessionId) &&
+    authStatus === 'ready' &&
+    !isCollaborator &&
+    !session?.host &&
+    session?.mode &&
+    session.mode !== 'shell'
+  const conversation = canSearchMessages
+    ? {
+        session: sessionId,
+        tool: chat
+          ? 'aico-agent'
+          : session.mode === 'claude'
+            ? 'claude-code'
+            : session.mode,
+      }
+    : undefined
 
   // Close the floating find bar when switching sessions.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset when session changes
@@ -166,10 +184,10 @@ export function SessionView({
   }, [sessionId])
 
   const openFind = useCallback(() => {
-    if (!sessionId || chat) return
+    if (!sessionId || (chat && !canSearchMessages)) return
     setFindOpen(true)
     setFindFocusNonce((count) => count + 1)
-  }, [chat, sessionId])
+  }, [chat, canSearchMessages, sessionId])
 
   useOutputFindRequests(openFind)
 
@@ -488,6 +506,27 @@ export function SessionView({
     )
   }
 
+  const findBar = (
+    <OutputFindBar
+      key={sessionKey}
+      conversation={conversation}
+      onMessage={(href) => (frame ? frame.open(href) : router.push(href))}
+      isOpen={findOpen}
+      focusNonce={findFocusNonce}
+      onClose={() => setFindOpen(false)}
+      isMobile={isMobile}
+      onSearch={(query, options) =>
+        handleRef.current?.search(query, options) ?? {
+          query,
+          totalMatches: 0,
+          activeIndex: -1,
+          found: false,
+        }
+      }
+      onClearSearch={() => handleRef.current?.clearSearch()}
+    />
+  )
+
   if (session.chat && sessionId)
     return (
       <>
@@ -495,6 +534,8 @@ export function SessionView({
         <ChatSession
           key={sessionId}
           id={sessionId}
+          onFind={conversation ? openFind : undefined}
+          findBar={conversation ? findBar : undefined}
           project={session.projectLabel}
           onBack={onChatBack}
           onImages={openImages && (images.resume ?? openImages)}
@@ -614,23 +655,7 @@ export function SessionView({
             boxShadow: 'inset 0 0 0 1px var(--frame-edge)',
           }}
         >
-          {sessionId && !chat && (
-            <OutputFindBar
-              isOpen={findOpen}
-              focusNonce={findFocusNonce}
-              onClose={() => setFindOpen(false)}
-              isMobile={isMobile}
-              onSearch={(query, options) =>
-                handleRef.current?.search(query, options) ?? {
-                  query,
-                  totalMatches: 0,
-                  activeIndex: -1,
-                  found: false,
-                }
-              }
-              onClearSearch={() => handleRef.current?.clearSearch()}
-            />
-          )}
+          {sessionId && findBar}
           {sessionId && !chat && (
             <TerminalComponent
               key={`${sessionId}:${refreshVersion}`}

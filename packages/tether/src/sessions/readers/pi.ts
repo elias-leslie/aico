@@ -59,7 +59,7 @@ function read(
         fold.doing = null
       }
       if (wantEvents && text)
-        events.push({ at: at ?? null, role: 'user', kind: 'text', text: clip(text) })
+        events.push({ at: at ?? null, role: 'user', kind: 'text', text: clip(text, textMax) })
     } else if (role === 'toolResult') {
       if (wantEvents) {
         const text = textOf(message.content)

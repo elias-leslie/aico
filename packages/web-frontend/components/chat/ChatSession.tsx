@@ -46,6 +46,8 @@ interface ChatOptions {
   id: string
   project?: string | null
   onBack?: () => void
+  onFind?: () => void
+  findBar?: ReactNode
   onImages?: () => void
   reviewing?: boolean
 }
@@ -60,6 +62,8 @@ function ChatSessionBody({
   id,
   project,
   onBack,
+  onFind,
+  findBar,
   onImages,
   reviewing,
 }: ChatOptions) {
@@ -218,6 +222,7 @@ function ChatSessionBody({
   return (
     <div className="aico-chat" data-typing={typing || undefined}>
       <ChatHeader
+        onFind={onFind}
         project={project}
         onImages={onImages}
         reviewing={reviewing}
@@ -237,6 +242,7 @@ function ChatSessionBody({
         }
         onDetails={() => setDetails(!details)}
       />
+      {findBar && <div className="relative">{findBar}</div>}
       <div className="chat-layout">
         <div className="chat-main">
           <div

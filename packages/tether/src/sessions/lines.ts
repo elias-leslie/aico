@@ -165,6 +165,7 @@ export function readBackward(
   if (before <= 0) return 0
   const fd = openSync(path, 'r')
   try {
+    if (before > statSync(path).size) return 0
     let lineEnd = before
     let position = before - 1 // the last line's newline is not content
     let carry: Buffer[] = []
@@ -184,6 +185,7 @@ export function readBackward(
       if (read >= budget) return lineEnd
       const start = Math.max(0, position - CHUNK)
       const chunk = readAt(fd, start, position - start)
+      if (!chunk.length) return 0
       read += chunk.length
       let cut = chunk.length
       while (cut > 0) {

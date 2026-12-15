@@ -62,9 +62,8 @@ function EventItem({
   useEffect(() => {
     const box = found.current
     const first = box?.querySelector('mark')
-    if (box && first)
-      box.scrollTop = Math.max(0, first.offsetTop - box.clientHeight / 3)
-  }, [event.offset, mark])
+    if (box && first) first.scrollIntoView?.({ block: 'center' })
+  }, [event.offset, event.text, mark])
   const when = event.at === null ? '' : clock(event.at)
   const head = (
     <>
@@ -131,12 +130,14 @@ function EventItem({
 export function HistoryTranscript({
   id,
   at = null,
+  part = null,
   mark = '',
   embedded = false,
 }: {
   id: string
   /** A search hit's byte offset: that message is shown first, marked. */
   at?: number | null
+  part?: number | null
   /** The search text: marked in that message. */
   mark?: string
   /** Inside a row of the side's Recent section: no page header or totals (the row has them), just the reply and the messages. */
@@ -165,7 +166,14 @@ export function HistoryTranscript({
   const detail = useHistorySession(id)
   const newest = useHistoryEvents(id)
   const match = useHistoryEventAt(id, at)
-  const matched = match.data?.items.find((event) => event.offset === at)
+  const needle = mark.trim().replace(/\s+/g, ' ').toLowerCase()
+  const matched = match.data?.items.find(
+    (event, index) =>
+      event.offset === at &&
+      (part === null || part === index) &&
+      (!needle ||
+        event.text.replace(/\s+/g, ' ').toLowerCase().includes(needle)),
+  )
   const [older, setOlder] = useState<HistoryEvent[]>([])
   const [cursor, setCursor] = useState<number | null | undefined>(undefined)
   const [loadingOlder, setLoadingOlder] = useState(false)
@@ -285,6 +293,38 @@ export function HistoryTranscript({
         </header>
       )}
 
+      {at !== null && (
+        <section
+          aria-label="Matching message"
+          className="history-match"
+          data-testid="history-match"
+        >
+          <h2 className="lantern-sec">
+            {matched || !needle ? 'Found here' : 'Search result'}
+            <Link href={sessionHref(id)} className="n">
+              Show without the marker
+            </Link>
+          </h2>
+          {match.isPending && (
+            <p className="status-muted">Loading the matching message…</p>
+          )}
+          {match.isError && (
+            <p className="status-muted" role="alert">
+              {refusal(match.error, 'Couldn’t load the matching message')} The
+              transcript below still reads fine.
+            </p>
+          )}
+          {match.data && !matched && (
+            <p className="status-muted">
+              That message is no longer in the transcript.
+            </p>
+          )}
+          {matched && (
+            <EventItem openPath={openPath} event={matched} mark={mark.trim()} />
+          )}
+        </section>
+      )}
+
       {detail.isPending && (
         <p className="status-muted">Loading this session…</p>
       )}
@@ -378,38 +418,6 @@ export function HistoryTranscript({
             className="lantern-ask-body"
             onOpenPath={openPath}
           />
-        </section>
-      )}
-
-      {at !== null && (
-        <section
-          aria-label="Matching message"
-          className="history-match"
-          data-testid="history-match"
-        >
-          <h2 className="lantern-sec">
-            Found here
-            <Link href={sessionHref(id)} className="n">
-              Show without the marker
-            </Link>
-          </h2>
-          {match.isPending && (
-            <p className="status-muted">Loading the matching message…</p>
-          )}
-          {match.isError && (
-            <p className="status-muted" role="alert">
-              {refusal(match.error, 'Couldn’t load the matching message')} The
-              transcript below still reads fine.
-            </p>
-          )}
-          {match.data && !matched && (
-            <p className="status-muted">
-              That message is no longer in the transcript.
-            </p>
-          )}
-          {matched && (
-            <EventItem openPath={openPath} event={matched} mark={mark.trim()} />
-          )}
         </section>
       )}
 

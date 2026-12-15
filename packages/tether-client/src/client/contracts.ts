@@ -456,6 +456,8 @@ export interface HistorySearchHit {
   kind: 'text' | 'thinking' | 'tool_call' | 'tool_result' | 'note'
   tool?: string
   snippet: string
+  match?: string
+  part?: number
 }
 
 export interface HistorySearchResult {
@@ -465,9 +467,11 @@ export interface HistorySearchResult {
 }
 
 export interface HistorySearchPage {
+  next?: string
   query: string
   items: HistorySearchResult[]
-  /** The tools read; the Aico agent and agy keep nothing a search can read yet. */
+  /** The app searches retained chats using its own reader. */
+  chats?: HistorySession[]
   covers: HistorySession['tool'][]
   /** What was read: the conversations (newest first), the start of the oldest, the bytes. */
   searched: { sessions: number; since: number | null; bytes: number; ms: number }

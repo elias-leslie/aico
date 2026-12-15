@@ -291,6 +291,33 @@ describe('session history', () => {
     expect((await call('GET', '/api/history/search')).status).toBe(400)
   })
 
+  it('forwards an explicit search scope and rejects blank or malformed session ids', async () => {
+    const path = '/api/history/search/messages?q=signifigance&tool=codex&project=demo&session='
+    expect((await call('GET', path)).status).toBe(400)
+    expect((await call('GET', path + 'bad')).status).toBe(400)
+    expect((await call('GET', path + 'ab12cd34')).status).toBe(200)
+    expect(tether.callsOf('historySearch')).toEqual([
+      [
+        'signifigance',
+        {
+          limit: 30,
+          hits: 20,
+          skip: 0,
+          tool: 'codex',
+          project: 'demo',
+          session: 'ab12cd34',
+          messages: true,
+          signal: expect.any(AbortSignal),
+        },
+      ],
+    ])
+    await call('GET', '/api/history/codex%3Aa/events?from=1200000000&limit=1&full=1')
+    expect(tether.callsOf('historyEvents')[0]).toEqual([
+      'codex:a',
+      { from: 1200000000, limit: 1, full: 1 },
+    ])
+  })
+
   it('answers a missing session and a removed transcript in words', async () => {
     expect((await call('GET', '/api/history/missing')).status).toBe(404)
     expect(await call('GET', '/api/history/gone/events')).toMatchObject({ status: 410 })
@@ -1032,6 +1059,16 @@ describe('panes', () => {
     }
 
     try {
+      for (const suffix of ['', '&session=ab12cd34&tool=codex']) {
+        const result = await fetch(
+          `http://127.0.0.1:${collabPort}/api/history/search/messages?q=hello${suffix}`,
+          {
+            headers: { origin: 'https://collab.example', 'cf-ray': 'test-ray' },
+          },
+        )
+        expect(result.status).toBe(403)
+      }
+      expect(collabTether.callsOf('historySearch')).toEqual([])
       // 1. Collaborator cannot override working_dir outside authorized project root.
       const badDir = await postPane({
         pane_type: 'project',

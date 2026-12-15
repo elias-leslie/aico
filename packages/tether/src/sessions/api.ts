@@ -3,13 +3,21 @@
 // `PUT /v1/history/aico-agent/:run`: the Aico agent pushes a run's totals and
 // turns at its start and end (it keeps no transcript Tether reads).
 
-import { HttpError, onlyFields, type Router, readJsonObject, sendJson } from '@aico/shared/http'
+import {
+  type Handler,
+  HttpError,
+  onlyFields,
+  type Router,
+  readJsonObject,
+  sendJson,
+} from '@aico/shared/http'
 import type { History, PushedRun, RunTurn } from './history'
 import type { Outcome } from './types'
 
 function count(value: string | null, field: string): number | undefined {
   if (value === null) return undefined
-  if (!/^\d{1,9}$/.test(value)) throw new HttpError(400, 'invalid_query', { field })
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)))
+    throw new HttpError(400, 'invalid_query', { field })
   return Number(value)
 }
 
@@ -94,6 +102,34 @@ export function registerHistoryRoutes(router: Router, history: History): void {
     if (!row) throw new HttpError(404, 'unknown_session')
     return row
   }
+  const search =
+    (messages: boolean): Handler =>
+    async (_req, res, _params, query) => {
+      // A client that goes away (a newer search replaced this one) ends the read.
+      const gone = new AbortController()
+      res.once('close', () => gone.abort())
+      const text = (query.get('q') ?? '').trim()
+      if (text.length < 2 || text.length > 200)
+        throw new HttpError(400, 'invalid_query', { field: 'q' })
+      const session = query.get('session') ?? undefined
+      if (session !== undefined && !/^[0-9a-f]{8}$/.test(session))
+        throw new HttpError(400, 'invalid_query', { field: 'session' })
+      sendJson(
+        res,
+        200,
+        await history.search(text, {
+          limit: count(query.get('limit'), 'limit'),
+          tool: query.get('tool') ?? undefined,
+          project: query.get('project') ?? undefined,
+          messages,
+          cursor: messages ? (query.get('cursor') ?? undefined) : undefined,
+          skip: messages && session ? count(query.get('skip'), 'skip') : undefined,
+          session,
+          hits: count(query.get('hits'), 'hits'),
+          signal: gone.signal,
+        }),
+      )
+    }
   router
     .add('PUT', '/v1/history/owner', async (req, res) => {
       const body = await readJsonObject(req)
@@ -121,31 +157,16 @@ export function registerHistoryRoutes(router: Router, history: History): void {
       const run = parsePushedRun(params.run ?? '', await readJsonObject(req))
       sendJson(res, 200, { kept: history.record(run) })
     })
-    .add('GET', '/v1/history/search', async (_req, res, _params, query) => {
-      // A client that goes away (a newer search replaced this one) ends the read.
-      const gone = new AbortController()
-      res.once('close', () => gone.abort())
-      const text = (query.get('q') ?? '').trim()
-      if (text.length < 2 || text.length > 200)
-        throw new HttpError(400, 'invalid_query', { field: 'q' })
-      sendJson(
-        res,
-        200,
-        await history.search(text, {
-          limit: count(query.get('limit'), 'limit'),
-          tool: query.get('tool') ?? undefined,
-          project: query.get('project') ?? undefined,
-          hits: count(query.get('hits'), 'hits'),
-          signal: gone.signal,
-        }),
-      )
-    })
+    .add('GET', '/v1/history/search', search(false))
+    .add('GET', '/v1/history/search/messages', search(true))
     .add('GET', '/v1/history/:id', (_req, res, params) => {
       sendJson(res, 200, history.get(find(params.id)))
     })
     .add('GET', '/v1/history/:id/events', (_req, res, params, query) => {
       const row = find(params.id)
+      const single = query.get('full') === '1' && query.get('limit') === '1' && query.has('from')
       const page = history.events(row, {
+        textMax: single ? Infinity : undefined,
         limit: count(query.get('limit'), 'limit'),
         before: count(query.get('before'), 'before'),
         from: count(query.get('from'), 'from'),

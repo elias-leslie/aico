@@ -268,3 +268,22 @@
     transition-duration: 0.01s;
   }
 }
+
+.message {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+
+.message .hitLabel {
+  color: var(--mist);
+  font-size: 11.5px;
+}
+
+.hit mark {
+  background: rgb(var(--lantern-rgb) / 0.24);
+  color: var(--bone);
+  font-weight: 600;
+}

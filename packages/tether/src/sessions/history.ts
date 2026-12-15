@@ -13,8 +13,16 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, delimiter, join } from 'node:path'
+import {
+  CONVERSATION_LIMIT,
+  conversationMatcher,
+  MESSAGE_PAGE_SIZE,
+  searchMessages,
+} from '@aico/shared/conversation-search'
 import { maskKnownSecrets } from '@aico/shared/secrets'
+import { isTestRun } from '@aico/shared/test-runs'
 import { completeEnd, edgeHash, fileFacts, readBackward, readForward } from './lines'
+import { MessageIndex } from './message-search'
 import { READERS, readerFor, readLine } from './readers'
 import { type SearchHit, type SearchRun, searchFile, stopOf } from './search'
 import type {
@@ -43,6 +51,8 @@ export interface HistoryOptions {
   keepMs?: number
   /** Bytes one `search()` reads at most (the rest of the history is reported as unread). */
   searchBytes?: number
+  /** Estimated bytes retained for repeat message searches. */
+  searchCacheBytes?: number
   /** Milliseconds one `search()` runs at most. */
   searchMs?: number
 }
@@ -133,9 +143,13 @@ export interface SearchResult {
 }
 
 export interface SearchPage {
+  /** Where a budget-limited message search can resume. */
+  next?: string
   query: string
   items: SearchResult[]
-  /** The tools read; agy and the Aico agent keep nothing a search can read yet. */
+  /** Eligible retained chats for the web server to search where their messages live. */
+  chats?: SessionSummary[]
+  /** Tools searched by Tether. */
   covers: HistoryTool[]
   /** The conversations read (a part of one counts), the start of the oldest of them, the
    * bytes read and the time taken. Newest first, so older ones past `sessions` are unread
@@ -229,6 +243,7 @@ export interface HistoryDb {
 }
 
 export class History {
+  private readonly messages: MessageIndex
   private readonly now: () => number
   /** Codex keeps thread names in one index file; its facts at the last read. */
   private codexIndex: { path: string; mtime: number; size: number; names: Map<string, string> }[] =
@@ -254,7 +269,9 @@ export class History {
       keepMs: options.keepMs ?? 90 * DAY,
       searchBytes: options.searchBytes ?? 1 << 30,
       searchMs: options.searchMs ?? 10_000,
+      searchCacheBytes: options.searchCacheBytes ?? 64 << 20,
     }
+    this.messages = new MessageIndex(this.options.searchCacheBytes)
   }
 
   // --- ingestion ------------------------------------------------------------
@@ -514,7 +531,10 @@ export class History {
     let totals = row ? { ...row } : this.blankRow(id, reader.tool, file, facts)
     let rewritten = false
     if (row && offset > 0) {
+      // An in-place edit can leave the first and last hash windows untouched.
       const same =
+        facts.inode === row.file_inode &&
+        (facts.mtime === row.file_mtime || facts.size > row.file_size) &&
         facts.size >= offset &&
         edgeHash(file.path, 'head', offset) === row.head_hash &&
         edgeHash(file.path, 'tail', offset) === row.tail_hash
@@ -545,6 +565,7 @@ export class History {
       await yieldLoop()
     }
     if (blockedCwd) {
+      this.messages.remove(file.path)
       this.db.prepare('DELETE FROM transcripts WHERE path = ?').run(file.path)
       this.insertIgnored(id, reader.tool, file.path, facts)
       return spent
@@ -564,6 +585,7 @@ export class History {
     totals.head_hash = edgeHash(file.path, 'head', offset)
     totals.tail_hash = edgeHash(file.path, 'tail', offset)
     totals.reader_state = JSON.stringify(state)
+    if (rewritten) this.messages.remove(file.path)
     this.save(totals, written, rewritten)
     return spent
   }
@@ -693,9 +715,10 @@ export class History {
   }
 
   private prune(): void {
-    this.db
-      .prepare('DELETE FROM transcripts WHERE COALESCE(ended_at, file_mtime) < ?')
-      .run(this.now() - this.options.keepMs)
+    const expired = this.db
+      .prepare('DELETE FROM transcripts WHERE COALESCE(ended_at, file_mtime) < ? RETURNING path')
+      .all(this.now() - this.options.keepMs) as { path: string }[]
+    for (const { path } of expired) this.messages.remove(path)
   }
 
   // --- pushed runs ----------------------------------------------------------
@@ -763,6 +786,10 @@ export class History {
   list(
     options: { limit?: number; tool?: string; project?: string; session?: string } = {},
   ): SessionSummary[] {
+    return this.rows(options, Math.min(Math.max(options.limit ?? 50, 1), 500)).map(summaryOf)
+  }
+
+  private rows(options: { tool?: string; project?: string; session?: string }, limit?: number) {
     const where = ['ignored = 0', 'parent_id IS NULL']
     const args: (string | number)[] = []
     // Antigravity transcripts have no cwd. Only an explicit tool + session
@@ -789,16 +816,16 @@ export class History {
       where.push('id IN (SELECT transcript_id FROM transcript_owners WHERE session_id = ?)')
       args.push(options.session)
     }
-    const limit = Math.min(Math.max(options.limit ?? 50, 1), 500)
+
     const rows = this.db
       .prepare(
         `SELECT t.*, (SELECT session_id FROM transcript_owners WHERE transcript_id = t.id) AS bound_session,
           (SELECT count(*) FROM transcript_files f WHERE f.transcript_id = t.id) AS files_written
          FROM transcripts t WHERE ${where.join(' AND ')}
-         ORDER BY COALESCE(ended_at, file_mtime) DESC LIMIT ${limit}`,
+         ORDER BY COALESCE(ended_at, file_mtime) DESC, t.id ${limit === undefined ? '' : `LIMIT ${limit}`}`,
       )
       .all(...args) as unknown as (Row & { files_written: number })[]
-    return rows.map(summaryOf)
+    return rows
   }
 
   /** Text search over the kept conversations of Claude Code, Codex and Pi, newest first. A
@@ -810,6 +837,10 @@ export class History {
       limit?: number
       tool?: string
       project?: string
+      session?: string
+      messages?: boolean
+      cursor?: string
+      skip?: number
       hits?: number
       /** Aborted when the caller goes away: the search ends at the next chunk. */
       signal?: AbortSignal
@@ -817,30 +848,54 @@ export class History {
   ): Promise<SearchPage> {
     const started = this.now()
     const text = query.trim()
-    const limit = Math.min(Math.max(options.limit ?? 30, 1), 200)
-    const keep = Math.min(Math.max(options.hits ?? 3, 1), 20)
-    const where = [
-      'ignored = 0',
-      'parent_id IS NULL',
-      'cwd IS NOT NULL',
-      `tool IN (${SEARCHED_TOOLS.map(() => '?').join(', ')})`,
-    ]
-    const args: string[] = [...SEARCHED_TOOLS]
-    if (options.tool) {
-      where.push('tool = ?')
-      args.push(options.tool)
+    const limit = Math.min(Math.max(options.limit ?? CONVERSATION_LIMIT, 1), 200)
+    const keep = Math.min(Math.max(options.hits ?? 3, 1), MESSAGE_PAGE_SIZE)
+    const tools: HistoryTool[] =
+      options.tool === 'agy' && options.session ? ['agy'] : SEARCHED_TOOLS
+    const eligible = this.rows(options).filter(
+      (row) => !options.messages || options.session || !isTestRun(row),
+    )
+    const rows = eligible.filter((row) => tools.includes(row.tool as HistoryTool))
+    // Antigravity has no cwd. Search only explicit bindings to local open sessions,
+    // under the same budget and project exclusions as the other providers.
+    if (options.messages && !options.session && !options.project && !options.tool) {
+      const owners = this.db
+        .prepare(
+          "SELECT id,project_id as project,project_root as cwd FROM sessions WHERE tool='agy'",
+        )
+        .all() as { id: string; project: string | null; cwd: string | null }[]
+      for (const owner of owners) {
+        if (!isTestRun(owner)) rows.push(...this.rows({ tool: 'agy', session: owner.id }))
+      }
+      if (owners.length)
+        rows.sort(
+          (a, b) =>
+            (b.ended_at ?? b.file_mtime) - (a.ended_at ?? a.file_mtime) || a.id.localeCompare(b.id),
+        )
     }
-    if (options.project) {
-      where.push('project = ?')
-      args.push(options.project)
-    }
-    const rows = this.db
-      .prepare(
-        `SELECT t.*, (SELECT count(*) FROM transcript_files f WHERE f.transcript_id = t.id) AS files_written
-         FROM transcripts t WHERE ${where.join(' AND ')}
-         ORDER BY COALESCE(ended_at, file_mtime) DESC`,
-      )
-      .all(...args) as unknown as (Row & { files_written: number })[]
+    const chats =
+      options.messages && !options.cursor && (!options.tool || options.tool === PUSHED_TOOL)
+        ? (options.session && options.tool === PUSHED_TOOL
+            ? this.rows({ tool: PUSHED_TOOL, project: options.project }).filter(
+                (row) => row.id === `${PUSHED_TOOL}:${options.session}`,
+              )
+            : eligible.filter((row) => row.tool === PUSHED_TOOL)
+          ).map(summaryOf)
+        : undefined
+    const needle = text.replace(/\s+/g, ' ').toLowerCase()
+    const match = options.messages ? conversationMatcher(needle) : null
+    const exact = (item: SearchResult) => Number(item.hits[0]?.match?.toLowerCase() === needle)
+    let exactCount = 0
+    let next: string | undefined
+    // A cursor can only resume a row still eligible in this request's scope.
+    const resume = options.cursor?.match(/^(\d+),(\d+):(.+)$/)
+    const first = options.cursor ? rows.findIndex((row) => row.id === resume?.[3]) : 0
+    let from = Number(resume?.[1] ?? 0)
+    // Scoped results follow transcript order. Carry one position across files and
+    // budget boundaries so a cold read produces exactly the same page as a warm read.
+    const scoped = Boolean(match && options.session)
+    let position = Number(resume?.[2] ?? 0)
+    const resumeAt = (offset: number, id: string) => `${offset},${position}:${id}`
     const items: SearchResult[] = []
     const run: SearchRun = {
       bytes: 0,
@@ -853,9 +908,18 @@ export class History {
     let more = false
     let stop: SearchPage['stop'] = null
     let since: number | null = null
-    for (const row of rows) {
+    let slice = performance.now()
+    if (first < 0 || !Number.isSafeInteger(position) || from > (rows[first]?.read_offset ?? 0)) {
+      stop = 'budget'
+      more = true
+    }
+    for (const row of more ? [] : rows.slice(first)) {
+      if (performance.now() - slice > 12) {
+        await yieldLoop()
+        slice = performance.now()
+      }
       if (!text) break
-      if (items.length >= limit) {
+      if (!scoped && (match ? exactCount : items.length) >= limit) {
         more = true
         stop = 'limit'
         break
@@ -864,26 +928,57 @@ export class History {
       if (why) {
         more = true
         stop = why
+        if (match && read && why === 'budget') next = resumeAt(0, row.id)
         break
       }
-      const found = await searchFile(row, text, keep, run)
+      const block = match ? await this.messages.read(row, run, from) : undefined
+      const found =
+        match && block
+          ? {
+              ...searchMessages(
+                block.messages,
+                match,
+                keep,
+                scoped ? (options.skip ?? 0) - position : undefined,
+              ),
+              complete: block.complete,
+            }
+          : await searchFile(row, text, keep, run)
+      from = 0
       read += 1
       if (row.started_at !== null && (since === null || row.started_at < since))
         since = row.started_at
-      if (found.matches)
-        items.push({ session: summaryOf(row), matches: found.matches, hits: found.hits })
+      if (found.matches) {
+        const item = { session: summaryOf(row), matches: found.matches, hits: found.hits }
+        if (scoped) position += found.matches
+        else if (match) exactCount += exact(item)
+        items.push(item)
+      }
       if (!found.complete) {
         more = true
-        stop = stopOf(run)
+        stop = stopOf(run) ?? 'budget'
+        if (block?.next && stop === 'budget') next = resumeAt(block.next, row.id)
         break
+      }
+    }
+    if (match && !scoped) {
+      items.sort((a, b) => exact(b) - exact(a))
+      if (items.length > limit) {
+        items.length = limit
+        more = true
+        stop ??= 'limit'
       }
     }
     return {
       query: text,
+      ...(chats && { chats }),
+      ...(next && { next }),
       items,
       covers: options.tool
-        ? SEARCHED_TOOLS.filter((tool) => tool === options.tool)
-        : SEARCHED_TOOLS,
+        ? tools.filter((tool) => tool === options.tool)
+        : rows.some((row) => row.tool === 'agy')
+          ? [...tools, 'agy']
+          : tools,
       searched: { sessions: read, since, bytes: run.bytes, ms: this.now() - started },
       more,
       stop,
@@ -1005,6 +1100,8 @@ export class History {
       const reading = readLine(reader, text, state, true, options.textMax)
       return reading ? reading.events.map((event) => ({ ...event, offset })) : []
     }
+    if ((options.before ?? 0) > facts.size || (options.from ?? 0) > facts.size)
+      return { items: [], older: null, newer: null, size: facts.size }
     if (options.from !== undefined) {
       const items: SessionEvent[] = []
       let next = options.from
@@ -1160,7 +1257,7 @@ function positive(value: string | undefined, unit: number): number | undefined {
  * names projects whose transcripts are never read (default: neri);
  * `TETHER_HISTORY_DAYS` is how far back a first pass looks (default 3);
  * `TETHER_HISTORY_SEARCH_MB` and `TETHER_HISTORY_SEARCH_SECONDS` bound one text search
- * (default 1024 and 10).
+ * (default 1024 and 10). `TETHER_HISTORY_CACHE_MB` bounds retained message text (default 64).
  */
 export function historyFromEnv(
   db: HistoryDb,
@@ -1182,6 +1279,7 @@ export function historyFromEnv(
         new RegExp(`(?<![a-z0-9])${word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9])`, 'i'),
     ),
     sinceMs: Number.isFinite(days) && days > 0 ? days * DAY : undefined,
+    searchCacheBytes: positive(env.TETHER_HISTORY_CACHE_MB, 1 << 20),
     searchBytes: positive(env.TETHER_HISTORY_SEARCH_MB, 1 << 20),
     searchMs: positive(env.TETHER_HISTORY_SEARCH_SECONDS, 1000),
   })

@@ -156,13 +156,18 @@ const session = (over: object = {}) => ({
   ...over,
 })
 
-const renderPage = (id = '', at: number | null = null, search = '') => {
+const renderPage = (
+  id = '',
+  at: number | null = null,
+  search = '',
+  part?: number,
+) => {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, retryDelay: 0 } },
   })
   return render(
     <QueryClientProvider client={client}>
-      <HistoryPage session={id} at={at} search={search} />
+      <HistoryPage session={id} at={at} search={search} part={part} />
     </QueryClientProvider>,
   )
 }
@@ -886,6 +891,71 @@ describe('search', () => {
 })
 
 describe('opening a search hit', () => {
+  it('selects the right block on one line and marks text past the preview cut across whitespace', async () => {
+    api.detail = {
+      ...session(),
+      path: '/x',
+      files: [],
+      subagents: { count: 0 },
+    }
+    api.events = {
+      newest: { items: [], older: null, newer: null, size: 0 },
+      at: {
+        items: [
+          {
+            offset: 0,
+            at: null,
+            role: 'assistant',
+            kind: 'thinking',
+            text: 'Unrelated block',
+          },
+          {
+            offset: 0,
+            at: null,
+            role: 'assistant',
+            kind: 'text',
+            text: 'word '.repeat(1100) + 'Significance\nMovement',
+          },
+        ],
+      },
+    }
+    renderPage('codex:abc', 0, 'Significance Movement', 1)
+    const found = await screen.findByTestId('history-match')
+    expect(
+      (await within(found).findByText('Significance Movement')).tagName,
+    ).toBe('MARK')
+    expect(found).not.toHaveTextContent('Unrelated block')
+    expect(api.calls).toContain(
+      '/api/history/codex%3Aabc/events?limit=1&from=0&full=1',
+    )
+  })
+  it('does not present a different message at a reused offset as the match', async () => {
+    api.detail = {
+      ...session(),
+      path: '/x',
+      files: [],
+      subagents: { count: 0 },
+    }
+    api.events = {
+      newest: { items: [], older: null, newer: null, size: 0 },
+      at: {
+        items: [
+          {
+            offset: 0,
+            at: null,
+            role: 'user',
+            kind: 'text',
+            text: 'Replacement text',
+          },
+        ],
+      },
+    }
+    renderPage('codex:abc', 0, 'original phrase', 0)
+    const box = await screen.findByTestId('history-match')
+    await within(box).findByText(/no longer/)
+    expect(box).not.toHaveTextContent('Found here')
+    expect(box).not.toHaveTextContent('Replacement text')
+  })
   it('keeps the matching file address highlighted and tappable', async () => {
     api.detail = {
       ...session(),

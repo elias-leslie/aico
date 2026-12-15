@@ -182,6 +182,112 @@ describe('Panel', () => {
     expect(state.open).toHaveBeenCalledWith('/backups')
   })
 
+  it('opens an earlier message with its real spelling even after a later literal typo', async () => {
+    const fetcher = vi.fn(
+      async (url: string) =>
+        new Response(
+          JSON.stringify(
+            url === '/api/auth/session'
+              ? { role: 'owner' }
+              : !url.startsWith('/api/history/search/messages')
+                ? { hosts: [] }
+                : {
+                    query: 'signifigance',
+                    items: [
+                      {
+                        session: {
+                          id: 'codex:before',
+                          tool: 'codex',
+                          title: 'Planning',
+                        },
+                        hits: [
+                          {
+                            offset: 901,
+                            part: 0,
+                            match: 'signifigance',
+                            snippet: 'signifigance',
+                          },
+                          {
+                            offset: 100,
+                            part: 1,
+                            match: 'Significance',
+                            snippet: 'Significance Movement',
+                          },
+                        ],
+                      },
+                      {
+                        session: {
+                          id: 'pi:test',
+                          tool: 'pi',
+                          title: 'Hidden',
+                          test: true,
+                        },
+                        hits: [
+                          {
+                            offset: 1,
+                            match: 'Significance',
+                            snippet: 'test message',
+                          },
+                        ],
+                      },
+                    ],
+                  },
+          ),
+        ),
+    )
+    vi.stubGlobal('fetch', fetcher)
+    render(<Panel slots={slots} onSelect={vi.fn()} />)
+    const search = screen.getByRole('searchbox')
+    fireEvent.change(search, { target: { value: 'signifigance' } })
+    const original = await screen.findByText('Significance')
+    expect(original.tagName).toBe('MARK')
+    expect(screen.queryByText('test message')).toBeNull()
+    expect(fetcher).toHaveBeenCalledWith(
+      '/api/history/search/messages?q=signifigance',
+      { signal: expect.any(AbortSignal) },
+    )
+    fireEvent.click(original)
+    expect(state.open).toHaveBeenCalledWith(
+      '/history?session=codex%3Abefore&at=100&q=Significance&part=1',
+    )
+  })
+
+  it('keeps the keyboard selection when message results arrive above it', async () => {
+    const response = Promise.withResolvers<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url.startsWith('/api/history/search/messages'))
+          return response.promise
+        return new Response(
+          JSON.stringify(
+            url === '/api/auth/session' ? { role: 'owner' } : { hosts: [] },
+          ),
+        )
+      }),
+    )
+    render(<Panel slots={slots} onSelect={vi.fn()} />)
+    const input = screen.getByRole('searchbox')
+    fireEvent.change(input, { target: { value: 'backups' } })
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    response.resolve(
+      new Response(
+        JSON.stringify({
+          query: 'backups',
+          items: [
+            {
+              session: { id: 'codex:abc', tool: 'codex', title: 'Meeting' },
+              hits: [{ offset: 0, match: 'backups', snippet: 'backups' }],
+            },
+          ],
+        }),
+      ),
+    )
+    await screen.findByRole('option', { name: /Meeting/ })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(state.open).toHaveBeenCalledWith('/backups')
+  })
+
   it('scopes collaborators to Projects, Search, and permitted Changes', async () => {
     vi.stubGlobal(
       'fetch',
@@ -228,5 +334,13 @@ describe('Panel', () => {
     expect(state.open).toHaveBeenCalledWith('/changes')
     fireEvent.focus(screen.getByRole('searchbox'))
     expect(screen.queryByRole('option', { name: /History/ })).toBeNull()
+    fireEvent.change(screen.getByRole('searchbox'), {
+      target: { value: 'signifigance' },
+    })
+    expect(screen.getByText('No matches.')).toBeVisible()
+    expect(fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining('/api/history'),
+      expect.anything(),
+    )
   })
 })

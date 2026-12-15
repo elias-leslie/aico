@@ -19,6 +19,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { Marked } from '@/components/history/Marked'
 import { fetchNotes, noteHref } from '@/lib/api/notes'
 import { apiFetch } from '@/lib/api-fetch'
 import {
@@ -43,6 +44,7 @@ import {
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClickOutside } from '@/lib/hooks/use-click-outside'
 import { useClock } from '@/lib/hooks/use-clock'
+import { useConversationSearch } from '@/lib/hooks/use-conversation-search'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useSessionAttention } from '@/lib/hooks/use-session-attention'
 import {
@@ -311,7 +313,7 @@ function HitIcon({ hit }: { hit: SearchHit }) {
       />
     )
   }
-  if (hit.kind === 'recent')
+  if (hit.kind === 'recent' || hit.kind === 'message')
     return (
       <Clock
         className={`h-3.5 w-3.5 ${styles.hitIcon}`}
@@ -395,22 +397,25 @@ function useSearchNavigation({
 }
 
 function SearchResultsList({
+  messageStatus,
   query,
   groups,
   activeIndex,
   onHover,
   onChoose,
 }: {
+  messageStatus?: string
   query: string
   groups: ReturnType<typeof buildGlobalSearchResults>
   activeIndex: number
-  onHover: (index: number) => void
+  onHover: (id: string) => void
   onChoose: (hit: SearchHit) => void
 }) {
   if (groups.length === 0) {
     return (
       <div className={styles.empty} role="status">
-        {query.trim() ? 'No matches.' : 'Nothing to jump to yet.'}
+        {messageStatus ??
+          (query.trim() ? 'No matches.' : 'Nothing to jump to yet.')}
       </div>
     )
   }
@@ -431,7 +436,7 @@ function SearchResultsList({
                 aria-selected={active}
                 data-active={active ? 'true' : undefined}
                 className={styles.hit}
-                onMouseEnter={() => onHover(index)}
+                onMouseMove={() => onHover(hit.id)}
                 onMouseDown={(event) => {
                   // Keep focus flow smooth so blur does not drop the click.
                   event.preventDefault()
@@ -439,15 +444,37 @@ function SearchResultsList({
                 onClick={() => onChoose(hit)}
               >
                 <HitIcon hit={hit} />
-                <span className={styles.hitLabel}>{hit.label}</span>
-                {hit.detail && (
-                  <span className={styles.hitDetail}>{hit.detail}</span>
+                {hit.kind === 'message' ? (
+                  <span className={styles.message}>
+                    <span className={styles.hitLabel}>{hit.label}</span>
+                    <span>
+                      <Marked text={hit.detail} query={hit.mark} />
+                    </span>
+                  </span>
+                ) : (
+                  <>
+                    <span className={styles.hitLabel}>
+                      {query.trim() ? (
+                        <Marked text={hit.label} query={query} />
+                      ) : (
+                        hit.label
+                      )}
+                    </span>
+                    {hit.detail && (
+                      <span className={styles.hitDetail}>{hit.detail}</span>
+                    )}
+                  </>
                 )}
               </button>
             )
           })}
         </div>
       ))}
+      {messageStatus && (
+        <div role="status" className={styles.empty}>
+          {messageStatus}
+        </div>
+      )}
     </div>
   )
 }
@@ -472,7 +499,7 @@ export function GlobalSearch({
   const queryClient = useContext(QueryClientContext)
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
-  const [activeIndex, setActiveIndex] = useState(0)
+  const [activeId, setActiveId] = useState<string | null>(null)
   const [loaded, setLoaded] = useState<LoadedSearchData>(EMPTY_DATA)
   const rootRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
@@ -481,13 +508,13 @@ export function GlobalSearch({
 
   const close = useCallback(() => {
     setOpen(false)
-    setActiveIndex(0)
+    setActiveId(null)
   }, [])
 
   const closeAndClear = useCallback(() => {
     setOpen(false)
     setQuery('')
-    setActiveIndex(0)
+    setActiveId(null)
   }, [])
 
   const outsideRefs = useMemo(
@@ -498,7 +525,7 @@ export function GlobalSearch({
 
   useGlobalSearchRequests(() => {
     setOpen(true)
-    setActiveIndex(0)
+    setActiveId(null)
     window.requestAnimationFrame(() => {
       inputRef.current?.focus()
       inputRef.current?.select()
@@ -545,19 +572,24 @@ export function GlobalSearch({
     [isCollaborator, permissions?.viewChanges, status, loaded.billingEnabled],
   )
 
+  const owner = status === 'ready' && !isCollaborator
+  const messages = useConversationSearch(open && owner ? query : null)
   const groups = useMemo(
     () =>
       buildGlobalSearchResults({
         query,
         liveSessions,
-        recentSessions: loaded.recentSessions,
+        messages: messages.page,
+        recentSessions: owner ? loaded.recentSessions : [],
         projects: loaded.projects,
         pages,
-        notes: loaded.notes,
+        notes: owner ? loaded.notes : [],
         liveConversationIds: loaded.liveConversationIds,
       }),
     [
       liveSessions,
+      messages.page,
+      owner,
       loaded.liveConversationIds,
       loaded.notes,
       loaded.projects,
@@ -571,8 +603,11 @@ export function GlobalSearch({
     () => groups.flatMap((group) => group.items),
     [groups],
   )
-  const boundedIndex =
-    flatHits.length > 0 ? Math.min(activeIndex, flatHits.length - 1) : 0
+  // Async message results can insert a group above an explicit selection.
+  const boundedIndex = Math.max(
+    0,
+    flatHits.findIndex((hit) => hit.id === activeId),
+  )
 
   const navigate = useSearchNavigation({
     slots,
@@ -593,13 +628,15 @@ export function GlobalSearch({
     if (event.key === 'ArrowDown' && flatHits.length > 0) {
       event.preventDefault()
       setOpen(true)
-      setActiveIndex((prev) => (prev + 1) % flatHits.length)
+      setActiveId(flatHits[(boundedIndex + 1) % flatHits.length].id)
       return
     }
     if (event.key === 'ArrowUp' && flatHits.length > 0) {
       event.preventDefault()
       setOpen(true)
-      setActiveIndex((prev) => (prev - 1 + flatHits.length) % flatHits.length)
+      setActiveId(
+        flatHits[(boundedIndex - 1 + flatHits.length) % flatHits.length].id,
+      )
       return
     }
     if (event.key === 'Enter') {
@@ -634,7 +671,7 @@ export function GlobalSearch({
           onChange={(event) => {
             setQuery(event.target.value)
             setOpen(true)
-            setActiveIndex(0)
+            setActiveId(null)
           }}
           onKeyDown={onInputKeyDown}
         />
@@ -646,7 +683,7 @@ export function GlobalSearch({
           aria-label="Clear search"
           onClick={() => {
             setQuery('')
-            setActiveIndex(0)
+            setActiveId(null)
             inputRef.current?.focus()
           }}
         >
@@ -703,9 +740,10 @@ export function GlobalSearch({
               <div className={styles.popoverResults}>
                 <SearchResultsList
                   query={query}
+                  messageStatus={messages.status}
                   groups={groups}
                   activeIndex={boundedIndex}
-                  onHover={setActiveIndex}
+                  onHover={setActiveId}
                   onChoose={navigate}
                 />
               </div>
@@ -745,9 +783,10 @@ export function GlobalSearch({
         >
           <SearchResultsList
             query={query}
+            messageStatus={messages.status}
             groups={groups}
             activeIndex={boundedIndex}
-            onHover={setActiveIndex}
+            onHover={setActiveId}
             onChoose={navigate}
           />
         </div>

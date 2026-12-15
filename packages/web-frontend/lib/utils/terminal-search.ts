@@ -1,3 +1,4 @@
+import { conversationMatcher } from '@aico/shared/conversation-search'
 import type {
   TerminalSearchDirection,
   TerminalSearchResult,
@@ -38,24 +39,20 @@ export function findTerminalSearchMatches(
   const trimmed = query.trim()
   if (!trimmed) return []
 
-  const needle = trimmed.toLocaleLowerCase()
-  const matches: TerminalSearchMatch[] = []
-
+  const find = conversationMatcher(trimmed)
+  const exact: TerminalSearchMatch[] = []
+  const close: TerminalSearchMatch[] = []
   for (const [lineIndex, line] of lines.entries()) {
-    const haystack = line
-      .replaceAll(ANSI_SEARCH_ESCAPE_REGEX, '')
-      .toLocaleLowerCase()
-    let offset = 0
-
-    while (offset <= haystack.length - needle.length) {
-      const column = haystack.indexOf(needle, offset)
-      if (column === -1) break
-      matches.push({ line: lineIndex, column, length: trimmed.length })
-      offset = column + Math.max(needle.length, 1)
+    for (const match of find(line.replaceAll(ANSI_SEARCH_ESCAPE_REGEX, ''))) {
+      const list = match.exact ? exact : close
+      list.push({
+        line: lineIndex,
+        column: match.start,
+        length: match.text.length,
+      })
     }
   }
-
-  return matches
+  return exact.concat(close)
 }
 
 export function getTerminalSearchIndex(

@@ -39,6 +39,7 @@ const rules: RoleRules = {
 let folder: string
 let base: string
 let chats: ChatSessions
+let tether: FakeTether
 let store: WebStore
 let server: ReturnType<typeof createWebServer>
 let db: ReturnType<typeof openAgentDb>
@@ -125,7 +126,7 @@ beforeEach(async () => {
       return readChatAttachments(ids, captures)
     },
   })
-  const tether = new FakeTether()
+  tether = new FakeTether()
   store = new WebStore(':memory:')
   const asks = {
     list: async () => (asksStalled ? new Promise<Ask[]>(() => {}) : questions),
@@ -488,6 +489,39 @@ describe('Aico chat routes', () => {
     expect(ended.lastReplyAt).toBeGreaterThan(0)
     expect(ended.messages.length).toBeGreaterThan(0)
     expect(questions).toEqual([])
+  })
+  it('searches retained chat text only, reuses event offsets and updates after new messages', async () => {
+    const id = await start()
+    const path = `/api/history/search/messages?q=signifigance&tool=aico-agent&session=${id}`
+    let retained = true
+    tether.historySearch = async (query: string) => ({
+      query,
+      covers: [],
+      items: [],
+      more: false,
+      searched: { sessions: 0, since: null, bytes: 0, ms: 1 },
+      chats: retained ? [{ id: `aico-agent:${id}`, tool: 'aico-agent', startedAt: 1 }] : [],
+    })
+    expect((await call('GET', path)).body.items).toEqual([])
+    const transcript = Transcript.open(db, id)
+    transcript.message({ role: 'toolResult', content: [{ type: 'text', text: 'Significance' }] })
+    transcript.message({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'Significance' },
+        { type: 'text', text: 'Significance Movement' },
+      ],
+    })
+    chats.changed(id)
+    const result = await call('GET', path)
+    expect(result.body.items).toMatchObject([
+      { matches: 1, hits: [{ offset: 4, match: 'Significance' }] },
+    ])
+    const jump = await call('GET', `/api/history/aico-agent%3A${id}/events?from=4&limit=1&full=1`)
+    expect(jump.body.items).toMatchObject([{ text: 'Significance Movement' }])
+    expect((await call('GET', path.replace(id, '0123abcd'))).body.items).toEqual([])
+    retained = false
+    expect((await call('GET', path)).body.items).toEqual([])
   })
   it('keeps ended chat messages readable and paginated in Recent', async () => {
     const id = await start()

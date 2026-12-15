@@ -1,7 +1,16 @@
 // Pure global search across live sessions, recent sessions, projects, pages and note titles.
 // No DOM/React dependencies so unit tests run directly in Vitest's node environment.
 
+import { conversationMatcher } from '@aico/shared/conversation-search'
+import {
+  type HistorySearchPage,
+  messageHref,
+  sessionLabel,
+  toolName,
+} from '../history'
+
 export type SearchGroupId =
+  | 'messages'
   | 'sessions'
   | 'recent'
   | 'projects'
@@ -55,6 +64,14 @@ export interface SearchNote {
 
 export type SearchHit =
   | {
+      kind: 'message'
+      id: string
+      label: string
+      detail: string
+      mark: string
+      href: string
+    }
+  | {
       kind: 'session'
       id: string
       label: string
@@ -100,6 +117,7 @@ export interface SearchGroup {
 
 export interface GlobalSearchInput {
   query: string
+  messages?: HistorySearchPage
   liveSessions: readonly SearchLiveSession[]
   recentSessions: readonly SearchRecentSession[]
   projects: readonly SearchProject[]
@@ -133,14 +151,19 @@ function scoreCandidate(
     .toLowerCase()
   const all = extra ? `${main} ${extra}` : main
   let score = 0
+  let close = false
   for (const token of tokens) {
-    if (!all.includes(token)) return 0
+    if (!all.includes(token)) {
+      if (close || !conversationMatcher(token)(all).next().value) return 0
+      close = true
+      continue
+    }
     if (main === token) score += 100
     else if (main.startsWith(token)) score += 60
     else if (main.includes(token)) score += 35
     else score += 15
   }
-  return score
+  return close ? 1 : score
 }
 
 function topMatches<T>(
@@ -263,8 +286,33 @@ export function buildGlobalSearchResults(
         }))
       : []
 
+  const messages: SearchHit[] = []
+  for (const { session, hits } of input.messages?.items ?? []) {
+    if (session.test) continue
+    const live = input.liveSessions.find(
+      (item) =>
+        !item.host && session.sessionId && item.sessionId === session.sessionId,
+    )
+    const label = sessionLabel(session, live?.name)
+    // Include the first close spelling even when newer messages repeat the literal typo.
+    const shown = new Set<string>()
+    for (const hit of hits) {
+      const mark = hit.match ?? input.query
+      if (shown.has(mark.toLowerCase())) continue
+      shown.add(mark.toLowerCase())
+      messages.push({
+        kind: 'message',
+        id: `message:${session.id}:${hit.offset}:${hit.part ?? 0}`,
+        label: `${label} · ${toolName(session.tool)}`,
+        detail: hit.snippet,
+        mark,
+        href: messageHref(session.id, hit, input.query),
+      })
+    }
+  }
   const groups: SearchGroup[] = [
     { id: 'sessions', title: 'Sessions', items: sessions },
+    { id: 'messages', title: 'Messages', items: messages },
     { id: 'recent', title: 'Recent sessions', items: recent },
     { id: 'projects', title: 'Projects', items: projects },
     { id: 'pages', title: 'Pages', items: pages },

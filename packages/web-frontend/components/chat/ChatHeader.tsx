@@ -1,5 +1,5 @@
 'use client'
-import { ArrowLeft, Images, Info } from 'lucide-react'
+import { ArrowLeft, Images, Info, Search } from 'lucide-react'
 import type { RefObject } from 'react'
 import { CHAT_STATE, type ChatView } from '@/lib/chat'
 import { SideEdgeButton } from '../frame/SideEdgeButton'
@@ -19,6 +19,7 @@ export function ChatHeader({
   onStop,
   onResume,
   onDetails,
+  onFind,
   onImages,
   reviewing,
 }: {
@@ -33,6 +34,7 @@ export function ChatHeader({
   onStop: () => void
   onResume: () => void
   onDetails: () => void
+  onFind?: () => void
   onImages?: () => void
   reviewing?: boolean
 }) {
@@ -97,6 +99,17 @@ export function ChatHeader({
           {chat.state === 'failed' ? 'Try again' : 'Finish the reply'}
         </button>
       ) : null}
+      {onFind && (
+        <button
+          type="button"
+          className="lantern-icon-btn"
+          onClick={onFind}
+          aria-label="Find in chat"
+          title="Find in chat · Alt+F"
+        >
+          <Search size={18} />
+        </button>
+      )}
       {onImages && (
         <button
           type="button"

@@ -106,7 +106,7 @@ export function useHistoryEventAt(id: string, at: number | null) {
     enabled: at !== null,
     queryFn: () =>
       apiFetch<HistoryEventPage>(
-        `/api/history/${encodeURIComponent(id)}/events?limit=1&from=${at}`,
+        `/api/history/${encodeURIComponent(id)}/events?limit=1&from=${at}&full=1`,
         undefined,
         'Couldn’t load the matching message',
       ),

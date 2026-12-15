@@ -421,7 +421,7 @@ describe('Pi reader', () => {
           [{ type: 'toolCall', name: 'write', arguments: { path: '/work/demo/p.txt' } }],
           10,
         ),
-        reply('stop', [{ type: 'text', text: 'done' }], 20),
+        reply('stop', [{ type: 'text', text: 'Significance' }], 20),
       ),
     )
     const h = history()
@@ -435,6 +435,14 @@ describe('Pi reader', () => {
       tokens: { input: 30, cacheRead: 14, cacheWrite: 2, output: 6 },
       contextTokens: 28,
     })
+    h.bind('aaaa1234', 'pi', id)
+    const found = await h.search('signifigance', {
+      messages: true,
+      session: 'aaaa1234',
+      tool: 'pi',
+    })
+    expect(found.items[0]?.hits[0]?.match).toBe('Significance')
+    expect((await h.search('p.txt', { messages: true })).items).toEqual([])
   })
 })
 
@@ -678,6 +686,9 @@ describe('routes and command', () => {
     const list = async (query: string) =>
       (await callSocket(socket, 'GET', '/v1/history?' + query)).body
     const scoped = 'tool=agy&session=' + session
+    const search = async (filter: string) =>
+      (await callSocket(socket, 'GET', '/v1/history/search/messages?q=signupp&' + filter)).body
+    expect(await search(scoped)).toMatchObject({ items: [] })
     expect(await list(scoped)).toEqual({ items: [] })
     h.seenInPane(session, 'agy', 'pilot')
     h.seenInPane(session, 'agy', 'neri')
@@ -685,6 +696,11 @@ describe('routes and command', () => {
     expect(await list('session=' + session)).toEqual({ items: [] })
     expect(await list('tool=agy&session=ffff0000')).toEqual({ items: [] })
     expect(await list(scoped + '&project=pilot')).toEqual({ items: [] })
+    expect(await search('tool=agy')).toMatchObject({ items: [] })
+    expect(await search(scoped + '&project=pilot')).toMatchObject({ items: [] })
+    expect(await search(scoped)).toMatchObject({
+      items: [{ session: { id: 'agy:pilot' }, matches: 2 }],
+    })
     const expected = {
       items: [
         expect.objectContaining({
@@ -703,9 +719,12 @@ describe('routes and command', () => {
       )
       .run(session, now, 'agy', '/work/neri')
     expect(await list(scoped)).toEqual({ items: [] })
+    expect(await search(scoped)).toMatchObject({ items: [] })
     store.db.prepare('UPDATE sessions SET project_root = ? WHERE id = ?').run('/work/demo', session)
     expect(await list(scoped)).toEqual(expected)
+    expect(await search('')).toMatchObject({ items: [{ session: { id: 'agy:pilot' } }] })
     store.db.prepare('DELETE FROM sessions WHERE id = ?').run(session)
+    expect(await search('')).toMatchObject({ items: [] })
     h.endOwned(session)
     expect(await list(scoped)).toEqual(expected)
     const page = await callSocket(socket, 'GET', '/v1/history/agy%3Apilot/events?from=0')
@@ -717,6 +736,47 @@ describe('routes and command', () => {
       ],
     })
     expect((await callSocket(socket, 'GET', '/v1/history/agy%3Aneri/events')).status).toBe(404)
+  })
+
+  it('opens a full matching block at its byte offset without enlarging ordinary pages', async () => {
+    const text = 'x'.repeat(5000) + ' faraway'
+    claudeFile(
+      '-work-demo',
+      'long',
+      jsonl({
+        type: 'user',
+        cwd: '/work/demo',
+        message: {
+          content: [
+            { type: 'text', text: 'short' },
+            { type: 'text', text },
+          ],
+        },
+      }),
+    )
+    const h = history()
+    h.bind('abcd1234', 'claude', 'long')
+    await h.scan()
+    for (const field of ['before', 'from']) {
+      const stale = await callSocket(
+        socket,
+        'GET',
+        '/v1/history/claude-code%3Along/events?' + field + '=900000000000',
+      )
+      expect(stale.body).toMatchObject({ items: [], older: null, newer: null })
+    }
+    const url = '/v1/history/search/messages?q=farway&session='
+    expect((await callSocket(socket, 'GET', url)).status).toBe(400)
+    expect((await callSocket(socket, 'GET', url + 'abcd1234')).body).toMatchObject({
+      items: [
+        { session: { id: 'claude-code:long' }, hits: [{ offset: 0, part: 1, match: 'faraway' }] },
+      ],
+    })
+    const path = '/v1/history/claude-code%3Along/events?from=0&limit=1'
+    expect(JSON.stringify((await callSocket(socket, 'GET', path)).body)).not.toContain('faraway')
+    expect((await callSocket(socket, 'GET', path + '&full=1')).body).toMatchObject({
+      items: [{ text: 'short' }, { text }],
+    })
   })
 
   it('answers plainly for a missing or ambiguous id', async () => {

@@ -38,6 +38,7 @@ export function readLine<S>(
   state: S,
   wantEvents: boolean,
   textMax?: number,
+  messagesOnly = false,
 ): Reading | null {
   if (!text || reader.skip?.(text)) return null
   let record: unknown
@@ -47,5 +48,11 @@ export function readLine<S>(
     return null
   }
   if (!record || typeof record !== 'object' || Array.isArray(record)) return null
+  if (
+    messagesOnly &&
+    (('isMeta' in record && record.isMeta === true) ||
+      ('isCompactSummary' in record && record.isCompactSummary === true))
+  )
+    return null
   return reader.read(record as Record<string, unknown>, state, wantEvents, textMax)
 }

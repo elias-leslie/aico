@@ -22,6 +22,21 @@ describe('findTerminalSearchMatches', () => {
     ])
   })
 
+  it('selects the actual spelling and width, after exact output matches', () => {
+    expect(
+      findTerminalSearchMatches(
+        ['Significance Movement', 'signifigance'],
+        'signifigance',
+      ),
+    ).toEqual([
+      { line: 1, column: 0, length: 12 },
+      { line: 0, column: 0, length: 12 },
+    ])
+    expect(
+      findTerminalSearchMatches(['Significance Movement'], 'significnce'),
+    ).toEqual([{ line: 0, column: 0, length: 12 }])
+  })
+
   it('returns no matches for blank queries', () => {
     expect(findTerminalSearchMatches(['alpha'], '   ')).toEqual([])
   })

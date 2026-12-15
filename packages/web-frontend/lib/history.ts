@@ -15,7 +15,8 @@ export interface HistoryTokens {
 
 export interface HistorySession {
   id: string
-  tool: 'claude-code' | 'codex' | 'pi'
+  sessionId?: string
+  tool: 'claude-code' | 'codex' | 'pi' | 'agy' | 'aico-agent'
   parentId: string | null
   project: string | null
   cwd: string | null
@@ -43,6 +44,8 @@ export interface HistorySearchHit {
   kind: HistoryEvent['kind']
   tool?: string
   snippet: string
+  match?: string
+  part?: number
 }
 
 export interface HistorySearchResult {
@@ -52,6 +55,7 @@ export interface HistorySearchResult {
 }
 
 export interface HistorySearchPage {
+  next?: string
   query: string
   items: HistorySearchResult[]
   /** The tools read; the rest keep nothing a search can read yet. */
@@ -101,6 +105,7 @@ export const TOOLS = [
 ] as const
 
 export function toolName(tool: string): string {
+  if (tool === 'agy') return 'Antigravity'
   return TOOLS.find(([id]) => id === tool)?.[1] ?? tool
 }
 
@@ -233,6 +238,15 @@ export function shortFolder(cwd: string | null): string {
 
 /** A session's page; with `at` (a search hit's offset) it opens on that message, and `text`
  * (the search) is marked in it. */
+export function messageHref(
+  id: string,
+  hit: HistorySearchHit,
+  query: string,
+): string {
+  const part = hit.part === undefined ? '' : `&part=${hit.part}`
+  return sessionHref(id, hit.offset, hit.match ?? query) + part
+}
+
 export function sessionHref(id: string, at?: number, text?: string): string {
   const mark = at !== undefined && text ? `&q=${encodeURIComponent(text)}` : ''
   return `/history?session=${encodeURIComponent(id)}${at === undefined ? '' : `&at=${at}`}${mark}`

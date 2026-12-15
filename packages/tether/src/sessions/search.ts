@@ -35,6 +35,9 @@ export interface SearchHit {
   kind: EventKind
   tool?: string
   snippet: string
+  /** Actual spelling and event within the line, for conversation search. */
+  match?: string
+  part?: number
 }
 
 export interface SearchedFile {

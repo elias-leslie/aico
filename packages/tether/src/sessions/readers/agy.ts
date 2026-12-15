@@ -53,7 +53,8 @@ function read(
     fold.outcome = null
     fold.doing = null
     fold.prompt = promptName(text)
-    if (wantEvents && text) events.push({ at, role: 'user', kind: 'text', text: clip(text) })
+    if (wantEvents && text)
+      events.push({ at, role: 'user', kind: 'text', text: clip(text, textMax) })
   } else if (type === 'PLANNER_RESPONSE') {
     const input = num(record.input_tokens)
     const cacheRead = num(record.cache_read_tokens)
