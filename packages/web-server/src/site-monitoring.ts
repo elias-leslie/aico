@@ -13,9 +13,10 @@ export interface Site {
   checked_at: number | null
   next_at: number | null
   alerts: boolean
+  responseMs?: number
 }
 
-const GROUP = 'site:summitflow'
+const GROUP = siteChecks.tracking.groupId
 const JOB = `jobs/${siteChecks.job}`
 
 /** The worker may change. Settings and the open incident follow the site. */
@@ -79,6 +80,7 @@ export function monitoredSites(
       checked_at: seconds(row.last_run),
       next_at: state === 'off' ? null : seconds(next),
       alerts: settings.get(id)?.phone === true,
+      ...(row.response_ms === undefined ? {} : { responseMs: row.response_ms }),
     })
   }
   const shared = sites.find((site) => site.id === GROUP)
@@ -105,6 +107,9 @@ export function reportSiteChanges(
   status: Pick<StatusStore, 'read'>,
   choices: Pick<ChoiceStore, 'noticeChoices'>,
   notify: { store: NotifyStore; notifier: Notifier },
+  tracking?: {
+    record(site: Site): { enabled: boolean; title: string; recovery: boolean } | undefined
+  },
 ) {
   const affected = new Set(written.map(siteId).filter(Boolean))
   const scheduled = written.some((row) => row.id === JOB)
@@ -112,6 +117,19 @@ export function reportSiteChanges(
   const rows = status.read().rows
   const settings = choices.noticeChoices()
   const sites = monitoredSites(rows, settings)
+  const paused = new Set<string>()
+  const recoveryOff = new Set<string>()
+  if (tracking)
+    for (const site of sites) {
+      const rule = tracking.record(site)
+      if (!rule) continue
+      if (!rule.enabled) {
+        paused.add(site.id)
+        site.alerts = false
+      }
+      site.title = rule.title
+      if (!rule.recovery) recoveryOff.add(site.id)
+    }
   // If only individual sites are selected, report a shared connection problem
   // once under an affected subscription. It clears when that site passes again.
   const shared = sites.find((site) => site.id === GROUP)
@@ -131,6 +149,7 @@ export function reportSiteChanges(
     }
   }
   for (const site of sites) {
+    if (paused.has(site.id)) continue
     if (!affected.has(site.id) && (!scheduled || site.id === LAUNCH_SITE.id)) continue
     if (!['ok', 'failed', 'warn'].includes(site.state)) continue
     const { source, key } =
@@ -145,7 +164,7 @@ export function reportSiteChanges(
           source,
           key,
           severity,
-          title,
+          title: title.replaceAll('{', '(').replaceAll('}', ')'),
           body: site.detail,
           kind: severity === 'warning' ? 'alert' : 'info',
           cooldown: 0,
@@ -158,7 +177,10 @@ export function reportSiteChanges(
       // An ok retires the warning and cancels a queued push. Only subscribers
       // receive a separate recovery notification through the normal outbox.
       send(key, 'ok', title)
-      if (site.alerts ? open.pushed : open.notice.desktop_card && settings.get(site.id)?.desktop)
+      if (
+        !recoveryOff.has(site.id) &&
+        (site.alerts ? open.pushed : open.notice.desktop_card && settings.get(site.id)?.desktop)
+      )
         send(recovery, 'info', title)
     } else {
       if (notify.store.latestForKey(source, recovery)?.notice.severity === 'info')

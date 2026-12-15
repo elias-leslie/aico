@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto'
-import type { Notifier, NotifyStore } from '@aico/notify'
+import { LAUNCH_SITE, type Notifier, type NotifyStore } from '@aico/notify'
 import {
   homeMinutes,
+  type Monitor,
   type MonitorConfig,
   type MonitorHistory,
   type MonitorList,
@@ -9,6 +10,12 @@ import {
   phoneMinutes,
 } from '@aico/shared/monitors'
 import { maskKnownSecrets } from '@aico/shared/secrets'
+import {
+  type BuiltinMonitors,
+  effectiveBuiltin,
+  removedBuiltins,
+  restoreBuiltin,
+} from './builtin-monitors'
 import type { MonitorSample, WebStore } from './db'
 import { fromThisMachine } from './guard'
 import { objectBody, type Router } from './http'
@@ -27,7 +34,7 @@ function invalid(message: string): never {
   throw new HttpError(422, message)
 }
 
-function validated(input: unknown): MonitorConfig {
+function validated(input: unknown, builtins?: BuiltinMonitors): MonitorConfig {
   const raw = objectBody(input)
   const text = (key: string, max: number) => {
     const value = raw[key]
@@ -71,6 +78,7 @@ function validated(input: unknown): MonitorConfig {
     certDays: number('certDays', 0, 365),
     contains: kind === 'web' ? text('contains', 128) : '',
   }
+  if (builtins?.source(config.id)) return builtins.settings(config)
   try {
     const normalized = normalizeTarget(config)
     if (!normalized.title)
@@ -99,13 +107,24 @@ function visible(sample: MonitorSample | null): Observation | null {
 
 // Compact the plotted points only. Compute the percentage and the incident
 // boundaries from all actual rounds. Never fill gaps with invented successes.
-export function summarize(samples: MonitorSample[], start: number, span: number): MonitorHistory {
+export function summarize(
+  samples: MonitorSample[],
+  start: number,
+  span: number,
+  intervalMin?: number,
+): MonitorHistory {
+  // Keep every source observation in the denominator. The owner's history
+  // interval groups the display only. A brief failure survives even in a long interval.
+  const columns = intervalMin
+    ? Math.min(chartColumns * 2, Math.ceil(span / (intervalMin * 60)))
+    : chartColumns
   let count = 0
   let down = 0
   const points = new Map<number, MonitorHistory['points'][number]>()
   let wasDown = false
   const incidents: MonitorHistory['incidents'] = []
   const rank = { ok: 0, unknown: 1, warn: 2, failed: 3 }
+  let lastResultAt: number | undefined
   for (const sample of samples) {
     const { at, ms, state } = sample
     if (at < start || at > start + span) continue
@@ -114,8 +133,15 @@ export function summarize(samples: MonitorSample[], start: number, span: number)
       if (open?.end === null) open.end = at
       continue
     }
-    const column = Math.min(chartColumns - 1, Math.floor(((at - start) * chartColumns) / span))
-    const earlier = points.get(column)
+    // A handover can replicate the same diagnostic from both hubs. A
+    // provisional unknown can also arrive before the schedule is available.
+    if (intervalMin) {
+      if (at === lastResultAt) continue
+      if (state !== 'unknown') lastResultAt = at
+    }
+    const column = Math.min(columns - 1, Math.floor(((at - start) * columns) / span))
+    const prior = points.get(column)
+    const earlier = prior?.at === at && prior.state === 'unknown' ? undefined : prior
     const worst = earlier && rank[earlier.state] > rank[state] ? earlier.state : state
     const peak = earlier?.ms != null && (ms == null || ms < earlier.ms) ? earlier.ms : ms
     points.set(column, { at, ms: peak, state: worst })
@@ -146,23 +172,53 @@ export class Monitors {
     private readonly notify: MonitorNotices,
     private readonly probe: (config: MonitorConfig) => Promise<Observation> = probeMonitor,
     private readonly now: () => number = Date.now,
+    readonly builtins?: BuiltinMonitors,
   ) {}
 
   // The alarm needs configuration, not a copy of the live inbox or response timings.
   preferences(choices = this.store.noticeChoices()) {
-    return this.store
-      .monitorSettings()
-      .map((m) => ({ ...m, alerts: choices.get(m.id)?.phone === true }))
+    const monitors: MonitorConfig[] = []
+    const builtins = []
+    for (const { config: row, unedited } of this.store.monitorRules()) {
+      const config = { ...row, alerts: choices.get(row.id)?.phone === true }
+      const builtin = this.builtins?.source(row.id)
+      if (builtin && this.builtins)
+        builtins.push({ ...effectiveBuiltin(config, unedited, builtin), builtin })
+      else if (row.id.startsWith('site:custom-')) monitors.push(config)
+    }
+    return { monitors, ...(this.builtins && { builtins }) }
   }
 
   list(choices = this.store.noticeChoices()): MonitorList {
-    return {
-      monitors: this.store.monitorHeads().map(({ config, latest, last }) => ({
+    const monitors: Monitor[] = []
+    const builtins: Monitor[] = []
+    const now = Math.floor(this.now() / 1000)
+    for (const { config, latest, last, unedited } of this.store.monitorHeads()) {
+      const m = {
         ...config,
         alerts: choices.get(config.id)?.phone === true,
         latest: visible(latest),
         next: config.enabled && last ? last.at + config.homeMin * 60 : null,
-      })),
+      }
+      const builtin = this.builtins?.source(m.id)
+      if (builtin && this.builtins) {
+        m.next = config.enabled && last ? last.at + builtin.intervalMin * 60 : null
+        if (m.latest && m.next && now >= m.next + builtin.intervalMin * 60) {
+          m.latest = {
+            at: m.latest.at,
+            state: 'unknown',
+            detail: 'No recent result from the source check.',
+            days: null,
+            ms: null,
+          }
+          m.next = null
+        }
+        builtins.push({ ...effectiveBuiltin(m, unedited, builtin), builtin })
+      } else if (m.id.startsWith('site:custom-')) monitors.push(m)
+    }
+    return {
+      monitors,
+      ...(this.builtins && { builtins, removedBuiltins: removedBuiltins(builtins) }),
     }
   }
 
@@ -174,12 +230,16 @@ export class Monitors {
 
   async action(body: Record<string, unknown>): Promise<MonitorList | MonitorHistory> {
     if (body.op === 'list') return this.list()
+    if (body.op === 'restore' && this.builtins) {
+      restoreBuiltin(this.store, body.id)
+      return this.list()
+    }
     if (body.op === 'save') {
-      const m = validated(body.monitor)
+      const m = validated(body.monitor, this.builtins)
       const previous = m.id ? this.get(m.id) : null
       if (!previous) m.id = `site:custom-${randomBytes(10).toString('hex')}`
       if (
-        this.preferences().some(
+        this.preferences().monitors.some(
           (other) => other.id !== m.id && sameService(m, other) && other.contains === m.contains,
         )
       )
@@ -202,13 +262,19 @@ export class Monitors {
         if (body.days !== 1 && body.days !== 7) invalid('Choose one day or seven days.')
         const span = body.days * DAY
         const start = Math.floor(this.now() / 1000) - span
-        return summarize(this.store.monitorSamples(m.id, start), start, span)
+        return summarize(
+          this.store.monitorSamples(m.id, start),
+          start,
+          span,
+          this.builtins?.source(m.id) ? m.homeMin : undefined,
+        )
       }
       case 'delete':
         this.store.saveMonitor(m, false, true)
         this.retire(m)
         break
       case 'check':
+        if (this.builtins?.source(m.id)) invalid('This diagnostic runs on its own schedule.')
         await this.run(m, true)
         break
       default:
@@ -275,11 +341,17 @@ export class Monitors {
       this.report(active, result, incident, outage && !last?.outage)
   }
 
-  private send(key: string, severity: 'ok' | 'warning' | 'info', title: string, body: string) {
+  private send(
+    key: string,
+    severity: 'ok' | 'warning' | 'info',
+    title: string,
+    body: string,
+    source = 'aico',
+  ) {
     this.notify.notifier.receive(
       {
         v: 1,
-        source: 'aico',
+        source,
         key,
         severity,
         title: title.replaceAll('{', '(').replaceAll('}', ')'),
@@ -292,10 +364,18 @@ export class Monitors {
   }
 
   private retire(m: MonitorConfig) {
-    for (const key of [m.id, m.id + ':recovered']) {
-      const last = this.notify.store.latestForKey('aico', key)
+    const { source, key: base } =
+      m.id === LAUNCH_SITE.id ? LAUNCH_SITE : { source: 'aico', key: m.id }
+    for (const key of [base, base + ':recovered']) {
+      const last = this.notify.store.latestForKey(source, key)
       if (last && last.notice.severity !== 'ok')
-        this.send(key, 'ok', `Monitoring changed · ${m.title}`, 'This check changed or stopped.')
+        this.send(
+          key,
+          'ok',
+          `Monitoring changed · ${m.title}`,
+          'This check changed or stopped.',
+          source,
+        )
     }
   }
 

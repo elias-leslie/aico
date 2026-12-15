@@ -4,7 +4,13 @@ import {
   newMonitor,
 } from '@aico/shared/monitors'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MonitoringPage } from './MonitoringPage'
 
@@ -26,8 +32,29 @@ const check: Monitor = {
   latest: null,
   next: null,
 }
-function open(initial: Monitor[] = []) {
+const launch: Monitor = {
+  ...check,
+  id: 'site:seeyousunday',
+  title: 'Sunday',
+  target: 'seeyousunday.com',
+  builtin: {
+    source: 'launch',
+    description: 'Homepage and signup form.',
+    intervalMin: 5,
+    phone: true,
+  },
+  latest: {
+    state: 'warn',
+    detail: 'Unexpected response',
+    ms: null,
+    at: 12345,
+    days: null,
+  },
+}
+function open(initial: Monitor[] = [], sources: Monitor[] = []) {
   let monitors = initial
+  let builtins = sources
+  let removedBuiltins: Monitor[] = []
   const actions: MonitorAction[] = []
   const now = Math.floor(Date.now() / 1000)
   vi.stubGlobal(
@@ -39,6 +66,14 @@ function open(initial: Monitor[] = []) {
       actions.push(action)
       switch (action.op) {
         case 'save':
+          if (builtins.some((item) => item.id === action.monitor.id)) {
+            builtins = builtins.map((item) =>
+              item.id === action.monitor.id
+                ? { ...item, ...action.monitor }
+                : item,
+            )
+            break
+          }
           if (action.monitor.target === 'invalid')
             return Response.json(
               { detail: 'Enter a hostname.' },
@@ -61,9 +96,30 @@ function open(initial: Monitor[] = []) {
           ]
           break
         case 'delete':
+          if (builtins.some((item) => item.id === action.id)) {
+            removedBuiltins = sources.filter((item) => item.id === action.id)
+            builtins = builtins.filter((item) => item.id !== action.id)
+            break
+          }
           monitors = []
           break
+        case 'restore':
+          builtins = [
+            ...builtins,
+            ...removedBuiltins.filter((item) => item.id === action.id),
+          ]
+          removedBuiltins = removedBuiltins.filter(
+            (item) => item.id !== action.id,
+          )
+          break
         case 'history':
+          if (builtins.some((item) => item.id === action.id))
+            return Response.json({
+              count: 1,
+              uptime: 100,
+              points: [{ at: now, ms: null, state: 'ok' }],
+              incidents: [],
+            })
           return Response.json({
             count: 3,
             uptime: action.days === 1 ? 99.9 : 99,
@@ -77,7 +133,7 @@ function open(initial: Monitor[] = []) {
             ],
           })
       }
-      return Response.json({ monitors })
+      return Response.json({ monitors, builtins, removedBuiltins })
     }),
   )
   render(
@@ -97,7 +153,7 @@ afterEach(() => vi.unstubAllGlobals())
 describe('Monitoring', () => {
   it('uses separate schedules and preserves a rejected draft for correction', async () => {
     const actions = open()
-    await screen.findByText('No custom monitors yet')
+    await screen.findByText('No monitors yet')
     click('Add monitor')
     expect(screen.getByLabelText('At home')).toHaveValue('5')
     expect(screen.getByLabelText('Phone fallback')).toHaveValue('30')
@@ -230,8 +286,100 @@ describe('Monitoring', () => {
     click('Remove')
     click('Remove monitor')
     await waitFor(() =>
-      expect(screen.getByText('No custom monitors yet')).toBeVisible(),
+      expect(screen.getByText('No monitors yet')).toBeVisible(),
     )
     expect(actions[3]).toEqual({ op: 'delete', id: check.id })
+  })
+
+  it('edits tracking and alerts without changing the built-in source or sending results', async () => {
+    const actions = open([check], [launch])
+    await screen.findByText('Sunday')
+    expect(screen.getByRole('button', { name: 'Check now' })).toBeVisible()
+    click('Attention 1')
+    expect(screen.queryByText('Example')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Check now' })).toBeNull()
+    click('History')
+    expect(
+      await screen.findByRole('slider', { name: 'Explore check results' }),
+    ).toBeVisible()
+    click('Edit')
+    expect(screen.getByText(/Homepage and signup form/)).toBeVisible()
+    expect(screen.queryByLabelText('Check')).toBeNull()
+    expect(screen.queryByLabelText('Website address')).toBeNull()
+    expect(
+      within(screen.getByLabelText('History interval')).queryByRole('option', {
+        name: 'Every 1 min',
+      }),
+    ).toBeNull()
+    enter('History interval', '30')
+    enter('Phone fallback', '60')
+    enter('Name (optional)', 'Launch')
+    enter('Project', 'Church finder')
+    fireEvent.click(screen.getByRole('switch', { name: 'Phone alerts' }))
+    click('Save changes')
+    await screen.findByText('Launch')
+    expect(actions.at(-1)).toEqual({
+      op: 'save',
+      monitor: {
+        ...newMonitor,
+        id: launch.id,
+        target: launch.target,
+        title: 'Launch',
+        project: 'Church finder',
+        phoneMin: 60,
+        homeMin: 30,
+        alerts: true,
+      },
+    })
+    expect(screen.getByText('Example')).toBeVisible()
+    enter('Find a monitor', 'church')
+    expect(screen.queryByText('Example')).toBeNull()
+    click('Pause')
+    await screen.findByText('Paused')
+    click('Paused 1')
+    click('Resume')
+    expect(
+      await screen.findByText('No monitors match these filters.'),
+    ).toBeVisible()
+    click('Clear filters')
+    expect(screen.getByText('Example')).toBeVisible()
+  })
+
+  it('keeps sign-in checks at home and allows confirmed removal and restoration', async () => {
+    const actions = open(
+      [],
+      [
+        {
+          ...launch,
+          phoneMin: 0,
+          builtin: {
+            source: 'access',
+            phone: false,
+            intervalMin: 5,
+            description: 'Sign-in page',
+          },
+        },
+      ],
+    )
+    await screen.findByText('Sunday')
+    click('Edit')
+    expect(screen.queryByLabelText('Phone fallback')).toBeNull()
+    expect(screen.getByRole('switch', { name: 'Phone alerts' })).toBeVisible()
+    click('Cancel')
+    expect(screen.getByRole('button', { name: 'Edit' })).toHaveFocus()
+    click('Remove')
+    expect(screen.getByText(/Status check will continue/)).toBeVisible()
+    click('Cancel')
+    expect(actions).toHaveLength(1)
+    click('Remove')
+    click('Remove monitor')
+    fireEvent.click(await screen.findByText(/Removed built-ins/))
+    click('Restore')
+    await screen.findByRole('button', { name: 'Edit' })
+    expect(screen.queryByText(/Removed built-ins/)).toBeNull()
+    expect(actions.slice(1)).toEqual([
+      { op: 'delete', id: launch.id },
+      { op: 'restore', id: launch.id },
+    ])
   })
 })

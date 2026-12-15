@@ -3,9 +3,9 @@
 // part of it): errors are `{error}`; the rows are Status problems, open Tether asks, the pending
 // host grants and the notice log.
 //
-//   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line, phone_local_off, site_alerts, monitors}; 503 {drill:true} in a drill
-//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site], monitors, phone_local_off, site_alerts}
-//   POST /api/app/act/monitoring  {id, alerts, nonce} for a built-in site or {op, nonce, ...} for custom monitors
+//   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line, phone_local_off, site_alerts, monitors, builtins}; 503 {drill:true} in a drill
+//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site], monitors, builtins, removedBuiltins, phone_local_off, site_alerts}
+//   POST /api/app/act/monitoring  {op, nonce, ...} for all monitors or {id, alerts, nonce} on older phones
 //   POST /api/app/token           {fcm_token}              the phone's FCM token changed
 //   POST /api/app/ack             {acks: [...], state}     receipt, plus current site IDs before display
 //   POST /api/app/items/:item/act {action}                 a button without a link
@@ -57,7 +57,7 @@ export interface AppApiDeps {
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
   monitoring: ChoiceStore
-  monitors: Pick<Monitors, 'list' | 'action' | 'preferences'>
+  monitors: Pick<Monitors, 'list' | 'action' | 'preferences' | 'builtins'>
   notify: NotifyStore
   syncNotices(): Promise<void>
   asks: {
@@ -282,10 +282,25 @@ interface Snapshot extends MonitorList {
   recent: Row[]
 }
 
+function legacySites(
+  rows: readonly ShownRow[],
+  choices: ReturnType<ChoiceStore['noticeChoices']>,
+  list: MonitorList,
+) {
+  const removed = new Set(list.removedBuiltins?.map((m) => m.id))
+  return monitoredSites(rows, choices).filter((s) => !removed.has(s.id))
+}
+
 // A standby may have only some site reports. Always send all enabled settings.
-function siteAlerts(choices: ReturnType<ChoiceStore['noticeChoices']>) {
+function siteAlerts(
+  choices: ReturnType<ChoiceStore['noticeChoices']>,
+  builtins?: { id: string; enabled: boolean }[],
+) {
+  const blocked = new Set(builtins?.filter((m) => !m.enabled).map((m) => m.id))
   return [...choices]
-    .flatMap(([id, choice]) => (siteType(id) && choice.phone === true ? [id] : []))
+    .flatMap(([id, choice]) =>
+      siteType(id) && !blocked.has(id) && choice.phone === true ? [id] : [],
+    )
     .sort()
 }
 
@@ -381,12 +396,13 @@ export class AppApi {
       .slice(0, RECENT_MAX)
       .map((stored) => noticeRow(stored, nowMs))
     const choices = this.deps.monitoring.noticeChoices()
+    const list = this.deps.monitors.list(choices)
     return {
       needs_you,
       recent,
-      monitoring: monitoredSites(rows, choices),
-      site_alerts: siteAlerts(choices),
-      ...this.deps.monitors.list(choices),
+      monitoring: legacySites(rows, choices, list),
+      site_alerts: siteAlerts(choices, list.builtins),
+      ...list,
       ...(unavailable.length ? { unavailable } : {}),
     }
   }
@@ -409,6 +425,7 @@ export class AppApi {
         const type = typeOf(notice)
         return (
           siteType(type) &&
+          this.deps.monitors.builtins?.choice(type, 'phone') !== false &&
           settings.get(type)?.phone === true &&
           notice.push === 'phone' &&
           !!notice.key &&
@@ -520,11 +537,14 @@ export class AppApi {
             throw new AppError(400, 'A site and an on or off setting are required.')
           const rows = this.deps.status.read().rows
           // The signed app can change only the phone setting of a site we actually monitor.
-          const site = monitoredSites(rows, choices.noticeChoices()).find((item) => item.id === id)
+          const saved = choices.noticeChoices()
+          const monitoring = legacySites(rows, saved, monitors.list(saved))
+          const site = monitoring.find((item) => item.id === id)
           if (!site) throw new AppError(404, 'This site is no longer monitored.')
           choices.setNoticeChoice(site.id, 'phone', alerts)
+          site.alerts = alerts
           this.changed()
-          return { ok: true, monitoring: monitoredSites(rows, choices.noticeChoices()) }
+          return { ok: true, monitoring }
         })
       }),
     )
@@ -623,11 +643,12 @@ export class AppApi {
           return RAW
         }
         const choices = this.deps.monitoring.noticeChoices()
+        const rules = this.deps.monitors.preferences(choices)
         return {
           ...this.health(phones),
           phone_local_off: this.deps.phoneLocalOff(),
-          site_alerts: siteAlerts(choices),
-          monitors: this.deps.monitors.preferences(choices),
+          site_alerts: siteAlerts(choices, rules.builtins),
+          ...rules,
         }
       }),
     )

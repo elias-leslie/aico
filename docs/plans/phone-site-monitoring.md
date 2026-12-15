@@ -8,7 +8,9 @@ Verify the signed feed, switches, repeat results and offline handling, plus the 
 
 ## How to use it
 
-Open Monitoring on a paired phone. Each Alerts switch applies to all paired phones. The same choices appear under Settings → Notifications on the web. Refresh reads the latest results from Aico. Checks keep running when alerts are off.
+Open **Monitoring** on a paired phone or **Status → Monitoring** in a browser. You can manage the same list over cellular or Wi-Fi anywhere you can reach Aico. Search by name, address or project. **Edit** includes phone alerts and recovery settings. Each phone alert switch applies to all paired phones and also appears in **Settings → Notifications** on the web. Checks keep running when alerts are off.
+
+Built-in monitors use checks already running in Status. Their address, purpose and check schedule are fixed. **History interval** groups results on the chart. Every confirmed result still counts toward uptime. **Pause** stops tracking and alerts while keeping history. Removing a monitor clears its history and alerts. For a built-in, the underlying Status job continues and **Removed** lets you restore default settings with alerts off. Add a custom monitor to check another address or choose a different check schedule.
 
 SeeYouSunday uses its existing launch check. The SummitFlow job checks the public backups homepage and the Cloudflare sign-in pages every five minutes. A working homepage says nothing about the latest backup. Sign-in checks stop before login. A shared connection problem produces one warning across the affected sites. A paused or overdue check leaves the site's health uncertain.
 
@@ -20,9 +22,9 @@ Use the same home checks regardless of a phone’s connection. On Android, disti
 
 ## When both home systems are off
 
-Tap **Check from phone** to test the SeeYouSunday and SummitFlow Backups public homepages directly. Response time measures how long this phone waited for the response headers. It varies with the phone's connection. The check reads the opening HTML and skips images, scripts, sign-in and form submissions.
+Tap **From phone** beside SeeYouSunday or SummitFlow Backups to test that public homepage directly. Response time measures how long this phone waited for the response headers. It varies with the phone's connection. The check reads the opening HTML and skips images, scripts, sign-in and form submissions.
 
-For built-in checks, turn on Alerts for each public site you want the phone to check automatically while Aico is unreachable. The phone remembers those choices. It uses the existing home check, normally about every 15 minutes, subject to Android scheduling. It skips automatic requests in airplane mode and on unverified connections. Two consecutive explicit failures on one connection can trigger a quiet warning. An inconclusive connection or sign-in screen cannot. The phone hands monitoring back when Aico answers.
+Under **Edit → Phone fallback**, choose Off, 15 minutes, 30 minutes or one hour. The phone remembers these choices separately from alerts. On upgrade, public sites with existing alerts keep their 15-minute fallback until you save your preferences. The phone uses the existing home check and skips automatic requests in airplane mode and on unverified connections. With alerts enabled, two consecutive explicit failures on one connection can trigger a quiet warning. An inconclusive connection or sign-in screen cannot. The phone hands monitoring back when Aico answers.
 
 The private SummitFlow sign-in checks normally run on either home system. SeeYouSunday’s full launch check, including server logs, requires the workstation. The phone cannot check private services, logs or backups independently.
 

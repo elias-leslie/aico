@@ -13,9 +13,22 @@ export type ListAction = Exclude<MonitorAction, { op: 'history' }>
 export function configuration({
   latest,
   next,
+  builtin,
   ...config
 }: Monitor): MonitorConfig {
   return config
+}
+
+export function checkLabel(item: Monitor) {
+  if (item.builtin) {
+    return {
+      launch: 'Launch check',
+      public: 'Public page',
+      group: 'Shared connection',
+      access: 'Sign-in check',
+    }[item.builtin.source]
+  }
+  return { web: 'Website', tcp: 'TCP', tls: 'TLS' }[item.kind]
 }
 
 export function request(

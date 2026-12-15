@@ -7,10 +7,13 @@ import {
   typeOf,
   validTypeId,
 } from '@aico/notify'
+import type { MonitorConfig } from '@aico/shared/monitors'
 import { siteChecks } from '@aico/shared/site-checks'
 import { type StatusRow, StatusStore } from '@aico/status'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { BuiltinMonitors } from './builtin-monitors'
 import { WebStore } from './db'
+import { Monitors } from './monitors'
 import { monitoredSites, reportSiteChanges, siteId } from './site-monitoring'
 
 const start = Date.UTC(2026, 11, 13, 15)
@@ -19,6 +22,7 @@ let now: number
 let status: StatusStore
 let store: NotifyStore
 let choices: WebStore
+let tracking: BuiltinMonitors | undefined
 let notifier: Notifier
 let outbox: Outbox
 let sent: string[]
@@ -55,11 +59,12 @@ const launch = (state: StatusRow['state']) =>
 const read = () => monitoredSites(status.read().rows, choices.noticeChoices())
 function write(...rows: StatusRow[]) {
   status.upsert(rows)
-  reportSiteChanges(rows, status, choices, { store, notifier })
+  reportSiteChanges(rows, status, choices, { store, notifier }, tracking)
   now += 1000
 }
 beforeEach(() => {
   now = start
+  tracking = undefined
   status = new StatusStore(':memory:', () => now)
   choices = new WebStore(':memory:')
   store = new NotifyStore(':memory:')
@@ -73,7 +78,10 @@ beforeEach(() => {
       return 'sent' as const
     },
   }
-  const saved = { choice: choices.noticeChoice.bind(choices) }
+  const saved = {
+    choice: (id: string, channel: 'phone' | 'desktop') =>
+      tracking ? tracking.choice(id, channel) : choices.noticeChoice(id, channel),
+  }
   outbox = new Outbox({ store, sender, choices: saved, now: () => now, publicHost: null })
   notifier = new Notifier({
     store,
@@ -90,6 +98,84 @@ afterEach(() => {
   store.close()
   choices.close()
   status.close()
+})
+
+describe('built-in monitor preferences', () => {
+  let monitors: Monitors
+  beforeEach(() => {
+    tracking = new BuiltinMonitors(choices)
+    monitors = new Monitors(choices, { store, notifier }, undefined, () => now, tracking)
+  })
+  const save = (label: string, patch: Partial<MonitorConfig> = {}) =>
+    monitors.action({
+      op: 'save',
+      monitor: { ...choices.monitorSetting(`site:${label}`), alerts: true, ...patch },
+    })
+
+  it('keeps the original name and safely reports failures and recoveries after renaming', async () => {
+    await save('jobs', { title: 'Church {pilot}' })
+    write(row('jobs', 'warn'))
+    write(row('jobs', 'failed'))
+    await outbox.kick()
+    write(row('jobs', 'ok', { response_ms: 145 }))
+    await outbox.kick()
+    expect(sent).toEqual([
+      'Church (pilot) check reported a problem',
+      'Church (pilot) passed its check again',
+    ])
+    expect(choices.monitorSetting('site:jobs')?.title).toBe('Church {pilot}')
+    expect(choices.latestMonitorSample('site:jobs')).toMatchObject({ state: 'ok', ms: 145 })
+    await save('jobs', { recovery: false })
+    write(row('jobs', 'warn'))
+    await outbox.kick()
+    write(row('jobs', 'ok'))
+    await outbox.kick()
+    expect(sent.slice(2)).toEqual(['Church (pilot) check reported a problem'])
+    expect(store.latestForKey('aico', 'site:jobs')?.notice.severity).toBe('ok')
+  })
+
+  it('keeps paused and removed checks in Status without recording or notifying after restart', async () => {
+    await save('jobs', { enabled: false })
+    await save('port')
+    await monitors.action({ op: 'delete', id: 'site:port' })
+    tracking = new BuiltinMonitors(choices)
+    write(row('jobs', 'warn'), row('port', 'warn'))
+    await outbox.kick()
+    expect(read().map((site) => site.state)).toEqual(['warn', 'warn'])
+    expect(choices.monitorSetting('site:port')).toBeNull()
+    expect(choices.latestMonitorSample('site:jobs')).toBeNull()
+    expect(store.list()).toEqual([])
+    expect(sent).toEqual([])
+  })
+
+  it('withdraws queued warnings when a check is paused or removed before delivery', async () => {
+    await save('jobs')
+    await save('port')
+    write(row('jobs', 'warn'), row('port', 'failed'))
+    expect(store.list()).toHaveLength(2)
+    await save('jobs', { enabled: false })
+    await monitors.action({ op: 'delete', id: 'site:port' })
+    await outbox.kick()
+    expect(sent).toEqual([])
+    for (const id of ['site:jobs', 'site:port'])
+      expect(store.latestForKey('aico', id)?.notice.severity).toBe('ok')
+  })
+
+  it('reports a shared outage only once through a subscribed site when the group is paused', async () => {
+    await save('summitflow', { enabled: false })
+    await save('jobs', { title: 'Jobs' })
+    await save('port', { title: 'Port' })
+    const outage = () => write(row('port', 'off'), row('jobs', 'off'), row('summitflow', 'warn'))
+    outage()
+    await outbox.kick()
+    outage()
+    await outbox.kick()
+    expect(sent).toEqual(['Jobs check reported a problem'])
+    expect(store.list()).toHaveLength(1)
+    write(row('port', 'ok'), row('jobs', 'ok'), row('summitflow', 'ok'))
+    await outbox.kick()
+    expect(sent.slice(1)).toEqual(['Jobs passed its check again'])
+  })
 })
 
 describe('site monitoring from Status', () => {

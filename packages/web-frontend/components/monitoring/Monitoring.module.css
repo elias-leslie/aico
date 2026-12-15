@@ -1,7 +1,82 @@
-.link {
+.content {
+  container-type: inline-size;
+  max-width: 1050px;
+  margin-inline: auto;
+}
+.toolbar,
+.filters,
+.search,
+.restorable li {
+  display: flex;
+  align-items: center;
+}
+.toolbar,
+.restorable li {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 14px 0;
+}
+.search {
+  flex: 1;
+  min-width: min(220px, 100%);
+  max-width: 370px;
+  gap: 8px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--paper-veil);
+  color: var(--mist);
+  background: var(--paper);
+}
+.search input {
+  font-size: 14px;
+  min-width: 0;
+  width: 100%;
   color: var(--bone);
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  background: transparent;
+  border: none;
+  height: 36px;
+  outline: none;
+}
+.search input::placeholder {
+  color: var(--mist);
+}
+.search:focus-within,
+.restorable summary:focus-visible {
+  outline: 2px solid var(--lantern);
+  outline-offset: 2px;
+}
+.filters {
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.filters button {
+  padding-inline: 10px;
+}
+.restorable {
+  margin-top: 8px;
+}
+.restorable summary {
+  padding-block: 12px;
+  color: var(--mist);
+  cursor: pointer;
+}
+.restorable li {
+  padding-top: 12px;
+  border-top: 1px solid var(--paper-veil);
+  overflow-wrap: anywhere;
+}
+.source {
+  padding: 10px 12px;
+  line-height: 1.5;
+  font-size: 13px;
+  background: var(--ink);
+  border-radius: 8px;
+  overflow-wrap: anywhere;
+}
+.source p {
+  margin-top: 5px;
+  color: var(--mist);
 }
 
 .top,
@@ -20,6 +95,17 @@
 .row {
   padding: 15px 18px;
   overflow-wrap: anywhere;
+}
+
+.overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0 14px;
+}
+
+.result {
+  grid-column: 1 / -1;
 }
 
 .row + .row {
@@ -46,7 +132,7 @@
 }
 
 .summary {
-  margin: 10px 0 3px;
+  margin: 6px 0 3px;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
 }
@@ -57,8 +143,7 @@
 }
 
 .actions {
-  margin-top: 12px;
-  gap: 6px;
+  gap: 4px;
 }
 
 .actions button {
@@ -66,10 +151,17 @@
 }
 
 .actions button:last-child {
-  margin-left: auto;
+  min-width: 36px;
+  margin-left: 4px;
+  border-color: transparent;
+  color: var(--mist);
 }
 
-.removeIcon {
+.actions button:last-child:hover {
+  color: var(--term-error-text);
+}
+
+.checkIcon {
   display: none;
 }
 
@@ -125,6 +217,10 @@
   padding: 0 4px;
   background: var(--ink);
   border-block: 1px solid var(--paper-veil);
+}
+
+.states .plot {
+  height: 30px;
 }
 
 .plot span {
@@ -246,6 +342,10 @@
 }
 
 @media (max-width: 767px), (pointer: coarse) {
+  .search input {
+    height: 44px;
+    font-size: 16px;
+  }
   .field :is(input, select) {
     font-size: 16px;
     min-height: 44px;
@@ -253,7 +353,7 @@
   .row {
     padding: 12px;
   }
-  .row button {
+  .content button {
     min-height: 44px;
   }
   .row span:global(.status-chip) {
@@ -261,23 +361,40 @@
   }
 }
 
-@media (max-width: 540px) {
-  .historyIcon,
-  .removeText {
+@container (max-width: 760px) {
+  .overview {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tools {
+    order: 1;
+    margin-top: 10px;
+  }
+  .actions button:last-child {
+    margin-left: auto;
+  }
+}
+@container (max-width: 540px) {
+  .historyIcon {
     display: none;
   }
-  .removeIcon {
-    display: block;
+  .search {
+    max-width: none;
+    flex-basis: 100%;
   }
-  .actions {
-    gap: 5px;
+  .filters {
+    width: 100%;
+  }
+  .filters button {
+    flex: 1;
+    padding: 0 6px;
   }
   .actions button:last-child {
     min-width: 44px;
+    padding: 0 5px;
   }
 }
 
-@media (max-width: 440px) {
+@container (max-width: 440px) {
   .head {
     gap: 6px;
   }
@@ -293,8 +410,32 @@
   }
 
   .actions button {
-    padding: 0 7px;
+    padding: 0 6px;
     min-width: 44px;
+  }
+}
+
+@container (max-width: 340px) {
+  .checkLabel,
+  .head button:last-child span {
+    display: none;
+  }
+  .head button:last-child {
+    width: 44px;
+    padding-inline: 0;
+  }
+  .actions button {
+    padding-inline: 2px;
+  }
+  .checkIcon {
+    display: block;
+  }
+  .actions {
+    justify-content: space-between;
+    gap: 2px;
+  }
+  .actions button:last-child {
+    margin-left: 0;
   }
 }
 

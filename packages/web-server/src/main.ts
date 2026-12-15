@@ -30,6 +30,7 @@ import { Asks, validateAsk } from './asks'
 import { registerAwayRoutes } from './away'
 import { Background } from './background'
 import { registerBackupRoutes } from './backups'
+import { BuiltinMonitors } from './builtin-monitors'
 import { CanaryEvents, createCanaryServer, registerCanaryRoutes } from './canary'
 import { CanaryPoller } from './canary-poll'
 import { CaptureRouter } from './capture-router'
@@ -127,7 +128,11 @@ function serve(): void {
   const tether = new TetherClient(config.tetherSocket)
   // The paired phones: the sender and the app's API share the file.
   const phones = new PhoneRegistry(config.notify.devicesFile, undefined, syncPhoneApprovals)
-  const noticeChoices = { choice: store.noticeChoice.bind(store) }
+  const builtins = new BuiltinMonitors(
+    store,
+    monitoredSites(status.read().rows, store.noticeChoices()),
+  )
+  const noticeChoices = { choice: builtins.choice }
   const notify = new NotifyHub({
     choices: noticeChoices,
     config: config.notify,
@@ -381,7 +386,7 @@ function serve(): void {
       rowsWritten(rows) {
         notify.rowsWritten(rows)
         thermal.rowsWritten(rows)
-        reportSiteChanges(rows, status, store, notify)
+        reportSiteChanges(rows, status, store, notify, builtins)
       },
       rowRemoved(id) {
         notify.rowRemoved(id)
@@ -571,11 +576,11 @@ function serve(): void {
     publicHost: config.publicHost,
     choices: noticeChoices,
   })
-  const monitors = new Monitors(store, notify)
+  const monitors = new Monitors(store, notify, undefined, Date.now, builtins)
   registerNotificationRoutes(api, {
     notify: notify.store,
     choices: store,
-    sites: (saved) => [...monitoredSites(status.read().rows, saved), ...store.monitorSettings()],
+    sites: () => store.monitorSettings(),
   })
   const app = new AppApi({
     pairing: config.pairing,

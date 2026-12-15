@@ -995,9 +995,12 @@ export function purgeTombstones(
   handle.transaction(() => {
     for (const table of handle.tables) {
       if (isMax(table)) continue
+      // Built-ins are part of the installed inventory. Their tombstone is the
+      // owner's ongoing choice to leave them removed, even after both hubs saw it.
+      const disposable = table.name === 'monitors' ? " AND id LIKE 'site:custom-%'" : ''
       const result = handle.db
         .prepare(
-          `DELETE FROM ${table.name} WHERE deleted = 1 AND ${clockOf(table)} < ? AND seq <= ?`,
+          `DELETE FROM ${table.name} WHERE deleted = 1 AND ${clockOf(table)} < ? AND seq <= ?${disposable}`,
         )
         .run(before, floor)
       removed += Number(result.changes)

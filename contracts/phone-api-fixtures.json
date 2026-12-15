@@ -3,6 +3,32 @@
   "health": {
     "site_alerts": [],
     "monitors": [],
+    "builtins": [
+      {
+        "id": "site:seeyousunday",
+        "title": "seeyousunday.com",
+        "target": "seeyousunday.com",
+        "kind": "web",
+        "port": null,
+        "project": "",
+        "homeMin": 5,
+        "phoneMin": 0,
+        "private": false,
+        "enabled": true,
+        "alerts": false,
+        "recovery": true,
+        "failures": 2,
+        "slowMs": 0,
+        "certDays": 0,
+        "contains": "",
+        "builtin": {
+          "source": "launch",
+          "description": "Homepage, signup form, www redirect and recent server errors.",
+          "intervalMin": 5,
+          "phone": true
+        }
+      }
+    ],
     "phone_local_off": ["phone-update"],
     "ok": true,
     "now": 1793808000,
@@ -13,6 +39,35 @@
   "items": {
     "site_alerts": [],
     "monitors": [],
+    "builtins": [
+      {
+        "id": "site:seeyousunday",
+        "title": "seeyousunday.com",
+        "target": "seeyousunday.com",
+        "kind": "web",
+        "port": null,
+        "project": "",
+        "homeMin": 5,
+        "phoneMin": 0,
+        "private": false,
+        "enabled": true,
+        "alerts": false,
+        "recovery": true,
+        "failures": 2,
+        "slowMs": 0,
+        "certDays": 0,
+        "contains": "",
+        "builtin": {
+          "source": "launch",
+          "description": "Homepage, signup form, www redirect and recent server errors.",
+          "intervalMin": 5,
+          "phone": true
+        },
+        "latest": null,
+        "next": null
+      }
+    ],
+    "removedBuiltins": [],
     "phone_local_off": ["phone-update"],
     "monitoring": [
       {

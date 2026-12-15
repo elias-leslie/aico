@@ -13,6 +13,7 @@ import { AppApi, feedRevision, setDrill } from './app-api'
 import { AppError, canonical, deviceIdOf, PhoneRegistry } from './app-phones'
 import { publishApk } from './app-release'
 import { type Approval, type Ask, askNotice } from './asks'
+import { BuiltinMonitors } from './builtin-monitors'
 import { WebStore } from './db'
 import { Router } from './http'
 import { Monitors } from './monitors'
@@ -151,6 +152,7 @@ beforeEach(async () => {
       { store: notify, notifier: { receive: vi.fn() } },
       async () => ({ at: NOW / 1000, state: 'ok', days: 45, detail: 'Passed.', ms: 106 }),
       () => NOW,
+      new BuiltinMonitors(monitoring),
     ),
     asks: {
       list: async () => asks,
@@ -249,6 +251,40 @@ describe('signed site monitoring', () => {
   const path = '/api/app/act/monitoring'
   const id = 'site:seeyousunday'
   const host = 'phone.example.dev'
+  it('edits an existing launch check and restores it without affecting the diagnostic or a custom monitor', async () => {
+    reports(1, 1)
+    status.upsert([launch()])
+    const read = async () => (await call('GET', '/api/app/items', { headers: { host } })).body
+    const first = await read()
+    const item = first.builtins.find((s: { id: string }) => s.id === id)
+    expect(item.builtin).toMatchObject({ source: 'launch', phone: true })
+    expect(first.monitors).toEqual([])
+    const post = (body: Record<string, unknown>) => call('POST', path, { headers: { host }, body })
+    const edited = { ...item, title: 'Pilot', homeMin: 15, phoneMin: 30, alerts: true }
+    expect((await post({ op: 'save', monitor: edited, nonce: 'update' })).status).toBe(200)
+    const health = await call('GET', '/api/app/health', { headers: { host } })
+    expect(health.body.builtins).toContainEqual(
+      expect.objectContaining({ id, title: 'Pilot', homeMin: 15, phoneMin: 30, alerts: true }),
+    )
+    expect(
+      (await post({ op: 'save', monitor: { ...edited, enabled: false }, nonce: 'pause' })).status,
+    ).toBe(200)
+    expect((await read()).site_alerts).not.toContain(id)
+    expect((await post({ op: 'delete', id, nonce: 'delete' })).status).toBe(200)
+    const removed = await read()
+    expect(removed.builtins).not.toContainEqual(expect.objectContaining({ id }))
+    expect(removed.removedBuiltins).toMatchObject([{ id }])
+    expect(removed.monitoring).toEqual([])
+    expect(status.read().rows.some((s) => s.id === launch().id)).toBe(true)
+    expect((await post({ id, alerts: true, nonce: 'legacy' })).status).toBe(404)
+    status.upsert([row({ id: 'here/site-jobs', what: 'jobs.example.dev' })])
+    const legacy = await post({ id: 'site:jobs', alerts: true, nonce: 'legacy-other' })
+    expect(legacy.body.monitoring).toMatchObject([{ id: 'site:jobs', alerts: true }])
+    expect((await post({ op: 'restore', id, nonce: 'restore' })).body.removedBuiltins).toEqual([])
+    expect((await read()).builtins).toContainEqual(
+      expect.objectContaining({ id, enabled: true, alerts: false, phoneMin: 0, title: item.title }),
+    )
+  })
   it('shares signed monitor edits, checks, histories and deletion with the home settings', async () => {
     // An empty standby can answer before it has any built-in site or host reports.
     const initial = await call('GET', '/api/app/items', { headers: { host } })

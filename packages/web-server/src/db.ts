@@ -1506,9 +1506,46 @@ export class WebStore {
   }
 
   // Monitors are owner-only on all surfaces, including peer replication.
+  // Each hub starts with the same unedited defaults and shared history keys.
+  // No sync stamp until an owner changes a setting. A removed row stays removed.
+  initBuiltinMonitors(defaults: MonitorConfig[]) {
+    this.transaction(() => {
+      const seed = this.db.prepare(
+        'INSERT OR IGNORE INTO monitors(id, data, series, policy) VALUES(?, ?, ?, ?)',
+      )
+      for (const m of defaults) seed.run(m.id, JSON.stringify(m), m.id, m.id)
+    })
+  }
+
+  restoreBuiltinMonitor(config: MonitorConfig) {
+    this.transaction(() => {
+      const removed = this.db.prepare('SELECT deleted FROM monitors WHERE id=?').get(config.id)
+      if (!removed?.deleted) return
+      this.edit('monitors', 'id', config.id, {
+        data: JSON.stringify(config),
+        series: randomUUID(),
+        policy: randomUUID(),
+        deleted: 0,
+      })
+      // A restart may replay the last Status row from before the removal.
+      this.resetMonitor(config.id)
+      this.setNoticeChoice(config.id, 'phone', false)
+      this.setNoticeChoice(config.id, 'desktop', false)
+    })
+  }
+
   monitorSettings(): MonitorConfig[] {
-    const rows = this.db.prepare('SELECT data FROM monitors WHERE deleted = 0 ORDER BY id').all()
-    return rows.map((row) => JSON.parse(String(row.data)) as MonitorConfig)
+    return this.monitorRules().map(({ config }) => config)
+  }
+
+  monitorRules() {
+    const rows = this.db
+      .prepare('SELECT data, sync_at FROM monitors WHERE deleted = 0 ORDER BY id')
+      .all()
+    return rows.map((row) => ({
+      config: JSON.parse(String(row.data)) as MonitorConfig,
+      unedited: row.sync_at === 0,
+    }))
   }
 
   monitorSetting(id: string): MonitorConfig | null {
@@ -1520,7 +1557,7 @@ export class WebStore {
   // indexed summary values per target, without parsing any hourly history.
   monitorHeads() {
     const rows = this.db
-      .prepare(`SELECT m.data,
+      .prepare(`SELECT m.data, m.sync_at,
        (SELECT latest FROM monitor_hours WHERE monitor=m.series AND deleted=0 ORDER BY observed DESC LIMIT 1) AS latest,
        (SELECT last_round FROM monitor_hours WHERE monitor=m.series AND deleted=0 AND scheduled IS NOT NULL ORDER BY scheduled DESC LIMIT 1) AS last
        FROM monitors m WHERE m.deleted=0 ORDER BY m.id`)
@@ -1531,6 +1568,7 @@ export class WebStore {
     }
     return rows.map((row) => ({
       config: JSON.parse(String(row.data)) as MonitorConfig,
+      unedited: row.sync_at === 0,
       latest: sample(row.latest),
       last: sample(row.last),
     }))
@@ -1573,24 +1611,26 @@ export class WebStore {
       }
       if (current) this.edit('monitors', 'id', id, fields)
       else this.insertRow('monitors', { id, ...fields })
-      if (restart && !reset) {
-        this.appendMonitorSample(id, {
-          at: Math.floor(this.wall() / 1000),
-          manual: false,
-          streak: 0,
-          incident: false,
-          reset: true,
-          state: 'unknown',
-          detail: 'Check changed or paused.',
-          ms: null,
-          days: null,
-        })
-      }
+      if (restart && !reset) this.resetMonitor(id)
       this.setNoticeChoice(id, 'phone', config.alerts)
     })
   }
 
-  latestMonitorSample(id: string, scheduled = false): MonitorSample | null {
+  private resetMonitor(id: string) {
+    this.appendMonitorSample(id, {
+      at: Math.floor(this.wall() / 1000),
+      manual: false,
+      streak: 0,
+      incident: false,
+      reset: true,
+      state: 'unknown',
+      detail: 'Check changed or paused.',
+      ms: null,
+      days: null,
+    })
+  }
+
+  latestMonitorSample(id: string, scheduled = false, includeReset = false): MonitorSample | null {
     const row = this.db
       .prepare(
         scheduled
@@ -1600,7 +1640,7 @@ export class WebStore {
       .get(id)
     if (!row) return null
     const sample = JSON.parse(String(row.data)) as MonitorSample
-    return sample.reset ? null : sample
+    return sample.reset && !includeReset ? null : sample
   }
 
   monitorSamples(id: string, since: number): MonitorSample[] {

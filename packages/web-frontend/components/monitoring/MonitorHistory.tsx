@@ -54,6 +54,8 @@ function ResponseChart({
   const end = Math.max(...points.map((p) => p.at), Math.floor(now / 1000))
   const bars = chart(points, days, end)
   const peak = Math.max(0, ...bars.map(({ point }) => point?.ms ?? 0))
+  const hasTimings = points.some((point) => point.ms !== null)
+  const chartLabel = hasTimings ? 'Response times' : 'Check results'
   const [selected, select] = useState<number | null>(null)
   const bar = selected === null ? null : bars[selected]
   const reading = bar
@@ -75,12 +77,12 @@ function ResponseChart({
         {peak > 0 && <span>Peak {peak} ms</span>}
       </div>
       {points.length > 0 && (
-        <figure>
+        <figure className={hasTimings ? undefined : styles.states}>
           <div className={styles.chart}>
             <div
               className={styles.plot}
               role="img"
-              aria-label={`Response times over ${days === 1 ? '24 hours' : '7 days'}. ${peak ? `Peak ${peak} ms.` : 'No timings recorded.'}`}
+              aria-label={`${chartLabel} over ${days === 1 ? '24 hours' : '7 days'}. ${hasTimings ? `Peak ${peak} ms.` : 'No timings recorded.'}`}
             >
               {bars.map(({ slot, point }, i) => (
                 <span
@@ -89,17 +91,21 @@ function ResponseChart({
                   data-state={point?.state}
                   style={{
                     height: point
-                      ? Math.max(
-                          5,
-                          ((point.ms ?? 0) * 100) / Math.max(1, peak),
-                        ) + '%'
+                      ? !hasTimings
+                        ? '100%'
+                        : Math.max(
+                            5,
+                            ((point.ms ?? 0) * 100) / Math.max(1, peak),
+                          ) + '%'
                       : undefined,
                   }}
                 />
               ))}
             </div>
             <input
-              aria-label="Explore response times"
+              aria-label={
+                hasTimings ? 'Explore response times' : 'Explore check results'
+              }
               type="range"
               min={0}
               max={bars.length - 1}
@@ -133,7 +139,9 @@ function ResponseChart({
               <span>{reading}</span>
             ) : (
               <span>
-                Response time · {days === 1 ? '30 min' : '3 hr'} peaks
+                {hasTimings ? 'Response time' : 'Check results'} ·{' '}
+                {days === 1 ? '30 min' : '3 hr'}{' '}
+                {hasTimings ? 'peaks' : 'intervals'}
               </span>
             )}
             <span>Now</span>
