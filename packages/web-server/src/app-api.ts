@@ -4,7 +4,8 @@
 // host grants and the notice log.
 //
 //   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line}; 503 {drill:true} in a drill
-//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row]}
+//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site]}
+//   POST /api/app/act/monitoring  {id, alerts, nonce}      change a site's phone alerts
 //   POST /api/app/token           {fcm_token}              the phone's FCM token changed
 //   POST /api/app/ack             {acks: [...], state}     what the phone got, and what it can do
 //   POST /api/app/items/:item/act {action}                 a button without a link
@@ -32,6 +33,8 @@ import type { Approval, Ask } from './asks'
 import { APPROVAL_OPERATIONS, type GrantCall, remoteApproval } from './grants'
 import { RAW, type RequestContext, type Router, sendJson } from './http'
 import { currentNotices, liveCardKeys } from './inbox'
+import type { ChoiceStore } from './notifications'
+import { monitoredSites, type Site, siteId } from './site-monitoring'
 import { HttpError } from './tether'
 
 const MAX_BODY = 16 * 1024
@@ -51,6 +54,7 @@ export interface AppApiDeps {
   phoneLocalOff(): string[]
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
+  monitoring: ChoiceStore
   notify: Pick<NotifyStore, 'list' | 'get' | 'rowAskIds' | 'markRead' | 'shown' | 'readMarks'>
   asks: {
     list(): Promise<Ask[]>
@@ -267,6 +271,7 @@ function jsonObject(body: Buffer): Record<string, unknown> {
 
 interface Snapshot {
   unavailable?: string[]
+  monitoring?: Site[]
   needs_you: Row[]
   recent: Row[]
 }
@@ -343,7 +348,11 @@ export class AppApi {
         .filter((tap) => tap.grant !== 'phone-enroll' && tap.grant !== 'browser-enroll')
         .map(approvalRow),
       ...open.map((ask) => askRow(ask, host, nowMs)),
-      ...rows.filter(counted).map((row) => problemRow(row, host, nowMs)),
+      // Individual worker probes live in Monitoring, where a newer run on
+      // another worker replaces the previous one. Keep existing job failures.
+      ...rows
+        .filter((row) => counted(row) && (row.kind === 'job' || !siteId(row)))
+        .map((row) => problemRow(row, host, nowMs)),
     ]
     const asked = new Set(open.map((ask) => ask.id))
     const recent = currentNotices(
@@ -358,7 +367,12 @@ export class AppApi {
     )
       .slice(0, RECENT_MAX)
       .map((stored) => noticeRow(stored, nowMs))
-    return { needs_you, recent, ...(unavailable.length ? { unavailable } : {}) }
+    return {
+      needs_you,
+      recent,
+      monitoring: monitoredSites(rows, this.deps.monitoring.noticeChoices()),
+      ...(unavailable.length ? { unavailable } : {}),
+    }
   }
 
   /** The button a row's `item` and action id name, done now. Answers `{ok, text}` or throws an AppError. */
@@ -429,6 +443,25 @@ export class AppApi {
   }
 
   register(router: Router): void {
+    router.on(
+      'POST',
+      '/api/app/act/monitoring',
+      this.wrap(async (_ctx, phone, body) =>
+        this.deps.phones.withPairing(phone, async () => {
+          const choices = this.deps.monitoring
+          const { id, alerts } = jsonObject(body)
+          if (typeof id !== 'string' || typeof alerts !== 'boolean')
+            throw new AppError(400, 'A site and an on or off setting are required.')
+          const rows = this.deps.status.read().rows
+          // The signed app can change only the phone setting of a site we actually monitor.
+          const site = monitoredSites(rows, choices.noticeChoices()).find((item) => item.id === id)
+          if (!site) throw new AppError(404, 'This site is no longer monitored.')
+          choices.setNoticeChoice(site.id, 'phone', alerts)
+          this.changed()
+          return { ok: true, monitoring: monitoredSites(rows, choices.noticeChoices()) }
+        }),
+      ),
+    )
     for (const op of APPROVAL_OPERATIONS) {
       router.on(
         'POST',

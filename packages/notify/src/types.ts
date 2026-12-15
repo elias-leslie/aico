@@ -6,6 +6,7 @@
 // owner has made no choice (phone.ts); a row kept off here is off at the door too (choices.ts).
 
 import { isTestNotice } from './phone'
+import { LAUNCH_SITE, siteNoticeType, siteType } from './sites'
 
 export interface NoticeType {
   id: string
@@ -229,13 +230,25 @@ function keyPrefix(key: string | undefined): string {
 /** The type a notice files under: a row of the table, or `source:<source>`. */
 export function typeOf(notice: Classified): string {
   const prefix = keyPrefix(notice.key)
-  return RULES.find((rule) => rule.match(notice, prefix))?.id ?? `${DYNAMIC}${notice.source}`
+  return (
+    RULES.find((rule) => rule.match(notice, prefix))?.id ??
+    siteNoticeType(notice) ??
+    `${DYNAMIC}${notice.source}`
+  )
 }
 
 /** The row for a type: the table's, or one made for a sender the table doesn't name. */
 export function describeType(id: string): NoticeType {
   const known = NOTICE_TYPES.find((type) => type.id === id)
   if (known) return known
+  if (siteType(id))
+    return {
+      id,
+      label: `Site checks · ${id === LAUNCH_SITE.id ? LAUNCH_SITE.title : id.slice('site:'.length)}`,
+      hint: 'When the site check reports a problem and when it passes again.',
+      phone: false,
+      desktop: false,
+    }
   const name = id.startsWith(DYNAMIC) ? id.slice(DYNAMIC.length) : id
   return {
     id,
@@ -251,6 +264,7 @@ export function describeType(id: string): NoticeType {
 export function validTypeId(id: string): boolean {
   return (
     NOTICE_TYPES.some((type) => type.id === id) ||
+    siteType(id) ||
     (id.startsWith(DYNAMIC) && /^[a-z0-9][a-z0-9-]{0,39}$/.test(id.slice(DYNAMIC.length)))
   )
 }

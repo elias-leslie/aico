@@ -10,6 +10,17 @@
   },
   "items": {
     "phone_local_off": ["phone-update"],
+    "monitoring": [
+      {
+        "id": "site:seeyousunday",
+        "title": "seeyousunday.com",
+        "detail": "Homepage, signup form, www redirect and recent server errors.",
+        "state": "ok",
+        "checked_at": 1793807940,
+        "next_at": 1793808240,
+        "alerts": false
+      }
+    ],
     "health": {
       "ok": true,
       "now": 1793808000,

@@ -12,6 +12,7 @@ import { AppApi, feedRevision, setDrill } from './app-api'
 import { AppError, canonical, deviceIdOf, PhoneRegistry } from './app-phones'
 import { publishApk } from './app-release'
 import { type Approval, type Ask, askNotice } from './asks'
+import { WebStore } from './db'
 import { Router } from './http'
 import { createWebServer } from './server'
 import type { TerminalHub } from './terminal'
@@ -30,6 +31,7 @@ let server: Server
 let port: number
 let status: StatusStore
 let notify: NotifyStore
+let monitoring: WebStore
 let phones: PhoneRegistry
 let grants: Approval[] | null
 let asks: Ask[]
@@ -122,6 +124,7 @@ beforeEach(async () => {
   clock = NOW
   status = new StatusStore(':memory:', () => clock)
   notify = new NotifyStore(':memory:')
+  monitoring = new WebStore(':memory:')
   grants = []
   asks = []
   answered = []
@@ -135,6 +138,7 @@ beforeEach(async () => {
     phones,
     status,
     notify,
+    monitoring,
     asks: {
       list: async () => asks,
       answer: async (id, reply) => {
@@ -161,6 +165,7 @@ afterEach(async () => {
   await new Promise((resolve) => server.close(resolve))
   status.close()
   notify.close()
+  monitoring.close()
 })
 
 interface Reply {
@@ -217,6 +222,85 @@ function call(
     req.end(payload)
   })
 }
+
+const launch = () =>
+  row({
+    id: 'jobs/seeyousunday-launch-check',
+    kind: 'job',
+    meaning: 'Private job output',
+    last_run: new Date(NOW - MINUTE).toISOString(),
+    next_run: new Date(NOW + 4 * MINUTE).toISOString(),
+  })
+
+describe('signed site monitoring', () => {
+  const path = '/api/app/act/monitoring'
+  const id = 'site:seeyousunday'
+  const host = 'phone.example.dev'
+  it('keeps existing job failures in Needs you without duplicating the per-site checks', async () => {
+    reports(1, 1)
+    status.upsert([
+      { ...launch(), state: 'failed' },
+      row({
+        id: 'here/site-jobs',
+        what: 'jobs.example.dev',
+        state: 'warn',
+        last_run: new Date(NOW).toISOString(),
+        next_run: new Date(NOW + 5 * MINUTE).toISOString(),
+      }),
+    ])
+    const { body } = await call('GET', '/api/app/items')
+    expect(body.needs_you).toMatchObject([{ id: 'k:jobs/seeyousunday-launch-check' }])
+    expect(body.monitoring).toMatchObject([
+      { id, state: 'failed' },
+      { id: 'site:jobs', state: 'warn' },
+    ])
+  })
+  it('saves the same owner switch as Settings and wakes the feed without changing other switches', async () => {
+    reports(1, 1)
+    status.upsert([launch()])
+    monitoring.setNoticeChoice(id, 'desktop', true)
+    const first = (await call('GET', '/api/app/items', { headers: { host } })).body
+    expect(first.monitoring).toEqual([
+      {
+        id,
+        title: 'seeyousunday.com',
+        state: 'ok',
+        alerts: false,
+        checked_at: NOW / 1000 - 60,
+        next_at: NOW / 1000 + 240,
+        detail: expect.stringContaining('signup'),
+      },
+    ])
+    const options = { headers: { host }, body: { id, alerts: true, nonce: 'first' } }
+    const reply = await call('POST', path, options)
+    expect(reply.status).toBe(200)
+    expect(reply.body).toMatchObject({ ok: true, monitoring: [{ id, alerts: true }] })
+    expect(monitoring.noticeChoice(id, 'phone')).toBe(true)
+    expect((await call('POST', path, options)).status).toBe(409)
+    const second = (await call('GET', '/api/app/items')).body
+    expect(feedRevision(second)).not.toBe(feedRevision(first))
+    const off = await call('POST', path, { body: { id, alerts: false, nonce: 'second' } })
+    expect(off.body.monitoring[0].alerts).toBe(false)
+    expect(monitoring.noticeChoice(id, 'desktop')).toBe(true)
+  })
+  it('refuses unsigned edits, other notice types, absent sites and nonboolean settings', async () => {
+    reports(1, 1)
+    status.upsert([launch()])
+    expect(
+      (
+        await call('POST', path, {
+          headers: { host, 'x-nightshift-sig': 'AAAA' },
+          body: { id, alerts: true },
+        })
+      ).status,
+    ).toBe(401)
+    for (const other of ['approval', 'source:seeyousunday', 'site:missing']) {
+      expect((await call('POST', path, { body: { id: other, alerts: true } })).status).toBe(404)
+    }
+    expect((await call('POST', path, { body: { id, alerts: 'false' } })).status).toBe(400)
+    expect(monitoring.noticeChoices().size).toBe(0)
+  })
+})
 
 describe('signed calls', () => {
   it('removes exactly the named phone and preserves other paired phones', async () => {
@@ -1006,6 +1090,7 @@ describe('the phone API contract', () => {
   it('health, items, act, errors and the drill answer in those shapes', async () => {
     reports(1, 1)
     status.upsert([
+      launch(),
       row({
         id: 'here/backups',
         what: 'Backups',

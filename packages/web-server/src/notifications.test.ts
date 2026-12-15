@@ -16,7 +16,7 @@ class Memory implements ChoiceStore {
 
 const NOW = 1_800_000_000_000
 
-function harness() {
+function harness(sites: { id: string; title: string }[] = []) {
   const notify = new NotifyStore(':memory:')
   const choices = new Memory()
   const routes = new Map<string, (ctx: never) => unknown>()
@@ -24,7 +24,7 @@ function harness() {
     on: (method: string, path: string, handler: (ctx: never) => unknown) =>
       routes.set(`${method} ${path}`, handler),
   } as unknown as Router
-  registerNotificationRoutes(router, { notify, choices, now: () => NOW })
+  registerNotificationRoutes(router, { notify, choices, sites: () => sites, now: () => NOW })
   const call = async (name: string, ctx: object = {}) =>
     (await routes.get(name)?.(ctx as never)) as never
   const list = () =>
@@ -51,6 +51,17 @@ const take = (h: ReturnType<typeof harness>, value: object, devices: string[] = 
   )
 
 describe('Settings > Notifications', () => {
+  it('shows the phone’s monitored site by title before it has ever fired', async () => {
+    const id = 'site:abc123'
+    const h = harness([{ id, title: 'Public page' }])
+    expect((await h.list()).types.find((row) => row.id === id)).toMatchObject({
+      label: 'Site checks · Public page',
+      phone: { on: false, chosen: false },
+      desktop: { on: false, chosen: false },
+    })
+    await h.put(id, 'phone', true)
+    expect(h.choices.noticeChoices().get(id)).toEqual({ phone: true, desktop: null })
+  })
   it('lists every type with its rule default, and counts what fired this week', async () => {
     const h = harness()
     take(h, { source: 'aico', key: 'aico-waiting:1', interrupt: 'needs-you' }, ['p1'])

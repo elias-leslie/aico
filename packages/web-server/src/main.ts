@@ -88,6 +88,7 @@ import { ServiceUnits } from './service-units'
 import { registerServiceRoutes } from './services'
 import { registerSharedPageRoutes } from './shared-pages'
 import { Shows } from './shows'
+import { monitoredSites, reportSiteChanges, siteId } from './site-monitoring'
 import { registerSnoozeRoutes } from './snoozes'
 import { createStaticSite } from './static'
 import { registerStatusRoutes, startSelfRows } from './status'
@@ -379,6 +380,7 @@ function serve(): void {
       rowsWritten(rows) {
         notify.rowsWritten(rows)
         thermal.rowsWritten(rows)
+        reportSiteChanges(rows, status, store, notify)
       },
       rowRemoved(id) {
         notify.rowRemoved(id)
@@ -541,9 +543,9 @@ function serve(): void {
   // few minutes, so a backup or machine row that goes late is seen then too. A notice notify
   // refuses throws, and the batch is offered again on the next pass.
   status.onAlert((batch) => {
-    // The model reporter and thermal guard each publish their own keyed notice.
+    // Site checks, the model reporter and the thermal guard publish their own keyed notices.
     const changes = batch.changes.filter(
-      ({ row }) => !row.guard && !row.id.startsWith(MODEL_REPAIR_PREFIX),
+      ({ row }) => !row.guard && !row.id.startsWith(MODEL_REPAIR_PREFIX) && !siteId(row),
     )
     if (!changes.length) return
     notify.notifier.receive(
@@ -551,8 +553,8 @@ function serve(): void {
       'local',
     )
   })
-  // The only Status rows that reach the phone: major ones (status/major.ts) that stayed bad past
-  // their window. Recovery ends the notice, so the tray clears.
+  // Major Status rows reach the phone once they stay bad past their window.
+  // Per-site alerts are opt-in and handled when the checker posts a result.
   status.onSustained(config.status.major, ({ stayed, recovered, ended }) => {
     for (const item of stayed)
       notify.notifier.receive(sustainedNotice(item, config.publicHost), 'local')
@@ -570,13 +572,12 @@ function serve(): void {
   })
   registerNotificationRoutes(api, {
     notify: notify.store,
-    choices: {
-      noticeChoices: () => store.noticeChoices(),
-      setNoticeChoice: (type, channel, value) => store.setNoticeChoice(type, channel, value),
-    },
+    choices: store,
+    sites: (saved) => monitoredSites(status.read().rows, saved),
   })
   const app = new AppApi({
     pairing: config.pairing,
+    monitoring: store,
     phoneLocalOff: () => phoneLocalOff(store),
     phones,
     status,

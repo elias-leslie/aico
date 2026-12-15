@@ -5,3 +5,11 @@ Let the owner check SeeYouSunday and SummitFlow from a paired phone, see what ea
 Use existing checks and settings. Distinguish an observed outage from a stopped or out-of-date check. A successful login gate check can confirm the sign-in page, not the app behind it. Alert on changes, including recovery, and honor the owner's notification choices and quiet channels.
 
 Verify the signed feed, switches, repeat results and offline handling, plus the layout on the Pixel. Exercise the phone approval route after updating the installed app. Leave the owner’s alert preferences unchanged during testing.
+
+## How to use it
+
+Open Monitoring on a paired phone. Each Alerts switch applies to all paired phones. The same choices appear under Settings → Notifications on the web. Refresh reads the latest results from Aico. Checks keep running when alerts are off.
+
+SeeYouSunday uses its existing launch check. The SummitFlow job checks the public backups homepage and the Cloudflare sign-in pages every five minutes. A working homepage says nothing about the latest backup. Sign-in checks stop before login. A shared connection problem produces one warning across the affected sites. A paused or overdue check leaves the site's health uncertain.
+
+Run `aico backups cloudflare sites` for a read-only check. The scheduled job reports to Status. To change coverage, use the existing Cloudflare host inventory and the labels in `packages/shared/data/site-checks.json`.

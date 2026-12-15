@@ -7,6 +7,7 @@ import { hostname } from 'node:os'
 import { join } from 'node:path'
 import { type Database, openDatabase, transaction } from '@aico/store'
 import type { Notice } from './notice'
+import { LAUNCH_SITE } from './sites'
 
 const MIGRATIONS = [
   `CREATE TABLE notices (
@@ -465,7 +466,10 @@ export class NotifyStore {
       if (
         newest &&
         notice.severity !== 'ok' &&
-        Number(newest.received_at) > now - notice.cooldown * 1000 &&
+        // The launch checker also reports directly on each failed run. Its site
+        // monitor closes the key on recovery, even after a long incident.
+        (Number(newest.received_at) > now - notice.cooldown * 1000 ||
+          (notice.source === LAUNCH_SITE.source && notice.key === LAUNCH_SITE.key)) &&
         (JSON.parse(newest.doc) as Notice).severity !== 'ok'
       )
         return again(newest.id)
@@ -511,6 +515,18 @@ export class NotifyStore {
       .prepare('SELECT * FROM notices ORDER BY received_at DESC, id LIMIT ?')
       .all(limit) as unknown as NoticeRow[]
     return rows.map((row) => this.present(row))
+  }
+
+  /** Current state of one keyed notice, without loading its full delivery history. */
+  latestForKey(source: string, key: string): { notice: Notice; pushed: boolean } | null {
+    const row = this.db
+      .prepare(
+        'SELECT id, doc FROM notices WHERE source = ? AND key = ? ORDER BY received_at DESC, rowid DESC LIMIT 1',
+      )
+      .get(source, key) as { id: string; doc: string } | undefined
+    if (!row) return null
+    const notice = JSON.parse(row.doc) as Notice
+    return { notice, pushed: notice.push === 'phone' && this.pushRecorded(row.id) }
   }
 
   /** Notices for one sender's standing condition, newest first. */

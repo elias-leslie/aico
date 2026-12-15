@@ -59,6 +59,7 @@ export interface ChoiceStore {
 export interface NotificationDeps {
   notify: Pick<NotifyStore, 'since'>
   choices: ChoiceStore
+  sites?: (saved: ReturnType<ChoiceStore['noticeChoices']>) => { id: string; title: string }[]
   now?: () => number
 }
 
@@ -82,7 +83,8 @@ function typeRows(deps: NotificationDeps, now: number, saved = deps.choices.noti
     byType.set(id, [...(byType.get(id) ?? []), stored])
   }
   const named = NOTICE_TYPES.map((type) => type.id)
-  const senders = [...new Set([...byType.keys(), ...saved.keys()])]
+  const sites = new Map(deps.sites?.(saved).map(({ id, title }) => [id, title]))
+  const senders = [...new Set([...byType.keys(), ...saved.keys(), ...sites.keys()])]
     // A choice saved for a type since retired is no row of its own.
     .filter((id) => !named.includes(id) && validTypeId(id))
     .sort()
@@ -96,7 +98,7 @@ function typeRows(deps: NotificationDeps, now: number, saved = deps.choices.noti
     const firing = week.filter(fired)
     return {
       id,
-      label: type.label,
+      label: sites.has(id) ? `Site checks · ${sites.get(id)}` : type.label,
       hint: type.hint,
       phone: switchFor('phone'),
       desktop: switchFor('desktop'),
