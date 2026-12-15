@@ -5,7 +5,8 @@
 
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { dirname, resolve, sep } from 'node:path'
+import { homedir } from 'node:os'
+import { dirname, join, resolve, sep } from 'node:path'
 import {
   Catalog,
   contextDbPath,
@@ -24,7 +25,12 @@ import type { Contain } from './tools'
 import type { Egress } from './transport'
 
 export type Harness = typeof harnessData
-export const HARNESS: Harness = harnessData
+export const HARNESS: Harness = {
+  ...harnessData,
+  guard_hook: harnessData.guard_hook.startsWith('~/')
+    ? join(homedir(), harnessData.guard_hook.slice(2))
+    : harnessData.guard_hook,
+}
 
 export type RefusalReason =
   | 'rules_unreadable'

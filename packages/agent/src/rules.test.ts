@@ -1,11 +1,11 @@
 // fixtures/policy.json is the launch policy in the live context.db on 2026-11-03
 // (loadPolicy output), so these rows are the ones `aico agent run` sees.
 
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Catalog, type Facts, type LaunchPolicy, openContext } from '@aico/context'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import policyData from './fixtures/policy.json' with { type: 'json' }
 import {
   HARNESS,
@@ -33,6 +33,23 @@ const refusal = (result: RoleRules | Refused) => {
 }
 
 describe('role rules', () => {
+  it('uses the publication guard installed in the current collaborator’s home', async () => {
+    const home = join(dir, 'guest account')
+    mkdirSync(join(home, '.local/bin'), { recursive: true })
+    const guard = join(home, '.local/bin/aico-hook')
+    writeFileSync(guard, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    vi.stubEnv('HOME', home)
+    vi.resetModules()
+    try {
+      const guest = await import('./rules')
+      const result = guest.roleRules(policy, catalog, guest.HARNESS, { role: 'implementation' })
+      expect(result).toMatchObject({ guardHook: guard })
+    } finally {
+      vi.unstubAllEnvs()
+      vi.resetModules()
+    }
+  })
+
   it('builds the implementation chain from route(): codex first, then the pi rows and alternates', () => {
     const result = rules('implementation') as RoleRules
     expect(

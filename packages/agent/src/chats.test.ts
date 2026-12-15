@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Catalog, type Facts, type LaunchPolicy } from '@aico/context'
@@ -104,6 +104,15 @@ describe('queued messages after a reply that did not finish', () => {
 })
 
 describe('chat model choice and used-up subscriptions', () => {
+  // Route with a test guard regardless of which tools the user has installed.
+  const harness = { ...HARNESS }
+  beforeEach(() => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-chat-rules-'))
+    harness.guard_hook = join(dir, 'aico-hook')
+    writeFileSync(harness.guard_hook, '#!/bin/sh\necho "{}"\n', { mode: 0o755 })
+    return () => rmSync(dir, { recursive: true, force: true })
+  })
+
   // The readings below reset on Nov 11, and a passed reset reads as room: without a fixed clock this
   // starts failing that day.
   beforeEach(() => {
@@ -130,7 +139,7 @@ describe('chat model choice and used-up subscriptions', () => {
     const chats = new ChatSessions(openAgentDb(':memory:'), {
       dataDir: '/scratch',
       push: async () => {},
-      rules: (_db, request) => roleRules(policy, new Catalog(), HARNESS, request),
+      rules: (_db, request) => roleRules(policy, new Catalog(), harness, request),
       facts: () => ({ facts, collectedAt: '2026-11-06T19:55:00.000Z' }),
     })
     return chats
@@ -156,7 +165,7 @@ describe('chat model choice and used-up subscriptions', () => {
       '/scratch',
       { role: 'implementation', cwd: '/scratch' },
       {
-        load: (_db, request) => roleRules(policy, new Catalog(), HARNESS, request),
+        load: (_db, request) => roleRules(policy, new Catalog(), harness, request),
         facts: () => ({ facts, collectedAt: '' }),
         now: '2026-11-06T20:00:00.000Z',
       },

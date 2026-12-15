@@ -100,7 +100,7 @@
     "~/.netrc",
     "~/.aws"
   ],
-  "guard_hook": "/home/kasadis/.local/bin/aico-hook",
+  "guard_hook": "~/.local/bin/aico-hook",
   "refusal_codes": {
     "cyberpolicy": "cyber",
     "biopolicy": "bio",
