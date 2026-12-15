@@ -363,6 +363,7 @@ const USAGE = `Usage:
   aico backups recover check|snapshots|restore|repair --repository REPO --password-file FILE [--to NEW_FOLDER] [--snapshot ID]
   aico backups drill [--plan] [--scheduled]             monthly scratch restore and live Aico counts
   aico backups cloudflare run [--scheduled] [--dry-run] [--json]
+  aico backups cloudflare sites [--scheduled] [--json]   check public pages and sign-in, publish to Status only when scheduled
   aico backups cloudflare status [--json]
   aico backups cloudflare verify-rollback [--snapshot PATH] [--json]
   aico backups run native|drive|append|snapshots|guard|verify

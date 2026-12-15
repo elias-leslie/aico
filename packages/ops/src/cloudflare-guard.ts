@@ -15,6 +15,7 @@ import settings from '../data/cloudflare-guard.json' with { type: 'json' }
 import { config } from './backup-plan'
 import { type Execute, execute } from './backup-runtime'
 import { Refusal } from './deploy-model'
+import { checkSites, readSiteHeaders } from './site-checks'
 
 const { baseline, tls, domain, readTimeoutMs } = settings
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
@@ -414,6 +415,7 @@ interface IO {
   run: Execute
   lookup: (host: string, options: { all: true }) => Promise<LookupAddress[]>
   connect: (options: ConnectionOptions) => TLSSocket
+  head: typeof readSiteHeaders
   http: typeof fetch
   now: () => Date
 }
@@ -916,7 +918,7 @@ export async function cloudflareGuard(
   }
   const json = take('--json')
   const dry = verb === 'run' && take('--dry-run')
-  const scheduled = verb === 'run' && take('--scheduled')
+  const scheduled = (verb === 'run' || verb === 'sites') && take('--scheduled')
   let source: string | undefined
   if (
     verb === 'verify-rollback' &&
@@ -925,9 +927,9 @@ export async function cloudflareGuard(
     !options[1].startsWith('-')
   )
     source = options.splice(0, 2)[1]
-  if (options.length || !['run', 'status', 'verify-rollback'].includes(verb))
+  if (options.length || !['run', 'sites', 'status', 'verify-rollback'].includes(verb))
     throw new Refusal(
-      'Use aico backups cloudflare run, status or verify-rollback. See aico backups cloudflare --help.',
+      'Use aico backups cloudflare run, sites, status or verify-rollback. See aico backups cloudflare --help.',
       2,
     )
   const io: IO = {
@@ -935,10 +937,17 @@ export async function cloudflareGuard(
     run: execute,
     lookup,
     connect,
+    head: readSiteHeaders,
     http: fetch,
     now: () => new Date(),
     ...overrides,
   }
+  if (verb === 'sites')
+    return checkSites(env, scheduled, json, {
+      now: io.now,
+      http: io.http,
+      probe: async (name) => io.head(name, await edgeIp(name, io)),
+    })
   const { directory } = io
   const path = join(directory, 'state.json')
   if (verb === 'status') {

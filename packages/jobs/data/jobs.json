@@ -34,6 +34,26 @@
       "lease_s": 300
     },
     {
+      "kind": "summitflow-sites",
+      "what": "Check SummitFlow’s public page and sign-in pages",
+      "project": "aico",
+      "home": "davion-sidarli",
+      "lease_host": "aico",
+      "workers": ["davion-sidarli", "aico"],
+      "fallback": ["davion-sidarli"],
+      "every_min": 5,
+      "run": {
+        "command": [
+          "../../web-server/scripts/aico",
+          "backups",
+          "cloudflare",
+          "sites",
+          "--scheduled"
+        ]
+      },
+      "lease_s": 120
+    },
+    {
       "kind": "check-nightly",
       "what": "Nightly full check and live session checks",
       "project": "aico",

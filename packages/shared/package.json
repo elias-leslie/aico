@@ -26,6 +26,7 @@
     "./project-workflow": "./src/project-workflow.ts",
     "./secrets": "./src/secrets.ts",
     "./shell-quote": "./src/shell-quote.ts",
+    "./site-checks": "./src/site-checks.ts",
     "./status-order": "./src/status-order.ts",
     "./backup-count": "./src/backup-count.ts",
     "./suggest": "./src/suggest.ts",
