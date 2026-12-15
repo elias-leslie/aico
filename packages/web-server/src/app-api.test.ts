@@ -250,7 +250,11 @@ describe('signed site monitoring', () => {
   const id = 'site:seeyousunday'
   const host = 'phone.example.dev'
   it('shares signed monitor edits, checks, histories and deletion with the home settings', async () => {
-    reports(1, 1)
+    // An empty standby can answer before it has any built-in site or host reports.
+    const initial = await call('GET', '/api/app/items', { headers: { host } })
+    expect(initial.status).toBe(200)
+    expect(initial.body.unavailable).toContain('Status')
+    expect(initial.body.monitors).toEqual([])
     const post = (body: Record<string, unknown>) => call('POST', path, { headers: { host }, body })
     const saved = await post({
       op: 'save',
@@ -258,6 +262,9 @@ describe('signed site monitoring', () => {
       nonce: 'new',
     })
     expect(saved.status).toBe(200)
+    const first = await call('GET', '/api/app/items', { headers: { host } })
+    expect(first.body.monitors).toEqual(saved.body.monitors)
+    expect(feedRevision(first.body)).not.toBe(feedRevision(initial.body))
     const config = saved.body.monitors[0]
     expect(config).toMatchObject({
       target: 'https://example.com/',

@@ -3,9 +3,9 @@
 // part of it): errors are `{error}`; the rows are Status problems, open Tether asks, the pending
 // host grants and the notice log.
 //
-//   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line, phone_local_off, site_alerts}; 503 {drill:true} in a drill
-//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site], phone_local_off, site_alerts}
-//   POST /api/app/act/monitoring  {id, alerts, nonce}      change a site's phone alerts
+//   GET  /api/app/health          {ok, now, checked_at, phone_confirmed_at, line, phone_local_off, site_alerts, monitors}; 503 {drill:true} in a drill
+//   GET  /api/app/items           {health, needs_you: [Row], recent: [Row], monitoring: [Site], monitors, phone_local_off, site_alerts}
+//   POST /api/app/act/monitoring  {id, alerts, nonce} for a built-in site or {op, nonce, ...} for custom monitors
 //   POST /api/app/token           {fcm_token}              the phone's FCM token changed
 //   POST /api/app/ack             {acks: [...], state}     receipt, plus current site IDs before display
 //   POST /api/app/items/:item/act {action}                 a button without a link
@@ -24,6 +24,7 @@ import { createReadStream, mkdirSync, readFileSync, renameSync, writeFileSync } 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { type NotifyStore, type StoredNotice, siteType, typeOf } from '@aico/notify'
+import type { MonitorList } from '@aico/shared/monitors'
 import { ago, shortAgo } from '@aico/shared/time'
 import { counted, type ShownRow, type StatusStore } from '@aico/status'
 import { Pairing, type PairingConfig } from './app-pairing'
@@ -56,7 +57,7 @@ export interface AppApiDeps {
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
   monitoring: ChoiceStore
-  monitors?: Pick<Monitors, 'list' | 'action' | 'preferences'>
+  monitors: Pick<Monitors, 'list' | 'action' | 'preferences'>
   notify: NotifyStore
   syncNotices(): Promise<void>
   asks: {
@@ -272,7 +273,8 @@ function jsonObject(body: Buffer): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
-interface Snapshot {
+// An empty list enables the first edit. An omitted list means this server lacks monitor support.
+interface Snapshot extends MonitorList {
   unavailable?: string[]
   monitoring?: Site[]
   site_alerts: string[]
@@ -384,7 +386,7 @@ export class AppApi {
       recent,
       monitoring: monitoredSites(rows, choices),
       site_alerts: siteAlerts(choices),
-      ...this.deps.monitors?.list(choices),
+      ...this.deps.monitors.list(choices),
       ...(unavailable.length ? { unavailable } : {}),
     }
   }
@@ -499,7 +501,7 @@ export class AppApi {
       this.wrap(async (_ctx, phone, body) => {
         const action = jsonObject(body)
         const monitors = this.deps.monitors
-        if (action.op !== undefined && monitors) {
+        if (action.op !== undefined) {
           // Verify the current pairing before starting the action. Network
           // latency on a manual check must not hold the approval queue.
           const reply =
@@ -625,7 +627,7 @@ export class AppApi {
           ...this.health(phones),
           phone_local_off: this.deps.phoneLocalOff(),
           site_alerts: siteAlerts(choices),
-          monitors: this.deps.monitors?.preferences(choices),
+          monitors: this.deps.monitors.preferences(choices),
         }
       }),
     )
