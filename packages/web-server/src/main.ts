@@ -77,6 +77,7 @@ import {
 } from './previews'
 import { projectMilestones, registerMilestones } from './project-milestones'
 import { registerProjectSetupRoutes } from './project-setup'
+import { registerProjectWorkflows } from './project-workflows'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerProviderUpdateRoutes } from './provider-updates'
 import { registerRoutineRoutes } from './routines'
@@ -420,6 +421,7 @@ function serve(): void {
     activityMs: config.projects.activityMs,
   })
   registerProjectRoutes(api, projects)
+  registerProjectWorkflows(api, { registry, store, users: () => users })
   const runDueMilestones = registerMilestones(api, {
     registry,
     store,

@@ -79,6 +79,20 @@ function monthlyInvoice(includedHours = 24) {
 }
 
 describe('annualIncome', () => {
+  it('reports an opening retainer and each refresh once on their actual receipt dates', () => {
+    const advances = [
+      { project_id: 'alpha', amount: 300000, date: '2026-01-12' },
+      { project_id: 'alpha', amount: 300000, date: '2026-06-30', description: 'Retainer refresh' },
+      { project_id: 'alpha', amount: 300000, date: '2026-07-01', description: 'Retainer refresh' },
+    ]
+    const { totals, csv } = annualIncome({ ...period, advances })
+    expect(totals).toMatchObject({ service_cents: 600000, received_cents: 600000 })
+    expect(csv).toContain('Opening retainer')
+    expect(csv.match(/Retainer refresh/g)).toHaveLength(1)
+    expect(csv).toContain('2026-06-30')
+    expect(csv).not.toContain('2026-07-01')
+  })
+
   it('keeps frozen charges before invoice discounts separate from actual costs', () => {
     const invoice = monthlyInvoice()
     expect(invoice.retainer_summary).toMatchObject({ used_minutes: 570, included_minutes: 1440 })

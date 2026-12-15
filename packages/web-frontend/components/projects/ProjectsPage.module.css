@@ -1664,6 +1664,7 @@
   .subtabs button {
     flex: 1;
     justify-content: center;
+    padding-inline: 4px;
   }
 
   .billingGrid {

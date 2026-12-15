@@ -270,6 +270,7 @@ describe('project tabs and billing helpers', () => {
     expect(isBillingEnabled(baseDetail)).toBe(false)
     expect(isBillingEnabled({ ...baseDetail, billingEnabled: true })).toBe(true)
     expect(resolveProjectTab('changes', false)).toBe('changes')
+    expect(resolveProjectTab('workflows', false)).toBe('workflows')
     expect(resolveProjectTab('time', false)).toBe('roadmap')
     expect(resolveProjectTab('time', true)).toBe('time')
     expect(formatHourlyRate(125)).toBe('$125/h')

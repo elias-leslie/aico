@@ -948,7 +948,7 @@ export interface ProjectsDeps {
   asks: { list(): Promise<Ask[]> }
   places: Places
   store?: Pick<WebStore, 'allProjectSettings' | 'getProjectSettings' | 'upsertProjectSettings'> &
-    Partial<Pick<WebStore, 'sessionOwners'>>
+    Partial<Pick<WebStore, 'sessionOwners' | 'ownerBilling'>>
   users?: () => Pick<UserDirectory, 'enabled' | 'list'>
   hostName?: string
   git?: Git
@@ -1250,6 +1250,8 @@ export class ProjectsService {
               baseRateCents: billing.baseRateCents,
               effectiveRateCents: effectiveRate.effective_rate_cents,
               retainerCents: billing.retainerCents,
+              retainerMode: JSON.parse(this.deps.store?.ownerBilling?.('agreement:' + id) ?? 'null')
+                ?.mode,
               retainerLabel: billing.retainerLabel,
               retainerIncludesHours: billing.retainerIncludesHours,
               retainerHours: billing.retainerHours,

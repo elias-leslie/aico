@@ -3,11 +3,17 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { useSearchParams } from 'next/navigation'
 import { Suspense, useState } from 'react'
-import { formatDateLong, formatHoursDecimal, formatMoney } from '@/lib/api/time'
+import {
+  formatDateLong,
+  formatHoursDecimal,
+  formatMoney,
+  type RefreshOffer,
+} from '@/lib/api/time'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import styles from './page.module.css'
 
 interface HoursRequest {
+  refresh?: RefreshOffer
   project: string
   through: string
   requestedCents: number
@@ -125,6 +131,71 @@ function Approval({ endpoint }: { endpoint: string }) {
   const used = Math.max(0, request.usedMinutes - request.includedMinutes)
   const incurred = Math.round((used * rateCents) / 60)
   const test = request.test || query.data?.test
+  if (request.refresh) {
+    const price = formatMoney(request.refresh.cents)
+    const hours = formatHoursDecimal(request.refresh.minutes)
+    return (
+      <>
+        {test && (
+          <p className={styles.test}>
+            Test only · Your choice won’t change billing.
+          </p>
+        )}
+        <p className={styles.project}>{project}</p>
+        <h1>
+          {!decision
+            ? 'Review one retainer refresh'
+            : test
+              ? 'Test result'
+              : decision.cents
+                ? 'Refresh approved'
+                : 'Refresh declined'}
+        </h1>
+        <dl>
+          <div>
+            <dt>Additional prepaid time</dt>
+            <dd>{hours}</dd>
+          </div>
+          <div>
+            <dt>One-time payment</dt>
+            <dd>{price}</dd>
+          </div>
+        </dl>
+        {decision ? (
+          <p role="status">
+            {test ? 'Test complete.' : 'Decision recorded.'}{' '}
+            {decision.cents
+              ? 'Approval covers one refresh. Hours are added after payment is confirmed.'
+              : 'Your prepaid balance is unchanged.'}
+          </p>
+        ) : (
+          <>
+            <p>
+              Unused hours carry forward. There’s no automatic renewal. Approval
+              here won’t charge you. The hours are added after payment is
+              confirmed.
+            </p>
+            <button
+              type="button"
+              className="lantern-btn primary"
+              disabled={save.isPending}
+              onClick={() => save.mutate(request.requestedCents)}
+            >
+              Approve one refresh · {price}
+            </button>
+            <button
+              type="button"
+              className="lantern-btn"
+              disabled={save.isPending}
+              onClick={() => save.mutate(0)}
+            >
+              Decline refresh
+            </button>
+          </>
+        )}
+      </>
+    )
+  }
   const limit: Limit = entry ?? {
     unit: 'dollars',
     value: request.openChoice ? '' : String(request.requestedCents / 100),

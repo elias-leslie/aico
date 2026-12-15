@@ -4,7 +4,7 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { Suspense } from 'react'
 import { ProjectsPage } from '@/components/projects/ProjectsPage'
 
-/** /projects, and one project at /projects?id=<id>[&settings=1][&tab=roadmap|changes|time]. */
+/** /projects, and one project at /projects?id=<id>[&settings=1][&tab=roadmap|workflows|changes|time]. */
 function Projects() {
   const router = useRouter()
   const params = useSearchParams()

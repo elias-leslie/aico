@@ -5,6 +5,7 @@ import {
   type BillingCycle,
   formatDateLong as date,
   formatDuration as hours,
+  isReplenishing,
   formatMoney as money,
 } from '@/lib/api/time'
 import { apiFetch } from '@/lib/api-fetch'
@@ -93,10 +94,17 @@ export function ClientApprovals({
   return (
     <details className={css.panel} open={needsApproval || undefined}>
       <summary>
-        Client approvals · {money(limit)} extra labor
+        {isReplenishing(cycle) ? 'Additional charges' : 'Client approvals'} ·{' '}
+        {money(limit)} extra labor
         {approval.scope === 'monthly' ? ' monthly' : ''} · {money(expenses)}{' '}
         expenses
       </summary>
+      {isReplenishing(cycle) && (
+        <p>
+          These limits cover extra labor and expenses only. Record payment for a
+          retainer refresh in Overview.
+        </p>
+      )}
       {approval.at && (
         <p>
           Recorded {new Date(approval.at).toLocaleDateString('en-US')}.

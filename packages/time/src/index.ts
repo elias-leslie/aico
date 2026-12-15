@@ -4,6 +4,7 @@ export {
   calendarMonthsInRange,
   checkPeriodWatermarks,
   computeEffectiveHourlyRate,
+  computePrepaidRetainer,
   computeRetainerPeriod,
   formatHubPrefix,
   formatInvoiceNumber,

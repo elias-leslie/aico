@@ -82,6 +82,7 @@ export function ProjectSettingsSheet({
   // Compare against what the owner opened. A background refresh must not turn
   // untouched fields into changes that overwrite a newer edit.
   const [initial] = useState(project.settings)
+  const replenishing = project.billingSummary?.retainerMode === 'replenishing'
   const [initialName] = useState(project.name)
   const update = useUpdateProjectSettings(project.id)
 
@@ -262,11 +263,16 @@ export function ProjectSettingsSheet({
   const retainerSummary = !parsedRetainerCents
     ? 'Off'
     : [
-        `${formatMoney(parsedRetainerCents)}/mo`,
-        ...(billingRetainerIncludesHours
+        formatMoney(parsedRetainerCents) +
+          (replenishing ? ' per refresh' : '/mo'),
+        ...(replenishing || billingRetainerIncludesHours
           ? [
               `${billingRetainerHours || autoIncludedHours || 0} h included`,
-              billingRetainerRollover ? 'rollover' : 'no rollover',
+              replenishing
+                ? 'carries forward'
+                : billingRetainerRollover
+                  ? 'rollover'
+                  : 'no rollover',
               `${formatMoney(overage)}/h overage`,
             ]
           : ['hours billed separately']),
@@ -543,7 +549,7 @@ export function ProjectSettingsSheet({
     if (trimmedRetainer !== '') {
       const parsedRet = Number(trimmedRetainer)
       if (!Number.isFinite(parsedRet) || parsedRet < 0) {
-        showError('Monthly retainer must be a non-negative number.', 'retainer')
+        showError('Retainer must be a non-negative number.', 'retainer')
         return null
       }
       nextRetainerCents = Math.round(parsedRet * 100)
@@ -1206,14 +1212,22 @@ export function ProjectSettingsSheet({
                     <div className={timeStyles.subSection}>
                       <div className={styles.billingGrid}>
                         <label className={styles.subField}>
-                          <span>Retainer ($/mo)</span>
+                          <span>
+                            {replenishing
+                              ? 'Per refresh ($)'
+                              : 'Retainer ($/mo)'}
+                          </span>
                           <input
                             type="number"
                             min="0"
                             step="0.01"
                             className={`${styles.input} ${styles.mono}`}
                             placeholder="3000"
-                            aria-label="Monthly retainer"
+                            aria-label={
+                              replenishing
+                                ? 'Per refresh ($)'
+                                : 'Monthly retainer'
+                            }
                             value={billingRetainer}
                             disabled={update.isPending}
                             onChange={(event) =>
@@ -1226,7 +1240,11 @@ export function ProjectSettingsSheet({
                           <input
                             type="text"
                             className={styles.input}
-                            placeholder="Monthly retainer"
+                            placeholder={
+                              replenishing
+                                ? 'Prepaid retainer'
+                                : 'Monthly retainer'
+                            }
                             aria-label="Retainer label"
                             value={billingRetainerLabel}
                             maxLength={120}
@@ -1237,7 +1255,11 @@ export function ProjectSettingsSheet({
                           />
                         </label>
                         <label className={styles.subField}>
-                          <span>Included hours / mo</span>
+                          <span>
+                            {replenishing
+                              ? 'Hours per refresh'
+                              : 'Included hours / mo'}
+                          </span>
                           <input
                             type="number"
                             min="0.25"
@@ -1279,49 +1301,59 @@ export function ProjectSettingsSheet({
                         </label>
                       </div>
 
-                      <div className={styles.fieldRow}>
-                        <span className={styles.fieldHint}>
-                          Retainer covers tracked hours. Included hours appear
-                          at $0 on the invoice.
-                        </span>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={billingRetainerIncludesHours}
-                          aria-label="Retainer covers tracked hours"
-                          className={`${styles.toggle} ${billingRetainerIncludesHours ? styles.toggleOn : ''}`}
-                          disabled={update.isPending}
-                          onClick={() =>
-                            setBillingRetainerIncludesHours((on) => !on)
-                          }
-                        />
-                      </div>
+                      {replenishing ? (
+                        <p className={styles.fieldHint}>
+                          Unused hours carry forward. Record actual expenses in
+                          Billing. Aico won’t add recurring charges.
+                        </p>
+                      ) : (
+                        <>
+                          <div className={styles.fieldRow}>
+                            <span className={styles.fieldHint}>
+                              Retainer covers tracked hours. Included hours
+                              appear at $0 on the invoice.
+                            </span>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={billingRetainerIncludesHours}
+                              aria-label="Retainer covers tracked hours"
+                              className={`${styles.toggle} ${billingRetainerIncludesHours ? styles.toggleOn : ''}`}
+                              disabled={update.isPending}
+                              onClick={() =>
+                                setBillingRetainerIncludesHours((on) => !on)
+                              }
+                            />
+                          </div>
 
-                      <div className={styles.fieldRow}>
-                        <span className={styles.fieldHint}>
-                          Roll over unused hours
-                          {' · '}
-                          <span className={styles.quietChip}>
-                            {billingRetainerRollover
-                              ? 'Carries to next month'
-                              : 'Resets each month'}
-                          </span>
-                        </span>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={billingRetainerRollover}
-                          aria-label="Roll over unused hours month to month"
-                          className={`${styles.toggle} ${billingRetainerRollover ? styles.toggleOn : ''}`}
-                          disabled={update.isPending}
-                          onClick={() =>
-                            setBillingRetainerRollover((on) => !on)
-                          }
-                        />
-                      </div>
+                          <div className={styles.fieldRow}>
+                            <span className={styles.fieldHint}>
+                              Roll over unused hours
+                              {' · '}
+                              <span className={styles.quietChip}>
+                                {billingRetainerRollover
+                                  ? 'Carries to next month'
+                                  : 'Resets each month'}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={billingRetainerRollover}
+                              aria-label="Roll over unused hours month to month"
+                              className={`${styles.toggle} ${billingRetainerRollover ? styles.toggleOn : ''}`}
+                              disabled={update.isPending}
+                              onClick={() =>
+                                setBillingRetainerRollover((on) => !on)
+                              }
+                            />
+                          </div>
+                        </>
+                      )}
                     </div>
                   </details>
                   <details
+                    hidden={replenishing}
                     className={styles.disclosure}
                     data-section="expenses"
                   >

@@ -332,6 +332,8 @@ export class TerminalHub {
     if (!sockets || sockets.size === 0) return 0
     let closed = 0
     for (const socket of [...sockets]) {
+      // Denied connections may still be completing their close handshake.
+      if (socket.readyState !== WebSocket.OPEN) continue
       try {
         socket.close(
           ACCESS_DENIED_CODE,

@@ -30,6 +30,7 @@ import {
   formatTimeSpan,
   type InvoicePreferences,
   type InvoiceSnapshot,
+  isReplenishing,
   type ProjectExpenseView,
   personInitials,
   type TimeEntryView,
@@ -785,6 +786,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
   // Wait for the saved range before opening review or requesting a suggestion batch.
   const data = selection || preference === period ? timeQuery.data : undefined
   const cycle = data?.cycle
+  const documents = cycle && isReplenishing(cycle) ? 'statements' : 'invoices'
   const activity = section === 'Activity'
   const entries = data?.entries ?? []
   const expenses = data?.expenses ?? []
@@ -1453,7 +1455,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
 
           <aside
             className={styles.sideCol}
-            aria-label="Agent time and invoices"
+            aria-label={'Agent time and ' + documents}
           >
             {(!cycle || activity) && (
               <div className={styles.sideCard}>
@@ -1567,14 +1569,14 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
               <div className={styles.sideCard}>
                 <h3 className={styles.sideHead}>
                   <FileText size={15} aria-hidden="true" />
-                  Issued invoices
+                  Issued {documents}
                 </h3>
                 {invoicesQuery.isFetching && (
-                  <span role="status">Checking invoices…</span>
+                  <span role="status">Checking {documents}…</span>
                 )}
                 {invoicesQuery.isError && (
                   <div role="alert">
-                    Couldn’t load invoices ·{' '}
+                    Couldn’t load {documents} ·{' '}
                     <button
                       type="button"
                       className="lantern-btn small"
@@ -1587,7 +1589,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
                 {invoicesQuery.data &&
                   (invoicesQuery.isError || invoicesQuery.isFetching) && (
                     <span className={styles.agentMeta}>
-                      Showing invoices from{' '}
+                      Showing {documents} from{' '}
                       {new Date(invoicesQuery.dataUpdatedAt).toLocaleString()}.
                     </span>
                   )}
@@ -1595,7 +1597,7 @@ function ProjectTime({ project, isOwner, onOpenSettings }: TimeTabProps) {
                 !invoicesQuery.isFetching &&
                 invoices.length === 0 ? (
                   <span className={styles.agentMeta}>
-                    No invoices issued yet.
+                    No {documents} issued yet.
                   </span>
                 ) : (
                   invoices.map((inv) => (

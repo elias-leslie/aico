@@ -1211,6 +1211,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         liveWs.once('close', (code) => resolve(code))
       })
       expect(terminals.disconnectUser('scoped@example.com')).toBe(1)
+      expect(terminals.disconnectUser('scoped@example.com')).toBe(0)
       expect(await disconnectedCode).toBe(4003)
 
       // Watch-only collaborator (interactiveTerminals: false) cannot mutate panes/sessions.

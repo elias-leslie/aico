@@ -175,6 +175,58 @@ function clientDocument() {
 }
 
 describe('InvoiceView', () => {
+  it.each([0, 14500])(
+    'shows payments received separately from %i cents currently due, without a renewal',
+    (expenses) => {
+      const cycle = {
+        from: '2026-11-12',
+        to: '2026-12-11',
+        next: '2026-12-12',
+        nextEnd: '2027-01-11',
+        due: '2026-12-26',
+      }
+      render(
+        <InvoiceView
+          invoice={{
+            ...invoice,
+            presentation: { ...presentation, cycle },
+            billing_profile: profile,
+            retainer_line: null,
+            retainer_cents: 0,
+            retainer_summary: {
+              ...allowance,
+              prepaid: {
+                paid_cents: 600000,
+                received_cents: 300000,
+                purchased_minutes: 2880,
+                consumed_minutes: 2010,
+              },
+              amount_cents: 0,
+            },
+            expense_lines: [],
+            expenses_cents: expenses,
+            subtotal_cents: expenses,
+            total_cents: expenses,
+          }}
+          isPreview
+        />,
+      )
+      const doc = clientDocument()
+      expect(doc).toHaveAccessibleName('Draft statement')
+      expect(doc).toHaveTextContent(
+        /9h 30m worked this period.*14h 30m prepaid time remaining.*\$3,000.00 received this period for 24h/,
+      )
+      expect(doc).not.toHaveTextContent(/Next retainer|Retainer due|3,400/)
+      if (expenses) {
+        expect(doc).toHaveTextContent(
+          /Total \(USD\).*\$145.00.*Charges due Dec 26, 2026/,
+        )
+      } else {
+        expect(doc).toHaveTextContent('No payment due.')
+        expect(doc).not.toHaveTextContent(/Pay to|Net 30/)
+      }
+    },
+  )
   it('shows one work period, the remaining hours and only the charges due in the print preview', () => {
     const cycle = {
       from: '2026-11-12',

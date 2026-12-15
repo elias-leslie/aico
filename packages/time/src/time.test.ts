@@ -7,6 +7,7 @@ import {
   buildInvoiceSnapshot,
   checkPeriodWatermarks,
   computeEffectiveHourlyRate,
+  computePrepaidRetainer,
   computeRetainerPeriod,
   effectiveMinutes,
   formatInvoiceNumber,
@@ -345,6 +346,153 @@ describe('buildInvoiceSnapshot & period-close watermark guard', () => {
     note: 'Private expense note',
     invoiceId: null,
   }
+
+  it('applies a refresh inside a work session without moving earlier overages onto the new block', () => {
+    const hourly = {
+      ...sampleEntries()[0],
+      started_at: '2026-12-08T17:00:00Z',
+      ended_at: '2026-12-08T18:00:00Z',
+      raw_minutes: 60,
+      billable_minutes: 60,
+      adjustment_min: 0,
+    }
+    for (const [minute, extra] of [
+      [15, 0],
+      [30, 15],
+    ] as const) {
+      const result = buildInvoiceSnapshot({
+        ...sampleInvoice(),
+        entries: [hourly],
+        prepaid: {
+          prior: {
+            purchased_minutes: 1440,
+            consumed_minutes: 1425,
+            paid_cents: 300000,
+            received_cents: 300000,
+          },
+          overageRateCents: 12500,
+          receipts: [
+            { paidAt: Date.parse(hourly.started_at) + minute * MIN, minutes: 1440, cents: 300000 },
+          ],
+        },
+      })
+      expect(result).toMatchObject({
+        ok: true,
+        invoice: {
+          total_minutes: 60,
+          total_cents: extra ? 3125 : 0,
+          retainer_summary: {
+            used_minutes: 60,
+            overage_minutes: extra,
+            remaining_minutes: 1440 - (60 - minute),
+          },
+        },
+      })
+    }
+  })
+
+  it('splits rounded work across payments without letting overlapping entries borrow future credit', () => {
+    const at = (minute: number) => Date.parse('2026-12-08T17:00:00Z') + minute * MIN
+    const work = (from: number, to: number, minutes: number) => ({
+      started_at: new Date(at(from)).toISOString(),
+      ended_at: new Date(at(to)).toISOString(),
+      minutes,
+    })
+    const prepaid = {
+      receipts: [
+        { paidAt: at(30), minutes: 1440, cents: 300000 },
+        { paidAt: at(15), minutes: 15, cents: 3125 },
+      ],
+      overageRateCents: 12500,
+    }
+    // Before 17:15 both entries use 20 + 15 minutes. The next 20 minutes
+    // exhaust the 15-minute deposit. Only the last 20 draw on the refresh.
+    expect(computePrepaidRetainer(prepaid, [work(10, 15, 15), work(0, 45, 60)])).toMatchObject({
+      used_minutes: 75,
+      overage_minutes: 40,
+      remaining_minutes: 1420,
+    })
+    // With no clock range, a manual total uses just its booked duration.
+    const work_range = { from: '2026-12-06', to: '2026-12-08' }
+    expect(computePrepaidRetainer(prepaid, [{ ...work(0, 0, 60), work_range }])).toMatchObject({
+      used_minutes: 60,
+      overage_minutes: 15,
+      remaining_minutes: 1410,
+    })
+    expect(computePrepaidRetainer(prepaid, [work(10, 10, 15)])).toMatchObject({
+      used_minutes: 15,
+      overage_minutes: 15,
+      remaining_minutes: 1455,
+    })
+  })
+
+  it('draws prepaid hours chronologically, charging only earlier extra work and recorded expenses', () => {
+    const prior = {
+      purchased_minutes: 1440,
+      consumed_minutes: 1365,
+      paid_cents: 300000,
+      received_cents: 300000,
+    }
+    const result = buildInvoiceSnapshot({
+      ...sampleInvoice(),
+      entries: sampleEntries().reverse(),
+      prepaid: {
+        prior,
+        overageRateCents: 12500,
+        receipts: [{ paidAt: Date.parse('2026-12-09T14:00:00Z'), minutes: 1440, cents: 300000 }],
+      },
+      retainer: { amountCents: 300000, retainerHours: 24 },
+      recurringExpenses: [{ id: 'tools', amountCents: 40000, active: true, description: 'Tools' }],
+      expenses: [sampleExpense],
+    })
+    if (!result.ok) throw new Error(result.error)
+    // 90m before the payment use 75m of carry and 15m extra. The 60m
+    // starting at the exact receipt time come from the new block.
+    expect(result.invoice).toMatchObject({
+      total_minutes: 150,
+      total_cents: 4625,
+      labor_cents: 3125,
+      retainer_line: null,
+      retainer_cents: 0,
+      expenses_cents: 1500,
+      retainer_summary: {
+        prepaid: {
+          purchased_minutes: 2880,
+          consumed_minutes: 1500,
+          paid_cents: 600000,
+          received_cents: 300000,
+        },
+        carryover_minutes: 75,
+        included_minutes: 1440,
+        available_minutes: 1515,
+        remaining_minutes: 1380,
+        overage_minutes: 15,
+        expired_minutes: 0,
+      },
+    })
+    const empty = buildInvoiceSnapshot({
+      ...sampleInvoice(),
+      entries: [],
+      prepaid: {
+        prior: result.invoice.retainer_summary?.prepaid,
+        receipts: [],
+        overageRateCents: 12500,
+      },
+    })
+    expect(empty).toMatchObject({
+      ok: true,
+      invoice: {
+        total_minutes: 0,
+        total_cents: 0,
+        retainer_summary: {
+          remaining_minutes: 1380,
+          overage_minutes: 0,
+          included_minutes: 0,
+          prepaid: { received_cents: 0, paid_cents: 600000 },
+        },
+      },
+    })
+  })
 
   it('previews the real retainer and expenses while reporting only the peers still behind', () => {
     const entries = sampleEntries()

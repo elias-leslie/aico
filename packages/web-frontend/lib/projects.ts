@@ -13,7 +13,7 @@ export type ProblemWorst = 'failed' | 'late' | 'unknown' | 'warn'
 export type PowerAction = 'start' | 'shutdown' | 'restart'
 export type MergeMode = 'changes' | 'pr'
 export type PlaceIntent = 'always' | 'on-demand' | 'off'
-export type ProjectTab = 'roadmap' | 'changes' | 'time'
+export type ProjectTab = 'roadmap' | 'workflows' | 'changes' | 'time'
 
 interface Problem {
   kind: ProblemKind
@@ -124,6 +124,7 @@ export interface ProjectBillingConfig {
 }
 
 export interface ProjectBillingSummary {
+  retainerMode?: 'monthly' | 'replenishing'
   client: string | null
   billingRole?: string | null
   roundMin: number
@@ -377,6 +378,7 @@ export function resolveProjectTab(
   requested: string | null | undefined,
   billingEnabled: boolean,
 ): ProjectTab {
+  if (requested === 'workflows') return 'workflows'
   if (requested === 'changes') return 'changes'
   if (requested === 'time' && billingEnabled) return 'time'
   return 'roadmap'

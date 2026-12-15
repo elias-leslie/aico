@@ -1,0 +1,212 @@
+.root {
+  min-width: 0;
+  scroll-margin-top: 54px;
+  container-type: inline-size;
+  color: var(--bone);
+  overflow-wrap: anywhere;
+  font: 14px / 1.5 var(--font-ui);
+  padding: 8px 0 20px;
+}
+.root :is(button, summary, li):focus-visible,
+.steps > li:focus {
+  outline: 2px solid var(--lantern);
+  outline-offset: 3px;
+}
+.root h2,
+.root h3,
+.root p,
+.root ul {
+  margin: 0;
+}
+.root h2 {
+  font: 600 22px / 1.25 var(--font-ui);
+}
+.root h3 {
+  font-size: 15px;
+}
+.root p,
+.root li {
+  white-space: pre-wrap;
+}
+.root small {
+  color: var(--mist);
+  font-size: 13px;
+}
+.row,
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.picker button {
+  display: block;
+  border: 1px solid var(--frame-edge);
+  border-radius: 10px;
+  background: var(--paper);
+  padding: 10px 14px;
+  text-align: left;
+  font: inherit;
+  color: var(--bone);
+  cursor: pointer;
+}
+.picker button[aria-pressed="true"],
+.picker button:hover {
+  border-color: var(--lantern);
+  color: var(--lantern);
+}
+.grow {
+  flex: 1 1 190px;
+  min-width: 0;
+}
+.row + p {
+  margin-top: 14px;
+}
+.body,
+.card {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 12px 0;
+  border: 0;
+}
+.card {
+  padding: 14px;
+  background: var(--paper);
+  border-radius: 12px;
+  border: 1px solid var(--frame-edge);
+  gap: 8px;
+}
+.steps {
+  margin: 8px 0;
+  padding: 0;
+  list-style: none;
+}
+.steps > li {
+  position: relative;
+  display: grid;
+  gap: 14px;
+  grid-template-columns: 30px minmax(0, 1fr);
+  padding-bottom: 24px;
+  border-radius: 8px;
+}
+.steps > li:last-child {
+  padding-bottom: 0;
+}
+.steps > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 31px;
+  bottom: 1px;
+  width: 1px;
+  background: var(--frame-edge);
+}
+.steps strong {
+  font-size: 15px;
+  line-height: 30px;
+}
+.steps p {
+  margin: 2px 0 8px;
+}
+.number {
+  display: grid;
+  place-items: center;
+  height: 30px;
+  font-weight: 600;
+  border: 1px solid var(--frame-edge);
+  color: var(--lantern);
+  border-radius: 50%;
+  background: var(--paper);
+}
+.branch {
+  color: var(--lantern);
+  background: var(--paper);
+  border-radius: 8px;
+  border: 1px solid var(--frame-edge);
+  font: inherit;
+  text-align: left;
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.branch svg {
+  display: inline-block;
+  vertical-align: middle;
+}
+.branch:hover {
+  border-color: currentColor;
+}
+.questions {
+  border-block: 1px solid var(--frame-edge);
+}
+.questions summary {
+  padding: 12px 0;
+  cursor: pointer;
+  font-weight: 600;
+}
+.questions li {
+  margin-bottom: 12px;
+}
+.root label {
+  min-width: 0;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+.root textarea {
+  height: auto;
+  padding: 8px 10px;
+  resize: vertical;
+}
+.root .check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  accent-color: var(--lantern);
+}
+.bar {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 10px 0;
+  background: var(--ink);
+  border-bottom: 1px solid var(--frame-edge);
+}
+.choice {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  align-items: end;
+}
+.error {
+  color: var(--term-error-text);
+}
+@container (max-width: 500px) {
+  .root :is(input:not([type="checkbox"]), textarea, select) {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .root button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .row small {
+    flex-basis: 100%;
+  }
+  .choice {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .choice label:first-child {
+    grid-column: 1 / -1;
+  }
+  .card {
+    padding: 10px;
+  }
+}

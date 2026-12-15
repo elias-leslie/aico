@@ -27,6 +27,7 @@ import {
   buildInvoiceSnapshot,
   calendarMonthsInRange,
   computeEffectiveHourlyRate,
+  computePrepaidRetainer,
   computeRetainerPeriod,
   DEFAULT_RETAINER_LABEL,
   type ExpenseStatus,
@@ -137,6 +138,14 @@ import {
   usesWorkNote,
 } from './monthly-review'
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
+import {
+  latestRefresh,
+  outstanding,
+  receiptNotice,
+  recordReceipt,
+  refreshKey,
+  refreshReceipts,
+} from './retainer-refresh'
 import { isTestRun } from './test-runs'
 import { HttpError } from './tether'
 import {
@@ -1775,14 +1784,130 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     return frozen
   }
 
+  // Use the same scope and owner decisions as the invoice preview, including
+  // months the owner never closed. No agent or time capture is run here.
+  const prepaidWork = (
+    project: ReturnType<typeof requireBillingProject>,
+    plan: NonNullable<ReturnType<typeof agreement>>,
+    from: string,
+    to: string,
+    period: string,
+  ) => {
+    const rows = deps.store
+      .listTimeEntries({ projectId: project.id, from, to, billableOnly: true })
+      .filter(
+        (e) =>
+          e.started_at >= from &&
+          e.started_at <= to &&
+          !e.invoice_id &&
+          e.status !== 'invoiced' &&
+          cycleEntry(e, plan.owner ?? plan.priorAuthor, plan),
+      )
+    if (!rows.length) return []
+    const rules = publicTextPolicy(deps.registry, deps.store, project.id)
+    const reviews = draftReviews(
+      deps.store,
+      project,
+      rows,
+      rules,
+      preferences(deps.store, project.id),
+    )
+    const { status } = monthlyReview(deps.store, rows, reviews, rules, period)
+    const eligible = rows.filter((e) => reviews.get(e.id)?.view.state !== 'excluded')
+    return invoiceTime(eligible, status.reconciled).map((e) => ({
+      started_at: e.started_at,
+      ended_at: e.ended_at,
+      work_range: workRange(e),
+      minutes: effectiveMinutes(e),
+    }))
+  }
+
+  const prepaidInput = (
+    project: ReturnType<typeof requireBillingProject>,
+    plan: NonNullable<ReturnType<typeof agreement>>,
+    cycle: ReturnType<typeof billingCycle>,
+    invoices: InvoiceSnapshot[],
+  ): NonNullable<BuildInvoiceInput['prepaid']> => {
+    // Issued statements freeze the actual deductions, even if the local
+    // activity log or review decisions change after closing.
+    const closed = invoices
+      .filter(
+        (i) =>
+          i.retainer_summary?.prepaid &&
+          i.presentation?.cycle &&
+          i.presentation.cycle.to < cycle.from,
+      )
+      .sort((a, b) => b.range_end.localeCompare(a.range_end))[0]
+    const start = closed?.presentation?.cycle?.next ?? plan.first
+    const opening = billingCycle(plan, start)
+    const overageRateCents = rateFor(project.settings)
+    const receipts = refreshReceipts(deps.store, project.id).filter(
+      (r) => r.paidAt >= opening.fromMs && r.paidAt <= Math.min(now(), cycle.toMs),
+    )
+    if (!closed && plan.openingPaid && cycle.from >= plan.first) {
+      // Work explicitly included from before the first payment uses the
+      // opening block. Every subsequent receipt is effective when received.
+      receipts.push({
+        paidAt: opening.fromMs,
+        minutes:
+          plan.openingMinutes ??
+          Math.round(
+            (includedMinutes(project.settings) * plan.openingPaid) /
+              project.settings.billing_retainer_cents,
+          ),
+        cents: plan.openingPaid,
+      })
+    }
+    let prior = closed?.retainer_summary?.prepaid
+    if (opening.fromMs < cycle.fromMs) {
+      const work = prepaidWork(
+        project,
+        plan,
+        opening.fromIso,
+        new Date(cycle.fromMs - 1).toISOString(),
+        start,
+      )
+      prior = computePrepaidRetainer(
+        { prior, receipts: receipts.filter((r) => r.paidAt < cycle.fromMs), overageRateCents },
+        work,
+      ).prepaid
+    }
+    return { prior, receipts: receipts.filter((r) => r.paidAt >= cycle.fromMs), overageRateCents }
+  }
+
   const computeMonthlyRetainerBurn = (
-    project: { id: string; name: string; settings: ProjectSettings },
+    project: ReturnType<typeof requireBillingProject>,
     monthRaw: string,
   ) => {
     const retainerCents = project.settings.billing_retainer_cents
     if (retainerCents <= 0) return null
     const bounds = monthBoundsUtc(monthRaw)
     const rate = projectEffectiveRate(project.settings)
+    const plan = agreement(deps.store, project.id)
+    if (plan?.mode === 'replenishing') {
+      const day = monthRaw.length === 7 ? bounds.toDate : monthRaw.slice(0, 10)
+      const cycle = billingCycle(plan, day)
+      const invoices = listAllProjectInvoices(project.id, project.name)
+      const frozen = invoices.find(
+        (i) => i.presentation?.cycle?.from === cycle.from,
+      )?.retainer_summary
+      const burn =
+        frozen ??
+        computePrepaidRetainer(
+          prepaidInput(project, plan, cycle, invoices),
+          prepaidWork(project, plan, cycle.fromIso, cycle.toIso, cycle.from),
+        )
+      return {
+        ...burn,
+        month: cycle.from.slice(0, 7),
+        period_start: cycle.workFrom,
+        period_end: cycle.to,
+        retainer_cents: 0,
+        retainer_label: burn.label,
+        base_rate_cents: rate.base_rate_cents,
+        effective_rate_cents: rate.effective_rate_cents,
+      }
+    }
     const entries = deps.store.listTimeEntries({
       projectId: project.id,
       from: bounds.fromIso,
@@ -1791,7 +1916,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     })
     const prefs = preferences(deps.store, project.id)
     const rules = publicTextPolicy(deps.registry, deps.store, project.id)
-    const plan = agreement(deps.store, project.id)
     const owner = plan?.owner
     const scoped = plan && owner ? entries.filter((e) => cycleEntry(e, owner, plan)) : entries
     const frozen = plan ? frozenMinutes(project, scoped) : new Map<string, number>()
@@ -2175,6 +2299,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
       const body = objectBody(await ctx.body())
       const prior = agreement(deps.store, project.id)
+      const mode = body.mode === undefined ? (prior?.mode ?? 'monthly') : body.mode
+      if (mode !== 'monthly' && mode !== 'replenishing')
+        throw new HttpError(422, 'Choose monthly billing or prepaid refreshes.')
+      const changedMode = mode !== (prior?.mode ?? 'monthly')
+      if (changedMode && latestRefresh(deps.store, project.id))
+        throw new HttpError(
+          409,
+          'Preserve the existing refresh and payment history for this agreement.',
+        )
       const first = requiredString(body, 'first', { pattern: DATE_ONLY_RE })
       midnight(first)
       const includeEarlierWork =
@@ -2183,17 +2316,43 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           : body.includeEarlierWork
       if (typeof includeEarlierWork !== 'boolean')
         throw new HttpError(422, 'Check the first retainer setting.')
+      const firstWorkDay =
+        mode === 'replenishing' && includeEarlierWork
+          ? body.firstWorkDay === undefined
+            ? prior?.firstWorkDay
+            : optionalString(body, 'firstWorkDay', { pattern: DATE_ONLY_RE })
+          : undefined
+      if (firstWorkDay) {
+        midnight(firstWorkDay)
+        if (firstWorkDay > first || firstWorkDay.slice(0, 7) !== first.slice(0, 7))
+          throw new HttpError(
+            422,
+            'Choose a start date in the first retainer month, on or before payment.',
+          )
+      }
       const openingPaid = bounded(body, 'openingPaid', project.settings.billing_retainer_cents)
       const expenseLimit = bounded(body, 'expenseLimit', MAX_EXPENSE_CENTS)
       const dueDays = bounded(body, 'dueDays', 365)
       if (
         !project.settings.billing_retainer_cents ||
         !project.settings.billing_retainer_includes_hours ||
-        project.settings.billing_retainer_rollover
+        (mode === 'monthly' && project.settings.billing_retainer_rollover)
       )
         throw new HttpError(422, 'Choose a monthly retainer with included hours and no rollover.')
       if (openingPaid && first > ownerDay(now()))
         throw new HttpError(422, 'Check the payment date.')
+      const blockMinutes = includedMinutes(project.settings)
+      if (
+        mode === 'replenishing' &&
+        (!blockMinutes ||
+          (openingPaid &&
+            openingPaid !== project.settings.billing_retainer_cents &&
+            prior?.openingPaid !== openingPaid))
+      )
+        throw new HttpError(
+          422,
+          'Use one full opening payment or zero, with a positive number of included hours.',
+        )
       const priorAuthor =
         optionalString(body, 'priorAuthor', { max: 200 })?.trim().toLowerCase() ??
         prior?.priorAuthor ??
@@ -2207,14 +2366,29 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(422, 'Choose an existing project identity.')
       if (
         prior &&
-        (first !== prior.first ||
+        (changedMode ||
+          first !== prior.first ||
+          firstWorkDay !== prior.firstWorkDay ||
           includeEarlierWork !== !!prior.includeEarlierWork ||
           openingPaid !== prior.openingPaid ||
           priorAuthor !== prior.priorAuthor) &&
-        listAllProjectInvoices(project.id, project.name).length
+        (listAllProjectInvoices(project.id, project.name).length ||
+          latestRefresh(deps.store, project.id))
       )
         throw new HttpError(409, 'Issued invoices already use this billing schedule.')
       const plan = {
+        ...(mode === 'replenishing'
+          ? {
+              mode: 'replenishing' as const,
+              firstWorkDay,
+              openingMinutes:
+                prior?.openingPaid === openingPaid && prior?.openingMinutes !== undefined
+                  ? prior.openingMinutes
+                  : Math.round(
+                      (blockMinutes * openingPaid) / project.settings.billing_retainer_cents,
+                    ),
+            }
+          : {}),
         first,
         includeEarlierWork,
         openingPaid,
@@ -2237,6 +2411,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             ),
       }
       deps.store.saveOwnerBilling('agreement:' + project.id, plan)
+      if (prior && changedMode)
+        await closeDraft(
+          project.id,
+          billingCycle(prior, ownerDay(now())).from,
+          prior.mode === 'replenishing' ? 'refresh' : 'request',
+          'withdraw',
+        )
       return plan
     },
     { ownerOnly: true },
@@ -2346,7 +2527,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const visibleExpenses = deps.store.listProjectExpenses({
         projectId: project.id,
         ...(effectivePerson ? { userEmail: effectivePerson } : {}),
-        from: cycle?.from ?? fromIso.slice(0, 10),
+        ...(plan?.mode === 'replenishing' && cycle && !effectivePerson
+          ? { userEmail: me.email }
+          : {}),
+        from:
+          cycle && plan?.mode === 'replenishing'
+            ? cycle.workFrom
+            : (cycle?.from ?? fromIso.slice(0, 10)),
         to: cycle?.to ?? toIso.slice(0, 10),
       })
 
@@ -2441,7 +2628,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             e.source_ref === ref,
         )
         const month = summary.day.slice(0, 7)
-        if (!collab && !burns.has(month))
+        // Agent runtime isn't client work under an agreement. Don't suggest
+        // deducting those minutes from a prepaid balance.
+        if (!collab && plan?.mode !== 'replenishing' && !burns.has(month))
           burns.set(month, computeMonthlyRetainerBurn(project, month))
         const burn = burns.get(month)
         const after =
@@ -2485,6 +2674,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       )
       for (const entry of formattedEntries) {
         if (!entry.billable) continue
+        if (
+          plan?.mode === 'replenishing' &&
+          (!cycleEntry(entry, me.email, plan) ||
+            (!frozen.has(entry.id) && entry.review?.state === 'excluded'))
+        )
+          continue
         const minutes = frozen.get(entry.id) ?? charged.get(entry.id) ?? entry.effective_minutes
         billableMinutes += minutes
         billableCents += entry.effective_minutes
@@ -2515,7 +2710,15 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         }
       }
 
-      const retainerBurn = collab ? null : computeMonthlyRetainerBurn(project, fromIso)
+      const replenishing = plan?.mode === 'replenishing'
+      const retainerBurn = collab
+        ? null
+        : computeMonthlyRetainerBurn(
+            project,
+            replenishing
+              ? (cycle?.from ?? ownerDay(ctx.query.has('from') ? fromMs : now()))
+              : fromIso,
+          )
 
       return {
         project_id: project.id,
@@ -2534,9 +2737,12 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           retainer_label: collab ? null : project.settings.billing_retainer_label,
           retainer_includes_hours: project.settings.billing_retainer_includes_hours,
           retainer_hours: collab ? null : project.settings.billing_retainer_hours,
-          retainer_rollover: collab ? false : project.settings.billing_retainer_rollover,
+          retainer_rollover: collab
+            ? false
+            : replenishing || project.settings.billing_retainer_rollover,
           overage_rate_cents: collab ? null : project.settings.billing_overage_rate_cents,
-          recurring_expenses: collab ? [] : project.settings.billing_recurring_expenses,
+          recurring_expenses:
+            collab || replenishing ? [] : project.settings.billing_recurring_expenses,
         },
         range: { from: fromIso, to: toIso },
         ...(cycle && plan
@@ -2545,6 +2751,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
                 ...cycle,
                 plan,
                 mail: mailState(project.id),
+                ...(plan.mode === 'replenishing'
+                  ? { refresh: latestRefresh(deps.store, project.id) }
+                  : {}),
                 approval: spending(deps.store, project.id, cycle.from, rateFor(project.settings)),
               },
             }
@@ -2586,23 +2795,32 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
       const bounds = monthBoundsUtc(monthParam)
       const effectiveRate = projectEffectiveRate(project.settings)
-      const retainerBurn = collab ? null : computeMonthlyRetainerBurn(project, bounds.fromIso)
+      const replenishing = !collab && agreement(deps.store, project.id)?.mode === 'replenishing'
+      const retainerBurn = collab
+        ? null
+        : computeMonthlyRetainerBurn(
+            project,
+            replenishing && !ctx.query.get('month') ? ownerDay(now()) : monthParam,
+          )
       const monthlyExpenses = deps.store.listProjectExpenses({
         projectId: project.id,
-        ...(collab ? { userEmail: currentUserIdentity(ctx.user, deps.users?.()).email } : {}),
-        from: bounds.fromDate,
-        to: bounds.toDate,
+        ...(collab || replenishing
+          ? { userEmail: currentUserIdentity(ctx.user, deps.users?.()).email }
+          : {}),
+        from: retainerBurn?.period_start ?? bounds.fromDate,
+        to: retainerBurn?.period_end ?? bounds.toDate,
         billableOnly: true,
       })
       const oneOffCents = monthlyExpenses.reduce((sum, e) => sum + e.amount_cents, 0)
-      const recurringExpenses = collab ? [] : project.settings.billing_recurring_expenses
+      const recurringExpenses =
+        collab || replenishing ? [] : project.settings.billing_recurring_expenses
       const recurringCents = recurringExpenses
         .filter((r) => r.active)
         .reduce((sum, r) => sum + r.amountCents, 0)
       return {
         project_id: project.id,
         project_name: project.name,
-        month: bounds.month,
+        month: retainerBurn?.month ?? bounds.month,
         role_title: project.settings.billing_role,
         rate_breakdown: collab
           ? null
@@ -3421,6 +3639,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const plan = agreement(deps.store, project.id)
     if (plan) midnight(rangeStart)
     const cycle = plan ? billingCycle(plan, rangeStart) : null
+    const replenishing = cycle?.mode === 'replenishing'
     if (cycle && plan) {
       if (
         !DATE_ONLY_RE.test(rangeStart) ||
@@ -3439,13 +3658,13 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       body = {
         revision: body.revision,
         include_drafts: true,
-        includeRetainer: true,
+        includeRetainer: !replenishing,
         retainerIncludesHours: true,
         retainerRollover: false,
         appendix: false,
-        recurringExpenseIds: project.settings.billing_recurring_expenses
-          .filter((e) => e.active)
-          .map((e) => e.id),
+        recurringExpenseIds: replenishing
+          ? []
+          : project.settings.billing_recurring_expenses.filter((e) => e.active).map((e) => e.id),
       }
     }
     const includeDrafts = body.include_drafts === true
@@ -3604,11 +3823,16 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         invoicedExpenseIds,
       } = reconcileProjectInvoiceLocks(project.id, project.name)
 
+      // Replenishing statements have no monthly retainer line to claim.
+      // The closed period itself is the duplicate key.
+      if (replenishing && existingInvoices.some((i) => i.presentation?.cycle?.from === cycle.from))
+        throw new HttpError(409, 'This statement has already been issued.')
+
       const expenseIdsRaw = cycle
         ? deps.store
             .listProjectExpenses({
               projectId: project.id,
-              from: cycle.from,
+              from: replenishing ? cycle.workFrom : cycle.from,
               to: cycle.to,
               userEmail: me.email,
             })
@@ -3943,14 +4167,22 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const name = typeof client === 'string' ? client : client?.name
       if (name && !rules.safe(name))
         throw new HttpError(422, 'Check the client name for private or unrelated details.')
-      // Use one work period in the document. Renewals and expense claims
-      // still use the regular billing day, regardless of when payment arrived.
+      // Include approved opening-period expenses even when they predate the first work entry.
       const workStart = cycle
-        ? eligible.reduce((start, entry) => {
-            if (entry.invoice_id || entry.status === 'invoiced') return start
-            const day = workRange(entry)?.from ?? ownerDay(entry.started_at)
-            return day < start ? day : start
-          }, cycle.from)
+        ? eligible.reduce(
+            (start, entry) => {
+              if (entry.invoice_id || entry.status === 'invoiced') return start
+              const day = workRange(entry)?.from ?? ownerDay(entry.started_at)
+              return day < start ? day : start
+            },
+            replenishing
+              ? ((cycle.from === plan?.first ? plan.firstWorkDay : undefined) ??
+                  expenses.reduce(
+                    (date, e) => (e.incurred_on < date ? e.incurred_on : date),
+                    cycle.from,
+                  ))
+              : cycle.from,
+          )
         : undefined
       const input: BuildInvoiceInput = {
         preview,
@@ -3962,13 +4194,23 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           ...(cycle
             ? {
                 cycle: {
+                  ...(replenishing
+                    ? {
+                        mode: cycle.mode,
+                        refresh: {
+                          cents: project.settings.billing_retainer_cents,
+                          minutes: includedMinutes(project.settings),
+                        },
+                      }
+                    : {}),
                   from: cycle.from,
                   to: cycle.to,
                   next: cycle.next,
                   nextEnd: cycle.nextEnd,
                   due: cycle.due,
                   workStart,
-                  ...(cycle.openingPaid > 0 &&
+                  ...(!replenishing &&
+                  cycle.openingPaid > 0 &&
                   cycle.openingPaid >= project.settings.billing_retainer_cents
                     ? { paid: true }
                     : {}),
@@ -4005,6 +4247,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         rates: project.settings.billing_rates,
         baseRateCents: project.settings.billing_base_rate_cents || null,
         discounts: discounts.map((d) => ({ ...d, label: publicLabel(d.label, 'Discount') })),
+        ...(replenishing && plan
+          ? { prepaid: prepaidInput(project, plan, cycle, existingInvoices) }
+          : {}),
         retainer: retainerInput
           ? { ...retainerInput, label: publicLabel(retainerInput.label, DEFAULT_RETAINER_LABEL) }
           : null,
@@ -4194,8 +4439,50 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         409,
         'The client summary is awaiting AI review. Refresh Billing before sending.',
       )
-    return approvedCopy(deps.store, draftKey(project, period, kind), revision, body)
+    return approvedCopy(
+      deps.store,
+      draftKey(
+        project,
+        period,
+        kind === 'request' && invoice.presentation!.cycle!.refresh ? 'refresh' : kind,
+      ),
+      revision,
+      body,
+    )
   }
+  const receiptNotices = new Map<string, Promise<void>>()
+  function remindReceipt(id: string, name: string) {
+    const current = latestRefresh(deps.store, id)
+    if (!current) return
+    const key = refreshKey(id, current.id)
+    const active = receiptNotices.get(key)
+    if (active) return active
+    const job = receiptNotice(deps.store, deps.asks, deps.publicHost, id, name)
+      .catch(() => console.warn('[aico-web] Could not update the payment reminder for', id))
+      .finally(() => receiptNotices.delete(key))
+    receiptNotices.set(key, job)
+    return job
+  }
+  router.on(
+    'POST',
+    '/api/time/projects/:projectId/refresh-receipt',
+    async (ctx) => {
+      const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      if (agreement(deps.store, project.id)?.mode !== 'replenishing')
+        throw new HttpError(409, 'Choose a replenishing agreement first.')
+      const body = objectBody(await ctx.body())
+      const row = recordReceipt(
+        deps.store,
+        project.id,
+        requiredString(body, 'id'),
+        body.received,
+        now(),
+      )
+      await remindReceipt(project.id, project.name)
+      return row
+    },
+    { ownerOnly: true },
+  )
   async function sendRequest(invoice: InvoiceSnapshot, draft: MailDraft, replace?: string) {
     const { project_id: id } = invoice
     const destination = delivery(deps.store, id)
@@ -4203,6 +4490,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const range = plan && billingCycle(plan, ownerDay(now()))
     if (!range || range.from !== invoice.presentation?.cycle?.from)
       throw new HttpError(409, 'Requests are only available for the current period.')
+    const refresh = invoice.presentation.cycle.refresh
+    if (!!refresh !== (plan?.mode === 'replenishing'))
+      throw new HttpError(409, 'Check the latest agreement before sending.')
+    const key = draftKey(id, range.from, refresh ? 'refresh' : 'request')
     if (!destination.to || !deps.mail || destination.sender !== deps.mail.sender())
       throw new HttpError(409, 'Check the billing recipients and Gmail connection.')
     if (destination.approver && !approvers(id).some((p) => p.email === destination.approver))
@@ -4223,23 +4514,31 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     )
     if (
       now() > range.toMs ||
-      JSON.parse(deps.store.ownerBilling(draftKey(id, range.from, 'request')) ?? 'null')
-        ?.version !== draft.version ||
+      JSON.parse(deps.store.ownerBilling(key) ?? 'null')?.version !== draft.version ||
+      (refresh && outstanding(latestRefresh(deps.store, id))) ||
+      fingerprint(agreement(deps.store, id)) !== fingerprint(plan) ||
       fingerprint(destination) !== fingerprint(delivery(deps.store, id)) ||
       approvalRevision !== fingerprint(spending(deps.store, id, range.from, request.rateCents))
     )
       return
-    return sendOnce(
+    const sent = await sendOnce(
       deps.store,
       deps.mail,
       id,
-      'request:' + range.from,
+      refresh ? 'refresh:' + request.id : 'request:' + range.from,
       destination,
       content,
       now(),
       { request, approvalRevision, approver: destination.approver },
-      replace,
+      refresh ? undefined : replace,
     )
+    if (refresh && sent) {
+      // Retire the reviewed copy. A second pack requires a new review and send.
+      if (JSON.parse(deps.store.ownerBilling(key) ?? 'null')?.version === draft.version)
+        deps.store.saveOwnerBilling(key, null)
+      await remindReceipt(id, invoice.project_name)
+    }
+    return sent
   }
 
   router.on(
@@ -4266,7 +4565,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       )
       if (!status)
         throw new HttpError(409, 'The request changed or was already sent. Refresh the overview.')
-      await closeDraft(project.id, result.invoice.presentation!.cycle!.from, 'request', 'done')
+      const cycle = result.invoice.presentation!.cycle!
+      await closeDraft(project.id, cycle.from, cycle.refresh ? 'refresh' : 'request', 'done')
       return { status }
     },
     { ownerOnly: true },
@@ -4303,7 +4603,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             decision,
           }
         }
-        const key = requestKey(project.id, cycle.from)
+        const refresh = plan.mode === 'replenishing'
+        const key = refresh
+          ? refreshKey(project.id, ctx.params.id)
+          : requestKey(project.id, cycle.from)
         const saved = JSON.parse(deps.store.ownerBilling(key) ?? 'null') as RequestRecord | null
         const email = ctx.user?.email
         if (
@@ -4320,6 +4623,34 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             'Use the invited account and the latest approval link for this period.',
           )
         const { request } = saved
+        if (refresh) {
+          const row = latestRefresh(deps.store, project.id)
+          if (!row || row.id !== request.id || !request.refresh || row.status === 'withdrawn')
+            throw new HttpError(409, 'This refresh has closed. Use the latest request.')
+          if (decision && decision.cents !== 0 && decision.cents !== row.cents)
+            throw new HttpError(422, 'Approve the amount shown or decline this refresh.')
+          if (request.decision) {
+            if (decision && decision.cents !== request.decision.cents)
+              throw new HttpError(409, 'A decision is already recorded for this refresh.')
+            return request
+          }
+          if (row.status === 'received')
+            throw new HttpError(409, 'Payment has already been received.')
+          if (!decision) return request
+          request.decision = decision
+          deps.store.saveOwnerBilling(key, saved)
+          await remindReceipt(project.id, project.name)
+          deps.reminder?.(
+            project.id,
+            key + ':decision',
+            decision.cents
+              ? 'The client approved one ' +
+                  money(row.cents) +
+                  ' refresh. Confirm receipt in Billing only after payment arrives.'
+              : 'The client declined the refresh. Your prepaid balance is unchanged.',
+          )
+          return request
+        }
         if (request.decision) {
           if (decision && decision.cents !== request.decision.cents)
             throw new HttpError(
@@ -4387,7 +4718,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
   async function closeDraft(
     id: string,
     period: string,
-    kind: 'request' | 'invoice' | 'review',
+    kind: 'request' | 'invoice' | 'review' | 'refresh',
     how: 'done' | 'withdraw',
   ) {
     const key = draftKey(id, period, kind)
@@ -4434,8 +4765,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       const input = draftInput(project, invoice, result.revision, kind)
       const draft = await editDraft(input, body)
       if (body.action === 'dismiss' && kind === 'request') {
-        deps.store.saveOwnerBilling('skip:' + draftKey(project.id, cycle.from, kind), true)
-        await closeDraft(project.id, cycle.from, kind, 'withdraw')
+        const which = cycle.refresh ? 'refresh' : kind
+        deps.store.saveOwnerBilling('skip:' + draftKey(project.id, cycle.from, which), true)
+        await closeDraft(project.id, cycle.from, which, 'withdraw')
       }
       if (body.action === 'test') {
         const sender = deps.mail?.sender()
@@ -4497,6 +4829,9 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     const today = ownerDay(now())
     if (!plan || today < plan.first) return
     const project = requireBillingProject(undefined, id)
+    const refresh = plan.mode === 'replenishing'
+    if (refresh) await remindReceipt(id, project.name)
+    const requestKind = refresh ? 'refresh' : 'request'
     const names = new Map([[owner, currentUserIdentity(undefined, deps.users?.()).name]])
     const invoices = listAllProjectInvoices(id, project.name)
     for (const offset of [-1, 0]) {
@@ -4554,13 +4889,14 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       // One actionable reminder, even below the extra-hours threshold. Reuse
       // the draft itself when the hold clears so owner edits aren't lost.
       if (deps.asks && deps.publicHost && result.workReview?.flaggedMinutes) {
-        await closeDraft(id, range.from, 'request', 'withdraw')
+        await closeDraft(id, range.from, requestKind, 'withdraw')
         await closeDraft(id, range.from, 'invoice', 'withdraw')
         await draftNotice(deps.store, deps.asks, deps.publicHost, result.invoice, 'review', true)
         continue
       }
       await closeDraft(id, range.from, 'review', 'done')
       if (kind === 'request') {
+        const latest = refresh ? latestRefresh(deps.store, id) : undefined
         if (
           !options.enabled &&
           burn &&
@@ -4572,18 +4908,24 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           )
         if (
           !options.enabled ||
-          !burn?.available_minutes ||
-          !burn.used_minutes ||
+          !burn ||
+          (!refresh && (!burn.available_minutes || !burn.used_minutes)) ||
           (options.startFrom && range.from < options.startFrom) ||
-          (approved.extraCents ?? approved.extraMinutes) > 0 ||
+          (!refresh && (approved.extraCents ?? approved.extraMinutes) > 0) ||
           burn.remaining_minutes > options.remainingMinutes ||
-          deps.store.ownerBilling(requestKey(id, range.from))
+          (refresh
+            ? outstanding(latest) ||
+              (latest &&
+                latest.at >= range.fromMs &&
+                (latest.remainingMinutes ?? 0) <= options.remainingMinutes &&
+                (latest.status === 'declined' || latest.status === 'withdrawn'))
+            : deps.store.ownerBilling(requestKey(id, range.from)))
         ) {
-          await closeDraft(id, range.from, kind, 'withdraw')
+          await closeDraft(id, range.from, requestKind, 'withdraw')
           continue
         }
       } else {
-        await closeDraft(id, range.from, 'request', 'withdraw')
+        await closeDraft(id, range.from, requestKind, 'withdraw')
         if (!destination.enabled || !deps.asks || !deps.publicHost) {
           note(
             'review',
@@ -4594,7 +4936,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
           continue
         }
       }
-      const key = draftKey(id, range.from, kind)
+      const key = draftKey(id, range.from, kind === 'request' ? requestKind : kind)
       if (deps.store.ownerBilling('skip:' + key) || deps.store.ownerBilling('notice:' + key))
         continue
       await editDraft(draftInput(project, result.invoice, result.revision, kind), {

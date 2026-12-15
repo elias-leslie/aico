@@ -3,7 +3,7 @@ import { PDFDocument, PDFPage } from 'pdf-lib'
 import { expect, it, vi } from 'vitest'
 import { billingPdf, type DocumentKind } from './billing-pdf'
 
-function snapshot(minutes = 1335, waive = false) {
+function snapshot(minutes = 1335, waive = false, prepaid = false) {
   const invoice = buildInvoiceSnapshot({
     hubId: 'private-hub',
     seq: 7,
@@ -41,6 +41,16 @@ function snapshot(minutes = 1335, waive = false) {
       },
     ],
     rates: { default: 125 },
+    ...(prepaid
+      ? {
+          prepaid: {
+            receipts: [
+              { paidAt: Date.parse('2028-05-05T12:00:00Z'), cents: 300000, minutes: 1440 },
+            ],
+            overageRateCents: 12500,
+          },
+        }
+      : {}),
     retainer: {
       amountCents: 300000,
       retainerHours: 24,
@@ -54,6 +64,7 @@ function snapshot(minutes = 1335, waive = false) {
     ],
     presentation: {
       cycle: {
+        ...(prepaid ? { mode: 'replenishing' as const } : {}),
         from: '2028-05-12',
         workStart: '2028-05-05',
         to: '2028-06-11',
@@ -98,6 +109,24 @@ async function render(invoice: InvoiceSnapshot, kind: DocumentKind, provisional 
     draw.mockRestore()
   }
 }
+
+it('shows actual prepaid use, receipts and any extras without implying a renewal', async () => {
+  const invoice = snapshot(1335, false, true)
+  for (const kind of ['progress', 'draft', 'invoice'] as const) {
+    const doc = await render(invoice, kind)
+    expect(doc.pages).toBe(1)
+    expect(doc.text).toContain('22h 15m of 24 hours')
+    expect(doc.text).toContain('1h 45m')
+    expect(doc.text).toContain('No payment requested')
+    expect(doc.text).not.toMatch(/Next retainer|invoice|paid through|Pay by check|Pay to|\$400/i)
+    if (kind === 'progress') expect(doc.text).toContain('Next statement')
+    else expect(doc.text).toContain('$3,000.00 received this period.')
+  }
+  const extra = await render(snapshot(1455, false, true), 'invoice')
+  expect(extra.text).toContain('15m extra this period')
+  expect(extra.text).toContain('Total due $31.25')
+  expect(extra.text).toContain('Pay by check')
+})
 
 it('uses the reviewed progress narrative and actual work dates, keeping all time and excluding charges', async () => {
   const doc = await render(snapshot(), 'progress', true)

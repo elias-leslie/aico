@@ -12,8 +12,18 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import type { BillingCycle, BillingMailDraft } from '@/lib/api/time'
-import { formatDateLong as date, formatMoney as money } from '@/lib/api/time'
+import type {
+  BillingCycle,
+  BillingMailDraft,
+  RefreshOffer,
+} from '@/lib/api/time'
+import {
+  formatDateLong as date,
+  formatHoursDecimal,
+  isReplenishing,
+  formatMoney as money,
+  refreshPending,
+} from '@/lib/api/time'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import { PdfPages } from '../files/PdfPages'
 import { BillingReview, type ReviewControls } from './BillingReview'
@@ -29,6 +39,7 @@ interface Props {
   cycle: BillingCycle
   revision: string
   rate: number
+  offer: RefreshOffer
   hold: string
   reviewControls?: ReviewControls
   download: () => Promise<string>
@@ -100,6 +111,7 @@ export function BillingMailEditor({
   cycle,
   revision,
   rate,
+  offer,
   hold,
   reviewControls,
   download,
@@ -112,9 +124,14 @@ export function BillingMailEditor({
 }: Props) {
   const { mail, from, to } = cycle
   const request = kind === 'request'
-  const previous = request
-    ? mail.log.find((m) => m.id === 'request:' + from)
-    : undefined
+  const replenishing = isReplenishing(cycle)
+  const oneRefresh = replenishing && request
+  const pending = request && refreshPending(cycle)
+  const documentName = replenishing ? 'statement' : 'invoice'
+  const previous =
+    request && !oneRefresh
+      ? mail.log.find((m) => m.id === 'request:' + from)
+      : undefined
   const [replace, setReplace] = useState(previous?.request?.id)
   const endpoint = '/api/time/projects/' + encodeURIComponent(project) + '/'
   const range = { monthly: true, range_start: from, range_end: to, revision }
@@ -133,7 +150,7 @@ export function BillingMailEditor({
   const discussion = useRef<HTMLElement>(null)
   // The project refreshes in the background. Never replace the text under the owner's cursor.
   const initial = useQuery({
-    queryKey: ['billing-mail', project, from, kind],
+    queryKey: ['billing-mail', project, from, kind, documentName],
     queryFn: () => post(endpoint + 'mail-draft', { ...base, action: 'open' }),
     retry: false,
     gcTime: 0,
@@ -149,7 +166,12 @@ export function BillingMailEditor({
   const needsReview = dirty || !draft?.reviewed
   const noMail = !mail.sender || !mail.recipient || (!request && !mail.enabled)
   const canSend =
-    !noMail && !hold && !stale && !refreshing && previous?.status !== 'sending'
+    !noMail &&
+    !pending &&
+    !hold &&
+    !stale &&
+    !refreshing &&
+    previous?.status !== 'sending'
   const invalidHours =
     !!draft && (draft.requestMinutes < 0 || draft.requestMinutes % 15 !== 0)
   const invalid =
@@ -186,7 +208,7 @@ export function BillingMailEditor({
       const { subject, message, note, requestMinutes, version } = draft
       if (action === 'send') {
         if (!canSend || needsReview || invalid) return
-        let result = 'Invoice issued.'
+        let result = replenishing ? 'Statement issued.' : 'Invoice issued.'
         if (request) {
           const { status } = await apiFetch<{ status: string }>(
             endpoint + 'requests',
@@ -219,12 +241,20 @@ export function BillingMailEditor({
         draft:
           action === 'open'
             ? undefined
-            : { subject, message, note, requestMinutes, version },
+            : {
+                subject,
+                message,
+                note,
+                requestMinutes: oneRefresh ? 0 : requestMinutes,
+                version,
+              },
         ...(intent === 'dates' ? { askAboutDates: true } : {}),
         ...(action === 'discuss'
           ? {
               question: estimate
-                ? 'Estimate the remaining work and compare finishing this period with spreading it over future retainers.'
+                ? oneRefresh
+                  ? 'Estimate only the known work. Compare it with the prepaid balance and one refresh, leaving unknowns open.'
+                  : 'Estimate the remaining work and compare finishing this period with spreading it over future retainers.'
                 : question.trim(),
               estimate,
             }
@@ -329,10 +359,19 @@ export function BillingMailEditor({
           <header className={css.line}>
             <div>
               <Dialog.Title>
-                {request ? 'Request more hours' : 'Review invoice email'}
+                {oneRefresh
+                  ? 'Request one retainer refresh'
+                  : request
+                    ? 'Request more hours'
+                    : 'Review ' + documentName + ' email'}
               </Dialog.Title>
               <Dialog.Description>
-                {name} · Through {date(to)}
+                {name} ·{' '}
+                {oneRefresh
+                  ? money(offer.cents) +
+                    ' for ' +
+                    formatHoursDecimal(offer.minutes)
+                  : 'Through ' + date(to)}
               </Dialog.Description>
             </div>
             <Dialog.Close
@@ -409,68 +448,85 @@ export function BillingMailEditor({
                           Only {mail.approver} can approve. Aico replaces
                           [Approval link] with a private link when you send.
                         </small>
-                        <details className={css.full}>
-                          <summary>
-                            Client chooses the limit
-                            {draft.requestMinutes > 0
-                              ? ' · ' +
-                                money(
-                                  Math.round(
-                                    (draft.requestMinutes * rate) / 60,
-                                  ),
-                                ) +
-                                ' suggested'
-                              : ''}
-                          </summary>
-                          <label>
-                            Suggested hours on approval page (optional)
-                            <input
-                              type="number"
-                              min=".25"
-                              step=".25"
-                              inputMode="decimal"
-                              aria-invalid={invalidHours}
-                              key={draft.version}
-                              defaultValue={
-                                draft.requestMinutes
-                                  ? draft.requestMinutes / 60
-                                  : ''
-                              }
-                              onChange={(e) =>
-                                update({
-                                  requestMinutes: Number(e.target.value) * 60,
-                                })
-                              }
-                            />
-                          </label>
-                          {invalidHours && (
-                            <p role="alert">
-                              Enter hours in 15-minute increments.
-                            </p>
-                          )}
-                          <small>
-                            Suggest a total limit for all extra work this
-                            period. Declining keeps any existing approval. The
-                            suggestion appears on the approval page only.
-                          </small>
+                        {oneRefresh ? (
                           <a
+                            className={css.full}
                             href={
                               '/approve-hours?project=' +
                               encodeURIComponent(project) +
                               '&id=test-' +
-                              Math.round((draft.requestMinutes * rate) / 60)
+                              offer.cents
                             }
                             target="_blank"
                             rel="noreferrer"
                           >
                             Preview approval page
                           </a>
-                        </details>
+                        ) : (
+                          <details className={css.full}>
+                            <summary>
+                              Client chooses the limit
+                              {draft.requestMinutes > 0
+                                ? ' · ' +
+                                  money(
+                                    Math.round(
+                                      (draft.requestMinutes * rate) / 60,
+                                    ),
+                                  ) +
+                                  ' suggested'
+                                : ''}
+                            </summary>
+                            <label>
+                              Suggested hours on approval page (optional)
+                              <input
+                                type="number"
+                                min=".25"
+                                step=".25"
+                                inputMode="decimal"
+                                aria-invalid={invalidHours}
+                                key={draft.version}
+                                defaultValue={
+                                  draft.requestMinutes
+                                    ? draft.requestMinutes / 60
+                                    : ''
+                                }
+                                onChange={(e) =>
+                                  update({
+                                    requestMinutes: Number(e.target.value) * 60,
+                                  })
+                                }
+                              />
+                            </label>
+                            {invalidHours && (
+                              <p role="alert">
+                                Enter hours in 15-minute increments.
+                              </p>
+                            )}
+                            <small>
+                              Suggest a total limit for all extra work this
+                              period. Declining keeps any existing approval. The
+                              suggestion appears on the approval page only.
+                            </small>
+                            <a
+                              href={
+                                '/approve-hours?project=' +
+                                encodeURIComponent(project) +
+                                '&id=test-' +
+                                Math.round((draft.requestMinutes * rate) / 60)
+                              }
+                              target="_blank"
+                              rel="noreferrer"
+                            >
+                              Preview approval page
+                            </a>
+                          </details>
+                        )}
                       </>
                     ) : (
                       <small>
-                        The client can reply with a limit. Record it in Client
-                        approvals.
+                        {oneRefresh
+                          ? 'The client can approve by reply. Confirm the payment in Overview when it arrives.'
+                          : 'The client can reply with a limit. Record it in Client approvals.'}
                       </small>
                     ))}
                   {previous && (
@@ -491,7 +547,7 @@ export function BillingMailEditor({
                     onClick={() => setPdf(!pdf)}
                   >
                     <FileText size={15} /> {pdf ? 'Hide' : 'Preview'}{' '}
-                    {request ? 'work summary' : 'invoice'} PDF{' '}
+                    {request ? 'work summary' : documentName} PDF{' '}
                     <ChevronDown size={14} />
                   </button>
                   {summaryDownload}
@@ -620,7 +676,7 @@ export function BillingMailEditor({
                       Send test to {mail.sender}
                     </button>
                   )}
-                  {request && mail.overage.enabled && !previous && (
+                  {request && mail.overage.enabled && !previous && !pending && (
                     <button
                       type="button"
                       className="lantern-btn small ghost"
@@ -633,6 +689,12 @@ export function BillingMailEditor({
                 </div>
               </div>
               <footer>
+                {pending && (
+                  <p role="alert">
+                    A refresh request is already open. Close this draft to check
+                    payment status in Overview.
+                  </p>
+                )}
                 {stale && (
                   <p role="alert">
                     {unavailable
@@ -717,7 +779,9 @@ export function BillingMailEditor({
                       onClick={() => void run('send')}
                     >
                       <Send size={15} />{' '}
-                      {request ? 'Approve & send' : 'Issue & send invoice'}
+                      {request
+                        ? 'Approve & send'
+                        : 'Issue & send ' + documentName}
                     </button>
                   )}
                 </div>

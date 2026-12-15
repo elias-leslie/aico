@@ -36,7 +36,15 @@ export interface ProjectExpenseView {
   updated_at: string
 }
 
+interface PrepaidBalance {
+  purchased_minutes: number
+  consumed_minutes: number
+  paid_cents: number
+  received_cents: number
+}
+
 export interface RetainerBurnSummary {
+  prepaid?: PrepaidBalance
   month: string
   period_start: string
   period_end: string
@@ -163,7 +171,27 @@ export interface BillingMailDraft {
   conversation: { role: 'user' | 'assistant'; text: string }[]
 }
 
+type RetainerMode = 'monthly' | 'replenishing'
+
+export interface RefreshOffer {
+  cents: number
+  minutes: number
+}
+
 export interface BillingCycle {
+  mode?: RetainerMode
+  refresh?: RefreshOffer & {
+    id: string
+    status:
+      | 'requested'
+      | 'approved'
+      | 'declined'
+      | 'received'
+      | 'unconfirmed'
+      | 'withdrawn'
+    at: number
+    paidAt?: number
+  }
   mail: {
     sender: string | null
     recipient: string
@@ -198,8 +226,10 @@ export interface BillingCycle {
   expenseLimit: number
   first: string
   plan: {
+    mode?: RetainerMode
     first: string
     includeEarlierWork?: boolean
+    firstWorkDay?: string
     openingPaid: number
     expenseLimit: number
     dueDays: number
@@ -208,6 +238,30 @@ export interface BillingCycle {
   }
   approval: Approval
 }
+
+export function isReplenishing(cycle: BillingCycle) {
+  return (cycle.mode ?? cycle.plan?.mode) === 'replenishing'
+}
+
+export function refreshPending(cycle: BillingCycle) {
+  const status = cycle.refresh?.status
+  return (
+    isReplenishing(cycle) &&
+    (status === 'requested' ||
+      status === 'approved' ||
+      status === 'unconfirmed')
+  )
+}
+
+export function refreshOffer(
+  billing: ProjectTimeResponse['billing'],
+): RefreshOffer {
+  const cents = billing.retainer_cents ?? 0
+  const rate = billing.effective_rate_cents ?? 0
+  const hours = billing.retainer_hours || (rate > 0 ? cents / rate : 0)
+  return { cents, minutes: Math.round(hours * 60) }
+}
+
 export interface ProjectTimeResponse {
   cycle?: BillingCycle
   owner_today?: string
@@ -335,6 +389,7 @@ export interface InvoiceRetainerLine {
 }
 
 export interface InvoiceRetainerSummary {
+  prepaid?: PrepaidBalance
   label: string
   amount_cents: number
   includes_hours: boolean
@@ -390,6 +445,7 @@ export interface InvoiceSnapshot {
   presentation?: {
     narrative?: { progress: string[]; invoice: string[]; highlight?: string }
     cycle?: {
+      refresh?: RefreshOffer
       paid?: boolean
       from: string
       to: string

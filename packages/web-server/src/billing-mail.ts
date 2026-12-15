@@ -85,6 +85,7 @@ export function deliverySettings(
 }
 
 export interface RequestDetails {
+  refresh?: { cents: number; minutes: number }
   approvedCents?: number
   openChoice?: boolean
   id: string
@@ -92,6 +93,7 @@ export interface RequestDetails {
   through: string
   requestedCents: number
   rateCents: number
+  remainingMinutes?: number
   usedMinutes: number
   includedMinutes: number
   decision?: { cents: number; at: number }
@@ -111,11 +113,15 @@ export function requestDetails(
   return {
     id: randomUUID(),
     approvedCents,
-    ...(requestedCents === 0 ? { openChoice: true } : {}),
+    ...(cycle.refresh
+      ? { refresh: cycle.refresh, remainingMinutes: plan.remaining_minutes }
+      : requestedCents === 0
+        ? { openChoice: true }
+        : {}),
     project: invoice.project_name,
     through: cycle.to,
     rateCents: plan.overage_rate_cents,
-    requestedCents,
+    requestedCents: cycle.refresh?.cents ?? requestedCents,
     usedMinutes: plan.used_minutes,
     includedMinutes: plan.available_minutes,
   }
@@ -125,6 +131,35 @@ export const APPROVAL_LINK = '[Approval link]'
 
 export function requestCopy(invoice: InvoiceSnapshot, request: RequestDetails, withLink: boolean) {
   const { project, through, requestedCents, usedMinutes, includedMinutes, rateCents } = request
+  if (request.refresh) {
+    const amount = money(request.refresh.cents)
+    const block = hours(request.refresh.minutes)
+    const remaining = hours(invoice.retainer_summary!.remaining_minutes)
+    return {
+      subject: project + ' — one retainer refresh for ' + amount,
+      message: [
+        'Hi,',
+        'I’ve attached the latest work summary for ' +
+          project +
+          '. We have ' +
+          remaining +
+          ' of prepaid time left.',
+        'Would you approve one ' +
+          amount +
+          ' retainer refresh for another ' +
+          block +
+          '? The hours will be added to the remaining balance once payment is received. Unused hours carry forward. There is no automatic renewal.',
+        withLink
+          ? 'Sign in to approve this refresh or decline for now. The link does not take payment.\n' +
+            APPROVAL_LINK
+          : 'Please reply to approve this refresh or decline for now.',
+        'Thanks,',
+        invoice.billing_profile?.payee,
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+    }
+  }
   const minutes = (requestedCents * 60) / rateCents
   const amount =
     money(requestedCents) + (Number.isInteger(minutes) ? ' (' + hours(minutes) + ')' : '')

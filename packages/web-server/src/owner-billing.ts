@@ -1,10 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
-import { readingDay } from '@aico/shared/time'
 import type { Registry } from '@aico/tasks'
 import type { BillingProfile, InvoiceSnapshot } from '@aico/time'
 import { annualIncome, type OwnerCost, type PaymentStatus } from './annual-income'
-import { agreement } from './billing-cycle'
+import { agreement, ownerDay } from './billing-cycle'
 import type { WebStore } from './db'
 import {
   objectBody,
@@ -23,6 +22,7 @@ import {
   type registerPayerRoutes,
   taxRecords,
 } from './payer'
+import { refreshReceipts } from './retainer-refresh'
 import { taxLinks, taxPeriods, taxReviewsOn } from './tax-calendar'
 import { HttpError } from './tether'
 
@@ -117,11 +117,13 @@ function records(store: WebStore, snapshots: InvoiceSnapshot[]) {
     .listOwnerBilling('cost')
     .map(({ data }) => JSON.parse(data) as Cost)
     .sort((a, b) => b.incurred_on.localeCompare(a.incurred_on))
-  const invoices = snapshots.map((invoice) => ({ invoice, ...getPayment(store, invoice) }))
+  const invoices = snapshots
+    .filter((invoice) => !invoice.retainer_summary?.prepaid || invoice.total_cents !== 0)
+    .map((invoice) => ({ invoice, ...getPayment(store, invoice) }))
   return { reservePercent, costs, invoices }
 }
 
-export const ownerDay = (at: number | string) => new Date(readingDay(at)).toISOString().slice(0, 10)
+export { ownerDay }
 
 export function registerOwnerBilling(
   router: Router,
@@ -162,7 +164,20 @@ export function registerOwnerBilling(
     data.costs = data.costs.filter((cost) => ids.has(cost.project_id))
     const advances = projects.flatMap(({ id: project_id }) => {
       const plan = agreement(store, project_id)
-      return plan?.openingPaid ? [{ project_id, amount: plan.openingPaid, date: plan.first }] : []
+      const paid = refreshReceipts(store, project_id).map((receipt) => ({
+        project_id,
+        amount: receipt.cents,
+        date: ownerDay(receipt.paidAt),
+        description: 'Retainer refresh',
+      }))
+      if (plan?.openingPaid)
+        paid.unshift({
+          project_id,
+          amount: plan.openingPaid,
+          date: plan.first,
+          description: 'Opening retainer',
+        })
+      return paid
     })
     const tax = taxRecords(store, year)
     const choices = payerChoices(store, projects)

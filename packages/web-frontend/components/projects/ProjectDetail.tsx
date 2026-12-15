@@ -32,6 +32,7 @@ import { PowerSheet } from './PowerSheet'
 import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import styles from './ProjectsPage.module.css'
 import { ProjectTimeTab } from './ProjectTimeTab'
+import { ProjectWorkflows } from './ProjectWorkflows'
 import { ProjectServices } from './ServicesDirectory'
 import { Timeline } from './Timeline'
 
@@ -215,7 +216,10 @@ export function ProjectDetail({
   const billingOn = project ? isBillingEnabled(project) : false
   const viewChanges = isOwner || auth.permissions?.viewChanges === true
   const activeTab: ProjectTab = resolveProjectTab(
-    !viewChanges && requestedTab === 'changes' ? null : requestedTab,
+    (!viewChanges && requestedTab === 'changes') ||
+      (project?.archived && requestedTab === 'workflows')
+      ? null
+      : requestedTab,
     billingOn,
   )
   const activity = useWorkActivity(
@@ -401,6 +405,19 @@ export function ProjectDetail({
             >
               Roadmap
             </button>
+            {!project.archived && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'workflows'}
+                className={
+                  activeTab === 'workflows' ? styles.subtabActive : undefined
+                }
+                onClick={() => setRequestedTab('workflows')}
+              >
+                Workflows
+              </button>
+            )}
             {viewChanges && (
               <button
                 type="button"
@@ -433,6 +450,13 @@ export function ProjectDetail({
               project={project}
               now={now}
               canEdit={isOwner && !project.archived}
+            />
+          )}
+          {activeTab === 'workflows' && (
+            <ProjectWorkflows
+              key={project.id}
+              project={project.id}
+              viewer={auth.email}
             />
           )}
           {activeTab === 'changes' && (

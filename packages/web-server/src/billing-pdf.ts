@@ -1,6 +1,6 @@
 import type { InvoiceSnapshot } from '@aico/time'
 import { PDFDocument, rgb, StandardFonts } from 'pdf-lib'
-import { ownerDay } from './owner-billing'
+import { ownerDay } from './billing-cycle'
 
 // Deliberately render from public presentation fields, never from time notes,
 // transcript evidence, private owner settings or an arbitrary HTML body.
@@ -30,7 +30,16 @@ export async function billingPdf(
   const issued = kind === 'invoice'
   const start = cycle.workStart ?? cycle.earlierWork?.from ?? cycle.from
   const through = issued || asOf > cycle.to ? cycle.to : asOf
-  const title = progress ? 'Work summary' : issued ? 'Invoice' : 'Draft invoice'
+  const prepaid = plan.prepaid
+  const title = progress
+    ? 'Work summary'
+    : prepaid
+      ? issued
+        ? 'Statement'
+        : 'Draft statement'
+      : issued
+        ? 'Invoice'
+        : 'Draft invoice'
   const issuedOn = issued ? 'Issued ' + date(ownerDay(invoice.issued_at)) : ''
   const doc = await PDFDocument.create()
   // A second render of an approved attachment must not change just because the clock ticked.
@@ -216,6 +225,10 @@ export async function billingPdf(
       : duration(counted)
   const balance = extra || plan.remaining_minutes
   const paid = cycle.paid ? 'The current retainer is paid. ' : ''
+  const cumulative = prepaid
+    ? duration(prepaid.consumed_minutes) + ' of ' + duration(prepaid.purchased_minutes)
+    : ''
+  const extraTime = extra ? duration(extra) + ' extra this period. ' : ''
   const bar = progress ? 87 : 58
   page.drawRectangle({ x: left, y: y - bar, width, height: bar, color: tint })
   if (progress) {
@@ -226,31 +239,65 @@ export async function billingPdf(
       y += 29
     }
     y -= 35
-    metric(
-      64,
-      195,
-      logged,
-      extra ? 'Logged · ' + duration(allowance) + ' included' : 'Logged so far',
-    )
-    if (allowance) metric(273, 137, duration(balance), extra ? 'Extra time' : 'Time remaining')
-    metric(
-      427,
-      121,
-      invoice.labor_cents ? money(invoice.labor_cents) : '$0',
-      plan.overage_waived ? 'Extra time waived' : plan.includes_hours ? 'Extra labor' : 'Labor',
-    )
+    if (prepaid) {
+      metric(64, 132, duration(counted), 'Work this period')
+      metric(211, 192, cumulative, 'Prepaid time used to date')
+      metric(419, 129, duration(plan.remaining_minutes), 'Time remaining')
+    } else {
+      metric(
+        64,
+        195,
+        logged,
+        extra ? 'Logged · ' + duration(allowance) + ' included' : 'Logged so far',
+      )
+      if (allowance) metric(273, 137, duration(balance), extra ? 'Extra time' : 'Time remaining')
+      metric(
+        427,
+        121,
+        invoice.labor_cents ? money(invoice.labor_cents) : '$0',
+        plan.overage_waived ? 'Extra time waived' : plan.includes_hours ? 'Extra labor' : 'Labor',
+      )
+    }
     y -= 76
     draw(
-      (cycle.paid ? 'The current retainer is paid through ' : 'The current period ends ') +
-        date(cycle.to) +
-        '.' +
-        (provisional ? ' Hours are preliminary.' : ''),
+      (prepaid
+        ? extraTime + 'Unused prepaid time carries forward.'
+        : (cycle.paid ? 'The current retainer is paid through ' : 'The current period ends ') +
+          date(cycle.to) +
+          '.') + (provisional ? ' Hours are preliminary.' : ''),
       left,
       10.8,
       regular,
       muted,
     )
     y -= 30
+  } else if (prepaid) {
+    y -= 23
+    draw(
+      duration(counted) + ' this period   /   ' + duration(plan.remaining_minutes) + ' remaining',
+      left + 15,
+      13,
+      bold,
+      teal,
+      false,
+      width - 30,
+    )
+    y -= 21
+    draw(
+      cumulative +
+        ' prepaid time used to date. ' +
+        extraTime +
+        (prepaid.received_cents
+          ? money(prepaid.received_cents) + ' received this period.'
+          : 'Unused time carries forward.'),
+      left + 15,
+      10.5,
+      regular,
+      muted,
+      false,
+      width - 30,
+    )
+    y -= 40
   } else {
     y -= 23
     const balanceLabel = allowance
@@ -319,16 +366,16 @@ export async function billingPdf(
   }
 
   if (!progress) {
-    const rows = [
-      [
+    const rows: string[][] = []
+    if (!prepaid)
+      rows.push([
         'Next retainer  ·  ' + date(cycle.next) + ' – ' + date(cycle.nextEnd),
         date(cycle.next),
         money(invoice.retainer_cents),
-      ],
-    ]
+      ])
     if (invoice.expenses_cents)
       rows.push([
-        'Project tools and expenses' + (issued ? '' : '  ·  estimate'),
+        'Project tools and expenses' + (issued || prepaid ? '' : '  ·  estimate'),
         date(cycle.due),
         money(invoice.expenses_cents),
       ])
@@ -337,14 +384,18 @@ export async function billingPdf(
         duration(extra) +
         (plan.overage_waived ? ' waived' : ' at ' + money(plan.overage_rate_cents) + ' per hour')
       : 'Labor'
-    rows.push([labor, invoice.labor_cents ? date(cycle.due) : '—', money(invoice.labor_cents)])
+    if (!prepaid || extra)
+      rows.push([labor, invoice.labor_cents ? date(cycle.due) : '—', money(invoice.labor_cents)])
     if (invoice.discount_cents) rows.push(['Discount', '—', '-' + money(invoice.discount_cents)])
+    const paymentRequested = issued && (!prepaid || invoice.total_cents > 0)
     const notes = [
       !issued &&
-        'The final invoice will reflect actual project expenses and any approved extra hours used.',
+        (prepaid
+          ? 'Only project expenses and approved extra time are billed separately.'
+          : 'The final invoice will reflect actual project expenses and any approved extra hours used.'),
       invoice.expenses_cents && 'Receipts are available on request.',
-      issued && profile?.terms,
-      issued && profile?.instructions,
+      paymentRequested && profile?.terms,
+      paymentRequested && profile?.instructions,
       issued && profile?.contact,
     ]
       .filter(Boolean)
@@ -357,10 +408,12 @@ export async function billingPdf(
       rule()
       y -= 24
     }
-    label(issued ? 'Charges' : 'Projected charges')
-    label('Due date', 363)
-    label('Amount', right, true)
-    y -= 26
+    if (rows.length) {
+      label(issued ? 'Charges' : 'Projected charges')
+      label('Due date', 363)
+      label('Amount', right, true)
+      y -= 26
+    }
     for (const [item, due, amount] of rows) {
       draw(item, left, 11, regular, ink, false, 297)
       draw(due, 363, 10.5, regular, muted)
@@ -383,7 +436,11 @@ export async function billingPdf(
     rule(teal, 1.1)
     y -= 25
     draw(
-      issued ? (profile?.payee ? 'Pay to ' + profile.payee : 'Invoice') : 'No payment requested.',
+      issued && (!prepaid || invoice.total_cents > 0)
+        ? profile?.payee
+          ? 'Pay to ' + profile.payee
+          : title
+        : 'No payment requested.',
       left,
       11,
       bold,
@@ -392,7 +449,7 @@ export async function billingPdf(
       250,
     )
     const status = progress
-      ? 'Next invoice  ·  ' + date(cycle.next)
+      ? (prepaid ? 'Next statement  ·  ' : 'Next invoice  ·  ') + date(cycle.next)
       : issuedOn || 'Draft for review'
     draw(
       status + (pages.length > 1 ? '  /  ' + (i + 1) + ' of ' + pages.length : ''),

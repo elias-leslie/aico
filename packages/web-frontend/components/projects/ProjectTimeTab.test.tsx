@@ -1190,6 +1190,35 @@ describe('ProjectTimeTab', () => {
     })
   })
 
+  it('uses per-refresh terms and hides monthly rollover and subscriptions on prepaid projects', () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ProjectSettingsSheet
+          project={{
+            ...PROJECT,
+            billingSummary: {
+              client: 'Orchard',
+              retainerMode: 'replenishing',
+              roundMin: 15,
+              idleMin: 5,
+              defaultRate: 125,
+            },
+          }}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    )
+    const dialog = within(
+      screen.getByRole('dialog', { name: 'Project settings' }),
+    )
+    fireEvent.click(dialog.getByText('Billing details'))
+    fireEvent.click(dialog.getByText('Retainer'))
+    expect(dialog.getByLabelText('Per refresh ($)')).toBeVisible()
+    expect(dialog.getByText('Hours per refresh')).toBeVisible()
+    expect(dialog.queryByLabelText(/Roll over unused/)).toBeNull()
+    expect(dialog.getByText('Recurring expenses')).not.toBeVisible()
+  })
+
   it('ProjectSettingsSheet edits role, standard rate, discounts with live effective rate, retainer, and recurring subscriptions', async () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false, retryDelay: 0 } },

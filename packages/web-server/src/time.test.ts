@@ -2760,6 +2760,125 @@ describe('Owner monthly billing', () => {
       description: 'Reviewed the project.',
     })),
   })
+  it('keeps unissued and closed prepaid usage in sync without rebilling the block or subscriptions', async () => {
+    const now = () => Date.parse('2027-01-18T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const project = 'seeyousunday'
+    const post = (path: string, body: Record<string, unknown>) =>
+      invoke(router, 'POST', base + path, { body, user: OWNER })
+    const get = async (path: string) => (await invoke(router, 'GET', path, { user: OWNER })).body
+    const first = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    const second = { range_start: '2027-01-12', range_end: '2027-02-11', monthly: true }
+    try {
+      store.upsertProjectSettings(project, {
+        billingEnabled: true,
+        billingClient: 'Client',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingRoundMin: 15,
+        billingRecurringExpenses: [
+          { id: 'tools', description: 'Tools', amountCents: 40000, active: true },
+        ],
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        draftWork,
+        now,
+      })
+      expect(
+        (
+          await post('/agreement', {
+            first: first.range_start,
+            includeEarlierWork: true,
+            mode: 'replenishing',
+            dueDays: 14,
+            openingPaid: 300000,
+            expenseLimit: 40000,
+          })
+        ).status,
+      ).toBe(200)
+      for (const day of ['2026-12-07', '2027-01-08', '2027-01-14']) {
+        const added = await post('/entries', {
+          source: 'manual',
+          started_at: day + 'T16:00:00Z',
+          raw_minutes: 60,
+        })
+        expect(added.status).toBe(200)
+      }
+      const paidAt = Date.parse('2027-01-12T05:00:00Z')
+      store.saveOwnerBilling('refresh-payment:' + project + ':test', {
+        project,
+        paidAt,
+        cents: 300000,
+        minutes: 1440,
+      })
+      await post('/expenses', {
+        incurred_on: '2027-01-14',
+        amount_cents: 3500,
+        description: 'Hosting',
+      })
+      const burn = {
+        used_minutes: 60,
+        included_minutes: 1440,
+        carryover_minutes: 1320,
+        remaining_minutes: 2700,
+        prepaid: {
+          consumed_minutes: 180,
+          purchased_minutes: 2880,
+          paid_cents: 600000,
+          received_cents: 300000,
+        },
+      }
+      const verify = async () => {
+        expect(await get(base + '?cycle=0')).toMatchObject({ retainer_burn: burn })
+        expect(await get(base + '/summary')).toMatchObject({
+          retainer_burn: burn,
+          monthly_recurring_cents: 0,
+          monthly_expenses_cents: 3500,
+        })
+        expect((await post('/invoices/preview', second)).body).toMatchObject({
+          invoice: {
+            total_minutes: 60,
+            total_cents: 3500,
+            retainer_summary: burn,
+            retainer_line: null,
+            presentation: {
+              cycle: { mode: 'replenishing', refresh: { cents: 300000, minutes: 1440 } },
+            },
+          },
+        })
+      }
+      await verify()
+      await post('/suggest-work', { from: first.range_start, to: first.range_end })
+      const draft = (await post('/invoices/preview', first)).body
+      expect(draft).toMatchObject({
+        invoice: {
+          total_minutes: 120,
+          total_cents: 0,
+          retainer_summary: { remaining_minutes: 1320 },
+        },
+      })
+      const issue = () => post('/invoices', { ...first, revision: draft.revision })
+      expect((await issue()).body).toMatchObject({ invoice: { total_cents: 0 } })
+      expect((await issue()).status).toBe(409)
+      await verify()
+      expect(await get('/api/billing?year=2026')).toMatchObject({
+        totals: { received_cents: 300000 },
+      })
+      expect(await get('/api/billing?year=2027')).toMatchObject({
+        totals: { received_cents: 300000 },
+        invoices: [],
+      })
+    } finally {
+      store.close()
+    }
+  })
+
   it('books one total on the end date and preserves the actual span without clock conflicts', async () => {
     const now = () => Date.parse('2026-12-16T16:00:00Z')
     const store = new WebStore(':memory:', { hostName: 'test', now })
@@ -3379,6 +3498,208 @@ describe('Owner monthly billing', () => {
       highHours: 20,
       futurePeriods: 2,
     },
+  })
+  it('keeps refresh approval separate from receipt, suppresses duplicate requests and carries hours to the next statement', async () => {
+    let wall = Date.parse('2026-12-17T16:00:00Z')
+    const now = () => wall
+    const store = new WebStore(':memory:', { hostName: 'test', now })
+    const router = new Router()
+    const project = 'seeyousunday'
+    const asks = {
+      create: vi.fn(async (_input: { question: string; open: string | null }) => 'reminder'),
+      close: vi.fn(async () => {}),
+    }
+    const send = vi.fn(async (_to: string, _content: { message: string }) => {})
+    let tick!: (project: string, owner: string) => Promise<void>
+    const post = (path: string, body: Record<string, unknown>, user = OWNER) =>
+      invoke(router, 'POST', base + path, { body, user })
+    const get = (path: string, user = OWNER) => invoke(router, 'GET', base + path, { user })
+    const dates = { range_start: '2026-12-12', range_end: '2027-01-11', monthly: true }
+    const preview = async () => (await post('/invoices/preview', dates)).body
+    let previousVersion: unknown
+    const submit = async () => {
+      const view = await preview()
+      const args = { ...dates, revision: view.revision }
+      const draft = (await post('/mail-draft', { ...args, kind: 'request', action: 'open' })).body
+      expect(draft.message).toContain('$3,000.00')
+      expect(draft.message).toContain('24h')
+      const body = { ...args, approveSend: true, draftVersion: draft.version }
+      if (previousVersion)
+        expect((await post('/requests', { ...body, draftVersion: previousVersion })).status).toBe(
+          409,
+        )
+      previousVersion = draft.version
+      expect((await post('/requests', body)).body).toMatchObject({ status: 'sent' })
+      expect((await post('/requests', body)).status).toBe(409)
+      return send.mock.calls.at(-1)![1].message.split('id=')[1].split('\n')[0]
+    }
+    try {
+      store.upsertProjectSettings(project, {
+        billingEnabled: true,
+        billingClient: 'Client',
+        billingBaseRateCents: 12500,
+        billingRetainerCents: 300000,
+        billingRetainerHours: 24,
+        billingRoundMin: 15,
+        billingIdleMin: 5,
+      })
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        users: makeUsers,
+        hostName: 'test',
+        now,
+        asks,
+        publicHost: 'billing.example.com',
+        draftWork,
+        mailReviewer,
+        mail: { sender: () => OWNER.email, send },
+        schedule: (fn) => {
+          tick = fn
+        },
+      })
+      const terms = {
+        first: dates.range_start,
+        includeEarlierWork: true,
+        firstWorkDay: '2026-12-07',
+        dueDays: 14,
+        openingPaid: 300000,
+        mode: 'replenishing',
+      }
+      expect((await post('/agreement', terms)).body).toMatchObject({
+        mode: 'replenishing',
+        openingMinutes: 1440,
+      })
+      expect(
+        (
+          await post('/delivery', {
+            to: 'client@example.org',
+            approver: NATE.email,
+            enabled: true,
+            overage: { enabled: true, remainingMinutes: 240 },
+          })
+        ).status,
+      ).toBe(200)
+      for (const day of ['2026-12-06', '2026-12-09'])
+        expect(
+          (await post('/expenses', { incurred_on: day, amount_cents: 1500, description: 'Tools' }))
+            .status,
+        ).toBe(200)
+      expect((await get('?cycle=0')).body.expenses).toHaveLength(1)
+      const empty = await preview()
+      expect(empty.invoice).toMatchObject({
+        expenses_cents: 1500,
+        presentation: { cycle: { workStart: '2026-12-07' } },
+        retainer_summary: { remaining_minutes: 1440 },
+      })
+      expect(
+        (
+          await post('/mail-draft', {
+            ...dates,
+            revision: empty.revision,
+            kind: 'request',
+            action: 'open',
+          })
+        ).body,
+      ).toMatchObject({ reviewed: true })
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2026-12-13T15:00:00Z',
+        raw_minutes: 60,
+      })
+      await tick(project, OWNER.email!)
+      expect(asks.create).not.toHaveBeenCalled()
+      // A manual refresh is available even with 23 hours left.
+      const first = await submit()
+      expect(asks.create).toHaveBeenCalledWith(
+        expect.objectContaining({ open: expect.stringContaining('#billing-refresh') }),
+      )
+      expect((await post('/requests/' + first, { cents: 12500 }, NATE)).status).toBe(422)
+      expect((await post('/requests/' + first, { cents: 0 }, NATE)).status).toBe(200)
+      expect((await post('/refresh-receipt', { id: first, received: true })).status).toBe(409)
+      wall += 1000
+      const id = await submit()
+      const url = '/requests/' + id
+      expect((await get(url, OWNER)).status).toBe(403)
+      expect((await get(url, NATE)).body).toMatchObject({
+        requestedCents: 300000,
+        refresh: { cents: 300000, minutes: 1440 },
+      })
+      expect((await get('/requests/' + first, NATE)).status).toBe(409)
+      expect((await post(url, { cents: 300000 }, NATE)).status).toBe(200)
+      expect((await post(url, { cents: 0 }, NATE)).status).toBe(409)
+      expect((await preview()).invoice).toMatchObject({
+        retainer_summary: { remaining_minutes: 1380 },
+      })
+      const receipt = { id, received: true }
+      expect((await post('/refresh-receipt', receipt, NATE)).status).toBe(403)
+      expect((await post('/refresh-receipt', { id })).status).toBe(422)
+      expect((await post('/refresh-receipt', receipt)).body).toMatchObject({
+        status: 'received',
+        paidAt: wall,
+      })
+      const paidAt = wall
+      wall += 60000
+      expect((await post('/refresh-receipt', receipt)).body.paidAt).toBe(paidAt)
+      expect((await preview()).invoice).toMatchObject({
+        retainer_summary: { remaining_minutes: 2820, prepaid: { paid_cents: 600000 } },
+      })
+      expect((await post('/agreement', { ...terms, mode: 'monthly' })).status).toBe(409)
+      expect(send).toHaveBeenCalledTimes(2)
+      wall = Date.parse('2027-01-13T15:00:00Z')
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2027-01-12T19:00:00Z',
+        raw_minutes: 1320,
+      })
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2027-01-13T18:00:00Z',
+        raw_minutes: 1320,
+      })
+      await tick(project, OWNER.email!)
+      await tick(project, OWNER.email!)
+      expect(
+        asks.create.mock.calls.filter(([a]) => a.question.includes('retainer refresh for')),
+      ).toHaveLength(1)
+      expect(send).toHaveBeenCalledTimes(2)
+      // An outstanding refresh isn't an overage limit and doesn't expire on the 12th.
+      dates.range_start = '2027-01-12'
+      dates.range_end = '2027-02-11'
+      const pending = await submit()
+      wall = Date.parse('2027-02-12T16:00:00Z')
+      await tick(project, OWNER.email!)
+      expect(
+        asks.create.mock.calls.filter(([a]) => a.question.includes('retainer refresh for')),
+      ).toHaveLength(1)
+      expect((await post('/requests/' + pending, { cents: 300000 }, NATE)).status).toBe(200)
+      const later = { range_start: '2027-02-12', range_end: '2027-03-11', monthly: true }
+      expect((await post('/invoices/preview', later)).body.invoice).toMatchObject({
+        retainer_summary: { remaining_minutes: 180 },
+      })
+      expect((await post('/refresh-receipt', { id: pending, received: true })).status).toBe(200)
+      expect((await post('/invoices/preview', later)).body.invoice).toMatchObject({
+        retainer_summary: { remaining_minutes: 1620 },
+      })
+      Object.assign(dates, later)
+      wall += 60000
+      const early = await submit()
+      expect((await post('/requests/' + early, { cents: 0 }, NATE)).status).toBe(200)
+      wall = Date.parse('2027-02-15T16:00:00Z')
+      await post('/entries', {
+        source: 'manual',
+        started_at: '2027-02-13T16:00:00Z',
+        raw_minutes: 1380,
+      })
+      await tick(project, OWNER.email!)
+      await tick(project, OWNER.email!)
+      expect(
+        asks.create.mock.calls.filter(([a]) => a.question.includes('retainer refresh for')),
+      ).toHaveLength(2)
+      expect(send).toHaveBeenCalledTimes(4)
+    } finally {
+      store.close()
+    }
   })
   it('prepares a single private request at the configured balance and sends only an approved draft', async () => {
     let wall = Date.parse('2026-12-17T16:00:00Z')

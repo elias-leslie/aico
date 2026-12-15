@@ -130,7 +130,7 @@ export function annualIncome(input: {
   reservePercent: number
   invoices: (Pick<BillingInvoice, 'status' | 'paid_on'> & { invoice: InvoiceSnapshot })[]
   costs: (OwnerCost & { project_id: string })[]
-  advances?: readonly { project_id: string; amount: number; date: string }[]
+  advances?: readonly { project_id: string; amount: number; date: string; description?: string }[]
   taxPayments?: readonly {
     tax_year: number
     paid_on: string
@@ -225,7 +225,7 @@ export function annualIncome(input: {
         paid_on: advance.date,
         services_usd: advance.amount,
         received_usd: advance.amount,
-        description: 'Opening retainer',
+        description: advance.description ?? 'Opening retainer',
       }),
     )
   }

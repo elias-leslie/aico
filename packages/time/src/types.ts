@@ -283,6 +283,13 @@ export interface InvoiceRateBreakdown {
 }
 
 export interface InvoiceRetainerSummary {
+  /** Paid balances at statement close. Extra time is separate from prepaid usage. */
+  readonly prepaid?: {
+    readonly purchased_minutes: number
+    readonly consumed_minutes: number
+    readonly paid_cents: number
+    readonly received_cents: number
+  }
   readonly label: string
   readonly amount_cents: number
   readonly includes_hours: boolean
@@ -337,6 +344,8 @@ export interface InvoicePersonSummary {
 export interface InvoicePresentation {
   readonly narrative?: { progress: string[]; invoice: string[]; highlight?: string }
   readonly cycle?: {
+    readonly mode?: 'monthly' | 'replenishing'
+    readonly refresh?: { cents: number; minutes: number }
     readonly paid?: boolean
     from: string
     to: string
@@ -467,6 +476,12 @@ export interface BuildInvoiceInput {
   discounts?: readonly BillingDiscount[]
   /** Optional monthly retainer line included on this invoice. */
   retainer?: InvoiceRetainerInput | null
+  /** Opening balance and confirmed deposits for this statement only. */
+  prepaid?: {
+    prior?: InvoiceRetainerSummary['prepaid']
+    receipts: readonly { paidAt: number; minutes: number; cents: number }[]
+    overageRateCents: number
+  }
   /** Whether overage hours beyond the retainer cap are billed (default `true`; `false` waives/comps overage). */
   billOverage?: boolean
   /** Optional selected recurring monthly expense templates included for this period. */

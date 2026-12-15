@@ -22,6 +22,7 @@
     "./http": "./src/http.ts",
     "./project-environment": "./src/project-environment.ts",
     "./project-name": "./src/project-name.ts",
+    "./project-workflow": "./src/project-workflow.ts",
     "./secrets": "./src/secrets.ts",
     "./shell-quote": "./src/shell-quote.ts",
     "./status-order": "./src/status-order.ts",

@@ -105,6 +105,25 @@ function AppendixGroup({ group }: { group: WorkGroup }) {
 function Allowance({ invoice }: { invoice: InvoiceSnapshot }) {
   const plan = invoice.retainer_summary
   const line = invoice.retainer_line
+  if (plan?.prepaid) {
+    return (
+      <p className={styles.allowance}>
+        <strong>{hours(plan.used_minutes)} worked this period</strong>
+        {!!plan.overage_minutes &&
+          ' · ' + hours(plan.overage_minutes) + ' extra'}
+        {' · '}
+        {hours(plan.remaining_minutes)} prepaid time remaining
+        {plan.prepaid.received_cents > 0 && (
+          <>
+            {' '}
+            · {formatMoney(plan.prepaid.received_cents, invoice.currency)}{' '}
+            received this period for {hours(plan.included_minutes)} of prepaid
+            time
+          </>
+        )}
+      </p>
+    )
+  }
   if (!coversHours(invoice)) return null
   if (invoice.presentation?.cycle && plan?.available_minutes) {
     return (
@@ -342,11 +361,14 @@ export function InvoiceView({
     ? groups.filter((group) => group.details.length)
     : []
   const number = isPreview ? null : publicNumber(invoice)
+  const prepaid = invoice.retainer_summary?.prepaid
+  const documentName = prepaid ? 'Statement' : 'Invoice'
+  const balanceDue = (invoice.total_cents ?? invoice.subtotal_cents) > 0
   const title = isPreview
-    ? 'Draft invoice'
+    ? 'Draft ' + documentName.toLowerCase()
     : number
-      ? `Invoice ${number}`
-      : 'Invoice'
+      ? documentName + ' ' + number
+      : documentName
   const checks =
     !isPreview && showStandaloneLink
       ? [...new Set(Object.values(invoice.watermarks_checked ?? {}))]
@@ -393,7 +415,8 @@ export function InvoiceView({
         <header className={styles.header}>
           <div>
             <h2>
-              {isPreview && <span className={styles.draft}>Draft</span>} Invoice
+              {isPreview && <span className={styles.draft}>Draft</span>}{' '}
+              {documentName}
               {number && <span className={styles.number}> {number}</span>}
             </h2>
             {client && (
@@ -487,14 +510,20 @@ export function InvoiceView({
         <Charges invoice={invoice} currency={currency} />
         {cycle && (
           <p>
-            Retainer due {date(cycle.next)}.
-            {!!(invoice.expenses_cents || invoice.labor_cents) && (
+            {prepaid
+              ? 'Unused hours carry forward. ' +
+                (balanceDue
+                  ? 'Charges due ' + date(cycle.due) + '.'
+                  : 'No payment due.')
+              : 'Retainer due ' + date(cycle.next) + '.'}
+            {!prepaid && !!(invoice.expenses_cents || invoice.labor_cents) && (
               <> Other charges due {date(cycle.due)}.</>
             )}
             {!!invoice.expenses_cents && ' Receipts available upon request.'}
           </p>
         )}
         {profile &&
+          (!prepaid || balanceDue) &&
           (profile.payee || profile.terms || profile.instructions) && (
             <footer className={styles.payment}>
               {profile.payee && (

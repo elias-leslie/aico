@@ -99,6 +99,10 @@ function setup(
     billing: {
       enabled: true,
       client: 'Market',
+      ...(changes.cycle?.mode === 'replenishing' && {
+        retainer_cents: 300000,
+        effective_rate_cents: 12500,
+      }),
       rates: {},
       round_min: 15,
       idle_min: 5,
@@ -199,9 +203,19 @@ function setup(
             ],
           },
           total_minutes: 60,
-          retainer_cents: 300000,
+          retainer_cents: cycle.mode === 'replenishing' ? 0 : 300000,
           expenses_cents: 40000,
           retainer_summary: {
+            ...(cycle.mode === 'replenishing' && {
+              prepaid: {
+                purchased_minutes: 2880,
+                consumed_minutes: 1500,
+                paid_cents: 600000,
+                received_cents: 300000,
+              },
+              used_minutes: 60,
+              included_minutes: 1440,
+            }),
             available_minutes: 1440,
             remaining_minutes: 1380,
             overage_minutes: 0,
@@ -246,6 +260,8 @@ const button = (name: string) => screen.getByRole('button', { name })
 function setupCycle(
   mail: Partial<BillingCycle['mail']> = {},
   options: {
+    mode?: BillingCycle['mode']
+    refresh?: BillingCycle['refresh']
     workReview?: InvoiceWorkReview
     entries?: TimeEntryView[]
     owner_today?: string
@@ -253,10 +269,13 @@ function setupCycle(
   } = {},
 ) {
   const first = '2027-12-12'
+  const { mode, refresh, ...changes } = options
   return setup({
     owner_today: '2028-01-01',
-    ...options,
+    ...changes,
     cycle: {
+      mode,
+      refresh,
       from: first,
       first,
       to: '2028-01-11',
@@ -266,6 +285,7 @@ function setupCycle(
       openingPaid: 300000,
       expenseLimit: 40000,
       plan: {
+        mode,
         first,
         openingPaid: 300000,
         expenseLimit: 40000,
@@ -286,6 +306,130 @@ function setupCycle(
   })
 }
 describe('Reviewing project time', () => {
+  const refresh = { id: 'refresh-id', cents: 300000, minutes: 1440, at: 1 }
+  const refreshMail = {
+    sender: primary,
+    recipient: 'client@example.com',
+    approver: 'client@example.com',
+    overage: { enabled: true, remainingMinutes: 120, requestMinutes: 0 },
+  }
+  it('keeps monthly as the default and lets the owner switch to refresh as needed', async () => {
+    const { writes } = setupCycle()
+    fireEvent.click(await screen.findByRole('button', { name: 'Settings' }))
+    fireEvent.click(screen.getByText('Agreement and payment terms'))
+    const mode = screen.getByLabelText('Retainer type')
+    expect(mode).toHaveValue('monthly')
+    fireEvent.change(mode, { target: { value: 'replenishing' } })
+    expect(screen.getByText(/never renews the retainer/)).toBeVisible()
+    expect(writes).not.toHaveBeenCalled()
+    fireEvent.click(button('Save agreement'))
+    expect(writes).toHaveBeenCalledWith(
+      '/api/time/projects/orchard/agreement',
+      expect.objectContaining({
+        mode: 'replenishing',
+        openingPaid: 300000,
+        first: '2027-12-12',
+      }),
+    )
+  })
+  it('offers one fixed refresh at any balance and keeps the low-balance draft threshold separate', async () => {
+    const { writes } = setupCycle(
+      {
+        ...refreshMail,
+        log: [
+          {
+            id: 'request:2027-12-12',
+            status: 'sent',
+            to: refreshMail.recipient,
+            at: 1,
+            request: { id: 'old', requestedCents: 50000 },
+          },
+        ],
+      },
+      { mode: 'replenishing', refresh: { ...refresh, status: 'received' } },
+    )
+    const progress = await screen.findByRole('progressbar')
+    expect(progress).toHaveAttribute('value', '1500')
+    expect(progress).toHaveAttribute('max', '2880')
+    expect(screen.getByText('Payment received')).toBeVisible()
+    expect(screen.getByText(/23h 00m remaining/)).toBeVisible()
+    expect(button('Preview statement')).toBeVisible()
+    expect(screen.queryByText('Record payment')).toBeNull()
+    fireEvent.click(button('Statements'))
+    expect(screen.getByText('No statements issued yet.')).toBeVisible()
+    fireEvent.click(button('Settings'))
+    expect(
+      screen.getByLabelText('Prepare a refresh request in Needs you'),
+    ).toBeChecked()
+    expect(
+      screen.getByLabelText('Hours left when Aico prepares the draft'),
+    ).toHaveValue(2)
+    fireEvent.click(button('Overview'))
+    fireEvent.click(button('Request refresh'))
+    expect(
+      await screen.findByRole('link', { name: 'Preview approval page' }),
+    ).toHaveAttribute('href', '/approve-hours?project=orchard&id=test-300000')
+    expect(screen.getByText(/Orchard.*\$3,000.00 for 24h/)).toBeVisible()
+    expect(
+      screen.queryByText(
+        /Client chooses the limit|replaces the previous approval link/,
+      ),
+    ).toBeNull()
+    expect(writes).toHaveBeenCalledTimes(1)
+    fireEvent.click(button('Approve & send'))
+    await waitFor(() =>
+      expect(writes).toHaveBeenCalledWith(
+        '/api/time/projects/orchard/requests',
+        expect.objectContaining({ approveSend: true }),
+      ),
+    )
+    expect(writes.mock.calls.at(-1)?.[1]).not.toHaveProperty('replace')
+  })
+  it.each(['approved', 'requested', 'unconfirmed'] as const)(
+    'opens a %s request without crediting time or allowing a duplicate',
+    async (status) => {
+      window.history.replaceState(
+        null,
+        '',
+        '/?id=orchard&billingFrom=2027-11-12#billing-refresh',
+      )
+      const { writes } = setupCycle(refreshMail, {
+        mode: 'replenishing',
+        refresh: { ...refresh, status },
+      })
+      await screen.findByRole('progressbar')
+      expect(document.getElementById('billing-refresh')).toHaveFocus()
+      expect(screen.queryByText('Request refresh')).toBeNull()
+      fireEvent.click(button('Record payment'))
+      expect(writes).not.toHaveBeenCalled()
+      fireEvent.click(button('Cancel'))
+      expect(writes).not.toHaveBeenCalled()
+      fireEvent.click(button('Record payment'))
+      fireEvent.click(button('Confirm payment received'))
+      expect(writes).toHaveBeenCalledExactlyOnceWith(
+        '/api/time/projects/orchard/refresh-receipt',
+        { id: refresh.id, received: true },
+      )
+      expect(await screen.findByText('Payment received')).toBeVisible()
+      expect(screen.queryByText('Confirm payment received')).toBeNull()
+    },
+  )
+  it('allows closing a request without recording any payment', async () => {
+    const { writes } = setupCycle(refreshMail, {
+      mode: 'replenishing',
+      refresh: { ...refresh, status: 'requested' },
+    })
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Withdraw request' }),
+    )
+    expect(writes).not.toHaveBeenCalled()
+    fireEvent.click(button('Confirm withdrawal'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/refresh-receipt',
+      { id: refresh.id, received: false },
+    )
+    expect(await screen.findByText('Request withdrawn')).toBeVisible()
+  })
   it('uses the recorded date range for flagged and reconciled totals matched by entry', async () => {
     const row = {
       started_at: entry.started_at,

@@ -556,6 +556,7 @@ export function InvoiceSheet({
   })()
   const previewFailureText = previewFailureMessage(preview)
   const issuedNumber = issued?.display_number ?? issued?.number
+  const statement = !!issued?.retainer_summary?.prepaid
 
   const checkAgain = (
     <button
@@ -601,7 +602,9 @@ export function InvoiceSheet({
         role="dialog"
         aria-modal="true"
         aria-label={
-          issuedNumber ? `Invoice ${issuedNumber}` : 'Preview invoice'
+          issuedNumber
+            ? (statement ? 'Statement ' : 'Invoice ') + issuedNumber
+            : 'Preview invoice'
         }
         tabIndex={-1}
       >
@@ -613,7 +616,7 @@ export function InvoiceSheet({
           <button
             type="button"
             className="lantern-btn small ghost"
-            aria-label="Close invoice sheet"
+            aria-label={statement ? 'Close statement' : 'Close invoice sheet'}
             onClick={onClose}
             disabled={issueMut.isPending}
           >

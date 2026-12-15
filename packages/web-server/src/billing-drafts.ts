@@ -9,6 +9,7 @@ import type { WebStore } from './db'
 import { objectBody, requiredString } from './http'
 import { billingResponse, containsTaxId, fingerprint } from './invoice-work'
 import { projectMilestones } from './project-milestones'
+import { latestRefresh } from './retainer-refresh'
 import { HttpError } from './tether'
 
 export { billingPrompt } from './billing-prompt'
@@ -147,19 +148,42 @@ function compareRetainers(
   high: number,
   periods: number,
   approved: number,
+  refresh?: { cents: number; minutes: number },
 ) {
   if (
     !(low > 0 && high >= low && Number.isSafeInteger(periods) && periods >= 0) ||
     !Number.isSafeInteger(Math.ceil(high * 4) * 15 * plan.overage_rate_cents)
   )
     return ''
-  const capacity = plan.included_minutes
+  const capacity = refresh?.minutes ?? plan.included_minutes
   if (!capacity || !plan.overage_rate_cents) return ''
   const cost = (minutes: number) => money(Math.round((minutes * plan.overage_rate_cents) / 60))
   const range = (lo: number, hi: number, format: (m: number) => string) =>
     lo === hi ? format(lo) : format(lo) + ' to ' + format(hi)
   const first = Math.ceil(low * 4) * 15,
     last = Math.ceil(high * 4) * 15
+  if (refresh) {
+    const blocks = (needed: number) =>
+      Math.ceil(Math.max(0, needed - plan.remaining_minutes) / capacity)
+    const n = blocks(last)
+    if (!Number.isSafeInteger(n * refresh.cents)) return ''
+    return [
+      range(first, last, hours) +
+        ' of estimated work with ' +
+        hours(plan.remaining_minutes) +
+        ' prepaid.',
+      n
+        ? 'If funded in full refreshes, that would take ' +
+          range(blocks(first), n, String) +
+          ' more (' +
+          range(blocks(first) * refresh.cents, n * refresh.cents, money) +
+          '). Each adds ' +
+          hours(capacity) +
+          ' when paid.'
+        : 'The existing balance covers this range.',
+      'Unused hours carry forward. Spreading work across months does not replenish the balance. No time or approval recorded.',
+    ].join('\n')
+  }
   const scenario = (months: number) => {
     const available = plan.remaining_minutes + capacity * months
     const min = Math.max(0, first - available),
@@ -213,7 +237,7 @@ function compareRetainers(
   ].join('\n')
 }
 
-export function draftKey(project: string, period: string, kind: Kind | 'review') {
+export function draftKey(project: string, period: string, kind: Kind | 'review' | 'refresh') {
   return 'mail-draft:' + project + ':' + period + ':' + kind
 }
 function readDraft(store: WebStore, key: string): MailDraft | undefined {
@@ -279,19 +303,24 @@ export async function editDraft(
 ) {
   const cycle = invoice.presentation!.cycle!
   const plan = invoice.retainer_summary!
-  const key = draftKey(invoice.project_id, cycle.from, kind)
+  const refresh = kind === 'request' && cycle.refresh
+  const key = draftKey(invoice.project_id, cycle.from, refresh ? 'refresh' : kind)
   const existing = readDraft(store, key)
   const action = requiredString(body, 'action')
   if (!['open', 'save', 'discuss', 'refine', 'review', 'test', 'dismiss'].includes(action))
     throw new HttpError(422, 'Choose a draft action.')
+  const document = cycle.refresh ? 'statement' : 'invoice'
   const baseline =
     kind === 'request'
       ? requestCopy(invoice, requestDetails(invoice, 0, approvedCents), link)
       : {
-          subject: invoice.project_name + ' invoice for the period ending ' + date(cycle.to),
+          subject:
+            invoice.project_name + ' ' + document + ' for the period ending ' + date(cycle.to),
           message: [
             'Hi,',
-            'I’ve attached the invoice for ' +
+            'I’ve attached the ' +
+              document +
+              ' for ' +
               invoice.project_name +
               ' for the period ending ' +
               date(cycle.to) +
@@ -332,7 +361,7 @@ export async function editDraft(
       subject: requiredString(form, 'subject'),
       message: requiredString(form, 'message'),
       note: requiredString(form, 'note'),
-      requestMinutes: kind === 'request' ? requestedMinutes(form) : 0,
+      requestMinutes: kind === 'request' && !refresh ? requestedMinutes(form) : 0,
     }
     if (fingerprint(copy) !== fingerprint(copyOf(draft)))
       Object.assign(draft, copy, { reviewed: false, warnings: [] })
@@ -397,7 +426,14 @@ export async function editDraft(
         const scoped = planning === 'scope' && highHours > lowHours
         const comparison =
           (scoped || planning === 'scenario') && basis.trim()
-            ? compareRetainers(plan, lowHours, highHours, futurePeriods, approvedCents)
+            ? compareRetainers(
+                plan,
+                lowHours,
+                highHours,
+                futurePeriods,
+                approvedCents,
+                cycle.refresh,
+              )
             : ''
         const answer = comparison
           ? [
@@ -444,7 +480,13 @@ export async function editDraft(
   }
   if (action === 'test') validate(draft, link)
   if (readDraft(store, key)?.version !== before) throw changed()
-  draft.version = fingerprint({ ...draft, version: undefined })
+  // Two requests can have identical text and balance, even after a decline.
+  // A previous screen's send approval must never authorize the next one.
+  draft.version = fingerprint({
+    ...draft,
+    version: undefined,
+    previousRefresh: refresh ? latestRefresh(store, invoice.project_id)?.id : undefined,
+  })
   if (draft.version !== before) store.saveOwnerBilling(key, draft)
   return draft
 }
@@ -469,7 +511,8 @@ export async function draftNotice(
   held: boolean,
 ) {
   const cycle = invoice.presentation!.cycle!
-  const key = draftKey(invoice.project_id, cycle.from, kind)
+  const refresh = kind === 'request' && cycle.refresh
+  const key = draftKey(invoice.project_id, cycle.from, refresh ? 'refresh' : kind)
   if (store.ownerBilling('notice:' + key) || store.ownerBilling('skip:' + key)) return
   const request = kind === 'request'
   const url = new URL('/projects', 'https://' + host)
@@ -487,15 +530,27 @@ export async function draftNotice(
     question:
       'Review ' +
       invoice.project_name +
-      (time ? ' flagged time' : request ? ' extra hours request' : ' invoice') +
-      ' through ' +
-      date(cycle.to) +
+      (refresh
+        ? ' retainer refresh for ' + money(refresh.cents)
+        : (time
+            ? ' flagged time'
+            : request
+              ? ' extra hours request'
+              : cycle.refresh
+                ? ' statement'
+                : ' invoice') +
+          ' through ' +
+          date(cycle.to)) +
       '?',
     body: time
       ? 'Check the activity and suggested action for each entry. Include the project time, adjust it or leave it off the bill. Sending stays on hold until the time is settled.'
-      : (request
-          ? 'Check remaining hours, add a note or discuss the estimate. '
-          : 'Check the invoice and the email. ') +
+      : (refresh
+          ? 'Review the summary and request for one prepaid refresh. '
+          : request
+            ? 'Check remaining hours, add a note or discuss the estimate. '
+            : cycle.refresh
+              ? 'Check the statement and the email. '
+              : 'Check the invoice and the email. ') +
         (held ? 'Open the draft to see what’s holding up sending. ' : '') +
         'Nothing goes to the client until you approve.',
   })

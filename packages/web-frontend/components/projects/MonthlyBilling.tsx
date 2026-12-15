@@ -1,5 +1,5 @@
 'use client'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronLeft,
   ChevronRight,
@@ -14,9 +14,12 @@ import {
   formatHoursDecimal,
   formatDuration as hours,
   type InvoiceSnapshot,
+  isReplenishing,
   formatMoney as money,
   type ProjectTimeResponse,
   previewInvoice,
+  refreshOffer,
+  refreshPending,
 } from '@/lib/api/time'
 import { apiFetch } from '@/lib/api-fetch'
 import { useIssueInvoice } from '@/lib/hooks/use-time'
@@ -72,20 +75,32 @@ export function AgreementForm({
   refresh: () => void
 }) {
   const [error, setError] = useState('')
+  const client = useQueryClient()
   const plan = data.cycle?.plan
+  const [early, setEarly] = useState(plan?.includeEarlierWork ?? false)
+  const [replenishing, setReplenishing] = useState(
+    !!data.cycle && isReplenishing(data.cycle),
+  )
   const save = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
     const fields = new FormData(e.currentTarget)
     try {
       await post(base(data.project_id) + 'agreement', {
+        mode: fields.get('mode'),
         first: fields.get('first'),
         includeEarlierWork: fields.has('includeEarlierWork'),
+        ...(replenishing && early
+          ? { firstWorkDay: fields.get('firstWorkDay') || null }
+          : {}),
         openingPaid: Math.round(Number(fields.get('paid')) * 100),
         expenseLimit: Math.round(Number(fields.get('expenses')) * 100),
         dueDays: Number(fields.get('days')),
         priorAuthor: fields.get('alias'),
       })
       setError('Saved.')
+      void client.invalidateQueries({
+        queryKey: ['projects', 'detail', data.project_id],
+      })
       refresh()
     } catch (err) {
       setError((err as Error).message)
@@ -94,9 +109,30 @@ export function AgreementForm({
   return (
     <details className={css.panel}>
       <summary>
-        {plan ? 'Agreement and payment terms' : 'Set up monthly billing'}
+        {plan ? 'Agreement and payment terms' : 'Set up retainer billing'}
       </summary>
       <form onSubmit={save} className={css.form}>
+        <label>
+          Retainer type
+          <select
+            name="mode"
+            value={replenishing ? 'replenishing' : 'monthly'}
+            onChange={(event) =>
+              setReplenishing(event.target.value === 'replenishing')
+            }
+          >
+            <option value="monthly">Monthly</option>
+            <option value="replenishing">Refresh as needed</option>
+          </select>
+        </label>
+        {replenishing && (
+          <p className={css.full}>
+            Unused hours carry forward. A refresh adds time only after you
+            confirm payment. Monthly statements show work and actual charges.
+            Aico skips recurring expenses and never renews the retainer
+            automatically.
+          </p>
+        )}
         <label>
           First retainer date
           <input
@@ -162,10 +198,22 @@ export function AgreementForm({
           <input
             type="checkbox"
             name="includeEarlierWork"
-            defaultChecked={plan?.includeEarlierWork ?? false}
+            checked={early}
+            onChange={(e) => setEarly(e.target.checked)}
           />
           Include earlier work from that month in the first retainer
         </label>
+        {replenishing && early && (
+          <label>
+            First day of work and expenses
+            <input
+              type="date"
+              name="firstWorkDay"
+              defaultValue={plan?.firstWorkDay}
+            />
+            <small>Leave blank to include the full opening month.</small>
+          </label>
+        )}
         <button type="submit" className="lantern-btn small">
           Save agreement
         </button>
@@ -200,11 +248,13 @@ function hasExtraApproval({ approval }: BillingCycle) {
 function DeliveryForm({
   cycle,
   plan,
+  refreshMinutes,
   working,
   save,
 }: {
   cycle: BillingCycle
   plan: InvoiceSnapshot['retainer_summary']
+  refreshMinutes: number
   working: boolean
   save: (data: {
     to: string
@@ -214,6 +264,8 @@ function DeliveryForm({
   }) => void
 }) {
   const { mail, next } = cycle
+  const replenishing = isReplenishing(cycle)
+  const included = replenishing ? refreshMinutes : plan?.available_minutes
   const { overage } = mail
   const [signer, setSigner] = useState(mail.approver ?? '')
   const [addresses, setAddresses] = useState(
@@ -266,7 +318,9 @@ function DeliveryForm({
       </label>
       {!!mail.approvers?.length && (
         <label className={css.recipients}>
-          Who can approve extra work by link?
+          {replenishing
+            ? 'Who can approve a refresh by link?'
+            : 'Who can approve extra work by link?'}
           <select
             name="approver"
             value={signer}
@@ -286,7 +340,9 @@ function DeliveryForm({
               .split(/[,;\r\n]/)
               .some((a) => a.trim() === signer)
               ? 'This sign-in address is different. Check that the approver receives mail at one of the addresses above.'
-              : 'Only the selected person can confirm a limit after signing in.'}
+              : replenishing
+                ? 'Only the selected person can approve one refresh after signing in.'
+                : 'Only the selected person can confirm a limit after signing in.'}
           </small>
         </label>
       )}
@@ -296,7 +352,8 @@ function DeliveryForm({
           checked={invoices}
           onChange={(e) => setInvoices(e.target.checked)}
         />
-        Review and email invoices when I issue them
+        Review and email {replenishing ? 'statements' : 'invoices'} when I issue
+        them
       </label>
       <label className={css.early}>
         <input
@@ -304,32 +361,35 @@ function DeliveryForm({
           checked={automatic}
           onChange={(e) => setAutomatic(e.target.checked)}
         />
-        Prepare an extra hours request in Needs you
+        {replenishing
+          ? 'Prepare a refresh request in Needs you'
+          : 'Prepare an extra hours request in Needs you'}
       </label>
       {automatic && (
         <>
           <p className={css.full}>
-            Aico prepares one draft per period unless extra time is already
-            approved. Review the email and work summary before sending. The
-            client chooses the limit.
+            {replenishing
+              ? 'You can request a refresh at any balance. The threshold only controls when Aico prepares a draft. You review and send it.'
+              : 'Aico prepares one draft per period unless extra time is already approved. Review the email and work summary before sending. The client chooses the limit.'}
           </p>
           <label>
             Hours left when Aico prepares the draft
             <input
               type="number"
               min="0"
-              max={
-                plan?.available_minutes
-                  ? Math.floor((plan.available_minutes - 1) / 15) / 4
-                  : undefined
-              }
+              max={included ? Math.floor((included - 1) / 15) / 4 : undefined}
               step=".25"
               required
               value={threshold}
               onChange={(e) => setThreshold(e.target.value)}
             />
           </label>
-          {approved || sent ? (
+          {refreshPending(cycle) ? (
+            <p className={css.full}>
+              A refresh request is already open. Check Overview for payment
+              status.
+            </p>
+          ) : !replenishing && (approved || sent) ? (
             <p className={css.full}>
               {approved
                 ? 'Extra time is already approved for this period.'
@@ -364,6 +424,127 @@ function DeliveryForm({
   )
 }
 
+function RefreshReceipt({
+  cycle,
+  project,
+  refresh,
+}: Pick<Props, 'cycle' | 'refresh'> & { project: string }) {
+  const request = cycle.refresh
+  const [choice, choose] = useState<'receive' | 'withdraw'>()
+  const [saving, setSaving] = useState(false)
+  const [recorded, setRecorded] = useState<'received' | 'withdrawn'>()
+  const [error, setError] = useState('')
+  if (!request) return null
+  const { id, cents, minutes } = request
+  const status = recorded ?? request.status
+  const labels = {
+    requested: 'Requested · awaiting approval',
+    approved: 'Approved · awaiting payment',
+    received: 'Payment received',
+    unconfirmed: 'Email delivery unconfirmed',
+    declined: 'Client declined',
+    withdrawn: 'Request withdrawn',
+  }
+  const receive = choice === 'receive'
+  const confirm = async () => {
+    if (!choice || saving) return
+    setSaving(true)
+    setError('')
+    try {
+      await post(base(project) + 'refresh-receipt', { id, received: receive })
+      setRecorded(receive ? 'received' : 'withdrawn')
+      refresh()
+    } catch (err) {
+      setError((err as Error).message)
+      setSaving(false)
+    }
+  }
+  return (
+    <div
+      className={css.panel + ' ' + css.review}
+      id="billing-refresh"
+      tabIndex={-1}
+    >
+      <div className={css.line}>
+        <h3>
+          Retainer refresh · {money(cents)} for {formatHoursDecimal(minutes)}
+        </h3>
+        <strong role="status">{labels[status]}</strong>
+      </div>
+      <p>
+        Requested {new Date(request.at).toLocaleDateString('en-US')}
+        {request.paidAt &&
+          ' · Paid ' + new Date(request.paidAt).toLocaleDateString('en-US')}
+      </p>
+      {refreshPending(cycle) && !recorded && (
+        <>
+          {status === 'unconfirmed' && (
+            <p role="alert">Check Gmail Sent before contacting the client.</p>
+          )}
+          <p>
+            {choice
+              ? receive
+                ? 'Confirm you received the full ' +
+                  money(cents) +
+                  '. This adds ' +
+                  formatHoursDecimal(minutes) +
+                  ' to the prepaid balance.'
+                : 'Close this request without adding hours or recording a payment. The approval link will stop working.'
+              : 'Approval alone doesn’t add hours. Record payment only when you’ve received the money.'}
+          </p>
+          <div className={css.buttons}>
+            {choice ? (
+              <>
+                <button
+                  type="button"
+                  className="lantern-btn small primary"
+                  disabled={saving}
+                  onClick={confirm}
+                >
+                  {saving
+                    ? 'Saving…'
+                    : receive
+                      ? 'Confirm payment received'
+                      : 'Confirm withdrawal'}
+                </button>
+                <button
+                  type="button"
+                  className="lantern-btn small"
+                  disabled={saving}
+                  onClick={() => {
+                    choose(undefined)
+                    setError('')
+                  }}
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="lantern-btn small"
+                  onClick={() => choose('receive')}
+                >
+                  Record payment
+                </button>
+                <button
+                  type="button"
+                  className="lantern-btn small ghost"
+                  onClick={() => choose('withdraw')}
+                >
+                  Withdraw request
+                </button>
+              </>
+            )}
+          </div>
+          {error && <p role="alert">{error}</p>}
+        </>
+      )}
+    </div>
+  )
+}
+
 export function MonthlyBilling({
   data,
   cycle,
@@ -379,6 +560,9 @@ export function MonthlyBilling({
   settings,
 }: Props) {
   const { from, to, next, mail, approval } = cycle
+  const replenishing = isReplenishing(cycle)
+  const pending = refreshPending(cycle)
+  const documentName = replenishing ? 'statement' : 'invoice'
   const endpoint = base(data.project_id)
   const request = { monthly: true, range_start: from, range_end: to }
   const current = offset === 0
@@ -388,6 +572,7 @@ export function MonthlyBilling({
   const [editor, setEditor] = useState<DraftKind>()
   const [linkProblem, setLinkProblem] = useState('')
   const [reviewLink, setReviewLink] = useState(false)
+  const [receiptLink, setReceiptLink] = useState(false)
   useEffect(() => {
     const openDraft = () => {
       const { hash, searchParams, pathname } = new URL(window.location.href)
@@ -396,13 +581,15 @@ export function MonthlyBilling({
         (searchParams.has('id') &&
           searchParams.get('id') !== data.project_id) ||
         (hash !== '#billing-request' &&
+          hash !== '#billing-refresh' &&
           hash !== '#billing-review' &&
           hash !== '#billing-invoice' &&
           hash !== '#billing-invoice-previous')
       )
         return
       const isRequest = hash === '#billing-request'
-      const target = searchParams.get('billingFrom')
+      const isReceipt = hash === '#billing-refresh' || (isRequest && pending)
+      const target = isReceipt ? null : searchParams.get('billingFrom')
       // Older bookmarks use the relative hash. For dated reminders, navigate
       // by month but only trust the exact cycle returned by the server.
       let periodOffset = hash === '#billing-invoice-previous' ? -1 : 0
@@ -438,7 +625,8 @@ export function MonthlyBilling({
       setSection('Overview')
       setLinkProblem(problem)
       if (!problem) {
-        if (saved) setShow(true)
+        if (isReceipt) setReceiptLink(true)
+        else if (saved) setShow(true)
         else if (hash === '#billing-review') setReviewLink(true)
         else setEditor(isRequest ? 'request' : 'invoice')
       }
@@ -453,9 +641,18 @@ export function MonthlyBilling({
     from,
     navigate,
     offset,
+    pending,
     saved,
     setSection,
   ])
+  useEffect(() => {
+    if (!receiptLink || section !== 'Overview') return
+    const area = document.getElementById('billing-refresh')
+    area?.focus()
+    area?.scrollIntoView?.({ block: 'start' })
+    if (!area) setLinkProblem('There’s no retainer refresh to review.')
+    setReceiptLink(false)
+  }, [receiptLink, section])
   const [mailProblem, setMailProblem] = useState('')
   useEffect(() => {
     if (!window.location.hash.startsWith('#mail-')) return
@@ -496,7 +693,12 @@ export function MonthlyBilling({
   const previewUnavailable = preview.isError || !ready
   const invoice = saved ?? ready?.invoice
   const plan = invoice?.retainer_summary
+  const usedMinutes =
+    plan?.prepaid?.consumed_minutes ?? invoice?.total_minutes ?? 0
+  const paidMinutes =
+    plan?.prepaid?.purchased_minutes ?? plan?.available_minutes ?? 0
   const period = invoice?.presentation?.cycle
+  const offer = period?.refresh ?? refreshOffer(data.billing)
   const narrative = invoice?.presentation?.narrative
   const workStart = period?.workStart ?? period?.earlierWork?.from ?? from
   const spent = invoice?.expenses_cents ?? 0
@@ -530,7 +732,8 @@ export function MonthlyBilling({
     current &&
     from > cycle.first &&
     !invoices.some((i) => i.presentation?.cycle?.next === from)
-  const requestDelivery = mail.log.find((m) => m.id === 'request:' + from)
+  const requestDelivery =
+    !replenishing && mail.log.find((m) => m.id === 'request:' + from)
   const autoRequest =
     current &&
     mail.overage.enabled &&
@@ -625,7 +828,7 @@ export function MonthlyBilling({
     action(async () => {
       await issueInvoice()
       refresh()
-      return 'Invoice issued.'
+      return replenishing ? 'Statement issued.' : 'Invoice issued.'
     })
   const hold = reviewHold
     ? review?.flaggedMinutes
@@ -640,9 +843,11 @@ export function MonthlyBilling({
     : blocked
       ? 'Review missing updates or overlapping work in Activity before sending.'
       : editor === 'invoice' && needsApproval
-        ? 'Record the client’s approval before issuing this invoice.'
+        ? 'Record the client’s approval before issuing this ' +
+          documentName +
+          '.'
         : editor === 'invoice' && today < next
-          ? 'This invoice can be issued on ' + date(next) + '.'
+          ? 'This ' + documentName + ' can be issued on ' + date(next) + '.'
           : ''
   const connect = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
@@ -674,7 +879,10 @@ export function MonthlyBilling({
     })
   }
   return (
-    <section className={css.billing} aria-label="Monthly billing">
+    <section
+      className={css.billing}
+      aria-label={replenishing ? 'Retainer billing' : 'Monthly billing'}
+    >
       <nav className={css.tabs} aria-label="Billing sections">
         {sections.map((name) => (
           <button
@@ -689,7 +897,7 @@ export function MonthlyBilling({
               setFeedback('')
             }}
           >
-            {name}
+            {replenishing && name === 'Invoices' ? 'Statements' : name}
           </button>
         ))}
       </nav>
@@ -713,7 +921,9 @@ export function MonthlyBilling({
             <p>
               {mail.sender
                 ? 'Connected to ' + mail.sender
-                : 'Connect Gmail for test messages and invoice delivery.'}
+                : 'Connect Gmail for test messages and ' +
+                  documentName +
+                  ' delivery.'}
             </p>
             <details open={!mail.sender}>
               <summary>
@@ -753,6 +963,7 @@ export function MonthlyBilling({
                 ])}
                 cycle={cycle}
                 plan={plan}
+                refreshMinutes={offer.minutes}
                 working={working}
                 save={(payload) =>
                   void action(async () => {
@@ -831,9 +1042,23 @@ export function MonthlyBilling({
                   type="button"
                   onClick={() => navigate(-1)}
                 >
-                  Review previous period for invoicing
+                  {replenishing
+                    ? 'Review previous statement'
+                    : 'Review previous period for invoicing'}
                 </button>
               )}
+              {section === 'Overview' &&
+                data.is_owner &&
+                current &&
+                replenishing &&
+                cycle.refresh && (
+                  <RefreshReceipt
+                    key={cycle.refresh.id + ':' + cycle.refresh.status}
+                    cycle={cycle}
+                    project={data.project_id}
+                    refresh={refresh}
+                  />
+                )}
               {preview.isError || (result && !result.ok) ? (
                 <div role="alert">
                   Couldn’t load this statement.{' '}
@@ -850,34 +1075,46 @@ export function MonthlyBilling({
                       <div className={css.balance}>
                         <div className={css.line}>
                           <strong>
-                            {hours(invoice.total_minutes)}{' '}
-                            <small>of {hours(plan.available_minutes)}</small>
+                            {hours(usedMinutes)}{' '}
+                            <small>
+                              of {hours(paidMinutes)}
+                              {replenishing && ' prepaid'}
+                            </small>
                           </strong>
                           <b>
-                            {extra
+                            {!replenishing && extra
                               ? hours(extra) + ' extra'
                               : hours(plan.remaining_minutes) + ' remaining'}
                           </b>
                         </div>
                         <progress
                           aria-label="Retainer hours used"
-                          value={Math.min(
-                            plan.available_minutes,
-                            invoice.total_minutes,
-                          )}
-                          max={plan.available_minutes || 1}
+                          value={Math.min(paidMinutes, usedMinutes)}
+                          max={paidMinutes || 1}
                         />
                         <div className={css.line}>
                           <span>
-                            Retainer {money(invoice.retainer_cents ?? 0)}
+                            {replenishing
+                              ? hours(invoice.total_minutes) + ' this period'
+                              : 'Retainer ' +
+                                money(invoice.retainer_cents ?? 0)}
                           </span>
                           <span>Expenses {money(spent)}</span>
                           <span>
-                            Additional labor {money(plan.overage_cents)}
+                            Additional labor{' '}
+                            {replenishing && !!extra && hours(extra) + ' · '}
+                            {money(plan.overage_cents)}
                           </span>
                         </div>
+                        {replenishing && (
+                          <p>
+                            Unused hours carry forward. Each refresh adds{' '}
+                            {formatHoursDecimal(offer.minutes)} for{' '}
+                            {money(offer.cents)} after payment.
+                          </p>
+                        )}
                       </div>
-                      {current && !saved && (
+                      {current && !saved && !pending && data.is_owner && (
                         <div className={css.buttons}>
                           <button
                             className="lantern-btn small"
@@ -885,9 +1122,11 @@ export function MonthlyBilling({
                             disabled={!ready?.revision}
                             onClick={() => setEditor('request')}
                           >
-                            Request more hours
+                            {replenishing
+                              ? 'Request refresh'
+                              : 'Request more hours'}
                           </button>
-                          {!hasExtraApproval(cycle) &&
+                          {(replenishing || !hasExtraApproval(cycle)) &&
                             !requestDelivery &&
                             autoRequest && (
                               <span>
@@ -906,7 +1145,11 @@ export function MonthlyBilling({
                       <div className={css.line}>
                         <h3>Work this period</h3>
                         <span>
-                          {saved ? 'Invoiced' : 'Next invoice ' + date(next)}
+                          {saved
+                            ? replenishing
+                              ? 'Statement issued'
+                              : 'Invoiced'
+                            : 'Next ' + documentName + ' ' + date(next)}
                         </span>
                       </div>
                       {narrative?.progress.length ? (
@@ -1032,8 +1275,8 @@ export function MonthlyBilling({
                       {show
                         ? 'Close preview'
                         : saved
-                          ? 'View invoice'
-                          : 'Preview invoice'}
+                          ? 'View ' + documentName
+                          : 'Preview ' + documentName}
                     </button>
                   </div>
                   {delivery && (
@@ -1055,7 +1298,7 @@ export function MonthlyBilling({
                             void documentAction(saved ? 'invoice' : 'draft')
                           }
                         >
-                          Download {saved ? 'invoice' : 'draft'}
+                          Download {saved ? documentName : 'draft'}
                         </button>
                         {mail.sender ? (
                           <button
@@ -1082,7 +1325,10 @@ export function MonthlyBilling({
                         )}
                         {!saved &&
                           (today < next ? (
-                            <p>Invoice date {date(next)}.</p>
+                            <p>
+                              {replenishing ? 'Statement' : 'Invoice'} date{' '}
+                              {date(next)}.
+                            </p>
                           ) : (
                             <button
                               className="lantern-btn small primary"
@@ -1101,8 +1347,8 @@ export function MonthlyBilling({
                               }
                             >
                               {mail.enabled
-                                ? 'Review invoice email'
-                                : 'Issue invoice'}
+                                ? 'Review ' + documentName + ' email'
+                                : 'Issue ' + documentName}
                             </button>
                           ))}
                       </div>
@@ -1116,6 +1362,8 @@ export function MonthlyBilling({
       )}
       {!saved && editorPreview?.revision && editor && (
         <BillingMailEditor
+          key={documentName}
+          offer={offer}
           kind={editor}
           project={data.project_id}
           name={data.project_name}

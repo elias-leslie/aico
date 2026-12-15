@@ -226,6 +226,73 @@ export function computeEffectiveHourlyRate(
   }
 }
 
+// Each payment buys time once. A later refresh cannot also cover work that
+// already ran past the balance, even if both happened in one statement.
+export function computePrepaidRetainer(
+  { prior, receipts, overageRateCents }: NonNullable<BuildInvoiceInput['prepaid']>,
+  entries: readonly (Pick<InvoiceLineItem, 'started_at' | 'minutes' | 'work_range'> &
+    Partial<Pick<InvoiceLineItem, 'ended_at'>>)[],
+): InvoiceRetainerSummary {
+  const deposits = receipts
+    .map((r) => ({ ...r, workBefore: 0 }))
+    .sort((a, b) => a.paidAt - b.paidAt)
+  const carry = prior ? prior.purchased_minutes - prior.consumed_minutes : 0
+  let used = 0
+  for (const entry of entries) {
+    used += entry.minutes
+    const start = Date.parse(entry.started_at)
+    // A manual date range posts a single total without clock times. Never
+    // spread that work over the days between the two dates.
+    const end = entry.work_range
+      ? start + entry.minutes * 60_000
+      : (parseTimestampMs(entry.ended_at) ?? start + entry.minutes * 60_000)
+    // Split the already-rounded total. Measuring the cumulative share at
+    // each payment avoids rounding each segment or advancing another entry.
+    for (const d of deposits) {
+      if (d.paidAt <= start) continue
+      d.workBefore +=
+        d.paidAt >= end
+          ? entry.minutes
+          : Math.round((entry.minutes * (d.paidAt - start)) / (end - start))
+    }
+  }
+  // The largest shortfall before any payment (or at close) is the time
+  // that could not have been covered by funds already on hand.
+  let purchased = 0
+  let received = 0
+  let extra = 0
+  for (const d of deposits) {
+    extra = Math.max(extra, d.workBefore - carry - purchased)
+    purchased += d.minutes
+    received += d.cents
+  }
+  extra = Math.max(extra, used - carry - purchased)
+  const consumed = used - extra
+  return {
+    prepaid: {
+      purchased_minutes: (prior?.purchased_minutes ?? 0) + purchased,
+      consumed_minutes: (prior?.consumed_minutes ?? 0) + consumed,
+      paid_cents: (prior?.paid_cents ?? 0) + received,
+      received_cents: received,
+    },
+    label: 'Prepaid time',
+    amount_cents: 0,
+    includes_hours: true,
+    rollover: true,
+    included_minutes: purchased,
+    carryover_minutes: carry,
+    available_minutes: carry + purchased,
+    used_minutes: used,
+    remaining_minutes: carry + purchased - consumed,
+    expired_minutes: 0,
+    overage_minutes: extra,
+    overage_rate_cents: overageRateCents,
+    overage_cents: Math.round((extra * overageRateCents) / 60),
+    overage_waived: false,
+    waived_overage_cents: 0,
+  }
+}
+
 /**
  * Compute monthly retainer included hours, rollover carryover, remaining/expired hours,
  * and overage minutes/cost for a billing period.
@@ -536,6 +603,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
   let retainerLine: InvoiceRetainerLine | null = null
   let retainerMonths: string[] = []
   if (
+    !input.prepaid &&
     input.retainer &&
     typeof input.retainer.amountCents === 'number' &&
     Number.isFinite(input.retainer.amountCents)
@@ -605,6 +673,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
   }
 
   for (const tpl of input.recurringExpenses ?? []) {
+    if (input.prepaid) continue
     if (!tpl.active) continue
     const amountCents = Math.round(tpl.amountCents)
     if (!Number.isFinite(amountCents) || amountCents <= 0) continue
@@ -644,7 +713,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
           })
         }
       }
-    } else {
+    } else if (!input.prepaid) {
       const amountCents = Math.round(item.amountCents)
       if (!Number.isFinite(amountCents) || amountCents <= 0) continue
       const tplId = item.id.trim()
@@ -700,7 +769,12 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     }),
   ]
 
-  if (retainerLine === null && eligible.length === 0 && expenseLines.length === 0) {
+  if (
+    !input.prepaid &&
+    retainerLine === null &&
+    eligible.length === 0 &&
+    expenseLines.length === 0
+  ) {
     return {
       ok: false,
       error: 'no_billable_entries',
@@ -753,7 +827,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
         }
       : null
 
-  const hoursIncludedInRetainer = Boolean(retainerLine?.includes_hours)
+  const hoursIncludedInRetainer = Boolean(input.prepaid || retainerLine?.includes_hours)
   let totalMinutes = 0
   let directLaborCents = 0
 
@@ -807,7 +881,9 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     }
   }
 
-  let retainerSummary: InvoiceRetainerSummary | null = null
+  let retainerSummary: InvoiceRetainerSummary | null = input.prepaid
+    ? computePrepaidRetainer(input.prepaid, lineItems)
+    : null
   if (retainerLine && input.retainer) {
     if (hoursIncludedInRetainer) {
       const billOverage = input.billOverage ?? input.retainer.billOverage ?? true

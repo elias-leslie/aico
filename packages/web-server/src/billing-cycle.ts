@@ -5,10 +5,14 @@ import { HttpError } from './tether'
 
 const DAY = 86_400_000
 const iso = (date: number) => new Date(date).toISOString().slice(0, 10)
+export const ownerDay = (at: number | string) => iso(readingDay(at))
 export interface Agreement {
+  mode?: 'monthly' | 'replenishing'
   first: string
   includeEarlierWork?: boolean
+  firstWorkDay?: string
   openingPaid: number
+  openingMinutes?: number
   expenseLimit: number
   dueDays: number
   trackingFrom: number
@@ -50,14 +54,17 @@ export function billingCycle(plan: Agreement, today: string, offset = 0) {
   const from = iso(month(index))
   const next = iso(month(index + 1))
   // The opening retainer can absorb earlier work in that calendar month.
-  // Leave the payment date, renewal day and expense window on the original schedule.
-  const opening = plan.includeEarlierWork ? plan.first.slice(0, 8) + '01' : plan.first
+  // Keep the payment date and recurring statement day on the original schedule.
+  const opening = plan.includeEarlierWork
+    ? (plan.firstWorkDay ?? plan.first.slice(0, 8) + '01')
+    : plan.first
   const workFrom = from === plan.first ? opening : from
   const workUntil = next === plan.first ? opening : next
   const to = iso(month(index + 1) - DAY)
   const fromMs = midnight(workFrom)
   const toMs = midnight(workUntil) - 1
   return {
+    ...(plan.mode === 'replenishing' ? { mode: plan.mode } : {}),
     from,
     workFrom,
     to,

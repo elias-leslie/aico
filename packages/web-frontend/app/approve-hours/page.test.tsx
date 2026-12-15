@@ -32,6 +32,42 @@ afterEach(() => {
   fetchMock.mockReset()
 })
 
+it.each([
+  ['Approve one refresh · $3,000.00', 300000, 'Refresh approved'],
+  ['Decline refresh', 0, 'Refresh declined'],
+] as const)(
+  'offers only a fixed refresh or decline (%s)',
+  async (label, cents, result) => {
+    const refresh = {
+      ...request,
+      requestedCents: 300000,
+      refresh: { cents: 300000, minutes: 1440 },
+    }
+    fetchMock
+      .mockResolvedValueOnce(Response.json(refresh))
+      .mockResolvedValueOnce(
+        Response.json({ ...refresh, decision: { cents, at: 1 } }),
+      )
+    openRequest()
+    const button = await screen.findByRole('button', { name: label })
+    expect(screen.getByText('24h')).toBeVisible()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.getAllByRole('button')).toHaveLength(2)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(button)
+    expect(await screen.findByRole('heading', { name: result })).toBeVisible()
+    expect(screen.queryByRole('button')).toBeNull()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      endpoint,
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ cents }),
+      }),
+    )
+  },
+)
+
 it('opens and edits the request without approving until the explicit confirmation', async () => {
   fetchMock
     .mockResolvedValueOnce(Response.json(request))
