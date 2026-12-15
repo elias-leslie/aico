@@ -76,6 +76,19 @@ function fixture() {
   stub('hostname', 'echo collab-mac')
   stub('findmnt', 'test -n "${MOUNTED:-}"')
   stub(
+    'npm',
+    `
+[[ "$HOME" = "$ROOT/guest" ]]
+case "$*" in
+  'prefix -g')
+    if [ -f "$HOME/npm-prefix" ]; then cat "$HOME/npm-prefix"; else echo /usr; fi ;;
+  "config set prefix $HOME/.local --location=user")
+    set -C
+    echo "$HOME/.local" > "$HOME/npm-prefix" ;;
+  *) exit 1 ;;
+esac`,
+  )
+  stub(
     'limactl',
     `
 case "$1" in
@@ -181,6 +194,22 @@ it('joins from an unmounted Mac directory and produces settings readable by Flee
     pins: [{ name: 'collab-linux', role: 'collaborator', publicKey: bundle.remoteHub.publicKey }],
     usedAskIds: [],
   })
+})
+
+it('keeps npm tool updates in the guest account and respects an existing prefix', () => {
+  const { run, guest } = fixture()
+  const prefix = join(guest, 'npm-prefix')
+  const first = run()
+  expect(first.status, first.stderr).toBe(0)
+  if (spawnSync('test', ['-w', '/usr']).status === 0) {
+    expect(existsSync(prefix)).toBe(false)
+  } else {
+    expect(read(prefix).trim()).toBe(join(guest, '.local'))
+  }
+  writeFileSync(prefix, '/opt/custom-node')
+  const second = run()
+  expect(second.status, second.stderr).toBe(0)
+  expect(read(prefix)).toBe('/opt/custom-node')
 })
 
 it('preserves pins and used approvals across reruns and refuses a changed identity', () => {

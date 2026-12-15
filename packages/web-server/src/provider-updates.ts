@@ -106,6 +106,7 @@ export interface ProviderHostStatus {
   online: boolean
   state: NormalizedHostState
   rawState: string
+  versionsUnavailable?: boolean
   liveSessions: number
   tools: ProviderToolUpdateStatus[]
 }
@@ -443,6 +444,18 @@ function isOwnedHost(host: HostInfo): boolean {
   return (host as HostInfo & { peerHub?: boolean }).peerHub !== true
 }
 
+type Roster = Awaited<ReturnType<TetherClient['hostRoster']>>
+
+// The registry cache can outlive a host's entire session. Include the link start
+// so a reconnect between two reads also refreshes the installed tools.
+function ownedLinks(roster: Roster): string {
+  return JSON.stringify(
+    roster.items
+      .filter(isOwnedHost)
+      .map(({ name, hostname, state, since, control }) => [name, hostname, state, since, control]),
+  )
+}
+
 function summarizeCatalog(
   dataDir: string,
   nowMs: number,
@@ -499,7 +512,7 @@ class ProviderUpdatesService {
   private readonly codexModels: () => Facts['codex_models']
 
   private checkedAt: number | null = null
-  private checking = false
+  private checkedLinks = ''
   private checkInFlight: Promise<ProviderUpdatesSnapshot> | null = null
   private hosts: ProviderHostStatus[] = []
   private hostControlSockets = new Map<string, string>()
@@ -556,39 +569,41 @@ class ProviderUpdatesService {
     return { updatedAt, models }
   }
 
-  /** Current cached status snapshot (triggers an initial check if never checked yet). */
+  /** Reuse package versions while the same machines are connected. */
   async getStatus(): Promise<ProviderUpdatesSnapshot> {
-    if (this.checkedAt === null && !this.checkInFlight) {
-      return this.check({ forceLatest: false })
-    }
+    if (this.checkInFlight) return this.checkInFlight
+    if (this.activeRunId) return this.buildSnapshot()
+    const roster = await this.tether.hostRoster()
+    if (this.checkedLinks !== ownedLinks(roster)) return this.check({ roster })
     return this.buildSnapshot()
   }
 
   /** Re-probe versions across local + owned connected hosts, check latest registry versions,
    * refresh `models.discovered.json`, and preserve calm Off status for offline hosts. */
-  async check(options: { forceLatest?: boolean } = {}): Promise<ProviderUpdatesSnapshot> {
+  async check(
+    options: { forceLatest?: boolean; roster?: Roster } = {},
+  ): Promise<ProviderUpdatesSnapshot> {
     if (this.checkInFlight) return this.checkInFlight
-    this.checking = true
-    this.checkInFlight = this.performCheck(options.forceLatest === true).finally(() => {
-      this.checking = false
-      this.checkInFlight = null
-    })
+    this.checkInFlight = this.performCheck(options.forceLatest === true, options.roster)
+      .finally(() => {
+        this.checkInFlight = null
+      })
+      .then(() => this.buildSnapshot())
     return this.checkInFlight
   }
 
-  private async performCheck(forceLatest: boolean): Promise<ProviderUpdatesSnapshot> {
+  private async performCheck(forceLatest: boolean, currentRoster?: Roster): Promise<void> {
     void this.refreshAuth?.().catch(() =>
       console.warn('[aico-web] Could not recheck model sign-in'),
     )
     const overrides = loadProviderUpdatesConfig(this.configFile, this.env)
     const [roster, sessions] = await Promise.all([
-      this.tether
-        .hostRoster()
-        .catch(() => ({ hostname: this.localHostName, items: [] as HostInfo[] })),
+      currentRoster ?? this.tether.hostRoster(),
       this.tether.listSessions().catch(() => [] as SessionDescriptor[]),
     ])
     const localHostname = roster.hostname || this.localHostName
     const ownedRemotes = roster.items.filter(isOwnedHost)
+    const links = ownedLinks(roster)
 
     // Map live (non-ended) session counts by host and tool slug/alias.
     const liveByHost = new Map<string, SessionDescriptor[]>()
@@ -803,14 +818,15 @@ class ProviderUpdatesService {
         online: true,
         state: target.state,
         rawState: target.rawState,
+        versionsUnavailable: !Array.isArray(payload?.items),
         liveSessions: hostSessions.length,
         tools,
       }
     })
 
     this.hosts = nextHosts
+    this.checkedLinks = links
     this.checkedAt = this.now()
-    return this.buildSnapshot()
   }
 
   private resolveToolOverride(
@@ -860,9 +876,8 @@ class ProviderUpdatesService {
     if (this.activeRunId) {
       throw new HttpError(409, 'A provider CLI update is already running')
     }
-    if (this.checkedAt === null) {
-      await this.check({ forceLatest: false })
-    }
+    await this.getStatus()
+    if (this.activeRunId) throw new HttpError(409, 'A provider CLI update is already running')
 
     const hostMap = new Map(this.hosts.map((host) => [host.host, host]))
     const resolved: Array<{
@@ -1147,7 +1162,7 @@ class ProviderUpdatesService {
     const { summary } = summarizeCatalog(this.dataDir, this.now())
     return {
       checkedAt: this.checkedAt,
-      checking: this.checking,
+      checking: this.checkInFlight !== null,
       behindCount,
       hosts: structuredClone(this.hosts),
       activeRun: activeRun ? structuredClone(activeRun) : null,

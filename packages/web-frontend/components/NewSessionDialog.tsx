@@ -785,8 +785,9 @@ export function NewSessionDialog({
                     ))}
                   </fieldset>
                   <Note>
-                    Agent follows your instructions. In Shell, you enter
-                    commands yourself.
+                    {auth.isCollaborator
+                      ? 'This workspace is shared. Use your own computer for personal AI sign-ins.'
+                      : 'Agent follows your instructions. In Shell, you enter commands yourself.'}
                   </Note>
                   {kind === 'agent' && tools.length > 0 && (
                     <fieldset

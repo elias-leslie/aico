@@ -36,6 +36,7 @@ export interface ProviderHostStatus {
   online: boolean
   state: NormalizedHostState
   rawState: string
+  versionsUnavailable?: boolean
   liveSessions: number
   tools: ProviderToolUpdateStatus[]
 }
@@ -119,6 +120,7 @@ export type UpdateIndicatorState =
   | { kind: 'hidden' }
   | { kind: 'running'; completed: number; total: number; label: string }
   | { kind: 'success'; label: string }
+  | { kind: 'unavailable'; label: string }
   | {
       kind: 'attention'
       outcome: 'failed' | 'unchanged'
@@ -257,6 +259,13 @@ export function deriveIndicatorState(input: {
       behindCount: behind.length,
       label: `Updates ready · ${list}`,
     }
+  }
+  if (
+    status?.hosts.some(
+      (host) => host.owned && host.online && host.versionsUnavailable,
+    )
+  ) {
+    return { kind: 'unavailable', label: 'Some tool versions are unavailable' }
   }
   return { kind: 'hidden' }
 }

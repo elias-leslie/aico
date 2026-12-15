@@ -219,6 +219,7 @@ export interface UseProviderUpdatesResult {
   lastRun: ProviderUpdateRun | null
   logLines: string[]
   indicator: UpdateIndicatorState
+  refresh: () => Promise<ProviderUpdatesSnapshot | null>
   checkNow: () => Promise<void>
   startUpdate: (targets?: UpdateTargetSelection[]) => Promise<void>
   retryFailed: () => Promise<void>
@@ -231,10 +232,16 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
   useEffect(() => {
     if (!enabled) return
     ensureLoaded()
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshSnapshot()
-    }, POLL_INTERVAL_MS)
-    return () => clearInterval(timer)
+    const refreshVisible = () => {
+      if (document.visibilityState === 'visible' && !storeState.isChecking)
+        void refreshSnapshot()
+    }
+    const timer = setInterval(refreshVisible, POLL_INTERVAL_MS)
+    document.addEventListener('visibilitychange', refreshVisible)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', refreshVisible)
+    }
   }, [enabled])
 
   const checkNow = useCallback(async () => {
@@ -311,6 +318,7 @@ export function useProviderUpdates(enabled = true): UseProviderUpdatesResult {
     lastRun: enabled ? snap.lastRun : null,
     logLines: enabled ? snap.logLines : [],
     indicator,
+    refresh: refreshSnapshot,
     checkNow,
     startUpdate,
     retryFailed,

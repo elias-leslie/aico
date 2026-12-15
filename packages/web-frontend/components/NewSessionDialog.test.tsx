@@ -337,6 +337,7 @@ describe('NewSessionDialog', () => {
         />,
       )
       expect(screen.queryByText('This server')).toBeNull()
+      expect(screen.getByText(/personal AI sign-ins/)).toBeVisible()
       expect(screen.queryByText('New project')).toBeNull()
       expect(screen.getByRole('button', { name: 'lab' })).toHaveAttribute(
         'aria-pressed',

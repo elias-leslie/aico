@@ -253,6 +253,14 @@ if (process.argv[3]) {
 }
 NODE
 
+# CLI self-updates use npm's global prefix. Tether already searches ~/.local/bin.
+if command -v npm >/dev/null; then
+  npm_prefix="$(npm prefix -g)"
+  if [[ "$npm_prefix" = /usr || "$npm_prefix" = /usr/local ]] && [ ! -w "$npm_prefix" ]; then
+    npm config set prefix "$HOME/.local" --location=user
+  fi
+fi
+
 # Install and start Aico services.
 (cd "$REPO" && bash scripts/install.sh --start)
 

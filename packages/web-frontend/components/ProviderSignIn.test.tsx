@@ -274,6 +274,7 @@ describe('ProviderSignInPanel', () => {
 
     // Switch to connected remote VM
     fireEvent.click(screen.getByTestId('host-tab-collab-kasadis-gem'))
+    expect(screen.getByText(/Keep personal sign-ins/)).toBeVisible()
     expect(
       await screen.findByTestId('pi-provider-google-ai-ultra'),
     ).toHaveTextContent('Google AI Ultra')

@@ -326,12 +326,14 @@ describe('provider-updates API and workflow', () => {
     }
 
     const router = new Router()
-    registerProviderUpdateRoutes(router, {
+    let registryCalls = 0
+    const service = registerProviderUpdateRoutes(router, {
       tether: makeFakeTether(state),
       dataDir,
       localHostName: 'davion-sidarli',
       now: () => nowMs,
       fetchLatestVersion: async (pkg) => {
+        registryCalls++
         if (pkg === '@anthropic-ai/claude-code') return '2.1.350'
         if (pkg === '@openai/codex') return '0.175.0'
         if (pkg === '@earendil-works/pi-coding-agent') return '1.9.1'
@@ -382,6 +384,28 @@ describe('provider-updates API and workflow', () => {
     }
     const newModel = catalogBody.models.find((m) => m.id === 'openai/gpt-7-discovered')
     expect(newModel).toMatchObject({ id: 'openai/gpt-7-discovered', discovered: true, isNew: true })
+
+    // A machine can wake, restart or become independently managed during the registry cache window.
+    expect(snap.checking).toBe(false)
+    const initialCalls = registryCalls
+    const guest = state.hosts[0]!
+    guest.state = 'powered_off'
+    expect((await service.getStatus()).behindCount).toBe(2)
+    guest.state = 'connected'
+    const online = await service.getStatus()
+    expect(online.hosts[1]).toMatchObject({ online: true, tools: [{ behind: true }] })
+    expect(online.behindCount).toBe(3)
+    expect(registryCalls).toBe(initialCalls)
+    // Older workers can run sessions before supporting the versions endpoint.
+    guest.since++
+    Reflect.deleteProperty(state.toolVersions, guest.name)
+    const missing = await service.getStatus()
+    expect(missing.hosts[1]).toMatchObject({ online: true, versionsUnavailable: true, tools: [] })
+    expect(missing.behindCount).toBe(2)
+    guest.peerHub = true
+    await expect(service.startRun([{ host: guest.name, tool: 'codex' }])).rejects.toThrow(
+      'not managed by this hub',
+    )
   })
 
   it('runs updates via transient systemd unit, streams SSE logs, distinguishes updated/unchanged/failed, and skips off hosts', async () => {

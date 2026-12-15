@@ -2,7 +2,7 @@
 
 import { ArrowUp, Check } from 'lucide-react'
 import { useState } from 'react'
-import { useAuthSession } from '@/lib/hooks/use-auth-session'
+import { useOwnerQueries } from '@/lib/hooks/use-auth-session'
 import { useProviderUpdates } from '@/lib/hooks/use-provider-updates'
 import styles from './SidebarUpdateIndicator.module.css'
 import { UpdateConfirmSheet } from './UpdateConfirmSheet'
@@ -15,8 +15,7 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
  * Hidden until >=1 tool on an owned hub is behind (or an update is running / failed / settling).
  */
 export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
-  const auth = useAuthSession()
-  const enabled = !auth.isCollaborator
+  const enabled = useOwnerQueries()
   const updates = useProviderUpdates(enabled)
   const [sheetOpen, setSheetOpen] = useState(false)
 
@@ -45,7 +44,11 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
           aria-expanded={sheetOpen}
           data-testid={testId}
           data-update-state={indicator.kind}
-          onClick={() => setSheetOpen(true)}
+          onClick={() => {
+            setSheetOpen(true)
+            if (!updates.isChecking && !updates.activeRun)
+              void updates.refresh()
+          }}
         >
           {indicator.kind === 'running' && (
             <svg

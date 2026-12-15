@@ -148,9 +148,11 @@ export function ProviderSignInPanel({
     }
   }, [])
 
+  const refreshTools = updates.refresh
   useEffect(() => {
     void loadHost(selectedHost, selectedConnected)
-  }, [selectedHost, selectedConnected, loadHost])
+    if (selectedConnected && selectedHost !== 'local') void refreshTools()
+  }, [selectedHost, selectedConnected, loadHost, refreshTools])
 
   const startSignIn = async (
     tool: string,
@@ -345,6 +347,12 @@ export function ProviderSignInPanel({
 
       {statusNotice && <Notice>{statusNotice}</Notice>}
       {actionError && <Notice failed>{actionError}</Notice>}
+      {remoteSelected && selectedConnected && (
+        <Quiet>
+          Anyone who can run commands under the same account on {hostLabel} can
+          use its AI sign-ins. Keep personal sign-ins on your own machine.
+        </Quiet>
+      )}
 
       {!selectedConnected && remoteSelected ? (
         <Notice

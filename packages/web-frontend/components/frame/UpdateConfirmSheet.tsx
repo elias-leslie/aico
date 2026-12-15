@@ -85,26 +85,26 @@ export function UpdateConfirmSheet({
 }: UpdateConfirmSheetProps) {
   const behindTools = useMemo(() => behindToolsOf(status), [status])
   const offHosts = useMemo(() => offHostsOf(status), [status])
+  const unavailable =
+    status?.hosts.filter(
+      (host) => host.owned && host.online && host.versionsUnavailable,
+    ) ?? []
 
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set())
+  const [selection, setSelection] = useState<Set<string> | null>(null)
+  const selectedKeys =
+    selection ??
+    new Set(
+      (initialSelection?.length ? initialSelection : behindTools).map((item) =>
+        targetKey(item.host, item.tool),
+      ),
+    )
   const [showLog, setShowLog] = useState(false)
   const logRef = useRef<HTMLPreElement>(null)
 
-  // Reset default selection whenever the sheet opens or the available set changes.
+  // A refresh can finish after the owner has already changed the selection.
   useEffect(() => {
-    if (!open) return
-    if (initialSelection && initialSelection.length > 0) {
-      setSelectedKeys(
-        new Set(
-          initialSelection.map((item) => targetKey(item.host, item.tool)),
-        ),
-      )
-      return
-    }
-    setSelectedKeys(
-      new Set(behindTools.map((item) => targetKey(item.host, item.tool))),
-    )
-  }, [open, behindTools, initialSelection])
+    if (!open) setSelection(null)
+  }, [open])
 
   // Auto-open log viewer while running and keep scrolled to bottom.
   const isRunning = activeRun?.status === 'running'
@@ -129,12 +129,10 @@ export function UpdateConfirmSheet({
     (lastRun.outcome === 'failed' || lastRun.outcome === 'unchanged')
 
   const toggleKey = (key: string) => {
-    setSelectedKeys((prev) => {
-      const next = new Set(prev)
-      if (next.has(key)) next.delete(key)
-      else next.add(key)
-      return next
-    })
+    const next = new Set(selectedKeys)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    setSelection(next)
   }
 
   return (
@@ -253,7 +251,17 @@ export function UpdateConfirmSheet({
               </div>
             )}
 
-            {behindTools.length === 0 && !isRunning && !hasAttention ? (
+            {unavailable.map((host) => (
+              <p key={host.host} className={styles.quiet} role="status">
+                Couldn’t read tool versions on {host.hostname}. Check the
+                connection in Machines.
+              </p>
+            ))}
+            {behindTools.length === 0 &&
+            !unavailable.length &&
+            !error &&
+            !isRunning &&
+            !hasAttention ? (
               <p className={styles.quiet} data-testid="updates-all-current">
                 <Check
                   size={14}
@@ -340,20 +348,19 @@ export function UpdateConfirmSheet({
             )}
 
             {offHosts.length > 0 && (
-              <ul className={styles.list} aria-label="Off hosts">
+              <ul className={styles.list} aria-label="Skipped machines">
                 {offHosts.map((host) => (
                   <li
                     key={host.host}
                     className={`${styles.row} ${styles.offRow}`}
                     data-testid={`update-host-off-${host.host}`}
-                    title={`${host.hostname} is off · skipped automatically; it updates next time it is on`}
                   >
                     <input
                       type="checkbox"
                       className={styles.checkbox}
                       checked={false}
                       disabled
-                      aria-label={`${host.hostname} is off and skipped`}
+                      aria-label={`${host.hostname} skipped`}
                     />
                     <span className={styles.rowMain}>
                       <span className={styles.rowTop}>
@@ -361,7 +368,15 @@ export function UpdateConfirmSheet({
                         <span className={styles.sessions}>Skipped</span>
                       </span>
                     </span>
-                    <span className={styles.offTag}>Off</span>
+                    <span className={styles.offTag}>
+                      {host.state === 'connecting'
+                        ? 'Connecting'
+                        : host.state === 'identity_changed'
+                          ? 'Identity changed'
+                          : host.rawState === 'offline'
+                            ? 'Offline'
+                            : 'Off'}
+                    </span>
                   </li>
                 ))}
               </ul>

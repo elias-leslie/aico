@@ -120,6 +120,45 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
     })
   })
 
+  it('refreshes on open, distinguishes a missing version response and keeps manual choices', async () => {
+    const snap = makeSnapshot()
+    let reads = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/auth/session')
+          return Response.json({ role: 'owner' })
+        if (String(input) === '/api/provider-updates') {
+          reads++
+          return Response.json(snap)
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+    render(<SidebarUpdateIndicator />)
+    const btn = await screen.findByTestId('footer-updates')
+    const guest = snap.hosts[1]!
+    Object.assign(guest, {
+      state: 'connected',
+      rawState: 'connected',
+      online: true,
+      versionsUnavailable: true,
+    })
+    fireEvent.click(btn)
+    fireEvent.click(
+      screen.getByTestId('update-row-local-codex').querySelector('input')!,
+    )
+    expect(
+      await screen.findByText(/couldn.t read tool versions on agent-work/i),
+    ).toBeVisible()
+    expect(reads).toBe(2)
+    expect(screen.queryByTestId('update-host-off-agent-work')).toBeNull()
+    expect(
+      screen.getByTestId('update-row-local-codex').querySelector('input'),
+    ).not.toBeChecked()
+    expect(screen.getByTestId('update-check-now')).toBeEnabled()
+  })
+
   it('shows ↑ with amber dot, opens confirm sheet with off-host skip and in-place npm warning, streams logs, and clears after 3s on success', async () => {
     let snap = makeSnapshot()
     let runDone = false
