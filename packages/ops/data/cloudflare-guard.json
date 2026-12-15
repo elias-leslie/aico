@@ -412,6 +412,11 @@
       "ba77aeda-6130-4b38-b095-53adb4c9fe00",
       "cdd3c8b5-0951-4d73-b9e7-25798ef0b4c6"
     ],
+    "phoneRoute": {
+      "hostname": "app.summitflow.dev",
+      "service": "http://localhost:3002",
+      "path": "^/api/app/((register|health|items|update|apk|stream|token|ack|act)(/|$)|approvals/(status|enroll|revoke|challenge|answer)$)"
+    },
     "originTls": [
       {
         "tunnelId": "9483e71c-897d-42d3-8049-9fbcf516a917",

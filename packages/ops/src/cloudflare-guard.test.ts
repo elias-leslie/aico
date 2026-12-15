@@ -107,12 +107,17 @@ function fixture() {
           )
           .map((hostname) => ({
             hostname,
+            ...(hostname === baseline.phoneRoute.hostname
+              ? { path: baseline.phoneRoute.path }
+              : {}),
             service:
-              hostname === pve.hostname
-                ? 'https://localhost:8006'
-                : settings.fleetTcp.includes(hostname)
-                  ? 'tcp://localhost:123'
-                  : 'http://localhost:80',
+              hostname === baseline.phoneRoute.hostname
+                ? baseline.phoneRoute.service
+                : hostname === pve.hostname
+                  ? 'https://localhost:8006'
+                  : settings.fleetTcp.includes(hostname)
+                    ? 'tcp://localhost:123'
+                    : 'http://localhost:80',
             originRequest: {
               ...(hostname === pve.hostname ? pve.origin : { noTLSVerify: true }),
               client_secret: stripped,
@@ -641,6 +646,36 @@ it('allows tightening but flags reattaching the detached service policy to any o
   ])
   for (const app of apps)
     expect(h.notices()[0]).toMatchObject({ body: expect.stringContaining(app.name) })
+})
+
+it('checks the signed phone paths and warns quietly if the old inbox-only tunnel rule returns', async () => {
+  const h = harness()
+  const rule = h.data.configurations
+    .flatMap((c) => c.config.ingress)
+    .find((i) => i.hostname === baseline.phoneRoute.hostname)
+  if (!rule?.hostname || !rule.path) throw new Error('Missing phone route fixture')
+  const accepts = new RegExp(rule.path)
+  for (const action of ['status', 'enroll', 'challenge', 'answer', 'revoke'])
+    expect(accepts.test('/api/app/approvals/' + action)).toBe(true)
+  for (const path of ['items', 'items/abc/act', 'act/monitoring', 'stream', 'ack'])
+    expect(accepts.test('/api/app/' + path)).toBe(true)
+  for (const path of [
+    '/api/app/approvals/status/more',
+    '/api/app/approvals/other',
+    '/api/grants',
+    '/',
+  ])
+    expect(accepts.test(path)).toBe(false)
+  rule.path = '^/api/app/(register|health|items|update|apk|stream|token|ack|act)(/|$)'
+  await h.check()
+  expect(h.rows()[1]).toMatchObject({
+    state: 'warn',
+    meaning: expect.stringContaining('phone route'),
+  })
+  expect(h.notices()).toEqual([])
+  rule.path = baseline.phoneRoute.path
+  await h.check()
+  expect(h.rows()[1].state).toBe('ok')
 })
 
 it.each([

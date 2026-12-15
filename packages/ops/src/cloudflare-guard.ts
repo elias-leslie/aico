@@ -502,6 +502,7 @@ const titles = {
   app: 'An unapproved Cloudflare Access app was found',
   'policy-link': 'An Access app has an unapproved policy',
   'origin-tls': 'Tunnel origin certificate verification changed',
+  'phone-route': 'The Aico phone route changed',
   broad: 'A Cloudflare Access rule is broad',
   email: 'Cloudflare Access lists an unapproved email',
   token: 'Cloudflare Access lists an unapproved service token',
@@ -550,6 +551,16 @@ function drift(data: Data, now: number) {
   for (const c of data.configurations)
     for (const i of c.config.ingress)
       if (i.hostname && !/^tcp:\/\//i.test(i.service)) checkHost(host(i.hostname))
+
+  // Check the actual rule, not just the hostname. An older rule allowed the inbox
+  // but sent all approval operations to the tunnel's 404 fallback.
+  const phone = baseline.phoneRoute
+  const target = baseline.proxiedCnames[phone.hostname as keyof typeof baseline.proxiedCnames]
+  const route = data.configurations
+    .find((c) => target?.startsWith(c.tunnel_id + '.'))
+    ?.config.ingress.find((i) => !i.hostname || host(i.hostname) === phone.hostname)
+  if (route?.path !== phone.path || route.service !== phone.service)
+    add('phone-route', 'Check the app and approval paths for ' + phone.hostname, false)
 
   for (const expected of baseline.originTls) {
     const config = data.configurations.find((c) => c.tunnel_id === expected.tunnelId)?.config
