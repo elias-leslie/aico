@@ -162,6 +162,11 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
   it('shows ↑ with amber dot, opens confirm sheet with off-host skip and in-place npm warning, streams logs, and clears after 3s on success', async () => {
     let snap = makeSnapshot()
     let runDone = false
+    let reads = 0
+    let delayed!: (response: Response) => void
+    const beforeStart = new Promise<Response>((resolve) => {
+      delayed = resolve
+    })
     const runningRun: ProviderUpdateRun = {
       runId: 'run-ok',
       status: 'running',
@@ -222,6 +227,7 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
           return Response.json({ enabled: false, role: 'owner' })
         }
         if (url === '/api/provider-updates') {
+          if (++reads === 2) return beforeStart
           return Response.json(snap)
         }
         if (url === '/api/provider-updates/run' && init?.method === 'POST') {
@@ -303,6 +309,10 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
       )
     })
 
+    // The GET from when the sheet opened can arrive after the newer run has settled.
+    await act(async () => {
+      delayed(Response.json(makeSnapshot()))
+    })
     // Close sheet and verify indicator auto-clears after 3s
     fireEvent.click(screen.getByRole('button', { name: 'Close' }))
     await act(async () => {

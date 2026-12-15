@@ -478,7 +478,7 @@ describe('provider-updates API and workflow', () => {
 
     let mode: 'update' | 'unchanged' | 'fail' = 'update'
     const router = new Router()
-    registerProviderUpdateRoutes(router, {
+    const service = registerProviderUpdateRoutes(router, {
       tether: makeFakeTether(state),
       dataDir,
       localHostName: 'davion-sidarli',
@@ -501,6 +501,12 @@ describe('provider-updates API and workflow', () => {
       },
     })
     const base = await startRouter(router)
+
+    // A stale, now-off selection must not turn into an update of all online tools.
+    const skipped = await service.startRun([{ host: 'agent-work', tool: 'codex' }])
+    expect(skipped.run.outcome).toBe('skipped')
+    await expect(service.startRun([])).rejects.toThrow('No updatable tools selected')
+    expect(ranArgvs).toEqual([])
 
     // 1. Successful update + off-host skipped calmly
     const start1 = await fetch(`${base}/api/provider-updates/run`, {

@@ -49,7 +49,12 @@ export type UpdateTargetOutcome =
   | 'failed'
   | 'skipped_off'
 
-export type UpdateRunOutcome = 'running' | 'updated' | 'unchanged' | 'failed'
+export type UpdateRunOutcome =
+  | 'running'
+  | 'updated'
+  | 'unchanged'
+  | 'failed'
+  | 'skipped'
 
 export interface ProviderUpdateRunTarget {
   host: string

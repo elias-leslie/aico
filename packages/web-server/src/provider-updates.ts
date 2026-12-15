@@ -119,7 +119,7 @@ export type UpdateTargetOutcome =
   | 'failed'
   | 'skipped_off'
 
-export type UpdateRunOutcome = 'running' | 'updated' | 'unchanged' | 'failed'
+export type UpdateRunOutcome = 'running' | 'updated' | 'unchanged' | 'failed' | 'skipped'
 
 export interface ProviderUpdateRunTarget {
   host: string
@@ -515,7 +515,6 @@ class ProviderUpdatesService {
   private checkedLinks = ''
   private checkInFlight: Promise<ProviderUpdatesSnapshot> | null = null
   private hosts: ProviderHostStatus[] = []
-  private hostControlSockets = new Map<string, string>()
   private lastKnownHostTools = new Map<string, ProviderToolUpdateStatus[]>()
   private latestCache = new Map<string, { version: string | null; at: number }>()
   private activeRunId: string | null = null
@@ -613,14 +612,6 @@ class ProviderUpdatesService {
       const list = liveByHost.get(hostKey) ?? []
       list.push(session)
       liveByHost.set(hostKey, list)
-    }
-
-    // Track remote ControlMaster sockets for owned connected hosts.
-    this.hostControlSockets.clear()
-    for (const host of ownedRemotes) {
-      if (host.state === 'connected' && host.control) {
-        this.hostControlSockets.set(host.name, host.control)
-      }
     }
 
     // Probe local + connected owned remote hosts via Tether `GET /v1/tool-versions?models=1`.
@@ -876,6 +867,8 @@ class ProviderUpdatesService {
     if (this.activeRunId) {
       throw new HttpError(409, 'A provider CLI update is already running')
     }
+    // An earlier check may have started before a machine disconnected or changed owner.
+    if (this.checkInFlight) await this.checkInFlight
     await this.getStatus()
     if (this.activeRunId) throw new HttpError(409, 'A provider CLI update is already running')
 
@@ -886,7 +879,7 @@ class ProviderUpdatesService {
       toolSlug: string
     }> = []
 
-    if (requestedTargets && requestedTargets.length > 0) {
+    if (requestedTargets) {
       const seen = new Set<string>()
       for (const req of requestedTargets) {
         if (!HOST_NAME_RE.test(req.host) || !TOOL_SLUG_RE.test(req.tool)) {
@@ -1028,12 +1021,16 @@ class ProviderUpdatesService {
       if (hostEntry.host === 'local') {
         argv = buildLocalSystemdUpdateArgv(unitName, command)
       } else {
-        const control = this.hostControlSockets.get(hostEntry.host)
+        // A preceding update can take a while. Never reuse a socket from the version check.
+        const roster = await this.tether.hostRoster().catch(() => null)
+        const control = roster?.items.find(
+          (host) => host.name === hostEntry.host && isOwnedHost(host) && host.state === 'connected',
+        )?.control
         if (!control) {
           target.outcome = 'skipped_off'
           target.finishedAt = this.now()
           record.run.completed += 1
-          appendLog(`[${hostEntry.hostname}] offline — skipped ${target.name}`)
+          appendLog(`[${hostEntry.hostname}] unavailable — skipped ${target.name}`)
           emitProgress()
           continue
         }
@@ -1077,6 +1074,8 @@ class ProviderUpdatesService {
     const outcomes = record.run.targets.map((t) => t.outcome)
     if (outcomes.includes('failed')) {
       record.run.outcome = 'failed'
+    } else if (outcomes.every((outcome) => outcome === 'skipped_off')) {
+      record.run.outcome = 'skipped'
     } else if (outcomes.includes('unchanged') || !outcomes.includes('updated')) {
       record.run.outcome = 'unchanged'
     } else {
