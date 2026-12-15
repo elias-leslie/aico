@@ -25,3 +25,7 @@ Tap **Check from phone** to test the SeeYouSunday and SummitFlow Backups public 
 Turn on Alerts for each public site you want the phone to check automatically while Aico is unreachable. The phone remembers those choices. It uses the existing home check, normally about every 15 minutes, subject to Android scheduling. It skips automatic requests in airplane mode and on unverified connections. Two consecutive explicit failures on one connection can trigger a quiet warning. An inconclusive connection or sign-in screen cannot. The phone hands monitoring back when Aico answers.
 
 The private SummitFlow sign-in checks normally run on either home system. SeeYouSunday’s full launch check, including server logs, requires the workstation. The phone cannot check private services, logs or backups independently.
+
+## Configurable monitors
+
+Use one owner-only list on the web and in the paired app. Allow individual website URLs, hostnames and IP services, content checks, certificate warnings, response limits and optional project labels. Run checks on one available home system. Keep the existing specialized launch and sign-in checks. Offer separate home and fallback intervals, manual checks, per-site alert controls and recovery. Batch phone work on the existing alarm, scale back in battery saver and keep private addresses at home by default. Show measured availability, response history and incidents over a day or week. Verify both clients, peer sync, scheduling, failure handling and quiet offline behavior.

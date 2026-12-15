@@ -27,6 +27,8 @@
     "./secrets": "./src/secrets.ts",
     "./shell-quote": "./src/shell-quote.ts",
     "./site-checks": "./src/site-checks.ts",
+    "./monitors": "./src/monitors.ts",
+    "./network-address": "./src/network-address.ts",
     "./status-order": "./src/status-order.ts",
     "./backup-count": "./src/backup-count.ts",
     "./suggest": "./src/suggest.ts",
