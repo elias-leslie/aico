@@ -107,6 +107,13 @@ const OWNER_PAGES: readonly SearchPage[] = [
     keywords: ['system', 'health'],
   },
   {
+    id: 'monitoring',
+    label: 'Monitoring',
+    hint: 'websites, services and response times',
+    href: '/status?view=monitoring',
+    keywords: ['uptime', 'monitor', 'certificate', 'IP', 'FQDN', 'alerts'],
+  },
+  {
     id: 'backups',
     label: 'Backups',
     hint: 'copies and restore',

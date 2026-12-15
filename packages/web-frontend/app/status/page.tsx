@@ -3,6 +3,7 @@
 import { useSearchParams } from 'next/navigation'
 import { Suspense } from 'react'
 import { MachinesPage } from '@/components/machines/MachinesPage'
+import { MonitoringPage } from '@/components/monitoring/MonitoringPage'
 import { QuotaPage } from '@/components/quota/QuotaPage'
 import { StatusPage } from '@/components/status/StatusPage'
 
@@ -15,6 +16,7 @@ function Status() {
   // filter to (the side list links there).
   if (params.get('q') === 'usage') return <QuotaPage />
   if (params.get('kind') === 'machine') return <MachinesPage />
+  if (params.get('view') === 'monitoring') return <MonitoringPage />
   return (
     <StatusPage
       key={params.toString()}

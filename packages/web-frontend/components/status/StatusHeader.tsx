@@ -1,6 +1,6 @@
 'use client'
 
-import { ArrowLeft, ListFilter, Search } from 'lucide-react'
+import { ArrowLeft, ListFilter, Radio, Search } from 'lucide-react'
 import Link from 'next/link'
 import { at, plural } from '@/lib/status'
 import { SearchField } from './StatusFilterControls'
@@ -99,6 +99,12 @@ export function StatusHeader({
         <h1>Status</h1>
       )}
       <span className="sub">{sub}</span>
+      {!project && (
+        <Link href="/status?view=monitoring" className="lantern-btn">
+          <Radio size={16} aria-hidden="true" />
+          Monitoring
+        </Link>
+      )}
       <span className="tools phone-only">
         <button
           type="button"
