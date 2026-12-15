@@ -25,6 +25,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { dirname, join } from 'node:path'
 import { type NotifyStore, type StoredNotice, siteType, typeOf } from '@aico/notify'
 import type { MonitorList } from '@aico/shared/monitors'
+import { maskSecrets } from '@aico/shared/secrets'
 import { ago, shortAgo } from '@aico/shared/time'
 import { counted, type ShownRow, type StatusStore } from '@aico/status'
 import { Pairing, type PairingConfig } from './app-pairing'
@@ -154,26 +155,67 @@ function problemRow(row: ShownRow, host: string | null, nowMs: number): Row {
   }
 }
 
+// Keep commands, attachments and the asker's link behind the paired Aico URL,
+// including when a description repeats an attachment path or the link.
+function askText(ask: Ask, text: string) {
+  if (ask.command) {
+    // A short command such as "ls" must not change ordinary words like "details".
+    text = text.replaceAll(ask.command, (match, at: number) =>
+      /\w/.test(text.charAt(at - 1) + text.charAt(at + match.length)) ? match : '[command]',
+    )
+  }
+  if (ask.open) text = text.replaceAll(ask.open, '[link]')
+  for (const file of ask.attached ?? []) text = text.replaceAll(file.path, '[attachment]')
+  return maskSecrets(text)
+}
+
 function askRow(ask: Ask, host: string | null, nowMs: number): Row {
   const url = host ? `${base(host)}/?ask=${ask.id}` : ''
+  const context: string[] = []
+  const count = ask.attached?.length || (ask.share ? 1 : 0)
+  if (count) context.push(`${count} ${count === 1 ? 'attachment' : 'attachments'}`)
+  if (ask.command) context.push('Command to review')
+  if (ask.open) context.push('Linked page')
+  const body = askText(ask, ask.body ?? '')
+  const preview = cut(body, 1000)
+  if (preview !== body) context.push('Full details in Aico')
+  const files = ask.wantsFiles
+  if (files) {
+    const range = files.min === files.max ? files.max : `${files.min}–${files.max}`
+    const unit = files.max === 1 ? 'file' : 'files'
+    context.push(
+      files.min ? `${range} ${unit} required` : `Optional upload · up to ${files.max} ${unit}`,
+    )
+  }
+  // Tether bounds each option to 100 characters. The distinguishing word can be at the end.
+  const labels = ask.options.map((option) => askText(ask, option))
+  const hidden = labels.some((label, i) => label !== ask.options[i])
+  if (hidden) context.push('Review the full choices in Aico')
+  const choices: Action[] = ask.options.map((option, index) => ({
+    id: choiceId(index, option),
+    label: labels[index] + (ask.recommended === index ? ' (recommended)' : ''),
+    tier: 'plain',
+  }))
+  const direct = choices.length > 0 && !files?.min && !ask.peer && !hidden
+  const notes = [context.join(' · '), preview]
+  if (!direct && choices.length) notes.push(choices.map(({ label }) => `• ${label}`).join('\n'))
+  let open = 'Open in Aico'
+  if (ask.peer) notes.unshift('The other computer is offline. You can answer when it reconnects.')
+  else if (files) open = files.min ? 'Add files in Aico' : 'Add files or a note in Aico'
+  else if (!ask.origin && !choices.length) open = 'Write a reply in Aico'
+  else if (context.length || ask.origin) open = 'Review details in Aico'
+  else open = 'Open in Aico to add a note'
   return {
     id: `q:${ask.id}`,
-    title: cut(ask.question, 200),
-    body: cut(ask.body ?? '', 1000),
+    title: askText(ask, ask.question),
+    body: notes.filter(Boolean).join('\n\n'),
     severity: ask.blocking ? 'warning' : 'info',
     state: 'Needs your answer',
     ts: Math.floor(ask.createdAt / 1000),
     age: shortAgo(ask.createdAt, nowMs),
     url,
-    item: ask.id,
-    actions: [
-      ...ask.options.slice(0, 6).map((option, index) => ({
-        id: choiceId(index, option),
-        label: cut(option, 40),
-        tier: 'plain' as const,
-      })),
-      ...openAction(url, 'Open in Aico'),
-    ],
+    item: direct ? ask.id : null,
+    actions: [...(direct ? choices : []), ...openAction(url, open)],
   }
 }
 
@@ -353,11 +395,11 @@ export class AppApi {
     return at > 0 ? Math.floor(at / 1000) : null
   }
 
-  health(phones: Phone[]): Record<string, unknown> {
+  private health(phone: Phone | undefined): Record<string, unknown> {
     const nowMs = this.now()
     const checked = this.checkedAt()
-    const confirmed = Math.max(0, ...phones.map((phone) => Number(phone.last_ack) || 0)) || null
-    const why = phones.map(cantBuzz).find(Boolean)
+    const confirmed = Number(phone?.last_ack) || null
+    const why = phone && cantBuzz(phone)
     const line = `last check ${hhmm(checked, nowMs)}, ${
       why ? `phone can't buzz: ${why}` : `phone confirmed ${hhmm(confirmed, nowMs)}`
     }`
@@ -482,7 +524,7 @@ export class AppApi {
         throw new AppError(409, 'No longer open.')
       await this.deps.asks.answer(id, { option: Number(choice[1]) })
       this.deps.notify.markRead([id], `phone:${phone.id.slice(0, 8)}`, this.now())
-      return { ok: true, text: `Answered: ${option}.`, item: id }
+      return { ok: true, text: `Answered: ${askText(ask, option)}.`, item: id }
     }
     if (kind === 'n') {
       const stored = this.deps.notify.get(id)
@@ -498,13 +540,10 @@ export class AppApi {
   }
 
   /** One handler for the router: verifies the phone, answers `{error}` on a refusal. */
-  private wrap(
-    handler: (ctx: RequestContext, phone: Phone, body: Buffer, phones: Phone[]) => Promise<unknown>,
-  ) {
+  private wrap(handler: (ctx: RequestContext, phone: Phone, body: Buffer) => Promise<unknown>) {
     return async (ctx: RequestContext) => {
       try {
         const body = await rawBody(ctx.req)
-        const phones = this.deps.phones.all()
         const phone = this.deps.phones.verify(
           ctx.req.method ?? 'GET',
           ctx.req.url ?? '',
@@ -512,7 +551,7 @@ export class AppApi {
           body,
           Math.floor(this.now() / 1000),
         )
-        const out = await handler(ctx, phone, body, phones ?? [])
+        const out = await handler(ctx, phone, body)
         if (out === RAW) return RAW
         sendJson(ctx.res, 200, out)
       } catch (error) {
@@ -651,7 +690,7 @@ export class AppApi {
     router.on(
       'GET',
       '/api/app/health',
-      this.wrap(async (ctx, phone, _body, phones) => {
+      this.wrap(async (ctx, phone) => {
         await this.deps.phones.probed(
           phone.id,
           Math.floor(this.now() / 1000),
@@ -664,7 +703,7 @@ export class AppApi {
         const choices = this.deps.monitoring.noticeChoices()
         const rules = this.deps.monitors.preferences(choices)
         return {
-          ...this.health(phones),
+          ...this.health(phone),
           phone_local_off: this.deps.phoneLocalOff(),
           site_alerts: siteAlerts(choices, rules.builtins),
           ...rules,
@@ -674,10 +713,10 @@ export class AppApi {
     router.on(
       'GET',
       '/api/app/items',
-      this.wrap(async (_ctx, _phone, _body, phones) => {
+      this.wrap(async (_ctx, phone) => {
         try {
           return {
-            health: this.health(phones),
+            health: this.health(phone),
             phone_local_off: this.deps.phoneLocalOff(),
             ...(await this.snapshot()),
           }
@@ -833,8 +872,8 @@ export class AppApi {
           this.closeStreams(device)
           return
         }
-        const phones = all ?? []
-        const nextLine = String(this.health(phones).line)
+        const phone = all?.find((p) => p.id === device)
+        const nextLine = String(this.health(phone).line)
         if (rev && next !== rev) send('item', { rev: next })
         if (line && nextLine !== line) send('health', { line: nextLine })
         rev = next

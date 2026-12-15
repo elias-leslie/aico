@@ -15,6 +15,7 @@ import Link from 'next/link'
 import { useEffect, useId, useRef, useState } from 'react'
 import { ConfirmationDialog } from '@/components/ConfirmationDialog'
 import page from '@/components/pages/FullPage.module.css'
+import { ApiError } from '@/lib/api-fetch'
 import { useClock } from '@/lib/hooks/use-clock'
 import { at } from '@/lib/status'
 import { MonitorEditor } from './MonitorEditor'
@@ -139,6 +140,7 @@ function MonitorRow({
               onClick={(event) =>
                 change(event.currentTarget, {
                   op: 'save',
+                  previous: configuration(item),
                   monitor: { ...configuration(item), enabled: !enabled },
                 })
               }
@@ -209,6 +211,7 @@ function MonitorRow({
       {history && (
         <MonitorHistory
           id={id}
+          source={builtin?.source}
           latestAt={latest?.at}
           interval={item.homeMin}
           now={now}
@@ -235,6 +238,11 @@ export function MonitoringPage() {
   const action = useMutation({
     mutationFn: (op: ListAction) => request(op),
     onMutate: () => client.cancelQueries({ queryKey: key }),
+    onError: (error) => {
+      // Leave a rejected draft intact. Refresh the list as soon as its sheet closes.
+      if (error instanceof ApiError && error.status === 409)
+        void client.invalidateQueries({ queryKey: key })
+    },
     onSuccess: (result, action) => {
       client.setQueryData(key, result)
       if (action.op === 'restore' || (action.op === 'save' && editing))
@@ -299,7 +307,10 @@ export function MonitoringPage() {
             aria-label="Refresh monitors"
             title="Refresh monitors"
             disabled={busy || isFetching}
-            onClick={() => void refetch()}
+            onClick={() => {
+              action.reset()
+              void refetch()
+            }}
           >
             <RefreshCw size={17} />
           </button>
@@ -471,7 +482,13 @@ export function MonitoringPage() {
               action.reset()
               edit(null)
             }}
-            save={(monitor) => action.mutate({ op: 'save', monitor })}
+            save={(monitor) =>
+              action.mutate({
+                op: 'save',
+                monitor,
+                previous: editing.id ? configuration(editing) : undefined,
+              })
+            }
           />
         )}
         {deleting && (
@@ -486,7 +503,13 @@ export function MonitoringPage() {
             confirmText="Remove monitor"
             pendingText="Removing…"
             isPending={busy}
-            onConfirm={() => action.mutate({ op: 'delete', id: deleting.id })}
+            onConfirm={() =>
+              action.mutate({
+                op: 'delete',
+                id: deleting.id,
+                previous: configuration(deleting),
+              })
+            }
             onCancel={() => {
               action.reset()
               remove(null)

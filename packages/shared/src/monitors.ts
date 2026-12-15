@@ -68,12 +68,29 @@ export interface MonitorHistory {
   uptime: number | null // percent successful availability, includes reachable but slow
   count: number
   points: { at: number; ms: number | null; state: Observation['state'] }[]
+  // Scheduled observations before interval grouping. Failed and unconfirmed
+  // checks can have no response time. Older hubs only return the plot.
+  diagnostics?: {
+    timed: number
+    medianMs: number | null
+    p95Ms: number | null
+    peakMs: number | null
+    peakAt: number | null
+    failed: number
+    warnings: number
+    unknown: number
+    recent: (Pick<Observation, 'at' | 'detail' | 'ms'> & {
+      state: Exclude<Observation['state'], 'ok'>
+    })[]
+  }
   incidents: { start: number; end: number | null; detail: string }[]
 }
 export type MonitorAction =
   | { op: 'list' }
-  | { op: 'save'; monitor: MonitorConfig }
-  | { op: 'delete' | 'check' | 'restore'; id: string }
+  // Existing monitors send the settings shown when editing began. Omitted by older clients.
+  | { op: 'save'; monitor: MonitorConfig; previous?: MonitorConfig }
+  | { op: 'delete'; id: string; previous?: MonitorConfig }
+  | { op: 'check' | 'restore'; id: string }
   | { op: 'history'; id: string; days: 1 | 7 }
 // POST /api/monitors or signed POST /api/app/act/monitoring with the above action.
 // All return MonitorList except history (MonitorHistory). On Android /items

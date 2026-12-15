@@ -101,6 +101,29 @@ afterEach(() => {
 })
 
 describe('built-in monitor preferences', () => {
+  it('records homepage first byte time and describes the failing check without exposing raw logs', () => {
+    tracking = new BuiltinMonitors(choices)
+    write({ ...launch('ok'), meaning: 'Checks passed. Homepage response 135 ms.' })
+    expect(choices.latestMonitorSample(LAUNCH_SITE.id)).toMatchObject({
+      ms: 135,
+      detail: LAUNCH_SITE.detail,
+    })
+    write({
+      ...launch('failed'),
+      meaning:
+        'Internal output: The www address is not redirecting to the homepage. Homepage response 910 ms.',
+    })
+    expect(choices.latestMonitorSample(LAUNCH_SITE.id)).toMatchObject({
+      state: 'failed',
+      ms: 910,
+      detail: 'The www redirect did not reach the homepage.',
+    })
+    write(launch('failed'))
+    expect(choices.latestMonitorSample(LAUNCH_SITE.id)).toMatchObject({
+      ms: null,
+      detail: LAUNCH_SITE.detail,
+    })
+  })
   let monitors: Monitors
   beforeEach(() => {
     tracking = new BuiltinMonitors(choices)

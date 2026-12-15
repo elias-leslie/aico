@@ -1,8 +1,17 @@
 {
   "job": "summitflow-sites",
+  "launchIssues": {
+    "Could not load the SeeYouSunday homepage over HTTPS.": "The homepage did not load over HTTPS.",
+    "The SeeYouSunday homepage is missing the signup form or privacy notice.": "The signup form or privacy notice was missing.",
+    "Could not reach the www address over HTTPS.": "The www address did not load over HTTPS.",
+    "The www address is not redirecting to the homepage.": "The www redirect did not reach the homepage.",
+    "Site loaded, but the Vercel request check did not complete.": "The site loaded. The request log check failed.",
+    "Vercel saw a server error or rate-limited a signup in the past ": "The request log showed a server error or a rate-limited signup."
+  },
   "tracking": {
     "intervalMin": 5,
     "fallbackMin": 15,
+    "recentIssues": 3,
     "groupTitle": "SummitFlow sites",
     "groupId": "site:summitflow"
   },

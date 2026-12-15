@@ -1,6 +1,9 @@
 'use client'
 
-import type { MonitorHistory as History } from '@aico/shared/monitors'
+import type {
+  BuiltinSource,
+  MonitorHistory as History,
+} from '@aico/shared/monitors'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { at, plural } from '@/lib/status'
@@ -48,6 +51,61 @@ function chart(history: History, days: Days, now: number) {
   return bars.map((point, index) => ({ slot: start + index * step, point }))
 }
 
+function CheckSummary({
+  history,
+  source,
+  now,
+}: {
+  history: History
+  source?: BuiltinSource['source']
+  now: number
+}) {
+  const { uptime, count, diagnostics } = history
+  const scheduled = count + (diagnostics?.unknown ?? 0)
+  return (
+    <>
+      <div className={styles.summary}>
+        {uptime !== null && (
+          <strong>{Number(uptime.toFixed(2))}% uptime</strong>
+        )}
+        <span>{plural(scheduled, 'scheduled check')}</span>
+        {!!diagnostics?.failed && (
+          <span>{plural(diagnostics.failed, 'failure')}</span>
+        )}
+        {!!diagnostics?.warnings && (
+          <span>{plural(diagnostics.warnings, 'warning')}</span>
+        )}
+        {!!diagnostics?.unknown && (
+          <span>{diagnostics.unknown} unconfirmed (excluded from uptime)</span>
+        )}
+      </div>
+      {!!diagnostics?.timed && (
+        <div className={styles.summary}>
+          <span className={styles.meta}>
+            {source === 'launch' && 'Public homepage · '}
+            {plural(diagnostics.timed, 'timed check')}
+          </span>
+          {diagnostics.timed > 1 && diagnostics.medianMs != null && (
+            <span title="Median response time">
+              Typical {diagnostics.medianMs} ms
+            </span>
+          )}
+          {diagnostics.timed > 1 && diagnostics.p95Ms != null && (
+            <span>95% within {diagnostics.p95Ms} ms</span>
+          )}
+          {diagnostics.peakMs != null && (
+            <span>
+              Scheduled peak {diagnostics.peakMs} ms
+              {diagnostics.peakAt != null &&
+                ` · ${at(diagnostics.peakAt * 1000, now)}`}
+            </span>
+          )}
+        </div>
+      )}
+    </>
+  )
+}
+
 function ResponseChart({
   history,
   days,
@@ -57,7 +115,7 @@ function ResponseChart({
   days: Days
   now: number
 }) {
-  const { uptime, count, points } = history
+  const { diagnostics, points } = history
   const bars = chart(history, days, now)
   const minutes = (days * 1440) / bars.length
   const interval = minutes % 60 ? `${minutes} min` : `${minutes / 60} hr`
@@ -68,22 +126,20 @@ function ResponseChart({
   const bar = selected === null ? null : bars[selected]
   const reading = bar
     ? [
-        at(bar.slot * 1000, now),
+        `${interval} from ${at(bar.slot * 1000, now)}`,
         bar.point ? label[bar.point.state] : 'No data',
-        bar.point?.ms != null ? `${bar.point.ms} ms` : null,
+        bar.point?.ms != null ? `${bar.point.ms} ms peak` : null,
       ]
         .filter(Boolean)
         .join(' · ')
     : ''
   return (
     <>
-      <div className={styles.summary}>
-        {uptime !== null && (
-          <strong>{Number(uptime.toFixed(2))}% uptime</strong>
-        )}
-        <span>{plural(count, 'scheduled check')}</span>
-        {peak > 0 && <span>Peak {peak} ms</span>}
-      </div>
+      {hasTimings && peak !== diagnostics?.peakMs && (
+        <p className={styles.meta}>
+          {diagnostics ? 'Chart peak across all checks' : 'Peak'} {peak} ms
+        </p>
+      )}
       {points.length > 0 && (
         <figure className={hasTimings ? undefined : styles.states}>
           <div className={styles.chart}>
@@ -148,7 +204,7 @@ function ResponseChart({
           <figcaption className={styles.caption}>
             <span>{days === 1 ? '24h ago' : '7d ago'}</span>
             {bar ? (
-              <span>{reading}</span>
+              <span className={styles.reading}>{reading}</span>
             ) : (
               <span>
                 {hasTimings ? 'Response time' : 'Check results'} · {interval}{' '}
@@ -165,11 +221,13 @@ function ResponseChart({
 
 export function MonitorHistory({
   id,
+  source,
   latestAt,
   interval,
   now,
 }: {
   id: string
+  source?: BuiltinSource['source']
   latestAt?: number
   interval?: number
   now: number
@@ -214,26 +272,51 @@ export function MonitorHistory({
         <p role="status">Loading history…</p>
       ) : (
         <>
-          {data.count || data.points.length ? (
-            <ResponseChart history={data} days={days} now={now} />
+          {data.count || data.points.length || data.diagnostics?.unknown ? (
+            <>
+              <CheckSummary history={data} source={source} now={now} />
+              <ResponseChart history={data} days={days} now={now} />
+            </>
           ) : (
             <p>No checks in this period.</p>
           )}
-          <h3>Incidents</h3>
+          {!!data.diagnostics?.recent.length && (
+            <>
+              <h3>Recent issues</h3>
+              <ul className={styles.incidents} aria-label="Recent issues">
+                {data.diagnostics.recent.map((issue) => (
+                  <li key={issue.at}>
+                    <span>
+                      {at(issue.at * 1000, now)} · {label[issue.state]}
+                      {issue.ms != null &&
+                        !issue.detail.includes(`${issue.ms} ms`) &&
+                        ` · ${issue.ms} ms`}
+                    </span>
+                    <span>{issue.detail}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
           {data.incidents.length ? (
-            <ul className={styles.incidents}>
-              {data.incidents.map(({ start, end, detail }) => (
-                <li key={start}>
-                  <span>
-                    {at(start * 1000, now)} –{' '}
-                    {end === null ? 'Open' : at(end * 1000, now)}
-                  </span>
-                  <span>{detail}</span>
-                </li>
-              ))}
-            </ul>
+            <>
+              <h3>Incidents</h3>
+              <ul className={styles.incidents} aria-label="Incidents">
+                {data.incidents.map(({ start, end, detail }) => (
+                  <li key={start}>
+                    <span>
+                      {at(start * 1000, now)} –{' '}
+                      {end === null ? 'Open' : at(end * 1000, now)}
+                    </span>
+                    <span>{detail}</span>
+                  </li>
+                ))}
+              </ul>
+            </>
           ) : (
-            <p>No incidents recorded in this period.</p>
+            <p className={styles.noIncidents}>
+              No incidents recorded in this period.
+            </p>
           )}
         </>
       )}

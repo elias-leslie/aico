@@ -189,6 +189,10 @@
   color: var(--mist);
 }
 
+.noIncidents {
+  margin-top: 12px;
+}
+
 .chart {
   position: relative;
   margin: 14px 0 4px;
@@ -258,6 +262,15 @@
   gap: 4px 12px;
   border-top: 1px solid var(--paper-veil);
   padding: 6px 0;
+}
+
+.incidents li span:first-child {
+  font-variant-numeric: tabular-nums;
+}
+
+.incidents li span:last-child {
+  flex: 1 1 17rem;
+  min-width: 0;
 }
 
 .foot {
@@ -345,6 +358,9 @@
 }
 
 @media (max-width: 767px), (pointer: coarse) {
+  .states .plot {
+    height: 44px;
+  }
   .search input {
     height: 44px;
     font-size: 16px;
@@ -398,6 +414,13 @@
 }
 
 @container (max-width: 440px) {
+  .caption:has(.reading) {
+    justify-content: center;
+    text-align: center;
+  }
+  .caption:has(.reading) > :not(.reading) {
+    display: none;
+  }
   .head {
     gap: 6px;
   }

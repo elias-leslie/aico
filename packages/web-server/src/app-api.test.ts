@@ -575,6 +575,21 @@ describe('health', () => {
     expect(phones.get(device)?.last_probe).toBe(at)
   })
 
+  it('shows only the requesting phone’s delivery status even with a newer second handset', async () => {
+    const original = phones.get(device)!
+    await phones.register({
+      ...original,
+      id: 'other-test-phone',
+      fcm_token: 'other-token',
+      last_ack: NOW / 1000,
+    })
+    const reply = await call('GET', '/api/app/health')
+    expect(reply.body.phone_confirmed_at).toBeNull()
+    expect((await call('GET', '/api/app/items')).body.health).toMatchObject({
+      phone_confirmed_at: null,
+    })
+  })
+
   it('says why the phone cannot buzz, after an ack says notifications are off', async () => {
     reports(1, 1)
     await call('POST', '/api/app/ack', {
@@ -651,9 +666,9 @@ describe('items', () => {
       age: '10 min',
     })
     expect(question.actions.map((a: { label: string }) => a.label)).toEqual([
-      'Yes',
+      'Yes (recommended)',
       'Later',
-      'Open in Aico',
+      'Open in Aico to add a note',
     ])
     expect(question.actions[0].id).toMatch(/^choice:0:[0-9a-f]{8}$/)
     expect(reply.body.recent).toHaveLength(1)
@@ -665,6 +680,94 @@ describe('items', () => {
       url: 'https://aico.example.dev/status',
     })
     expect(reply.body.health.ok).toBe(true)
+  })
+
+  it('distinguishes long answers through the last character and posts the original choice', async () => {
+    const question =
+      'Should we move the pilot website and signup form to the new hosting account before tomorrow’s demo or wait for the leads to verify the test submission, check the backup and review the domain settings?'
+    const prefix =
+      'Use the previous backup to move the public website and its signup form to the new server in region '
+    const options = [`${prefix}1`, `${prefix}2`]
+    asks = [ask({ question, options, recommended: 1 })]
+    const item = (await call('GET', '/api/app/items')).body.needs_you[0]
+    expect(item.title).toBe(question)
+    expect(item.actions).toMatchObject([
+      { label: options[0], tier: 'plain' },
+      { label: `${options[1]} (recommended)`, tier: 'plain' },
+      { id: 'open' },
+    ])
+    const reply = await call('POST', `/api/app/items/${item.item}/act`, {
+      body: { action: item.actions[1].id },
+    })
+    expect(reply.body.text).toBe(`Answered: ${options[1]}.`)
+    expect(answered).toEqual([{ id: ask().id, option: 1 }])
+  })
+
+  it('keeps review material in Aico and identifies optional files without losing quick replies', async () => {
+    const path = '/fixture/brief.md'
+    const command = 'check --fixture'
+    const open = 'https://outside.example/review'
+    asks = [
+      ask({
+        body: `${path} ${command} ${open} token=example-only ${'More details. '.repeat(100)}`,
+        command,
+        open,
+        attached: [{ path, name: 'brief.md', kind: 'file', size: 100 }],
+        wantsFiles: { min: 0, max: 3, hint: null },
+      }),
+    ]
+    const item = (await call('GET', '/api/app/items')).body.needs_you[0]
+    for (const cue of ['1 attachment', 'Command', 'Linked page', 'Optional upload', 'Full details'])
+      expect(item.body).toContain(cue)
+    for (const value of ['brief.md', command, open, 'example-only'])
+      expect(JSON.stringify(item)).not.toContain(value)
+    expect(item.actions).toMatchObject([
+      { tier: 'plain' },
+      { tier: 'plain' },
+      { id: 'open', label: 'Add files or a note in Aico', url: item.url },
+    ])
+    expect(item.url).toBe(`https://aico.example.dev/?ask=${ask().id}`)
+  })
+
+  it('routes required uploads and written replies to their own question in Aico', async () => {
+    asks = [
+      ask({ wantsFiles: { min: 2, max: 3, hint: null } }),
+      ask({ id: '000000000002', options: [], recommended: null }),
+    ]
+    const [upload, reply] = (await call('GET', '/api/app/items')).body.needs_you
+    expect(upload.item).toBeNull()
+    expect(upload.body).toContain('2–3 files required')
+    expect(upload.body).toContain('Yes (recommended)')
+    expect(upload.actions).toEqual([
+      {
+        id: 'open',
+        label: 'Add files in Aico',
+        tier: 'view',
+        url: `https://aico.example.dev/?ask=${ask().id}`,
+      },
+    ])
+    expect(reply.item).toBeNull()
+    expect(reply.actions).toMatchObject([
+      { label: 'Write a reply in Aico', url: 'https://aico.example.dev/?ask=000000000002' },
+    ])
+    expect(answered).toEqual([])
+  })
+
+  it('avoids ambiguous quick answers when choices differ only by their attached paths', async () => {
+    const paths = ['/fixture/draft.md', '/fixture/final.md']
+    asks = [
+      ask({
+        command: 'ls',
+        question: 'Which details should we share?',
+        options: paths.map((path) => `Share ${path}`),
+        attached: paths.map((path) => ({ path, name: 'notes.md', kind: 'file', size: 100 })),
+      }),
+    ]
+    const item = (await call('GET', '/api/app/items')).body.needs_you[0]
+    expect(item.title).toBe('Which details should we share?')
+    expect(item.body).toContain('Review the full choices in Aico')
+    expect(JSON.stringify(item)).not.toContain('/fixture/')
+    expect(item.actions).toMatchObject([{ id: 'open', label: 'Review details in Aico' }])
   })
 
   it('keeps only current unread messages and separates phone grants from ordinary actions', async () => {

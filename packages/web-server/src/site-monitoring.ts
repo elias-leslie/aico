@@ -30,6 +30,21 @@ export function siteId(row: StatusRow): string | null {
 
 const seconds = (time?: string) => (time ? Math.floor(Date.parse(time) / 1000) : null)
 
+// The launch job reports first byte time on the last line. Never forward
+// arbitrary command output, request logs or the duration of the entire job.
+function launchResult(row: ShownRow, state: Shown) {
+  const match = / Homepage response (\d+) ms\.$/.exec(row.meaning)
+  const ms = match ? Number(match[1]) : null
+  const issue =
+    state === 'failed' || state === 'warn'
+      ? Object.entries(siteChecks.launchIssues).find(([message]) => row.meaning.includes(message))
+      : undefined
+  return {
+    detail: issue?.[1] ?? LAUNCH_SITE.detail,
+    ...(ms !== null && Number.isSafeInteger(ms) && { responseMs: ms }),
+  }
+}
+
 export function monitoredSites(
   rows: readonly ShownRow[],
   settings: ReturnType<WebStore['noticeChoices']>,
@@ -67,15 +82,14 @@ export function monitoredSites(
       )
         state = 'unknown'
     }
-    // The launch job's raw output can include command errors. Share the scope only.
     sites.push({
       id,
       title: launch ? LAUNCH_SITE.title : row.what,
-      detail: launch
-        ? LAUNCH_SITE.detail
-        : state === 'unknown' || state === 'late' || row.machine_off || owner?.shown === 'off'
+      detail:
+        state === 'unknown' || state === 'late' || row.machine_off || owner?.shown === 'off'
           ? 'No current result is available.'
           : row.meaning,
+      ...(launch && launchResult(row, state)),
       state,
       checked_at: seconds(row.last_run),
       next_at: state === 'off' ? null : seconds(next),

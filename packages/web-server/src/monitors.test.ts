@@ -1,6 +1,7 @@
-import { Notifier, NotifyStore } from '@aico/notify'
+import { LAUNCH_SITE, Notifier, NotifyStore } from '@aico/notify'
 import { newMonitor, type Observation } from '@aico/shared/monitors'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { BuiltinMonitors } from './builtin-monitors'
 import { WebStore } from './db'
 import { Monitors, summarize } from './monitors'
 import { applyPage, changesSince, createCollaboratorWebFilter } from './sync/engine'
@@ -68,6 +69,55 @@ describe('owner monitors', () => {
       save({ target: '10.1.0.5', private: true, kind: 'tcp', port: 443 }),
     ).rejects.toMatchObject({ status: 409 })
     expect(probe).not.toHaveBeenCalled()
+  })
+  it('rejects stale settings and removal without treating an updated reading as an edit', async () => {
+    await save({ alerts: true })
+    const prior = first()
+    const { id } = prior
+    await round('ok')
+    await service.action({
+      op: 'save',
+      previous: { ...prior, target: 'EXAMPLE.COM' },
+      monitor: { ...prior, title: 'Renamed' },
+    })
+    const stale = { status: 409, message: expect.stringContaining('Refresh Monitoring') }
+    await expect(
+      service.action({ op: 'save', previous: prior, monitor: { ...prior, enabled: false } }),
+    ).rejects.toMatchObject(stale)
+    await expect(service.action({ op: 'delete', id, previous: prior })).rejects.toMatchObject(stale)
+    expect(first()).toMatchObject({ title: 'Renamed', enabled: true, latest: { state: 'ok' } })
+
+    const renamed = first()
+    web.setNoticeChoice(id, 'phone', false)
+    await expect(
+      service.action({ op: 'save', previous: renamed, monitor: { ...renamed, phoneMin: 60 } }),
+    ).rejects.toMatchObject(stale)
+    expect(first()).toMatchObject({ alerts: false, phoneMin: prior.phoneMin })
+    const current = first()
+    await service.action({ op: 'delete', id, previous: current })
+    await expect(
+      service.action({ op: 'save', previous: current, monitor: current }),
+    ).rejects.toMatchObject(stale)
+    expect(service.list().monitors).toEqual([])
+  })
+  it('compares the built-in fallback shown on first edit, then protects an explicit opt-out', async () => {
+    const tracked = new Monitors(
+      web,
+      { store: notices, notifier: { receive: vi.fn() } },
+      probe,
+      () => now,
+      new BuiltinMonitors(web),
+    )
+    const id = LAUNCH_SITE.id
+    web.setNoticeChoice(id, 'phone', true)
+    const row = () => tracked.list().builtins!.find((m) => m.id === id)!
+    const previous = row()
+    expect(previous.phoneMin).toBeGreaterThan(0)
+    await tracked.action({ op: 'save', previous, monitor: { ...previous, phoneMin: 0 } })
+    await expect(tracked.action({ op: 'delete', id, previous })).rejects.toMatchObject({
+      status: 409,
+    })
+    expect(row()).toMatchObject({ phoneMin: 0, alerts: true })
   })
   it('deduplicates overlapping checks, honors schedule and pause, manual work does not change uptime', async () => {
     await save()
@@ -250,5 +300,55 @@ describe('owner monitors', () => {
     expect(summary.count).toBe(many.length)
     expect(summary.points).toHaveLength(144)
     expect(summary.points[0]?.ms).toBe(940)
+    expect(summary.diagnostics).toMatchObject({
+      medianMs: 120,
+      p95Ms: 120,
+      peakMs: 940,
+      peakAt: 23 * 60,
+    })
+  })
+  it('explains intermittent errors before escalation, separate from manual checks and missing data', () => {
+    const row = { manual: false, incident: false, days: null, streak: 0, detail: 'OK', ms: 80 }
+    const history = summarize(
+      [
+        { ...row, state: 'ok', at: 1 },
+        { ...row, state: 'failed', at: 2, ms: null, detail: 'Timed out' },
+        { ...row, state: 'unknown', at: 2, ms: null },
+        { ...row, state: 'warn', at: 3, ms: 1200, detail: 'Slow' },
+        { ...row, state: 'unknown', at: 4, ms: null, detail: 'No connection' },
+        { ...row, state: 'failed', at: 5, ms: 3000, manual: true },
+        { ...row, state: 'ok', at: 6, reset: true },
+      ],
+      0,
+      86400,
+      5,
+    )
+    expect(history).toMatchObject({
+      count: 3,
+      incidents: [],
+      points: [{ ms: 3000 }],
+      diagnostics: {
+        timed: 2,
+        medianMs: 640,
+        p95Ms: 1200,
+        peakMs: 1200,
+        peakAt: 3,
+        failed: 1,
+        warnings: 1,
+        unknown: 1,
+        recent: [
+          { at: 4, detail: 'No connection' },
+          { at: 3, detail: 'Slow' },
+          { at: 2, detail: 'Timed out' },
+        ],
+      },
+    })
+    expect(summarize([], 0, 86400).diagnostics).toMatchObject({
+      timed: 0,
+      medianMs: null,
+      p95Ms: null,
+      peakAt: null,
+      recent: [],
+    })
   })
 })

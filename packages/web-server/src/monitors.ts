@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { LAUNCH_SITE, type Notifier, type NotifyStore } from '@aico/notify'
 import {
   homeMinutes,
@@ -10,6 +11,7 @@ import {
   phoneMinutes,
 } from '@aico/shared/monitors'
 import { maskKnownSecrets } from '@aico/shared/secrets'
+import { siteChecks } from '@aico/shared/site-checks'
 import {
   type BuiltinMonitors,
   effectiveBuiltin,
@@ -120,6 +122,12 @@ export function summarize(
     : chartColumns
   let count = 0
   let down = 0
+  let warnings = 0
+  let unknown = 0
+  const recent: NonNullable<MonitorHistory['diagnostics']>['recent'] = []
+  const times: number[] = []
+  let peakAt: number | null = null
+  let peakMs: number | null = null
   const points = new Map<number, MonitorHistory['points'][number]>()
   let wasDown = false
   const incidents: MonitorHistory['incidents'] = []
@@ -154,6 +162,18 @@ export function summarize(
     if (state !== 'unknown') {
       count++
       if (state === 'failed') down++
+      if (state === 'warn') warnings++
+      if (ms !== null) {
+        times.push(ms)
+        if (peakMs === null || ms >= peakMs) {
+          peakMs = ms
+          peakAt = at
+        }
+      }
+    } else unknown++
+    if (state !== 'ok') {
+      recent.unshift({ at, ms, state, detail: sample.detail })
+      if (recent.length > siteChecks.tracking.recentIssues) recent.pop()
     }
     const open = incidents.at(-1)
     if (sample.outage && !wasDown && open?.end === null) open.end = at
@@ -162,8 +182,27 @@ export function summarize(
       incidents.push({ start: at, end: null, detail: sample.detail })
     if (!sample.incident && state === 'ok' && open?.end === null) open.end = at
   }
+  times.sort((a, b) => a - b)
+  const timed = times.length
+  const center = Math.floor(timed / 2)
+  const medianMs = !timed
+    ? null
+    : timed % 2
+      ? times[center]!
+      : Math.round((times[center - 1]! + times[center]!) / 2)
   return {
     start,
+    diagnostics: {
+      timed,
+      medianMs,
+      p95Ms: times[Math.ceil(timed * 0.95) - 1] ?? null,
+      peakAt,
+      peakMs,
+      failed: down,
+      warnings,
+      unknown,
+      recent,
+    },
     columns,
     points: [...points.values()],
     uptime: count ? (100 * (count - down)) / count : null,
@@ -240,6 +279,24 @@ export class Monitors {
     return { ...m, alerts: this.store.noticeChoice(m.id, 'phone') === true }
   }
 
+  // Compare the same effective settings both clients see, including changes
+  // from Notifications and legacy phone fallback. Observations never conflict.
+  private forEdit(id: unknown, previous: unknown, rules = this.preferences()) {
+    const current =
+      rules.monitors.find((m) => m.id === id) ?? rules.builtins?.find((m) => m.id === id)
+    if (
+      previous !== undefined &&
+      (!current ||
+        !isDeepStrictEqual(validated(previous, this.builtins), validated(current, this.builtins)))
+    )
+      throw new HttpError(
+        409,
+        'This monitor changed or was removed. Refresh Monitoring and try again.',
+      )
+    if (!current) throw new HttpError(404, 'This monitor no longer exists.')
+    return current
+  }
+
   async action(body: Record<string, unknown>): Promise<MonitorList | MonitorHistory> {
     if (body.op === 'list') return this.list()
     if (body.op === 'restore' && this.builtins) {
@@ -248,10 +305,12 @@ export class Monitors {
     }
     if (body.op === 'save') {
       const m = validated(body.monitor, this.builtins)
-      const previous = m.id ? this.get(m.id) : null
+      const rules = this.preferences()
+      const previous =
+        m.id || body.previous !== undefined ? this.forEdit(m.id, body.previous, rules) : null
       if (!previous) m.id = `site:custom-${randomBytes(10).toString('hex')}`
       if (
-        this.preferences().monitors.some(
+        rules.monitors.some(
           (other) => other.id !== m.id && sameService(m, other) && other.contains === m.contains,
         )
       )
@@ -268,7 +327,7 @@ export class Monitors {
       if (previous && (reset || restart)) this.retire(previous)
       return this.list()
     }
-    const m = this.get(body.id)
+    const m = body.op === 'delete' ? this.forEdit(body.id, body.previous) : this.get(body.id)
     switch (body.op) {
       case 'history': {
         if (body.days !== 1 && body.days !== 7) invalid('Choose one day or seven days.')
