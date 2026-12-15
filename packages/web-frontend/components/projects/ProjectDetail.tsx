@@ -2,7 +2,7 @@
 
 import { ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { ChangesView } from '@/components/changes/ChangesView'
 import { requestNewSession } from '@/lib/frame/new-session-request'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
@@ -32,9 +32,22 @@ import { PowerSheet } from './PowerSheet'
 import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import styles from './ProjectsPage.module.css'
 import { ProjectTimeTab } from './ProjectTimeTab'
-import { ProjectWorkflows } from './ProjectWorkflows'
 import { ProjectServices } from './ServicesDirectory'
 import { Timeline } from './Timeline'
+import { WorkflowWorkspace } from './WorkflowWorkspace'
+
+const ProjectWorkflows = lazy(() =>
+  import('./ProjectWorkflows').then(
+    (module) => ({ default: module.ProjectWorkflows }),
+    () => ({
+      default: () => (
+        <p role="alert">
+          Couldn’t load workflows. Reload the page to try again.
+        </p>
+      ),
+    }),
+  ),
+)
 
 function PlaceRow({
   place,
@@ -453,11 +466,11 @@ export function ProjectDetail({
             />
           )}
           {activeTab === 'workflows' && (
-            <ProjectWorkflows
-              key={project.id}
-              project={project.id}
-              viewer={auth.email}
-            />
+            <Suspense fallback={<p role="status">Loading workflows…</p>}>
+              <WorkflowWorkspace key={project.id} name={project.name}>
+                <ProjectWorkflows project={project.id} viewer={auth.email} />
+              </WorkflowWorkspace>
+            </Suspense>
           )}
           {activeTab === 'changes' && (
             <div className={styles.changesPanel}>

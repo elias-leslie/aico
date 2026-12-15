@@ -1,0 +1,48 @@
+.panel {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: transparent;
+  overflow: visible;
+}
+.panel:modal {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  box-sizing: border-box;
+  padding: 0 clamp(12px, 2vw, 32px) 24px;
+  background: var(--ink);
+  color: var(--bone);
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 68px;
+}
+.header {
+  position: sticky;
+  z-index: 5;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: max(8px, env(safe-area-inset-top)) 0 8px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--frame-edge);
+  background: var(--ink);
+}
+.header strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.header button {
+  flex: none;
+  min-height: 40px;
+}

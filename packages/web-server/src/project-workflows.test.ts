@@ -46,7 +46,8 @@ function fixture() {
   const assist = vi.fn<typeof assistWorkflow>()
   registerProjectWorkflows(router, { store, registry, users: () => users, assist })
   async function call(who: RequestUser, input?: unknown, project = 'app') {
-    const req = Readable.from(input ? [Buffer.from(JSON.stringify(input))] : []) as IncomingMessage
+    const json = typeof input === 'string' ? input : JSON.stringify(input)
+    const req = Readable.from(input ? [Buffer.from(json)] : []) as IncomingMessage
     req.method = input ? 'POST' : 'GET'
     const url = new URL('https://example.test/api/projects/' + project + '/workflows')
     let payload = ''
@@ -111,6 +112,47 @@ it('rejects empty workflows and broken destinations', async () => {
     expect((await call(owner, save({ ...shared, steps }))).status).toBe(422)
 })
 
+it('round-trips manual positions through shared edits and restores automatic layout on omission', async () => {
+  const { call } = fixture()
+  await call(owner, save(shared))
+  const [original] = (await call(editor)).body.workflows
+  expect(original.steps).toStrictEqual(proposal.steps)
+  const position = { x: -42.375, y: 0 }
+  const steps = [{ ...proposal.steps[0], position }, proposal.steps[1]]
+  expect((await call(other, save({ ...original, steps }))).status).toBe(403)
+  const result = await call(editor, save({ ...original, steps }))
+  expect(result.body.workflow.steps).toStrictEqual(steps)
+  expect(result.body.workflow.editors).toBeUndefined()
+  const [moved] = (await call(owner)).body.workflows
+  expect(moved).toMatchObject({ ...shared, steps, updatedBy: 'Editor' })
+  expect((await call(editor, save(original))).status).toBe(409)
+  const reset = await call(owner, save({ ...moved, steps: proposal.steps }))
+  expect(reset.body.workflow.steps).toStrictEqual(proposal.steps)
+  expect((await call(editor)).body.workflows[0].steps).toStrictEqual(proposal.steps)
+})
+
+it('rejects malformed and non-finite coordinates without storing a partial workflow', async () => {
+  const { call } = fixture()
+  for (const position of [
+    null,
+    [1, 2],
+    '1,2',
+    { x: 0 },
+    { y: 1 },
+    { x: '1', y: 2 },
+    { x: 1, y: null },
+    { x: true, y: 0 },
+    { x: 'overflow', y: 0 },
+    { x: 0, y: 'overflow' },
+  ]) {
+    const steps = [proposal.steps[0], { ...proposal.steps[1], position }]
+    // A JSON number can overflow a JS double. JSON.stringify(Infinity) would send null.
+    const json = JSON.stringify(save({ ...shared, steps })).replace('"overflow"', '1e400')
+    expect((await call(owner, json)).status).toBe(422)
+  }
+  expect((await call(owner)).body.workflows).toEqual([])
+})
+
 it('returns unsaved proposals, reviews only saved content, and checks versions again after AI returns', async () => {
   const { call, assist } = fixture()
   const brief = { action: 'generate', brief: 'Sign up for the pilot' }
@@ -121,7 +163,13 @@ it('returns unsaved proposals, reviews only saved content, and checks versions a
   expect((await call(owner)).body.workflows).toEqual([])
   const {
     body: { workflow },
-  } = await call(owner, save(shared))
+  } = await call(
+    owner,
+    save({
+      ...shared,
+      steps: [{ ...proposal.steps[0], position: { x: 10, y: 30 } }, proposal.steps[1]],
+    }),
+  )
   const review = { action: 'review', workflow: { ...workflow, notes: 'Override' } }
   const result = { findings: ['Check timing.'], model: 'demo' }
   assist.mockResolvedValueOnce(result)
@@ -138,4 +186,26 @@ it('returns unsaved proposals, reviews only saved content, and checks versions a
   expect((await call(editor, review)).status).toBe(409)
   expect((await call(editor, review)).status).toBe(409)
   expect(assist).toHaveBeenCalledTimes(3)
+})
+
+it('persists explicit exits and rejects conflicting choices or invalid end markers', async () => {
+  const { call, assist } = fixture()
+  const steps = [
+    { ...proposal.steps[0], terminal: false, branches: [] },
+    { ...proposal.steps[1], terminal: true },
+  ]
+  const saved = await call(owner, save({ ...shared, steps }))
+  expect(saved.body.workflow.steps).toStrictEqual(steps)
+  const [workflow] = (await call(editor)).body.workflows
+  expect(workflow.steps).toStrictEqual(steps)
+  for (const terminal of [null, 0, 'false', {}, true]) {
+    const invalid = [{ ...proposal.steps[0], terminal }, steps[1]]
+    expect((await call(editor, save({ ...workflow, steps: invalid }))).status).toBe(422)
+  }
+  assist.mockResolvedValueOnce({ findings: ['Check the outcome.'], model: 'demo' })
+  await call(editor, { action: 'review', workflow })
+  expect(assist).toHaveBeenCalledWith(
+    { action: 'review', workflow: { ...proposal, steps, notes: shared.notes } },
+    expect.any(String),
+  )
 })

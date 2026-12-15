@@ -7,86 +7,30 @@ import type {
   WorkflowReview,
 } from '@aico/shared/project-workflow'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { ArrowRight, Pencil, Plus, Sparkles } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
+import { Pencil, Plus, Sparkles } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
+import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import shared from './ProjectsPage.module.css'
 import css from './ProjectWorkflows.module.css'
-import {
-  type Draft,
-  newDraft,
-  numbered,
-  WorkflowEditor,
-} from './WorkflowEditor'
+import { type Draft, newDraft, numbered } from './WorkflowEditor'
+import { EarlierEdits, WorkflowView } from './WorkflowView'
 
-function Diagram({ item }: { item: Draft }) {
-  const prefix = useId()
+interface WorkflowProps {
+  project: string
+  viewer: string | null
+}
+
+export function ProjectWorkflows(props: WorkflowProps) {
   return (
-    <>
-      <h2>{item.title}</h2>
-      {item.summary && <p>{item.summary}</p>}
-      <ol className={css.steps}>
-        {numbered(item.steps).map(({ value: step, number }) => (
-          <li key={number} tabIndex={-1} id={prefix + number}>
-            <span className={css.number} aria-hidden>
-              {number}
-            </span>
-            <div>
-              <strong>{step.title}</strong>
-              {step.detail && <p>{step.detail}</p>}
-              {step.branches.length > 0 && (
-                <div className={css.row}>
-                  {numbered(step.branches).map(
-                    ({ value: { label, to }, number: choice }) => (
-                      <button
-                        key={choice}
-                        type="button"
-                        className={css.branch}
-                        onClick={() => {
-                          const target = document.getElementById(prefix + to)
-                          target?.focus({ preventScroll: true })
-                          target?.scrollIntoView?.({ block: 'center' })
-                        }}
-                      >
-                        {label} <ArrowRight size={14} aria-hidden /> {to}.{' '}
-                        {item.steps[to - 1]?.title}
-                      </button>
-                    ),
-                  )}
-                </div>
-              )}
-            </div>
-          </li>
-        ))}
-      </ol>
-      {item.questions.length > 0 && (
-        <details className={css.questions}>
-          <summary>Questions ({item.questions.length})</summary>
-          <ol>
-            {numbered(item.questions).map(({ value: question, number }) => (
-              <li key={number}>{question}</li>
-            ))}
-          </ol>
-        </details>
-      )}
-      {item.notes && (
-        <div className={css.card}>
-          <h3>Shared notes</h3>
-          <p>{item.notes}</p>
-        </div>
-      )}
-      {item.source && <small>Source · {item.source}</small>}
-    </>
+    <WorkflowListView
+      key={JSON.stringify([props.project, props.viewer])}
+      {...props}
+    />
   )
 }
 
-export function ProjectWorkflows({
-  project,
-  viewer,
-}: {
-  project: string
-  viewer: string | null
-}) {
+function WorkflowListView({ project, viewer }: WorkflowProps) {
   const url = `/api/projects/${encodeURIComponent(project)}/workflows`
   const client = useQueryClient()
   const queryKey = ['project-workflows', project, viewer]
@@ -98,11 +42,15 @@ export function ProjectWorkflows({
     gcTime: 0,
   })
   const [selected, setSelected] = useState<string>()
+  const desktop = useMediaQuery('(min-width: 768px)')
+  const [diagram, setDiagram] = useState<boolean>()
   const [draft, setDraft] = useState<Draft>()
   const [previous, setPrevious] = useState<Draft>()
   const [brief, setBrief] = useState<string>()
   const [generated, setGenerated] = useState<string>()
-  const [review, setReview] = useState<WorkflowReview & { version: string }>()
+  const [review, setReview] = useState<
+    WorkflowReview & { id: string; version: string }
+  >()
   const [busy, setBusy] = useState<string>()
   const [error, setError] = useState<string>()
   const top = useRef<HTMLElement>(null)
@@ -113,19 +61,39 @@ export function ProjectWorkflows({
   }, [ready])
   const item =
     list?.workflows.find((w) => w.id === selected) ?? list?.workflows[0]
+  const visible = draft ?? item
   const latest = draft?.id && list?.workflows.find((w) => w.id === draft.id)
-  const stale = !!draft?.id && (!latest || latest.version !== draft.version)
+  const stale = !!latest && latest.version !== draft?.version
+  const denied = query.error instanceof ApiError && query.error.status === 403
+  const removed =
+    !!list &&
+    ((!!draft?.id && !latest) ||
+      (!!review &&
+        !list.workflows.some((workflow) => workflow.id === review.id)))
   const findings =
-    review && item?.version === review.version ? review : undefined
-  function reset() {
+    review && item?.id === review.id && item.version === review.version
+      ? review
+      : undefined
+  const reset = useCallback(() => {
     setDraft(undefined)
     setPrevious(undefined)
     setBrief(undefined)
     setGenerated(undefined)
     setError(undefined)
     setReview(undefined)
-    top.current?.scrollIntoView?.({ block: 'nearest' })
-  }
+    top.current?.scrollIntoView?.({ block: 'start' })
+  }, [])
+
+  useEffect(() => {
+    if (stale || error) top.current?.scrollIntoView?.({ block: 'start' })
+  }, [stale, error])
+
+  useEffect(() => {
+    if (!removed && !denied) return
+    reset()
+    setSelected(undefined)
+    setError('This workflow is no longer available.')
+  }, [removed, denied, reset])
 
   async function post<T>(
     action: string,
@@ -142,6 +110,20 @@ export function ProjectWorkflows({
       })
       done(result)
     } catch (e) {
+      if (e instanceof ApiError && e.status === 403) {
+        reset()
+        setSelected(undefined)
+        const id = action === 'review' ? item?.id : draft?.id
+        if (id)
+          client.setQueryData<WorkflowList>(
+            queryKey,
+            (old) =>
+              old && {
+                ...old,
+                workflows: old.workflows.filter((w) => w.id !== id),
+              },
+          )
+      }
       setError(
         e instanceof Error ? e.message : 'Could not update the workflow.',
       )
@@ -171,85 +153,97 @@ export function ProjectWorkflows({
         setSelected(workflow.id)
         reset()
         void query.refetch()
-        top.current?.scrollIntoView?.({ block: 'start' })
       },
     )
   }
 
-  if (!list || (query.error instanceof ApiError && query.error.status === 403))
+  if (!list || denied)
     return query.isError ? (
       <p role="alert">{query.error.message}</p>
     ) : (
       <p role="status">Loading workflows…</p>
     )
+  if (removed) return <p role="alert">This workflow is no longer available.</p>
 
   return (
     <section ref={top} aria-label="Project workflows" className={css.root}>
-      {!draft && brief === undefined && (
-        <>
-          {list.workflows.length > 1 && (
-            <div
-              className={css.picker}
-              role="group"
-              aria-label="Choose workflow"
+      {!draft && brief === undefined && list.workflows.length > 1 && (
+        <div className={css.picker} role="group" aria-label="Choose workflow">
+          {list.workflows.map((w) => (
+            <button
+              key={w.id}
+              type="button"
+              disabled={!!busy}
+              aria-pressed={item?.id === w.id}
+              onClick={() => {
+                reset()
+                setSelected(w.id)
+              }}
             >
-              {list.workflows.map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  disabled={!!busy}
-                  aria-pressed={item?.id === w.id}
-                  onClick={() => {
-                    reset()
-                    setSelected(w.id)
-                  }}
-                >
-                  {w.title}
-                </button>
-              ))}
-            </div>
-          )}
+              {w.title}
+            </button>
+          ))}
+        </div>
+      )}
+      {brief !== undefined && (
+        <div className={css.body}>
+          <label>
+            Describe the workflow or paste your notes
+            <textarea
+              className={shared.input}
+              rows={6}
+              maxLength={32000}
+              disabled={!!busy}
+              value={brief}
+              onChange={(e) => setBrief(e.target.value)}
+            />
+          </label>
+          <small>You can review and edit the draft before saving.</small>
           <div className={css.row}>
-            {list.owner && (
-              <>
-                <button
-                  type="button"
-                  className="lantern-btn small"
-                  disabled={!!busy}
-                  onClick={() => {
-                    reset()
-                    setDraft(newDraft())
-                  }}
-                >
-                  <Plus size={15} aria-hidden />
-                  New workflow
-                </button>
-                <button
-                  type="button"
-                  className="lantern-btn small"
-                  disabled={!!busy}
-                  onClick={() => {
-                    reset()
-                    setBrief('')
-                  }}
-                >
-                  <Sparkles size={15} aria-hidden />
-                  Generate with AI
-                </button>
-              </>
-            )}
+            <button
+              type="button"
+              className="lantern-btn small primary"
+              disabled={!brief.trim() || !!busy}
+              onClick={() =>
+                void post<{ proposal: WorkflowContent; model: string }>(
+                  'generate',
+                  { brief },
+                  ({ proposal, model }) => {
+                    setGenerated(model)
+                    setDraft({ ...newDraft(), ...proposal })
+                    setBrief(undefined)
+                  },
+                )
+              }
+            >
+              {busy ? 'Generating…' : 'Generate draft'}
+            </button>
+            <button
+              type="button"
+              disabled={!!busy}
+              className="lantern-btn small ghost"
+              onClick={reset}
+            >
+              Cancel
+            </button>
           </div>
-          {item ? (
-            <article className={css.body}>
+        </div>
+      )}
+      {brief === undefined && visible && (
+        <WorkflowView
+          key={`${visible.id}:${visible.version}`}
+          item={visible}
+          list={list}
+          busy={!!busy}
+          diagram={diagram ?? desktop}
+          setDiagram={setDiagram}
+          setDraft={setDraft}
+          onSave={draft ? save : undefined}
+        >
+          {!draft && item && (
+            <>
               <div className={css.row}>
-                <small className={css.grow}>
-                  Updated by {item.updatedBy} ·{' '}
-                  {new Date(item.updatedAt).toLocaleString()}
-                  {item.editors &&
-                    (item.editors.length
-                      ? ` · Shared with ${item.editors.length}`
-                      : ' · Only you')}
-                </small>
+                <h2 className={css.grow}>{item.title}</h2>
                 <button
                   type="button"
                   className="lantern-btn small"
@@ -268,7 +262,11 @@ export function ProjectWorkflows({
                       'review',
                       { workflow: { id: item.id, version: item.version } },
                       (result) =>
-                        setReview({ ...result, version: item.version }),
+                        setReview({
+                          ...result,
+                          id: item.id,
+                          version: item.version,
+                        }),
                     )
                   }
                 >
@@ -321,107 +319,51 @@ export function ProjectWorkflows({
                   </div>
                 </section>
               )}
-              <Diagram item={item} />
-            </article>
-          ) : (
-            <p>
-              {list.owner
-                ? 'Create a workflow or generate one from your notes.'
-                : 'No workflows have been shared with you yet.'}
-            </p>
+              {item.summary && <p>{item.summary}</p>}
+            </>
           )}
-        </>
-      )}
-      {brief !== undefined && (
-        <div className={css.body}>
-          <label>
-            Describe the workflow or paste your notes
-            <textarea
-              className={shared.input}
-              rows={6}
-              maxLength={32000}
-              disabled={!!busy}
-              value={brief}
-              onChange={(e) => setBrief(e.target.value)}
-            />
-          </label>
-          <small>You can review and edit the draft before saving.</small>
-          <div className={css.row}>
-            <button
-              type="button"
-              className="lantern-btn small primary"
-              disabled={!brief.trim() || !!busy}
-              onClick={() =>
-                void post<{ proposal: WorkflowContent; model: string }>(
-                  'generate',
-                  { brief },
-                  ({ proposal, model }) => {
-                    setGenerated(model)
-                    setDraft({ ...newDraft(), ...proposal })
-                    setBrief(undefined)
-                  },
-                )
-              }
-            >
-              {busy ? 'Generating…' : 'Generate draft'}
-            </button>
-            <button
-              type="button"
-              disabled={!!busy}
-              className="lantern-btn small ghost"
-              onClick={reset}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      )}
-      {draft && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault()
-            save()
-          }}
-        >
-          <div className={css.bar}>
-            <strong className={css.grow}>
-              {draft.id
-                ? 'Edit workflow'
-                : generated
-                  ? 'Review AI draft'
-                  : 'New workflow'}
-            </strong>
-            <button
-              type="button"
-              className="lantern-btn small ghost"
-              disabled={!!busy}
-              onClick={reset}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="lantern-btn primary small"
-              disabled={stale || !!busy}
-            >
-              {busy ? 'Saving…' : 'Save workflow'}
-            </button>
-          </div>
-          {generated && (
-            <small>
-              Draft by {generated}. Check the steps and choices before saving.
-            </small>
-          )}
-          {previous && (
-            <details className={css.questions}>
-              <summary>Your earlier edits</summary>
-              <Diagram item={previous} />
-            </details>
-          )}
-          {stale && (
-            <div role="alert" className={css.card}>
-              {latest ? (
-                <>
+          {draft && (
+            <>
+              <div className={css.bar}>
+                <strong className={css.grow}>
+                  {draft.id
+                    ? 'Edit workflow'
+                    : generated
+                      ? 'Review AI draft'
+                      : 'New workflow'}
+                </strong>
+                <button
+                  type="button"
+                  className="lantern-btn small ghost"
+                  disabled={!!busy}
+                  onClick={reset}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="lantern-btn primary small"
+                  disabled={stale || !!busy}
+                >
+                  {busy ? 'Saving…' : 'Save workflow'}
+                </button>
+              </div>
+              {generated && (
+                <small>
+                  Draft by {generated}. Check the steps and choices before
+                  saving.
+                </small>
+              )}
+              {previous && (
+                <EarlierEdits
+                  item={previous}
+                  current={draft}
+                  onRestore={setDraft}
+                  disabled={!!busy || stale}
+                />
+              )}
+              {stale && latest && (
+                <div role="alert" className={css.card}>
                   <strong>{latest.updatedBy} saved another version.</strong>
                   <p>
                     Open the latest copy to continue editing. Your earlier edits
@@ -440,18 +382,64 @@ export function ProjectWorkflows({
                       Edit latest copy
                     </button>
                   </div>
-                </>
-              ) : (
-                'This workflow is no longer available.'
+                </div>
               )}
-            </div>
+            </>
           )}
-          <fieldset className={css.body} disabled={!!busy}>
-            <WorkflowEditor draft={draft} setDraft={setDraft} list={list} />
-          </fieldset>
-        </form>
+          {error && !stale && (
+            <p role="alert" className={css.error}>
+              {error}
+            </p>
+          )}
+        </WorkflowView>
       )}
-      {error && !stale && (
+      {!draft &&
+        brief === undefined &&
+        (item ? (
+          <small className={css.meta}>
+            Updated by {item.updatedBy} ·{' '}
+            {new Date(item.updatedAt).toLocaleString()}
+            {item.editors &&
+              (item.editors.length
+                ? ` · Shared with ${item.editors.length}`
+                : ' · Only you')}
+          </small>
+        ) : (
+          <p>
+            {list.owner
+              ? 'Create a workflow or generate one from your notes.'
+              : 'No workflows have been shared with you yet.'}
+          </p>
+        ))}
+      {list.owner && !draft && brief === undefined && (
+        <div className={css.create}>
+          <button
+            type="button"
+            className="lantern-btn small"
+            disabled={!!busy}
+            onClick={() => {
+              reset()
+              setDraft(newDraft())
+            }}
+          >
+            <Plus size={15} aria-hidden />
+            New workflow
+          </button>
+          <button
+            type="button"
+            className="lantern-btn small"
+            disabled={!!busy}
+            onClick={() => {
+              reset()
+              setBrief('')
+            }}
+          >
+            <Sparkles size={15} aria-hidden />
+            Generate with AI
+          </button>
+        </div>
+      )}
+      {error && (brief !== undefined || !visible) && (
         <p role="alert" className={css.error}>
           {error}
         </p>

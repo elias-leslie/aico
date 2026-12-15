@@ -12,7 +12,12 @@ export type Draft = WorkflowContent &
   Pick<ProjectWorkflow, 'source' | 'notes' | 'editors'> &
   Partial<Pick<ProjectWorkflow, 'id' | 'version'>>
 
-const emptyStep = (): WorkflowStep => ({ title: '', detail: '', branches: [] })
+export const emptyStep = (): WorkflowStep => ({
+  title: '',
+  detail: '',
+  terminal: false,
+  branches: [],
+})
 export const newDraft = (): Draft => ({
   title: '',
   summary: '',
@@ -73,6 +78,167 @@ function Remove({
   )
 }
 
+export function StepEditor({
+  steps,
+  index: i,
+  onChange,
+  onSelect,
+}: {
+  steps: WorkflowStep[]
+  index: number
+  onChange: (steps: WorkflowStep[], select?: number) => void
+  onSelect: (index: number) => void
+}) {
+  const step = steps[i]
+  const number = i + 1
+  const update = (patch: Partial<WorkflowStep>) =>
+    onChange(replace(steps, i, { ...step, ...patch }))
+  const incoming = steps.findIndex(
+    (other, j) =>
+      i !== j && other.branches.some((branch) => branch.to === i + 1),
+  )
+  return (
+    <section
+      data-step={i}
+      onFocus={() => onSelect(i)}
+      aria-label={`Step ${number}`}
+      className={css.stepEditor}
+    >
+      <div className={css.row}>
+        <strong tabIndex={-1} className={css.grow}>
+          Step {number}
+        </strong>
+        <button
+          type="button"
+          className="lantern-btn small ghost"
+          aria-label={`Move step ${number} up`}
+          disabled={!i}
+          onClick={() => onChange(reorder(steps, i, i - 1), i - 1)}
+        >
+          <ArrowUp size={16} aria-hidden />
+        </button>
+        <button
+          type="button"
+          className="lantern-btn small ghost"
+          aria-label={`Move step ${number} down`}
+          disabled={i === steps.length - 1}
+          onClick={() => onChange(reorder(steps, i, i + 1), i + 1)}
+        >
+          <ArrowDown size={16} aria-hidden />
+        </button>
+        <Remove
+          label={`Remove step ${number}`}
+          disabled={steps.length === 1 || incoming !== -1}
+          remove={() =>
+            onChange(reorder(steps, i, null), Math.min(i, steps.length - 2))
+          }
+        />
+      </div>
+      <label>
+        Step {number} name
+        <input
+          className={shared.input}
+          pattern={String.raw`.*\S.*`}
+          required
+          maxLength={240}
+          value={step.title}
+          onChange={(e) => update({ title: e.target.value })}
+        />
+      </label>
+      <label>
+        Details
+        <textarea
+          className={shared.input}
+          rows={Math.max(3, step.detail.split('\n').length)}
+          maxLength={8000}
+          value={step.detail}
+          onChange={(e) => update({ detail: e.target.value })}
+        />
+      </label>
+      {!step.branches.length && (
+        <label className={css.check}>
+          <input
+            type="checkbox"
+            checked={!!step.terminal}
+            onChange={(event) => update({ terminal: event.target.checked })}
+          />
+          End path here
+        </label>
+      )}
+      {numbered(step.branches).map(
+        ({ value: branch, number: choice, index: j }) => {
+          const set = (value: typeof branch | null) =>
+            update({ branches: replace(step.branches, j, value) })
+          return (
+            <div
+              key={choice}
+              className={css.choice}
+              role="group"
+              aria-label={`Choice ${choice} in step ${number}`}
+            >
+              <label>
+                Choice
+                <input
+                  required
+                  pattern={String.raw`.*\S.*`}
+                  className={shared.input}
+                  value={branch.label}
+                  maxLength={240}
+                  onChange={(e) => set({ ...branch, label: e.target.value })}
+                />
+              </label>
+              <label>
+                Go to
+                <select
+                  className={shared.input}
+                  value={branch.to}
+                  onChange={(e) =>
+                    set({ ...branch, to: Number(e.target.value) })
+                  }
+                >
+                  {numbered(steps).map(({ value: s, number: to }) => (
+                    <option key={to} value={to}>
+                      {to}. {s.title}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <Remove
+                label={`Remove choice ${choice} in step ${number}`}
+                remove={() => set(null)}
+              />
+            </div>
+          )
+        },
+      )}
+      {!step.terminal && (
+        <div>
+          <button
+            className="lantern-btn ghost small"
+            type="button"
+            onClick={() =>
+              update({
+                branches: [
+                  ...step.branches,
+                  { label: '', to: Math.min(steps.length, i + 2) },
+                ],
+              })
+            }
+          >
+            <Plus size={14} aria-hidden />
+            Add choice
+          </button>
+        </div>
+      )}
+      {incoming !== -1 && (
+        <small>
+          To remove this step, redirect the choice in step {incoming + 1} first.
+        </small>
+      )}
+    </section>
+  )
+}
+
 export function WorkflowEditor({
   draft,
   setDraft,
@@ -82,169 +248,11 @@ export function WorkflowEditor({
   setDraft: (next: Draft) => void
   list: WorkflowList
 }) {
-  const { steps, questions, editors = [] } = draft
+  const { questions, editors = [] } = draft
   const change = (patch: Partial<Draft>) => setDraft({ ...draft, ...patch })
 
   return (
     <>
-      <label>
-        Workflow name
-        <input
-          required
-          className={shared.input}
-          maxLength={240}
-          value={draft.title}
-          onChange={(e) => change({ title: e.target.value })}
-        />
-      </label>
-      <label>
-        Purpose
-        <textarea
-          className={shared.input}
-          rows={2}
-          maxLength={4000}
-          value={draft.summary}
-          onChange={(e) => change({ summary: e.target.value })}
-        />
-      </label>
-      <h3>Steps</h3>
-      {numbered(steps).map(({ value: step, number, index: i }) => {
-        const update = (patch: Partial<WorkflowStep>) =>
-          change({ steps: replace(steps, i, { ...step, ...patch }) })
-        const incoming = steps.findIndex(
-          (other, j) =>
-            i !== j && other.branches.some((branch) => branch.to === i + 1),
-        )
-        return (
-          <section
-            key={number}
-            aria-label={`Step ${number}`}
-            className={css.card}
-          >
-            <div className={css.row}>
-              <strong className={css.grow}>Step {number}</strong>
-              <button
-                type="button"
-                className="lantern-btn small ghost"
-                aria-label={`Move step ${number} up`}
-                disabled={!i}
-                onClick={() => change({ steps: reorder(steps, i, i - 1) })}
-              >
-                <ArrowUp size={16} aria-hidden />
-              </button>
-              <button
-                type="button"
-                className="lantern-btn small ghost"
-                aria-label={`Move step ${number} down`}
-                disabled={i === steps.length - 1}
-                onClick={() => change({ steps: reorder(steps, i, i + 1) })}
-              >
-                <ArrowDown size={16} aria-hidden />
-              </button>
-              <Remove
-                label={`Remove step ${number}`}
-                disabled={steps.length === 1 || incoming !== -1}
-                remove={() => change({ steps: reorder(steps, i, null) })}
-              />
-            </div>
-            {incoming !== -1 && (
-              <small>
-                To remove this step, first redirect the choice in step{' '}
-                {incoming + 1}.
-              </small>
-            )}
-            <label>
-              Step {number} name
-              <input
-                className={shared.input}
-                required
-                maxLength={240}
-                value={step.title}
-                onChange={(e) => update({ title: e.target.value })}
-              />
-            </label>
-            <label>
-              Details
-              <textarea
-                className={shared.input}
-                rows={Math.max(2, step.detail.split('\n').length)}
-                maxLength={8000}
-                value={step.detail}
-                onChange={(e) => update({ detail: e.target.value })}
-              />
-            </label>
-            {numbered(step.branches).map(
-              ({ value: branch, number: choice, index: j }) => {
-                const set = (value: typeof branch | null) =>
-                  update({ branches: replace(step.branches, j, value) })
-                return (
-                  <div key={choice} className={css.choice}>
-                    <label>
-                      Choice
-                      <input
-                        required
-                        className={shared.input}
-                        value={branch.label}
-                        maxLength={240}
-                        onChange={(e) =>
-                          set({ ...branch, label: e.target.value })
-                        }
-                      />
-                    </label>
-                    <label>
-                      Go to
-                      <select
-                        className={shared.input}
-                        value={branch.to}
-                        onChange={(e) =>
-                          set({ ...branch, to: Number(e.target.value) })
-                        }
-                      >
-                        {numbered(steps).map(({ value: s, number: to }) => (
-                          <option key={to} value={to}>
-                            {to}. {s.title}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                    <Remove
-                      label={`Remove choice ${choice} in step ${number}`}
-                      remove={() => set(null)}
-                    />
-                  </div>
-                )
-              },
-            )}
-            <div>
-              <button
-                className="lantern-btn ghost small"
-                type="button"
-                onClick={() =>
-                  update({
-                    branches: [
-                      ...step.branches,
-                      { label: '', to: Math.min(steps.length, i + 2) },
-                    ],
-                  })
-                }
-              >
-                <Plus size={14} aria-hidden />
-                Add choice
-              </button>
-            </div>
-          </section>
-        )
-      })}
-      <div>
-        <button
-          type="button"
-          className="lantern-btn small"
-          onClick={() => change({ steps: [...steps, emptyStep()] })}
-        >
-          <Plus size={14} aria-hidden />
-          Add step
-        </button>
-      </div>
       <h3>Questions</h3>
       {numbered(questions).map(({ value: q, number, index: i }) => (
         <div key={number} className={css.row}>

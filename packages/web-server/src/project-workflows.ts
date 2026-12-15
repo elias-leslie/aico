@@ -54,6 +54,13 @@ function lines(value: unknown) {
   return value.map((line) => line.trim())
 }
 
+function position(value: unknown) {
+  const { x, y } = objectBody(value)
+  if (typeof x !== 'number' || !Number.isFinite(x) || typeof y !== 'number' || !Number.isFinite(y))
+    throw new HttpError(422, 'Each step position needs two finite coordinates.')
+  return { x, y }
+}
+
 function parseContent(raw: unknown): WorkflowContent {
   const input = objectBody(raw)
   const steps = input.steps
@@ -66,9 +73,15 @@ function parseContent(raw: unknown): WorkflowContent {
       const step = objectBody(item)
       const branches = step.branches ?? []
       if (!Array.isArray(branches)) throw new HttpError(422, 'Check the choices in each step.')
+      if (step.terminal !== undefined && typeof step.terminal !== 'boolean')
+        throw new HttpError(422, 'Check which steps end a path.')
+      if (step.terminal && branches.length)
+        throw new HttpError(422, 'Remove the choices before ending a path here.')
       return {
         title: heading(step, 'title'),
         detail: optionalString(step, 'detail', { max: 8000 })?.trim() ?? '',
+        ...(step.position === undefined ? {} : { position: position(step.position) }),
+        ...(step.terminal === undefined ? {} : { terminal: step.terminal }),
         branches: branches.map((b) => {
           const branch = objectBody(b)
           const to = branch.to
@@ -158,7 +171,7 @@ export function registerProjectWorkflows(router: Router, deps: Deps) {
     )
       throw denied()
     const visible = (row: Row | null) =>
-      row?.projectId === id && (owner || row.workflow.editors.includes(email!))
+      row?.projectId === id && (owner || (!!email && row.workflow.editors.includes(email)))
     function present(workflow: Stored): ProjectWorkflow {
       const { editors, ...shared } = workflow
       return owner ? { ...shared, editors } : shared
@@ -205,8 +218,9 @@ export function registerProjectWorkflows(router: Router, deps: Deps) {
       if (action === 'review') {
         if (!prior) throw new HttpError(422, 'Save the workflow before reviewing it.')
         const { title, summary, steps, questions, notes } = prior
+        const content = steps.map(({ position: _position, ...step }) => step)
         const review = await assist(
-          { action, workflow: { title, summary, steps, questions, notes } },
+          { action, workflow: { title, summary, steps: content, questions, notes } },
           cwd,
         )
         current()

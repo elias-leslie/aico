@@ -1,13 +1,18 @@
 .root {
+  --workspace-top: 0px;
   min-width: 0;
   scroll-margin-top: 54px;
-  container-type: inline-size;
+  container: workflow / inline-size;
   color: var(--bone);
   overflow-wrap: anywhere;
   font: 14px / 1.5 var(--font-ui);
   padding: 8px 0 20px;
 }
+dialog:modal .root {
+  --workspace-top: calc(49px + max(8px, env(safe-area-inset-top)));
+}
 .root :is(button, summary, li):focus-visible,
+.inspector:focus-visible,
 .steps > li:focus {
   outline: 2px solid var(--lantern);
   outline-offset: 3px;
@@ -33,11 +38,20 @@
   font-size: 13px;
 }
 .row,
+.tools,
+.create,
 .bar {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
+}
+.create {
+  margin-top: 16px;
+}
+.meta {
+  display: block;
+  padding-top: 8px;
 }
 .picker {
   display: grid;
@@ -65,24 +79,124 @@
   flex: 1 1 190px;
   min-width: 0;
 }
-.row + p {
-  margin-top: 14px;
-}
 .body,
+.fields,
+.workspace,
+.headingFields,
+.inspector,
+.stepEditor,
 .card {
   min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   margin: 0;
-  padding: 12px 0;
+  padding: 0;
   border: 0;
 }
+.body {
+  padding: 10px 0;
+}
+.headingFields {
+  align-items: start;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+.switcher {
+  display: flex;
+  gap: 3px;
+  margin-right: auto;
+  border-radius: 10px;
+  border: 1px solid var(--paper-veil);
+  background: var(--paper);
+  padding: 3px;
+}
+.body:has(.bar) .switcher {
+  scroll-margin-top: 68px;
+}
+.switcher button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 6px 12px;
+  min-height: 32px;
+  border-radius: 6px;
+  font: 600 13px / 1.3 var(--font-ui);
+  color: color-mix(in srgb, var(--mist) 55%, var(--bone));
+  cursor: pointer;
+}
+.switcher button:hover {
+  color: var(--bone);
+}
+.switcher button[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--bone);
+}
+.workspace {
+  align-items: start;
+  isolation: isolate;
+}
+.stepEditor,
+.inspector,
 .card {
   padding: 14px;
   background: var(--paper);
   border-radius: 12px;
   border: 1px solid var(--frame-edge);
-  gap: 8px;
+  gap: 10px;
+}
+.stepEditor {
+  container-type: inline-size;
+}
+.stepEditor strong,
+.bar strong {
+  flex: 1 1 auto;
+}
+.stepEditor textarea {
+  max-height: 40dvh;
+}
+.stepEditor input,
+.stepEditor strong,
+.stepEditor select,
+.stepEditor textarea,
+.inspector {
+  scroll-margin-block: 84px 16px;
+}
+.stepEditor strong {
+  scroll-margin-bottom: 160px;
+}
+.stepNumber {
+  margin-right: auto;
+  color: var(--lantern);
+  font-variant-numeric: tabular-nums;
+}
+.root .trail {
+  font-variant-numeric: tabular-nums;
+  color: color-mix(in srgb, var(--mist) 55%, var(--bone));
+}
+.root .inspector h3 {
+  font: 600 19px / 1.25 var(--font-ui);
+}
+.inspector p {
+  line-height: 1.6;
+}
+.end {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--jade);
+  font-weight: 600;
+}
+@container (min-width: 790px) {
+  .workspace[data-split="true"] {
+    grid-template-columns: minmax(0, 1fr) clamp(304px, 35cqi, 340px);
+  }
+  .workspace[data-split="true"] > :is(.inspector, .stepEditor) {
+    position: sticky;
+    top: calc(var(--workspace-top) + 70px);
+    max-height: calc(100dvh - var(--workspace-top) - 96px);
+    overflow-y: auto;
+  }
 }
 .steps {
   margin: 8px 0;
@@ -100,7 +214,7 @@
 .steps > li:last-child {
   padding-bottom: 0;
 }
-.steps > li:not(:last-child)::after {
+.steps > li:not(:last-child, [data-end="true"])::after {
   content: "";
   position: absolute;
   left: 14px;
@@ -114,7 +228,7 @@
   line-height: 30px;
 }
 .steps p {
-  margin: 2px 0 8px;
+  margin: 2px 0;
 }
 .number {
   display: grid;
@@ -126,22 +240,44 @@
   border-radius: 50%;
   background: var(--paper);
 }
+.steps [aria-current="step"] .number {
+  color: var(--ink);
+  background: var(--lantern);
+}
+.choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.inspector .choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
 .branch {
-  color: var(--lantern);
+  display: grid;
+  grid-template-columns: fit-content(45%) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-height: 44px;
+  color: var(--bone);
   background: var(--paper);
   border-radius: 8px;
-  border: 1px solid var(--frame-edge);
+  border: 1px solid var(--paper-veil);
   font: inherit;
   text-align: left;
-  padding: 6px 10px;
+  padding: 9px 12px;
   cursor: pointer;
 }
+.branch span:first-child,
 .branch svg {
-  display: inline-block;
-  vertical-align: middle;
+  color: var(--lantern);
+  font-weight: 600;
 }
 .branch:hover {
-  border-color: currentColor;
+  background: var(--term-accent-soft);
+  border-color: var(--lantern);
 }
 .questions {
   border-block: 1px solid var(--frame-edge);
@@ -168,13 +304,31 @@
 .root .check {
   display: flex;
   align-items: center;
+  min-height: 44px;
+  cursor: pointer;
   gap: 8px;
   accent-color: var(--lantern);
+}
+.root .check input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+@media (pointer: coarse), (max-width: 1023px) {
+  .root :global(.lantern-btn),
+  .switcher button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .root :is(input:not([type="checkbox"]), textarea, select) {
+    min-height: 44px;
+    font-size: 16px;
+  }
 }
 .bar {
   position: sticky;
   z-index: 1;
-  top: 0;
+  top: var(--workspace-top);
   padding: 10px 0;
   background: var(--ink);
   border-bottom: 1px solid var(--frame-edge);
@@ -188,25 +342,45 @@
 .error {
   color: var(--term-error-text);
 }
-@container (max-width: 500px) {
-  .root :is(input:not([type="checkbox"]), textarea, select) {
-    font-size: 16px;
-    min-height: 44px;
-  }
-  .root button {
-    min-height: 44px;
-    min-width: 44px;
-  }
-  .row small {
-    flex-basis: 100%;
-  }
+@container (max-width: 460px) {
   .choice {
     grid-template-columns: minmax(0, 1fr) auto;
+    border-top: 1px solid var(--paper-veil);
+    padding-top: 10px;
   }
   .choice label:first-child {
     grid-column: 1 / -1;
   }
+}
+@container workflow (max-width: 500px) {
+  .root :is(input:not([type="checkbox"]), textarea, select) {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .root :global(.lantern-btn),
+  .switcher button {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .row h2,
+  .row small {
+    flex-basis: 100%;
+  }
+  .tools .switcher button {
+    padding-inline: 8px;
+  }
+  .stepEditor,
+  .inspector,
   .card {
     padding: 10px;
+  }
+}
+@container workflow (max-width: 370px) {
+  .switcher button svg,
+  .tools > button:global(.primary) svg {
+    display: none;
+  }
+  .tools > button:global(.primary) {
+    padding-inline: 8px;
   }
 }
