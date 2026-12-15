@@ -13,3 +13,7 @@ Open Monitoring on a paired phone. Each Alerts switch applies to all paired phon
 SeeYouSunday uses its existing launch check. The SummitFlow job checks the public backups homepage and the Cloudflare sign-in pages every five minutes. A working homepage says nothing about the latest backup. Sign-in checks stop before login. A shared connection problem produces one warning across the affected sites. A paused or overdue check leaves the site's health uncertain.
 
 Run `aico backups cloudflare sites` for a read-only check. The scheduled job reports to Status. To change coverage, use the existing Cloudflare host inventory and the labels in `packages/shared/data/site-checks.json`.
+
+## Disconnected phones
+
+Use the same home checks regardless of a phone’s connection. On Android, distinguish cached results from live ones. Skip the local outage alarm when internet access is unverified, the network changes mid-check or airplane mode is on. Break a partial failure streak on disconnect. Preserve a confirmed incident until verified recovery. Exercise reconnects, including delayed messages, without sending the owner test warnings.
