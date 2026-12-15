@@ -17,6 +17,8 @@ const hostFixtures = vi.hoisted(() => ({
     hostname?: string
     state: string
     sessions?: number
+    peerHub?: boolean
+    canWake?: boolean
     wake?: {
       state: 'starting' | 'failed'
       step?: string
@@ -158,7 +160,7 @@ describe('ProviderSignInPanel', () => {
     hostFixtures.hostname = 'davion-sidarli'
     hostFixtures.hosts = [
       { name: 'collab-kasadis-gem', state: 'connected', sessions: 1 },
-      { name: 'agent-work', state: 'powered_off', sessions: 0 },
+      { name: 'agent-work', state: 'powered_off', sessions: 0, canWake: true },
     ]
     hostFixtures.refetch.mockClear()
     resetProviderUpdatesForTest()
@@ -226,6 +228,31 @@ describe('ProviderSignInPanel', () => {
     expect(container.textContent).not.toMatch(
       /\b(terminal|tmux|websockets?|panes?|A[- ]?Term)\b/i,
     )
+  })
+
+  it('keeps peer hubs and stale account actions out of provider controls and respects wake support', async () => {
+    hostFixtures.hosts.push(
+      { name: 'other-owner', state: 'connected', peerHub: true },
+      { name: 'no-wake', state: 'offline', canWake: false },
+    )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        url === '/api/hosts/local/logins'
+          ? Response.json(localLogins)
+          : Response.json({}, { status: 403 }),
+      ),
+    )
+    render(<ProviderSignInPanel standalone />)
+    await screen.findByTestId('provider-card-agy')
+    expect(screen.queryByTestId('host-tab-other-owner')).toBeNull()
+    fireEvent.click(screen.getByTestId('host-tab-collab-kasadis-gem'))
+    expect(
+      await screen.findByText(/Couldn’t check providers on collab-kasadis-gem/),
+    ).toBeVisible()
+    expect(screen.queryByTestId('provider-card-agy')).toBeNull()
+    fireEvent.click(screen.getByTestId('host-tab-no-wake'))
+    expect(screen.queryByRole('button', { name: 'Power on' })).toBeNull()
   })
 
   it('switches hosts, powers on a powered-off host, and runs inline remote OAuth + callback paste', async () => {

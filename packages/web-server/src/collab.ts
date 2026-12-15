@@ -458,15 +458,23 @@ function pinFleetPeer(
     }
     const pins = [...doc.pins]
     const idx = pins.findIndex((p) => p.name === name)
+    if (idx >= 0) {
+      const existing = pins[idx]
+      if (existing.publicKey !== publicKey || existing.role !== role)
+        throw new Error('Verify the existing Fleet identity before replacing it.')
+      // The root-owned allowlist may already have been updated by tether fleet approve.
+      return { pinned: true, note: `Verified existing ${role} identity for ${name}` }
+    }
+    if (pins.some((pin) => pin.publicKey === publicKey))
+      throw new Error('This Fleet identity already belongs to another machine.')
     const entry = { name, publicKey, role }
-    if (idx >= 0) pins[idx] = entry
-    else pins.push(entry)
+    pins.push(entry)
     writeJsonAtomic(allowlistPath, { usedAskIds: [], ...doc, pins }, 0o644)
     return { pinned: true, note: `Pinned ${name} (${role}) in ${allowlistPath}` }
   } catch (error) {
     return {
       pinned: false,
-      note: `Could not write ${allowlistPath} directly (${(error as Error).message}); run tether fleet allow manually`,
+      note: `Could not approve ${name}. ${(error as Error).message} Use tether fleet enroll and tether fleet approve on the inviting hub, then retry.`,
     }
   }
 }

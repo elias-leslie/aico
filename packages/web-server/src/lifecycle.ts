@@ -124,8 +124,13 @@ export function createLifecycle(deps: LifecycleDeps) {
     return preferred.slug
   }
 
-  async function findTool(ref: string): Promise<Record<string, unknown> | undefined> {
-    const { items } = await tetherCall(() => listTools(tether))
+  async function findTool(
+    ref: string,
+    host?: string | null,
+  ): Promise<Record<string, unknown> | undefined> {
+    const { items } = await tetherCall(() =>
+      listTools(tether, host ? new URLSearchParams({ host }) : undefined),
+    )
     return items.find(
       (item) =>
         item.slug === ref ||
@@ -135,8 +140,8 @@ export function createLifecycle(deps: LifecycleDeps) {
   }
 
   /** The tool by slug or alias; 404 unknown, 400 disabled. Returns its canonical slug. */
-  async function requireTool(ref: string): Promise<string> {
-    const tool = await findTool(ref)
+  async function requireTool(ref: string, host?: string | null): Promise<string> {
+    const tool = await findTool(ref, host)
     if (!tool || typeof tool.slug !== 'string')
       throw new HttpError(404, `Agent tool '${ref}' not found`)
     if (tool.enabled === false)

@@ -570,8 +570,14 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(enrolled.status).toBe(200)
     expect(store.collabPeerDials(invite.id)).toBe(true)
     verifiedEmail = 'eliasleslie@gmail.com'
+    // The privileged Fleet CLI has already installed the exact approved pin.
+    // Aico web has read access only and must not try to replace the file.
+    const pin = { name: 'collab-mobile', publicKey: NATE_PUBKEY, role: 'collaborator' }
+    const existing = JSON.stringify({ pins: [pin], usedAskIds: ['used'] })
+    writeFileSync(allowlistPath, existing)
     const approved = await req(`/api/collab/invites/${invite.id}/approve`, { method: 'POST' })
     expect(approved.status).toBe(200)
+    expect(readFileSync(allowlistPath, 'utf8')).toBe(existing)
     expect(await approved.json()).not.toHaveProperty('forwarder')
     expect(JSON.parse(readFileSync(fleetConfigPath, 'utf8')).peers).toMatchObject([
       { name: 'collab-mobile', wan: true, peerHub: true, dial: false, databases: ['web'] },

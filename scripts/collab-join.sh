@@ -114,9 +114,12 @@ if [ "$(uname -s)" = "Darwin" ]; then
     (umask 077 && openssl rand -hex 32 > "$LIMA_CFG_DIR/token")
   fi
   PLIST="$HOME/Library/LaunchAgents/com.aico.lima-host.plist"
-  NODE_BIN="$(command -v node)"
-  sed -e "s#REPLACE_USER#$USER#g" -e "s#/opt/homebrew/bin/node#$NODE_BIN#g" \
-    "$REPO/native/lima-host/com.aico.lima-host.plist.example" > "$PLIST"
+  node - "$REPO/native/lima-host/com.aico.lima-host.plist.example" > "$PLIST" <<'NODE'
+const xml = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+const paths = { REPLACE_HOME: process.env.HOME, REPLACE_NODE: process.execPath }
+const template = require('node:fs').readFileSync(process.argv[2], 'utf8')
+process.stdout.write(template.replace(/REPLACE_(?:HOME|NODE)/g, key => xml(paths[key])))
+NODE
   launchctl unload "$PLIST" >/dev/null 2>&1 || true
   if launchctl load -w "$PLIST"; then
     echo "==> VM dashboard installed at http://127.0.0.1:7489"

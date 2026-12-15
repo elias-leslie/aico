@@ -236,6 +236,21 @@ function readLiveSyncPolicies(
   }
 }
 
+// An approved incoming peer has a Fleet sync channel even on an isolated hub
+// with no terminal host registry. It must never become a shell destination.
+export function discoverSyncPeers(
+  hostsText: string,
+  policies: ReadonlyMap<string, PeerSyncPolicy>,
+  socket: string,
+) {
+  const hosts = syncPeers(hostsText, process.env, process.getuid?.())
+  const incoming = [...policies.values()]
+    .filter((peer) => peer.peerHub && peer.role === 'collaborator')
+    .map(({ name }) => ({ name, sync: socket }))
+  const extra = syncPeers(JSON.stringify(incoming), process.env, process.getuid?.())
+  return [...hosts, ...extra.filter((peer) => !hosts.some((host) => host.name === peer.name))]
+}
+
 export function startSync(options: {
   config: WebConfig
   store: WebStore
@@ -260,8 +275,8 @@ export function startSync(options: {
           config,
           process.env,
         )
-        if (!hostsText || policies.size === 0) return []
-        return syncPeers(hostsText, process.env, process.getuid?.())
+        if (policies.size === 0) return []
+        return discoverSyncPeers(hostsText, peerPolicies, config.sync.socket)
           .filter((peer) => policies.has(peer.name.toLowerCase()))
           .map((peer) => {
             const key = peer.name.toLowerCase()

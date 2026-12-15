@@ -25,7 +25,25 @@ import { type LoopSyncPeer, SyncLoop } from './loop'
 import { type Peer, unixPeer } from './peer'
 import { NOTIFY_SYNC_TABLES } from './registry'
 import { createSyncServer, listenUnix } from './server'
-import { allowedDatabasesForPeer, buildSyncPeerPolicies, resolvePeerRowFilter } from './start'
+import {
+  allowedDatabasesForPeer,
+  buildSyncPeerPolicies,
+  discoverSyncPeers,
+  resolvePeerRowFilter,
+} from './start'
+
+it('discovers approved incoming hubs without registering a second terminal host', () => {
+  const policies = new Map([
+    ['collab-mac', { name: 'collab-mac', peerHub: true, role: 'collaborator' as const }],
+    ['collab-other', { name: 'collab-other', peerHub: true }],
+    ['ordinary', { name: 'ordinary', role: 'worker' as const }],
+  ])
+  expect(discoverSyncPeers('', policies, '/tmp/sync.sock').map((p) => p.name)).toEqual([
+    'collab-mac',
+  ])
+  const registered = JSON.stringify([{ name: 'collab-mac', sync: '/tmp/peer.sock' }])
+  expect(discoverSyncPeers(registered, policies, '/tmp/sync.sock')).toHaveLength(1)
+})
 
 const DAY = 86_400_000
 let root: string

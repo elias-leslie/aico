@@ -108,8 +108,26 @@ export interface CollabOverview {
   collabStateSync?: CollabStateSyncStatus
   projects: { id: string; name: string; rootPath: string | null }[]
   availableHosts?: string[]
+  dedicatedHosts?: Record<string, string>
   users: CollabUser[]
   invites: CollabInvite[]
+}
+
+/** Dedicated VMs only appear for their assigned collaborator, even with an all-host grant. */
+export function collabHostChoices(
+  data: CollabOverview,
+  email: string,
+  current: string[] = [],
+) {
+  const names = [
+    data.hub.name.toLowerCase(),
+    ...(data.availableHosts ?? []),
+    ...current,
+  ]
+  return [...new Set(names)].filter((host) => {
+    const assigned = data.dedicatedHosts?.[host.toLowerCase()]
+    return !assigned || assigned === email.trim().toLowerCase()
+  })
 }
 
 export interface InviteDetailResponse {

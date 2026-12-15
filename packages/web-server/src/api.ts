@@ -536,10 +536,11 @@ export function buildApi(deps: ApiDeps): Router {
       const { pane } = await paneById(id, false)
       requirePaneInteract(ctx.user, pane)
       if (!pane.project_id) throw new HttpError(400, 'Only project panes support agent tools')
-      const slug = await requireTool(ref)
-      if (slug === SHELL_MODE) throw new HttpError(400, 'Choose an agent to start')
       const agents = pane.sessions.filter((session) => session.mode !== SHELL_MODE)
       const agent = agents[0]
+      const shell = pane.sessions.find((session) => session.mode === SHELL_MODE)
+      const slug = await requireTool(ref, (agent ?? shell)?.host)
+      if (slug === SHELL_MODE) throw new HttpError(400, 'Choose an agent to start')
       // A first start (including from an older client) never authorizes a
       // replacement. Fence the exact launch the user saw, even behind Shell.
       if (agent || body.replace !== undefined) {
@@ -565,7 +566,6 @@ export function buildApi(deps: ApiDeps): Router {
         )
         store.updateLink(agent.id, { mode: descriptor.tool || slug })
       } else {
-        const shell = pane.sessions.find((session) => session.mode === SHELL_MODE)
         if (!shell) throw new HttpError(409, 'This shell has ended.')
         // The row is named for the session on screen: the new agent takes that name, so the
         // switch doesn't rename the row (the shell's name would otherwise vanish from the list).
@@ -870,7 +870,7 @@ export function buildApi(deps: ApiDeps): Router {
     { collaborator: true },
   )
 
-  registerHostRoutes(router, tether)
+  registerHostRoutes(router, tether, { localHostName })
 
   // Session placement uses the same permissions as POST /api/panes. The full
   // host roster (session counts, errors and administration) stays owner-only.

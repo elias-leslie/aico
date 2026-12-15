@@ -743,6 +743,21 @@ describe('panes', () => {
     ).toBe(400)
   })
 
+  it('distinguishes a separately administered peer hub from a managed VM in the owner roster', async () => {
+    const peer = {
+      name: 'peer',
+      ssh: 'peer',
+      state: 'connected',
+      sessions: 1,
+      peerHub: true,
+      canWake: false,
+    }
+    tether.hostRows = [peer]
+    expect((await call('GET', '/api/hosts')).body.items).toMatchObject([
+      { name: 'peer', peerHub: true, canWake: false },
+    ])
+  })
+
   it('lists no hosts when Tether links to none', async () => {
     expect((await call('GET', '/api/hosts')).body).toEqual({ hostname: 'lab-box', items: [] })
   })
@@ -890,6 +905,35 @@ describe('panes', () => {
     expect(tether.callsOf('loadTui')).toEqual([[agent.id, 'g1', 'claude']])
     expect(store.getLink(agent.id)?.mode).toBe('claude')
     expect(body.active_mode).toBe('claude')
+  })
+
+  it('checks aliases and enablement on the remote machine when starting or replacing an agent', async () => {
+    tether.hostRows = [{ name: 'worker', state: 'connected', ssh: 'worker', sessions: 1 }]
+    tether.hostAnswers.set('GET /v1/tools?host=worker', {
+      status: 200,
+      body: {
+        items: [
+          { slug: 'claude', enabled: false },
+          { slug: 'codex', enabled: true },
+          { slug: 'worker-agent', enabled: true, aliases: ['cc'] },
+        ],
+      },
+    })
+    const pane = store.createPane({ projectId: 'aico', name: 'Aico', activeMode: 'shell' })
+    const shell = tether.add({ host: 'worker', tool: 'shell' })
+    store.link(shell.id, pane.id, 'shell')
+    const url = `/api/panes/${pane.id}/agent-tool`
+    expect((await call('PUT', url, { agent_tool_slug: 'claude' })).status).toBe(400)
+    const started = await call('PUT', url, { agent_tool_slug: 'cc' })
+    expect(started.body.active_mode).toBe('worker-agent')
+    const agent = started.body.sessions.find((s: { mode: string }) => s.mode === 'worker-agent')
+    expect(agent.host).toBe('worker')
+    const replaced = await call('PUT', url, {
+      agent_tool_slug: 'codex',
+      replace: { id: agent.id, mode: agent.mode, generation: agent.generation },
+    })
+    expect(replaced.body.active_mode).toBe('codex')
+    expect(tether.callsOf('loadTui')).toEqual([[agent.id, agent.generation, 'codex']])
   })
 
   it('starts a new agent under the name the row already has, leaving the shell running', async () => {

@@ -95,6 +95,7 @@ export function registerHostRoutes(
         error: host.error ?? null,
         wake: host.wake ?? null,
         ...(host.canWake === undefined ? {} : { canWake: host.canWake }),
+        ...('peerHub' in host && host.peerHub === true ? { peerHub: true } : {}),
         ...(host.canSleep === undefined ? {} : { canSleep: host.canSleep }),
       })),
     }

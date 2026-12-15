@@ -315,6 +315,86 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     })
   })
 
+  it('allows input on an assigned VM without granting input on the hosting workstation', async () => {
+    const posts: { permissions: { interactiveTerminals: boolean } }[] = []
+    const email = 'guest@example.org'
+    const machine = 'collab-guest'
+    const guest = {
+      email,
+      name: 'Guest',
+      role: 'collaborator',
+      permissions: {
+        projects: ['seeyousunday'],
+        hosts: ['workstation', machine],
+        interactiveTerminals: true,
+        managePreviews: false,
+        linkPeerHub: false,
+      },
+    }
+    const overview = {
+      ...overviewMock,
+      hub: {
+        ...overviewMock.hub,
+        name: 'workstation',
+        interactiveCollabAllowed: false,
+      },
+      availableHosts: [machine, 'collab-other'],
+      dedicatedHosts: { [machine]: email, 'collab-other': 'other@example.org' },
+      users: [...overviewMock.users, guest],
+    }
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/collab') return Response.json(overview)
+      const body = JSON.parse(String(init?.body))
+      posts.push(body)
+      return Response.json(
+        init?.method === 'PATCH'
+          ? { user: { ...guest, permissions: body.permissions } }
+          : {
+              invite: overview.invites[0],
+              inviteUrl: overview.invites[0].inviteUrl,
+            },
+      )
+    })
+    render(<CollaboratorsPage />)
+    await screen.findByText('Elias')
+    fireEvent.click(screen.getByRole('button', { name: 'Invite collaborator' }))
+    fireEvent.change(screen.getByLabelText('Name'), {
+      target: { value: 'Guest' },
+    })
+    fireEvent.change(screen.getByLabelText('Gmail address'), {
+      target: { value: email },
+    })
+    fireEvent.click(screen.getByLabelText('SeeYouSunday'))
+    fireEvent.click(screen.getByLabelText('workstation (watch only)'))
+    const input = screen.getByRole('switch', { name: 'Allow session input' })
+    expect(input).toBeDisabled()
+    expect(screen.queryByLabelText('collab-other')).toBeNull()
+    fireEvent.click(screen.getByLabelText(machine))
+    expect(input).toBeEnabled()
+    fireEvent.click(input)
+    expect(screen.getByRole('radio', { name: 'Join' })).toBeDisabled()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Update access & create link' }),
+    )
+    await waitFor(() =>
+      expect(posts[0]).toMatchObject({
+        permissions: {
+          hosts: ['workstation', machine],
+          interactiveTerminals: true,
+          yourSessions: 'hidden',
+        },
+      }),
+    )
+    fireEvent.click(screen.getByText('Guest'))
+    const enabled = screen.getByRole('switch', { name: 'Allow session input' })
+    expect(enabled).toBeChecked()
+    expect(screen.queryByLabelText('collab-other')).toBeNull()
+    fireEvent.click(enabled)
+    await waitFor(() =>
+      expect(posts[1].permissions.interactiveTerminals).toBe(false),
+    )
+  })
+
   it('defaults allowed execution hosts to collab-* plus custom deviceSlug in the invite form and edits per-host checkboxes on collaborators', async () => {
     const inviteBodies: unknown[] = []
     const patchBodies: unknown[] = []

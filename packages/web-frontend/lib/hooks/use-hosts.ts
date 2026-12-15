@@ -25,6 +25,8 @@ export interface HostChoice {
   /** Aico has a way to power it off; null or absent: not known, so offered. */
   canSleep?: boolean | null
   canWake?: boolean
+  /** A separately administered Aico hub, not a managed workstation. */
+  peerHub?: boolean
 }
 
 export interface HostWake {

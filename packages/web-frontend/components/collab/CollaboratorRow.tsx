@@ -1,11 +1,12 @@
 'use client'
 
 import { Lock, Trash2 } from 'lucide-react'
-import type {
-  CollabOverview,
-  CollabUser,
-  SessionVisibility,
-  UserPermissions,
+import {
+  type CollabOverview,
+  type CollabUser,
+  collabHostChoices,
+  type SessionVisibility,
+  type UserPermissions,
 } from '@/lib/api/collab'
 import { Actions, Quiet, Row, Switch } from '../settings/kit'
 import styles from './CollaboratorsPage.module.css'
@@ -79,6 +80,19 @@ export function CollaboratorRow({
   const userBusy = !!busyKey
   const revokeBusy = busyKey === `revoke:${user.email}`
   const hubName = data.hub.name
+  const userHosts = Array.isArray(user.permissions.hosts)
+    ? user.permissions.hosts
+    : []
+  const hostChoices = collabHostChoices(data, user.email, userHosts)
+  const currentHosts =
+    user.permissions.hosts === 'all'
+      ? hostChoices
+      : userHosts.filter((host) => hostChoices.includes(host))
+  const inputLocked =
+    personalHost &&
+    !currentHosts.some(
+      (host) => host !== hubName.toLowerCase() && host.startsWith('collab-'),
+    )
   const defaultVis: SessionVisibility =
     user.permissions.yourSessions ?? 'hidden'
   const byProject = user.permissions.yourSessionsByProject ?? {}
@@ -224,14 +238,12 @@ export function CollaboratorRow({
               label="Allow session input"
               title={
                 personalHost
-                  ? `Locked on personal workstation ${hubName} (OS boundary)`
+                  ? `Input applies only to selected collaboration VMs. ${hubName} remains watch-only.`
                   : 'Allow switching from watch mode to typing in sessions on this hub'
               }
               showLabel
-              checked={
-                personalHost ? false : user.permissions.interactiveTerminals
-              }
-              disabled={personalHost}
+              checked={!inputLocked && user.permissions.interactiveTerminals}
+              disabled={inputLocked}
               busy={userBusy}
               onChange={(on) =>
                 void onUpdate(user, {
@@ -385,51 +397,35 @@ export function CollaboratorRow({
               Choose where {user.name} can see the selected projects. They can
               watch on your personal workstation but can’t type.
             </p>
-            {(() => {
-              const userHosts = Array.isArray(user.permissions.hosts)
-                ? user.permissions.hosts
-                : []
-              const hostChoices = [
-                ...new Set([
-                  hubName.toLowerCase(),
-                  ...(data.availableHosts ?? []),
-                  ...userHosts,
-                ]),
-              ]
-              const currentHosts =
-                user.permissions.hosts === 'all' ? hostChoices : userHosts
-              return (
-                <div className={styles.pillRow}>
-                  {hostChoices.map((host) => {
-                    const checked = currentHosts.includes(host)
-                    return (
-                      <label key={host} className={styles.checkPill}>
-                        <input
-                          type="checkbox"
-                          disabled={userBusy}
-                          checked={checked}
-                          onChange={() => {
-                            const next = checked
-                              ? currentHosts.filter((h) => h !== host)
-                              : [...currentHosts, host]
-                            void onUpdate(user, {
-                              ...user.permissions,
-                              hosts: next,
-                            })
-                          }}
-                        />
-                        <span>
-                          {host}
-                          {host === hubName.toLowerCase() && personalHost
-                            ? ' (watch only)'
-                            : ''}
-                        </span>
-                      </label>
-                    )
-                  })}
-                </div>
-              )
-            })()}
+            <div className={styles.pillRow}>
+              {hostChoices.map((host) => {
+                const checked = currentHosts.includes(host)
+                return (
+                  <label key={host} className={styles.checkPill}>
+                    <input
+                      type="checkbox"
+                      disabled={userBusy}
+                      checked={checked}
+                      onChange={() => {
+                        const next = checked
+                          ? currentHosts.filter((h) => h !== host)
+                          : [...currentHosts, host]
+                        void onUpdate(user, {
+                          ...user.permissions,
+                          hosts: next,
+                        })
+                      }}
+                    />
+                    <span>
+                      {host}
+                      {host === hubName.toLowerCase() && personalHost
+                        ? ' (watch only)'
+                        : ''}
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
           </div>
 
           {user.permissions.hosts !== 'all' &&

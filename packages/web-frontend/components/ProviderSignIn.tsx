@@ -71,11 +71,16 @@ export function ProviderSignInPanel({
   /** True on the dedicated `/ai-providers` Settings page; false when embedded in LoginsPage. */
   standalone?: boolean
 }) {
-  const { hostname: localHostname, hosts, refetch: refetchHosts } = useHosts()
+  const {
+    hostname: localHostname,
+    hosts: roster,
+    refetch: refetchHosts,
+  } = useHosts()
+  const hosts = roster.filter((host) => !host.peerHub)
   const updates = useProviderUpdates(true)
   const catalog = useModelCatalog(true)
   const [selectedHost, setSelectedHost] = useState<string>('local')
-  const [data, setData] = useState<HostLogins | null>(null)
+  const [logins, setData] = useState<HostLogins | null>(null)
   const [loading, setLoading] = useState<boolean>(true)
   const [error, setError] = useState<string | null>(null)
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -100,6 +105,9 @@ export function ProviderSignInPanel({
   const selectedConnected =
     selectedHost === 'local' ||
     (remoteSelected?.state === 'connected' && !isStarting(remoteSelected))
+  // Never offer the last machine's accounts under the newly selected machine.
+  const data =
+    selectedConnected && logins?.host === selectedHost ? logins : null
   const hostLabel =
     selectedHost === 'local'
       ? localHostname || 'This computer'
@@ -118,13 +126,13 @@ export function ProviderSignInPanel({
   }, [updates.status, selectedHost])
 
   const loadHost = useCallback(async (hostId: string, connected: boolean) => {
+    const id = ++reqIdRef.current
     if (!connected) {
       setData(null)
       setError(null)
       setLoading(false)
       return
     }
-    const id = ++reqIdRef.current
     setLoading(true)
     setError(null)
     try {
@@ -234,7 +242,7 @@ export function ProviderSignInPanel({
   }
 
   const wakeSelectedHost = async () => {
-    if (!remoteSelected) return
+    if (!remoteSelected?.canWake) return
     setPowerBusy(true)
     setActionError(null)
     try {
@@ -296,7 +304,7 @@ export function ProviderSignInPanel({
         </div>
       )}
 
-      {/* Host selector: This computer first, then every linked VM */}
+      {/* Provider sign-ins are managed on this computer and its own machines. */}
       <div
         className={styles.toolbar}
         role="group"
@@ -359,6 +367,7 @@ export function ProviderSignInPanel({
           actions={
             (remoteSelected.state === 'powered_off' ||
               remoteSelected.state === 'offline') &&
+            remoteSelected.canWake &&
             !isStarting(remoteSelected) ? (
               <button
                 type="button"

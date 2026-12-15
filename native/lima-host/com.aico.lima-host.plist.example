@@ -6,15 +6,15 @@
   <string>com.aico.lima-host</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/opt/homebrew/bin/node</string>
-    <string>/Users/REPLACE_USER/.local/share/aico-lima-host/server.mjs</string>
+    <string>REPLACE_NODE</string>
+    <string>REPLACE_HOME/.local/share/aico-lima-host/server.mjs</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
     <key>AICO_LIMA_HOST_TOKEN_FILE</key>
-    <string>/Users/REPLACE_USER/.config/aico-lima-host/token</string>
+    <string>REPLACE_HOME/.config/aico-lima-host/token</string>
     <key>AICO_LIMA_HOST_PORT</key>
     <string>7489</string>
     <key>AICO_LIMA_PREFIX</key>
@@ -25,8 +25,8 @@
   <key>KeepAlive</key>
   <true/>
   <key>StandardOutPath</key>
-  <string>/Users/REPLACE_USER/Library/Logs/aico-lima-host.log</string>
+  <string>REPLACE_HOME/Library/Logs/aico-lima-host.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/REPLACE_USER/Library/Logs/aico-lima-host.err.log</string>
+  <string>REPLACE_HOME/Library/Logs/aico-lima-host.err.log</string>
 </dict>
 </plist>

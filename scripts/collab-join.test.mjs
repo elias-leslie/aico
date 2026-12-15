@@ -35,7 +35,7 @@ afterEach(() => {
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'join-'))
   roots.push(root)
-  const home = join(root, 'mac user')
+  const home = join(root, 'mac & user')
   const repo = join(home, 'checkout')
   const guest = join(root, 'guest')
   const config = join(guest, '.config/aico')
@@ -157,14 +157,11 @@ echo '{"name":"collab-mac","role":"collaborator"}'`,
   )
   copyFileSync(join(import.meta.dirname, 'collab-join.sh'), join(repo, 'scripts/collab-join.sh'))
   writeFileSync(join(repo, 'scripts/collab-guest.sh'), 'exit 0')
-  for (const name of [
-    'lima-host.mjs',
-    'server.mjs',
-    'aico-vm.5s.sh',
-    'com.aico.lima-host.plist.example',
-  ]) {
+  for (const name of ['lima-host.mjs', 'server.mjs', 'aico-vm.5s.sh']) {
     writeFileSync(join(repo, 'native/lima-host', name), 'placeholder')
   }
+  const plist = 'native/lima-host/com.aico.lima-host.plist.example'
+  copyFileSync(join(import.meta.dirname, '..', plist), join(repo, plist))
   writeFileSync(
     join(repo, 'scripts/install.sh'),
     `
@@ -200,6 +197,9 @@ it('joins from an unmounted Mac directory and produces settings readable by Flee
   const { run, root, guest, config, pins, env, release, bundle } = fixture()
   const result = run()
   expect(result.status, result.stderr).toBe(0)
+  const plist = read(join(env.HOME, 'Library/LaunchAgents/com.aico.lima-host.plist'))
+  expect(plist).toContain(join(root, 'mac &amp; user/.local/share/aico-lima-host/server.mjs'))
+  expect(plist).not.toContain('REPLACE_')
   const pairing = result.stdout.match(/^aico-peer:(\S+)$/m)?.[1]
   expect(JSON.parse(Buffer.from(pairing, 'base64url').toString())).toEqual({
     name: 'collab-mac',

@@ -5,6 +5,7 @@ import { type FormEvent, useState } from 'react'
 import {
   type CollabOverview,
   type CreateInviteResult,
+  collabHostChoices,
   createCollabInvite,
   type SessionVisibility,
   type UserPermissions,
@@ -83,15 +84,21 @@ export function InviteForm({
     role !== 'owner' &&
     data.users.filter((user) => user.role === 'owner').length === 1
   const local = data.hub.name.trim().toLowerCase()
-  const availableHosts = [...new Set([local, ...(data.availableHosts ?? [])])]
+  const availableHosts = collabHostChoices(data, email)
   // Pairing is optional. A browser-only invite never silently includes remote
   // machines or a personal workstation.
-  const hosts =
+  const hosts = (
     selectedHosts ?? defaultCollabHosts(linkPeerHub ? availableHosts : [local])
+  ).filter((host) => availableHosts.includes(host))
   const customSlugHost =
     role === 'collaborator' && linkPeerHub ? peerHostFromSlug(deviceSlug) : null
   const showCustomSlugHost =
-    customSlugHost !== null && !availableHosts.includes(customSlugHost)
+    customSlugHost !== null &&
+    !availableHosts.includes(customSlugHost) &&
+    !data.dedicatedHosts?.[customSlugHost]
+  const inputLocked =
+    personalHost &&
+    !hosts.some((host) => host !== local && host.startsWith('collab-'))
   const hubName = data.hub.name
   const needsHost =
     role === 'collaborator' &&
@@ -143,7 +150,7 @@ export function InviteForm({
           : {
               projects: projectScope === 'all' ? 'all' : selectedProjects,
               hosts: allowedHosts,
-              interactiveTerminals: personalHost ? false : interactiveTerminals,
+              interactiveTerminals: !inputLocked && interactiveTerminals,
               managePreviews,
               linkPeerHub,
               viewChanges,
@@ -406,12 +413,12 @@ export function InviteForm({
                 label="Allow session input"
                 title={
                   personalHost
-                    ? `Disabled on personal workstation ${hubName} (OS boundary)`
+                    ? `Input applies only to selected collaboration VMs. ${hubName} remains watch-only.`
                     : 'Allow interactive session input on this hub'
                 }
                 showLabel
-                checked={personalHost ? false : interactiveTerminals}
-                disabled={personalHost}
+                checked={!inputLocked && interactiveTerminals}
+                disabled={inputLocked}
                 onChange={setInteractiveTerminals}
               />
             </div>
