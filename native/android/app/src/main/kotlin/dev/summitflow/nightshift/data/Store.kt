@@ -81,7 +81,10 @@ data class ProbeLog(val at: Long, val homeOk: Boolean, val homeNote: String, val
  * writes go to a temp file and rename so a kill mid-write can't leave half a file. The app uses [get]; tests build one
  * on a temp dir.
  */
-class Store internal constructor(private val dir: File) {
+class Store internal constructor(
+    private val dir: File,
+    private val cancelPhoneWarnings: (List<String>) -> Unit = {},
+) {
     private val lock = Any()
 
     private fun read(name: String): JsonObject? = synchronized(lock) {
@@ -143,34 +146,47 @@ class Store internal constructor(private val dir: File) {
     @Volatile var monitorRevision = 0L
         private set
 
+    @Volatile var fallbackRevision = 0L
+        private set
+
+    // A fresh home list or saved edit hands control back to Aico. Retire the
+    // phone's warnings without inventing a recovery or touching home alerts.
+    private fun homeReached(deviceId: String) = synchronized(lock) {
+        if (config()?.deviceId != deviceId) return@synchronized
+        fallbackRevision++
+        val old = phoneIncidents() ?: return@synchronized
+        val tags = old.keys.filter { old.obj(it)?.bool("shown") == true }.map { "phone-$it" }
+        if (tags.isNotEmpty()) cancelPhoneWarnings(tags)
+        delete("phone-incidents.json")
+    }
+
     fun monitors(): List<Monitor> = read("monitors.json")?.let(Monitor::read).orEmpty()
 
     // The periodic signed health response and a foreground refresh can cross an edit.
     // Never let an older response reinstate a removed target.
     fun saveMonitors(deviceId: String, rows: List<Monitor>, before: Long? = null) = synchronized(lock) {
         if (config()?.deviceId != deviceId || before != null && before != monitorRevision) return@synchronized
-        if (before == null) monitorRevision++
+        if (before == null) {
+            monitorRevision++
+            homeReached(deviceId)
+        }
         val old = monitors()
         // Only the target and rules drive fallback. Home measurements live in the inbox cache.
         val rules = rows.map { it.copy(latest = null, next = null) }
         if (old == rules) return@synchronized
         val byId = rules.associateBy { it.id }
-        val changed = old.filter { it != byId[it.id] }
-            .mapTo(mutableSetOf()) { it.id }
+        val changed = old.filter { prior ->
+            prior.copy(title = "", project = "") != byId[prior.id]?.copy(title = "", project = "")
+        }.mapTo(mutableSetOf()) { it.id }
         write("monitors.json", buildJsonObject { put("monitors", rules.asRows()) })
         if (changed.isNotEmpty()) {
             val checks = phoneChecks()
             if (checks.any { it.id in changed }) savePhoneChecks(deviceId, checks.filterNot { it.id in changed })
-            phoneIncidents()?.let { pending ->
-                // Keep already displayed incidents until the alarm retires their notification.
-                savePhoneIncidents(deviceId, JsonObject(pending.filter { (id, _) ->
-                    id !in changed || pending.obj(id)?.bool("shown") == true
-                }))
-            }
         }
     }
 
     fun updateLocalAlerts(deviceId: String, response: JsonObject, before: Long = monitorRevision) {
+        homeReached(deviceId)
         Monitor.read(response)?.let {
             try { saveMonitors(deviceId, it, before) } catch (_: IOException) { /* Preserve the home check. */ }
         }
@@ -192,6 +208,7 @@ class Store internal constructor(private val dir: File) {
     fun allows(alert: LocalAlert): Boolean = alert.id !in read("alerts.json")?.strings("off").orEmpty()
 
     fun saveSiteChoice(deviceId: String, id: String, enabled: Boolean) = synchronized(lock) {
+        homeReached(deviceId)
         val choices = if (enabled) siteAlerts() + id else siteAlerts() - id
         saveSiteAlerts(deviceId, JsonArray(choices.sorted().map { JsonPrimitive(it) }))
     }
@@ -208,10 +225,10 @@ class Store internal constructor(private val dir: File) {
     fun allowsSite(id: String): Boolean = if (id.startsWith("site:custom-"))
         monitors().any { it.id == id && it.alerts && it.fallback } else id in siteAlerts()
 
-    fun mergePhoneChecks(deviceId: String, rows: List<PhoneCheck>, scheduled: Boolean = false) = synchronized(lock) {
+    fun mergePhoneChecks(deviceId: String, rows: List<PhoneCheck>, startedAt: Long? = null) = synchronized(lock) {
         val latest = phoneChecks().associateByTo(linkedMapOf()) { it.id }
         for (row in rows) {
-            val automatic = if (scheduled) row.checkedAt else latest[row.id]?.scheduledAt
+            val automatic = startedAt ?: latest[row.id]?.scheduledAt
             latest[row.id] = row.copy(scheduledAt = automatic)
         }
         val combined = latest.values.toList()
@@ -227,6 +244,11 @@ class Store internal constructor(private val dir: File) {
         if (config()?.deviceId == deviceId) write("phone-sites.json", buildJsonObject {
             put("checks", JsonArray(rows.map { it.toJson() }))
         })
+    }
+
+    // A foreground home response can retire this round during an in-flight probe.
+    fun finishFallback(deviceId: String, revision: Long, apply: () -> Unit) = synchronized(lock) {
+        if (revision == fallbackRevision && config()?.deviceId == deviceId) apply()
     }
 
     fun phoneIncidents(): JsonObject? = read("phone-incidents.json")
@@ -445,7 +467,10 @@ class Store internal constructor(private val dir: File) {
         @Volatile private var instance: Store? = null
 
         fun get(ctx: Context): Store = instance ?: synchronized(this) {
-            instance ?: Store(File(ctx.applicationContext.filesDir, "ns").also { it.mkdirs() }).also { instance = it }
+            val app = ctx.applicationContext
+            instance ?: Store(File(app.filesDir, "ns").also { it.mkdirs() }) { tags ->
+                dev.summitflow.nightshift.push.Notifier.cancel(app, tags)
+            }.also { instance = it }
         }
     }
 }

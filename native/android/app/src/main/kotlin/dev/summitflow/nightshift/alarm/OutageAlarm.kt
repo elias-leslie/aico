@@ -70,12 +70,13 @@ object OutageAlarm {
 
     /** One round on the existing alarm schedule. Never block the broadcast receiver on network I/O. */
     fun runOnce(ctx: Context) {
+        val startedAt = System.currentTimeMillis() / 1000
         val store = Store.get(ctx)
         val cfg = store.config() ?: return
         val network = PhoneConnection.alarmNetwork(ctx)
         fun skipped() {
             round(store, HomeProbe(HomeCause.Unreachable, false, null, "Check skipped"), false, System.currentTimeMillis() / 1000)
-            PhoneSites.background(ctx, cfg.deviceId, null, false) { false }
+            PhoneSites.background(ctx, cfg.deviceId, null, false, startedAt) { false }
         }
         if (network == null) return skipped()
         val revision = store.monitorRevision
@@ -90,11 +91,15 @@ object OutageAlarm {
         } && network == PhoneConnection.alarmNetwork(ctx)
         if (store.config()?.deviceId != cfg.deviceId) return
         apply(ctx, round(store, probe, verified, System.currentTimeMillis() / 1000, network))
-        PhoneSites.background(ctx, cfg.deviceId, network.takeIf { verified }, probe.cause == HomeCause.Unreachable) { site ->
+        PhoneSites.background(ctx, cfg.deviceId, network.takeIf { verified }, probe.cause == HomeCause.Unreachable, startedAt) { site ->
             val ok = site.state == "ok"
             Notifier.local(
                 ctx, null, if (ok) Channels.INFO else Channels.WARNING, "phone-${site.id}",
-                if (ok) "${site.title} responded normally again" else "${site.title} needs attention",
+                when (site.state) {
+                    "ok" -> "${site.title} responded normally again"
+                    "failed" -> "${site.title} failed its check"
+                    else -> "${site.title} needs attention"
+                },
                 "Checked from this phone. ${site.detail}", alarm = false, screen = MainActivity.SCREEN_MONITORING, siteId = site.id,
             )
         }

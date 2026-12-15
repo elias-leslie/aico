@@ -174,7 +174,7 @@ internal fun MonitorEditor(initial: Monitor, ui: MonitorUi, flow: MonitorFlow, c
         if (advanced) {
             Field("Project (optional)", project) { project = it }
             Field("Checks before alert (1–10)", failures, numeric = true) { failures = it }
-            Field("Slow response (ms)", slow, numeric = true) { slow = it }
+            Field("Slow response at home (ms)", slow, numeric = true) { slow = it }
             if (tls) Field("Certificate warning (days)", cert, numeric = true) { cert = it }
             Text("Use 0 to disable a warning.", color = Ns.dim, fontSize = 14.sp)
             if (web) {

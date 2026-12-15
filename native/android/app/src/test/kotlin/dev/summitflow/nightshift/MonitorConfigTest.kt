@@ -82,15 +82,16 @@ class MonitorConfigTest {
         val targets = listOf(check.copy(id = "site:seeyousunday"), check)
         store.mergePhoneChecks("dev", targets)
         assertTrue(store.phoneChecks().all { it.scheduledAt == null })
-        store.mergePhoneChecks("dev", targets, scheduled = true)
-        store.mergePhoneChecks("dev", targets.map { it.copy(checkedAt = 1020) })
+        val start = check.checkedAt - 10 // previous minute, before network latency
+        store.mergePhoneChecks("dev", targets, startedAt = start)
+        store.mergePhoneChecks("dev", targets.map { it.copy(checkedAt = 1000) })
         val reloaded = Store(dir).phoneChecks()
         assertEquals(2, reloaded.size)
         for (row in reloaded) {
-            assertEquals(1020L, row.checkedAt)
-            assertEquals(check.checkedAt, row.scheduledAt)
+            assertEquals(1000L, row.checkedAt)
+            assertEquals(start, row.scheduledAt)
             val interval = if (row.id == monitor.id) monitor.phoneMin else 15
-            val expected = check.checkedAt + interval * 60L
+            val expected = start + interval * 60L
             assertTrue(PhoneSites.due(row.scheduledAt, expected, interval, false))
             assertFalse(PhoneSites.due(row.checkedAt, expected, interval, false))
         }
@@ -163,7 +164,69 @@ class MonitorConfigTest {
         assertNull(MonitorProbe.address(monitor.copy(privateNetwork = true)))
         assertEquals(8443, MonitorProbe.address(monitor.copy(kind = "tls", target = "example.org", port = 8443))?.port)
         assertEquals(22, MonitorProbe.address(monitor.copy(kind = "tcp", target = "2606:4700:4700::1111", port = 22))?.port)
-        assertEquals("warn", MonitorProbe(monitor).passed(2001, null, "HTTP 200").state)
+        val slow = MonitorProbe(monitor).passed(2001, null, "HTTP 200")
+        assertEquals(2001L, slow.elapsedMs)
+        assertEquals("ok", slow.state)
         assertEquals("ok", MonitorProbe(monitor.copy(slowMs = 0)).passed(4000, null, "HTTP 200").state)
+    }
+
+    @Test fun aCertificateWarningCannotHideLaterDowntime() {
+        var state = parseObject("{}")
+        val sent = mutableListOf<String>()
+        val rules = mapOf(monitor.id to monitor)
+        fun sample(status: String) {
+            state = PhoneSites.incidents(state, 9, true, listOf(check.copy(state = status)), rules.keys, rules) {
+                sent.add(it.state); true
+            }
+        }
+        sample("warn"); sample("warn"); sample("failed")
+        assertEquals(listOf("warn"), sent)
+        sample("unknown"); sample("failed")
+        assertEquals(listOf("warn"), sent)
+        sample("failed"); sample("failed"); sample("ok")
+        assertEquals(listOf("warn", "failed", "ok"), sent)
+        assertTrue(state.isEmpty())
+    }
+
+    @Test fun serviceChangesAndHomeHandoverActuallyCancelDisplayedWarnings() {
+        val cancelled = mutableListOf<String>()
+        val store = Store(tmp.newFolder()) { cancelled.addAll(it) }
+        store.saveConfig(Config("https://example.invalid", "cid", "csec", emptyList(), "", FcmConfig("p", "a", "k", "s"),
+            "dev", "phone", "au", "enc", "sig", null, false))
+        val active = parseObject("""{"${monitor.id}":{"shown":true},"site:other":{"shown":false}}""")
+        val cleared = parseObject("{}")
+        val tag = "phone-${monitor.id}"
+        assertEquals(listOf(tag), PhoneSites.retiredTags(active, cleared, emptySet()))
+        assertTrue(PhoneSites.retiredTags(active, cleared, setOf(monitor.id)).isEmpty())
+        store.saveMonitors("dev", listOf(monitor))
+        store.savePhoneIncidents("dev", active)
+        val pending = store.fallbackRevision
+        store.saveMonitors("dev", listOf(monitor.copy(target = "https://www.example.org/")))
+        store.finishFallback("dev", pending) { fail("An old result cannot resurrect a dismissed warning") }
+        store.savePhoneIncidents("dev", active)
+        store.saveMonitors("dev", emptyList())
+        store.savePhoneIncidents("dev", active)
+        store.updateLocalAlerts("dev", parseObject("""{"monitors":[]}"""))
+        assertEquals(listOf(tag, tag, tag), cancelled)
+        assertNull(store.phoneIncidents())
+    }
+
+    @Test fun waitingTargetsComeFirstAfterAStalledBatchEvenWithAlertsOff() {
+        val targets = (0..5).map { monitor.copy(id = "site:custom-$it", alerts = false) }
+        val last = targets.take(4).associate { it.id to check.copy(id = it.id, scheduledAt = 100) }
+        val next = PhoneSites.dueTargets(targets, last, 1900, false)
+        assertEquals(targets.takeLast(2), next.take(2))
+        assertEquals(6, next.size)
+        assertEquals(2, PhoneSites.dueTargets(targets, last, 1900, true).size)
+    }
+
+    @Test fun alternativeAddressesPreferTheOtherFamilyAndRedirectsAreInconclusive() {
+        val v6 = InetAddress.getByName("2606:4700:4700::1111")
+        val v4 = InetAddress.getByName("1.1.1.1")
+        val next = InetAddress.getByName("1.0.0.1")
+        assertEquals(listOf(v4, v6, next), MonitorProbe.routes(listOf(v4, v4, next, v6)))
+        for (code in listOf(301, 302, 307, 308, 407, 511)) assertTrue(MonitorProbe.uncertainHttp(code))
+        assertFalse(MonitorProbe.uncertainHttp(503))
+        assertFalse(MonitorProbe.uncertainHttp(200))
     }
 }
