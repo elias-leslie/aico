@@ -29,10 +29,11 @@ async function pair(
     peerPower: NonNullable<import('./fleet').FleetOptions['peerPower']>
   },
   forwards?: (peer: string) => number[],
+  workerName = 'peer-a',
 ) {
   const root = mkdtempSync(join(tmpdir(), 'fleet-'))
   cleanup.push(() => rmSync(root, { recursive: true }))
-  const a = loadIdentity(join(root, 'a'), 'peer-a')
+  const a = loadIdentity(join(root, 'a'), workerName)
   const b = loadIdentity(join(root, 'b'), 'peer-b')
   let pins: Pin[] = [
     { name: a.name, publicKey: a.publicKey, role: 'full' },
@@ -83,6 +84,7 @@ async function pair(
       pins: () => pins,
       postRows: async () => {},
       log: () => {},
+      ...(forwards ? { forwards, lendHost: '127.0.0.2' } : {}),
     })
   const fa = makeA()
   let fb = makeB()
@@ -343,6 +345,33 @@ async function authenticatedClient(
     })
   })
 }
+
+it('keeps owner jobs and lent ports private from a hosted collaborator while retaining owner management', async () => {
+  const lent = vi.fn(() => [])
+  const p = await pair(undefined, lent, 'collab-guest')
+  p.sa.mode = 'worker'
+  p.setPins([
+    { name: p.a.name, publicKey: p.a.publicKey, role: 'worker' },
+    { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+  ])
+  const jobs = await echo(join(p.root, 'jobs.sock'))
+  const received = vi.fn()
+  jobs.on('connection', received)
+  await echo(p.sa.controlSocket)
+  await p.fb.start()
+  await p.fa.start()
+  await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+  await new Promise<void>((resolve) => {
+    const socket = createConnection(join(p.sa.peerRoot, p.b.name, 'jobs.sock'))
+    socket.once('connect', () => socket.write('POST /lease HTTP/1.1\r\n\r\n'))
+    socket.once('data', () => socket.destroy())
+    socket.once('error', () => {})
+    socket.once('close', () => resolve())
+  })
+  expect(received).not.toHaveBeenCalled()
+  expect(await exchange(join(p.sb.peerRoot, p.a.name, 'control.sock'), 'manage')).toBe('manage')
+  expect(lent).not.toHaveBeenCalled()
+})
 
 it.each(['control', 'exec'])('refuses a worker opening %s on a full peer', async (target) => {
   const p = await pair()

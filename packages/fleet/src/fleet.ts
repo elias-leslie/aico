@@ -15,6 +15,7 @@ import { serveExec } from './exec'
 import { hostForwards, hostsFilePath, loadHosts } from './hosts'
 import { type Identity, loadIdentity, validName } from './identity'
 import { loginPeerRpc } from './logins-client'
+import { isHostedWorker } from './logins-scope'
 import { serveLoginWire } from './logins-wire'
 import { guestPower, POWER_UNREAD_OFF, peerStatusRow, withHostPower } from './power'
 import { type PveRequest, pveRequest } from './proxmox'
@@ -392,20 +393,23 @@ export class Fleet {
     const s = this.options.settings
     const pin = this.pins().find((entry) => entry.name === peer)
     const role = effectivePeerRole(pin, s)
+    // A hosted guest can ask which ports are lent, but it has no owner-side
+    // jobs, login carrier or loopback access. Owner management runs in reverse.
+    const hosted = isHostedWorker(peer, role)
     const allowed =
       role === 'full'
         ? true
         : role === 'worker'
-          ? ['sync', 'jobs', 'forwards', 'tcp'].includes(request.target)
-          : role === 'collaborator'
-            ? request.target === 'sync'
-            : false
+          ? request.target === 'sync' ||
+            request.target === 'forwards' ||
+            (!hosted && (request.target === 'jobs' || request.target === 'tcp'))
+          : role === 'collaborator' && request.target === 'sync'
     if (!pin || !role || !allowed) {
       channel.destroy(new Error('Peer role does not allow this action'))
       return
     }
     if (request.target === 'forwards') {
-      channel.end(JSON.stringify({ ports: this.lent(peer) }))
+      channel.end(JSON.stringify({ ports: hosted ? [] : this.lent(peer) }))
       return
     }
     if (request.target === 'tcp') {
