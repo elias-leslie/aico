@@ -5,6 +5,7 @@ import type { Registry } from '@aico/tasks'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type TimeEntryRow, WebStore } from './db'
 import {
+  checkSessionWork,
   commitMetadata,
   draftReviews,
   pendingEntry,
@@ -64,6 +65,49 @@ function sample() {
   return { entry, store, rules, prefs, read, confirm }
 }
 describe('private invoice work review', () => {
+  it('reviews a time-scoped session summary without changing minutes or using private notes', async () => {
+    const { store, entry, rules, prefs, read } = sample()
+    const row = entry(3)
+    const at = Date.parse(row.started_at)
+    const sessionWork = {
+      session: 'a0cba312',
+      offset: 10,
+      at,
+      summary: 'Reviewed the booking calendar with the team.',
+    }
+    const history = vi.fn(async () => ({ items: [{ offset: 10, at, kind: 'text', role: 'user' }] }))
+    await checkSessionWork(sessionWork, history)
+    expect(history).toHaveBeenCalledWith('a0cba312', { from: 10, limit: 1 })
+    await expect(checkSessionWork({ ...sessionWork, offset: 1 }, history)).rejects.toThrow(
+      /does not match/,
+    )
+    await expect(checkSessionWork({ ...sessionWork, at: at + 1 }, history)).rejects.toThrow(
+      /does not match/,
+    )
+    const attach = (value: unknown) =>
+      saveWork(store, row, rules, {
+        state: 'review',
+        revision: read(row).revision,
+        sessionWork: value,
+      })
+    expect(() => attach(sessionWork)).toThrow(/session during/)
+    store.recordTimeActivity({ projectId, userEmail, at, kind: 'attention' })
+    expect(() => attach({ ...sessionWork, at: at + 1 })).toThrow(/session during/)
+    expect(() => attach({ ...sessionWork, summary: 'Other Lodge calendar' })).toThrow(
+      /session during/,
+    )
+    attach(sessionWork)
+    expect(read(row)).toMatchObject({ state: 'review', evidence: [sessionWork.summary] })
+    const write = vi.fn(async () => ({ items: [{ index: 0, ...outcome }] }))
+    expect(await suggestBatch(store, [row], rules, prefs, '/tmp', write)).toEqual({ updated: 1 })
+    expect(write).toHaveBeenCalledWith([[sessionWork.summary]], '/tmp')
+    expect(read(row)).toMatchObject({ state: 'suggested', evidence: [sessionWork.summary] })
+    expect(store.getTimeEntry(row.id)).toEqual(row)
+    expect(read({ ...row, ended_at: '2026-11-03T10:10:00.000Z' }).evidence).not.toContain(
+      sessionWork.summary,
+    )
+  })
+
   it('fills gaps from the same session, nearby project work and the active roadmap without changing time', () => {
     const { store, rules, prefs, entry, read } = sample()
     const rootPath = mkdtempSync(join(tmpdir(), 'invoice-roadmap-'))

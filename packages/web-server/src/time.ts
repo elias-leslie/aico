@@ -115,6 +115,7 @@ import {
   sendJson,
 } from './http'
 import {
+  checkSessionWork,
   commitMetadata,
   draftReviews,
   fingerprint,
@@ -3460,6 +3461,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     async (ctx) => {
       const body = objectBody(await ctx.body())
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      if (body.sessionWork !== undefined)
+        await checkSessionWork(body.sessionWork, deps.tether?.historyEvents?.bind(deps.tether))
       const entry = deps.store.getTimeEntry(ctx.params.entryId)
       if (!entry || entry.project_id !== project.id)
         throw new HttpError(404, 'Time entry not found')

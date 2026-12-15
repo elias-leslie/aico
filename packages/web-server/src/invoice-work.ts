@@ -24,6 +24,8 @@ interface Review {
   entryKey: string
   fingerprint: string
   manual: boolean
+  // One explicitly attributed work summary, never a transcript or the entry's private note.
+  sessionWork?: { session: string; offset: number; at: number; summary: string }
 }
 
 export function fingerprint(value: unknown): string {
@@ -373,8 +375,17 @@ export function reviewFor(
     const shared: typeof local = JSON.parse(raw)
     if (shared.host !== store.hostName && shared.basis === local.basis) context = shared
   }
-  const { key, attempt, mixed, checks, launch, signals, hasSubjects } = context
+  const { key, mixed, checks, launch, signals, hasSubjects } = context
   const evidence = context.evidence.filter(policyForProject.safe)
+  const sessionWork =
+    !mixed &&
+    stored?.entryKey === entryKey &&
+    stored.sessionWork &&
+    policyForProject.safe(stored.sessionWork.summary)
+      ? stored.sessionWork
+      : undefined
+  if (sessionWork) evidence.push(sessionWork.summary)
+  const attempt = sessionWork ? fingerprint([context.attempt, sessionWork]) : context.attempt
   const stale =
     stored &&
     (stored.entryKey !== entryKey ||
@@ -432,6 +443,7 @@ export function reviewFor(
         : null,
     key,
     attempt,
+    sessionWork,
     sessions: new Set(activity.flatMap((e) => (e.session_id ? [e.session_id] : []))),
     topic: statusCheck
       ? monitoring.title
@@ -668,6 +680,42 @@ export function pendingWork(
   }
 }
 
+// Resolve an explicitly linked message, including work discussed under a different project.
+// A match proves the timing, not the attribution. Only the short summary goes to the reviewer.
+export async function checkSessionWork(
+  input: unknown,
+  history:
+    | ((
+        session: string,
+        options: { from: number; limit: number },
+      ) => Promise<{
+        items: readonly { offset: number; at: number | null; kind: string; role: string }[]
+      }>)
+    | undefined,
+) {
+  const { session, offset, at } = (input ?? {}) as Record<string, unknown>
+  if (
+    !history ||
+    typeof session !== 'string' ||
+    !/^[a-f0-9]{8}$/.test(session) ||
+    typeof offset !== 'number' ||
+    !Number.isSafeInteger(offset) ||
+    offset < 0
+  )
+    throw new HttpError(422, 'Link a message in session history.')
+  const page = await history(session, { from: offset, limit: 1 })
+  if (
+    !page.items.some(
+      (event) =>
+        event.offset === offset &&
+        event.at === at &&
+        event.kind === 'text' &&
+        (event.role === 'user' || event.role === 'assistant'),
+    )
+  )
+    throw new HttpError(422, 'The linked message does not match this activity.')
+}
+
 export function saveWork(
   store: WebStore,
   entry: TimeEntryRow,
@@ -696,7 +744,40 @@ export function saveWork(
         ? current.view.reason
         : 'Use a short deliverable and a plain client outcome. Leave out internal details.',
     )
+  let sessionWork = current.sessionWork
+  if (body.sessionWork !== undefined) {
+    const { session, offset, at, summary } = (body.sessionWork ?? {}) as Record<string, unknown>
+    if (
+      state !== 'review' ||
+      entry.source !== 'auto' ||
+      entry.status !== 'draft' ||
+      !entry.billable ||
+      current.mixed ||
+      current.view.state === 'excluded' ||
+      !current.signals.some((kind) => kind !== 'ws_visible' && kind !== 'git_commit') ||
+      typeof session !== 'string' ||
+      !/^[0-9a-f]{8}$/.test(session) ||
+      typeof offset !== 'number' ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      typeof at !== 'number' ||
+      !Number.isSafeInteger(at) ||
+      at < Date.parse(entry.started_at) ||
+      at > Date.parse(entry.ended_at) ||
+      typeof summary !== 'string' ||
+      !summary.trim() ||
+      summary.length > 240 ||
+      maskSecrets(summary) !== summary ||
+      !policyForProject.safe(summary)
+    )
+      throw new HttpError(
+        422,
+        'Use a short project summary from a session during this draft entry.',
+      )
+    sessionWork = { session, offset, at, summary: summary.trim() }
+  }
   const record: Review = {
+    ...(sessionWork ? { sessionWork } : {}),
     state,
     title: state === 'ready' ? title : current.view.title,
     description: state === 'ready' ? description : current.view.description,
@@ -963,6 +1044,7 @@ export async function suggestBatch(
       )
         continue
       const record: Review = {
+        ...(review.sessionWork ? { sessionWork: review.sessionWork } : {}),
         state: 'suggested',
         title,
         description,
