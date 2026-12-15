@@ -14,6 +14,7 @@ import os
 import pwd
 import re
 import secrets
+import select
 import socket
 import socketserver
 import stat
@@ -29,7 +30,7 @@ from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 import aico_status
-from host_steward import core, grant_keys, webauthn
+from host_steward import attribution, cloudflare_dns, core, grant_keys, webauthn
 
 ENROLLMENTS = ("phone-enroll", "browser-enroll")
 
@@ -69,9 +70,12 @@ def post_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
         return False
     eligible = mobile_approval(cfg, req["grant"])
     where = "Review on your enrolled phone or in the Aico tray." if eligible else "Review in the Aico tray."
+    # Keep DNS details on the live signed card. Notification previews are
+    # shorter than a review with long hostnames and can appear on a lock screen.
+    reason = "Review one Cloudflare DNS change." if req["grant"] == cloudflare_dns.KIND else req["reason"]
     body = {
         "v": 1, "source": "aico", "kind": "info", "severity": "warning",
-        "title": req["title"], "body": f"{req['reason']} {where}",
+        "title": req["title"], "body": f"{reason} {where}",
         "key": f"approve:elevate:{req['id']}", "push": "phone", "interrupt": "needs-you",
         "expires": max(60, int(req["expires"] - time.time())),
         "open": f"{cfg['public_url']}?request={req['id']}",
@@ -123,6 +127,11 @@ class Grants:
         self._lock = threading.RLock()
         self._publish_due = threading.Event()
         self._removed: list[str] = []
+        self._dns_commit = threading.Lock()
+        self._dns_waiters: dict[str, socket.socket] = {}
+        for req in self.state["requests"]:
+            if req["grant"] == cloudflare_dns.KIND and req["state"] in ("pending", "approved"):
+                req["state"] = "revoked"  # The original connection died with the service.
 
     def save(self) -> None:
         core.write_json(self.folder / "state.json", self.state, mode=0o600)
@@ -152,6 +161,9 @@ class Grants:
                 changed = True
             if changed:
                 self.save()
+                for req in self.state["requests"]:
+                    if req["state"] != "pending" and (signal := self._dns_waiters.pop(req["id"], None)):
+                        signal.close()
             if changed or periodic:
                 self._publish_due.set()
 
@@ -197,7 +209,10 @@ class Grants:
             "meaning": {"pending": "Waiting for your approval." if mobile_approval(self.cfg, r["grant"])
                                      else "Waiting for your security key in the Aico tray.",
                         "applied": "Approval key enrolled.",
-                        "approved": "Access is open until " + core.iso_time(r["expires"])}.get(r["state"], f"Access {r['state']}."),
+                        "unconfirmed": "DNS result unconfirmed. Check the record before another change.",
+                        "changed": "Verified the DNS change.",
+                        "approved": "Checking the approved DNS change." if r["grant"] == cloudflare_dns.KIND
+                                    else "Access is open until " + core.iso_time(r["expires"])}.get(r["state"], f"Access {r['state']}."),
             "last_run": core.iso_time(now), "next_run": core.iso_time(now + self.cfg["refresh_seconds"] * 2),
             "actions": [{"kind": "detail", "ref": self.cfg["public_url"]}],
         } for r in current]
@@ -215,12 +230,12 @@ class Grants:
             uses = [json.loads(line) for line in deque(handle, maxlen=200)]
         return {"public_url": self.cfg["public_url"], "requests": requests, "grants": [
             {"id": r["id"], "kind": r["grant"], "expires": r["expires"]}
-            for r in requests if r["state"] == "approved"
+            for r in requests if r["state"] == "approved" and r["grant"] != cloudflare_dns.KIND
         ], "uses": list(reversed(uses)), "labels": {k: v["label"] for k, v in self.cfg["kinds"].items()}}
 
     def request(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
         kind = msg.get("kind")
-        if kind in ENROLLMENTS or kind not in self.cfg["kinds"]:
+        if kind == cloudflare_dns.KIND or kind in ENROLLMENTS or kind not in self.cfg["kinds"]:
             raise ValueError("unknown grant kind")
         reason = " ".join(str(msg.get("reason", "")).split())[:300]
         if not reason:
@@ -234,12 +249,14 @@ class Grants:
                                 f"Open {self.cfg['kinds'][kind]['label']} for {minutes} min?", uid)
 
     def new_request(self, kind: str, reason: str, minutes: int, agent: str, title: str, uid: int,
-                    enroll: dict[str, str] | None = None) -> dict[str, Any]:
+                    enroll: dict[str, str] | None = None, *, binding: str = "") -> dict[str, Any]:
         now = self.now()
         req = {"id": secrets.token_hex(16), "kind": "elevate", "grant": kind, "reason": reason,
                "agent": agent, "title": title,
                "created": now, "expires": now + self.cfg["request_seconds"], "minutes": minutes,
                "state": "pending", "challenge": secrets.token_hex(32), "pushed": False}
+        if binding:
+            req["challenge"] = hashlib.sha256(f"{req['challenge']}:{binding}".encode()).hexdigest()
         if enroll:
             req["enroll"] = enroll
         self.state["requests"].append(req)
@@ -390,7 +407,7 @@ class Grants:
                 where = "on your phone" if source == "phone" else "in your browser"
                 self.new_request(f"{source}-enroll",
                                  f"Compare the key fingerprint below with the code {where}. "
-                                 "This key can approve timed Chrome and email access until you revoke it.",
+                                 "This key can approve timed Chrome and email access and individual Cloudflare DNS changes until you revoke it.",
                                  0, "Aico", f"Trust this {name}?", uid, entry)
                 pending = True
             return {"state": "registered" if trusted else "pending" if pending else "unregistered",
@@ -411,6 +428,81 @@ class Grants:
         self.audit(req["state"], req, uid)
         self.refresh(changed=True)
         return {"state": req["state"]}
+
+    def dns_agent(self, pid: int) -> str:
+        # Attribution supplies the label, never the authority. Only the live
+        # socket from this process can carry its one operation to completion.
+        who = attribution.owner(core.load_data()["site"])
+        actor = attribution.of_pid(pid, who)
+        if not actor or actor.get("kind") != "agent" or not actor.get("widget"):
+            raise cloudflare_dns.Refused("Run this command from an Aico agent session.")
+        return f"{actor['tool']} session {actor['widget']} (PID {pid})"
+
+    def change_dns(self, msg: dict, uid: int, pid: int, peer: socket.socket) -> dict:
+        if uid != self.owner:
+            raise ValueError("expected the session owner")
+        with contextlib.ExitStack() as stack:
+            # Keep the original proc directory open. A reused PID cannot
+            # satisfy a lookup relative to the dead process's directory.
+            process = os.open(attribution.PROC / str(pid), os.O_DIRECTORY | os.O_RDONLY)
+            stack.callback(os.close, process)
+            agent = self.dns_agent(pid)
+            change = cloudflare_dns.prepare(self.cfg, msg)[0]
+            wake, signal = socket.socketpair()
+            stack.enter_context(wake)
+            stack.enter_context(signal)
+            with self._lock:
+                minutes = self.cfg["cloudflare"]["apply_minutes"]
+                review = f"{change.review} One use within {minutes} min of approval."
+                pending = self.new_request(cloudflare_dns.KIND, review, minutes, agent, cloudflare_dns.TITLE,
+                                           uid, binding=change.binding(agent))
+                req = self.state["requests"][-1]
+                self._dns_waiters[req["id"]] = signal
+                frozen = {k: req[k] for k in ("id", "grant", "title", "reason", "agent", "minutes", "challenge")}
+            try:
+                peer.sendall(json.dumps(pending).encode() + b"\n")
+                select.select([peer, wake], [], [], max(0, req["expires"] - self.now()))
+                with self._lock:
+                    self.refresh()
+                    if req["state"] != "approved":
+                        return {"state": req["state"] if req["state"] != "pending" else "revoked"}
+                # Serialize check-and-write against other local DNS approvals only.
+                # Never hold the grant service lock during provider I/O.
+                with self._dns_commit:
+                    current, client = cloudflare_dns.prepare(self.cfg, msg)
+                    os.stat("stat", dir_fd=process)
+                    with self._lock:
+                        self.refresh()
+                        if (req["state"] != "approved" or req["expires"] <= self.now()
+                                or select.select([peer], [], [], 0)[0]
+                                or self.dns_agent(pid) != agent or change != current
+                                or any(req.get(k) != value for k, value in frozen.items())):
+                            raise cloudflare_dns.Refused("The agent, approval or DNS record changed. No write sent.")
+                        # Commit consumption before dispatch. Ambiguous outcomes
+                        # must never retry, including after a daemon restart.
+                        req["state"] = "unconfirmed"
+                        self.refresh(changed=True)
+                        self.audit("use", req, uid)
+                        if req["expires"] <= self.now() or select.select([peer], [], [], 0)[0]:
+                            req["state"] = "expired" if req["expires"] <= self.now() else "revoked"
+                            self.refresh(changed=True)
+                            return {"state": req["state"]}
+                    try:
+                        change.apply(client)
+                    except cloudflare_dns.FAILURES:
+                        raise cloudflare_dns.Refused("DNS result unconfirmed. Read the record before any further change.") from None
+                    with self._lock:
+                        req["state"] = "changed"
+                        self.audit("changed", req, uid)
+                        self.refresh(changed=True)
+                    return {"state": "changed"}
+            finally:
+                with self._lock:
+                    self._dns_waiters.pop(req["id"], None)
+                    if req["state"] in ("pending", "approved"):
+                        req["state"] = "revoked"
+                        self.refresh(changed=True)
+                        self.audit("revoke", req, uid)
 
     def handle(self, msg: dict[str, Any], uid: int) -> dict[str, Any]:
         with self._lock:
@@ -469,7 +561,8 @@ class Grants:
             self.finish(req, "approve")
             self.audit("approved", req, uid)
         elif op == "use":
-            live = [r for r in selected if r["state"] == "approved" and r["expires"] > self.now()]
+            live = [r for r in selected if r["state"] == "approved" and r["expires"] > self.now()
+                    and r["grant"] != cloudflare_dns.KIND]
             if not live:
                 raise ValueError("no open grant")
             req = max(live, key=lambda r: r["expires"])
@@ -509,27 +602,41 @@ def serve_requests(server, grants: Grants) -> NoReturn:
             deadline = now + interval
 
 
-def serve() -> int:
-    cfg = config()
-    grants = Grants(cfg)
-
+def handler_for(grants: Grants):
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
             self.request.settimeout(5)
             try:
-                _, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                pid, uid, _ = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
                 msg = json.loads(self.rfile.readline(16385), object_pairs_hook=unique_fields)
                 if not isinstance(msg, dict):
                     raise TypeError("expected an object")
-                out = grants.handle(msg, uid)
-            except (OSError, ValueError, KeyError, TypeError):
+                if msg.get("op") == cloudflare_dns.KIND:
+                    try:
+                        out = grants.change_dns(msg, uid, pid, self.request)
+                    except cloudflare_dns.Refused as exc:
+                        out = {"error": str(exc)}
+                    except cloudflare_dns.FAILURES:
+                        # Provider bodies and exceptions must never reach callers or the journal.
+                        out = {"error": "Cloudflare DNS request failed. Verify the record before retrying."}
+                else:
+                    out = grants.handle(msg, uid)
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 out = {"error": "Grant request refused; check the request and whether access is still open."}
-            self.wfile.write(json.dumps(out).encode() + b"\n")
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(json.dumps(out).encode() + b"\n")
 
+    return Handler
+
+
+def serve() -> int:
+    cfg = config()
+    grants = Grants(cfg)
     path = Path(cfg["socket"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.unlink(missing_ok=True)
-    with socketserver.UnixStreamServer(str(path), Handler) as server:
+    # A DNS requester stays connected during the owner's decision.
+    with socketserver.ThreadingUnixStreamServer(str(path), handler_for(grants)) as server:
         path.chmod(0o666)  # SO_PEERCRED authorizes callers; assertions authorize real approvals.
         threading.Thread(target=grants.publisher, name="grant-notices", daemon=True).start()
         serve_requests(server, grants)

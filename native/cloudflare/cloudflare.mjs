@@ -2,10 +2,12 @@
 // One Aico login per approved profile. Only the requested grant reaches the client.
 import { spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { createConnection } from 'node:net'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 
 import profiles from './profiles.json' with { type: 'json' }
@@ -60,7 +62,7 @@ export const projections = {
   apps: `(r) => ({ success: r.success, apps: (r.result || []).map((a) => ({ id: a.id, name: a.name, domain: a.domain, type: a.type, session: a.session_duration, policies: (a.policies || []).map((p) => ({ id: p.id, name: p.name, decision: p.decision })) })), errors: r.errors })`,
   policies: `(r) => ({ success: r.success, policies: (r.result || []).map((p) => ({ id: p.id, name: p.name, decision: p.decision, include: p.include, exclude: p.exclude, require: p.require, apps: p.app_count })), errors: r.errors })`,
   zones: `(r) => ({ success: r.success, zones: (r.result || []).map((z) => ({ id: z.id, name: z.name, status: z.status })), errors: r.errors })`,
-  dns: `(r) => ({ success: r.success, total: r.result_info && r.result_info.total_count, records: (r.result || []).map((d) => ({ id: d.id, type: d.type, name: d.name, content: d.content, proxied: d.proxied, ttl: d.ttl })), errors: r.errors })`,
+  dns: `(r) => ({ success: r.success, total: r.result_info && r.result_info.total_count, records: (r.result || []).map((d) => ({ id: d.id, type: d.type, name: d.name, content: d.content, proxied: d.proxied, ttl: d.ttl, priority: d.priority })), errors: r.errors })`,
 }
 
 function parseArgs(argv) {
@@ -74,7 +76,7 @@ function parseArgs(argv) {
         if (inline !== undefined) throw new Error('This Cloudflare flag does not accept a value.')
         out.flags[k] = true
       } else {
-        if (!['profile', 'account', 'zone', 'scopes', 'type', 'name', 'json'].includes(k))
+        if (!['profile', 'account', 'zone', 'scopes', 'type', 'name', 'json', 'from', 'to'].includes(k))
           throw new Error('Unknown Cloudflare option. Use st cloudflare --help.')
         const value = inline ?? argv[++i]
         if (!value?.trim() || value.startsWith('--')) throw new Error(`Missing value for --${k}.`)
@@ -91,6 +93,25 @@ function parseArgs(argv) {
 }
 
 // ---- login storage -------------------------------------------------------------------------
+
+// Lock before logins run reads the grant. A second CLI must load the rotated
+// refresh token, even when the first call refreshed on an unexpected 401.
+async function locked(profile, action) {
+  const dir = join(homedir(), '.cache', 'aico')
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const fd = openSync(join(dir, profile.login + '.lock'), 'a', 0o600)
+  try {
+    // flock locks the shared open file description until this process closes it.
+    await new Promise((resolve, reject) => {
+      const child = spawn('flock', ['--exclusive', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] })
+      child.on('error', reject)
+      child.on('close', (code) => code === 0 ? resolve() : reject(new Error('Could not lock the Cloudflare login.')))
+    })
+    return await action()
+  } finally {
+    closeSync(fd)
+  }
+}
 
 function injected(profile, argv) {
   return new Promise((resolve, reject) => {
@@ -174,7 +195,11 @@ function grantFrom(tokens, previous) {
   }
 }
 
-async function exchange(profile, pending, code) {
+function exchange(profile, pending, code) {
+  return locked(profile, () => exchangeLocked(profile, pending, code))
+}
+
+async function exchangeLocked(profile, pending, code) {
   const meta = await metadata()
   const tokens = await tokenRequest(meta, {
     grant_type: 'authorization_code',
@@ -351,7 +376,7 @@ async function rpc(state, method, params, id) {
     if (id === undefined) return undefined
     state.session = res.headers.get('mcp-session-id') || state.session
     const msg = parseRpc(text, res.headers.get('content-type'), id)
-    if (msg.error) throw new Error('Cloudflare MCP rejected the request.')
+    if (msg.error) throw providerFailure(msg.error, 'MCP protocol')
     return msg.result
   }
   throw new Error(`Cloudflare refused the grant. Run: ${loginHint(state.profile)}`)
@@ -370,9 +395,28 @@ async function connect(profile, grant, verifying = false) {
 
 const textOf = (result) => (result.content || []).map((c) => c.text ?? '').join('\n')
 
+// Never copy provider diagnostics, which can include the request or a stack.
+function providerFailure(value, category) {
+  const codes = Array.isArray(value?.errors) ? value.errors.map((e) => e?.code) : [value?.code]
+  const code = codes.find((n) => profiles.providerErrorCodes.includes(n))
+  return new Error(`Cloudflare ${category} failed${code ? ` (code ${code})` : ''}.`)
+}
+
 async function callTool(state, name, args) {
   const result = await rpc(state, 'tools/call', { name, arguments: args }, 2)
-  if (result.isError) throw new Error('Cloudflare could not complete the tool request.')
+  if (result.isError) {
+    const text = textOf(result)
+    let details = result.structuredContent
+    try { details ??= JSON.parse(text) } catch { /* Unstructured errors stay private. */ }
+    const category = /insufficient_scope|missing (?:permission|scope)|forbidden|\b403\b/i.test(text) ? 'permission check' :
+      /authentication|unauthorized|\b401\b/i.test(text) ? 'authentication' :
+      /rate limit|\b429\b/i.test(text) ? 'rate limit check' : 'MCP tool request'
+    if (!details) {
+      const match = /\bcode["']?\s*[:=]\s*(\d+)\b/i.exec(text)
+      if (match) details = { code: Number(match[1]) }
+    }
+    throw providerFailure(details, category)
+  }
   return result
 }
 
@@ -394,6 +438,31 @@ async function verifyAccount(profile, grant) {
     throw new Error('Choose only the requested Cloudflare account. No grant was saved.')
 }
 
+// Only exact collection GETs. Filter even --raw and api GET results so a new
+// provider field (e.g. bindings) cannot accidentally widen project output.
+const metadataLists = {
+  workers: { suffix: '/workers/workers', scope: 'workers-scripts.metadata_read', fields: ['id', 'name', 'created_on', 'updated_on'] },
+  'worker-scripts': { suffix: '/workers/scripts', scope: 'workers-scripts.metadata_read', fields: ['id', 'created_on', 'modified_on', 'compatibility_date'] },
+  'worker-routes': { suffix: '/workers/routes', scope: 'workers-routes.read', fields: ['id', 'pattern', 'script'], zone: true },
+  'r2-buckets': { suffix: '/r2/buckets', scope: 'workers-r2.metadata_read', fields: ['name', 'creation_date', 'location', 'jurisdiction', 'storage_class'], buckets: true },
+}
+
+function metadataList(account, route) {
+  return Object.values(metadataLists).find((spec) => spec.zone
+    ? /^\/zones\/[0-9a-f]{32}\/workers\/routes$/i.test(route)
+    : route === `/accounts/${account}${spec.suffix}`)
+}
+
+function metadataPage(response, spec) {
+  const rows = spec.buckets ? response.result?.buckets : response.result
+  if (response.success !== true || !Array.isArray(rows)) throw providerFailure(response, 'metadata read')
+  const pick = (row, keys) => Object.fromEntries(keys
+    .filter((k) => ['string', 'number', 'boolean'].includes(typeof row?.[k])).map((k) => [k, row[k]]))
+  const records = rows.map((row) => pick(row, spec.fields))
+  const info = pick(response.result_info, ['cursor', 'page', 'per_page', 'count', 'total_count', 'total_pages'])
+  return { success: true, result: spec.buckets ? { buckets: records } : records, result_info: info }
+}
+
 /** Write-capable and arbitrary-code tools remain on the personal profile. */
 function scopedPath(account, {method = 'GET', path, body}) {
   if (method !== 'GET' || body !== undefined)
@@ -403,9 +472,16 @@ function scopedPath(account, {method = 'GET', path, body}) {
   const allowedAccount = route.startsWith(`/accounts/${account}`) &&
     /^(?:\/(?:cfd_tunnel|access\/(?:apps|policies|groups))(?:\/[\da-f-]+)?)?$/i.test(suffix)
   const allowedZone = /^\/zones(?:\/[\da-f]{32}(?:\/dns_records(?:\/[\da-f]{32})?)?)?$/i.test(route)
-  if (!accountId(account) || (!allowedAccount && !allowedZone) || path.includes('#'))
+  const list = metadataList(account, route)
+  if (!accountId(account) || (!allowedAccount && !allowedZone && !list) || path.includes('#'))
     throw new Error('Use the selected account’s metadata, DNS, Access or tunnel read endpoints.')
   const params = new URLSearchParams(query)
+  if (list) {
+    for (const [key, value] of params) {
+      if ((list.buckets && key === 'cursor') || (['page', 'per_page'].includes(key) && /^\d+$/.test(value))) continue
+      throw new Error('Only pagination is supported on metadata lists.')
+    }
+  }
   for (const [key, value] of params)
     if (/^account/i.test(key) && (key !== 'account.id' || value !== account))
       throw new Error('This request does not match the selected Cloudflare account.')
@@ -416,9 +492,17 @@ function scopedPath(account, {method = 'GET', path, body}) {
 async function api(state, flags, request) {
   const account = flags.account || state.grant.account_id
   if (state.profile.name) request = { ...request, path: scopedPath(account, request) }
+  const list = state.profile.name && metadataList(account, request.path.split('?')[0])
+  if (list && !state.grant.scope.split(/\s+/).includes(list.scope))
+    throw new Error(`The ${state.profile.label} grant needs owner consent for ${list.scope}.`)
   const args = { code: requestCode(request), truncate: false }
   if (account) args.account_id = account
   const out = textOf(await callTool(state, 'execute', args))
+  if (state.profile.name) {
+    const response = readJson(out)
+    if (response?.success !== true || response?.errors?.length) throw providerFailure(response, 'API request')
+    if (list) return JSON.stringify(metadataPage(response, list), null, flags.raw ? 0 : 2)
+  }
   try {
     return flags.raw ? out : JSON.stringify(JSON.parse(out), null, 2)
   } catch {
@@ -438,6 +522,7 @@ async function zoneId(state, flags, name) {
   )
   const zone = found.zones?.find((item) => item.name?.toLowerCase() === name.toLowerCase())
   if (!zone) throw new Error(`No zone named ${name} visible to this grant`)
+  if (state.profile.name && !accountId(zone.id)) throw new Error('Cloudflare returned an invalid zone ID.')
   return zone.id
 }
 
@@ -452,6 +537,35 @@ async function verifyZone(state, flags, path) {
     throw new Error('This zone does not belong to the selected account.')
 }
 
+// The CLI supplies only the proposed difference. No credential, request ID,
+// requester, arbitrary body or MCP program is accepted on the write path.
+async function changeDns(profile, flags, rest) {
+  const required = ['profile', 'account', 'zone', 'name', 'from', 'to']
+  if (!profile.name || rest.length || Object.keys(flags).length !== required.length || required.some((k) => !flags[k]))
+    throw new Error('Use dns-change --profile NAME --account ID --zone DOMAIN --name FQDN --from OLD --to NEW.')
+  const socket = createConnection(process.env.AICO_GRANTS_SOCKET || profiles.grantSocket)
+  const lines = createInterface({ input: socket })
+  try {
+    socket.write(JSON.stringify({ op: 'cloudflare-dns', ...flags }) + '\n')
+    for await (const line of lines) {
+      const reply = readJson(line)
+      if (reply.error) throw new Error(reply.error)
+      if (reply.state === 'pending' && /^[a-f0-9]{32}$/.test(reply.id)) {
+        process.stdout.write(`Waiting for Aico approval (${reply.id}). Keep this command running.\n`)
+      } else if (reply.state === 'changed') {
+        process.stdout.write('Cloudflare CNAME changed and verified.\n')
+        return
+      } else if (['revoked', 'denied', 'expired'].includes(reply.state)) {
+        throw new Error(`DNS change ${reply.state}. No write sent.`)
+      } else break
+    }
+    throw new Error('No confirmation from Aico. Check the record before another change.')
+  } finally {
+    lines.close()
+    socket.destroy()
+  }
+}
+
 const HELP = `Usage: st cloudflare <command> [--profile ${profiles.named.map((p) => p.name).join('|')}]
   login [--account ID] [--scopes "A B"]  one-time OAuth in your browser
   finish -                               read the callback URL from standard input if the browser could not reach this host
@@ -460,7 +574,11 @@ const HELP = `Usage: st cloudflare <command> [--profile ${profiles.named.map((p)
   access-apps [--account ID]             list Access apps and their policies (read-only)
   access-policies [--account ID]         list reusable Access policies (read-only)
   zones                                  list zones
+  workers | worker-scripts | r2-buckets  project metadata page (requires --profile)
+  worker-routes --zone DOMAIN            project routes (requires --profile)
   dns [--zone summitflow.dev] [--type A] [--name host]   list DNS records (read-only)
+  dns-change --profile NAME --account ID --zone DOMAIN --name FQDN --from OLD --to NEW
+                                         ask Aico for one configured CNAME change and wait
   api METHOD PATH [--json BODY]          any Cloudflare API call, e.g. api GET /accounts/ID/cfd_tunnel
   tools                                  the server's tools (docs, search, execute, whoami)
   call TOOL --json '{"code":"..."}'      raw MCP tool call (search spec.paths, then execute)
@@ -474,13 +592,19 @@ export async function main(argv, launch = false, readInput = () => readFileSync(
   if (!cmd || cmd === 'help' || flags.help) return process.stdout.write(`${HELP}\n`)
   if (profile.name && mcpUrl() !== DEFAULT_MCP_URL)
     throw new Error('The named profile requires the official Cloudflare MCP server.')
+  if (cmd === 'dns-change') return changeDns(profile, flags, rest)
+  if (flags.from || flags.to) throw new Error('Use --from and --to only with dns-change.')
   if (cmd === 'login') return login(profile, flags)
   if (cmd === 'finish') return finishLogin(profile, flags, rest[0], readInput)
-  if (profile.name && cmd === 'dns' && !flags.zone)
+  const list = Object.hasOwn(metadataLists, cmd) && metadataLists[cmd]
+  if (list && (!profile.name || rest.length || Object.keys(flags).some((k) =>
+    !['raw', 'profile', 'account', ...(list.zone ? ['zone'] : [])].includes(k))))
+    throw new Error('Use a named profile and only the documented metadata options.')
+  if (profile.name && (cmd === 'dns' || list?.zone) && !flags.zone)
     throw new Error('Use --zone DOMAIN with a named profile.')
   if (profile.name && cmd === 'call' && !['search', 'docs', 'whoami'].includes(rest[0]))
     throw new Error('Use api GET for a scoped read instead of raw execution.')
-  if (launch) return injected(profile, argv)
+  if (launch) return locked(profile, () => injected(profile, argv))
   const grant = loadGrant(profile, flags)
   const args = flags.json !== undefined ? readJson(flags.json) : undefined
   const [method, path] = rest
@@ -500,7 +624,8 @@ export async function main(argv, launch = false, readInput = () => readFileSync(
   if (cmd === 'status') {
     const g = state.grant
     const who = textOf(await callTool(state, 'whoami', {}))
-    return print(`${who}\nscopes: ${g.scope}\naccount: ${g.account_id || '(not set)'}\naccess token expires: ${new Date(g.expires_at).toISOString()}`)
+    const selected = profile.name ? `profile: ${profile.name}\n` : ''
+    return print(`${selected}${who}\nscopes: ${g.scope}\naccount: ${g.account_id || '(not set)'}\naccess token expires: ${new Date(g.expires_at).toISOString()}`)
   }
   if (cmd === 'call') {
     if (!rest[0]) throw new Error('Usage: st cloudflare call TOOL --json ARGS')
@@ -509,6 +634,14 @@ export async function main(argv, launch = false, readInput = () => readFileSync(
   if (cmd === 'api') {
     if (profile.name) await verifyZone(state, flags, path)
     return print(await api(state, flags, request))
+  }
+  if (list) {
+    let root = `/accounts/${accountOr(state, flags)}`
+    if (list.zone) {
+      root = `/zones/${await zoneId(state, flags, flags.zone)}`
+      await verifyZone(state, flags, root)
+    }
+    return print(await api(state, flags, { path: root + list.suffix }))
   }
   if (cmd === 'tunnels')
     return print(await api(state, flags, { path: `/accounts/${accountOr(state, flags)}/cfd_tunnel?is_deleted=false&per_page=100`, project: projections.tunnels }))

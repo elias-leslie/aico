@@ -33,3 +33,16 @@ mobile_approval = true
 label = "test access"
 what = "a drill only; no credential or access to anything"
 env = []
+
+[kinds.cloudflare-dns]
+mobile_approval = true
+label = "Cloudflare DNS"
+what = "one CNAME destination change"
+env = []
+
+[cloudflare]
+profile = "seeyousunday"
+credential = "cloudflare-dns.json"
+mcp = "https://mcp.cloudflare.com/mcp"
+timeout_seconds = 10
+apply_minutes = 1

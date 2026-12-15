@@ -1,8 +1,11 @@
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { runInNewContext } from 'node:vm'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 // @ts-expect-error plain ESM script, no types
 import * as cf from '../../../native/cloudflare/cloudflare.mjs'
@@ -68,6 +71,8 @@ describe('Cloudflare profiles', () => {
   const executions: { account_id: string; code: string }[] = []
   let accounts: unknown
   let zoneAccount: string
+  let page: unknown
+  let toolError: string
   const mocked = vi.fn(async (url: string, init: RequestInit) => {
     const json = (data: unknown) =>
       new Response(JSON.stringify(data), { headers: { 'content-type': 'application/json' } })
@@ -77,15 +82,16 @@ describe('Cloudflare profiles', () => {
       return json({ access_token: 'synthetic', expires_in: 3600 })
     const { method, params, id } = JSON.parse(String(init.body))
     if (method !== 'tools/call') return json({ id, result: {} })
+    if (toolError) return json({ id, result: { isError: true, content: [{ text: toolError }] } })
     const args = params.arguments
     if (params.name === 'execute') executions.push(args)
     const value = args.code?.includes('/accounts?')
       ? accounts
       : args.code?.includes('/zones?')
-        ? { zones: [{ name: 'unit.example', id: zone }] }
+        ? { success: true, zones: [{ name: 'unit.example', id: zone }] }
         : args.code?.includes('r.result?.account?.id')
           ? { success: true, id: zone, account: zoneAccount }
-          : { success: true }
+          : page
     return json({ id, result: { content: [{ text: JSON.stringify(value) }] } })
   })
   beforeEach(() => {
@@ -117,6 +123,9 @@ esac
     vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
     executions.length = 0
     zoneAccount = account
+    page = { success: true }
+    toolError = ''
+    vi.stubEnv('HOME', dir)
     accounts = { success: true, result: [{ id: account }], result_info: { count: 1, per_page: 2 } }
     mocked.mockClear()
   })
@@ -132,6 +141,7 @@ esac
       spawnSync(launch, args, {
         env: {
           PATH: '/usr/bin:/bin',
+          HOME: dir,
           AICO_NODE: process.execPath,
           AICO_BIN: aico,
           XDG_RUNTIME_DIR: dir,
@@ -232,6 +242,230 @@ esac
     ])
       expect(cf.callbackUrl({ ...req, ...change }, redirect, 'test')).toBeNull()
     expect(cf.callbackUrl(req, redirect, 'test')).toBe(redirect + '?state=test&code=example')
+  })
+
+  it('keeps the new metadata reads project-only and limits even raw pages to safe fields', async () => {
+    const scopes = [
+      'workers-scripts.metadata_read',
+      'workers-routes.read',
+      'workers-r2.metadata_read',
+    ]
+    vi.stubEnv(
+      'CLOUDFLARE_MCP_OAUTH',
+      JSON.stringify({ ...saved, scope: scopes.join(' '), expires_at: Date.now() + 3600000 }),
+    )
+    const row = {
+      id: 'abc',
+      name: 'demo',
+      script: 'demo',
+      pattern: 'unit.example/*',
+      log: 'hidden',
+      code: 'hidden',
+      bindings: ['hidden'],
+    }
+    for (const [cmd, path] of [
+      ['workers', `/accounts/${account}/workers/workers`],
+      ['worker-scripts', `/accounts/${account}/workers/scripts`],
+      ['worker-routes', `/zones/${zone}/workers/routes`],
+      ['r2-buckets', `/accounts/${account}/r2/buckets`],
+    ] as const) {
+      const buckets = cmd === 'r2-buckets'
+      page = {
+        success: true,
+        result: buckets ? { buckets: [row], objects: 'hidden' } : [row],
+        result_info: { page: 1, cursor: 'next', extra: 'hidden' },
+      }
+      await expect(cf.main([cmd])).rejects.toThrow(/profile/)
+      const options = cmd === 'worker-routes' ? ['--zone', 'unit.example'] : []
+      await cf.main([...profile, cmd, '--raw', ...options])
+      expect(executions.at(-1)?.code).toContain(path)
+      expect(executions.at(-1)?.account_id).toBe(account)
+      for (const args of [[], ['api', 'GET', path + (buckets ? '?cursor=next' : '')]]) {
+        if (args.length) await cf.main([...profile, ...args])
+        const output = String(vi.mocked(process.stdout.write).mock.lastCall?.[0])
+        expect(output).not.toContain('hidden')
+        expect(JSON.parse(output).result_info.cursor).toBe('next')
+        expect(output).toContain(buckets ? 'demo' : 'abc')
+      }
+    }
+    zoneAccount = other
+    await expect(cf.main([...profile, 'worker-routes', '--zone', 'unit.example'])).rejects.toThrow(
+      /belong/,
+    )
+    await expect(cf.main([...profile, 'worker-routes'])).rejects.toThrow(/zone/)
+    mocked.mockClear()
+    for (const suffix of [
+      'workers/scripts/demo',
+      'workers/scripts/demo/content',
+      'workers/workers/id/versions',
+      'workers/scripts/demo/tails',
+      'workers/observability/telemetry/query',
+      'r2/buckets/demo/objects',
+      'workers/scripts?include=code',
+      'r2/buckets?account.id=other',
+    ]) {
+      await expect(
+        cf.main([...profile, 'api', 'GET', `/accounts/${account}/${suffix}`]),
+      ).rejects.toThrow()
+    }
+    expect(mocked).not.toHaveBeenCalled()
+  })
+
+  it('leaves existing project reads working while a new list needs additional consent', async () => {
+    vi.stubEnv(
+      'CLOUDFLARE_MCP_OAUTH',
+      JSON.stringify({ ...saved, expires_at: Date.now() + 3600000 }),
+    )
+    await cf.main([...profile, 'zones'])
+    await expect(cf.main([...profile, 'workers'])).rejects.toThrow(
+      /consent for workers-scripts.metadata_read/,
+    )
+    expect(executions).toHaveLength(1)
+    expect(existsSync(calls)).toBe(false)
+  })
+
+  it('preserves personal raw calls and explicit personal API methods', async () => {
+    vi.stubEnv(
+      'CLOUDFLARE_MCP_OAUTH',
+      JSON.stringify({ ...saved, profile: undefined, expires_at: Date.now() + 3600000 }),
+    )
+    await cf.main(['call', 'execute', '--json', '{"code":"async () => 1"}'])
+    await cf.main(['api', 'PATCH', '/synthetic', '--json', '{"test":true}'])
+    expect(executions[0].code).toBe('async () => 1')
+    expect(executions[1].code).toContain('method: "PATCH"')
+    expect(existsSync(calls)).toBe(false)
+  })
+
+  it('only reports a failure category and known numeric provider codes', async () => {
+    vi.stubEnv(
+      'CLOUDFLARE_MCP_OAUTH',
+      JSON.stringify({ ...saved, expires_at: Date.now() + 3600000 }),
+    )
+    toolError = JSON.stringify({ errors: [{ code: 10000, message: 'private' }], stack: 'private' })
+    await expect(cf.main([...profile, 'access-apps'])).rejects.toThrow(
+      /^Cloudflare MCP tool request failed \(code 10000\)\.$/,
+    )
+    toolError = 'HTTP 403: {"code":9109,"message":"private"}'
+    await expect(cf.main([...profile, 'access-apps'])).rejects.toThrow(
+      /^Cloudflare permission check failed \(code 9109\)\.$/,
+    )
+    toolError = 'insufficient_scope at private-endpoint\nprivate stack'
+    await expect(cf.main([...profile, 'access-policies'])).rejects.toThrow(
+      /^Cloudflare permission check failed\.$/,
+    )
+    toolError = ''
+    page = { success: false, errors: [{ code: 9999999, message: 'private' }] }
+    await expect(cf.main([...profile, 'access-policies', '--raw'])).rejects.toThrow(
+      /^Cloudflare API request failed\.$/,
+    )
+    expect(process.stdout.write).not.toHaveBeenCalled()
+  })
+
+  it('preserves MX priority, including zero, without adding priority to other records', () => {
+    const project = runInNewContext(cf.projections.dns)
+    const result = project({
+      result: [{ type: 'MX', priority: 0 }, { type: 'MX', priority: 10 }, { type: 'CNAME' }],
+    })
+    expect(JSON.parse(JSON.stringify(result)).records).toEqual([
+      { type: 'MX', priority: 0 },
+      { type: 'MX', priority: 10 },
+      { type: 'CNAME' },
+    ])
+  })
+
+  it.each(['expired', '401'])(
+    'serializes parallel launches before reading a rotating login (%s)',
+    async (reason) => {
+      const hook = join(dir, 'provider.mjs')
+      const initialExpiry = reason === 'expired' ? 0 : Date.now() + 3600000
+      // Real launcher and child processes. The fake store keeps only a generation marker.
+      writeFileSync(
+        aico,
+        `#!/usr/bin/env bash
+set -eu
+case "$2" in
+run)
+  shift 5
+  export CLOUDFLARE_MCP_OAUTH='${JSON.stringify({ ...saved, expires_at: initialExpiry })}'
+  if test -e "$HOME/rotated"; then export CLOUDFLARE_MCP_OAUTH='${JSON.stringify({ ...saved, access_token: 'new', expires_at: Date.now() + 3600000 })}'; fi
+  exec "$@" ;;
+rotate) cat >/dev/null; touch "$HOME/rotated"; echo rotate >> "$HOME/actions" ;;
+*) exit 1 ;;
+esac
+`,
+      )
+      writeFileSync(
+        hook,
+        `
+globalThis.fetch = async (url, init) => {
+  if(url.endsWith('oauth-authorization-server')) return Response.json({ token_endpoint:'https://unit.invalid/token' })
+  if(url.endsWith('/token')) return Response.json({access_token:'new',refresh_token:'rotated',expires_in:3600})
+  if(init.headers.authorization !== 'Bearer new') return new Response('', {status:401})
+  const {method,id} = JSON.parse(init.body)
+  const value = {success:true,result:[{id:'${account}'}]}
+  return Response.json({id,result:method === 'tools/call' ? {content:[{text:JSON.stringify(value)}]} : {}})
+}
+`,
+      )
+      const env = {
+        PATH: '/usr/bin:/bin',
+        HOME: dir,
+        AICO_NODE: process.execPath,
+        AICO_BIN: aico,
+        NODE_OPTIONS: '--import=' + hook,
+      }
+      const read = () => promisify(execFile)(launch, [...profile, 'zones'], { env })
+      await Promise.all([read(), read(), read()])
+      expect(readFileSync(calls, 'utf8').trim()).toBe('rotate')
+    },
+  )
+
+  it('routes a single exact CNAME proposal to Aico without a login, including denial', async () => {
+    const socket = join(dir, 'grant.sock')
+    vi.stubEnv('AICO_GRANTS_SOCKET', socket)
+    const argv = [
+      'dns-change',
+      ...profile,
+      '--account',
+      account,
+      '--zone',
+      'unit.example',
+      '--name',
+      'www.unit.example',
+      '--from',
+      'old.example',
+      '--to',
+      'new.example',
+    ]
+    const requests: unknown[] = []
+    const server = createServer((peer) =>
+      peer.once('data', (data) => {
+        requests.push(JSON.parse(data.toString()))
+        peer.write(JSON.stringify({ state: 'pending', id: 'a'.repeat(32) }) + '\n')
+        peer.end(JSON.stringify({ state: requests.length === 1 ? 'denied' : 'changed' }) + '\n')
+      }),
+    )
+    await new Promise<void>((resolve) => server.listen(socket, resolve))
+    try {
+      await expect(cf.main(argv, true)).rejects.toThrow(/denied/)
+      await cf.main(argv, true)
+      await expect(cf.main([...argv, '--json', '{}'], true)).rejects.toThrow()
+      await expect(cf.main([argv[0], ...argv.slice(3)], true)).rejects.toThrow()
+      expect(requests).toHaveLength(2)
+      expect(requests[0]).toEqual({
+        op: 'cloudflare-dns',
+        profile: 'seeyousunday',
+        account,
+        zone: 'unit.example',
+        name: 'www.unit.example',
+        from: 'old.example',
+        to: 'new.example',
+      })
+      expect(existsSync(calls)).toBe(false)
+      expect(mocked).not.toHaveBeenCalled()
+    } finally {
+      server.close()
+    }
   })
 
   it('preserves the original personal login, default zone and refresh destination', async () => {

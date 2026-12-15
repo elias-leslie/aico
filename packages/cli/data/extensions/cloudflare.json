@@ -2,12 +2,12 @@
   "id": "aico.cloudflare",
   "owner": "aico",
   "namespace": "cloudflare",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "st_contract_versions": [1],
-  "summary": "Cloudflare tunnels, Access apps and DNS through Cloudflare's official MCP server, on demand (zero idle context).",
+  "summary": "Cloudflare metadata, DNS, tunnels and Access through the official MCP server. Request one reviewed project CNAME change through Aico.",
   "effects": ["network", "read-remote", "write-remote", "credentials", "process"],
   "help": {
-    "": "Usage: st cloudflare <login|finish|status|tunnels|access-apps|access-policies|zones|dns|api|tools|call> [--profile seeyousunday] --help\nCommands use your personal connection by default. Include --profile seeyousunday on every project command to use its separate read-only grant. --account selects an account within the chosen connection.",
+    "": "Usage: st cloudflare <login|finish|status|tunnels|access-apps|access-policies|zones|dns|workers|worker-scripts|worker-routes|r2-buckets|dns-change|api|tools|call> [--profile seeyousunday] --help\nCommands use your personal connection by default. Include --profile seeyousunday on every project command to use its own connection. Project reads use OAuth. Only dns-change can request a separately configured write. --account selects an account within the chosen connection.",
     "login": "Usage: st cloudflare login [--account ID] [--scopes \"A B\"]\n       st cloudflare login --profile seeyousunday --account ID\nOpen the approval URL on this computer. For SeeYouSunday, select only that account. The callback returns to 127.0.0.1 and Aico saves the connection separately.",
     "finish": "Usage: st cloudflare finish [--profile seeyousunday] -\nOnly if the browser could not reach the local callback, pass its URL on standard input. Use the same profile as login. Keep the URL out of chat and shell history.",
     "status": "Usage: st cloudflare status [--profile seeyousunday]\nShow the selected connection, account, permissions and expiry.",
@@ -16,20 +16,27 @@
     "access-policies": "Usage: st cloudflare access-policies [--profile seeyousunday] [--account ID] [--raw]\nList reusable policies.",
     "zones": "Usage: st cloudflare zones [--profile seeyousunday] [--account ID] [--raw]\nList zones for the selected connection.",
     "dns": "Usage: st cloudflare dns [--profile seeyousunday] --zone DOMAIN [--type A] [--name host] [--raw]\nList DNS records.",
-    "api": "Usage: st cloudflare api METHOD PATH [--json BODY] [--account ID] [--profile seeyousunday]\nUse GET for supported reads on the SeeYouSunday connection."
+    "api": "Usage: st cloudflare api METHOD PATH [--json BODY] [--account ID] [--profile seeyousunday]\nUse GET for supported reads on the SeeYouSunday connection.",
+    "workers": "Usage: st cloudflare workers --profile seeyousunday [--raw]\nList a page of Worker metadata. Use api GET on the collection for pagination.",
+    "worker-scripts": "Usage: st cloudflare worker-scripts --profile seeyousunday [--raw]\nList a page of Worker script metadata. Use api GET on the collection for pagination.",
+    "worker-routes": "Usage: st cloudflare worker-routes --profile seeyousunday --zone DOMAIN [--raw]\nList a page of Worker route metadata. Use api GET on the collection for pagination.",
+    "r2-buckets": "Usage: st cloudflare r2-buckets --profile seeyousunday [--raw]\nList a page of R2 bucket metadata. Use api GET on the collection for pagination.",
+    "dns-change": "Usage: st cloudflare dns-change --profile seeyousunday --account ID --zone DOMAIN --name FQDN --from OLD --to NEW\nChange only the destination of one configured CNAME. Use full lowercase hostnames. Keep this command running for Aico approval. Check DNS if confirmation is lost."
   },
   "usage": [
     {
       "surface": "st.cloudflare",
-      "cmd": "st cloudflare <tunnels|access-apps|access-policies|zones|dns|api|call|status>",
+      "cmd": "st cloudflare <tunnels|access-apps|access-policies|zones|dns|workers|worker-scripts|worker-routes|r2-buckets|dns-change|api|call|status>",
       "when": "inspect or change Cloudflare tunnels, Access apps/policies and DNS without the dashboard or the owner's Chrome",
       "precautions": [
         "Use --profile seeyousunday for every SeeYouSunday read. Omitting it selects personal access, even with --account.",
-        "Owner consent is required for login. Keep grants and callback URLs private. Personal api/call commands can change live resources."
+        "Owner consent is required for login. Keep grants and callback URLs private. Personal api/call commands can change live resources.",
+        "Use dns-change only for a configured project CNAME. Aico verifies and applies it once after owner approval. No write token reaches the agent."
       ],
       "examples": [
         "st cloudflare tunnels",
         "st cloudflare zones --profile seeyousunday",
+        "st cloudflare workers --profile seeyousunday",
         "st cloudflare access-apps",
         "st cloudflare dns --zone summitflow.dev --type CNAME",
         "st cloudflare api GET /accounts/ID/cfd_tunnel"
