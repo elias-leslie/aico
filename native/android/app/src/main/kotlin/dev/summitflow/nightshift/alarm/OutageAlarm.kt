@@ -6,11 +6,14 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
+import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import dev.summitflow.nightshift.data.ProbeLog
 import dev.summitflow.nightshift.data.LocalAlert
 import dev.summitflow.nightshift.data.Store
@@ -39,14 +42,42 @@ object OutageAlarm {
     const val PUBLIC_URL = "https://www.gstatic.com/generate_204"
     const val HOME_QUIET_TAG = "home-quiet"
     const val TEST_TAG = "test-alarm"
+    private const val RESUME_WORK = "home-check-connected"
+    internal const val DISCONNECTED = "disconnected"
 
     private fun pending(ctx: Context, flags: Int): PendingIntent? =
         PendingIntent.getBroadcast(ctx, 1, Intent(ctx, AlarmReceiver::class.java), flags or PendingIntent.FLAG_IMMUTABLE)
 
-    fun schedule(ctx: Context) {
+    /** No repeating wakeups on a flight. One constrained job restores the same alarm after reconnection. */
+    fun schedule(ctx: Context): Boolean {
+        if (Store.get(ctx).config() == null) return false
+        val wake = PhoneConnection.alarmNetwork(ctx) != null
+        if (!wake && !PhoneConnection.online(ctx)) {
+            cancelTimer(ctx)
+            // Reset streaks once even on a disconnected reboot, before the next real check.
+            val reset = OneTimeWorkRequestBuilder<HomeCheckWorker>()
+                .setInputData(workDataOf(DISCONNECTED to true)).build()
+            val resume = OneTimeWorkRequestBuilder<ResumeHomeChecksWorker>()
+                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .build()
+            WorkManager.getInstance(ctx).beginUniqueWork(RESUME_WORK, ExistingWorkPolicy.KEEP, reset)
+                .then(resume).enqueue()
+            return false
+        }
+        arm(ctx, wake)
+        return true
+    }
+
+    private fun arm(ctx: Context, wake: Boolean) {
         val am = ctx.getSystemService(AlarmManager::class.java)
         val at = SystemClock.elapsedRealtime() + INTERVAL_MIN * 60_000
         val pi = pending(ctx, PendingIntent.FLAG_UPDATE_CURRENT)!!
+        // Airplane Wi-Fi is connected, so a CONNECTED job would fire immediately.
+        // Leave a non-waking alarm instead. Probing still requires a validated network.
+        if (!wake) {
+            am.set(AlarmManager.ELAPSED_REALTIME, at, pi)
+            return
+        }
         try {
             am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pi)
         } catch (e: SecurityException) {
@@ -55,12 +86,18 @@ object OutageAlarm {
     }
 
     /** App start: keep an alarm that is already counting down, start one if none is. */
-    fun ensureScheduled(ctx: Context) {
-        if (Store.get(ctx).config() == null) return
-        if (pending(ctx, PendingIntent.FLAG_NO_CREATE) == null) schedule(ctx)
+    fun ensureScheduled(ctx: Context, reconnected: Boolean = false) {
+        if (pending(ctx, PendingIntent.FLAG_NO_CREATE) != null) return
+        if (!reconnected) schedule(ctx)
+        else if (Store.get(ctx).config() != null) arm(ctx, PhoneConnection.alarmNetwork(ctx) != null)
     }
 
     fun cancel(ctx: Context) {
+        WorkManager.getInstance(ctx).cancelUniqueWork(RESUME_WORK)
+        cancelTimer(ctx)
+    }
+
+    private fun cancelTimer(ctx: Context) {
         val am = ctx.getSystemService(AlarmManager::class.java)
         pending(ctx, PendingIntent.FLAG_NO_CREATE)?.let { am.cancel(it); it.cancel() }
     }
@@ -69,11 +106,11 @@ object OutageAlarm {
     internal fun hasInternet(probe: HomeProbe, confirm: () -> Boolean) = probe.cause == null || confirm()
 
     /** One round on the existing alarm schedule. Never block the broadcast receiver on network I/O. */
-    fun runOnce(ctx: Context) {
+    fun runOnce(ctx: Context, disconnected: Boolean = false) {
         val startedAt = System.currentTimeMillis() / 1000
         val store = Store.get(ctx)
         val cfg = store.config() ?: return
-        val network = PhoneConnection.alarmNetwork(ctx)
+        val network = if (disconnected) null else PhoneConnection.alarmNetwork(ctx)
         fun skipped() {
             round(store, HomeProbe(HomeCause.Unreachable, false, null, "Check skipped"), false, System.currentTimeMillis() / 1000)
             PhoneSites.background(ctx, cfg.deviceId, null, false, startedAt) { false }
@@ -90,7 +127,16 @@ object OutageAlarm {
             network == PhoneConnection.alarmNetwork(ctx) && ApiClient.publicProbe(PUBLIC_URL, PROBE_TIMEOUT_SEC)
         } && network == PhoneConnection.alarmNetwork(ctx)
         if (store.config()?.deviceId != cfg.deviceId) return
-        apply(ctx, round(store, probe, verified, System.currentTimeMillis() / 1000, network))
+        val effect = round(store, probe, verified, System.currentTimeMillis() / 1000, network) { alarm ->
+            val (title, body) = OutageRule.alarmText(alarm, ::clock)
+            Notifier.local(ctx, LocalAlert.HOME, Channels.CRITICAL, HOME_QUIET_TAG, title, body, alarm = true)
+        }
+        if (effect == OutageEffect.Clear || effect == OutageEffect.Recover)
+            Notifier.cancel(ctx, listOf(HOME_QUIET_TAG))
+        if (effect == OutageEffect.Recover) Notifier.local(
+            ctx, LocalAlert.HOME, Channels.INFO, "home-answers", "Home answers again", "Aico at home is back.",
+            alarm = false,
+        )
         PhoneSites.background(ctx, cfg.deviceId, network.takeIf { verified }, probe.cause == HomeCause.Unreachable, startedAt) { site ->
             val ok = site.state == "ok"
             Notifier.local(
@@ -109,10 +155,21 @@ object OutageAlarm {
      * The rule over one finished round, with what it keeps: count, probe log, last answer, the planned-off mark.
      * One Store step, so a home-off arriving meanwhile is judged against this round's answer (Store.recordRound).
      */
-    fun round(store: Store, probe: HomeProbe, publicOk: Boolean, now: Long, network: Long? = null): OutageEffect {
+    fun round(
+        store: Store, probe: HomeProbe, publicOk: Boolean, now: Long, network: Long? = null,
+        post: (OutageEffect.Raise) -> Boolean = { true },
+    ): OutageEffect {
+        // The first disconnected round clears any partial streak. Repeating it must not
+        // evict all actual checks from the short history or move a planned-off mark.
+        if (!publicOk && !probe.answered && store.probes().firstOrNull()?.publicOk == false)
+            return OutageEffect.None
         val homeOk = probe.cause == null
         return store.recordRound(ProbeLog(now, homeOk, probe.note, publicOk), if (probe.answered) probe.serverNow ?: now else null) {
-            s, planned -> OutageRule.step(s, homeOk, publicOk, now, probe.cause ?: HomeCause.Unreachable, planned, probe.answered, network)
+            s, planned ->
+            val (next, effect) = OutageRule.step(s, homeOk, publicOk, now, probe.cause ?: HomeCause.Unreachable, planned, probe.answered, network)
+            // Keep the confirmed failures, but a blocked notice has no recovery to announce.
+            if (effect is OutageEffect.Raise && !post(effect)) next.copy(alarmed = false) to OutageEffect.None
+            else next to effect
         }
     }
 
@@ -142,25 +199,6 @@ object OutageAlarm {
             }
         }
 
-    fun apply(ctx: Context, effect: OutageEffect) {
-        when (effect) {
-            OutageEffect.None -> Unit
-            is OutageEffect.Raise -> {
-                val (title, body) = OutageRule.alarmText(effect, ::clock)
-                // "Can't reach home" isn't sensitive: the lock screen shows the title as is.
-                Notifier.local(ctx, LocalAlert.HOME, Channels.CRITICAL, HOME_QUIET_TAG, title, body, alarm = true)
-            }
-            OutageEffect.Clear -> Notifier.cancel(ctx, listOf(HOME_QUIET_TAG))
-            OutageEffect.Recover -> {
-                Notifier.cancel(ctx, listOf(HOME_QUIET_TAG))
-                Notifier.local(
-                    ctx, LocalAlert.HOME, Channels.INFO, "home-answers", "Home answers again", "Aico at home is back.",
-                    alarm = false,
-                )
-            }
-        }
-    }
-
     /** Status screen: a local critical notification, using the current channel settings. False: not posted. */
     fun test(ctx: Context): Boolean = Notifier.local(
         ctx, null, Channels.CRITICAL, TEST_TAG, "Test notification",
@@ -175,7 +213,7 @@ object OutageAlarm {
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
-        OutageAlarm.schedule(app) // next one first, so a slow probe can't lose the chain
+        if (!OutageAlarm.schedule(app)) return
         // A slow home request followed by the public checks can outlast a receiver.
         // Keep one pass, without a second repeating schedule or a retry chain.
         WorkManager.getInstance(app).enqueueUniqueWork(
@@ -186,7 +224,14 @@ class AlarmReceiver : BroadcastReceiver() {
 
 class HomeCheckWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
     override fun doWork(): Result {
-        OutageAlarm.runOnce(applicationContext)
+        OutageAlarm.runOnce(applicationContext, inputData.getBoolean(OutageAlarm.DISCONNECTED, false))
+        return Result.success()
+    }
+}
+
+class ResumeHomeChecksWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+    override fun doWork(): Result {
+        OutageAlarm.ensureScheduled(applicationContext, reconnected = true)
         return Result.success()
     }
 }
@@ -196,6 +241,6 @@ class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val app = context.applicationContext
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
-        if (Store.get(app).config() != null) OutageAlarm.schedule(app)
+        OutageAlarm.schedule(app)
     }
 }

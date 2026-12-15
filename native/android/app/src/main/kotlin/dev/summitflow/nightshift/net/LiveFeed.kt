@@ -7,13 +7,13 @@ import java.util.concurrent.TimeUnit
 
 /** What the live feed is doing, for the screen's header line. Times are epoch seconds. */
 sealed interface LiveState {
-    /** Not wanted: the lists aren't showing (background, Status, Settings) or the phone isn't paired. */
+    /** Not wanted: the app is in the background or the phone isn't paired. */
     data object Off : LiveState
     /** First connect since the lists came up; nothing heard yet. */
     data object Connecting : LiveState
     data class Live(val since: Long) : LiveState
     /** No live feed since [since] (the list may be behind); [why] is the latest failure. Retrying on its own. */
-    data class Down(val since: Long, val why: String) : LiveState
+    data class Down(val since: Long, val why: String, val retrying: Boolean = true) : LiveState
 }
 
 /** An open event stream. [cancel] may be called from any thread and makes a blocked [readLine] throw. */
@@ -62,6 +62,7 @@ class LiveFeed(
     @Volatile private var stopped = false
     @Volatile private var conn: StreamConn? = null
     private val stopping = CountDownLatch(1)
+    private var rejected = false
 
     /** Where a reconnect resumes (sent as Last-Event-ID). */
     @Volatile var lastEventId: String? = lastEventId
@@ -75,7 +76,8 @@ class LiveFeed(
             val why = once { downSince = null }
             if (stopped) break
             val since = downSince ?: clock().also { downSince = it }
-            onState(LiveState.Down(since, why))
+            onState(LiveState.Down(since, why, !rejected))
+            if (rejected) return
             sleepBeforeRetry(backoff.next())
         }
     }
@@ -83,7 +85,10 @@ class LiveFeed(
     /** One connection, to its end. [onLive] runs when its first event arrives. Returns why it ended. */
     private fun once(onLive: () -> Unit): String {
         val c = when (val o = open(lastEventId)) {
-            is StreamOpen.Failed -> return o.why
+            is StreamOpen.Failed -> {
+                rejected = o.code == 401 || o.code == 403 || o.why == ApiClient.SIGN_FAILED
+                return o.why
+            }
             is StreamOpen.Ok -> o.conn
         }
         conn = c

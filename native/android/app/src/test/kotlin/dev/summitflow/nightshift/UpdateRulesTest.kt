@@ -1,9 +1,12 @@
 package dev.summitflow.nightshift
 
+import dev.summitflow.nightshift.net.ApiClient
+import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.update.BadManifest
 import dev.summitflow.nightshift.update.Outcome
 import dev.summitflow.nightshift.update.UpdateManifest
 import dev.summitflow.nightshift.update.UpdateRules
+import dev.summitflow.nightshift.update.Updater
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -107,6 +110,28 @@ class UpdateRulesTest {
         assertEquals("Home sent more than the 9 bytes it promised.", big.detail)
         assertEquals(Outcome("key gone", "", false), UpdateRules.checkFailed(0, "key gone", signFailed = true))
         assertEquals("version_code is missing", UpdateRules.badNotice("version_code is missing").detail)
+    }
+
+    @Test fun anOfflineTransitionPreservesTheLastCheckButNotAnActualFailure() {
+        val lost = ApiResult.Err(0, "Connection lost")
+        for (apk in listOf(false, true)) {
+            assertNull(Updater.transferFailure(lost, apk) { false })
+            val online = Updater.transferFailure(lost, apk) { true }
+            assertEquals(if (apk) UpdateRules.downloadFailed(0, lost.message)
+                else UpdateRules.checkFailed(0, lost.message), online)
+            val key = ApiResult.Err(0, ApiClient.SIGN_FAILED)
+            assertEquals(Outcome(key.message, "", false), Updater.transferFailure(key, apk) { false })
+            assertEquals(false, Updater.transferFailure(ApiResult.Err(503, "Unavailable"), apk) { false }?.ok)
+        }
+        val oversized = ApiResult.Err(ApiClient.TOO_BIG, "Too many bytes")
+        assertEquals(UpdateRules.mismatch(oversized.message), Updater.transferFailure(oversized, true) { false })
+    }
+
+    @Test fun onlyConfirmedAdvancedProtectionSkipsAnAutomaticDownload() {
+        assertTrue(Updater.usbOnly(manual = false) { true })
+        assertFalse(Updater.usbOnly(manual = false) { false })
+        assertFalse(Updater.usbOnly(manual = false) { null })
+        assertFalse(Updater.usbOnly(manual = true) { error("The owner's retry stays available") })
     }
 
     // PackageInstaller statuses, as numbers: the stub jar's constants are what the receiver gets.

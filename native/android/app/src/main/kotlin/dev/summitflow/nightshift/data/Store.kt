@@ -98,14 +98,20 @@ class Store internal constructor(
     private fun write(name: String, o: JsonObject) = synchronized(lock) {
         val tmp = File(dir, "$name.tmp")
         tmp.writeText(NsJson.encodeToString(JsonObject.serializer(), o))
-        if (!tmp.renameTo(File(dir, name))) { File(dir, name).delete(); tmp.renameTo(File(dir, name)) }
+        // Both paths are in the same directory. Never delete a live config if replacement fails.
+        if (!tmp.renameTo(File(dir, name))) throw IOException("Couldn’t save app data.")
     }
 
     private fun delete(name: String) = synchronized(lock) { File(dir, name).delete() }
 
     // --- pairing ---
 
-    fun config(): Config? = read("config.json")?.let { o ->
+    fun config(): Config? = readConfig("config.json")
+    internal fun pendingPairing(): Config? = readConfig("pending-pairing.json")
+    internal fun stagePairing(c: Config) = writeConfig("pending-pairing.json", c)
+    internal fun discardPairing() = delete("pending-pairing.json")
+
+    private fun readConfig(name: String): Config? = read(name)?.let { o ->
         try {
             Config(
                 base = o.str("base")!!, cid = o.str("cid")!!, csec = o.str("csec")!!,
@@ -119,7 +125,9 @@ class Store internal constructor(
         } catch (e: Exception) { null }
     }
 
-    fun saveConfig(c: Config) = write("config.json", buildJsonObject {
+    fun saveConfig(c: Config) = writeConfig("config.json", c)
+
+    private fun writeConfig(name: String, c: Config) = write(name, buildJsonObject {
         put("base", c.base); put("cid", c.cid); put("csec", c.csec)
         put("origins", JsonArray(c.origins.map { JsonPrimitive(it) }))
         put("web_label", c.webLabel); put("fcm", c.fcm.toJson())
@@ -132,8 +140,10 @@ class Store internal constructor(
 
     /** A new pairing replaces the old one in one step: everything fetched or queued under the old one goes. */
     fun replaceConfig(c: Config) = synchronized(lock) {
-        dir.listFiles()?.filter { it.name != "config.json" }?.forEach { it.delete() }
-        saveConfig(c)
+        stagePairing(c)
+        val pending = File(dir, "pending-pairing.json")
+        dir.listFiles()?.filter { it.name != "config.json" && it != pending }?.forEach { it.delete() }
+        if (!pending.renameTo(File(dir, "config.json"))) throw IOException("Couldn’t save pairing.")
     }
 
     /** Forget the pairing and everything fetched with it. The Keystore keys are the caller's to drop. */
@@ -397,6 +407,13 @@ class Store internal constructor(
     }
 
     // --- outage alarm ---
+
+    data class HomeStatus(val probes: List<ProbeLog>, val outage: OutageState, val planned: Long?)
+
+    fun homeStatus(): HomeStatus = synchronized(lock) {
+        val doc = read("outage.json")
+        HomeStatus(probes(doc), outage(doc), plannedOff())
+    }
 
     fun outage(): OutageState = outage(read("outage.json"))
     private fun outage(doc: JsonObject?): OutageState = doc?.let {

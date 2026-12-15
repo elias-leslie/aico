@@ -25,6 +25,7 @@ data class ApprovalState(
     val fingerprint: String? = null,
     val busy: Boolean = false,
     val error: String? = null,
+    val canRemove: Boolean = false,
 )
 
 private fun Exception.explain() = when (this) {
@@ -65,6 +66,16 @@ class ApprovalFlow(private val vm: MainViewModel) {
                             throw ApprovalError("This phone’s approval key changed. Check setup again.")
                         }
                         if (action == "revoke" && registration.state == Trust.UNREGISTERED) ApprovalKey.forget(phone)
+                        if (registration.state == Trust.REGISTERED) {
+                            // A changed fingerprint can leave a readable certificate with an unusable key.
+                            // Initializing the signer neither prompts nor signs a decision.
+                            try {
+                                if (!available()) throw ApprovalError("Strong biometrics are unavailable. Check Android settings or use a security key.")
+                                ApprovalKey.signer(phone)
+                            } catch (e: Exception) {
+                                return@withContext ApprovalState(error = e.explain(), canRemove = true)
+                            }
+                        }
                         ApprovalState(registration.state, registration.fingerprint.takeIf { registration.state == Trust.PENDING })
                     }
                 }
@@ -92,13 +103,14 @@ class ApprovalFlow(private val vm: MainViewModel) {
         try {
             checkCurrent()
             val (api, challenge, signer) = withContext(Dispatchers.IO) {
-                if (!available()) throw ApprovalError("Strong biometric authentication is unavailable. Try again or use the desktop tray.")
+                if (!available()) throw ApprovalError("Biometrics unavailable. Try again or use your security key in Aico.")
                 val key = ApprovalKey.publicKey(cfg.deviceId) ?: throw ApprovalError("Set up approvals in This phone.")
                 val api = client(cfg, key)
                 Triple(api, api.challenge(item, cfg.deviceId, decision), ApprovalKey.signer(cfg.deviceId))
             }
             checkCurrent()
-            val signature = activity.authorize(if (decision == "approve") "Approve" else "Deny", item.title, item.body, signer)
+            val reason = listOfNotNull(item.requester?.let { "Requested by $it" }, item.body).joinToString("\n")
+            val signature = activity.authorize(if (decision == "approve") "Approve" else "Deny", item.title, reason, signer)
             checkCurrent(authenticated = true)
             val reply = withContext(Dispatchers.IO) {
                 signature.update(challenge)

@@ -11,6 +11,7 @@ import kotlinx.serialization.json.put
 
 /** A button without a link: ask the server to do it, show what it says. */
 object Act {
+    const val UNCONFIRMED = "No confirmation from Aico. Check whether this is still open before trying again."
     /** [openUrl]: a page the answer points to (the approval card, or a link to open instead); the caller opens it. */
     data class Answer(val ok: Boolean, val text: String, val openUrl: String? = null)
 
@@ -31,7 +32,11 @@ object Act {
             val ok = r.json.bool("ok") != false || url != null
             Answer(ok, r.json.str("text") ?: r.json.str("error") ?: if (ok) "Done." else "Not done.", url?.takeIf { it.isNotBlank() })
         }
-        is ApiResult.Err -> Answer(false, if (r.code == 409) (r.json?.str("error") ?: "No longer open.") else r.message)
+        is ApiResult.Err -> Answer(false, when {
+            r.code == 0 -> UNCONFIRMED
+            r.code == 409 -> r.json?.str("error") ?: "No longer open."
+            else -> r.message
+        })
     }
 
     /** Blocking. [item] is a row or a pushed item, [action] one of its action ids. */

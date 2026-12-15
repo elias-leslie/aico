@@ -97,4 +97,33 @@ class PostRetryTest {
         assertFalse(r.message.contains("pair again"))
         assertEquals("request already used; the app signs a new one", r.message)
     }
+
+    @Test fun a401DistinguishesClockLinkAndDeviceProblemsWithoutDiscardingPairing() {
+        val srv = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        http = srv
+        val reasons = listOf(
+            "phone clock is too far off" to "automatic date and time",
+            "clock or timestamp off; check the phone's time" to "automatic date and time",
+            "pairing code expired or used; tap Pair this phone again" to "new pairing link",
+            "unknown device; pair the app again" to "paired phones",
+            "signature refused; pair the app again" to "signature",
+            "Phone pairing changed. Open the app again." to "pairing changed",
+            "other" to "verify this request",
+        )
+        reasons.forEachIndexed { index, (reason, _) ->
+            srv.createContext("/$index") { ex ->
+                val body = """{"error":"$reason"}""".toByteArray()
+                ex.sendResponseHeaders(401, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+        }
+        srv.start()
+        val api = client(srv.address.port)
+        reasons.forEachIndexed { index, (_, expected) ->
+            val err = api.get("/$index") as ApiResult.Err
+            assertEquals(401, err.code)
+            assertTrue(err.message.contains(expected))
+            assertFalse(err.message.contains("pair again"))
+        }
+    }
 }

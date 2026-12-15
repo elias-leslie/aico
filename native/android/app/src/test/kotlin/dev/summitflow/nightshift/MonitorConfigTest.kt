@@ -16,6 +16,8 @@ import dev.summitflow.nightshift.net.MonitorProbe
 import dev.summitflow.nightshift.net.PhoneSites
 import dev.summitflow.nightshift.ui.MonitorFlow
 import dev.summitflow.nightshift.ui.PhoneChecksUi
+import dev.summitflow.nightshift.ui.intervalLabel
+import dev.summitflow.nightshift.ui.timings
 import java.net.InetAddress
 import kotlinx.serialization.json.JsonObject
 import okhttp3.Dns
@@ -40,6 +42,10 @@ class MonitorConfigTest {
         assertEquals(7L, MonitorFlow.request("history", m, 7).long("days"))
         assertEquals(m.id, MonitorFlow.request("check", m).str("id"))
         assertEquals(m.id, MonitorFlow.request("delete", m).str("id"))
+        val edit = MonitorFlow.request("save", m.copy(title = "Revised"), previous = m)
+        assertEquals(monitor.toJson(), edit.obj("previous"))
+        assertEquals(monitor.toJson(), MonitorFlow.request("delete", m, previous = m).obj("previous"))
+        assertNull(MonitorFlow.request("save", m.copy(id = ""), previous = m).obj("previous"))
         val malformed = JsonObject(mapOf("monitors" to listOf(m, m).asRows()))
         assertNull(Monitor.read(malformed))
         assertNull(Monitor.read(JsonObject(mapOf("monitors" to listOf(m.copy(phoneMin = 1)).asRows()))))
@@ -59,6 +65,45 @@ class MonitorConfigTest {
         assertEquals(99.75, history.uptime!!, 0.01)
         assertNull(history.points.single().ms)
         assertNull(history.incidents.single().end)
+        assertNull(history.diagnostics)
+        assertNull(history.intervalLabel(0, 86400))
+    }
+
+    @Test fun intermittentIssuesAndScheduledTimingsAreIndependentOfGraphPeaksAndIncidents() {
+        val data = requireNotNull(MonitorHistory.read(parseObject("""{
+            "start":1000,"columns":24,"count":99,"uptime":98.99,"incidents":[],
+            "points":[{"at":3400,"state":"failed","ms":4500},{"at":87400,"state":"unknown","ms":null}],
+            "diagnostics":{"timed":98,"medianMs":91,"p95Ms":203,"peakMs":1287,"peakAt":1090,
+            "failed":1,"warnings":1,"unknown":1,"recent":[
+                {"at":87400,"state":"unknown","detail":"No response","ms":null},
+                {"at":2398,"state":"failed","detail":"HTTP 503","ms":null},
+                {"at":1090,"state":"warn","detail":"Slow homepage","ms":1287}]}}""")))
+        val info = requireNotNull(data.diagnostics)
+        assertTrue(data.incidents.isEmpty())
+        assertEquals(1L, info.failed)
+        assertEquals(1L, info.warnings)
+        assertEquals(1L, info.unknown)
+        assertEquals("HTTP 503", info.recent[1].detail)
+        assertEquals(2398L, info.recent[1].at)
+        assertEquals(1090L, info.peakAt)
+        assertTrue(info.timings().startsWith("Median 91 ms · 95% within 203 ms\nPeak 1287 ms · "))
+        assertTrue(data.intervalLabel(0, 86400)!!.endsWith("Failed · Peak 4500 ms"))
+        assertTrue(data.intervalLabel(1, 86400)!!.endsWith("No checks"))
+        assertTrue(data.intervalLabel(23, 86400)!!.endsWith("Unconfirmed"))
+        assertNull(data.intervalLabel(24, 86400))
+    }
+
+    @Test fun untimedIssuesRemainVisibleAndIncompleteDiagnosticsDoNotDropHistory() {
+        val data = parseObject("""{"count":1,"incidents":[],"points":[{"at":1010,"state":"failed","ms":null}],
+            "diagnostics":{"timed":0,"medianMs":null,"p95Ms":null,"peakMs":null,"peakAt":null,
+            "failed":1,"warnings":0,"unknown":0,"recent":[{"at":1010,"state":"failed","detail":"Refused","ms":null}]}}""")
+        val info = requireNotNull(MonitorHistory.read(data)?.diagnostics)
+        assertEquals("", info.timings())
+        assertEquals("Refused", info.recent.single().detail)
+        assertNull(info.recent.single().ms)
+        val partial = requireNotNull(MonitorHistory.read(JsonObject(data + ("diagnostics" to parseObject("{}")))))
+        assertNull(partial.diagnostics)
+        assertEquals("failed", partial.points.single().state)
     }
 
     @Test fun scheduledIntervalsSkipOffAndBackOffInBatterySaver() {

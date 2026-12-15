@@ -69,6 +69,14 @@ class LiveFeedTest {
         override fun close() { closed = true }
     }
 
+    @Test fun rejectedAuthenticationWaitsForAnExplicitReconnect() {
+        for (code in listOf(401, 403)) {
+            val result = Harness({ StreamOpen.Failed(code, "Access refused") }).run()
+            assertEquals(LiveState.Down(1000, "Access refused", retrying = false), result.states.last())
+            assertTrue(result.waits.isEmpty())
+        }
+    }
+
     private class Harness(vararg opens: () -> StreamOpen) {
         val queue = ArrayDeque(opens.toList())
         val asked = mutableListOf<String?>()

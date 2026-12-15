@@ -187,9 +187,22 @@ class ApiClient(
     private fun describe(code: Int, json: JsonObject?): String {
         val said = (json?.get("error") as? kotlinx.serialization.json.JsonPrimitive)?.content
         return when {
-            code == 401 -> "Home doesn't know this phone any more (or the clock is off): pair again."
+            code == 401 -> when {
+                said?.contains("clock", ignoreCase = true) == true ||
+                    said?.contains("timestamp", ignoreCase = true) == true ->
+                    "The clocks disagree. Turn on automatic date and time on this phone, then try again."
+                said?.startsWith("pairing code expired") == true ->
+                    "This link expired or was already used. Get a new pairing link in Aico."
+                said?.startsWith("unknown device") == true ->
+                    "Aico doesn’t recognize this phone. Check the paired phones in Aico before pairing again."
+                said?.startsWith("signature refused") == true ->
+                    "Aico couldn’t verify this phone’s signature. Reopen the app and try again."
+                said?.startsWith("Phone pairing changed") == true ->
+                    "This phone’s pairing changed. Reopen the app."
+                else -> "Aico couldn’t verify this request. Check your connection and try again."
+            }
             code == 409 -> said ?: "Home had that request already; try again."
-            code == 403 -> "The gate refused this phone."
+            code == 403 -> "Aico access was refused. Check this phone’s pairing in Aico."
             said != null -> said
             else -> "Home answered $code."
         }
@@ -199,12 +212,15 @@ class ApiClient(
         private val JSON = "application/json".toMediaType()
         /** [download]'s code when home sent more than it promised. */
         const val TOO_BIG = -2
-        const val SIGN_FAILED = "Couldn't sign the request (the phone's key is missing: pair again)."
+        const val SIGN_FAILED = "The phone couldn’t sign this request. Unlock it and try again."
         private val BASE: OkHttpClient = OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false)
             .connectTimeout(10, TimeUnit.SECONDS).build()
         private val STREAM: OkHttpClient = BASE.newBuilder()
             .readTimeout(LiveFeed.DEAD_AFTER_SEC, TimeUnit.SECONDS).callTimeout(0, TimeUnit.SECONDS).build()
+
+        /** Retire idle sockets on the old network before a signed action that can't be replayed. */
+        fun networkChanged() = BASE.connectionPool.evictAll()
 
         /** The public reachability probe: plain, no gate token, no signature. 204 means the internet works. */
         fun publicProbe(url: String, timeoutSec: Long): Boolean = try {

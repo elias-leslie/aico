@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -117,20 +118,31 @@ internal fun ApprovalCard(
                 }
                 acting == item.id -> Text("Waiting for confirmation…", color = Ns.amber)
                 state.busy -> Text("Checking this phone…", color = Ns.dim)
-                state.error != null -> TextButton(onClick = onSetup) { Text("Check approval settings") }
+                state.error != null -> {
+                    Text(state.error.orEmpty(), color = Ns.amber)
+                    TextButton(onClick = { vm.approvals.registration() }) { Text("Check again") }
+                }
                 ready -> Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(onClick = { decide("approve") }, enabled = enabled, modifier = Modifier.weight(1.5f).heightIn(min = 50.dp)) {
+                    Button(onClick = { decide("approve") }, enabled = enabled, modifier = Modifier.weight(1.5f).heightIn(min = 50.dp)
+                        .semantics { contentDescription = "Approve ${item.title}" }) {
                         Text("Approve", fontWeight = FontWeight.SemiBold)
                     }
                     OutlinedButton(onClick = { decide("deny") }, enabled = enabled,
-                        modifier = Modifier.weight(1f).heightIn(min = 50.dp), contentPadding = PaddingValues(8.dp)) {
-                        Text("Deny", color = Ns.text)
+                        modifier = Modifier.weight(1f).heightIn(min = 50.dp).semantics { contentDescription = "Deny ${item.title}" },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = Ns.text, disabledContentColor = Ns.dim), contentPadding = PaddingValues(8.dp)) {
+                        Text("Deny")
                     }
                 }
                 state.trust == Trust.PENDING ->
                     Button(onClick = onSetup) { Text("Finish phone setup") }
                 state.trust == Trust.UNREGISTERED ->
                     Button(onClick = onSetup) { Text("Set up phone approvals") }
+            }
+            if (mobile && !expired && !state.busy && acting == null && (!ready || reply != null)) {
+                val ctx = LocalContext.current
+                item.usableActions(vm.config.value?.origins.orEmpty()).firstNotNullOfOrNull { it.url }?.let { url ->
+                    TextButton(onClick = { OpenLinkActivity.launchTab(ctx, url) }) { Text("Review with security key") }
+                }
             }
         }
     }
@@ -157,7 +169,7 @@ internal fun ApprovalSettings(vm: MainViewModel) {
     else {
         if (waiting || state.error != null) Button(onClick = { vm.approvals.registration() }) { Text("Check again") }
         else if (!trusted) Button(onClick = { vm.approvals.registration("enroll") }) { Text("Set up approvals") }
-        if (trusted || waiting) TextButton(onClick = { removing = true }) {
+        if (trusted || waiting || state.canRemove) TextButton(onClick = { removing = true }) {
             Text(if (waiting) "Cancel setup" else "Remove phone approval")
         }
     }

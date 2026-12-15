@@ -111,7 +111,7 @@ object Updater {
 
     /** App opened: check unless a check ran within the hour. */
     fun checkOnOpen(ctx: Context) {
-        if (now() - flowFor(ctx).value.checkedAt < OPEN_CHECK_EVERY_SEC || !PhoneConnection.online(ctx)) return
+        if (now() - flowFor(ctx).value.checkedAt < OPEN_CHECK_EVERY_SEC) return
         checkNow(ctx)
     }
 
@@ -149,7 +149,7 @@ object Updater {
         if (UpdateRules.shouldNotifyWaiting(code, installed, before.notifiedCode)) {
             Notifier.local(
                 ctx, LocalAlert.UPDATE, Channels.INFO, USB_TAG, UpdateRules.USB_TITLE, UpdateRules.usbWaiting(name),
-                alarm = false, screen = Notifier.SCREEN_STATUS,
+                alarm = false, screen = Notifier.SCREEN_UPDATE,
             )
             edit(ctx) { it.copy(notifiedCode = code) }
         }
@@ -163,8 +163,8 @@ object Updater {
         val c = confirm.value
         if (c != null && c.code == flowFor(ctx).value.pendingCode && openConfirm(ctx, c.intent)) return
         confirm.value = null
-        openWhenReady = true
-        checkNow(ctx, manual = true)
+        val app = ctx.applicationContext
+        scope.launch { run(app, manual = true, openAfterDownload = true) }
     }
 
     internal fun openConfirm(ctx: Context, intent: Intent): Boolean = try {
@@ -175,14 +175,14 @@ object Updater {
         false
     }
 
-    /** Blocking. One check at a time; a second caller returns at once. Does nothing while unpaired. */
-    fun run(ctx: Context, manual: Boolean = false) {
+    /** The worker and both app entry points need a usable network, not just a connected Wi-Fi radio. */
+    fun run(ctx: Context, manual: Boolean = false, openAfterDownload: Boolean = false) {
         val store = Store.get(ctx)
         val cfg = store.config() ?: return
-        if (!busy.compareAndSet(false, true)) return
+        if (!PhoneConnection.online(ctx) || !busy.compareAndSet(false, true)) return
         _checking.value = true
         try {
-            val outcome = check(ctx, ApiClient(cfg), manual)
+            val outcome = check(ctx, ApiClient(cfg), manual, openAfterDownload)
             if (outcome != null) {
                 openWhenReady = false
                 record(ctx, outcome)
@@ -200,15 +200,20 @@ object Updater {
     private fun record(ctx: Context, o: Outcome) =
         edit(ctx) { it.copy(checkedAt = now(), result = o.text, detail = o.detail, ok = o.ok) }
 
-    /** What the check found; null when the install path already recorded it. */
-    private fun check(ctx: Context, api: ApiClient, manual: Boolean): Outcome? {
+    /** Losing connectivity mid-check says nothing about the installed build. Keep the last result. */
+    internal fun transferFailure(error: ApiResult.Err, apk: Boolean, online: () -> Boolean): Outcome? {
+        val signFailed = error.message == ApiClient.SIGN_FAILED
+        if (error.code == 0 && !signFailed && !online()) return null
+        return if (apk) UpdateRules.downloadFailed(error.code, error.message, signFailed, error.code == ApiClient.TOO_BIG)
+        else UpdateRules.checkFailed(error.code, error.message, signFailed)
+    }
+
+    internal fun usbOnly(manual: Boolean, protection: () -> Boolean?) = !manual && protection() == true
+
+    /** Null when disconnected or when the install path already recorded the outcome. */
+    private fun check(ctx: Context, api: ApiClient, manual: Boolean, openAfterDownload: Boolean): Outcome? {
         val m = when (val r = api.get("/api/app/update")) {
-            is ApiResult.Err -> {
-                val signFailed = r.message == ApiClient.SIGN_FAILED
-                // The phone can lose its connection after checkOnOpen. Leave the last real result intact.
-                if (!manual && r.code == 0 && !signFailed && !PhoneConnection.online(ctx)) return null
-                return UpdateRules.checkFailed(r.code, r.message, signFailed)
-            }
+            is ApiResult.Err -> return transferFailure(r, apk = false) { PhoneConnection.online(ctx) }
             is ApiResult.Ok -> try { UpdateRules.parse(r.json) } catch (e: BadManifest) {
                 return UpdateRules.badNotice(e.message ?: "")
             }
@@ -225,6 +230,11 @@ object Updater {
         if (!UpdateRules.shouldDownload(m, installed, u.blockedCode, manual)) {
             return UpdateRules.apOutcome(m.versionCode, m.versionName, installed, u.blockedDetail)
         }
+        // Automatic checks need only the manifest when Android already says this install is blocked.
+        if (usbOnly(manual) { apOn(ctx) }) {
+            recordApBlock(ctx, m.versionCode, m.versionName, UpdateRules.apDetail(null, null, null, true))
+            return null
+        }
         // Already waiting on the owner's tap for this build: don't start another session.
         if (confirm.value?.code == m.versionCode && flowFor(ctx).value.pendingCode == m.versionCode) {
             return waiting(m.versionName, m.versionCode)
@@ -235,31 +245,32 @@ object Updater {
         val apk = File(dir, "nightshift-${m.versionCode}.apk")
         try {
             api.download(m.download, apk, m.size)?.let {
-                return UpdateRules.downloadFailed(it.code, it.message, it.message == ApiClient.SIGN_FAILED, it.code == ApiClient.TOO_BIG)
+                return transferFailure(it, apk = true) { PhoneConnection.online(ctx) }
             }
             UpdateRules.verify(apk, m)?.let { return UpdateRules.mismatch(it) }
-            install(ctx, apk, m)
+            install(ctx, apk, m, openAfterDownload)
             return null
         } finally {
             apk.delete()
         }
     }
 
-    private fun install(ctx: Context, apk: File, m: UpdateManifest) {
+    private fun install(ctx: Context, apk: File, m: UpdateManifest, openAfterDownload: Boolean) {
         val installer = ctx.packageManager.packageInstaller
-        // An older session of ours (a confirmation never tapped) would only compete with this one.
-        for (s in installer.mySessions) try { installer.abandonSession(s.sessionId) } catch (_: Exception) { }
-
-        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
-            setAppPackageName(ctx.packageName)
-            setSize(apk.length())
-            setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE)
-            }
-        }
-        val id = installer.createSession(params)
+        var id = -1
         try {
+            // An older session of ours (a confirmation never tapped) would only compete with this one.
+            for (s in installer.mySessions) try { installer.abandonSession(s.sessionId) } catch (_: Exception) { }
+
+            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(ctx.packageName)
+                setSize(apk.length())
+                setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    setPackageSource(PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE)
+                }
+            }
+            id = installer.createSession(params)
             edit(ctx) {
                 it.copy(
                     checkedAt = now(), result = "Installing ${m.versionName} (build ${m.versionCode})…", detail = "", ok = true,
@@ -276,10 +287,11 @@ object Updater {
                     .putExtra(UpdateInstallReceiver.EXTRA_NAME, m.versionName)
                 // Mutable: the installer fills in the status, message and confirmation intent.
                 val pending = PendingIntent.getBroadcast(ctx, id, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE)
+                openWhenReady = openAfterDownload
                 session.commit(pending.intentSender)
             }
         } catch (e: Exception) {
-            try { installer.abandonSession(id) } catch (_: Exception) { }
+            if (id >= 0) try { installer.abandonSession(id) } catch (_: Exception) { }
             openWhenReady = false
             val ap = apOn(ctx)
             if (UpdateRules.isApBlock(null, "${e.javaClass.simpleName}: ${e.message}", e is SecurityException, ap)) {
@@ -313,8 +325,8 @@ object Updater {
     internal fun notifyReady(ctx: Context, name: String) {
         Notifier.local(
             ctx, LocalAlert.UPDATE, Channels.INFO, NOTICE_TAG, "Aico Alerts update ready",
-            "Version $name is ready. Tap to open This phone, then choose Install.",
-            alarm = false, screen = Notifier.SCREEN_STATUS,
+            "Version $name is ready. Tap to review the update and choose Install.",
+            alarm = false, screen = Notifier.SCREEN_UPDATE,
         )
     }
 }

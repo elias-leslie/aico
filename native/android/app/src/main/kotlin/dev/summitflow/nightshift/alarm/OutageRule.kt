@@ -6,6 +6,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 
+/** Persist [alarmed] only when Android accepted the notice. Recovery belongs to that notice. */
 data class OutageState(val fails: Int = 0, val firstFailAt: Long = 0, val alarmed: Boolean = false, val network: Long? = null)
 
 /** Why the home probe failed. */

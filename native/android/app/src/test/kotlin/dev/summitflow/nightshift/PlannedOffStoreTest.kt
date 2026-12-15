@@ -47,6 +47,32 @@ class PlannedOffStoreTest {
         assertEquals(1, calls)
     }
 
+    @Test fun blockedHomeNoticeCannotAnnounceRecoveryAfterRestart() {
+        val dir = tmp.newFolder()
+        var attempts = 0
+        val store = Store(dir)
+        OutageAlarm.round(store, down, true, 100, 3)
+        val effect = OutageAlarm.round(store, down, true, 1000, 3) { attempts++; false }
+        assertEquals(1, attempts)
+        assertEquals(OutageEffect.None, effect)
+        assertEquals(2, store.outage().fails)
+        assertFalse(Store(dir).outage().alarmed)
+        assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), ok, true, 1900, 3))
+    }
+
+    @Test fun onlyAPostedWarningHasOneRecovery() {
+        val store = Store(tmp.newFolder())
+        OutageAlarm.round(store, down, true, 100, 3)
+        OutageAlarm.round(store, down, true, 1000, 3) { false }
+        val posted = mutableListOf<OutageEffect.Raise>()
+        repeat(2) { i ->
+            OutageAlarm.round(store, down, true, 1900L + 900 * i, 3) { posted.add(it) }
+        }
+        assertEquals(listOf(OutageEffect.Raise(100)), posted)
+        assertEquals(OutageEffect.Recover, OutageAlarm.round(store, ok, true, 3700, 3))
+        assertEquals(OutageEffect.None, OutageAlarm.round(store, ok, true, 4600, 3))
+    }
+
     @Test fun networkChangesAreRecognizedEvenWhenAndroidRestartsTheApp() {
         val dir = tmp.newFolder()
         assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), down, true, 100, 10))
@@ -56,15 +82,15 @@ class PlannedOffStoreTest {
         assertEquals(OutageEffect.Recover, OutageAlarm.round(Store(dir), ok, true, 3700, 12))
     }
 
-    @Test fun anOldHomeOffAfterManyFailedRoundsIsIgnoredAndTheOutageAlarms() {
+    @Test fun repeatedOfflineRoundsKeepTheLastHomeAnswerAndIgnoreAnOldHomeOff() {
         val store = Store(tmp.newFolder())
         assertEquals(OutageEffect.None, OutageAlarm.round(store, ok.copy(serverNow = 1_000), true, 1_005))
         assertEquals(1_000L, store.lastAnsweredAt()) // home's clock
         // home goes down for real while the phone is offline: eight rounds without an alarm
         var t = 1_005L
         repeat(8) { t += 900; assertEquals(OutageEffect.None, OutageAlarm.round(store, down, false, t)) }
-        assertTrue(store.probes().none { it.homeOk }) // the log forgot the good round...
-        assertEquals(1_000L, store.lastAnsweredAt()) // ...the last answer is kept
+        assertEquals(listOf(false, true), store.probes().map { it.homeOk })
+        assertEquals(1_000L, store.lastAnsweredAt())
 
         // the phone reconnects and a home-off sent before home last answered arrives, hours late
         store.homeOff(900)
@@ -73,6 +99,31 @@ class PlannedOffStoreTest {
         assertEquals(OutageEffect.Raise(t, HomeCause.Unreachable), OutageAlarm.round(store, down, true, t + 900))
     }
 
+    @Test fun aFlightClearsAPartialFailureOnceAndNeverRaisesAfterOneCheckOnLanding() {
+        val dir = tmp.newFolder()
+        val skipped = down.copy(note = "Check skipped")
+        OutageAlarm.round(Store(dir), ok, true, 100, 9)
+        OutageAlarm.round(Store(dir), down, true, 1000, 9)
+        repeat(32) { i ->
+            assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), skipped, false, 1900L + i * 900))
+        }
+        assertEquals(listOf(1900L, 1000L, 100L), Store(dir).probes().map { it.at })
+        assertEquals(0, Store(dir).outage().fails)
+        assertEquals(OutageEffect.None, OutageAlarm.round(Store(dir), down, true, 30700, 9))
+        assertEquals(OutageEffect.Raise(30700), OutageAlarm.round(Store(dir), down, true, 31600, 9))
+    }
+
+    @Test fun aFlightCannotClearAnExistingWarningOrAnnounceAPlannedRecovery() {
+        val store = Store(tmp.newFolder())
+        OutageAlarm.round(store, down, true, 100, 9)
+        OutageAlarm.round(store, down, true, 1000, 9)
+        store.homeOff(1100)
+        repeat(4) { i -> assertEquals(OutageEffect.None, OutageAlarm.round(store, down, false, 1900L + i * 900)) }
+        assertTrue(store.outage().alarmed)
+        assertEquals(1100L, store.plannedOff())
+        assertEquals(OutageEffect.Clear, OutageAlarm.round(store, ok, true, 5500, 12))
+        assertNull(store.plannedOff())
+    }
     @Test fun aHomeOffSentAfterTheLastAnswerHoldsTheAlarm() {
         val store = Store(tmp.newFolder())
         OutageAlarm.round(store, ok.copy(serverNow = 1_000), true, 1_000)

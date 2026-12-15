@@ -32,6 +32,7 @@ import dev.summitflow.nightshift.net.PhoneSites
 import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.push.OpenLinkActivity
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -74,6 +75,8 @@ data class ItemsUi(
         if (!current) return error != null
         return snapshot?.needsYou?.any { it.id == id && it.mobileApproval } != true
     }
+
+    fun canAct(item: Item): Boolean = current && !refreshing && snapshot?.find(item.id) == item
 }
 
 sealed interface PairUi {
@@ -116,6 +119,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val config = MutableStateFlow<Config?>(store.config())
     val items = MutableStateFlow(ItemsUi(null, false, null))
     val pairing = MutableStateFlow<PairUi>(PairUi.Idle)
+    val pendingPair = MutableStateFlow(false)
     /** A pairing link that would replace the current pairing, waiting for the owner's yes. */
     val confirmPair = MutableStateFlow<String?>(null)
     /** Server answers to buttons, by row id. */
@@ -140,6 +144,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         val initial = config.value
+        viewModelScope.launch {
+            val pending = withContext(Dispatchers.IO) { PairFlow.hasPending(app) }
+            if (initial === config.value && pairing.value == PairUi.Idle) pendingPair.value = pending
+        }
         if (initial != null) viewModelScope.launch {
             val cached = withContext(Dispatchers.IO) { store.snapshot() }
             if (initial === config.value && items.value.snapshot == null) items.update { it.copy(snapshot = cached) }
@@ -156,8 +164,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             // A direct switch from Wi-Fi to mobile data can skip the offline state entirely.
             active = network
             disconnect()
+            ApiClient.networkChanged()
             phoneOnline.value = online
             if (online && wantLive) startLive()
+            if (online && approvals.state.value.error != null) approvals.registration()
         }
         // Android's activeNetwork query can still return the old connection during onLost.
         // Use the event itself, including the capabilities of a replacement network.
@@ -230,9 +240,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             items.value.needsMonitorRefresh(phoneOnline.value, live.value)) refresh()
     }
 
-    fun openApproval() {
+    fun openNotification() {
         // A cold start already launched its read. On a foreground tap, fetch even if SSE is down.
         if (feed != null && (items.value.current || !items.value.refreshing)) refresh()
+    }
+
+    /** A manual refresh can wake a disconnected feed without replaying any owner action. */
+    fun retryNow() {
+        if (!phoneOnline.value) return
+        if (approvals.state.value.error != null) approvals.registration()
+        if (wantLive && live.value is LiveState.Down) {
+            disconnect()
+            startLive()
+        } else refresh()
     }
 
     /** From the feed (any thread): re-read the list once a burst of events settles. */
@@ -261,7 +281,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 received to ApiClient(cfg).get("/api/app/items")
             }
             snapshotEdit.withLock {
-                if (cfg !== config.value || (source != null && source !== feed)) return@launch
+                if (cfg !== config.value || source !== feed) return@launch
                 val latest = items.value.snapshot?.monitoring
                 val result = when (response) {
                     is ApiResult.Err -> ItemsUi(null, false, response.message)
@@ -291,10 +311,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                if (cfg !== config.value || (source != null && source !== feed)) return@launch
+                if (cfg !== config.value || source !== feed) return@launch
                 if (phoneChecks.value.revision != store.monitorRevision) loadPhoneChecks()
                 items.update {
-                    result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && source != null)
+                    result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && source != null && phoneOnline.value)
                 }
             }
             // A newer health reply has the rules but not the full list or its latest observations.
@@ -403,19 +423,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     suspend fun received(id: String): Item? = withContext(Dispatchers.IO) { store.findReceived(id) }
 
     fun act(item: Item, action: String) {
-        if (acting.value != null) return
+        if (acting.value != null || !phoneOnline.value || !items.value.canAct(item)) return
         val cfg = config.value ?: return
         acting.value = item.rowId
         viewModelScope.launch {
-            val a = withContext(Dispatchers.IO) { Act.run(getApplication(), item, action) }
-            if (cfg !== config.value) return@launch
-            answers.value = mapOf(item.rowId to if (a.ok) a.text else "Couldn’t send that. ${a.text}")
-            // A link in an older server’s answer still has to belong to the current pairing.
-            a.openUrl?.takeIf { Origins.allowed(it, cfg.origins) }?.let {
-                OpenLinkActivity.launchTab(getApplication(), it)
+            try {
+                val a = withContext(Dispatchers.IO) { Act.run(getApplication(), item, action) }
+                if (cfg !== config.value) return@launch
+                answers.value = mapOf(item.rowId to a.text)
+                a.openUrl?.takeIf { Origins.allowed(it, cfg.origins) }?.let {
+                    OpenLinkActivity.launchTab(getApplication(), it)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (cfg === config.value) answers.value = mapOf(item.rowId to Act.UNCONFIRMED)
+            } finally {
+                if (cfg === config.value) {
+                    acting.value = null
+                    items.update { it.copy(current = false) }
+                    refresh()
+                }
             }
-            acting.value = null
-            if (a.ok) refresh()
         }
     }
 
@@ -435,11 +464,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (yes) pair(p)
     }
 
-    private fun pair(p: String) {
+    fun checkPairing() { if (pendingPair.value) pair(null) }
+
+    private fun pair(p: String?) {
         if (pairing.value == PairUi.Working) return
         pairing.value = PairUi.Working
         viewModelScope.launch {
-            val err = withContext(Dispatchers.IO) { PairFlow.run(getApplication(), p) }
+            val err = withContext(Dispatchers.IO) {
+                if (p == null) PairFlow.resume(getApplication()) else PairFlow.run(getApplication(), p)
+            }
+            pendingPair.value = withContext(Dispatchers.IO) { PairFlow.hasPending(getApplication()) }
             pairing.value = if (err == null) PairUi.Idle else PairUi.Failed(err)
             if (err == null) {
                 config.value = withContext(Dispatchers.IO) { store.config() }
@@ -461,9 +495,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun unpair() {
+        if (pairing.value == PairUi.Working) return
         stopLive()
         lastEventId = null
         PairFlow.unpair(getApplication())
+        pendingPair.value = false
         config.value = null
         alertChange.value = AlertChange()
         phoneChecks.value = PhoneChecksUi()

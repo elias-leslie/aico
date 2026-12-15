@@ -78,7 +78,7 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
     val refresh = {
         if (change.error != null) vm.alertChange.value = AlertChange()
         vm.loadPhoneChecks()
-        vm.refresh()
+        vm.retryNow()
     }
     PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = refresh, modifier = Modifier.fillMaxSize()) {
         LazyColumn(state = scroll, modifier = Modifier.fillMaxSize()) {
@@ -86,13 +86,15 @@ internal fun MonitoringTab(vm: MainViewModel, ui: ItemsUi, scroll: LazyListState
                 val refreshProblem = online && ui.error != null
                 MonitorHeading(vm.monitors, management, access, configured.isEmpty(), refreshProblem, refresh)
                 if (refreshProblem) RefreshProblem(vm, ui)
+                if (!connected && ui.snapshot != null) Text("Saved at ${OutageAlarm.clock(ui.snapshot.fetchedAt)}",
+                    color = Ns.dim, fontSize = 14.sp, modifier = Modifier.padding(horizontal = 16.dp))
                 if (configured.size > 1 || removed.isNotEmpty() || query.isNotEmpty() || filter != MonitorFilter.ALL) {
                     MonitorFilters(query, filter, removed.size, { query = it }, { selected = it })
                     if (filter == MonitorFilter.REMOVED) Text("Restore a built-in with default settings and alerts off.",
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp), color = Ns.dim, fontSize = 14.sp)
                     if (visible.isEmpty()) Text(when {
                         query.isNotBlank() -> "No matching monitors."
-                        filter == MonitorFilter.ATTENTION -> "No monitors need attention."
+                        filter == MonitorFilter.ATTENTION -> if (connected) "No monitors need attention." else "No issues in the saved results."
                         filter == MonitorFilter.PAUSED -> "No paused monitors."
                         else -> "No active monitors."
                     }, modifier = Modifier.padding(16.dp), color = Ns.dim)

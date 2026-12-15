@@ -58,6 +58,13 @@ data class Item(
     val openId: String get() = approvalId?.takeIf(GRANT_ID::matches)?.let { "a:$it" } ?: id
     val grantId: String? get() = if (id.startsWith("a:")) id.drop(2).takeIf(GRANT_ID::matches) else null
 
+    /** The encrypted push keeps its receipt id. The paired question link identifies the live card. */
+    fun questionRow(origins: List<String>): String? {
+        val link = url ?: return null
+        if (!Origins.allowed(link, origins)) return null
+        return ASK_LINK.matchEntire(link)?.let { "q:${it.groupValues[1]}" }
+    }
+
     fun toJson(): JsonObject = buildJsonObject {
         put("id", id); put("title", title); put("body", body)
         detail?.let { put("detail", it) }
@@ -85,6 +92,7 @@ data class Item(
     companion object {
         private val ROW_ID = Regex("^[knaq]:.+")
         private val GRANT_ID = Regex("^[a-f0-9]{32}$")
+        private val ASK_LINK = Regex("""https://[^/]+/\?ask=([a-f0-9]{12})""")
 
         fun rowIdOf(id: String): String = if (ROW_ID.matches(id)) id else "n:$id"
 

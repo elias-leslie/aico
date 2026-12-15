@@ -1,6 +1,7 @@
 package dev.summitflow.nightshift.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -15,17 +16,25 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.summitflow.nightshift.alarm.OutageAlarm
+import dev.summitflow.nightshift.model.HistoryDiagnostics
 import dev.summitflow.nightshift.model.Monitor
 import dev.summitflow.nightshift.model.MonitorHistory
 import dev.summitflow.nightshift.model.PhoneCheck
@@ -34,8 +43,9 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-private val stamp = DateTimeFormatter.ofPattern("MMM d, HH:mm").withZone(ZoneId.systemDefault())
-private fun at(sec: Long) = stamp.format(Instant.ofEpochSecond(sec))
+private val stamp = DateTimeFormatter.ofPattern("MMM d, HH:mm")
+private val hour = DateTimeFormatter.ofPattern("HH:mm")
+private fun at(sec: Long) = stamp.withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(sec))
 
 @Composable
 internal fun MonitorHeading(
@@ -119,6 +129,7 @@ internal fun RestoreCard(flow: MonitorFlow, ui: MonitorUi, row: Monitor, current
 internal fun MonitorCard(
     vm: MainViewModel, ui: MonitorUi, row: Monitor, current: Boolean, phone: PhoneChecksUi, online: Boolean,
 ) {
+    fun named(label: String) = Modifier.semantics { contentDescription = "$label · ${row.title}" }
     val action = current && ui.busy == null
     val latest = row.latest
     val local = phone.rows.find { it.id == row.id }
@@ -144,7 +155,7 @@ internal fun MonitorCard(
                 val labels = listOfNotNull(subject, row.project.takeIf { it.isNotBlank() }, row.address.takeIf { it != row.title })
                 if (labels.isNotEmpty()) Text(labels.joinToString(" · "), color = Ns.dim, fontSize = 14.sp)
             }
-            TextButton(onClick = { vm.monitors.edit(row) }, enabled = action) { Text("Edit") }
+            TextButton(modifier = named("Edit"), onClick = { vm.monitors.edit(row) }, enabled = action) { Text("Edit") }
         }
         Text(row.statusText(current), color = color, fontSize = 15.sp)
         if (latest != null && !row.paused && (latest.state != "ok" || builtin == null)) {
@@ -165,14 +176,14 @@ internal fun MonitorCard(
         if (phone.targetId == row.id) phone.error?.let { Text(it, color = Ns.amber, fontSize = 14.sp) }
         if (ui.activeId == row.id && ui.editor == null && ui.detail == null) ui.error?.let { Text(it, color = Ns.amber) }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-            TextButton(onClick = { vm.monitors.history(row) }, enabled = action) { Text("History") }
-            if (builtin == null) TextButton(onClick = { vm.monitors.run("check", row) }, enabled = action) {
+            TextButton(modifier = named("History"), onClick = { vm.monitors.history(row) }, enabled = action) { Text("History") }
+            if (builtin == null) TextButton(modifier = named("Check at home"), onClick = { vm.monitors.run("check", row) }, enabled = action) {
                 Text(if (ui.busy == "check" && ui.activeId == row.id) "Checking…" else "Check at home")
             }
-            if (row.phoneSupported) TextButton(onClick = { vm.loadPhoneChecks(true, row.id) }, enabled = phone.canCheck(online)) {
+            if (row.phoneSupported) TextButton(modifier = named("From phone"), onClick = { vm.loadPhoneChecks(true, row.id) }, enabled = phone.canCheck(online)) {
                 Text(if (phone.checking && phone.targetId == row.id) "Checking…" else "From phone")
             }
-            TextButton(onClick = { vm.monitors.run("save", row.copy(enabled = !row.enabled)) }, enabled = action) {
+            TextButton(modifier = named(if (row.enabled) "Pause" else "Resume"), onClick = { vm.monitors.run("save", row.copy(enabled = !row.enabled), previous = row) }, enabled = action) {
                 Text(when {
                     ui.busy == "save" && ui.activeId == row.id -> "Saving…"
                     row.enabled -> "Pause"
@@ -193,15 +204,40 @@ internal fun HistorySheet(row: Monitor, ui: MonitorUi, flow: MonitorFlow) {
         }
         if (ui.busy != null) Text("Loading history…", color = Ns.dim)
         val data = ui.history ?: return@MonitorSheet
-        if (data.points.isEmpty() && data.incidents.isEmpty()) {
+        val info = data.diagnostics
+        if (data.points.isEmpty() && data.incidents.isEmpty() && info?.recent.isNullOrEmpty()) {
             Text("No checks in this period.", color = Ns.dim)
             return@MonitorSheet
         }
         val uptime = data.uptime?.let { "%.2f%% uptime".format(it) } ?: "Uptime unavailable"
-        Text("$uptime · ${data.count} results", color = Ns.text)
+        val total = data.count + (info?.unknown ?: 0L)
+        val checks = if (info == null) "${data.count} results" else "$total scheduled ${if (total == 1L) "check" else "checks"}"
+        Text("$uptime · $checks", color = Ns.text, fontWeight = FontWeight.SemiBold)
+        if (info != null) {
+            Text("${info.failed} failed · ${info.warnings} ${if (info.warnings == 1L) "warning" else "warnings"} · ${info.unknown} unconfirmed",
+                color = Ns.dim, fontSize = 14.sp)
+            if (info.timed > 0) {
+                val scope = if (row.builtin?.source == "launch") "Homepage response" else "Response time"
+                Text("$scope · ${info.timed} ${if (info.timed == 1L) "reading" else "readings"}",
+                    color = Ns.text, fontWeight = FontWeight.Medium)
+                Text(info.timings(), color = Ns.text, fontSize = 14.sp)
+            }
+        }
         ResponseGraph(data, ui.days, row.homeMin)
+        if (info != null && info.recent.isNotEmpty()) {
+            HorizontalDivider(color = Ns.line)
+            Text("Recent issues", fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
+            for (issue in info.recent) {
+                Column {
+                    val ms = issue.ms?.let { " · $it ms" }.orEmpty()
+                    Text("${at(issue.at)} · ${checkLabel(issue.state)}$ms",
+                        color = if (issue.state == "unknown") Ns.dim else Ns.amber, fontSize = 14.sp)
+                    if (issue.detail.isNotBlank()) Text(issue.detail, color = Ns.dim, fontSize = 14.sp)
+                }
+            }
+        }
         HorizontalDivider(color = Ns.line)
-        Text("Incidents", fontWeight = FontWeight.SemiBold)
+        Text("Incidents", fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
         if (data.incidents.isEmpty()) Text("No incidents recorded.", color = Ns.dim)
         for (incident in data.incidents) {
             Text("${at(incident.start)} – ${incident.end?.let(::at) ?: "Ongoing"}",
@@ -209,6 +245,30 @@ internal fun HistorySheet(row: Monitor, ui: MonitorUi, flow: MonitorFlow) {
             Text(incident.detail, color = Ns.dim, fontSize = 14.sp)
         }
     }
+}
+
+private fun checkLabel(state: String?) = when (state) {
+    "failed" -> "Failed"
+    "warn" -> "Warning"
+    "unknown" -> "Unconfirmed"
+    "ok" -> "Passed"
+    else -> "No checks"
+}
+
+internal fun HistoryDiagnostics.timings(): String {
+    val usual = listOfNotNull(medianMs?.let { "Median $it ms" },
+        p95Ms?.let { "95% within $it ms" }).joinToString(" · ")
+    val peak = peakMs?.let { "Peak $it ms" + peakAt?.let { time -> " · ${at(time)}" }.orEmpty() }
+    return listOfNotNull(usual.takeIf { timed > 1 && it.isNotEmpty() }, peak).joinToString("\n")
+}
+
+internal fun MonitorHistory.intervalLabel(index: Int, period: Long): String? {
+    if (start == null || columns == null || index !in 0 until columns) return null
+    val point = points.firstOrNull { column(it.at, period) == index }
+    val from = start + index * period / columns
+    val to = start + (index + 1) * period / columns
+    val peak = point?.ms?.let { " · Peak $it ms" }.orEmpty()
+    return "${at(from)}–${hour.withZone(ZoneId.systemDefault()).format(Instant.ofEpochSecond(to))} · ${checkLabel(point?.state)}$peak"
 }
 
 @Composable
@@ -220,16 +280,44 @@ private fun ResponseGraph(history: MonitorHistory, days: Int, homeMin: Int) {
     val end = remember(history, days) {
         history.start?.plus(period) ?: maxOf(System.currentTimeMillis() / 1000, points.maxOf { it.at })
     }
-    val label = if (peak == null) "Status · Blue for healthy, amber for issues, gray for unknown"
-        else "Response time · Peak $peak ms"
-    Text(label, fontSize = 14.sp)
-    Canvas(Modifier.fillMaxWidth().height(if (peak == null) 26.dp else 118.dp).semantics {
+    val label = when {
+        peak == null -> "Status · Blue for healthy, amber for issues, gray for unknown"
+        history.diagnostics == null -> "Response time · Peak $peak ms"
+        else -> "Interval peaks, including manual checks"
+    }
+    val columns = history.columns?.takeIf { history.start != null }
+    var selected by remember(history, days) { mutableIntStateOf(-1) }
+    val detail = history.intervalLabel(selected, period)
+    val inspect = if (columns == null) Modifier else Modifier.pointerInput(history, days) {
+        detectTapGestures { tap ->
+            val index = (tap.x / size.width * columns).toInt().coerceIn(0, columns - 1)
+            selected = if (selected == index) -1 else index
+        }
+    }.semantics {
+        stateDescription = detail ?: "No interval selected"
+        customActions = listOf(
+            CustomAccessibilityAction("Previous interval") {
+                selected = if (selected <= 0) columns - 1 else selected - 1
+                true
+            },
+            CustomAccessibilityAction("Next interval") {
+                selected = (selected + 1) % columns
+                true
+            },
+        )
+    }
+    Text(label, color = Ns.dim, fontSize = 14.sp)
+    Canvas(Modifier.fillMaxWidth().height(if (peak == null) 48.dp else 118.dp).then(inspect).semantics {
         contentDescription = if (peak == null) label else "$label. Amber marks warnings or failures."
     }) {
         fun xAt(at: Long) = (1f - (end - at).toFloat() / period) * size.width
         fun y(ms: Long?) = if (ms == null || peak == null) size.height
             else size.height * (1f - ms.toFloat() / maxOf(peak, 1L))
         if (peak != null) for (i in 0..2) drawLine(Ns.line, Offset(0f, i * size.height / 2), Offset(size.width, i * size.height / 2))
+        if (columns != null && selected >= 0) {
+            val center = size.width * (selected + 0.5f) / columns
+            drawLine(Ns.dim, Offset(center, 0f), Offset(center, size.height), 1.dp.toPx())
+        }
         var previous: Offset? = null
         for ((index, point) in points.withIndex()) {
             val x = xAt(point.at)
@@ -259,6 +347,8 @@ private fun ResponseGraph(history: MonitorHistory, days: Int, homeMin: Int) {
     }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(if (days == 1) "24 hours ago" else "7 days ago", color = Ns.dim, fontSize = 13.sp)
+        if (columns != null && detail == null) Text("Tap to inspect", color = Ns.dim, fontSize = 13.sp)
         Text("Now", color = Ns.dim, fontSize = 13.sp)
     }
+    if (detail != null) Text(detail, color = Ns.text, fontSize = 14.sp)
 }

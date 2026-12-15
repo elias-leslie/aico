@@ -1,6 +1,7 @@
 package dev.summitflow.nightshift.push
 
 import androidx.core.net.toUri
+import dev.summitflow.nightshift.BuildConfig
 import android.util.Log
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -43,8 +44,8 @@ class NsMessagingService : FirebaseMessagingService() {
             Log.w(TAG, "unreadable $t message: ${e.javaClass.simpleName}")
             val shown = meantToShow && Notifier.local(
                 this, LocalAlert.PAIRING, Channels.WARNING, UNREADABLE_TAG, "An alert this phone couldn't read",
-                "Open Aico on the computer or ${cfg.base.toUri().host ?: cfg.base}. This phone may need pairing again.",
-                alarm = false,
+                "Check this phone’s pairing in Aico at ${BuildConfig.AICO_ORIGIN.toUri().host}.",
+                alarm = false, screen = Notifier.SCREEN_STATUS,
             )
             store.addAck(PendingAck.unreadable(message.messageId, e, received, shown))
             Sync.enqueue(this)

@@ -30,6 +30,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -103,7 +106,7 @@ fun Screens(
             } else {
                 route = "item:$openItem"
                 // The push can beat the live event when Aico is already open.
-                if (openItem.startsWith("a:")) vm.openApproval()
+                vm.openNotification()
             }
             onItemOpened()
         }
@@ -111,6 +114,7 @@ fun Screens(
     LaunchedEffect(openScreen) {
         when (openScreen) {
             Notifier.SCREEN_STATUS -> { route = "status"; onScreenShown() }
+            Notifier.SCREEN_UPDATE -> { route = "update"; onScreenShown() }
             MainActivity.SCREEN_MONITORING -> {
                 route = "main"
                 if (vm.config.value == null) onScreenShown()
@@ -128,7 +132,7 @@ fun Screens(
     }
     val saved = rememberSaveableStateHolder()
     BackHandler(enabled = route != "main") { consumeShortcut(); route = "main" }
-    // The live feed runs while the lists or an item view show in the foreground, and only then.
+    // Reuse the same foreground connection for settings, including after a network change.
     val cfg by vm.config.collectAsState()
     val ui by vm.items.collectAsState()
     val online by vm.phoneOnline.collectAsState()
@@ -136,13 +140,14 @@ fun Screens(
         val stop = vm.observeNetwork()
         onStopOrDispose { stop() }
     }
-    val checkKey = route == "status" || route.startsWith("item:a:") || openItem?.startsWith("a:") == true ||
+    val settings = route == "status" || route == "update"
+    val checkKey = settings || route.startsWith("item:a:") || openItem?.startsWith("a:") == true ||
         ui.snapshot?.needsYou?.any { it.mobileApproval } == true
-    LifecycleStartEffect(cfg?.deviceId, checkKey && online, route == "status") {
+    LifecycleStartEffect(cfg?.deviceId, checkKey && online) {
         if (cfg != null && checkKey && vm.phoneOnline.value) vm.approvals.registration()
         onStopOrDispose { }
     }
-    val wantLive = cfg != null && (route == "main" || route.startsWith("item:"))
+    val wantLive = cfg != null
     LifecycleStartEffect(wantLive) {
         if (wantLive) vm.startLive()
         onStopOrDispose { vm.stopLive() }
@@ -153,7 +158,7 @@ fun Screens(
         HorizontalDivider(color = Ns.line)
         Box(Modifier.weight(1f)) {
             when {
-                route == "status" -> StatusScreen(vm)
+                settings -> StatusScreen(vm, updateFirst = route == "update")
                 route.startsWith("item:") -> androidx.compose.runtime.key(route) {
                     DetailScreen(vm, route.removePrefix("item:"), shortcut.takeIf { openItem == null }, consumeShortcut,
                         onSetup = { consumeShortcut(); route = "status" })
@@ -175,11 +180,14 @@ internal fun TopBar(route: String, onRoute: (String) -> Unit) {
             Spacer(Modifier.width(8.dp))
             Text("Aico", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 22.sp,
                 modifier = Modifier.weight(1f).semantics { heading() })
+            val ctx = LocalContext.current
+            TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/") },
+                modifier = Modifier.semantics { contentDescription = "Open Aico chats in browser" }) { Text("Chats ↗") }
             TextButton(onClick = { onRoute("status") }) { Text("This phone") }
         } else {
             TextButton(onClick = { onRoute("main") }) { Text("Back") }
             Spacer(Modifier.width(12.dp))
-            Text(if (route == "status") "This phone" else "Details", color = Ns.text, fontSize = 18.sp,
+            Text(if (route == "status" || route == "update") "This phone" else "Details", color = Ns.text, fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })
         }
     }
@@ -210,7 +218,8 @@ private fun LiveLine(state: LiveState, error: String?) {
         LiveState.Connecting -> Text("Connecting to live updates…", color = Ns.dim, fontSize = 12.sp)
         is LiveState.Down -> {
             val reason = if (state.why == error) "" else " ${state.why}"
-            Text("Live updates paused since ${clock(state.since)}.$reason Retrying…", color = Ns.amber, fontSize = 12.sp)
+            val retry = if (state.retrying) " Retrying…" else " Pull down to reconnect."
+            Text("Live updates paused since ${clock(state.since)}.$reason$retry", color = Ns.amber, fontSize = 12.sp)
         }
         is LiveState.Live, LiveState.Off -> Unit
     }
@@ -229,7 +238,7 @@ private fun extraHealthLine(line: String?): String? =
 @Composable
 private fun PairHint() {
     val ctx = LocalContext.current
-    Text("Pair this phone", color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
+    Text("Pair this phone", modifier = Modifier.semantics { heading() }, color = Ns.text, fontWeight = FontWeight.SemiBold, fontSize = 20.sp)
     Text("Get alerts and answer questions here. After pairing, you can set up biometric approvals with your desktop security key.", color = Ns.text)
     Text("In Aico, choose “Pair this phone”, then “Open in the app”.", color = Ns.dim)
     Button(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/app") }) {
@@ -245,9 +254,9 @@ internal fun RefreshProblem(vm: MainViewModel, ui: ItemsUi) {
         if (ui.error == ApiClient.SIGN_FAILED) {
             val ctx = LocalContext.current
             TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/app") }) {
-                Text("Pair again")
+                Text("Check pairing")
             }
-        } else TextButton(onClick = vm::refresh, enabled = !ui.refreshing) { Text("Retry") }
+        } else TextButton(onClick = vm::retryNow, enabled = !ui.refreshing) { Text("Retry") }
     }
 }
 
@@ -268,7 +277,7 @@ internal fun MainScreen(
 
     if (cfg == null) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            PairHint()
+            Pairing(vm)
         }
         return
     }
@@ -276,12 +285,32 @@ internal fun MainScreen(
     val partial = !snap?.unavailable.isNullOrEmpty()
     val stale = !online || live !is LiveState.Live || !ui.current
     val firstApproval = if (online) ui.pendingApproval(System.currentTimeMillis() / 1000) else null
-    LaunchedEffect(firstApproval, openMonitoring) {
-        if (firstApproval != null) { tab = 0; needsState.scrollToItem(0) }
-        else if (openMonitoring) { tab = 2; monitorState.scrollToItem(0) }
-        if (openMonitoring) onScreenShown()
+    LaunchedEffect(openMonitoring) {
+        val monitors = vm.monitors.state.value
+        if (openMonitoring) {
+            tab = 2
+            if (monitors.revealId == null) monitorState.scrollToItem(0)
+            onScreenShown()
+        }
+    }
+    LaunchedEffect(firstApproval) {
+        // Never dispose a draft when a background approval arrives.
+        if (firstApproval != null && !openMonitoring && vm.monitors.state.value.canReveal) {
+            tab = 0
+            needsState.scrollToItem(0)
+        }
     }
     Column(Modifier.fillMaxSize()) {
+        PrimaryTabRow(selectedTabIndex = tab, containerColor = Ns.bg, contentColor = Ns.accent) {
+            val count = snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" }.orEmpty()
+            listOf("Needs you$count", "Unread", "Monitoring").forEachIndexed { index, title ->
+                Tab(selected = tab == index, onClick = { tab = index }, unselectedContentColor = Ns.dim,
+                    modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(title, fontSize = 14.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
+                        fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 3.dp, vertical = 6.dp))
+                }
+            }
+        }
         val healthProblem = extraHealthLine(snap?.health?.line).takeUnless { stale }
         // Monitoring labels its independent sources separately. A lost home connection
         // does not prevent the phone from reaching public sites.
@@ -293,22 +322,12 @@ internal fun MainScreen(
                 if (ui.error != null || partial && ui.current) RefreshProblem(vm, ui)
             }
         }
-        PrimaryTabRow(selectedTabIndex = tab, containerColor = Ns.bg, contentColor = Ns.accent) {
-            val count = snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" }.orEmpty()
-            listOf("Needs you$count", "Recent", "Monitoring").forEachIndexed { index, title ->
-                Tab(selected = tab == index, onClick = { tab = index }, unselectedContentColor = Ns.dim,
-                    modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text(title, fontSize = 14.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
-                        fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 3.dp, vertical = 6.dp))
-                }
-            }
-        }
         if (tab == 2) {
             MonitoringTab(vm, ui, monitorState, online, ui.monitoringCurrent(online, live))
             return@Column
         }
         val rows = if (tab == 0) snap?.needsYou?.sortedBy { it.grantId == null } else snap?.recent
-        PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = { vm.refresh() }, modifier = Modifier.weight(1f).fillMaxWidth()) {
+        PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = vm::retryNow, modifier = Modifier.weight(1f).fillMaxWidth()) {
             LazyColumn(Modifier.fillMaxSize(), state = if (tab == 0) needsState else recentState) {
                 when {
                     rows == null -> item {
@@ -318,7 +337,7 @@ internal fun MainScreen(
                     rows.isEmpty() -> item {
                         Note(when {
                             stale -> "No items in the saved list."
-                            tab != 0 -> "No recent alerts."
+                            tab != 0 -> "No unread alerts."
                             partial -> "No requests in the sections that loaded."
                             else -> "Nothing needs you."
                         })
@@ -347,15 +366,22 @@ private fun RowItem(item: Item, stale: Boolean, onClick: () -> Unit) {
             Text(item.title, color = Ns.text, fontWeight = FontWeight.Medium, maxLines = 2, lineHeight = 21.sp, overflow = TextOverflow.Ellipsis)
             if (item.body.isNotBlank()) Text(item.body, color = Ns.dim, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             val time = if (!stale) item.age else item.ts.takeIf { it > 0 }?.let { clock(it) }
-            val meta = listOfNotNull(item.state, time).filter { it.isNotBlank() }.joinToString(" · ")
+            val meta = listOfNotNull(item.severityLabel(), item.state, time).filter { it.isNotBlank() }.joinToString(" · ")
             if (meta.isNotEmpty()) Text(meta, color = Ns.dim, fontSize = 12.sp)
         }
     }
     HorizontalDivider(color = Ns.line)
 }
 
+private fun Item.severityLabel() = when (severity) {
+    "critical" -> "Critical"
+    "warning" -> if (id.startsWith("q:")) null else "Warning"
+    else -> null
+}
+
 // ---------------------------------------------------------------- detail
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, consumeShortcut: () -> Unit, onSetup: () -> Unit) {
     val ui by vm.items.collectAsState()
@@ -365,23 +391,33 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
     val acting by vm.acting.collectAsState()
     val live by vm.live.collectAsState()
     val ctx = LocalContext.current
-    val current = if (id.startsWith("a:")) ui.snapshot?.needsYou?.find { it.id == id } else ui.snapshot?.find(id)
+    val direct = if (id.startsWith("a:")) ui.snapshot?.needsYou?.find { it.id == id } else ui.snapshot?.find(id)
+    // Keep the push receipt and trusted browser link as a fallback. A question's
+    // signed inbox row uses the ask id, not the delivery id in the notification.
+    val pushed by produceState<Item?>(null, id, direct == null) {
+        value = if (direct == null && !id.startsWith("a:")) vm.received(id) else null
+    }
+    val question = pushed?.questionRow(cfg?.origins.orEmpty())
+    val current = direct ?: question?.let { ui.snapshot?.find(it) }
     LaunchedEffect(shortcut, ui, online) {
         if (shortcut == id && (!online || vm.items.value.discardShortcut(id))) consumeShortcut()
     }
     if (current?.grantId != null) {
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-            if (!online) OfflineLine(ui) else if (ui.error != null) RefreshProblem(vm, ui)
-            ApprovalCard(vm, current, online && ui.current, onSetup, shortcut == id && !ui.refreshing, consumeShortcut)
+        PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = vm::retryNow, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                if (!online || ui.error != null || live is LiveState.Down) Column(Modifier.padding(16.dp)) {
+                    if (!online) OfflineLine(ui) else {
+                        LiveLine(live, ui.error)
+                        if (ui.error != null) RefreshProblem(vm, ui)
+                    }
+                }
+                ApprovalCard(vm, current, online && ui.current, onSetup, shortcut == id && !ui.refreshing, consumeShortcut)
+            }
         }
         return
     }
-    // Pushes can arrive before the list. Only read the push file when the current list misses.
-    val pushed by produceState<Item?>(null, id, current == null) {
-        if (current == null && !id.startsWith("a:")) value = vm.received(id)
-    }
-    val item = current ?: pushed
-    val answer = answers[Item.rowIdOf(id)]
+    val answer = answers[question ?: Item.rowIdOf(id)]
+    val item = current ?: pushed?.takeUnless { question != null && answer != null }
     val incomplete = ui.error != null || !ui.snapshot?.unavailable.isNullOrEmpty()
     if (item == null) {
         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
@@ -393,7 +429,12 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
                 id.startsWith("a:") -> "This request is no longer pending."
                 else -> "This item is no longer on the list."
             })
-            if (online && !incomplete) TextButton(onClick = vm::refresh, enabled = !ui.refreshing) { Text("Refresh") }
+            if (online && !incomplete) TextButton(onClick = vm::retryNow, enabled = !ui.refreshing) { Text("Refresh") }
+            if (online && id.startsWith("a:") && answer != null && id.drop(2).matches(Regex("[a-f0-9]{32}"))) {
+                TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/grants?request=${id.drop(2)}") }) {
+                    Text("Check request in Aico")
+                }
+            }
         }
         return
     }
@@ -403,7 +444,7 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
             Box(Modifier.width(8.dp).height(8.dp).background(if (saved) Ns.dim else Ns.severity(item.severity)))
             Spacer(Modifier.width(8.dp))
             val age = item.age.takeIf { current != null && ui.current && live is LiveState.Live }
-            Text(listOfNotNull(item.state, age, if (item.ts > 0) OutageAlarm.clock(item.ts) else null).joinToString(" · "), color = Ns.dim, fontSize = 12.sp)
+            Text(listOfNotNull(item.severityLabel(), item.state, age, if (item.ts > 0) OutageAlarm.clock(item.ts) else null).joinToString(" · "), color = Ns.dim, fontSize = 12.sp)
         }
         if (!online) OfflineLine(ui) else {
             LiveLine(live, ui.error)
@@ -411,14 +452,14 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
         }
         if (current == null) Text("Saved notification", color = Ns.dim, fontSize = 13.sp)
         else if (online && (!ui.current || live !is LiveState.Live)) Text("Saved at ${clock(ui.snapshot?.fetchedAt)}", color = Ns.dim, fontSize = 13.sp)
-        Text(item.title, color = Ns.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        Text(item.title, modifier = Modifier.semantics { heading() }, color = Ns.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
         if (item.body.isNotBlank()) Text(item.body, color = Ns.text)
         item.detail?.let { Text(it, color = Ns.dim, fontSize = 13.sp, fontFamily = FontFamily.Monospace) }
         if (acting == item.rowId) Text("Sending…", color = Ns.dim)
         else answer?.let { Text(it, color = Ns.accent) }
         val actions = item.usableActions(cfg?.origins ?: emptyList())
         if (actions.size < item.actions.size) Text("Some links are outside this phone’s paired sites.", color = Ns.amber)
-        for (a in actions) ActionButton(a, enabled = online && acting == null) {
+        for (a in actions) ActionButton(a, enabled = online && acting == null && (a.url != null || ui.canAct(item))) {
             if (a.url != null) OpenLinkActivity.launchTab(ctx, a.url) else vm.act(item, a.id)
         }
     }
@@ -428,35 +469,46 @@ internal fun DetailScreen(vm: MainViewModel, id: String, shortcut: String?, cons
 @Composable
 private fun ActionButton(a: Action, enabled: Boolean, onClick: () -> Unit) {
     if (a.tier == "key") Button(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(a.label) }
-    else OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(a.label, color = Ns.text) }
+    else OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth(),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Ns.text, disabledContentColor = Ns.dim)) { Text(a.label) }
 }
 
 // ---------------------------------------------------------------- settings
 
 @Composable
 private fun Pairing(vm: MainViewModel) {
+    val ctx = LocalContext.current
     val cfg by vm.config.collectAsState()
     val pairing by vm.pairing.collectAsState()
     val pendingLink by vm.confirmPair.collectAsState()
+    val pending by vm.pendingPair.collectAsState()
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         when (val p = pairing) {
             PairUi.Working -> Text("Pairing…", color = Ns.accent)
-            is PairUi.Failed -> Text("Pairing failed. ${p.message}", color = Ns.amber)
+            is PairUi.Failed -> Text(p.message, color = Ns.amber)
             PairUi.Idle -> Unit
+        }
+        if (pending && pairing != PairUi.Working) {
+            if (pairing == PairUi.Idle) Text("Aico hasn’t confirmed the new pairing yet.", color = Ns.amber)
+            Button(onClick = vm::checkPairing) { Text("Check pairing") }
         }
         val c = cfg
         if (c == null) {
-            if (pairing != PairUi.Working) PairHint()
+            if (!pending && pairing != PairUi.Working) PairHint()
         } else {
             var details by rememberSaveable { mutableStateOf(false) }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(if (c.name.isBlank()) "Paired" else "Paired · ${c.name}", color = Ns.green, modifier = Modifier.weight(1f))
+                val label = if (pending) "Previous pairing saved" else if (c.name.isBlank()) "Paired" else "Paired · ${c.name}"
+                Text(label, color = if (pending) Ns.dim else Ns.green, modifier = Modifier.weight(1f))
                 TextButton(onClick = { details = !details }) { Text(if (details) "Hide details" else "Pairing details") }
             }
             if (details) {
                 KeyValue("Home", c.base)
                 KeyValue("Device ID", c.deviceId)
                 KeyValue("Allowed links", c.origins.joinToString("\n"))
+                TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/app") }) {
+                    Text("Manage paired phones in Aico ↗")
+                }
             }
         }
     }
@@ -467,10 +519,10 @@ private fun Pairing(vm: MainViewModel) {
         text = {
             Text(
                 "This phone is already paired with ${current.base}" + (if (current.name.isNotBlank()) " as ${current.name}" else "") +
-                    ". Pairing again makes new keys. The current pairing keeps working unless home accepts the new one."
+                    ". Replacing it removes this phone’s approval key. You’ll need your desktop security key to set up biometric approvals again."
             )
         },
-        confirmButton = { TextButton(onClick = { vm.confirmPairLink(true) }) { Text("Pair again") } },
+        confirmButton = { TextButton(onClick = { vm.confirmPairLink(true) }) { Text("Check pairing") } },
         dismissButton = { TextButton(onClick = { vm.confirmPairLink(false) }) { Text("Keep current") } },
     )
 }
@@ -497,24 +549,30 @@ internal fun ProbeLog.historyLine(planned: Long?): Pair<String, Boolean> {
 }
 
 @Composable
-internal fun StatusScreen(vm: MainViewModel) {
+internal fun StatusScreen(vm: MainViewModel, updateFirst: Boolean = false) {
     val ctx = LocalContext.current
     var tick by remember { mutableIntStateOf(0) }
     LifecycleResumeEffect(Unit) { tick++; onPauseOrDispose { } }
     val cfg by vm.config.collectAsState()
     val online by vm.phoneOnline.collectAsState()
-    val st = remember(tick, cfg) { DeviceState.read(ctx) }
-    val probes = remember(tick, cfg) { Store.get(ctx).probes() }
-    val outage = remember(tick, cfg) { Store.get(ctx).outage() }
-    val planned = remember(tick, cfg) { Store.get(ctx).plannedOff() }
+    val status by produceState<Pair<DeviceState, Store.HomeStatus>?>(null, tick, cfg) {
+        value = withContext(Dispatchers.IO) { DeviceState.read(ctx) to Store.get(ctx).homeStatus() }
+    }
+    val (st, home) = status ?: return
+    val (probes, outage, planned) = home
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    val scroll = androidx.compose.runtime.key(updateFirst) { rememberScrollState() }
+    Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (updateFirst) AppVersion(paired = cfg != null, online = online)
         Pairing(vm)
         HorizontalDivider(color = Ns.line)
         if (cfg != null) {
             val ui by vm.items.collectAsState()
             if (online) {
                 ApprovalSettings(vm)
+                TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/grants#approval-keys") }) {
+                    Text("Security keys in Aico ↗")
+                }
                 HorizontalDivider(color = Ns.line)
                 Text(healthLine(ui.snapshot?.health, ui.snapshot?.fetchedAt, !ui.current), fontSize = 13.sp, color = Ns.dim)
             } else {
@@ -525,18 +583,23 @@ internal fun StatusScreen(vm: MainViewModel) {
         Section("Notifications")
         StatusRow(if (st.notifications) "Allowed" else "Android is blocking notifications", st.notifications) {
             if (!st.notifications) TextButton(onClick = {
-                ctx.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
+                ctx.openSettings(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))
             }) { Text("Open settings") }
         }
         if (cfg != null) TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/notifications") }) {
             Text("Choose alerts in Aico")
         }
         // How loud each channel is, is the owner's setting (silent or blocked included), never a fault: shown, not flagged.
+        var showChannels by rememberSaveable { mutableStateOf(false) }
+        TextButton(onClick = { showChannels = !showChannels }) {
+            Text(if (showChannels) "Hide Android channels" else "Android notification channels")
+        }
         for (id in Channels.ALL) {
             val imp = st.channels[id]
+            if (!showChannels && !(id == Channels.NEEDS_YOU && imp == NotificationManager.IMPORTANCE_NONE)) continue
             StatusRow("${Channels.label(id)} · ${importanceWord(imp)}", good = null) {
                 TextButton(modifier = Modifier.semantics { contentDescription = "Open ${Channels.label(id)} settings" }, onClick = {
-                    ctx.startActivity(
+                    ctx.openSettings(
                         Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
                             .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, id)
                     )
@@ -547,7 +610,7 @@ internal fun StatusScreen(vm: MainViewModel) {
         Section("Background activity")
         StatusRow(if (st.batteryUnrestricted) "Unrestricted battery use" else "Battery limits may delay alerts", st.batteryUnrestricted) {
             if (!st.batteryUnrestricted) TextButton(onClick = {
-                ctx.startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:${ctx.packageName}".toUri()))
+                ctx.openSettings(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, "package:${ctx.packageName}".toUri()))
             }) { Text("Allow") }
         }
         StatusRow(
@@ -555,7 +618,7 @@ internal fun StatusScreen(vm: MainViewModel) {
             st.autoRevokeExempt,
         ) {
             TextButton(onClick = {
-                ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${ctx.packageName}".toUri()))
+                ctx.openSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${ctx.packageName}".toUri()))
             }) { Text("App settings") }
         }
 
@@ -564,9 +627,13 @@ internal fun StatusScreen(vm: MainViewModel) {
         else if (planned != null) Text("Home shut down at ${clock(planned)}. Alerts are paused until it answers.", color = Ns.dim)
         else if (!online) Text("Checks resume when this phone reconnects.", color = Ns.dim)
         else if (probes.isEmpty()) Text("No check yet. Home is checked every ${OutageAlarm.INTERVAL_MIN} minutes.", color = Ns.dim)
-        for (p in probes) {
+        var showChecks by rememberSaveable { mutableStateOf(false) }
+        for (p in if (showChecks) probes else probes.take(1)) {
             val (line, failed) = p.historyLine(planned)
             Text("${OutageAlarm.clock(p.at)}  $line", color = if (failed) Ns.amber else Ns.text, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        }
+        if (probes.size > 1) TextButton(onClick = { showChecks = !showChecks }) {
+            Text(if (showChecks) "Hide earlier checks" else "Show earlier checks")
         }
         if (planned == null && outage.fails > 0) Text(
             "${outage.fails} failed checks in a row since ${OutageAlarm.clock(outage.firstFailAt)}" + if (outage.alarmed) " · alarm raised" else "",
@@ -577,13 +644,14 @@ internal fun StatusScreen(vm: MainViewModel) {
             Toast.makeText(ctx, if (posted) "Test notification posted." else "Android blocked the test notification.", Toast.LENGTH_LONG).show()
         }) { Text("Test notification", color = Ns.text) }
 
-        AppVersion(paired = cfg != null)
+        if (!updateFirst) AppVersion(paired = cfg != null, online = online)
     }
 }
 
 /** Installed build, the last update check word for word, a pending install to confirm, and Check for update. */
 @Composable
-private fun AppVersion(paired: Boolean) {
+private fun AppVersion(paired: Boolean, online: Boolean) {
+    val confirmation by Updater.confirm.collectAsState()
     val ctx = LocalContext.current
     val u by Updater.state(ctx).collectAsState()
     val checking by Updater.checking.collectAsState()
@@ -596,13 +664,23 @@ private fun AppVersion(paired: Boolean) {
     if (u.checkedAt != 0L && u.detail.isNotBlank()) Text(u.detail, color = Ns.dim, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
     if (u.pendingCode > BuildConfig.VERSION_CODE) {
         StatusRow("Update ${u.pendingName} is ready.", good = null) {
-            TextButton(onClick = { Updater.installPending(ctx) }) { Text("Install") }
+            TextButton(onClick = { Updater.installPending(ctx) },
+                enabled = paired && !checking && (online || confirmation?.code == u.pendingCode)) { Text("Install") }
         }
     }
-    if (paired) OutlinedButton(onClick = { Updater.checkNow(ctx, manual = true) }, enabled = !checking) {
-        Text(if (checking) "Checking…" else "Check for update", color = Ns.text)
+    if (paired) OutlinedButton(onClick = { Updater.checkNow(ctx, manual = true) }, enabled = online && !checking,
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Ns.text, disabledContentColor = Ns.dim)) {
+        Text(if (checking) "Checking…" else "Check for update")
     }
     else Text("Pair this phone to get app updates from home.", color = Ns.dim, fontSize = 13.sp)
+}
+
+private fun android.content.Context.openSettings(intent: Intent) {
+    try {
+        startActivity(intent)
+    } catch (_: android.content.ActivityNotFoundException) {
+        Toast.makeText(this, "Open Aico in Android app settings.", Toast.LENGTH_LONG).show()
+    }
 }
 
 private fun importanceWord(i: Int?) = when (i) {

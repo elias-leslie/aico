@@ -27,6 +27,7 @@ object Notifier {
     private const val MAX_BUTTONS = 3
     /** [local]'s screen: open the app on Status. */
     const val SCREEN_STATUS = "status"
+    const val SCREEN_UPDATE = "update"
 
     fun channelFor(item: Item): String =
         item.channel?.takeIf { it in Channels.ALL } ?: when (item.severity) {
@@ -133,7 +134,8 @@ object Notifier {
         if (alert != null && !Store.get(ctx).allows(alert)) return false
         val nm = ctx.getSystemService(NotificationManager::class.java)
         if (!nm.areNotificationsEnabled()) return false
-        if (nm.getNotificationChannel(channel)?.importance == NotificationManager.IMPORTANCE_NONE) return false
+        val importance = nm.getNotificationChannel(channel)?.importance ?: return false
+        if (importance == NotificationManager.IMPORTANCE_NONE) return false
         val full = NotifText.expanded(null, text, null)
         val n = Notification.Builder(ctx, channel).setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(title).setContentText(NotifText.firstSentence(full))
@@ -142,9 +144,14 @@ object Notifier {
             .setCategory(Notification.CATEGORY_STATUS)
             .setAutoCancel(!alarm)
             .setShowWhen(true)
-            .setContentIntent(openApp(ctx, null, screen))
+            .setContentIntent(openApp(ctx, null, screen, siteId))
             .build()
-        nm.notify(tag, ID, n)
+        try {
+            nm.notify(tag, ID, n)
+        } catch (_: SecurityException) {
+            // Notification access can be revoked between the check and the post.
+            return false
+        }
         return true
     }
 
@@ -156,11 +163,16 @@ object Notifier {
         return PendingIntent.getActivity(ctx, 0, intent, PendingIntent.FLAG_IMMUTABLE)
     }
 
-    private fun openApp(ctx: Context, itemId: String?, screen: String? = null): PendingIntent {
+    // PendingIntent identity does not include extras. A second warning must not retarget the first.
+    internal fun openKey(itemId: String?, screen: String?, siteId: String?) =
+        if (siteId != null) "monitor:$siteId" else "open:" + itemId + (screen?.let { ":$it" } ?: "")
+
+    private fun openApp(ctx: Context, itemId: String?, screen: String? = null, siteId: String? = null): PendingIntent {
         val i = Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         itemId?.let { i.putExtra(MainActivity.EXTRA_ITEM, it) }
         screen?.let { i.putExtra(MainActivity.EXTRA_SCREEN, it) }
-        val key = "open:" + itemId + (screen?.let { ":$it" } ?: "")
+        siteId?.let { i.putExtra(MainActivity.EXTRA_SITE, it) }
+        val key = openKey(itemId, screen, siteId)
         return PendingIntent.getActivity(ctx, key.hashCode(), i.setIdentifier(key), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
     }
 

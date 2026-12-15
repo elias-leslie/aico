@@ -162,17 +162,46 @@ data class MonitorList(
 
 data class HistoryPoint(val at: Long, val ms: Long?, val state: String)
 data class Incident(val start: Long, val end: Long?, val detail: String)
+data class CheckIssue(val at: Long, val state: String, val detail: String, val ms: Long?)
+
+/** Scheduled checks only. Each plotted column can include manual checks and summarize several readings. */
+data class HistoryDiagnostics(
+    val timed: Long, val medianMs: Long?, val p95Ms: Long?, val peakMs: Long?, val peakAt: Long?,
+    val failed: Long, val warnings: Long, val unknown: Long, val recent: List<CheckIssue>,
+) {
+    companion object {
+        fun read(o: JsonObject): HistoryDiagnostics? {
+            val recent = o.arr("recent")?.mapNotNull { raw ->
+                val issue = raw as? JsonObject ?: return@mapNotNull null
+                val state = issue.str("state") ?: return@mapNotNull null
+                if (state != "failed" && state != "warn" && state != "unknown") return@mapNotNull null
+                CheckIssue(issue.long("at") ?: return@mapNotNull null, state, issue.str("detail").orEmpty(), issue.long("ms"))
+            }.orEmpty()
+            return HistoryDiagnostics(o.long("timed") ?: return null, o.long("medianMs"), o.long("p95Ms"),
+                o.long("peakMs"), o.long("peakAt"), o.long("failed") ?: return null,
+                o.long("warnings") ?: return null, o.long("unknown") ?: return null, recent)
+        }
+    }
+}
+
 data class MonitorHistory(
     val uptime: Double?, val count: Long, val points: List<HistoryPoint>, val incidents: List<Incident>,
-    val start: Long? = null, val columns: Int? = null,
+    val start: Long? = null, val columns: Int? = null, val diagnostics: HistoryDiagnostics? = null,
 ) {
+    // Use the server's exact boundaries. A tap in a gap must not pick an adjacent reading.
+    fun column(at: Long, period: Long): Int? {
+        if (start == null || columns == null || at !in start..(start + period)) return null
+        return ((at - start) * columns / period).coerceAtMost(columns - 1L).toInt()
+    }
+
     fun gap(from: Long, to: Long, period: Long, homeMin: Int): Boolean {
         val interval = homeMin * 60L
         if (start == null || columns == null) return to - from > interval * 2
         // A custom check can be less frequent than the server's chart columns.
         if (interval * columns > period) return to - from > interval + period / columns
-        fun column(at: Long) = ((at - start) * columns / period).coerceIn(0L, columns - 1L)
-        return column(to) > column(from) + 1
+        val left = column(from, period) ?: return true
+        val right = column(to, period) ?: return true
+        return right > left + 1
     }
 
     companion object {
@@ -186,7 +215,8 @@ data class MonitorHistory(
                 Incident(i.long("start") ?: return null, i.long("end"), i.str("detail").orEmpty())
             } ?: return null
             return MonitorHistory((o["uptime"] as? JsonPrimitive)?.doubleOrNull, o.long("count") ?: return null,
-                points, incidents, o.long("start"), o.long("columns")?.toInt()?.takeIf { it > 0 })
+                points, incidents, o.long("start"), o.long("columns")?.toInt()?.takeIf { it > 0 },
+                o.obj("diagnostics")?.let(HistoryDiagnostics::read))
         }
     }
 }

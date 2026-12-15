@@ -58,7 +58,7 @@ internal class MonitorFlow(private val vm: MainViewModel) {
         run("history", row)
     }
 
-    fun run(op: String, row: Monitor) {
+    fun run(op: String, row: Monitor, previous: Monitor? = state.value.editor) {
         val cfg = vm.config.value ?: return
         if (state.value.busy != null) return
         val access = vm.items.value.monitorAccess(vm.phoneOnline.value)
@@ -71,14 +71,14 @@ internal class MonitorFlow(private val vm: MainViewModel) {
         state.value = job
         vm.viewModelScope.launch {
             val reply = withContext(Dispatchers.IO) {
-                ApiClient(cfg).post("/api/app/act/monitoring", request(op, row, job.days))
+                ApiClient(cfg).post("/api/app/act/monitoring", request(op, row, job.days, previous))
             }
             if (cfg !== vm.config.value || job !== state.value) return@launch
             fun error(text: String) { state.value = job.copy(busy = null, error = text) }
             when (reply) {
                 is ApiResult.Err -> {
                     error(reply.json?.str("error") ?: reply.message)
-                    if (reply.code == 0 && op != "history") vm.refresh()
+                    if ((reply.code == 0 || reply.code == 409) && op != "history") vm.refresh()
                 }
                 is ApiResult.Ok -> if (op == "history") {
                     val data = withContext(Dispatchers.IO) { MonitorHistory.read(reply.json) }
@@ -111,10 +111,12 @@ internal class MonitorFlow(private val vm: MainViewModel) {
     }
 
     companion object {
-        fun request(op: String, row: Monitor, days: Int = 1) = buildJsonObject {
+        fun request(op: String, row: Monitor, days: Int = 1, previous: Monitor? = null) = buildJsonObject {
             put("op", op)
             put("nonce", UUID.randomUUID().toString())
             if (op == "save") put("monitor", row.toJson()) else put("id", row.id)
+            if (previous != null && row.id.isNotEmpty() && (op == "save" || op == "delete"))
+                put("previous", previous.toJson())
             if (op == "history") put("days", days)
         }
     }

@@ -2,6 +2,7 @@ package dev.summitflow.nightshift
 
 import dev.summitflow.nightshift.model.ItemsSnapshot
 import dev.summitflow.nightshift.model.Item
+import dev.summitflow.nightshift.model.Monitor
 import dev.summitflow.nightshift.model.PhoneCheck
 import dev.summitflow.nightshift.data.ProbeLog
 import dev.summitflow.nightshift.model.bool
@@ -10,8 +11,12 @@ import dev.summitflow.nightshift.model.str
 import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveState
 import dev.summitflow.nightshift.net.MonitorAlerts
+import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.ui.ItemsUi
 import dev.summitflow.nightshift.ui.MonitorAccess
+import dev.summitflow.nightshift.ui.MonitorUi
+import dev.summitflow.nightshift.ui.canReveal
+import dev.summitflow.nightshift.ui.monitorReady
 import dev.summitflow.nightshift.ui.monitorAccess
 import dev.summitflow.nightshift.ui.needsMonitorRefresh
 import dev.summitflow.nightshift.ui.PhoneChecksUi
@@ -32,6 +37,31 @@ class MonitoringTest {
     private fun inbox(section: String) = ItemsSnapshot.parse(parseObject(
         """{"needs_you":[{"id":"q:1","title":"A question"}],"recent":[]$section}""",
     ), 456)
+
+    @Test fun monitorTapWaitsForTheRightRowAndNeverReplacesAnEditor() {
+        val custom = Monitor(id = "site:custom-123")
+        val builtin = Monitor(id = "site:seeyousunday")
+        val pending = ItemsUi(null, true, null)
+        assertNull(pending.monitorReady(custom.id))
+        val cached = pending.copy(snapshot = inbox("").copy(monitors = listOf(custom), builtins = listOf(builtin)))
+        assertEquals(true, cached.monitorReady(custom.id))
+        assertEquals(true, cached.monitorReady(builtin.id))
+        assertNull(cached.monitorReady("site:missing"))
+        assertEquals(false, cached.copy(current = true).monitorReady("site:missing"))
+        assertEquals(false, pending.copy(error = "offline").monitorReady(custom.id))
+        assertTrue(MonitorUi().canReveal)
+        assertFalse(MonitorUi(editor = custom).canReveal)
+        assertFalse(MonitorUi(detail = custom).canReveal)
+        assertFalse(MonitorUi(busy = "save").canReveal)
+    }
+
+    @Test fun localTargetKeysAreDistinctAndStableAcrossNotificationUpdates() {
+        fun key(site: String) = Notifier.openKey(null, "monitoring", site)
+        assertFalse(key("site:one") == key("site:two"))
+        assertEquals("monitor:site:one", key("site:one"))
+        assertFalse(Notifier.openKey(null, Notifier.SCREEN_STATUS, null) == Notifier.openKey(null, Notifier.SCREEN_UPDATE, null))
+        assertEquals("open:a:123", Notifier.openKey("a:123", null, null))
+    }
 
     @Test fun signedMonitorListWorksWithoutLiveEventsOrBuiltInStatus() {
         val ready = ItemsUi(inbox(""","monitors":[],"unavailable":["Status"]"""), false, null, current = true)
