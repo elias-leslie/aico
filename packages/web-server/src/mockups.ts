@@ -20,7 +20,7 @@ import {
 } from './design-render'
 import { objectBody, optionalString, RAW, type Router, requiredString } from './http'
 import { HttpError, toHttpError } from './tether'
-import { canAccessProject } from './users'
+import { canAccessProject, isReservedForAnother } from './users'
 
 export { MOCKUP_CSP }
 
@@ -604,7 +604,7 @@ export function registerMockupRoutes(
         const item = parsePeerMockup(raw, peer.host)
         if (!item) continue
         if (projectFilter && item.project !== projectFilter) continue
-        if (!canAccessProject(user, item.project)) continue
+        if (!canAccessProject(user, item.project) || isReservedForAnother(user, item.host)) continue
         normalized.push(item)
       }
       return normalized
@@ -621,12 +621,15 @@ export function registerMockupRoutes(
     '/api/mockups',
     async (ctx) => {
       const localOnly = ctx.query.get('localOnly') === '1' || ctx.query.get('localOnly') === 'true'
-      const activePeers = localOnly ? [] : peers
+      const activePeers = localOnly
+        ? []
+        : peers.filter((peer) => !isReservedForAnother(ctx.user, peer.host))
+      const hideLocal = isReservedForAnother(ctx.user, localHost)
       const offlinePeers: string[] = []
 
       if (ctx.query.get('project') === null) {
         const [{ items: localGroups, unreadable }, ...peerGroups] = await Promise.all([
-          loadAll(),
+          hideLocal ? { items: [], unreadable: 0 } : loadAll(),
           ...activePeers.map((peer) => collectPeerMockups(peer, ctx.user, null, offlinePeers)),
         ])
         const localItems = localGroups.flatMap((group) =>
@@ -647,7 +650,7 @@ export function registerMockupRoutes(
         throw new HttpError(403, `Access to project ${project} is not granted`)
       }
       const [localRaw, ...peerGroups] = await Promise.all([
-        load(project),
+        hideLocal ? [] : load(project),
         ...activePeers.map((peer) => collectPeerMockups(peer, ctx.user, project, offlinePeers)),
       ])
       const localItems = localRaw.map((item) => present(item, localRaw, localHost))
@@ -864,6 +867,9 @@ export function registerMockupRoutes(
       const id = ctx.params.id
       if (!ID.test(id)) throw new HttpError(404, 'Design not found')
       const requestedHost = ctx.query.get('host')?.trim() || null
+      if (isReservedForAnother(ctx.user, requestedHost, localHost ?? undefined)) {
+        throw new HttpError(403, 'Access to this design host is not granted')
+      }
       const localOnly = ctx.query.get('localOnly') === '1' || ctx.query.get('localOnly') === 'true'
       const { res } = ctx
 

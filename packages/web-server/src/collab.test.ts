@@ -355,6 +355,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       peerHub: true,
       tunnelHostname: 'fleet-nate-mbp.summitflow.dev',
     })
+    expect(fleetDoc.peers[0]).not.toHaveProperty('dial')
 
     // 7. Owner updates Nate's permissions live to disable managePreviews.
     const patchRes = await req(
@@ -486,6 +487,95 @@ describe('Collab invites, permissions & peer onboarding', () => {
       }),
     })
     expect(mismatchReview.status).toBe(422)
+  })
+
+  it('keeps VM reservations across user edits, revocation and peer enrollment', async () => {
+    const dedicatedHosts = {
+      'collab-hosted': 'assigned@example.com',
+      'collab-kasadis-gem': 'assigned@example.com',
+    }
+    users.replace({ users: users.list(), dedicatedHosts })
+    const invite = (email: string, deviceSlug: string, hosts: string[] | 'all') =>
+      req('/api/collab/invites', {
+        method: 'POST',
+        body: JSON.stringify({
+          email,
+          name: 'Test',
+          deviceSlug,
+          permissions: { hosts, projects: 'all', managePreviews: true, linkPeerHub: true },
+        }),
+      })
+    expect((await invite('other@example.com', 'other', ['collab-hosted'])).status).toBe(409)
+    expect((await invite('assigned@example.com', 'hosted', ['collab-hosted'])).status).toBe(409)
+    expect(cf.provisioned).toHaveLength(0)
+    expect((await invite('assigned@example.com', 'mac', ['collab-hosted'])).status).toBe(200)
+    const created = await invite('other@example.com', 'other', 'all')
+    expect(created.status).toBe(200)
+    const {
+      invite: { id },
+    } = (await created.json()) as { invite: { id: string } }
+    const patch = await req('/api/collab/users/other%40example.com', {
+      method: 'PATCH',
+      body: JSON.stringify({ permissions: { hosts: ['collab-hosted'] } }),
+    })
+    expect(patch.status).toBe(409)
+    const preview = await req('/api/previews', {
+      method: 'POST',
+      body: JSON.stringify({ project_id: 'seeyousunday', slug: 'project-test' }),
+    })
+    expect(preview.status).toBe(200)
+    const previewId = ((await preview.json()) as { id: string }).id
+    verifiedEmail = 'other@example.com'
+    expect(await (await req('/api/previews')).json()).toMatchObject({ total: 0 })
+    expect(
+      (await req(`/api/previews/${encodeURIComponent(previewId)}`, { method: 'DELETE' })).status,
+    ).toBe(403)
+    expect(
+      (
+        await req('/api/previews', {
+          method: 'POST',
+          body: JSON.stringify({ project_id: 'seeyousunday', slug: 'other' }),
+        })
+      ).status,
+    ).toBe(403)
+    for (const action of ['setup', 'enroll']) {
+      const response = await req(`/api/invites/${id}/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({ deviceSlug: 'Collab-HOSTED', publicKey: NATE_PUBKEY }),
+      })
+      expect(response.status).toBe(409)
+    }
+    verifiedEmail = 'eliasleslie@gmail.com'
+    expect(
+      (await req('/api/collab/users/assigned%40example.com', { method: 'DELETE' })).status,
+    ).toBe(200)
+    expect(await (await req('/api/collab')).json()).toMatchObject({ dedicatedHosts })
+    expect(loadUsersConfig(usersFile)?.dedicatedHosts).toEqual(dedicatedHosts)
+  })
+
+  it('accepts a one-way peer without requiring a reverse TCP forwarder on the inviting hub', async () => {
+    const response = await req('/api/collab/invites', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'guest@example.com', name: 'Guest', deviceSlug: 'mobile' }),
+    })
+    const { invite } = (await response.json()) as { invite: { id: string } }
+    verifiedEmail = 'guest@example.com'
+    const pairing = JSON.stringify({ name: 'collab-mobile', publicKey: NATE_PUBKEY, dial: true })
+    const enrolled = await req(`/api/invites/${invite.id}/enroll`, {
+      method: 'POST',
+      body: JSON.stringify({
+        pairingString: `aico-peer:${Buffer.from(pairing).toString('base64url')}`,
+      }),
+    })
+    expect(enrolled.status).toBe(200)
+    expect(store.collabPeerDials(invite.id)).toBe(true)
+    verifiedEmail = 'eliasleslie@gmail.com'
+    const approved = await req(`/api/collab/invites/${invite.id}/approve`, { method: 'POST' })
+    expect(approved.status).toBe(200)
+    expect(await approved.json()).not.toHaveProperty('forwarder')
+    expect(JSON.parse(readFileSync(fleetConfigPath, 'utf8')).peers).toMatchObject([
+      { name: 'collab-mobile', wan: true, peerHub: true, dial: false, databases: ['web'] },
+    ])
   })
 
   it('refuses hub-name slug hijack, locks provisioned deviceSlug on /setup, and rejects re-enroll after paired', async () => {

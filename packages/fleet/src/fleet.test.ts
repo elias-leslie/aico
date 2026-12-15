@@ -127,6 +127,65 @@ function exchange(path: string, input: string): Promise<string> {
   })
 }
 describe('pinned TLS fleet peers', () => {
+  it.each(['peer-a', 'peer-b'])(
+    'connects and recovers through the joining hub’s outbound-only tunnel when %s joins',
+    async (guestName) => {
+      const p = await pair()
+      const [guest, host, guestSettings, hostSettings] =
+        guestName === p.a.name
+          ? ([p.fa, p.fb, p.sa, p.sb] as const)
+          : ([p.fb, p.fa, p.sb, p.sa] as const)
+      const listen = async (server: Server) => {
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+        cleanup.unshift(() => new Promise<void>((resolve) => server.close(() => resolve())))
+        const address = server.address()
+        if (!address || typeof address === 'string') throw new Error('Missing TCP address')
+        return { address: '127.0.0.1', port: address.port }
+      }
+      // No reverse tunnel exists. Record any attempt, even one the guest's
+      // successful outbound connection would otherwise hide.
+      let reverseDials = 0
+      const reverse = await listen(
+        createServer((socket) => {
+          reverseDials++
+          socket.destroy()
+        }),
+      )
+      hostSettings.peers = [
+        { name: guestSettings.machine, endpoint: reverse, wan: true, peerHub: true, dial: false },
+      ]
+      await host.start()
+      const tunnel: Socket[] = []
+      const endpoint = await listen(
+        createServer((socket) => {
+          tunnel.push(socket)
+          const upstream = createConnection(hostSettings.listen.port, hostSettings.listen.address)
+          socket.once('close', () => upstream.destroy())
+          upstream.once('close', () => socket.destroy())
+          upstream.on('error', () => socket.destroy())
+          socket.on('error', () => upstream.destroy())
+          upstream.pipe(socket).pipe(upstream)
+        }),
+      )
+      guestSettings.peers = [
+        { name: hostSettings.machine, endpoint, wan: true, peerHub: true, dial: true },
+      ]
+      await guest.start()
+      const connected = () => {
+        expect(host.status()[0]?.connected).toBe(true)
+        expect(guest.status()[0]?.connected).toBe(true)
+      }
+      await vi.waitFor(connected)
+      expect(tunnel).toHaveLength(1)
+      tunnel[0]?.destroy()
+      await vi.waitFor(() => {
+        expect(tunnel).toHaveLength(2)
+        connected()
+      })
+      expect(reverseDials).toBe(0)
+    },
+  )
+
   it('authenticates once, multiplexes control and sync in both directions, and reconnects', async () => {
     const p = await pair()
     await echo(p.sb.controlSocket)

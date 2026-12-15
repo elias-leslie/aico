@@ -384,6 +384,7 @@ function buildAgentSetupPrompt(input: {
 function decodePairingPayload(raw: string): {
   deviceSlug: string
   publicKey: string
+  dial?: boolean
   code?: string
   os?: string
   vmMode?: string
@@ -414,6 +415,7 @@ function decodePairingPayload(raw: string): {
   return {
     deviceSlug,
     publicKey,
+    dial: obj.dial === true,
     code:
       typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim().slice(0, 40) : undefined,
     os: typeof obj.os === 'string' ? obj.os.trim() : undefined,
@@ -632,6 +634,7 @@ export function upsertFleetWanPeer(
   fleetConfigPath: string,
   peerName: string,
   fleetHostname: string,
+  peerDials = false,
 ): UpsertFleetWanPeerResult {
   try {
     const doc: Record<string, unknown> = existsSync(fleetConfigPath)
@@ -652,6 +655,7 @@ export function upsertFleetWanPeer(
       endpoint: { address: '127.0.0.1', port: localPort },
       wan: true,
       peerHub: true,
+      ...(peerDials ? { dial: false } : {}),
       databases: ['web'] as const,
       tunnelHostname: fleetHostname,
     }
@@ -659,6 +663,7 @@ export function upsertFleetWanPeer(
     if (idx >= 0) peers[idx] = { ...peers[idx], ...entry }
     else peers.push(entry)
     writeJsonAtomic(fleetConfigPath, { ...doc, peers }, 0o600)
+    if (peerDials) return { updated: true, note: `Waiting for ${peerName} to connect.` }
     const forwarder = buildCloudflaredForwarder(peerName, fleetHostname, localPort)
     return {
       updated: true,
@@ -705,6 +710,20 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
   const defaultDomain = cloudflare.domain || baseDomainFromHost(publicHost) || 'summitflow.dev'
   const hubSlug = normalizeSlug(hostName.replace(/^collab-/i, ''), 28)
   reconcileCollaboratorPins(allowlistPath, fleetConfigPath, store, hostName)
+
+  const requirePeerName = (deviceSlug: string) => {
+    if (deviceSlug === hubSlug) {
+      throw new HttpError(409, `Device slug "${deviceSlug}" cannot match this hub’s own name`)
+    }
+    const name = `collab-${normalizeSlug(deviceSlug, 28)}`
+    if (Object.hasOwn(users.dedicatedHosts, name)) {
+      throw new HttpError(
+        409,
+        'That name belongs to a dedicated VM. Choose a different device name.',
+      )
+    }
+    return name
+  }
 
   const livePermissionsFor = (row: CollabInviteRow): UserPermissions => {
     const liveUser = users.list().find((u) => u.email.toLowerCase() === row.email.toLowerCase())
@@ -778,8 +797,18 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
   }
 
   const persistUsers = (nextUsers: UserRecord[]) => {
-    saveUsersConfig(usersFile, { users: nextUsers })
-    users.replace({ users: nextUsers })
+    const config = { users: nextUsers, dedicatedHosts: users.dedicatedHosts }
+    saveUsersConfig(usersFile, config)
+    users.replace(config)
+  }
+
+  const checkExplicitHostGrants = (email: string, permissions: UserPermissions) => {
+    if (!Array.isArray(permissions.hosts)) return
+    for (const host of permissions.hosts) {
+      if (Object.hasOwn(users.dedicatedHosts, host) && users.dedicatedHosts[host] !== email) {
+        throw new HttpError(409, `Host ${host} is dedicated to another collaborator.`)
+      }
+    }
   }
 
   const ensureOwnerSeeded = (currentUser?: RequestUser): UserRecord[] => {
@@ -847,6 +876,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         collabStateSync: stateSyncStatus(),
         projects: listAvailableProjects(),
         availableHosts: listAvailableHosts(),
+        dedicatedHosts: users.dedicatedHosts,
         users: users.list(),
         invites: store
           .listCollabInvites()
@@ -954,9 +984,8 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         throw new HttpError(422, 'domainMode must be "host" or "custom"')
       }
       const domainMode: 'host' | 'custom' = rawDomainMode
-      if (permissions.linkPeerHub && deviceSlug === hubSlug) {
-        throw new HttpError(409, `Device slug "${deviceSlug}" cannot match this hub’s own name`)
-      }
+      requirePeerName(deviceSlug)
+      if (role === 'collaborator') checkExplicitHostGrants(email, permissions)
 
       // Option 2A: grant immediate browser access on this hub upon invite creation.
       const currentUsers = ensureOwnerSeeded(ctx.user)
@@ -1086,6 +1115,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         body.permissions !== undefined
           ? parsePermissionsInput(nextRole, body.permissions, existingPermissions)
           : resolvePermissions(nextRole, existingPermissions)
+      if (nextRole === 'collaborator') checkExplicitHostGrants(targetEmail, nextPermissions)
       const updated: UserRecord =
         nextRole === 'owner'
           ? { email: current.email, name: nextName, role: nextRole }
@@ -1130,7 +1160,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         if (inv.device_slug) {
           peerNames.add(`collab-${normalizeSlug(inv.device_slug, 28)}`)
         }
-        if (inv.tunnel_id) {
+        if (inv.tunnel_id && !Object.hasOwn(users.dedicatedHosts, `collab-${inv.device_slug}`)) {
           const hostnames = [inv.peer_hostname, inv.fleet_hostname, inv.preview_hostname].filter(
             (h): h is string => Boolean(h),
           )
@@ -1138,6 +1168,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         }
       }
       for (const peerName of peerNames) {
+        if (Object.hasOwn(users.dedicatedHosts, peerName)) continue
         if (unpinFleetPeer(allowlistPath, peerName)) unpinnedPeers.push(peerName)
         if (removeFleetWanPeer(fleetConfigPath, peerName)) removedFleetPeers.push(peerName)
       }
@@ -1196,7 +1227,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       if (!row.enrolled_public_key || !row.enrolled_device) {
         throw new HttpError(409, 'Collaborator has not enrolled a peer hub key yet')
       }
-      const peerName = `collab-${normalizeSlug(row.enrolled_device, 28)}`
+      const peerName = requirePeerName(row.enrolled_device)
       const pin = pinFleetPeer(allowlistPath, peerName, row.enrolled_public_key, 'collaborator')
       if (!pin.pinned) {
         throw new HttpError(500, pin.note)
@@ -1206,7 +1237,12 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         row.domain_mode === 'custom' && row.custom_domain
           ? `fleet-${normalizeSlug(row.enrolled_device, 28)}.${row.custom_domain}`
           : row.fleet_hostname || `fleet-${normalizeSlug(row.enrolled_device, 28)}.${defaultDomain}`
-      const fleet = upsertFleetWanPeer(fleetConfigPath, peerName, targetFleetHost)
+      const fleet = upsertFleetWanPeer(
+        fleetConfigPath,
+        peerName,
+        targetFleetHost,
+        store.collabPeerDials(row.id),
+      )
       if (!fleet.updated) throw new HttpError(500, fleet.note)
       const updated = store.updateCollabInvite(row.id, { status: 'paired' }) as CollabInviteRow
       return {
@@ -1313,9 +1349,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       const rawDevice =
         optionalString(body, 'deviceSlug', { max: 40 }) ?? row.device_slug ?? row.name
       const requestedSlug = suggestDeviceSlug(nextName, rawDevice)
-      if (requestedSlug === hubSlug) {
-        throw new HttpError(409, `Device slug "${requestedSlug}" cannot match this hub’s own name`)
-      }
+      requirePeerName(requestedSlug)
       const rawDomainMode = optionalString(body, 'domainMode') ?? row.domain_mode
       if (rawDomainMode !== 'host' && rawDomainMode !== 'custom') {
         throw new HttpError(422, 'domainMode must be "host" or "custom"')
@@ -1325,6 +1359,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       // /setup calls cannot spam-create or hijack Cloudflare tunnels.
       const deviceSlug =
         domainMode === 'host' && row.tunnel_id && row.device_slug ? row.device_slug : requestedSlug
+      if (deviceSlug !== requestedSlug) requirePeerName(deviceSlug)
       const customDomain =
         domainMode === 'custom' ? optionalString(body, 'customDomain', { max: 253 }) || null : null
       if (customDomain && !DOMAIN_PATTERN.test(customDomain.toLowerCase())) {
@@ -1453,7 +1488,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       }
       const deviceSlug =
         invite.enrolledDevice || invite.deviceSlug || suggestDeviceSlug(invite.name)
-      const peerName = `collab-${deviceSlug}`
+      const peerName = requirePeerName(deviceSlug)
       let tunnelToken: string | null = null
       if (row.tunnel_id && cloudflare.configured) {
         try {
@@ -1584,28 +1619,28 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         decoded = {
           deviceSlug: suggestDeviceSlug(row.name, rawDevice),
           publicKey,
+          dial: body.dial === true,
           code: optionalString(body, 'code', { max: 40 }) || undefined,
           os: optionalString(body, 'os', { max: 20 }) || undefined,
           vmMode: optionalString(body, 'vmMode', { max: 20 }) || undefined,
           customDomain: optionalString(body, 'customDomain', { max: 253 }) || undefined,
         }
       }
-      if (decoded.deviceSlug === hubSlug) {
-        throw new HttpError(
-          409,
-          `Device slug "${decoded.deviceSlug}" cannot match this hub’s own name`,
-        )
-      }
+      requirePeerName(decoded.deviceSlug)
 
-      const updated = store.updateCollabInvite(row.id, {
-        enrolled_device: decoded.deviceSlug,
-        enrolled_public_key: decoded.publicKey,
-        enrolled_code: decoded.code ?? null,
-        ...(decoded.os ? { enrolled_os: decoded.os } : {}),
-        ...(decoded.vmMode ? { enrolled_vm_mode: decoded.vmMode } : {}),
-        ...(decoded.customDomain ? { custom_domain: decoded.customDomain.toLowerCase() } : {}),
-        status: 'enrolled',
-      }) as CollabInviteRow
+      const updated = store.updateCollabInvite(
+        row.id,
+        {
+          enrolled_device: decoded.deviceSlug,
+          enrolled_public_key: decoded.publicKey,
+          enrolled_code: decoded.code ?? null,
+          ...(decoded.os ? { enrolled_os: decoded.os } : {}),
+          ...(decoded.vmMode ? { enrolled_vm_mode: decoded.vmMode } : {}),
+          ...(decoded.customDomain ? { custom_domain: decoded.customDomain.toLowerCase() } : {}),
+          status: 'enrolled',
+        },
+        { peerDials: decoded.dial === true },
+      ) as CollabInviteRow
 
       return {
         invite: toInviteView(updated, publicHost, now(), livePermissionsFor(updated)),

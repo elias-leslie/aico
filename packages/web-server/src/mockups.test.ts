@@ -712,6 +712,13 @@ describe('shared collaborator mockups and 1-hop peer aggregation', () => {
       `/api/mockups/${peerHtml.id}/view?project=seeyousunday&host=nate-mbp`,
     )
 
+    // Project sharing does not permit reading another collaborator's dedicated VM.
+    const restricted = { ...nate, excludedHosts: new Set(['nate-mbp', 'offline-peer']) }
+    const privatePeer = await invoke(router, restricted, 'GET', '/api/mockups')
+    expect(privatePeer.json).toMatchObject({ items: [{ title: 'Local hero' }] })
+    expect(privatePeer.json).not.toHaveProperty('offlinePeers')
+    expect((await invoke(router, restricted, 'GET', remoteHtml?.viewUrl ?? '')).status).toBe(403)
+
     // localOnly=1 prevents peer fan-out.
     const localOnly = await invoke(router, nate, 'GET', '/api/mockups?localOnly=1')
     expect((localOnly.json as { items: Mockup[] }).items.map((m) => m.title)).toEqual([

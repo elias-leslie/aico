@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -35,6 +44,89 @@ it('a peer that does not answer is left for the next run, not a failed job', () 
 
 it('a peer that answers with an error still fails the job', () => {
   expect(run(1).status).toBe(1)
+})
+
+it('sends a verified build through Fleet without restarting its transport or copying local files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'fleet-release-'))
+  dirs.push(dir)
+  const sha = 'c'.repeat(40)
+  const source = join(dir, sha)
+  const home = join(dir, 'peer')
+  const releases = join(home, '.local/lib/aico/releases')
+  const socket = join(dir, 'example-peer/exec.sock')
+  const target = join(releases, sha)
+  const payload = Buffer.from([0, 0xff, 0x0a, 0x08])
+  mkdirSync(join(source, 'scripts'), { recursive: true })
+  mkdirSync(releases, { recursive: true })
+  writeFileSync(
+    join(source, '.aico-release.json'),
+    JSON.stringify(['web-server', 'web-frontend', 'jobs', 'ops', 'cli', 'tether']),
+  )
+  writeFileSync(join(source, 'scripts/install.sh'), '# --keep-tether)\nexit 99\n')
+  writeFileSync(join(source, 'bundle'), payload)
+  for (const name of [
+    '.env',
+    '.env.local',
+    '.npmrc',
+    'aico-join-device.json',
+    'local.db',
+    'task.tmp',
+  ])
+    writeFileSync(join(source, 'scripts', name), 'fixture')
+  // Real rsync and remote shell, local stand-in for Fleet. Halt at the installer.
+  const tether = join(dir, 'mock-tether')
+  writeFileSync(
+    tether,
+    `#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4" = "fleet exec $SOCKET --" ] || exit 90
+shift 4
+case "$1" in
+  rsync) [ "$2" = --server ] || exit 91 ;;
+  bash)
+    [ "$2" = -c ] || exit 92
+    case "$3" in
+      'hostname -s') echo example-peer; exit 0 ;;
+      mkdir*) [ "$DRY" = no ] || exit 93 ;;
+      cd*) echo "$3"; exit 42 ;;
+      printf*|test*|readlink*|mv*) ;;
+      *) exit 94 ;;
+    esac ;;
+  *) exit 95 ;;
+esac
+export HOME="$PEER"
+exec "$@"
+`,
+    { mode: 0o755 },
+  )
+  const deploy = new URL('../../../scripts/deploy-remote.sh', import.meta.url).pathname
+  const send = (dry: boolean, host = 'example-peer') =>
+    spawnSync(
+      'bash',
+      [deploy, host, '--sha', sha, '--fleet-socket', socket, ...(dry ? ['--dry-run'] : [])],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          AICO_RELEASES_DIR: dir,
+          PEER: home,
+          SOCKET: socket,
+          TETHER_BIN: tether,
+          DRY: dry ? 'yes' : 'no',
+        },
+      },
+    )
+  expect(send(true, 'wrong-host').status).not.toBe(0)
+  const dry = send(true)
+  expect(dry.status, dry.stderr).toBe(0)
+  expect(readdirSync(releases)).toEqual([])
+  const result = send(false)
+  expect(result.status, result.stderr).toBe(42)
+  expect(result.stdout).toContain('Copy checked')
+  expect(result.stdout).toContain('bash scripts/install.sh --prebuilt --start --keep-tether')
+  expect(existsSync(join(target, '.aico-release.json'))).toBe(false)
+  expect(readFileSync(join(target, 'bundle'))).toEqual(payload)
+  expect(readdirSync(join(target, 'scripts'))).toEqual(['install.sh'])
 })
 
 it('verifies the release despite directory time changes but rejects changed bytes', () => {

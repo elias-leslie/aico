@@ -8,6 +8,8 @@
 #   scripts/deploy-remote.sh <ssh-host>                 the commit the workstation runs now
 #   scripts/deploy-remote.sh <ssh-host> --sha COMMIT    a full 40-character commit
 #   scripts/deploy-remote.sh <ssh-host> --dry-run       show what would be copied; change nothing
+#   scripts/deploy-remote.sh <fleet-host> --fleet-socket /path/to/<fleet-host>/exec.sock
+#      Use a connected Fleet exec channel instead of SSH. Keep Tether running for the transfer.
 #
 # <ssh-host> is an alias from ~/.ssh/config that logs in as the peer's Aico user without a prompt.
 # The release must already be built on the workstation (`st service rebuild aico`). A release whose
@@ -26,16 +28,22 @@ FILTERS=(--exclude=/.aico-release.json --exclude=.next/ --exclude=.venv/ --exclu
 HOST=""
 SHA=""
 DRY_RUN=0
+FLEET_SOCKET=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --fleet-socket)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "deploy-remote: --fleet-socket needs an exec socket" >&2; exit 2; }
+      FLEET_SOCKET="$2"
+      shift
+      ;;
     --sha)
       [ $# -ge 2 ] || { echo "deploy-remote: --sha needs a commit" >&2; exit 2; }
       SHA="$2"
       shift
       ;;
     -h | --help)
-      sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     -*)
@@ -49,7 +57,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ -n "$HOST" ] || { echo "usage: scripts/deploy-remote.sh <ssh-host> [--sha COMMIT] [--dry-run]" >&2; exit 2; }
+[ -n "$HOST" ] || { echo "usage: scripts/deploy-remote.sh <host> [--fleet-socket PATH] [--sha COMMIT] [--dry-run]" >&2; exit 2; }
 fail() { echo "deploy-remote: $*" >&2; exit 1; }
 
 if [ -z "$SHA" ]; then
@@ -63,64 +71,85 @@ for pkg in "${NEEDED[@]}"; do
   grep -q "\"$pkg\"" "$release/.aico-release.json" || fail "the $SHA release has no $pkg build; run: st service rebuild aico"
 done
 install_flags=(--prebuilt --start)
-if ! grep -q '"tether"' "$release/.aico-release.json"; then
+if [ -n "$FLEET_SOCKET" ] || ! grep -q '"tether"' "$release/.aico-release.json"; then
   grep -q -- '--keep-tether)' "$release/scripts/install.sh" ||
-    fail "the $SHA release built no Tether and its installer predates --keep-tether; send a later release"
+    fail "the $SHA installer predates --keep-tether; send a later release"
   install_flags+=(--keep-tether)
-  echo "==> Release $SHA built no Tether; $HOST keeps its installed Tether"
+  echo "==> $HOST keeps its installed Tether"
 fi
 
-ssh_peer() { ssh -o BatchMode=yes "$HOST" "$@"; }
-remote_home="$(ssh_peer 'printf %s "$HOME"')"
+peer() {
+  if [ -n "$FLEET_SOCKET" ]; then
+    "${TETHER_BIN:-tether}" fleet exec "$FLEET_SOCKET" -- bash -c "$1"
+  else
+    ssh -o BatchMode=yes "$HOST" "$@"
+  fi
+}
+rsync_shell="ssh -o BatchMode=yes"
+if [ -n "$FLEET_SOCKET" ]; then
+  [[ "$FLEET_SOCKET" = /*/"$HOST"/exec.sock ]] || fail "the Fleet socket must belong to $HOST"
+  [ "$(peer 'hostname -s')" = "$HOST" ] || fail "the connected Fleet host is not $HOST"
+  # rsync supplies the host before the server command. Fleet already knows
+  # the host from the socket. Drop that argument and keep the binary stream.
+  export FLEET_SOCKET
+  rsync_shell="bash -c 'shift; exec \"\${TETHER_BIN:-tether}\" fleet exec \"\$FLEET_SOCKET\" -- \"\$@\"' fleet-rsync"
+  FILTERS+=(--exclude=.git/ --exclude=.env --exclude='.env.*' --exclude=.npmrc --exclude=.netrc
+    --exclude=.ssh/ --exclude=.config/ --exclude='*.pem' --exclude='*.key' --exclude='*.age'
+    --exclude='*.db' --exclude='*.sqlite*' --exclude='aico-join-*.json' --exclude='*.log' --exclude='*.tmp')
+fi
+remote_home="$(peer 'printf %s "$HOME"')"
+[[ "$remote_home" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "invalid remote home directory"
 remote_releases="$remote_home/.local/lib/aico/releases"
 target="$remote_releases/$SHA"
-rsync_base=(-a --delete "${FILTERS[@]}" -e "ssh -o BatchMode=yes")
+rsync_base=(-a --delete "${FILTERS[@]}" -e "$rsync_shell")
 
-if ssh_peer "test -d '$target'"; then
+if peer "test -d '$target'"; then
   echo "==> $HOST already holds release $SHA"
 else
   staging="$remote_releases/.$SHA.partial"
   # Unchanged files are hard links to the peer's current release; a new folder, never an overlay.
-  previous="$(ssh_peer 'readlink -f "$HOME/.local/lib/aico/ops" 2>/dev/null || true')"
+  previous="$(peer 'readlink -f "$HOME/.local/lib/aico/ops" 2>/dev/null || true')"
   link=()
   [ -n "$previous" ] && link=(--link-dest="$previous")
-  echo "==> Copying release $SHA to $HOST"
-  ssh_peer "mkdir -p '$remote_releases'"
   if [ "$DRY_RUN" = 1 ]; then
+    echo "==> Checking transfer of release $SHA to $HOST"
     rsync "${rsync_base[@]}" "${link[@]}" --dry-run --stats "$release/" "$HOST:$staging/" | tail -n 15
-    echo "Dry run: nothing was changed. Next it would check the copy, then run scripts/install.sh --prebuilt --start there."
+    echo "Dry run: nothing was changed. Next it would check the copy, then run scripts/install.sh ${install_flags[*]} there."
     exit 0
   fi
+  echo "==> Copying release $SHA to $HOST"
+  peer "mkdir -p '$remote_releases'"
   rsync "${rsync_base[@]}" "${link[@]}" "$release/" "$HOST:$staging/"
   # Excluded caches can change a directory's mtime while the release is live.
   # Verify every file's contents and permissions without comparing directory times.
   differences="$(rsync "${rsync_base[@]}" --checksum --omit-dir-times --dry-run --itemize-changes "$release/" "$HOST:$staging/")"
   [ -z "$differences" ] || fail "the copy on $HOST differs from the workstation release:
 $(printf '%s\n' "$differences" | head -n 20)"
-  ssh_peer "mv '$staging' '$target'"
+  peer "mv '$staging' '$target'"
   echo "==> Copy checked: $HOST matches the workstation release"
 fi
 if [ "$DRY_RUN" = 1 ]; then
-  echo "Dry run: nothing was changed. Next it would run scripts/install.sh --prebuilt --start there."
+  echo "Dry run: nothing was changed. Next it would run scripts/install.sh ${install_flags[*]} there."
   exit 0
 fi
 
 echo "==> Installing $SHA on $HOST"
-ssh_peer "cd '$target' && AICO_INSTALL_SOURCE_SHA='$SHA' bash scripts/install.sh ${install_flags[*]}"
-ssh_peer 'for i in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:3002/health && exit 0; sleep 1; done; exit 1' ||
+peer "cd '$target' && AICO_INSTALL_SOURCE_SHA='$SHA' bash scripts/install.sh ${install_flags[*]}"
+peer 'for i in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:3002/health && exit 0; sleep 1; done; exit 1' ||
   fail "Aico on $HOST did not answer its health check within 30 s"
-running="$(ssh_peer 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')"
+running="$(peer 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')"
 [ "$running" = "$SHA" ] || fail "$HOST runs $running, not $SHA"
 # Keep the peer's disk from filling: the running release plus the newest few (ops.json deploy.keepReleases,
 # as the workstation keeps); unfinished .partial copies go too. Releases its units or processes use stay.
 keep="$(sed -n 's/.*"keepReleases": *\([0-9]*\).*/\1/p' "$release/packages/ops/data/ops.json" | head -n 1)"
-pruned="$(ssh_peer "KEEP='${keep:-3}' RUNNING='$SHA' bash -s" <<'PRUNE'
+pruned="$(peer "KEEP='${keep:-3}' RUNNING='$SHA' bash -s" <<'PRUNE'
 set -euo pipefail
 cd "$HOME/.local/lib/aico/releases"
 newest="$(ls -1dt -- [0-9a-f]*/ 2>/dev/null | tr -d / | grep -xE '[0-9a-f]{40}' | head -n "$KEEP" || true)"
 used="$(cat "$HOME"/.config/systemd/user/*.service 2>/dev/null || true; ls -l /proc/[0-9]*/cwd /proc/[0-9]*/exe 2>/dev/null || true)"
 n=0
-for d in $(ls -1A); do
+for d in * .*.partial; do
+  [[ "$d" =~ ^([0-9a-f]{40}|\.[0-9a-f]{40}\.partial)$ && -d "$d" && ! -L "$d" ]] || continue
   [ "$d" = "$RUNNING" ] && continue
   printf '%s\n' "$newest" | grep -qx -- "$d" && continue
   printf '%s\n' "$used" | grep -qF -- "releases/$d/" && continue

@@ -23,6 +23,14 @@ import type { FleetRole } from '@aico/fleet/trust'
 import { baseOf } from '@aico/shared/hlc'
 import type { Database } from '@aico/store'
 import { DEFAULT_MAX_AHEAD_HOURS } from '../config'
+import {
+  canAccessHost,
+  canAccessProject,
+  canReviewChanges,
+  canViewChanges,
+  type RequestUser,
+  sessionVisibilityFor,
+} from '../users'
 
 /** Web tables strictly reserved for mutually trusted full owner hubs (never replicated to/from collaborator peers). */
 const COLLAB_EXCLUDED_WEB_TABLES: ReadonlySet<string> = new Set([
@@ -98,6 +106,8 @@ export interface SyncRowFilterContext {
 }
 
 export interface SyncRowFilter {
+  /** Changing a grant invalidates only this peer's filtered cursor. */
+  scope?: string
   allowTable(table: string): boolean
   filterRow(table: string, row: SyncRow, context: SyncRowFilterContext): SyncRow | null
 }
@@ -161,6 +171,7 @@ export interface PeerSyncPolicy {
   name: string
   wan?: boolean
   peerHub?: boolean
+  syncUsers?: readonly string[]
   /** Explicit per-peer database allowlist. Collab/WAN peers can never exceed `['web']`. */
   databases?: readonly SyncDatabase[]
   /** Explicitly marked personal LAN standby peer (eligible for all 3 DBs on LAN). */
@@ -195,6 +206,8 @@ export function isCollabSyncPeer(
 export function createCollaboratorWebFilter(options: {
   allowedProjects: 'all' | readonly string[]
   collaboratorEmail?: string | null
+  peerHost?: string
+  users?: readonly RequestUser[]
 }): SyncRowFilter {
   const allowAll = options.allowedProjects === 'all'
   const allowedSet =
@@ -204,13 +217,21 @@ export function createCollaboratorWebFilter(options: {
           options.allowedProjects.map((project) => project.trim().toLowerCase()).filter(Boolean),
         )
   const collabEmail = options.collaboratorEmail?.trim().toLowerCase() || null
+  const users = options.users ?? []
 
   const isProjectAllowed = (value: SyncValue | undefined): boolean => {
     if (typeof value !== 'string') return false
     const normalized = value.trim().toLowerCase()
     if (!normalized) return false
-    return allowAll || Boolean(allowedSet?.has(normalized))
+    return (
+      (allowAll || Boolean(allowedSet?.has(normalized))) &&
+      users.every((user) => canAccessProject(user, normalized))
+    )
   }
+  const visibleSession = (project: SyncValue | undefined) =>
+    typeof project === 'string' &&
+    isProjectAllowed(project) &&
+    users.every((user) => sessionVisibilityFor(user, project) !== 'hidden')
 
   const paneProjectId = (paneId: string, context: SyncRowFilterContext): string | null => {
     if (context.batchPanes?.has(paneId)) return context.batchPanes.get(paneId) ?? null
@@ -236,16 +257,41 @@ export function createCollaboratorWebFilter(options: {
   const allowTable = (table: string): boolean => !COLLAB_EXCLUDED_WEB_TABLES.has(table)
 
   return {
+    scope: JSON.stringify([
+      allowedSet ? [...allowedSet].sort() : 'all',
+      collabEmail,
+      options.peerHost,
+      users.map((user) => [user.permissions, [...(user.excludedHosts ?? [])].sort()]),
+    ]),
     allowTable,
     filterRow(table, row, context) {
       if (!allowTable(table)) return null
+      // A peer can supply an existing key with a new project/host. Never
+      // transfer a local row into a shared scope just because its key matches.
+      if (
+        context.direction === 'apply' &&
+        (table === 'panes' || table === 'previews' || table === 'change_reviews')
+      ) {
+        const existing = readRow(context.handle, tableOf(context.handle, table), row)
+        if (existing && (existing.project_id !== row.project_id || existing.host !== row.host))
+          return null
+      }
       switch (table) {
         case 'panes':
+          return visibleSession(row.project_id) ? row : null
         case 'previews':
+          if (!isProjectAllowed(row.project_id) || typeof row.host !== 'string') return null
+          if (context.direction === 'apply' && options.peerHost)
+            return row.host === options.peerHost ? row : null
+          return users.every((user) => canAccessHost(user, String(row.host))) ? row : null
         case 'change_reviews':
-          return isProjectAllowed(row.project_id) ? row : null
+          return isProjectAllowed(row.project_id) &&
+            users.every(context.direction === 'serve' ? canViewChanges : canReviewChanges)
+            ? row
+            : null
         case 'project_settings': {
-          if (!isProjectAllowed(row.project_id)) return null
+          // A project tombstone also hides this hub's private billing settings.
+          if (!isProjectAllowed(row.project_id) || Number(row.deleted)) return null
           const sanitized: SyncRow = {}
           for (const [column, value] of Object.entries(row)) {
             if (column.startsWith('billing_') || PROJECT_SETTINGS_BILLING_COLUMNS.has(column)) {
@@ -257,17 +303,28 @@ export function createCollaboratorWebFilter(options: {
         }
         case 'session_links': {
           if (typeof row.pane_id !== 'string' || !row.pane_id) return null
-          return isProjectAllowed(paneProjectId(row.pane_id, context)) ? row : null
+          if (context.direction === 'apply' && typeof row.session_id === 'string') {
+            const previous = sessionProjectId(row.session_id, {
+              ...context,
+              batchLinkPanes: undefined,
+            })
+            if (previous && previous !== paneProjectId(row.pane_id, context)) return null
+          }
+          return visibleSession(paneProjectId(row.pane_id, context)) ? row : null
         }
         case 'session_owners': {
           if (typeof row.session_id !== 'string' || !row.session_id) return null
-          return isProjectAllowed(sessionProjectId(row.session_id, context)) ? row : null
+          if (context.direction === 'apply') {
+            const prior = readRow(context.handle, tableOf(context.handle, table), row)
+            if (prior && (prior.owner_email !== row.owner_email || row.deleted)) return null
+          }
+          return visibleSession(sessionProjectId(row.session_id, context)) ? row : null
         }
         case 'user_session_seen': {
           if (!collabEmail || typeof row.user_email !== 'string') return null
           if (row.user_email.trim().toLowerCase() !== collabEmail) return null
           if (typeof row.session_id !== 'string' || !row.session_id) return null
-          return isProjectAllowed(sessionProjectId(row.session_id, context)) ? row : null
+          return visibleSession(sessionProjectId(row.session_id, context)) ? row : null
         }
         default:
           return null
@@ -357,6 +414,13 @@ function nextSeq(handle: SyncHandle): number {
 
 // -- Serving changes ------------------------------------------------------------
 
+// A filtered pull advances past invisible rows. Replay from zero on either
+// side's grant change so a newly shared project appears without a fresh edit.
+const scopedId = (id: string, filter?: SyncRowFilter): string =>
+  filter?.scope
+    ? createHash('sha256').update(id).update('\0').update(filter.scope).digest('hex')
+    : id
+
 /** Rows with `seq` after `since`, oldest change first, at most `limit`. */
 export function changesSince(
   handle: SyncHandle,
@@ -434,7 +498,7 @@ export function changesSince(
     delete copy.seq
     return { table, row: copy }
   })
-  return { db_id: handle.meta('db_id') ?? '', rows, next, more }
+  return { db_id: scopedId(handle.meta('db_id') ?? '', rowFilter), rows, next, more }
 }
 
 /** The host in the response identifies the remote database for peer: cursors. Fleet authenticates the link. */
@@ -445,12 +509,13 @@ export function serveHello(
   buildId?: string,
   standby = false,
   allowedSets?: readonly SyncDatabase[],
+  webFilter?: SyncRowFilter,
 ): Hello {
   const sets: Hello['sets'] = {}
   for (const handle of handles) {
     if (allowedSets && !allowedSets.includes(handle.set as SyncDatabase)) continue
     sets[handle.set] = {
-      db_id: handle.meta('db_id') ?? '',
+      db_id: scopedId(handle.meta('db_id') ?? '', handle.set === 'web' ? webFilter : undefined),
       schema_version: handle.schemaVersion(),
       seq: Number(handle.meta('seq') ?? 0),
     }
@@ -494,7 +559,12 @@ export function serveChanges(
   const handed = Number(handle.meta(`handed:${request.peer}`) ?? 0)
   if (since > seq || (request.peer && since > handed)) {
     resetDbId(handle)
-    return { db_id: handle.meta('db_id') ?? '', rows: [], next: 0, more: false }
+    return {
+      db_id: scopedId(handle.meta('db_id') ?? '', request.rowFilter),
+      rows: [],
+      next: 0,
+      more: false,
+    }
   }
   const page = changesSince(handle, since, limit, request.rowFilter)
   if (request.peer) {
@@ -932,7 +1002,7 @@ export async function pullSet(
   }
   const state = readPeer(handle, hello.host)
   let dbId = theirs.db_id
-  let cursor = state?.db_id === dbId ? state.cursor : 0
+  let cursor = state?.db_id === scopedId(dbId, options.rowFilter) ? state.cursor : 0
   let resets = 0
   for (;;) {
     let page: ChangePage
@@ -957,7 +1027,7 @@ export async function pullSet(
     try {
       const applied = applyPage(handle, page.rows, {
         maxAheadMs: options.maxAheadMs,
-        cursor: { host: hello.host, db_id: dbId, next: page.next },
+        cursor: { host: hello.host, db_id: scopedId(dbId, options.rowFilter), next: page.next },
         ...(options.rowFilter ? { rowFilter: options.rowFilter } : {}),
       })
       if (applied.status === 'clock_ahead') {

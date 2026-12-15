@@ -25,6 +25,10 @@ export interface FleetSettings {
     wan?: boolean
     /** Independent collaborator hub (symmetric peer-to-peer federation). */
     peerHub?: boolean
+    /** One-way WAN reachability: true initiates, false accepts. Omitted keeps name ordering. */
+    dial?: boolean
+    /** Inviting hub's owner aliases, resolved against this hub's live collaborator grants. */
+    syncUsers?: string[]
     /** Explicit personal LAN standby peer (eligible for full 3-DB sync on LAN). */
     personal?: boolean
     /** Explicit sync database allowlist ('web' | 'notes' | 'notify'). Collab/WAN peers are always capped to ['web']. */
@@ -159,6 +163,25 @@ export function readSettings(env: NodeJS.ProcessEnv, controlSocket: string): Fle
     )
   )
     throw new Error('Fleet peer peerHub and personal flags must be true or false')
+  if (
+    value.peers.some(
+      (peer) =>
+        peer.syncUsers !== undefined &&
+        (!peer.peerHub ||
+          !Array.isArray(peer.syncUsers) ||
+          peer.syncUsers.some(
+            (email) => typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email),
+          )),
+    )
+  )
+    throw new Error('Fleet syncUsers must be collaborator emails on a peer hub')
+  if (
+    value.peers.some(
+      (peer) =>
+        peer.dial !== undefined && (!peer.wan || !peer.peerHub || typeof peer.dial !== 'boolean'),
+    )
+  )
+    throw new Error('Fleet dial must be true or false on a WAN peer hub')
   if (
     value.peers.some(
       (peer) =>

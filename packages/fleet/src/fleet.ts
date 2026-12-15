@@ -50,8 +50,6 @@ interface Forwarding {
 const FORWARDS_ASK_MS = 10_000
 const FORWARDS_BYTES = 4096
 
-/** One connection per unordered machine pair; the lower name is the dialer.
- * Both ends may open channels. Local sockets preserve callers' HTTP/stream APIs. */
 function lastPower(
   reading: { at: number; value: ReadonlyMap<string, string> } | null | undefined,
   peer: { name: string; lastSeen: number | null },
@@ -154,7 +152,9 @@ export class Fleet {
       this.log(`Listener failed: ${error.message}`)
       this.options.failed?.(error)
     })
-    for (const peer of s.peers) if (s.machine < peer.name) this.dial(peer.name)
+    // Both sides can open channels on one authenticated connection. For a one-way
+    // tunnel the joining hub dials, irrespective of which machine sorts first.
+    for (const peer of s.peers) if (peer.dial ?? s.machine < peer.name) this.dial(peer.name)
     this.timer = setInterval(() => {
       try {
         this.pinCache?.refresh()

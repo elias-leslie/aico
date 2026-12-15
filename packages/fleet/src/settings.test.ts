@@ -58,6 +58,7 @@ it('validates peer sync database allowlists and peerHub/personal flags in fleet.
       endpoint: { address: '127.0.0.1', port: 17449 },
       wan: true,
       peerHub: true,
+      syncUsers: ['owner@example.org', 'owner-alias@example.org'],
       databases: ['web'],
     },
     {
@@ -70,8 +71,32 @@ it('validates peer sync database allowlists and peerHub/personal flags in fleet.
   const parsed = readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock')
   expect(parsed?.peers[0]?.databases).toEqual(['web'])
   expect(parsed?.peers[0]?.peerHub).toBe(true)
+  expect(parsed?.peers[0]?.syncUsers).toEqual(['owner@example.org', 'owner-alias@example.org'])
   expect(parsed?.peers[1]?.personal).toBe(true)
   expect(parsed?.peers[1]?.databases).toEqual(['web', 'notes', 'notify'])
+  for (const dial of [true, false]) {
+    write([{ ...parsed?.peers[0], dial }])
+    expect(
+      readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock')?.peers[0]
+        ?.dial,
+    ).toBe(dial)
+  }
+  for (const patch of [
+    { dial: 'yes' },
+    { dial: false, wan: false },
+    { dial: true, peerHub: false },
+  ]) {
+    write([{ ...parsed?.peers[0], syncUsers: undefined, ...patch }])
+    expect(() =>
+      readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock'),
+    ).toThrow(/dial/)
+  }
+  for (const patch of [{ syncUsers: ['*'] }, { syncUsers: 'all' }, { peerHub: false }]) {
+    write([{ ...parsed?.peers[0], ...patch }])
+    expect(() =>
+      readSettings({ AICO_FLEET_CONFIG: file, XDG_RUNTIME_DIR: dir }, '/control.sock'),
+    ).toThrow(/syncUsers/)
+  }
 
   write([
     {

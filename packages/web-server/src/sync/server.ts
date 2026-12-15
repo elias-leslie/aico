@@ -89,6 +89,7 @@ export function createSyncServer(deps: SyncServerDeps): Server {
       deps.buildId,
       deps.standby,
       allowed,
+      !allowed || allowed.includes('web') ? deps.rowFilter?.(peer, 'web') : undefined,
     )
     return { ...hello, cursor_host: cursorHost(peer) }
   })

@@ -11,7 +11,14 @@ import type { WebConfig } from '../config'
 import type { WebStore } from '../db'
 import type { Router } from '../http'
 import { normalizeSlug } from '../previews'
-import { loadUsersConfig, resolvePermissions, type UsersConfig } from '../users'
+import {
+  canAccessHost,
+  isReservedForAnother,
+  loadUsersConfig,
+  type RequestUser,
+  UserDirectory,
+  type UsersConfig,
+} from '../users'
 import {
   createCollaboratorWebFilter,
   isCollabSyncPeer,
@@ -96,45 +103,42 @@ export function resolvePeerRowFilter(input: {
   if (!input.peerPolicy) return createCollaboratorWebFilter({ allowedProjects: [] })
   if (!isCollabSyncPeer(input.peerPolicy, input.localHostName)) return undefined
 
-  const invites = input.store.listCollabInvites()
-  const matchedInvite = invites.find((inv) => {
-    if (inv.status === 'revoked') return false
-    const enrolled = inv.enrolled_device ? `collab-${normalizeSlug(inv.enrolled_device, 28)}` : null
-    const slug = inv.device_slug ? `collab-${normalizeSlug(inv.device_slug, 28)}` : null
-    return enrolled === key || slug === key
+  const deny = () => createCollaboratorWebFilter({ allowedProjects: [] })
+  const policy = input.peerPolicy
+  if (policy.name.trim().toLowerCase() !== key || policy.role !== 'collaborator') return deny()
+  const matching = input.store
+    .listCollabInvites()
+    .filter(
+      (inv) => inv.enrolled_device && `collab-${normalizeSlug(inv.enrolled_device, 28)}` === key,
+    )
+  const paired = matching.filter((inv) => inv.status === 'paired')
+  // The issuing hub binds a device by its approved enrollment. The joining
+  // hub binds the issuer's aliases to its specific peer in the install bundle.
+  // Never infer a peer from whoever happens to be in users.json.
+  const emails = matching.length
+    ? paired.map((inv) => inv.email)
+    : policy.peerHub && input.localHostName.startsWith('collab-') && key.startsWith('collab-')
+      ? policy.syncUsers
+      : undefined
+  if (!emails?.length || paired.length > 1) return deny()
+  const directory = new UserDirectory(input.usersConfig)
+  const users: RequestUser[] = []
+  for (const email of emails) {
+    const identity = directory.resolve({ viaCloudflare: true, email })
+    if (!identity.ok || identity.user.role !== 'collaborator') return deny()
+    const user = identity.user
+    if (paired.length && !user.permissions.linkPeerHub) return deny()
+    if (!canAccessHost(user, input.localHostName) || isReservedForAnother(user, key)) return deny()
+    users.push(user)
+  }
+  const [first] = users
+  if (!first) return deny()
+  return createCollaboratorWebFilter({
+    allowedProjects: first.permissions.projects,
+    collaboratorEmail: users.length === 1 ? first.email : null,
+    peerHost: key,
+    users,
   })
-
-  if (matchedInvite) {
-    const email = matchedInvite.email.trim().toLowerCase()
-    const liveUser = input.usersConfig?.users.find((u) => u.email.toLowerCase() === email)
-    if (!liveUser) {
-      // Removed from users.json: fail closed with zero projects.
-      return createCollaboratorWebFilter({ allowedProjects: [], collaboratorEmail: email })
-    }
-    const perms = resolvePermissions(liveUser.role, liveUser.permissions)
-    return createCollaboratorWebFilter({
-      allowedProjects: perms.projects,
-      collaboratorEmail: liveUser.email,
-    })
-  }
-
-  // Symmetric collaborator hub joined via bundle (no outbound invites, single collaborator entry for remote owner).
-  if (invites.length === 0 && input.usersConfig) {
-    const collaborators = input.usersConfig.users.filter((u) => u.role === 'collaborator')
-    if (collaborators.length === 1) {
-      const remote = collaborators[0]
-      if (remote) {
-        const perms = resolvePermissions(remote.role, remote.permissions)
-        return createCollaboratorWebFilter({
-          allowedProjects: perms.projects,
-          collaboratorEmail: remote.email,
-        })
-      }
-    }
-  }
-
-  // Fail closed when collaborator project grants cannot be positively resolved.
-  return createCollaboratorWebFilter({ allowedProjects: [] })
 }
 
 /**
@@ -216,6 +220,7 @@ function readLiveSyncPolicies(
         peerHub: peer.peerHub === true || hostPeerHubs.has(key),
         databases: peer.databases,
         personal: peer.personal,
+        syncUsers: peer.syncUsers,
         role: pinRoles.get(key),
       })
     }

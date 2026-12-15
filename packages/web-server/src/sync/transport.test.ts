@@ -12,6 +12,7 @@ import { NOTIFY_SCHEMA_VERSION, NotifyStore } from '@aico/notify'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { copyMissingBlobs, removeUnreferenced } from './blobs'
 import {
+  changesSince,
   createCollaboratorWebFilter,
   pullSet,
   readPeer,
@@ -870,6 +871,129 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
     }
   })
 
+  it('binds a joined hub to its pinned issuer aliases and replays skipped reviews when grants change', async () => {
+    const guest = openHost('collab-guest')
+    const issuer = openHost('collab-issuer')
+    const aliases = ['first@example.org', 'second@example.org']
+    const users = aliases.map((email) => ({
+      email,
+      name: 'Remote owner',
+      role: 'collaborator' as const,
+      permissions: {
+        projects: ['shared'],
+        hosts: [guest.name],
+        viewChanges: true,
+        reviewChanges: true,
+        interactiveTerminals: false,
+        managePreviews: false,
+        linkPeerHub: false,
+      },
+    }))
+    const config = {
+      users: [{ name: 'Guest', email: 'guest@example.org', role: 'owner' as const }, ...users],
+      dedicatedHosts: {} as Record<string, string>,
+    }
+    const filter = (syncUsers?: string[], peer = issuer.name) =>
+      resolvePeerRowFilter({
+        peerName: peer,
+        set: 'web',
+        localHostName: guest.name,
+        peerPolicy: {
+          name: issuer.name,
+          wan: true,
+          peerHub: true,
+          role: 'collaborator',
+          syncUsers,
+        },
+        store: guest.web,
+        usersConfig: config,
+      })
+    const socket = join(root, 'alias.sock')
+    const proxy = join(root, 'alias-proxy.sock')
+    const server = createSyncServer({
+      hostName: guest.name,
+      handles: [guest.handles.web],
+      blobsDir: join(root, 'alias-blobs'),
+      now: guest.clock.now,
+      nudged: () => {},
+      allowedDatabases: (peer) => (peer === issuer.name ? ['web'] : []),
+      rowFilter: (peer) => filter(aliases, peer),
+    })
+    await listenUnix(server, socket)
+    const forward = await fleetAuthProxy(socket, issuer.name, proxy)
+    try {
+      const review = (projectId: string, changeKey: string) =>
+        guest.web.setChangeReview({
+          projectId,
+          changeKey,
+          status: 'reviewed',
+          note: 'Reviewed',
+        })
+      review('shared', 'a')
+      review('other', 'b')
+      guest.web.createPane({ projectId: 'shared', name: 'Hidden', activeMode: 'shell' })
+      guest.web.saveOwnerBilling('project-workflow:private', { projectId: 'shared' })
+      const rows = (scope: typeof aliases | undefined, name?: string) =>
+        changesSince(guest.handles.web, 0, 100, filter(scope, name)).rows
+      for (const missing of [undefined, [], ['unknown@example.org'], ['guest@example.org']])
+        expect(rows(missing)).toEqual([])
+      expect(rows(aliases, 'collab-foreign')).toEqual([])
+      config.dedicatedHosts[issuer.name] = 'unrelated@example.org'
+      expect(rows(aliases)).toEqual([])
+      delete config.dedicatedHosts[issuer.name]
+      expect(rows(aliases).map(({ table }) => table)).toEqual(['change_reviews'])
+
+      const pull = (allowedProjects: string[], path = proxy) =>
+        pullSet(issuer.handles.web, unixPeer(path, { idleMs: 2_000, fleetPeer: guest.name }), {
+          allowedSets: ['web'],
+          rowFilter: createCollaboratorWebFilter({ allowedProjects }),
+          limit: 1,
+        })
+      const id = guest.handles.web.meta('db_id')
+      expect(await pull([])).toMatchObject({ status: 'ok', applied: 0 })
+      expect(await pull(['shared', 'other'])).toMatchObject({ status: 'ok', applied: 1 })
+      expect([...issuer.web.listChangeReviews().keys()]).toEqual(['a'])
+      users[0].permissions.projects.push('other')
+      expect((await pull(['shared', 'other'])).applied).toBe(0)
+      // No new edits. The second alias now has the same grant as the first.
+      users[1].permissions.projects.push('other')
+      expect(await pull(['shared', 'other'])).toMatchObject({ status: 'ok', applied: 1 })
+      expect([...issuer.web.listChangeReviews().keys()].sort()).toEqual(['a', 'b'])
+      expect(guest.handles.web.meta('db_id')).toBe(id)
+      expect(await pull(['shared', 'other'])).toMatchObject({ applied: 0, pages: 1 })
+      issuer.web.setChangeReview({
+        projectId: 'private',
+        changeKey: 'taken',
+        status: 'reviewed',
+        note: 'Local',
+      })
+      guest.clock.advance(10_000)
+      review('shared', 'taken')
+      review('shared', 'offline')
+      expect((await pull(['shared', 'other'], join(root, 'offline.sock'))).status).toBe(
+        'unreachable',
+      )
+      expect(issuer.web.listChangeReviews().has('offline')).toBe(false)
+      expect(await pull(['shared', 'other'])).toMatchObject({ applied: 1, status: 'ok' })
+      expect(issuer.web.listChangeReviews().get('taken')?.note).toBe('Local')
+      expect(issuer.web.listChangeReviews().has('offline')).toBe(true)
+      users[0].permissions.viewChanges = false
+      review('shared', 'c')
+      expect((await pull(['shared'])).applied).toBe(0)
+      expect(issuer.web.listChangeReviews().has('c')).toBe(false)
+      expect(issuer.web.ownerBilling('project-workflow:private')).toBeNull()
+    } finally {
+      forward.close()
+      forward.closeAllConnections()
+      server.close()
+      server.closeAllConnections()
+      guest.web.close()
+      guest.notes.close()
+      issuer.web.close()
+      issuer.notes.close()
+    }
+  })
+
   it('filters web.db replication to granted projects and excludes billing records/columns in both directions for collaborator peers (#3)', async () => {
     const personal = openHost('workstation')
     const collab = openHost('collab-nate-mbp')
@@ -900,6 +1024,8 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
           role: 'collaborator' as const,
           permissions: {
             projects: ['seeyousunday'],
+            hosts: [personal.name],
+            yourSessions: 'watch' as const,
             interactiveTerminals: true,
             managePreviews: true,
             linkPeerHub: true,

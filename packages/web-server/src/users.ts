@@ -76,6 +76,8 @@ export interface UserRecord {
 
 export interface UsersConfig {
   users: UserRecord[]
+  /** Fleet host name → only collaborator allowed to use this VM. Never grants access by itself. */
+  dedicatedHosts?: Readonly<Record<string, string>>
 }
 
 export interface RequestUser {
@@ -85,6 +87,8 @@ export interface RequestUser {
   mode: 'local' | 'cloudflare-access'
   multiUser: boolean
   permissions: UserPermissions
+  /** Server-side exclusions from this user's grants. Never send another user's email to clients. */
+  excludedHosts?: ReadonlySet<string>
 }
 
 export type UserRefusal = 'user_not_allowed'
@@ -192,6 +196,18 @@ export function canAccessProject(
   return user.permissions.projects.some((id) => id.toLowerCase() === needle)
 }
 
+/** Project sharing or an unrestricted host grant cannot override another person's dedicated VM. */
+export function isReservedForAnother(
+  user: RequestUser | undefined,
+  host: string | null | undefined,
+  localHostName?: string,
+): boolean {
+  if (!user?.multiUser || user.role === 'owner' || !user.excludedHosts?.size) return false
+  const name = host?.trim().toLowerCase()
+  const effective = !name || name === 'local' ? localHostName?.trim().toLowerCase() : name
+  return !!effective && user.excludedHosts.has(effective)
+}
+
 /** True when `user` is allowed to access sessions, terminals, or files on `host` (null/empty = `localHostName`). */
 export function canAccessHost(
   user: RequestUser | undefined,
@@ -199,7 +215,7 @@ export function canAccessHost(
   localHostName?: string,
 ): boolean {
   if (!user?.multiUser || user.role === 'owner') return true
-  if (!user.permissions) return false
+  if (!user.permissions || isReservedForAnother(user, host, localHostName)) return false
   if (user.permissions.hosts === 'all') return true
   if (!Array.isArray(user.permissions.hosts)) return false
   const effective = (host?.trim() || localHostName?.trim() || '').toLowerCase()
@@ -227,6 +243,7 @@ export function canCollaboratorInteractOnHost(
   boundary: InteractiveHostBoundary = {},
 ): boolean {
   if (!user?.multiUser || user.role === 'owner') return true
+  if (isReservedForAnother(user, host, boundary.localHostName)) return false
   const trimmedHost = host?.trim().toLowerCase() || ''
   const trimmedLocal = boundary.localHostName?.trim().toLowerCase() || ''
   const effective = trimmedHost || trimmedLocal
@@ -428,7 +445,21 @@ export function loadUsersConfig(path: string): UsersConfig | null {
   }
   if (!users.some((user) => user.role === 'owner'))
     throw new Error(`${path}: at least one user must have role "owner"`)
-  return { users }
+  const rawHosts = (parsed as { dedicatedHosts?: unknown }).dedicatedHosts
+  if (rawHosts === undefined) return { users }
+  if (!rawHosts || typeof rawHosts !== 'object' || Array.isArray(rawHosts))
+    throw new Error(`${path}: dedicatedHosts must map host names to collaborator emails`)
+  const dedicatedHosts: Record<string, string> = {}
+  for (const [rawHost, rawEmail] of Object.entries(rawHosts)) {
+    const host = rawHost.trim().toLowerCase()
+    const email = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : ''
+    if (!HOST_NAME_PATTERN.test(host) || host === 'local' || Object.hasOwn(dedicatedHosts, host))
+      throw new Error(`${path}: invalid or duplicate dedicated host "${host}"`)
+    if (!EMAIL_PATTERN.test(email)) throw new Error(`${path}: invalid dedicated host email`)
+    // Keep the reservation even after revocation. The VM may retain the departing user's logins.
+    dedicatedHosts[host] = email
+  }
+  return { users, dedicatedHosts }
 }
 
 /** Atomically write a validated users.json file with 0600 permissions. */
@@ -464,6 +495,10 @@ export class UserDirectory {
     return this.config !== null
   }
 
+  get dedicatedHosts(): Readonly<Record<string, string>> {
+    return this.config?.dedicatedHosts ?? {}
+  }
+
   list(): UserRecord[] {
     return (this.config?.users ?? []).map((u) => ({
       email: u.email,
@@ -479,6 +514,7 @@ export class UserDirectory {
       throw new Error('UserDirectory requires at least one owner')
     }
     this.config = {
+      dedicatedHosts: config.dedicatedHosts,
       users: config.users.map((u) => ({
         email: u.email.trim().toLowerCase(),
         name: u.name.trim(),
@@ -535,6 +571,9 @@ export class UserDirectory {
     }
     const matched = identity.email ? this.byEmail.get(identity.email.toLowerCase()) : undefined
     if (!matched) return { ok: false, refusal: 'user_not_allowed' }
+    const excluded = Object.entries(this.dedicatedHosts)
+      .filter(([, email]) => matched.role !== 'owner' && email !== matched.email.toLowerCase())
+      .map(([host]) => host)
     return {
       ok: true,
       user: {
@@ -544,6 +583,7 @@ export class UserDirectory {
         mode: 'cloudflare-access',
         multiUser: true,
         permissions: resolvePermissions(matched.role, matched.permissions),
+        ...(excluded.length && { excludedHosts: new Set(excluded) }),
       },
     }
   }

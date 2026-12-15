@@ -38,7 +38,7 @@ done
 command -v node >/dev/null 2>&1 || { echo "collab-join: Node.js 22+ is required" >&2; exit 1; }
 
 # Keep parser errors from printing fragments of a malformed bundle.
-PEER_NAME="$(node - "$BUNDLE" <<'NODE'
+TARGET="$(node - "$BUNDLE" <<'NODE'
 let b
 try {
   b = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'))
@@ -46,11 +46,46 @@ try {
   throw new Error('Cannot read the join bundle as JSON')
 }
 if (b?.schemaVersion !== 1 || typeof b.peerName !== 'string' || !/^collab-[a-z0-9][a-z0-9-]{0,27}$/.test(b.peerName) ||
-    !b.identity?.runtime?.backend_port || !b.users?.users?.some(u => u.role === 'owner'))
+    !Number.isInteger(b.identity?.runtime?.backend_port) || !b.users?.users?.some(u => u.role === 'owner' && u.email))
   throw new Error('Expected a Collab Aico join bundle')
-console.log(b.peerName)
+const hub = b.remoteHub
+const pair = hub?.name?.startsWith('collab-') && hub.publicKey && hub.fleetHostname
+const owner = b.users.users.find(u => u.role === 'owner').email.toLowerCase()
+const ownerHash = require('node:crypto').createHash('sha256').update(owner).digest('hex')
+console.log(b.peerName, b.identity.runtime.backend_port, b.cloudflare?.tunnelToken || pair ? 'tunnel' : 'local', pair ? 'peer' : 'standalone', ownerHash)
 NODE
 )"
+read -r PEER_NAME PORT NETWORK PAIR OWNER_HASH <<< "$TARGET"
+
+# Check both direct Linux joins and resumed guests before changing anything in
+# them. Do not copy the private bundle or disclose its owner to a different VM.
+check_owner='
+  const fs = require("node:fs")
+  const file = require("node:path").join(require("node:os").homedir(), ".config/aico/users.json")
+  const hash = u => require("node:crypto").createHash("sha256").update(u.email.toLowerCase()).digest("hex")
+  if (!JSON.parse(fs.readFileSync(file, "utf8")).users.some(u => u.role === "owner" && hash(u) === process.argv[1]))
+    throw new Error("This VM belongs to a different Aico owner. Use the matching setup file or a separate VM.")
+'
+
+check_aico() {
+  # Match the startup allowance in deploy-remote.sh. Both web and Tether must be ready.
+  curl --noproxy '*' --retry-connrefused --retry 30 --retry-delay 1 -fsS "http://127.0.0.1:$PORT/health" |
+    node -e '
+      let result
+      try { result = JSON.parse(require("node:fs").readFileSync(0, "utf8")) } catch {}
+      process.exit(result?.service === "aico-web" && result.status === "healthy" && result.tether?.status === "healthy" ? 0 : 1)
+    '
+}
+
+finish_join() {
+  echo "==> Verified Aico and Tether at http://localhost:$PORT"
+  if [ "$PAIR" = peer ]; then
+    local identity
+    identity="$("$@" fleet identity collaborator)"
+    echo "==> Paste this pairing string into your invite page:"
+    node -e 'console.log("aico-peer:" + Buffer.from(JSON.stringify({ ...JSON.parse(process.argv[1]), dial: true })).toString("base64url"))' "$identity"
+  fi
+}
 
 # macOS host entrypoint: install lightweight on-demand VM controller + delegate into isolated Ubuntu Lima VM.
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -59,6 +94,14 @@ if [ "$(uname -s)" = "Darwin" ]; then
     exit 1
   }
   SOURCE_SHA="$(git -C "$REPO" rev-parse --verify HEAD)"
+  git -C "$REPO" cat-file -e "$SOURCE_SHA:scripts/collab-guest.sh" || {
+    echo "collab-join: Open the verified Aico checkout with the complete Mac installer" >&2
+    exit 1
+  }
+  instances="$(limactl list -q)" || {
+    echo "collab-join: Cannot list Lima instances. Check limactl list before retrying." >&2
+    exit 1
+  }
   # Install lightweight aico-lima-host LaunchAgent (~15 MB idle RAM) so the VM can be started/stopped
   # on demand from http://127.0.0.1:7489 without burning battery/RAM when not collaborating.
   LIMA_HOST_DIR="$HOME/.local/share/aico-lima-host"
@@ -81,7 +124,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
     echo "collab-join: Could not load the optional dashboard. Use limactl to manage the VM." >&2
   fi
 
-  if ! limactl list -q | grep -Fx "$PEER_NAME" >/dev/null; then
+  if ! grep -Fx "$PEER_NAME" >/dev/null <<< "$instances"; then
     echo "==> Creating isolated Lima VM $PEER_NAME"
     limactl start --yes --name="$PEER_NAME" "$REPO/docs/collab/lima-collab.yaml"
   else
@@ -90,12 +133,17 @@ if [ "$(uname -s)" = "Darwin" ]; then
   # The host cwd and home are not mounted. Resolve all paths in the guest.
   guest=(limactl shell --workdir / "$PEER_NAME" -- bash -ec)
   "${guest[@]}" '
-    if [ -n "${SSH_AUTH_SOCK:-}" ] || findmnt -rn -t virtiofs,9p,fuse.sshfs >/dev/null; then
+    if [ -n "${SSH_AUTH_SOCK:-}" ] || ! mounts="$(findmnt -rn -o FSTYPE)" || grep -Ex "virtiofs|9p|fuse\.sshfs" >/dev/null <<< "$mounts"; then
       echo "collab-join: Use an isolated VM without host mounts or SSH agent forwarding" >&2
       exit 1
     fi
+    if ! sudo test -f /etc/cloud/cloud.cfg.d/99-aico-hostname.cfg; then
+      echo "collab-join: This VM is not prepared for Aico. Check its Lima provisioning before retrying." >&2
+      exit 1
+    fi
+    if [ -f "$HOME/.config/aico/users.json" ]; then node -e "$2" "$3"; fi
     sudo hostnamectl set-hostname "$1"
-  ' bash "$PEER_NAME"
+  ' bash "$PEER_NAME" "$check_owner" "$OWNER_HASH"
   # Export this commit only. Never stream the working tree, Git history or local state.
   git -C "$REPO" archive --format=tar "$SOURCE_SHA" -- . \
     ':(exclude)docs' ':(exclude)evidence' ':(exclude).env*' ':(exclude)**/.env*' \
@@ -105,17 +153,29 @@ if [ "$(uname -s)" = "Darwin" ]; then
         release="$HOME/.local/lib/aico/releases/$1"
         mkdir -p "$release"
         tar -xf - -C "$release"
-      ' bash "$SOURCE_SHA"
-  exec "${guest[@]}" '
+        sudo bash "$release/scripts/collab-guest.sh" "$2" < /dev/null
+      ' bash "$SOURCE_SHA" "$NETWORK"
+  "${guest[@]}" '
     bundle=$(mktemp)
     trap "rm -f -- \"\$bundle\"" EXIT
     cat > "$bundle"
-    export AICO_INSTALL_SOURCE_SHA="$1"
+    export AICO_INSTALL_SOURCE_SHA="$1" AICO_LIMA_JOIN=1
     bash "$HOME/.local/lib/aico/releases/$1/scripts/collab-join.sh" --bundle "$bundle"
   ' bash "$SOURCE_SHA" < "$BUNDLE"
+  check_aico || {
+    echo "collab-join: Ubuntu is ready but Mac port $PORT is not reaching Aico. Check port conflicts and Lima forwarding." >&2
+    exit 1
+  }
+  finish_join limactl shell --workdir / "$PEER_NAME" -- bash -ec '"$HOME/.local/bin/tether" "$@"' bash
+  exit 0
 fi
 
 echo "==> Configuring Collab Aico hub $PEER_NAME"
+if [ -f "$HOME/.config/aico/users.json" ]; then node -e "$check_owner" "$OWNER_HASH"; fi
+if [ "$NETWORK" = tunnel ] && ! command -v cloudflared >/dev/null; then
+  echo "collab-join: Install cloudflared in Ubuntu for this hub's tunnel before joining." >&2
+  exit 1
+fi
 mkdir -p ~/.config/aico ~/.config/systemd/user/aico-web.service.d ~/.local/state/aico ~/workspaces/projects
 chmod 700 ~/.config/aico
 
@@ -182,7 +242,8 @@ const writeJson = (file, value) => {
 }
 
 writeJson(path.join(home, '.config/aico/identity.json'), bundle.identity)
-writeJson(path.join(home, '.config/aico/users.json'), bundle.users)
+const usersPath = path.join(home, '.config/aico/users.json')
+if (!fs.existsSync(usersPath)) writeJson(usersPath, bundle.users)
 
 const dropIn = [
   '[Service]',
@@ -198,6 +259,16 @@ fs.writeFileSync(
   dropIn,
   { mode: 0o644 },
 )
+
+// The standard workstation unit points at the installer's own Aico hub.
+// Never send a guest's Needs you links there.
+const tetherDropIn = path.join(home, '.config/systemd/user/tether@default.service.d')
+fs.mkdirSync(tetherDropIn, { recursive: true })
+const publicHost = bundle.identity.hosts?.browser_frontend
+const origin = bundle.cloudflare?.tunnelToken && /^[a-z0-9][a-z0-9.-]+$/.test(publicHost ?? '')
+  ? 'Environment=TETHER_AICO_URL=https://' + publicHost
+  : 'UnsetEnvironment=TETHER_AICO_URL'
+fs.writeFileSync(path.join(tetherDropIn, '10-collab.conf'), '[Service]\n' + origin + '\n')
 
 const previewsCaddy = path.join(home, '.local/state/aico/previews.caddy')
 if (!fs.existsSync(previewsCaddy)) {
@@ -222,8 +293,10 @@ if (process.argv[3]) {
     endpoint: { address: '127.0.0.1', port: 17449 },
     wan: true,
     peerHub: true,
+    dial: true,
     personal: false,
     databases: ['web'],
+    syncUsers: bundle.users.users.filter(u => u.role === 'collaborator').map(u => u.email),
     tunnelHostname: bundle.remoteHub.fleetHostname,
   })
   writeJson(fleetPath, {
@@ -261,7 +334,8 @@ if command -v npm >/dev/null; then
   fi
 fi
 
-# Install and start Aico services.
+# A rerun can change the drop-ins without changing the service templates.
+systemctl --user --no-ask-password daemon-reload
 (cd "$REPO" && bash scripts/install.sh --start)
 
 # Preview routes are whole sites in the guest user's private home. Run their
@@ -345,16 +419,8 @@ UNIT
   sudo systemctl --no-ask-password restart cloudflared-fleet-remote.service
 fi
 
-echo ""
-echo "==> Aico installed at http://localhost:3002"
-[ -n "$REMOTE" ] || exit 0
-
-# Return the public collaborator identity to the inviting hub.
-ID_JSON="$("$HOME/.local/bin/tether" fleet identity collaborator)"
-PAIRING="$(node -e 'const d=JSON.parse(process.argv[1]); console.log("aico-peer:" + Buffer.from(JSON.stringify(d)).toString("base64url"))' "$ID_JSON")"
-INVITE_URL="$(node -e 'const b=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log(b.inviteUrl || "")' "$BUNDLE")"
-
-echo "==> Paste this pairing string into ${INVITE_URL:-your invite page}:"
-echo ""
-echo "$PAIRING"
-echo ""
+check_aico || {
+  echo "collab-join: Aico or Tether is not ready in Ubuntu. Check journalctl --user -u aico-web -u tether@default." >&2
+  exit 1
+}
+if [ "${AICO_LIMA_JOIN:-}" != 1 ]; then finish_join "$HOME/.local/bin/tether"; fi

@@ -376,6 +376,46 @@ describe('AccessVerifier.verify and UserDirectory', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('normalizes dedicated VM names without granting access or accepting ambiguous reservations', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-dedicated-hosts-'))
+    try {
+      const file = join(dir, 'users.json')
+      const users = [
+        { email: 'owner@example.com', name: 'Owner', role: 'owner' },
+        { email: 'alice@example.com', name: 'Alice', role: 'collaborator' },
+        {
+          email: 'bob@example.com',
+          name: 'Bob',
+          role: 'collaborator',
+          permissions: { hosts: 'all' },
+        },
+      ]
+      const read = (dedicatedHosts: unknown) => {
+        writeFileSync(file, JSON.stringify({ users, dedicatedHosts }))
+        return loadUsersConfig(file)
+      }
+      expect(() => read([])).toThrow(/dedicatedHosts/)
+      expect(() => read({ 'invalid host': 'alice@example.com' })).toThrow(/invalid/)
+      expect(() => read({ 'collab-one': null })).toThrow(/email/)
+      expect(() => read({ vm: 'alice@example.com', VM: 'bob@example.com' })).toThrow(/duplicate/)
+      const directory = new UserDirectory(read({ 'Collab-One': ' Alice@EXAMPLE.COM ' }))
+      expect(directory.dedicatedHosts).toEqual({ 'collab-one': 'alice@example.com' })
+      const resolve = (email: string) => {
+        const result = directory.resolve({ viaCloudflare: true, email })
+        if (!result.ok) throw new Error('Expected allowed user')
+        return result.user
+      }
+      expect(canAccessHost(resolve('owner@example.com'), 'collab-one')).toBe(true)
+      expect(canAccessHost(resolve('alice@example.com'), 'collab-one')).toBe(false)
+      const bob = resolve('bob@example.com')
+      expect(canAccessHost(bob, null, 'COLLAB-ONE')).toBe(false)
+      expect(canAccessHost(bob, 'local', 'collab-one')).toBe(false)
+      expect(canAccessHost(bob, 'collab-other')).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('Multi-user HTTP API, per-user seen state, and server-enforced watch mode', () => {
@@ -651,6 +691,7 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
   let linkState: ReturnType<typeof fakeLink>
   let localPaneId: string
   let collabPaneId: string
+  let users: UserDirectory
 
   beforeEach(async () => {
     dir = mkdtempSync(join(tmpdir(), 'aico-host-pin-'))
@@ -747,7 +788,7 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       openLink: () => linkState.link,
     })
 
-    const users = new UserDirectory({
+    users = new UserDirectory({
       users: [
         { email: 'owner@gmail.com', name: 'Owner', role: 'owner' },
         {
@@ -804,6 +845,58 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
     await new Promise<void>((resolve) => server.close(() => resolve()))
     store.close()
     rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('keeps dedicated VM sessions, tools, files and terminals private despite broad grants', async () => {
+    users.replace({
+      dedicatedHosts: { 'collab-kasadis-gem': 'nate@gmail.com' },
+      users: [
+        ...users.list(),
+        {
+          email: 'wildcard@example.com',
+          name: 'Wildcard',
+          role: 'collaborator',
+          permissions: resolvePermissions('owner'),
+        },
+      ],
+    })
+    const host = 'collab-kasadis-gem'
+    for (const email of ['owner@gmail.com', 'nate@gmail.com']) {
+      const permitted = edgeHeaders(jwt({ email }))
+      expect((await httpRequest(port, 'GET', '/api/sessions/bbbb2222', permitted)).status).toBe(200)
+    }
+    for (const email of ['multi@gmail.com', 'wildcard@example.com']) {
+      const headers = edgeHeaders(jwt({ email }))
+      const roster = await httpRequest(port, 'GET', '/api/session-hosts', headers)
+      expect(roster.json.items).toEqual([{ name: 'collab-nate-mbp', state: 'connected' }])
+      const sessions = await httpRequest(port, 'GET', '/api/sessions', headers)
+      expect(sessions.json.items).not.toContainEqual(expect.objectContaining({ id: 'bbbb2222' }))
+      for (const path of [
+        '/api/sessions/bbbb2222',
+        '/api/sessions/bbbb2222/files/tree',
+        `/api/panes/${collabPaneId}/files/tree`,
+        `/api/projects?host=${host}`,
+        `/api/agent-tools?host=${host}`,
+      ]) {
+        expect((await httpRequest(port, 'GET', path, headers)).status, path).toBe(403)
+      }
+      const create = await httpRequest(port, 'POST', '/api/panes', headers, {
+        pane_type: 'project',
+        project_id: 'seeyousunday',
+        pane_name: 'Denied',
+        agent_tool_slug: 'shell',
+        host: host.toUpperCase(),
+      })
+      expect(create.status).toBe(403)
+      const lost = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/bbbb2222`, {
+          headers: { ...headers, origin: 'https://collab.example' },
+        })
+        ws.once('close', resolve)
+        ws.once('error', reject)
+      })
+      expect(lost).toBe(4003)
+    }
   })
 
   it('lists only permitted session hosts and starts Codex on an explicit choice', async () => {

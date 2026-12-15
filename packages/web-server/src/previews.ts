@@ -14,7 +14,7 @@ import { parsePreviewHostnameTemplate } from '@aico/tasks'
 import type { PreviewRow, WebStore } from './db'
 import { objectBody, optionalInt, optionalString, type Router, requiredString } from './http'
 import { HttpError } from './tether'
-import { canAccessProject, isPersonalWorkstationHost } from './users'
+import { canAccessProject, isPersonalWorkstationHost, isReservedForAnother } from './users'
 
 const PREVIEW_PORT_MIN = 3100
 const PREVIEW_PORT_MAX = 3199
@@ -226,6 +226,7 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
       const filterHost = ctx.query.get('host')?.trim().toLowerCase() || null
       const owner = ctx.query.get('owner')?.trim().toLowerCase() || null
       const items = store.listPreviews().filter((item) => {
+        if (isReservedForAnother(ctx.user, item.host, host)) return false
         if (!canAccessProject(ctx.user, item.project_id)) return false
         if (project && item.project_id.toLowerCase() !== project) return false
         if (filterHost && item.host.toLowerCase() !== filterHost) return false
@@ -246,6 +247,9 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
     'POST',
     '/api/previews',
     async (ctx) => {
+      if (isReservedForAnother(ctx.user, host)) {
+        throw new HttpError(403, 'Access to this preview host is not granted')
+      }
       if (
         ctx.user?.multiUser &&
         ctx.user.role !== 'owner' &&
@@ -348,6 +352,9 @@ export function registerPreviewRoutes(router: Router, options: PreviewRouteOptio
         throw new HttpError(403, 'You do not have permission to manage previews on this hub')
       }
       const existing = store.listPreviews().find((p) => p.id === ctx.params.id)
+      if (existing && isReservedForAnother(ctx.user, existing.host, host)) {
+        throw new HttpError(403, 'Access to this preview host is not granted')
+      }
       if (existing && !canAccessProject(ctx.user, existing.project_id)) {
         throw new HttpError(403, `Access to project ${existing.project_id} is not granted`)
       }

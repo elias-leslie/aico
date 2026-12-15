@@ -55,7 +55,12 @@ function fixture() {
     schemaVersion: 1,
     peerName: 'collab-mac',
     identity: { runtime: { backend_port: 3002 } },
-    users: { users: [{ role: 'owner', email: 'guest@example.org' }] },
+    users: {
+      users: [
+        { role: 'owner', email: 'guest@example.org' },
+        { role: 'collaborator', email: 'remote@example.org' },
+      ],
+    },
     remoteHub: { name: 'collab-linux', publicKey: key(), fleetHostname: 'fleet.example.org' },
     cloudflare: { tunnelToken: 'synthetic-bundle-marker' },
   }
@@ -74,7 +79,18 @@ function fixture() {
     stub(name, 'exit 0')
   stub('uname', 'if [ "$HOME" = "$ROOT/guest" ]; then echo Linux; else echo Darwin; fi')
   stub('hostname', 'echo collab-mac')
-  stub('findmnt', 'test -n "${MOUNTED:-}"')
+  stub('findmnt', `echo "\${MOUNTED:-ext4}"`)
+  stub(
+    'curl',
+    `
+[[ "$*" == *http://127.0.0.1:3002/health ]]
+if [ "$HOME" = "$ROOT/guest" ]; then
+  [[ -z "\${WEB_DOWN:-}" ]] || exit 7
+else
+  [[ -z "\${FORWARD_DOWN:-}" ]] || exit 7
+fi
+echo '{"service":"aico-web","status":"healthy","tether":{"status":"healthy"}}'`,
+  )
   stub(
     'npm',
     `
@@ -92,7 +108,16 @@ esac`,
     'limactl',
     `
 case "$1" in
-  list|start) exit 0 ;;
+  list)
+    [[ -z "\${LIST_FAIL:-}" ]] || exit 1
+    if [ -f "$ROOT/started" ]; then echo collab-mac; fi ;;
+  start)
+    if [ -f "$ROOT/started" ]; then
+      [[ "$*" == 'start --yes collab-mac' ]]
+    else
+      [[ "$*" == 'start --yes --name=collab-mac '* ]]
+      touch "$ROOT/started"
+    fi ;;
   shell)
     [[ "$2 $3 $4 $5" == "--workdir / collab-mac --" ]]
     shift 5
@@ -111,6 +136,11 @@ case "$1" in
     shift 3
     exec node - "$ROOT/fleet-peers.json" "$@" ;;
   hostnamectl|systemctl) exit 0 ;;
+  test) [[ "$2" == -f && "$3" == /etc/cloud/cloud.cfg.d/99-aico-hostname.cfg && -z "\${FOREIGN_VM:-}" ]] ;;
+  bash)
+    [[ "$2" == */scripts/collab-guest.sh ]]
+    echo "$3" > "$ROOT/guest-tools"
+    [[ -z "\${TOOLS_FAIL:-}" ]] ;;
   install)
     if [ "$2" = -d ]; then exit 0; fi
     [[ "$2 $3 $4 $5" == "-m 600 /dev/stdin /etc/cloudflared/collab-token" ]]
@@ -126,6 +156,7 @@ esac`,
 echo '{"name":"collab-mac","role":"collaborator"}'`,
   )
   copyFileSync(join(import.meta.dirname, 'collab-join.sh'), join(repo, 'scripts/collab-join.sh'))
+  writeFileSync(join(repo, 'scripts/collab-guest.sh'), 'exit 0')
   for (const name of [
     'lima-host.mjs',
     'server.mjs',
@@ -158,7 +189,8 @@ ln -sf "$ROOT/bin/tether" "$HOME/.local/bin/tether"`,
       cwd: repo,
       encoding: 'utf8',
     })
-    expect(result.stdout + result.stderr).not.toContain(bundle.cloudflare.tunnelToken)
+    if (bundle.cloudflare.tunnelToken)
+      expect(result.stdout + result.stderr).not.toContain(bundle.cloudflare.tunnelToken)
     return result
   }
   return { run, root, guest, config, pins, env, release, bundle }
@@ -168,19 +200,33 @@ it('joins from an unmounted Mac directory and produces settings readable by Flee
   const { run, root, guest, config, pins, env, release, bundle } = fixture()
   const result = run()
   expect(result.status, result.stderr).toBe(0)
-  expect(result.stdout).toContain('aico-peer:')
+  const pairing = result.stdout.match(/^aico-peer:(\S+)$/m)?.[1]
+  expect(JSON.parse(Buffer.from(pairing, 'base64url').toString())).toEqual({
+    name: 'collab-mac',
+    role: 'collaborator',
+    dial: true,
+  })
   expect(read(join(release, 'scripts/committed'))).toBe('source')
   for (const file of ['.git', 'join bundle.json', 'scripts/untracked', 'scripts/local.db']) {
     expect(existsSync(join(release, file))).toBe(false)
   }
   expect(readdirSync(join(guest, 'tmp'))).toEqual([])
   expect(read(join(root, 'token-input'))).toBe(bundle.cloudflare.tunnelToken)
+  expect(read(join(root, 'guest-tools')).trim()).toBe('tunnel')
   expect(readJson(join(config, 'identity.json'))).toEqual(bundle.identity)
   expect(readJson(join(config, 'users.json'))).toEqual(bundle.users)
   const settings = readSettings({ ...env, HOME: guest }, '/control.sock')
   expect(settings?.stateDir).toBe(join(guest, '.local/state/aico'))
   expect(settings?.peers).toMatchObject([
-    { name: 'collab-linux', wan: true, peerHub: true, personal: false, databases: ['web'] },
+    {
+      name: 'collab-linux',
+      wan: true,
+      peerHub: true,
+      dial: true,
+      personal: false,
+      databases: ['web'],
+      syncUsers: ['remote@example.org'],
+    },
   ])
   expect(read(join(root, 'cloudflared-fleet-remote.service'))).toContain(
     '127.0.0.1:' + settings?.peers[0]?.endpoint.port,
@@ -194,6 +240,45 @@ it('joins from an unmounted Mac directory and produces settings readable by Flee
     pins: [{ name: 'collab-linux', role: 'collaborator', publicKey: bundle.remoteHub.publicKey }],
     usedAskIds: [],
   })
+})
+
+it('stops on an unreadable Lima inventory and resumes an interrupted install without a reset', () => {
+  const { run, root, config } = fixture()
+  expect(run({ LIST_FAIL: 'yes' }).status).not.toBe(0)
+  expect(existsSync(join(root, 'started'))).toBe(false)
+  expect(run({ TOOLS_FAIL: 'yes' }).status).not.toBe(0)
+  expect(existsSync(join(root, 'started'))).toBe(true)
+  expect(existsSync(join(config, 'users.json'))).toBe(false)
+  const resumed = run()
+  expect(resumed.status, resumed.stderr).toBe(0)
+})
+
+it('distinguishes a failed service from a broken Mac port forward', () => {
+  const { run } = fixture()
+  const down = run({ WEB_DOWN: 'yes' })
+  expect(down.status).not.toBe(0)
+  expect(down.stderr).toContain('journalctl --user')
+  const blocked = run({ FORWARD_DOWN: 'yes' })
+  expect(blocked.status).not.toBe(0)
+  expect(blocked.stderr).toContain('Mac port')
+  expect(blocked.stdout).not.toContain('aico-peer:')
+})
+
+it('keeps local setup independent of Cloudflare and protects existing VM ownership', () => {
+  const { run, guest, root, bundle, config } = fixture()
+  bundle.remoteHub.name = 'personal'
+  bundle.cloudflare.tunnelToken = null
+  const first = run()
+  expect(first.status, first.stderr).toBe(0)
+  expect(read(join(root, 'guest-tools')).trim()).toBe('local')
+  expect(existsSync(join(root, 'token-input'))).toBe(false)
+  expect(
+    read(join(guest, '.config/systemd/user/tether@default.service.d/10-collab.conf')),
+  ).toContain('UnsetEnvironment=TETHER_AICO_URL')
+  const before = read(join(config, 'users.json'))
+  bundle.users.users[0].email = 'someone-else@example.org'
+  expect(run().status).not.toBe(0)
+  expect(read(join(config, 'users.json'))).toBe(before)
 })
 
 it('keeps npm tool updates in the guest account and respects an existing prefix', () => {
@@ -230,7 +315,9 @@ it('preserves pins and used approvals across reruns and refuses a changed identi
 
 it('never sends the bundle to a VM with host mounts or links a personal hub', () => {
   const { run, root, config, guest, pins, release, bundle } = fixture()
-  expect(run({ MOUNTED: 'yes' }).status).not.toBe(0)
+  expect(run({ MOUNTED: 'virtiofs' }).status).not.toBe(0)
+  expect(run({ SSH_AUTH_SOCK: '/tmp/ssh' }).status).not.toBe(0)
+  expect(run({ FOREIGN_VM: 'yes' }).status).not.toBe(0)
   expect(existsSync(release)).toBe(false)
   bundle.remoteHub.name = 'personal'
   const result = run()
@@ -250,7 +337,39 @@ it('uses an isolated Ubuntu guest with syntactically valid provisioning', () => 
   const template = read(join(import.meta.dirname, '../docs/collab/lima-collab.yaml'))
   expect(template).toMatch(/^vmType: "vz"$/m)
   expect(template).toMatch(/^mounts: \[\]$/m)
-  expect(template).toMatch(/^  forwardAgent: false$/m)
-  const provision = template.split('    script: |\n')[1].replace(/^      /gm, '')
+  expect(template).toMatch(/^ {2}forwardAgent: false$/m)
+  const provision = template.split('    script: |\n')[1].replace(/^ {6}/gm, '')
   execFileSync('bash', ['-n'], { input: provision })
+})
+
+it('supplies missing GitHub tools and skips package downloads on a prepared local guest', () => {
+  const bin = mkdtempSync(join(tmpdir(), 'collab-tools-'))
+  roots.push(bin)
+  const stub = (name, script = 'exit 0') =>
+    writeFileSync(join(bin, name), `#!/bin/bash\n${script}\n`, { mode: 0o755 })
+  for (const tool of [
+    'curl',
+    'git',
+    'jq',
+    'tmux',
+    'openssl',
+    'make',
+    'g++',
+    'python3',
+    'caddy',
+    'systemctl',
+    'npm',
+    'node',
+  ])
+    stub(tool)
+  stub('apt-get', 'echo "$*"')
+  const prepare = () =>
+    execFileSync('/bin/bash', [join(import.meta.dirname, 'collab-guest.sh'), 'local'], {
+      env: { PATH: bin },
+      encoding: 'utf8',
+    })
+  expect(prepare()).toContain('git gh ripgrep')
+  stub('gh')
+  stub('rg')
+  expect(prepare()).toBe('')
 })

@@ -1905,6 +1905,11 @@ export class WebStore {
     return row ? this.inviteFromRow(row) : null
   }
 
+  /** Hub-local enrollment capability. An earlier installer needs name-based dial order. */
+  collabPeerDials(id: string): boolean {
+    return this.meta(`collab_invite_dial:${id}`) === '1'
+  }
+
   createCollabInvite(input: {
     id: string
     email: string
@@ -1977,6 +1982,7 @@ export class WebStore {
       enrolled_public_key: string | null
       enrolled_code: string | null
     }>,
+    enrollment?: { peerDials: boolean },
   ): CollabInviteRow | null {
     const existing = this.getCollabInvite(id)
     if (!existing) return null
@@ -1986,7 +1992,10 @@ export class WebStore {
     sets.push('updated_at = ?')
     const values = entries.map(([, v]) => v as Value)
     values.push(now(), id)
-    this.db.prepare(`UPDATE collab_invites SET ${sets.join(', ')} WHERE id = ?`).run(...values)
+    this.transaction(() => {
+      this.db.prepare(`UPDATE collab_invites SET ${sets.join(', ')} WHERE id = ?`).run(...values)
+      if (enrollment) this.setMeta(`collab_invite_dial:${id}`, enrollment.peerDials ? '1' : '0')
+    })
     return this.getCollabInvite(id)
   }
 
