@@ -263,6 +263,32 @@ it('adds exact paid costs, keeps failed edits and voids only the chosen cost', a
   })
 })
 
+it('records an expense payment once across a failed retry and shows its unused credit', async () => {
+  const { data, write } = setup()
+  data.expense_credit_cents = 3000
+  fireEvent.click(await screen.findByText('Owner billing'))
+  fireEvent.click(await screen.findByText('Record expense payment'))
+  await screen.findByLabelText('Amount received ($)')
+  change('Amount received ($)', '30.00')
+  change('Date received', '2028-02-29')
+  write.mockReturnValueOnce(
+    Response.json({ detail: 'Try again.' }, { status: 503 }),
+  )
+  click('Save')
+  expect(await screen.findByRole('alert')).toHaveTextContent('Try again.')
+  const first = write.mock.calls[0][1] as {
+    id: string
+    amount_cents: number
+    received_on: string
+  }
+  expect(first).toMatchObject({ amount_cents: 3000, received_on: '2028-02-29' })
+  data.expense_receipts = [{ ...first, project_id: projectId }]
+  click('Save')
+  expect(await screen.findByText('2028-02-29 · $30.00')).toBeVisible()
+  expect(write).toHaveBeenLastCalledWith(`${path}/expense-receipt`, first)
+  expect(screen.getByText(/Unused expense credit · \$30.00/)).toBeVisible()
+})
+
 it('recovers from a failed project load', async () => {
   const { load } = setup()
   load.mockReturnValueOnce(

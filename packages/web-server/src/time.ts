@@ -60,7 +60,7 @@ import {
   recordApproval,
   spending,
 } from './billing-approvals'
-import { activeBlocks, agreement, billingCycle, midnight } from './billing-cycle'
+import { activeBlocks, agreement, billingCycle, midnight, ownerLocalTime } from './billing-cycle'
 import {
   approvedCopy,
   cleanBillingNote,
@@ -105,6 +105,7 @@ import {
   type TimeEntryStatus,
   type WebStore,
 } from './db'
+import { expenseCredit, expenseReceipts } from './expense-receipts'
 import {
   objectBody,
   optionalInt,
@@ -140,6 +141,7 @@ import {
 } from './monthly-review'
 import { type BillingDeps, billingProfile, ownerDay } from './owner-billing'
 import {
+  closedReceiptTime,
   latestRefresh,
   outstanding,
   receiptNotice,
@@ -592,6 +594,7 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
   let retainerMonths: string[] | undefined
   let recurringExpenseMonths: Record<string, string[]> | undefined
   let discountLines: InvoiceDiscountLine[] = []
+  let expenseCreditCents = 0
   let watermarksChecked: Record<string, string> = {}
   if (row.meta_json) {
     try {
@@ -652,6 +655,12 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
         }
         if (Object.keys(mapped).length > 0) recurringExpenseMonths = mapped
       }
+      if (
+        typeof meta.expense_credit_cents === 'number' &&
+        Number.isSafeInteger(meta.expense_credit_cents) &&
+        meta.expense_credit_cents > 0
+      )
+        expenseCreditCents = meta.expense_credit_cents
       if (Array.isArray(meta.discount_lines)) {
         discountLines = meta.discount_lines as InvoiceDiscountLine[]
       }
@@ -722,6 +731,7 @@ function parseInvoiceRow(row: InvoiceRow, projectName: string, hubId: string): I
     retainer_cents: row.retainer_cents,
     labor_cents: row.labor_cents,
     expenses_cents: row.expenses_cents,
+    ...(expenseCreditCents ? { expense_credit_cents: expenseCreditCents } : {}),
     subtotal_cents: row.subtotal_cents,
     discount_cents: row.discount_cents,
     total_cents: row.total_cents,
@@ -1692,6 +1702,20 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       rate_cents: rateCents,
       amount_cents: amountCents,
     }
+  }
+
+  const ensurePrivateInvoices = (projectId?: string) => {
+    if (
+      deps.collabStateSync &&
+      isStateSyncConfigured() &&
+      deps.collabStateSync
+        .readInvoices(projectId)
+        .some(
+          (invoice) =>
+            invoice.owner_invoice_sync_required === true && !deps.store.getInvoice(invoice.id),
+        )
+    )
+      throw new HttpError(409, 'Owner billing is still syncing. Wait for the private invoice.')
   }
 
   const listAllProjectInvoices = (projectId?: string, projectName?: string): InvoiceSnapshot[] => {
@@ -3603,6 +3627,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     '/api/time/projects/:projectId/invoices',
     (ctx) => {
       const project = requireBillingProject(ctx.user, ctx.params.projectId)
+      ensurePrivateInvoices(project.id)
       const invoices = listAllProjectInvoices(project.id, project.name)
       return { project_id: project.id, invoices }
     },
@@ -3624,6 +3649,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (deps.collabStateSync && isStateSyncConfigured()) {
         const remote = deps.collabStateSync.readInvoices().find((inv) => inv.id === invoiceId)
         if (remote) {
+          if (remote.owner_invoice_sync_required === true)
+            throw new HttpError(
+              409,
+              'Owner billing is still syncing. Wait for the private invoice.',
+            )
           const name = deps.registry.get(remote.project_id)?.name ?? remote.project_id
           const parsed = parseSyncedInvoice(remote, name, deps.hostName)
           if (parsed) return { invoice: parsed }
@@ -4253,6 +4283,10 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         rates: project.settings.billing_rates,
         baseRateCents: project.settings.billing_base_rate_cents || null,
         discounts: discounts.map((d) => ({ ...d, label: publicLabel(d.label, 'Discount') })),
+        expenseCreditCents: expenseCredit(
+          expenseReceipts(deps.store, project.id).filter((r) => r.received_on <= ownerDay(now())),
+          existingInvoices,
+        ),
         ...(replenishing && plan
           ? { prepaid: prepaidInput(project, plan, cycle, existingInvoices) }
           : {}),
@@ -4308,6 +4342,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       }
       if (!result.ok) return { result, hubPrefix, year, seq, selectedExpenses }
       const snapshot = result.invoice
+      if (snapshot.expense_credit_cents) ensurePrivateInvoices(project.id)
       const approval = cycle
         ? spending(deps.store, project.id, cycle.from, rateFor(project.settings))
         : null
@@ -4353,6 +4388,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         snapshot.retainer_summary,
         snapshot.expense_lines,
         snapshot.discount_lines,
+        snapshot.expense_credit_cents,
         snapshot.total_cents,
       ])
       if (!preview && body.revision !== undefined && body.revision !== revision)
@@ -4477,12 +4513,30 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
       if (agreement(deps.store, project.id)?.mode !== 'replenishing')
         throw new HttpError(409, 'Choose a replenishing agreement first.')
       const body = objectBody(await ctx.body())
+      const at = body.paidAtLocal === undefined ? now() : ownerLocalTime(body.paidAtLocal)
+      if (body.paidAtLocal !== undefined && body.received !== true)
+        throw new HttpError(422, 'A receipt time is only for received payments.')
+      if (at > now()) throw new HttpError(422, 'Use a receipt time through now.')
+      const current = latestRefresh(deps.store, project.id)
+      if (body.paidAtLocal !== undefined && current?.paidAt && current.paidAt !== at)
+        throw new HttpError(409, 'This receipt is already recorded at a different time.')
+      if (
+        body.received === true &&
+        !current?.paidAt &&
+        reconcileProjectInvoiceLocks(project.id, project.name).invoices.some((invoice) =>
+          closedReceiptTime(invoice, at),
+        )
+      )
+        throw new HttpError(409, 'This receipt time falls in or before a closed statement.')
+      const plan = agreement(deps.store, project.id)!
+      if (body.received === true && at < midnight(plan.firstWorkDay ?? plan.first))
+        throw new HttpError(422, 'Use a receipt time after the agreement starts.')
       const row = recordReceipt(
         deps.store,
         project.id,
         requiredString(body, 'id'),
         body.received,
-        now(),
+        at,
       )
       await remindReceipt(project.id, project.name)
       return row
@@ -5220,6 +5274,17 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         .map((item) => item.expense_id)
         .filter((id): id is string => typeof id === 'string' && id.length > 0)
 
+      // Preparation can yield while two requests are in flight. Recheck immediately
+      // before the synchronous invoice transaction so one hub cannot spend credit twice.
+      if (
+        invoice.expense_credit_cents &&
+        invoice.expense_credit_cents >
+          expenseCredit(
+            expenseReceipts(deps.store, project.id).filter((r) => r.received_on <= ownerDay(now())),
+            reconcileProjectInvoiceLocks(project.id, project.name).invoices,
+          )
+      )
+        throw new HttpError(409, 'Expense funds changed. Check the updated preview before issuing.')
       try {
         deps.store.createInvoice(
           {
@@ -5235,6 +5300,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             expensesCents: invoice.expenses_cents,
             discountCents: invoice.discount_cents,
             totalCents: invoice.total_cents,
+            expenseCreditCents: invoice.expense_credit_cents,
+            expenseCreditThrough: ownerDay(now()),
             retainerJson: retainer_json,
             expensesJson: expenses_json,
             metaJson: meta_json,
@@ -5282,6 +5349,11 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
             // Public payee and payment instructions stay on owner hubs. The shared
             // mirror preserves the frozen financial claims and entry locks.
             billing_profile: undefined,
+            // Expense payments are private owner records. The shared claim keeps
+            // the original charge total and reveals no payment or balance.
+            expense_credit_cents: undefined,
+            owner_invoice_sync_required: true,
+            total_cents: invoice.total_cents + (invoice.expense_credit_cents ?? 0),
             invoice_number: invoice.number,
             period_start: invoice.range_start,
             period_end: invoice.range_end,
@@ -5305,6 +5377,7 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     project: (ctx) => requireBillingProject(ctx.user, ctx.params.projectId).id,
     rate: (id) => projectEffectiveRate(deps.store.getProjectSettings(id)!).effective_rate_cents,
     invoices: listAllProjectInvoices,
+    ensurePrivateInvoices,
     now,
   }
 }

@@ -175,6 +175,26 @@ function clientDocument() {
 }
 
 describe('InvoiceView', () => {
+  it('shows an expense payment separately from discounts on issued and draft invoices', () => {
+    const credited = {
+      ...invoice,
+      expense_credit_cents: 12_500,
+      total_cents: 327_500,
+    }
+    const view = render(<InvoiceView invoice={credited} />)
+    expect(clientDocument()).toHaveTextContent(
+      /Subtotal.*\$3,400.00.*Expense payment received.*−\$125.00.*Total.*\$3,275.00/,
+    )
+    view.rerender(
+      <InvoiceView
+        invoice={{ ...credited, total_cents: undefined }}
+        isPreview
+      />,
+    )
+    expect(clientDocument()).toHaveTextContent(
+      /Expense payment received.*−\$125.00.*\$3,275.00/,
+    )
+  })
   it.each([0, 14500])(
     'shows payments received separately from %i cents currently due, without a renewal',
     (expenses) => {

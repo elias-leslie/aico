@@ -387,6 +387,8 @@ export async function billingPdf(
     if (!prepaid || extra)
       rows.push([labor, invoice.labor_cents ? date(cycle.due) : '—', money(invoice.labor_cents)])
     if (invoice.discount_cents) rows.push(['Discount', '—', '-' + money(invoice.discount_cents)])
+    if (invoice.expense_credit_cents)
+      rows.push(['Expense payment received', '—', '-' + money(invoice.expense_credit_cents)])
     const paymentRequested = issued && (!prepaid || invoice.total_cents > 0)
     const notes = [
       !issued &&

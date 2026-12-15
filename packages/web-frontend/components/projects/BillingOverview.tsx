@@ -79,6 +79,12 @@ function Estimate({ data }: { data: Overview }) {
         </div>
       </dl>
       <Breakdown totals={totals} />
+      {data.expense_credit_cents !== undefined && (
+        <p>
+          Unused expense credit across projects ·{' '}
+          {formatMoney(data.expense_credit_cents)}
+        </p>
+      )}
       <p className={review.hint}>
         Receipts use payment dates. Only costs you enter count. Check for
         missing costs. No deductions assumed.
@@ -218,6 +224,9 @@ function Projects({
                   (invoice) => invoice.project_id === id,
                 )}
                 costs={data.costs.filter((cost) => cost.project_id === id)}
+                expense_receipts={data.expense_receipts?.filter(
+                  (receipt) => receipt.project_id === id,
+                )}
               />
             </div>
           </details>

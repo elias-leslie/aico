@@ -2,9 +2,10 @@
 
 import { useQuery } from '@tanstack/react-query'
 import Link from 'next/link'
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   type BillingInvoice,
+  type ExpenseReceipt,
   fetchOwnerBilling,
   type OwnerBilling,
   type OwnerCost,
@@ -56,6 +57,51 @@ function PaymentFields({
         />
       )}
     </>
+  )
+}
+
+function ExpenseReceiptEditor({
+  projectId,
+  today,
+}: {
+  projectId: string
+  today: string
+}) {
+  const attempt = useRef<string | null>(null)
+  return (
+    <Editor
+      summary={<strong>Record expense payment</strong>}
+      submit={async (fields) => {
+        attempt.current ??= crypto.randomUUID()
+        await saveOwnerBilling(projectId, {
+          kind: 'expense-receipt',
+          id: attempt.current,
+          received_on: String(fields.get('received_on')),
+          amount_cents: Math.round(Number(fields.get('amount')) * 100),
+        })
+        attempt.current = null
+      }}
+    >
+      <p>
+        Record money received for expenses. It will be credited against eligible
+        expenses.
+      </p>
+      <Field
+        label="Amount received ($)"
+        name="amount"
+        type="number"
+        min="0.01"
+        step="0.01"
+        inputMode="decimal"
+      />
+      <Field
+        label="Date received"
+        name="received_on"
+        type="date"
+        max={today}
+        defaultValue={today}
+      />
+    </Editor>
   )
 }
 
@@ -167,7 +213,17 @@ export function ProjectRecords({
   today,
   invoices,
   costs,
-}: Pick<OwnerBilling, 'year' | 'today' | 'invoices' | 'costs'> & {
+  expense_receipts = [],
+  expense_credit_cents,
+}: Pick<
+  OwnerBilling,
+  | 'year'
+  | 'today'
+  | 'invoices'
+  | 'costs'
+  | 'expense_receipts'
+  | 'expense_credit_cents'
+> & {
   projectId: string
 }) {
   const costProps = { projectId, year, today }
@@ -179,6 +235,21 @@ export function ProjectRecords({
         {!costs.length && <p className={review.hint}>No costs recorded.</p>}
         {costs.map((cost) => (
           <CostEditor key={cost.id} {...costProps} cost={cost} />
+        ))}
+      </section>
+      <section>
+        <strong>Expense payments received</strong> <small>· This project</small>
+        <ExpenseReceiptEditor projectId={projectId} today={today} />
+        {expense_credit_cents !== undefined && (
+          <p>Unused expense credit · {formatMoney(expense_credit_cents)}</p>
+        )}
+        {!expense_receipts.length && (
+          <p className={review.hint}>No expense payments recorded.</p>
+        )}
+        {expense_receipts.map((receipt: ExpenseReceipt) => (
+          <p key={receipt.id}>
+            {receipt.received_on} · {formatMoney(receipt.amount_cents)}
+          </p>
         ))}
       </section>
       <section>

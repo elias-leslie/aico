@@ -434,6 +434,7 @@ function RefreshReceipt({
   const [saving, setSaving] = useState(false)
   const [recorded, setRecorded] = useState<'received' | 'withdrawn'>()
   const [error, setError] = useState('')
+  const [paidAtLocal, setPaidAtLocal] = useState('')
   if (!request) return null
   const { id, cents, minutes } = request
   const status = recorded ?? request.status
@@ -451,7 +452,11 @@ function RefreshReceipt({
     setSaving(true)
     setError('')
     try {
-      await post(base(project) + 'refresh-receipt', { id, received: receive })
+      await post(base(project) + 'refresh-receipt', {
+        id,
+        received: receive,
+        ...(receive && paidAtLocal ? { paidAtLocal } : {}),
+      })
       setRecorded(receive ? 'received' : 'withdrawn')
       refresh()
     } catch (err) {
@@ -492,6 +497,19 @@ function RefreshReceipt({
                 : 'Close this request without adding hours or recording a payment. The approval link will stop working.'
               : 'Approval alone doesn’t add hours. Record payment only when you’ve received the money.'}
           </p>
+          {receive && (
+            <div className={css.form}>
+              <label>
+                When payment was received (your time zone)
+                <input
+                  type="datetime-local"
+                  value={paidAtLocal}
+                  onChange={(event) => setPaidAtLocal(event.target.value)}
+                />
+              </label>
+              <small>Leave blank to use the current time.</small>
+            </div>
+          )}
           <div className={css.buttons}>
             {choice ? (
               <>

@@ -128,6 +128,17 @@ it('shows actual prepaid use, receipts and any extras without implying a renewal
   expect(extra.text).toContain('Pay by check')
 })
 
+it('shows expense payments as credits in the draft and issued charge table', async () => {
+  const base = snapshot()
+  const invoice = { ...base, expense_credit_cents: 12500, total_cents: base.total_cents - 12500 }
+  for (const kind of ['draft', 'invoice'] as const) {
+    const doc = await render(invoice, kind)
+    expect(doc.text).toContain('Expense payment received')
+    expect(doc.text).toContain('-$125.00')
+    expect(doc.text).toContain('$3,275.00')
+  }
+})
+
 it('uses the reviewed progress narrative and actual work dates, keeping all time and excluding charges', async () => {
   const doc = await render(snapshot(), 'progress', true)
   expect(doc.pages).toBe(1)

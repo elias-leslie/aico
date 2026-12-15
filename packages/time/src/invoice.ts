@@ -984,7 +984,12 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     discountCents += applied
     remainingSubtotal -= applied
   }
-  const totalCents = remainingSubtotal
+  const expenseCreditCents = Math.min(
+    expensesCents,
+    remainingSubtotal,
+    Math.max(0, Math.floor(input.expenseCreditCents ?? 0)),
+  )
+  const totalCents = remainingSubtotal - expenseCreditCents
 
   const clientSnapshot = normalizeClient(input.client, input.project.name)
   const byPerson: InvoicePersonSummary[] = [...byPersonMap.values()].sort((a, b) =>
@@ -1037,6 +1042,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     retainer_cents: retainerCents,
     labor_cents: laborCents,
     expenses_cents: expensesCents,
+    ...(expenseCreditCents ? { expense_credit_cents: expenseCreditCents } : {}),
     subtotal_cents: subtotalCents,
     discount_cents: discountCents,
     total_cents: totalCents,
@@ -1063,6 +1069,7 @@ export function buildInvoiceSnapshot(input: BuildInvoiceInput): BuildInvoiceResu
     retainer_months: retainerMonths,
     recurring_expense_months: recurringExpenseMonths,
     discount_lines: discountLines,
+    ...(expenseCreditCents ? { expense_credit_cents: expenseCreditCents } : {}),
     watermarks_checked: snapshot.watermarks_checked,
   })
   const clientJson = JSON.stringify(clientSnapshot)

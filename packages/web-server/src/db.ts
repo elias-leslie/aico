@@ -3190,6 +3190,8 @@ export class WebStore {
       expensesCents?: number
       discountCents?: number
       totalCents?: number
+      expenseCreditCents?: number
+      expenseCreditThrough?: string
       retainerJson?: string | null
       expensesJson?: string
       metaJson?: string | null
@@ -3217,6 +3219,36 @@ export class WebStore {
       // transaction so neither entries, expenses, monthly retainers, nor recurring subscriptions
       // can ever be double-billed.
       const existingInvoices = this.listInvoices(projectId)
+      if (input.expenseCreditCents) {
+        const received = this.listOwnerBilling('expense-receipt:' + projectId)
+          .map(
+            ({ data }) =>
+              JSON.parse(data) as { project_id: string; received_on: string; amount_cents: number },
+          )
+          .filter(
+            (r) =>
+              r.project_id === projectId && r.received_on <= (input.expenseCreditThrough ?? ''),
+          )
+          .reduce((sum, r) => sum + r.amount_cents, 0)
+        const used = existingInvoices.reduce((sum, invoice) => {
+          let credit = 0
+          try {
+            const meta = JSON.parse(invoice.meta_json ?? '{}')
+            if (Number.isSafeInteger(meta?.expense_credit_cents) && meta.expense_credit_cents > 0)
+              credit = meta.expense_credit_cents
+          } catch {
+            // Check the totals below even when optional metadata is unreadable.
+          }
+          const discrepancy = invoice.subtotal_cents - invoice.discount_cents - invoice.total_cents
+          if ((credit > 0 || discrepancy > 0) && credit !== discrepancy)
+            throw new Error(
+              'An older invoice has unreadable payment details. Check it before applying expense funds.',
+            )
+          return sum + credit
+        }, 0)
+        if (input.expenseCreditCents > received - used)
+          throw new Error('Expense funds changed. Check the updated preview before issuing.')
+      }
       const claimedEntryIds = new Set<string>()
       const claimedExpenseIds = new Set<string>()
       const claimedRetainerMonths = new Map<string, string>()

@@ -440,6 +440,26 @@ describe('Reviewing project time', () => {
     )
     expect(await screen.findByText('Request withdrawn')).toBeVisible()
   })
+  it('records an earlier refresh payment in the owner’s time zone', async () => {
+    const { writes } = setupCycle(refreshMail, {
+      mode: 'replenishing',
+      refresh: { ...refresh, status: 'approved' },
+    })
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Record payment' }),
+    )
+    fireEvent.change(
+      screen.getByLabelText('When payment was received (your time zone)'),
+      {
+        target: { value: '2027-11-15T09:30' },
+      },
+    )
+    fireEvent.click(button('Confirm payment received'))
+    expect(writes).toHaveBeenCalledExactlyOnceWith(
+      '/api/time/projects/orchard/refresh-receipt',
+      { id: refresh.id, received: true, paidAtLocal: '2027-11-15T09:30' },
+    )
+  })
   it('uses the recorded date range for flagged and reconciled totals matched by entry', async () => {
     const row = {
       started_at: entry.started_at,

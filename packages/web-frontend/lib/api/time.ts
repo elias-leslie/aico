@@ -492,6 +492,7 @@ export interface InvoiceSnapshot {
   retainer_cents?: number
   labor_cents?: number
   expenses_cents?: number
+  expense_credit_cents?: number
   subtotal_cents: number
   discount_cents?: number
   total_cents?: number

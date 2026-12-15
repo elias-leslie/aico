@@ -194,8 +194,10 @@ function Charges({
   const discount =
     invoice.discount_cents ??
     discounts.reduce((sum, item) => sum + item.discount_cents, 0)
+  const expenseCredit = invoice.expense_credit_cents ?? 0
   const total =
-    invoice.total_cents ?? Math.max(0, invoice.subtotal_cents - discount)
+    invoice.total_cents ??
+    Math.max(0, invoice.subtotal_cents - discount - expenseCredit)
 
   return (
     <section className={styles.charges} aria-label="Charges">
@@ -305,29 +307,36 @@ function Charges({
         )}
       </dl>
       <dl className={styles.ledger}>
-        {discount > 0 && (
+        {(discount > 0 || expenseCredit > 0) && (
           <>
             <div>
               <dt>Subtotal</dt>
               <dd>{money(invoice.subtotal_cents)}</dd>
             </div>
-            {discounts.length ? (
-              discounts.map((item) => (
-                <div key={item.id}>
-                  <dt>
-                    {(presentation && item.label) || 'Discount'}
-                    {item.kind === 'percent' && ` (${item.amount}%)`}
-                  </dt>
-                  <dd>−{money(item.discount_cents)}</dd>
+            {discount > 0 &&
+              (discounts.length ? (
+                discounts.map((item) => (
+                  <div key={item.id}>
+                    <dt>
+                      {(presentation && item.label) || 'Discount'}
+                      {item.kind === 'percent' && ` (${item.amount}%)`}
+                    </dt>
+                    <dd>−{money(item.discount_cents)}</dd>
+                  </div>
+                ))
+              ) : (
+                <div>
+                  <dt>Discount</dt>
+                  <dd>−{money(discount)}</dd>
                 </div>
-              ))
-            ) : (
-              <div>
-                <dt>Discount</dt>
-                <dd>−{money(discount)}</dd>
-              </div>
-            )}
+              ))}
           </>
+        )}
+        {expenseCredit > 0 && (
+          <div>
+            <dt>Expense payment received</dt>
+            <dd>−{money(expenseCredit)}</dd>
+          </div>
         )}
         <div className={styles.total}>
           <dt>Total ({currency})</dt>

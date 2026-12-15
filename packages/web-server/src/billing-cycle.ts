@@ -6,6 +6,36 @@ import { HttpError } from './tether'
 const DAY = 86_400_000
 const iso = (date: number) => new Date(date).toISOString().slice(0, 10)
 export const ownerDay = (at: number | string) => iso(readingDay(at))
+// Interpret a wall-clock input in the owner's zone, independently of the browser.
+// Refuse repeated and skipped DST minutes rather than choosing an arbitrary instant.
+export function ownerLocalTime(value: unknown): number {
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(value))
+    throw new HttpError(422, 'Use a valid receipt date and time.')
+  const nominal = Date.parse(value + ':00Z')
+  if (!Number.isFinite(nominal) || new Date(nominal).toISOString().slice(0, 16) !== value)
+    throw new HttpError(422, 'Use a valid receipt date and time.')
+  const format = new Intl.DateTimeFormat('en-CA', {
+    timeZone: process.env.TZ || process.env.AICO_OWNER_TZ || 'America/New_York',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  })
+  const matches: number[] = []
+  for (let at = nominal - 15 * 60 * 60_000; at <= nominal + 15 * 60 * 60_000; at += 60_000) {
+    const parts = Object.fromEntries(
+      format.formatToParts(at).map(({ type, value }) => [type, value]),
+    )
+    if (`${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}` === value)
+      matches.push(at)
+  }
+  if (matches.length !== 1)
+    throw new HttpError(422, 'That local time is skipped or repeated. Choose another minute.')
+  return matches[0]
+}
+
 export interface Agreement {
   mode?: 'monthly' | 'replenishing'
   first: string

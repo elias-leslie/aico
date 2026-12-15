@@ -1,4 +1,6 @@
 import type { AskPort } from '@aico/notify'
+import type { InvoiceSnapshot } from '@aico/time'
+import { midnight } from './billing-cycle'
 import type { RequestRecord } from './billing-mail'
 import { hours, money } from './billing-pdf'
 import type { WebStore } from './db'
@@ -67,6 +69,15 @@ export function latestRefresh(store: WebStore, project: string): Refresh | undef
 }
 export function outstanding(r: Refresh | undefined) {
   return r?.status === 'requested' || r?.status === 'approved' || r?.status === 'unconfirmed'
+}
+
+export function closedReceiptTime(invoice: InvoiceSnapshot, at: number): boolean {
+  const day =
+    invoice.presentation?.cycle?.to ??
+    (/^\d{4}-\d\d-\d\d$/.test(invoice.range_end) ? invoice.range_end : null)
+  if (!day) return Date.parse(invoice.range_end) >= at
+  const nextDay = new Date(Date.parse(day) + 86_400_000).toISOString().slice(0, 10)
+  return at < midnight(nextDay)
 }
 
 export function recordReceipt(

@@ -412,6 +412,8 @@ export interface InvoiceSnapshot {
   readonly retainer_cents: number
   readonly labor_cents: number
   readonly expenses_cents: number
+  /** Previously received funds applied to project expenses on this statement. */
+  readonly expense_credit_cents?: number
   readonly subtotal_cents: number
   readonly discount_cents: number
   readonly total_cents: number
@@ -474,6 +476,8 @@ export interface BuildInvoiceInput {
   baseRateCents?: number | null
   /** Optional active rate discounts and invoice-level discounts. */
   discounts?: readonly BillingDiscount[]
+  /** Unused funds already received toward expenses. */
+  expenseCreditCents?: number
   /** Optional monthly retainer line included on this invoice. */
   retainer?: InvoiceRetainerInput | null
   /** Opening balance and confirmed deposits for this statement only. */

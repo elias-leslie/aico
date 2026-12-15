@@ -896,6 +896,275 @@ describe('TimeActivityRecorder & time routes', () => {
       vi.unstubAllEnvs()
     }
   })
+  it('records expense payments once and applies them only to later frozen statements', async () => {
+    const now = () => Date.parse('2026-12-14T16:00:00Z')
+    const store = new WebStore(':memory:', { hostName: 'one', now })
+    const peer = new WebStore(':memory:', { hostName: 'two', now })
+    const earlyPeer = new WebStore(':memory:', { hostName: 'early', now })
+    try {
+      store.upsertProjectSettings('seeyousunday', { billingEnabled: true, billingClient: 'Client' })
+      store.upsertProjectSettings('aico', { billingEnabled: true })
+      const dir = makeTempDir('aico-expense-receipt-state-')
+      const remote = join(dir, 'state.git')
+      execFileSync('git', ['init', '--bare', '-b', 'main', remote])
+      const stateSync = new CollabStateSync({
+        dataDir: join(dir, 'hub'),
+        configPath: join(dir, 'config.json'),
+        hostName: 'one',
+        store,
+        allowLocalRepo: true,
+        now,
+      })
+      stateSync.updateConfig({ repoUrl: remote, personId: 'owner' })
+      const router = new Router()
+      registerTimeApi(router, {
+        store,
+        registry: makeRegistry(),
+        hostName: 'one',
+        now,
+        collabStateSync: stateSync,
+      })
+      const post = (path: string, body: unknown, user = OWNER) =>
+        invoke(router, 'POST', base + path, { user, body })
+      const get = (path: string, user = OWNER) => invoke(router, 'GET', base + path, { user })
+      const root = '/owner-billing'
+      const receipt = { id: 'receipt-one', amount_cents: 7000, received_on: '2026-12-10' }
+      expect((await post(root + '/expense-receipt', receipt, NATE)).status).toBe(403)
+      expect((await get(root, NATE)).status).toBe(403)
+      expect(
+        (await post(root + '/expense-receipt', { ...receipt, received_on: '2026-02-30' })).status,
+      ).toBe(422)
+      expect((await post(root + '/expense-receipt', receipt)).status).toBe(200)
+      expect((await post(root + '/expense-receipt', receipt)).status).toBe(200)
+      expect(
+        (await post(root + '/expense-receipt', { ...receipt, amount_cents: 8000 })).status,
+      ).toBe(409)
+      expect((await get(root)).body).toMatchObject({
+        expense_receipts: [receipt],
+        expense_credit_cents: 7000,
+        totals: {
+          received_cents: 7000,
+          reimbursement_cents: 7000,
+          service_cents: 0,
+          cost_cents: 0,
+        },
+      })
+      const firstExpense = await post('/expenses', {
+        incurred_on: '2026-12-03',
+        amount_cents: 10000,
+        description: 'Materials',
+        status: 'approved',
+      })
+      expect(firstExpense.status).toBe(200)
+      const bill = {
+        range_start: '2026-12-01',
+        range_end: '2026-12-07',
+        includeTimeEntries: false,
+        includeRetainer: false,
+        expenseIds: [firstExpense.body.id],
+      }
+      const preview = (await post('/invoices/preview', bill)).body
+      expect(preview).toMatchObject({ ok: true })
+      expect(preview.invoice).toMatchObject({
+        expenses_cents: 10000,
+        expense_credit_cents: 7000,
+        total_cents: 3000,
+        discount_cents: 0,
+      })
+      expect(
+        (
+          await post(root + '/expense-receipt', {
+            id: 'receipt-extra',
+            amount_cents: 1000,
+            received_on: '2026-12-10',
+          })
+        ).status,
+      ).toBe(200)
+      expect((await post('/invoices', { ...bill, revision: preview.revision })).status).toBe(409)
+      const updated = (await post('/invoices/preview', bill)).body
+      const issued = (await post('/invoices', { ...bill, revision: updated.revision })).body
+        .invoice as { id: string }
+      expect(issued).toMatchObject({ expense_credit_cents: 8000, total_cents: 2000 })
+      const locked = store.getInvoice(issued.id)
+      const mirrored = stateSync
+        .readInvoices('seeyousunday')
+        .find((invoice) => invoice.id === issued.id)!
+      expect(mirrored).not.toHaveProperty('expense_credit_cents')
+      expect(mirrored.owner_invoice_sync_required).toBe(true)
+      expect(mirrored).toMatchObject({
+        expenses_cents: 10000,
+        subtotal_cents: 10000,
+        total_cents: 10000,
+        discount_cents: 0,
+      })
+      expect((await get(root)).body.expense_credit_cents).toBe(0)
+      expect(
+        (
+          await post(root + '/payment', {
+            invoice_id: issued.id,
+            status: 'paid',
+            paid_on: '2026-12-14',
+          })
+        ).status,
+      ).toBe(200)
+      const later = { id: 'receipt-two', amount_cents: 10000, received_on: '2026-12-14' }
+      expect((await post(root + '/expense-receipt', later)).status).toBe(200)
+      expect(store.getInvoice(issued.id)).toEqual(locked)
+      const readback = await invoke(router, 'GET', '/api/time/invoices/' + issued.id, {
+        user: OWNER,
+      })
+      expect(readback.body.invoice).toMatchObject({ expense_credit_cents: 8000, total_cents: 2000 })
+      const secondExpense = await post('/expenses', {
+        incurred_on: '2026-12-09',
+        amount_cents: 4000,
+        description: 'Supplies',
+        status: 'approved',
+      })
+      expect(secondExpense.status).toBe(200)
+      const next = {
+        ...bill,
+        range_start: '2026-12-08',
+        range_end: '2026-12-14',
+        expenseIds: [secondExpense.body.id],
+      }
+      const nextPreview = (await post('/invoices/preview', next)).body
+      expect(nextPreview.invoice).toMatchObject({
+        expenses_cents: 4000,
+        expense_credit_cents: 4000,
+        total_cents: 0,
+      })
+      expect((await post('/invoices', { ...next, revision: nextPreview.revision })).status).toBe(
+        200,
+      )
+      expect(
+        (
+          await invoke(router, 'POST', '/api/time/projects/aico/owner-billing/expense-receipt', {
+            user: OWNER,
+            body: { id: 'other-project', amount_cents: 9999, received_on: '2026-12-14' },
+          })
+        ).status,
+      ).toBe(200)
+      expect(
+        (await invoke(router, 'GET', '/api/billing', { user: OWNER })).body.totals,
+      ).toMatchObject({ received_cents: 29999 })
+      const report = (await get(root)).body
+      expect(report).toMatchObject({
+        expense_credit_cents: 6000,
+        totals: {
+          received_cents: 20000,
+          reimbursement_cents: 20000,
+          service_cents: 0,
+          cost_cents: 0,
+        },
+      })
+      const csv = (await get(root + '/csv?year=2026')).body.csv as string
+      expect(csv.match(/Expense payment/g)).toHaveLength(3)
+      expect(csv).not.toContain('aico')
+      // The shared redacted invoice can arrive before the private owner row.
+      // Do not spend funds based on that incomplete view.
+      const page = changesSince(store.syncHandle(), 0, 200).rows
+      applyPage(
+        earlyPeer.syncHandle(),
+        page.filter((entry) => entry.table !== 'invoices'),
+      )
+      const earlyRouter = new Router()
+      registerTimeApi(earlyRouter, {
+        store: earlyPeer,
+        registry: makeRegistry(),
+        hostName: 'early',
+        now,
+        collabStateSync: stateSync,
+      })
+      expect((await invoke(earlyRouter, 'GET', base + root, { user: OWNER })).status).toBe(409)
+      expect((await invoke(earlyRouter, 'GET', '/api/billing/csv', { user: OWNER })).status).toBe(
+        409,
+      )
+      expect((await invoke(earlyRouter, 'GET', base + '/invoices', { user: OWNER })).status).toBe(
+        409,
+      )
+      expect(
+        (await invoke(earlyRouter, 'GET', '/api/time/invoices/' + issued.id, { user: OWNER }))
+          .status,
+      ).toBe(409)
+      const earlyExpense = await invoke(earlyRouter, 'POST', base + '/expenses', {
+        user: OWNER,
+        body: {
+          incurred_on: '2026-12-14',
+          amount_cents: 3000,
+          description: 'Materials',
+          status: 'approved',
+        },
+      })
+      const earlyBill = {
+        range_start: '2026-12-14',
+        range_end: '2026-12-14',
+        includeTimeEntries: false,
+        includeRetainer: false,
+        expenseIds: [earlyExpense.body.id],
+      }
+      expect(
+        (
+          await invoke(earlyRouter, 'POST', base + '/invoices/preview', {
+            user: OWNER,
+            body: earlyBill,
+          })
+        ).status,
+      ).toBe(409)
+      applyPage(
+        earlyPeer.syncHandle(),
+        page.filter((entry) => entry.table === 'invoices'),
+      )
+      expect((await invoke(earlyRouter, 'GET', base + root, { user: OWNER })).body).toMatchObject({
+        expense_credit_cents: 6000,
+      })
+      expect(
+        (await invoke(earlyRouter, 'GET', '/api/time/invoices/' + issued.id, { user: OWNER })).body
+          .invoice,
+      ).toMatchObject({ expense_credit_cents: 8000, total_cents: 2000 })
+      const afterSync = await invoke(earlyRouter, 'POST', base + '/invoices/preview', {
+        user: OWNER,
+        body: earlyBill,
+      })
+      expect(afterSync.body.invoice).toMatchObject({ expense_credit_cents: 3000, total_cents: 0 })
+      applyPage(peer.syncHandle(), changesSince(store.syncHandle(), 0, 200).rows)
+      expect(peer.ownerBilling('expense-receipt:seeyousunday:receipt-one')).toBeTruthy()
+      expect(peer.getInvoice(issued.id)).toEqual(locked)
+      const peerRouter = new Router()
+      registerTimeApi(peerRouter, {
+        store: peer,
+        registry: makeRegistry(),
+        hostName: 'two',
+        now,
+        collabStateSync: stateSync,
+      })
+      const synced = await invoke(peerRouter, 'GET', base + root, { user: OWNER })
+      expect(synced.body).toMatchObject({
+        expense_credit_cents: 6000,
+        totals: { received_cents: 20000 },
+      })
+      const peerInvoice = await invoke(peerRouter, 'GET', '/api/time/invoices/' + issued.id, {
+        user: OWNER,
+      })
+      expect(peerInvoice.body.invoice).toMatchObject({
+        expense_credit_cents: 8000,
+        total_cents: 2000,
+      })
+      await stateSync.writeInvoice('unrelated', 'OTHER-2026-001', {
+        id: 'OTHER-2026-001',
+        project_id: 'unrelated',
+        issued_at: '2026-12-14T16:00:00Z',
+        owner_invoice_sync_required: true,
+      })
+      expect((await invoke(peerRouter, 'GET', '/api/billing', { user: OWNER })).status).toBe(200)
+      expect(
+        createCollaboratorWebFilter({ allowedProjects: 'all' }).allowTable('owner_billing'),
+      ).toBe(false)
+    } finally {
+      earlyPeer.close()
+      peer.close()
+      store.close()
+    }
+  })
   it('keeps frozen payee details, payments and actual costs separate on owner hubs', async () => {
     const now = () => Date.parse('2026-12-14T10:00:00Z')
     const store = new WebStore(':memory:', { hostName: 'one', now })
@@ -3631,14 +3900,23 @@ describe('Owner monthly billing', () => {
       expect((await preview()).invoice).toMatchObject({
         retainer_summary: { remaining_minutes: 1380 },
       })
-      const receipt = { id, received: true }
+      const receipt = { id, received: true, paidAtLocal: '2026-12-17T09:00' }
       expect((await post('/refresh-receipt', receipt, NATE)).status).toBe(403)
       expect((await post('/refresh-receipt', { id })).status).toBe(422)
+      expect(
+        (await post('/refresh-receipt', { ...receipt, paidAtLocal: '2026-02-30T09:00' })).status,
+      ).toBe(422)
+      expect(
+        (await post('/refresh-receipt', { ...receipt, paidAtLocal: '2026-12-17T12:00' })).status,
+      ).toBe(422)
       expect((await post('/refresh-receipt', receipt)).body).toMatchObject({
         status: 'received',
-        paidAt: wall,
+        paidAt: Date.parse('2026-12-17T14:00:00Z'),
       })
-      const paidAt = wall
+      expect(
+        (await post('/refresh-receipt', { ...receipt, paidAtLocal: '2026-12-17T09:01' })).status,
+      ).toBe(409)
+      const paidAt = Date.parse('2026-12-17T14:00:00Z')
       wall += 60000
       expect((await post('/refresh-receipt', receipt)).body.paidAt).toBe(paidAt)
       expect((await preview()).invoice).toMatchObject({

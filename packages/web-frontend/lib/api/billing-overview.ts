@@ -1,5 +1,10 @@
 import { apiFetch } from '@/lib/api-fetch'
-import type { AnnualTotals, BillingInvoice, OwnerCost } from './owner-billing'
+import type {
+  AnnualTotals,
+  BillingInvoice,
+  ExpenseReceipt,
+  OwnerCost,
+} from './owner-billing'
 
 interface Filing {
   expected: boolean | null
@@ -29,6 +34,8 @@ export interface Overview {
   }[]
   invoices: (BillingInvoice & { project_id: string })[]
   costs: (OwnerCost & { project_id: string })[]
+  expense_receipts?: ExpenseReceipt[]
+  expense_credit_cents?: number
   payers: {
     id: string | null
     name: string

@@ -5,6 +5,7 @@ import type { BillingProfile, InvoiceSnapshot } from '@aico/time'
 import { annualIncome, type OwnerCost, type PaymentStatus } from './annual-income'
 import { agreement, ownerDay } from './billing-cycle'
 import type { WebStore } from './db'
+import { expenseCredit, expenseReceiptKey, expenseReceipts } from './expense-receipts'
 import {
   objectBody,
   optionalInt,
@@ -32,6 +33,7 @@ export interface BillingDeps {
   project: (ctx: RequestContext) => string
   rate: (id: string) => number
   invoices: (project?: string) => InvoiceSnapshot[]
+  ensurePrivateInvoices: (project?: string) => void
   now: () => number
 }
 interface Payment {
@@ -154,6 +156,8 @@ export function registerOwnerBilling(
     const id = ctx.params.projectId ? project(ctx) : null
     const projects = enabled()
     if (!projects.length) throw new HttpError(404, 'No billing projects.')
+    if (id) deps.ensurePrivateInvoices(id)
+    else for (const project of projects) deps.ensurePrivateInvoices(project.id)
     const date = today()
     const year = reportYear(ctx.query.get('year'), date)
     const ids = new Set(projects.map((p) => p.id))
@@ -179,6 +183,12 @@ export function registerOwnerBilling(
         })
       return paid
     })
+    const expense_receipts = projects.flatMap(({ id }) => expenseReceipts(store, id))
+    const creditFor = (ids: string[]) =>
+      expenseCredit(
+        expense_receipts.filter((r) => ids.includes(r.project_id)),
+        deps.invoices().filter((invoice) => ids.includes(invoice.project_id)),
+      )
     const tax = taxRecords(store, year)
     const choices = payerChoices(store, projects)
     const groups = new Map<string, typeof projects>()
@@ -197,6 +207,7 @@ export function registerOwnerBilling(
         today: date,
         reservePercent: data.reservePercent,
         advances: advances.filter((a) => projectIds.includes(a.project_id)),
+        expenseReceipts: expense_receipts.filter((r) => projectIds.includes(r.project_id)),
         invoices: data.invoices.filter(({ invoice }) => projectIds.includes(invoice.project_id)),
         costs: data.costs.filter((cost) => projectIds.includes(cost.project_id)),
       })
@@ -211,15 +222,20 @@ export function registerOwnerBilling(
     })
     const result = annualIncome({
       ...data,
-      advances,
+      invoices: data.invoices.filter(({ invoice }) => !id || invoice.project_id === id),
+      costs: data.costs.filter((cost) => !id || cost.project_id === id),
+      advances: advances.filter((advance) => !id || advance.project_id === id),
+      expenseReceipts: expense_receipts.filter((receipt) => !id || receipt.project_id === id),
       year,
       today: date,
       taxPayments: tax.tax_payments,
-      reported: payers.flatMap((p) =>
-        p.form?.received_on && p.form.amount_cents !== null
-          ? [{ project_ids: p.projectIds, amount_cents: p.form.amount_cents }]
-          : [],
-      ),
+      reported: payers
+        .filter((p) => !id || p.projectIds.includes(id))
+        .flatMap((p) =>
+          p.form?.received_on && p.form.amount_cents !== null
+            ? [{ project_ids: p.projectIds, amount_cents: p.form.amount_cents }]
+            : [],
+        ),
     })
     if (csv) {
       ctx.res.setHeader('Content-Type', 'text/csv; charset=utf-8')
@@ -232,6 +248,8 @@ export function registerOwnerBilling(
     return {
       year,
       today: date,
+      expense_receipts: expense_receipts.filter((r) => !id || r.project_id === id),
+      expense_credit_cents: creditFor(id ? [id] : [...ids]),
       totals: result.totals,
       ...(!id
         ? {
@@ -272,6 +290,7 @@ export function registerOwnerBilling(
       const id = project(ctx)
       const body = objectBody(await ctx.body())
       const invoiceId = requiredString(body, 'invoice_id')
+      deps.ensurePrivateInvoices(id)
       const invoice = deps
         .invoices(id)
         .find((item) => item.id === invoiceId && item.project_id === id)
@@ -284,6 +303,38 @@ export function registerOwnerBilling(
         throw new HttpError(422, 'Clear the payment date for this status.')
       store.saveOwnerBilling(paymentKey(invoice), { status, paid_on })
       return { updated: 1 }
+    },
+    owner,
+  )
+  router.on(
+    'POST',
+    root + '/expense-receipt',
+    async (ctx) => {
+      const project_id = project(ctx)
+      const body = objectBody(await ctx.body())
+      const id = requiredString(body, 'id', { max: 64 })
+      if (!/^[a-zA-Z0-9-]+$/.test(id)) throw new HttpError(422, 'Check the receipt ID.')
+      const received_on = recordedDate(body, 'received_on', today())
+      const amount_cents = optionalInt(body, 'amount_cents')
+      if (!amount_cents || amount_cents < 1 || !Number.isSafeInteger(amount_cents))
+        throw new HttpError(422, 'Enter a positive payment in cents.')
+      const key = expenseReceiptKey(project_id, id)
+      const prior = store.ownerBilling(key)
+      const receipt = { id, project_id, received_on, amount_cents }
+      if (prior) {
+        const existing = JSON.parse(prior)
+        if (existing.amount_cents !== amount_cents || existing.received_on !== received_on)
+          throw new HttpError(409, 'This receipt ID is already recorded with different details.')
+        return existing
+      }
+      if (
+        !Number.isSafeInteger(
+          expenseReceipts(store, project_id).reduce((sum, r) => sum + r.amount_cents, amount_cents),
+        )
+      )
+        throw new HttpError(422, 'The receipt balance is too large.')
+      store.saveOwnerBilling(key, receipt)
+      return receipt
     },
     owner,
   )

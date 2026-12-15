@@ -50,9 +50,12 @@ function splitReceipt(invoice: InvoiceSnapshot) {
   }
 
   // The payment stands even if an older snapshot cannot substantiate the breakdown.
-  const gross = total_cents + discount_cents
+  const credit = invoice.expense_credit_cents ?? 0
+  const gross = total_cents + discount_cents + credit
   if (
     !validCents(discount_cents) ||
+    !validCents(credit) ||
+    credit > expenses_cents ||
     !validCents(gross) ||
     (invoice.subtotal_cents != null && invoice.subtotal_cents !== gross)
   )
@@ -78,9 +81,14 @@ function splitReceipt(invoice: InvoiceSnapshot) {
     if (line.kind === 'recurring') subscriptions += line.amount_cents
     if (line.kind === 'expense') reimbursements += line.amount_cents
   }
+  // Expense funds were counted as cash when received, not again when applied.
+  const fromReimbursements = Math.min(credit, reimbursements)
+  reimbursements -= fromReimbursements
+  const fromSubscriptions = Math.min(credit - fromReimbursements, subscriptions)
+  subscriptions -= fromSubscriptions
   split.subscription_cents = subscriptions
   split.reimbursement_cents = reimbursements
-  split.unclassified_cents -= subscriptions + reimbursements
+  split.unclassified_cents -= subscriptions + reimbursements + credit
   return split
 }
 
@@ -131,6 +139,7 @@ export function annualIncome(input: {
   invoices: (Pick<BillingInvoice, 'status' | 'paid_on'> & { invoice: InvoiceSnapshot })[]
   costs: (OwnerCost & { project_id: string })[]
   advances?: readonly { project_id: string; amount: number; date: string; description?: string }[]
+  expenseReceipts?: readonly { project_id: string; amount_cents: number; received_on: string }[]
   taxPayments?: readonly {
     tax_year: number
     paid_on: string
@@ -226,6 +235,26 @@ export function annualIncome(input: {
         services_usd: advance.amount,
         received_usd: advance.amount,
         description: advance.description ?? 'Opening retainer',
+      }),
+    )
+  }
+  for (const receipt of input.expenseReceipts ?? []) {
+    if (
+      !inPeriod(receipt.received_on) ||
+      !validCents(receipt.amount_cents) ||
+      !receipt.amount_cents
+    )
+      continue
+    totals.reimbursement_cents += receipt.amount_cents
+    totals.received_cents += receipt.amount_cents
+    rows.push(
+      csvRow({
+        type: 'payment',
+        project_id: receipt.project_id,
+        paid_on: receipt.received_on,
+        reimbursements_usd: receipt.amount_cents,
+        received_usd: receipt.amount_cents,
+        description: 'Expense payment',
       }),
     )
   }

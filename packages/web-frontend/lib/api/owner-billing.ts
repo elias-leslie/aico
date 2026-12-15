@@ -18,6 +18,13 @@ export interface OwnerCost {
   incurred_on: string
 }
 
+export interface ExpenseReceipt {
+  id: string
+  project_id: string
+  amount_cents: number
+  received_on: string
+}
+
 export interface AnnualTotals {
   service_cents: number
   subscription_cents: number
@@ -39,6 +46,8 @@ export interface OwnerBilling {
   year: number
   invoices: BillingInvoice[]
   costs: OwnerCost[]
+  expense_receipts?: ExpenseReceipt[]
+  expense_credit_cents?: number
   totals: AnnualTotals
 }
 
@@ -47,6 +56,7 @@ export type BillingUpdate =
   | (Omit<OwnerCost, 'id'> & { id?: string })
   | { id: string; void: true }
   | { reserve_percent: number }
+  | (Omit<ExpenseReceipt, 'project_id'> & { kind: 'expense-receipt' })
 
 function base(projectId: string) {
   return `/api/time/projects/${encodeURIComponent(projectId)}/owner-billing`
@@ -66,17 +76,23 @@ export function fetchOwnerBilling(
 
 export function saveOwnerBilling(projectId: string, update: BillingUpdate) {
   const path =
-    'invoice_id' in update
-      ? 'payment'
-      : 'reserve_percent' in update
-        ? 'reserve'
-        : 'cost'
+    'kind' in update
+      ? 'expense-receipt'
+      : 'invoice_id' in update
+        ? 'payment'
+        : 'reserve_percent' in update
+          ? 'reserve'
+          : 'cost'
   return apiFetch<{ updated: 1 }>(
     `${base(projectId)}/${path}`,
     {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(update),
+      body: JSON.stringify(
+        'kind' in update
+          ? (({ kind: _kind, ...receipt }) => receipt)(update)
+          : update,
+      ),
     },
     'Couldn’t save the billing change.',
   )
