@@ -25,6 +25,7 @@ describe('row.ts matches the schema', () => {
       'meaning',
       'next_run',
       'project',
+      'response_ms',
       'run_by',
       'run_id',
       'state',
@@ -44,6 +45,7 @@ describe('row.ts matches the schema', () => {
     expect(props.what.maxLength).toBe(LIMITS.what.max)
     expect(props.meaning.maxLength).toBe(LIMITS.meaning.max)
     expect(props.run_by.pattern).toBe(LIMITS.id.pattern.source)
+    expect(props.response_ms).toMatchObject({ type: 'integer', minimum: 0 })
     expect(props.run_by.maxLength).toBe(LIMITS.id.max)
     expect(props.run_id.pattern).toBe(LIMITS.id.pattern.source)
     expect(props.run_id.maxLength).toBe(LIMITS.id.max)

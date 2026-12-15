@@ -59,6 +59,8 @@ export interface StatusRow {
   run_by?: string
   /** The exact scheduler execution, shared with the owning job's completed report. */
   run_id?: string
+  /** Measured time to receive a response. Absent when no response was received. */
+  response_ms?: number
   actions?: Action[]
   guard?: ThermalGuard
 }
@@ -84,6 +86,7 @@ const FIELDS = new Set([
   'next_run',
   'run_by',
   'run_id',
+  'response_ms',
   'actions',
   'guard',
 ])
@@ -258,6 +261,12 @@ export function parseRow(value: unknown): StatusRow {
   }
   const runId = text(body, 'run_id', LIMITS.id, false)
   if (runId !== undefined) row.run_id = runId
+  if (body.response_ms !== undefined) {
+    const ms = body.response_ms
+    if (typeof ms !== 'number' || !Number.isInteger(ms) || ms < 0)
+      throw new RowError('response_ms', 'response_ms must be a non-negative integer')
+    row.response_ms = ms
+  }
   const list = actions(body.actions)
   if (list !== undefined) row.actions = list
   if (body.guard !== undefined) {

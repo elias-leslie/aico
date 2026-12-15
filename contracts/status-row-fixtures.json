@@ -192,9 +192,34 @@
           "delivery_machine": "aico"
         }
       }
+    },
+    {
+      "name": "measured response rounded to zero milliseconds",
+      "row": {
+        "id": "m/site-page",
+        "what": "Website",
+        "kind": "check",
+        "machine": "m",
+        "state": "ok",
+        "meaning": "The page answered.",
+        "response_ms": 0
+      }
     }
   ],
   "invalid": [
+    {
+      "name": "negative response time",
+      "row": {
+        "id": "m/site-page",
+        "what": "Website",
+        "kind": "check",
+        "machine": "m",
+        "state": "ok",
+        "meaning": "The page answered.",
+        "response_ms": -1
+      },
+      "field": "response_ms"
+    },
     {
       "name": "an execution id with spaces",
       "row": {

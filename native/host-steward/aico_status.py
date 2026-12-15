@@ -46,7 +46,7 @@ TEXT_LIMITS: dict[str, tuple[int, re.Pattern[str] | None]] = {
     "meaning": (800, None),
 }
 REQUIRED = ("id", "what", "kind", "machine", "state", "meaning")
-FIELDS = frozenset(REQUIRED + ("project", "last_run", "next_run", "run_by", "run_id", "actions", "guard"))
+FIELDS = frozenset(REQUIRED + ("project", "last_run", "next_run", "run_by", "run_id", "response_ms", "actions", "guard"))
 GUARD_PHASES = ("hot", "critical", "recovered", "unavailable")
 GUARD_FIELDS = frozenset(("episode_id", "phase", "temperature_c", "cpu_quota_percent", "admission_open", "delivery_machine"))
 MAX_ACTIONS = 4
@@ -173,6 +173,11 @@ def check_row(row: Any) -> dict[str, Any]:
     if optional["run_by"] is not None and optional["next_run"] is None:
         raise RowError("run_by", "run_by needs next_run")
     checked.update({key: value for key, value in optional.items() if value is not None})
+    if "response_ms" in row:
+        ms = row["response_ms"]
+        if type(ms) is not int or ms < 0:
+            raise RowError("response_ms", "response_ms must be a non-negative integer")
+        checked["response_ms"] = ms
     if "guard" in row:
         checked["guard"] = _guard(row["guard"])
         if checked["kind"] != "check" or optional["last_run"] is None:

@@ -22,7 +22,8 @@
     "node": ">=22.13.0"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./monitored-sites": "./src/monitored-sites.ts"
   },
   "scripts": {
     "build": "esbuild src/main.ts --bundle --platform=node --format=esm --target=node22 --log-level=error --outfile=dist/aico-ops.mjs --banner:js=\"// Aico ops bundle. Built by npm run build; do not edit.\"",

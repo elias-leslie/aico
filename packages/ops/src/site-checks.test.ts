@@ -3,6 +3,7 @@ import { jobEnv, machineId, parseRow } from '@aico/status'
 import { afterEach, expect, it, vi } from 'vitest'
 import settings from '../data/cloudflare-guard.json' with { type: 'json' }
 import { cloudflareGuard } from './cloudflare-guard'
+import { monitoredSites } from './monitored-sites'
 import type { readSiteHeaders } from './site-checks'
 
 const now = new Date('2026-12-15T12:00:00Z')
@@ -17,7 +18,10 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-async function check(probe = healthy, { scheduled = true, home = true, publish = true } = {}) {
+async function check(
+  probe = healthy,
+  { scheduled = true, home = true, publish = true, legacy = false } = {},
+) {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {})
   const error = vi.spyOn(console, 'error').mockImplementation(() => {})
   const head = vi.fn(probe)
@@ -26,6 +30,8 @@ async function check(probe = healthy, { scheduled = true, home = true, publish =
     if (String(url).startsWith(settings.tls.dohUrl))
       return Response.json({ Status: 0, Answer: [{ type: 1, data: '1.1.1.1' }] })
     expect(init?.method).toBe('POST')
+    if (legacy && String(init?.body).includes('"response_ms"'))
+      return Response.json({ detail: 'a row has no field response_ms' }, { status: 422 })
     return new Response(null, { status: publish ? 200 : 503 })
   })
   const code = await cloudflareGuard(
@@ -62,6 +68,21 @@ it('reports only the configured pages and sign-in checks in one scheduled Status
   expect(head).toHaveBeenCalledWith('aico.summitflow.dev', '1.1.1.1')
   expect(head).toHaveBeenCalledTimes(siteChecks.accessLabels.length + settings.publicPages.length)
   expect(rows).toHaveLength(head.mock.calls.length + 1)
+  expect(monitoredSites).toContainEqual({
+    id: 'site:aico',
+    target: 'aico.summitflow.dev',
+    title: 'aico.summitflow.dev',
+    public: false,
+  })
+  expect(monitoredSites.filter((site) => site.public).map((site) => site.target)).toEqual(
+    settings.publicPages,
+  )
+  for (const site of monitoredSites) {
+    const row = get(site.id.slice('site:'.length))
+    expect(row?.what).toBe(site.title)
+    expect(row?.response_ms).toBeGreaterThanOrEqual(0)
+  }
+  expect(get('summitflow')).not.toHaveProperty('response_ms')
   for (const label of siteChecks.accessLabels) {
     const name = `${label}.${settings.baseline.zone.name}`
     expect(settings.baseline.apps.some((app) => app.domains.includes(name))).toBe(true)
@@ -98,9 +119,31 @@ it('keeps public page failures, unexpected sign-in responses and connection fail
   expect(get('summitflow')?.state).toBe('ok')
   expect(get('jobs')?.meaning).toContain('HTTP 200')
   expect(get('port')?.meaning).toContain('Could not connect')
+  expect(get('port')).not.toHaveProperty('response_ms')
+  expect(get('app')?.response_ms).toBeGreaterThanOrEqual(0)
   expect(get('aico')?.state).toBe('warn')
   expect(get('app')).toMatchObject({ state: 'warn', meaning: expect.stringContaining('HTTP 403') })
   expect(get(settings.publicPages[0].split('.')[0])?.state).toBe('warn')
+})
+
+it('publishes measured milliseconds separately from client-facing text and falls back on an older receiver', async () => {
+  let instant = 250
+  vi.spyOn(performance, 'now').mockImplementation(() => instant)
+  const { head, posts, rows, code, get } = await check(
+    async (name, address) => {
+      instant = 399
+      return healthy(name, address)
+    },
+    { legacy: true },
+  )
+  expect(code).toBe(0)
+  expect(head).toHaveBeenCalledTimes(monitoredSites.length)
+  expect(get('aico')?.response_ms).toBe(149)
+  expect(get('aico')?.meaning).toBe('Cloudflare requested sign-in. App health was not checked.')
+  expect(posts).toHaveLength(2)
+  expect(JSON.parse(String(posts[1][1]?.body))).toEqual(
+    rows.map(({ response_ms: _ms, ...row }) => row),
+  )
 })
 
 it('reports one shared warning when no site can be reached and respects standby scheduling', async () => {
@@ -114,6 +157,7 @@ it('reports one shared warning when no site can be reached and respects standby 
   expect(rows.filter((r) => r.state !== 'off')).toEqual([get('summitflow')])
   expect(get('summitflow')?.state).toBe('warn')
   expect(rows.every((row) => !row.next_run && !row.run_by)).toBe(true)
+  expect(rows.every((row) => row.response_ms === undefined)).toBe(true)
 })
 
 it('keeps the public page result when only the shared sign-in fails', async () => {
@@ -132,5 +176,6 @@ it('does not publish a manual check and fails the scheduled job if Status is una
   expect(manual.code).toBe(0)
   const failed = await check(healthy, { publish: false })
   expect(failed.code).toBe(1)
+  expect(failed.posts).toHaveLength(1)
   expect(failed.error).toHaveBeenCalledWith(expect.stringContaining('Could not publish'))
 })

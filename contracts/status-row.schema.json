@@ -84,6 +84,11 @@
       "maxLength": 200,
       "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/@-]*$"
     },
+    "response_ms": {
+      "description": "Measured time to receive a response in milliseconds. Omit when no response was received.",
+      "type": "integer",
+      "minimum": 0
+    },
     "actions": {
       "description": "What a person or agent can do about it, as data; the screen and CLI decide how to offer each. run: the command that runs it now. log: the command or path that shows its log; a command should print its last lines and end (for journalctl, -n 200 --no-pager), since Aico stops it after 10 seconds and shows what it printed by then as cut off. detail: an Aico app path with more. look: where a session looking into it should start (a path, project or hint). session: the id of a session the row is about; the screen offers Resume when Aico holds it after a crash, else Open.",
       "type": "array",

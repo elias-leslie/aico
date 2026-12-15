@@ -1,5 +1,11 @@
 {
   "job": "summitflow-sites",
+  "tracking": {
+    "intervalMin": 5,
+    "fallbackMin": 15,
+    "groupTitle": "SummitFlow sites",
+    "groupId": "site:summitflow"
+  },
   "accessLabels": ["aico", "app", "dadbot", "jobs", "mf", "neri", "port"],
   "titles": {
     "93d7829b261395b2": "SummitFlow Backups"

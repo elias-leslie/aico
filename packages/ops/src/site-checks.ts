@@ -3,6 +3,7 @@ import { siteChecks } from '@aico/shared/site-checks'
 import { jobSchedule, machineId, postStatusRows, type StatusRow } from '@aico/status'
 import settings from '../data/cloudflare-guard.json' with { type: 'json' }
 import { config } from './backup-plan'
+import { type MonitoredSite, monitoredSites } from './monitored-sites'
 
 interface Reply {
   status: number
@@ -34,16 +35,11 @@ export function readSiteHeaders(name: string, address: string): Promise<Reply> {
 }
 
 const access = settings.baseline.apps.find((app) => app.type === 'app_launcher')?.domains ?? []
-const label = (name: string) => name.split('.')[0]
-const titles: Record<string, string> = siteChecks.titles
-const sites = settings.tls.hosts.filter(
-  (name) => settings.publicPages.includes(name) || siteChecks.accessLabels.includes(label(name)),
-)
 
-type Result = Pick<StatusRow, 'state' | 'meaning'>
+type Result = Pick<StatusRow, 'state' | 'meaning' | 'response_ms'>
 
-function result(name: string, { status, location }: Reply): Result {
-  if (settings.publicPages.includes(name)) {
+function result(site: MonitoredSite, { status, location }: Reply): Result {
+  if (site.public) {
     if (status >= 200 && status < 300)
       return { state: 'ok', meaning: `The public homepage answered over HTTPS (HTTP ${status}).` }
     return { state: 'warn', meaning: `The public homepage returned HTTP ${status}.` }
@@ -71,16 +67,21 @@ export async function checkSites(
   io: IO,
 ): Promise<number> {
   const checks = await Promise.all(
-    sites.map(async (name) => {
+    monitoredSites.map(async (site): Promise<Result & { site: MonitoredSite }> => {
       try {
-        return { name, ...result(name, await io.probe(name)) }
+        // Each call includes its own DNS lookup, TLS handshake and wait for headers.
+        const start = performance.now()
+        const reply = await io.probe(site.target)
+        const response_ms = Math.round(performance.now() - start)
+        return { site, ...result(site, reply), ...(reply.status > 0 && { response_ms }) }
       } catch {
-        return { name, state: 'warn' as const, meaning: 'Could not connect over HTTPS.' }
+        return { site, state: 'warn', meaning: 'Could not connect over HTTPS.' }
       }
     }),
   )
   const now = io.now()
   const machine = machineId()
+  const statusId = (id: string) => `${machine}/site-${id.slice('site:'.length)}`
   const common = {
     machine,
     kind: 'check' as const,
@@ -90,7 +91,7 @@ export async function checkSites(
   }
   // A lost connection should create one warning. Keep the individual results
   // available and let the next normal run clear the warning on recovery.
-  const signIns = checks.filter((check) => !settings.publicPages.includes(check.name))
+  const signIns = checks.filter((check) => !check.site.public)
   const sharedProblem = checks.every((check) => check.state !== 'ok')
     ? 'No SummitFlow site passed its check. The connection may be down.'
     : signIns.length > 1 && signIns.every((check) => check.state !== 'ok')
@@ -99,17 +100,18 @@ export async function checkSites(
   const rows: StatusRow[] = [
     {
       ...common,
-      id: `${machine}/site-summitflow`,
-      what: 'SummitFlow sites',
+      id: statusId(siteChecks.tracking.groupId),
+      what: siteChecks.tracking.groupTitle,
       state: sharedProblem ? 'warn' : 'ok',
       meaning: sharedProblem ?? 'The shared connection is working. See each site for its result.',
     },
-    ...checks.map(({ name, state, meaning }): StatusRow => {
+    ...checks.map(({ site, state, meaning, response_ms }): StatusRow => {
       const grouped = sharedProblem && state !== 'ok'
       return {
         ...common,
-        id: `${machine}/site-${label(name)}`,
-        what: titles[label(name)] ?? name,
+        id: statusId(site.id),
+        what: site.title,
+        ...(response_ms !== undefined && { response_ms }),
         state: grouped ? 'off' : state,
         meaning: grouped ? `Shared check issue. ${meaning}` : meaning,
       }
@@ -117,10 +119,16 @@ export async function checkSites(
   ]
   if (scheduled) {
     const cfg = config(env)
-    const response = await postStatusRows(env.AICO_WEB_URL || cfg.webUrl, rows, {
-      timeoutMs: cfg.statusPublish.timeoutMs,
-      fetch: io.http,
-    }).catch(() => null)
+    const post = (batch: StatusRow[]) =>
+      postStatusRows(env.AICO_WEB_URL || cfg.webUrl, batch, {
+        timeoutMs: cfg.statusPublish.timeoutMs,
+        fetch: io.http,
+      }).catch(() => null)
+    let response = await post(rows)
+    // Older Status versions reject unknown fields atomically with 422. Preserve
+    // the health report during a rolling update without repeating any probes.
+    if (response?.status === 422 && rows.some((row) => row.response_ms !== undefined))
+      response = await post(rows.map(({ response_ms: _ms, ...row }) => row))
     if (!response?.ok) {
       console.error('Could not publish the SummitFlow site checks to Status.')
       return 1
