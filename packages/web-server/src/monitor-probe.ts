@@ -1,8 +1,9 @@
+import type { LookupAddress } from 'node:dns'
 import { lookup } from 'node:dns/promises'
 import { once } from 'node:events'
 import { get, type IncomingMessage } from 'node:http'
 import { get as getSecure } from 'node:https'
-import { BlockList, connect, isIP, type Socket } from 'node:net'
+import { BlockList, connect, isIP, type LookupFunction, type Socket } from 'node:net'
 import { connect as connectSecure, TLSSocket } from 'node:tls'
 import type { MonitorConfig, Observation } from '@aico/shared/monitors'
 import { isGlobalIp } from '@aico/shared/network-address'
@@ -83,17 +84,27 @@ export function normalizeTarget(config: MonitorConfig): MonitorConfig {
 }
 
 async function resolveHost(host: string, local: boolean, signal: AbortSignal) {
-  if (isIP(host)) return host // Already checked by normalizeTarget.
-  const addresses = await Promise.race([
-    lookup(host, { all: true }),
-    once(signal, 'abort').then(() => {
-      throw signal.reason
-    }),
-  ])
-  // Reject mixed public/private answers. Pass the chosen number to the socket so
-  // DNS cannot change after the check. Keep the original name for Host and TLS.
+  if (isIP(host)) return { host } // Already checked by normalizeTarget.
+  const addresses = await new Promise<LookupAddress[]>((resolve, reject) => {
+    const abort = () => reject(signal.reason)
+    signal.throwIfAborted()
+    signal.addEventListener('abort', abort, { once: true })
+    lookup(host, { all: true })
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', abort))
+  })
+  // Reject mixed public/private answers before connecting. Node can race the
+  // resolved families, but its socket must never perform a second DNS lookup.
   if (!addresses.length || addresses.some(({ address }) => !allowed(address, local))) return null
-  return addresses[0].address
+  const first = addresses[0]
+  if (addresses.length === 1) return { host: first.address }
+  const pinned: LookupFunction = (_name, options, done) => {
+    queueMicrotask(() => {
+      if (options.all) done(null, addresses)
+      else done(null, first.address, first.family)
+    })
+  }
+  return { host, lookup: pinned, autoSelectFamily: true }
 }
 
 function expiry(socket: Socket) {
@@ -146,6 +157,7 @@ function failure(error: unknown, timedOut: boolean, resolved: boolean): Result {
 
 /** One unauthenticated request or connection. Never follow redirects or store the response. */
 export async function probeMonitor(config: MonitorConfig): Promise<Observation> {
+  const at = Math.floor(Date.now() / 1000)
   const started = performance.now()
   const signal = AbortSignal.timeout(TIMEOUT_MS)
   let resolved = false
@@ -156,8 +168,8 @@ export async function probeMonitor(config: MonitorConfig): Promise<Observation> 
     const check = normalizeTarget(config)
     const url = check.kind === 'web' ? new URL(check.target) : null
     const name = url ? unbracket(url.hostname) : check.target
-    const address = await resolveHost(name, check.private, signal)
-    if (!address) {
+    const connection = await resolveHost(name, check.private, signal)
+    if (!connection) {
       result = { state: 'unknown', detail: networkMessage(check.private) }
     } else {
       resolved = true
@@ -165,8 +177,10 @@ export async function probeMonitor(config: MonitorConfig): Promise<Observation> 
       if (url) {
         const request = url.protocol === 'https:' ? getSecure : get
         const response = await new Promise<IncomingMessage>((resolve, reject) => {
+          const { host: hostname, ...family } = connection
           const options = {
-            hostname: address,
+            ...family,
+            hostname,
             port: url.port || undefined,
             servername,
             rejectUnauthorized: true,
@@ -188,7 +202,7 @@ export async function probeMonitor(config: MonitorConfig): Promise<Observation> 
         }
       } else {
         const tls = check.kind === 'tls'
-        const options = { host: address, port: Number(check.port), servername }
+        const options = { ...connection, port: Number(check.port), servername }
         const socket = tls
           ? connectSecure({ ...options, rejectUnauthorized: true })
           : connect(options)
@@ -217,5 +231,5 @@ export async function probeMonitor(config: MonitorConfig): Promise<Observation> 
       warnings.push(`Response took ${ms} ms, over the ${config.slowMs} ms limit.`)
     if (warnings.length) result = { state: 'warn', detail: warnings.join(' ') }
   }
-  return { ...result, at: Math.floor(Date.now() / 1000), ms, days }
+  return { ...result, at, ms, days }
 }

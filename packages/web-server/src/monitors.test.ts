@@ -211,6 +211,30 @@ describe('owner monitors', () => {
     await pending
     expect(first().latest).toBeNull()
   })
+  it('escalates a confirmed outage during a warning and keeps template-like names routable', async () => {
+    await save({ title: 'Test: Website {prod}', alerts: true })
+    const { id } = first()
+    await round('warn')
+    await round('warn')
+    const warning = notices.latestForKey('aico', id)
+    expect(warning?.notice.title).toContain('Service warning')
+    await round('failed')
+    expect(notices.latestForKey('aico', id)?.id).toBe(warning?.id)
+    await round('failed')
+    const down = notices.latestForKey('aico', id)
+    expect(down?.notice.title).toContain('Check failed')
+    await round('failed')
+    expect(notices.latestForKey('aico', id)?.id).toBe(down?.id)
+    await round('ok')
+    expect(notices.latestForKey('aico', id)?.notice.severity).toBe('ok')
+  })
+  it('isolates a failed worker and still records the other service', async () => {
+    await save()
+    await save({ target: 'example.net' })
+    probe.mockRejectedValueOnce(new Error('synthetic'))
+    expect(await service.due()).toMatchObject({ state: 'warn' })
+    expect(service.list().monitors.filter((m) => m.latest?.state === 'ok')).toHaveLength(1)
+  })
   it('keeps peaks and full counts when reducing a week of minute observations', () => {
     const many = Array.from({ length: 7 * 1440 }, (_, i) => ({
       at: i * 60,

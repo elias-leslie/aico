@@ -1,4 +1,4 @@
-import { EventEmitter } from 'node:events'
+import { EventEmitter, getEventListeners } from 'node:events'
 import { Readable } from 'node:stream'
 import { TLSSocket } from 'node:tls'
 import { type MonitorConfig, newMonitor } from '@aico/shared/monitors'
@@ -154,6 +154,49 @@ it('rejects mixed DNS answers and never connects across the selected network bou
   expect(io.https).not.toHaveBeenCalled()
   expect(io.tls).not.toHaveBeenCalled()
   expect(io.tcp).not.toHaveBeenCalled()
+})
+
+it.each(['web', 'tcp', 'tls'] as const)(
+  'pins both families from one lookup for %s checks',
+  async (kind) => {
+    const answers = [
+      { address: '2606:4700:4700::1111', family: 6 },
+      { address: publicIp, family: 4 },
+    ]
+    io.lookup.mockResolvedValueOnce(answers)
+    const transport = kind === 'web' ? io.https : io[kind]
+    if (kind === 'web') reply()
+    else
+      transport.mockImplementationOnce(() => {
+        const service = socket()
+        queueMicrotask(() => service.emit(kind === 'tls' ? 'secureConnect' : 'connect'))
+        return service
+      })
+    expect((await probeMonitor(kind === 'web' ? web : { ...tls, kind })).state).toBe('ok')
+    const options = transport.mock.calls[0][0]
+    expect(options.autoSelectFamily).toBe(true)
+    expect(options.host ?? options.hostname).toBe(tls.target)
+    const all = vi.fn()
+    const single = vi.fn()
+    options.lookup(tls.target, { all: true }, all)
+    options.lookup(tls.target, { all: false }, single)
+    await Promise.resolve()
+    expect(all).toHaveBeenCalledWith(null, answers)
+    expect(single).toHaveBeenCalledWith(null, answers[0].address, 6)
+    expect(io.lookup).toHaveBeenCalledTimes(1)
+  },
+)
+
+it('releases DNS listeners on success and failure and timestamps slow checks when they start', async () => {
+  const controller = new AbortController()
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValue(controller.signal)
+  vi.spyOn(Date, 'now').mockReturnValueOnce(1_001_900).mockReturnValue(1_004_300)
+  reply(503)
+  expect(await probeMonitor(web)).toMatchObject({ at: 1001, state: 'failed' })
+  expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  io.lookup.mockRejectedValueOnce(new Error('lookup unavailable'))
+  expect((await probeMonitor(web)).state).toBe('unknown')
+  expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
 })
 
 it('pins the HTTPS address, keeps the original Host and SNI, checks UTF-8 across chunks and closes the body', async () => {

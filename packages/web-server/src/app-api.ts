@@ -56,7 +56,7 @@ export interface AppApiDeps {
   phones: PhoneRegistry
   status: Pick<StatusStore, 'read'>
   monitoring: ChoiceStore
-  monitors?: Pick<Monitors, 'list' | 'action'>
+  monitors?: Pick<Monitors, 'list' | 'action' | 'preferences'>
   notify: NotifyStore
   syncNotices(): Promise<void>
   asks: {
@@ -502,10 +502,12 @@ export class AppApi {
         if (action.op !== undefined && monitors) {
           // Verify the current pairing before starting the action. Network
           // latency on a manual check must not hold the approval queue.
-          const { result } = await this.deps.phones.withPairing(phone, async () => ({
-            result: monitors.action(action),
-          }))
-          const reply = await result
+          const reply =
+            action.op === 'check'
+              ? await this.deps.phones
+                  .withPairing(phone, async () => true)
+                  .then(() => monitors.action(action))
+              : await this.deps.phones.withPairing(phone, () => monitors.action(action))
           if (action.op !== 'history' && action.op !== 'list') this.changed()
           return reply
         }
@@ -623,7 +625,7 @@ export class AppApi {
           ...this.health(phones),
           phone_local_off: this.deps.phoneLocalOff(),
           site_alerts: siteAlerts(choices),
-          ...this.deps.monitors?.list(choices),
+          monitors: this.deps.monitors?.preferences(choices),
         }
       }),
     )

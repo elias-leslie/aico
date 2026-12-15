@@ -822,6 +822,7 @@ export interface MonitorSample extends Observation {
   manual: boolean
   streak: number
   incident: boolean
+  outage?: boolean
   reset?: boolean
 }
 export class WebStore {
