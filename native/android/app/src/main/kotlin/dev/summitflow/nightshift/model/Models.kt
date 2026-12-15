@@ -146,6 +146,7 @@ data class ItemsSnapshot(
     val needsYou: List<Item>,
     val recent: List<Item>,
     val unavailable: List<String> = emptyList(),
+    val monitoring: List<SiteCheck>? = null,
 ) {
     fun find(id: String): Item? {
         val row = Item.rowIdOf(id)
@@ -158,6 +159,7 @@ data class ItemsSnapshot(
         health?.let { put("health", it.toJson()) }
         put("needs_you", JsonArray(needsYou.map { it.toJson() }))
         put("recent", JsonArray(recent.map { it.toJson() }))
+        monitoring?.let { put("monitoring", JsonArray(it.map { row -> row.toJson() })) }
     }
 
     companion object {
@@ -172,6 +174,7 @@ data class ItemsSnapshot(
             needsYou = rows(o, "needs_you"),
             recent = rows(o, "recent"),
             unavailable = o.strings("unavailable"),
+            monitoring = SiteCheck.read(o),
         )
 
         fun fromCache(o: JsonObject): ItemsSnapshot = parse(o, o.long("fetched_at") ?: 0)

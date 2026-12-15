@@ -17,6 +17,13 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class ApprovalTest {
+    @Test fun missingRouteDoesNotSuggestPairingAgain() {
+        val client = Approvals("abc".toByteArray()) { _, _ -> ApiResult.Err(404, "Not found") }
+        val error = assertThrows(ApprovalError::class.java) { client.registration("status") }
+        assertTrue(error.reason.contains("Cloudflare"))
+        assertTrue(error.reason.contains("Keep this phone paired"))
+    }
+
     @get:Rule val temp = TemporaryFolder()
     private val request = "0123456789abcdef0123456789abcdef"
     private val phone = "device"

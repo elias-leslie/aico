@@ -17,6 +17,7 @@ import dev.summitflow.nightshift.model.Origins
 import dev.summitflow.nightshift.net.ApiResult
 import dev.summitflow.nightshift.net.LiveFeed
 import dev.summitflow.nightshift.net.LiveState
+import dev.summitflow.nightshift.net.MonitorAlerts
 import dev.summitflow.nightshift.push.Notifier
 import dev.summitflow.nightshift.push.OpenLinkActivity
 import java.io.IOException
@@ -56,6 +57,8 @@ sealed interface PairUi {
     data class Failed(val message: String) : PairUi
 }
 
+data class AlertChange(val saving: String? = null, val error: String? = null)
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         /** Events come in bursts (one per changed item): re-read once they settle. */
@@ -73,6 +76,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val answers = MutableStateFlow<Map<String, String>>(emptyMap())
     val acting = MutableStateFlow<String?>(null)
     val approvals = ApprovalFlow(this)
+    val alertChange = MutableStateFlow(AlertChange())
     /** True right after a pairing went through: the screen moves to Status, then clears it. */
     val justPaired = MutableStateFlow(false)
     /** The live feed (/api/app/stream), held while the lists or an item view show. */
@@ -147,6 +151,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val cfg = config.value ?: return
         if (items.value.refreshing) { again = true; return }
         again = false
+        val before = items.value.snapshot?.monitoring
         items.update { it.copy(refreshing = true) }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -173,8 +178,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             if (cfg !== config.value) return@launch
-            items.update { result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && feed != null) }
+            items.update {
+                // A confirmed switch change may have arrived while this GET was in flight.
+                val updated = it.snapshot?.monitoring
+                val fresh = if (before != null && updated !== before) result.snapshot?.copy(monitoring = updated)
+                    else result.snapshot
+                result.copy(snapshot = fresh ?: it.snapshot, current = fresh != null && feed != null)
+            }
             if (again) refresh()
+        }
+    }
+
+    fun setSiteAlerts(id: String, enabled: Boolean) {
+        val cfg = config.value ?: return
+        val ui = items.value
+        val row = ui.snapshot?.monitoring?.find { it.id == id } ?: return
+        if (!ui.current || alertChange.value.saving != null || row.alerts == enabled) return
+        alertChange.value = AlertChange(saving = id)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { MonitorAlerts.save(id, enabled, ApiClient(cfg)::post) }
+            if (cfg !== config.value) return@launch
+            result.rows?.let { rows ->
+                items.update { it.copy(snapshot = it.snapshot?.copy(monitoring = rows)) }
+            }
+            alertChange.value = AlertChange(error = result.error)
+            // Reconcile uncertain writes and persist via the usual snapshot path.
+            refresh()
         }
     }
 
@@ -221,6 +250,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             pairing.value = if (err == null) PairUi.Idle else PairUi.Failed(err)
             if (err == null) {
                 config.value = withContext(Dispatchers.IO) { store.config() }
+                alertChange.value = AlertChange()
                 approvals.state.value = ApprovalState()
                 items.value = ItemsUi(null, false, null)
                 answers.value = emptyMap()
@@ -240,6 +270,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         lastEventId = null
         PairFlow.unpair(getApplication())
         config.value = null
+        alertChange.value = AlertChange()
         approvals.state.value = ApprovalState()
         items.value = ItemsUi(null, false, null)
         pairing.value = PairUi.Idle

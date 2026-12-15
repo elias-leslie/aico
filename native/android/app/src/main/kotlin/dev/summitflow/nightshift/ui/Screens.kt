@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -59,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.LifecycleResumeEffect
@@ -238,6 +240,7 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val needsState = rememberLazyListState()
     val recentState = rememberLazyListState()
+    val monitorState = rememberLazyListState()
 
     if (cfg == null) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -261,9 +264,18 @@ internal fun MainScreen(vm: MainViewModel, onOpen: (Item) -> Unit, onSetup: () -
             if (ui.error != null || partial) RefreshProblem(vm, ui)
         }
         PrimaryTabRow(selectedTabIndex = tab, containerColor = Ns.bg, contentColor = Ns.accent) {
-            Tab(selected = tab == 0, onClick = { tab = 0 }, unselectedContentColor = Ns.dim,
-                text = { Text("Needs you" + (snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" } ?: "")) })
-            Tab(selected = tab == 1, onClick = { tab = 1 }, unselectedContentColor = Ns.dim, text = { Text("Recent") })
+            val count = snap?.takeUnless { partial || stale }?.let { " (${it.needsYou.size})" }.orEmpty()
+            listOf("Needs you$count", "Recent", "Monitoring").forEachIndexed { index, title ->
+                Tab(selected = tab == index, onClick = { tab = index }, unselectedContentColor = Ns.dim,
+                    modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text(title, fontSize = 14.sp, lineHeight = 18.sp, textAlign = TextAlign.Center,
+                        fontWeight = FontWeight.Medium, modifier = Modifier.padding(horizontal = 3.dp, vertical = 6.dp))
+                }
+            }
+        }
+        if (tab == 2) {
+            MonitoringTab(vm, ui, monitorState)
+            return@Column
         }
         val rows = if (tab == 0) snap?.needsYou?.sortedBy { it.grantId == null } else snap?.recent
         PullToRefreshBox(isRefreshing = ui.refreshing, onRefresh = { vm.refresh() }, modifier = Modifier.weight(1f).fillMaxWidth()) {

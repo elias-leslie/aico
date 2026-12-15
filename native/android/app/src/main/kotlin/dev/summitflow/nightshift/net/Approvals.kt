@@ -38,7 +38,7 @@ class Approvals(
             is ApiResult.Ok -> r.json
             is ApiResult.Err -> throw ApprovalError(when {
                 operation == "answer" && r.code == 0 -> "No confirmation. Check whether the request is still open."
-                r.code == 404 -> "This request or phone approval service is unavailable. Check Aico on desktop."
+                r.code == 404 -> "Aico couldn’t reach phone approvals. Keep this phone paired. Check the Cloudflare route and server version in Aico."
                 else -> r.message
             })
         }
