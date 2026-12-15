@@ -4,6 +4,12 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { loginCaller } from './logins-cli'
 import { pushLoginGrants } from './logins-delivery'
+import {
+  HostedToolLoginError,
+  hostedProjectTool,
+  hostedWorkerProjects,
+  isHostedWorker,
+} from './logins-scope'
 import { type FleetSettings, fleetFile } from './settings'
 import { readPins } from './trust'
 
@@ -115,7 +121,7 @@ export async function pushToolLogins(
 ): Promise<string[]> {
   if (tool && !loadToolSecrets(env).some((entry) => entry.tool === tool))
     throw new Error('No approved stored login for this tool')
-  return pushLoginGrants(settings, name, env)
+  return pushLoginGrants(settings, name, env, tool)
 }
 
 export function setToolGrant(
@@ -126,14 +132,20 @@ export function setToolGrant(
   env = process.env,
 ): FleetSettings {
   const peer = settings.peers.find((peer) => peer.name === name)
-  if (!peer || !readPins(settings.allowlist).some((pin) => pin.name === name))
-    throw new Error('Machine is not on the allowlist')
+  const pin = readPins(settings.allowlist).find((pin) => pin.name === name)
+  if (!peer || !pin) throw new Error('Machine is not on the allowlist')
+  const store = new LoginStore(env)
+  let entries = store.list().filter((entry) => entry.tool?.tool === tool)
+  if (granted && isHostedWorker(name, pin.role)) {
+    const projects = hostedWorkerProjects(name, env)
+    entries = entries.filter((entry) => hostedProjectTool(entry, projects))
+    if (!entries.length) throw new HostedToolLoginError()
+  }
   const tools = new Set(peer.tools || [])
   if (granted) tools.add(tool)
   else tools.delete(tool)
   peer.tools = [...tools]
-  const store = new LoginStore(env)
-  for (const entry of store.list().filter((entry) => entry.tool?.tool === tool))
+  for (const entry of entries)
     store.grant(entry.name, 'machine', name, granted, {
       owner: true,
       role: 'owner',

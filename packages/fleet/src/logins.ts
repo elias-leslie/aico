@@ -20,6 +20,7 @@ import {
   applyLoginScopePatch,
   evaluateLoginScopeGaps,
   formatScopeGap,
+  hostedProjectTool,
   isValidSnapshotScope,
   matchesProjectScope,
 } from './logins-scope'
@@ -1231,10 +1232,15 @@ export class LoginStore {
   snapshot(
     machine: string,
     full: boolean,
-    options: { collaborator?: boolean; allowedProjects?: readonly string[] } = {},
+    options: {
+      collaborator?: boolean
+      allowedProjects?: readonly string[]
+      hostedProjects?: 'all' | readonly string[]
+    } = {},
   ): LoginSnapshot {
     const index = this.read()
-    const effectiveFull = options.collaborator === true ? false : full
+    const effectiveFull =
+      options.collaborator !== true && options.hostedProjects === undefined && full
     const allowedProjects =
       options.allowedProjects !== undefined
         ? new Set(
@@ -1243,6 +1249,8 @@ export class LoginStore {
         : null
     const entries = index.entries.filter((entry) => {
       if (policy.localFiles.includes(entry.file) || entry.localOnly === true) return false
+      if (options.hostedProjects !== undefined)
+        return entry.machines.includes(machine) && hostedProjectTool(entry, options.hostedProjects)
       if (options.collaborator === true) {
         if (entry.verifierOnly || !entry.machines.includes(machine)) return false
         const scoped = Array.isArray(entry.projects)
@@ -1275,30 +1283,36 @@ export class LoginStore {
         .map((entry) => ({ entry, value: privateFile(join(this.folder, entry.file)).toString() })),
       tombstones: effectiveFull ? index.tombstones || {} : {},
       revocations,
-      assignments: Object.fromEntries(
-        Object.entries(index.assignmentVersions || {}).map(([session, item]) => [
-          session,
-          effectiveFull
-            ? item
-            : {
-                revision:
-                  [
-                    item.revision,
-                    ...index.entries
-                      .filter((entry) => entry.lab && item.targets.includes(entry.lab.target))
-                      .flatMap((entry) => (entry.revision ? [entry.revision] : [])),
-                  ]
-                    .sort(compareLoginRevision)
-                    .at(-1) || item.revision,
-                targets: item.targets.filter((target) => targets.has(target)),
-              },
-        ]),
-      ),
-      audit: this.trim(
-        effectiveFull
-          ? index.audit
-          : index.audit.filter((event) => entries.some((entry) => entry.name === event.name)),
-      ),
+      assignments:
+        options.hostedProjects !== undefined
+          ? {}
+          : Object.fromEntries(
+              Object.entries(index.assignmentVersions || {}).map(([session, item]) => [
+                session,
+                effectiveFull
+                  ? item
+                  : {
+                      revision:
+                        [
+                          item.revision,
+                          ...index.entries
+                            .filter((entry) => entry.lab && item.targets.includes(entry.lab.target))
+                            .flatMap((entry) => (entry.revision ? [entry.revision] : [])),
+                        ]
+                          .sort(compareLoginRevision)
+                          .at(-1) || item.revision,
+                      targets: item.targets.filter((target) => targets.has(target)),
+                    },
+              ]),
+            ),
+      audit:
+        options.hostedProjects !== undefined
+          ? []
+          : this.trim(
+              effectiveFull
+                ? index.audit
+                : index.audit.filter((event) => entries.some((entry) => entry.name === event.name)),
+            ),
     }
   }
   mergeSnapshot(snapshot: LoginSnapshot, machine = loginMachine()): boolean {

@@ -5,6 +5,7 @@ const FLEET_BIN = execArgv('', [])[0] as string
 import { HttpError } from '@aico/shared/http'
 import { describe, expect, it, vi } from 'vitest'
 import type { HostEntry } from '../hosts'
+import { HostedToolLoginError } from '../logins-scope'
 import type { PeerAnswer } from '../peer-http'
 import {
   HostAdmin,
@@ -419,6 +420,17 @@ describe('sign in and out', () => {
     expect(status).toBe(200)
     expect(answer).toMatchObject({ signedIn: true })
     expect(fetches).toMatchObject([{ url: 'vm-1/claude-code', method: 'PUT' }])
+    expect(peerCalls).toEqual([])
+  })
+
+  it('explains how to sign in when a collaborator VM lacks a project grant', async () => {
+    const { admin, peerCalls } = setup({
+      grant: async () => {
+        throw new HostedToolLoginError()
+      },
+    })
+    const error = await refusal(admin.signInOut('vm-1', 'claude-code', { action: 'sign_in' }))
+    expect(error.extra.reason).toContain('Sign in on the collaborator VM')
     expect(peerCalls).toEqual([])
   })
 

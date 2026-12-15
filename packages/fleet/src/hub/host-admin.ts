@@ -10,6 +10,7 @@ import type { ToolLogin, ToolLoginStatus } from '@aico/shared/tool-login'
 import { execArgv, requestExec } from '../exec'
 import { type HostEntry, hostsFilePath } from '../hosts'
 import { linkPaths } from '../link'
+import { HostedToolLoginError } from '../logins-scope'
 import { type PeerAnswer, PeerUnavailable, peerRequest } from '../peer-http'
 import { pushToolLogins, setToolGrant } from '../secrets'
 import { readSettings } from '../settings'
@@ -397,8 +398,8 @@ export class HostAdmin {
 
   /** Per-machine tool grants live with fleet config; delivery uses the pinned link. */
   private async grant(name: string, tool: string, granted: boolean): Promise<void> {
-    if (this.deps.grant) return this.deps.grant(name, tool, granted)
     try {
+      if (this.deps.grant) return await this.deps.grant(name, tool, granted)
       const settings = readSettings(this.deps.env, '')
       if (!settings) throw new Error('Fleet is not configured')
       setToolGrant(settings, name, tool, granted, this.deps.env)
@@ -417,11 +418,14 @@ export class HostAdmin {
         )
         if (result.code !== 0) throw new Error('Peer refused login removal')
       }
-    } catch {
+    } catch (error) {
       throw new HttpError(502, 'login_delivery_failed', {
         host: name,
         tool,
-        reason: 'Could not deliver the tool login over the approved fleet link',
+        reason:
+          error instanceof HostedToolLoginError
+            ? error.message
+            : 'Could not deliver the tool login over the approved fleet link',
       })
     }
   }

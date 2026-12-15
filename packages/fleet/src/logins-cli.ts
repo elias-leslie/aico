@@ -1,7 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { fstatSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { probeLoginPage } from './login-probe'
 import {
   LOGIN_KINDS,
@@ -17,6 +16,7 @@ import {
   loginPolicy,
 } from './logins'
 import { LoginClient } from './logins-client'
+import { readUsersConfigSummary, type UsersConfigEntry } from './logins-scope'
 import { privateFile } from './secret-files'
 
 type LoginLine = {
@@ -101,71 +101,6 @@ function commandUsage(command: string): string {
     return false
   })
   return picked.length ? `${picked.join('\n')}\n` : `${LOGINS_USAGE}\n`
-}
-
-interface UsersConfigEntry {
-  email: string
-  role: 'owner' | 'collaborator'
-  permissions?: { projects?: 'all' | string[] }
-  executionHosts: string[] | 'all'
-}
-
-interface UsersConfigSummary {
-  malformed?: boolean
-  users: UsersConfigEntry[]
-}
-
-function readUsersConfigSummary(env: NodeJS.ProcessEnv): UsersConfigSummary | null {
-  const explicit = env.AICO_USERS_CONFIG?.trim()
-  const home = env.HOME?.trim() || (env === process.env ? homedir() : '')
-  const path = explicit || (home ? join(home, '.config', 'aico', 'users.json') : '')
-  if (!path) return null
-  try {
-    const parsed = JSON.parse(readFileSync(path, 'utf8')) as { users?: unknown }
-    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users)) {
-      return { malformed: true, users: [] }
-    }
-    const users: UsersConfigEntry[] = []
-    for (const raw of parsed.users) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
-        return { malformed: true, users: [] }
-      const rec = raw as Record<string, unknown>
-      const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : ''
-      const role = rec.role === 'owner' || rec.role === 'collaborator' ? rec.role : null
-      if (!email || !role || users.some((u) => u.email === email))
-        return { malformed: true, users: [] }
-      const perms =
-        rec.permissions && typeof rec.permissions === 'object' && !Array.isArray(rec.permissions)
-          ? (rec.permissions as {
-              projects?: 'all' | string[]
-              hosts?: unknown
-              executionHosts?: unknown
-            })
-          : undefined
-      // The hub stores machine grants under permissions.hosts. A legacy
-      // collaborator with no host information cannot establish a personal hub.
-      const grants = [rec.hosts, rec.executionHosts, perms?.hosts, perms?.executionHosts].filter(
-        (v) => v !== undefined,
-      )
-      const executionHosts: string[] = []
-      for (const grant of grants) {
-        if (grant === 'all') continue
-        if (!Array.isArray(grant) || grant.some((h) => typeof h !== 'string' || !h.trim()))
-          return { malformed: true, users: [] }
-        executionHosts.push(...grant.map((h) => h.trim().toLowerCase()))
-      }
-      users.push({
-        email,
-        role,
-        executionHosts: !grants.length || grants.includes('all') ? 'all' : executionHosts,
-        ...(perms ? { permissions: perms } : {}),
-      })
-    }
-    return { users }
-  } catch (error) {
-    if (!explicit && (error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    return { malformed: true, users: [] }
-  }
 }
 
 export interface TrustedSessionMetadata {

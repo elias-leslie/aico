@@ -1,10 +1,16 @@
 import { join } from 'node:path'
 import { LoginError, type LoginSnapshot, LoginStore } from './logins'
+import { HostedToolLoginError, hostedWorkerProjects, isHostedWorker } from './logins-scope'
 import { requestLoginWire } from './logins-wire'
 import type { FleetSettings } from './settings'
 import { effectivePeerRole, readPins } from './trust'
 
-export async function pushLoginGrants(settings: FleetSettings, machine: string, env = process.env) {
+export async function pushLoginGrants(
+  settings: FleetSettings,
+  machine: string,
+  env = process.env,
+  tool?: string,
+) {
   const pins = readPins(settings.allowlist)
   const recipient = pins.find((pin) => pin.name === machine)
   const recipientRole = effectivePeerRole(recipient, settings)
@@ -18,7 +24,14 @@ export async function pushLoginGrants(settings: FleetSettings, machine: string, 
   if (recipientRole === 'collaborator')
     throw new LoginError('Collaborator peers do not receive fleet login snapshots')
   const store = new LoginStore(env)
-  const snapshot = store.snapshot(machine, recipientRole === 'full')
+  const hosted = isHostedWorker(machine, recipientRole)
+  const snapshot = store.snapshot(
+    machine,
+    recipientRole === 'full',
+    hosted ? { hostedProjects: hostedWorkerProjects(machine, env) } : {},
+  )
+  if (hosted && tool && !snapshot.entries.some(({ entry }) => entry.tool?.tool === tool))
+    throw new HostedToolLoginError()
   const answer = JSON.parse(
     await requestLoginWire(
       join(settings.peerRoot, machine, 'logins.sock'),

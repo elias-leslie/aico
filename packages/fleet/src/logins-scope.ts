@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
 // Fail-closed project, collaborator, and ownerEmail scoping for Logins.
 //
 // An unscoped login (omitted or empty `projects`) is a personal login: the hub owner
@@ -155,4 +159,124 @@ export function isValidSnapshotScope(entry: LoginScopeTarget): boolean {
     return false
   }
   return true
+}
+
+export interface UsersConfigEntry {
+  email: string
+  role: 'owner' | 'collaborator'
+  permissions?: { projects?: 'all' | string[]; hosts?: unknown }
+  executionHosts: string[] | 'all'
+}
+
+interface UsersConfigSummary {
+  malformed?: boolean
+  dedicatedHosts?: unknown
+  users: UsersConfigEntry[]
+}
+
+export function readUsersConfigSummary(env: NodeJS.ProcessEnv): UsersConfigSummary | null {
+  const explicit = env.AICO_USERS_CONFIG?.trim()
+  const home = env.HOME?.trim() || (env === process.env ? homedir() : '')
+  const path = explicit || (home ? join(home, '.config', 'aico', 'users.json') : '')
+  if (!path) return null
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+      users?: unknown
+      dedicatedHosts?: unknown
+    }
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.users)) {
+      return { malformed: true, users: [] }
+    }
+    const users: UsersConfigEntry[] = []
+    for (const raw of parsed.users) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+        return { malformed: true, users: [] }
+      const rec = raw as Record<string, unknown>
+      const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : ''
+      const role = rec.role === 'owner' || rec.role === 'collaborator' ? rec.role : null
+      if (!email || !role || users.some((u) => u.email === email))
+        return { malformed: true, users: [] }
+      const perms =
+        rec.permissions && typeof rec.permissions === 'object' && !Array.isArray(rec.permissions)
+          ? (rec.permissions as {
+              projects?: 'all' | string[]
+              hosts?: unknown
+              executionHosts?: unknown
+            })
+          : undefined
+      // The hub stores machine grants under permissions.hosts. A legacy
+      // collaborator with no host information cannot establish a personal hub.
+      const grants = [rec.hosts, rec.executionHosts, perms?.hosts, perms?.executionHosts].filter(
+        (v) => v !== undefined,
+      )
+      const executionHosts: string[] = []
+      for (const grant of grants) {
+        if (grant === 'all') continue
+        if (!Array.isArray(grant) || grant.some((h) => typeof h !== 'string' || !h.trim()))
+          return { malformed: true, users: [] }
+        executionHosts.push(...grant.map((h) => h.trim().toLowerCase()))
+      }
+      users.push({
+        email,
+        role,
+        executionHosts: !grants.length || grants.includes('all') ? 'all' : executionHosts,
+        ...(perms ? { permissions: perms } : {}),
+      })
+    }
+    return { users, dedicatedHosts: parsed.dedicatedHosts }
+  } catch (error) {
+    if (!explicit && (error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    return { malformed: true, users: [] }
+  }
+}
+
+// A hosted collaborator VM is a fleet worker for shell access. It is not a
+// personal machine and its agents cannot speak for the owner's login store.
+export function isHostedWorker(machine: string, role: string | undefined): boolean {
+  return role === 'worker' && machine.trim().toLowerCase().startsWith('collab-')
+}
+
+export class HostedToolLoginError extends Error {
+  constructor() {
+    super('Sign in on the collaborator VM or grant a tool login scoped to a shared project.')
+  }
+}
+
+export function hostedWorkerProjects(machine: string, env: NodeJS.ProcessEnv): 'all' | string[] {
+  const config = readUsersConfigSummary(env)
+  const reserved = config?.dedicatedHosts
+  if (!reserved || typeof reserved !== 'object' || Array.isArray(reserved)) return []
+  const host = machine.trim().toLowerCase()
+  const matches = Object.entries(reserved).filter(([key]) => key.trim().toLowerCase() === host)
+  const email = matches.length === 1 ? matches[0]?.[1] : undefined
+  if (typeof email !== 'string') return []
+  const user = config?.users.find((u) => u.email === email.trim().toLowerCase())
+  if (user?.role !== 'collaborator') return []
+  const { hosts, projects } = user.permissions ?? {}
+  if (
+    hosts !== 'all' &&
+    (!Array.isArray(hosts) || !hosts.some((h) => h.trim().toLowerCase() === host))
+  )
+    return []
+  if (projects === 'all') return 'all'
+  if (
+    !Array.isArray(projects) ||
+    projects.some((p) => typeof p !== 'string' || !LOGIN_PROJECT_ID.test(p.trim().toLowerCase()))
+  )
+    return []
+  return normalizeLoginProjects(projects)
+}
+
+/** Machine grants are checked separately. Never forward site logins, backups or personal logins. */
+export function hostedProjectTool(
+  entry: LoginScopeTarget & { kind: string; lab?: unknown; verifierOnly?: boolean },
+  projects: 'all' | readonly string[],
+): boolean {
+  return (
+    (entry.kind === 'tool login' || entry.kind === 'API key') &&
+    !entry.lab &&
+    !entry.localOnly &&
+    !entry.verifierOnly &&
+    normalizeLoginProjects(entry.projects).some((id) => projects === 'all' || projects.includes(id))
+  )
 }

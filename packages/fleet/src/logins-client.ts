@@ -10,6 +10,7 @@ import {
   loginPolicy,
 } from './logins'
 import { pushLoginGrants } from './logins-delivery'
+import { hostedProjectTool, isHostedWorker } from './logins-scope'
 import { requestLoginWire } from './logins-wire'
 import { readSettings } from './settings'
 import { effectivePeerRole, type FleetRole, readPins } from './trust'
@@ -49,12 +50,11 @@ const reads = new Set<Operation>([
 ])
 export function loginPeers(env = process.env) {
   const settings = readSettings(env, '')
-  const full = settings
-    ? readPins(settings.allowlist).some(
-        (pin) => pin.name === settings.machine && pin.role === 'full',
-      )
-    : true
   const pins = settings ? readPins(settings.allowlist) : []
+  const local = pins.find((pin) => pin.name === settings?.machine)
+  const full = !settings || local?.role === 'full'
+  if (local && isHostedWorker(local.name, local.role))
+    return { settings, full, peers: [], hosted: true }
   const peers =
     settings?.peers
       .filter((peer) =>
@@ -67,7 +67,7 @@ export function loginPeers(env = process.env) {
         }
         return rank(a.name) - rank(b.name) || a.name.localeCompare(b.name)
       }) || []
-  return { settings, full, peers }
+  return { settings, full, peers, hosted: false }
 }
 function perform(store: LoginStore, request: LoginRequest): unknown {
   const { operation, args, caller } = request
@@ -175,12 +175,14 @@ export async function loginRpc(input: string, env = process.env): Promise<string
     // Read before the write, so a broken allowlist can't turn a saved change into an error.
     const fullPeers = new Set<string>()
     const collaboratorPeers = new Set<string>()
+    const hostedWorkers = new Set<string>()
     try {
       if (settings)
         for (const pin of readPins(settings.allowlist)) {
           const effective = effectivePeerRole(pin, settings)
           if (effective === 'full') fullPeers.add(pin.name)
           else if (effective === 'collaborator') collaboratorPeers.add(pin.name)
+          else if (isHostedWorker(pin.name, effective)) hostedWorkers.add(pin.name)
         }
     } catch {
       for (const peer of settings ? settings.peers : []) {
@@ -206,14 +208,35 @@ export async function loginRpc(input: string, env = process.env): Promise<string
           ? [peer.name]
           : [],
       )
+      const skipped = targetPeers.flatMap((peer, i) => {
+        const delivery = deliveries[i]
+        if (!hostedWorkers.has(peer.name) || delivery?.status !== 'fulfilled') return []
+        for (const [name, current] of after) {
+          if (
+            current.machines.includes(peer.name) &&
+            !delivery.value.includes(name) &&
+            JSON.stringify(before.get(name)?.revision) !== JSON.stringify(current.revision)
+          )
+            return [peer.name]
+        }
+        return []
+      })
+      const warnings: string[] = []
       if (waiting.length)
+        warnings.push(
+          waiting.length === 1
+            ? `${waiting[0]} is offline and gets this change when it's back`
+            : `${waiting.join(' and ')} are offline and get this change when they're back`,
+        )
+      if (skipped.length)
+        warnings.push(
+          `Login saved but not sent to ${skipped.join(' and ')}. Collaborator VMs only receive tool logins and API keys granted to the VM and scoped to a shared project.`,
+        )
+      if (warnings.length)
         return JSON.stringify({
           ok: true,
           value: result ?? null,
-          warning:
-            waiting.length === 1
-              ? `${waiting[0]} is offline and gets this change when it's back`
-              : `${waiting.join(' and ')} are offline and get this change when they're back`,
+          warning: warnings.join('. '),
         })
     }
     return JSON.stringify({ ok: true, value: result ?? null })
@@ -237,6 +260,11 @@ export class LoginClient {
       request: LoginRequest = { operation, args, caller }
     this.warning = ''
     this.offline = false
+    if (authority.hosted) {
+      if (!reads.has(operation))
+        throw new LoginError('Manage project login grants on the owner hub.')
+      return perform(this.local, request) as T
+    }
     if (authority.full) {
       const response = JSON.parse(await loginRpc(JSON.stringify(request), this.env)) as {
         ok: boolean
@@ -360,7 +388,8 @@ export async function loginPeerRpc(
   localFull?: boolean,
 ): Promise<string> {
   try {
-    if (role === 'collaborator') throw new LoginError('Collaborator peers cannot access hub logins')
+    if (role === 'collaborator' || isHostedWorker(peer, role))
+      throw new LoginError('Collaborator peers cannot access hub logins')
     const request = JSON.parse(input) as LoginRequest & {
       snapshot?: import('./logins').LoginSnapshot
     }
@@ -374,6 +403,15 @@ export async function loginPeerRpc(
         )
       if (request.snapshot.full !== full)
         throw new LoginError('Login snapshot does not match this peer role')
+      if (
+        !full &&
+        isHostedWorker(settings.machine, 'worker') &&
+        (request.snapshot.entries.some(({ entry }) => !hostedProjectTool(entry, 'all')) ||
+          request.snapshot.audit.length ||
+          Object.keys(request.snapshot.assignments).length ||
+          Object.keys(request.snapshot.tombstones).length)
+      )
+        throw new LoginError('Collaborator VMs only accept shared project tool logins')
       request.snapshot.source = peer
       const changed = new LoginStore(env).mergeSnapshot(request.snapshot, settings.machine)
       if (changed && full) {

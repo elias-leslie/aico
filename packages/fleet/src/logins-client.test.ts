@@ -4,7 +4,9 @@ import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LoginStore, loginMachine } from './logins'
 import { LoginClient, loginPeerRpc, loginRpc } from './logins-client'
+import { pushLoginGrants } from './logins-delivery'
 import { writePrivate } from './secret-files'
+import { setToolGrant } from './secrets'
 import { fleetFile } from './settings'
 
 const mocks = vi.hoisted(() => ({ exec: vi.fn() }))
@@ -15,6 +17,7 @@ vi.mock('./trust', async (importOriginal) => ({
     { name: loginMachine(), role: path === '/full-pins' ? 'full' : 'worker' },
     { name: 'full-peer', role: 'full' },
     { name: 'worker-peer', role: 'worker' },
+    { name: 'collab-worker', role: 'worker' },
     { name: 'collab-peer', role: 'collaborator' },
   ],
 }))
@@ -130,6 +133,135 @@ it('names the offline machines a change is waiting for, and only those', async (
   expect(client.warning).toBe('')
   await client.edit('saved', { notes: 'n' }, owner)
   expect(client.warning).toBe("worker-peer is offline and gets this change when it's back")
+})
+
+it('restricts a hosted collaborator worker to machine-granted project tools without owner RPC, activity or assignments', async () => {
+  const env = environment()
+  const config = JSON.parse((await import('node:fs')).readFileSync(fleetFile(env), 'utf8'))
+  config.allowlist = '/full-pins'
+  const machine = 'collab-worker'
+  config.peers = [{ name: machine, endpoint: { address: '127.0.0.1', port: 11004 } }]
+  writePrivate(fleetFile(env), JSON.stringify(config))
+  const usersFile = join(env.HOME, '.config', 'aico', 'users.json')
+  const email = 'guest@example.org'
+  const permissions = { hosts: [machine], projects: ['shared'] }
+  const directory = {
+    users: [{ email, role: 'collaborator', permissions }],
+    dedicatedHosts: { [machine]: email },
+  }
+  const store = new LoginStore(env)
+  for (const name of [
+    'private',
+    'shared-key',
+    'other-key',
+    'local-key',
+    'password',
+    'unassigned',
+  ]) {
+    store.set(
+      name,
+      'fixture',
+      {
+        kind: name === 'password' ? 'password' : 'API key',
+        machines: name === 'unassigned' ? [] : [machine],
+      },
+      owner,
+    )
+    if (name !== 'private')
+      store.setScope(name, owner, {
+        projects: [name === 'other-key' ? 'other' : 'shared'],
+        localOnly: name === 'local-key',
+      })
+  }
+  store.assign('owner-session', ['owner-target'], owner)
+  mocks.exec.mockResolvedValue(JSON.stringify({ ok: true }))
+  for (const users of [
+    undefined,
+    directory.users,
+    { ...directory, dedicatedHosts: {} },
+    {
+      ...directory,
+      users: [{ email, role: 'collaborator', permissions: { projects: ['shared'], hosts: [] } }],
+    },
+  ]) {
+    if (users) writePrivate(usersFile, JSON.stringify(users))
+    expect(await pushLoginGrants(config, machine, env)).toEqual([])
+  }
+  writePrivate(usersFile, JSON.stringify(directory))
+  expect(await pushLoginGrants(config, machine, env)).toEqual(['shared-key'])
+  const snapshot = JSON.parse(mocks.exec.mock.calls.at(-1)?.[1]).snapshot
+  expect(snapshot).toMatchObject({ full: false, assignments: {}, audit: [], tombstones: {} })
+  expect(snapshot.entries).toHaveLength(1)
+  expect(JSON.stringify(snapshot)).not.toContain('owner-session')
+  const workerEnv = environment(false)
+  const receive = async (copy: unknown) =>
+    JSON.parse(
+      await loginPeerRpc(
+        JSON.stringify({ operation: 'sync', snapshot: copy }),
+        'full-peer',
+        'full',
+        workerEnv,
+        { ...config, machine },
+        false,
+      ),
+    )
+  expect((await receive(store.snapshot(machine, false))).ok).toBe(false)
+  expect((await receive(snapshot)).ok).toBe(true)
+  const worker = new LoginStore(workerEnv)
+  expect(worker.list().map((entry) => entry.name)).toEqual(['shared-key'])
+  for (const operation of ['catalog', 'value', 'allow', 'assign']) {
+    const response = JSON.parse(
+      await loginPeerRpc(
+        JSON.stringify({ operation, caller: owner, args: ['private'] }),
+        machine,
+        'worker',
+        env,
+        config,
+        true,
+      ),
+    )
+    expect(response).toMatchObject({
+      ok: false,
+      error: 'Collaborator peers cannot access hub logins',
+    })
+  }
+  const client = new LoginClient(env)
+  await client.grant('private', 'machine', machine, true, owner)
+  expect(client.warning).toContain('not sent to collab-worker')
+  permissions.projects = []
+  writePrivate(usersFile, JSON.stringify(directory))
+  expect(await pushLoginGrants(config, machine, env)).toEqual([])
+  expect((await receive(JSON.parse(mocks.exec.mock.calls.at(-1)?.[1]).snapshot)).ok).toBe(true)
+  expect(worker.list()).toEqual([])
+})
+
+it('does not grant the whole tool subscription when the worker only has a shared project', async () => {
+  const env = environment()
+  const config = JSON.parse((await import('node:fs')).readFileSync(fleetFile(env), 'utf8'))
+  const machine = 'collab-worker'
+  config.allowlist = '/full-pins'
+  config.peers = [{ name: machine, endpoint: { address: '127.0.0.1', port: 11004 } }]
+  const store = new LoginStore(env)
+  const tool = { tool: 'pi', name: 'opencode-go', file: 'project-tool', envVar: 'OPENCODE_API_KEY' }
+  store.set(tool.file, 'fixture', { kind: 'tool login', tool }, owner)
+  const email = 'guest@example.org'
+  writePrivate(
+    join(env.HOME, '.config', 'aico', 'users.json'),
+    JSON.stringify({
+      dedicatedHosts: { [machine]: email },
+      users: [
+        { email, role: 'collaborator', permissions: { hosts: [machine], projects: ['shared'] } },
+      ],
+    }),
+  )
+  expect(() => setToolGrant(config, machine, tool.tool, true, env)).toThrow('shared project')
+  expect(store.show(tool.file, owner).machines).not.toContain(machine)
+  store.setScope(tool.file, owner, { projects: ['shared'] })
+  setToolGrant(config, machine, tool.tool, true, env)
+  mocks.exec.mockResolvedValue(JSON.stringify({ ok: true }))
+  expect(await pushLoginGrants(config, machine, env, tool.tool)).toEqual([tool.file])
+  setToolGrant(config, machine, tool.tool, false, env)
+  expect(await pushLoginGrants(config, machine, env)).toEqual([])
 })
 
 it('refuses loginPeerRpc from collaborator peers and never broadcasts login snapshots to them', async () => {
