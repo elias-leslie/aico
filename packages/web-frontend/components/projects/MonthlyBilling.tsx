@@ -645,14 +645,6 @@ export function MonthlyBilling({
     saved,
     setSection,
   ])
-  useEffect(() => {
-    if (!receiptLink || section !== 'Overview') return
-    const area = document.getElementById('billing-refresh')
-    area?.focus()
-    area?.scrollIntoView?.({ block: 'start' })
-    if (!area) setLinkProblem('There’s no retainer refresh to review.')
-    setReceiptLink(false)
-  }, [receiptLink, section])
   const [mailProblem, setMailProblem] = useState('')
   useEffect(() => {
     if (!window.location.hash.startsWith('#mail-')) return
@@ -681,6 +673,17 @@ export function MonthlyBilling({
         : undefined,
     retry: false,
   })
+  // Before the statement loads the page can be too short to scroll the
+  // receipt controls into view. A failed preview still allows payment entry.
+  const loadingStatement = !saved && !before && preview.isPending
+  useEffect(() => {
+    if (!receiptLink || loadingStatement || section !== 'Overview') return
+    const area = document.getElementById('billing-refresh')
+    area?.focus()
+    area?.scrollIntoView?.({ block: 'start' })
+    if (!area) setLinkProblem('There’s no retainer refresh to review.')
+    setReceiptLink(false)
+  }, [receiptLink, section, loadingStatement])
   const result = preview.data
   const ready = result?.ok ? result : undefined
   // A failed background refresh must not unmount a draft with unsaved edits.

@@ -9,7 +9,7 @@ import {
   within,
 } from '@testing-library/react'
 import type { ComponentProps } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type {
   BillingCycle,
   BillingMailDraft,
@@ -393,12 +393,22 @@ describe('Reviewing project time', () => {
         '',
         '/?id=orchard&billingFrom=2027-11-12#billing-refresh',
       )
+      let balanceMounted = false
+      const focus = (event: FocusEvent) => {
+        if ((event.target as HTMLElement)?.id === 'billing-refresh')
+          balanceMounted = !!document.querySelector(
+            'progress,[role="progressbar"]',
+          )
+      }
+      document.addEventListener('focusin', focus)
+      onTestFinished(() => document.removeEventListener('focusin', focus))
       const { writes } = setupCycle(refreshMail, {
         mode: 'replenishing',
         refresh: { ...refresh, status },
       })
       await screen.findByRole('progressbar')
       expect(document.getElementById('billing-refresh')).toHaveFocus()
+      expect(balanceMounted).toBe(true)
       expect(screen.queryByText('Request refresh')).toBeNull()
       fireEvent.click(button('Record payment'))
       expect(writes).not.toHaveBeenCalled()
