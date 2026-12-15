@@ -357,9 +357,10 @@ class Grants:
             if source == "browser":
                 return {"rp": urlsplit(self.cfg["public_url"]).hostname, "keys": [
                     {"credential_id": ref.split(":", 1)[1], "public_key": entry["public_key"],
-                     "fingerprint": entry["fingerprint"]}
+                     "fingerprint": entry["fingerprint"], **({"name": entry["name"]} if "name" in entry else {})}
                     for ref, entry in registered.items() if ref.startswith("browser:")]}
-            return {"keys": [{"phone": ref.split(":", 1)[1], "fingerprint": entry["fingerprint"]}
+            return {"keys": [{"phone": ref.split(":", 1)[1], "fingerprint": entry["fingerprint"],
+                              **({"name": entry["name"]} if "name" in entry else {})}
                              for ref, entry in registered.items() if ref.startswith("phone:")]}
         device = grant_keys.device_id(source, msg)
         ref = f"{source}:{device}"
@@ -422,6 +423,22 @@ class Grants:
         op = msg.get("op")
         if op in ("list", "open"):
             return self.public() if op == "list" else {"ids": [r["id"] for r in self.state["requests"] if r["state"] == "pending"]}
+        if op == "key-name":
+            # Display metadata follows this registration. It never selects a signer
+            # or changes the identity bound to a pending challenge.
+            name = msg.get("name")
+            if not isinstance(name, str) or len(name) > 40 or not name.isprintable():
+                raise ValueError("Use a name of up to 40 printable characters.")
+            matches = [e for e in self.state.get("approvers", {}).values()
+                       if e["fingerprint"] == msg.get("fingerprint")]
+            if len(matches) != 1:
+                raise ValueError("Could not identify this key. Refresh the list.")
+            if name.strip():
+                matches[0]["name"] = name.strip()
+            else:
+                matches[0].pop("name", None)
+            self.save()
+            return {"ok": True}
         if isinstance(op, str) and op.startswith(("phone-", "browser-")):
             return self.remote(msg, uid)
         if op == "request":

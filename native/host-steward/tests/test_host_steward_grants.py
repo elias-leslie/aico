@@ -338,6 +338,9 @@ def test_browser_key_requires_desktop_uv_and_matching_origin_for_every_decision(
     assert browser("status")["state"] == "registered"
     assert not notices and not resolved
     assert browser("keys")["keys"] == [{**fields, "fingerprint": enrollment["fingerprint"]}]
+    svc.handle({"op": "key-name", "fingerprint": enrollment["fingerprint"], "name": "Keychain"}, svc.owner)
+    assert browser("keys")["keys"][0]["name"] == "Keychain"
+    assert browser("status")["state"] == "registered"
     assert phone_call(svc, {}, "keys")["keys"] == []
     assert not svc.public()["grants"]
 
@@ -365,6 +368,36 @@ def test_browser_key_requires_desktop_uv_and_matching_origin_for_every_decision(
     assert not browser("keys")["keys"] and not svc.public()["grants"]
     with pytest.raises(ValueError):
         browser("challenge", id=other, decision="approve")
+
+
+def test_name_changes_only_the_selected_registration_and_does_not_sign_anything(service):
+    svc, desktop, _, _, _ = service
+    key = ec.generate_private_key(ec.SECP256R1())
+    fields = phone_fields(key)
+    enroll(svc, desktop, fields)
+    phone, = phone_call(svc, {}, "keys")["keys"]
+    change = {"op": "key-name", "fingerprint": phone["fingerprint"], "name": "Pixel"}
+    rid = request(svc, "test")
+    signed_answer = phone_answer(svc, key, fields, rid)
+    for invalid in (None, 1, "X" * 41, "key\nname", "left\u202eright"):
+        with pytest.raises(ValueError):
+            svc.handle({**change, "name": invalid}, svc.owner)
+    with pytest.raises(ValueError):
+        svc.handle(change, svc.owner + 1)
+    with pytest.raises(ValueError):
+        svc.handle({**change, "fingerprint": phone["fingerprint"][-6:]}, svc.owner)
+    assert svc.handle(change, svc.owner) == {"ok": True}
+    assert phone_call(svc, {}, "keys")["keys"] == [{**phone, "name": "Pixel"}]
+    assert not svc.public()["grants"]
+    assert phone_call(svc, fields, "answer", **signed_answer)["state"] == "approved"
+    svc.handle({**change, "name": "  "}, svc.owner)
+    assert phone_call(svc, {}, "keys")["keys"] == [phone]
+    svc.handle(change, svc.owner)
+    phone_call(svc, fields, "revoke")
+    with pytest.raises(ValueError):
+        svc.handle(change, svc.owner)
+    enroll(svc, desktop, fields, count=2)
+    assert phone_call(svc, {}, "keys")["keys"] == [phone]
 
 
 def test_phone_replacement_and_desktop_revocation_are_scoped(service, monkeypatch, capsys):

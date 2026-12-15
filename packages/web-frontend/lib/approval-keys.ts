@@ -1,14 +1,18 @@
 import { apiFetch } from './api-fetch'
 
-export interface BrowserKey {
+export interface ApprovalKey {
+  fingerprint: string
+  name?: string
+}
+
+export interface BrowserKey extends ApprovalKey {
   credential_id: string
   public_key: string
-  fingerprint: string
 }
 
 export interface ApprovalKeys {
   browser: { rp: string; keys: BrowserKey[] }
-  phones: { keys: Array<{ phone: string; fingerprint: string }> }
+  phones: { keys: Array<ApprovalKey & { phone: string }> }
 }
 
 export interface GrantPrompt {

@@ -1,9 +1,10 @@
 'use client'
 
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '@/lib/api-fetch'
 import {
+  type ApprovalKey,
   type ApprovalKeys,
   type BrowserKey,
   decideInBrowser,
@@ -35,6 +36,10 @@ function failure(e: unknown) {
 
 type Request = Partial<GrantPrompt> & { mobile_approval?: boolean }
 
+function shortLabel(key: ApprovalKey, fallback = 'Key') {
+  return `${key.name || fallback} · ${key.fingerprint.slice(-6)}`
+}
+
 export function GrantDecision({ request }: { request: Request }) {
   const query = useKeys(request.mobile_approval === true)
   const client = useQueryClient()
@@ -44,7 +49,13 @@ export function GrantDecision({ request }: { request: Request }) {
   const busy = decisionPending !== null
   const browser = query.data?.browser
   const keys = browser?.keys ?? []
-  const key = keys.find((k) => k.credential_id === selected) ?? keys[0]
+  const key = selected
+    ? keys.find((k) => k.credential_id === selected)
+    : keys[0]
+  // Pin even the initial choice across a refresh that reorders or removes keys.
+  useEffect(() => {
+    if (!selected && key) setSelected(key.credential_id)
+  }, [selected, key])
   const { id, minutes, title, grant, agent, reason, expires } = request
   if (
     !request.mobile_approval ||
@@ -59,7 +70,7 @@ export function GrantDecision({ request }: { request: Request }) {
     return null
   if (query.isLoading) return <span role="status">Checking security keys…</span>
   if (
-    !key ||
+    !keys.length ||
     !browser ||
     location.hostname !== browser.rp ||
     location.protocol !== 'https:'
@@ -75,7 +86,7 @@ export function GrantDecision({ request }: { request: Request }) {
       >
         {query.isError
           ? 'Check approval keys'
-          : key
+          : keys.length
             ? 'Open secure Aico'
             : 'Set up a security key'}
       </a>
@@ -103,38 +114,183 @@ export function GrantDecision({ request }: { request: Request }) {
   }
   return (
     <>
-      {keys.length > 1 && (
+      {keys.length > 1 || !key ? (
         <select
           aria-label="Security key"
+          className="status-select min-w-0 max-w-full"
           disabled={busy}
-          value={key.credential_id}
+          value={key?.credential_id ?? ''}
           onChange={(e) => setSelected(e.target.value)}
         >
+          {!key && (
+            <option disabled value="">
+              Choose another key
+            </option>
+          )}
           {keys.map((k) => (
             <option key={k.credential_id} value={k.credential_id}>
-              Key · {k.fingerprint.slice(-6)}
+              {shortLabel(k)}
             </option>
           ))}
         </select>
-      )}
+      ) : key.name ? (
+        <span className="self-center break-all">{shortLabel(key)}</span>
+      ) : null}
       <button
         type="button"
         className="lantern-btn primary small"
-        disabled={busy}
-        onClick={() => void sign('approve', key, browser.rp)}
+        disabled={busy || !key}
+        onClick={() => key && void sign('approve', key, browser.rp)}
       >
         {decisionPending === 'approve' ? 'Checking key…' : 'Approve with key'}
       </button>
       <button
         type="button"
         className="lantern-btn small"
-        disabled={busy}
-        onClick={() => void sign('deny', key, browser.rp)}
+        disabled={busy || !key}
+        onClick={() => key && void sign('deny', key, browser.rp)}
       >
         {decisionPending === 'deny' ? 'Checking key…' : 'Deny'}
       </button>
       {error && <span role="alert">{error}</span>}
     </>
+  )
+}
+
+type Device = BrowserKey | ApprovalKeys['phones']['keys'][number]
+
+function KeyRow({
+  device,
+  busy,
+  remove,
+}: {
+  device: Device
+  busy: boolean
+  remove: (device: Device) => void
+}) {
+  const client = useQueryClient()
+  const [draft, setDraft] = useState<string | null>(null)
+  const input = useRef<HTMLInputElement>(null)
+  const renameButton = useRef<HTMLButtonElement>(null)
+  const editing = draft !== null
+  const wasEditing = useRef(false)
+  const phone = 'phone' in device
+  const kind = phone ? 'Phone' : 'Security key'
+  const label = shortLabel(device, kind)
+  const rename = useMutation({
+    mutationFn: async (value: string) => {
+      if (value.length > 40 || /\p{Cc}/u.test(value))
+        throw new Error('Use up to 40 characters without control characters.')
+      const result = await requestApproval<{ ok: boolean }>('keys/name', {
+        fingerprint: device.fingerprint,
+        name: value.trim(),
+      })
+      if (!result?.ok) throw new Error('Could not save this name.')
+    },
+    onSuccess: async () => {
+      await client.invalidateQueries({ queryKey: keysQuery })
+      setDraft(null)
+    },
+  })
+  useEffect(() => {
+    if (editing) {
+      input.current?.focus()
+      input.current?.select()
+    } else if (wasEditing.current) renameButton.current?.focus()
+    wasEditing.current = editing
+  }, [editing])
+  return (
+    <div
+      className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-3"
+      style={{ borderColor: 'var(--line)' }}
+    >
+      <div className="min-w-0">
+        <strong className="break-all">{device.name || kind}</strong>
+        <div className="text-sm" style={{ color: 'var(--mist)' }}>
+          {device.name && `${kind} · `}
+          <code className="break-all">{device.fingerprint}</code>
+        </div>
+      </div>
+      {editing ? (
+        <form
+          className="flex min-w-0 flex-wrap items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (!busy && !rename.isPending) rename.mutate(draft)
+          }}
+        >
+          <div className="lantern-field min-w-0 flex-auto">
+            <input
+              ref={input}
+              aria-label={`Name for ${label}`}
+              placeholder={phone ? 'Phone name' : 'Desktop or keychain'}
+              maxLength={40}
+              value={draft}
+              disabled={busy || rename.isPending}
+              onChange={(e) => {
+                setDraft(e.target.value)
+                if (rename.isError) rename.reset()
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  setDraft(null)
+                }
+              }}
+            />
+          </div>
+          <button
+            type="submit"
+            className="lantern-btn primary small"
+            disabled={busy || rename.isPending}
+          >
+            {rename.isPending
+              ? 'Saving…'
+              : device.name && !draft.trim()
+                ? 'Clear name'
+                : 'Save'}
+          </button>
+          <button
+            type="button"
+            className="lantern-btn small"
+            disabled={rename.isPending}
+            onClick={() => setDraft(null)}
+          >
+            Cancel
+          </button>
+          {rename.isError && (
+            <p className="w-full" role="alert">
+              {rename.error.message}
+            </p>
+          )}
+        </form>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          <button
+            ref={renameButton}
+            type="button"
+            className="lantern-btn small"
+            aria-label={`Rename ${label}`}
+            disabled={busy}
+            onClick={() => {
+              rename.reset()
+              setDraft(device.name ?? '')
+            }}
+          >
+            Rename
+          </button>
+          <button
+            type="button"
+            className="lantern-btn small"
+            aria-label={`Remove ${phone ? 'phone approval' : 'key'} for ${label}`}
+            disabled={busy}
+            onClick={() => remove(device)}
+          >
+            {phone ? 'Remove phone approval' : 'Remove key'}
+          </button>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -198,16 +354,22 @@ export function ApprovalKeySettings() {
       setBusy(false)
     }
   }
-  function remove(fingerprint: string, action: () => Promise<unknown>) {
+  function remove(device: Device) {
+    const { fingerprint } = device
     if (
       window.confirm(
-        'Remove ' +
-          fingerprint +
-          ' from Aico approvals? This also ends access approved with this key.',
+        `Remove ${shortLabel(device, 'phone' in device ? 'Phone' : 'Security key')} from Aico approvals? This also ends access approved with this device.\n\nFingerprint ${fingerprint}`,
       )
     )
       void run(async () => {
-        await action()
+        if ('phone' in device)
+          await requestApproval('phones/revoke', { phone: device.phone })
+        else
+          await requestApproval('browser/revoke', {
+            credential_id: device.credential_id,
+            public_key: device.public_key,
+            fingerprint,
+          })
         if (pending?.fingerprint === fingerprint) setPending(null)
       })
   }
@@ -298,43 +460,13 @@ export function ApprovalKeySettings() {
           Try your phone or key. This request gives no access.
         </p>
       )}
-      {active.map((k) => (
-        <div
-          key={k.credential_id}
-          className="mt-2 flex flex-wrap items-center justify-between gap-2"
-        >
-          Security key · {k.fingerprint}
-          <button
-            type="button"
-            className="lantern-btn small"
-            disabled={busy}
-            onClick={() =>
-              remove(k.fingerprint, () => requestApproval('browser/revoke', k))
-            }
-          >
-            Remove key
-          </button>
-        </div>
-      ))}
-      {phones.map((k) => (
-        <div
-          key={k.phone}
-          className="mt-2 flex flex-wrap items-center justify-between gap-2"
-        >
-          Phone · {k.fingerprint}
-          <button
-            type="button"
-            className="lantern-btn small"
-            disabled={busy}
-            onClick={() =>
-              remove(k.fingerprint, () =>
-                requestApproval('phones/revoke', { phone: k.phone }),
-              )
-            }
-          >
-            Remove phone approval
-          </button>
-        </div>
+      {[...active, ...phones].map((device) => (
+        <KeyRow
+          key={device.fingerprint}
+          device={device}
+          busy={busy}
+          remove={remove}
+        />
       ))}
     </details>
   )

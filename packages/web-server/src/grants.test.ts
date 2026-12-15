@@ -1,5 +1,33 @@
 import { describe, expect, it } from 'vitest'
-import { pendingGrants, remoteApproval } from './grants'
+import { pendingGrants, registerGrantRoutes, remoteApproval } from './grants'
+import { serveRoutes } from './testing'
+
+it('only forwards the complete key fingerprint and display name when renaming', async () => {
+  const calls: unknown[] = []
+  const api = await serveRoutes((router) =>
+    registerGrantRoutes(router, async (msg) => {
+      calls.push(msg)
+      return { ok: true }
+    }),
+  )
+  const fingerprint = 'ABCDEF1234567890'
+  const post = (body: unknown) =>
+    fetch(api.base + '/api/grants/keys/name', { method: 'POST', body: JSON.stringify(body) })
+  try {
+    expect((await post({ fingerprint: fingerprint.slice(-6), name: 'Travel' })).status).toBe(422)
+    expect((await post({ fingerprint, name: 'x'.repeat(41) })).status).toBe(422)
+    expect(
+      (await post({ fingerprint, op: 'use', name: 'Travel', decision: 'approve' })).status,
+    ).toBe(200)
+    expect((await post({ fingerprint, name: '' })).status).toBe(200)
+    expect(calls).toEqual([
+      { op: 'key-name', fingerprint, name: 'Travel' },
+      { op: 'key-name', fingerprint, name: '' },
+    ])
+  } finally {
+    await api.close()
+  }
+})
 
 describe('grant taps', () => {
   it('lists only pending requests using the root-owned link', async () => {

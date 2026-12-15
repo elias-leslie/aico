@@ -122,6 +122,17 @@ export async function remoteApproval(
 
 export function registerGrantRoutes(router: Router, run: GrantCall = grantCall): void {
   router.on(
+    'POST',
+    '/api/grants/keys/name',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const fingerprint = requiredString(body, 'fingerprint', { pattern: /^[A-F0-9]{16}$/ })
+      const name = requiredString(body, 'name', { max: 40 })
+      return run({ op: 'key-name', fingerprint, name })
+    },
+    { ownerOnly: true },
+  )
+  router.on(
     'GET',
     '/api/grants/keys',
     async () => {
