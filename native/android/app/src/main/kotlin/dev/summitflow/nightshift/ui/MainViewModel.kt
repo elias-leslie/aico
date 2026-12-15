@@ -266,7 +266,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun refresh() {
         val cfg = config.value ?: return
         if (!phoneOnline.value) return
-        val source = feed
+        // An answer can finish after onStop. The next foreground feed owns the next read.
+        val source = feed ?: return
         if (items.value.refreshing) { again = true; return }
         again = false
         val before = items.value.snapshot?.monitoring
@@ -314,7 +315,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (cfg !== config.value || source !== feed) return@launch
                 if (phoneChecks.value.revision != store.monitorRevision) loadPhoneChecks()
                 items.update {
-                    result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && source != null && phoneOnline.value)
+                    result.copy(snapshot = result.snapshot ?: it.snapshot, current = result.snapshot != null && phoneOnline.value)
                 }
             }
             // A newer health reply has the rules but not the full list or its latest observations.

@@ -491,6 +491,9 @@ private fun Pairing(vm: MainViewModel) {
         if (pending && pairing != PairUi.Working) {
             if (pairing == PairUi.Idle) Text("Aico hasn’t confirmed the new pairing yet.", color = Ns.amber)
             Button(onClick = vm::checkPairing) { Text("Check pairing") }
+            TextButton(onClick = { OpenLinkActivity.launchTab(ctx, "${BuildConfig.AICO_ORIGIN}/app") }) {
+                Text("Get a fresh pairing link")
+            }
         }
         val c = cfg
         if (c == null) {
@@ -522,7 +525,7 @@ private fun Pairing(vm: MainViewModel) {
                     ". Replacing it removes this phone’s approval key. You’ll need your desktop security key to set up biometric approvals again."
             )
         },
-        confirmButton = { TextButton(onClick = { vm.confirmPairLink(true) }) { Text("Check pairing") } },
+        confirmButton = { TextButton(onClick = { vm.confirmPairLink(true) }) { Text("Replace pairing") } },
         dismissButton = { TextButton(onClick = { vm.confirmPairLink(false) }) { Text("Keep current") } },
     )
 }
