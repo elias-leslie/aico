@@ -24,6 +24,7 @@ mod seal;
 mod shell;
 mod toast;
 mod tray;
+mod tray_keys;
 mod window;
 mod x11;
 
@@ -81,15 +82,12 @@ fn probe(id: Option<&String>) -> i32 {
             Ok(d) => {
                 println!("{p}: fido2={} pin_set={} builtin_uv={} pin_retries={:?}", d.is_fido2(), d.has_pin(), d.has_uv(),
                          d.pin_retries());
-                if let Some(ask) = id.and_then(|i| proto::ask(i).ok()) {
-                    // silent (no touch, no PIN): does this key hold one of the credentials root accepts for the ask?
-                    let creds: Vec<Vec<u8>> = ask["creds"].as_array().cloned().unwrap_or_default().iter()
-                        .filter_map(|c| c.as_str().and_then(proto::unb64url)).collect();
-                    let host = approve_host();
-                    let rp = host.as_str();
-                    match d.assert(rp, &[0u8; 32], &creds, None, false, false, None) {
-                        Ok(a) => println!("  holds registered credential {} for {rp}", proto::b64url(&a.credential_id)),
-                        Err(e) => println!("  silent check for {rp} ({} credentials): {e:?}", creds.len()),
+                if let Some(keys) = id.and_then(|i| proto::ask(i).ok())
+                    .and_then(|ask| tray_keys::TrayKeys::for_card(&ask, "approve"))
+                {
+                    println!("  original tray credential detected: {}", keys.original.matches(&d));
+                    if let Some(hw) = keys.hardware {
+                        println!("  verified YubiKey detected: {}", hw.matches(&d));
                     }
                 }
             }

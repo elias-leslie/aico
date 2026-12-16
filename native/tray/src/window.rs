@@ -8,6 +8,7 @@
 
 use crate::fido::{self, Fido};
 use crate::key::Key;
+use crate::tray_keys::TrayKeys;
 use crate::{browser, proto};
 use gtk::glib;
 use gtk::prelude::*;
@@ -220,6 +221,8 @@ fn card_text(ask: &Value) -> Vec<&Value> {
 /// Its `challenges` are then the ones to sign, since a joined batch rebinds them.
 fn same_card(shown: &Value, fresh: &Value) -> bool {
     signable(fresh) && card_text(shown) == card_text(fresh)
+        && shown["prf"].is_null() == fresh["prf"].is_null()
+        && ["id", "kind", "grant"].iter().all(|k| shown[*k] == fresh[*k])
 }
 
 fn buttons(app: &Shared) {
@@ -407,9 +410,8 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
         return;
     }
     let id = s(&ask, "id").to_string();
-    let challenge = match proto::unhex(s(&ask["challenges"], decision)) {
-        Some(c) if c.len() == 32 => c,
-        _ => return fail("Root's challenge for this ask is missing. Check the request in Aico."),
+    let Some(keys) = TrayKeys::for_card(&ask, decision) else {
+        return fail("This request doesn’t match the desktop approval settings. Check the request in Aico.");
     };
     // the signing handover: the key's unlock secret too (hmac-secret with the browser's PRF salt, seal.rs)
     let want_prf = decision == "approve" && ask["prf"].is_object();
@@ -421,30 +423,19 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     } else {
         None
     };
-    let creds: Vec<Vec<u8>> = ask["creds"].as_array().cloned().unwrap_or_default().iter()
-        .filter_map(|c| c.as_str().and_then(proto::unb64url)).collect();
-    if creds.is_empty() {
-        return fail("No passkey is enrolled for this ask. Check the request in Aico.");
-    }
-    // The key is asked only for the approve host named in root's site file, with the local origin root expects for
-    // it: never a site or origin the approve service's reply names (it could name another site's login).
-    let host = crate::approve_host();
-    let origin = format!("nightshift-desktop://{host}");
-    if host.is_empty() || s(&ask, "rp") != host || s(&ask, "origin") != origin {
-        return fail("This ask names another site than the approve host, so the key was not asked. Check the request in Aico.");
-    }
-    let cdj = proto::client_data(&challenge, &origin);
-    let cdh = proto::sha256(&cdj);
-    log(format!("asking the key for {host} ({} credential(s), {}{}); waiting for the touch", creds.len(),
-                if pin.is_some() { "PIN given" } else { "built-in verification" },
-                if want_prf { ", unlock secret" } else { "" }));
+    log("waiting for a touch on the connected security key");
     let _ = tx.send_blocking(Msg::Touch);
     let asked = Instant::now();
     *WAITING_DEV.lock().unwrap() = dev.handle();
-    let res = dev.assert(&host, &cdh, &creds, pin.as_deref(), true, hmac_salt.as_ref());
+    let res = keys.sign(|target| match &dev {
+        Key::Real(device) => target.matches(device),
+        #[cfg(debug_assertions)]
+        Key::Fake(_) => false,
+    }, |target| dev.assert(&target.host, &proto::sha256(&target.client_data), &target.creds,
+                           pin.as_deref(), true, hmac_salt.as_ref()));
     drop(pin);
     *WAITING_DEV.lock().unwrap() = None;
-    let a = match res {
+    let (a, cdj) = match res {
         Ok(a) => a,
         Err(fido::Error::Code(c, msg)) => {
             log(format!("key answered with error {c:#x} ({msg}) after {:.0} ms", asked.elapsed().as_secs_f64() * 1000.0));
@@ -457,7 +448,9 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
                 }
                 fido::ERR_PIN_AUTH_BLOCKED => fail("Too many wrong PINs in a row. Unplug the key, plug it back in, then try again."),
                 fido::ERR_PIN_BLOCKED => fail("The PIN is blocked on this key. Try another registered key."),
-                fido::ERR_NO_CREDENTIALS => fail("This key isn't one of your passkeys. Try another registered key."),
+                fido::ERR_NO_CREDENTIALS if matches!(s(&ask, "grant"), "phone-enroll" | "browser-enroll") =>
+                    fail("Use the key already trusted by the tray. You can swap keys with this window open."),
+                fido::ERR_NO_CREDENTIALS => fail("This key isn’t registered for this request. Plug in a trusted key and try again."),
                 fido::ERR_ACTION_TIMEOUT => fail("No touch in time, so nothing was sent. Try again."),
                 fido::ERR_KEEPALIVE_CANCEL => fail("The key stopped waiting, so nothing was sent. Try again."),
                 fido::ERR_OPERATION_DENIED => fail("The key turned it down, so nothing was sent."),
@@ -473,7 +466,7 @@ fn worker(tx: async_channel::Sender<Msg>, ask: Value, decision: &'static str, pi
     };
     let touched = Instant::now();
     log(format!("key answered after {:.0} ms; sending to root", asked.elapsed().as_secs_f64() * 1000.0));
-    let mut msg = proto::answer(&id, decision, &a.credential_id, &a.auth_data, &cdj, &a.signature);
+    let mut msg = proto::answer(&id, decision, &a.credential_id, &a.auth_data, cdj, &a.signature);
     if want_prf {
         let secret = a.hmac_secret.as_ref().filter(|v| v.len() == 32);
         if secret.is_none() {
@@ -918,6 +911,16 @@ mod tests {
         let mut fresh = shown.clone();
         fresh["details"][0][1] = "1111111111111111".into();
         assert!(!same_card(&shown, &fresh));
+    }
+
+    #[test]
+    fn unchanged_text_cannot_switch_the_grant_or_signing_path() {
+        let shown = serde_json::json!({"state": "pending", "kind": "elevate", "grant": "test", "challenges": {}});
+        for (name, value) in [("grant", serde_json::json!("github-admin")), ("prf", serde_json::json!({}))] {
+            let mut fresh = shown.clone();
+            fresh[name] = value;
+            assert!(!same_card(&shown, &fresh));
+        }
     }
 
     #[test]
