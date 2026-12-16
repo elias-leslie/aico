@@ -1,5 +1,29 @@
 {
   "githubApi": "https://api.github.com",
   "githubVersion": "2026-03-10",
-  "observeIntervalMs": 3000
+  "observeIntervalMs": 3000,
+  "builds": [
+    {
+      "source": "SeeYouSundayOrg/seeyousunday",
+      "branches": ["preview/elias", "preview/review"],
+      "paths": [
+        "web/package.json",
+        "web/pnpm-lock.yaml",
+        "web/preview/app/layout.tsx",
+        "web/preview/verify.mjs",
+        "web/tests/preview.test.mjs"
+      ],
+      "scripts": ["build:preview", "verify:preview"]
+    },
+    {
+      "source": "SeeYouSundayOrg/seeyousunday",
+      "branches": ["preview/nate"],
+      "paths": [
+        "web/preview/build.mjs",
+        "web/preview/verify.mjs",
+        "web/tests/nate-preview.test.mjs"
+      ],
+      "scripts": []
+    }
+  ]
 }

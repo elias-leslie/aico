@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import example from '../data/deploy/example.json' with { type: 'json' }
+import config from '../data/deploy.json' with { type: 'json' }
 import { type DeployContext, type DeployExecutor, deployCli } from './deploy'
 import { approved, authorize, staticDigest } from './deploy-executor'
 import * as vcs from './git'
@@ -70,6 +71,17 @@ function checkout(root: string, branch = 'preview/elias', workflow?: string) {
   if (workflow) {
     mkdirSync(join(root, '.github/workflows'), { recursive: true })
     writeFileSync(join(root, '.github/workflows/nate-preview.yml'), workflow)
+  }
+  const build = config.builds.find((item) => item.branches.includes(branch))
+  if (build && branch !== 'preview/review') {
+    for (const file of build.paths) {
+      mkdirSync(dirname(join(root, file)), { recursive: true })
+      writeFileSync(join(root, file), 'test fixture')
+    }
+    writeFileSync(
+      join(root, 'web/package.json'),
+      JSON.stringify({ scripts: { 'build:preview': 'build', 'verify:preview': 'verify' } }),
+    )
   }
   writeFileSync(join(root, 'file'), 'contents')
   git('add', '.')
@@ -204,6 +216,17 @@ it('requires an explicit target, clean matching branch, correct project, exact w
   expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({ state: 'submitted', revision: sha })
   git('switch', '-q', '--detach')
   expect(await run('--target', 'mine')).toBe(1)
+})
+
+it('stops before sending a checked review branch that predates the preview build', async () => {
+  const { ctx, root, executor, err } = fixture()
+  const { check } = checkout(root, 'preview/review')
+  check('acceptance')
+  executor.sourceTokenFile = executor.githubTokenFile
+  mockHub()
+  expect(await deployCli(['preview', '--target', 'review'], ctx)).toBe(1)
+  expect(err.mock.calls[0][0]).toContain('missing its preview build')
+  expect(fetch).not.toHaveBeenCalled()
 })
 
 it('pins Nate’s native workflow, refuses divergence and uses only its scanned source push', async () => {

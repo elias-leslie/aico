@@ -76,11 +76,22 @@ st -P seeyousunday delivery history --target mine
 st -P seeyousunday delivery rollback --target mine --version FULL_WORKER_VERSION_ID
 ```
 
-Both people can explicitly publish or roll back `review`. The included build assumes the SeeYouSunday static Next.js preview, lockfile and tests exist on the selected branch. The original `preview/review` branch point predates that build. The executor refuses an incomplete build. Adapting another app requires a reviewed build and static file policy in the executor.
+Both people can explicitly publish or roll back `review`. The included build assumes the SeeYouSunday static Next.js preview, lockfile and tests exist on the selected branch. The original `preview/review` branch point predates that build. Aico checks for the build and tests in the selected commit before sending any source. Adapting another app requires a reviewed build and static file policy in the executor.
 
 `source_on_remote` means GitHub has the source commit. `submitted` identifies an accepted Actions run. Check the run result and use `status` for a fresh observation of the actual Worker. `history` includes its [deployable versions](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/list/) with [version annotations](https://developers.cloudflare.com/api/workers/versions/methods/list/) matched by ID. Unlabeled versions have no verified revision and cannot be selected. The native Nate message provides the revision only. Keep the build's SHA-256 from that workflow summary separately.
 
 For a live smoke test after setup and authorization, record all three active versions first. Check signed-out access to home, a deep link and a real script, then check the invited accounts in a browser. Publish harmless revisions A and B to one private hostname. Verify the exact branch and commit in the page and the Worker ID at 100% traffic. Roll back to A, switch to B again and confirm the other hostnames are unchanged. Recheck sign-in, assets and an open tab after each switch. Never infer a rollback from a failed job after upload.
+
+### Local verification on December 16
+
+These checks used clean local copies of the actual commits. No site, remote or project branch changed.
+
+| Source | What ran | Result |
+| --- | --- | --- |
+| `preview/nate` at `10f1943` | Pinned workflow's Node tests, `web/preview/build.mjs` and `web/preview/verify.mjs` | 6 tests passed. Both steps reported the same 25 files and SHA-256. |
+| `preview/elias` at `1723943` | In `web/`, frozen pnpm install with scripts disabled, `tsx --test tests/preview.test.mjs`, `build:preview`, `verify:preview` | 3 tests passed. Aico independently matched the SHA-256 of all 62 files. |
+| Isolated review candidate | The same commit and commands under the `preview/review` branch name in a disposable checkout | 3 tests passed. The 62-file digest matched the review build. The actual branch still points at `93eb12c`, which lacks the preview scripts. Only an approved change to that branch can supply its release candidate. |
+| `main` at `93eb12c` | In `coming-soon/`, `npm ci --ignore-scripts` and `node --test tests/*.test.js` | 7 tests passed. The current Vercel site depends on server-side form handling and private storage. A static Worker upload cannot replace it. |
 
 ## Optional protected production workflow
 

@@ -14,6 +14,7 @@ import {
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import config from '../data/deploy.json' with { type: 'json' }
 import { git } from './git'
 import { localCheck } from './local-check'
 
@@ -60,6 +61,33 @@ export function checkedPreview(root: string, target: DeployTarget, source: strin
       'Commit or set aside all checkout changes before deploying a preview.',
     )
   const sha = read('rev-parse', '--verify', 'HEAD^{commit}').trim()
+  // A valid acceptance of the base application does not prove that the
+  // selected preview branch contains the build the runner will execute.
+  const build = config.builds.find(
+    (item) => item.source === source && item.branches.includes(target.branch),
+  )
+  if (build) {
+    const files = read('ls-tree', '-z', sha, '--', ...build.paths)
+      .split('\0')
+      .filter(Boolean)
+    const missing = new DeploymentError(
+      `${target.branch} is missing its preview build or tests. No source was sent.`,
+    )
+    if (
+      files.length !== build.paths.length ||
+      files.some((file) => !/^100(644|755) blob /.test(file))
+    )
+      throw missing
+    if (build.scripts.length) {
+      const manifest = JSON.parse(read('cat-file', 'blob', `${sha}:web/package.json`))
+      if (
+        build.scripts.some(
+          (name) => typeof manifest?.scripts?.[name] !== 'string' || !manifest.scripts[name].trim(),
+        )
+      )
+        throw missing
+    }
+  }
   const check = localCheck(root, sha)
   if (
     !/^[0-9a-f]{40}$/.test(sha) ||
