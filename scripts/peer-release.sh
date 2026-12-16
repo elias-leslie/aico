@@ -226,6 +226,19 @@ have="$(remote_sh 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')" || {
   exit "$code"
 }
 
+is_complete_collab_cache() {
+  local dir="$1" hook_id
+  [ -d "$dir/.git" ] &&
+    [ -f "$dir/packages/web-server/dist/aico-web.mjs" ] &&
+    [ -f "$dir/packages/web-server/dist/aico-web-cli.mjs" ] &&
+    [ -f "$dir/packages/web-server/dist/aico-caretaker.mjs" ] &&
+    [ -f "$dir/packages/web-frontend/out/index.html" ] &&
+    [ -f "$dir/team/toolkit/manifest.json" ] &&
+    [ -d "$dir/.home/.local/lib/aico/hook/releases" ] || return 1
+  hook_id="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$hook_id" ] && [ -x "$dir/.home/.local/lib/aico/hook/releases/$hook_id/aico-hook" ]
+}
+
 prepare_collab_build() {
   local target_dir="$1"
   if [ -n "$COLLAB_DIR" ]; then
@@ -233,9 +246,7 @@ prepare_collab_build() {
     return 0
   fi
   local cached="$RELEASES/.collab-builds/$want"
-  if [ -d "$cached/.git" ] && [ -f "$cached/packages/web-server/dist/aico-web.mjs" ] &&
-    [ -f "$cached/packages/web-frontend/out/index.html" ] &&
-    [ -f "$cached/team/toolkit/manifest.json" ]; then
+  if is_complete_collab_cache "$cached"; then
     printf '%s\n' "$cached"
     return 0
   fi
@@ -257,8 +268,15 @@ prepare_collab_build() {
   mkdir -p "$work/build/.home/.local"
   mv "$isolated/.local/lib" "$work/build/.home/.local/lib"
   mkdir -p "$RELEASES/.collab-builds"
-  if [ ! -e "$cached" ]; then
-    mv "$work/build" "$cached"
+  if [ -e "$cached" ] && ! is_complete_collab_cache "$cached"; then
+    local stale="$RELEASES/.collab-builds/.stale-$want.$$"
+    if mv "$cached" "$stale" 2>/dev/null; then
+      rm -rf "$stale"
+    else
+      rm -rf "$cached"
+    fi
+  fi
+  if [ ! -e "$cached" ] && mv "$work/build" "$cached" 2>/dev/null; then
     printf '%s\n' "$cached"
   else
     printf '%s\n' "$work/build"

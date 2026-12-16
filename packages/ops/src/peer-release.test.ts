@@ -448,3 +448,124 @@ it('schedules peer-release-collab-kasadis-gem in jobs.json and strips jobs.json 
   )
   expect(JSON.parse(stripped)).toEqual({ jobs: [] })
 })
+
+it('rebuilds and replaces an incomplete cached collab build missing CLI bundles or portable hook', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peer-cache-'))
+  dirs.push(dir)
+  const sha = 'f'.repeat(40)
+  const bin = join(dir, 'bin')
+  const releases = join(dir, 'releases')
+  const peerHome = join(dir, 'peer-home')
+  const workDir = join(dir, 'scripts')
+  const log = join(dir, 'log')
+  const socket = join(dir, 'collab-kasadis-gem/exec.sock')
+  const cached = join(releases, '.collab-builds', sha)
+  mkdirSync(bin, { recursive: true })
+  mkdirSync(releases, { recursive: true })
+  mkdirSync(peerHome, { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(releases, '.accepted'), `${sha}\n`)
+  writeFileSync(join(workDir, 'peer-release.sh'), readFileSync(script))
+  chmodSync(join(workDir, 'peer-release.sh'), 0o755)
+  writeFileSync(join(workDir, 'deploy-remote.sh'), `#!/bin/sh\necho "deploy:$*" >> "${log}"\n`, {
+    mode: 0o755,
+  })
+  // Incomplete cached dir: has aico-web.mjs, index.html, manifest.json, but MISSING aico-web-cli.mjs, aico-caretaker.mjs, and hook!
+  for (const rel of [
+    'packages/web-server/dist/aico-web.mjs',
+    'packages/web-frontend/out/index.html',
+    'team/toolkit/manifest.json',
+  ]) {
+    mkdirSync(join(cached, rel, '..'), { recursive: true })
+    writeFileSync(join(cached, rel), 'stale')
+  }
+  mkdirSync(join(cached, '.git'), { recursive: true })
+
+  // Stub collab-team.sh and collab-bundle.py to produce a complete fresh snapshot bundle.
+  writeFileSync(
+    join(workDir, 'collab-team.sh'),
+    '#!/bin/sh\nmkdir -p "$2/toolkit"\necho "{}" > "$2/toolkit/manifest.json"\n',
+    {
+      mode: 0o755,
+    },
+  )
+  writeFileSync(
+    join(workDir, 'collab-bundle.py'),
+    `#!/usr/bin/env python3
+import os, subprocess, sys, tempfile
+from pathlib import Path
+out = Path(sys.argv[sys.argv.index("--out") + 1])
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "src"
+    for rel, body in [
+        ("team/toolkit/manifest.json", "{}"),
+        ("scripts/install.sh", """#!/bin/sh
+mkdir -p packages/web-server/dist packages/web-frontend/out
+touch packages/web-server/dist/aico-web.mjs packages/web-server/dist/aico-web-cli.mjs packages/web-server/dist/aico-caretaker.mjs packages/web-frontend/out/index.html
+"""),
+        ("native/hook/install.sh", """#!/bin/sh
+mkdir -p "$HOME/.local/lib/aico/hook/releases/$AICO_HOOK_REL"
+printf '#!/bin/sh\\n' > "$HOME/.local/lib/aico/hook/releases/$AICO_HOOK_REL/aico-hook"
+chmod +x "$HOME/.local/lib/aico/hook/releases/$AICO_HOOK_REL/aico-hook"
+"""),
+    ]:
+        p = src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body)
+        if rel.endswith(".sh"):
+            p.chmod(0o755)
+    env = {"PATH": os.environ["PATH"], "HOME": tmp, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=src, env=env, check=True)
+    subprocess.run(["git", "add", "."], cwd=src, env=env, check=True)
+    subprocess.run(["git", "-c", "user.name=T", "-c", "user.email=t@e.org", "commit", "-qm", "Portable Aico from ${sha}"], cwd=src, env=env, check=True)
+    subprocess.run(["git", "bundle", "create", str(out), "HEAD", "refs/heads/main"], cwd=src, env=env, check=True)
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(
+    join(bin, 'tether'),
+    `#!/bin/sh
+set -eu
+if [ "$1 $2" = "fleet push-update" ]; then echo "ok"; exit 0; fi
+shift 4
+if [ "$1" = "true" ]; then exit 0; fi
+case "$3" in
+  *readlink*) echo "0000000000000000000000000000000000000000" ;;
+  *) HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec bash -c "$3" ;;
+esac
+`,
+    { mode: 0o755 },
+  )
+
+  const res = spawnSync(
+    'bash',
+    [
+      join(workDir, 'peer-release.sh'),
+      '--collab-build',
+      'collab-kasadis-gem',
+      '--fleet-socket',
+      socket,
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        AICO_RELEASES_DIR: releases,
+        AICO_REPO_ROOT: dir,
+        TETHER_BIN: join(bin, 'tether'),
+      },
+    },
+  )
+  expect(res.status, res.stderr).toBe(0)
+  // Incomplete cache was replaced cleanly with complete build containing both CLI bundles and portable hook!
+  expect(existsSync(join(cached, 'packages/web-server/dist/aico-web-cli.mjs'))).toBe(true)
+  expect(existsSync(join(cached, 'packages/web-server/dist/aico-caretaker.mjs'))).toBe(true)
+  const hookId = execFileSync('git', ['-C', cached, 'rev-parse', 'HEAD'], {
+    encoding: 'utf8',
+  }).trim()
+  expect(existsSync(join(cached, '.home/.local/lib/aico/hook/releases', hookId, 'aico-hook'))).toBe(
+    true,
+  )
+  expect(readFileSync(log, 'utf8')).toContain(`--collab-build ${cached}`)
+})

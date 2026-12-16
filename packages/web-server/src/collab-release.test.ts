@@ -406,3 +406,45 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
   expect(calls[0]).toContain('aico-gem')
   expect(calls[0]).toContain('aico')
 })
+
+it('reloads user systemd when setAicoReleaseMode migrates a legacy update unit to timer', () => {
+  const home = tempHome()
+  const stateDir = join(home, '.local/state/aico/collab-release')
+  const configDir = join(home, '.config/aico')
+  const unitDir = join(home, '.config/systemd/user')
+  const unitPath = join(unitDir, 'aico-collab-release.service')
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(configDir, { recursive: true })
+  mkdirSync(unitDir, { recursive: true })
+  writeFileSync(join(configDir, 'collab-release.json'), '{"keys":[]}')
+  writeFileSync(
+    join(stateDir, 'active.json'),
+    JSON.stringify({ current: { id: '1-aaaaaaaaaaaa', commit: 'a'.repeat(40), sequence: 1 } }),
+  )
+  writeFileSync(
+    join(stateDir, 'status.json'),
+    JSON.stringify({ installed: '1-aaaaaaaaaaaa', state: 'Current', available: '1-aaaaaaaaaaaa' }),
+  )
+  writeFileSync(
+    unitPath,
+    '[Unit]\nDescription=Legacy\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 %h/.local/lib/aico/collab/updater.py update\n',
+  )
+
+  const reloads: { command: string; argv: readonly string[] }[] = []
+  const reloadDaemon = (command: string, argv: readonly string[]) => {
+    reloads.push({ command, argv })
+  }
+  const manual = setAicoReleaseMode(
+    { mode: 'manual' },
+    { home, hostName: 'collab-nate-mbp', reloadDaemon },
+  )
+  expect(manual.mode).toBe('manual')
+  expect(readFileSync(unitPath, 'utf8')).toContain('updater.py timer')
+  expect(reloads).toEqual([
+    { command: 'systemctl', argv: ['--user', '--no-ask-password', 'daemon-reload'] },
+  ])
+
+  // Switching mode again when already migrated does not trigger a redundant daemon-reload.
+  setAicoReleaseMode({ mode: 'auto' }, { home, hostName: 'collab-nate-mbp', reloadDaemon })
+  expect(reloads).toHaveLength(1)
+})

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   existsSync,
@@ -153,6 +153,8 @@ export interface CollabReleaseOpOptions extends CollabReleaseStatusOptions {
   now?: () => number
   updaterPath?: string
   runSystemd?: SystemdRunner
+  /** Optional injectable daemon-reload seam for unit migration tests. */
+  reloadDaemon?: (command: string, argv: readonly string[]) => void
   /** Optional unit-liveness check (returns false only when definitely dead after crash/reboot). */
   isUnitActive?: (unit: string) => Promise<boolean>
 }
@@ -933,7 +935,7 @@ export function setAicoReleaseMode(
         },
         0o600,
       )
-      migrateTimerServiceUnit(home)
+      migrateTimerServiceUnit(home, options.reloadDaemon)
     }
     return collabReleaseStatus(home, options)
   }
@@ -977,7 +979,7 @@ export function setAicoReleaseMode(
     },
     0o600,
   )
-  migrateTimerServiceUnit(home)
+  migrateTimerServiceUnit(home, options.reloadDaemon)
 
   // Refresh status.json cleanly when transitioning out of Pinned/Fault.
   let nextState: AicoReleaseState = current.state
@@ -1020,7 +1022,10 @@ export function setAicoReleaseMode(
   return collabReleaseStatus(home, options)
 }
 
-function migrateTimerServiceUnit(home: string): void {
+function migrateTimerServiceUnit(
+  home: string,
+  reloadDaemon?: (command: string, argv: readonly string[]) => void,
+): void {
   const unitPath = join(home, '.config/systemd/user/aico-collab-release.service')
   try {
     if (!existsSync(unitPath)) return
@@ -1029,6 +1034,12 @@ function migrateTimerServiceUnit(home: string): void {
     const tmp = `${unitPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
     writeFileSync(tmp, SERVICE_UNIT_CONTENT, { mode: 0o644 })
     renameSync(tmp, unitPath)
+    const argv = ['--user', '--no-ask-password', 'daemon-reload'] as const
+    if (reloadDaemon) {
+      reloadDaemon('systemctl', argv)
+    } else if (home === homedir()) {
+      execFileSync('systemctl', [...argv], { timeout: 5_000, stdio: 'ignore' })
+    }
   } catch {
     // Best-effort unit migration; collab-release.py also migrates under flock.
   }
