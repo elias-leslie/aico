@@ -156,6 +156,19 @@ exclude = []
         self.seal(self.source)
         self.invoke("check", code=1)
 
+    def test_guest_preflight_reports_active_manifest_without_installing(self):
+        t = self.t
+        self.assertIsNone(self.invoke("preflight")["installed"])
+        self.assertEqual(list(self.home.iterdir()), [])
+        t.CHROME.chmod(0o600)
+        self.assertIn("Chromium", self.invoke("preflight", code=1)["error"])
+        t.CHROME.chmod(0o755)
+        with patch.object(t, "SYS_UNIT", self.home / "missing"):
+            self.assertIn("systemd", self.invoke("preflight", code=1)["error"])
+        self.assertEqual(list(self.home.iterdir()), [])
+        self.invoke("apply")
+        self.assertEqual(self.invoke("preflight")["installed"], self.key)
+
     def test_general_selection(self):
         scopes = {"general": {"exclude": ["pi-only"]}, "default": {"exclude": ["local"]}}
         config = {"include": ["tdd", "local", "pi-only", "excluded", "special"], "exclude": ["excluded"]}

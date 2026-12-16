@@ -128,7 +128,9 @@ ln -s "$guard" "$HOME/.local/bin/aico-hook"`,
     'scripts/collab-team.sh',
     `[[ "$2" == "$PWD/team" && "$3" == --root && "$4" == "$PWD" ]] || exit 1
 echo "$1" >> "$HOME/calls"
-if [[ "$1" == --check && -f "$HOME/race" ]]; then touch "$HOME/busy"; fi`,
+if [[ "$1" == --preflight && -f "$HOME/race" ]]; then touch "$HOME/busy"; fi
+if [[ "$1" == --preflight && -f "$HOME/no-snap" ]]; then exit 1; fi
+if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
   )
   const env = {
     HOME: home,
@@ -201,6 +203,11 @@ it('signs a portable commit, switches the guest once, rolls back and disables th
   expect(result.state, result.detail).toBe('Current')
   expect(read(log)).toContain('enable --now aico-collab-release.timer aico-collab-release.path')
   expect(read(log)).toContain('--apply')
+  for (const unit of ['tether@default.service', 'aico-web.service']) {
+    const service = read(join(current, 'units', unit))
+    expect(service).toContain('Environment=ST_BROWSER_DISABLE_DEFAULT_VM_HOST=1')
+    expect(service).toContain('Environment=ST_BROWSER_LOCAL_CHROME=/snap/bin/chromium')
+  }
   expect(json(join(state, 'status.json'))).toEqual(result)
   expect(json(join(current, 'packages/jobs/data/jobs.json'))).toEqual({ jobs: [] })
   expect(json(join(current, 'packages/cli/data/extensions.json')).bindings).toEqual([
@@ -218,6 +225,7 @@ it('signs a portable commit, switches the guest once, rolls back and disables th
   expect(run('update').state).toBe('Current')
   expect(read(log)).toBe(calls)
   expect(run('rollback').installed).toBe(null)
+  expect(read(log).slice(calls.length).trim().split('\n')[0]).toBe('--rollback')
   expect(read(original)).toBe('old')
   expect(run('update').detail).toContain('Rolled back')
   expect(run('disable').enabled).toBe(false)
@@ -231,8 +239,12 @@ it('defers both before and after building and recovers on failed health without 
   pack(1)
   put(join(home, 'busy'), '')
   expect(enable().state).toBe('Ready to update')
-  expect(read(log)).not.toContain('--check')
+  expect(read(log)).not.toContain('--preflight')
   rmSync(join(home, 'busy'))
+  put(join(home, 'no-snap'), '')
+  expect(run('update').detail).toContain('Chromium Snap')
+  expect(read(log)).not.toContain('restart')
+  rmSync(join(home, 'no-snap'))
   put(join(home, 'race'), '')
   expect(run('update').detail).toContain('during the build')
   expect(existsSync(current)).toBe(false)
@@ -255,6 +267,34 @@ it('defers both before and after building and recovers on failed health without 
   expect(run('update').detail).toContain('Stale')
   renameSync(channel, channel + '-offline')
   expect(run('update')).toMatchObject({ state: 'Offline', installed: first })
+}, 15000)
+
+it('undoes only the outgoing release and re-applies it if the prior service cannot restart', () => {
+  const { run, pack, enable, home, log, state } = fixture()
+  const actions = () =>
+    read(log)
+      .split('\n')
+      .filter((line) => /^--(rollback|apply)$/.test(line))
+  pack(1)
+  const first = enable().installed
+  expect(first).toBeTruthy()
+  pack(2)
+  put(join(home, 'fail-team'), '')
+  expect(run('update').detail).toContain('Restored')
+  expect(actions()).toEqual(['--apply', '--apply', '--rollback'])
+  rmSync(join(home, 'fail-team'))
+  const second = run('update').installed
+  expect(second).not.toBe(first)
+  put(join(home, 'fail'), '')
+  expect(run('rollback')).toMatchObject({ state: 'Fault', installed: second })
+  expect(actions().slice(-2)).toEqual(['--rollback', '--apply'])
+  // Model a loss of power after applying team changes but before active.json.
+  const installed = json(join(state, 'active.json'))
+  put(join(state, 'pending.json'), JSON.stringify(installed))
+  put(join(state, 'active.json'), JSON.stringify({ current: installed.previous }))
+  expect(run('update').detail).toContain('Recovered')
+  expect(actions().slice(-2)).toEqual(['--apply', '--rollback'])
+  expect(run('status').installed).toBe(first)
 }, 15000)
 
 it('pins independent signing keys, verifies architecture and digest, and never executes corrupted inputs', () => {

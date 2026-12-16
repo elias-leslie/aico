@@ -24,6 +24,10 @@ echo "$3" >> "$TRACE"
 case $3 in
   export) echo '{"project":"site"}' ;;
   check) test -f "$7" ;;
+  status)
+    [ "$#" == 5 ] || exit 1
+    echo "{\\"installedVersion\\":$INSTALLED,\\"version\\":2,\\"pending\\":[]}" ;;
+  rollback) [ "$#" == 5 ] || exit 1 ;;
   apply) echo "{\\"changed\\":$CHANGED,\\"applied\\":[],\\"preserved\\":[]}" ;;
 esac
 `,
@@ -32,7 +36,7 @@ esac
   writeFileSync(
     join(root, 'scripts/collab-toolkit.py'),
     `
-import os,sys
+import json,os,sys
 cmd, flag, folder = sys.argv[1:]
 if cmd == 'pack':
     assert flag == '--out'
@@ -44,6 +48,10 @@ with open(os.environ['TRACE'],'a') as f:
     print('tools',cmd,file=f)
 if cmd == 'apply' and os.getenv('FAIL_TOOLS'):
     sys.exit(1)
+if cmd == 'preflight' and os.getenv('FAIL_PREFLIGHT'):
+    print('missing Chromium')
+    sys.exit(1)
+print(json.dumps({'id':'new','installed':os.getenv('TOOLKIT'),'changed':os.getenv('TOOLKIT')!='new'}))
 `,
   )
   writeFileSync(join(root, 'scripts/collab-adapters.sh'), 'echo "adapters $1" >> "$TRACE"\n')
@@ -54,7 +62,14 @@ function run(action, env = {}) {
   const args = [script, action, team, '--root', root]
   if (action === '--pack') args.push('--project', 'site')
   return spawnSync('bash', args, {
-    env: { PATH: '/usr/bin:/bin', HOME: root, TRACE: trace, CHANGED: 'true', ...env },
+    env: {
+      PATH: '/usr/bin:/bin',
+      HOME: root,
+      TRACE: trace,
+      CHANGED: 'true',
+      INSTALLED: '1',
+      ...env,
+    },
     encoding: 'utf8',
   })
 }
@@ -76,12 +91,47 @@ it('packs without reading a personal profile and preflights without changing the
     'adapters --check',
   ])
   expect(run('--apply').status).toBe(0)
-  expect(steps().slice(-3)).toEqual(['adapters --apply', 'apply', 'tools apply'])
+  expect(steps().slice(-4)).toEqual(['adapters --apply', 'status', 'apply', 'tools apply'])
 })
 it('restores only a changed team transaction if toolkit activation fails', () => {
   expect(run('--pack').status).toBe(0)
   expect(run('--apply', { FAIL_TOOLS: '1' }).status).not.toBe(0)
   expect(steps().at(-1)).toBe('rollback')
-  expect(run('--apply', { FAIL_TOOLS: '1', CHANGED: 'false' }).status).not.toBe(0)
+  expect(run('--apply', { FAIL_TOOLS: '1', CHANGED: 'false', INSTALLED: '2' }).status).not.toBe(0)
   expect(steps().at(-1)).toBe('tools apply')
+})
+
+it('leaves prior undo points intact for identical releases and restores only changed components', () => {
+  expect(run('--pack').status).toBe(0)
+  const unchanged = { CHANGED: 'false', INSTALLED: '2', TOOLKIT: 'new' }
+  expect(run('--apply', unchanged).status).toBe(0)
+  const before = steps()
+  expect(run('--rollback', unchanged).status).toBe(0)
+  expect(steps()).toEqual(before)
+  expect(run('--apply', { ...unchanged, TOOLKIT: 'old' }).status).toBe(0)
+  expect(run('--rollback', unchanged).status).toBe(0)
+  expect(steps().slice(-2)).toEqual(['tools apply', 'tools rollback'])
+  expect(run('--apply', { TOOLKIT: 'new' }).status).toBe(0)
+  expect(run('--rollback', unchanged).status).toBe(0)
+  expect(steps().slice(-3)).toEqual(['tools apply', 'status', 'rollback'])
+})
+
+it('retains both original receipts after reapply, and rollback recovery is idempotent', () => {
+  expect(run('--pack').status).toBe(0)
+  expect(run('--apply').status).toBe(0)
+  const active = { INSTALLED: '2', CHANGED: 'false', TOOLKIT: 'new' }
+  expect(run('--apply', active).status).toBe(0)
+  expect(run('--rollback', active).status).toBe(0)
+  const restored = steps()
+  expect(restored.slice(-3)).toEqual(['tools rollback', 'status', 'rollback'])
+  expect(run('--rollback', active).status).toBe(0)
+  expect(steps()).toEqual(restored)
+})
+
+it('checks guest dependencies before mutating adapters or the team DB', () => {
+  expect(run('--pack').status).toBe(0)
+  expect(run('--preflight', { FAIL_PREFLIGHT: '1' }).status).not.toBe(0)
+  expect(steps().slice(-2)).toEqual(['check', 'tools preflight'])
+  expect(run('--rollback').status).toBe(0)
+  expect(steps().at(-1)).toBe('tools preflight')
 })

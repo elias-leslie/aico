@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 die() { printf 'Collab team: %s\n' "$1" >&2; exit 1; }
-usage='Use --pack DIR --root ROOT --project ID, or --check|--apply DIR --root ROOT'
+usage='Use --pack DIR --root ROOT --project ID, or --check|--preflight|--apply|--rollback DIR --root ROOT'
 [[ ${3:-} == --root && -n ${2:-} && -d ${4:-} ]] || die "$usage"
 root=$(realpath -- "$4")
 [[ ! -L $2 ]] || die "Expected a team directory, not a link."
@@ -29,26 +29,62 @@ if [[ $1 == --pack ]]; then
   exit 0
 fi
 
-[[ $# == 4 && ( $1 == --check || $1 == --apply ) ]] || die "$usage"
+[[ $# == 4 && $1 =~ ^--(check|preflight|apply|rollback)$ ]] || die "$usage"
 [[ -f $team/context.json && ! -L $team/context.json && -d $team/toolkit && ! -L $team/toolkit ]] ||
   die "Missing the approved context or tools."
 project=$(jq -er '.project | select(type == "string" and length > 0)' "$team/context.json")
 team_context() {
-  "$context" prompt team "$1" --project "$project" --file "$team/context.json"
+  local file=()
+  if [[ $1 == check || $1 == apply ]]; then file=(--file "$team/context.json"); fi
+  "$context" prompt team "$1" --project "$project" "${file[@]}"
 }
+toolkit() { python3 "$tools" "$1" --source "$team/toolkit"; }
+
+# Each signed release has its own unique root. Store only change markers,
+# separate from the signed payload. The DB and toolkit own the actual backups.
+key=$(printf '%s\0%s' "$root" "$project" | sha256sum)
+markers="$HOME/.local/state/aico/collab-team/${key%% *}"
+if [[ $1 == --rollback ]]; then
+  if [[ -f $markers/tools ]]; then
+    # The toolkit undoes only its matching active manifest.
+    toolkit rollback
+    rm -- "$markers/tools"
+  fi
+  if [[ -f $markers/context ]]; then
+    status=$(team_context status)
+    if jq -e '.installedVersion == .version' >/dev/null <<< "$status"; then
+      team_context rollback
+    fi
+    rm -- "$markers/context"
+  fi
+  exit 0
+fi
 team_context check
-python3 "$tools" check --source "$team/toolkit"
+if [[ $1 == --check ]]; then
+  toolkit check
+else
+  preview=$(toolkit preflight) || { echo "$preview" >&2; exit 1; }
+fi
 bash "$adapters" --check --root "$root"
 [[ $1 == --apply ]] || exit 0
 
 # The native adapters make additive changes pointing at the stable hook path.
-# The context transaction preserves local edits. Only undo this installation's
-# changes if the tool switch fails. A no-op must not consume a prior undo point.
+# Mark intent before each transaction so recovery also covers a power loss
+# immediately after commit. Never claim the undo point of an identical install.
 bash "$adapters" --apply --root "$root"
+mkdir -p -- "$markers"
+status=$(team_context status)
+if jq -e '.installedVersion != .version or (.pending | length > 0)' >/dev/null <<< "$status"; then
+  touch -- "$markers/context"
+fi
 receipt=$(team_context apply)
-if ! python3 "$tools" apply --source "$team/toolkit"; then
+if jq -e '.installed != .id' >/dev/null <<< "$preview"; then
+  touch -- "$markers/tools"
+fi
+if ! toolkit apply; then
   if jq -e '.changed == true' >/dev/null <<< "$receipt"; then
-    "$context" prompt team rollback --project "$project"
+    team_context rollback
+    rm -f -- "$markers/context"
   fi
   die "Toolkit activation failed. Check the guest prerequisites."
 fi

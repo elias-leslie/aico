@@ -439,11 +439,15 @@ def system(*cmd):
     run(*cmd, cwd=HOME, env=env, label=" ".join(map(str, cmd[:2])))
 
 
-def browser_links(release, runtime):
+def browser_prerequisites(runtime):
+    require(os.access(CHROME, os.X_OK), "Install the Chromium Snap in guest setup first.")
     require(runtime.is_dir() and not runtime.is_symlink() and runtime.stat().st_uid == os.getuid()
             and SYS_UNIT.is_file(), "A systemd user login is required for Chromium Snap checks.")
     for folder in [runtime / "snap.chromium", runtime / "snap.chromium/st-browser-checks"]:
         require(not folder.is_symlink(), "Unexpected Chromium Snap runtime link.")
+
+
+def browser_links(release, runtime):
     (release / "browser.conf").write_text(ENVIRONMENT)
     (release / "tmpfiles.conf").write_text(TMPFILES)
     return {
@@ -562,18 +566,25 @@ def reload_browser(runtime, active):
     system("systemctl", "--user", "--no-ask-password", "daemon-reload")
 
 
-def install(action, root, info, key, preserved):
-    machine = platform.machine()
-    require(os.geteuid() != 0 and platform.system() == "Linux" and machine in MACHINES,
+def guest_prerequisites():
+    require(os.geteuid() != 0 and platform.system() == "Linux" and platform.machine() in MACHINES,
             "Run as a regular guest user on x86-64 or ARM64 Linux.")
-    runtime = RUNTIME
     require(BASE.resolve() == BASE and PROJECTS.resolve() == PROJECTS, "Linked installation root.")
+
+
+def history_at(state):
+    return json.loads(state.read_bytes()) if state.is_file() else []
+
+
+def install(action, root, info, key, preserved):
+    guest_prerequisites()
+    runtime = RUNTIME
     BASE.mkdir(parents=True, exist_ok=True)
     state = BASE / "installed.json"
     journal = BASE / "pending.json"
     with (BASE / "install.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        history = json.loads(state.read_bytes()) if state.is_file() else []
+        history = history_at(state)
         if journal.exists():
             pending = json.loads(journal.read_bytes())
             if len(history) == pending["depth"]:
@@ -591,9 +602,9 @@ def install(action, root, info, key, preserved):
         else:
             if active == key:
                 return False
-            require(os.access(CHROME, os.X_OK), "Install the Chromium Snap in guest setup first.")
+            browser_prerequisites(runtime)
             release = BASE / "releases" / key
-            links = prepare(root, info, release, machine)
+            links = prepare(root, info, release, platform.machine())
             links.update(browser_links(release, runtime))
             canon = BASE / "current" / SKILLS
             links[BASE / "current"] = release
@@ -622,7 +633,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     commands.add_parser("pack").add_argument("--out", type=Path, required=True)
-    for action in ("check", "apply", "rollback"):
+    for action in ("check", "preflight", "apply", "rollback"):
         commands.add_parser(action).add_argument("--source", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -635,10 +646,15 @@ def main():
             root = args.source.absolute()
         info = check(root)
         key = digest(root / "manifest.json")
-        if args.action in ("apply", "rollback"):
+        result = {"status": "ok", "action": args.action, "id": key}
+        if args.action == "preflight":
+            guest_prerequisites()
+            browser_prerequisites(RUNTIME)
+            history = history_at(BASE / "installed.json")
+            result["installed"] = history[-1]["id"] if history else None
+        elif args.action in ("apply", "rollback"):
             changed = install(args.action, root, info, key, preserved)
-        print(json.dumps({"status": "ok", "action": args.action, "id": key,
-                          "changed": changed, "preserved": preserved}))
+        print(json.dumps(dict(result, changed=changed, preserved=preserved)))
         return 0
     except (Problem, OSError, ValueError, KeyError, TypeError, IndexError, tarfile.TarError, zipfile.BadZipFile) as exc:
         if isinstance(exc, Problem):

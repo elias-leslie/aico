@@ -292,8 +292,10 @@ def restart():
 
 def team_action(root, action):
     if (root / "team").is_dir():
+        hint = (" Check guest Chromium Snap, systemd login and agent settings."
+                if action == "--preflight" else "")
         run("bash", root / "scripts/collab-team.sh", action, root / "team", "--root", root,
-            cwd=root, error=f"Team tools and standards failed {action}.")
+            cwd=root, error=f"Team tools and standards failed {action}.{hint}")
 
 
 def runtime(req):
@@ -314,7 +316,7 @@ def runtime(req):
     return go
 
 
-def build(root, release):
+def build(root, release, *, guest=False):
     go = runtime(release["requirements"])
     require((root / "team").is_dir() == release["team"], "Team payload mismatch.")
     # Next.js refuses a workspace that contains HOME. Use an empty sibling
@@ -337,6 +339,11 @@ def build(root, release):
         source = (root / "packages/tether/deploy/tether@.service" if unit == SERVICES[0]
                   else root / "scripts/systemd" / unit)
         rendered = source.read_text().replace("__PROJECT_ROOT__", "%h/.local/lib/aico/collab/current")
+        if release["team"] and unit in SERVICES[:2]:
+            # Guests upgrading from the pre-toolkit installer have no browser
+            # drop-in yet. The first restart precedes profile activation.
+            rendered += ("\n[Service]\nEnvironment=ST_BROWSER_DISABLE_DEFAULT_VM_HOST=1\n"
+                         "Environment=ST_BROWSER_LOCAL_CHROME=/snap/bin/chromium\n")
         (root / "units" / unit).write_text(rendered)
     for target in (*LINKS.values(), "packages/cli/dist/aico-cli.mjs", "packages/web-server/dist/aico-web.mjs",
                    "packages/web-frontend/out/index.html", "packages/jobs/dist/aico-jobs.mjs",
@@ -349,7 +356,7 @@ def build(root, release):
                                 error="The native guard cannot run."))
         denied = answer.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
         require(denied == refuse, "The installed guard failed its policy check.")
-    team_action(root, "--check")
+    team_action(root, "--preflight" if guest else "--check")
 
 
 def replace_link(path, target):
@@ -388,8 +395,22 @@ def switch(target):
     if not target:
         CURRENT.unlink(missing_ok=True)
     restart()
-    if target:
+
+
+def transition(outgoing, target, *, undo):
+    # Reversing an activation must use the outgoing release's own undo
+    # receipts, even when rolling back to an unversioned installation. The
+    # earlier baseline is intentionally not valid as a forward update.
+    if undo and outgoing and outgoing.get("folder"):
+        team_action(BASE / "releases" / outgoing["folder"], "--rollback")
+    switch(target)
+    if target and not undo:
         team_action(CURRENT.resolve(), "--apply")
+
+
+def restore(active, interrupted):
+    # A failed rollback must itself be reversed by reapplying the newer release.
+    transition(interrupted.get("current"), active.get("current"), undo="held" not in interrupted)
 
 
 def activate(previous, updated):
@@ -398,11 +419,11 @@ def activate(previous, updated):
     pending = STATE / "pending.json"
     write(pending, updated)
     try:
-        switch(updated["current"])
+        transition(previous.get("current"), updated["current"], undo="held" in updated)
         write(STATE / "active.json", updated)
     except ERRORS as exc:
         try:
-            switch(previous.get("current"))
+            restore(previous, updated)
         except ERRORS:
             raise Fault("Update failed and the previous version could not restart. Check the user units.") from None
         pending.unlink()
@@ -489,7 +510,7 @@ def follow(action, active, temp):
     root = Path(tempfile.mkdtemp(dir=releases, prefix=candidate + "-"))
     try:
         extract(asset, root)
-        build(root, release)
+        build(root, release, guest=True)
         write(root / MANIFEST, envelope)
         if busy():
             return "Ready to update", candidate, "A session started during the build. Update deferred."
@@ -544,7 +565,7 @@ def execute(args):
                     service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
                     if service not in (b"inactive", b"failed"):
                         require(not busy(), "Recovery deferred until live Tether sessions finish.")
-                    switch(active.get("current"))
+                    restore(active, read(pending))
                     pending.unlink()
                     raise Fault("Recovered the previous installation after an interrupted update.")
                 pending.unlink()
