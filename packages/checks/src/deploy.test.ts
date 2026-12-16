@@ -16,6 +16,7 @@ import example from '../data/deploy/example.json' with { type: 'json' }
 import config from '../data/deploy.json' with { type: 'json' }
 import { type DeployContext, type DeployExecutor, deployCli } from './deploy'
 import { approved, authorize, staticDigest } from './deploy-executor'
+import { pushPreview } from './deploy-source'
 import * as vcs from './git'
 import { recordLocalCheck } from './local-check'
 
@@ -23,6 +24,7 @@ const roots: string[] = []
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 const revision = '1'.repeat(40)
@@ -272,6 +274,62 @@ it('pins Nate’s native workflow, refuses divergence and uses only its scanned 
     revision: sha,
   })
   expect(calls).toEqual([])
+})
+
+it('uses the isolated guest hook, toolkit scanner and personal path rules when present', () => {
+  const { root, executor } = fixture()
+  const home = dirname(root)
+  const remote = join(home, 'remote.git')
+  const bin = join(home, '.local/bin')
+  mkdirSync(bin, { recursive: true })
+  const scanner = join(bin, 'gitleaks')
+  writeFileSync(scanner, '#!/bin/sh\ntest "$1" = git && touch "$0.ran"\n', { mode: 0o700 })
+  vi.stubEnv('HOME', home)
+  vi.stubEnv('PATH', '/usr/bin:/bin')
+  vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null')
+  const target = targets.elias
+  const { sha, git } = checkout(root, target.branch)
+  git('init', '-q', '--bare', '--template=', remote)
+  const url = `https://github.com/${policy.source}.git`
+  const local = vcs.git
+  // Change only the transport. Git runs the actual hook in pushPreview's temporary bare repo.
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
+    const redirected = args.map((arg) => (arg === url ? remote : arg))
+    return local(cwd, redirected, input, {
+      ...(env ?? process.env),
+      GIT_ALLOW_PROTOCOL: 'file',
+      ST_HEAVY_LOCK_DIR: join(home, 'heavy-lane'),
+    })
+  })
+  const push = () => {
+    const head = git('rev-parse', 'HEAD')
+    recordLocalCheck(root, head, { lane: 'acceptance', passed: true, results: [], ms: 1 })
+    pushPreview(root, target, head, policy.source, executor.githubTokenFile)
+  }
+  const personal = join(home, '.config/git/secretguard')
+  mkdirSync(personal, { recursive: true })
+  writeFileSync(join(personal, 'denylist.txt'), 'file\n')
+  writeFileSync(join(personal, 'allowlist.txt'), '')
+  expect(push).toThrow(/outgoing history scan/)
+  rmSync(join(personal, 'allowlist.txt'))
+  expect(push).toThrow(/outgoing history scan/)
+  rmSync(personal, { recursive: true })
+  symlinkSync(join(home, 'missing'), personal)
+  expect(push).toThrow(/outgoing history scan/)
+  rmSync(personal)
+  expect(git('--git-dir', remote, 'for-each-ref')).toBe('')
+
+  push()
+  const tip = () => git('--git-dir', remote, 'rev-parse', `refs/heads/${target.branch}`)
+  expect(tip()).toBe(sha)
+  expect(lstatSync(`${scanner}.ran`).isFile()).toBe(true)
+  expect(lstatSync(personal, { throwIfNoEntry: false })).toBeUndefined()
+  writeFileSync(join(root, '.env.local'), '')
+  git('add', '.env.local')
+  git('-c', 'user.name=Test', '-c', 'user.email=dev@example.org', 'commit', '-qm', 'Denied path')
+  expect(push).toThrow(/outgoing history scan/)
+  expect(tip()).toBe(sha)
 })
 
 it('rejects configuration collisions, actor overrides, repository secrets and diagnostic leakage', async () => {

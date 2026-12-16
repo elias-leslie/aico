@@ -1,0 +1,2 @@
+# Path exceptions only. Content and history scans still apply.
+.env.example

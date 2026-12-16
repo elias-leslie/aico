@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import {
   accessSync,
   constants,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
@@ -12,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import config from '../data/deploy.json' with { type: 'json' }
 import { git } from './git'
@@ -143,12 +144,20 @@ export function pushPreview(
   try {
     // The verifier clears GIT_* when inspecting a new ref. A private HOME
     // prevents its authenticated default-branch read using personal helpers.
+    const home = homedir()
     env.HOME = join(bare, 'home')
-    mkdirSync(join(env.HOME, '.config/git'), { recursive: true })
-    symlinkSync(
-      join(homedir(), '.config/git/secretguard'),
-      join(env.HOME, '.config/git/secretguard'),
-    )
+    // The Collab toolkit installs Gitleaks in the guest's original home.
+    env.PATH = [env.PATH || '/usr/bin:/bin', join(home, '.local/bin')].join(delimiter)
+    const personal = join(home, '.config/git/secretguard')
+    // Only a missing policy selects the bundle. A dangling link or incomplete
+    // personal policy must still fail the verifier's normal checks.
+    const policy = lstatSync(personal, { throwIfNoEntry: false })
+      ? personal
+      : join(dirname(hook), 'secretguard')
+    const isolated = join(env.HOME, '.config/git/secretguard')
+    mkdirSync(isolated, { recursive: true })
+    for (const name of ['denylist.txt', 'allowlist.txt'])
+      symlinkSync(join(policy, name), join(isolated, name))
     const run = (...args: string[]) => git(bare, args, undefined, env)
     run('init', '--quiet', '--bare', '--template=')
     writeFileSync(join(bare, 'objects/info/alternates'), `${objects}\n`)
