@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
@@ -55,8 +56,7 @@ function fixture() {
     rmSync(dir, { recursive: true, force: true })
   })
   const wake = vi.fn(async (_project: string, _support: string, _id: string, _event: string) => {})
-  function boot() {
-    const router = new Router()
+  function boot(router = new Router()) {
     registerSetupAssist(router, {
       store,
       config,
@@ -92,7 +92,8 @@ function fixture() {
       return out === 'kit' ? out : JSON.parse(out)
     }
   }
-  return { req: boot(), boot, wake, config, file }
+  const router = new Router()
+  return { req: boot(router), boot, wake, config, file, router }
 }
 it('keeps the conversation private, resumes after reboot, and applies current project grants', async () => {
   const { req, boot } = fixture()
@@ -217,6 +218,55 @@ it('wakes only for opted-in failures, deduplicates delivery and separates each r
   expect(wake).toHaveBeenCalledTimes(1)
   await send(failure())
   expect(wake).toHaveBeenCalledTimes(2)
+})
+it('hands the failure to a waiting owner once and launches support again after disconnect', async () => {
+  const { req, wake, router } = fixture()
+  const { id } = (await req(alice, start)).thread
+  const server = createServer((request, response) => {
+    void router.handle(request, response, new URL(request.url ?? '/', 'http://localhost'), owner)
+  })
+  server.listen(0, '127.0.0.1')
+  onTestFinished(() => {
+    server.closeAllConnections()
+    server.close()
+  })
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('No test port')
+  const url = `http://127.0.0.1:${address.port}/api/setup-assist/wait?project=app&id=${id}`
+  const listener = await fetch(url)
+  const report = { ...failure(), state: 'blocked' }
+  const send = () => req(alice, { action: 'report', id, report })
+  await Promise.all([send(), send()])
+  expect(await listener.json()).toMatchObject({ id, events: [report] })
+  expect((await req(alice)).threads[0].wake).toBe('sent')
+  expect(wake).not.toHaveBeenCalled()
+  const reply = { action: 'reply', id, forReport: report.id, detail: 'Check the VM.' }
+  await req(owner, reply)
+
+  // The connection can drop between the initial check and the response finishing.
+  server.once('request', (_, res) => {
+    vi.spyOn(res, 'end').mockImplementationOnce(() => res.destroy())
+  })
+  const interrupted = await fetch(url)
+  const failed = failure()
+  await req(alice, { action: 'report', id, report: failed })
+  await expect(interrupted.json()).rejects.toThrow()
+  await vi.waitFor(() => expect(wake.mock.calls).toEqual([['app', 'aico', id, failed.id]]))
+  await req(owner, { ...reply, forReport: failed.id })
+  wake.mockClear()
+
+  // A command that stopped waiting must not absorb the next failure.
+  const disconnected = once(server, 'request')
+  const next = await fetch(url)
+  const [, response] = await disconnected
+  const closed = once(response, 'close')
+  await next.body?.cancel()
+  await closed
+  const latest = failure()
+  await req(alice, { action: 'report', id, report: latest })
+  expect(wake.mock.calls).toEqual([['app', 'aico', id, latest.id]])
+  await req(owner, reply, 409)
 })
 it('drops late automated replies without replacing guidance or clearing a newer request', async () => {
   const { req } = fixture()

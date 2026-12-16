@@ -143,18 +143,26 @@ export function registerSetupAssist(router: Router, deps: Deps) {
     }
   }
   const inflight = new Set<string>()
-  async function dispatch(t: Thread, support: string) {
+  async function dispatch(t: Thread, support: string, delivery?: Promise<boolean>) {
     if (!t.request || inflight.has(t.request)) return
     inflight.add(t.request)
+    const pending = () => {
+      const latest = read(t.id)
+      if (!latest.closed && latest.request === t.request && latest.wake === 'pending') return latest
+    }
     try {
       let wake: Thread['wake'] = 'sent'
-      try {
-        await deps.wake(t.project, support, t.id, t.request)
-      } catch {
-        wake = 'failed'
+      if (!delivery || !(await delivery)) {
+        // A reply or closure can arrive while a local wait is flushing.
+        if (delivery && !pending()) return
+        try {
+          await deps.wake(t.project, support, t.id, t.request)
+        } catch {
+          wake = 'failed'
+        }
       }
-      const latest = read(t.id)
-      if (!latest.closed && latest.request === t.request && latest.wake === 'pending') {
+      const latest = pending()
+      if (latest) {
         latest.wake = wake
         store.saveSetupThread(latest)
       }
@@ -387,9 +395,9 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       t.updatedAt = now
       if (launch) t.wake = 'pending'
       store.saveSetupThread(t)
-      changed(t.id)
+      const delivery = changed(t.id, launch ? t.request : undefined)
       if (launch && support)
-        void dispatch(t, support).catch(() =>
+        void dispatch(t, support, delivery).catch(() =>
           console.error('[setup-assist] Could not save the support launch result.'),
         )
       return { thread: visible(read(t.id), participant) }

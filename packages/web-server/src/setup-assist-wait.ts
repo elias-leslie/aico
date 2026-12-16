@@ -1,5 +1,6 @@
 // Only local support agents can subscribe. The durable thread is the cursor source,
 // so a report sent between a support reply and the wait command is still returned.
+import { finished } from 'node:stream/promises'
 import type { WebStore } from './db'
 import { fromThisMachine } from './guard'
 import { RAW, type RequestContext, type Router } from './http'
@@ -12,7 +13,8 @@ export function registerSetupWait(
   store: Pick<WebStore, 'setupThreads'>,
   allowed: (ctx: RequestContext) => { id: string }[],
 ) {
-  const subscribers = new Map<string, Set<() => void>>()
+  type Subscriber = (report?: string) => Promise<void> | undefined
+  const subscribers = new Map<string, Set<Subscriber>>()
   router.on(
     'GET',
     '/api/setup-assist/wait',
@@ -41,7 +43,7 @@ export function registerSetupWait(
       const first = changes()
       if (!first) throw new HttpError(404, 'Check the project, setup thread and event ID.')
       if (first.closed || first.events.length) return first
-      const waiting = subscribers.get(id) ?? new Set()
+      const waiting = subscribers.get(id) ?? new Set<Subscriber>()
       subscribers.set(id, waiting)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
       // Whitespace keeps the JSON stream open while an install or sign-in is in progress.
@@ -51,7 +53,11 @@ export function registerSetupWait(
         clearInterval(keep)
         if (waiting.delete(send) && !waiting.size) subscribers.delete(id)
       }
-      const send = () => {
+      const send: Subscriber = (report) => {
+        if (res.destroyed || res.writableEnded || req.socket.destroyed) {
+          release()
+          return
+        }
         let next: ReturnType<typeof changes>
         try {
           next = changes()
@@ -61,7 +67,14 @@ export function registerSetupWait(
         }
         if (next && !next.closed && !next.events.length) return
         release()
-        res.end(JSON.stringify(next ?? { detail: 'Setup thread unavailable.' }))
+        try {
+          res.end(JSON.stringify(next ?? { detail: 'Setup thread unavailable.' }))
+          if (report && next?.events.some((event) => event.id === report))
+            return finished(res, { cleanup: true })
+        } catch {
+          // A failed write must leave the normal support launch available.
+          res.destroy()
+        }
       }
       waiting.add(send)
       res.once('close', release)
@@ -69,7 +82,17 @@ export function registerSetupWait(
     },
     { ownerOnly: true },
   )
-  return (id: string) => {
-    for (const send of subscribers.get(id) ?? []) send()
+  return (id: string, report?: string) => {
+    const deliveries: Promise<void>[] = []
+    for (const send of subscribers.get(id) ?? []) {
+      const delivery = send(report)
+      if (delivery) deliveries.push(delivery)
+    }
+    // One completed response for this report suffices, even if another wait disconnected.
+    if (deliveries.length)
+      return Promise.any(deliveries).then(
+        () => true,
+        () => false,
+      )
   }
 }
