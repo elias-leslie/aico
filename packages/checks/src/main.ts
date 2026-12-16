@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { runCli } from './cli'
+import { collaborationCli } from './collaboration'
 import { hookCoordination } from './hook'
 import { nightlyCli } from './nightly'
 import { publishCli } from './publish'
@@ -35,6 +36,7 @@ function copyToPeers(root: string, env: NodeJS.ProcessEnv): void {
 
 export async function main(argv: string[], env = process.env): Promise<number> {
   const [verb, ...rest] = argv
+  if (verb === 'records' || verb === 'delivery') return collaborationCli(verb, rest, env)
   if (verb === 'publish') return publishCli(rest, env)
   if (verb === 'nightly') return nightlyCli(rest, env)
   const coordination = hookCoordination(env)

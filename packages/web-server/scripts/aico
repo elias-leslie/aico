@@ -56,7 +56,9 @@ aico_checks() {
   esac
   # Publication selection and Status are light. The retained outgoing verifier
   # takes shared admission only while it scans, not while GitHub is answering.
-  [ "${1:-}" != publish ] || exec "$node" --disable-warning=ExperimentalWarning "$checks_bundle" "$@"
+  case "${1:-}" in
+    publish | delivery | records) exec "$node" --disable-warning=ExperimentalWarning "$checks_bundle" "$@" ;;
+  esac
   # A mistyped commit fails now, not after waiting its turn for the heavy-work lane.
   # Help anywhere in a commit's arguments is answered at once.
   if [ "${1:-}" = commit ]; then
@@ -140,7 +142,7 @@ aico_video() {
 case "${1:-}" in
   grants | elevate) shift; exec /usr/local/lib/host-steward/aico-grants "$@" ;;
   memory | prompt | models | context | usage | logins | app | status | phones | machines | caretaker) exec_aico_web "$@" ;;
-  check | commit | publish | nightly) aico_checks "$@" ;;
+  check | commit | publish | nightly | delivery | records) aico_checks "$@" ;;
   deploy | logs | snapshots | vm | plug | away | power | backups | wip | context-sync | shift) aico_ops "$@" ;;
   web) shift; aico_webtools "$@" ;;
   video) shift; aico_video "$@" ;;
