@@ -1,4 +1,5 @@
-import { readFileSync, realpathSync, statSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative } from 'node:path'
 
 export interface Binding {
@@ -11,6 +12,13 @@ export interface Binding {
   projects?: string[]
   executable: string
   execution_source?: string
+  /** Only the installed catalog may opt a tool into an offline startup check. */
+  probe?: '--help' | '--version'
+  collab?: {
+    source: 'accepted_runtime' | 'bundled'
+    help?: string
+    usage?: Manifest['usage']
+  }
   grant: { enabled: boolean; effects: string[] }
   arguments?: string[]
   environment?: string[]
@@ -32,6 +40,11 @@ export interface Extension {
   binding: Binding
   manifest: Manifest
   status: string
+}
+interface Installation {
+  state: string
+  root: string
+  collab: boolean
 }
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value)
@@ -84,6 +97,18 @@ export function parseBinding(value: unknown): Binding {
     throw new Error('Invalid extension projects')
   if (value.arguments !== undefined && !strings(value.arguments))
     throw new Error('Invalid extension arguments')
+  if (value.probe !== undefined && value.probe !== '--help' && value.probe !== '--version')
+    throw new Error('Invalid extension probe')
+  if (value.collab !== undefined) {
+    const c = value.collab
+    if (
+      !object(c) ||
+      !(c.source === 'accepted_runtime' || (c.source === 'bundled' && value.owner === 'aico')) ||
+      (c.help !== undefined && typeof c.help !== 'string') ||
+      (c.usage !== undefined && (!Array.isArray(c.usage) || !c.usage.every(object)))
+    )
+      throw new Error('Invalid collaborator extension')
+  }
   if (
     value.execution_source !== undefined &&
     !['checkout', 'accepted_runtime'].includes(String(value.execution_source))
@@ -122,12 +147,33 @@ function parseManifest(value: unknown, binding: Binding): Manifest {
     throw new Error('Invalid help')
   return value as unknown as Manifest
 }
-export function catalog(data: string, state: string, core: Set<string>): Extension[] {
+function acceptedRuntime(b: Binding, state: string): string {
+  const owner = join(state, 'projects', b.owner)
+  try {
+    const source = realpathSync(join(owner, 'current/source'))
+    if (relative(realpathSync(join(owner, 'releases')), source).startsWith('..'))
+      throw new Error('Owner runtime is outside its accepted releases')
+    return source
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    throw new Error(
+      `Extension ${b.namespace}: ${b.owner} has no accepted runtime on this host (${join(owner, 'current/source')} is missing)`,
+    )
+  }
+}
+
+export function catalog(
+  data: string,
+  state: string,
+  core: Set<string>,
+  collab = false,
+): Extension[] {
   const registry = JSON.parse(readFileSync(join(data, 'extensions.json'), 'utf8'))
   if (registry.contractVersion !== 1 || !Array.isArray(registry.bindings))
     throw new Error('Unsupported extension registry version')
   const bindings = registry.bindings.map(parseBinding) as Binding[]
-  return bindings.map((binding) => {
+  const relevant = collab ? bindings.filter((b) => b.collab) : bindings
+  return relevant.map((binding) => {
     let manifest = parseManifest(
       JSON.parse(
         readFileSync(
@@ -143,7 +189,9 @@ export function catalog(data: string, state: string, core: Set<string>): Extensi
           JSON.parse(
             readFileSync(
               inside(
-                join(state, 'projects', binding.owner, 'current/source'),
+                collab
+                  ? acceptedRuntime(binding, state)
+                  : join(state, 'projects', binding.owner, 'current/source'),
                 binding.owner_manifest,
               ),
               'utf8',
@@ -154,6 +202,11 @@ export function catalog(data: string, state: string, core: Set<string>): Extensi
       } catch {
         /* Bundled manifest is the passive fallback. */
       }
+    }
+    // The guest has no workstation desktop, project-specific profiles or private checkout paths.
+    if (collab && binding.collab) {
+      if (binding.collab.help) manifest.help = { '': binding.collab.help }
+      if (binding.collab.usage) manifest.usage = binding.collab.usage
     }
     const collision =
       core.has(binding.namespace) ||
@@ -175,37 +228,87 @@ export function catalog(data: string, state: string, core: Set<string>): Extensi
 export function executable(
   extension: Extension,
   projectRoot: string | undefined,
-  state: string,
+  installation: Installation,
 ): string {
   if (extension.status !== 'unverified')
     throw new Error(`Extension ${extension.binding.namespace}: ${extension.status}`)
   const b = extension.binding
+  const source = installation.collab ? b.collab?.source : b.execution_source
   let root = projectRoot
-  if (b.execution_source === 'accepted_runtime') {
-    // A host the owner was never deployed to (a fresh peer) has no state folder at all: say so.
-    const owner = join(state, 'projects', b.owner)
-    try {
-      root = realpathSync(join(owner, 'current/source'))
-      if (relative(realpathSync(join(owner, 'releases')), root).startsWith('..'))
-        throw new Error('Owner runtime is outside its accepted releases')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      throw new Error(
-        `Extension ${b.namespace}: ${b.owner} has no accepted runtime on this host (${join(owner, 'current/source')} is missing); deploy ${b.owner} here first`,
-      )
-    }
-  }
+  if (source === 'accepted_runtime') root = acceptedRuntime(b, installation.state)
+  else if (source === 'bundled' || (!root && b.collab?.source === 'bundled'))
+    root = installation.root
   if (!root) throw new Error(`Owner ${b.owner} has no registered root`)
   let path: string
   try {
     path = inside(root, b.executable)
+    accessSync(path, constants.X_OK)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    if (!['ENOENT', 'EACCES'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
     throw new Error(`Install executable for ${b.owner}: ${b.executable}`)
   }
-  if (!statSync(path).isFile() || !(statSync(path).mode & 0o111))
+  if (!statSync(path).isFile())
     throw new Error(`Install executable for ${b.owner}: ${b.executable}`)
   return path
+}
+
+/** Static discovery never runs an owner. Missing packages stay visible in tools extensions. */
+export function discoverable(extensions: Extension[], installation: Installation): Extension[] {
+  if (!installation.collab) return extensions
+  return extensions.filter((extension) => {
+    try {
+      executable(extension, undefined, installation)
+      return true
+    } catch {
+      return false
+    }
+  })
+}
+
+/** Probe the resolved entry point itself, bypassing passive help. No login lookup or child output. */
+export function checkExtension(
+  extension: Extension,
+  projectRoot: string | undefined,
+  installation: Installation,
+  env: NodeJS.ProcessEnv,
+  context: unknown,
+) {
+  const { binding, status } = extension
+  if (status !== 'unverified') return { status, diagnostic: 'Blocked by the extension contract' }
+  const missing = installation.collab ? 'missing-runtime' : 'missing-dependency'
+  let path: string
+  try {
+    path = executable(extension, projectRoot, installation)
+  } catch (error) {
+    return {
+      status: missing,
+      diagnostic: (error as NodeJS.ErrnoException).code
+        ? `Cannot access the runtime for ${binding.owner}`
+        : (error as Error).message,
+    }
+  }
+  if (!binding.probe)
+    return {
+      status: 'prerequisites-present',
+      diagnostic: 'Executable exists. No startup check defined.',
+    }
+  const probeEnv = extensionEnvironment(binding, env, context)
+  delete probeEnv.GH_TOKEN
+  delete probeEnv.GITHUB_TOKEN
+  const result = spawnSync(path, [...(binding.arguments ?? []), binding.probe], {
+    env: { ...probeEnv, PYTHONDONTWRITEBYTECODE: '1' },
+    stdio: 'ignore',
+  })
+  if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT')
+    return { status: missing, diagnostic: 'The launcher or its interpreter is missing' }
+  if (result.status !== 0)
+    return { status: 'runtime-error', diagnostic: `Local ${binding.probe} check failed` }
+  if (extension.manifest.effects.includes('credentials'))
+    return {
+      status: 'auth-unknown',
+      diagnostic: 'Runtime available. Authentication was not checked.',
+    }
+  return { status: 'available', diagnostic: `Local ${binding.probe} check passed` }
 }
 export function passiveHelp(extension: Extension, argv: string[]): string | null {
   if (!argv.length) return extension.manifest.help['']

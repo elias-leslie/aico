@@ -111,6 +111,32 @@
     "task_types": ["devops", "backup", "restore"]
   },
   {
+    "surface": "st.deploy",
+    "tier": "reference",
+    "cmd": "st deploy PROJECT [--sha REV] [--detach] | st deploy result|wait JOB",
+    "when": "deploy a managed service or check a deploy job"
+  },
+  {
+    "surface": "st.delivery",
+    "tier": "reference",
+    "cmd": "st delivery status | history | preview --target mine|review | production --revision FULL_SHA | rollback --target TARGET --version VERSION",
+    "when": "preview changes, deploy a reviewed revision or roll back a project",
+    "examples": ["st -P PROJECT delivery status", "st -P PROJECT delivery preview --target review"]
+  },
+  {
+    "surface": "st.records",
+    "tier": "reference",
+    "cmd": "st records list | sync | save|remove|share < record.json",
+    "when": "read, update or share project records",
+    "examples": ["st -P PROJECT records list", "st -P PROJECT records --help"]
+  },
+  {
+    "surface": "st.collab-release",
+    "tier": "reference",
+    "cmd": "st collab-release status | check | update | rollback",
+    "when": "inspect or update the local signed Collab Aico release"
+  },
+  {
     "surface": "st.service.rebuild",
     "tier": "mandate",
     "cmd": "st service rebuild <project> --detach",
@@ -164,8 +190,8 @@
   {
     "surface": "st.tools.extensions",
     "tier": "reference",
-    "cmd": "st tools extensions [--format text|json]",
-    "when": "list versioned standalone tool extensions and their availability"
+    "cmd": "st tools extensions [--check]",
+    "when": "list extension metadata or check local runtimes without testing remote logins"
   },
   {
     "surface": "st.skills",

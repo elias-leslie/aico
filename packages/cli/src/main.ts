@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { homedir, hostname, loadavg, uptime } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,7 +11,14 @@ import { registryProjects } from '@aico/tasks'
 import { withOwnWidget } from '@aico/tether-client/own-session'
 import config from '../data/cli.json' with { type: 'json' }
 import usage from '../data/usage.json' with { type: 'json' }
-import { catalog, executable, extensionEnvironment, passiveHelp } from './extensions'
+import {
+  catalog,
+  checkExtension,
+  discoverable,
+  executable,
+  extensionEnvironment,
+  passiveHelp,
+} from './extensions'
 import { HOST_STEWARD, notify } from './notify'
 
 export type Run = (argv: string[], env: NodeJS.ProcessEnv) => Promise<number>
@@ -66,6 +73,8 @@ export const NATIVE = new Set([
   'commit',
   'publish',
   'deploy',
+  'delivery',
+  'records',
   'logs',
   'snapshots',
   'vm',
@@ -85,10 +94,19 @@ export const NATIVE = new Set([
 ])
 const ROUTINE_VERBS = new Set(['context', 'jobs', 'routines', 'agent'])
 /** Commands that answer `X sub --help` about that sub-command themselves. */
-const OWN_SUBCOMMAND_HELP = new Set(['logins', 'grants', 'elevate', 'backups', 'backup'])
+const OWN_SUBCOMMAND_HELP = new Set([
+  'logins',
+  'grants',
+  'elevate',
+  'backups',
+  'backup',
+  'delivery',
+  'records',
+])
 const CORE = new Set([
   ...NATIVE,
   ...Object.keys(ALIASES),
+  'collab-release',
   'declare',
   'notify',
   'aico',
@@ -124,22 +142,53 @@ export function apiBase(root: string, env: NodeJS.ProcessEnv): string {
   const identity = JSON.parse(readFileSync(join(root, 'project.identity.json'), 'utf8'))
   return `http://127.0.0.1:${env.AICO_WEB_PORT || identity.runtime.backend_port}/api`
 }
-/** `aico --help`: every owner command by group, one line each, and the standalone tools. */
-export function aicoHelp(data: string, state: string): string {
+/** Guests can run a signed release or an earlier install from collab-join.sh.
+ * A personal hub can have collaborators in users.json without being a guest. */
+function collabInstallation(root: string, env: NodeJS.ProcessEnv): boolean {
+  const home = env.HOME || homedir()
+  return (
+    (env.AICO_HOST_NAME?.trim() || hostname()).toLowerCase().startsWith('collab-') ||
+    existsSync(join(root, 'collab-release.json')) ||
+    existsSync(join(home, '.config/aico/collab-release.json')) ||
+    existsSync(join(home, '.local/share/aico/collab-toolkit/current')) ||
+    existsSync(join(home, '.config/systemd/user/aico-web.service.d/10-collab.conf'))
+  )
+}
+
+function listed(cli: Cli, command: string): boolean {
+  return !cli.collab || !config.personalCommands.includes(command)
+}
+
+function rootHelp(cli: Cli): string {
+  let tools: string[] = []
+  try {
+    tools = discoverable(catalog(cli.data, cli.state, CORE, cli.collab), cli)
+      .map((e) => e.binding.namespace)
+      .filter((n) => cli.name === 'st' || n !== 'jobs')
+      .sort()
+  } catch {}
+  if (cli.name === 'st') {
+    const commands =
+      'aico|projects|sessions|recent|pulse|lease|check|commit|publish|delivery|records|service|deploy|collab-release|logs|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor'
+        .split('|')
+        .filter((c) => listed(cli, c))
+    return [
+      `Usage: st <${commands.join('|')}> ...`,
+      ...(tools.length ? [`Standalone tools: ${tools.join(', ')}.`] : []),
+      'st aico starts and ends agent sessions (st aico --help). st and aico are one tool: help that says aico X also works as st X.',
+      'Use st tools manifest --discover WORD for command details; aico --help for the grouped list.',
+    ].join('\n')
+  }
   const width = Math.max(...config.aicoHelp.flatMap((g) => g.commands.map(([c]) => c.length))) + 2
   const lines = ['Usage: aico <command> ...   aico <command> --help shows one command', '']
   for (const group of config.aicoHelp) {
+    const commands = group.commands.filter(([c]) => listed(cli, c))
+    if (!commands.length) continue
     lines.push(group.group)
-    for (const [command, about] of group.commands) lines.push(`  ${command.padEnd(width)}${about}`)
+    for (const [command, about] of commands) lines.push(`  ${command.padEnd(width)}${about}`)
     lines.push('')
   }
-  let tools: string[] = []
-  try {
-    tools = catalog(data, state, CORE)
-      .map((e) => e.binding.namespace)
-      .filter((n) => n !== 'jobs')
-  } catch {}
-  if (tools.length) lines.push(`Standalone tools (aico NAME --help): ${tools.sort().join(', ')}.`)
+  if (tools.length) lines.push(`Standalone tools (aico NAME --help): ${tools.join(', ')}.`)
   return lines.join('\n').trimEnd()
 }
 
@@ -162,6 +211,8 @@ interface Cli {
   /** Extension manifests and the service state root they are read against. */
   data: string
   state: string
+  collab: boolean
+  projects: () => ReturnType<typeof registryProjects>
   /** The environment children get: `env` plus the selected project. */
   selectedEnv: NodeJS.ProcessEnv
   projectId: string | null
@@ -184,7 +235,7 @@ function delegateToAico(cli: Cli, args: string[]): Promise<number> {
           ...selectedEnv,
           AICO_DEPLOY_ROOT:
             selectedEnv.AICO_DEPLOY_ROOT ||
-            registryProjects(selectedEnv).find((project) => project.id === 'aico')?.root ||
+            cli.projects().find((project) => project.id === 'aico')?.root ||
             cwd,
         }
       : selectedEnv,
@@ -192,8 +243,8 @@ function delegateToAico(cli: Cli, args: string[]): Promise<number> {
 }
 
 /** The extension contract's command context (contract v1). */
-function commandContext(cli: Cli, projects = registryProjects(cli.env)) {
-  const project = projects.find((p) => p.id === cli.projectId)
+function commandContext(cli: Cli) {
+  const project = cli.projects().find((p) => p.id === cli.projectId)
   const api = apiBase(cli.root, cli.env)
   return {
     contract_version: 1,
@@ -245,38 +296,32 @@ async function toolsCommand(cli: Cli, rest: string[]): Promise<number> {
   const { execute } = cli
   if (rest[0] === 'run')
     return execute(['python3', join(root, 'native/st-sdk/tools_run.py'), ...rest.slice(1)], env)
-  const extensions = catalog(data, state, CORE)
+  if (rest[0] === 'extensions' && (rest.includes('--help') || rest.includes('-h'))) {
+    out(config.commandHelp.tools.replaceAll('{cli}', name))
+    return 0
+  }
+  const extensions = catalog(data, state, CORE, cli.collab)
   if (rest[0] === 'extensions') {
     const check = rest.includes('--check')
+    const context = check ? commandContext(cli) : undefined
     out(
       json({
         contract_version: 1,
-        extensions: extensions.map((e) => {
-          let status = e.status,
-            diagnostic = 'Runtime not checked'
-          if (check) {
-            try {
-              executable(
+        extensions: extensions.map((e) => ({
+          id: e.binding.id,
+          owner: e.binding.owner,
+          namespace: e.binding.namespace,
+          version: e.manifest.version,
+          ...(check
+            ? checkExtension(
                 e,
-                registryProjects(env).find((p) => p.id === e.binding.owner)?.root,
-                state,
+                cli.projects().find((p) => p.id === e.binding.owner)?.root,
+                cli,
+                env,
+                context,
               )
-              status = 'prerequisites-present'
-              diagnostic = 'Executable exists'
-            } catch (error) {
-              status = 'missing-dependency'
-              diagnostic = (error as Error).message
-            }
-          }
-          return {
-            id: e.binding.id,
-            owner: e.binding.owner,
-            namespace: e.binding.namespace,
-            version: e.manifest.version,
-            status,
-            diagnostic,
-          }
-        }),
+            : { status: e.status, diagnostic: 'Runtime not checked' }),
+        })),
       }),
     )
     return 0
@@ -308,8 +353,8 @@ async function toolsCommand(cli: Cli, rest: string[]): Promise<number> {
   const rows = [
     ...new Map(
       [
-        ...usage,
-        ...extensions.flatMap((e) =>
+        ...usage.filter((row) => listed(cli, row.surface.split('.')[1])),
+        ...discoverable(extensions, cli).flatMap((e) =>
           e.status === 'unverified'
             ? e.manifest.usage.map((row) =>
                 e.binding.projects ? { ...row, projects: e.binding.projects } : row,
@@ -570,15 +615,16 @@ async function extensionCommand(
   verb: string,
   rest: string[],
 ): Promise<number> {
-  const { env, out, state } = cli
+  const { env, out } = cli
   const help = extension.status === 'collision' ? null : passiveHelp(extension, rest)
   if (help !== null) {
+    if (cli.collab) executable(extension, undefined, cli)
     out(help)
     return 0
   }
   if (extension.status !== 'unverified') throw new Error(`Extension ${verb}: ${extension.status}`)
-  const projects = registryProjects(env)
-  const childEnv = extensionEnvironment(extension.binding, env, commandContext(cli, projects))
+  const projects = cli.projects()
+  const childEnv = extensionEnvironment(extension.binding, env, commandContext(cli))
   const session =
     env.CODEX_THREAD_ID ||
     env.CODEX_SESSION_ID ||
@@ -602,7 +648,7 @@ async function extensionCommand(
   )
   return cli.execute(
     [
-      executable(extension, projects.find((p) => p.id === extension.binding.owner)?.root, state),
+      executable(extension, projects.find((p) => p.id === extension.binding.owner)?.root, cli),
       ...(extension.binding.arguments ?? []),
       ...rest,
     ],
@@ -624,6 +670,7 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     env.SUMMITFLOW_SERVICE_STATE_ROOT || join(env.HOME || homedir(), '.summitflow/services')
   const data = join(root, 'packages/cli/data')
   const name = env.AICO_CLI_NAME === 'aico' ? 'aico' : 'st'
+  let projects: ReturnType<typeof registryProjects> | undefined
   const cli: Cli = {
     root,
     env,
@@ -635,27 +682,33 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     name,
     data,
     state,
+    collab: collabInstallation(root, env),
+    projects: () => (projects ??= registryProjects(env)),
     selectedEnv: env,
     projectId: null,
     output: { human: false, compact: true, progress_only: false },
   }
   const delegate = (args: string[]) => delegateToAico(cli, args)
-  const help = () =>
-    name === 'aico'
-      ? out(aicoHelp(data, state))
-      : out(
-          'Usage: st <aico|projects|sessions|recent|pulse|lease|check|commit|service|logs|backup|vm|memory|prompt|models|web|logins|declare|notify|tools|db|mockup|monitor> ...\nStandalone tools: browser, ui, neri, jobs, portfolio, bugout, ominull, uilint, wiki.\nst aico starts and ends agent sessions (st aico --help). st and aico are one tool: help that says aico X also works as st X.\nUse st tools manifest --discover WORD for command details; aico --help for the grouped list.',
-        )
   try {
     const args = [...argv]
     const parsed = parseRootOptions(args)
     const { output, explicitProject } = parsed
     let { projectId } = parsed
+    const [verb, ...rest] = args
+    if (verb === 'help' && rest[0]) return main([rest[0], '--help'], options)
+    if (!verb || ['help', '--help', '-h'].includes(verb)) {
+      out(rootHelp(cli))
+      return verb ? 0 : 2
+    }
+    if (verb === 'collab-release')
+      return execute(['python3', join(root, 'scripts/collab-release.py'), ...rest], env)
     // -P wins; else the registered project holding cwd; else the id this session inherited.
-    if (!explicitProject) {
+    const metadata =
+      verb === 'tools' && ['manifest', 'extensions'].includes(rest[0]) && !rest.includes('--check')
+    if (!explicitProject && !metadata) {
       let known: ReturnType<typeof registryProjects> = []
       try {
-        known = registryProjects(env)
+        known = cli.projects()
       } catch {}
       const here = known
         .filter((p) => cwd === p.root || cwd.startsWith(`${p.root}/`))
@@ -666,12 +719,6 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       cli.selectedEnv = { ...env, AICO_PROJECT_ID: projectId, ST_PROJECT_ID: projectId }
     cli.projectId = projectId
     cli.output = output
-    const [verb, ...rest] = args
-    if (verb === 'help' && rest[0]) return main([rest[0], '--help'], options)
-    if (!verb || ['help', '--help', '-h'].includes(verb)) {
-      help()
-      return verb ? 0 : 2
-    }
     if (verb in config.removed && !(env.AICO_CLI_NAME === 'aico' && ROUTINE_VERBS.has(verb))) {
       err(`${name} ${verb}: ${config.removed[verb as keyof typeof config.removed]}.`)
       return 2
@@ -786,14 +833,12 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
     if (verb === 'prompt' && !output.compact && !output.human)
       return delegate(['prompt', ...rest, '--json'])
     if (NATIVE.has(verb)) return delegate([verb, ...rest])
-    const extension = catalog(data, state, CORE).find((e) => e.binding.namespace === verb)
+    const extensions = catalog(data, state, CORE, cli.collab)
+    const extension = extensions.find((e) => e.binding.namespace === verb)
     if (extension) return await extensionCommand(cli, extension, verb, rest)
-    let tools: string[] = []
-    try {
-      tools = catalog(data, state, CORE).map((e) => e.binding.namespace)
-    } catch {}
+    const tools = discoverable(extensions, cli).map((e) => e.binding.namespace)
     const near = nearest(verb, [
-      ...config.aicoHelp.flatMap((g) => g.commands.map(([c]) => c)),
+      ...config.aicoHelp.flatMap((g) => g.commands.map(([c]) => c)).filter((c) => listed(cli, c)),
       ...tools,
     ])
     throw new Error(

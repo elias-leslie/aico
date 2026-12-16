@@ -113,6 +113,23 @@
       "owner_manifest": "st-extension.json",
       "executable": ".venv/bin/browser-st",
       "execution_source": "accepted_runtime",
+      "probe": "--help",
+      "collab": {
+        "source": "accepted_runtime",
+        "help": "Usage: st browser check <url> <png> | st browser session --help | st browser <command> --help",
+        "usage": [
+          {
+            "surface": "st.browser",
+            "tier": "mandate",
+            "cmd": "st browser check <url> <png>",
+            "when": "verify rendered pages on the guest",
+            "precautions": [
+              "Use your own session and close it with st browser session close when done."
+            ],
+            "task_types": ["frontend", "ui-design", "design-review", "verification"]
+          }
+        ]
+      },
       "environment": [
         "DISPLAY",
         "WAYLAND_DISPLAY",
@@ -195,6 +212,8 @@
       "namespace": "search",
       "manifest": "extensions/search.json",
       "executable": ".venv/bin/code-search",
+      "probe": "--help",
+      "collab": { "source": "accepted_runtime" },
       "environment": [],
       "grant": {
         "enabled": true,
@@ -207,6 +226,20 @@
       "namespace": "uilint",
       "manifest": "extensions/uilint.json",
       "executable": "bin/uilint",
+      "probe": "--version",
+      "collab": {
+        "source": "accepted_runtime",
+        "help": "Usage: st uilint <spec|check-source|capture-script|check> [--help]",
+        "usage": [
+          {
+            "surface": "st.uilint",
+            "tier": "reference",
+            "cmd": "st uilint check-source",
+            "when": "check UI copy in projects with ui-spec.json",
+            "task_types": ["frontend", "ui-design"]
+          }
+        ]
+      },
       "environment": [],
       "grant": {
         "enabled": true,
@@ -254,6 +287,8 @@
       "manifest": "extensions/github-delivery.json",
       "executable": "native/git-outgoing/github-delivery",
       "execution_source": "checkout",
+      "probe": "--help",
+      "collab": { "source": "bundled" },
       "arguments": [],
       "grant": {
         "enabled": true,
@@ -276,6 +311,19 @@
       "manifest": "extensions/cloudflare.json",
       "executable": "native/cloudflare/st-cloudflare",
       "execution_source": "checkout",
+      "probe": "--help",
+      "collab": {
+        "source": "bundled",
+        "help": "Usage: st cloudflare <status|login|finish|tunnels|zones|dns|access-apps|access-policies> [--profile NAME]",
+        "usage": [
+          {
+            "surface": "st.cloudflare",
+            "tier": "reference",
+            "cmd": "st cloudflare status [--profile NAME]",
+            "when": "check the configured Cloudflare connection before using it for a project"
+          }
+        ]
+      },
       "arguments": [],
       "grant": {
         "enabled": true,

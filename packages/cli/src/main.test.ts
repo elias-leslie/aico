@@ -1,5 +1,13 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { openTasksDb } from '@aico/tasks'
@@ -44,6 +52,29 @@ function harness(env: NodeJS.ProcessEnv = {}, cwd: string = temp()) {
   }
 }
 describe('CLI cutover', () => {
+  it('keeps service deploy separate from delivery and records, and runs collab-release locally', async () => {
+    const env = { HOME: temp() }
+    const h = harness(env)
+    const web = join(root, 'packages/web-server/scripts/aico')
+    for (const args of [
+      ['deploy', 'status', '--detach'],
+      ['delivery', 'status', '--target', 'review'],
+      ['records', 'list', '--help'],
+    ]) {
+      expect(await h.go(['-P', 'shared', ...args])).toBe(0)
+      expect(h.calls.at(-1)?.argv).toEqual([web, ...args])
+      expect(h.calls.at(-1)?.env.AICO_PROJECT_ID).toBe('shared')
+    }
+    expect(await h.go(['-P', 'shared', 'collab-release', 'status'])).toBe(0)
+    expect(h.calls.at(-1)).toEqual({
+      argv: ['python3', join(root, 'scripts/collab-release.py'), 'status'],
+      env,
+    })
+    for (const verb of ['deploy', 'delivery', 'records', 'collab-release']) {
+      expect(await h.go(['tools', 'manifest', '--surface', `st.${verb}`])).toBe(0)
+      expect(h.output.at(-1)).toContain(`st ${verb}`)
+    }
+  })
   it('runs checked-main delivery from the registered Aico checkout', async () => {
     const dir = temp(),
       checkout = join(dir, 'aico'),
@@ -410,6 +441,8 @@ describe('versioned extensions', () => {
     }
     expect(() => parseBinding({ ...b, executable: '../x' })).toThrow()
     expect(() => parseBinding({ ...b, environment: ['PYTHONPATH'] })).toThrow()
+    expect(() => parseBinding({ ...b, probe: 'login' })).toThrow()
+    expect(() => parseBinding({ ...b, collab: { source: 'bundled' } })).toThrow()
     expect(
       extensionEnvironment(
         parseBinding(b),
@@ -449,6 +482,168 @@ describe('versioned extensions', () => {
     )
     expect(catalog(data, '/missing', new Set())[0].status).toBe('incompatible')
     expect(catalog(data, '/missing', new Set(['x']))[0].status).toBe('collision')
+  })
+})
+
+describe('collaborator installations', () => {
+  function guest() {
+    const home = temp()
+    mkdirSync(join(home, '.config/aico'), { recursive: true })
+    writeFileSync(join(home, '.config/aico/collab-release.json'), '{}')
+    return { HOME: home, AICO_NODE: process.execPath, PATH: process.env.PATH }
+  }
+
+  function install(home: string, owner: string, entry: string, body: string) {
+    const base = join(home, '.summitflow/services/projects', owner)
+    const file = join(base, 'releases/collab-r/source', entry)
+    mkdirSync(resolve(file, '..'), { recursive: true })
+    writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 })
+    symlinkSync('releases/collab-r', join(base, 'current'))
+    return file
+  }
+
+  it('uses the release for Aico tools even without an Aico project', async () => {
+    const h = harness(guest())
+    expect(await h.go(['vcs', 'deliver', '--root', root])).toBe(0)
+    expect(await h.go(['cloudflare', 'status'])).toBe(0)
+    expect(h.calls.map((c) => c.argv)).toEqual([
+      [join(root, 'native/git-outgoing/github-delivery'), '--root', root],
+      [join(root, 'native/cloudflare/st-cloudflare'), 'status'],
+    ])
+  })
+
+  it('detects the installed toolkit, preserves guest browser settings and omits desktop instructions', async () => {
+    const home = temp()
+    mkdirSync(join(home, '.local/share/aico/collab-toolkit/current'), { recursive: true })
+    const browser = install(home, 'browser-automation', '.venv/bin/browser-st', 'exit 0')
+    const search = install(home, 'code-intelligence', '.venv/bin/code-search', 'exit 0')
+    const settings = {
+      ST_BROWSER_DISABLE_DEFAULT_VM_HOST: '1',
+      ST_BROWSER_LOCAL_CHROME: '/guest/chromium',
+    }
+    const h = harness({ HOME: home, ...settings })
+    expect(await h.go(['tools', 'manifest', '--density', 'full'])).toBe(0)
+    expect(h.output.join('\n')).toContain('st.browser:')
+    expect(h.output.join('\n')).not.toMatch(/st.browser.preview|selected-tabs|seeyousunday|st ui /)
+    expect(await h.go(['browser', 'session', 'list'])).toBe(0)
+    expect(h.calls[0].argv).toEqual([browser, 'session', 'list'])
+    expect(h.calls[0].env).toMatchObject(settings)
+    expect(await h.go(['search', 'example'])).toBe(0)
+    expect(h.calls[1].argv).toEqual([search, 'example'])
+  })
+
+  it('uses the approved runtime even with a checkout and rejects a current link outside releases', async () => {
+    const env = guest()
+    const path = install(env.HOME, 'uilint', 'bin/uilint', 'exit 0')
+    const checkout = join(env.HOME, 'checkout')
+    mkdirSync(join(checkout, 'bin'), { recursive: true })
+    writeFileSync(join(checkout, 'bin/uilint'), 'fixture', { mode: 0o755 })
+    const { Registry } = await import('@aico/tasks')
+    const file = join(env.HOME, 'tasks.db')
+    const db = openTasksDb(file)
+    new Registry(db).register({ id: 'uilint', root: checkout })
+    db.close()
+    const personal = harness({ HOME: temp(), AICO_TASKS_DB: file })
+    expect(await personal.go(['uilint', 'check-source'])).toBe(0)
+    expect(personal.calls[0].argv[0]).toBe(join(checkout, 'bin/uilint'))
+    const h = harness({ ...env, AICO_TASKS_DB: file })
+    expect(await h.go(['uilint', 'check-source'])).toBe(0)
+    expect(h.calls[0].argv[0]).toBe(path)
+    const current = join(env.HOME, '.summitflow/services/projects/uilint/current')
+    rmSync(current)
+    expect(await h.go(['uilint', 'check-source'])).toBe(2)
+    expect(h.errors.at(-1)).toContain('no accepted runtime')
+    symlinkSync(checkout, join(env.HOME, 'source'))
+    symlinkSync(env.HOME, current)
+    expect(await h.go(['uilint', 'check-source'])).toBe(2)
+    expect(h.errors.at(-1)).toContain('outside its accepted releases')
+    expect(h.calls).toHaveLength(1)
+  })
+
+  it('never probes or advertises an owner manifest that exceeds its grant', async () => {
+    const home = temp()
+    const path = install(home, 'browser-automation', '.venv/bin/browser-st', 'touch "$0.ran"')
+    const manifest = JSON.parse(
+      readFileSync(join(root, 'packages/cli/data/extensions/browser.json'), 'utf8'),
+    )
+    manifest.effects.push('credentials')
+    writeFileSync(resolve(path, '../../../st-extension.json'), JSON.stringify(manifest))
+    const h = harness({ HOME: home, AICO_HOST_NAME: 'collab-guest' })
+    expect(await h.go(['tools', 'extensions', '--check'])).toBe(0)
+    expect(JSON.parse(h.output[0]).extensions).toContainEqual(
+      expect.objectContaining({ namespace: 'browser', status: 'denied' }),
+    )
+    expect(await h.go(['tools', 'manifest', '--surface', 'st.browser'])).toBe(2)
+    expect(await h.go(['browser', '--help'])).toBe(2)
+    expect(h.calls).toEqual([])
+    expect(existsSync(`${path}.ran`)).toBe(false)
+  })
+
+  it('keeps discovery passive and limits both help screens and the manifest to guest capabilities', async () => {
+    const env = guest()
+    const path = install(env.HOME, 'code-intelligence', '.venv/bin/code-search', 'touch "$0.ran"')
+    for (const name of ['st', 'aico']) {
+      const h = harness({ ...env, AICO_CLI_NAME: name })
+      expect(await h.go(['--help'])).toBe(0)
+      for (const verb of [
+        'deploy',
+        'delivery',
+        'records',
+        'collab-release',
+        'search',
+        'cloudflare',
+      ])
+        expect(h.output[0]).toContain(verb)
+      expect(h.output[0]).not.toMatch(
+        /\b(browser|uilint|neri|portfolio|plug|vm|backup|backups|wiki)\b/,
+      )
+    }
+    const h = harness(env)
+    expect(await h.go(['tools', 'manifest', '--density', 'full', '--format', 'json'])).toBe(0)
+    const rows = JSON.parse(h.output[0]).tools.map((row: { surface: string }) => row.surface)
+    expect(rows).toContain('st.search')
+    expect(rows).not.toContain('st.browser')
+    expect(rows).not.toContain('st.uilint')
+    expect(rows).not.toContain('st.vm.status')
+    expect(rows).not.toContain('st.backup.restore')
+    expect(rows).not.toContain('st.ui.inspect')
+    expect(await h.go(['tools', 'manifest', '--surface', 'st.jobs.ready'])).toBe(2)
+    expect(await h.go(['tools', 'extensions'])).toBe(0)
+    expect(JSON.parse(h.output.at(-1)!).extensions).toHaveLength(5)
+    expect(await h.go(['tools', 'extensions', '--check', '--help'])).toBe(0)
+    expect(await h.go(['search', '--help'])).toBe(0)
+    expect(await h.go(['neri', '--help'])).toBe(2)
+    expect(h.calls).toEqual([])
+    expect(existsSync(`${path}.ran`)).toBe(false)
+  })
+
+  it('checks real launches only on request and never prints probe output or implies authentication', async () => {
+    const env = guest()
+    const path = install(
+      env.HOME,
+      'code-intelligence',
+      '.venv/bin/code-search',
+      'echo "$1" > "$0.ran"; echo private-output; test "$1" = --help',
+    )
+    install(env.HOME, 'uilint', 'bin/uilint', 'echo private-error >&2; exit 1')
+    const h = harness({ ...env, GH_TOKEN: 'private-input' })
+    expect(await h.go(['tools', 'extensions', '--check'])).toBe(0)
+    const entries = JSON.parse(h.output[0]).extensions
+    const row = (name: string) => entries.find((e: { namespace: string }) => e.namespace === name)
+    expect(readFileSync(`${path}.ran`, 'utf8').trim()).toBe('--help')
+    expect(row('search').status).toBe('available')
+    expect(row('browser').status).toBe('missing-runtime')
+    expect(row('uilint').status).toBe('runtime-error')
+    for (const name of ['github-delivery', 'cloudflare'])
+      expect(row(name).status).toBe('auth-unknown')
+    expect(h.output.join()).not.toContain('private-')
+    const broken = install(env.HOME, 'browser-automation', '.venv/bin/browser-st', 'exit 0')
+    writeFileSync(broken, '#!/missing/interpreter\n')
+    expect(await h.go(['tools', 'extensions', '--check'])).toBe(0)
+    expect(JSON.parse(h.output.at(-1)!).extensions).toContainEqual(
+      expect.objectContaining({ namespace: 'browser', status: 'missing-runtime' }),
+    )
+    expect(h.errors).toEqual([])
   })
 })
 
