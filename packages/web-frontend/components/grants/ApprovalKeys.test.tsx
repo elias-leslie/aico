@@ -220,3 +220,17 @@ it('identifies the device at removal and keeps the label out of revocation', asy
     ],
   ])
 })
+
+it('offers the hardware drill only after verification and requests no admin access', async () => {
+  const { client, devices, posts } = showKeys()
+  await screen.findByText(travel.fingerprint)
+  expect(
+    screen.queryByRole('button', { name: 'Test a verified YubiKey' }),
+  ).toBeNull()
+  devices.browser.keys[1] = { ...travel, hardware: true }
+  await client.invalidateQueries({ queryKey: ['grant-keys'] })
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Test a verified YubiKey' }),
+  )
+  await waitFor(() => expect(posts).toEqual([['/api/grants/test-yubikey', {}]]))
+})

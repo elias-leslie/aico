@@ -215,3 +215,20 @@ def test_multi_key_binding_and_enrollment_broadening_are_checked_on_answer(servi
     eligible = challenge(svc, routine)
     assert eligible["credentials"] == sorted([travel, pid])
     assert answer(svc, routine, assertion(passkey, pid, eligible, flags=29, count=0))["state"] == "approved"
+
+
+def test_travel_drill_matches_hardware_policy_without_opening_admin(service, monkeypatch):
+    svc, tray, *_ = service
+    rid = request(svc, "test-yubikey")
+    card = svc.public()["requests"][-1]
+    assert card["approval_tier"] == "hardware_key" and not card["mobile_approval"]
+    assert not svc.cfg["kinds"]["test-yubikey"]["env"]
+    with pytest.raises(ValueError, match="no eligible"):
+        challenge(svc, rid)
+    key = keypair()
+    key_id = approve_key(svc, tray, begin(svc, key, b"travel", monkeypatch), 1)
+    proof = challenge(svc, rid)
+    assert json.loads(webauthn.unb64url(proof["challenge"]))["grant"] == "test-yubikey"
+    assert answer(svc, rid, assertion(key, key_id, proof))["state"] == "approved"
+    with pytest.raises(ValueError, match="grant not found"):
+        svc.handle({"op": "use", "kind": "github-admin"}, svc.owner)

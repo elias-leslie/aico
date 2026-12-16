@@ -166,19 +166,20 @@ export function registerGrantRoutes(router: Router, run: GrantCall = grantCall):
     },
     { ownerOnly: true },
   )
-  // Deliberately ignore any client-supplied kind or privileges. The drill has no authority.
-  router.on(
-    'POST',
-    '/api/grants/test',
-    () =>
-      run({
-        op: 'request',
-        kind: 'test',
-        requester: 'Aico',
-        reason: 'Practice approving on a phone or security key. This test gives no access.',
-      }),
-    { ownerOnly: true },
-  )
+  // The URL selects a no-access drill. Never forward client-supplied privileges.
+  for (const [kind, reason] of [
+    ['test', 'Practice approving on a phone or security key. This test gives no access.'],
+    [
+      'test-yubikey',
+      'Practice using your verified YubiKey on your phone. This test gives no access.',
+    ],
+  ] as const)
+    router.on(
+      'POST',
+      '/api/grants/' + kind,
+      () => run({ op: 'request', kind, requester: 'Aico', reason }),
+      { ownerOnly: true },
+    )
   router.on('POST', '/api/grants/browser/register', () => run({ op: 'browser-register' }), {
     ownerOnly: true,
   })

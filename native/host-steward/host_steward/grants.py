@@ -58,7 +58,7 @@ def approval_tier(cfg: dict[str, Any], kind: str) -> str:
     configured = spec.get("approval_tier")
     if kind in ENROLLMENTS:
         return "desktop_only"
-    if kind == "github-admin":
+    if kind in ("github-admin", "test-yubikey"):
         return "hardware_key" if configured == "hardware_key" else "desktop_only"
     if spec.get("env") or configured != "routine":
         return "desktop_only"

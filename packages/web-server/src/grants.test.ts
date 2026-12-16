@@ -129,3 +129,23 @@ it('takes the browser key set and assurance level only from the service', async 
     decision: 'approve',
   })
 })
+
+it('keeps each approval drill separate from real access requests', async () => {
+  const api = await serveRoutes((router) => registerGrantRoutes(router, async (msg) => msg))
+  try {
+    for (const kind of ['test', 'test-yubikey']) {
+      const response = await fetch(api.base + '/api/grants/' + kind, {
+        method: 'POST',
+        body: JSON.stringify({ kind: 'github-admin', minutes: 60 }),
+      })
+      expect(await response.json()).toEqual({
+        op: 'request',
+        kind,
+        requester: 'Aico',
+        reason: expect.stringContaining('no access'),
+      })
+    }
+  } finally {
+    await api.close()
+  }
+})

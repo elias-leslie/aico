@@ -480,22 +480,31 @@ export function ApprovalKeySettings() {
       )}
       {(active.length > 0 || phones.length > 0) && (
         <p className="mt-3 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            className="lantern-btn small"
-            onClick={() =>
-              void run(async () => {
-                await requestApproval('test', {})
-                document
-                  .querySelector('[aria-label="Agent access requests"]')
-                  ?.scrollIntoView?.()
-              })
-            }
-          >
-            Test an approval
-          </button>
-          Try your phone or key. This request gives no access.
+          {(['test', 'test-yubikey'] as const).map((kind) => {
+            if (kind === 'test-yubikey' && !active.some((key) => key.hardware))
+              return null
+            return (
+              <button
+                key={kind}
+                type="button"
+                disabled={busy}
+                className="lantern-btn small"
+                onClick={() =>
+                  void run(async () => {
+                    await requestApproval(kind, {})
+                    document
+                      .querySelector('[aria-label="Agent access requests"]')
+                      ?.scrollIntoView?.()
+                  })
+                }
+              >
+                {kind === 'test'
+                  ? 'Test an approval'
+                  : 'Test a verified YubiKey'}
+              </button>
+            )
+          })}
+          Tests give no access.
         </p>
       )}
       {[...active, ...phones].map((device) => (

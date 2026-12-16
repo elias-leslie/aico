@@ -36,6 +36,13 @@ label = "test access"
 what = "a drill only; no credential or access to anything"
 env = []
 
+[kinds.test-yubikey]
+approval_tier = "hardware_key"
+max_minutes = 5
+label = "YubiKey test"
+what = "verify the travel key only, with no credential or access"
+env = []
+
 [kinds.cloudflare-dns]
 approval_tier = "routine"
 label = "Cloudflare DNS"
