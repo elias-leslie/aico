@@ -438,12 +438,20 @@ export function ApprovalKeySettings() {
             </button>
           </>
         ) : (
-          <a
-            className="lantern-btn small"
-            href={`https://${data.browser.rp}/grants#approval-keys`}
-          >
-            Open secure Aico to add a key
-          </a>
+          <>
+            {!active.some((key) => key.hardware) && (
+              <p className="my-2">
+                For GitHub admin, register your YubiKey once in secure Aico,
+                even if it’s listed here for routine approvals.
+              </p>
+            )}
+            <a
+              className="lantern-btn small"
+              href={`https://${data.browser.rp}/grants#approval-keys`}
+            >
+              Open secure Aico to add a key
+            </a>
+          </>
         ))}
       {error && (
         <p className="my-2 font-semibold" role="alert">

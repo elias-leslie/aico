@@ -69,6 +69,12 @@ describe('GrantsPage', () => {
     window.history.replaceState(null, '', '/grants#approval-keys')
     try {
       renderPage()
+      expect(
+        await screen.findByText(/For GitHub admin, register your YubiKey/),
+      ).toBeVisible()
+      expect(
+        screen.getByRole('link', { name: 'Open secure Aico to add a key' }),
+      ).toHaveAttribute('href', 'https://aico.example/grants#approval-keys')
       fireEvent.click(
         await screen.findByRole('button', { name: 'Test an approval' }),
       )
