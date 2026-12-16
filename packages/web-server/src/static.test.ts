@@ -182,6 +182,12 @@ describe('a build served from the deploy link', () => {
       expect((await fetch(`${at}/_next/static/chunks/b0.js`)).status).toBe(404)
       // An earlier build answers only for hashed assets, never for pages.
       expect((await fetch(`${at}/one.html`)).status).toBe(404)
+      // A broken current symlink immediately falls back to the bundled build (zero TTL caching).
+      relink(join(web, 'current'), join(top, 'does-not-exist'))
+      const [fallback, fallbackCsp] = await page()
+      expect(fallback).toBe('bundled')
+      expect(fallbackCsp).toContain("'sha256-b0='")
+      expect(fallbackCsp).not.toContain('c2')
     } finally {
       linked.closeAllConnections()
       await new Promise((resolve) => linked.close(resolve))

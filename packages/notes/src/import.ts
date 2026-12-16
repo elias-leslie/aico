@@ -284,8 +284,15 @@ export function readKeepFolder(input: string): KeepFolder {
     )
   })
   const byStem = new Map<string, string[]>()
-  for (const name of otherFiles)
-    byStem.set(stemOf(name), [...(byStem.get(stemOf(name)) ?? []), name])
+  for (const name of otherFiles) {
+    const stem = stemOf(name)
+    let list = byStem.get(stem)
+    if (!list) {
+      list = []
+      byStem.set(stem, list)
+    }
+    list.push(name)
+  }
 
   const used = new Set<string>()
   const duplicateIds: string[] = []

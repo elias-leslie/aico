@@ -129,8 +129,14 @@ function creditsOf(db: Database, plans: Plans, now: string): Record<string, Cred
     }),
   )
   const lotsBy = new Map<string, Lot[]>()
-  for (const lot of [...plans.lots, ...detected])
-    lotsBy.set(lot.provider, [...(lotsBy.get(lot.provider) ?? []), lot])
+  for (const lot of [...plans.lots, ...detected]) {
+    let list = lotsBy.get(lot.provider)
+    if (!list) {
+      list = []
+      lotsBy.set(lot.provider, list)
+    }
+    list.push(lot)
+  }
   const credits: Record<string, Credit> = {}
   for (const [provider, lots] of lotsBy) {
     const firstDay = lots.map((lot) => localDay(lot.granted_at)).sort()[0] as string
@@ -210,7 +216,14 @@ export function notePlanUse(db: Database, plans: Plans, now: string): void {
       .prepare(`SELECT * FROM readings WHERE provider IN (${placeholders})`)
       .all(...poolIds) as unknown as ReadingRow[]
     const byPool = new Map<string, ReadingRow[]>()
-    for (const row of rows) byPool.set(row.provider, [...(byPool.get(row.provider) ?? []), row])
+    for (const row of rows) {
+      let list = byPool.get(row.provider)
+      if (!list) {
+        list = []
+        byPool.set(row.provider, list)
+      }
+      list.push(row)
+    }
     if ([...byPool.values()].some((poolRows) => usedAfterEnd(poolRows, end))) {
       putState(db, planUsedKey(provider.id), end)
     }

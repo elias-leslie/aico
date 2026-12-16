@@ -370,12 +370,23 @@ export function feedRevision(snapshot: Snapshot) {
     .slice(0, 12)
 }
 
+interface LiveStream {
+  device: string
+  rev: string
+  line: string
+  send: (event: string, data: unknown) => void
+  keep: ReturnType<typeof setInterval>
+}
+
 export class AppApi {
   /** Each live feed with the device that opened it. */
-  private readonly streams = new Map<ServerResponse, { device: string; watch: () => void }>()
+  private readonly streams = new Map<ServerResponse, LiveStream>()
+  private pollTimer: ReturnType<typeof setInterval> | null = null
+  private polling = false
+  private pollAgain = false
 
   changed() {
-    for (const { watch } of this.streams.values()) watch()
+    if (this.streams.size > 0) void this.pollStreams()
   }
 
   constructor(private readonly deps: AppApiDeps) {}
@@ -385,8 +396,7 @@ export class AppApi {
   }
 
   /** The newest report of aico-web itself and of the host checks, as the older of the two (epoch s), or null. */
-  private checkedAt(): number | null {
-    const rows = this.deps.status.read().rows
+  private checkedAt(rows: readonly ShownRow[] = this.deps.status.read().rows): number | null {
     const newest = (match: (row: ShownRow) => boolean) =>
       rows.filter(match).reduce((max, row) => Math.max(max, Date.parse(row.updated_at)), 0)
     const web = newest((row) => row.id === `${this.deps.machine}/aico-web`)
@@ -395,9 +405,9 @@ export class AppApi {
     return at > 0 ? Math.floor(at / 1000) : null
   }
 
-  private health(phone: Phone | undefined): Record<string, unknown> {
+  private health(phone: Phone | undefined, rows?: readonly ShownRow[]): Record<string, unknown> {
     const nowMs = this.now()
-    const checked = this.checkedAt()
+    const checked = this.checkedAt(rows)
     const confirmed = Number(phone?.last_ack) || null
     const why = phone && cantBuzz(phone)
     const line = `last check ${hhmm(checked, nowMs)}, ${
@@ -412,7 +422,7 @@ export class AppApi {
     }
   }
 
-  async snapshot(): Promise<Snapshot> {
+  private async buildSnapshot(): Promise<{ snapshot: Snapshot; statusRows: ShownRow[] }> {
     const nowMs = this.now()
     const host = this.deps.publicHost
     const rowAsks = this.deps.notify.rowAskIds()
@@ -456,12 +466,15 @@ export class AppApi {
     const choices = this.deps.monitoring.noticeChoices()
     const list = this.deps.monitors.list(choices)
     return {
-      needs_you,
-      recent,
-      monitoring: legacySites(rows, choices, list),
-      site_alerts: siteAlerts(choices, list.builtins),
-      ...list,
-      ...(unavailable.length ? { unavailable } : {}),
+      statusRows: rows,
+      snapshot: {
+        needs_you,
+        recent,
+        monitoring: legacySites(rows, choices, list),
+        site_alerts: siteAlerts(choices, list.builtins),
+        ...list,
+        ...(unavailable.length ? { unavailable } : {}),
+      },
     }
   }
 
@@ -715,10 +728,11 @@ export class AppApi {
       '/api/app/items',
       this.wrap(async (_ctx, phone) => {
         try {
+          const { snapshot, statusRows } = await this.buildSnapshot()
           return {
-            health: this.health(phone),
+            health: this.health(phone, statusRows),
             phone_local_off: this.deps.phoneLocalOff(),
-            ...(await this.snapshot()),
+            ...snapshot,
           }
         } catch (error) {
           console.error('[app] items failed:', error)
@@ -830,6 +844,56 @@ export class AppApi {
     )
   }
 
+  private dropStream(res: ServerResponse): void {
+    const state = this.streams.get(res)
+    if (!state) return
+    clearInterval(state.keep)
+    this.streams.delete(res)
+    if (this.streams.size === 0 && this.pollTimer) {
+      clearInterval(this.pollTimer)
+      this.pollTimer = null
+    }
+  }
+
+  /** Coalesced poll across open phone streams: shared owner snapshot, per-device revocation & health. */
+  private async pollStreams(): Promise<void> {
+    if (!this.streams.size) return
+    if (this.polling) {
+      this.pollAgain = true
+      return
+    }
+    this.polling = true
+    try {
+      const { snapshot, statusRows } = await this.buildSnapshot()
+      if (!this.streams.size) return
+      const next = feedRevision(snapshot)
+      const all = this.deps.phones.all()
+      const byId = all ? new Map(all.map((phone) => [phone.id, phone])) : null
+      for (const [res, state] of [...this.streams]) {
+        if (!this.streams.has(res)) continue
+        // A phone that was unpaired (or whose file entry is gone) loses its feeds at the next tick.
+        if (byId && !byId.has(state.device)) {
+          this.closeStreams(state.device)
+          continue
+        }
+        const phone = byId?.get(state.device)
+        const nextLine = String(this.health(phone, statusRows).line)
+        if (state.rev && next !== state.rev) state.send('item', { rev: next })
+        if (state.line && nextLine !== state.line) state.send('health', { line: nextLine })
+        state.rev = next
+        state.line = nextLine
+      }
+    } catch (error) {
+      console.error('[app] live feed check failed:', error)
+    } finally {
+      this.polling = false
+      if (this.pollAgain && this.streams.size > 0) {
+        this.pollAgain = false
+        void this.pollStreams()
+      }
+    }
+  }
+
   /**
    * The live feed. Nothing here is a replay buffer: `hello` first, and the phone re-reads the list
    * on it. After that an `item` event goes out when the list changes (checked every few seconds),
@@ -852,65 +916,30 @@ export class AppApi {
       send('reset', { reason: 'unknown id' })
     send('hello', { now: Math.floor(this.now() / 1000) })
 
-    let rev = ''
-    let line = ''
-    let reading = false
-    let changedDuringRead = false
-    const watch = async () => {
-      if (reading) {
-        changedDuringRead = true
-        return
-      }
-      reading = true
-      try {
-        const snap = await this.snapshot()
-        if (!this.streams.has(res)) return
-        const next = feedRevision(snap)
-        const all = this.deps.phones.all()
-        // A phone that was unpaired (or whose file entry is gone) loses its feeds at the next tick.
-        if (all && !all.some((phone) => phone.id === device)) {
-          this.closeStreams(device)
-          return
-        }
-        const phone = all?.find((p) => p.id === device)
-        const nextLine = String(this.health(phone).line)
-        if (rev && next !== rev) send('item', { rev: next })
-        if (line && nextLine !== line) send('health', { line: nextLine })
-        rev = next
-        line = nextLine
-      } catch (error) {
-        console.error('[app] live feed check failed:', error)
-      } finally {
-        reading = false
-        if (changedDuringRead && this.streams.has(res)) {
-          changedDuringRead = false
-          void watch()
-        }
-      }
-    }
-    this.streams.set(res, { device, watch })
-    void watch()
     const keep = setInterval(() => res.write(': keepalive\n\n'), KEEPALIVE_MS)
-    const poll = setInterval(() => void watch(), this.deps.watchMs ?? WATCH_MS)
-    const end = () => {
-      clearInterval(keep)
-      clearInterval(poll)
-      this.streams.delete(res)
+    this.streams.set(res, { device, rev: '', line: '', send, keep })
+    if (!this.pollTimer) {
+      this.pollTimer = setInterval(() => void this.pollStreams(), this.deps.watchMs ?? WATCH_MS)
     }
+    void this.pollStreams()
+    const end = () => this.dropStream(res)
     res.on('close', end)
     res.on('error', end)
   }
 
   /** Ends every live feed `device` has open. */
   private closeStreams(device: string): void {
-    for (const [res, owner] of this.streams) {
+    for (const [res, owner] of [...this.streams]) {
       if (owner.device !== device) continue
-      this.streams.delete(res)
+      this.dropStream(res)
       res.end()
     }
   }
 
   stop(): void {
-    for (const res of this.streams.keys()) res.end()
+    for (const res of [...this.streams.keys()]) {
+      this.dropStream(res)
+      res.end()
+    }
   }
 }

@@ -106,6 +106,7 @@ export function buildApi(deps: ApiDeps): Router {
     listSessions,
     getSession,
     sessionsById,
+    groupSessionsByPane,
     withSessions,
     paneById,
     requireTool,
@@ -256,10 +257,11 @@ export function buildApi(deps: ApiDeps): Router {
       const known = new Map(
         [...allKnown.entries()].filter(([, session]) => canSeeSession(ctx.user, session)),
       )
+      const byPane = groupSessionsByPane(known.values())
       const items = store
         .listPanes()
         .filter((pane) => canAccessProject(ctx.user, pane.project_id))
-        .map((pane, order) => ({ pane: withSessions(pane, known), order }))
+        .map((pane, order) => ({ pane: withSessions(pane, known, byPane), order }))
         .filter(({ pane }) => pane.sessions.length > 0)
         .map(({ pane, order }) => paneResponse(pane, order))
       return { items, total: items.length }

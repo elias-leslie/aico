@@ -82,7 +82,12 @@ function typeRows(deps: NotificationDeps, now: number, saved = deps.choices.noti
   const byType = new Map<string, StoredNotice[]>()
   for (const stored of deps.notify.since(now - WEEK_MS)) {
     const id = typeOf(stored.notice)
-    byType.set(id, [...(byType.get(id) ?? []), stored])
+    let list = byType.get(id)
+    if (!list) {
+      list = []
+      byType.set(id, list)
+    }
+    list.push(stored)
   }
   const named = NOTICE_TYPES.map((type) => type.id)
   const sites = new Map(deps.sites().map((site) => [site.id, site]))

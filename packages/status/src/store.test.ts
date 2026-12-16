@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { parseRow, RowError } from './row'
 import { machineId, StatusStore } from './store'
 
@@ -64,6 +64,90 @@ describe('StatusStore', () => {
     now += 60_000
     store.upsert([link('ok')])
     expect(shown('a/link')).toMatchObject({ shown: 'ok', shown_since: null })
+    store.close()
+  })
+
+  it('skips checkAlerts on no-op syncIntents and batches setObservedPowers into one pass', () => {
+    let now = Date.parse('2026-11-08T12:00:00Z')
+    const store = new StatusStore(':memory:', () => now)
+    const alertSpy = vi.spyOn(store, 'checkAlerts')
+    store.onAlert(() => {})
+
+    store.syncIntents([
+      { machine: 'g1', intent: 'on-demand' },
+      { machine: 'g2', intent: 'always' },
+    ])
+    expect(alertSpy).toHaveBeenCalledTimes(1)
+
+    // Unchanged intent sync is a no-op (zero extra alert passes).
+    store.syncIntents([
+      { machine: 'g1', intent: 'on-demand' },
+      { machine: 'g2', intent: 'always' },
+    ])
+    expect(alertSpy).toHaveBeenCalledTimes(1)
+
+    // Batched observed power writes fire checkAlerts at most once for N guests changing together.
+    store.setObservedPowers([
+      { machine: 'g1', running: false, at: now },
+      { machine: 'g2', running: true, at: now, since: now - 60_000 },
+    ])
+    expect(alertSpy).toHaveBeenCalledTimes(2)
+    expect(store.intents().find((m) => m.machine === 'g2')?.powerSince).toBe(now - 60_000)
+
+    // Steady-state power poll does not re-trigger checkAlerts and keeps powerSince intact.
+    now += 30_000
+    store.setObservedPowers([
+      { machine: 'g1', running: false, at: now },
+      { machine: 'g2', running: true, at: now, since: now - 90_000 },
+    ])
+    expect(alertSpy).toHaveBeenCalledTimes(2)
+    expect(store.intents().find((m) => m.machine === 'g2')?.powerSince).toBe(now - 90_000)
+    expect(store.isExpectedOff('g1')).toBe(true)
+    expect(store.isExpectedOff('g2')).toBe(false)
+
+    // Changing or removing an intent still triggers checkAlerts.
+    store.syncIntents([{ machine: 'g1', intent: 'off' }])
+    expect(alertSpy).toHaveBeenCalledTimes(3)
+    store.close()
+  })
+
+  it('reads machine_intent once per read() and checkAlerts() and batches sustained since updates', () => {
+    let now = Date.parse('2026-11-08T12:00:00Z')
+    const store = new StatusStore(':memory:', () => now)
+    store.syncIntents([{ machine: 'b', intent: 'always' }])
+    store.upsert([
+      row({
+        id: 'b/m',
+        kind: 'machine',
+        machine: 'b',
+        state: 'ok',
+        next_run: '2026-11-08T12:05:00Z',
+      }),
+      row({ id: 'b/s1', kind: 'service', machine: 'b', state: 'failed', meaning: 'Down.' }),
+      row({ id: 'b/s2', kind: 'service', machine: 'b', state: 'failed', meaning: 'Down.' }),
+    ])
+    store.onSustained({ 'data-risk': 26 * 3600_000, outage: 30 * 60_000 }, () => {})
+
+    const intentsSpy = vi.spyOn(store, 'intents')
+    store.read()
+    expect(intentsSpy).toHaveBeenCalledTimes(1)
+
+    intentsSpy.mockClear()
+    store.checkAlerts()
+    expect(intentsSpy).toHaveBeenCalledTimes(1)
+
+    // Machine going off clears `since` for both rows cleanly in one batch.
+    now += 60_000
+    store.upsert([
+      row({
+        id: 'b/m',
+        kind: 'machine',
+        machine: 'b',
+        state: 'off',
+        next_run: '2026-11-08T12:06:00Z',
+      }),
+    ])
+    expect(store.read().rows.filter((r) => r.machine_off)).toHaveLength(2)
     store.close()
   })
 })

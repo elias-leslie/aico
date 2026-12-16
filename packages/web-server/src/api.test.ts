@@ -1,7 +1,7 @@
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { TetherError, wakeChoices } from '@aico/tether-client'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildApi } from './api'
 import { Asks } from './asks'
 import { WebStore } from './db'
@@ -1298,5 +1298,22 @@ describe('projects, tools, health', () => {
       status: 503,
       body: { status: 'unhealthy' },
     })
+  })
+
+  it('lists multiple panes without per-pane linksForPane N+1 queries', async () => {
+    for (let i = 0; i < 5; i += 1) {
+      const created = await call('POST', '/api/panes', {
+        pane_type: 'project',
+        project_id: `proj-${i}`,
+        pane_name: `Pane ${i}`,
+        agent_tool_slug: 'shell',
+      })
+      expect(created.status).toBe(200)
+    }
+    const linksForPaneSpy = vi.spyOn(store, 'linksForPane')
+    const listed = await call('GET', '/api/panes')
+    expect(listed.status).toBe(200)
+    expect(listed.body.items).toHaveLength(5)
+    expect(linksForPaneSpy).not.toHaveBeenCalled()
   })
 })

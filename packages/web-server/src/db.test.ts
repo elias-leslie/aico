@@ -892,3 +892,133 @@ it('preserves nonbillable time if a former leading visibility event no longer st
     store.close()
   }
 })
+
+describe('WebStore.inTransaction savepoint nesting, rollback, and sync-clock consistency', () => {
+  it('rolls back all writes, seq, and in-memory HLC on uncaught error without leaving gaps', () => {
+    const nowMs = 1_760_000_000_000
+    const store = new WebStore(':memory:', { hostName: 'hub-a', now: () => nowMs })
+    try {
+      const seqBefore = Number(store.meta('seq'))
+      const hlcBefore = store.meta('hlc_last')
+
+      expect(() =>
+        store.inTransaction(() => {
+          store.createTimeEntry({
+            id: 'tx-e1',
+            projectId: 'seeyousunday',
+            userEmail: 'owner@example.test',
+            startedAt: '2026-12-10T10:00:00.000Z',
+            endedAt: '2026-12-10T10:30:00.000Z',
+            rawMinutes: 30,
+            billableMinutes: 30,
+            source: 'manual',
+          })
+          store.createProjectExpense({
+            id: 'tx-x1',
+            projectId: 'seeyousunday',
+            userEmail: 'owner@example.test',
+            incurredOn: '2026-12-10',
+            description: 'Hosting',
+            amountCents: 2500,
+          })
+          throw new Error('abort batch')
+        }),
+      ).toThrow('abort batch')
+
+      expect(store.getTimeEntry('tx-e1')).toBeNull()
+      expect(store.getProjectExpense('tx-x1')).toBeNull()
+      expect(Number(store.meta('seq'))).toBe(seqBefore)
+      expect(store.meta('hlc_last')).toBe(hlcBefore)
+
+      // Subsequent write resumes cleanly with contiguous seq and valid HLC.
+      const saved = store.createTimeEntry({
+        id: 'tx-e2',
+        projectId: 'seeyousunday',
+        userEmail: 'owner@example.test',
+        startedAt: '2026-12-10T11:00:00.000Z',
+        endedAt: '2026-12-10T11:30:00.000Z',
+        rawMinutes: 30,
+        billableMinutes: 30,
+        source: 'manual',
+      })
+      expect(saved.id).toBe('tx-e2')
+      expect(Number(store.meta('seq'))).toBe(seqBefore + 1)
+      expect(Number(store.meta('hlc_last'))).toBe(nowMs)
+    } finally {
+      store.close()
+    }
+  })
+
+  it('uses savepoints for nested inTransaction so a caught inner failure rolls back cleanly', () => {
+    const nowMs = 1_760_000_000_000
+    const store = new WebStore(':memory:', { hostName: 'hub-a', now: () => nowMs })
+    try {
+      const seqBefore = Number(store.meta('seq'))
+      store.inTransaction(() => {
+        store.createTimeEntry({
+          id: 'outer-1',
+          projectId: 'seeyousunday',
+          userEmail: 'owner@example.test',
+          startedAt: '2026-12-10T09:00:00.000Z',
+          endedAt: '2026-12-10T09:30:00.000Z',
+          rawMinutes: 30,
+          billableMinutes: 30,
+          source: 'manual',
+        })
+        try {
+          store.inTransaction(() => {
+            store.createTimeEntry({
+              id: 'inner-rolled-back',
+              projectId: 'seeyousunday',
+              userEmail: 'owner@example.test',
+              startedAt: '2026-12-10T10:00:00.000Z',
+              endedAt: '2026-12-10T10:30:00.000Z',
+              rawMinutes: 30,
+              billableMinutes: 30,
+              source: 'manual',
+            })
+            throw new Error('inner fail')
+          })
+        } catch {
+          // Outer transaction recovers and continues.
+        }
+        store.createTimeEntry({
+          id: 'outer-2',
+          projectId: 'seeyousunday',
+          userEmail: 'owner@example.test',
+          startedAt: '2026-12-10T11:00:00.000Z',
+          endedAt: '2026-12-10T11:30:00.000Z',
+          rawMinutes: 30,
+          billableMinutes: 30,
+          source: 'manual',
+        })
+      })
+
+      expect(store.getTimeEntry('outer-1')).not.toBeNull()
+      expect(store.getTimeEntry('inner-rolled-back')).toBeNull()
+      expect(store.getTimeEntry('outer-2')).not.toBeNull()
+      // Only the 2 committed writes advanced seq (no seq gap from rolled-back inner savepoint).
+      expect(Number(store.meta('seq'))).toBe(seqBefore + 2)
+      expect(Number(store.meta('hlc_last'))).toBe(nowMs + 1)
+
+      // Invoice lock inside inTransaction throws and preserves both locked row and schema v15 / setup_threads.
+      store.lockTimeEntryFromInvoice('outer-1', 'INV-2026-001')
+      expect(() =>
+        store.inTransaction(() => {
+          store.updateTimeEntry('outer-1', { note: 'tamper' })
+        }),
+      ).toThrow(/Invoiced time entries cannot be modified/)
+      expect(store.getTimeEntry('outer-1')?.status).toBe('invoiced')
+      expect(store.meta('schema_version')).toBe('15')
+      store.saveSetupThread({
+        id: 't1',
+        project: 'seeyousunday',
+        participant: 'nate',
+        updatedAt: nowMs,
+      })
+      expect(store.setupThreads('nate', 'seeyousunday', 't1')).toHaveLength(1)
+    } finally {
+      store.close()
+    }
+  })
+})

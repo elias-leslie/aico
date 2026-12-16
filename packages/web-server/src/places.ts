@@ -61,7 +61,8 @@ export interface GuestSource {
 type Marks = Pick<
   StatusStore,
   'expectedOff' | 'intents' | 'syncIntents' | 'setObservedPower' | 'markStopped' | 'rows' | 'read'
->
+> &
+  Partial<Pick<StatusStore, 'setObservedPowers'>>
 
 export interface PlacesOptions {
   /** Proxmox access; null when no Proxmox alias is configured. */
@@ -166,16 +167,21 @@ export class Places {
 
   /** Feeds each non-template guest's power state into Status; a guest Proxmox does not list or reports oddly keeps its last reading. */
   private observe(at: number): void {
+    const batch: { machine: string; running: boolean; at: number; since: number }[] = []
     for (const guest of this.snapshot?.values() ?? []) {
       if (guest.template || (guest.status !== 'running' && guest.status !== 'stopped')) continue
       const machine = this.machineOf(guest)
       if (!machine) continue
-      this.options.status.setObservedPower(
-        machine,
-        guest.status === 'running',
-        at,
-        guest.status === 'running' ? at - guest.uptime * 1000 : at,
-      )
+      const running = guest.status === 'running'
+      batch.push({ machine, running, at, since: running ? at - guest.uptime * 1000 : at })
+    }
+    if (batch.length === 0) return
+    if (this.options.status.setObservedPowers) {
+      this.options.status.setObservedPowers(batch)
+    } else {
+      for (const item of batch) {
+        this.options.status.setObservedPower(item.machine, item.running, item.at, item.since)
+      }
     }
   }
 
@@ -256,10 +262,15 @@ export class Places {
     return this.aliases.get(guest.vmid) ?? guest.name
   }
 
+  /** Current expected-off map for batching `view(place, expectedOff)` across multiple places. */
+  expectedOffSnapshot(): Map<string, number> {
+    return this.options.status.expectedOff()
+  }
+
   /** Whether the place is meant to be off right now (parked, on demand and unused, or stopped). */
-  private expectedOff(place: Place): boolean {
+  private expectedOff(place: Place, off?: ReadonlyMap<string, number>): boolean {
     return place.machine
-      ? this.options.status.expectedOff().has(place.machine)
+      ? (off ?? this.options.status.expectedOff()).has(place.machine)
       : place.intent !== 'always'
   }
 
@@ -338,7 +349,7 @@ export class Places {
     return now
   }
 
-  view(place: Place): PlaceView {
+  view(place: Place, expectedOff?: ReadonlyMap<string, number>): PlaceView {
     const base = { ...place, busy: null as PlaceView['busy'], failed: null as PowerFailure | null }
     if (place.kind === 'host') return this.hostView(base)
     const asOf = this.readAt === null ? null : iso(this.readAt)
@@ -391,10 +402,9 @@ export class Places {
     }
     if (guest.status === 'stopped') {
       if (busy === 'start') return { ...base, state: 'starting', since: null, asOf, busy, failed }
-      const offSince = place.machine
-        ? this.options.status.expectedOff().get(place.machine)
-        : undefined
-      return this.expectedOff(place)
+      const off = expectedOff ?? this.options.status.expectedOff()
+      const offSince = place.machine ? off.get(place.machine) : undefined
+      return this.expectedOff(place, off)
         ? {
             ...base,
             state: 'stopped',

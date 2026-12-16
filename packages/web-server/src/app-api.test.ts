@@ -1374,6 +1374,171 @@ describe('live feeds', () => {
     await feed.closed
     expect(feed.open()).toBe(false)
   })
+
+  it('reads status once on /api/app/items and coalesces multi-phone SSE polls while preserving per-device revocation and in-flight changes', async () => {
+    reports(1, 1)
+    const statusSpy = vi.spyOn(status, 'read')
+    await call('GET', '/api/app/items')
+    expect(statusSpy).toHaveBeenCalledTimes(1)
+
+    // Pair a second phone alongside the first.
+    const pair2 = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+    const jwk2 = pair2.publicKey.export({ format: 'jwk' })
+    const sigPub2 = Buffer.concat([
+      Buffer.from([4]),
+      Buffer.from(jwk2.x as string, 'base64url'),
+      Buffer.from(jwk2.y as string, 'base64url'),
+    ]).toString('base64url')
+    const device2 = deviceIdOf(sigPub2)
+    await phones.register({
+      id: device2,
+      sig_pub: sigPub2,
+      enc_pub: 'x2',
+      auth: 'y2',
+      fcm_token: 'tok2',
+    })
+
+    // Build an isolated AppApi with a controllable async asks.list() to verify coalescing + in-flight changed().
+    let releaseFirstAsk: (() => void) | null = null
+    let askCalls = 0
+    let currentAsks: Ask[] = []
+    const localStatusSpy = vi.spyOn(status, 'read')
+    localStatusSpy.mockClear()
+    const coalescedApi = new AppApi({
+      phoneLocalOff: () => [],
+      phones,
+      status,
+      notify,
+      syncNotices,
+      monitoring,
+      monitors: new Monitors(
+        monitoring,
+        { store: notify, notifier: { receive: vi.fn() } },
+        async () => ({ at: NOW / 1000, state: 'ok', days: 45, detail: 'Passed.', ms: 106 }),
+        () => NOW,
+        new BuiltinMonitors(monitoring),
+      ),
+      asks: {
+        list: async () => {
+          askCalls += 1
+          const snap = [...currentAsks]
+          if (askCalls === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstAsk = resolve
+            })
+          }
+          return snap
+        },
+        answer: async (id) => ask({ id, state: 'answered' }),
+        approvals: async () => [],
+      },
+      machine: 'here',
+      publicHost: 'aico.example.dev',
+      dataDir: dir,
+      now: () => NOW,
+      watchMs: 60_000, // manual trigger via connect / changed() for deterministic counts
+    })
+    const localRouter = new Router()
+    coalescedApi.register(localRouter)
+    const localServer = createWebServer(guard, localRouter, {} as TerminalHub)
+    await new Promise<void>((resolve) => localServer.listen(0, '127.0.0.1', resolve))
+    const localPort = (localServer.address() as AddressInfo).port
+
+    const openFor = (devId: string, key: KeyObject) =>
+      new Promise<{
+        events: () => string
+        closed: Promise<void>
+        open: () => boolean
+        drop: () => void
+      }>((resolve, reject) => {
+        const path = '/api/app/stream'
+        const ts = String(Math.floor(NOW / 1000))
+        const sig = sign('sha256', Buffer.from(canonical('GET', path, ts, Buffer.alloc(0))), {
+          key,
+          dsaEncoding: 'der',
+        }).toString('base64url')
+        const req = request(
+          {
+            host: '127.0.0.1',
+            port: localPort,
+            path,
+            headers: {
+              host: `127.0.0.1:${localPort}`,
+              'x-nightshift-device': devId,
+              'x-nightshift-ts': ts,
+              'x-nightshift-sig': sig,
+            },
+          },
+          (res) => {
+            let buf = ''
+            let over = false
+            const closed = new Promise<void>((done) => {
+              res.on('end', () => {
+                over = true
+                done()
+              })
+              res.on('close', () => {
+                over = true
+                done()
+              })
+            })
+            res.on('data', (chunk) => {
+              buf += chunk.toString('utf8')
+            })
+            resolve({ events: () => buf, closed, open: () => !over, drop: () => req.destroy() })
+          },
+        )
+        req.on('error', (error) => {
+          if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(error)
+        })
+        req.end()
+      })
+
+    try {
+      const f1 = await openFor(device, privateKey)
+      // Wait for first poll to start and pause inside asks.list().
+      while (!releaseFirstAsk) await new Promise((r) => setTimeout(r, 5))
+      const f2 = await openFor(device2, pair2.privateKey)
+
+      // Trigger an in-flight state change while poll #1 is paused: poll #2 must follow automatically.
+      currentAsks = [ask({ id: 'deadbeef1234', question: 'Ready now?' })]
+      coalescedApi.changed()
+      ;(releaseFirstAsk as () => void)()
+
+      // Wait until both streams observe the follow-up item event.
+      for (let i = 0; i < 40; i += 1) {
+        if (f1.events().includes('event: item') && f2.events().includes('event: item')) break
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      expect(f1.events()).toContain('event: item')
+      expect(f2.events()).toContain('event: item')
+      // Shared across both phones: 2 polls total (initial + follow-up), never 2x per stream, and 1 status.read() per poll.
+      expect(askCalls).toBe(2)
+      expect(localStatusSpy).toHaveBeenCalledTimes(2)
+
+      // Per-device health isolation: acking ONLY phone 2 emits `event: health` ONLY to phone 2.
+      await phones.ack(device2, { acks: [] }, Math.floor(NOW / 1000))
+      coalescedApi.changed()
+      for (let i = 0; i < 40; i += 1) {
+        if (f2.events().includes('event: health')) break
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      expect(f2.events()).toContain('event: health')
+      expect(f1.events()).not.toContain('event: health')
+
+      // Per-device revocation: removing phone 1 closes ONLY phone 1 while phone 2 stays open.
+      await phones.remove(device)
+      coalescedApi.changed()
+      await f1.closed
+      expect(f1.open()).toBe(false)
+      expect(f2.open()).toBe(true)
+      f2.drop()
+    } finally {
+      coalescedApi.stop()
+      localServer.closeAllConnections()
+      await new Promise((resolve) => localServer.close(resolve))
+    }
+  })
 })
 
 describe('live feed', () => {

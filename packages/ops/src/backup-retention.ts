@@ -43,7 +43,12 @@ export function retentionSelection(
   const points = new Map<string, RetentionView[]>()
   for (const entry of entries) {
     const key = physicalKey(entry.snapshot_path)
-    points.set(key, [...(points.get(key) ?? []), entry])
+    let list = points.get(key)
+    if (!list) {
+      list = []
+      points.set(key, list)
+    }
+    list.push(entry)
   }
   const created = (key: string) =>
     Math.min(...(points.get(key) ?? []).map((e) => Date.parse(e.created_at)))
@@ -78,7 +83,12 @@ export function retentionSelection(
     for (const e of entries) {
       if (released.has(e.project_id)) continue
       const scope = `${e.project_id}/${e.scope_type}/${e.scope_name}`
-      scopes.set(scope, [...(scopes.get(scope) ?? []), e])
+      let list = scopes.get(scope)
+      if (!list) {
+        list = []
+        scopes.set(scope, list)
+      }
+      list.push(e)
     }
     for (const views of scopes.values()) {
       views.sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))

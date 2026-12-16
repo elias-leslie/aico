@@ -316,6 +316,25 @@ export function contextSignature(dataDir: string): string {
 /** Opens (creating and migrating) context.db; `':memory:'` for tests. */
 export function openContext(path: string): Database {
   const db = openDatabase(path, MIGRATIONS)
+  // Local-only index for `deliveries` lookups (cost.ts): kept out of MIGRATIONS so
+  // PRAGMA user_version stays unchanged for replica.ts and older-guest compatibility.
+  const hasDeliveries = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deliveries'")
+    .get()
+  const hasIndex =
+    hasDeliveries &&
+    db
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'deliveries_tool_session'",
+      )
+      .get()
+  if (hasDeliveries && !hasIndex) {
+    try {
+      db.exec('CREATE INDEX IF NOT EXISTS deliveries_tool_session ON deliveries (tool, session)')
+    } catch {
+      // Best-effort local index: read-only or degraded DBs must still open cleanly.
+    }
+  }
   db.exec('PRAGMA foreign_keys = ON')
   return db
 }

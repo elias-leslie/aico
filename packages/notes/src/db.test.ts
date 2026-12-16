@@ -310,4 +310,62 @@ describe('NotesStore', () => {
     store.tombstoneCapture(a.capture.id)
     expect(store.countInGroup('group-one')).toBe(1)
   })
+
+  it('adds local captures_group and captures_hash indexes without bumping NOTES_SCHEMA_VERSION', () => {
+    const store = open()
+    expect(SCHEMA_VERSION).toBe(7)
+    expect(store.meta('schema_version')).toBe('7')
+    const db = store.syncHandle().db
+    const names = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]
+    ).map((r) => r.name)
+    expect(names).toContain('captures_group')
+    expect(names).toContain('captures_hash')
+    const groupPlan = db
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT count(*) FROM captures WHERE group_id = ? AND deleted = 0',
+      )
+      .all('group-one') as { detail: string }[]
+    expect(groupPlan.map((p) => p.detail).join('\n')).toContain('captures_group')
+    const hashPlan = db
+      .prepare('EXPLAIN QUERY PLAN SELECT count(*) FROM captures WHERE hash = ?')
+      .all('abc') as { detail: string }[]
+    expect(hashPlan.map((p) => p.detail).join('\n')).toContain('captures_hash')
+  })
+
+  it('batches note labels and top-6 preview items in NoteStore.list (4 queries, not 2N+2)', () => {
+    const store = open()
+    for (let i = 0; i < 20; i += 1) {
+      wall += 100
+      const created = store.notes.create({
+        kind: 'list',
+        title: `List ${i}`,
+        labels: ['zeta', 'alpha', `tag-${i}`],
+        items: Array.from({ length: 8 }, (_, idx) => ({
+          text: `item-${i}-${idx}`,
+          checked: idx === 0,
+        })),
+      })
+      expect(created.id).toBeTruthy()
+    }
+    const db = store.syncHandle().db
+    let prepares = 0
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      prepares += 1
+      return origPrepare(sql)
+    }) as typeof db.prepare
+
+    const listed = store.notes.list({ limit: 20 })
+    expect(listed.total).toBe(20)
+    expect(listed.notes).toHaveLength(20)
+    expect(prepares).toBe(4)
+    for (const note of listed.notes) {
+      expect(note.unchecked).toBe(7)
+      expect(note.checked_count).toBe(1)
+      expect(note.labels).toEqual([...note.labels].sort())
+      expect(note.preview).toHaveLength(6)
+      expect(note.preview.every((item) => item.checked === 0 && !('rn' in item))).toBe(true)
+    }
+  })
 })

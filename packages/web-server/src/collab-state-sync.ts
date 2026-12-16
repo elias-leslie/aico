@@ -22,6 +22,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
+  type Dirent,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -560,6 +561,23 @@ export class CollabStateSync {
     Map<string, { personId: string; email: string | null }>
   >()
   private timer: ReturnType<typeof setInterval> | null = null
+  private reviewsGeneration = 0
+  private readonly reviewFileCache = new Map<
+    string,
+    { sig: string; row: Readonly<ChangeReviewRow> | null }
+  >()
+  private reviewsCache: {
+    repoDir: string
+    generation: number
+    fingerprint: string
+    rows: ReadonlyMap<string, Readonly<ChangeReviewRow>>
+  } | null = null
+
+  private invalidateReviewsCache(): void {
+    this.reviewsGeneration += 1
+    this.reviewsCache = null
+    this.reviewFileCache.clear()
+  }
 
   constructor(options: CollabStateSyncOptions) {
     this.reservedRepo = options.reservedRepo
@@ -680,6 +698,7 @@ export class CollabStateSync {
     const targetChanged = next.repoUrl !== this.config.repoUrl || next.branch !== this.config.branch
     this.configVersion += 1
     this.config = next
+    this.invalidateReviewsCache()
     writeJsonAtomic(this.configPath, this.config, 0o600)
 
     if (!this.config.repoUrl) {
@@ -981,11 +1000,14 @@ export class CollabStateSync {
       if (remoteHasBranch) {
         if (!localHasHead) {
           await this.git(['checkout', '-B', branch, `origin/${branch}`], { cwd: repoDir, config })
+          this.invalidateReviewsCache()
         } else {
           try {
             await this.git(['rebase', `origin/${branch}`], { cwd: repoDir, config })
+            this.invalidateReviewsCache()
           } catch (rebaseErr) {
             await this.git(['rebase', '--abort'], { cwd: repoDir, config }).catch(() => {})
+            this.invalidateReviewsCache()
             if (isCurrent()) {
               this.pendingPush = await this.hasPendingPush(target)
               this.state = 'stale'
@@ -1098,6 +1120,7 @@ export class CollabStateSync {
       await this.ensureLocalRepo(target)
       const relReview = join('reviews', projectId, sha, `${personId}.json`)
       writeJsonAtomic(join(target.repoDir, relReview), record, 0o644)
+      this.invalidateReviewsCache()
       await this.stageAndCommit(
         target,
         [relReview],
@@ -1107,39 +1130,100 @@ export class CollabStateSync {
       if (input.push !== false && target.config.repoUrl && this.configVersion === target.version) {
         await this.runSyncCycle(target)
       }
+      this.invalidateReviewsCache()
       return record
     })
   }
 
-  /** Read all synced reviews from `reviews/<project>/<sha>/<person>.json`, choosing freshest per change. */
+  /**
+   * Read all synced reviews from `reviews/<project>/<sha>/<person>.json`, choosing freshest per change.
+   * Caches immutable raw review rows only, keyed by every nested file's stat signature (inode, size,
+   * nanosecond mtime/ctime) plus an explicit invalidation generation bumped on writes, pulls, and repo changes.
+   */
   readReviews(): Map<string, ChangeReviewRow> {
-    const reviewsRoot = join(this.activeRepoDir, 'reviews')
-    const out = new Map<string, ChangeReviewRow>()
-    if (!existsSync(reviewsRoot)) return out
+    const repoDir = this.activeRepoDir
+    const reviewsRoot = join(repoDir, 'reviews')
+    if (!existsSync(reviewsRoot)) {
+      if (this.reviewsCache && this.reviewsCache.repoDir === repoDir) {
+        this.reviewsCache = null
+        this.reviewFileCache.clear()
+      }
+      return new Map<string, ChangeReviewRow>()
+    }
 
-    for (const projectEntry of readdirSync(reviewsRoot, { withFileTypes: true })) {
+    const files: { path: string; sig: string }[] = []
+    const projects = readdirSync(reviewsRoot, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    )
+    for (const projectEntry of projects) {
       if (!projectEntry.isDirectory() || !PROJECT_ID_RE.test(projectEntry.name)) continue
       const projDir = join(reviewsRoot, projectEntry.name)
-      for (const shaEntry of readdirSync(projDir, { withFileTypes: true })) {
+      let shas: Dirent[]
+      try {
+        shas = readdirSync(projDir, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name),
+        )
+      } catch {
+        continue
+      }
+      for (const shaEntry of shas) {
         if (!shaEntry.isDirectory() || !SHA_RE.test(shaEntry.name)) continue
         const shaDir = join(projDir, shaEntry.name)
-        for (const fileEntry of readdirSync(shaDir, { withFileTypes: true })) {
+        let entries: Dirent[]
+        try {
+          entries = readdirSync(shaDir, { withFileTypes: true }).sort((a, b) =>
+            a.name.localeCompare(b.name),
+          )
+        } catch {
+          continue
+        }
+        for (const fileEntry of entries) {
           if (!fileEntry.isFile() || !fileEntry.name.endsWith('.json')) continue
+          const fullPath = join(shaDir, fileEntry.name)
           try {
-            const parsed = JSON.parse(
-              readFileSync(join(shaDir, fileEntry.name), 'utf8'),
-            ) as Partial<SyncedReviewRecord>
-            if (
-              typeof parsed.project_id !== 'string' ||
-              typeof parsed.sha !== 'string' ||
-              (parsed.status !== 'needs_review' &&
-                parsed.status !== 'reviewed' &&
-                parsed.status !== 'none')
-            ) {
-              continue
-            }
+            const st = statSync(fullPath, { bigint: true })
+            files.push({
+              path: fullPath,
+              sig: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
+            })
+          } catch {
+            // File vanished concurrently; skip cleanly.
+          }
+        }
+      }
+    }
+
+    const fingerprint = files.map((file) => `${file.path}\0${file.sig}`).join('\n')
+    if (
+      this.reviewsCache &&
+      this.reviewsCache.repoDir === repoDir &&
+      this.reviewsCache.generation === this.reviewsGeneration &&
+      this.reviewsCache.fingerprint === fingerprint
+    ) {
+      return new Map(this.reviewsCache.rows)
+    }
+
+    const seenPaths = new Set<string>()
+    const out = new Map<string, Readonly<ChangeReviewRow>>()
+    for (const { path: fullPath, sig } of files) {
+      seenPaths.add(fullPath)
+      const cached = this.reviewFileCache.get(fullPath)
+      let row: Readonly<ChangeReviewRow> | null
+      if (cached && cached.sig === sig) {
+        row = cached.row
+      } else {
+        row = null
+        try {
+          const parsed = JSON.parse(readFileSync(fullPath, 'utf8')) as Partial<SyncedReviewRecord>
+          if (
+            typeof parsed.project_id === 'string' &&
+            typeof parsed.sha === 'string' &&
+            (parsed.status === 'needs_review' ||
+              parsed.status === 'reviewed' ||
+              parsed.status === 'none')
+          ) {
             const changeKey = `${parsed.project_id}:${parsed.sha}`
-            const row: ChangeReviewRow = {
+            row = Object.freeze({
               change_key: changeKey,
               project_id: parsed.project_id,
               status: parsed.status,
@@ -1152,18 +1236,29 @@ export class CollabStateSync {
                 typeof parsed.updated_at === 'string'
                   ? parsed.updated_at
                   : new Date(0).toISOString(),
-            }
-            const prev = out.get(changeKey)
-            if (!prev || (Date.parse(row.updated_at) || 0) >= (Date.parse(prev.updated_at) || 0)) {
-              out.set(changeKey, row)
-            }
-          } catch {
-            // Skip malformed JSON files gracefully.
+            })
           }
+        } catch {
+          // Skip malformed JSON files gracefully.
         }
+        this.reviewFileCache.set(fullPath, { sig, row })
+      }
+      if (!row) continue
+      const prev = out.get(row.change_key)
+      if (!prev || (Date.parse(row.updated_at) || 0) >= (Date.parse(prev.updated_at) || 0)) {
+        out.set(row.change_key, row)
       }
     }
-    return out
+    for (const key of this.reviewFileCache.keys()) {
+      if (!seenPaths.has(key)) this.reviewFileCache.delete(key)
+    }
+    this.reviewsCache = {
+      repoDir,
+      generation: this.reviewsGeneration,
+      fingerprint,
+      rows: out,
+    }
+    return new Map(out)
   }
 
   /** Merge pulled `aico-collab-state` reviews into local `WebStore` when fresher. */

@@ -95,7 +95,13 @@ function readScriptHashes(root: string): string[] {
   }
 }
 
-function fileAt(path: string): { path: string; size: number; mtimeMs: number } | null {
+interface FileInfo {
+  path: string
+  size: number
+  mtimeMs: number
+}
+
+function fileAt(path: string): FileInfo | null {
   try {
     const stat = statSync(path)
     return stat.isFile() ? { path, size: stat.size, mtimeMs: stat.mtimeMs } : null
@@ -131,12 +137,16 @@ export function createStaticSite(root: string, options: StaticSiteOptions = {}):
   // CSP hashes belong to one build: read again whenever the served link moves.
   let cached: { real: string; csp: PageCspOptions } | null = null
 
-  /** The build answering now: the served link's target while it holds an export, else the bundled one. */
+  /**
+   * The build answering now: resolve one immutable directory per request (never TTL-cached)
+   * so HTML, CSP hashes, file metadata and streaming stay bound to the same release even
+   * across a live `current` symlink swap. Falls back to the bundled build when absent/broken.
+   */
   function current(): { base: string; csp: PageCspOptions } {
-    const real = served && fileAt(join(served, 'index.html')) ? realDir(served) : null
-    const base = real ? (served as string) : bundled
-    const key = real ?? bundled
-    if (cached?.real !== key) cached = { real: key, csp: { scriptHashes: readScriptHashes(base) } }
+    const real = served ? realDir(served) : null
+    const base = real && fileAt(join(real, 'index.html')) ? real : bundled
+    if (cached?.real !== base)
+      cached = { real: base, csp: { scriptHashes: readScriptHashes(base) } }
     return { base, csp: cached.csp }
   }
 
@@ -147,25 +157,29 @@ export function createStaticSite(root: string, options: StaticSiteOptions = {}):
       const dir = dirname(served)
       return readdirSync(dir)
         .filter((name) => name.startsWith('earlier-') && name !== basename(served))
-        .map((name) => join(dir, name))
+        .map((name) => realDir(join(dir, name)))
+        .filter((target): target is string => target !== null)
     } catch {
       return []
     }
   }
 
   /** The file for a URL path under one build, or null. */
-  function inside(base: string, decoded: string): string | null {
+  function inside(base: string, decoded: string): FileInfo | null {
     const target = resolve(base, `.${decoded}`)
     if (target !== base && !target.startsWith(base + sep)) return null
     const candidates = decoded.endsWith('/')
       ? [join(target, 'index.html')]
       : [target, `${target}.html`, join(target, 'index.html')]
-    for (const candidate of candidates) if (fileAt(candidate)) return candidate
+    for (const candidate of candidates) {
+      const file = fileAt(candidate)
+      if (file) return file
+    }
     return null
   }
 
   /** The export's file for a URL path, the SPA fallback, or null. */
-  function resolveFile(base: string, pathname: string): string | null {
+  function resolveFile(base: string, pathname: string): FileInfo | null {
     let decoded: string
     try {
       decoded = decodeURIComponent(pathname)
@@ -185,8 +199,7 @@ export function createStaticSite(root: string, options: StaticSiteOptions = {}):
       return null
     }
     if (extname(decoded)) return null
-    const index = join(base, 'index.html')
-    return fileAt(index) ? index : null
+    return fileAt(join(base, 'index.html'))
   }
 
   return {
@@ -194,10 +207,9 @@ export function createStaticSite(root: string, options: StaticSiteOptions = {}):
       const method = req.method ?? 'GET'
       if (method !== 'GET' && method !== 'HEAD') return false
       const { base, csp } = current()
-      const path = resolveFile(base, url.pathname)
-      const file = path ? fileAt(path) : null
-      if (!path || !file) return false
-      const ext = extname(path).toLowerCase()
+      const file = resolveFile(base, url.pathname)
+      if (!file) return false
+      const ext = extname(file.path).toLowerCase()
       const etag = `W/"${file.size.toString(16)}-${Math.trunc(file.mtimeMs).toString(16)}"`
       res.setHeader('Content-Type', CONTENT_TYPES[ext] ?? 'application/octet-stream')
       res.setHeader(
@@ -221,7 +233,7 @@ export function createStaticSite(root: string, options: StaticSiteOptions = {}):
         res.end()
         return true
       }
-      const stream = createReadStream(path)
+      const stream = createReadStream(file.path)
       stream.on('error', () => res.destroy())
       stream.pipe(res)
       return true

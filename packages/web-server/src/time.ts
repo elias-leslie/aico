@@ -1119,111 +1119,118 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         }
       }
     }
-    for (const item of latestById.values()) {
-      const record = deps.store.getProjectExpenseRecord(item.id)
-      const remoteDeleted = isSyncedDeleted(item)
-      const remoteUpdatedMs =
-        typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
-      const incurredOn =
-        typeof item.incurred_on === 'string' && DATE_ONLY_RE.test(item.incurred_on.slice(0, 10))
-          ? item.incurred_on.slice(0, 10)
-          : new Date(now()).toISOString().slice(0, 10)
-      const sourceUpdatedAt = !Number.isNaN(remoteUpdatedMs)
-        ? new Date(remoteUpdatedMs).toISOString()
-        : `${incurredOn}T00:00:00.000Z`
-      const remoteInvoiceId =
-        typeof item.invoice_id === 'string' && item.invoice_id.trim()
-          ? item.invoice_id.trim()
-          : null
-      const remoteInvoiced = item.status === 'invoiced' || remoteInvoiceId !== null
+    if (latestById.size === 0) return
+    deps.store.inTransaction(() => {
+      for (const item of latestById.values()) {
+        const record = deps.store.getProjectExpenseRecord(item.id)
+        const remoteDeleted = isSyncedDeleted(item)
+        const remoteUpdatedMs =
+          typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+        const incurredOn =
+          typeof item.incurred_on === 'string' && DATE_ONLY_RE.test(item.incurred_on.slice(0, 10))
+            ? item.incurred_on.slice(0, 10)
+            : new Date(now()).toISOString().slice(0, 10)
+        const sourceUpdatedAt = !Number.isNaN(remoteUpdatedMs)
+          ? new Date(remoteUpdatedMs).toISOString()
+          : `${incurredOn}T00:00:00.000Z`
+        const remoteInvoiceId =
+          typeof item.invoice_id === 'string' && item.invoice_id.trim()
+            ? item.invoice_id.trim()
+            : null
+        const remoteInvoiced = item.status === 'invoiced' || remoteInvoiceId !== null
 
-      if (record?.deleted) {
-        // An immutable invoiced lock restores & permanently locks a row even if deleted offline.
-        if (remoteInvoiced && remoteInvoiceId) {
-          deps.store.lockProjectExpenseFromInvoice(record.row.id, remoteInvoiceId, sourceUpdatedAt)
-        }
-        continue
-      }
-
-      if (remoteDeleted && !remoteInvoiced) {
-        if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
-          const localUpdatedMs = Date.parse(record.row.updated_at)
-          if (
-            !Number.isNaN(remoteUpdatedMs) &&
-            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs >= localUpdatedMs)
-          ) {
-            deps.store.deleteProjectExpense(record.row.id, { updatedAt: sourceUpdatedAt })
+        if (record?.deleted) {
+          // An immutable invoiced lock restores & permanently locks a row even if deleted offline.
+          if (remoteInvoiced && remoteInvoiceId) {
+            deps.store.lockProjectExpenseFromInvoice(
+              record.row.id,
+              remoteInvoiceId,
+              sourceUpdatedAt,
+            )
           }
+          continue
         }
-        continue
-      }
 
-      const existing = record?.row ?? null
-      const userEmail =
-        typeof item.user_email === 'string' && item.user_email.trim()
-          ? item.user_email.trim().toLowerCase()
-          : item.person_id
-            ? `${item.person_id}@collab.local`
-            : 'peer@collab.local'
-      const userName =
-        typeof item.user_name === 'string' && item.user_name.trim()
-          ? item.user_name.trim()
-          : item.person_id || userEmail
-      const amountCents =
-        typeof item.amount_cents === 'number' && Number.isFinite(item.amount_cents)
-          ? Math.max(1, Math.round(item.amount_cents))
-          : 0
-      if (amountCents <= 0) continue
-      const status: ExpenseStatus = remoteInvoiced
-        ? 'invoiced'
-        : item.status === 'approved'
-          ? 'approved'
-          : 'draft'
-      const description =
-        typeof item.description === 'string' && item.description.trim()
-          ? item.description.trim()
-          : 'Expense'
+        if (remoteDeleted && !remoteInvoiced) {
+          if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
+            const localUpdatedMs = Date.parse(record.row.updated_at)
+            if (
+              !Number.isNaN(remoteUpdatedMs) &&
+              (Number.isNaN(localUpdatedMs) || remoteUpdatedMs >= localUpdatedMs)
+            ) {
+              deps.store.deleteProjectExpense(record.row.id, { updatedAt: sourceUpdatedAt })
+            }
+          }
+          continue
+        }
 
-      if (!existing) {
-        deps.store.createProjectExpense({
-          id: item.id,
-          projectId,
-          userEmail,
-          userName,
-          incurredOn,
-          description,
-          category: typeof item.category === 'string' ? item.category : null,
-          amountCents,
-          billable: item.billable !== false,
-          status,
-          note: typeof item.note === 'string' ? item.note : '',
-          invoiceId: remoteInvoiceId,
-          recurringTemplateId:
-            typeof item.recurring_template_id === 'string' ? item.recurring_template_id : null,
-          createdAt: sourceUpdatedAt,
-          updatedAt: sourceUpdatedAt,
-        })
-      } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
-        const localUpdatedMs = Date.parse(existing.updated_at)
-        if (
-          remoteInvoiced ||
-          (!Number.isNaN(remoteUpdatedMs) &&
-            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs))
-        ) {
-          deps.store.updateProjectExpense(existing.id, {
+        const existing = record?.row ?? null
+        const userEmail =
+          typeof item.user_email === 'string' && item.user_email.trim()
+            ? item.user_email.trim().toLowerCase()
+            : item.person_id
+              ? `${item.person_id}@collab.local`
+              : 'peer@collab.local'
+        const userName =
+          typeof item.user_name === 'string' && item.user_name.trim()
+            ? item.user_name.trim()
+            : item.person_id || userEmail
+        const amountCents =
+          typeof item.amount_cents === 'number' && Number.isFinite(item.amount_cents)
+            ? Math.max(1, Math.round(item.amount_cents))
+            : 0
+        if (amountCents <= 0) continue
+        const status: ExpenseStatus = remoteInvoiced
+          ? 'invoiced'
+          : item.status === 'approved'
+            ? 'approved'
+            : 'draft'
+        const description =
+          typeof item.description === 'string' && item.description.trim()
+            ? item.description.trim()
+            : 'Expense'
+
+        if (!existing) {
+          deps.store.createProjectExpense({
+            id: item.id,
+            projectId,
+            userEmail,
+            userName,
             incurredOn,
             description,
             category: typeof item.category === 'string' ? item.category : null,
             amountCents,
             billable: item.billable !== false,
             status,
-            invoiceId: remoteInvoiced ? remoteInvoiceId : existing.invoice_id,
-            note: typeof item.note === 'string' ? item.note : existing.note,
+            note: typeof item.note === 'string' ? item.note : '',
+            invoiceId: remoteInvoiceId,
+            recurringTemplateId:
+              typeof item.recurring_template_id === 'string' ? item.recurring_template_id : null,
+            createdAt: sourceUpdatedAt,
             updatedAt: sourceUpdatedAt,
           })
+        } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
+          const localUpdatedMs = Date.parse(existing.updated_at)
+          if (
+            remoteInvoiced ||
+            (!Number.isNaN(remoteUpdatedMs) &&
+              (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs))
+          ) {
+            deps.store.updateProjectExpense(existing.id, {
+              incurredOn,
+              description,
+              category: typeof item.category === 'string' ? item.category : null,
+              amountCents,
+              billable: item.billable !== false,
+              status,
+              invoiceId: remoteInvoiced ? remoteInvoiceId : existing.invoice_id,
+              note: typeof item.note === 'string' ? item.note : existing.note,
+              updatedAt: sourceUpdatedAt,
+            })
+          }
         }
       }
-    }
+    })
   }
 
   const ingestStateRepoEntries = (projectId: string, roundMin: number): void => {
@@ -1244,137 +1251,140 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         }
       }
     }
-    for (const item of latestById.values()) {
-      const record = deps.store.getTimeEntryRecord(item.id)
-      const remoteDeleted = isSyncedDeleted(item)
-      const remoteUpdatedMs =
-        typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
-      const startedMs = Date.parse(item.started_at)
-      const fallbackUpdatedAt =
-        typeof item.ended_at === 'string' && !Number.isNaN(Date.parse(item.ended_at))
-          ? new Date(Date.parse(item.ended_at)).toISOString()
-          : !Number.isNaN(startedMs)
-            ? new Date(startedMs).toISOString()
-            : new Date(now()).toISOString()
-      const sourceUpdatedAt = !Number.isNaN(remoteUpdatedMs)
-        ? new Date(remoteUpdatedMs).toISOString()
-        : fallbackUpdatedAt
-      const remoteInvoiceId =
-        typeof item.invoice_id === 'string' && item.invoice_id.trim()
-          ? item.invoice_id.trim()
-          : null
-      const remoteInvoiced = item.status === 'invoiced' || remoteInvoiceId !== null
+    if (latestById.size === 0) return
+    deps.store.inTransaction(() => {
+      for (const item of latestById.values()) {
+        const record = deps.store.getTimeEntryRecord(item.id)
+        const remoteDeleted = isSyncedDeleted(item)
+        const remoteUpdatedMs =
+          typeof item.updated_at === 'string' ? Date.parse(item.updated_at) : Number.NaN
+        const startedMs = Date.parse(item.started_at)
+        const fallbackUpdatedAt =
+          typeof item.ended_at === 'string' && !Number.isNaN(Date.parse(item.ended_at))
+            ? new Date(Date.parse(item.ended_at)).toISOString()
+            : !Number.isNaN(startedMs)
+              ? new Date(startedMs).toISOString()
+              : new Date(now()).toISOString()
+        const sourceUpdatedAt = !Number.isNaN(remoteUpdatedMs)
+          ? new Date(remoteUpdatedMs).toISOString()
+          : fallbackUpdatedAt
+        const remoteInvoiceId =
+          typeof item.invoice_id === 'string' && item.invoice_id.trim()
+            ? item.invoice_id.trim()
+            : null
+        const remoteInvoiced = item.status === 'invoiced' || remoteInvoiceId !== null
 
-      const userEmail =
-        typeof item.user_email === 'string' && item.user_email.trim()
-          ? item.user_email.trim().toLowerCase()
-          : item.person_id
-            ? `${item.person_id}@collab.local`
-            : 'peer@collab.local'
-      const userName =
-        typeof item.user_name === 'string' && item.user_name.trim()
-          ? item.user_name.trim()
-          : item.person_id || userEmail
+        const userEmail =
+          typeof item.user_email === 'string' && item.user_email.trim()
+            ? item.user_email.trim().toLowerCase()
+            : item.person_id
+              ? `${item.person_id}@collab.local`
+              : 'peer@collab.local'
+        const userName =
+          typeof item.user_name === 'string' && item.user_name.trim()
+            ? item.user_name.trim()
+            : item.person_id || userEmail
 
-      if (record?.deleted) {
-        if (remoteInvoiced && remoteInvoiceId) {
-          deps.store.lockTimeEntryFromInvoice(record.row.id, remoteInvoiceId, sourceUpdatedAt)
-        }
-        continue
-      }
-
-      if (remoteDeleted && !remoteInvoiced) {
-        if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
-          const localUpdatedMs = Date.parse(record.row.updated_at)
-          if (
-            !Number.isNaN(remoteUpdatedMs) &&
-            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs >= localUpdatedMs)
-          ) {
-            deps.store.deleteTimeEntry(record.row.id, { updatedAt: sourceUpdatedAt })
+        if (record?.deleted) {
+          if (remoteInvoiced && remoteInvoiceId) {
+            deps.store.lockTimeEntryFromInvoice(record.row.id, remoteInvoiceId, sourceUpdatedAt)
           }
-        } else if (!record && typeof item.source_ref === 'string' && item.source_ref.trim()) {
-          // Record tombstone locally so auto-sessionization does not recreate a peer-deleted auto block.
-          deps.store.recordRemoteTimeEntryTombstone({
+          continue
+        }
+
+        if (remoteDeleted && !remoteInvoiced) {
+          if (record && record.row.status !== 'invoiced' && record.row.invoice_id === null) {
+            const localUpdatedMs = Date.parse(record.row.updated_at)
+            if (
+              !Number.isNaN(remoteUpdatedMs) &&
+              (Number.isNaN(localUpdatedMs) || remoteUpdatedMs >= localUpdatedMs)
+            ) {
+              deps.store.deleteTimeEntry(record.row.id, { updatedAt: sourceUpdatedAt })
+            }
+          } else if (!record && typeof item.source_ref === 'string' && item.source_ref.trim()) {
+            // Record tombstone locally so auto-sessionization does not recreate a peer-deleted auto block.
+            deps.store.recordRemoteTimeEntryTombstone({
+              id: item.id,
+              projectId,
+              userEmail,
+              userName,
+              startedAt: item.started_at,
+              endedAt: typeof item.ended_at === 'string' ? item.ended_at : item.started_at,
+              source: item.source === 'agent' || item.source === 'manual' ? item.source : 'auto',
+              sourceRef: item.source_ref,
+              updatedAt: sourceUpdatedAt,
+            })
+          }
+          continue
+        }
+
+        const existing = record?.row ?? null
+        const rawMinutes =
+          typeof item.raw_minutes === 'number' && Number.isFinite(item.raw_minutes)
+            ? Math.max(0, Math.round(item.raw_minutes))
+            : Math.max(0, Math.round(item.minutes))
+        const billableMinutes =
+          typeof item.billable_minutes === 'number' && Number.isFinite(item.billable_minutes)
+            ? Math.max(0, Math.round(item.billable_minutes))
+            : roundUpMinutes(rawMinutes, roundMin)
+        const adjustmentMin =
+          typeof item.adjustment_min === 'number' && Number.isFinite(item.adjustment_min)
+            ? Math.round(item.adjustment_min)
+            : 0
+        const status: TimeEntryStatus = remoteInvoiced
+          ? 'invoiced'
+          : item.status === 'approved'
+            ? 'approved'
+            : 'draft'
+        const source: TimeEntrySource =
+          item.source === 'agent' || item.source === 'manual' ? item.source : 'auto'
+
+        if (!existing) {
+          const endedAt =
+            typeof item.ended_at === 'string' && item.ended_at.trim()
+              ? item.ended_at
+              : Number.isNaN(startedMs)
+                ? item.started_at
+                : new Date(startedMs + Math.max(1, rawMinutes) * 60_000).toISOString()
+          deps.store.createTimeEntry({
             id: item.id,
             projectId,
             userEmail,
             userName,
             startedAt: item.started_at,
-            endedAt: typeof item.ended_at === 'string' ? item.ended_at : item.started_at,
-            source: item.source === 'agent' || item.source === 'manual' ? item.source : 'auto',
-            sourceRef: item.source_ref,
-            updatedAt: sourceUpdatedAt,
-          })
-        }
-        continue
-      }
-
-      const existing = record?.row ?? null
-      const rawMinutes =
-        typeof item.raw_minutes === 'number' && Number.isFinite(item.raw_minutes)
-          ? Math.max(0, Math.round(item.raw_minutes))
-          : Math.max(0, Math.round(item.minutes))
-      const billableMinutes =
-        typeof item.billable_minutes === 'number' && Number.isFinite(item.billable_minutes)
-          ? Math.max(0, Math.round(item.billable_minutes))
-          : roundUpMinutes(rawMinutes, roundMin)
-      const adjustmentMin =
-        typeof item.adjustment_min === 'number' && Number.isFinite(item.adjustment_min)
-          ? Math.round(item.adjustment_min)
-          : 0
-      const status: TimeEntryStatus = remoteInvoiced
-        ? 'invoiced'
-        : item.status === 'approved'
-          ? 'approved'
-          : 'draft'
-      const source: TimeEntrySource =
-        item.source === 'agent' || item.source === 'manual' ? item.source : 'auto'
-
-      if (!existing) {
-        const endedAt =
-          typeof item.ended_at === 'string' && item.ended_at.trim()
-            ? item.ended_at
-            : Number.isNaN(startedMs)
-              ? item.started_at
-              : new Date(startedMs + Math.max(1, rawMinutes) * 60_000).toISOString()
-        deps.store.createTimeEntry({
-          id: item.id,
-          projectId,
-          userEmail,
-          userName,
-          startedAt: item.started_at,
-          endedAt,
-          rawMinutes,
-          billableMinutes,
-          adjustmentMin,
-          billable: item.billable !== false,
-          status,
-          source,
-          sourceRef: typeof item.source_ref === 'string' ? item.source_ref : null,
-          note: typeof item.note === 'string' ? item.note : '',
-          invoiceId: remoteInvoiceId,
-          createdAt: sourceUpdatedAt,
-          updatedAt: sourceUpdatedAt,
-        })
-      } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
-        // Apply remote state when invoiced lock arrives OR remote revision is strictly newer.
-        const localUpdatedMs = Date.parse(existing.updated_at)
-        if (
-          remoteInvoiced ||
-          (!Number.isNaN(remoteUpdatedMs) &&
-            (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs))
-        ) {
-          deps.store.updateTimeEntry(existing.id, {
-            status,
-            invoiceId: remoteInvoiced ? remoteInvoiceId : existing.invoice_id,
+            endedAt,
+            rawMinutes,
+            billableMinutes,
             adjustmentMin,
             billable: item.billable !== false,
-            note: typeof item.note === 'string' ? item.note : existing.note,
+            status,
+            source,
+            sourceRef: typeof item.source_ref === 'string' ? item.source_ref : null,
+            note: typeof item.note === 'string' ? item.note : '',
+            invoiceId: remoteInvoiceId,
+            createdAt: sourceUpdatedAt,
             updatedAt: sourceUpdatedAt,
           })
+        } else if (existing.status !== 'invoiced' && existing.invoice_id === null) {
+          // Apply remote state when invoiced lock arrives OR remote revision is strictly newer.
+          const localUpdatedMs = Date.parse(existing.updated_at)
+          if (
+            remoteInvoiced ||
+            (!Number.isNaN(remoteUpdatedMs) &&
+              (Number.isNaN(localUpdatedMs) || remoteUpdatedMs > localUpdatedMs))
+          ) {
+            deps.store.updateTimeEntry(existing.id, {
+              status,
+              invoiceId: remoteInvoiced ? remoteInvoiceId : existing.invoice_id,
+              adjustmentMin,
+              billable: item.billable !== false,
+              note: typeof item.note === 'string' ? item.note : existing.note,
+              updatedAt: sourceUpdatedAt,
+            })
+          }
         }
       }
-    }
+    })
   }
 
   const readProjectCommits = async (

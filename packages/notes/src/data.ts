@@ -779,15 +779,50 @@ export class NoteStore {
       attachment_count: number
       activity_at: number
     })[]
+    if (rows.length === 0) return { notes: [], total }
+    const idsJson = JSON.stringify(rows.map((row) => row.id))
+    const labelRows = this.db
+      .prepare(
+        `SELECT note_id, label FROM note_labels
+          WHERE note_id IN (SELECT value FROM json_each(?)) AND deleted = 0
+          ORDER BY note_id, label`,
+      )
+      .all(idsJson) as unknown as { note_id: string; label: string }[]
+    const labelsByNote = new Map<string, string[]>()
+    for (const row of labelRows) {
+      let list = labelsByNote.get(row.note_id)
+      if (!list) {
+        list = []
+        labelsByNote.set(row.note_id, list)
+      }
+      list.push(row.label)
+    }
+    const previewRows = this.db
+      .prepare(
+        `SELECT id, note_id, text, checked, position, hint, updated_at, origin, prev, prev_origin, deleted, seq
+           FROM (
+             SELECT id, note_id, text, checked, position, hint, updated_at, origin, prev, prev_origin, deleted, seq,
+                    ROW_NUMBER() OVER (PARTITION BY note_id ORDER BY position, id) AS rn
+               FROM note_items
+              WHERE note_id IN (SELECT value FROM json_each(?)) AND deleted = 0 AND checked = 0
+           )
+          WHERE rn <= ?
+          ORDER BY note_id, position, id`,
+      )
+      .all(idsJson, PREVIEW_ITEMS) as unknown as NoteItemRow[]
+    const previewByNote = new Map<string, NoteItemRow[]>()
+    for (const item of previewRows) {
+      let list = previewByNote.get(item.note_id)
+      if (!list) {
+        list = []
+        previewByNote.set(item.note_id, list)
+      }
+      list.push(item)
+    }
     const notes = rows.map((row) => ({
       ...row,
-      labels: this.labelsOf(row.id),
-      preview: this.db
-        .prepare(
-          `SELECT * FROM note_items WHERE note_id = ? AND deleted = 0 AND checked = 0
-             ORDER BY position, id LIMIT ?`,
-        )
-        .all(row.id, PREVIEW_ITEMS) as unknown as NoteItemRow[],
+      labels: labelsByNote.get(row.id) ?? [],
+      preview: previewByNote.get(row.id) ?? [],
     }))
     return { notes, total }
   }

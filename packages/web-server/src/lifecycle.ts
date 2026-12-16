@@ -96,7 +96,29 @@ export function createLifecycle(deps: LifecycleDeps) {
     return new Map((await listSessions(userEmail)).map((session) => [session.id, session]))
   }
 
-  function withSessions(pane: Pane, known: Map<string, WebSession>): PaneView {
+  function groupSessionsByPane(known: Iterable<WebSession>): Map<string, WebSession[]> {
+    const byPane = new Map<string, WebSession[]>()
+    for (const session of known) {
+      if (!session.pane_id) continue
+      let list = byPane.get(session.pane_id)
+      if (!list) {
+        list = []
+        byPane.set(session.pane_id, list)
+      }
+      list.push(session)
+    }
+    for (const list of byPane.values()) list.sort((a, b) => byText(a.mode, b.mode))
+    return byPane
+  }
+
+  function withSessions(
+    pane: Pane,
+    known: Map<string, WebSession>,
+    byPane?: ReadonlyMap<string, WebSession[]>,
+  ): PaneView {
+    if (byPane) {
+      return { ...pane, sessions: [...(byPane.get(pane.id) ?? [])] }
+    }
     const sessions = store
       .linksForPane(pane.id)
       .map((link) => known.get(link.session_id))
@@ -312,6 +334,7 @@ export function createLifecycle(deps: LifecycleDeps) {
     listSessions,
     getSession,
     sessionsById,
+    groupSessionsByPane,
     withSessions,
     paneById,
     defaultAgentSlug,

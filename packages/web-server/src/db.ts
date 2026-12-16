@@ -12,7 +12,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { baseOf, metaClock } from '@aico/shared/hlc'
 import type { MonitorConfig, Observation } from '@aico/shared/monitors'
-import { type Database, openPrivateDb, readMeta, transactor, writeMeta } from '@aico/store'
+import { type Database, openPrivateDb, readMeta, writeMeta } from '@aico/store'
 import {
   type BillingDiscount,
   calendarMonthsInRange,
@@ -905,9 +905,10 @@ export interface MonitorSample extends Observation {
 }
 export class WebStore {
   private readonly db: Database
-  private readonly clock: ReturnType<typeof metaClock>
+  private clock: ReturnType<typeof metaClock>
   private readonly wall: () => number
-  private readonly run: <T>(work: () => T) => T
+  private txDepth = 0
+  private txSeq = 0
   readonly hostName: string
 
   /** Opens (creating 0600 in a 0700 directory) and migrates; `':memory:'` for tests. */
@@ -916,16 +917,12 @@ export class WebStore {
     this.wall = options.now ?? Date.now
     // No foreign keys: synced rows can arrive in any order, and the app keeps the links.
     this.db = openPrivateDb(path, { enableForeignKeyConstraints: false })
-    this.run = transactor(this.db)
     try {
       this.db.exec(SCHEMA)
       const version = this.meta('schema_version')
       if (version !== null && Number(version) > SCHEMA_VERSION)
         throw new Error(`${path} has schema ${version}, newer than this Aico (${SCHEMA_VERSION})`)
-      this.clock = metaClock(
-        { read: (key) => this.meta(key), write: (key, value) => this.setMeta(key, value) },
-        this.wall,
-      )
+      this.clock = this.createClock()
       this.transaction(() => {
         if (this.meta('db_id') === null) this.setMeta('db_id', randomUUID())
         if (this.meta('seq') === null) this.setMeta('seq', '0')
@@ -989,9 +986,56 @@ export class WebStore {
     writeMeta(this.db, key, value)
   }
 
-  /** One transaction; a call made inside another joins it (and rolls back with it). */
+  private createClock(): ReturnType<typeof metaClock> {
+    return metaClock(
+      { read: (key) => this.meta(key), write: (key, value) => this.setMeta(key, value) },
+      this.wall,
+    )
+  }
+
+  /**
+   * Runs `work` in one write transaction (`BEGIN IMMEDIATE`). Nested calls use SQLite
+   * `SAVEPOINT`s so a caught inner failure rolls back cleanly without corrupting outer writes,
+   * and the in-memory HLC clock stays synchronized with SQLite's `meta.hlc_last` on rollback.
+   */
+  inTransaction<T>(work: () => T): T {
+    if (this.txDepth > 0 || this.db.isTransaction) {
+      const savepoint = `web_sp_${++this.txSeq}`
+      this.txDepth += 1
+      this.db.exec(`SAVEPOINT ${savepoint}`)
+      try {
+        const result = work()
+        this.db.exec(`RELEASE SAVEPOINT ${savepoint}`)
+        return result
+      } catch (error) {
+        if (this.db.isTransaction) {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`)
+          this.db.exec(`RELEASE SAVEPOINT ${savepoint}`)
+          this.clock = this.createClock()
+        }
+        throw error
+      } finally {
+        this.txDepth -= 1
+      }
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    this.txDepth = 1
+    try {
+      const result = work()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK')
+      this.clock = this.createClock()
+      throw error
+    } finally {
+      this.txDepth -= 1
+    }
+  }
+
+  /** One transaction; a call made inside another joins via a savepoint. */
   private transaction<T>(work: () => T): T {
-    return this.run(work)
+    return this.inTransaction(work)
   }
 
   /** The sync columns for one write (`metaClock`), saved in the same transaction as the row. */

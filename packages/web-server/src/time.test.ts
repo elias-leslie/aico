@@ -4557,3 +4557,131 @@ it('binds Gmail consent to one owner, host and browser, checks Google identity a
     vi.unstubAllGlobals()
   }
 })
+
+it('batches state-repo time entry and expense ingestion in WebStore.inTransaction while preserving invoice locks', async () => {
+  const dir = makeTempDir('aico-time-batch-ingest-')
+  const bareRemote = join(dir, 'collab-state.git')
+  execFileSync('git', ['init', '--bare', '-b', 'main', bareRemote])
+  const nowMs = Date.parse('2026-12-14T10:00:00.000Z')
+  const store = new WebStore(':memory:', { hostName: 'kasadis-gem', now: () => nowMs })
+  try {
+    store.upsertProjectSettings('seeyousunday', {
+      billingEnabled: true,
+      billingClient: 'Mara Events',
+      billingRates: { default: 150, 'nate@example.com': 120 },
+      billingRoundMin: 15,
+      billingIdleMin: 5,
+    })
+    // Pre-existing invoiced entry must remain locked even if a remote revision tries to edit it.
+    store.createTimeEntry({
+      id: 'locked-1',
+      projectId: 'seeyousunday',
+      userEmail: 'nate@example.com',
+      userName: 'Nate Freeman',
+      startedAt: '2026-12-08T10:00:00.000Z',
+      endedAt: '2026-12-08T11:00:00.000Z',
+      rawMinutes: 60,
+      billableMinutes: 60,
+      status: 'invoiced',
+      invoiceId: 'INV-2026-001',
+      source: 'manual',
+      note: 'Frozen',
+      createdAt: '2026-12-08T11:00:00.000Z',
+      updatedAt: '2026-12-08T11:00:00.000Z',
+    })
+
+    const stateSync = new CollabStateSync({
+      dataDir: join(dir, 'hub'),
+      configPath: join(dir, 'hub.json'),
+      hostName: 'kasadis-gem',
+      store,
+      allowLocalRepo: true,
+      now: () => nowMs,
+    })
+    stateSync.updateConfig({ repoUrl: bareRemote, personId: 'kasadis' })
+
+    for (let i = 0; i < 4; i += 1) {
+      await stateSync.appendTimeEntry(
+        {
+          id: `batch-e-${i}`,
+          project_id: 'seeyousunday',
+          user_email: 'nate@example.com',
+          user_name: 'Nate Freeman',
+          started_at: `2026-12-09T1${i}:00:00.000Z`,
+          ended_at: `2026-12-09T1${i}:30:00.000Z`,
+          raw_minutes: 30,
+          billable_minutes: 30,
+          minutes: 30,
+          status: 'approved',
+          source: 'manual',
+          note: `Batch entry ${i}`,
+          updated_at: '2026-12-09T18:00:00.000Z',
+        },
+        { personId: 'nate@example.com' },
+      )
+      await stateSync.appendExpense(
+        {
+          id: `batch-x-${i}`,
+          project_id: 'seeyousunday',
+          user_email: 'nate@example.com',
+          user_name: 'Nate Freeman',
+          incurred_on: '2026-12-09',
+          description: `Expense ${i}`,
+          amount_cents: 1000 + i * 100,
+          status: 'approved',
+          updated_at: '2026-12-09T18:00:00.000Z',
+        },
+        { personId: 'nate@example.com' },
+      )
+    }
+    // Attempt to mutate already-invoiced entry from remote mirror.
+    await stateSync.appendTimeEntry(
+      {
+        id: 'locked-1',
+        project_id: 'seeyousunday',
+        user_email: 'nate@example.com',
+        user_name: 'Nate Freeman',
+        started_at: '2026-12-08T10:00:00.000Z',
+        ended_at: '2026-12-08T11:00:00.000Z',
+        raw_minutes: 15,
+        billable_minutes: 15,
+        minutes: 15,
+        status: 'draft',
+        source: 'manual',
+        note: 'Should not overwrite',
+        updated_at: '2026-12-10T00:00:00.000Z',
+      },
+      { personId: 'nate@example.com' },
+    )
+
+    const router = new Router()
+    registerTimeApi(router, {
+      store,
+      registry: makeRegistry(),
+      hostName: 'kasadis-gem',
+      users: () => makeUsers(),
+      collabStateSync: stateSync,
+      now: () => nowMs,
+    })
+
+    const txSpy = vi.spyOn(store, 'inTransaction')
+    const res = await invoke(
+      router,
+      'GET',
+      '/api/time/projects/seeyousunday?from=2026-12-01&to=2026-12-31',
+      { user: OWNER },
+    )
+    expect(res.status).toBe(200)
+    // Outer batching wraps entries & expenses passes in inTransaction (savepoints nested cleanly inside).
+    expect(txSpy).toHaveBeenCalled()
+    expect(store.listTimeEntries({ projectId: 'seeyousunday' })).toHaveLength(5)
+    expect(store.listProjectExpenses({ projectId: 'seeyousunday' })).toHaveLength(4)
+    expect(store.getTimeEntry('locked-1')).toMatchObject({
+      status: 'invoiced',
+      invoice_id: 'INV-2026-001',
+      note: 'Frozen',
+    })
+  } finally {
+    store.close()
+  }
+})

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import type { Guest, GuestTask } from '@aico/fleet/power'
 import { parseRow, type ShownRow, StatusStore } from '@aico/status'
 import { openTasksDb, type Place, Registry } from '@aico/tasks'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Ask } from './asks'
 import { WebStore } from './db'
 import { Router } from './http'
@@ -1417,5 +1417,128 @@ describe('PATCH /api/projects/:id/roadmap (scoped --only ROADMAP.md commits)', (
     expect(ownerOverview.find((r) => r.id === 'seeyousunday')?.waiting?.askId).toBe('ask000000001')
 
     webStore.close()
+  })
+
+  it('calls tether.listSessions once in overview() and detail() and reuses expectedOff across places', async () => {
+    const db = openTasksDb(':memory:')
+    const registry = new Registry(db)
+    const dir = mkdtempSync(join(tmpdir(), 'aico-proj-dedup-'))
+    registry.register({ id: 'alpha', name: 'Alpha', root: dir })
+    registry.register({ id: 'beta', name: 'Beta', root: dir })
+    registry.setRuntime('alpha', [
+      { kind: 'ct', id: 201, label: 'A1', machine: 'a1', intent: 'on-demand', power: true },
+      { kind: 'ct', id: 202, label: 'A2', machine: 'a2', intent: 'on-demand', power: true },
+    ])
+    registry.setRuntime('beta', [
+      { kind: 'ct', id: 203, label: 'B1', machine: 'b1', intent: 'on-demand', power: true },
+    ])
+
+    const status = new StatusStore(':memory:', () => T0)
+    const places = new Places({
+      guests: {
+        list: async () => [
+          {
+            type: 'lxc',
+            node: 'pve',
+            vmid: 201,
+            name: 'a1',
+            status: 'stopped',
+            uptime: 0,
+            maxmem: 0,
+            maxcpu: 0,
+            template: false,
+          },
+          {
+            type: 'lxc',
+            node: 'pve',
+            vmid: 202,
+            name: 'a2',
+            status: 'stopped',
+            uptime: 0,
+            maxmem: 0,
+            maxcpu: 0,
+            template: false,
+          },
+          {
+            type: 'lxc',
+            node: 'pve',
+            vmid: 203,
+            name: 'b1',
+            status: 'stopped',
+            uptime: 0,
+            maxmem: 0,
+            maxcpu: 0,
+            template: false,
+          },
+        ],
+        act: async () => null,
+        setOnboot: async () => {},
+      },
+      declared: () => registry.list().flatMap((p) => p.runtime),
+      machine: 'here',
+      pollMs: 60_000,
+      busyMs: 60_000,
+      status,
+    })
+    await places.refresh()
+
+    const listSessions = vi.fn(async () => [
+      {
+        id: 'abcd1234',
+        projectId: 'alpha',
+        tool: 'codex',
+        status: 'running',
+        state: 'working',
+        label: 'Codex',
+      },
+    ])
+    const service = new ProjectsService({
+      registry,
+      status,
+      tether: { listSessions } as never,
+      asks: {
+        list: async () => [
+          {
+            id: 'ask111111111',
+            session: 'abcd1234',
+            requester: null,
+            question: 'Need check?',
+            options: [],
+            recommended: null,
+            body: null,
+            command: null,
+            share: null,
+            wantsFiles: null,
+            files: [],
+            blocking: true,
+            state: 'open',
+            answer: null,
+            note: null,
+            delivery: null,
+            createdAt: T0,
+            updatedAt: T0,
+            answeredAt: null,
+          } as Ask,
+        ],
+      },
+      places,
+      git: async () => '',
+      activityMs: 60_000,
+      now: () => T0,
+    })
+
+    const expectedOffSpy = vi.spyOn(status, 'expectedOff')
+    const overview = await service.overview()
+    expect(overview.find((r) => r.id === 'alpha')?.waiting?.askId).toBe('ask111111111')
+    expect(overview.find((r) => r.id === 'alpha')?.agents).toBe(1)
+    expect(listSessions).toHaveBeenCalledTimes(1)
+    expect(expectedOffSpy).toHaveBeenCalledTimes(1)
+
+    listSessions.mockClear()
+    const detail = await service.detail('alpha')
+    expect(detail.agents).toHaveLength(1)
+    expect(detail.waiting?.askId).toBe('ask111111111')
+    expect(listSessions).toHaveBeenCalledTimes(1)
+    status.close()
   })
 })

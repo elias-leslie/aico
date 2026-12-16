@@ -591,6 +591,27 @@ async function projectWorktrees(git: GitRunner, root: string): Promise<WorktreeI
   }
 }
 
+const LOCAL_SCAN_CONCURRENCY = 5
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let next = 0
+  const run = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await worker(items[index] as T, index)
+    }
+  }
+  const limit = Math.max(1, Math.min(concurrency, items.length))
+  await Promise.all(Array.from({ length: limit }, run))
+  return results
+}
+
 async function collectProjectWip(
   git: GitRunner,
   project: { id: string; name: string; root_path: string },
@@ -601,75 +622,78 @@ async function collectProjectWip(
 ): Promise<ChangeItem[]> {
   const worktrees = await projectWorktrees(git, project.root_path)
 
-  const items: ChangeItem[] = []
-  for (const wt of worktrees) {
-    if (!existsSync(wt.path)) continue
-    let statusOut: string
-    try {
-      statusOut = await git(wt.path, ['status', '--porcelain=v1', '-uall'])
-    } catch {
-      continue
-    }
-    const statusLines = statusOut.split('\n').filter((line) => line.trim().length > 0)
-    if (statusLines.length === 0) continue
-
-    const trackedFiles = new Set<string>()
-    for (const line of statusLines) {
-      const path = line.slice(3).trim()
-      if (path) trackedFiles.add(path)
-    }
-
-    let insertions = 0
-    let deletions = 0
-    try {
-      const numstat = parseNumstat(await git(wt.path, ['diff', 'HEAD', '--numstat']))
-      insertions = numstat.insertions
-      deletions = numstat.deletions
-      for (const f of numstat.files) trackedFiles.add(f)
-    } catch {
-      // Initial repo with no HEAD yet.
-    }
-
-    let branch = wt.branch
-    if (!branch) {
+  const collected = await mapWithConcurrency(
+    worktrees,
+    LOCAL_SCAN_CONCURRENCY,
+    async (wt): Promise<ChangeItem | null> => {
+      if (!existsSync(wt.path)) return null
+      let statusOut: string
       try {
-        branch = (await git(wt.path, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim() || null
+        statusOut = await git(wt.path, ['status', '--porcelain=v1', '-uall'])
       } catch {
-        branch = null
+        return null
       }
-    }
+      const statusLines = statusOut.split('\n').filter((line) => line.trim().length > 0)
+      if (statusLines.length === 0) return null
 
-    const files = [...trackedFiles].sort()
-    const keyBranch = (branch ?? 'detached').toLowerCase().replace(/[^a-z0-9._/-]/g, '-')
-    const changeKey = `${project.id}:wip:${host}:${keyBranch}`
-    items.push({
-      change_key: changeKey,
-      kind: 'wip',
-      project_id: project.id,
-      project_name: project.name,
-      host,
-      branch,
-      worktree_path: wt.path,
-      sha: null,
-      subject:
-        files.length === 1
-          ? `Uncommitted change in ${files[0]}`
-          : `${files.length} uncommitted files on ${branch ?? 'working tree'}`,
-      author_name: host,
-      author_email: null,
-      at: nowIso,
-      files_changed: files.length,
-      insertions,
-      deletions,
-      files: files.slice(0, 20),
-      preview_url: previewFor(previews, project.id, branch),
-      session_id: null,
-      session_name: null,
-      pr: null,
-      review: reviews.get(changeKey) ?? null,
-    })
-  }
-  return items
+      const trackedFiles = new Set<string>()
+      for (const line of statusLines) {
+        const path = line.slice(3).trim()
+        if (path) trackedFiles.add(path)
+      }
+
+      let insertions = 0
+      let deletions = 0
+      try {
+        const numstat = parseNumstat(await git(wt.path, ['diff', 'HEAD', '--numstat']))
+        insertions = numstat.insertions
+        deletions = numstat.deletions
+        for (const f of numstat.files) trackedFiles.add(f)
+      } catch {
+        // Initial repo with no HEAD yet.
+      }
+
+      let branch = wt.branch
+      if (!branch) {
+        try {
+          branch = (await git(wt.path, ['rev-parse', '--abbrev-ref', 'HEAD'])).trim() || null
+        } catch {
+          branch = null
+        }
+      }
+
+      const files = [...trackedFiles].sort()
+      const keyBranch = (branch ?? 'detached').toLowerCase().replace(/[^a-z0-9._/-]/g, '-')
+      const changeKey = `${project.id}:wip:${host}:${keyBranch}`
+      return {
+        change_key: changeKey,
+        kind: 'wip',
+        project_id: project.id,
+        project_name: project.name,
+        host,
+        branch,
+        worktree_path: wt.path,
+        sha: null,
+        subject:
+          files.length === 1
+            ? `Uncommitted change in ${files[0]}`
+            : `${files.length} uncommitted files on ${branch ?? 'working tree'}`,
+        author_name: host,
+        author_email: null,
+        at: nowIso,
+        files_changed: files.length,
+        insertions,
+        deletions,
+        files: files.slice(0, 20),
+        preview_url: previewFor(previews, project.id, branch),
+        session_id: null,
+        session_name: null,
+        pr: null,
+        review: reviews.get(changeKey) ?? null,
+      }
+    },
+  )
+  return collected.filter((item): item is ChangeItem => item !== null)
 }
 
 async function collectProjectCommits(
@@ -910,18 +934,28 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
       const perProjectLimit = projectFilter ? limit : Math.min(25, limit)
 
       const collectLocal = async (): Promise<ChangeItem[]> => {
-        const localItems: ChangeItem[] = []
+        const targets: { id: string; name: string; root_path: string }[] = []
         for (const project of projects) {
           if (projectFilter && project.id.toLowerCase() !== projectFilter) continue
           if (!project.root_path || !existsSync(project.root_path)) continue
-          const target = { id: project.id, name: project.name, root_path: project.root_path }
-          const [wip, commits] = await Promise.all([
-            collectProjectWip(git, target, deps.host, nowIso, previews, reviews),
-            collectProjectCommits(git, target, deps.host, perProjectLimit, previews, reviews),
-          ])
-          localItems.push(...wip, ...commits)
+          targets.push({ id: project.id, name: project.name, root_path: project.root_path })
         }
-        return localItems
+        const groups = await mapWithConcurrency(
+          targets,
+          LOCAL_SCAN_CONCURRENCY,
+          async (target): Promise<ChangeItem[]> => {
+            try {
+              const [wip, commits] = await Promise.all([
+                collectProjectWip(git, target, deps.host, nowIso, previews, reviews),
+                collectProjectCommits(git, target, deps.host, perProjectLimit, previews, reviews),
+              ])
+              return [...wip, ...commits]
+            } catch {
+              return []
+            }
+          },
+        )
+        return groups.flat()
       }
 
       const collectSessions = async (): Promise<VisibleSession[]> => {
@@ -1056,7 +1090,9 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
             (item.review?.status === 'needs_review' ? 2 : 0) + (item.kind === 'wip' ? 1 : 0)
           const diff = score(b) - score(a)
           if (diff !== 0) return diff
-          return Date.parse(b.at) - Date.parse(a.at)
+          const timeDiff = Date.parse(b.at) - Date.parse(a.at)
+          if (timeDiff !== 0) return timeDiff
+          return a.change_key.localeCompare(b.change_key)
         })
         .slice(0, limit)
 

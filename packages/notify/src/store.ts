@@ -214,6 +214,21 @@ export class NotifyStore {
   /** `hostName`: this Aico's name on what it writes (AICO_HOST_NAME). */
   constructor(path: string, options: { hostName?: string } = {}) {
     this.db = openDatabase(path, MIGRATIONS)
+    // Local-only query indexes: created without bumping MIGRATIONS or NOTIFY_SCHEMA_VERSION
+    // so older guests and rollbacks remain wire- and schema-version compatible.
+    const indexes = new Set(
+      (
+        this.db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as {
+          name: string
+        }[]
+      ).map((row) => row.name),
+    )
+    if (!indexes.has('notices_received_at') || !indexes.has('outbox_state_updated')) {
+      this.db.exec(
+        `CREATE INDEX IF NOT EXISTS notices_received_at ON notices (received_at DESC, id);
+         CREATE INDEX IF NOT EXISTS outbox_state_updated ON outbox (state, updated_at);`,
+      )
+    }
     this.hostName = options.hostName ?? hostname().toLowerCase()
     if (this.meta('db_id') === null) this.setMeta('db_id', randomUUID())
     if (this.meta('seq') === null) this.setMeta('seq', '0')
@@ -514,7 +529,7 @@ export class NotifyStore {
     const rows = this.db
       .prepare('SELECT * FROM notices ORDER BY received_at DESC, id LIMIT ?')
       .all(limit) as unknown as NoticeRow[]
-    return rows.map((row) => this.present(row))
+    return this.presentMany(rows)
   }
 
   /** Current state of one keyed notice, without loading its full delivery history. */
@@ -551,7 +566,80 @@ export class NotifyStore {
         'SELECT * FROM notices WHERE source = ? AND key = ? ORDER BY received_at DESC, rowid DESC',
       )
       .all(source, key) as unknown as NoticeRow[]
-    return rows.map((row) => this.present(row))
+    return this.presentMany(rows)
+  }
+
+  private presentMany(rows: readonly NoticeRow[]): StoredNotice[] {
+    if (rows.length === 0) return []
+    if (rows.length === 1) return [this.present(rows[0] as NoticeRow)]
+    const idsJson = JSON.stringify(rows.map((row) => row.id))
+    const outboxRows = this.db
+      .prepare(
+        `SELECT notice_id, device, state, attempts, result FROM outbox
+         WHERE notice_id IN (SELECT value FROM json_each(?))
+         ORDER BY notice_id, device`,
+      )
+      .all(idsJson) as unknown as (StoredNotice['deliveries'][number] & { notice_id: string })[]
+    const deliveriesByNotice = new Map<string, StoredNotice['deliveries']>()
+    for (const row of outboxRows) {
+      let list = deliveriesByNotice.get(row.notice_id)
+      if (!list) {
+        list = []
+        deliveriesByNotice.set(row.notice_id, list)
+      }
+      list.push({
+        device: row.device,
+        state: row.state,
+        attempts: row.attempts,
+        result: row.result,
+      })
+    }
+    const missingSendIds = rows
+      .filter((row) => !deliveriesByNotice.has(row.id))
+      .map((row) => row.id)
+    const sendsByNotice = new Map<string, { state: OutboxState; sent_by: string }>()
+    if (missingSendIds.length > 0) {
+      const sendRows = this.db
+        .prepare(
+          `SELECT notice_id, state, sent_by FROM notice_sends
+           WHERE notice_id IN (SELECT value FROM json_each(?))`,
+        )
+        .all(JSON.stringify(missingSendIds)) as unknown as {
+        notice_id: string
+        state: OutboxState
+        sent_by: string
+      }[]
+      for (const send of sendRows) {
+        sendsByNotice.set(send.notice_id, { state: send.state, sent_by: send.sent_by })
+      }
+    }
+    return rows.map((row) => {
+      const deliveries = (deliveriesByNotice.get(row.id) ?? []).map((d) => ({ ...d }))
+      // Another Aico sent it, so this one has no row of its own for it.
+      if (deliveries.length === 0) {
+        const send = sendsByNotice.get(row.id)
+        if (send) {
+          deliveries.push({
+            device: send.sent_by,
+            state: send.state,
+            attempts: 1,
+            result: `${send.state} by ${send.sent_by}`,
+          })
+        }
+      }
+      return {
+        fromElsewhere: row.origin !== '' && row.origin !== this.hostName,
+        id: row.id,
+        receivedAt: row.received_at,
+        via: row.via,
+        notice: JSON.parse(row.doc) as Notice,
+        repeats: row.repeats,
+        askId: row.ask_id,
+        answer: row.answer,
+        outcome: row.outcome,
+        deliveries,
+      }
+    })
   }
 
   private present(row: NoticeRow): StoredNotice {
@@ -775,7 +863,7 @@ export class NotifyStore {
     const rows = this.db
       .prepare('SELECT * FROM notices WHERE received_at >= ? ORDER BY received_at DESC, rowid DESC')
       .all(since) as unknown as NoticeRow[]
-    return rows.map((row) => this.present(row))
+    return this.presentMany(rows)
   }
 
   /**
@@ -809,8 +897,6 @@ export class NotifyStore {
     oldestPendingAt: number | null
     lastProblem: string | null
   } {
-    const count = (sql: string, ...args: number[]) =>
-      Number((this.db.prepare(sql).get(...args) as { n: number }).n)
     const pending = this.db
       .prepare(
         `SELECT COUNT(*) AS n, MIN(n.received_at) AS oldest FROM outbox o
@@ -819,23 +905,25 @@ export class NotifyStore {
       .get() as { n: number; oldest: number | null }
     const problem = this.db
       .prepare(
-        `SELECT result FROM outbox WHERE result IS NOT NULL AND state != 'sent' AND updated_at >= ?
+        `SELECT result FROM outbox
+         WHERE state IN ('pending', 'sending', 'failed', 'unsure') AND updated_at >= ?
+           AND result IS NOT NULL
          ORDER BY updated_at DESC, id DESC LIMIT 1`,
       )
       .get(since) as { result: string } | undefined
+    const counts = this.db
+      .prepare(
+        `SELECT
+           COALESCE(SUM(CASE WHEN state = 'sent' THEN 1 ELSE 0 END), 0) AS sent,
+           COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+           COALESCE(SUM(CASE WHEN state = 'unsure' THEN 1 ELSE 0 END), 0) AS unsure
+         FROM outbox WHERE state IN ('sent', 'failed', 'unsure') AND updated_at >= ?`,
+      )
+      .get(since) as { sent: number; failed: number; unsure: number }
     return {
-      sent: count(
-        `SELECT COUNT(*) AS n FROM outbox WHERE state = 'sent' AND updated_at >= ?`,
-        since,
-      ),
-      failed: count(
-        `SELECT COUNT(*) AS n FROM outbox WHERE state = 'failed' AND updated_at >= ?`,
-        since,
-      ),
-      unsure: count(
-        `SELECT COUNT(*) AS n FROM outbox WHERE state = 'unsure' AND updated_at >= ?`,
-        since,
-      ),
+      sent: Number(counts.sent),
+      failed: Number(counts.failed),
+      unsure: Number(counts.unsure),
       pending: Number(pending.n),
       oldestPendingAt: pending.oldest === null ? null : Number(pending.oldest),
       lastProblem: problem?.result ?? null,

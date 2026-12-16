@@ -5,7 +5,7 @@ import { type AskPort, type AskRequest, NeedsYou, THAT_WAS_ME } from './needs-yo
 import { parseNotice } from './notice'
 import { Notifier } from './notifier'
 import { backoff, FIRST_BACKOFF_MS, GIVE_UP_MS, Outbox } from './outbox'
-import { NotifyStore } from './store'
+import { NOTIFY_SCHEMA_VERSION, NotifyStore } from './store'
 
 const device: Device = { id: 'dev1', fcmToken: 't', encPub: 'k', auth: 'a' }
 
@@ -725,5 +725,134 @@ describe('phone route for info notices', () => {
   })
   it("lets Aico's morning digest reach the phone", () => {
     expect(parseNotice({ ...base, source: 'aico', key: 'digest:2026-11-07' }).push).toBe('phone')
+  })
+})
+
+describe('NotifyStore query batching and local indexes', () => {
+  it('adds local-only indexes without bumping wire or migration schema versions', () => {
+    const store = new NotifyStore(':memory:', { hostName: 'local-host' })
+    const db = store.syncParts().db
+    expect(NOTIFY_SCHEMA_VERSION).toBe(3)
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 4 })
+    const names = (
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all() as { name: string }[]
+    ).map((r) => r.name)
+    expect(names).toContain('notices_received_at')
+    expect(names).toContain('outbox_state_updated')
+    const plan = db
+      .prepare('EXPLAIN QUERY PLAN SELECT * FROM notices ORDER BY received_at DESC, id LIMIT 20')
+      .all() as { detail: string }[]
+    expect(plan.map((p) => p.detail).join('\n')).toContain('notices_received_at')
+    store.close()
+  })
+
+  it('batches outbox and notice_sends reads in list, since, and forKey (no 2N+1)', () => {
+    const store = new NotifyStore(':memory:', { hostName: 'local-host' })
+    const db = store.syncParts().db
+    const ids: string[] = []
+    for (let i = 0; i < 20; i += 1) {
+      const notice = parseNotice({
+        v: 1,
+        source: 'checker',
+        key: `k:${i % 4}`,
+        severity: 'warning',
+        title: `Alert ${i}`,
+        body: `Body ${i}`,
+        cooldown: 0,
+        push: i % 3 === 0 ? 'phone' : 'tray',
+        interrupt: i % 3 === 0 ? 'needs-you' : undefined,
+      })
+      const devices = i % 3 === 0 ? ['dev-b', 'dev-a'] : []
+      const { id } = store.accept(notice, 'local', devices, 1_000_000 + i * 1000)
+      ids.push(id)
+      // Simulate peer-settled send on notices without local outbox rows.
+      if (i % 3 === 1) {
+        db.prepare(
+          `INSERT INTO notice_sends (notice_id, state, at, sent_by, seq) VALUES (?, 'sent', ?, 'standby', ?)`,
+        ).run(id, 1_000_000 + i * 1000, i + 100)
+      }
+    }
+
+    let prepares = 0
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      prepares += 1
+      return origPrepare(sql)
+    }) as typeof db.prepare
+
+    prepares = 0
+    const listed = store.list(20)
+    expect(listed).toHaveLength(20)
+    expect(prepares).toBeLessThanOrEqual(3)
+
+    // Exact parity with single-row get() including per-device ordering and peer sends.
+    for (const item of listed) {
+      expect(item).toEqual(store.get(item.id))
+    }
+
+    prepares = 0
+    const recent = store.since(1_000_000)
+    expect(recent).toHaveLength(20)
+    expect(prepares).toBeLessThanOrEqual(3)
+
+    prepares = 0
+    const keyed = store.forKey('checker', 'k:0')
+    expect(keyed).toHaveLength(5)
+    expect(prepares).toBeLessThanOrEqual(3)
+    expect(keyed.every((n) => n.deliveries.every((d) => !('notice_id' in d)))).toBe(true)
+
+    store.close()
+  })
+
+  it('computes outboxSummary counts accurately via conditional aggregate', () => {
+    const store = new NotifyStore(':memory:')
+    expect(store.outboxSummary(0)).toEqual({
+      sent: 0,
+      failed: 0,
+      unsure: 0,
+      pending: 0,
+      oldestPendingAt: null,
+      lastProblem: null,
+    })
+    const makePhoneNotice = (key: string) =>
+      parseNotice({
+        v: 1,
+        source: 'aico',
+        severity: 'warning',
+        title: 'Disk almost full',
+        body: '/srv is 95% full.',
+        key,
+        push: 'phone',
+        interrupt: 'needs-you',
+      })
+    const n1 = store.accept(makePhoneNotice('s1'), 'local', ['dev1'], 1000)
+    const n2 = store.accept(makePhoneNotice('s2'), 'local', ['dev1'], 2000)
+    const n3 = store.accept(makePhoneNotice('s3'), 'local', ['dev1'], 3000)
+    const n4 = store.accept(makePhoneNotice('s4'), 'local', ['dev1'], 4000)
+    const claimed = store.claimDue(5000, 3)
+    expect(claimed.map((r) => r.noticeId)).toEqual([n1.id, n2.id, n3.id])
+    const [c0, c1, c2] = claimed
+    if (!c0 || !c1 || !c2) throw new Error('expected 3 claimed outbox rows')
+    store.finish(c0.id, { state: 'sent', result: 'ok' }, 5100)
+    store.finish(c1.id, { state: 'failed', result: 'gone' }, 5200)
+    store.finish(c2.id, { state: 'unsure', result: 'timeout' }, 5300)
+    expect(n4.id).toBeTruthy()
+    expect(store.outboxSummary(5000)).toEqual({
+      sent: 1,
+      failed: 1,
+      unsure: 1,
+      pending: 1,
+      oldestPendingAt: 4000,
+      lastProblem: 'timeout',
+    })
+    expect(store.outboxSummary(5250)).toEqual({
+      sent: 0,
+      failed: 0,
+      unsure: 1,
+      pending: 1,
+      oldestPendingAt: 4000,
+      lastProblem: 'timeout',
+    })
+    store.close()
   })
 })

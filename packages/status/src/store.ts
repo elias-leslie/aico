@@ -148,9 +148,9 @@ export class StatusStore {
   }
 
   /** What holds a row past due back from late now (show.ts). */
-  private settling(): Settling {
+  private settling(intents: readonly MachineIntent[] = this.intents()): Settling {
     const onDemand = new Map<string, number>()
-    for (const m of this.intents())
+    for (const m of intents)
       if (m.intent === 'on-demand' && m.power === 'on')
         onDemand.set(m.machine, m.powerSince ?? m.powerAt ?? 0)
     return {
@@ -254,8 +254,12 @@ export class StatusStore {
 
   /** Machines expected to be off, with since when (epoch ms). */
   expectedOff(): Map<string, number> {
+    return this.expectedOffFrom(this.intents())
+  }
+
+  private expectedOffFrom(intents: readonly MachineIntent[]): Map<string, number> {
     const off = new Map<string, number>()
-    for (const m of this.intents()) {
+    for (const m of intents) {
       const since = expectedOffSince(m)
       if (since !== null) off.set(m.machine, since)
     }
@@ -310,20 +314,22 @@ export class StatusStore {
   syncIntents(declared: readonly { machine: string; intent: Intent }[]): void {
     const at = this.now()
     const known = new Map(this.intents().map((m) => [m.machine, m]))
+    const names = new Set(declared.map((d) => d.machine))
+    const removed = [...known.values()].filter((m) => !names.has(m.machine))
+    const changed = declared.filter(({ machine, intent }) => known.get(machine)?.intent !== intent)
+    if (removed.length === 0 && changed.length === 0) return
     transaction(this.db, () => {
-      const names = new Set(declared.map((d) => d.machine))
-      for (const m of known.values())
-        if (!names.has(m.machine))
-          this.db.prepare('DELETE FROM machine_intent WHERE machine = ?').run(m.machine)
-      for (const { machine, intent } of declared) {
-        if (known.get(machine)?.intent === intent) continue
-        this.db
-          .prepare(
-            `INSERT INTO machine_intent (machine, intent, since) VALUES (?, ?, ?)
-             ON CONFLICT (machine) DO UPDATE SET
-               intent = excluded.intent, since = excluded.since, stopped_at = NULL`,
-          )
-          .run(machine, intent, at)
+      if (removed.length > 0) {
+        const del = this.db.prepare('DELETE FROM machine_intent WHERE machine = ?')
+        for (const m of removed) del.run(m.machine)
+      }
+      if (changed.length > 0) {
+        const put = this.db.prepare(
+          `INSERT INTO machine_intent (machine, intent, since) VALUES (?, ?, ?)
+           ON CONFLICT (machine) DO UPDATE SET
+             intent = excluded.intent, since = excluded.since, stopped_at = NULL`,
+        )
+        for (const { machine, intent } of changed) put.run(machine, intent, at)
       }
     })
     if (this.alertHook || this.sustained) this.checkAlerts()
@@ -341,15 +347,36 @@ export class StatusStore {
    * hypervisor cannot be reached the last reading stays, with its own time.
    */
   setObservedPower(machine: string, running: boolean, at: number, since: number = at): void {
-    const m = this.intents().find((i) => i.machine === machine)
-    if (!m) return
-    const changed = m.power !== (running ? 'on' : 'off')
-    this.db
-      .prepare(
-        'UPDATE machine_intent SET power_on = ?, power_since = ?, power_at = ? WHERE machine = ?',
-      )
-      .run(running ? 1 : 0, changed ? since : (m.powerSince ?? since), at, machine)
-    if (changed && (this.alertHook || this.sustained)) this.checkAlerts()
+    this.setObservedPowers([{ machine, running, at, since }])
+  }
+
+  /** Batched variant of `setObservedPower`: writes all observations in one transaction and checks alerts once. */
+  setObservedPowers(
+    observations: readonly { machine: string; running: boolean; at: number; since?: number }[],
+  ): void {
+    if (observations.length === 0) return
+    const known = new Map(this.intents().map((m) => [m.machine, m]))
+    const updates: { machine: string; running: boolean; since: number; at: number }[] = []
+    let anyChanged = false
+    for (const obs of observations) {
+      const m = known.get(obs.machine)
+      if (!m) continue
+      const nextPower = obs.running ? 'on' : 'off'
+      const changed = m.power !== nextPower
+      const since = obs.since ?? obs.at
+      const nextSince = changed ? since : (m.powerSince ?? since)
+      updates.push({ machine: obs.machine, running: obs.running, since: nextSince, at: obs.at })
+      known.set(obs.machine, { ...m, power: nextPower, powerSince: nextSince, powerAt: obs.at })
+      if (changed) anyChanged = true
+    }
+    if (updates.length === 0) return
+    const put = this.db.prepare(
+      'UPDATE machine_intent SET power_on = ?, power_since = ?, power_at = ? WHERE machine = ?',
+    )
+    transaction(this.db, () => {
+      for (const u of updates) put.run(u.running ? 1 : 0, u.since, u.at, u.machine)
+    })
+    if (anyChanged && (this.alertHook || this.sustained)) this.checkAlerts()
   }
 
   /** Drops a row (a thing that no longer exists); false when there was none. */
@@ -381,20 +408,18 @@ export class StatusStore {
    */
   checkAlerts(): AlertBatch | null {
     const now = this.now()
-    const rows = show(this.rows(), now, this.expectedOff(), this.settling())
-    const seen = new Map(
-      (
-        this.db.prepare('SELECT id, shown FROM status_seen').all() as {
-          id: string
-          shown: Shown
-        }[]
-      ).map(({ id, shown }) => [id, shown]),
-    )
-    const escalated = new Set(
-      (
-        this.db.prepare('SELECT id FROM status_seen WHERE escalated = 1').all() as { id: string }[]
-      ).map((r) => r.id),
-    )
+    const intents = this.intents()
+    const rows = show(this.rows(), now, this.expectedOffFrom(intents), this.settling(intents))
+    const seenRows = this.db
+      .prepare('SELECT id, shown, since, escalated FROM status_seen')
+      .all() as {
+      id: string
+      shown: Shown
+      since: number | null
+      escalated: number
+    }[]
+    const seen = new Map(seenRows.map(({ id, shown }) => [id, shown]))
+    const escalated = new Set(seenRows.filter((r) => r.escalated === 1).map((r) => r.id))
     const changes = transitions(seen, rows)
     const batch = changes.length
       ? { generated_at: new Date(now).toISOString(), changes, summary: summary(rows) }
@@ -408,20 +433,24 @@ export class StatusStore {
         unsent = new Set(changes.map((change) => change.row.id))
       }
     }
-    const put = this.db.prepare(
-      `INSERT INTO status_seen (id, shown, since, escalated) VALUES (?, ?, ?, 0)
-       ON CONFLICT (id) DO UPDATE SET shown = excluded.shown, since = excluded.since,
-         escalated = CASE WHEN excluded.shown IN ('failed', 'late') THEN status_seen.escalated
-           WHEN excluded.shown = 'off' THEN status_seen.escalated ELSE 0 END`,
-    )
-    transaction(this.db, () => {
-      for (const row of rows) {
-        const state = seenState(row)
-        if (state !== null && seen.get(row.id) !== state && !unsent.has(row.id))
-          put.run(row.id, state, row.shown_since ? Date.parse(row.shown_since) : now)
-      }
-    })
-    this.checkSustained(rows, now, escalated)
+    const updates: [string, Shown, number][] = []
+    for (const row of rows) {
+      const state = seenState(row)
+      if (state !== null && seen.get(row.id) !== state && !unsent.has(row.id))
+        updates.push([row.id, state, row.shown_since ? Date.parse(row.shown_since) : now])
+    }
+    if (updates.length > 0) {
+      const put = this.db.prepare(
+        `INSERT INTO status_seen (id, shown, since, escalated) VALUES (?, ?, ?, 0)
+         ON CONFLICT (id) DO UPDATE SET shown = excluded.shown, since = excluded.since,
+           escalated = CASE WHEN excluded.shown IN ('failed', 'late') THEN status_seen.escalated
+             WHEN excluded.shown = 'off' THEN status_seen.escalated ELSE 0 END`,
+      )
+      transaction(this.db, () => {
+        for (const [id, state, since] of updates) put.run(id, state, since)
+      })
+    }
+    this.checkSustained(rows, now, escalated, intents, updates.length > 0 ? undefined : seenRows)
     return batch
   }
 
@@ -435,36 +464,42 @@ export class StatusStore {
     rows: readonly ShownRow[],
     now: number,
     wasTold: ReadonlySet<string>,
+    loadedIntents: readonly MachineIntent[],
+    preloadedSeen?: readonly {
+      id: string
+      shown: Shown
+      since: number | null
+      escalated: number
+    }[],
   ): void {
     if (!this.sustained) return
     const { windows, hook } = this.sustained
-    const kept = new Map(
-      (
-        this.db.prepare('SELECT id, shown, since, escalated FROM status_seen').all() as {
-          id: string
-          shown: Shown
-          since: number | null
-          escalated: number
-        }[]
-      ).map((r) => [r.id, r]),
-    )
-    const intents = new Map(this.intents().map((m) => [m.machine, m.intent]))
+    const seenList =
+      preloadedSeen ??
+      (this.db.prepare('SELECT id, shown, since, escalated FROM status_seen').all() as {
+        id: string
+        shown: Shown
+        since: number | null
+        escalated: number
+      }[])
+    const kept = new Map(seenList.map((r) => [r.id, r]))
+    const intents = new Map(loadedIntents.map((m) => [m.machine, m.intent]))
     const stayed: Sustained[] = []
     const recovered: string[] = []
     const ended: string[] = []
-    const setSince = this.db.prepare('UPDATE status_seen SET since = ? WHERE id = ?')
+    const sinceUpdates: [number | null, string][] = []
     for (const row of rows) {
       const record = kept.get(row.id)
       if (!record) continue
       if (row.machine_off || row.unknown_why === 'late') {
-        if (record.since !== null) setSince.run(null, row.id)
+        if (record.since !== null) sinceUpdates.push([null, row.id])
         if (row.machine_off && wasTold.has(row.id)) ended.push(row.id)
         continue
       }
       const major = majorOf(row, intents)
       if (major && record.shown === row.shown) {
         if (record.since === null) {
-          setSince.run(now, row.id)
+          sinceUpdates.push([now, row.id])
           continue
         }
         const since = record.since
@@ -472,6 +507,12 @@ export class StatusStore {
       } else if (wasTold.has(row.id) && row.shown === 'off') ended.push(row.id)
       else if (wasTold.has(row.id) && (row.shown === 'ok' || row.shown === 'warn'))
         recovered.push(row.id)
+    }
+    if (sinceUpdates.length > 0) {
+      const setSince = this.db.prepare('UPDATE status_seen SET since = ? WHERE id = ?')
+      transaction(this.db, () => {
+        for (const [since, id] of sinceUpdates) setSince.run(since, id)
+      })
     }
     if (!stayed.length && !recovered.length && !ended.length) return
     try {
@@ -494,7 +535,14 @@ export class StatusStore {
 
   /** The rows as a reader sees them now. */
   read(filter: Filter = {}): StatusView {
-    return view(this.rows(), this.now(), filter, this.expectedOff(), this.settling())
+    const intents = this.intents()
+    return view(
+      this.rows(),
+      this.now(),
+      filter,
+      this.expectedOffFrom(intents),
+      this.settling(intents),
+    )
   }
 
   close(): void {

@@ -160,7 +160,15 @@ function readSnapshot(notesDb: string): Snapshot {
     const all = (sql: string): Row[] => db.prepare(sql).all() as unknown as Row[]
     const groupBy = (rows: Row[], group: (row: Row) => string): Map<string, Row[]> => {
       const map = new Map<string, Row[]>()
-      for (const row of rows) map.set(group(row), [...(map.get(group(row)) ?? []), row])
+      for (const row of rows) {
+        const key = group(row)
+        let list = map.get(key)
+        if (!list) {
+          list = []
+          map.set(key, list)
+        }
+        list.push(row)
+      }
       return map
     }
     const items = groupBy(

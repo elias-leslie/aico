@@ -218,6 +218,8 @@ CREATE TABLE IF NOT EXISTS captures (
 CREATE INDEX IF NOT EXISTS captures_created ON captures (deleted, created_at DESC);
 CREATE INDEX IF NOT EXISTS captures_ask ON captures (ask_id);
 CREATE INDEX IF NOT EXISTS captures_seq ON captures (seq);
+CREATE INDEX IF NOT EXISTS captures_group ON captures (group_id) WHERE group_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS captures_hash ON captures (hash);
 `
 
 export const CAPTURE_STATUSES = ['new', 'extracting', 'ready', 'failed', 'filed'] as const

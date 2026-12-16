@@ -928,4 +928,195 @@ describe('Universal Recent Changes feed, inline diffs, and async review (Milesto
       rmSync(tmpRoot, { recursive: true, force: true })
     }
   })
+
+  it('scans projects with bounded concurrency while keeping deterministic order, peer isolation, and per-viewer auth filters', async () => {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'aico-changes-conc-'))
+    try {
+      const projList = Array.from({ length: 7 }, (_, i) => {
+        const dir = join(tmpRoot, `proj-${i}`)
+        execFileSync('mkdir', ['-p', dir])
+        return {
+          id: `proj-${i}`,
+          name: `Proj ${i}`,
+          root_path: dir,
+          retired_at: null,
+          merge_mode: 'changes' as const,
+        }
+      })
+      const sharedAt = Math.floor(Date.parse('2026-12-12T12:00:00Z') / 1000)
+      let active = 0
+      let maxActive = 0
+      const gitMock = vi.fn(async (root: string, args: string[]) => {
+        const idx = Number(root.split('proj-')[1])
+        if (args[0] === 'log') {
+          active += 1
+          maxActive = Math.max(maxActive, active)
+          // Deliberately reverse completion delays so earlier projects finish last.
+          await new Promise((r) => setTimeout(r, (7 - idx) * 6))
+          active -= 1
+          const sha = `${idx}`.repeat(40)
+          return `\x1e${sha}\x1f${sharedAt}\x1fDev\x1fdev@example.com\x1fHEAD -> main\x1fCommit ${idx}\n1\t0\tf${idx}.ts\n`
+        }
+        if (args[0] === 'worktree') return `worktree ${root}\nbranch refs/heads/main\n`
+        if (args[0] === 'status') return ''
+        return ''
+      })
+
+      const bareState = join(tmpRoot, 'state.git')
+      execFileSync('git', ['init', '--bare', '-b', 'main', bareState])
+      const stateSync = new CollabStateSync({
+        dataDir: join(tmpRoot, 'state-local'),
+        configPath: join(tmpRoot, 'state-local.json'),
+        hostName: 'kasadis-gem',
+        allowLocalRepo: true,
+      })
+      stateSync.updateConfig({ repoUrl: bareState, personId: 'kasadis' })
+      await stateSync.writeReview({
+        projectId: 'proj-0',
+        sha: '0'.repeat(40),
+        status: 'needs_review',
+        note: 'Private review on proj-0',
+      })
+      await stateSync.writeReview({
+        projectId: 'proj-1',
+        sha: '1'.repeat(40),
+        status: 'reviewed',
+        note: 'Shared review on proj-1',
+      })
+
+      const fetchMock = vi.fn(async (url: string) => {
+        if (url.includes('offline-peer')) throw new Error('ECONNREFUSED')
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                change_key: `proj-1:${'9'.repeat(40)}`,
+                kind: 'commit',
+                project_id: 'proj-1',
+                project_name: 'Proj 1',
+                host: 'online-peer',
+                branch: 'main',
+                worktree_path: '/peer/proj-1',
+                sha: '9'.repeat(40),
+                subject: 'Peer commit',
+                author_name: 'Nate',
+                author_email: 'nate@example.com',
+                at: '2026-12-12T12:00:00.000Z',
+                files_changed: 1,
+                insertions: 2,
+                deletions: 0,
+                files: ['a.ts'],
+                preview_url: null,
+                session_id: null,
+                session_name: null,
+                pr: null,
+                review: null,
+              },
+            ],
+            filters: {
+              projects: ['proj-1'],
+              authors: ['nate@example.com'],
+              hosts: ['online-peer'],
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        )
+      })
+
+      const concRouter = new Router()
+      registerChangeRoutes(concRouter, {
+        registry: {
+          list: () => projList as never,
+          get: (id: string) => projList.find((p) => p.id === id) as never,
+        },
+        store,
+        host: 'kasadis-gem',
+        git: gitMock,
+        collabStateSync: stateSync,
+        peers: [
+          { host: 'offline-peer', url: 'http://offline-peer:9999' },
+          { host: 'online-peer', url: 'http://online-peer:9999' },
+        ],
+        fetchFn: fetchMock as unknown as typeof fetch,
+      })
+
+      const runReq = async (user: {
+        role: 'owner' | 'collaborator'
+        projects: 'all' | string[]
+      }) => {
+        let status = 200
+        let text = ''
+        const req = {
+          method: 'GET',
+          on(event: string, cb: () => void) {
+            if (event === 'end') cb()
+            return this
+          },
+          destroy() {},
+        }
+        const res = {
+          statusCode: 200,
+          setHeader() {},
+          end(chunk?: string) {
+            status = this.statusCode
+            text = chunk ?? ''
+          },
+        }
+        await concRouter.handle(
+          req as never,
+          res as never,
+          new URL('http://127.0.0.1/api/changes?window=all'),
+          {
+            email: user.role === 'owner' ? 'owner@example.com' : 'collab@example.com',
+            name: user.role,
+            role: user.role,
+            mode: 'cloudflare-access',
+            multiUser: true,
+            permissions: {
+              projects: user.projects,
+              hosts: 'all',
+              interactiveTerminals: false,
+              managePreviews: false,
+              linkPeerHub: false,
+              yourSessions: 'hidden',
+              viewChanges: true,
+              reviewChanges: false,
+            },
+          },
+        )
+        return { status, json: JSON.parse(text) }
+      }
+
+      const ownerRes = await runReq({ role: 'owner', projects: 'all' })
+      expect(ownerRes.status).toBe(200)
+      // Ran concurrently (more than 1 in flight) while bounded to <= 5.
+      expect(maxActive).toBeGreaterThan(1)
+      expect(maxActive).toBeLessThanOrEqual(5)
+      // Partial peer failure isolated; online peer still included.
+      expect(ownerRes.json.offlinePeers).toEqual(['offline-peer'])
+      // Deterministic ordering: needs_review proj-0 first, then equal-timestamp items sorted by change_key.
+      expect(ownerRes.json.items.map((i: { change_key: string }) => i.change_key)).toEqual([
+        `proj-0:${'0'.repeat(40)}`,
+        `proj-1:${'1'.repeat(40)}`,
+        `proj-1:${'9'.repeat(40)}`,
+        `proj-2:${'2'.repeat(40)}`,
+        `proj-3:${'3'.repeat(40)}`,
+        `proj-4:${'4'.repeat(40)}`,
+        `proj-5:${'5'.repeat(40)}`,
+        `proj-6:${'6'.repeat(40)}`,
+      ])
+
+      // Per-viewer auth isolation with warmed raw review cache: collaborator sees ONLY proj-1.
+      const collabRes = await runReq({ role: 'collaborator', projects: ['proj-1'] })
+      expect(collabRes.status).toBe(200)
+      expect(collabRes.json.items.map((i: { project_id: string }) => i.project_id)).toEqual([
+        'proj-1',
+        'proj-1',
+      ])
+      expect(collabRes.json.items[0].review?.note).toBe('Shared review on proj-1')
+      expect(JSON.stringify(collabRes.json)).not.toContain('Private review on proj-0')
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true })
+    }
+  })
 })

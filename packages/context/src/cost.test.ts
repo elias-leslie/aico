@@ -512,4 +512,22 @@ describe('context inventory and use', () => {
     expect(all).toHaveLength(22)
     expect(queries).toBeLessThanOrEqual(5)
   })
+
+  it('adds local-only deliveries (tool, session) index without bumping user_version', () => {
+    const db = openContext(':memory:')
+    expect(db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 15 })
+    const idx = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'deliveries_tool_session'",
+      )
+      .get()
+    expect(idx).toEqual({ name: 'deliveries_tool_session' })
+    const plan = db
+      .prepare(
+        'EXPLAIN QUERY PLAN SELECT id FROM deliveries WHERE tool = ? AND session IN (?, ?) ORDER BY id DESC LIMIT 1',
+      )
+      .all('codex', 's1', 's2') as { detail: string }[]
+    expect(plan.map((p) => p.detail).join('\n')).toContain('deliveries_tool_session')
+    db.close()
+  })
 })

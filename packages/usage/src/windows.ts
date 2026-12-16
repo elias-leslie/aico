@@ -120,8 +120,14 @@ const lapsed = (reading: Reading, now: number) =>
 export function windowFacts(readings: Reading[], now: string): Record<string, Window[]> {
   const at = micros(now)
   const byProvider = new Map<string, Reading[]>()
-  for (const reading of readings)
-    byProvider.set(reading.provider, [...(byProvider.get(reading.provider) ?? []), reading])
+  for (const reading of readings) {
+    let list = byProvider.get(reading.provider)
+    if (!list) {
+      list = []
+      byProvider.set(reading.provider, list)
+    }
+    list.push(reading)
+  }
   const out: Record<string, Window[]> = {}
   for (const [provider, rows] of byProvider) {
     const current = rows.filter((reading) => !lapsed(reading, at))

@@ -998,14 +998,20 @@ export class ProjectsService {
     )
   }
 
-  private async agents(user?: RequestUser): Promise<Map<string, AgentRow[]>> {
-    const byProject = new Map<string, AgentRow[]>()
-    let sessions: Awaited<ReturnType<TetherClient['listSessions']>> = []
+  private async listSessionsSafe(): Promise<Awaited<ReturnType<TetherClient['listSessions']>>> {
     try {
-      sessions = await this.deps.tether.listSessions()
+      return await this.deps.tether.listSessions()
     } catch {
-      return byProject
+      return []
     }
+  }
+
+  private async agents(
+    user?: RequestUser,
+    preloadedSessions?: Promise<Awaited<ReturnType<TetherClient['listSessions']>>>,
+  ): Promise<Map<string, AgentRow[]>> {
+    const byProject = new Map<string, AgentRow[]>()
+    const sessions = await (preloadedSessions ?? this.listSessionsSafe())
     const owners =
       user?.multiUser && user.role !== 'owner' ? this.deps.store?.sessionOwners?.() : undefined
     for (const s of sessions) {
@@ -1026,13 +1032,18 @@ export class ProjectsService {
   private async waiting(
     projects: readonly string[],
     user?: RequestUser,
+    preloadedSessions?: Promise<Awaited<ReturnType<TetherClient['listSessions']>>>,
   ): Promise<Map<string, { askId: string; title: string }>> {
     const waiting = new Map<string, { askId: string; title: string }>()
     let asks: Ask[] = []
     let sessions: Awaited<ReturnType<TetherClient['listSessions']>> = []
     try {
       asks = (await this.deps.asks.list()).filter((ask) => ask.state === 'open')
-      if (asks.length) sessions = await this.deps.tether.listSessions()
+      if (asks.length) {
+        sessions = preloadedSessions
+          ? await preloadedSessions
+          : await this.deps.tether.listSessions()
+      }
     } catch {
       // Without asks or sessions nothing is waiting that we can tie to a project.
     }
@@ -1064,12 +1075,16 @@ export class ProjectsService {
     return waiting
   }
 
-  private views(project: Project, user?: RequestUser): PlaceView[] {
+  private views(
+    project: Project,
+    user?: RequestUser,
+    expectedOff?: ReadonlyMap<string, number>,
+  ): PlaceView[] {
     return project.runtime
       .filter((place) =>
         canAccessHost(user, place.machine, place.kind === 'host' ? this.deps.hostName : undefined),
       )
-      .map((place) => this.deps.places.view(place))
+      .map((place) => this.deps.places.view(place, expectedOff))
   }
 
   private billingConfig(projectId: string): ProjectBillingConfig {
@@ -1127,12 +1142,15 @@ export class ProjectsService {
       .list({ all: true })
       .filter((project) => canAccessProject(user, project.id))
     const rows = this.deps.status.read().rows
+    const expectedOff = this.deps.places.expectedOffSnapshot?.()
     const settingsByProject = this.deps.store?.allProjectSettings()
+    const sessionsPromise = this.listSessionsSafe()
     const [agents, waiting] = await Promise.all([
-      this.agents(user),
+      this.agents(user, sessionsPromise),
       this.waiting(
         projects.map((p) => p.id),
         user,
+        sessionsPromise,
       ),
     ])
     const result = await Promise.all(
@@ -1145,7 +1163,7 @@ export class ProjectsService {
           archived: project.retired_at !== null,
           top: roadmap?.now[0]?.text ?? null,
           waiting: waiting.get(project.id) ?? null,
-          runState: runStateOf(this.views(project, user)),
+          runState: runStateOf(this.views(project, user, expectedOff)),
           problems: problemsOf(rows, project.id).map(({ kind, count, worst }) => ({
             kind,
             count,
@@ -1193,9 +1211,10 @@ export class ProjectsService {
     )
     const activeRecurring = billing.recurringExpenses.filter((e) => e.active)
     const recurringExpensesCents = activeRecurring.reduce((sum, e) => sum + e.amountCents, 0)
+    const sessionsPromise = this.listSessionsSafe()
     const [agents, waiting, lastActivity, roadmapEdited] = await Promise.all([
-      this.agents(user),
-      this.waiting([id], user),
+      this.agents(user, sessionsPromise),
+      this.waiting([id], user, sessionsPromise),
       this.lastActivity(project.root_path),
       roadmapEditedAt(this.git, project.root_path, roadmap),
     ])

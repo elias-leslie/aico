@@ -592,4 +592,106 @@ exec git "$@"
     expect(wms).toHaveLength(1)
     expect(wms[0]?.email).toBe('kasadis@example.com')
   })
+
+  it('caches immutable raw reviews and invalidates on writeReview, incoming sync, repo switch, and nested file replacement', async () => {
+    const bareRepoCache = join(root, 'remote-cache.git')
+    const bareRepo2 = join(root, 'remote-cache-2.git')
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRepoCache], { stdio: 'pipe' })
+    execFileSync('git', ['init', '--bare', '-b', 'main', bareRepo2], { stdio: 'pipe' })
+
+    const hubA = new CollabStateSync({
+      dataDir: join(root, 'cache-a'),
+      configPath: join(root, 'cache-a.json'),
+      hostName: 'hub-a',
+      allowLocalRepo: true,
+    })
+    const hubB = new CollabStateSync({
+      dataDir: join(root, 'cache-b'),
+      configPath: join(root, 'cache-b.json'),
+      hostName: 'hub-b',
+      allowLocalRepo: true,
+    })
+    hubA.updateConfig({ repoUrl: bareRepoCache, personId: 'kasadis' })
+    hubB.updateConfig({ repoUrl: bareRepoCache, personId: 'nate' })
+
+    const sha = 'a1b2c3d4e5f6a1b2'
+    await hubA.writeReview({
+      projectId: 'seeyousunday',
+      sha,
+      status: 'needs_review',
+      note: 'Initial review',
+      updatedAt: '2026-12-10T10:00:00.000Z',
+    })
+
+    // First read populates immutable cache; mutating the returned Map cannot poison cache.
+    const first = hubA.readReviews()
+    const entry = first.get(`seeyousunday:${sha}`)
+    expect(entry).toMatchObject({ status: 'needs_review', note: 'Initial review' })
+    expect(Object.isFrozen(entry)).toBe(true)
+    first.clear()
+    expect(hubA.readReviews().get(`seeyousunday:${sha}`)).toMatchObject({
+      status: 'needs_review',
+      note: 'Initial review',
+    })
+
+    // 1. Local writeReview invalidates cache immediately.
+    await hubA.writeReview({
+      projectId: 'seeyousunday',
+      sha,
+      status: 'reviewed',
+      note: 'Approved locally',
+      updatedAt: '2026-12-10T10:05:00.000Z',
+    })
+    expect(hubA.readReviews().get(`seeyousunday:${sha}`)).toMatchObject({
+      status: 'reviewed',
+      note: 'Approved locally',
+    })
+
+    // 2. Incoming sync invalidates cache immediately.
+    await hubB.syncNow()
+    expect(hubB.readReviews().get(`seeyousunday:${sha}`)).toMatchObject({
+      status: 'reviewed',
+      note: 'Approved locally',
+    })
+    await hubB.writeReview({
+      projectId: 'seeyousunday',
+      sha,
+      status: 'needs_review',
+      note: 'Follow-up from Nate',
+      updatedAt: '2026-12-10T10:10:00.000Z',
+    })
+    await hubA.syncNow()
+    expect(hubA.readReviews().get(`seeyousunday:${sha}`)).toMatchObject({
+      status: 'needs_review',
+      note: 'Follow-up from Nate',
+    })
+
+    // 3. Direct out-of-band nested file replacement (atomic rename & same-dir overwrite) invalidates cache.
+    const nestedFile = join(hubA.getRepoDir(), 'reviews', 'seeyousunday', sha, 'nate.json')
+    const tmpNested = `${nestedFile}.tmp`
+    writeFileSync(
+      tmpNested,
+      JSON.stringify({
+        schema_version: 1,
+        project_id: 'seeyousunday',
+        sha,
+        change_key: `seeyousunday:${sha}`,
+        person_id: 'nate',
+        status: 'reviewed',
+        note: 'Replaced out-of-band',
+        updated_by_email: 'nate@example.com',
+        updated_by_name: 'Nate',
+        updated_at: '2026-12-10T10:15:00.000Z',
+      }),
+    )
+    renameSync(tmpNested, nestedFile)
+    expect(hubA.readReviews().get(`seeyousunday:${sha}`)).toMatchObject({
+      status: 'reviewed',
+      note: 'Replaced out-of-band',
+    })
+
+    // 4. Switching repo target clears stale reviews from previous checkout.
+    hubA.updateConfig({ repoUrl: bareRepo2, personId: 'kasadis' })
+    expect(hubA.readReviews().size).toBe(0)
+  })
 })
