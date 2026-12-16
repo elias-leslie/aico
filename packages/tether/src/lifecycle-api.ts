@@ -310,6 +310,7 @@ function doingNow(row: WidgetRow): string | null {
 
 function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unknown> {
   const agent = agentStateOf(row.id)
+  const request = rootRequestForWidget(row.id)
   const server = row.tmuxServerId ? getTmuxServer(row.tmuxServerId) : undefined
   const target = tmuxTargetForWidget(row.id)
   return {
@@ -335,7 +336,8 @@ function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unkno
     parentId: row.parentId,
     displayTitle: displayTitle(row),
     badge: badge(row),
-    rootRequestId: rootRequestForWidget(row.id)?.requestId ?? null,
+    rootRequestId: request?.requestId ?? null,
+    workRole: request?.workRole ?? null,
     lifecycleVersion: row.lifecycleVersion,
     tmux: {
       serverId: row.tmuxServerId,
@@ -1262,6 +1264,8 @@ function registerSessionCatalogRoutes(router: Router, context: LifecycleApiConte
       // observed; null when none is known.
       sendJson(res, 200, {
         ...descriptor(latest, status),
+        // Local tools need the stored audience, never the user's email or account ID.
+        visibility: getSessionScope(latest.id)?.visibility ?? 'owner',
         resumeId: context.continuity?.resumeIdOf(latest.id, latest.tool) ?? null,
       })
     })

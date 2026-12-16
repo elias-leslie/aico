@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -424,4 +424,38 @@ it('keeps a deposited login local even when another full hub claims the owner ro
     }
   }
   expect(store.show('records', owner).roles).toEqual([])
+})
+
+it('checks Tether’s actual session audience and work role when the caller environment lacks them', async () => {
+  const { HOME: home } = environment(false)
+  const env = { HOME: home, PATH: home }
+  writeFileSync(join(home, 'tether'), '#!/bin/sh\nprintf "%s" "$TEST_SESSION"\n', { mode: 0o700 })
+  const caller = {
+    role: 'agent',
+    machine: loginMachine(),
+    session: 'local',
+    personalOwnerAgent: true,
+  }
+  const input = vi.fn(async () => 'synthetic-new-value')
+  const active = { id: 'local', host: null, status: 'running', visibility: 'owner', workRole: null }
+  const run = (data: unknown) =>
+    runLogins(
+      ['add', 'records'],
+      { ...env, TEST_SESSION: JSON.stringify(data) },
+      { caller, input, out: vi.fn(), err: vi.fn() },
+    )
+  for (const override of [
+    { visibility: 'shared' },
+    { visibility: 'collaborator' },
+    { visibility: undefined },
+    { workRole: undefined },
+    { workRole: 'hunting' },
+    { workRole: 'verification' },
+    { host: 'remote' },
+    { status: 'ended' },
+    { id: 'other' },
+  ])
+    expect(await run({ ...active, ...override })).toBe(1)
+  expect(input).not.toHaveBeenCalled()
+  expect(await run(active)).toBe(0)
 })

@@ -1,7 +1,12 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { getSessionScope, insertWidget, setSessionScope } from '@aico/session-engine/catalog'
+import {
+  getSessionScope,
+  insertWidget,
+  reserveRootRequest,
+  setSessionScope,
+} from '@aico/session-engine/catalog'
 import { resolvePaths, type TetherPaths } from '@aico/session-engine/paths'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { callSocket } from './client'
@@ -52,6 +57,42 @@ const call = (method: string, path: string, body?: unknown) =>
   callSocket(paths.socket, method, path, body)
 
 describe('Tether session auth/visibility scope enforcement', () => {
+  it('reports the stored work role and audience to local tools without disclosing the account', async () => {
+    const id = 'c0000002'
+    reserveRootRequest(
+      {
+        requestId: 'test-scope',
+        widgetId: id,
+        logicalSessionId: id,
+        digest: 'test',
+        origin: 'aico',
+        role: 'agent',
+        workRole: 'hunting',
+        createdAt: 1000,
+        leadRootReference: null,
+        facetCapsuleRef: null,
+      },
+      'codex',
+      'aico',
+      aicoRoot,
+    )
+    expect(await call('GET', '/v1/sessions/' + id)).toMatchObject({
+      status: 200,
+      body: { workRole: 'hunting', visibility: 'owner', host: null },
+    })
+    setSessionScope(id, {
+      visibility: 'collaborator',
+      ownerEmail: 'member@example.org',
+      accountId: null,
+      allowedProjects: ['aico'],
+    })
+    const response = await call('GET', '/v1/sessions/' + id)
+    expect(response).toMatchObject({
+      status: 200,
+      body: { workRole: 'hunting', visibility: 'collaborator' },
+    })
+    expect(JSON.stringify(response.body)).not.toContain('member@example.org')
+  })
   it('validates scope fields and blocks collaborator creation outside allowedProjects', async () => {
     expect(
       await call('POST', '/v1/sessions', {

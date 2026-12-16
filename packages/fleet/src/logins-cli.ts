@@ -326,6 +326,7 @@ function tetherSessionRecord(
   host?: unknown
   status?: unknown
   workRole?: unknown
+  visibility?: unknown
 } | null {
   const answer = spawnSync('tether', ['--json', 'sessions', 'get', session], {
     env,
@@ -356,7 +357,11 @@ function tetherSessionMeta(session: string, env: NodeJS.ProcessEnv): TrustedSess
   const rawEmail = typeof rec.ownerEmail === 'string' ? rec.ownerEmail : rec.userEmail
   const ownerEmail =
     typeof rawEmail === 'string' && rawEmail.trim() ? rawEmail.trim().toLowerCase() : undefined
-  return { projectId, ownerEmail, collaborator: rec.collaborator === true }
+  return {
+    projectId,
+    ownerEmail,
+    collaborator: rec.collaborator === true || rec.visibility === 'collaborator',
+  }
 }
 /** A hunter coordinator is often the session that started the hunt, listed as a coordinator by Tether
  * with some other work role. Unreadable means no: the refusal says who can do it. */
@@ -441,10 +446,13 @@ function defaultIo(env: NodeJS.ProcessEnv): LoginsIo {
       const session = tetherSessionRecord(id, environment)
       return (
         session?.id === id &&
-        session.host == null &&
+        session.host === null &&
+        session.visibility === 'owner' &&
         session.status === 'running' &&
         session.collaborator !== true &&
-        !loginPolicy.restrictedRoles.includes(String(session.workRole))
+        (session.workRole === null ||
+          (typeof session.workRole === 'string' &&
+            !loginPolicy.restrictedRoles.includes(session.workRole.trim().toLowerCase())))
       )
     },
     outputSafe: () => {
