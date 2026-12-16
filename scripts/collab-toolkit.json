@@ -1,0 +1,36 @@
+{
+  "downloads": {
+    "uv": {
+      "version": "0.13.13",
+      "url": "https://github.com/astral-sh/uv/releases/download/{version}/uv-{machine}-unknown-linux-gnu.tar.gz",
+      "sha256": {
+        "x86_64": "f5721ccf97321af0b405ca7d615a830a332848e3dfb293bcd93e95c829ab37a9",
+        "aarch64": "0fde2c32458c8679c6abfd391a99a3c313527d777859ac2331aa9882bff0aa9e"
+      }
+    },
+    "node": {
+      "version": "24.24.0",
+      "url": "https://nodejs.org/dist/v{version}/node-v{version}-linux-{arch}.tar.xz",
+      "sha256": {
+        "x86_64": "e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17",
+        "aarch64": "1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+      }
+    },
+    "gitleaks": {
+      "version": "8.30.1",
+      "url": "https://github.com/gitleaks/gitleaks/releases/download/v{version}/gitleaks_{version}_linux_{arch}.tar.gz",
+      "sha256": {
+        "x86_64": "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb",
+        "aarch64": "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+      }
+    }
+  },
+  "skills": [
+    "codebase-design", "design-evidence-review", "diagnosing-bugs", "diagrams",
+    "domain-modeling", "firecrawl", "improve-codebase-architecture", "orchestrate",
+    "product-copy", "product-map", "project-value-audit", "prompt_rewriter", "st-tools",
+    "tdd", "typesafe-ai", "typescript-best-practices", "unslop", "web-research", "youtube",
+    "zzclean", "zzgrill-me", "zzrefactor", "zzskills"
+  ],
+  "commands": ["zzcommit.md", "zzdoc_about.md", "zzmem.md"]
+}
