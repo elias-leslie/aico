@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import {
   closeSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -14,6 +15,7 @@ import {
 } from 'node:fs'
 import { hostname } from 'node:os'
 import { basename, isAbsolute, join, resolve } from 'node:path'
+import { syncDir } from '@aico/shared/durable-file'
 import policy from '../data/logins-policy.json' with { type: 'json' }
 import { machineName } from './identity'
 import {
@@ -132,6 +134,8 @@ interface Index {
   entries: Login[]
   assignments: Record<string, string[]>
   audit: LoginAudit[]
+  /** Never shared. Includes removed deposits, so no peer receives a same-name deletion. */
+  localDeposits?: string[]
   replicaRevocations?: Record<string, LoginRevision>
   clock?: number
   tombstones?: Record<string, LoginRevision>
@@ -349,7 +353,11 @@ export class LoginStore {
     return sorted.filter((event) => kept.has(event))
   }
   /** flock(2) on a descriptor this process holds: the kernel drops it if the process dies. */
-  private change<T>(fn: (index: Index) => T, persist: () => boolean = () => true): T {
+  private change<T>(
+    fn: (index: Index) => T,
+    persist: () => boolean = () => true,
+    publishNewFile?: () => void,
+  ): T {
     mkdirSync(this.folder, { recursive: true, mode: 0o700 })
     const dir = lstatSync(this.folder)
     if (!dir.isDirectory() || dir.uid !== process.getuid?.() || dir.mode & 0o077)
@@ -363,10 +371,22 @@ export class LoginStore {
       if (held.error) throw new LoginError('Logins needs flock (util-linux) on this machine')
       if (held.status !== 0) throw new LoginError('Another Logins change is in progress')
       const index = this.read()
+      const before = publishNewFile && JSON.stringify(index, null, 2)
       const result = fn(index)
       if (persist()) {
         index.audit = this.trim(index.audit)
         writePrivate(this.path, JSON.stringify(index, null, 2))
+        // Don't expose a value to legacy discovery (all roles) before its private scope is durable.
+        if (publishNewFile && before) {
+          try {
+            publishNewFile()
+          } catch {
+            writePrivate(this.path, before)
+            throw new LoginError(
+              'Cannot create a new login file. Existing files are never replaced.',
+            )
+          }
+        }
       }
       return result
     } finally {
@@ -478,17 +498,19 @@ export class LoginStore {
   private owner(caller: LoginCaller) {
     if (!caller.owner) throw new LoginError('Only the owner can do this')
   }
+  private pendingTools(): ToolSecret[] {
+    const path = toolLoginsFile(this.env)
+    if (!existsSync(path)) return []
+    try {
+      return parseToolSecrets(JSON.parse(privateFile(path).toString()))
+    } catch {
+      throw new LoginError('Could not read the tool login map')
+    }
+  }
   /** Index existing files without copying values. Legacy tool destinations become index metadata. */
   discover(): void {
     this.change((index) => {
-      let tools: ToolSecret[] = []
-      if (existsSync(toolLoginsFile(this.env))) {
-        try {
-          tools = parseToolSecrets(JSON.parse(privateFile(toolLoginsFile(this.env)).toString()))
-        } catch {
-          throw new LoginError('Could not read the tool login map')
-        }
-      }
+      const tools = this.pendingTools()
       index.entries = index.entries.filter((entry) => !policy.localFiles.includes(entry.file))
       for (const name of readdirSync(this.folder).filter(
         (name) =>
@@ -547,6 +569,8 @@ export class LoginStore {
       }
       for (const tool of tools) {
         const existing = index.entries.find((e) => e.file === tool.file)
+        if (index.localDeposits?.includes(tool.file))
+          throw new LoginError('A private login already uses this tool destination')
         if (existing) {
           existing.tool = tool
           existing.kind = 'tool login'
@@ -660,6 +684,82 @@ export class LoginStore {
         : entry.lastUsed
           ? 'In use'
           : 'Unused'
+  }
+  /** Local, create-only handoff from an approved issuer. No caller-supplied grants or tool destinations. */
+  deposit(
+    name: string,
+    value: Buffer,
+    kind: 'API key' | 'password' | 'tool login',
+    caller: LoginCaller,
+    notes = '',
+  ): void {
+    if (
+      caller.machine !== this.node ||
+      caller.collaborator ||
+      (!caller.owner && (!caller.personalOwnerAgent || !caller.session || restrictedCaller(caller)))
+    )
+      throw new LoginError('Saving a new login requires the owner or their local agent session')
+    loginName(name)
+    if (
+      name.startsWith('_') ||
+      name.startsWith('host-tool-') ||
+      name.endsWith('.sha256') ||
+      /\.\d+\.tmp$/.test(name) ||
+      policy.depositReservedNames.includes(name) ||
+      policy.toolGrants.includes(name) ||
+      name in Object.prototype
+    )
+      throw new LoginError('Reserved login name')
+    if (!Buffer.isBuffer(value) || !value.length || value.length > policy.maxValueBytes)
+      throw new LoginError('Login value is empty or too large')
+    if (!['API key', 'password', 'tool login'].includes(kind))
+      throw new LoginError('Invalid login kind')
+    if (
+      typeof notes !== 'string' ||
+      notes.length > 4000 ||
+      (notes && Buffer.from(notes).includes(value))
+    )
+      throw new LoginError('Invalid login notes')
+    const path = join(this.folder, name)
+    const stage = join(this.folder, `.new-${randomUUID()}`)
+    try {
+      this.change(
+        (index) => {
+          if (
+            index.entries.some(
+              (e) => e.name === name || e.file === name || e.lab?.target === name,
+            ) ||
+            index.tombstones?.[name] ||
+            index.replicaRevocations?.[createHash('sha256').update(name).digest('hex')] ||
+            lstatSync(path, { throwIfNoEntry: false }) ||
+            this.pendingTools().some((tool) => tool.file === name)
+          )
+            throw new LoginError('This login name is already in use or was removed')
+          writePrivate(stage, value)
+          index.entries.push({
+            revision: this.revision(index),
+            name,
+            file: name,
+            kind,
+            notes,
+            machines: [this.node],
+            roles: [],
+            localOnly: true,
+            created: this.now(),
+            rotated: null,
+            lastUsed: null,
+          })
+          index.localDeposits ??= []
+          index.localDeposits.push(name)
+          this.record(index, caller, 'deposit', name, false, 'Local, owner only')
+        },
+        () => true,
+        () => linkSync(stage, path),
+      )
+    } finally {
+      if (existsSync(stage)) unlinkSync(stage)
+    }
+    syncDir(this.folder)
   }
   set(
     name: string,
@@ -826,6 +926,8 @@ export class LoginStore {
     writePrivate(join(this.folder, entry.file), value)
     if (entry.tool?.authFile) writePrivate(join(this.env.HOME || '', entry.tool.authFile), value)
     index.entries = [...index.entries.filter((e) => e.name !== name), entry]
+    if (!old && index.localDeposits)
+      index.localDeposits = index.localDeposits.filter((n) => n !== name)
     if (index.tombstones) delete index.tombstones[name]
     this.record(index, caller, old ? 'rotate' : 'set', name)
     return entry
@@ -1209,6 +1311,8 @@ export class LoginStore {
       const changes = applyLoginScopePatch(entry, scope, (message) => {
         throw new LoginError(message)
       })
+      if (!entry.localOnly && index.localDeposits)
+        index.localDeposits = index.localDeposits.filter((n) => n !== entry.name)
       entry.revision = this.revision(index)
       this.record(index, caller, 'scope', entry.name, false, changes.join('; '))
       updated = { ...entry }
@@ -1263,14 +1367,18 @@ export class LoginStore {
       return effectiveFull || (!entry.verifierOnly && entry.machines.includes(machine))
     })
     const includedNames = new Set(entries.map((entry) => entry.name))
+    const localDeposits = new Set(index.localDeposits)
+    const tombstones = Object.fromEntries(
+      Object.entries(index.tombstones || {}).filter(([name]) => !localDeposits.has(name)),
+    )
     const targets = new Set(entries.flatMap((entry) => (entry.lab ? [entry.lab.target] : [])))
     const revocations = Object.fromEntries([
       ...index.entries
-        .filter((entry) => !includedNames.has(entry.name))
+        .filter((entry) => !includedNames.has(entry.name) && !localDeposits.has(entry.name))
         .map((entry) => [createHash('sha256').update(entry.name).digest('hex'), entry.revision]),
       ...(effectiveFull
         ? []
-        : Object.entries(index.tombstones || {}).map(([name, revision]) => [
+        : Object.entries(tombstones).map(([name, revision]) => [
             createHash('sha256').update(name).digest('hex'),
             revision,
           ])),
@@ -1281,7 +1389,7 @@ export class LoginStore {
       entries: entries
         .filter((entry) => existsSync(join(this.folder, entry.file)))
         .map((entry) => ({ entry, value: privateFile(join(this.folder, entry.file)).toString() })),
-      tombstones: effectiveFull ? index.tombstones || {} : {},
+      tombstones: effectiveFull ? tombstones : {},
       revocations,
       assignments:
         options.hostedProjects !== undefined
@@ -1310,7 +1418,7 @@ export class LoginStore {
           ? []
           : this.trim(
               effectiveFull
-                ? index.audit
+                ? index.audit.filter((event) => !localDeposits.has(event.name))
                 : index.audit.filter((event) => entries.some((entry) => entry.name === event.name)),
             ),
     }
@@ -1435,6 +1543,7 @@ export class LoginStore {
       for (const [name, revision] of Object.entries(snapshot.tombstones)) {
         index.clock = Math.max(index.clock || 0, revision.time)
         const old = index.entries.find((entry) => entry.name === name)
+        if (old?.localOnly || index.localDeposits?.includes(name)) continue
         if (
           compareLoginRevision(revision, index.tombstones[name]) > 0 &&
           compareLoginRevision(revision, old?.revision) >= 0
@@ -1447,6 +1556,7 @@ export class LoginStore {
       for (const { entry, value } of snapshot.entries) {
         const old = index.entries.find((old) => old.name === entry.name)
         index.clock = Math.max(index.clock || 0, entry.revision?.time || 0)
+        if (old?.localOnly || index.localDeposits?.includes(entry.name)) continue
         if (
           compareLoginRevision(entry.revision, index.tombstones[entry.name]) <= 0 ||
           compareLoginRevision(
@@ -1495,6 +1605,8 @@ export class LoginStore {
       index.entries = index.entries.filter((e) => !e.tool || tools.some((t) => t.file === e.file))
       for (const tool of tools) {
         const entry = index.entries.find((e) => e.file === tool.file)
+        if (index.localDeposits?.includes(tool.file))
+          throw new LoginError('A private login already uses this tool destination')
         if (entry) {
           entry.tool = tool
           entry.kind = 'tool login'

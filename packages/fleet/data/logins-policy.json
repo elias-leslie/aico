@@ -1,6 +1,19 @@
 {
   "writePeerPreference": ["aico"],
   "localFiles": ["update-signing-key"],
+  "depositReservedNames": [
+    "aico-mail.json",
+    "backup-append.password",
+    "backup-append.ed25519",
+    "gemini-api_key-2",
+    "gemini-api_key-16",
+    "github-admin",
+    "github-release",
+    "worker-release",
+    "cloudflare-dns",
+    "owner-chrome",
+    "owner-email"
+  ],
   "restrictedTools": ["claude", "claude-code", "anthropic"],
   "restrictedRoles": ["hunting", "recon", "verification"],
   "coordinatorRoles": ["coordinator"],
