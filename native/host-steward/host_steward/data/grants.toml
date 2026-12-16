@@ -46,3 +46,16 @@ credential = "cloudflare-dns.json"
 mcp = "https://mcp.cloudflare.com/mcp"
 timeout_seconds = 10
 apply_minutes = 1
+
+[kinds.github-release]
+mobile_approval = true
+label = "Production release"
+what = "one GitHub production review for this run"
+env = []
+
+[github]
+credential = "github-release.json"
+api_host = "api.github.com"
+api_version = "2026-03-10"
+timeout_seconds = 10
+apply_minutes = 1

@@ -2,45 +2,29 @@
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
-import os
 import re
-import stat
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-# Transport and malformed provider responses share a closed error boundary.
-FAILURES = (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError, RecursionError)
+from host_steward.one_shot import Refused, canonical, credential, digest
+
+POLICY = "cloudflare"
+RESULT = "changed"
+NOTICE = "Review one Cloudflare DNS change."
+UNCONFIRMED = "DNS result unconfirmed. Read the record before any further change."
+FAILED = "Cloudflare DNS request failed. Verify the record before retrying."
 KIND = "cloudflare-dns"
 TITLE = "Change one Cloudflare CNAME?"
 ID = re.compile(r"[a-f0-9]{32}")
 LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
-class Refused(ValueError):
-    """Only fixed, non-provider messages may cross the grant socket."""
-
-
 def hostname(value: str) -> bool:
     return (len(value) <= 253 and "." in value and not value.rsplit(".", 1)[1].isdigit()
             and all(LABEL.fullmatch(part) for part in value.split(".")))
-
-
-def credential(path: Path) -> dict:
-    # A fixed file under the service's private credential directory. Never a
-    # caller-selected path, normal login, child environment or generic grant.
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd) as handle:
-        st = os.fstat(handle.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
-            raise Refused("Cloudflare DNS requires a private root-owned credential.")
-        data = json.load(handle)
-    if not isinstance(data, dict) or not isinstance(data.get("token"), str) or not data["token"].strip():
-        raise Refused("Cloudflare DNS is not configured.")
-    return data
 
 
 def rpc_message(raw: str, content_type: str, rid: int) -> dict:
@@ -110,10 +94,6 @@ class Client:
         return reply["result"]
 
 
-def canonical(record: dict) -> str:
-    return json.dumps(record, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
 @dataclass(frozen=True)
 class Change:
     profile: str
@@ -142,7 +122,7 @@ class Change:
 
     def binding(self, agent: str) -> str:
         # Covers the record ID and every old field without publishing the raw record.
-        return hashlib.sha256(canonical({**vars(self), "agent": agent}).encode()).hexdigest()
+        return digest({**vars(self), "agent": agent})
 
     def apply(self, client: Client) -> None:
         expected = json.loads(self.original)
@@ -157,7 +137,7 @@ class Change:
 
 def prepare(cfg: dict, msg: dict) -> tuple[Change, Client]:
     """Repeat from the credential and live account after approval, before consuming it."""
-    policy = cfg["cloudflare"]
+    policy = cfg[POLICY]
     if (set(msg) != {"op", "profile", "account", "zone", "name", "from", "to"}
             or not all(isinstance(v, str) for v in msg.values())
             or msg["op"] != KIND or msg["profile"] != policy["profile"]

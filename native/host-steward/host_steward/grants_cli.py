@@ -9,7 +9,8 @@ import subprocess
 import sys
 import time
 
-from host_steward.grants import call, config
+from host_steward import github_release
+from host_steward.grants import ONE_SHOTS, call, config
 
 REASON_CHARS = 100
 
@@ -20,7 +21,8 @@ def summary(listed: dict) -> str:
         return time.strftime("%H:%M", time.localtime(at))
 
     requests = listed["requests"]
-    lines = [f"{r['grant']} open until {clock(r['expires'])} (id {r['id']})"
+    lines = [(f"{r['grant']} checking the approved request (id {r['id']})" if r["grant"] in ONE_SHOTS
+              else f"{r['grant']} open until {clock(r['expires'])} (id {r['id']})")
              for r in requests if r["state"] == "approved"]
     lines += [f"{r['grant']} waiting on the owner's tap: {r.get('reason', '')[:REASON_CHARS]} (id {r['id']})"
               for r in requests if r["state"] == "pending"]
@@ -41,6 +43,12 @@ def main(argv=None) -> int:
     request.add_argument("--minutes", type=int, default=config()["default_minutes"])
     request.add_argument("--requester", default=os.environ.get("AICO_SESSION_ID", "agent"))
     request.add_argument("--wait", action="store_true")
+    release = sub.add_parser("release", help="ask the owner to review one waiting production run",
+                             usage="aico grants release PROJECT RUN_ID | aico grants release RUN_URL")
+    release.add_argument("locator", metavar="PROJECT_OR_RUN_URL")
+    release.add_argument("run_id", nargs="?")
+    releases = sub.add_parser("releases", help="list verified GitHub runs waiting on production review")
+    releases.add_argument("project", nargs="?")
     status = sub.add_parser("status", aliases=["list"], help="open access and taps waiting")
     status.add_argument("--json", action="store_true", help="every request and logged use")
     revoke = sub.add_parser("revoke", help="end a request or a kind of access now")
@@ -64,6 +72,19 @@ def main(argv=None) -> int:
             if not args.json:
                 print(summary(out))
                 return 0
+        elif args.op == "release":
+            if args.run_id is None and github_release.RUN_URL.fullmatch(args.locator):
+                msg = {"op": github_release.KIND, "url": args.locator}
+            elif (args.run_id and args.run_id.isascii() and args.run_id.isdecimal()
+                  and not args.run_id.startswith("0") and github_release.SLUG.fullmatch(args.locator)):
+                msg = {"op": github_release.KIND, "project": args.locator, "run_id": int(args.run_id)}
+            else:
+                raise ValueError("use release PROJECT RUN_ID or release RUN_URL")
+            out = call(msg, pending=lambda row: print(json.dumps(row), flush=True))
+            print(json.dumps(out))
+            return 0 if out.get("state") == github_release.RESULT else 3
+        elif args.op == "releases":
+            out = call({"op": github_release.LIST, **({"project": args.project} if args.project is not None else {})})
         elif args.op == "request":
             out = call({"op": "request", "kind": args.kind, "reason": args.reason,
                         "minutes": args.minutes, "requester": args.requester})
