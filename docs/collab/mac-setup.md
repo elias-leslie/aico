@@ -28,7 +28,9 @@ Only step names, states and brief descriptions belong in the thread. Keep accoun
 
 ### On the original hub
 
-From **Collaborators**, open Setup Assist to view, reply or close. Use `st -P site setup-assist list`, `show ID`, `reply ID` (one line on standard input) or `close ID` locally. Only the authenticated participant and hub owners can see the thread. Project access is checked on every request. Keep this hub reachable during setup.
+From **Collaborators**, open Setup Assist to view, reply or close. Use `st -P site setup-assist list`, `show ID`, `reply ID` (one line on standard input) or `close ID` locally. The reply receipt includes an event ID. Run `st -P site setup-assist wait ID --after EVENT_ID` to receive new reports or learn that the thread closed. Reports that arrived before you started waiting are included. Without a cursor, you get reports since the latest reply. A helper receipt confirms that the Mac saved a reply. Only a response from the person or their agent confirms that they read it.
+
+Only the authenticated participant and hub owners can see the thread. Project access is checked on every request. Keep this hub reachable during setup.
 
 To provide an installer and automated help, add `setup-assist.json` beside the hub's users configuration. Use an owner-controlled file with mode 0600. Each project maps authorized sign-in addresses to their individual kits. Set `supportProject` to the owner-only local project that maintains the installer. Keep it private even after setup, since agent sessions can show diagnostic details. For manual replies leave it out. Omit `kit` for an existing installation.
 

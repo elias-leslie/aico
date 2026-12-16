@@ -116,6 +116,50 @@ it('keeps the conversation private, resumes after reboot, and applies current pr
   await req(alice, { action: 'report', id, report: failure() }, 409)
   expect((await req(alice, start)).thread.id).not.toBe(id)
 })
+it('keeps helper activity separate from reports and records only confirmed reply receipts', async () => {
+  const { req, boot, wake } = fixture()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1800000000000)
+  onTestFinished(() => clock.mockRestore())
+  const { viewer } = await req(alice)
+  const { thread } = await req(alice, start)
+  const id = thread.id
+  const pulse = { action: 'helper', id, project: 'app', viewer }
+  const manual = { ...failure(), state: 'passed' }
+  await req(alice, { action: 'report', id, report: manual })
+  const reply = await req(owner, { action: 'reply', id, detail: 'Check your VM.' })
+  const replyId = reply.thread.events.at(-1).id
+  expect(reply.thread.helper).toEqual({ connected: false })
+  await req(owner, { ...pulse, viewer: (await req(owner)).viewer }, 403)
+  await req(bob, { ...pulse, viewer: (await req(bob)).viewer }, 403)
+  await req(alice, { ...pulse, project: 'other' }, 403)
+  await req(alice, { ...pulse, viewer: undefined }, 403)
+  await req(alice, { ...pulse, savedReplyIds: [replyId, manual.id] }, 422)
+  expect((await req(owner)).threads[0].helper.connected).toBe(false)
+  const legacy = (await req(alice, pulse)).thread
+  expect(legacy.helper).toMatchObject({ connected: true, receipts: false })
+  expect(legacy.events.at(-1).helperSavedAt).toBeUndefined()
+  clock.mockReturnValue(1800000001000)
+  await req(alice, { ...pulse, savedReplyIds: [replyId] })
+  clock.mockReturnValue(1800000002000)
+  await req(alice, { ...pulse, savedReplyIds: [replyId] })
+  const active = (await req(owner)).threads[0]
+  expect(active.helper).toEqual({ connected: true, receipts: true, lastSeenAt: 1800000002000 })
+  expect(active.updatedAt).toBe(reply.thread.updatedAt)
+  expect(active.events.at(-1).helperSavedAt).toBe(1800000001000)
+  expect(wake).not.toHaveBeenCalled()
+  clock.mockReturnValue(1800000014000)
+  expect((await req(owner)).threads[0].helper.connected).toBe(false)
+  await req(alice, pulse)
+  const restarted = (await boot()(owner)).threads[0]
+  expect(restarted.helper.connected).toBe(false)
+  expect(restarted.events.at(-1).helperSavedAt).toBe(1800000001000)
+  await req(owner, { action: 'close', id })
+  expect((await req(alice, pulse)).thread).toMatchObject({
+    closed: true,
+    helper: { connected: false },
+  })
+})
+
 it('wakes only for opted-in failures, deduplicates delivery and separates each repair attempt', async () => {
   const { req, wake } = fixture()
   const {

@@ -10,6 +10,8 @@ import { webUrl } from './status'
 
 const help = {
   'setup-assist': `st -P PROJECT setup-assist list | show ID | reply ID < message.txt | close ID
+st -P PROJECT setup-assist wait ID [--after EVENT_ID]
+Wait for new reports or closure. Defaults to reports after the latest reply.
 Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
 Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
@@ -316,19 +318,22 @@ export async function setupRequest(
   input = () => readFileSync(0, 'utf8'),
   request = fetch,
 ) {
-  const [action, id] = args
+  const [action, id, flag, after] = args
+  const validId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
+  const cursor = action === 'wait' && flag === '--after' && validId.test(after ?? '')
   if (
     !action ||
-    !['list', 'show', 'reply', 'close'].includes(action) ||
-    args.length !== (action === 'list' ? 1 : 2) ||
-    (action !== 'list' && !/^[a-f0-9-]{36}$/.test(id ?? ''))
+    !['list', 'show', 'reply', 'close', 'wait'].includes(action) ||
+    args.length !== (action === 'list' ? 1 : cursor ? 4 : 2) ||
+    (action !== 'list' && !validId.test(id ?? ''))
   )
     throw new Error('Invalid arguments')
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
   if (!origin) throw new Error('No local service')
-  const url = new URL('/api/setup-assist', origin)
+  const url = new URL(action === 'wait' ? '/api/setup-assist/wait' : '/api/setup-assist', origin)
   url.searchParams.set('project', project)
   if (id) url.searchParams.set('id', id)
+  if (after) url.searchParams.set('after', after)
   const post = action === 'reply' || action === 'close'
   const response = await request(url, {
     redirect: 'error',
@@ -351,17 +356,31 @@ export async function setupRequest(
   const data = (await response.json()) as {
     detail?: string
     owner?: boolean
-    thread?: { id: string; updatedAt: number; closed: boolean }
+    id?: string
+    closed?: boolean
+    events?: unknown[]
+    thread?: { id: string; updatedAt: number; closed: boolean; events?: { id: string }[] }
     threads?: { id: string; events: unknown[] }[]
   }
   if (!response.ok) {
     console.error(data?.detail ?? 'Setup Assist unavailable')
     return 1
   }
-  if (post) {
+  if (action === 'wait') {
+    if (data.id !== id || typeof data.closed !== 'boolean' || !Array.isArray(data.events)) {
+      console.error(data.detail ?? 'Invalid setup response')
+      return 1
+    }
+    console.log(JSON.stringify({ id, closed: data.closed, events: data.events }))
+  } else if (post) {
     if (!data.thread || data.thread.id !== id) throw new Error('No receipt')
     console.log(
-      JSON.stringify({ id, updatedAt: data.thread.updatedAt, closed: data.thread.closed }),
+      JSON.stringify({
+        id,
+        updatedAt: data.thread.updatedAt,
+        closed: data.thread.closed,
+        eventId: action === 'reply' ? data.thread.events?.at(-1)?.id : undefined,
+      }),
     )
   } else {
     if (!data.owner || !Array.isArray(data.threads)) throw new Error('Invalid thread list')

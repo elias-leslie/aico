@@ -134,7 +134,9 @@ it('sends setup replies from stdin to the project thread on this hub and prints 
   const output = vi.spyOn(console, 'log').mockImplementation(() => {})
   const id = '12345678-1234-4234-8234-123456789abc'
   const request = vi.fn(async () =>
-    Response.json({ thread: { id, updatedAt: 100, closed: false, events: ['private detail'] } }),
+    Response.json({
+      thread: { id, updatedAt: 100, closed: false, events: [{ id, detail: 'private detail' }] },
+    }),
   )
   const env = { AICO_WEB_PORT: '4040', AICO_WEB_URL: 'https://elsewhere.invalid' }
   expect(await setupRequest('site', ['reply', id], env, () => 'Check the VM.\n', request)).toBe(0)
@@ -146,7 +148,9 @@ it('sends setup replies from stdin to the project thread on this hub and prints 
       body: JSON.stringify({ action: 'reply', id, project: 'site', detail: 'Check the VM.' }),
     }),
   )
-  expect(output).toHaveBeenCalledWith(JSON.stringify({ id, updatedAt: 100, closed: false }))
+  expect(output).toHaveBeenCalledWith(
+    JSON.stringify({ id, updatedAt: 100, closed: false, eventId: id }),
+  )
   await expect(
     setupRequest('site', ['reply', id, 'extra'], env, () => '', request),
   ).rejects.toThrow()
@@ -183,4 +187,30 @@ it('sends files to local Aico for enrollment without choosing a login from the f
       redirect: 'error',
     },
   )
+})
+
+it('waits from a setup receipt locally and rejects missing or misplaced cursors', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const after = '11111111-1234-4234-8234-123456789abc'
+  const env = { AICO_WEB_PORT: '4040', AICO_WEB_URL: 'https://elsewhere.invalid' }
+  const result = { id, closed: false, events: [{ state: 'passed' }] }
+  const request = vi.fn(async () => Response.json(result))
+  expect(await setupRequest('site', ['wait', id, '--after', after], env, undefined, request)).toBe(
+    0,
+  )
+  expect(request).toHaveBeenCalledWith(
+    new URL(
+      'http://127.0.0.1:4040/api/setup-assist/wait?project=site&id=' + id + '&after=' + after,
+    ),
+    { redirect: 'error' },
+  )
+  expect(output).toHaveBeenCalledWith(JSON.stringify(result))
+  for (const args of [
+    ['wait', id, '--after'],
+    ['wait', id, '--after', 'bad'],
+    ['show', id, '--after', after],
+  ])
+    await expect(setupRequest('site', args, env, undefined, request)).rejects.toThrow()
+  expect(request).toHaveBeenCalledTimes(1)
 })

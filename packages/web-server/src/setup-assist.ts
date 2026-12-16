@@ -16,10 +16,18 @@ import {
   type Router,
   requiredString,
 } from './http'
+import { registerSetupWait } from './setup-assist-wait'
 import { HttpError, listTools } from './tether'
 import { canAccessProject, type UserDirectory } from './users'
 
-type Event = { id: string; step: string; state: string; detail: string; at: number }
+type Event = {
+  id: string
+  step: string
+  state: string
+  detail: string
+  at: number
+  helperSavedAt?: number
+}
 interface Thread {
   id: string
   project: string
@@ -37,6 +45,7 @@ interface Deps {
   }
   store: WebStore
   config: string
+  helperWindowMs?: number
   wake: (project: string, support: string, id: string, event: string) => Promise<void>
 }
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
@@ -102,11 +111,14 @@ function safeText(body: Record<string, unknown>, reply = false) {
 }
 
 export function registerSetupAssist(router: Router, deps: Deps) {
-  const { store } = deps
+  // Match the Mac helper's three missed 4s pulses. Never restore presence after a restart.
+  const { store, helperWindowMs = 3 * 4000 } = deps
+  const helpers = new Map<string, { lastSeenAt: number; receipts: boolean }>()
   const allowed = (ctx: RequestContext) =>
     deps.registry
       .list()
       .filter((p) => !p.archived && !p.retired_at && canAccessProject(ctx.user, p.id))
+  const changed = registerSetupWait(router, store, allowed)
   const read = (id: string): Thread => {
     const value = store.setupThreads(undefined, undefined, id)[0]
     if (!value) throw denial()
@@ -114,7 +126,9 @@ export function registerSetupAssist(router: Router, deps: Deps) {
   }
   function visible(t: Thread, viewerId: string) {
     const { participant, request: _, ...info } = t
-    return { ...info, mine: participant === viewerId }
+    const helper = helpers.get(t.id)
+    const connected = !!helper && !t.closed && Date.now() - helper.lastSeenAt < helperWindowMs
+    return { ...info, mine: participant === viewerId, helper: { ...helper, connected } }
   }
   const inflight = new Set<string>()
   async function dispatch(t: Thread, support: string) {
@@ -250,12 +264,36 @@ export function registerSetupAssist(router: Router, deps: Deps) {
         (body.project !== undefined && body.project !== t.project)
       )
         throw denial()
+      if (action === 'helper') {
+        if (!mine || body.viewer !== participant || body.project !== t.project) throw denial()
+        // Deliver closure on the next poll, even if the previous update was missed.
+        if (t.closed) return { thread: visible(t, participant) }
+        const ids = body.savedReplyIds
+        if (ids !== undefined) {
+          const replies = new Map(t.events.filter((e) => e.state === 'reply').map((e) => [e.id, e]))
+          if (!Array.isArray(ids) || ids.some((id) => typeof id !== 'string' || !replies.has(id)))
+            throw new HttpError(422, 'The reply does not belong to this setup session.')
+          let received = false
+          const confirmed = new Set(ids)
+          for (const event of replies.values()) {
+            if (confirmed.has(event.id) && event.helperSavedAt === undefined) {
+              event.helperSavedAt = now
+              received = true
+            }
+          }
+          // Preserve the timeline order and do not wake support for a receipt.
+          if (received) store.saveSetupThread(t)
+        }
+        helpers.set(t.id, { lastSeenAt: now, receipts: ids !== undefined })
+        return { thread: visible(t, participant) }
+      }
       if (t.closed) throw new HttpError(409, 'This setup is closed.')
       const support = mine
         ? policy(deps.config, ctx.user?.email).get(t.project)?.support
         : undefined
       let launch = false
       if (action === 'close') {
+        helpers.delete(t.id)
         t.closed = true
         t.wake = 'idle'
         delete t.request
@@ -309,6 +347,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       t.updatedAt = now
       if (launch) t.wake = 'pending'
       store.saveSetupThread(t)
+      changed(t.id)
       if (launch && support)
         void dispatch(t, support).catch(() =>
           console.error('[setup-assist] Could not save the support launch result.'),
