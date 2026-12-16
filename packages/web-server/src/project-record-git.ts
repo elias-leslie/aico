@@ -2,15 +2,21 @@
 // project files, merge drivers or rebase. The local journal is the outbox.
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import {
   PROJECT_RECORD_BRANCH as branch,
   type CollabStateSecretProvider,
+  validateStateRepoUrl,
 } from './collab-state-sync'
 import type { ProjectRecordRow, WebStore } from './db'
 import { type RecordProject, repoKey } from './project-record-config'
 import { checkParents, decodeChange, MAX_DOCUMENT, verifyRecord } from './project-record-format'
+import { HttpError } from './tether'
 
 const hash = /^[a-f\d]{40}$/
 const treeEntry = /^100644 blob ([a-f\d]{40})\s+(\d+)\t([a-f\d]{64})\.json$/
@@ -19,6 +25,12 @@ const blocked = () =>
     'The repository history or a project signature changed. Check the team repository and device access.',
   )
 export class RecordsBlocked extends Error {}
+export class RecordsAccessError extends RecordsBlocked {}
+export class RecordsOffline extends Error {}
+
+const access = () => new RecordsAccessError('Check the project repository login and access.')
+const configuration = () => new RecordsAccessError('Check the project repository configuration.')
+const offline = () => new RecordsOffline('The project repository is offline.')
 
 export interface RecordGitOptions {
   dataDir: string
@@ -31,73 +43,223 @@ export interface RecordGitOptions {
 
 async function credential(project: RecordProject, options: RecordGitOptions) {
   if (options.allowLocalRepo && project.repoUrl.startsWith('/')) return null
-  const token = options.secrets.readSecret(project.patLoginName)
-  if (!token) throw new RecordsBlocked('The project repository login is missing.')
-  const name = repoKey(project.repoUrl).slice('https://github.com/'.length)
-  const result = await (options.fetchFn ?? fetch)('https://api.github.com/repos/' + name, {
-    redirect: 'error',
-    signal: AbortSignal.timeout(15000),
-    headers: { authorization: 'Bearer ' + token },
-  })
-  if ([401, 403, 404].includes(result.status))
-    throw new RecordsBlocked('Check access to the private project repository.')
-  if (!result.ok) throw new Error('Offline')
-  const repo = (await result.json()) as {
-    id?: number
-    private?: boolean
-    full_name?: string
-    fork?: boolean
+  let token: string | null
+  try {
+    if (validateStateRepoUrl(project.repoUrl) !== project.repoUrl) throw configuration()
+    token = options.secrets.readSecret(project.patLoginName)
+  } catch {
+    throw configuration()
   }
+  if (!token || /[^\x21-\x7e]/.test(token)) throw access()
+  const name = repoKey(project.repoUrl).slice('https://github.com/'.length)
+  let result: Response
+  try {
+    result = await (options.fetchFn ?? fetch)('https://api.github.com/repos/' + name, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(15000),
+      headers: { authorization: 'Bearer ' + token },
+    })
+  } catch {
+    throw offline()
+  }
+  if (!result.ok) {
+    if (result.status >= 500 || [408, 429].includes(result.status)) throw offline()
+    throw access()
+  }
+  const repo = (await result.json().catch(() => null)) as Record<string, unknown> | null
   if (
-    repo.private !== true ||
+    repo?.private !== true ||
     repo.fork !== false ||
     repo.id !== project.repoId ||
-    repo.full_name?.toLowerCase() !== name
+    typeof repo.full_name !== 'string' ||
+    repo.full_name.toLowerCase() !== name
   )
-    throw new RecordsBlocked('The private repository, owner or repository ID does not match.')
+    throw new RecordsAccessError('The private repository, owner or repository ID does not match.')
   return token
 }
 
-function gitRunner(dir: string, url: string) {
-  return (args: string[], input = '', token?: string | null) =>
-    new Promise<string>((resolve, reject) => {
-      const env: NodeJS.ProcessEnv = {
-        HOME: process.env.HOME,
-        PATH: process.env.PATH,
-        XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-        GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
-        GIT_TERMINAL_PROMPT: '0',
-        GIT_ALLOW_PROTOCOL: url.startsWith('/') ? 'file' : 'https',
-        GIT_CONFIG_COUNT: token ? '3' : '2',
-        GIT_CONFIG_KEY_0: 'http.followRedirects',
-        GIT_CONFIG_VALUE_0: 'false',
-        GIT_CONFIG_KEY_1: 'credential.helper',
-        GIT_CONFIG_VALUE_1: '',
-        GIT_AUTHOR_NAME: 'Aico',
-        GIT_AUTHOR_EMAIL: 'records@aico.invalid',
-        GIT_COMMITTER_NAME: 'Aico',
-        GIT_COMMITTER_EMAIL: 'records@aico.invalid',
+// The outgoing verifier clears GIT_* before its live HEAD lookup. A repo-local
+// include survives that boundary. Only the short-lived socket serves credentials.
+// Git invokes helpers with get/store/erase. Never forward store or erase.
+const helper = `!"$AICO_RECORD_NODE" -e '
+if (process.argv[1] === "get") {
+  const socket = require("node:net").connect(process.env.AICO_RECORD_SOCKET)
+  process.stdin.pipe(socket).pipe(process.stdout)
+}'`
+
+async function withCredentials(
+  dir: string,
+  url: string,
+  login: () => string | null,
+  exchange: (git: Git) => Promise<void>,
+) {
+  if (!login()) return exchange(gitRunner(dir, url))
+  const path = new URL(url).pathname.slice(1)
+  const temp = mkdtempSync(join(tmpdir(), 'aico-record-'))
+  const socketPath = join(temp, 'auth')
+  const server = createServer({ allowHalfOpen: true }, (socket) => {
+    let input = ''
+    socket.on('error', () => socket.destroy())
+    socket.setEncoding('utf8').on('data', (chunk) => {
+      input += chunk
+    })
+    socket.on('end', () => {
+      const lines = input.split('\n')
+      const matches = (key: string, value: string) => {
+        const fields = lines.filter((line) => line.startsWith(key + '='))
+        return fields.length === 1 && fields[0] === key + '=' + value
       }
-      if (token) {
-        env.GIT_CONFIG_KEY_2 = 'http.' + url + '.extraHeader'
-        env.GIT_CONFIG_VALUE_2 =
-          'Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64')
-      }
+      // An already-connected helper cannot claim a login after cleanup.
+      const token = server.listening ? login() : null
+      if (
+        token &&
+        matches('protocol', 'https') &&
+        matches('host', 'github.com') &&
+        matches('path', path) &&
+        (!lines.some((line) => line.startsWith('username=')) ||
+          matches('username', 'x-access-token'))
+      )
+        socket.end('username=x-access-token\npassword=' + token + '\n\n')
+      else socket.end('quit=true\n\n')
+    })
+  })
+  const include = 'aico-records.auth'
+  const config = join(dir, include)
+  try {
+    server.listen(socketPath)
+    await once(server, 'listening')
+    const git = gitRunner(dir, url, socketPath)
+    await git([
+      'config',
+      '--local',
+      '--fixed-value',
+      '--replace-all',
+      'include.path',
+      include,
+      include,
+    ])
+    writeFileSync(
+      config,
+      [
+        '[http "' + url + '"]',
+        'followRedirects = false',
+        'extraHeader =',
+        '[credential]',
+        'helper =',
+        'interactive = false',
+        '[credential "' + url + '"]',
+        'useHttpPath = true',
+        'username = x-access-token',
+        'helper = ' + JSON.stringify(helper),
+        '',
+      ].join('\n'),
+      { mode: 0o600 },
+    )
+    await exchange(git)
+  } finally {
+    server.close()
+    rmSync(config, { force: true })
+    rmSync(temp, { recursive: true, force: true })
+  }
+}
+
+function gitFailure(command: string, stderr: string) {
+  // Classify in memory. Do not propagate diagnostics, credentials or URLs.
+  if (
+    /authentication failed|could not read (username|password)|invalid username|access denied|permission .*denied|repository not found|returned error: (401|403|404)|credential helper/i.test(
+      stderr,
+    )
+  )
+    return access()
+  if (/publication refused|pre-push hook/i.test(stderr))
+    return new RecordsBlocked('The outgoing project repository check refused this push.')
+  if (
+    /could not resolve|failed to connect|timed out|connection (reset|refused)|network is unreachable|returned error: (408|429|5\d\d)|does not appear to be a git repository/i.test(
+      stderr,
+    )
+  )
+    return offline()
+  if (command === 'push')
+    return new RecordsBlocked('The repository refused the push. Saved changes stay here.')
+  return configuration()
+}
+
+const maxBuffer = 8 << 20
+function gitRunner(dir: string, url: string, socket?: string) {
+  const env: NodeJS.ProcessEnv = {
+    HOME: process.env.HOME,
+    PATH: process.env.PATH,
+    XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_ALLOW_PROTOCOL: url.startsWith('/') ? 'file' : 'https',
+    GIT_NO_REPLACE_OBJECTS: '1',
+    GIT_AUTHOR_NAME: 'Aico',
+    GIT_AUTHOR_EMAIL: 'records@aico.invalid',
+    GIT_COMMITTER_NAME: 'Aico',
+    GIT_COMMITTER_EMAIL: 'records@aico.invalid',
+    ...(socket && { AICO_RECORD_NODE: process.execPath, AICO_RECORD_SOCKET: socket }),
+  }
+  return (args: string[], input: string | string[] = '') =>
+    new Promise<Buffer>((resolve, reject) => {
       const child = execFile(
         'git',
         args,
-        { cwd: dir, env, timeout: 20000, maxBuffer: 8 << 20 },
-        (error, out) => {
-          // Do not propagate transport diagnostics, URLs or credentials.
-          if (error) reject(new Error('Git unavailable'))
-          else resolve(out.trimEnd())
+        // Admission and the outgoing verifier have their own budgets.
+        { cwd: dir, env, encoding: 'buffer', timeout: args[0] === 'push' ? 0 : 20000, maxBuffer },
+        (error, out, stderr) => {
+          if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') reject(blocked())
+          else if (error) reject(error.killed ? offline() : gitFailure(args[0], stderr.toString()))
+          else resolve(out)
         },
       )
-      child.stdin?.on('error', () => reject(new Error('Git input unavailable')))
-      child.stdin?.end(input)
+      if (!child.stdin) return
+      child.stdin.on('error', () => reject(configuration()))
+      if (typeof input === 'string') child.stdin.end(input)
+      else Readable.from(input).pipe(child.stdin)
     })
 }
 type Git = ReturnType<typeof gitRunner>
+type Authorize = (rows: ProjectRecordRow[], receiving: boolean) => void
+
+// Read complete binary batch frames. One document can't consume the next header,
+// and a long backlog doesn't need to fit in one execFile buffer.
+interface Entry {
+  blob: string
+  size: number
+  version: string
+}
+function blobHash(document: string) {
+  return createHash('sha1')
+    .update('blob ' + Buffer.byteLength(document) + '\0')
+    .update(document)
+    .digest('hex')
+}
+
+async function readBlobs(git: Git, entries: Entry[], accept: (entry: Entry, raw: string) => void) {
+  let index = 0
+  while (index < entries.length) {
+    const start = index
+    let bytes = 0
+    // SHA-1, " blob ", decimal size and both newlines.
+    while (index < entries.length && bytes + entries[index].size + 64 <= maxBuffer) {
+      bytes += entries[index++].size + 64
+    }
+    const batch = entries.slice(start, index)
+    const output = await git(['cat-file', '--batch'], batch.map(({ blob }) => blob + '\n').join(''))
+    let cursor = 0
+    for (const entry of batch) {
+      const header = entry.blob + ' blob ' + entry.size + '\n'
+      if (output.toString('utf8', cursor, cursor + header.length) !== header) throw blocked()
+      cursor += header.length
+      const raw = output.toString('utf8', cursor, cursor + entry.size)
+      cursor += entry.size
+      if (output[cursor++] !== 10 || blobHash(raw) !== entry.blob) throw blocked()
+      accept(entry, raw)
+    }
+    if (cursor !== output.length) throw blocked()
+  }
+}
 
 // A successful fetch is insufficient. Reject history rewrites, file
 // substitutions and disappearing records even after the process restarts.
@@ -107,71 +269,115 @@ async function readTip(
   tip: string | null,
   options: RecordGitOptions,
 ) {
-  const { store } = options
-  const last = store.projectCheckpoint(project.scope)
+  const last = options.store.projectCheckpoint(project.scope)
   if (last?.tip && last.tip !== tip) {
     if (!tip) throw blocked()
     await git(['merge-base', '--is-ancestor', last.tip, tip]).catch(() => {
       throw blocked()
     })
   }
-  const rows = store.projectRecords(project.scope)
+  const rows = options.store.projectRecords(project.scope)
   const known = new Map(rows.map((row) => [row.version, row]))
   const observed = new Map<string, ProjectRecordRow>()
   const incoming: ProjectRecordRow[] = []
-  const entries = tip ? await git(['ls-tree', '-r', '-l', '-z', tip]) : ''
+  const missing: Entry[] = []
+  const entries = tip ? (await git(['ls-tree', '-r', '-l', '-z', tip])).toString() : ''
   for (const entry of entries.split('\0')) {
     if (!entry) continue
     const parts = treeEntry.exec(entry)
     if (!parts || Number(parts[2]) > MAX_DOCUMENT) throw blocked()
     const [, blob, size, version] = parts
-    let record = known.get(version)
+    const record = known.get(version)
     if (record) {
-      const digest = createHash('sha1')
-        .update('blob ' + Buffer.byteLength(record.document) + '\0')
-        .update(record.document)
-        .digest('hex')
-      if (digest !== blob) throw blocked()
+      if (blobHash(record.document) !== blob) throw blocked()
+      observed.set(version, record)
+      if (record.state === 'saved') incoming.push(record)
     } else {
-      const raw = await git(['cat-file', 'blob', blob])
-      if (Buffer.byteLength(raw) !== Number(size)) throw blocked()
-      try {
-        record = verifyRecord(project, raw, version, options.now())
-      } catch {
-        throw blocked()
-      }
+      missing.push({ blob, size: Number(size), version })
     }
-    observed.set(version, record)
-    if (!known.has(version) || record.state === 'saved') incoming.push(record)
   }
+  await readBlobs(git, missing, ({ version }, raw) => {
+    try {
+      const record = verifyRecord(project, raw, version, options.now())
+      observed.set(version, record)
+      incoming.push(record)
+    } catch {
+      throw blocked()
+    }
+  })
   if (rows.some((row) => row.state !== 'saved' && !observed.has(row.version))) throw blocked()
-  const versions = new Map(
-    [...observed.values()].map(({ version, document }) => [version, decodeChange(document)]),
-  )
-  for (const record of incoming) checkParents(decodeChange(record.document), versions)
+  if (incoming.length) {
+    const versions = new Map(
+      [...observed.values()].map(({ version, document }) => [version, decodeChange(document)]),
+    )
+    for (const record of incoming) checkParents(decodeChange(record.document), versions)
+  }
   return {
     incoming,
     pending: rows.filter((row) => row.state === 'saved' && !observed.has(row.version)),
+    observed,
+  }
+}
+
+// The journal appends parents before children. Check the batch first to avoid
+// reloading the access directory per row in the common case.
+function outgoing(
+  pending: ProjectRecordRow[],
+  observed: Map<string, ProjectRecordRow>,
+  authorize: Authorize,
+) {
+  try {
+    authorize(pending, false)
+    return pending
+  } catch (error) {
+    if (!(error instanceof RecordsBlocked || error instanceof HttpError)) throw error
+    // A project-wide denial must stop the whole push.
+    authorize([], false)
+    const available = new Set(observed.keys())
+    const subset = pending.filter((row) => {
+      try {
+        authorize([row], false)
+      } catch (reason) {
+        if (reason instanceof RecordsBlocked || reason instanceof HttpError) return false
+        throw reason
+      }
+      if (decodeChange(row.document).parents.some((parent) => !available.has(parent))) return false
+      available.add(row.version)
+      return true
+    })
+    if (subset.length === pending.length) throw error
+    return subset
   }
 }
 
 async function commit(git: Git, tip: string | null, rows: ProjectRecordRow[]) {
   await git(['read-tree', tip ?? '--empty'])
+  // Only length-framed blobs enter fast-import. No refs, paths or commands
+  // come from document content. write-tree verifies that the objects exist.
+  const blobs: string[] = []
   const additions: string[] = []
   for (const { version, document } of rows) {
-    const blob = await git(['hash-object', '-w', '--stdin'], document)
-    if (!hash.test(blob)) throw blocked()
-    additions.push('100644 ' + blob + '\t' + version + '.json\n')
+    const bytes = Buffer.byteLength(document)
+    if (!/^[a-f\d]{64}$/.test(version) || bytes > MAX_DOCUMENT) throw blocked()
+    blobs.push('blob\ndata ' + bytes + '\n', document, '\n')
+    additions.push('100644 ' + blobHash(document) + '\t' + version + '.json\n')
   }
-  await git(['update-index', '--index-info'], additions.join(''))
-  const tree = await git(['write-tree'])
-  const next = await git([
-    'commit-tree',
-    tree,
-    ...(tip ? ['-p', tip] : []),
-    '-m',
-    'Add signed project records',
-  ])
+  blobs.push('done\n')
+  await git(['fast-import', '--quiet', '--done'], blobs)
+  await git(['update-index', '--index-info'], additions)
+  const tree = (await git(['write-tree'])).toString().trim()
+  if (!hash.test(tree)) throw blocked()
+  const next = (
+    await git([
+      'commit-tree',
+      tree,
+      ...(tip ? ['-p', tip] : []),
+      '-m',
+      'Add signed project records',
+    ])
+  )
+    .toString()
+    .trim()
   if (!hash.test(next)) throw blocked()
   return next
 }
@@ -179,47 +385,86 @@ async function commit(git: Git, tip: string | null, rows: ProjectRecordRow[]) {
 export async function syncProjectRecords(
   project: RecordProject,
   options: RecordGitOptions,
-  authorize: (rows: ProjectRecordRow[], receiving: boolean) => void,
+  authorize: Authorize,
 ) {
-  const token = await credential(project, options)
+  let token = await credential(project, options)
   const dir = join(options.dataDir, 'project-record-repos', project.id + '-' + project.repoId)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
-  const git = gitRunner(dir, project.repoUrl)
-  await git(['init', '--bare', '-q'])
-  // Resolve both directions before giving Git the repository-scoped header.
-  await git(['config', 'remote.origin.url', project.repoUrl])
+  const local = gitRunner(dir, project.repoUrl)
+  if (!existsSync(join(dir, 'HEAD'))) await local(['init', '--bare', '-q'])
+  await local(['config', 'remote.origin.url', project.repoUrl])
   for (const args of [[], ['--push']]) {
-    if ((await git(['remote', 'get-url', ...args, '--all', 'origin'])) !== project.repoUrl)
-      throw blocked()
-  }
-  const refs = await git(['ls-remote', '--refs', 'origin'], '', token)
-  let tip: string | null = null
-  if (refs) {
-    if (!hash.test(refs.slice(0, 40)) || refs.slice(40) !== '\t' + branch) throw blocked()
-    await git(
-      [
-        'fetch',
-        '--no-tags',
-        '--no-recurse-submodules',
-        'origin',
-        '+' + branch + ':refs/aico/fetched',
-      ],
-      '',
-      token,
+    if (
+      (await local(['remote', 'get-url', ...args, '--all', 'origin'])).toString() !==
+      project.repoUrl + '\n'
     )
-    tip = await git(['rev-parse', 'refs/aico/fetched'])
-    if (!hash.test(tip)) throw blocked()
+      throw configuration()
   }
-  const { incoming, pending } = await readTip(git, project, tip, options)
-  authorize(incoming, true)
-  options.store.acceptProjectRecords(project.scope, incoming, { tip, at: options.now() })
-  if (!pending.length) return
-  authorize(pending, false)
-  const next = await commit(git, tip, pending)
-  const currentToken = await credential(project, options)
-  authorize(pending, false)
-  // Fast-forward only. A racing writer or lost response leaves the same
-  // immutable versions queued for the next exchange.
-  await git(['push', 'origin', next + ':' + branch], '', currentToken)
-  options.store.acceptProjectRecords(project.scope, pending, { tip: next, at: options.now() })
+  await withCredentials(
+    dir,
+    project.repoUrl,
+    () => token,
+    async (git) => {
+      const refs = (await git(['ls-remote', '--refs', 'origin'])).toString()
+      if (refs && (!hash.test(refs.slice(0, 40)) || refs.slice(40) !== '\t' + branch + '\n'))
+        throw blocked()
+      let tip = refs.slice(0, 40) || null
+      const { store } = options
+      // The checkpoint and incoming rows were committed together. Probe just
+      // the outbox before loading any documents or transferring objects.
+      if (
+        store.projectCheckpoint(project.scope)?.tip === tip &&
+        !store
+          .syncHandle()
+          .db.prepare("SELECT 1 FROM project_records WHERE scope=? AND state='saved' LIMIT 1")
+          .get(project.scope)
+      ) {
+        authorize([], true)
+        store.acceptProjectRecords(project.scope, [], { tip, at: options.now() })
+        return
+      }
+      if (tip) {
+        await git([
+          'fetch',
+          '--no-tags',
+          '--no-recurse-submodules',
+          'origin',
+          '+' + branch + ':refs/aico/fetched',
+        ])
+        tip = (await git(['rev-parse', 'refs/aico/fetched'])).toString().trim()
+        if (!hash.test(tip)) throw blocked()
+      }
+      const { incoming, pending, observed } = await readTip(local, project, tip, options)
+      authorize(incoming, true)
+      store.acceptProjectRecords(project.scope, incoming, { tip, at: options.now() })
+      if (!pending.length) return
+      let publish = outgoing(pending, observed, authorize)
+      while (publish.length) {
+        const next = await commit(local, tip, publish)
+        token = await credential(project, options)
+        // Access may change while preparing the commit. Rebuild only for a
+        // strictly smaller set, always from the verified parent.
+        const current = outgoing(publish, observed, authorize)
+        if (current.length < publish.length) {
+          publish = current
+          continue
+        }
+        // Fast-forward only. A racing writer or lost response leaves the same
+        // immutable versions queued for the next exchange.
+        await git([
+          'push',
+          '--no-follow-tags',
+          '--recurse-submodules=no',
+          'origin',
+          next + ':' + branch,
+        ])
+        store.acceptProjectRecords(project.scope, publish, { tip: next, at: options.now() })
+        break
+      }
+      if (publish.length !== pending.length)
+        throw new RecordsBlocked(
+          'Some changes stayed here because their authors or earlier versions need project access.',
+        )
+    },
+  )
 }
