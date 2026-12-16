@@ -5,6 +5,7 @@ import {
   type ProviderUpdatesSnapshot,
   UPDATE_SUCCESS_CLEAR_MS,
 } from '@/lib/api/provider-updates'
+import { resetAicoReleaseForTest } from '@/lib/hooks/use-aico-release'
 import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
 import { resetProviderUpdatesForTest } from '@/lib/hooks/use-provider-updates'
 import { SidebarUpdateIndicator } from './SidebarUpdateIndicator'
@@ -87,6 +88,7 @@ function makeSnapshot(
 describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
   beforeEach(() => {
     localStorage.clear()
+    resetAicoReleaseForTest()
     resetAuthSessionForTest()
     resetProviderUpdatesForTest()
   })
@@ -94,6 +96,7 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
+    resetAicoReleaseForTest()
     resetAuthSessionForTest()
     resetProviderUpdatesForTest()
   })
@@ -377,5 +380,98 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
       'data-update-state',
       'available',
     )
+  })
+
+  it('surfaces Aico Ready to update, Fault, and Running states alongside CLI tools and stays hidden when Current or Pinned', async () => {
+    const emptyCliSnap = makeSnapshot({
+      behindCount: 0,
+      hosts: [
+        {
+          ...makeSnapshot().hosts[0]!,
+          tools: [],
+        },
+      ],
+    })
+    let releaseBody: Record<string, unknown> = {
+      platform: 'linux-arm64',
+      enabled: true,
+      installKind: 'collab-guest',
+      mode: 'manual',
+      state: 'Ready to update',
+      installed: '2-111122223333',
+      installedCommit: '1111222233334444555566667777888899990000',
+      installedSequence: 2,
+      available: '3-abcd1234ef56',
+      availableCommit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+      pinReason: null,
+      pinnedVersion: null,
+      canRollback: false,
+      busySessions: 0,
+      detail: 'Ready.',
+      checkedAt: '2026-12-16T12:00:00Z',
+      team: null,
+      activeOp: null,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url === '/api/auth/session')
+          return Response.json({ enabled: false, role: 'owner' })
+        if (url === '/api/provider-updates') return Response.json(emptyCliSnap)
+        if (url === '/api/collab/release') return Response.json(releaseBody)
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const { unmount } = render(<SidebarUpdateIndicator />)
+    const btn = await screen.findByTestId('footer-updates')
+    expect(btn).toHaveAttribute('data-update-state', 'available')
+    expect(btn).toHaveAttribute('aria-label', 'Aico update ready')
+    expect(screen.getByTestId('update-available-dot')).toBeInTheDocument()
+    unmount()
+
+    // Fault shows ember attention ring
+    resetAicoReleaseForTest()
+    resetProviderUpdatesForTest()
+    releaseBody = { ...releaseBody, state: 'Fault' }
+    const faultView = render(<SidebarUpdateIndicator />)
+    const faultBtn = await screen.findByTestId('footer-updates')
+    expect(faultBtn).toHaveAttribute('data-update-state', 'attention')
+    expect(screen.getByTestId('update-ember-ring')).toBeInTheDocument()
+    faultView.unmount()
+
+    // Running op shows progress ring
+    resetAicoReleaseForTest()
+    resetProviderUpdatesForTest()
+    releaseBody = {
+      ...releaseBody,
+      state: 'Ready to update',
+      activeOp: {
+        id: 'op-1',
+        action: 'update',
+        startedAt: '2026-12-16T12:00:00Z',
+        status: 'running',
+      },
+    }
+    const runningView = render(<SidebarUpdateIndicator />)
+    const runningBtn = await screen.findByTestId('footer-updates')
+    expect(runningBtn).toHaveAttribute('data-update-state', 'running')
+    expect(screen.getByTestId('update-progress-ring')).toBeInTheDocument()
+    runningView.unmount()
+
+    // Pinned stays calmly hidden when no CLI tools are behind
+    resetAicoReleaseForTest()
+    resetProviderUpdatesForTest()
+    releaseBody = {
+      ...releaseBody,
+      mode: 'pinned',
+      state: 'Pinned',
+      activeOp: null,
+    }
+    render(<SidebarUpdateIndicator />)
+    await waitFor(() => {
+      expect(screen.queryByTestId('footer-updates')).toBeNull()
+    })
   })
 })

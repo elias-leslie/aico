@@ -264,6 +264,18 @@
   grid-column: 1 / -1;
 }
 
+.metaWithChip {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.inlineChip {
+  height: 19px;
+  font-size: 11px;
+}
+
 @media (max-width: 640px) {
   .seg {
     max-width: 100%;

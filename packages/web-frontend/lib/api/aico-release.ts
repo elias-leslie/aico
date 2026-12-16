@@ -1,0 +1,647 @@
+// Typed client, normalizers, and pure display helpers for Aico release controls
+// and linked-install drift visibility (Wave 2 wire contract).
+
+import { apiFetch } from '../api-fetch'
+import type { UpdateIndicatorState } from './provider-updates'
+
+export type AicoUpdateMode = 'disabled' | 'manual' | 'auto' | 'pinned'
+export type AicoReleaseState =
+  | 'Disabled'
+  | 'Current'
+  | 'Ready to update'
+  | 'Pinned'
+  | 'Deferred'
+  | 'Offline'
+  | 'Fault'
+export type AicoInstallKind = 'workstation' | 'collab-guest' | 'standby'
+export type PeerDriftState =
+  | 'current'
+  | 'behind'
+  | 'ahead'
+  | 'pinned'
+  | 'deferred'
+  | 'offline'
+  | 'stale'
+  | 'unknown'
+
+export interface AicoTeamBaselineStatus {
+  version: number | null
+  latestVersion: number | null
+  projects: string[]
+  preservedCount: number
+  toolkitHash: string | null
+}
+
+export interface AicoReleaseOp {
+  id: string
+  action: 'check' | 'update' | 'rollback'
+  startedAt: string
+  finishedAt?: string | null
+  status: 'running' | 'done' | 'failed'
+  detail?: string
+}
+
+/** Returned by GET /api/collab/release (and POST /api/collab/release/mode). */
+export interface AicoReleaseStatus {
+  platform: string
+  enabled: boolean
+  installKind: AicoInstallKind
+  mode: AicoUpdateMode
+  state: AicoReleaseState
+  /** Signed release id (e.g. "3-abcd1234ef56") if enrolled & activated, else null. */
+  installed: string | null
+  /** Real 40-char Git source SHA of the running Aico release (never synthetic bundle SHA). */
+  installedCommit: string | null
+  installedSequence: number | null
+  available: string | null
+  availableCommit: string | null
+  /** Local owner-only pin note (<=160 chars, never exported over collaborator /sync/hello). */
+  pinReason: string | null
+  pinnedVersion: string | null
+  canRollback: boolean
+  busySessions: number
+  detail: string
+  checkedAt: string | null
+  team: AicoTeamBaselineStatus | null
+  activeOp: AicoReleaseOp | null
+}
+
+/**
+ * Bounded, sanitized optional metadata advertised on authenticated /sync/hello (NEVER public /health).
+ * Omitted by fa6413c5 peers -> receiver treats as unknown.
+ * PRIVACY: NEVER includes pinReason, project lists, local paths, credentials, or private memories.
+ */
+export interface PeerReleaseSnapshot {
+  commit: string | null
+  sequence: number | null
+  teamVersion: number | null
+  mode: AicoUpdateMode
+  state: AicoReleaseState
+  available?: string | null
+}
+
+export interface LinkedPeerRelease {
+  name: string
+  hostname: string | null
+  kind:
+    | 'workstation'
+    | 'standby'
+    | 'hosted-guest'
+    | 'collaborator-vm'
+    | 'worker'
+  online: boolean
+  hostState:
+    | 'connected'
+    | 'connecting'
+    | 'offline'
+    | 'powered_off'
+    | 'identity_changed'
+    | 'unknown'
+  /** True ONLY for owner-managed hosts (standby, hosted guest, owned worker); false for independent collab VMs. */
+  managedByOwner: boolean
+  canRemoteUpdate: boolean
+  drift: PeerDriftState
+  installedCommit: string | null
+  installedSequence: number | null
+  teamVersion: number | null
+  mode: AicoUpdateMode | null
+  /** Shown only for this host or owner-managed hosts when known; never exported to/from external collaborators. */
+  pinReason: string | null
+  available: string | null
+  observedAt: string | null
+  detail: string
+  activeOp: {
+    id: string
+    startedAt: string
+    status: 'running' | 'done' | 'failed'
+    detail?: string
+  } | null
+}
+
+export interface LinkedPeersResponse {
+  local: {
+    name: string
+    commit: string | null
+    sequence: number | null
+    teamVersion: number | null
+    mode: AicoUpdateMode
+  }
+  peers: LinkedPeerRelease[]
+}
+
+export interface RemotePeerUpdateResponse {
+  id: string
+  host: string
+  status: 'running' | 'done' | 'failed'
+  detail?: string
+}
+
+export const PIN_REASON_MAX_LENGTH = 160
+
+/** Strip control characters, collapse whitespace to one line, and cap at 160 chars. */
+export function sanitizePinReason(raw: string): string {
+  let clean = ''
+  for (const ch of raw) {
+    const code = ch.charCodeAt(0)
+    if (code === 0x09 || code === 0x0a || code === 0x0d) clean += ' '
+    else if (code >= 0x20 && code !== 0x7f) clean += ch
+  }
+  return clean.replace(/\s+/g, ' ').trim().slice(0, PIN_REASON_MAX_LENGTH)
+}
+
+/** First 8 characters of a commit SHA or manifest hash, or null when empty. */
+export function shortCommit(sha: string | null | undefined): string | null {
+  if (!sha) return null
+  const trimmed = sha.trim()
+  if (!trimmed) return null
+  return trimmed.length > 8 ? trimmed.slice(0, 8) : trimmed
+}
+
+/** Normalize full or legacy partial GET /api/collab/release payloads cleanly. */
+export function normalizeAicoReleaseStatus(
+  raw: Partial<AicoReleaseStatus> | null | undefined,
+): AicoReleaseStatus {
+  const enabled = Boolean(raw?.enabled)
+  const state: AicoReleaseState = raw?.state ?? 'Disabled'
+  const defaultMode: AicoUpdateMode =
+    state === 'Pinned' ? 'pinned' : enabled ? 'manual' : 'disabled'
+  return {
+    platform: typeof raw?.platform === 'string' ? raw.platform : '',
+    enabled,
+    installKind: raw?.installKind ?? (enabled ? 'collab-guest' : 'workstation'),
+    mode: raw?.mode ?? defaultMode,
+    state,
+    installed: typeof raw?.installed === 'string' ? raw.installed : null,
+    installedCommit:
+      typeof raw?.installedCommit === 'string' ? raw.installedCommit : null,
+    installedSequence:
+      typeof raw?.installedSequence === 'number' ? raw.installedSequence : null,
+    available: typeof raw?.available === 'string' ? raw.available : null,
+    availableCommit:
+      typeof raw?.availableCommit === 'string' ? raw.availableCommit : null,
+    pinReason: typeof raw?.pinReason === 'string' ? raw.pinReason : null,
+    pinnedVersion:
+      typeof raw?.pinnedVersion === 'string' ? raw.pinnedVersion : null,
+    canRollback: Boolean(raw?.canRollback),
+    busySessions:
+      typeof raw?.busySessions === 'number' && raw.busySessions > 0
+        ? Math.floor(raw.busySessions)
+        : 0,
+    detail: typeof raw?.detail === 'string' ? raw.detail : '',
+    checkedAt: typeof raw?.checkedAt === 'string' ? raw.checkedAt : null,
+    team: raw?.team ?? null,
+    activeOp: raw?.activeOp ?? null,
+  }
+}
+
+export type ReleaseChipTone =
+  | 'ok'
+  | 'warn'
+  | 'failed'
+  | 'off'
+  | 'running'
+  | 'unknown'
+
+export interface ReleaseStateBadge {
+  label: string
+  tone: ReleaseChipTone
+  dataState: string
+}
+
+export function releaseStateBadge(
+  release: Pick<AicoReleaseStatus, 'state' | 'activeOp' | 'busySessions'>,
+): ReleaseStateBadge {
+  if (release.activeOp?.status === 'running') {
+    if (release.activeOp.action === 'check') {
+      return { label: 'Checking…', tone: 'running', dataState: 'Checking' }
+    }
+    if (release.activeOp.action === 'rollback') {
+      return { label: 'Rolling back…', tone: 'running', dataState: 'Updating' }
+    }
+    return { label: 'Updating', tone: 'running', dataState: 'Updating' }
+  }
+  switch (release.state) {
+    case 'Current':
+      return { label: 'Current', tone: 'ok', dataState: 'Current' }
+    case 'Ready to update':
+      return {
+        label: 'Ready to update',
+        tone: 'running',
+        dataState: 'Ready to update',
+      }
+    case 'Pinned':
+      return { label: 'Pinned', tone: 'off', dataState: 'Pinned' }
+    case 'Deferred':
+      return {
+        label: release.busySessions > 0 ? 'Deferred (busy)' : 'Deferred',
+        tone: 'warn',
+        dataState: 'Deferred',
+      }
+    case 'Offline':
+      return { label: 'Offline', tone: 'off', dataState: 'Offline' }
+    case 'Fault':
+      return { label: 'Fault', tone: 'failed', dataState: 'Fault' }
+    default:
+      return { label: 'Disabled', tone: 'off', dataState: 'Disabled' }
+  }
+}
+
+export function formatInstalledVersion(
+  release: Pick<
+    AicoReleaseStatus,
+    'installed' | 'installedCommit' | 'installedSequence'
+  >,
+): string | null {
+  const commit = shortCommit(release.installedCommit)
+  if (commit) {
+    return release.installedSequence !== null
+      ? `${commit} · release #${release.installedSequence}`
+      : commit
+  }
+  if (release.installed) {
+    return release.installedSequence !== null &&
+      !release.installed.startsWith(`${release.installedSequence}-`)
+      ? `${release.installed} · release #${release.installedSequence}`
+      : release.installed
+  }
+  return null
+}
+
+export function formatAvailableVersion(
+  release: Pick<AicoReleaseStatus, 'available' | 'availableCommit'>,
+): string | null {
+  if (release.available) return release.available
+  return shortCommit(release.availableCommit)
+}
+
+export function peerKindLabel(kind: LinkedPeerRelease['kind']): string {
+  switch (kind) {
+    case 'workstation':
+      return 'Workstation'
+    case 'standby':
+      return 'Standby'
+    case 'hosted-guest':
+      return 'Hosted guest'
+    case 'collaborator-vm':
+      return 'Collaborator VM'
+    case 'worker':
+      return 'Worker'
+  }
+}
+
+export function peerVersionText(
+  peer: Pick<
+    LinkedPeerRelease,
+    'installedCommit' | 'installedSequence' | 'drift' | 'online' | 'hostState'
+  >,
+): string {
+  const commit = shortCommit(peer.installedCommit)
+  if (commit) {
+    return peer.installedSequence !== null
+      ? `${commit} · #${peer.installedSequence}`
+      : commit
+  }
+  if (peer.installedSequence !== null) {
+    return `release #${peer.installedSequence}`
+  }
+  if (!peer.online) {
+    return peer.hostState === 'powered_off' ? 'Powered off' : 'Offline'
+  }
+  return 'Version unknown'
+}
+
+export interface PeerDriftBadge {
+  label: string
+  compactLabel: string
+  tone: ReleaseChipTone
+  title: string
+  drift: PeerDriftState
+}
+
+/** Drift chip details for a linked peer (used both in AicoReleasePanel and compact host badges). */
+export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
+  const version = peerVersionText(peer)
+  const teamNote =
+    peer.teamVersion !== null ? ` · team rules v${peer.teamVersion}` : ''
+  const ownerPinNote =
+    peer.managedByOwner && peer.pinReason ? ` — ${peer.pinReason}` : ''
+
+  if (peer.activeOp?.status === 'running') {
+    return {
+      label: 'Updating',
+      compactLabel: 'Aico updating',
+      tone: 'running',
+      title: peer.activeOp.detail || 'Updating Aico on this machine…',
+      drift: peer.drift,
+    }
+  }
+
+  switch (peer.drift) {
+    case 'current':
+      return {
+        label: 'Current',
+        compactLabel: 'Aico current',
+        tone: 'ok',
+        title: `Up to date (${version}${teamNote})`,
+        drift: 'current',
+      }
+    case 'behind':
+      return {
+        label: 'Behind',
+        compactLabel: 'Aico behind',
+        tone: 'warn',
+        title:
+          peer.detail ||
+          `Behind this machine (${version}${peer.available ? ` → ${peer.available}` : ''}${teamNote})`,
+        drift: 'behind',
+      }
+    case 'ahead':
+      return {
+        label: 'Ahead',
+        compactLabel: 'Aico ahead',
+        tone: 'running',
+        title: peer.detail || `Ahead of this machine (${version}${teamNote})`,
+        drift: 'ahead',
+      }
+    case 'pinned':
+      return {
+        label: 'Pinned',
+        compactLabel: 'Aico pinned',
+        tone: 'off',
+        title: `Updates paused (${version}${teamNote})${ownerPinNote}`,
+        drift: 'pinned',
+      }
+    case 'deferred':
+      return {
+        label: 'Deferred',
+        compactLabel: 'Aico deferred',
+        tone: 'warn',
+        title:
+          peer.detail ||
+          `Update waiting for active sessions to finish (${version}${teamNote})`,
+        drift: 'deferred',
+      }
+    case 'stale':
+      return {
+        label: 'Stale',
+        compactLabel: 'Aico stale',
+        tone: 'warn',
+        title:
+          peer.detail ||
+          `Release status hasn’t refreshed recently (${version})`,
+        drift: 'stale',
+      }
+    case 'offline':
+      return {
+        label: peer.hostState === 'powered_off' ? 'Off' : 'Offline',
+        compactLabel: peer.hostState === 'powered_off' ? 'Off' : 'Offline',
+        tone: 'off',
+        title:
+          peer.hostState === 'powered_off'
+            ? 'Powered off. Last installed version stays ready when it starts.'
+            : 'Offline. Release status refreshes when it reconnects.',
+        drift: 'offline',
+      }
+    default:
+      return {
+        label: 'Unknown',
+        compactLabel: 'Aico unknown',
+        tone: 'unknown',
+        title:
+          peer.detail ||
+          'Older Aico release without version metadata. Sync still works.',
+        drift: 'unknown',
+      }
+  }
+}
+
+/**
+ * Compact chip for overview surfaces (HostsSheet, MachinesPage, CollaboratorsPage).
+ * Calmly omitted when a host is offline or powered off ([G:bfa865f3]).
+ */
+export function compactPeerDriftChip(
+  peer: LinkedPeerRelease | undefined,
+  sync?: {
+    state?: string
+    buildMismatch?: boolean
+    release?: PeerReleaseSnapshot
+  },
+): PeerDriftBadge | null {
+  if (peer) {
+    if (
+      !peer.online ||
+      peer.drift === 'offline' ||
+      peer.hostState === 'offline' ||
+      peer.hostState === 'powered_off'
+    ) {
+      return null
+    }
+    return peerDriftBadge(peer)
+  }
+
+  if (sync?.release && sync.state !== 'down') {
+    const snap = sync.release
+    const commit = shortCommit(snap.commit)
+    const ver = commit
+      ? snap.sequence !== null
+        ? `${commit} · #${snap.sequence}`
+        : commit
+      : 'version reported'
+    if (snap.mode === 'pinned' || snap.state === 'Pinned') {
+      return {
+        label: 'Pinned',
+        compactLabel: 'Aico pinned',
+        tone: 'off',
+        title: `Updates paused (${ver})`,
+        drift: 'pinned',
+      }
+    }
+    if (snap.state === 'Deferred') {
+      return {
+        label: 'Deferred',
+        compactLabel: 'Aico deferred',
+        tone: 'warn',
+        title: `Update waiting for active sessions (${ver})`,
+        drift: 'deferred',
+      }
+    }
+    if (snap.state === 'Ready to update' || sync.buildMismatch) {
+      return {
+        label: 'Behind',
+        compactLabel: 'Aico behind',
+        tone: 'warn',
+        title: `Behind this machine (${ver})`,
+        drift: 'behind',
+      }
+    }
+    if (snap.state === 'Current') {
+      return {
+        label: 'Current',
+        compactLabel: 'Aico current',
+        tone: 'ok',
+        title: `Up to date (${ver})`,
+        drift: 'current',
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Combine provider CLI indicator state with Aico's own release status for the
+ * single owner-only footer `↑` button.
+ * Calmly stays hidden when Aico is Disabled, Current, Pinned, Deferred, or Offline
+ * (unless provider CLIs have updates).
+ */
+export function combineUpdateIndicators(
+  provider: UpdateIndicatorState,
+  aico: AicoReleaseStatus | null,
+): UpdateIndicatorState {
+  const aicoRunning = aico?.activeOp?.status === 'running'
+  const aicoFault =
+    aico !== null &&
+    (aico.state === 'Fault' || aico.activeOp?.status === 'failed')
+  const aicoReady = aico !== null && aico.state === 'Ready to update'
+
+  if (provider.kind === 'running') {
+    return aicoRunning
+      ? { ...provider, label: 'Updating Aico and tools…' }
+      : provider
+  }
+  if (aicoRunning && aico?.activeOp) {
+    const label =
+      aico.activeOp.action === 'rollback'
+        ? 'Rolling back Aico…'
+        : aico.activeOp.action === 'check'
+          ? 'Checking Aico updates…'
+          : 'Updating Aico…'
+    return {
+      kind: 'running',
+      completed: 1,
+      total: 2,
+      label,
+    }
+  }
+
+  if (provider.kind === 'attention') {
+    return aicoFault
+      ? {
+          ...provider,
+          label: 'Aico and tool updates need attention · open Updates',
+        }
+      : provider
+  }
+  if (aicoFault) {
+    return {
+      kind: 'attention',
+      outcome: 'failed',
+      label: 'Aico update needs attention · open Updates',
+      fingerprint: `aico-fault:${aico?.activeOp?.id ?? aico?.checkedAt ?? 'fault'}`,
+    }
+  }
+
+  if (provider.kind === 'success') {
+    return provider
+  }
+
+  if (provider.kind === 'available') {
+    if (aicoReady) {
+      const rest = provider.label.replace(/^Updates ready · /, '')
+      return {
+        kind: 'available',
+        behindCount: provider.behindCount + 1,
+        label: `Updates ready · Aico and ${rest}`,
+      }
+    }
+    return provider
+  }
+  if (aicoReady) {
+    return {
+      kind: 'available',
+      behindCount: 1,
+      label: 'Aico update ready',
+    }
+  }
+
+  return provider
+}
+
+// -- HTTP API calls (1:1 with Wave 2 spec §1.2) ------------------------------
+
+export async function fetchAicoRelease(
+  signal?: AbortSignal,
+): Promise<AicoReleaseStatus> {
+  const raw = await apiFetch<Partial<AicoReleaseStatus>>(
+    '/api/collab/release',
+    { signal, cache: 'no-store' },
+    'Couldn’t check the Aico release',
+  )
+  return normalizeAicoReleaseStatus(raw)
+}
+
+export async function setAicoReleaseMode(
+  mode: AicoUpdateMode,
+  reason?: string,
+): Promise<AicoReleaseStatus> {
+  const body: { mode: AicoUpdateMode; reason?: string } = { mode }
+  if (reason !== undefined) {
+    body.reason = sanitizePinReason(reason)
+  }
+  const raw = await apiFetch<Partial<AicoReleaseStatus>>(
+    '/api/collab/release/mode',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    'Couldn’t update Aico release mode',
+  )
+  return normalizeAicoReleaseStatus(raw)
+}
+
+export async function triggerAicoReleaseOp(
+  action: 'check' | 'update' | 'rollback',
+): Promise<{ op: AicoReleaseOp }> {
+  const fallback =
+    action === 'check'
+      ? 'Couldn’t check for Aico updates'
+      : action === 'rollback'
+        ? 'Couldn’t roll back Aico'
+        : 'Couldn’t start Aico update'
+  return apiFetch<{ op: AicoReleaseOp }>(
+    `/api/collab/release/${action}`,
+    { method: 'POST' },
+    fallback,
+  )
+}
+
+export async function fetchLinkedPeerReleases(
+  signal?: AbortSignal,
+): Promise<LinkedPeersResponse> {
+  const raw = await apiFetch<Partial<LinkedPeersResponse>>(
+    '/api/collab/releases/peers',
+    { signal, cache: 'no-store' },
+    'Couldn’t load linked installs',
+  )
+  return {
+    local: raw?.local ?? {
+      name: '',
+      commit: null,
+      sequence: null,
+      teamVersion: null,
+      mode: 'disabled',
+    },
+    peers: Array.isArray(raw?.peers) ? raw.peers : [],
+  }
+}
+
+export async function triggerOwnerPeerUpdate(
+  host: string,
+): Promise<RemotePeerUpdateResponse> {
+  return apiFetch<RemotePeerUpdateResponse>(
+    `/api/collab/releases/peers/${encodeURIComponent(host)}/update`,
+    { method: 'POST' },
+    `Couldn’t start update on ${host}`,
+  )
+}

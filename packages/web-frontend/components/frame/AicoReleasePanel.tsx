@@ -1,0 +1,631 @@
+'use client'
+
+import { localTime } from '@aico/shared/time'
+import { Pin, RefreshCw, RotateCcw } from 'lucide-react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
+import {
+  type AicoReleaseStatus,
+  formatAvailableVersion,
+  formatInstalledVersion,
+  PIN_REASON_MAX_LENGTH,
+  peerDriftBadge,
+  peerKindLabel,
+  peerVersionText,
+  releaseStateBadge,
+  sanitizePinReason,
+  shortCommit,
+} from '@/lib/api/aico-release'
+import { useAicoRelease, useLinkedReleases } from '@/lib/hooks/use-aico-release'
+import styles from './AicoReleasePanel.module.css'
+
+export interface AicoReleasePanelProps {
+  /** Whether the enclosing sheet is open (gates polling and linked-peer reads). */
+  open: boolean
+  /** Incremented by the enclosing sheet when the owner clicks its refresh control. */
+  refreshSignal?: number
+}
+
+function installKindNote(status: AicoReleaseStatus): string {
+  if (status.mode === 'pinned') return 'Pinned'
+  if (status.installKind === 'standby') return 'Synced from workstation'
+  if (status.installKind === 'workstation') return 'Primary workstation'
+  return status.enabled ? 'Manual updates' : 'Release channel not configured'
+}
+
+function runningMessage(
+  action: 'check' | 'update' | 'rollback' | undefined,
+  reconnecting: boolean,
+): string {
+  if (reconnecting) {
+    return 'Reconnecting to Aico… Aico will come back once the restart finishes.'
+  }
+  if (action === 'check') {
+    return 'Checking for Aico updates…'
+  }
+  if (action === 'rollback') {
+    return 'Rolling back Aico… Aico will reconnect once restart finishes.'
+  }
+  return 'Updating Aico… Aico will reconnect once restart finishes.'
+}
+
+export function AicoReleasePanel({
+  open,
+  refreshSignal = 0,
+}: AicoReleasePanelProps) {
+  const aico = useAicoRelease(open)
+  const linked = useLinkedReleases(open)
+  const [pinFormOpen, setPinFormOpen] = useState(false)
+  const [pinDraft, setPinDraft] = useState('')
+  const [confirmRollback, setConfirmRollback] = useState(false)
+  const prevSignalRef = useRef(refreshSignal)
+  const pinInputRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    if (!open) {
+      setPinFormOpen(false)
+      setConfirmRollback(false)
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (refreshSignal !== prevSignalRef.current) {
+      prevSignalRef.current = refreshSignal
+      if (open) {
+        void aico.refresh()
+        if (!linked.unavailable) void linked.refresh()
+      }
+    }
+  }, [refreshSignal, open, aico, linked])
+
+  useEffect(() => {
+    if (pinFormOpen) pinInputRef.current?.focus()
+  }, [pinFormOpen])
+
+  if (!open) return null
+  if (aico.unavailable) return null
+
+  if (!aico.status) {
+    if (aico.loadError) {
+      return (
+        <div className={styles.quietRow} role="status">
+          <p className={styles.quiet}>Couldn’t check the Aico release.</p>
+          <button
+            type="button"
+            className="lantern-btn small"
+            onClick={() => void aico.refresh()}
+          >
+            Try again
+          </button>
+        </div>
+      )
+    }
+    return (
+      <p className={styles.quiet} role="status">
+        Checking the Aico release…
+      </p>
+    )
+  }
+
+  const release = aico.status
+  const badge = releaseStateBadge(release)
+  const installedText = formatInstalledVersion(release)
+  const availableText = formatAvailableVersion(release)
+  const showAvailable =
+    availableText !== null &&
+    (release.state === 'Ready to update' ||
+      release.state === 'Deferred' ||
+      release.state === 'Pinned' ||
+      availableText !== release.installed)
+  const opRunning = release.activeOp?.status === 'running' || aico.reconnecting
+  const controlsDisabled = opRunning || aico.modeBusy || aico.opBusy
+  const isPinned = release.mode === 'pinned' || release.state === 'Pinned'
+  const showSegmentedModes =
+    release.installKind === 'collab-guest' && release.enabled
+  const showUpdateButton =
+    release.enabled &&
+    (release.state === 'Ready to update' ||
+      release.state === 'Deferred' ||
+      Boolean(availableText))
+  const updateBlockedByBusy = release.busySessions > 0
+  const updateDisabled = controlsDisabled || isPinned || updateBlockedByBusy
+  const showRollbackButton = release.canRollback && !isPinned
+
+  const openPinForm = () => {
+    setPinDraft(release.pinReason ?? '')
+    setPinFormOpen(true)
+    setConfirmRollback(false)
+    aico.clearActionError()
+  }
+
+  const handlePinSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    const clean = sanitizePinReason(pinDraft)
+    const updated = await aico.setMode('pinned', clean)
+    if (updated) {
+      setPinFormOpen(false)
+    }
+  }
+
+  const handleUnpin = async () => {
+    setPinFormOpen(false)
+    const targetMode = release.enabled ? 'manual' : 'disabled'
+    await aico.setMode(targetMode)
+  }
+
+  const handleModeClick = async (mode: 'auto' | 'manual' | 'pinned') => {
+    setConfirmRollback(false)
+    if (mode === 'pinned') {
+      openPinForm()
+      return
+    }
+    setPinFormOpen(false)
+    if (release.mode === mode) return
+    await aico.setMode(mode)
+  }
+
+  const teamParts: string[] = []
+  if (release.team) {
+    if (release.team.version !== null) {
+      const latest =
+        release.team.latestVersion !== null &&
+        release.team.latestVersion !== release.team.version
+          ? ` of v${release.team.latestVersion}`
+          : ''
+      teamParts.push(`Team rules v${release.team.version}${latest}`)
+    }
+    if (release.team.preservedCount > 0) {
+      teamParts.push(
+        `${release.team.preservedCount} ${release.team.preservedCount === 1 ? 'local edit' : 'local edits'} kept`,
+      )
+    }
+    const toolkit = shortCommit(release.team.toolkitHash)
+    if (toolkit) {
+      teamParts.push(`toolkit ${toolkit}`)
+    }
+  }
+
+  return (
+    <section
+      className={styles.panel}
+      aria-label="Aico release"
+      data-testid="aico-release-panel"
+    >
+      <div className={styles.head}>
+        <strong className={styles.title}>
+          Aico{release.platform ? ` · ${release.platform}` : ''}
+        </strong>
+        <span
+          className={`status-chip ${badge.tone}`}
+          data-state={badge.dataState}
+          data-testid="aico-release-state"
+        >
+          {badge.label}
+        </span>
+      </div>
+
+      <div className={styles.metaBlock}>
+        {(installedText || showAvailable) && (
+          <div
+            className={styles.versionLine}
+            data-testid="aico-release-version"
+          >
+            {installedText && <span>Installed {installedText}</span>}
+            {installedText && showAvailable && ' '}
+            {showAvailable && (
+              <span className={styles.available}>
+                {installedText ? '→ ' : ''}Available {availableText}
+              </span>
+            )}
+          </div>
+        )}
+        {release.detail && !opRunning && (
+          <p className={styles.detailText}>{release.detail}</p>
+        )}
+        {release.checkedAt &&
+          Number.isFinite(Date.parse(release.checkedAt)) && (
+            <small className={styles.checkedAt}>
+              Checked {localTime(release.checkedAt)}
+            </small>
+          )}
+      </div>
+
+      {release.team && (
+        <div className={styles.teamCard} data-testid="aico-team-baseline">
+          <div className={styles.teamLine}>
+            {teamParts.length > 0 ? (
+              <span>{teamParts.join(' · ')}</span>
+            ) : (
+              <span>Team rules synced</span>
+            )}
+          </div>
+          <p className={styles.teamHint}>
+            Personal memories and local edits stay on this machine.
+          </p>
+        </div>
+      )}
+
+      {opRunning && (
+        <div
+          className={styles.opBanner}
+          role="status"
+          aria-live="polite"
+          data-testid="aico-release-op-banner"
+        >
+          <RefreshCw size={14} className={styles.opIcon} aria-hidden="true" />
+          <span>
+            {runningMessage(release.activeOp?.action, aico.reconnecting)}
+          </span>
+        </div>
+      )}
+
+      {!opRunning &&
+        release.activeOp?.status === 'done' &&
+        release.activeOp.detail && (
+          <p
+            className={styles.opDone}
+            role="status"
+            data-testid="aico-release-op-done"
+          >
+            {release.activeOp.detail}
+          </p>
+        )}
+
+      {!opRunning && release.activeOp?.status === 'failed' && (
+        <div
+          className={styles.errorBanner}
+          role="alert"
+          data-testid="aico-release-op-error"
+        >
+          {release.activeOp.detail ||
+            'The last Aico update didn’t finish. Your previous version is still running.'}
+        </div>
+      )}
+
+      {aico.actionError && (
+        <div
+          className={styles.errorBanner}
+          role="alert"
+          data-testid="aico-release-action-error"
+        >
+          {aico.actionError}
+        </div>
+      )}
+
+      <div className={styles.modeRow}>
+        <span className={styles.modeLabel}>Update mode</span>
+        {showSegmentedModes ? (
+          <div
+            className={styles.seg}
+            role="group"
+            aria-label="Aico update mode"
+            data-testid="aico-mode-selector"
+          >
+            {(
+              [
+                { id: 'auto', label: 'Auto' },
+                { id: 'manual', label: 'Manual' },
+                { id: 'pinned', label: 'Pinned' },
+              ] as const
+            ).map((option) => {
+              const pressed =
+                option.id === 'pinned'
+                  ? isPinned
+                  : !isPinned && release.mode === option.id
+              return (
+                <button
+                  key={option.id}
+                  type="button"
+                  aria-pressed={pressed}
+                  disabled={controlsDisabled}
+                  data-testid={`aico-mode-${option.id}`}
+                  className={`${styles.segBtn} ${pressed ? styles.segBtnActive : ''}`}
+                  onClick={() => void handleModeClick(option.id)}
+                >
+                  {option.id === 'pinned' && (
+                    <Pin size={11} aria-hidden="true" />
+                  )}
+                  {option.label}
+                </button>
+              )
+            })}
+          </div>
+        ) : (
+          <div className={styles.modeBadge} data-testid="aico-mode-badge">
+            <span>{installKindNote(release)}</span>
+            {isPinned ? (
+              <button
+                type="button"
+                className="lantern-btn small"
+                disabled={controlsDisabled}
+                data-testid="aico-unpin-btn"
+                onClick={() => void handleUnpin()}
+              >
+                Unpin
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="lantern-btn small"
+                disabled={controlsDisabled}
+                data-testid="aico-pin-btn"
+                onClick={openPinForm}
+              >
+                <Pin size={12} aria-hidden="true" />
+                Pin this version
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {isPinned && !pinFormOpen && (
+        <div className={styles.pinActive} data-testid="aico-pin-summary">
+          <div className={styles.pinActiveBody}>
+            <strong>
+              Pinned
+              {release.pinnedVersion ? ` on ${release.pinnedVersion}` : ''}
+            </strong>
+            {release.pinReason ? (
+              <span className={styles.pinReasonText}>{release.pinReason}</span>
+            ) : (
+              <span className={styles.pinReasonText}>
+                Automatic and remote updates stay paused until you unpin.
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="lantern-btn small ghost"
+            disabled={controlsDisabled}
+            data-testid="aico-pin-edit-note"
+            onClick={openPinForm}
+          >
+            {release.pinReason ? 'Edit note' : 'Add note'}
+          </button>
+        </div>
+      )}
+
+      {pinFormOpen && (
+        <form
+          className={styles.pinForm}
+          data-testid="aico-pin-form"
+          onSubmit={(event) => void handlePinSubmit(event)}
+        >
+          <label className={styles.pinFieldLabel}>
+            <span className={styles.pinFieldHead}>
+              <span>Pin reason (optional)</span>
+              {pinDraft.length > 110 && (
+                <span className={styles.charCount}>
+                  {pinDraft.length}/{PIN_REASON_MAX_LENGTH}
+                </span>
+              )}
+            </span>
+            <input
+              ref={pinInputRef}
+              type="text"
+              className={styles.pinInput}
+              value={pinDraft}
+              maxLength={PIN_REASON_MAX_LENGTH}
+              placeholder="Staying on v3 during client demo"
+              data-testid="aico-pin-reason-input"
+              onChange={(event) => setPinDraft(event.target.value)}
+            />
+          </label>
+          <p className={styles.teamHint}>
+            Automatic and remote updates pause while pinned. This note stays on
+            this machine.
+          </p>
+          <div className={styles.actions}>
+            <button
+              type="submit"
+              className="lantern-btn small primary"
+              disabled={controlsDisabled}
+              data-testid="aico-pin-save"
+            >
+              {aico.modeBusy
+                ? 'Saving…'
+                : isPinned
+                  ? 'Save note'
+                  : 'Pin this version'}
+            </button>
+            <button
+              type="button"
+              className="lantern-btn small ghost"
+              disabled={aico.modeBusy}
+              onClick={() => setPinFormOpen(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </form>
+      )}
+
+      {(release.enabled || showRollbackButton) && (
+        <div className={styles.actions}>
+          {release.enabled && (
+            <button
+              type="button"
+              className="lantern-btn small"
+              disabled={controlsDisabled}
+              data-testid="aico-release-check"
+              onClick={() => {
+                setConfirmRollback(false)
+                void aico.triggerOp('check')
+              }}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              Check
+            </button>
+          )}
+
+          {showUpdateButton && (
+            <button
+              type="button"
+              className={`lantern-btn small ${
+                release.state === 'Ready to update' &&
+                !isPinned &&
+                !updateBlockedByBusy
+                  ? 'primary'
+                  : ''
+              }`}
+              disabled={updateDisabled}
+              data-testid="aico-release-update"
+              onClick={() => {
+                setConfirmRollback(false)
+                void aico.triggerOp('update')
+              }}
+            >
+              Update now
+            </button>
+          )}
+
+          {showRollbackButton && (
+            <button
+              type="button"
+              className="lantern-btn small ghost"
+              disabled={controlsDisabled || updateBlockedByBusy}
+              data-testid="aico-release-rollback"
+              onClick={() => setConfirmRollback((prev) => !prev)}
+            >
+              <RotateCcw size={12} aria-hidden="true" />
+              Roll back
+            </button>
+          )}
+        </div>
+      )}
+
+      {updateBlockedByBusy && (showUpdateButton || showRollbackButton) && (
+        <p className={styles.busyNote} data-testid="aico-release-busy-note">
+          Finish {release.busySessions} active{' '}
+          {release.busySessions === 1 ? 'session' : 'sessions'} before updating.
+          Running sessions aren’t interrupted.
+        </p>
+      )}
+
+      {confirmRollback && showRollbackButton && (
+        <div
+          className={styles.confirmBox}
+          role="region"
+          aria-label="Confirm Aico rollback"
+          data-testid="aico-release-rollback-confirm"
+        >
+          <p>
+            Roll back to the previous Aico version? Aico will briefly restart
+            and reconnect.
+          </p>
+          <div className={styles.actions}>
+            <button
+              type="button"
+              className="lantern-btn small danger"
+              disabled={controlsDisabled || updateBlockedByBusy}
+              data-testid="aico-release-rollback-confirm-btn"
+              onClick={() => {
+                setConfirmRollback(false)
+                void aico.triggerOp('rollback')
+              }}
+            >
+              Confirm rollback
+            </button>
+            <button
+              type="button"
+              className="lantern-btn small ghost"
+              onClick={() => setConfirmRollback(false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {!linked.unavailable && linked.peers.length > 0 && (
+        <div className={styles.peersSection} data-testid="linked-installs">
+          <h4 className="lantern-sec">
+            Linked installs <span className="n">{linked.peers.length}</span>
+          </h4>
+          <ul className={styles.peerList} aria-label="Linked installs">
+            {linked.peers.map((peer) => {
+              const drift = peerDriftBadge(peer)
+              const peerUpdating =
+                peer.activeOp?.status === 'running' ||
+                linked.busyHost === peer.name
+              const peerError =
+                linked.peerErrors[peer.name] ??
+                (peer.activeOp?.status === 'failed'
+                  ? peer.activeOp.detail || 'Update didn’t finish.'
+                  : null)
+              const versionText = peerVersionText(peer)
+              const showRemoteTrigger =
+                peer.canRemoteUpdate && peer.managedByOwner
+              return (
+                <li
+                  key={peer.name}
+                  className={`${styles.peerRow} ${!peer.online ? styles.peerOff : ''}`}
+                  data-testid={`linked-peer-${peer.name}`}
+                >
+                  <div className={styles.peerMain}>
+                    <div className={styles.peerTop}>
+                      <span className={styles.peerName}>
+                        {peer.hostname || peer.name}
+                      </span>
+                      <span className={styles.peerRole}>
+                        {peerKindLabel(peer.kind)}
+                      </span>
+                      <span
+                        className={`status-chip ${drift.tone}`}
+                        title={drift.title}
+                        data-drift={drift.drift}
+                        data-testid={`linked-peer-drift-${peer.name}`}
+                      >
+                        {drift.label}
+                      </span>
+                    </div>
+                    <div className={styles.peerMeta}>
+                      <span className={styles.mono}>{versionText}</span>
+                      {peer.teamVersion !== null && (
+                        <span>· rules v{peer.teamVersion}</span>
+                      )}
+                      {peer.managedByOwner && peer.pinReason && (
+                        <span>· {peer.pinReason}</span>
+                      )}
+                    </div>
+                    {peerError && (
+                      <p className={styles.peerError} role="alert">
+                        {peerError}
+                      </p>
+                    )}
+                  </div>
+                  <div className={styles.peerRight}>
+                    {showRemoteTrigger ? (
+                      <button
+                        type="button"
+                        className={`lantern-btn small ${
+                          peer.drift === 'behind' && !peerUpdating
+                            ? 'primary'
+                            : ''
+                        }`}
+                        disabled={peerUpdating}
+                        data-testid={`linked-peer-update-${peer.name}`}
+                        onClick={() => void linked.triggerPeerUpdate(peer.name)}
+                      >
+                        {peerUpdating ? 'Updating…' : 'Update'}
+                      </button>
+                    ) : !peer.managedByOwner ? (
+                      <span
+                        className={styles.peerCollabNote}
+                        data-testid={`linked-peer-note-${peer.name}`}
+                      >
+                        {peer.kind === 'collaborator-vm'
+                          ? 'Updated on collaborator’s Mac'
+                          : 'Managed separately'}
+                      </span>
+                    ) : null}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
+    </section>
+  )
+}

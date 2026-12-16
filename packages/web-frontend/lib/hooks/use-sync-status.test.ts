@@ -40,4 +40,25 @@ describe('syncLine', () => {
       'Notes sync waiting for the link (not synced yet)',
     )
   })
+
+  it('preserves syncLine cleanly when optional release metadata is attached or absent', () => {
+    expect(
+      syncLine(
+        peer({
+          release: {
+            commit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+            sequence: 3,
+            teamVersion: 2,
+            mode: 'manual',
+            state: 'Current',
+          },
+          releaseObservedAt: 120_000,
+        }),
+        121_000,
+      ),
+    ).toEqual({
+      text: 'Notes synced 2 min ago',
+      warn: false,
+    })
+  })
 })

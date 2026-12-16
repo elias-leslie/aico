@@ -7,6 +7,7 @@ import {
   within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAicoReleaseForTest } from '@/lib/hooks/use-aico-release'
 import { resetProviderUpdatesForTest } from '@/lib/hooks/use-provider-updates'
 import { ProviderSignInPanel } from './ProviderSignIn'
 
@@ -163,11 +164,13 @@ describe('ProviderSignInPanel', () => {
       { name: 'agent-work', state: 'powered_off', sessions: 0, canWake: true },
     ]
     hostFixtures.refetch.mockClear()
+    resetAicoReleaseForTest()
     resetProviderUpdatesForTest()
   })
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    resetAicoReleaseForTest()
     resetProviderUpdatesForTest()
   })
 
@@ -449,7 +452,7 @@ describe('ProviderSignInPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Updates' }))
     const summary = await screen.findByRole('region', { name: 'Aico release' })
     expect(summary).toHaveTextContent('Ready to update')
-    expect(summary).toHaveTextContent('Installed 0.2.10 · Available 0.2.11')
+    expect(summary).toHaveTextContent('Installed 0.2.10 → Available 0.2.11')
     expect(summary).toHaveTextContent(/Checked Dec/)
     expect(screen.getByTestId('update-confirm-run')).toBeDisabled()
     release.state = 'Offline'

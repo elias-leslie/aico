@@ -1,0 +1,527 @@
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  AicoReleaseStatus,
+  LinkedPeersResponse,
+} from '@/lib/api/aico-release'
+import {
+  ACTIVE_OP_POLL_MS,
+  resetAicoReleaseForTest,
+} from '@/lib/hooks/use-aico-release'
+import { AicoReleasePanel } from './AicoReleasePanel'
+
+function makeGuestRelease(
+  overrides: Partial<AicoReleaseStatus> = {},
+): AicoReleaseStatus {
+  return {
+    platform: 'linux-arm64',
+    enabled: true,
+    installKind: 'collab-guest',
+    mode: 'manual',
+    state: 'Ready to update',
+    installed: '2-111122223333',
+    installedCommit: '1111222233334444555566667777888899990000',
+    installedSequence: 2,
+    available: '3-abcd1234ef56',
+    availableCommit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+    pinReason: null,
+    pinnedVersion: null,
+    canRollback: true,
+    busySessions: 0,
+    detail: 'Signed release #3 is ready.',
+    checkedAt: '2026-12-16T12:00:00Z',
+    team: {
+      version: 2,
+      latestVersion: 3,
+      projects: ['seeyousunday'],
+      preservedCount: 2,
+      toolkitHash: 'fedcba9876543210fedcba9876543210',
+    },
+    activeOp: null,
+    ...overrides,
+  }
+}
+
+function makeLinkedPeers(): LinkedPeersResponse {
+  return {
+    local: {
+      name: 'davion-sidarli',
+      commit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+      sequence: 3,
+      teamVersion: 3,
+      mode: 'disabled',
+    },
+    peers: [
+      {
+        name: 'aico',
+        hostname: 'aico',
+        kind: 'standby',
+        online: true,
+        hostState: 'connected',
+        managedByOwner: true,
+        canRemoteUpdate: true,
+        drift: 'behind',
+        installedCommit: '1111222233334444555566667777888899990000',
+        installedSequence: 2,
+        teamVersion: 2,
+        mode: 'auto',
+        pinReason: null,
+        available: '3-abcd1234ef56',
+        observedAt: '2026-12-16T12:00:00Z',
+        detail: '',
+        activeOp: null,
+      },
+      {
+        name: 'collab-kasadis-gem',
+        hostname: 'collab-kasadis-gem.summitflow.dev',
+        kind: 'hosted-guest',
+        online: true,
+        hostState: 'connected',
+        managedByOwner: true,
+        canRemoteUpdate: false,
+        drift: 'pinned',
+        installedCommit: '2222333344445555666677778888999900001111',
+        installedSequence: 2,
+        teamVersion: 2,
+        mode: 'pinned',
+        pinReason: 'Demo freeze',
+        available: '3-abcd1234ef56',
+        observedAt: '2026-12-16T12:00:00Z',
+        detail: '',
+        activeOp: null,
+      },
+      {
+        name: 'collab-nate-mbp',
+        hostname: 'collab-nate-mbp.summitflow.dev',
+        kind: 'collaborator-vm',
+        online: true,
+        hostState: 'connected',
+        managedByOwner: false,
+        canRemoteUpdate: true, // Defense in depth: even if mis-set, !managedByOwner must never show Update!
+        drift: 'behind',
+        installedCommit: '3333444455556666777788889999000011112222',
+        installedSequence: 1,
+        teamVersion: 1,
+        mode: 'manual',
+        pinReason: null,
+        available: '3-abcd1234ef56',
+        observedAt: '2026-12-16T12:00:00Z',
+        detail: '',
+        activeOp: null,
+      },
+      {
+        name: 'collab-legacy-mac',
+        hostname: 'collab-legacy.summitflow.dev',
+        kind: 'collaborator-vm',
+        online: true,
+        hostState: 'connected',
+        managedByOwner: false,
+        canRemoteUpdate: false,
+        drift: 'unknown',
+        installedCommit: null,
+        installedSequence: null,
+        teamVersion: null,
+        mode: null,
+        pinReason: null,
+        available: null,
+        observedAt: null,
+        detail: '',
+        activeOp: null,
+      },
+      {
+        name: 'agent-work',
+        hostname: 'agent-work',
+        kind: 'worker',
+        online: false,
+        hostState: 'powered_off',
+        managedByOwner: true,
+        canRemoteUpdate: false,
+        drift: 'offline',
+        installedCommit: null,
+        installedSequence: null,
+        teamVersion: null,
+        mode: null,
+        pinReason: null,
+        available: null,
+        observedAt: null,
+        detail: '',
+        activeOp: null,
+      },
+    ],
+  }
+}
+
+describe('AicoReleasePanel', () => {
+  beforeEach(() => {
+    resetAicoReleaseForTest()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    resetAicoReleaseForTest()
+  })
+
+  it('renders source SHA, sequence, team rules, and handles Auto / Manual / Pin (+ reason) switching', async () => {
+    const modePosts: Array<{ mode: string; reason?: string }> = []
+    let current = makeGuestRelease()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') return Response.json(current)
+        if (url === '/api/collab/release/mode' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            mode: 'auto' | 'manual' | 'pinned'
+            reason?: string
+          }
+          modePosts.push(body)
+          current = makeGuestRelease({
+            mode: body.mode,
+            state: body.mode === 'pinned' ? 'Pinned' : 'Ready to update',
+            pinReason: body.mode === 'pinned' ? (body.reason ?? null) : null,
+            pinnedVersion: body.mode === 'pinned' ? '2-111122223333' : null,
+          })
+          return Response.json(current)
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const { container } = render(<AicoReleasePanel open />)
+
+    expect(await screen.findByTestId('aico-release-panel')).toBeVisible()
+    expect(screen.getByTestId('aico-release-version')).toHaveTextContent(
+      'Installed 11112222 · release #2 → Available 3-abcd1234ef56',
+    )
+    expect(screen.getByTestId('aico-team-baseline')).toHaveTextContent(
+      'Team rules v2 of v3 · 2 local edits kept · toolkit fedcba98',
+    )
+    expect(screen.getByTestId('aico-team-baseline')).toHaveTextContent(
+      'Personal memories and local edits stay on this machine.',
+    )
+
+    // Manual is active by default
+    expect(screen.getByTestId('aico-mode-manual')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    // Switch to Auto
+    fireEvent.click(screen.getByTestId('aico-mode-auto'))
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-mode-auto')).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      ),
+    )
+    expect(modePosts[0]).toEqual({ mode: 'auto' })
+
+    // Switch to Pinned with optional reason
+    fireEvent.click(screen.getByTestId('aico-mode-pinned'))
+    const reasonInput = await screen.findByTestId('aico-pin-reason-input')
+    fireEvent.change(reasonInput, {
+      target: { value: 'Staying on v2 during client demo' },
+    })
+    fireEvent.click(screen.getByTestId('aico-pin-save'))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-pin-summary')).toHaveTextContent(
+        'Staying on v2 during client demo',
+      ),
+    )
+    expect(modePosts[1]).toEqual({
+      mode: 'pinned',
+      reason: 'Staying on v2 during client demo',
+    })
+    expect(screen.getByTestId('aico-release-update')).toBeDisabled()
+    expect(screen.queryByTestId('aico-release-rollback')).toBeNull()
+
+    // Unpin back to Manual
+    fireEvent.click(screen.getByTestId('aico-mode-manual'))
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-mode-manual')).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      ),
+    )
+    expect(modePosts[2]).toEqual({ mode: 'manual' })
+
+    // ui-spec.json copy guard
+    expect(container.textContent).not.toMatch(
+      /\b(terminal|tmux|websockets?|panes?|A[- ]?Term)\b/i,
+    )
+  })
+
+  it('allows pinning and unpinning on workstation/standby hosts without a signed channel', async () => {
+    const modePosts: Array<{ mode: string; reason?: string }> = []
+    let current = makeGuestRelease({
+      installKind: 'workstation',
+      enabled: false,
+      mode: 'disabled',
+      state: 'Disabled',
+      available: null,
+      availableCommit: null,
+      canRollback: false,
+      team: null,
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') return Response.json(current)
+        if (url === '/api/collab/release/mode' && init?.method === 'POST') {
+          const body = JSON.parse(String(init.body)) as {
+            mode: 'disabled' | 'pinned'
+            reason?: string
+          }
+          modePosts.push(body)
+          current = makeGuestRelease({
+            ...current,
+            mode: body.mode,
+            state: body.mode === 'pinned' ? 'Pinned' : 'Disabled',
+            pinReason: body.mode === 'pinned' ? (body.reason ?? null) : null,
+          })
+          return Response.json(current)
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    render(<AicoReleasePanel open />)
+    expect(await screen.findByTestId('aico-mode-badge')).toHaveTextContent(
+      'Primary workstation',
+    )
+    expect(screen.queryByTestId('aico-mode-selector')).toBeNull()
+
+    fireEvent.click(screen.getByTestId('aico-pin-btn'))
+    fireEvent.change(await screen.findByTestId('aico-pin-reason-input'), {
+      target: { value: 'Hold workstation build' },
+    })
+    fireEvent.click(screen.getByTestId('aico-pin-save'))
+
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-unpin-btn')).toBeVisible(),
+    )
+    expect(modePosts[0]).toEqual({
+      mode: 'pinned',
+      reason: 'Hold workstation build',
+    })
+
+    fireEvent.click(screen.getByTestId('aico-unpin-btn'))
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-pin-btn')).toBeVisible(),
+    )
+    expect(modePosts[1]).toEqual({ mode: 'disabled' })
+  })
+
+  it('blocks Update now while sessions are busy, runs Check and Rollback with confirmation, and polls Update across restart', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    const opCalls: string[] = []
+    let release = makeGuestRelease({ busySessions: 2, state: 'Deferred' })
+    let pollAfterUpdate = 0
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') {
+          if (opCalls.includes('update')) {
+            pollAfterUpdate += 1
+            if (pollAfterUpdate === 1) {
+              throw new TypeError('Failed to fetch')
+            }
+            return Response.json(
+              makeGuestRelease({
+                state: 'Current',
+                installed: '3-abcd1234ef56',
+                installedCommit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+                installedSequence: 3,
+                available: null,
+                availableCommit: null,
+                busySessions: 0,
+                activeOp: {
+                  id: 'op-upd',
+                  action: 'update',
+                  startedAt: '2026-12-16T12:01:00Z',
+                  finishedAt: '2026-12-16T12:01:10Z',
+                  status: 'done',
+                  detail: 'Updated to release #3.',
+                },
+              }),
+            )
+          }
+          return Response.json(release)
+        }
+        if (url.startsWith('/api/collab/release/') && init?.method === 'POST') {
+          const action = url.split('/').pop() as 'check' | 'update' | 'rollback'
+          opCalls.push(action)
+          return Response.json(
+            {
+              op: {
+                id: `op-${action}`,
+                action,
+                startedAt: '2026-12-16T12:01:00Z',
+                status: action === 'update' ? 'running' : 'done',
+                detail:
+                  action === 'check'
+                    ? 'Checked channel.'
+                    : action === 'rollback'
+                      ? 'Rolled back.'
+                      : undefined,
+              },
+            },
+            { status: 202 },
+          )
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const { rerender } = render(<AicoReleasePanel open refreshSignal={0} />)
+    expect(await screen.findByTestId('aico-release-state')).toHaveTextContent(
+      'Deferred (busy)',
+    )
+    expect(screen.getByTestId('aico-release-update')).toBeDisabled()
+    expect(screen.getByTestId('aico-release-busy-note')).toHaveTextContent(
+      'Finish 2 active sessions before updating.',
+    )
+
+    // Check works even when sessions are active
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('aico-release-check'))
+    })
+    expect(opCalls).toContain('check')
+
+    // Clear busy sessions and refresh
+    release = makeGuestRelease({ busySessions: 0, state: 'Ready to update' })
+    rerender(<AicoReleasePanel open refreshSignal={1} />)
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-release-update')).toBeEnabled(),
+    )
+
+    // Roll back asks for inline confirmation before posting
+    fireEvent.click(screen.getByTestId('aico-release-rollback'))
+    expect(screen.getByTestId('aico-release-rollback-confirm')).toBeVisible()
+    expect(opCalls).not.toContain('rollback')
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('aico-release-rollback-confirm-btn'))
+    })
+    expect(opCalls).toContain('rollback')
+
+    // Update now shows reconnect banner across simulated restart, then settles
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('aico-release-update'))
+    })
+    expect(screen.getByTestId('aico-release-op-banner')).toHaveTextContent(
+      'Updating Aico… Aico will reconnect once restart finishes.',
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
+    })
+    expect(screen.getByTestId('aico-release-op-banner')).toHaveTextContent(
+      /Reconnecting to Aico/,
+    )
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
+    })
+    expect(screen.getByTestId('aico-release-state')).toHaveTextContent(
+      'Current',
+    )
+    expect(screen.getByTestId('aico-release-op-done')).toHaveTextContent(
+      'Updated to release #3.',
+    )
+  })
+
+  it('renders Linked installs with strict owner-only remote update gating, fa6413c5 Unknown peer, and calm off hosts', async () => {
+    const remoteCalls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') {
+          return Response.json(
+            makeGuestRelease({ state: 'Current', available: null }),
+          )
+        }
+        if (url === '/api/collab/releases/peers') {
+          return Response.json(makeLinkedPeers())
+        }
+        if (
+          url.startsWith('/api/collab/releases/peers/') &&
+          url.endsWith('/update') &&
+          init?.method === 'POST'
+        ) {
+          remoteCalls.push(url)
+          return Response.json(
+            {
+              id: 'rem-1',
+              host: 'aico',
+              status: 'running',
+              detail: 'Updating',
+            },
+            { status: 202 },
+          )
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    render(<AicoReleasePanel open />)
+    const list = await screen.findByTestId('linked-installs')
+
+    // Standby (owner-managed & canRemoteUpdate=true) gets one-click Update button
+    const standbyRow = within(list).getByTestId('linked-peer-aico')
+    expect(standbyRow).toHaveTextContent('Standby')
+    expect(
+      within(standbyRow).getByTestId('linked-peer-drift-aico'),
+    ).toHaveTextContent('Behind')
+    const updateStandby = within(standbyRow).getByTestId(
+      'linked-peer-update-aico',
+    )
+    await act(async () => {
+      fireEvent.click(updateStandby)
+    })
+    expect(remoteCalls).toEqual(['/api/collab/releases/peers/aico/update'])
+
+    // Hosted guest pinned: shows owner pin reason and no Update button
+    const hostedRow = within(list).getByTestId('linked-peer-collab-kasadis-gem')
+    expect(hostedRow).toHaveTextContent('Pinned')
+    expect(hostedRow).toHaveTextContent('Demo freeze')
+    expect(
+      within(hostedRow).queryByTestId('linked-peer-update-collab-kasadis-gem'),
+    ).toBeNull()
+
+    // Collaborator VM: strictly zero remote Update button even when behind
+    const nateRow = within(list).getByTestId('linked-peer-collab-nate-mbp')
+    expect(nateRow).toHaveTextContent('Collaborator VM')
+    expect(
+      within(nateRow).queryByTestId('linked-peer-update-collab-nate-mbp'),
+    ).toBeNull()
+    expect(
+      within(nateRow).getByTestId('linked-peer-note-collab-nate-mbp'),
+    ).toHaveTextContent('Updated on collaborator’s Mac')
+
+    // Legacy fa6413c5 peer without release metadata -> Version unknown + Unknown chip
+    const legacyRow = within(list).getByTestId('linked-peer-collab-legacy-mac')
+    expect(legacyRow).toHaveTextContent('Version unknown')
+    expect(
+      within(legacyRow).getByTestId('linked-peer-drift-collab-legacy-mac'),
+    ).toHaveTextContent('Unknown')
+
+    // Powered-off worker stays calm (Off, never Failed/Late)
+    const offRow = within(list).getByTestId('linked-peer-agent-work')
+    expect(offRow).toHaveTextContent('Off')
+    expect(offRow).not.toHaveTextContent(/failed|late/i)
+  })
+})

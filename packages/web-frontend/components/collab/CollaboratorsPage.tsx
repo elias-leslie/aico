@@ -3,6 +3,14 @@
 import { Check, Copy, Plus, RefreshCw, Shield, ShieldCheck } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  compactPeerDriftChip,
+  type LinkedPeerRelease,
+  peerDriftBadge,
+  peerKindLabel,
+  peerVersionText,
+  type ReleaseChipTone,
+} from '@/lib/api/aico-release'
+import {
   approveCollabPeer,
   type CollabInvite,
   type CollabOverview,
@@ -15,6 +23,7 @@ import {
   type UserPermissions,
   updateCollabUser,
 } from '@/lib/api/collab'
+import { useLinkedReleases } from '@/lib/hooks/use-aico-release'
 import {
   Actions,
   type Chip,
@@ -60,8 +69,27 @@ function inviteChip(status: CollabInvite['status']): {
   }
 }
 
+function toKitChip(tone: ReleaseChipTone): Chip {
+  if (tone === 'unknown') return 'off'
+  return tone
+}
+
+function findPeerForInvite(
+  invite: CollabInvite,
+  peers: readonly LinkedPeerRelease[],
+): LinkedPeerRelease | undefined {
+  const slug = invite.enrolledDevice ?? invite.deviceSlug
+  const expectedName = slug ? `collab-${slug}` : null
+  return peers.find(
+    (peer) =>
+      (expectedName !== null && peer.name === expectedName) ||
+      (invite.peerHostname !== null && peer.hostname === invite.peerHostname),
+  )
+}
+
 export function CollaboratorsPage() {
   const [data, setData] = useState<CollabOverview | null>(null)
+  const linked = useLinkedReleases(Boolean(data))
   const [loadError, setLoadError] = useState('')
   const [checking, setChecking] = useState(true)
   const [asOf, setAsOf] = useState('')
@@ -206,6 +234,9 @@ export function CollaboratorsPage() {
   const ownerCount = (data?.users ?? []).filter(
     (u) => u.role === 'owner',
   ).length
+  const linkedHubs = linked.peers.filter(
+    (peer) => peer.kind === 'collaborator-vm' || peer.kind === 'hosted-guest',
+  )
 
   return (
     <div className={kit.page}>
@@ -228,7 +259,10 @@ export function CollaboratorsPage() {
           type="button"
           className="lantern-btn small"
           disabled={checking || !!busyKey}
-          onClick={() => void load()}
+          onClick={() => {
+            void load()
+            if (!linked.unavailable) void linked.refresh()
+          }}
         >
           <RefreshCw size={14} aria-hidden="true" />
           Refresh
@@ -385,14 +419,34 @@ export function CollaboratorsPage() {
             ) : (
               data.invites.map((inv) => {
                 const state = inviteChip(inv.status)
+                const peer =
+                  inv.status === 'paired'
+                    ? findPeerForInvite(inv, linked.peers)
+                    : undefined
+                const driftChip = peer ? compactPeerDriftChip(peer) : null
+                const baseMeta = inv.peerHostname
+                  ? `${inv.peerHostname} · ${inv.domainMode === 'custom' ? 'custom domain' : 'managed domain'}`
+                  : 'browser access'
                 return (
                   <Row
                     key={inv.id}
                     name={`${inv.name} (${inv.email})`}
                     meta={
-                      inv.peerHostname
-                        ? `${inv.peerHostname} · ${inv.domainMode === 'custom' ? 'custom domain' : 'managed domain'}`
-                        : 'browser access'
+                      driftChip && peer ? (
+                        <span className={styles.metaWithChip}>
+                          <span>{baseMeta}</span>
+                          <span
+                            className={`status-chip ${driftChip.tone} ${styles.inlineChip}`}
+                            data-testid={`collab-invite-release-${peer.name}`}
+                            data-drift={driftChip.drift}
+                            title={driftChip.title}
+                          >
+                            {driftChip.compactLabel}
+                          </span>
+                        </span>
+                      ) : (
+                        baseMeta
+                      )
                     }
                     chip={state.chip}
                     chipText={
@@ -446,6 +500,77 @@ export function CollaboratorsPage() {
               })
             )}
           </Group>
+
+          {!linked.unavailable && linkedHubs.length > 0 && (
+            <Group title="Linked hubs" count={linkedHubs.length}>
+              {linkedHubs.map((peer) => {
+                const drift = peerDriftBadge(peer)
+                const peerUpdating =
+                  peer.activeOp?.status === 'running' ||
+                  linked.busyHost === peer.name
+                const peerError =
+                  linked.peerErrors[peer.name] ??
+                  (peer.activeOp?.status === 'failed'
+                    ? peer.activeOp.detail || 'Update didn’t finish.'
+                    : null)
+                const showRemoteTrigger =
+                  peer.canRemoteUpdate && peer.managedByOwner
+                const metaParts = [
+                  peerKindLabel(peer.kind),
+                  peerVersionText(peer),
+                  peer.teamVersion !== null ? `rules v${peer.teamVersion}` : '',
+                  peer.managedByOwner && peer.pinReason ? peer.pinReason : '',
+                ].filter(Boolean)
+                return (
+                  <Row
+                    key={peer.name}
+                    id={`linked-hub-${peer.name}`}
+                    name={peer.hostname || peer.name}
+                    meta={
+                      <span
+                        data-testid={`collab-peer-release-${peer.name}`}
+                        data-drift={peer.drift}
+                      >
+                        {metaParts.join(' · ')}
+                      </span>
+                    }
+                    chip={peer.online ? toKitChip(drift.tone) : 'off'}
+                    chipText={drift.label}
+                    chipTitle={drift.title}
+                  >
+                    {peer.detail && <Quiet>{peer.detail}</Quiet>}
+                    {peerError && <Notice failed>{peerError}</Notice>}
+                    {showRemoteTrigger ? (
+                      <Actions>
+                        <button
+                          type="button"
+                          className={`lantern-btn small ${
+                            peer.drift === 'behind' && !peerUpdating
+                              ? 'primary'
+                              : ''
+                          }`}
+                          disabled={peerUpdating}
+                          data-testid={`collab-peer-update-${peer.name}`}
+                          onClick={() =>
+                            void linked.triggerPeerUpdate(peer.name)
+                          }
+                        >
+                          {peerUpdating ? 'Updating…' : 'Update'}
+                        </button>
+                      </Actions>
+                    ) : !peer.managedByOwner ? (
+                      <Quiet>
+                        <span data-testid={`collab-peer-note-${peer.name}`}>
+                          Updated on collaborator’s Mac.
+                        </span>
+                      </Quiet>
+                    ) : null}
+                  </Row>
+                )
+              })}
+            </Group>
+          )}
+
           <CollabSyncCard
             status={data?.collabStateSync}
             onUpdated={handleStateSyncUpdated}

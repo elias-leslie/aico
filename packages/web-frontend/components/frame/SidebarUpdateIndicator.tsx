@@ -2,6 +2,8 @@
 
 import { ArrowUp, Check } from 'lucide-react'
 import { lazy, Suspense, useState } from 'react'
+import { combineUpdateIndicators } from '@/lib/api/aico-release'
+import { useAicoRelease } from '@/lib/hooks/use-aico-release'
 import { useOwnerQueries } from '@/lib/hooks/use-auth-session'
 import { useProviderUpdates } from '@/lib/hooks/use-provider-updates'
 import styles from './SidebarUpdateIndicator.module.css'
@@ -17,17 +19,18 @@ const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 
 /**
  * Owner-only footer `↑` button mounted in `SidebarFooter`'s `data-slot="footer-updates"`.
- * Hidden until >=1 tool on an owned hub is behind (or an update is running / failed / settling).
+ * Hidden until Aico or >=1 tool on an owned hub is behind (or an update is running / failed / settling).
  */
 export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
   const enabled = useOwnerQueries()
   const updates = useProviderUpdates(enabled)
+  const aico = useAicoRelease(enabled)
   const [sheetOpen, setSheetOpen] = useState(false)
 
   if (!enabled) return null
-  if (updates.indicator.kind === 'hidden' && !sheetOpen) return null
+  const indicator = combineUpdateIndicators(updates.indicator, aico.status)
+  if (indicator.kind === 'hidden' && !sheetOpen) return null
 
-  const { indicator } = updates
   const progressRatio =
     indicator.kind === 'running'
       ? Math.max(0.15, indicator.completed / Math.max(indicator.total, 1))
@@ -35,7 +38,7 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
   const dashOffset = RING_CIRCUMFERENCE * (1 - progressRatio)
 
   const testId = rail ? 'rail-updates' : 'footer-updates'
-  const label = indicator.kind === 'hidden' ? 'Tool updates' : indicator.label
+  const label = indicator.kind === 'hidden' ? 'Updates' : indicator.label
 
   return (
     <>
@@ -53,6 +56,13 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
             setSheetOpen(true)
             if (!updates.isChecking && !updates.activeRun)
               void updates.refresh()
+            if (
+              !aico.unavailable &&
+              !aico.isRefreshing &&
+              aico.status?.activeOp?.status !== 'running'
+            ) {
+              void aico.refresh()
+            }
           }}
         >
           {indicator.kind === 'running' && (

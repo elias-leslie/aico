@@ -6,6 +6,7 @@ import {
   waitFor,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAicoReleaseForTest } from '@/lib/hooks/use-aico-release'
 import { CollaboratorsPage } from './CollaboratorsPage'
 import { InviteJoinPage } from './InviteJoinPage'
 
@@ -105,11 +106,14 @@ const overviewMock = {
 
 describe('CollaboratorsPage and InviteJoinPage', () => {
   beforeEach(() => {
+    resetAicoReleaseForTest()
     vi.restoreAllMocks()
   })
 
   afterEach(() => {
     cleanup()
+    vi.unstubAllGlobals()
+    resetAicoReleaseForTest()
   })
 
   it('shows a load failure without inventing empty invitations or counts and retries', async () => {
@@ -837,5 +841,124 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     await waitFor(() => {
       expect(syncRunCount).toBe(1)
     })
+  })
+
+  it('shows linked hub drift chips with owner-only Update on hosted guests and calm read-only status on collaborator VMs', async () => {
+    const remoteUpdates: string[] = []
+    const pairedOverview = {
+      ...overviewMock,
+      invites: [
+        {
+          ...overviewMock.invites[0]!,
+          status: 'paired' as const,
+        },
+      ],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab') {
+          return Response.json(pairedOverview)
+        }
+        if (url === '/api/collab/releases/peers') {
+          return Response.json({
+            local: {
+              name: 'davion-sidarli',
+              commit: 'abcd1234ef567890',
+              sequence: 3,
+              teamVersion: 2,
+              mode: 'disabled',
+            },
+            peers: [
+              {
+                name: 'collab-kasadis-gem',
+                hostname: 'collab-kasadis-gem.summitflow.dev',
+                kind: 'hosted-guest',
+                online: true,
+                hostState: 'connected',
+                managedByOwner: true,
+                canRemoteUpdate: true,
+                drift: 'behind',
+                installedCommit: '1111222233334444',
+                installedSequence: 2,
+                teamVersion: 1,
+                mode: 'auto',
+                pinReason: null,
+                available: '3-abcd1234',
+                observedAt: '2026-12-16T12:00:00Z',
+                detail: 'Update available.',
+                activeOp: null,
+              },
+              {
+                name: 'collab-nate-mbp',
+                hostname: 'collab-nate-mbp.summitflow.dev',
+                kind: 'collaborator-vm',
+                online: true,
+                hostState: 'connected',
+                managedByOwner: false,
+                canRemoteUpdate: false,
+                drift: 'unknown',
+                installedCommit: null,
+                installedSequence: null,
+                teamVersion: null,
+                mode: null,
+                pinReason: null,
+                available: null,
+                observedAt: null,
+                detail: '',
+                activeOp: null,
+              },
+            ],
+          })
+        }
+        if (
+          url === '/api/collab/releases/peers/collab-kasadis-gem/update' &&
+          init?.method === 'POST'
+        ) {
+          remoteUpdates.push(url)
+          return Response.json(
+            {
+              id: 'rem-gem',
+              host: 'collab-kasadis-gem',
+              status: 'running',
+              detail: 'Updating hosted guest…',
+            },
+            { status: 202 },
+          )
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    render(<CollaboratorsPage />)
+    expect(
+      await screen.findByTestId('collab-invite-release-collab-nate-mbp'),
+    ).toHaveTextContent('Aico unknown')
+
+    const hostedMeta = await screen.findByTestId(
+      'collab-peer-release-collab-kasadis-gem',
+    )
+    expect(hostedMeta).toHaveTextContent('Hosted guest · 11112222 · #2')
+    fireEvent.click(hostedMeta)
+    fireEvent.click(
+      await screen.findByTestId('collab-peer-update-collab-kasadis-gem'),
+    )
+    await waitFor(() =>
+      expect(remoteUpdates).toEqual([
+        '/api/collab/releases/peers/collab-kasadis-gem/update',
+      ]),
+    )
+
+    const nateMeta = screen.getByTestId('collab-peer-release-collab-nate-mbp')
+    expect(nateMeta).toHaveTextContent('Collaborator VM · Version unknown')
+    fireEvent.click(nateMeta)
+    expect(
+      await screen.findByTestId('collab-peer-note-collab-nate-mbp'),
+    ).toHaveTextContent('Updated on collaborator’s Mac.')
+    expect(
+      screen.queryByTestId('collab-peer-update-collab-nate-mbp'),
+    ).toBeNull()
   })
 })

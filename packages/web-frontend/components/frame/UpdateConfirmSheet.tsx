@@ -1,6 +1,5 @@
 'use client'
 
-import { localTime } from '@aico/shared/time'
 import * as Dialog from '@radix-ui/react-dialog'
 import { AlertTriangle, Check, RefreshCw } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
@@ -13,71 +12,9 @@ import {
   type UpdateTargetOutcome,
   type UpdateTargetSelection,
 } from '@/lib/api/provider-updates'
-import { ApiError, apiFetch } from '@/lib/api-fetch'
 import { SheetHandle, SheetTitleBar } from '../SheetChrome'
+import { AicoReleasePanel } from './AicoReleasePanel'
 import styles from './UpdateConfirmSheet.module.css'
-
-interface Release {
-  state: 'Disabled' | 'Current' | 'Ready to update' | 'Offline' | 'Fault'
-  installed: string | null
-  available: string | null
-  detail: string
-  checkedAt: string | null
-  platform: string
-  enabled: boolean
-}
-
-function ReleaseSummary() {
-  const [release, setRelease] = useState<Release | null>()
-  const [error, setError] = useState(false)
-  useEffect(() => {
-    const request = new AbortController()
-    void apiFetch<Release>('/api/collab/release', {
-      signal: request.signal,
-      cache: 'no-store',
-    })
-      .then(setRelease)
-      .catch((failure) => {
-        if (request.signal.aborted) return
-        if (failure instanceof ApiError && [403, 404].includes(failure.status))
-          setRelease(null)
-        else setError(true)
-      })
-    return () => request.abort()
-  }, [])
-  if (release === null) return null
-  if (!release)
-    return (
-      <p className={styles.quiet} role="status">
-        {error
-          ? 'Couldn’t check the Aico release.'
-          : 'Checking the Aico release…'}
-      </p>
-    )
-  const { state, platform, installed, available, checkedAt, detail } = release
-  return (
-    <section className={styles.release} aria-label="Aico release">
-      <div className={styles.rowTop}>
-        <strong>Aico · {platform}</strong>
-        <span data-state={state}>{state}</span>
-      </div>
-      {(installed || available) && (
-        <div className={styles.version}>
-          {[
-            installed && `Installed ${installed}`,
-            available && `Available ${available}`,
-          ]
-            .filter(Boolean)
-            .join(' · ')}
-        </div>
-      )}
-      {detail && <p>{detail}</p>}
-      {checkedAt && Number.isFinite(Date.parse(checkedAt)) && (
-        <small>Checked {localTime(checkedAt)}</small>
-      )}
-    </section>
-  )
-}
 
 export interface UpdateConfirmSheetProps {
   open: boolean
@@ -216,7 +153,7 @@ export function UpdateConfirmSheet({
           <SheetTitleBar title="Updates" />
 
           <div className={styles.body}>
-            <ReleaseSummary key={releaseCheck} />
+            <AicoReleasePanel open={open} refreshSignal={releaseCheck} />
             <h3 className={styles.tool}>Tool updates</h3>
             {error && (
               <div className={styles.errorBanner} role="alert">

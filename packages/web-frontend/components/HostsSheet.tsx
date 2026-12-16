@@ -5,6 +5,11 @@ import { useQueryClient } from '@tanstack/react-query'
 import { clsx } from 'clsx'
 import Link from 'next/link'
 import { type ReactNode, useState } from 'react'
+import {
+  compactPeerDriftChip,
+  type LinkedPeerRelease,
+} from '@/lib/api/aico-release'
+import { useLinkedReleases } from '@/lib/hooks/use-aico-release'
 import { HostCallError, powerHost, trustHost } from '@/lib/hooks/use-host-admin'
 import {
   type HostChoice,
@@ -105,6 +110,7 @@ export function HostsSheet({
   const isMobile = useMediaQuery('(max-width: 767px)')
   const { hosts, isLoading, isError, refetch } = useHosts(open)
   const syncing = useSyncStatus(open)
+  const linked = useLinkedReleases(open)
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -159,6 +165,9 @@ export function HostsSheet({
                     key={host.name}
                     host={host}
                     sync={syncing.find((peer) => peer.name === host.name)}
+                    releasePeer={linked.peers.find(
+                      (peer) => peer.name === host.name,
+                    )}
                     onNavigate={() => onOpenChange(false)}
                   />
                 ))}
@@ -174,16 +183,19 @@ export function HostsSheet({
 function HostCard({
   host,
   sync,
+  releasePeer,
   onNavigate,
 }: {
   host: HostChoice
   sync?: PeerSync
+  releasePeer?: LinkedPeerRelease
   onNavigate: () => void
 }) {
   const queryClient = useQueryClient()
   const status = hostStatus(host)
   const starting = isStarting(host)
   const connected = host.state === 'connected' && !starting
+  const driftChip = connected ? compactPeerDriftChip(releasePeer, sync) : null
   const [busy, setBusy] = useState<'on' | 'off' | 'trust' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [confirm, setConfirm] = useState<Confirm | null>(null)
@@ -291,6 +303,16 @@ function HostCard({
         <Chip tone={status.tone} testId="host-status">
           {status.text}
         </Chip>
+        {driftChip && (
+          <span
+            data-testid={`host-release-${host.name}`}
+            data-drift={driftChip.drift}
+            className={`status-chip ${driftChip.tone}`}
+            title={driftChip.title}
+          >
+            {driftChip.compactLabel}
+          </span>
+        )}
         <div className="ml-auto flex flex-wrap gap-2">
           {host.state === 'identity_changed' && !starting && (
             <button

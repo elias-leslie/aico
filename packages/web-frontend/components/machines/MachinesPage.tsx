@@ -4,6 +4,11 @@ import { RefreshCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { ConfirmationDialog } from '@/components/ConfirmationDialog'
 import styles from '@/components/pages/FullPage.module.css'
+import {
+  compactPeerDriftChip,
+  type LinkedPeerRelease,
+} from '@/lib/api/aico-release'
+import { useLinkedReleases } from '@/lib/hooks/use-aico-release'
 import { awayAll, useAwayStatus } from '@/lib/hooks/use-machine-guests'
 import { useMachineList } from '@/lib/hooks/use-machine-list'
 import {
@@ -45,6 +50,11 @@ export function MachinesPage({ selected }: { selected?: string } = {}) {
     now,
   } = useMachineList()
   const awaySetup = useAwayStatus()
+  const linked = useLinkedReleases(true)
+  const refreshAll = () => {
+    refresh()
+    if (!linked.unavailable) void linked.refresh()
+  }
   const [askAway, setAskAway] = useState(false)
   const [awayState, setAwayState] = useState<'idle' | 'starting' | 'started'>(
     'idle',
@@ -91,6 +101,11 @@ export function MachinesPage({ selected }: { selected?: string } = {}) {
             key={machine.key}
             machine={machine}
             selected={selected === machine.key}
+            releasePeer={linked.peers.find(
+              (peer) =>
+                peer.name === (machine.host ?? machine.key) ||
+                peer.name === machine.key,
+            )}
             onChanged={moved}
           />
         ))}
@@ -128,7 +143,7 @@ export function MachinesPage({ selected }: { selected?: string } = {}) {
             type="button"
             className="lantern-btn ghost small"
             disabled={refreshing}
-            onClick={refresh}
+            onClick={refreshAll}
           >
             <RefreshCw
               className="h-3.5 w-3.5"
@@ -255,10 +270,12 @@ export function MachinesPage({ selected }: { selected?: string } = {}) {
 function MachineRow({
   machine,
   selected,
+  releasePeer,
   onChanged,
 }: {
   machine: Machine
   selected: boolean
+  releasePeer?: LinkedPeerRelease
   onChanged: () => void
 }) {
   const ref = useRef<HTMLLIElement>(null)
@@ -268,6 +285,8 @@ function MachineRow({
   const controls = useMachineControls(machine, onChanged)
   const guest = machine.guest
   const name = machine.name
+  const driftChip =
+    machine.up === 'on' ? compactPeerDriftChip(releasePeer) : null
   const sessionsText =
     machine.sessions === null
       ? ''
@@ -323,6 +342,16 @@ function MachineRow({
               name={machine.name}
               className={mine.plainTag}
             />
+          )}
+          {driftChip && (
+            <span
+              data-testid={`machine-release-${machine.key}`}
+              data-drift={driftChip.drift}
+              className={`status-chip ${driftChip.tone}`}
+              title={driftChip.title}
+            >
+              {driftChip.compactLabel}
+            </span>
           )}
         </div>
         {machine.purpose && <p className={styles.line}>{machine.purpose}</p>}

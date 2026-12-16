@@ -6,7 +6,8 @@ import {
   screen,
   within,
 } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAicoReleaseForTest } from '@/lib/hooks/use-aico-release'
 import type { HostChoice } from '@/lib/hooks/use-hosts'
 import type { StatusRow, StatusView } from '@/lib/status'
 import { MachinesPage } from './MachinesPage'
@@ -111,6 +112,7 @@ const ok = (v: StatusView) => ({
 
 describe('MachinesPage', () => {
   beforeEach(() => {
+    resetAicoReleaseForTest()
     data.power.mockClear()
     data.machinePower.mockClear()
     data.autostart.mockClear()
@@ -129,6 +131,11 @@ describe('MachinesPage', () => {
       isError: false,
       refetch: vi.fn(),
     }
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    resetAicoReleaseForTest()
   })
 
   it('says what the list is and tags the session hosts', () => {
@@ -503,5 +510,71 @@ describe('MachinesPage', () => {
       expect(hub.queryByRole('button', { name: 'Shut down' })).toBeNull()
       expect(hub.getByRole('switch')).toBeInTheDocument()
     })
+  })
+
+  it('shows compact Aico release drift chips on online machines and stays calm when off', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/collab/releases/peers') {
+          return Response.json({
+            local: {
+              name: 'davion-sidarli',
+              commit: 'abcd1234ef567890',
+              sequence: 3,
+              teamVersion: 2,
+              mode: 'disabled',
+            },
+            peers: [
+              {
+                name: 'agent-work',
+                hostname: 'agent-work',
+                kind: 'worker',
+                online: true,
+                hostState: 'connected',
+                managedByOwner: true,
+                canRemoteUpdate: true,
+                drift: 'behind',
+                installedCommit: '1111222233334444',
+                installedSequence: 2,
+                teamVersion: 1,
+                mode: 'auto',
+                pinReason: null,
+                available: '3-abcd1234',
+                observedAt: '2026-12-16T12:00:00Z',
+                detail: '',
+                activeOp: null,
+              },
+              {
+                name: 'ominull-hub',
+                hostname: 'ominull-hub',
+                kind: 'worker',
+                online: false,
+                hostState: 'powered_off',
+                managedByOwner: true,
+                canRemoteUpdate: false,
+                drift: 'offline',
+                installedCommit: null,
+                installedSequence: null,
+                teamVersion: null,
+                mode: null,
+                pinReason: null,
+                available: null,
+                observedAt: null,
+                detail: '',
+                activeOp: null,
+              },
+            ],
+          })
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    renderPage()
+    const chip = await screen.findByTestId('machine-release-agent-work')
+    expect(chip).toHaveTextContent('Aico behind')
+    expect(chip).toHaveAttribute('data-drift', 'behind')
+    expect(screen.queryByTestId('machine-release-ominull-hub')).toBeNull()
   })
 })

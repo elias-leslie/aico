@@ -2,6 +2,7 @@
 
 import { ago } from '@aico/shared/time'
 import { useQuery } from '@tanstack/react-query'
+import type { PeerReleaseSnapshot } from '../api/aico-release'
 import { apiFetch } from '../api-fetch'
 
 /** How one other Aico (a hosts.json host with a sync socket) is keeping up. */
@@ -17,6 +18,10 @@ export interface PeerSync {
   reason: string | null
   /** The other Aico runs a different build. Sync still works. */
   buildMismatch?: boolean
+  /** Optional bounded release metadata from authenticated /sync/hello (absent on older peers). */
+  release?: PeerReleaseSnapshot
+  /** When `release` was last observed (ms since the epoch). */
+  releaseObservedAt?: number | null
 }
 
 /** A clock gap past this is worth a warning. */

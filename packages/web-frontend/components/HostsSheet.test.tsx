@@ -7,7 +7,8 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { resetAicoReleaseForTest } from '@/lib/hooks/use-aico-release'
 import { useSignInWatch, watchSignIn } from '@/lib/hooks/use-host-admin'
 import { HostsSheet } from './HostsSheet'
 
@@ -17,6 +18,7 @@ type Json = Record<string, unknown>
 const state = vi.hoisted(() => ({
   hosts: [] as Json[],
   sync: [] as Json[],
+  peers: [] as Json[],
   posts: [] as Array<{ url: string; body: Json }>,
   answers: [] as Array<{ status: number; body: Json }>,
 }))
@@ -35,6 +37,18 @@ function stubFetch() {
       }
       if (url === '/api/hosts') return reply(200, { items: state.hosts })
       if (url === '/api/sync/status') return reply(200, { items: state.sync })
+      if (url === '/api/collab/releases/peers') {
+        return reply(200, {
+          local: {
+            name: 'davion-sidarli',
+            commit: 'abcd1234ef567890',
+            sequence: 3,
+            teamVersion: 2,
+            mode: 'disabled',
+          },
+          peers: state.peers,
+        })
+      }
       return reply(404, { detail: 'not found' })
     }),
   )
@@ -65,11 +79,17 @@ function renderSheet() {
 
 describe('HostsSheet', () => {
   beforeEach(() => {
+    resetAicoReleaseForTest()
     state.hosts = []
     state.sync = []
+    state.peers = []
     state.posts = []
     state.answers = []
     stubFetch()
+  })
+
+  afterEach(() => {
+    resetAicoReleaseForTest()
   })
 
   it('says it is loading, then that no other hosts exist', async () => {
@@ -188,6 +208,82 @@ describe('HostsSheet', () => {
     )
     await waitFor(() => expect(state.posts).toHaveLength(2))
     expect(state.posts[1]?.body).toEqual({ action: 'off', force: true })
+  })
+
+  it('shows compact Aico drift chips on connected hosts and keeps powered-off hosts calm', async () => {
+    state.hosts = [
+      host({ name: 'aico', state: 'connected' }),
+      host({ name: 'collab-nate-mbp', state: 'connected' }),
+      host({ name: 'agent-work', state: 'powered_off' }),
+    ]
+    state.peers = [
+      {
+        name: 'aico',
+        hostname: 'aico',
+        kind: 'standby',
+        online: true,
+        hostState: 'connected',
+        managedByOwner: true,
+        canRemoteUpdate: true,
+        drift: 'behind',
+        installedCommit: '1111222233334444',
+        installedSequence: 2,
+        teamVersion: 1,
+        mode: 'auto',
+        pinReason: null,
+        available: '3-abcd1234',
+        observedAt: '2026-12-16T12:00:00Z',
+        detail: '',
+        activeOp: null,
+      },
+      {
+        name: 'collab-nate-mbp',
+        hostname: 'collab-nate-mbp',
+        kind: 'collaborator-vm',
+        online: true,
+        hostState: 'connected',
+        managedByOwner: false,
+        canRemoteUpdate: false,
+        drift: 'unknown',
+        installedCommit: null,
+        installedSequence: null,
+        teamVersion: null,
+        mode: null,
+        pinReason: null,
+        available: null,
+        observedAt: null,
+        detail: '',
+        activeOp: null,
+      },
+      {
+        name: 'agent-work',
+        hostname: 'agent-work',
+        kind: 'worker',
+        online: false,
+        hostState: 'powered_off',
+        managedByOwner: true,
+        canRemoteUpdate: false,
+        drift: 'offline',
+        installedCommit: null,
+        installedSequence: null,
+        teamVersion: null,
+        mode: null,
+        pinReason: null,
+        available: null,
+        observedAt: null,
+        detail: '',
+        activeOp: null,
+      },
+    ]
+
+    renderSheet()
+    expect(await screen.findByTestId('host-release-aico')).toHaveTextContent(
+      'Aico behind',
+    )
+    expect(
+      screen.getByTestId('host-release-collab-nate-mbp'),
+    ).toHaveTextContent('Aico unknown')
+    expect(screen.queryByTestId('host-release-agent-work')).toBeNull()
   })
 })
 
