@@ -1539,6 +1539,166 @@ describe('live feeds', () => {
       await new Promise((resolve) => localServer.close(resolve))
     }
   })
+
+  it('isolates a throwing SSE stream so other phones still receive events and revocation', async () => {
+    const registerExtraPhone = async (suffix: string) => {
+      const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+      const jwk = pair.publicKey.export({ format: 'jwk' })
+      const sigPub = Buffer.concat([
+        Buffer.from([4]),
+        Buffer.from(jwk.x as string, 'base64url'),
+        Buffer.from(jwk.y as string, 'base64url'),
+      ]).toString('base64url')
+      const devId = deviceIdOf(sigPub)
+      await phones.register({
+        id: devId,
+        sig_pub: sigPub,
+        enc_pub: `x-${suffix}`,
+        auth: `y-${suffix}`,
+        fcm_token: `tok-${suffix}`,
+      })
+      return { devId, key: pair.privateKey }
+    }
+    const phoneA = await registerExtraPhone('iso-a')
+    const phoneB = await registerExtraPhone('iso-b')
+    const phoneC = await registerExtraPhone('iso-c')
+
+    let currentAsks: Ask[] = []
+    let askCalls = 0
+    const isoApi = new AppApi({
+      phoneLocalOff: () => [],
+      phones,
+      status,
+      notify,
+      syncNotices,
+      monitoring,
+      monitors: new Monitors(
+        monitoring,
+        { store: notify, notifier: { receive: vi.fn() } },
+        async () => ({ at: NOW / 1000, state: 'ok', days: 45, detail: 'Passed.', ms: 106 }),
+        () => NOW,
+        new BuiltinMonitors(monitoring),
+      ),
+      asks: {
+        list: async () => {
+          askCalls += 1
+          return [...currentAsks]
+        },
+        answer: async (id) => ask({ id, state: 'answered' }),
+        approvals: async () => [],
+      },
+      machine: 'here',
+      publicHost: 'aico.example.dev',
+      dataDir: dir,
+      now: () => NOW,
+      watchMs: 60_000,
+    })
+    const localRouter = new Router()
+    isoApi.register(localRouter)
+    const localServer = createWebServer(guard, localRouter, {} as TerminalHub)
+    let failFirstStream = false
+    let writeThrowCount = 0
+    let firstWrapped = false
+    localServer.prependListener('request', (_req, res) => {
+      if (firstWrapped) return
+      firstWrapped = true
+      const origWrite = res.write.bind(res)
+      res.write = ((chunk: unknown, ...rest: unknown[]) => {
+        if (failFirstStream && String(chunk).includes('event: item')) {
+          writeThrowCount += 1
+          throw new Error('simulated broken socket')
+        }
+        return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest)
+      }) as typeof res.write
+    })
+    await new Promise<void>((resolve) => localServer.listen(0, '127.0.0.1', resolve))
+    const localPort = (localServer.address() as AddressInfo).port
+
+    const openFor = (devId: string, key: KeyObject) =>
+      new Promise<{
+        events: () => string
+        closed: Promise<void>
+        open: () => boolean
+        drop: () => void
+      }>((resolve, reject) => {
+        const path = '/api/app/stream'
+        const ts = String(Math.floor(NOW / 1000))
+        const sig = sign('sha256', Buffer.from(canonical('GET', path, ts, Buffer.alloc(0))), {
+          key,
+          dsaEncoding: 'der',
+        }).toString('base64url')
+        const req = request(
+          {
+            host: '127.0.0.1',
+            port: localPort,
+            path,
+            headers: {
+              host: `127.0.0.1:${localPort}`,
+              'x-nightshift-device': devId,
+              'x-nightshift-ts': ts,
+              'x-nightshift-sig': sig,
+            },
+          },
+          (res) => {
+            let buf = ''
+            let over = false
+            const closed = new Promise<void>((done) => {
+              res.on('end', () => {
+                over = true
+                done()
+              })
+              res.on('close', () => {
+                over = true
+                done()
+              })
+            })
+            res.on('data', (chunk) => {
+              buf += chunk.toString('utf8')
+            })
+            resolve({ events: () => buf, closed, open: () => !over, drop: () => req.destroy() })
+          },
+        )
+        req.on('error', (error) => {
+          if ((error as NodeJS.ErrnoException).code !== 'ECONNRESET') reject(error)
+        })
+        req.end()
+      })
+
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const fA = await openFor(phoneA.devId, phoneA.key)
+      const fB = await openFor(phoneB.devId, phoneB.key)
+      const fC = await openFor(phoneC.devId, phoneC.key)
+      // Wait for initial baseline polls to settle across all 3 streams.
+      for (let i = 0; i < 40 && askCalls < 3; i += 1) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      await new Promise((r) => setTimeout(r, 20))
+
+      // Break phoneA's stream write, emit a new ask for phoneB, and unpair phoneC on the same tick.
+      failFirstStream = true
+      currentAsks = [ask({ id: 'cafebabe1234', question: 'Still delivered?' })]
+      await phones.remove(phoneC.devId)
+      isoApi.changed()
+
+      for (let i = 0; i < 40; i += 1) {
+        if (fB.events().includes('event: item') && !fC.open()) break
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      await fC.closed
+      expect(writeThrowCount).toBeGreaterThanOrEqual(1)
+      expect(fB.events()).toContain('event: item')
+      expect(fB.open()).toBe(true)
+      expect(fC.open()).toBe(false)
+      fA.drop()
+      fB.drop()
+    } finally {
+      errSpy.mockRestore()
+      isoApi.stop()
+      localServer.closeAllConnections()
+      await new Promise((resolve) => localServer.close(resolve))
+    }
+  })
 })
 
 describe('live feed', () => {

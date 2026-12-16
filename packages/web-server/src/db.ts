@@ -1001,8 +1001,8 @@ export class WebStore {
   inTransaction<T>(work: () => T): T {
     if (this.txDepth > 0 || this.db.isTransaction) {
       const savepoint = `web_sp_${++this.txSeq}`
-      this.txDepth += 1
       this.db.exec(`SAVEPOINT ${savepoint}`)
+      this.txDepth += 1
       try {
         const result = work()
         this.db.exec(`RELEASE SAVEPOINT ${savepoint}`)

@@ -871,17 +871,21 @@ export class AppApi {
       const byId = all ? new Map(all.map((phone) => [phone.id, phone])) : null
       for (const [res, state] of [...this.streams]) {
         if (!this.streams.has(res)) continue
-        // A phone that was unpaired (or whose file entry is gone) loses its feeds at the next tick.
-        if (byId && !byId.has(state.device)) {
-          this.closeStreams(state.device)
-          continue
+        try {
+          // A phone that was unpaired (or whose file entry is gone) loses its feeds at the next tick.
+          if (byId && !byId.has(state.device)) {
+            this.closeStreams(state.device)
+            continue
+          }
+          const phone = byId?.get(state.device)
+          const nextLine = String(this.health(phone, statusRows).line)
+          if (state.rev && next !== state.rev) state.send('item', { rev: next })
+          state.rev = next
+          if (state.line && nextLine !== state.line) state.send('health', { line: nextLine })
+          state.line = nextLine
+        } catch (error) {
+          console.error('[app] live feed stream failed:', error)
         }
-        const phone = byId?.get(state.device)
-        const nextLine = String(this.health(phone, statusRows).line)
-        if (state.rev && next !== state.rev) state.send('item', { rev: next })
-        if (state.line && nextLine !== state.line) state.send('health', { line: nextLine })
-        state.rev = next
-        state.line = nextLine
       }
     } catch (error) {
       console.error('[app] live feed check failed:', error)

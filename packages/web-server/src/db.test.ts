@@ -1017,6 +1017,42 @@ describe('WebStore.inTransaction savepoint nesting, rollback, and sync-clock con
         updatedAt: nowMs,
       })
       expect(store.setupThreads('nate', 'seeyousunday', 't1')).toHaveLength(1)
+
+      // If SAVEPOINT creation itself throws, txDepth must not leak into future top-level transactions.
+      const rawDb = (store as unknown as { db: { exec: (sql: string) => void } }).db
+      const origExec = rawDb.exec.bind(rawDb)
+      let failOnce = true
+      rawDb.exec = (sql: string) => {
+        if (failOnce && sql.startsWith('SAVEPOINT ')) {
+          failOnce = false
+          throw new Error('simulated savepoint failure')
+        }
+        origExec(sql)
+      }
+      try {
+        store.inTransaction(() => {
+          expect(() => store.inTransaction(() => 'never')).toThrow('simulated savepoint failure')
+        })
+      } finally {
+        rawDb.exec = origExec
+      }
+      // Subsequent top-level transaction still begins/rolls back cleanly (proving txDepth === 0).
+      expect(() =>
+        store.inTransaction(() => {
+          store.createTimeEntry({
+            id: 'after-sp-fail-rollback',
+            projectId: 'seeyousunday',
+            userEmail: 'owner@example.test',
+            startedAt: '2026-12-10T12:00:00.000Z',
+            endedAt: '2026-12-10T12:30:00.000Z',
+            rawMinutes: 30,
+            billableMinutes: 30,
+            source: 'manual',
+          })
+          throw new Error('top-level rollback check')
+        }),
+      ).toThrow('top-level rollback check')
+      expect(store.getTimeEntry('after-sp-fail-rollback')).toBeNull()
     } finally {
       store.close()
     }
