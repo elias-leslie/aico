@@ -389,3 +389,89 @@ it('enforces receiver-side release-pin.json fail-closed in receiveUpdate and ins
     stdio: 'pipe',
   })
 })
+
+it('does not self-deadlock when a pre-Wave-2 parent holds flock 9 without TETHER_UPDATE_LOCKED', () => {
+  const pinFile = join(dir, 'home/.config/aico/release-pin.json')
+  const before = readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')
+  const script = join(release, 'scripts/install-release.sh')
+  mkdirSync(join(release, 'scripts/shims'), { recursive: true })
+  for (const file of ['tether-shim', 'shims.list'])
+    copyFileSync(join(release, 'shims', file), join(release, 'scripts/shims', file))
+
+  const runUnderPreWave2Parent = () =>
+    execFileSync(
+      'bash',
+      [
+        '-c',
+        [
+          'set -eu',
+          'exec 9>"$TETHER_LIB_DIR/.update.lock"',
+          'flock -n 9',
+          'unset TETHER_UPDATE_LOCKED',
+          'bash "$1"',
+          'if flock -n "$TETHER_LIB_DIR/.update.lock" true; then',
+          '  echo "parent lock was released" >&2',
+          '  exit 99',
+          'fi',
+        ].join('\n'),
+        'pre-wave2-parent',
+        script,
+      ],
+      { env: process.env, stdio: 'pipe', timeout: 5000 },
+    )
+
+  // Fail-closed release-pin enforcement stays active and returns promptly with exit 76.
+  for (const pinContent of [JSON.stringify({ pinned: true, reason: 'stay put' }), '{broken']) {
+    put(pinFile, pinContent, 0o600)
+    let exitCode: number | undefined
+    try {
+      runUnderPreWave2Parent()
+    } catch (error) {
+      exitCode = (error as { status?: number }).status
+    }
+    expect(exitCode).toBe(UPDATE_PINNED_EXIT)
+    expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe(before)
+  }
+
+  // Unpinned install completes promptly, updates lib, and keeps parent's fd 9 lock held.
+  rmSync(pinFile)
+  runUnderPreWave2Parent()
+  expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe('fixture dist/tether.mjs\n')
+})
+
+it('still serializes install-release.sh behind a separate process holding .update.lock', async () => {
+  const before = readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')
+  const script = join(release, 'scripts/install-release.sh')
+  mkdirSync(join(release, 'scripts/shims'), { recursive: true })
+  for (const file of ['tether-shim', 'shims.list'])
+    copyFileSync(join(release, 'shims', file), join(release, 'scripts/shims', file))
+
+  const holder = spawn(
+    'flock',
+    [join(lib, '.update.lock'), 'bash', '-c', 'echo ready; read value'],
+    { stdio: ['pipe', 'pipe', 'ignore'] },
+  )
+  await new Promise<void>((resolve) => holder.stdout.once('data', () => resolve()))
+
+  const childEnv = { ...process.env }
+  delete childEnv.TETHER_UPDATE_LOCKED
+  const child = spawn('bash', [script], { env: childEnv, stdio: 'pipe' })
+  const childDone = new Promise<number | null>((resolve) =>
+    child.once('close', (code) => resolve(code)),
+  )
+
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    expect(child.exitCode).toBeNull()
+    expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe(before)
+
+    holder.stdin.end()
+    await new Promise((resolve) => holder.once('close', resolve))
+    expect(await childDone).toBe(0)
+    expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe('fixture dist/tether.mjs\n')
+  } finally {
+    holder.stdin.end()
+    if (holder.exitCode === null) holder.kill()
+    if (child.exitCode === null) child.kill()
+  }
+})

@@ -30,10 +30,33 @@ lib_dir="${TETHER_LIB_DIR:-$HOME/.local/lib/tether}"
 mkdir -p "$lib_dir"
 
 # Acquire the update lock when called standalone; update.ts already holds it
-# on fd 9 and sets TETHER_UPDATE_LOCKED=1 so we never deadlock with our parent.
+# on fd 9 (Wave 2+ also sets TETHER_UPDATE_LOCKED=1, while pre-Wave-2 updaters
+# inherit fd 9 without setting the env var). Reuse any inherited fd (>2) that
+# already references $lock_file instead of opening a new file description on
+# fd 8, which would self-deadlock waiting on our own parent's lock.
+lock_file="$lib_dir/.update.lock"
 if [ "${TETHER_UPDATE_LOCKED:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
-  exec 8>"$lib_dir/.update.lock"
-  flock 8
+  inherited_lock_fd=""
+  fd_dir="/proc/${BASHPID:-$$}/fd"
+  if [ -d "$fd_dir" ]; then
+    for fd_path in "$fd_dir"/*; do
+      [ "$fd_path" -ef "$lock_file" ] || continue
+      fd_num="${fd_path##*/}"
+      case "$fd_num" in
+        '' | *[!0-9]*) continue ;;
+      esac
+      if [ "$fd_num" -gt 2 ]; then
+        inherited_lock_fd="$fd_num"
+        break
+      fi
+    done
+  fi
+  if [ -n "$inherited_lock_fd" ]; then
+    flock "$inherited_lock_fd"
+  else
+    exec 8>"$lock_file"
+    flock 8
+  fi
 fi
 
 # Receiver-side fail-closed release pin enforcement under the update lock.
