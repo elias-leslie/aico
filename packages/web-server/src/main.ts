@@ -78,6 +78,7 @@ import {
   resolvePersonalAgentBrowserUrl,
 } from './previews'
 import { projectMilestones, registerMilestones } from './project-milestones'
+import { registerProjectRecords } from './project-records'
 import { registerProjectSetupRoutes } from './project-setup'
 import { registerProjectWorkflows } from './project-workflows'
 import { ProjectsService, registerProjectRoutes } from './projects'
@@ -454,7 +455,15 @@ function serve(): void {
       browserProjectRoot: registry.get('browser-automation')?.root_path ?? null,
     }),
   })
+  const projectRecords = registerProjectRecords(api, {
+    dataDir: config.dataDir,
+    hostName: config.hostName,
+    users: () => users,
+    registry,
+    store,
+  })
   const collabStateSync = new CollabStateSync({
+    reservedRepo: projectRecords.reservedRepo,
     dataDir: config.dataDir,
     hostName: config.hostName,
     store,
@@ -666,6 +675,7 @@ function serve(): void {
   }
 
   background.start()
+  projectRecords.start()
   collabStateSync.start()
   const canaryListen = process.env.AICO_CANARY_LISTEN
   const canaryPrimary = canaryListen
@@ -709,6 +719,7 @@ function serve(): void {
     serviceApps?.close()
     serviceApps?.closeAllConnections()
     background.stop()
+    projectRecords.stop()
     collabStateSync.stop()
     places.stop()
     registry.db.close()

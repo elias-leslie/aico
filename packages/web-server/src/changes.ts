@@ -16,7 +16,13 @@ import { promisify } from 'node:util'
 import type { Registry } from '@aico/tasks'
 import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
 import type { CollabStateSync } from './collab-state-sync'
-import type { ChangeReviewRow, ChangeReviewStatus, PreviewRow, WebStore } from './db'
+import {
+  type ChangeReviewRow,
+  type ChangeReviewStatus,
+  changeReviewVersion,
+  type PreviewRow,
+  type WebStore,
+} from './db'
 import {
   objectBody,
   optionalString,
@@ -1118,6 +1124,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         ...(allowedLocal ? { localHost: deps.host } : {}),
         items: filtered.map((item) => ({
           ...item,
+          ...(item.review && { reviewVersion: changeReviewVersion(item.review) }),
           mergeMode: mergeModes.get(item.project_id) ?? item.mergeMode,
         })),
         total: filtered.length,
@@ -1440,7 +1447,7 @@ export function registerChangeRoutes(router: Router, deps: ChangesDeps): void {
         }
       }
 
-      return saved
+      return { ...saved, reviewVersion: changeReviewVersion(saved) }
     },
     { collaborator: true },
   )

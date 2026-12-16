@@ -7,12 +7,7 @@
   - `docs/plan.md` and `docs/adr/` (architecture & decisions)
   - `.aico/instructions.md` (project-specific agent rules, test commands, safety notes)
   - `project.identity.json` (project id, runtime metadata, optional preview prefix/domain)
-- **In the private `aico-collab-state` repo (Option 2 async backbone — one per collaboration, zero personal data):**
-  - Synced by the Aico daemon using its own narrow, owner-created fine-grained PAT scoped strictly to `aico-collab-state` (agent shells stay blocked from pushing; global pre-push verifier + gitleaks scan every push). Zero always-on machine is required — reviews, time, mockups, and secrets cross non-overlapping shifts via GitHub while live session watch/join, live previews, and live WIP activate opportunistically over the direct P2P WAN TLS link whenever both hubs are online.
-  - Review markers & inline notes: `reviews/<project>/<sha>/<person>.json` (kept out of client repos).
-  - Append-only per-person time logs: `people/<id>/time/YYYY-MM.jsonl` (each hub writes only its own folder → zero merge conflicts) and frozen snapshot invoices.
-  - Shared HTML/SVG mockups (PNGs size-capped, latest-only).
-  - `age`-encrypted shared dev secrets: `secrets/<project>.env.age`.
+- **In a dedicated private [project records repository](project-records.md)**, team edits to shared workflows, timelines, decisions, handoffs and reviews travel as signed changes. A machine can publish them while its teammates are offline. GitHub access exposes the entire repository, including its history. Personal notes, billing, credentials and attachments stay out. The older `aico-collab-state` exporter can include time, invoices and secrets. Keep it separate and disabled for team use.
 - **Local to each hub (never committed, never synced to collab peers):**
   - Personal memories and global preferences in local `context.db`
   - Personal `notes.db` and `notify.db` (collab peer-to-peer sync is restricted strictly to the **`web` DB only**; never peer a personal hub with a collab hub)

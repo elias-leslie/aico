@@ -1,0 +1,455 @@
+import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
+import { fingerprint, type Identity } from '@aico/fleet/identity'
+import { DEFAULT_SYNC_INTERVAL_SECONDS, defaultSecretsProvider } from './collab-state-sync'
+import { changeReviewVersion, type ProjectRecordRow, type WebStore } from './db'
+import { objectBody, optionalString, type Router, requiredString } from './http'
+import { milestoneSummary, projectMilestones } from './project-milestones'
+import {
+  active,
+  memberFor,
+  type RecordProject,
+  recordConfigPath,
+  recordIdentity,
+  recordProjects,
+  repoKey,
+  signerFor,
+} from './project-record-config'
+import {
+  type Change,
+  checkParents,
+  decodeChange,
+  parentVersions,
+  type RecordKind,
+  recordData,
+  recordKind,
+  signedRecord,
+  verifyRecord,
+} from './project-record-format'
+import { type RecordGitOptions, RecordsBlocked, syncProjectRecords } from './project-record-git'
+import { selectedWorkflow } from './project-workflows'
+import { HttpError } from './tether'
+import {
+  canAccessProject,
+  canReviewChanges,
+  canViewChanges,
+  type RequestUser,
+  type UserDirectory,
+} from './users'
+
+interface Deps extends Omit<RecordGitOptions, 'secrets' | 'now'> {
+  users(): UserDirectory
+  registry: {
+    get(id: string): { archived?: boolean; retired_at?: number | null } | null | undefined
+  }
+  hostName: string
+  configPath?: string
+  identity?: Pick<Identity, 'key' | 'publicKey'>
+  now?: () => number
+  secrets?: RecordGitOptions['secrets']
+}
+
+const denied = () => new HttpError(403, 'You don’t have access to these project records.')
+const changed = () =>
+  new HttpError(409, 'This record changed. Compare the current versions before saving.')
+const unavailable = () =>
+  new RecordsBlocked('Check the project records configuration and device access.')
+
+type Head = Pick<Change, 'author' | 'at' | 'parents' | 'data'> &
+  Pick<ProjectRecordRow, 'version' | 'state'>
+interface Item {
+  kind: RecordKind
+  id: string
+  heads: Head[]
+  history: Head[]
+}
+
+function summarize(rows: ProjectRecordRow[]) {
+  const items = new Map<string, Item>()
+  const versions = new Map<string, Change>()
+  const replaced = new Set<string>()
+  for (const { document, version, state } of rows) {
+    const change = decodeChange(document)
+    versions.set(version, change)
+    const { kind, id, parents, author, at, data } = change
+    const key = kind + ':' + id
+    let item = items.get(key)
+    if (!item) {
+      item = { kind, id, heads: [], history: [] }
+      items.set(key, item)
+    }
+    item.history.push({ version, state, author, at, data, parents })
+    for (const parent of parents) replaced.add(parent)
+  }
+  for (const record of items.values()) {
+    record.heads = record.history
+      .filter((h) => !replaced.has(h.version))
+      .sort((a, b) => a.version.localeCompare(b.version))
+    record.history = record.history.filter((h) => replaced.has(h.version))
+  }
+  return { versions, items }
+}
+
+function selectedCopy(
+  store: WebStore,
+  project: string,
+  kind: RecordKind,
+  id: string,
+  version: string,
+  user?: RequestUser,
+) {
+  if (kind === 'review') {
+    const review = store.listChangeReviews().get(id)
+    const revision = id.slice(project.length + 1)
+    if (
+      !review ||
+      review.project_id !== project ||
+      !id.startsWith(project + ':') ||
+      !/^[a-f0-9]{40}$/.test(revision) ||
+      review.updated_by_email !== (user?.email ?? null) ||
+      !canReviewChanges(user)
+    )
+      throw denied()
+    if (changeReviewVersion(review) !== version) throw changed()
+    return {
+      title: 'Review ' + revision.slice(0, 12),
+      body: review.note,
+      revision,
+      status: review.status === 'none' ? 'withdrawn' : review.status,
+    }
+  }
+  if (user && user.role !== 'owner') throw denied()
+  if (kind === 'workflow') return selectedWorkflow(store, project, id, version)
+  if (kind !== 'milestone') throw new HttpError(422, 'Choose a workflow, milestone or review.')
+  const milestone = projectMilestones(store, project).find((m) => m.id === id)
+  if (!milestone || milestone.version !== version) throw changed()
+  const { id: _id, ...copy } = milestoneSummary(milestone)
+  return copy
+}
+
+interface Actor {
+  project: RecordProject
+  author: string
+  canEdit: boolean
+  user?: RequestUser
+}
+
+export function registerProjectRecords(router: Router, deps: Deps) {
+  const { registry, hostName, users } = deps
+  const store: WebStore = deps.store
+  const now = deps.now ?? Date.now
+  const git = { ...deps, now, secrets: deps.secrets ?? defaultSecretsProvider(process.env) }
+  const path = deps.configPath ?? recordConfigPath()
+  let identity = deps.identity
+  const projects = () => recordProjects(path, deps.allowLocalRepo)
+  const faults = new Map<string, { state: 'off' | 'blocked'; detail: string }>()
+  const running = new Map<string, Promise<void>>()
+  const requested = new Set<string>()
+  let started = false
+  let generation = 0
+  let timer: ReturnType<typeof setInterval> | undefined
+
+  function project(id: string) {
+    const entry = registry.get(id)
+    if (!entry || entry.archived || entry.retired_at != null)
+      throw new HttpError(404, 'Project unavailable.')
+    try {
+      const cfg = projects().get(id)
+      if (!cfg) return
+      const device = cfg.devices.get(hostName)
+      identity ??= recordIdentity(deps.dataDir, hostName)
+      if (
+        !active(device, now()) ||
+        device.key.export({ type: 'spki', format: 'der' }).toString('base64') !== identity.publicKey
+      )
+        throw unavailable()
+      return cfg
+    } catch {
+      throw unavailable()
+    }
+  }
+
+  function actor(id: string, user?: RequestUser): Actor | undefined {
+    if (!canAccessProject(user, id)) throw denied()
+    const cfg = project(id)
+    if (!cfg) return
+    const member = memberFor(cfg, user, users(), now())
+    if (!member) throw denied()
+    const { author } = member
+    return {
+      project: cfg,
+      author,
+      canEdit:
+        member.role === 'editor' &&
+        !!identity &&
+        !!signerFor(cfg, fingerprint(identity.publicKey), author, now()),
+      user,
+    }
+  }
+
+  function status(id: string, user?: RequestUser) {
+    let current: Actor | undefined
+    let blocked = false
+    try {
+      current = actor(id, user)
+    } catch (error) {
+      if (!(error instanceof RecordsBlocked)) throw error
+      blocked = true
+    }
+    if (!current)
+      return {
+        enabled: false,
+        canEdit: false,
+        pending: 0,
+        records: [],
+        lastSyncAt: null,
+        state: blocked ? 'blocked' : 'off',
+        detail: blocked ? unavailable().message : 'Project sharing is off.',
+      }
+    const { scope } = current.project
+    const rows = store
+      .projectRecords(scope)
+      .filter((row) => canViewChanges(user) || decodeChange(row.document).kind !== 'review')
+    const records = [...summarize(rows).items.values()]
+    const pending = rows.filter((row) => row.state === 'saved').length
+    const lastSyncAt = store.projectCheckpoint(scope)?.at ?? null
+    const conflict = records.some((r) => r.heads.length > 1)
+    const saved = { state: 'saved', detail: 'Saved here. Waiting to publish.' }
+    const state =
+      faults.get(scope) ??
+      (conflict
+        ? { state: 'conflict', detail: 'Compare the versions and choose what to keep.' }
+        : pending
+          ? saved
+          : lastSyncAt === null
+            ? { state: 'off', detail: 'Waiting for the first sync.' }
+            : rows.some((row) => row.state === 'applied')
+              ? { state: 'applied', detail: 'Team changes applied.' }
+              : { state: 'published', detail: rows.length ? 'Published.' : 'Up to date.' })
+    return {
+      enabled: true,
+      canEdit: current.canEdit,
+      author: current.author,
+      canReview: canReviewChanges(user) && canViewChanges(user),
+      ...state,
+      lastSyncAt,
+      pending,
+      records,
+    }
+  }
+
+  function authorize(project: RecordProject, rows: ProjectRecordRow[], receiving: boolean) {
+    const current = actor(project.id)
+    if (
+      !current ||
+      current.project.scope !== project.scope ||
+      current.project.repoUrl !== project.repoUrl ||
+      current.project.patLoginName !== project.patLoginName
+    )
+      throw unavailable()
+    for (const { document, version } of rows) {
+      verifyRecord(current.project, document, version, now())
+      if (receiving) continue
+      const change = decodeChange(document)
+      if (!identity || change.device !== fingerprint(identity.publicKey)) throw unavailable()
+      if (change.author === current.author && current.canEdit) continue
+      const directory = users()
+      const entry = [...current.project.members].find(([, m]) => m.author === change.author)
+      if (!entry) throw unavailable()
+      const resolved = directory.resolve({ viaCloudflare: true, email: entry[0] })
+      if (
+        !resolved.ok ||
+        !actor(project.id, resolved.user)?.canEdit ||
+        (change.kind === 'review' &&
+          (!canViewChanges(resolved.user) || !canReviewChanges(resolved.user)))
+      )
+        throw unavailable()
+    }
+  }
+
+  async function exchange(id: string) {
+    let cfg: RecordProject | undefined
+    try {
+      cfg = project(id)
+      if (!cfg) return
+      const snapshot = cfg
+      const run = generation
+      await syncProjectRecords(cfg, git, (rows, receiving) => {
+        if (run !== generation) throw unavailable()
+        authorize(snapshot, rows, receiving)
+      })
+      faults.delete(cfg.scope)
+    } catch (error) {
+      if (!cfg) return
+      const issue =
+        error instanceof RecordsBlocked
+          ? error.message
+          : error instanceof HttpError
+            ? 'An incoming record did not pass the project checks.'
+            : null
+      faults.set(
+        cfg.scope,
+        issue
+          ? { state: 'blocked', detail: issue }
+          : { state: 'off', detail: 'Offline. Saved changes stay here.' },
+      )
+    }
+  }
+
+  function sync(id: string, afterSave = false) {
+    const pending = running.get(id)
+    if (pending) {
+      if (afterSave) requested.add(id)
+      return pending
+    }
+    const task = exchange(id).finally(async () => {
+      running.delete(id)
+      if (requested.delete(id) && started) await sync(id)
+    })
+    running.set(id, task)
+    return task
+  }
+
+  function save(who: Actor, body: Record<string, unknown>) {
+    const { project: cfg, author, user } = who
+    const { action } = body
+    if (!who.canEdit || !identity) throw denied()
+    const kind = recordKind(body.kind)
+    if (kind === 'review' && (!canReviewChanges(user) || !canViewChanges(user))) throw denied()
+    const selected = action === 'share'
+    const original = optionalString(body, 'id', { max: 180 })
+    if ((selected || action === 'remove') && !original) throw changed()
+    const id = (selected && kind === 'review' ? undefined : original) ?? randomUUID()
+    const parents = parentVersions(body.parents ?? [])
+    if (selected && parents.length) throw changed()
+    const data =
+      action === 'remove'
+        ? null
+        : recordData(
+            kind,
+            selected
+              ? selectedCopy(
+                  store,
+                  cfg.id,
+                  kind,
+                  requiredString(body, 'id'),
+                  requiredString(body, 'version'),
+                  user,
+                )
+              : body.data,
+          )
+    const key = identity.key
+    const device = fingerprint(identity.publicKey)
+    store.appendProjectRecord(cfg.scope, (rows) => {
+      const { items, versions } = summarize(rows)
+      if (
+        selected &&
+        kind === 'review' &&
+        [...versions.values()].some(
+          (row) =>
+            row.kind === 'review' &&
+            row.author === author &&
+            !row.parents.length &&
+            isDeepStrictEqual(row.data, data),
+        )
+      )
+        return null
+      const heads = items.get(kind + ':' + id)?.heads ?? []
+      // An idempotent form retry can be acknowledged without making a second version.
+      if (
+        heads.some(
+          (head) =>
+            head.author === author &&
+            isDeepStrictEqual(head.parents, parents) &&
+            isDeepStrictEqual(head.data, data),
+        )
+      )
+        return null
+      if (!isDeepStrictEqual(heads.map((h) => h.version).sort(), parents)) throw changed()
+      const change: Change = {
+        schema: 'aico.project.v1',
+        project: cfg.id,
+        repo: cfg.repoId,
+        kind,
+        id,
+        device,
+        author,
+        at: now(),
+        parents,
+        data,
+      }
+      checkParents(change, versions)
+      return signedRecord(change, key)
+    })
+    if (started) void sync(cfg.id, true)
+  }
+
+  const route = '/api/projects/:id/records'
+  const access = { collaborator: true }
+  router.on(
+    'GET',
+    route,
+    ({ params: { id }, user }) => {
+      const response = status(id, user)
+      if (started && response.enabled) void sync(id)
+      return response
+    },
+    access,
+  )
+  router.on(
+    'POST',
+    route,
+    async (ctx) => {
+      const {
+        params: { id },
+        user,
+      } = ctx
+      const body = objectBody(await ctx.body())
+      let who: Actor | undefined
+      try {
+        who = actor(id, user)
+      } catch (error) {
+        if (error instanceof RecordsBlocked) throw new HttpError(409, error.message)
+        throw error
+      }
+      if (!who) throw denied()
+      if (body.action === 'sync') await sync(id)
+      else if (body.action === 'save' || body.action === 'remove' || body.action === 'share')
+        save(who, body)
+      else throw new HttpError(422, 'Unknown project record action.')
+      return status(id, user)
+    },
+    access,
+  )
+
+  function dispatch(pendingOnly: boolean) {
+    try {
+      for (const cfg of projects().values())
+        if (!pendingOnly || store.projectRecords(cfg.scope).some((r) => r.state === 'saved'))
+          void sync(cfg.id)
+    } catch {
+      /* Invalid local configuration is reported in the project view. */
+    }
+  }
+  return {
+    reservedRepo(url: string) {
+      try {
+        return [...projects().values()].some((cfg) => repoKey(cfg.repoUrl) === repoKey(url))
+      } catch {
+        return true
+      }
+    },
+    start() {
+      if (started) return
+      started = true
+      dispatch(false)
+      timer = setInterval(() => dispatch(true), DEFAULT_SYNC_INTERVAL_SECONDS * 1000)
+      timer.unref()
+    },
+    stop() {
+      started = false
+      generation++
+      clearInterval(timer)
+    },
+  }
+}

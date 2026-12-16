@@ -342,7 +342,7 @@ describe('Option 2 Private aico-collab-state Syncer', () => {
     writeFileSync(
       fakeGit,
       `#!/usr/bin/env bash
-if [[ "$*" == *"fetch"* ]]; then
+if [[ "$*" == *"ls-remote"* || "$*" == *"fetch"* ]]; then
   printf 'COUNT=%s|KEY0=%s|VAL0=%s\\n' "\${GIT_CONFIG_COUNT:-}" "\${GIT_CONFIG_KEY_0:-}" "\${GIT_CONFIG_VALUE_0:-}" >> "${logFile}"
   exit 1
 fi

@@ -50,6 +50,7 @@ const LOGIN_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/i
 const MOCKUP_FILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.(?:html|htm|svg|png)$/i
 const AGE_RECIPIENT_RE = /^age1[0-9a-z]{20,120}$/
 
+export const PROJECT_RECORD_BRANCH = 'refs/heads/aico-records-v1'
 export const DEFAULT_STATE_BRANCH = 'main'
 export const DEFAULT_PAT_LOGIN_NAME = 'aico-collab-state-pat'
 export const DEFAULT_AGE_KEY_LOGIN_NAME = 'aico-collab-age-key'
@@ -199,6 +200,8 @@ export interface CollabStateSyncOptions {
   env?: NodeJS.ProcessEnv
   gitBin?: string
   ageBin?: string
+  /** Never let the old billing exporter target a team project repository. */
+  reservedRepo?: (url: string) => boolean
   /** Allow local filesystem / file:// bare repos (used for local integration tests). */
   allowLocalRepo?: boolean
   now?: () => number
@@ -314,7 +317,7 @@ export function validateStateRepoUrl(
   )
 }
 
-function defaultSecretsProvider(env: NodeJS.ProcessEnv): CollabStateSecretProvider {
+export function defaultSecretsProvider(env: NodeJS.ProcessEnv): CollabStateSecretProvider {
   const caller = { owner: true, role: 'owner', machine: loginMachine() }
   return {
     hasSecret(name: string): boolean {
@@ -529,6 +532,7 @@ interface RepoTargetSnapshot {
 }
 
 export class CollabStateSync {
+  private readonly reservedRepo?: (url: string) => boolean
   private readonly configPath: string
   private readonly repoBaseDir: string
   private readonly hostName: string
@@ -558,6 +562,7 @@ export class CollabStateSync {
   private timer: ReturnType<typeof setInterval> | null = null
 
   constructor(options: CollabStateSyncOptions) {
+    this.reservedRepo = options.reservedRepo
     this.env = options.env ?? process.env
     this.hostName = options.hostName
     this.configPath = options.configPath ?? defaultConfigPath(this.env)
@@ -615,6 +620,8 @@ export class CollabStateSync {
         allowLocalRepo: this.allowLocalRepo,
       })
     }
+    if (next.repoUrl && this.reservedRepo?.(next.repoUrl))
+      throw new Error('Project records require a separate repository from billing.')
     if (patch.branch !== undefined) {
       const branch = patch.branch.trim()
       if (!BRANCH_RE.test(branch) || branch.includes('..') || branch.startsWith('-')) {
@@ -779,6 +786,9 @@ export class CollabStateSync {
       config?: Pick<CollabStateSyncConfig, 'repoUrl' | 'patLoginName'>
     } = {},
   ): Promise<string> {
+    const remote = (options.config ?? this.config).repoUrl
+    if (options.withAuth && remote && this.reservedRepo?.(remote))
+      throw new Error('Project records require a separate repository from billing.')
     const cwd = options.cwd ?? this.activeRepoDir
     const { stdout } = await execFileAsync(this.gitBin, ['-C', cwd, ...args], {
       env: this.gitEnv(options.withAuth === true, options.config),
@@ -933,6 +943,19 @@ export class CollabStateSync {
       await this.ensureLocalRepo(target)
       if (!isCurrent()) return this.status()
       const branch = config.branch
+      // An older installation may lack the local project configuration.
+      // The reserved records branch still bars the private legacy exporter.
+      if (
+        `refs/heads/${branch}` === PROJECT_RECORD_BRANCH ||
+        (
+          await this.git(['ls-remote', '--refs', 'origin', PROJECT_RECORD_BRANCH], {
+            cwd: repoDir,
+            config,
+            withAuth: true,
+          })
+        ).trim()
+      )
+        throw new Error('Project records require a separate repository from billing.')
 
       // 1. Fetch remote state branch (tolerates a brand-new empty remote repo).
       let remoteHasBranch = false

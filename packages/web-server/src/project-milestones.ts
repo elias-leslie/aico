@@ -73,6 +73,13 @@ export function projectMilestones(store: WebStore, projectId: string): Milestone
     )
 }
 
+// The same small public projection is used for a named timeline invitation
+// and for an explicitly shared team copy. Reminders, assessments and notes
+// stay in the original private row.
+export function milestoneSummary({ id, title, target, confirmed, done }: Milestone) {
+  return { id, title, target, confirmed, done }
+}
+
 export function milestoneDate(input: Record<string, unknown>, key: string) {
   const value = optionalString(input, key, { pattern: /^\d{4}-\d\d-\d\d$/ })
   if (!value) return null

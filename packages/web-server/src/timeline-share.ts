@@ -17,6 +17,7 @@ import {
   applyTimelineChange,
   type Milestone,
   milestoneDate,
+  milestoneSummary,
   milestoneTitle,
   projectMilestones,
 } from './project-milestones'
@@ -119,13 +120,7 @@ export function registerTimelineShare(router: Router, deps: Deps) {
     return {
       project: project(id).name,
       asOf: ownerDay(Date.now()),
-      milestones: items.map(({ id, title, target, confirmed, done }) => ({
-        id,
-        title,
-        target,
-        confirmed,
-        done,
-      })),
+      milestones: items.map(milestoneSummary),
     }
   }
   function recipientFor(id: string) {

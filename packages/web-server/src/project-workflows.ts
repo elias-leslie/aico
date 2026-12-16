@@ -61,7 +61,7 @@ function position(value: unknown) {
   return { x, y }
 }
 
-function parseContent(raw: unknown): WorkflowContent {
+export function parseContent(raw: unknown): WorkflowContent {
   const input = objectBody(raw)
   const steps = input.steps
   if (!Array.isArray(steps) || !steps.length) throw new HttpError(422, 'Add at least one step.')
@@ -92,6 +92,12 @@ function parseContent(raw: unknown): WorkflowContent {
       }
     }),
   }
+}
+
+export function selectedWorkflow(store: WebStore, projectId: string, id: string, version: string) {
+  const row: Row | null = JSON.parse(store.ownerBilling(kind + ':' + id) ?? 'null')
+  if (row?.projectId !== projectId || row.workflow.version !== version) throw conflict()
+  return parseContent(row.workflow)
 }
 
 const text = { type: 'string' }

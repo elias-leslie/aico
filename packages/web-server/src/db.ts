@@ -439,6 +439,14 @@ CREATE TABLE IF NOT EXISTS meta (
   value TEXT NOT NULL
 );
 
+-- Local, rebuildable from signed project records after publication. Pending
+-- edits survive a restart. Not part of the web peer replication protocol.
+CREATE TABLE IF NOT EXISTS project_records (
+  scope TEXT NOT NULL, version TEXT NOT NULL, document TEXT NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('saved', 'published', 'applied')),
+  PRIMARY KEY (scope, version)
+);
+
 -- A project tab: the sessions of one project (or one ad hoc shell) shown together.
 CREATE TABLE IF NOT EXISTS panes (
   id          TEXT PRIMARY KEY,
@@ -476,6 +484,17 @@ CREATE TABLE IF NOT EXISTS project_settings (
   updated_at    TEXT NOT NULL
 );
 `
+
+export interface ProjectRecordRow {
+  version: string
+  document: string
+  state: 'saved' | 'published' | 'applied'
+}
+
+export interface RecordCheckpoint {
+  tip: string | null
+  at: number
+}
 
 export interface Pane {
   id: string
@@ -549,6 +568,23 @@ export interface ChangeReviewRow {
   updated_by_email: string | null
   updated_by_name: string | null
   updated_at: string
+}
+
+// Only a digest of the exact local row can select a review for sharing.
+// Timestamps alone can repeat across devices or after a clock adjustment.
+export function changeReviewVersion(review: ChangeReviewRow) {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        review.project_id,
+        review.change_key,
+        review.status,
+        review.note,
+        review.updated_by_email,
+        review.updated_at,
+      ]),
+    )
+    .digest('hex')
 }
 
 export type CollabInviteStatus = 'pending' | 'setup' | 'enrolled' | 'paired' | 'revoked'
@@ -2359,6 +2395,41 @@ export class WebStore {
           Date.parse(entry.ended_at),
         ),
     )
+  }
+
+  // Each scope binds a project to one immutable GitHub repository ID.
+  projectRecords(scope: string): ProjectRecordRow[] {
+    return this.db
+      .prepare('SELECT version, document, state FROM project_records WHERE scope=? ORDER BY rowid')
+      .all(scope) as unknown as ProjectRecordRow[]
+  }
+
+  projectCheckpoint(scope: string): RecordCheckpoint | null {
+    return JSON.parse(this.meta('project-records:' + scope) ?? 'null')
+  }
+
+  appendProjectRecord(
+    scope: string,
+    prepare: (rows: ProjectRecordRow[]) => ProjectRecordRow | null,
+  ) {
+    this.transaction(() => {
+      const row = prepare(this.projectRecords(scope))
+      if (row)
+        this.db
+          .prepare("INSERT INTO project_records VALUES (?,?,?,'saved')")
+          .run(scope, row.version, row.document)
+    })
+  }
+
+  // A lost push response is harmless. A later fetch upgrades only the records
+  // actually observed on the remote and advances the cursor in the same write.
+  acceptProjectRecords(scope: string, incoming: ProjectRecordRow[], checkpoint: RecordCheckpoint) {
+    this.transaction(() => {
+      const accept = this.db.prepare(`INSERT INTO project_records VALUES (?,?,?,'applied')
+        ON CONFLICT(scope,version) DO UPDATE SET state='published' WHERE state='saved'`)
+      for (const row of incoming) accept.run(scope, row.version, row.document)
+      this.setMeta('project-records:' + scope, JSON.stringify(checkpoint))
+    })
   }
 
   ownerBilling(id: string): string | null {
