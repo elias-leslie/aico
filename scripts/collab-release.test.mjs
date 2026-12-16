@@ -80,6 +80,13 @@ if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"hos
   put(join(home, '.local/bin/tether'), tether, 0o755)
   const src = (name, body, mode) => put(join(repo, name), body, mode)
   for (const name of [
+    'docs/collab/lima-collab.yaml',
+    'scripts/collab-join.sh',
+    'scripts/collab-guest.sh',
+    'native/lima-host/aico-vm.5s.sh',
+    'native/lima-host/com.aico.lima-host.plist.example',
+    'native/lima-host/lima-host.mjs',
+    'native/lima-host/server.mjs',
     'native/host-steward/aico_cli/bundle.py',
     'native/hook/main.go',
     'packages/cli/scripts/aico',
@@ -94,6 +101,8 @@ if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"hos
     'scripts/collab-adapters.sh',
   ])
     src(name, 'placeholder')
+  for (const name of ['native/lima-host/AicoMenu.swift', 'native/lima-host/install-menu.sh'])
+    src(name, read(join(import.meta.dirname, '..', name)), name.endsWith('.sh') ? 0o755 : 0o644)
   src('packages/fleet/src/secrets.ts', 'source code')
   src('package.json', '{}')
   src('package-lock.json', '{"packages":{}}')
@@ -188,6 +197,8 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
   }
   return {
     home,
+    repo,
+    env,
     pack,
     enable,
     enableDefault,
@@ -206,6 +217,24 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
     commit,
   }
 }
+
+it('includes the optional menu sources in the Mac bootstrap bundle', () => {
+  const { home, repo, team, env, commit } = fixture()
+  const bundle = join(home, 'Aico.bundle')
+  const packer = join(import.meta.dirname, 'collab-bundle.py')
+  execFileSync('python3', ['-B', packer, '--commit', commit, '--team', team, '--out', bundle], {
+    cwd: repo,
+    env,
+  })
+  const checkout = join(home, 'checkout')
+  execFileSync('git', ['clone', '--quiet', '--template=', bundle, checkout], { env })
+  for (const name of ['AicoMenu.swift', 'install-menu.sh']) {
+    expect(read(join(checkout, 'native/lima-host', name))).toBe(
+      read(join(import.meta.dirname, '../native/lima-host', name)),
+    )
+  }
+  execFileSync('bash', ['-n', join(checkout, 'native/lima-host/install-menu.sh')])
+})
 
 it('signs a portable commit, switches the guest once, rolls back and disables the triggers', () => {
   const { run, pack, enable, home, channel, current, state, log, original, commit } = fixture()
@@ -236,6 +265,7 @@ it('signs a portable commit, switches the guest once, rolls back and disables th
     { namespace: 'browser' },
   ])
   expect(existsSync(join(current, 'scripts/collab-toolkit.py'))).toBe(true)
+  expect(existsSync(join(current, 'native/lima-host'))).toBe(false)
   expect(existsSync(join(current, 'packages/demo'))).toBe(false)
   expect(read(join(current, 'packages/fleet/src/secrets.ts'))).toBe('source code')
   expect(realpathSync(join(home, '.local/bin/st'))).toBe(

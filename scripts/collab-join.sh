@@ -149,7 +149,7 @@ NODE
   ' bash "$PEER_NAME" "$check_owner" "$OWNER_HASH"
   # Export this commit only. Never stream the working tree, Git history or local state.
   git -C "$REPO" archive --format=tar "$SOURCE_SHA" -- . \
-    ':(exclude)docs' ':(exclude)evidence' ':(exclude).env*' ':(exclude)**/.env*' \
+    ':(exclude)docs' ':(exclude)evidence' ':(exclude)native/lima-host' ':(exclude).env*' ':(exclude)**/.env*' \
     ':(exclude)*.pem' ':(exclude)*.key' ':(exclude)*.db' ':(exclude)*.sqlite*' \
     ':(exclude)*.age' ':(exclude)aico-join-*.json' \
     | "${guest[@]}" '
@@ -171,6 +171,14 @@ NODE
     echo "collab-join: Ubuntu is ready but Mac port $PORT is not reaching Aico. Check port conflicts and Lima forwarding." >&2
     exit 1
   }
+  # The assisted kit removes the checkout after joining. Keep the two committed
+  # Mac sources beside the dashboard, without building or installing the app.
+  if git -C "$REPO" archive --format=tar "$SOURCE_SHA:native/lima-host" -- AicoMenu.swift install-menu.sh |
+    tar -xf - -C "$LIMA_HOST_DIR"; then
+    echo "==> Optional Mac menu: bash ~/.local/share/aico-lima-host/install-menu.sh --guest $PEER_NAME --web-url http://127.0.0.1:$PORT"
+  else
+    echo 'collab-join: Could not save the optional menu installer. Use limactl to manage the VM.' >&2
+  fi
   finish_join limactl shell --workdir / "$PEER_NAME" -- bash -ec '"$HOME/.local/bin/tether" "$@"' bash
   exit 0
 fi

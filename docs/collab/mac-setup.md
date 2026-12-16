@@ -89,6 +89,19 @@ Wait for **Verified Aico and Tether**, then open [local Aico](http://localhost:3
 
 The installer adds Git, GitHub CLI, ripgrep, Node, Aico, ST and Tether to Ubuntu. Use `limactl shell --workdir / collab-nate-mbp` to work in the guest. Use your own GitHub and agent accounts there. Follow the project README for the checkout, development database and any additional tools.
 
+### Optional Mac menu
+
+The Mac kit leaves the menu source beside the VM dashboard. To install it on macOS 13 or newer with Apple’s command line developer tools, use the **Optional Mac menu** command printed after setup. For example, for `collab-nate-mbp` on the default ports, run these commands on the Mac.
+
+```bash
+bash ~/.local/share/aico-lima-host/install-menu.sh --guest collab-nate-mbp
+bash ~/.local/share/aico-lima-host/install-menu.sh --guest collab-nate-mbp --check
+```
+
+The second command verifies the signed app, login item and guest status. For custom ports, supply the same `--web-url` and `--preview-url` on both commands. The defaults are `http://127.0.0.1:3002` and `http://127.0.0.1:3040`.
+
+**Aico VM** starts in the menu bar at login. Installing or checking it leaves Ubuntu’s power state unchanged. Choose **Start Ubuntu** when you need it and **Stop Ubuntu** after saving your work. Quitting the menu leaves Ubuntu running if it was already on.
+
 ### If setup stopped
 
 - Run `limactl list` on the Mac. If the name belongs to this Aico VM and the installation was interrupted, rerun the same join command from the complete checkout. Keep the VM and your work. A different owner, forwarded SSH agent or host mount will stop setup.

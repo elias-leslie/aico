@@ -171,6 +171,10 @@ echo "$AICO_HOOK_REL" > "$ROOT/hook-revision"`,
   }
   const plist = 'native/lima-host/com.aico.lima-host.plist.example'
   copyFileSync(join(import.meta.dirname, '..', plist), join(repo, plist))
+  for (const name of ['AicoMenu.swift', 'install-menu.sh']) {
+    const file = join('native/lima-host', name)
+    copyFileSync(join(import.meta.dirname, '..', file), join(repo, file))
+  }
   writeFileSync(
     join(repo, 'scripts/install.sh'),
     `
@@ -191,6 +195,7 @@ ln -sf "$ROOT/bin/tether" "$HOME/.local/bin/tether"`,
   git('add', '.')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'fixture')
   const release = join(guest, '.local/lib/aico/releases', git('rev-parse', 'HEAD'))
+  writeFileSync(join(repo, 'native/lima-host/install-menu.sh'), 'uncommitted')
   writeFileSync(join(repo, 'scripts/committed'), 'uncommitted')
   writeFileSync(join(repo, 'scripts/untracked'), 'private')
   const run = (extra = {}) => {
@@ -214,6 +219,17 @@ it('joins from an unmounted Mac directory and produces settings readable by Flee
   const plist = read(join(env.HOME, 'Library/LaunchAgents/com.aico.lima-host.plist'))
   expect(plist).toContain(join(root, 'mac &amp; user/.local/share/aico-lima-host/server.mjs'))
   expect(plist).not.toContain('REPLACE_')
+  for (const name of ['AicoMenu.swift', 'install-menu.sh']) {
+    expect(read(join(env.HOME, '.local/share/aico-lima-host', name))).toBe(
+      read(join(import.meta.dirname, '../native/lima-host', name)),
+    )
+  }
+  expect(result.stdout).toContain(
+    'install-menu.sh --guest collab-mac --web-url http://127.0.0.1:3002',
+  )
+  expect(existsSync(join(env.HOME, 'Applications/Aico VM.app'))).toBe(false)
+  expect(readdirSync(join(env.HOME, 'Library/LaunchAgents'))).toEqual(['com.aico.lima-host.plist'])
+  expect(existsSync(join(release, 'native/lima-host'))).toBe(false)
   const pairing = result.stdout.match(/^aico-peer:(\S+)$/m)?.[1]
   expect(JSON.parse(Buffer.from(pairing, 'base64url').toString())).toEqual({
     name: 'collab-mac',

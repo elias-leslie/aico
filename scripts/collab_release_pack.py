@@ -29,6 +29,7 @@ BOOTSTRAP = {
     "docs/collab/lima-collab.yaml", "scripts/collab-join.sh", "scripts/collab-guest.sh",
     "native/lima-host/aico-vm.5s.sh", "native/lima-host/com.aico.lima-host.plist.example",
     "native/lima-host/lima-host.mjs", "native/lima-host/server.mjs",
+    "native/lima-host/AicoMenu.swift", "native/lima-host/install-menu.sh",
 }
 PREFIXES = (
     "packages/", "native/host-steward/aico_cli/", "native/cloudflare/", "native/st-sdk/",
