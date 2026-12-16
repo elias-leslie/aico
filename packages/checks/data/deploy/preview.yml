@@ -1,0 +1,105 @@
+name: Private preview
+run-name: aico-v1 ${{ inputs.action }} ${{ inputs.project }} ${{ inputs.actor }} ${{ inputs.target }} ${{ inputs.worker }} ${{ inputs.hostname }} ${{ inputs.revision }} ${{ inputs.version }}
+on:
+  workflow_dispatch:
+    inputs:
+      action: { type: string, required: true }
+      project: { type: string, required: true }
+      actor: { type: string, required: true }
+      target: { type: string, required: true }
+      source: { type: string, required: true }
+      worker: { type: string, required: true }
+      hostname: { type: string, required: true }
+      branch: { type: string, required: true }
+      revision: { type: string }
+      version: { type: string }
+permissions: {}
+env:
+  PREVIEW_ONLY: 'true'
+  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+  DEPLOY_INPUTS: ${{ toJSON(inputs) }}
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    outputs:
+      environment: ${{ steps.resolve.outputs.environment }}
+      credential: ${{ steps.resolve.outputs.credential }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with: { node-version: 24, package-manager-cache: false }
+      - id: resolve
+        run: node executor.ts plan
+  build:
+    needs: plan
+    if: inputs.action == 'preview'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: ${{ inputs.source }}
+          token: ${{ secrets.SOURCE_READ }}
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with: { node-version: 24, package-manager-cache: false }
+      - name: Test the exact preview checkout without publication credentials
+        env:
+          REVISION: ${{ inputs.revision }}
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          git switch -C "$BRANCH" "$REVISION"
+          test -z "$(git status --porcelain)"
+          cd web
+          npm install --global --ignore-scripts pnpm@12.13.0
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm exec tsx --test tests/preview.test.mjs
+          pnpm run build:preview
+          pnpm run verify:preview
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: site-${{ inputs.revision }}
+          path: web/preview/out/
+          if-no-files-found: error
+  execute:
+    name: aico-v1 ${{ inputs.action }} ${{ inputs.project }} ${{ inputs.actor }} ${{ inputs.target }} ${{ inputs.worker }} ${{ inputs.hostname }} ${{ inputs.revision }} ${{ inputs.version }}
+    needs: [plan, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      ((inputs.action == 'preview' && needs.build.result == 'success') ||
+       (inputs.action != 'preview' && needs.build.result == 'skipped'))
+    runs-on: ubuntu-latest
+    concurrency:
+      group: worker-${{ inputs.worker }}-${{ inputs.action == 'inspect' && github.run_id || 'write' }}
+      cancel-in-progress: false
+    permissions: { contents: read, actions: read }
+    env:
+      DEPLOY_ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with: { node-version: 24, package-manager-cache: false }
+      - if: inputs.action == 'preview'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: site-${{ inputs.revision }}
+          path: out
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+      - if: inputs.action == 'preview'
+        run: npm install --no-save --no-audit --no-fund --ignore-scripts wrangler@4.173.1
+      - name: Verify the target, operation and active Worker
+        run: node executor.ts execute
+        env:
+          SOURCE_READ: ${{ secrets.SOURCE_READ }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets[needs.plan.outputs.credential] }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: worker-evidence
+          path: evidence.json
+          if-no-files-found: error

@@ -1,0 +1,31 @@
+{
+  "project": "seeyousunday",
+  "source": "SeeYouSundayOrg/seeyousunday",
+  "ownerLogin": "REPLACE_WITH_OWNER_LOGIN",
+  "actors": {
+    "REPLACE_WITH_OWNER_LOGIN": "elias",
+    "REPLACE_WITH_COLLABORATOR_LOGIN": "nate"
+  },
+  "accessOrigin": "https://seeyousunday.cloudflareaccess.com",
+  "compatibilityDate": "2026-06-01",
+  "stageFromReview": false,
+  "targets": {
+    "elias": {
+      "branch": "preview/elias",
+      "worker": "seeyousunday-preview-elias",
+      "hostname": "elias.seeyousunday.com"
+    },
+    "nate": {
+      "branch": "preview/nate",
+      "worker": "seeyousunday-preview-nate",
+      "hostname": "nate.seeyousunday.com",
+      "workflowMessagePrefix": "Nate preview ",
+      "workflowSha256": "c5527e6070140ce5de16e08a847e5a07daef22406d898c4df171966baaa4d3f0"
+    },
+    "review": {
+      "branch": "preview/review",
+      "worker": "seeyousunday-preview-review",
+      "hostname": "review.seeyousunday.com"
+    }
+  }
+}

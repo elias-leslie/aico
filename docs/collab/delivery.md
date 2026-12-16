@@ -1,0 +1,98 @@
+# Private project delivery
+
+`st delivery` submits one checked commit or selects one existing Worker version. Any agent can run the same command from the selected project. GitHub hosts the private preview runs. Neither collaborator's hub has to stay online for a submitted run to finish.
+
+This is opt-in. The templates do not create repositories, grant access, create Workers, change DNS or turn on billing. SeeYouSunday's existing `preview/nate` push workflow stays in the project repository. The sample policy contains no public release target.
+
+## Choose the private executor
+
+Create a separate private repository controlled only by the project's trusted maintainers. Limit write access across **all** its branches, tags, workflows, and Actions settings. Anyone able to change a workflow in this repository could access its deployment secrets. Never grant collaborators write access to it to solve a dispatch error.
+
+On its default branch, copy [deploy-executor.ts](../../packages/checks/src/deploy-executor.ts) to `executor.ts`, [example.json](../../packages/checks/data/deploy/example.json) to `policy.json`, and **one** workflow to `.github/workflows/deploy.yml`.
+
+| Workflow | Use | Worker credentials |
+| --- | --- | --- |
+| [preview.yml](../../packages/checks/data/deploy/preview.yml) | Private previews and review, including GitHub Free | Repository secrets `WORKER_PREVIEW_ELIAS`, `WORKER_PREVIEW_NATE`, `WORKER_PREVIEW_REVIEW` for writes. Use `WORKER_INSPECT_ELIAS`, `WORKER_INSPECT_NATE`, `WORKER_INSPECT_REVIEW` for read-only checks. This workflow rejects all production operations. |
+| [deploy.yml](../../packages/checks/data/deploy/deploy.yml) | Private repositories with protected environments | Each `preview-<target>` and `inspect-<target>` environment holds only its own `WORKER_TOKEN`. For optional production, see below. Restrict every environment to the trusted default branch. |
+
+GitHub [limits required reviewers](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#required-reviewers) on Free, Pro and Team to public repositories. Keep the executor private. The protected production workflow cannot run there on these plans. Leave production out of the preview executor. GitHub-hosted runners consume the repository's Actions allowance, including checks of live status and history.
+
+In the executor policy, replace the placeholder keys of `actors` with the exact GitHub **dispatch** logins. Map each to only its own slug. Set `ownerLogin` to the owner's actual GitHub login. Each preview uses its own already provisioned assets-only Worker, hostname and `preview/<slug>` branch. Configure the project's Cloudflare Access Google allowlist across the entire hostname first. Disable workers.dev and [version URLs](https://developers.cloudflare.com/workers/versions-and-deployments/version-urls/) on each Worker. Each Worker needs one active version at 100% traffic before the first managed deployment.
+
+Set the executor variable `CLOUDFLARE_ACCOUNT_ID` and the secret `SOURCE_READ` with Contents read access to only the private project repository. Scope each Worker token to its named Worker in that account. Inspection uses metadata read. Writes need individual Worker edit access. Keep these credentials in the private executor. The project checkout and its build job never receive a Worker token.
+
+## Configure each guest
+
+Use `~/.config/aico/delivery.json`, owned by the guest user and writable only by that user. Example for Nate, with placeholder identities and file paths only.
+
+```json
+{
+  "projects": {
+    "seeyousunday": {
+      "actor": "nate",
+      "executor": {
+        "repository": "example-org/private-delivery",
+        "workflow": "deploy.yml",
+        "ref": "main",
+        "source": "SeeYouSundayOrg/seeyousunday",
+        "sourceLogin": "REPLACE_WITH_SOURCE_LOGIN",
+        "sourceTokenFile": "/absolute/project-only/source-token",
+        "login": "REPLACE_WITH_DISPATCH_LOGIN",
+        "githubTokenFile": "/absolute/executor-only/dispatch-token",
+        "targets": {
+          "nate": {
+            "branch": "preview/nate",
+            "worker": "seeyousunday-preview-nate",
+            "hostname": "nate.seeyousunday.com",
+            "workflowSha256": "c5527e6070140ce5de16e08a847e5a07daef22406d898c4df171966baaa4d3f0"
+          },
+          "review": {
+            "branch": "preview/review",
+            "worker": "seeyousunday-preview-review",
+            "hostname": "review.seeyousunday.com"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+For Elias, set `actor` to `elias`, use his own logins and files, and replace the `nate` target with the `elias` entry from the example policy. Keep `review` on both. Each token file must be an absolute path to a private regular file outside the checkout, mode 0600. The CLI checks both the authenticated login and the repository identity. If both logins match, omit `sourceLogin`.
+
+- The dispatch credential needs [Actions write](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) on **only** the private executor. Use a separate owner-managed automation identity per actor and give its guest only a fine-grained token scoped to this repository, with no Contents write, Workflows write, Deployments write or administrator permissions. Never share account sign-in, an owner review token or the same dispatch identity between actors. An Actions token can operate on other workflows in its repository. Keep this repository dedicated to delivery.
+- The optional source credential needs Contents write on only the project repository, without Workflows write. A repository token alone is not a branch restriction. Enforce branch protections upstream wherever available. The managed transport independently checks the project, branch, exact clean commit and acceptance, refuses other workflows, and pushes only the named preview ref through Aico's outgoing-history verifier. Install the verifier, secret path policy and gitleaks in the guest. Without this credential, the executor can build an already published preview tip. The native Nate workflow needs a source connection.
+- The Nate workflow digest pins the reviewed `.github/workflows/nate-preview.yml` on `preview/nate`. A push triggers that workflow alone. Its existing variable, secret and access checks remain in the source repository. An unchanged tip does not trigger another deployment. Only revise the pin after reviewing an intentional workflow change. A changed workflow or an additional workflow blocks this transport.
+
+## Run and verify
+
+Run these commands in the selected project's actual checkout, including a linked worktree if applicable. A preview requires a full or acceptance pass for its own exact commit. Use `mine` from your own branch or `review` from the shared `preview/review` branch.
+
+```sh
+st check --acceptance
+st -P seeyousunday delivery preview --target mine
+st -P seeyousunday delivery status --target mine
+st -P seeyousunday delivery history --target mine
+st -P seeyousunday delivery rollback --target mine --version FULL_WORKER_VERSION_ID
+```
+
+Both people can explicitly publish or roll back `review`. The included build assumes the SeeYouSunday static Next.js preview, lockfile and tests exist on the selected branch. The original `preview/review` branch point predates that build. The executor refuses an incomplete build. Adapting another app requires a reviewed build and static file policy in the executor.
+
+`source_on_remote` means GitHub has the source commit. `submitted` identifies an accepted Actions run. Check the run result and use `status` for a fresh observation of the actual Worker. `history` includes its [deployable versions](https://developers.cloudflare.com/api/workers/legacy/scripts/versions/methods/list/) with [version annotations](https://developers.cloudflare.com/api/workers/versions/methods/list/) matched by ID. Unlabeled versions have no verified revision and cannot be selected. The native Nate message provides the revision only. Keep the build's SHA-256 from that workflow summary separately.
+
+For a live smoke test after setup and authorization, record all three active versions first. Check signed-out access to home, a deep link and a real script, then check the invited accounts in a browser. Publish harmless revisions A and B to one private hostname. Verify the exact branch and commit in the page and the Worker ID at 100% traffic. Roll back to A, switch to B again and confirm the other hostnames are unchanged. Recheck sign-in, assets and an open tab after each switch. Never infer a rollback from a failed job after upload.
+
+## Optional protected production workflow
+
+Use the protected template only with an actual production Worker, a stable public release build, and an environment named `production` whose sole required reviewer is the owner. Disable administrator bypass. Keep agent dispatch identities distinct from the owner. The executor rechecks the owner's actual approval for this run, rejects reruns, and matches the requested immutable version on this Worker before switching traffic. A deployment and a rollback both require this approval.
+
+Add the same distinct `production` target with `branch` set to `main`, its Worker and public hostname to the host and executor policies. Configure `ownerLogin` in both. Give `inspect-production` a read-only Worker token and `production` its scoped write token. Keep release authority out of the guest. The existing public SeeYouSunday site is separate from these previews. Do not enable promotion for the fictional sample app.
+
+```sh
+st -P seeyousunday delivery production --revision FULL_COMMIT_SHA
+st -P seeyousunday delivery rollback --target production --version FULL_WORKER_VERSION_ID
+```
+
+A revision must identify exactly one deployable production Worker version carrying the message `aico FULL_COMMIT_SHA SHA256 RUN_ID`. The production command never pushes a Git branch. An optional staging path can reuse a public-ready review artifact before the owner decides. For that path only, enable `stageFromReview` in both policies and provision `stage-production` with its own production Worker edit token and `REVIEW_READ` for the review Worker. This credential can edit the Worker, so it belongs only in the trusted executor. The job checks the active review revision against the current branch tip, downloads the original Actions artifact, and rehashes its static files. It uploads a version without routing traffic and checks that the active production ID is unchanged. Expired or mismatched artifacts cannot be promoted. The existing preview file policy requires sample routes and noindex metadata. A production project needs its own reviewed public build and matching verification policy before opting in.
+
+`owner_review_required` includes the exact revision, version and run URL. The owner can approve that run through a configured Aico approval bridge or in GitHub. Verify the run's worker, hostname, action, requester, revision and version. After approval, check [live traffic](https://developers.cloudflare.com/api/workers/deployments/methods/list/) and the public site independently. If GitHub cannot enforce the required reviewer in a private repository, this production workflow stays unavailable.

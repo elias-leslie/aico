@@ -1,0 +1,490 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, expect, it, vi } from 'vitest'
+import example from '../data/deploy/example.json' with { type: 'json' }
+import { type DeployContext, type DeployExecutor, deployCli } from './deploy'
+import { approved, authorize, staticDigest } from './deploy-executor'
+import * as vcs from './git'
+import { recordLocalCheck } from './local-check'
+
+const roots: string[] = []
+afterEach(() => {
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
+})
+const revision = '1'.repeat(40)
+const version = '12345678-abcd-1234-1234-0123456789ab'
+const current = '99999999-abcd-1234-1234-0123456789ab'
+const digest = 'a'.repeat(64)
+const record = { version, revision, sha256: digest, created: '2026-01-01T00:00:00Z' }
+const prior = { ...record, version: current, revision: '2'.repeat(40) }
+const targets = {
+  ...example.targets,
+  production: { worker: 'website', hostname: 'www.example.org', branch: 'main' },
+}
+const login = 'developer'
+const policy = {
+  ...example,
+  actors: { developer: 'elias', collaborator: 'nate' },
+  ownerLogin: 'owner',
+  targets,
+}
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'aico-delivery-'))
+  roots.push(dir)
+  const root = join(dir, 'repo')
+  mkdirSync(root)
+  const githubTokenFile = join(dir, 'test-token')
+  writeFileSync(githubTokenFile, 'fixture-only', { mode: 0o600 })
+  const out = vi.fn()
+  const err = vi.fn()
+  const executor: DeployExecutor = {
+    githubTokenFile,
+    repository: 'example/private-actions',
+    source: policy.source,
+    ref: 'main',
+    workflow: 'deploy.yml',
+    login,
+    ownerLogin: policy.ownerLogin,
+    targets: structuredClone(targets),
+  }
+  const ctx: DeployContext = { project: policy.project, actor: 'elias', root, executor, out, err }
+  return { ctx, out, err, executor, root }
+}
+function checkout(root: string, branch = 'preview/elias', workflow?: string) {
+  const git = (...args: string[]) => vcs.git(root, args).trim()
+  git('init', '-q', '-b', branch)
+  git('remote', 'add', 'origin', `https://github.com/${policy.source}.git`)
+  if (workflow) {
+    mkdirSync(join(root, '.github/workflows'), { recursive: true })
+    writeFileSync(join(root, '.github/workflows/nate-preview.yml'), workflow)
+  }
+  writeFileSync(join(root, 'file'), 'contents')
+  git('add', '.')
+  git('-c', 'user.name=Test', '-c', 'user.email=dev@example.org', 'commit', '-qm', 'Initial')
+  const sha = git('rev-parse', 'HEAD')
+  const check = (lane: 'quick' | 'acceptance') =>
+    recordLocalCheck(root, sha, { lane, passed: true, results: [], ms: 1 })
+  return { sha, git, check }
+}
+function mockHub(
+  options: {
+    reviewer?: string
+    versions?: (typeof record)[]
+    corrupt?: boolean
+    stage?: boolean
+    changed?: boolean
+  } = {},
+) {
+  const calls: Record<string, string>[] = []
+  let artifact: Buffer = Buffer.alloc(0)
+  const json = (data: unknown) => new Response(JSON.stringify(data))
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit) => {
+      const path = new URL(url).pathname
+      if (path === '/user') return json({ login })
+      if (path === '/repos/example/private-actions' || path === `/repos/${policy.source}`)
+        return json({
+          full_name: path.slice('/repos/'.length),
+          private: true,
+          archived: false,
+          default_branch: 'main',
+        })
+      if (path.endsWith('/environments/production'))
+        return json({
+          name: 'production',
+          protection_rules: [
+            {
+              type: 'required_reviewers',
+              reviewers: [
+                { type: 'User', reviewer: { login: options.reviewer ?? policy.ownerLogin } },
+              ],
+            },
+          ],
+        })
+      if (path.endsWith('/dispatches')) {
+        const request = JSON.parse(String(init.body))
+        calls.push(request.inputs)
+        const id = calls.length
+        const inputs = request.inputs
+        const stage = inputs.action === 'stage'
+        const prod = inputs.target === 'production' && options.stage
+        const evidence = {
+          ...inputs,
+          run: String(id),
+          active: prod && !(stage && options.changed) ? current : version,
+          versions: prod
+            ? stage
+              ? [prior, record]
+              : [prior]
+            : (options.versions ?? [record, prior]),
+        }
+        artifact = execFileSync(
+          'python3',
+          [
+            '-I',
+            '-c',
+            'import io,sys,zipfile; b=io.BytesIO(); z=zipfile.ZipFile(b,"w"); z.writestr("evidence.json",sys.stdin.buffer.read()); z.close(); sys.stdout.buffer.write(b.getvalue())',
+          ],
+          { input: JSON.stringify(evidence) },
+        )
+        return json({
+          workflow_run_id: id,
+          html_url: `https://github.com/example/private-actions/actions/runs/${id}`,
+        })
+      }
+      if (path.endsWith('/artifacts'))
+        return json({
+          artifacts: [
+            {
+              id: 9,
+              expired: false,
+              name: 'worker-evidence',
+              digest:
+                'sha256:' +
+                (options.corrupt ? 'invalid' : createHash('sha256').update(artifact).digest('hex')),
+              workflow_run: { id: calls.length },
+            },
+          ],
+        })
+      if (path.endsWith('/zip')) return new Response(Uint8Array.from(artifact))
+      if (path.includes('/actions/runs/'))
+        return json({
+          id: calls.length,
+          event: 'workflow_dispatch',
+          run_attempt: 1,
+          head_branch: 'main',
+          status: 'completed',
+          conclusion: 'success',
+          path: '.github/workflows/deploy.yml',
+        })
+      throw new Error('unexpected network call')
+    }),
+  )
+  return calls
+}
+
+it('requires an explicit target, clean matching branch, correct project, exact whole-tree proof and an unchanged workflow', async () => {
+  const { root, ctx, out } = fixture()
+  const { sha, check, git } = checkout(root)
+  const calls = mockHub()
+  const run = (...args: string[]) => deployCli(['preview', ...args], ctx)
+  check('quick')
+  expect(await run('--target', 'mine')).toBe(1)
+  check('acceptance')
+  expect(await run()).toBe(1)
+  expect(await run('--target', 'mine', '--target', 'review')).toBe(1)
+  expect(await run('--target', 'review')).toBe(1)
+  expect(await run('--target', 'production')).toBe(1)
+  expect(await run('--target', 'nate')).toBe(1)
+  writeFileSync(join(root, 'new-file'), 'edit')
+  expect(await run('--target', 'mine')).toBe(1)
+  rmSync(join(root, 'new-file'))
+  git('remote', 'set-url', 'origin', 'https://github.com/other/project.git')
+  expect(await run('--target', 'mine')).toBe(1)
+  git('remote', 'set-url', 'origin', `git@github.com:${policy.source}.git`)
+  expect(fetch).not.toHaveBeenCalled()
+  expect(await run('--target', 'mine')).toBe(0)
+  expect(calls).toEqual([
+    expect.objectContaining({ action: 'preview', target: 'elias', revision: sha }),
+  ])
+  expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({ state: 'submitted', revision: sha })
+  git('switch', '-q', '--detach')
+  expect(await run('--target', 'mine')).toBe(1)
+})
+
+it('pins Nate’s native workflow, refuses divergence and uses only its scanned source push', async () => {
+  const { root, ctx, executor, out, err } = fixture()
+  ctx.actor = 'nate'
+  executor.sourceTokenFile = executor.githubTokenFile
+  const workflow = 'test preview workflow'
+  const { sha, check, git } = checkout(root, 'preview/nate', workflow)
+  check('acceptance')
+  const calls = mockHub()
+  const run = () => deployCli(['preview', '--target', 'mine'], ctx)
+  expect(await run()).toBe(1)
+  expect(fetch).not.toHaveBeenCalled()
+  executor.targets.nate.workflowSha256 = createHash('sha256').update(workflow).digest('hex')
+  git('config', 'remote.origin.pushurl', 'https://example.invalid/elsewhere')
+  const ref = 'refs/heads/preview/nate'
+  const url = `https://github.com/${policy.source}.git`
+  let remote = revision
+  const pushes: string[][] = []
+  const local = vcs.git
+  vi.spyOn(vcs, 'git').mockImplementation((cwd, args, input, env) => {
+    if (args[0] === 'ls-remote') return remote ? `${remote}\t${ref}\n` : ''
+    if (args[0] === 'push') {
+      expect(cwd).not.toBe(root)
+      expect(lstatSync(join(cwd, 'hooks/pre-push')).isSymbolicLink()).toBe(true)
+      expect(readFileSync(join(cwd, 'config'), 'utf8')).not.toContain('fixture-only')
+      pushes.push(args)
+      remote = sha
+      return ''
+    }
+    return local(cwd, args, input, env)
+  })
+  expect(await run()).toBe(1)
+  expect(err.mock.calls.at(-1)?.[0]).toContain('diverged')
+  remote = ''
+  expect(await run()).toBe(0)
+  expect(await run()).toBe(0)
+  expect(pushes).toEqual([
+    ['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', url, `${sha}:${ref}`],
+  ])
+  expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({
+    state: 'source_on_remote',
+    revision: sha,
+  })
+  expect(calls).toEqual([])
+})
+
+it('rejects configuration collisions, actor overrides, repository secrets and diagnostic leakage', async () => {
+  const { ctx, executor, root, err } = fixture()
+  const run = () => deployCli(['status'], ctx)
+  mockHub()
+  executor.targets.review.worker = targets.production.worker
+  expect(await run()).toBe(1)
+  executor.targets.review.worker = targets.review.worker
+  expect(await deployCli(['status', '--actor', 'nate'], ctx)).toBe(1)
+  const original = executor.githubTokenFile
+  executor.githubTokenFile = join(root, 'token')
+  writeFileSync(executor.githubTokenFile, 'fixture-only', { mode: 0o600 })
+  expect(await run()).toBe(1)
+  expect(fetch).not.toHaveBeenCalled()
+  executor.githubTokenFile = original
+  executor.login = 'different'
+  expect(await run()).toBe(1)
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => {
+      throw new Error('fixture-only')
+    }),
+  )
+  expect(await run()).toBe(1)
+  expect(JSON.stringify(err.mock.calls)).not.toContain('fixture-only')
+})
+
+it('reports only validated status/history and restricts rollback to a version on that Worker', async () => {
+  const { ctx, out } = fixture()
+  const calls = mockHub()
+  expect(await deployCli(['history', '--target', 'review'], ctx)).toBe(0)
+  expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({
+    active: { version },
+    versions: [{ version }, { version: current }],
+  })
+  expect(await deployCli(['rollback', '--target', 'review', '--version', current], ctx)).toBe(0)
+  expect(calls.at(-1)).toMatchObject({
+    action: 'rollback',
+    version: current,
+    revision: prior.revision,
+    target: 'review',
+  })
+  expect(await deployCli(['rollback', '--version', current.replace('9', '1')], ctx)).toBe(1)
+  expect(calls.at(-1)?.action).toBe('inspect')
+  mockHub({ corrupt: true })
+  expect(await deployCli(['status'], ctx)).toBe(1)
+})
+
+it('requires sole owner review, including production rollback, and refuses duplicate or unknown revisions', async () => {
+  const { ctx, out } = fixture()
+  const run = () => deployCli(['production', '--revision', revision], ctx)
+  const wrong = mockHub({ reviewer: 'another' })
+  expect(await run()).toBe(1)
+  expect(await deployCli(['rollback', '--target', 'production', '--version', version], ctx)).toBe(1)
+  expect(wrong).toEqual([])
+  const duplicate = mockHub({ versions: [record, { ...prior, revision }] })
+  expect(await run()).toBe(1)
+  expect(await deployCli(['production', '--revision', 'f'.repeat(40)], ctx)).toBe(1)
+  expect(duplicate.every((entry) => entry.action === 'inspect')).toBe(true)
+  const calls = mockHub()
+  expect(await run()).toBe(0)
+  expect(calls.at(-1)).toMatchObject({
+    action: 'production',
+    revision,
+    version,
+    target: 'production',
+  })
+  expect(JSON.parse(out.mock.calls[0][0])).toMatchObject({
+    state: 'owner_review_required',
+    version,
+    revision,
+  })
+})
+
+it('binds staging to the current review artifact and unchanged production traffic before requesting approval', async () => {
+  const { ctx, executor } = fixture()
+  executor.stageFromReview = true
+  const run = () => deployCli(['production', '--revision', revision], ctx)
+  const changed = mockHub({ stage: true, changed: true })
+  expect(await run()).toBe(1)
+  expect(changed.at(-1)?.action).toBe('stage')
+  const calls = mockHub({ stage: true })
+  expect(await run()).toBe(0)
+  expect(calls.map((row) => [row.target, row.action])).toEqual([
+    ['production', 'inspect'],
+    ['review', 'inspect'],
+    ['production', 'stage'],
+    ['production', 'production'],
+  ])
+  expect(calls.at(-1)).toMatchObject({ revision, version })
+})
+
+it('rechecks authenticated actor, private target and actual run approval away from the guest', () => {
+  const req = {
+    project: policy.project,
+    actor: 'elias',
+    target: 'review',
+    action: 'preview',
+    revision,
+    version: '',
+    source: policy.source,
+    ...targets.review,
+  }
+  expect(authorize(policy, req, login)).toBe('preview-review')
+  expect(() => authorize(policy, req, 'collaborator')).toThrow()
+  expect(() => authorize(policy, { ...req, target: 'nate', ...targets.nate }, login)).toThrow()
+  expect(() => authorize(policy, { ...req, worker: targets.production.worker }, login)).toThrow()
+  const prod = {
+    ...req,
+    action: 'production',
+    version,
+    target: 'production',
+    ...targets.production,
+  }
+  expect(authorize(policy, prod, login)).toBe('production')
+  expect(() => authorize(policy, { ...prod, action: 'stage' }, login)).toThrow()
+  expect(() => authorize(policy, { ...prod, action: 'preview', version: '' }, login)).toThrow()
+  const approval = {
+    state: 'approved',
+    user: { login: 'owner' },
+    environments: [{ name: 'production' }],
+  }
+  expect(approved([], 'owner')).toBe(false)
+  expect(approved([approval], 'other')).toBe(false)
+  expect(approved([{ ...approval, state: 'rejected' }], 'owner')).toBe(false)
+  expect(approved([{ ...approval, environments: [{ name: 'review' }] }], 'owner')).toBe(false)
+  expect(approved([approval], 'owner')).toBe(true)
+})
+
+it('rehashes downloaded static content, rejecting links, live calls, alternate code and stale revisions', () => {
+  const { root } = fixture()
+  for (const file of ['about/index.html', 'churches/sample-1/index.html', 'dm-sans-license.txt']) {
+    mkdirSync(dirname(join(root, file)), { recursive: true })
+    writeFileSync(join(root, file), 'safe')
+  }
+  const index = join(root, 'index.html')
+  const html = `<aside data-branch="preview/review" data-revision="${revision}"><code>${revision.slice(0, 8)}</code></aside><meta content="noindex, nofollow"><meta content="no-referrer">`
+  const inspect = () => staticDigest(root, 'preview/review', revision)
+  writeFileSync(index, html)
+  const before = inspect()
+  writeFileSync(index, html + 'changed')
+  expect(inspect()).not.toBe(before)
+  writeFileSync(index, html + '/api/export')
+  expect(inspect).toThrow()
+  writeFileSync(index, html)
+  expect(() => staticDigest(root, 'preview/elias', revision)).toThrow()
+  writeFileSync(join(root, '_worker.js'), 'unsafe')
+  expect(inspect).toThrow()
+  rmSync(join(root, '_worker.js'))
+  rmSync(index)
+  symlinkSync(join(root, 'about/index.html'), index)
+  expect(inspect).toThrow()
+})
+
+it('runs the isolated executor against provider fixtures, requires review and reads back exactly one active production version', () => {
+  const { root } = fixture()
+  writeFileSync(join(root, 'policy.json'), JSON.stringify(policy))
+  const script = new URL('./deploy-executor.ts', import.meta.url)
+  const inputs = {
+    action: 'production',
+    project: policy.project,
+    actor: 'elias',
+    target: 'production',
+    revision,
+    version,
+    source: policy.source,
+    ...targets.production,
+  }
+  // Exercise the standalone file with no runner credentials, local Git config or network.
+  const mock = `
+    import {writeFileSync} from 'node:fs'
+    let active = '${current}'
+    globalThis.fetch = async (url, init) => {
+      const path = new URL(url).pathname + new URL(url).search
+      const cf = result => Response.json({success:true,result})
+      if (path.endsWith('/actions/runs/12/approvals'))
+        return Response.json([{state:'approved',user:{login:process.env.REVIEWER},environments:[{name:'production'}]}])
+      if (path.endsWith('/workers/scripts/website/subdomain')) return cf({enabled:false,previews_enabled:false})
+      if (path.endsWith('/workers/scripts/website/deployments')) {
+        if (init.method === 'POST') {
+          writeFileSync('switch.json',init.body)
+          active = JSON.parse(init.body).versions[0].version_id
+        }
+        return cf({deployments:[{versions:[{version_id:active,percentage:100}]}]})
+      }
+      if (path.endsWith('/workers/scripts/website/versions?deployable=true'))
+        return cf({items:[{id:'${current}',created_on:'2026-01-02T00:00:00Z'},{id:'${version}',metadata:{created_on:'2026-01-03T00:00:00Z'}}]})
+      if (path.endsWith('/workers/workers/website/versions?per_page=100'))
+        return cf([{id:'${version}',annotations:{'workers/message':'aico ${revision} ${digest} 8'}}])
+      throw new Error('Unexpected endpoint')
+    }`
+  const run = (extra: Record<string, string>) =>
+    execFileSync(
+      process.execPath,
+      [
+        '--experimental-strip-types',
+        '--import',
+        `data:text/javascript,${encodeURIComponent(mock)}`,
+        script.pathname,
+        'execute',
+      ],
+      {
+        cwd: root,
+        stdio: 'pipe',
+        env: {
+          GITHUB_RUN_ID: '12',
+          GITHUB_REF: 'refs/heads/main',
+          DEFAULT_BRANCH: 'main',
+          GITHUB_RUN_ATTEMPT: '1',
+          GITHUB_REPOSITORY: 'example/private-actions',
+          GITHUB_ACTOR: login,
+          GITHUB_TOKEN: 'fixture',
+          CLOUDFLARE_API_TOKEN: 'fixture',
+          CLOUDFLARE_ACCOUNT_ID: 'example',
+          DEPLOY_ENVIRONMENT: 'production',
+          DEPLOY_INPUTS: JSON.stringify(inputs),
+          REVIEWER: 'owner',
+          ...extra,
+        },
+      },
+    )
+  expect(() => run({ REVIEWER: 'another' })).toThrow()
+  expect(() => run({ GITHUB_RUN_ATTEMPT: '2' })).toThrow()
+  expect(() => run({ PREVIEW_ONLY: 'true' })).toThrow()
+  expect(() => readFileSync(join(root, 'switch.json'))).toThrow()
+  run({})
+  expect(JSON.parse(readFileSync(join(root, 'switch.json'), 'utf8'))).toEqual({
+    strategy: 'percentage',
+    versions: [{ version_id: version, percentage: 100 }],
+  })
+  expect(JSON.parse(readFileSync(join(root, 'evidence.json'), 'utf8'))).toMatchObject({
+    active: version,
+    versions: [
+      { version: current, revision: null },
+      { version, revision, sha256: digest, build: '8' },
+    ],
+  })
+})

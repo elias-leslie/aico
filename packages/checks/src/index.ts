@@ -1,6 +1,7 @@
 export { accept, linkEnvironment } from './accept'
 export { checkScope, fixScope, ownChanged, runCheck } from './check'
 export { CommitError, commit, refusals, selection, shortSubject } from './commit'
+export { type DeployContext, type DeployExecutor, deployCli } from './deploy'
 export { type Coordination, CoordinationError, hookCoordination } from './hook'
 export { localCheck, recordLocalCheck } from './local-check'
 export { type Config, loadConfig, plan } from './plan'
