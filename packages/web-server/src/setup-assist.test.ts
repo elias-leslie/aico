@@ -218,6 +218,29 @@ it('wakes only for opted-in failures, deduplicates delivery and separates each r
   await send(failure())
   expect(wake).toHaveBeenCalledTimes(2)
 })
+it('drops late automated replies without replacing guidance or clearing a newer request', async () => {
+  const { req } = fixture()
+  const { id } = (await req(alice, start)).thread
+  const first = failure()
+  const next = failure()
+  const stale = { action: 'reply', id, forReport: first.id, detail: 'Old advice' }
+  await req(alice, { action: 'report', id, report: first })
+  await req(owner, { action: 'reply', id, detail: 'Current guidance' })
+  await req(owner, stale, 409)
+  await req(alice, { action: 'report', id, report: next })
+  await req(owner, stale, 409)
+  await req(alice, { ...stale, forReport: next.id }, 403)
+  const reply = { ...stale, forReport: next.id, detail: 'Updated guidance' }
+  const { thread } = await req(owner, reply)
+  expect(thread.events.map((e: { detail: string }) => e.detail)).toEqual([
+    first.detail,
+    'Current guidance',
+    next.detail,
+    'Updated guidance',
+  ])
+  expect(thread.wake).toBe('idle')
+  await req(owner, reply, 409)
+})
 it('preserves failed notifications for an idempotent retry, with no raw logs', async () => {
   const { req, wake } = fixture()
   wake.mockRejectedValueOnce(new Error('offline'))
@@ -299,6 +322,7 @@ it('keeps support agents in owner-only projects and verifies a running launch be
   status = 'running'
   await launch(['app'])
   expect(new Set(roots).size).toBe(1)
+  expect(prompts.at(-1)).toContain(`reply ${id} --for-report ${event}`)
   expect(prompts.at(-1)).toContain('tether ask create')
   expect(prompts.at(-1)).toContain('Do not publish')
   expect(prompts.at(-1)).toContain('Never request credentials')

@@ -157,6 +157,36 @@ it('sends setup replies from stdin to the project thread on this hub and prints 
   expect(request).toHaveBeenCalledTimes(1)
 })
 
+it('binds a reply to a report in the body and surfaces a conflict without a receipt', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const forReport = '11111111-1234-4234-8234-123456789abc'
+  const detail = 'Check the VM.'
+  const conflict = 'A newer report arrived.'
+  const request = vi.fn(async () => Response.json({ detail: conflict }, { status: 409 }))
+  const reply = (args: string[]) =>
+    setupRequest('site', args, { AICO_WEB_PORT: '4040' }, () => detail, request)
+  expect(await reply(['reply', id, '--for-report', forReport])).toBe(1)
+  expect(request).toHaveBeenCalledWith(
+    new URL(`http://127.0.0.1:4040/api/setup-assist?project=site&id=${id}`),
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ action: 'reply', id, project: 'site', forReport, detail }),
+    }),
+  )
+  expect(error).toHaveBeenCalledWith(conflict)
+  expect(output).not.toHaveBeenCalled()
+  for (const args of [
+    ['reply', id, '--for-report'],
+    ['reply', id, '--for-report', 'bad'],
+    ['reply', id, '--after', forReport],
+    ['wait', id, '--for-report', forReport],
+  ])
+    await expect(reply(args)).rejects.toThrow()
+  expect(request).toHaveBeenCalledTimes(1)
+})
+
 it('sends files to local Aico for enrollment without choosing a login from the file', async () => {
   const print = vi.spyOn(console, 'log').mockImplementation(() => {})
   const message = vi.spyOn(console, 'error').mockImplementation(() => {})

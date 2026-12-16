@@ -9,7 +9,9 @@ import { commonDir, repoRoot } from './git'
 import { webUrl } from './status'
 
 const help = {
-  'setup-assist': `st -P PROJECT setup-assist list | show ID | reply ID < message.txt | close ID
+  'setup-assist': `st -P PROJECT setup-assist list | show ID | close ID
+st -P PROJECT setup-assist reply ID [--for-report EVENT_ID] < message.txt
+Use --for-report to reply only if that report is still current.
 st -P PROJECT setup-assist wait ID [--after EVENT_ID]
 Wait for new reports or closure. Defaults to reports after the latest reply.
 Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
@@ -318,9 +320,11 @@ export async function setupRequest(
   input = () => readFileSync(0, 'utf8'),
   request = fetch,
 ) {
-  const [action, id, flag, after] = args
+  const [action, id, flag, eventId] = args
   const validId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
-  const cursor = action === 'wait' && flag === '--after' && validId.test(after ?? '')
+  const after = action === 'wait' && flag === '--after' ? eventId : undefined
+  const forReport = action === 'reply' && flag === '--for-report' ? eventId : undefined
+  const cursor = validId.test(after ?? forReport ?? '')
   if (
     !action ||
     !['list', 'show', 'reply', 'close', 'wait'].includes(action) ||
@@ -344,6 +348,7 @@ export async function setupRequest(
         action,
         id,
         project,
+        forReport,
         detail:
           action === 'reply'
             ? input()
