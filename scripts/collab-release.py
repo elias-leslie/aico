@@ -317,16 +317,19 @@ def runtime(req):
 def build(root, release):
     go = runtime(release["requirements"])
     require((root / "team").is_dir() == release["team"], "Team payload mismatch.")
-    isolated = root / ".home"
-    isolated.mkdir()
-    for name, script, flag in (
-        ("Aico", "scripts/install.sh", "--skip-systemd"),
-        ("guard", "native/hook/install.sh", "--binary-only"),
-    ):
-        run(sys.executable, "native/st-sdk/tools_run.py", "--label", f"Build portable {name}", "--",
-            "env", f"HOME={isolated}", f"AICO_HOOK_GO={go}", f"AICO_HOOK_REL={release['commit']}",
-            "NEXT_TELEMETRY_DISABLED=1", "bash", script, flag, cwd=root,
-            error=f"Native {name} build failed. Check guest dependencies and registry connectivity.")
+    # Next.js refuses a workspace that contains HOME. Use an empty sibling
+    # and keep just the installed libraries, never npm or Go build caches.
+    with tempfile.TemporaryDirectory(dir=root.parent) as isolated:
+        for name, script, flag in (
+            ("Aico", "scripts/install.sh", "--skip-systemd"),
+            ("guard", "native/hook/install.sh", "--binary-only"),
+        ):
+            run(sys.executable, "native/st-sdk/tools_run.py", "--label", f"Build portable {name}", "--",
+                "env", f"HOME={isolated}", f"AICO_HOOK_GO={go}", f"AICO_HOOK_REL={release['commit']}",
+                "NEXT_TELEMETRY_DISABLED=1", "bash", script, flag, cwd=root,
+                error=f"Native {name} build failed. Check guest dependencies and registry connectivity.")
+        (root / ".home/.local").mkdir(parents=True)
+        (Path(isolated) / ".local/lib").rename(root / ".home/.local/lib")
     # Use the standalone Tether unit. Its managed counterpart re-installs
     # Tether in ExecStartPre, which would mutate an accepted release.
     (root / "units").mkdir()
@@ -339,10 +342,10 @@ def build(root, release):
                    "packages/web-frontend/out/index.html", "packages/jobs/dist/aico-jobs.mjs",
                    "packages/ops/dist/aico-ops.mjs", ".home/.local/lib/tether/dist/tether.mjs"):
         require((root / target).exists(), f"Build missing {target}.")
-    guard = isolated / ".local/bin/aico-hook"
+    guard = root / ".home/.local/lib/aico/hook/current/aico-hook"
     for command, refuse in (("pwd", False), ("git push", True)):
         sample = json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}).encode()
-        answer = json.loads(run(guard, "guard", data=sample, cwd=root, env=dict(ENV, HOME=str(isolated)),
+        answer = json.loads(run(guard, "guard", data=sample, cwd=root, env=dict(ENV, HOME=str(root / ".home")),
                                 error="The native guard cannot run."))
         denied = answer.get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
         require(denied == refuse, "The installed guard failed its policy check.")
@@ -533,8 +536,14 @@ def execute(args):
                 return status()
             port()
             pending = STATE / "pending.json"
-            if pending.exists() and args.action != "check":
+            if pending.exists():
                 if read(pending) != active:
+                    require(args.action != "check", "Interrupted activation. Run the updater to recover.")
+                    # An interrupted switch may have left Tether down. If it
+                    # came back up, respect sessions started in the meantime.
+                    service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
+                    if service not in (b"inactive", b"failed"):
+                        require(not busy(), "Recovery deferred until live Tether sessions finish.")
                     switch(active.get("current"))
                     pending.unlink()
                     raise Fault("Recovered the previous installation after an interrupted update.")

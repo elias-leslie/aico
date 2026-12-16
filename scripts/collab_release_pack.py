@@ -14,12 +14,21 @@ from pathlib import Path
 # Only the portable catalog and its own manifests. In particular, do not ship
 # private projects just because the workstation has their ST commands.
 EXTENSIONS = {"browser", "github-delivery", "cloudflare", "search", "uilint"}
+TEAM_SCRIPTS = {
+    "scripts/collab-team.sh", "scripts/collab-adapters.sh",
+    "scripts/collab-toolkit.json", "scripts/collab-toolkit.py",
+}
 ROOT_FILES = {
     "LICENSE", "NOTICE", "package-lock.json", "package.json", "project.identity.json",
     "tsconfig.base.json", "tsconfig.json", "ui-spec.json",
     "native/host-steward/aico-root-watch.py", "scripts/install.sh",
-    "scripts/collab-release.py", "scripts/collab_release_pack.py", "scripts/collab-team.sh",
+    "scripts/collab-release.py", "scripts/collab_release_pack.py",
     "scripts/systemd/aico-web.service", "scripts/systemd/aico-jobs.service",
+}
+BOOTSTRAP = {
+    "docs/collab/lima-collab.yaml", "scripts/collab-join.sh", "scripts/collab-guest.sh",
+    "native/lima-host/aico-vm.5s.sh", "native/lima-host/com.aico.lima-host.plist.example",
+    "native/lima-host/lima-host.mjs", "native/lima-host/server.mjs",
 }
 PREFIXES = (
     "packages/", "native/host-steward/aico_cli/", "native/cloudflare/", "native/st-sdk/",
@@ -56,6 +65,14 @@ def safe(path):
 
 
 def include(name):
+    # Code implementing these features is needed by the static bundler.
+    # Keep the private-data filter strict for every other file and team export.
+    if name in {
+        "native/st-sdk/st_sdk/credentials.py", "packages/fleet/src/secrets.ts",
+        "packages/shared/src/secrets.ts", "packages/web-frontend/app/backups/layout.tsx",
+        "packages/web-frontend/app/backups/page.tsx", "packages/web-frontend/app/backups/restore/page.tsx",
+    }:
+        return True
     path = Path(name)
     if not safe(path) or re.search(r"^test_|^vitest\.|\.test\.|\.spec\.|_test\.", path.name):
         return False
@@ -63,7 +80,7 @@ def include(name):
         return name in {f"packages/cli/data/extensions/{ext}.json" for ext in EXTENSIONS}
     if path.suffix == ".md":
         return name == "packages/ui-kit/fonts/README.md"
-    return name in ROOT_FILES or name.startswith(PREFIXES + ("scripts/collab-adapters", "scripts/collab-toolkit"))
+    return name in ROOT_FILES or name in TEAM_SCRIPTS or name.startswith(PREFIXES)
 
 
 def portable(name, raw):
@@ -76,6 +93,15 @@ def portable(name, raw):
     elif name == "packages/cli/data/extensions.json":
         data = json.loads(raw)
         data["bindings"] = [b for b in data["bindings"] if b["namespace"] in EXTENSIONS]
+    elif name == "native/service-tools/aico_service/lib/migration-env.json":
+        data = json.loads(raw)
+        data["projects"] = {}
+    elif name == "native/service-tools/aico_service/lib/service-policy.json":
+        data = json.loads(raw)
+        data["status_projects"] = {}
+    elif name == "packages/context/data/cost.json":
+        data = json.loads(raw)
+        data["excludedProjects"] = []
     elif name == "packages/jobs/data/jobs.json":
         data = {"jobs": []}
     elif name == "packages/jobs/data/systemd-timers.json":
@@ -88,6 +114,8 @@ def portable(name, raw):
             data[key] = {}
         data.update(workstation="unconfigured", nativeSources=[], nativeDriveUuid="", bootPaths=[], workSnapshotDisposable=[])
         data["pve"].update(address="unconfigured.invalid", alias="", appendGuest=0)
+        for item in data["subvolumes"].values():
+            item["paths"] = []
         data["sqlite"].update(machines=[], standbyWork=[])
         data["remoteSqlite"].update(machine="unconfigured", source="", snapshotCommand=[], timeCommand=[])
     elif name == "packages/ops/data/ops.json":
@@ -110,16 +138,16 @@ def portable(name, raw):
     elif name == "packages/ops/data/wip-mirror.json":
         data = json.loads(raw)
         data["pinned"] = []
-        data["standby"]["from"] = []
+        data["standby"].update({"from": [], "aico": ""})
     elif name == "packages/ops/data/session-copies.json":
         data = json.loads(raw)
-        data["copiesDir"] = {"*": data["copiesDir"]["*"]}
+        data.update(copiesDir={"*": data["copiesDir"]["*"]}, peerAico="")
     elif name == "packages/ops/data/recovery.json":
         data = json.loads(raw)
         data.update(workstation="unconfigured", machines={})
     elif name == "packages/web-server/data/caretaker.json":
         data = json.loads(raw)
-        data["actions"] = [a for a in data["actions"] if a["id"] != "rerun-wip-mirror"]
+        data.update(actions=[], ignore=[])
     elif name == "packages/web-server/data/service-apps.json":
         data = json.loads(raw)
         data["apps"] = {}
@@ -138,7 +166,7 @@ def portable(name, raw):
     return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
 
 
-def export(commit, root, team):
+def export(commit, root, team, *, bootstrap=False):
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("A full reviewed Git commit is required.")
     env = {
@@ -158,15 +186,16 @@ def export(commit, root, team):
             continue
         info, raw_name = row.split(b"\t", 1)
         name = raw_name.decode()
-        if not include(name):
+        if not include(name) and not (bootstrap and name in BOOTSTRAP):
             continue
         mode, kind, oid = info.decode().split()
         if kind != "blob" or mode not in ("100644", "100755"):
             raise ValueError("Non-regular source file.")
         files[name] = mode, oid
-    if REQUIRED.difference(files) or (team and "scripts/collab-team.sh" not in files):
+    required = REQUIRED | BOOTSTRAP if bootstrap else REQUIRED
+    if required.difference(files) or (team and TEAM_SCRIPTS.difference(files)):
         raise ValueError("Missing portable installer, runtime or team integration.")
-    raw = git("archive", "--format=tar", commit, "--", *sorted({n.split("/")[0] for n in files}))
+    raw = git("archive", "--format=tar", commit, "--", *sorted(files))
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
         for member in archive:
             name = member.name
@@ -191,9 +220,12 @@ def export(commit, root, team):
     if team:
         if not team.is_dir() or team.is_symlink():
             raise ValueError("Expected the prepared team export directory.")
+        if not (team / "context.json").is_file() or not (team / "toolkit/manifest.json").is_file():
+            raise ValueError("Use the context and toolkit from the reviewed team export.")
         for path in team.rglob("*"):
             relative = path.relative_to(team)
-            if path.is_symlink() or not safe(relative):
+            if (path.is_symlink() or not safe(relative) or
+                    (relative != Path("context.json") and relative.parts[0] != "toolkit")):
                 raise ValueError("Remove links, local data and private files from the team export.")
             if path.is_dir():
                 continue

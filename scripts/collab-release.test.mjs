@@ -48,7 +48,9 @@ function fixture() {
   const keys = [publicKey.export({ format: 'der', type: 'spki' }).toString('base64')]
   put(key, privateKey.export({ type: 'pkcs8', format: 'pem' }))
   put(config, JSON.stringify({ keys, directory: channel }))
-  put(join(team, 'skills/project/SKILL.md'), 'reviewed team standard')
+  put(join(team, 'context.json'), '{}')
+  put(join(team, 'toolkit/manifest.json'), '{}')
+  put(join(team, 'toolkit/skills/project/SKILL.md'), 'reviewed team standard')
   put(original, 'old')
   put(join(home, '.config/aico/identity.json'), '{"runtime":{"backend_port":3012}}')
   put(join(home, '.config/aico/users.json'), '{"users":[]}')
@@ -78,9 +80,12 @@ if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"hos
     'packages/web-frontend/scripts/ui-kit-assets.mjs',
     'scripts/systemd/aico-jobs.service',
     'scripts/systemd/aico-web.service',
-    'scripts/collab-toolkit.sh',
+    'scripts/collab-toolkit.py',
+    'scripts/collab-toolkit.json',
+    'scripts/collab-adapters.sh',
   ])
     src(name, 'placeholder')
+  src('packages/fleet/src/secrets.ts', 'source code')
   src('package.json', '{}')
   src('package-lock.json', '{"packages":{}}')
   src('scripts/collab-release.py', read(updater))
@@ -97,7 +102,7 @@ if [[ -f "$HOME/busy" ]]; then echo '{"items":[{}]}'; else echo '{"items":[{"hos
   src(
     'scripts/install.sh',
     `set -eu
-[[ "$1" == --skip-systemd && "$HOME" == "$PWD/.home" ]]
+[[ "$1" == --skip-systemd && "$HOME" != "$PWD"/* && "$(dirname "$HOME")" == "$(dirname "$PWD")" ]]
 mkdir -p "$HOME/.local/lib/tether/"{bin,dist} packages/web-frontend/out
 cp packages/tether/bin/tether "$HOME/.local/lib/tether/bin"
 touch "$HOME/.local/lib/tether/dist/tether.mjs" packages/web-frontend/out/index.html
@@ -109,7 +114,7 @@ done`,
   src(
     'native/hook/install.sh',
     `set -eu
-[[ "$1" == --binary-only && "$HOME" == "$PWD/.home" ]]
+[[ "$1" == --binary-only && "$HOME" != "$PWD"/* && "$(dirname "$HOME")" == "$(dirname "$PWD")" ]]
 mkdir -p "$HOME/.local/lib/aico/hook/current" "$HOME/.local/bin"
 guard="$HOME/.local/lib/aico/hook/current/aico-hook"
 cat > "$guard" <<'GUARD'
@@ -201,12 +206,13 @@ it('signs a portable commit, switches the guest once, rolls back and disables th
   expect(json(join(current, 'packages/cli/data/extensions.json')).bindings).toEqual([
     { namespace: 'browser' },
   ])
-  expect(existsSync(join(current, 'scripts/collab-toolkit.sh'))).toBe(true)
+  expect(existsSync(join(current, 'scripts/collab-toolkit.py'))).toBe(true)
   expect(existsSync(join(current, 'packages/demo'))).toBe(false)
+  expect(read(join(current, 'packages/fleet/src/secrets.ts'))).toBe('source code')
   expect(realpathSync(join(home, '.local/bin/st'))).toBe(
     realpathSync(join(current, 'packages/cli/scripts/aico')),
   )
-  expect(read(join(current, 'team/skills/project/SKILL.md'))).toBe('reviewed team standard')
+  expect(read(join(current, 'team/toolkit/skills/project/SKILL.md'))).toBe('reviewed team standard')
   const calls = read(log)
   rmSync(join(channel, first.sha256 + '.tar.gz'))
   expect(run('update').state).toBe('Current')
@@ -295,4 +301,24 @@ esac`,
   expect(enable().state).toBe('Current')
   put(join(home, 'public'), '')
   expect(run('update').detail).toContain('public')
+})
+
+it('restores the original install on first failure and recovers interrupted activation before fetching', () => {
+  const { pack, enable, run, home, current, original, state, channel } = fixture()
+  pack(1)
+  put(join(home, 'fail'), '')
+  expect(enable().detail).toContain('Restored')
+  expect(read(original)).toBe('old')
+  expect(existsSync(current)).toBe(false)
+  const installed = run('update').installed
+  const pending = join(state, 'pending.json')
+  put(pending, '{"current":{"id":"interrupted"}}')
+  renameSync(channel, channel + '-offline')
+  put(join(home, 'busy'), '')
+  expect(run('update').detail).toContain('deferred')
+  expect(existsSync(pending)).toBe(true)
+  rmSync(join(home, 'busy'))
+  expect(run('update').detail).toContain('Recovered')
+  expect(existsSync(pending)).toBe(false)
+  expect(run('update')).toMatchObject({ state: 'Offline', installed })
 })
