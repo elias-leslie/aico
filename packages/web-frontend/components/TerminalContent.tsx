@@ -2,7 +2,7 @@
 
 import { clsx } from 'clsx'
 import { useRouter } from 'next/navigation'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { publishShownSession } from '@/lib/frame/shown-session'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
@@ -17,7 +17,11 @@ import {
   sharedLinkTarget,
   workbenchHref,
 } from '@/lib/workbench'
-import { openDockedWorkbench } from '@/lib/workbench-dock'
+import {
+  openDockedWorkbench,
+  useWorkbenchDock,
+  workbenchSessionKey,
+} from '@/lib/workbench-dock'
 import { SessionAsk } from './asks/SessionAsk'
 import { TeamPresence } from './collab/TeamPresence'
 import { useFrame } from './frame/FrameContext'
@@ -27,7 +31,12 @@ import { Rail } from './frame/Rail'
 import { TerminalFileSection } from './terminal-content/TerminalFileSection'
 import { TerminalMobileSection } from './terminal-content/TerminalMobileSection'
 import type { TerminalContentProps } from './terminal-content/types'
-import { WorkbenchDock } from './workbench/WorkbenchDock'
+
+const LazyWorkbenchDock = lazy(() =>
+  import('./workbench/WorkbenchDock').then((mod) => ({
+    default: mod.WorkbenchDock,
+  })),
+)
 
 export type { TerminalContentProps }
 
@@ -114,6 +123,11 @@ function TerminalContentBody({
   useShownSessionPublisher(shown)
   const canDock = frame?.docked === true
   const atFull = canDock && frame.tier === 'full'
+  const dock = useWorkbenchDock(workbenchSessionKey(shown ?? null), {
+    isCollaborator,
+    viewChanges,
+    isPhone: !canDock,
+  })
   const select = useCallback(
     (session: SessionRef) => {
       onSwitchSession(session)
@@ -250,17 +264,19 @@ function TerminalContentBody({
       </div>
 
       {/* Desktop right-side docked Workbench beside the active session */}
-      {canDock && (
-        <WorkbenchDock
-          session={shown ?? null}
-          allSessions={activeSessions}
-          fontSize={fontSize}
-          inert={atFull}
-          onInsertPath={canType ? handleKeyboardPaste : undefined}
-          onSwitchMainMode={
-            canType && shown ? (mode) => onModeSwitch(shown, mode) : undefined
-          }
-        />
+      {canDock && dock.open && (
+        <Suspense fallback={null}>
+          <LazyWorkbenchDock
+            session={shown ?? null}
+            allSessions={activeSessions}
+            fontSize={fontSize}
+            inert={atFull}
+            onInsertPath={canType ? handleKeyboardPaste : undefined}
+            onSwitchMainMode={
+              canType && shown ? (mode) => onModeSwitch(shown, mode) : undefined
+            }
+          />
+        </Suspense>
       )}
     </div>
   )

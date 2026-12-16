@@ -1,11 +1,18 @@
 'use client'
 
 import { useRouter } from 'next/navigation'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { ContinueNotice } from '@/components/ContinueNotice'
-import { ChatSession } from '@/components/chat/ChatSession'
 import { EmptySessionState } from '@/components/EmptySessionState'
-import { LinkedFile, type Reading } from '@/components/files/LinkedFile'
+import type { Reading } from '@/components/files/LinkedFile'
 import { useImageViewer } from '@/components/files/useImageViewer'
 import { useFrame } from '@/components/frame/FrameContext'
 import { TerminalComponent, type TerminalHandle } from '@/components/Terminal'
@@ -65,6 +72,17 @@ import {
   type WorkbenchChangesScope,
   workbenchSessionKey,
 } from '@/lib/workbench-dock'
+
+const LazyChatSession = lazy(() =>
+  import('@/components/chat/ChatSession').then((mod) => ({
+    default: mod.ChatSession,
+  })),
+)
+const LazyLinkedFile = lazy(() =>
+  import('@/components/files/LinkedFile').then((mod) => ({
+    default: mod.LinkedFile,
+  })),
+)
 
 /** How long "Now sized for this window" stays after Use here. */
 const SIZE_CLAIMED_MS = 6000
@@ -262,20 +280,27 @@ export function SessionView({
 
   const [reading, setReading] = useState<Reading | null>(null)
   const images = useImageViewer(sessionKey, isMobile)
-  const showImages = (request: Extract<OpenRequest, { kind: 'images' }>) => {
-    const current = sessionId && !session?.host
-    images.show({
-      selected: request.selected,
-      history: current && chat ? `aico-agent:${sessionId}` : undefined,
-      session: current && !chat ? sessionId : undefined,
-      mode: session?.mode,
-      paths: current ? (handleRef.current?.getImagePaths?.() ?? []) : [],
-    })
-  }
-  const openImages =
-    !session?.host && !isCollaborator
-      ? () => showImages({ kind: 'images' })
-      : undefined
+  const showImageSet = images.show
+  const showImages = useCallback(
+    (request: Extract<OpenRequest, { kind: 'images' }>) => {
+      const current = sessionId && !session?.host
+      showImageSet({
+        selected: request.selected,
+        history: current && chat ? `aico-agent:${sessionId}` : undefined,
+        session: current && !chat ? sessionId : undefined,
+        mode: session?.mode,
+        paths: current ? (handleRef.current?.getImagePaths?.() ?? []) : [],
+      })
+    },
+    [chat, session?.host, session?.mode, sessionId, showImageSet],
+  )
+  const openImages = useMemo(
+    () =>
+      !session?.host && !isCollaborator
+        ? () => showImages({ kind: 'images' })
+        : undefined,
+    [isCollaborator, session?.host, showImages],
+  )
   const showFiles = (request: OpenRequest | null) => {
     if (isCollaborator) return
     if (request?.kind === 'images') return showImages(request)
@@ -308,15 +333,17 @@ export function SessionView({
     <>
       {images.viewer}
       {reading && (
-        <LinkedFile
-          key={JSON.stringify([reading.remote, reading.path])}
-          request={reading}
-          onClose={() => setReading(null)}
-          onFolder={(path) => {
-            setReading(null)
-            browseFiles({ kind: 'path', path })
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyLinkedFile
+            key={JSON.stringify([reading.remote, reading.path])}
+            request={reading}
+            onClose={() => setReading(null)}
+            onFolder={(path) => {
+              setReading(null)
+              browseFiles({ kind: 'path', path })
+            }}
+          />
+        </Suspense>
       )}
     </>
   )
@@ -492,6 +519,35 @@ export function SessionView({
     onInputSessionChange?.(inputSession)
   }, [inputSession, onInputSessionChange])
 
+  const handleTerminalRef = useCallback(
+    (handle: TerminalHandle | null) => {
+      handleRef.current = handle
+      if (sessionId) onTerminalRef?.(sessionId, handle)
+    },
+    [onTerminalRef, sessionId],
+  )
+  const handleTerminalStatusChange = useCallback(
+    (nextStatus: ConnectionStatus) => {
+      if (sessionId) onStatusChange?.(sessionId, nextStatus)
+    },
+    [onStatusChange, sessionId],
+  )
+  const handleTerminalFilePaste = useCallback(
+    (file: File) => {
+      if (sessionId) void onFilePaste?.(file, sessionId)
+    },
+    [onFilePaste, sessionId],
+  )
+  const handleHeaderReset = useCallback(() => {
+    if (session) onReset?.(session)
+  }, [onReset, session])
+  const handleHeaderClose = useCallback(() => {
+    if (session) onCloseSession?.(session)
+  }, [onCloseSession, session])
+  const handleHeaderUpload = useCallback(() => {
+    if (inputSession) onUpload?.(inputSession)
+  }, [inputSession, onUpload])
+
   if (!session) {
     return (
       <>
@@ -531,16 +587,18 @@ export function SessionView({
     return (
       <>
         {reader}
-        <ChatSession
-          key={sessionId}
-          id={sessionId}
-          onFind={conversation ? openFind : undefined}
-          findBar={conversation ? findBar : undefined}
-          project={session.projectLabel}
-          onBack={onChatBack}
-          onImages={openImages && (images.resume ?? openImages)}
-          reviewing={!!images.resume}
-        />
+        <Suspense fallback={null}>
+          <LazyChatSession
+            key={sessionId}
+            id={sessionId}
+            onFind={conversation ? openFind : undefined}
+            findBar={conversation ? findBar : undefined}
+            project={session.projectLabel}
+            onBack={onChatBack}
+            onImages={openImages && (images.resume ?? openImages)}
+            reviewing={!!images.resume}
+          />
+        </Suspense>
       </>
     )
 
@@ -594,18 +652,16 @@ export function SessionView({
           onFontSizeChange={chat ? undefined : onFontSizeChange}
           onReset={
             onReset && session.can.reset && !chat && !readOnly
-              ? () => onReset(session)
+              ? handleHeaderReset
               : undefined
           }
           onCloseSession={
             onCloseSession && session.can.end && !readOnly
-              ? () => onCloseSession(session)
+              ? handleHeaderClose
               : undefined
           }
           onRefresh={chat ? undefined : refresh}
-          onUpload={
-            onUpload && inputSession ? () => onUpload(inputSession) : undefined
-          }
+          onUpload={onUpload && inputSession ? handleHeaderUpload : undefined}
           onOpenFind={sessionId && !chat ? openFind : undefined}
           onOpenImages={openImages}
           onResumeImages={!isCollaborator ? images.resume : undefined}
@@ -659,23 +715,14 @@ export function SessionView({
           {sessionId && !chat && (
             <TerminalComponent
               key={`${sessionId}:${refreshVersion}`}
-              ref={(handle) => {
-                handleRef.current = handle
-                onTerminalRef?.(sessionId, handle)
-              }}
+              ref={handleTerminalRef}
               sessionId={sessionId}
               sessionMode={session.mode}
               workingDir={session.workingDir || undefined}
               className="h-full"
               fontSize={fontSize}
-              onStatusChange={(status) => onStatusChange?.(sessionId, status)}
-              onFilePaste={
-                onFilePaste
-                  ? (file) => {
-                      void onFilePaste(file, sessionId)
-                    }
-                  : undefined
-              }
+              onStatusChange={handleTerminalStatusChange}
+              onFilePaste={onFilePaste ? handleTerminalFilePaste : undefined}
               onSizeHolderChange={onSizeHolderChange}
               onHostStateChange={onHostStateChange}
               onAccessModeChange={onAccessModeChange}

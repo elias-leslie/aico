@@ -47,8 +47,7 @@
       "packages/web-frontend/app/**/*.tsx",
       "packages/web-frontend/components/**/*.tsx",
       "packages/web-frontend/lib/**/*.ts",
-      "packages/web-frontend/lib/**/*.tsx",
-      "packages/ui-kit/src/chat/**/*.tsx"
+      "packages/web-frontend/lib/**/*.tsx"
     ],
     "exclude": ["**/*.test.tsx", "**/*.test.ts", "packages/web-frontend/lib/generated/**"]
   }

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { ConnectionStatus } from '../../components/Terminal'
+import type { ConnectionStatus } from '../../components/terminal.types'
 import {
   type AccessModeFrame,
   type HistoryFrame,

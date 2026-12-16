@@ -2,26 +2,32 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  type CreateProjectExpenseInput,
-  type CreateTimeEntryInput,
-  createProjectExpense,
-  createTimeEntry,
-  deleteProjectExpense,
-  deleteTimeEntry,
-  type ExpenseStatus,
   fetchInvoice,
-  fetchProjectExpenses,
   fetchProjectInvoices,
-  fetchProjectTime,
-  fetchTodayTime,
-  type InvoiceRequestInput,
   issueInvoice,
   previewInvoice,
-  type UpdateProjectExpensePatch,
-  type UpdateTimeEntryPatch,
-  updateProjectExpense,
+} from '@/lib/api/invoices'
+import {
+  createTimeEntry,
+  deleteTimeEntry,
+  fetchProjectTime,
+  fetchTodayTime,
   updateTimeEntry,
-} from '@/lib/api/time'
+} from '@/lib/api/time-entries'
+import {
+  createProjectExpense,
+  deleteProjectExpense,
+  fetchProjectExpenses,
+  updateProjectExpense,
+} from '@/lib/api/time-expenses'
+import type {
+  CreateProjectExpenseInput,
+  CreateTimeEntryInput,
+  ExpenseStatus,
+  InvoiceRequestInput,
+  UpdateProjectExpensePatch,
+  UpdateTimeEntryPatch,
+} from '@/lib/api/time-types'
 
 export function useProjectTime(
   projectId: string,

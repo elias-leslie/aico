@@ -3,7 +3,6 @@
 import { ExternalLink, Plus, Settings } from 'lucide-react'
 import Link from 'next/link'
 import { lazy, Suspense, useState } from 'react'
-import { ChangesView } from '@/components/changes/ChangesView'
 import { requestNewSession } from '@/lib/frame/new-session-request'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useClock } from '@/lib/hooks/use-clock'
@@ -29,12 +28,24 @@ import { AgentsBadge, Beacon, ProblemBadge } from './Badges'
 import { BackIcon, PowerIcon } from './icons'
 import { Popover } from './Popover'
 import { PowerSheet } from './PowerSheet'
-import { ProjectSettingsSheet } from './ProjectSettingsSheet'
 import styles from './ProjectsPage.module.css'
-import { ProjectTimeTab } from './ProjectTimeTab'
 import { ProjectServices } from './ServicesDirectory'
 import { Timeline } from './Timeline'
 import { WorkflowWorkspace } from './WorkflowWorkspace'
+
+const LazyChangesView = lazy(() =>
+  import('@/components/changes/ChangesView').then((mod) => ({
+    default: mod.ChangesView,
+  })),
+)
+const LazyProjectSettingsSheet = lazy(() =>
+  import('./ProjectSettingsSheet').then((mod) => ({
+    default: mod.ProjectSettingsSheet,
+  })),
+)
+const LazyProjectTimeTab = lazy(() =>
+  import('./ProjectTimeTab').then((mod) => ({ default: mod.ProjectTimeTab })),
+)
 
 const ProjectRecords = lazy(() => import('./ProjectRecords'))
 
@@ -501,7 +512,9 @@ export function ProjectDetail({
           {activeTab === 'changes' && (
             <div className={styles.changesPanel}>
               <div className={styles.changesBox}>
-                <ChangesView initialProject={project.id} />
+                <Suspense fallback={<p role="status">Loading changes…</p>}>
+                  <LazyChangesView initialProject={project.id} />
+                </Suspense>
               </div>
               <div className={styles.changesFoot}>
                 <Link
@@ -515,18 +528,22 @@ export function ProjectDetail({
             </div>
           )}
           {activeTab === 'time' && billingOn && (
-            <ProjectTimeTab
-              project={project}
-              isOwner={isOwner}
-              onOpenSettings={() => setSettingsOpen('billing')}
-            />
+            <Suspense fallback={<p role="status">Loading time…</p>}>
+              <LazyProjectTimeTab
+                project={project}
+                isOwner={isOwner}
+                onOpenSettings={() => setSettingsOpen('billing')}
+              />
+            </Suspense>
           )}
           {settingsOpen && isOwner && (
-            <ProjectSettingsSheet
-              project={project}
-              openSection={settingsOpen === true ? undefined : settingsOpen}
-              onClose={closeSettings}
-            />
+            <Suspense fallback={null}>
+              <LazyProjectSettingsSheet
+                project={project}
+                openSection={settingsOpen === true ? undefined : settingsOpen}
+                onClose={closeSettings}
+              />
+            </Suspense>
           )}
         </>
       )}

@@ -146,7 +146,9 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
     })
     fireEvent.click(btn)
     fireEvent.click(
-      screen.getByTestId('update-row-local-codex').querySelector('input')!,
+      (await screen.findByTestId('update-row-local-codex')).querySelector(
+        'input',
+      )!,
     )
     expect(
       await screen.findByText(/couldn.t read tool versions on agent-work/i),
@@ -283,7 +285,7 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
 
     // Open confirm sheet
     fireEvent.click(btn)
-    expect(screen.getByTestId('update-confirm-sheet')).toBeVisible()
+    expect(await screen.findByTestId('update-confirm-sheet')).toBeVisible()
     expect(
       screen.getByTestId('update-row-local-claude-code'),
     ).toHaveTextContent('2.1.345 → 2.1.350')
@@ -366,7 +368,7 @@ describe('SidebarUpdateIndicator and UpdateConfirmSheet', () => {
     expect(screen.getByTestId('update-ember-ring')).toBeInTheDocument()
 
     fireEvent.click(btn)
-    expect(screen.getByTestId('update-retry')).toBeVisible()
+    expect(await screen.findByTestId('update-retry')).toBeVisible()
     expect(screen.getByTestId('update-dismiss')).toBeVisible()
 
     // Dismissing clears the sticky ember state back to regular available state until versions change

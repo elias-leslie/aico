@@ -9,17 +9,23 @@ import {
   UserRound,
 } from 'lucide-react'
 import Link from 'next/link'
-import type { MouseEvent } from 'react'
+import { lazy, type MouseEvent, Suspense } from 'react'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useFrame } from './FrameContext'
 import { GlancePopover } from './glance/GlancePopover'
-import { GlanceQuota } from './glance/GlanceQuota'
+import { useSystemState } from './glance/use-system-state'
 import { useUsageMeter } from './QuotaMeter'
 import { RailPopover } from './RailPopover'
 import { SettingsMenu } from './Settings'
 import styles from './SidebarFooter.module.css'
 import { SidebarUpdateIndicator } from './SidebarUpdateIndicator'
-import { SystemSection, useSystemState } from './SystemSection'
+
+const LazySystemSection = lazy(() =>
+  import('./SystemSection').then((mod) => ({ default: mod.SystemSection })),
+)
+const LazyGlanceQuota = lazy(() =>
+  import('./glance/GlanceQuota').then((mod) => ({ default: mod.GlanceQuota })),
+)
 
 const SYSTEM_DOT: Record<'ok' | 'warn' | 'failed' | 'pending', string> = {
   ok: 'var(--jade)',
@@ -60,7 +66,9 @@ function SystemFooterButton({ rail }: { rail: boolean }) {
         </>
       }
     >
-      <SystemSection popout />
+      <Suspense fallback={null}>
+        <LazySystemSection popout />
+      </Suspense>
     </RailPopover>
   )
 }
@@ -98,7 +106,9 @@ function UsageFooterButton({ rail }: { rail: boolean }) {
       }
     >
       <GlancePopover title="Usage & limits" head={meter.head} href="/quota">
-        <GlanceQuota />
+        <Suspense fallback={null}>
+          <LazyGlanceQuota />
+        </Suspense>
       </GlancePopover>
     </RailPopover>
   )

@@ -1,10 +1,15 @@
 'use client'
 
+import { lazy, Suspense } from 'react'
 import { quotaGlances, quotaLine } from '@/lib/frame/quota'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { GlancePopover } from './glance/GlancePopover'
-import { GlanceQuota, useQuotaGlance } from './glance/GlanceQuota'
+import { useQuotaGlance } from './glance/glance-heads'
 import { RailPopover } from './RailPopover'
+
+const LazyGlanceQuota = lazy(() =>
+  import('./glance/GlanceQuota').then((mod) => ({ default: mod.GlanceQuota })),
+)
 
 /** At or under this much left, the meter turns amber. */
 const LOW_PERCENT = 15
@@ -151,7 +156,9 @@ export function QuotaMeter({ icon = false }: { icon?: boolean }) {
       }
     >
       <GlancePopover title="Usage & limits" head={meter.head}>
-        <GlanceQuota />
+        <Suspense fallback={null}>
+          <LazyGlanceQuota />
+        </Suspense>
       </GlancePopover>
     </RailPopover>
   )

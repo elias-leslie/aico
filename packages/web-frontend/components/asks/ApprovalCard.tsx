@@ -1,8 +1,14 @@
 'use client'
 
+import { lazy, Suspense } from 'react'
 import type { Approval } from '@/lib/hooks/use-asks'
-import { GrantDecision } from '../grants/ApprovalKeys'
 import { Meta } from './ask-shared'
+
+const LazyGrantDecision = lazy(() =>
+  import('../grants/ApprovalKeys').then((mod) => ({
+    default: mod.GrantDecision,
+  })),
+)
 
 export function ApprovalCard({ tap }: { tap: Approval }) {
   const minutes = Math.max(1, Math.round(tap.expiresInS / 60))
@@ -33,7 +39,11 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
       {tap.requester && <small>Requested by {tap.requester}</small>}
       <div className="lantern-ask-actions" style={{ marginTop: 0 }}>
         {tap.mobile_approval && (
-          <GrantDecision request={{ ...tap, agent: tap.requester ?? '' }} />
+          <Suspense fallback={null}>
+            <LazyGrantDecision
+              request={{ ...tap, agent: tap.requester ?? '' }}
+            />
+          </Suspense>
         )}
         <a
           href={tap.url}

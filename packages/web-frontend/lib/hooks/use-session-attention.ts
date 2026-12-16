@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import {
   type Attention,
   attentionOf,
@@ -14,6 +14,7 @@ import {
 import { type AskCounts, NO_ASKS } from '../frame/triage'
 import type { PaneSlot, TerminalSlot } from '../utils/slot'
 import { getSlotSessionId, isPaneSlot } from '../utils/slot'
+import { useClock } from './use-clock'
 import {
   type TerminalSession,
   useTerminalSessions,
@@ -22,27 +23,22 @@ import { isAutomatedBrowser } from './use-websocket-connection'
 
 const EMPTY_SEEN: Record<string, number> = {}
 const AGE_TICK_MS = 30_000
-
-function useNow(intervalMs: number): number {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), intervalMs)
-    return () => clearInterval(timer)
-  }, [intervalMs])
-  return now
-}
+const EMPTY_SLOT_SESSIONS: readonly TerminalSession[] = []
 
 /** Sessions that belong to a slot: every session of its pane, else its own. */
-function slotSessions(
+function slotSessionsFromIndex(
   slot: TerminalSlot | PaneSlot,
-  sessions: readonly TerminalSession[],
-): TerminalSession[] {
+  byPane: ReadonlyMap<string, TerminalSession[]>,
+  bySessionId: ReadonlyMap<string, TerminalSession>,
+): readonly TerminalSession[] {
   if (isPaneSlot(slot)) {
-    const inPane = sessions.filter((s) => s.pane_id === slot.paneId)
-    if (inPane.length) return inPane
+    const inPane = byPane.get(slot.paneId)
+    if (inPane?.length) return inPane
   }
   const id = getSlotSessionId(slot)
-  return sessions.filter((s) => s.id === id)
+  if (!id) return EMPTY_SLOT_SESSIONS
+  const match = bySessionId.get(id)
+  return match ? [match] : EMPTY_SLOT_SESSIONS
 }
 
 export interface SessionAttention {
@@ -66,34 +62,45 @@ export function useSessionAttention(): SessionAttention {
     seenSnapshot,
     () => EMPTY_SEEN,
   )
-  const now = useNow(AGE_TICK_MS)
+  const now = useClock(AGE_TICK_MS)
   return useMemo(() => {
-    const byId = new Map(
-      sessions.map(
-        (s) => [s.id, attentionOf(s, seenAtOf(s, seen), now)] as const,
-      ),
-    )
+    const byId = new Map<string, Attention>()
+    const bySessionId = new Map<string, TerminalSession>()
+    const byPane = new Map<string, TerminalSession[]>()
+    let needsYouCount = 0
+    let waitingNoAsk = 0
+    for (const s of sessions) {
+      const item = attentionOf(s, seenAtOf(s, seen), now)
+      byId.set(s.id, item)
+      bySessionId.set(s.id, s)
+      if (s.pane_id) {
+        const list = byPane.get(s.pane_id)
+        if (list) list.push(s)
+        else byPane.set(s.pane_id, [s])
+      }
+      if (item.group === 'needs-you') {
+        needsYouCount++
+        if (!s.asks?.length) waitingNoAsk++
+      }
+    }
     return {
       forSlot: (slot) =>
         mostUrgent(
-          slotSessions(slot, sessions).flatMap((s) => {
+          slotSessionsFromIndex(slot, byPane, bySessionId).flatMap((s) => {
             const item = byId.get(s.id)
             return item ? [item] : []
           }),
         ),
       asksFor: (slot) => {
         const counts = { ...NO_ASKS }
-        for (const session of slotSessions(slot, sessions))
+        for (const session of slotSessionsFromIndex(slot, byPane, bySessionId))
           for (const ask of session.asks ?? [])
             if (ask.blocking) counts.blocking++
             else counts.other++
         return counts
       },
-      needsYouCount: [...byId.values()].filter((a) => a.group === 'needs-you')
-        .length,
-      waitingNoAsk: sessions.filter(
-        (s) => byId.get(s.id)?.group === 'needs-you' && !s.asks?.length,
-      ).length,
+      needsYouCount,
+      waitingNoAsk,
     }
   }, [sessions, seen, now])
 }

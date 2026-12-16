@@ -66,55 +66,61 @@ describe('AppFrame', () => {
     resetAuthSessionForTest()
   })
 
-  it('carries the offline strip over the side and the session', () => {
+  it('carries the offline strip over the side and the session', async () => {
     show('/')
-    expect(screen.getByText('Offline strip')).toBeInTheDocument()
+    expect(await screen.findByText('Offline strip')).toBeInTheDocument()
   })
 
-  it('opens Needs you on a push link’s question once, then drops it from the address', () => {
+  it('opens Needs you on a push link’s question once, then drops it from the address', async () => {
     window.history.replaceState(null, '', '/?ask=0123456789ab&keep=1')
     show('/')
-    expect(asks.open).toHaveBeenCalledTimes(1)
+    await waitFor(() => {
+      expect(asks.open).toHaveBeenCalledTimes(1)
+    })
     expect(asks.open).toHaveBeenCalledWith('0123456789ab')
     expect(window.location.search).toBe('?keep=1')
   })
 
-  it('ignores a push link that is not a question id', () => {
+  it('ignores a push link that is not a question id', async () => {
     window.history.replaceState(null, '', '/?ask=nope')
     show('/')
+    await screen.findByTestId('terminal-tabs')
     expect(asks.open).not.toHaveBeenCalled()
   })
 
-  it('keeps a question link until the desktop layout has replaced the initial phone layout', () => {
+  it('keeps a question link until the desktop layout has replaced the initial phone layout', async () => {
     media.docked = false
     vi.stubGlobal('matchMedia', () => ({ matches: true }))
     window.history.replaceState(null, '', '/?ask=0123456789ab')
     const view = show('/')
+    await screen.findByTestId('terminal-tabs')
     expect(asks.open).not.toHaveBeenCalled()
     media.docked = true
     view.rerender(<AppFrame>The page</AppFrame>)
-    expect(asks.open).toHaveBeenCalledWith('0123456789ab')
+    await waitFor(() => {
+      expect(asks.open).toHaveBeenCalledWith('0123456789ab')
+    })
     expect(window.location.search).toBe('')
   })
 
-  it('opens or starts a project session from a home link, first non-empty value', () => {
+  it('opens or starts a project session from a home link, first non-empty value', async () => {
     show('/?project=&project=portfolio-ai&dir=&dir=/home/demo/portfolio-ai')
-    const tabs = screen.getByTestId('terminal-tabs')
+    const tabs = await screen.findByTestId('terminal-tabs')
     expect(tabs).toHaveAttribute('data-project-id', 'portfolio-ai')
     expect(tabs).toHaveAttribute('data-project-path', '/home/demo/portfolio-ai')
   })
 
-  it('leaves a page’s own query to the page (/status?project=)', () => {
+  it('leaves a page’s own query to the page (/status?project=)', async () => {
     show('/status?project=aico')
-    expect(screen.getByTestId('terminal-tabs')).toHaveAttribute(
+    expect(await screen.findByTestId('terminal-tabs')).toHaveAttribute(
       'data-project-id',
       '',
     )
   })
 
-  it('opens a Settings section as a dialog over the session, which stays mounted', () => {
+  it('opens a Settings section as a dialog over the session, which stays mounted', async () => {
     show('/logins')
-    const dialog = screen.getByRole('dialog', { name: 'Settings' })
+    const dialog = await screen.findByRole('dialog', { name: 'Settings' })
     expect(dialog).toHaveTextContent('The page')
     expect(screen.getByTestId('terminal-tabs')).toBeInTheDocument()
     const nav = screen.getByRole('navigation', { name: 'Settings sections' })
@@ -125,18 +131,19 @@ describe('AppFrame', () => {
     expect(nav).toHaveTextContent('Phone app')
   })
 
-  it('Esc and the close button go back to the session', () => {
+  it('Esc and the close button go back to the session', async () => {
     nav.push.mockClear()
     show('/grants')
-    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    fireEvent.keyDown(await screen.findByRole('dialog'), { key: 'Escape' })
     expect(nav.push).toHaveBeenCalledWith('/')
     nav.push.mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'Close settings' }))
     expect(nav.push).toHaveBeenCalledWith('/')
   })
 
-  it('shows no Settings dialog on any other page', () => {
+  it('shows no Settings dialog on any other page', async () => {
     show('/status')
+    await screen.findByTestId('terminal-tabs')
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 

@@ -4,7 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageCircle, X } from 'lucide-react'
 import {
   createContext,
+  lazy,
   type ReactNode,
+  Suspense,
   useCallback,
   useContext,
   useEffect,
@@ -23,7 +25,10 @@ import { isPermanentRefusal } from '@/lib/api-fetch'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useFrame } from '../frame/FrameContext'
 import styles from './Team.module.css'
-import { TeamDialog } from './TeamDialog'
+
+const LazyTeamDialog = lazy(() =>
+  import('./TeamDialog').then((mod) => ({ default: mod.TeamDialog })),
+)
 
 const TeamContext = createContext<{
   projects: TeamProject[]
@@ -202,6 +207,9 @@ function useProjectPresence(project: string, actor: string, visible: boolean) {
   return { query, act }
 }
 
+const EMPTY_TEAM_PROJECTS: TeamProject[] = []
+const EMPTY_STRINGS: string[] = []
+
 /** Query the authorized project list once per frame. Never infer membership
  * from project IDs, open sessions or the ability to edit project records. */
 export function TeamPresence({
@@ -218,6 +226,7 @@ export function TeamPresence({
   const actor = auth.email ?? auth.role
   const visible = useVisible()
   const [selected, setSelected] = useState<string | null>(null)
+  const [openedForActor, setOpenedForActor] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const latest = useRef<Map<string, string | null> | null>(null)
   const summary = useQuery({
@@ -233,10 +242,13 @@ export function TeamPresence({
         : 10_000,
     gcTime: 0,
   })
-  const projects =
-    auth.status === 'ready' && !isPermanentRefusal(summary.error)
-      ? (summary.data ?? [])
-      : []
+  const projects = useMemo(
+    () =>
+      auth.status === 'ready' && !isPermanentRefusal(summary.error)
+        ? (summary.data ?? EMPTY_TEAM_PROJECTS)
+        : EMPTY_TEAM_PROJECTS,
+    [auth.status, summary.data, summary.error],
+  )
   const page =
     frame?.page &&
     frame.pathname === '/projects' &&
@@ -251,26 +263,43 @@ export function TeamPresence({
       ? projects[0]
       : undefined)
   const opened = projects.find((p) => p.id === selected)
+  if (opened && openedForActor !== actor) setOpenedForActor(actor)
   const project = opened ?? current
   const { query, act } = useProjectPresence(project?.id ?? '', actor, visible)
   const team =
     query.isError || query.isPaused || !query.data?.enabled ? null : query.data
-  const online =
-    team?.members
-      .filter((m) => m.id !== team.me && m.state === 'online')
-      .map((m) => m.name) ?? []
-  const activity =
-    team?.members.flatMap((member) => {
-      if (member.id === team.me || member.state !== 'online') return []
-      const work = member.focus || member.sessions.map((s) => s.name).join(', ')
-      return [work ? `${member.name} · ${work}` : `${member.name} online`]
-    }) ?? []
-  const open = (id?: string) => {
-    const target =
-      id ?? projects.find((p) => p.unread)?.id ?? current?.id ?? projects[0]?.id
-    if (target) setSelected(target)
-    setNotice(null)
-  }
+  const online = useMemo(
+    () =>
+      team?.members
+        .filter((m) => m.id !== team.me && m.state === 'online')
+        .map((m) => m.name) ?? EMPTY_STRINGS,
+    [team],
+  )
+  const activity = useMemo(
+    () =>
+      team?.members.flatMap((member) => {
+        if (member.id === team.me || member.state !== 'online') return []
+        const work =
+          member.focus || member.sessions.map((s) => s.name).join(', ')
+        return [work ? `${member.name} · ${work}` : `${member.name} online`]
+      }) ?? EMPTY_STRINGS,
+    [team],
+  )
+  const currentId = current?.id
+  const open = useCallback(
+    (id?: string) => {
+      const target =
+        id ?? projects.find((p) => p.unread)?.id ?? currentId ?? projects[0]?.id
+      if (target) setSelected(target)
+      setNotice(null)
+    },
+    [projects, currentId],
+  )
+  const activeProjectId = project?.id
+  const contextValue = useMemo(
+    () => ({ projects, open, online, activity, active: activeProjectId }),
+    [projects, open, online, activity, activeProjectId],
+  )
   useEffect(() => {
     if (!summary.data) return
     const previous = latest.current
@@ -288,9 +317,7 @@ export function TeamPresence({
   }, [summary.data, selected])
   const alert = projects.find((p) => p.id === notice && p.unread)
   return (
-    <TeamContext.Provider
-      value={{ projects, open, online, activity, active: project?.id }}
-    >
+    <TeamContext.Provider value={contextValue}>
       {children}
       {alert && !opened && (
         <div className={styles.notice} role="status">
@@ -310,21 +337,25 @@ export function TeamPresence({
           </button>
         </div>
       )}
-      <TeamDialog
-        key={actor}
-        projects={projects}
-        project={opened}
-        team={team}
-        visible={visible}
-        error={query.isError || query.isPaused}
-        retry={() => void query.refetch()}
-        act={act}
-        select={setSelected}
-        onSession={(id) => {
-          setSelected(null)
-          onSession(id)
-        }}
-      />
+      {(opened || openedForActor === actor) && (
+        <Suspense fallback={null}>
+          <LazyTeamDialog
+            key={actor}
+            projects={projects}
+            project={opened}
+            team={team}
+            visible={visible}
+            error={query.isError || query.isPaused}
+            retry={() => void query.refetch()}
+            act={act}
+            select={setSelected}
+            onSession={(id) => {
+              setSelected(null)
+              onSession(id)
+            }}
+          />
+        </Suspense>
+      )}
     </TeamContext.Provider>
   )
 }

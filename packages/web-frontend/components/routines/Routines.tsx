@@ -25,7 +25,6 @@ import {
   chipTip,
   clockSkip,
   groupRoutines,
-  headOf,
   hostsText,
   type Routine,
   type RoutineGroup,
@@ -41,17 +40,7 @@ import { ScheduleEditSheet } from './ScheduleEditSheet'
 /** A machine with this many routines and nothing to look at starts folded. */
 const FOLD_FROM = 10
 
-/** The collapsed row's value beside "Routines": "12 routines · 1 failed"; why, when it is not known. */
-export function useRoutinesHead(): {
-  value: string | null
-  tone: 'ok' | 'warn' | 'failed' | 'unknown' | null
-} {
-  const { routines, loading, failed } = useRoutines()
-  if (loading) return { value: 'Checking…', tone: null }
-  if (failed || !routines) return { value: 'Couldn’t read', tone: 'unknown' }
-  if (routines.length === 0) return { value: 'None yet', tone: null }
-  return headOf(routines)
-}
+export { useRoutinesHead } from '../frame/glance/glance-heads'
 
 function Note({
   children,

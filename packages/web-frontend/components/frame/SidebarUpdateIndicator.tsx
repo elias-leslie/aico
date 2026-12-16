@@ -1,11 +1,16 @@
 'use client'
 
 import { ArrowUp, Check } from 'lucide-react'
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { useOwnerQueries } from '@/lib/hooks/use-auth-session'
 import { useProviderUpdates } from '@/lib/hooks/use-provider-updates'
 import styles from './SidebarUpdateIndicator.module.css'
-import { UpdateConfirmSheet } from './UpdateConfirmSheet'
+
+const LazyUpdateConfirmSheet = lazy(() =>
+  import('./UpdateConfirmSheet').then((mod) => ({
+    default: mod.UpdateConfirmSheet,
+  })),
+)
 
 const RING_RADIUS = 12
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
@@ -126,20 +131,24 @@ export function SidebarUpdateIndicator({ rail = false }: { rail?: boolean }) {
         </button>
       )}
 
-      <UpdateConfirmSheet
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        status={updates.status}
-        isChecking={updates.isChecking}
-        error={updates.error}
-        activeRun={updates.activeRun}
-        lastRun={updates.lastRun}
-        logLines={updates.logLines}
-        onCheckNow={updates.checkNow}
-        onStartUpdate={updates.startUpdate}
-        onRetryFailed={updates.retryFailed}
-        onDismissAttention={updates.dismissAttention}
-      />
+      {sheetOpen && (
+        <Suspense fallback={null}>
+          <LazyUpdateConfirmSheet
+            open={sheetOpen}
+            onOpenChange={setSheetOpen}
+            status={updates.status}
+            isChecking={updates.isChecking}
+            error={updates.error}
+            activeRun={updates.activeRun}
+            lastRun={updates.lastRun}
+            logLines={updates.logLines}
+            onCheckNow={updates.checkNow}
+            onStartUpdate={updates.startUpdate}
+            onRetryFailed={updates.retryFailed}
+            onDismissAttention={updates.dismissAttention}
+          />
+        </Suspense>
+      )}
     </>
   )
 }

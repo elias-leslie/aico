@@ -463,7 +463,7 @@ describe('SessionView', () => {
     await act(async () => {
       openFiles({ kind: 'path', path: '/one more.png', terminal: true })
     })
-    fireEvent.click(screen.getByText('Add to chat'))
+    fireEvent.click(await screen.findByText('Add to chat'))
     await screen.findByText(/Added to draft/)
     expect(sizeHolderHooks.paste).toHaveBeenCalledWith(
       'session-one',
@@ -568,7 +568,7 @@ describe('SessionView', () => {
     await act(async () => {
       openFiles({ kind: 'path', path: '/tmp/out.md' })
     })
-    expect(screen.getByTitle('Rendered: out.md')).toBeVisible()
+    expect(await screen.findByTitle('Rendered: out.md')).toBeVisible()
     expect(getWorkbenchDockState('ab12cd34').open).toBe(false)
     fireEvent.keyDown(document, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
@@ -626,9 +626,11 @@ describe('SessionView', () => {
     act(() => {
       openFiles({ kind: 'path', path: '/work/site/report.txt', terminal: true })
     })
-    expect(files.content).toHaveBeenCalledWith(
-      { kind: 'session', sessionId: 'aabbccdd' },
-      'report.txt',
+    await waitFor(() =>
+      expect(files.content).toHaveBeenCalledWith(
+        { kind: 'session', sessionId: 'aabbccdd' },
+        'report.txt',
+      ),
     )
     expect(files.stat).not.toHaveBeenCalled()
     act(() => {

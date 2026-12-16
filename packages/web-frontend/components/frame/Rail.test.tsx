@@ -38,6 +38,15 @@ vi.mock('../asks/NeedsYou', () => ({
   ),
 }))
 
+vi.mock('./glance/use-system-state', () => ({
+  useSystemState: () => ({
+    worst: state.worst,
+    chips: state.chips,
+    pending: false,
+    machines: '4 of 8 machines up',
+  }),
+}))
+
 vi.mock('./SystemSection', () => ({
   SystemSection: () => <p>system body</p>,
   useSystemState: () => ({

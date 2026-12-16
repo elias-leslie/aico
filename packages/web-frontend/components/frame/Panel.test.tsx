@@ -43,6 +43,18 @@ vi.mock('../asks/NeedsYou', () => ({
   waitingSessionPanelIds: () => new Set<string>(),
 }))
 
+vi.mock('./glance/use-system-state', () => ({
+  useSystemState: () => ({
+    worst: 'ok',
+    chips: [],
+    pending: false,
+    machines: '4 of 8 machines up',
+    unread: false,
+    needs: {},
+    heads: {},
+  }),
+}))
+
 vi.mock('./SystemSection', () => ({
   SystemSection: () => <section aria-label="System">system glance</section>,
   useSystemState: () => ({

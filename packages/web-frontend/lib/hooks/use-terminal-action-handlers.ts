@@ -1,5 +1,5 @@
 import { type MutableRefObject, useCallback, useRef, useState } from 'react'
-import type { TerminalHandle } from '@/components/Terminal'
+import type { TerminalHandle } from '@/components/terminal.types'
 import { useFileUpload } from '@/lib/hooks/use-file-upload'
 
 /** A finished upload, for its confirmation. */

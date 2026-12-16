@@ -16,7 +16,6 @@ import {
   isProblem,
   matches,
   NO_FILTER,
-  plural,
   reason,
   rollup,
   type Shown,
@@ -35,32 +34,8 @@ import { StatusOverlays } from '../../status/StatusOverlays'
 import { ActionButtons, Meaning, StateChip } from '../../status/StatusRow'
 import { type Sheet, useStatusActions } from '../../status/use-status-actions'
 import styles from './GlanceStatus.module.css'
-import type { GlanceHead } from './glance-types'
 
-/** Status for the collapsed row: the problem count as a chip of the worst state, or why there is none to
- * show. Warnings alone get a muted chip; `needs` counts what the owner must act on. */
-export function useStatusGlance(): GlanceHead & { problems: number | null } {
-  const { view, loading } = useStatus()
-  const problems = view?.summary.problems ?? null
-  if (problems === null)
-    return {
-      problems,
-      value: loading ? 'Checking…' : 'Couldn’t read',
-      tone: loading ? null : 'failed',
-    }
-  if (problems === 0) return { problems, value: 'All healthy', tone: 'ok' }
-  const needs = view?.summary.needs ?? 0
-  // Warnings alone wear a muted chip; the word stays "problems", as on Status and the side list.
-  if (view && view.summary.counts.warn === problems)
-    return { problems, value: plural(problems, 'problem'), tone: 'off', needs }
-  const worst = view?.summary.top[0]?.shown
-  return {
-    problems,
-    needs,
-    value: plural(problems, 'problem'),
-    tone: worst && isProblem(worst) ? worst : 'warn',
-  }
-}
+export { useStatusGlance } from './glance-heads'
 
 /** One row: its chip, name and why on one line; opened, the whole meaning, when, and the row's own actions. */
 function StatusLine({

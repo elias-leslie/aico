@@ -69,7 +69,6 @@ export function loadWebglRenderer(
     term.loadAddon(addon)
     return () => addon.dispose()
   } catch (error) {
-    // eslint-disable-next-line no-console
     console.warn('WebGL renderer unavailable, falling back to DOM:', error)
     return null
   }

@@ -1,21 +1,12 @@
 'use client'
 
 import * as Dialog from '@radix-ui/react-dialog'
-import { QueryClientContext } from '@tanstack/react-query'
 import { Check, ClockPlus, Pencil, X } from 'lucide-react'
 import Link from 'next/link'
-import {
-  type FormEvent,
-  useContext,
-  useEffect,
-  useId,
-  useRef,
-  useState,
-} from 'react'
+import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import type { CreateTimeEntryInput, WorkRange } from '@/lib/api/time'
+import type { CreateTimeEntryInput, WorkRange } from '@/lib/api/time-types'
 import { shownProject } from '@/lib/frame/shown-project'
-import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useProjectOverview } from '@/lib/hooks/use-projects'
 import { useCreateTimeEntry } from '@/lib/hooks/use-time'
 import type { ProjectSummary } from '@/lib/projects'
@@ -511,42 +502,6 @@ function useBillingProjects() {
     projects:
       overview.data?.filter((p) => p.billingEnabled && !p.archived) ?? [],
   }
-}
-
-function Launcher({ compact }: { compact?: boolean }) {
-  const [open, setOpen] = useState(false)
-  const { projects } = useBillingProjects()
-  if (!projects.length && !open) return null
-  return (
-    <>
-      <button
-        type="button"
-        aria-label="Log time"
-        title="Log time"
-        className={
-          compact ? 'lantern-icon-btn compact' : 'lantern-btn ghost small'
-        }
-        onClick={() => setOpen(true)}
-      >
-        <ClockPlus size={18} strokeWidth={1.7} aria-hidden="true" />
-        {!compact && 'Log time'}
-      </button>
-      <TimeEntrySheet
-        owner
-        projects={projects}
-        open={open}
-        close={() => setOpen(false)}
-      />
-    </>
-  )
-}
-
-export function LogTimeButton({ compact }: { compact?: boolean }) {
-  const auth = useAuthSession()
-  const client = useContext(QueryClientContext)
-  return client && auth.status === 'ready' && auth.role === 'owner' ? (
-    <Launcher compact={compact} />
-  ) : null
 }
 
 export function LogTimePage() {

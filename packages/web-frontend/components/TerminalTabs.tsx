@@ -1,7 +1,7 @@
 'use client'
 
 import { clsx } from 'clsx'
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { useNewSessionRequests } from '@/lib/frame/new-session-request'
 import { useServerReach } from '@/lib/frame/server-reach'
 import { useAgentTools } from '@/lib/hooks/use-agent-tools'
@@ -16,11 +16,28 @@ import { useSessionView } from '@/lib/hooks/use-session-view'
 import { useVisualViewportHeight } from '@/lib/hooks/use-visual-viewport-height'
 import type { ActiveSession } from '@/lib/utils/slot'
 import { ConfirmationDialog } from './ConfirmationDialog'
-import { NewChatDialog } from './chat/NewChatDialog'
 import { SessionWaiting } from './frame/SessionWaiting'
-import { NewSessionDialog } from './NewSessionDialog'
 import { endAlongsideNote, sessionWhoWhere } from './SessionList'
 import { TerminalContent } from './TerminalContent'
+
+const LazyNewChatDialog = lazy(() =>
+  import('./chat/NewChatDialog').then((mod) => ({
+    default: mod.NewChatDialog,
+  })),
+)
+const LazyNewSessionDialog = lazy(() =>
+  import('./NewSessionDialog').then((mod) => ({
+    default: mod.NewSessionDialog,
+  })),
+)
+
+/** Leaf subscriber that keeps document.title synced with needsYouCount
+ * without forcing TerminalTabs (and the whole session tree) to re-render
+ * on every 30s attention clock tick. */
+function AttentionTitle() {
+  useAttentionTitle(useSessionAttention().needsYouCount)
+  return null
+}
 
 interface TerminalTabsProps {
   projectId?: string
@@ -80,10 +97,9 @@ export function TerminalTabs({
     handleFileSelect,
     handleFileInputChange,
   } = useSessionView({ projectId, projectPath })
-  // Opening a session clears its needs-you/finished state; the title carries
-  // the count of sessions waiting on the owner.
+  // Opening a session clears its needs-you/finished state; <AttentionTitle />
+  // keeps document.title synced without re-rendering this subtree on clock ticks.
   useMarkActiveSeen(activeSessionId)
-  useAttentionTitle(useSessionAttention().needsYouCount)
   // "New session here" on a quiet project opens the dialog on that project.
   const [requestedProject, setRequestedProject] = useState<string | null>(null)
   useNewSessionRequests((id) => {
@@ -92,6 +108,15 @@ export function TerminalTabs({
   })
   // A sign-in session opened from Hosts ends: check that host's sign-in again.
   useSignInWatch(sessions, !isLoading)
+
+  const handleRequestCloseSession = useCallback((session: ActiveSession) => {
+    setEndSessionError(null)
+    setSessionToEnd(session)
+  }, [])
+  const handleClearUploadError = useCallback(() => {
+    clearModeSwitchError()
+    clearUploadError()
+  }, [clearModeSwitchError, clearUploadError])
 
   const confirmEndSession = async (keepCheckIns = false) => {
     if (!sessionToEnd || endSessionPending) return
@@ -148,6 +173,7 @@ export function TerminalTabs({
   if (isLoading || (serverDown && activeSessions.length === 0)) {
     return (
       <div className={clsx('flex flex-col h-full min-h-0', className)}>
+        <AttentionTitle />
         <SessionWaiting onNewSession={handleOpenTerminalManager} />
       </div>
     )
@@ -165,6 +191,7 @@ export function TerminalTabs({
 
   return (
     <>
+      <AttentionTitle />
       <TerminalContent
         activeSessions={activeSessions}
         fontSize={fontSize}
@@ -175,10 +202,7 @@ export function TerminalTabs({
         terminalStatuses={terminalStatuses}
         onSwitchSession={handleSwitchSession}
         onResetSession={handleResetSession}
-        onCloseSession={(session) => {
-          setEndSessionError(null)
-          setSessionToEnd(session)
-        }}
+        onCloseSession={handleRequestCloseSession}
         handleOpenTerminalManager={handleOpenTerminalManager}
         handleUploadClick={handleUploadClick}
         onModeSwitch={handleModeSwitch}
@@ -188,10 +212,7 @@ export function TerminalTabs({
         isUploading={isUploading}
         // The toast above the session also says a failed shell/agent switch.
         uploadError={modeSwitchError ?? uploadError}
-        clearUploadError={() => {
-          clearModeSwitchError()
-          clearUploadError()
-        }}
+        clearUploadError={handleClearUploadError}
         uploadDone={uploadDone}
         clearUploadDone={clearUploadDone}
         handleFileInputChange={handleFileInputChange}
@@ -223,32 +244,40 @@ export function TerminalTabs({
         }}
       />
 
-      {showChat && <NewChatDialog onClose={() => setShowChat(false)} />}
-      <NewSessionDialog
-        isOpen={showTerminalManager}
-        onClose={() => {
-          setRequestedProject(null)
-          handleCloseTerminalManager()
-        }}
-        defaultProjectId={
-          requestedProject ??
-          sessions.find((session) => session.id === activeSessionId)
-            ?.project_id ??
-          projectId
-        }
-        onStart={(projectId, rootPath, mode, host, name, firstMessage) =>
-          handleNewTerminalForProject(
-            projectId,
-            mode,
-            rootPath,
-            host,
-            name,
-            firstMessage,
-          )
-        }
-        recentAgentSlug={recentAgentSlug}
-        isMobile={isMobile}
-      />
+      {showChat && (
+        <Suspense fallback={null}>
+          <LazyNewChatDialog onClose={() => setShowChat(false)} />
+        </Suspense>
+      )}
+      {showTerminalManager && (
+        <Suspense fallback={null}>
+          <LazyNewSessionDialog
+            isOpen={showTerminalManager}
+            onClose={() => {
+              setRequestedProject(null)
+              handleCloseTerminalManager()
+            }}
+            defaultProjectId={
+              requestedProject ??
+              sessions.find((session) => session.id === activeSessionId)
+                ?.project_id ??
+              projectId
+            }
+            onStart={(projectId, rootPath, mode, host, name, firstMessage) =>
+              handleNewTerminalForProject(
+                projectId,
+                mode,
+                rootPath,
+                host,
+                name,
+                firstMessage,
+              )
+            }
+            recentAgentSlug={recentAgentSlug}
+            isMobile={isMobile}
+          />
+        </Suspense>
+      )}
     </>
   )
 }

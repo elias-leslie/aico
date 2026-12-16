@@ -9,58 +9,19 @@ import {
   useMachineControls,
 } from '@/components/machines/machine-controls'
 import { StandbyTag } from '@/components/machines/StandbyTag'
-import { useClock } from '@/lib/hooks/use-clock'
-import { useHosts } from '@/lib/hooks/use-hosts'
 import { useMachineList } from '@/lib/hooks/use-machine-list'
-import { useStatus } from '@/lib/hooks/use-status'
 import {
   autostartHint,
-  buildMachines,
   INTENT_TAG,
   INTENT_TIP,
   type Machine,
-  type Machines,
   UP_CHIP,
   UP_WORD,
 } from '@/lib/machines'
 import { at, plural } from '@/lib/status'
 import styles from './GlanceMachines.module.css'
-import type { GlanceHead } from './glance-types'
 
-/** Every machine once, from Status and the session hosts; null while neither has answered. The heading's
- * count needs no Proxmox read, so it does not ask for one. */
-function useCountedMachines(): { list: Machines | null; loading: boolean } {
-  const status = useStatus()
-  const hosts = useHosts()
-  const now = useClock(60_000)
-  const hostsKnown = !hosts.isError || hosts.hosts.length > 0
-  const loading = (status.loading && !status.view) || hosts.isLoading
-  const list = loading
-    ? null
-    : buildMachines(status.view, hostsKnown ? hosts.hosts : null, now)
-  return { list, loading }
-}
-
-const DOWN: readonly Machine['up'][] = ['late', 'unreachable', 'failed']
-
-/** Machines for the heading: "5 of 8 up", amber when one is starting or not answering; why, when it is not known.
- * Only a machine that should be up and is not answering, unreachable or failed needs the owner. */
-export function useMachinesGlance(): GlanceHead {
-  const { list, loading } = useCountedMachines()
-  if (loading) return { value: 'Checking…', tone: null }
-  if (!list || list.partial) return { value: 'Couldn’t read', tone: 'unknown' }
-  const total = list.machines.length
-  const up = list.machines.filter((machine) => machine.up === 'on').length
-  const off = list.machines.filter((machine) => machine.up === 'off').length
-  const down = list.machines.filter((machine) =>
-    DOWN.includes(machine.up),
-  ).length
-  return {
-    value: `${up} of ${total} up`,
-    tone: up + off < total ? 'warn' : null,
-    needs: down,
-  }
-}
+export { useMachinesGlance } from './glance-heads'
 
 function Row({
   machine,

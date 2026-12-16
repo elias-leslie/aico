@@ -14,10 +14,8 @@ import { COLLECTION_OLD_MS, type UsageProvider } from '@/lib/quota-usage'
 import { ago } from '@/lib/status'
 import styles from './Glance.module.css'
 import own from './GlanceQuota.module.css'
-import type { GlanceHead } from './glance-types'
 
-/** At or under this much left, the heading turns amber. */
-const LOW_PERCENT = 15
+export { useQuotaGlance } from './glance-heads'
 
 /** One pool bar inside a multi-pool subscription (e.g. Antigravity's Gemini vs Claude/GPT pools). */
 function PoolBar({
@@ -137,54 +135,6 @@ function QuotaRow({
       )}
     </li>
   )
-}
-
-/** Quota for the heading: the lowest amount left across subscriptions, or which are used up; amber when low. */
-export function useQuotaGlance(): GlanceHead {
-  const { report, loading, failed } = useUsage()
-  const glances = quotaGlances(report)
-  if (glances.length === 0)
-    return loading
-      ? { value: 'Checking…', tone: null }
-      : failed
-        ? { value: 'Couldn’t read', tone: 'failed' }
-        : { value: 'No reports yet', tone: null }
-  const usedUp = glances.filter(
-    (glance) =>
-      glance.state === 'used_up' ||
-      Boolean(glance.pools?.some((pool) => pool.state === 'used_up')),
-  )
-  const unknown = glances.filter((glance) => glance.state === 'unknown').length
-  const lefts = glances.flatMap((glance) => {
-    if (glance.pools?.length) {
-      return glance.pools.flatMap((pool) =>
-        pool.state === 'left' && pool.left !== null ? [pool.left] : [],
-      )
-    }
-    return glance.state === 'left' && glance.left !== null ? [glance.left] : []
-  })
-  // One by name ("OpenCode Go used up"); more as a count of subscriptions.
-  if (usedUp.length)
-    return {
-      value:
-        usedUp.length === 1
-          ? `${usedUp[0]?.name} used up`
-          : `${usedUp.length} subscriptions used up`,
-      tone: 'warn',
-    }
-  if (lefts.length) {
-    const low = Math.min(...lefts)
-    return {
-      value: `${low}% left`,
-      tone: low <= LOW_PERCENT || unknown > 0 ? 'warn' : null,
-    }
-  }
-  if (unknown) return { value: 'Unknown', tone: 'unknown' }
-  if (glances.some((glance) => glance.state === 'activity'))
-    return { value: 'Bonus pool', tone: null }
-  if (glances.some((glance) => glance.state === 'no_plan'))
-    return { value: 'No plan', tone: null }
-  return { value: 'On credits', tone: null }
 }
 
 /** One row per subscription; each opens to its windows, credits, spend and where it went. */

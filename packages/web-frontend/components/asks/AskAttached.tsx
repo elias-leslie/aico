@@ -1,12 +1,19 @@
 'use client'
 
 import { ArrowLeft, Code, File, FileX, Folder, Globe } from 'lucide-react'
+import { lazy, Suspense } from 'react'
 import { isHtmlPath, sharedPageUrl } from '@/lib/api/pane-files'
 import { formatBytes } from '@/lib/capture-format'
 import type { AttachedFile, OwnerAsk } from '@/lib/hooks/use-asks'
 import { sessionHostLabel } from '@/lib/machines'
 import { openScaledPage } from '@/lib/render'
-import { FileBrowser, FilePreview } from '../files/FileBrowser'
+
+const LazyFileBrowser = lazy(() =>
+  import('../files/FileBrowser').then((mod) => ({ default: mod.FileBrowser })),
+)
+const LazyFilePreview = lazy(() =>
+  import('../files/FileBrowser').then((mod) => ({ default: mod.FilePreview })),
+)
 
 /** What a file is, from its name: a short word the owner knows. */
 const KINDS: Record<string, string> = {
@@ -171,16 +178,18 @@ export function AttachedFileView({
   const { root, name } = splitPath(file.path)
   if (file.kind !== 'folder')
     return (
-      <FilePreview
-        source={{ kind: 'location', root }}
-        selected={{
-          path: name,
-          name,
-          source: isHtmlPath(name) ? true : undefined,
-        }}
-        shared
-        onClose={onBack}
-      />
+      <Suspense fallback={null}>
+        <LazyFilePreview
+          source={{ kind: 'location', root }}
+          selected={{
+            path: name,
+            name,
+            source: isHtmlPath(name) ? true : undefined,
+          }}
+          shared
+          onClose={onBack}
+        />
+      </Suspense>
     )
   return (
     <section
@@ -216,7 +225,12 @@ export function AttachedFileView({
           <bdi dir="ltr">{file.path}</bdi>
         </p>
       </div>
-      <FileBrowser source={{ kind: 'location', root: file.path }} shared />
+      <Suspense fallback={null}>
+        <LazyFileBrowser
+          source={{ kind: 'location', root: file.path }}
+          shared
+        />
+      </Suspense>
     </section>
   )
 }

@@ -9,7 +9,7 @@ import {
 } from '@testing-library/react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import QuickEntry from '@/app/billing/log/page'
-import { LogTimeButton } from './LogTime'
+import { LogTimeButton } from './LogTimeButton'
 
 const state = vi.hoisted(() => ({ role: 'owner', session: 'other' }))
 vi.mock('@/lib/hooks/use-auth-session', () => ({
@@ -93,7 +93,7 @@ it('logs to the only active billing project from another session, once, after di
   vi.spyOn(Date, 'now').mockReturnValue(at.getTime())
   view()
   fireEvent.click(await screen.findByRole('button', { name: 'Log time' }))
-  expect(screen.getByText('Client site')).toBeVisible()
+  expect(await screen.findByText('Client site')).toBeVisible()
   change('Minutes', '17')
   change('Work note', 'Client call.')
   click('Dictate work note')

@@ -23,7 +23,7 @@ import {
   WIDEN_SHARE,
 } from '@/lib/frame/tiers'
 import { TeamButton } from '../collab/TeamPresence'
-import { LogTimeButton } from '../projects/LogTime'
+import { LogTimeButton } from '../projects/LogTimeButton'
 import styles from './Frame.module.css'
 import { type Frame, useFrame } from './FrameContext'
 import { SideList } from './SideList'

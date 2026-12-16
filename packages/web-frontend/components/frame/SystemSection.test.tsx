@@ -6,20 +6,22 @@ import { SystemSection, useSystemState } from './SystemSection'
 const heads = vi.hoisted(
   () => ({}) as Record<string, GlanceHead & { problems?: number | null }>,
 )
-vi.mock('./glance/GlanceStatus', () => ({
+vi.mock('./glance/glance-heads', () => ({
   useStatusGlance: () => heads.status,
+  useBackupsGlance: () => heads.backups,
+  useMachinesGlance: () => heads.machines,
+  useRoutinesHead: () => heads.routines,
+}))
+vi.mock('./glance/GlanceStatus', () => ({
   GlanceStatus: () => <p>status body</p>,
 }))
 vi.mock('./glance/GlanceBackups', () => ({
-  useBackupsGlance: () => heads.backups,
   GlanceBackups: () => <p>backups body</p>,
 }))
 vi.mock('./glance/GlanceMachines', () => ({
-  useMachinesGlance: () => heads.machines,
   GlanceMachines: () => <p>machines body</p>,
 }))
 vi.mock('../routines/Routines', () => ({
-  useRoutinesHead: () => heads.routines,
   RoutinesBody: () => <p>routines body</p>,
 }))
 

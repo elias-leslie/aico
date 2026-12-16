@@ -3,7 +3,10 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { ConnectionStatus, TerminalHandle } from '@/components/Terminal'
+import type {
+  ConnectionStatus,
+  TerminalHandle,
+} from '@/components/terminal.types'
 import { requestNewSession } from '@/lib/frame/new-session-request'
 import { getAgentState } from '@/lib/utils/agent-state'
 import {
@@ -519,7 +522,11 @@ export function useSessionView({
 
   const handleStatusChange = useCallback(
     (sessionId: string, status: ConnectionStatus) =>
-      setTerminalStatuses((prev) => new Map(prev).set(sessionId, status)),
+      setTerminalStatuses((prev) =>
+        prev.get(sessionId) === status
+          ? prev
+          : new Map(prev).set(sessionId, status),
+      ),
     [],
   )
   // The open session's terminal, else the first mounted one, so typing is

@@ -22,8 +22,9 @@ import { useClock } from '@/lib/hooks/use-clock'
 import { shortWhen } from '@/lib/short-when'
 import styles from './Glance.module.css'
 import own from './GlanceBackups.module.css'
-import type { GlanceHead } from './glance-types'
 import { OpenLink } from './OpenLink'
+
+export { useBackupsGlance } from './glance-heads'
 
 /** Past this many sources the list gets a find box. */
 const FIND_FROM = 8
@@ -31,30 +32,6 @@ const FIND_FROM = 8
 const late = (age: TargetAge) => age.ageMs > age.limitMs
 const ageText = (age: TargetAge) =>
   `oldest ${spanText(age.ageMs)}, late after ${spanText(age.limitMs)}`
-
-/** Backups for the heading: "All current", or how many sources are late or failed; why, when it is not known. */
-export function useBackupsGlance(): GlanceHead {
-  const { entries, loading } = useBackups()
-  if (!entries)
-    return loading
-      ? { value: 'Checking…', tone: null }
-      : { value: 'Couldn’t read', tone: 'failed' }
-  if (entries.length === 0) return { value: 'None registered', tone: null }
-  const groups = groupBySource(entries)
-  const failed = groups.filter((group) => group.state === 'failed').length
-  const lateOnes = groups.filter((group) => group.state === 'warn').length
-  if (failed + lateOnes === 0) return { value: 'All current', tone: 'ok' }
-  return {
-    value: [
-      failed ? `${failed} failed` : '',
-      lateOnes ? `${lateOnes} late` : '',
-    ]
-      .filter(Boolean)
-      .join(' · '),
-    tone: 'failed',
-    needs: failed + lateOnes,
-  }
-}
 
 const CHIP: Record<string, string> = {
   ok: 'ok',
