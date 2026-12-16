@@ -26,11 +26,27 @@ Click **Connect** on the signed-in setup page and keep both windows open. In a s
 
 Only step names, states and brief descriptions belong in the thread. Keep accounts, raw logs, private paths, codes, device identity and join files private. Browser interruptions leave unacknowledged reports on the Mac. Reopen the helper link and reconnect. Check status for rejected reports. Close the thread when finished and run `node setup-assist.mjs stop`. This does not pair peers or end the VM.
 
+### Connect an existing Mac guest
+
+If the project owner sent you a private **Connect.zip**, extract it and open **Connect.command** on the Mac. Review the guest name, GitHub account and repository, then choose whether to connect. A local agent with your permission can run `node setup-assist-connect.mjs --accept` in the extracted folder. The package works without an agent conversation or a connected support tab. If Setup Assist is running, the helper also queues a short progress report.
+
+The installer checks the connection against the signing key in your original guest kit. It verifies the guest identity and the GitHub account already signed in there. If the records command needs an update, the installer uses the bundled signed release in manual mode on an idle guest. It leaves sessions, unrelated channels and pins alone. Your GitHub CLI sign-in retains its existing scope. Aico checks the pinned account and private repository on sync. To use a separate repository-only login, choose **Shared → Connect shared records** in local Aico instead.
+
+**Connected and synced** means the project accepted your account and sync finished without pending changes. Sending a message from local Team lets the other hub confirm your device signature. Support replies never authorize an install.
+
 ### On the original hub
 
 From **Collaborators**, open Setup Assist to view, reply or close. Use `st -P site setup-assist list`, `show ID`, `reply ID` (one line on standard input) or `close ID` locally. The reply receipt includes an event ID. Run `st -P site setup-assist wait ID --after EVENT_ID` to receive new reports or learn that the thread closed. Reports that arrived before you started waiting are included. Without a cursor, you get reports since the latest reply. A helper receipt confirms that the Mac saved a reply. Only a response from the person or their agent confirms that they read it.
 
 Only the authenticated participant and hub owners can see the thread. Project access is checked on every request. Keep this hub reachable during setup.
+
+For an existing Lima guest, prepare one **Connect.zip** with the original kit folder, the signed local update folder and the public invitation exported for that device from **Shared**. Verify the device code independently before adding it. The packer looks up the named GitHub account to pin its numeric ID. Keep the signing key local and deliver the ZIP only to the intended collaborator.
+
+```sh
+node scripts/setup-assist-pack.mjs --kit "$KIT" --channel "$CHANNEL" \
+  --invite "$INVITATION" --vm "$GUEST" --login "$GITHUB_LOGIN" \
+  --signing-key "$KEY_PATH" --out "$NEW_FOLDER"
+```
 
 To provide an installer and automated help, add `setup-assist.json` beside the hub's users configuration. Use an owner-controlled file with mode 0600. Each project maps authorized sign-in addresses to their individual kits. Set `supportProject` to the owner-only local project that maintains the installer. Keep it private even after setup, since agent sessions can show diagnostic details. For manual replies leave it out. Omit `kit` for an existing installation.
 
