@@ -2,8 +2,5 @@
   "native/st-sdk/st_sdk/runtime.py": {
     "command.rich_markup_mode = None  # type: ignore[attr-defined]": 1,
     "command.rich_markup_mode = rich_markup_mode  # type: ignore[attr-defined]": 1
-  },
-  "packages/web-frontend/lib/hooks/terminal-instance-utils.ts": {
-    "// eslint-disable-next-line no-console": 1
   }
 }

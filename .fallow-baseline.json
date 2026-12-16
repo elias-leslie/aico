@@ -46,7 +46,6 @@
     "unused-class-member:packages/tether/src/recovery.ts:Recovery:start",
     "unused-class-member:packages/tether/src/recovery.ts:Recovery:stop",
     "unused-class-member:packages/tether/src/sessions/history.ts:History:agentRun",
-    "unused-class-member:packages/tether/src/sessions/history.ts:History:endRetired",
     "unused-class-member:packages/tether/src/waits.ts:WaitStore:byKey",
     "unused-class-member:packages/tether/src/waits.ts:WaitStore:countArmed",
     "unused-class-member:packages/tether/src/waits.ts:WaitStore:forWaiter",

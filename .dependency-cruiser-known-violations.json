@@ -1,36 +1,5 @@
 [
   {
-    "type": "cycle",
-    "from": "packages/web-frontend/components/Terminal.tsx",
-    "to": "packages/web-frontend/lib/hooks/use-terminal-websocket.ts",
-    "unresolvedTo": "../lib/hooks/use-terminal-websocket",
-    "dependencyTypes": [
-      "local",
-      "import"
-    ],
-    "rule": {
-      "severity": "error",
-      "name": "no-cycles"
-    },
-    "cycle": [
-      {
-        "name": "packages/web-frontend/lib/hooks/use-terminal-websocket.ts",
-        "dependencyTypes": [
-          "local",
-          "import"
-        ]
-      },
-      {
-        "name": "packages/web-frontend/components/Terminal.tsx",
-        "dependencyTypes": [
-          "local",
-          "type-only",
-          "import"
-        ]
-      }
-    ]
-  },
-  {
     "type": "dependency",
     "from": "packages/session-engine/src/agent-state.test.ts",
     "to": "node:sqlite",
