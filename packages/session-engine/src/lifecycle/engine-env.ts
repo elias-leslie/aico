@@ -21,7 +21,9 @@ import {
 } from './accounts'
 import {
   getSessionEntry,
+  getSessionScope,
   getWidget,
+  listSessionScopes,
   listSessions,
   rootRequestForWidget,
   type WidgetRow,
@@ -56,7 +58,21 @@ function contextDeliveryDeps(): DeliveryDeps {
       widget: getWidget,
       hasEntry: (id) => getSessionEntry(id) !== null,
       workRole: (id) => rootRequestForWidget(id)?.workRole ?? null,
-      sessions: listSessions,
+      sessions: () => {
+        const scopes = listSessionScopes()
+        return listSessions().map((row) => {
+          const scope = scopes.get(row.id)
+          // Unannotated local sessions and explicit owner sessions stay private to collaborators.
+          if (!scope || scope.visibility === 'owner') {
+            return { ...row, visibility: 'private' as const, ownerEmail: scope?.ownerEmail ?? null }
+          }
+          return {
+            ...row,
+            visibility: 'shared' as const,
+            ownerEmail: scope.visibility === 'collaborator' ? scope.ownerEmail : null,
+          }
+        })
+      },
     },
     getConfig()?.registeredProject,
   )
@@ -67,7 +83,22 @@ export function withContextDelivery<T extends TuiSpec | undefined>(
   widgetId: string,
   overrides?: DeliveryOverrides,
 ): Promise<T> {
-  return deliverContext(spec, widgetId, contextDeliveryDeps(), overrides)
+  const scope = getSessionScope(widgetId)
+  // Persisted collaborator/shared visibility & project allow-lists always win over caller overrides.
+  const merged: DeliveryOverrides | undefined =
+    scope || overrides
+      ? {
+          ...overrides,
+          ...(scope
+            ? {
+                visibility: scope.visibility,
+                ownerEmail: scope.ownerEmail,
+                allowedProjects: scope.allowedProjects,
+              }
+            : {}),
+        }
+      : undefined
+  return deliverContext(spec, widgetId, contextDeliveryDeps(), merged)
 }
 
 // --- pane supervisor & exit markers ----------------------------------------
@@ -199,17 +230,30 @@ export function managedEnvironment(
   }
   const configured = loadAccounts(accountsFile()).accounts
   if (configured.length > 0) {
-    if (resolvedProject) {
+    const scope = getSessionScope(widgetId)
+    const isCollaborator = scope?.visibility === 'collaborator'
+    const ownerEmail =
+      options?.ownerEmail !== undefined ? options.ownerEmail : (scope?.ownerEmail ?? null)
+    const accountId =
+      options?.accountId !== undefined ? options.accountId : (scope?.accountId ?? null)
+    const projectAllowed =
+      !resolvedProject ||
+      !scope?.allowedProjects ||
+      scope.allowedProjects.includes(resolvedProject.toLowerCase())
+    // Fail closed for collaborators with no verified ownerEmail: never inherit an owner-scoped account.
+    const eligibleAccounts =
+      isCollaborator && !ownerEmail ? configured.filter((a) => !a.ownerEmail) : configured
+    if (resolvedProject && projectAllowed) {
       Object.assign(
         environment,
-        projectToolingEnv(configured, resolvedProject, { ownerEmail: options?.ownerEmail }),
+        projectToolingEnv(eligibleAccounts, resolvedProject, { ownerEmail }),
       )
     }
-    const chosen = pickAccount(configured, {
+    const chosen = pickAccount(eligibleAccounts, {
       provider: toolSlug,
-      accountId: options?.accountId,
-      ownerEmail: options?.ownerEmail,
-      projectId: resolvedProject,
+      accountId,
+      ownerEmail,
+      projectId: projectAllowed ? resolvedProject : null,
     })
     if (chosen) Object.assign(environment, resolveAccountEnv(chosen))
   }

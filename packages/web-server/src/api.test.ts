@@ -1184,6 +1184,9 @@ describe('panes', () => {
         projectId: 'seeyousunday',
         projectRoot: '/srv/workspaces/projects/seeyousunday',
         continueFrom: nateOwn.id,
+        visibility: 'collaborator',
+        ownerEmail: 'nate@gmail.com',
+        allowedProjects: ['seeyousunday'],
       })
 
       const okResume = await postPane({

@@ -23,6 +23,7 @@ import type { TetherClient } from '@aico/tether-client'
 import { fromThisMachine } from './guard'
 import { objectBody, type Router } from './http'
 import { HttpError } from './tether'
+import { canViewSession, type RequestUser, resolvePermissions } from './users'
 
 export interface ContextDeps {
   dataDir: string
@@ -31,6 +32,8 @@ export interface ContextDeps {
   tether: Pick<TetherClient, 'getSession' | 'history' | 'historySession' | 'historyEvents'>
   status: Pick<StatusStore, 'upsert' | 'read'>
   notifier: Pick<Notifier, 'receive'>
+  /** Optional lookup of the session owner recorded by web-server, for collaborator delivery scoping. */
+  sessionOwner?: (sessionId: string) => { email: string; name: string } | null
   now?: () => Date
 }
 
@@ -72,11 +75,22 @@ export async function observeContext(
   now: Date,
 ): Promise<number> {
   const deliveries = recentDeliveries(db, now)
-  const saved = db.prepare('SELECT source FROM context_observations WHERE delivery_id = ?')
+  const candidateIds = deliveries
+    .filter((d) => d.session && d.tool !== 'aico-agent')
+    .map((d) => d.id)
+  const savedByDelivery = new Map<number, string>()
+  if (candidateIds.length > 0) {
+    const savedRows = db
+      .prepare(
+        'SELECT delivery_id, source FROM context_observations WHERE delivery_id IN (SELECT value FROM json_each(?))',
+      )
+      .all(JSON.stringify(candidateIds)) as unknown as { delivery_id: number; source: string }[]
+    for (const row of savedRows) savedByDelivery.set(row.delivery_id, row.source)
+  }
   const groups = new Map<string, { source: string | null; deliveries: CostDelivery[] }>()
   for (const d of deliveries)
     if (d.session && d.tool !== 'aico-agent') {
-      const source = knownSource(d, (saved.get(d.id) as { source: string } | undefined)?.source)
+      const source = knownSource(d, savedByDelivery.get(d.id))
       const key = JSON.stringify([d.tool, d.session, source])
       const group = groups.get(key) ?? { source, deliveries: [] }
       group.deliveries.push(d)
@@ -218,6 +232,179 @@ export async function checkContext(db: Database, deps: ContextDeps) {
   return { state: row.state, message: row.meaning }
 }
 
+const PRIVATE_VISIBILITIES = new Set(['private', 'owner', 'owner-only', 'personal'])
+const PRIVATE_TAGS = new Set([
+  'private',
+  'owner',
+  'owner-only',
+  'personal',
+  'visibility:private',
+  'visibility:owner',
+])
+const EXCLUDED_PROJECTS = new Set(COST.excludedProjects.map((p) => p.toLowerCase()))
+
+function stringTags(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === 'string').map((v) => v.trim().toLowerCase())
+    : []
+}
+
+function isPrivateMeta(
+  meta: unknown,
+  callerEmail: string | null,
+  extraTags: readonly string[] = [],
+): boolean {
+  if (extraTags.some((t) => PRIVATE_TAGS.has(t))) return true
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return false
+  const record = meta as Record<string, unknown>
+  if (stringTags(record.tags).some((t) => PRIVATE_TAGS.has(t))) return true
+  if (record.private === true || record.owner_only === true || record.ownerOnly === true) {
+    return true
+  }
+  const vis = typeof record.visibility === 'string' ? record.visibility.trim().toLowerCase() : ''
+  if (PRIVATE_VISIBILITIES.has(vis)) return true
+  const owner =
+    typeof record.owner_email === 'string'
+      ? record.owner_email.trim().toLowerCase()
+      : typeof record.ownerEmail === 'string'
+        ? record.ownerEmail.trim().toLowerCase()
+        : ''
+  if (owner && owner !== callerEmail) return true
+  return false
+}
+
+function visibleMemoryIdsForCollaborator(
+  db: Database,
+  memoryIds: readonly string[],
+  callerEmail: string | null,
+  allowedSet: ReadonlySet<string> | null,
+): Set<string> {
+  const visible = new Set<string>()
+  if (memoryIds.length === 0) return visible
+  const rows = db
+    .prepare(
+      'SELECT id, scope, scope_id, tags, applicability FROM memories WHERE id IN (SELECT value FROM json_each(?))',
+    )
+    .all(JSON.stringify(memoryIds)) as unknown as {
+    id: string
+    scope: string
+    scope_id: string
+    tags: string
+    applicability: string
+  }[]
+  for (const row of rows) {
+    let tags: string[] = []
+    let applicability: unknown = null
+    try {
+      tags = stringTags(JSON.parse(row.tags))
+      applicability = JSON.parse(row.applicability)
+    } catch {
+      continue
+    }
+    if (isPrivateMeta(applicability, callerEmail, tags)) continue
+    if (row.scope === 'project') {
+      const project = row.scope_id.trim().toLowerCase()
+      if (!project || EXCLUDED_PROJECTS.has(project)) continue
+      if (allowedSet && !allowedSet.has(project)) continue
+    }
+    visible.add(`memory:${row.id}`)
+  }
+  return visible
+}
+
+function scrubCollaboratorDeliveries(
+  db: Database,
+  deliveries: CostDelivery[],
+  visiblePromptIds: ReadonlySet<string>,
+  callerEmail: string | null,
+  allowedProjects: readonly string[] | null,
+): CostDelivery[] {
+  const memoryIds = new Set<string>()
+  for (const delivery of deliveries) {
+    for (const item of delivery.items) {
+      if (item.type === 'memory' || item.id.startsWith('memory:')) {
+        memoryIds.add(item.id.replace(/^memory:/, ''))
+      }
+    }
+    for (const m of delivery.missing) {
+      if (m.id.startsWith('memory:')) memoryIds.add(m.id.replace(/^memory:/, ''))
+    }
+  }
+  const allowedSet = allowedProjects ? new Set(allowedProjects.map((p) => p.toLowerCase())) : null
+  const visibleMemories = visibleMemoryIdsForCollaborator(
+    db,
+    [...memoryIds],
+    callerEmail,
+    allowedSet,
+  )
+  const itemVisible = (id: string, type?: string): boolean => {
+    if (type === 'prompt' || id.startsWith('prompt:')) return visiblePromptIds.has(id)
+    if (type === 'memory' || id.startsWith('memory:')) return visibleMemories.has(id)
+    return true
+  }
+  return deliveries.map((delivery) => {
+    const items = delivery.items.filter((item) => itemVisible(item.id, item.type))
+    const missing = delivery.missing.filter((entry) => itemVisible(entry.id))
+    const cutItems = items.filter((item) => item.cut)
+    return {
+      ...delivery,
+      items,
+      missing,
+      cutCount: cutItems.length,
+      cutBytes: cutItems.reduce((sum, item) => sum + item.bytes, 0),
+    }
+  })
+}
+
+function scopeCatalogForUser(
+  catalog: ReturnType<typeof contextCatalog>,
+  user: RequestUser | undefined,
+  allowedProjects: readonly string[] | null,
+): ReturnType<typeof contextCatalog> {
+  if (!user?.multiUser || user.role === 'owner') return catalog
+  const callerEmail = user.email?.trim().toLowerCase() || null
+  const allowedSet = allowedProjects ? new Set(allowedProjects.map((p) => p.toLowerCase())) : null
+  const visiblePrompts: ReturnType<typeof contextCatalog>['prompts'] = []
+  const visibleIds = new Set<number>()
+  for (const prompt of catalog.prompts) {
+    const policy =
+      prompt.contextPolicy &&
+      typeof prompt.contextPolicy === 'object' &&
+      !Array.isArray(prompt.contextPolicy)
+        ? (prompt.contextPolicy as Record<string, unknown>)
+        : null
+    if (isPrivateMeta(policy, callerEmail)) continue
+    if (isPrivateMeta(policy?.applicability, callerEmail)) continue
+    const scope = typeof policy?.scope === 'string' ? policy.scope : prompt.isGlobal ? 'global' : ''
+    if (scope === 'project') {
+      const rawTargets = Array.isArray(policy?.targets)
+        ? policy.targets.filter((t): t is string => typeof t === 'string')
+        : []
+      const permittedTargets = rawTargets.filter((target) => {
+        const lower = target.trim().toLowerCase()
+        if (!lower || EXCLUDED_PROJECTS.has(lower)) return false
+        return allowedSet ? allowedSet.has(lower) : true
+      })
+      if (permittedTargets.length === 0) continue
+      visibleIds.add(prompt.id)
+      visiblePrompts.push({
+        ...prompt,
+        contextPolicy: { ...(policy ?? {}), targets: permittedTargets },
+      })
+      continue
+    }
+    visibleIds.add(prompt.id)
+    visiblePrompts.push(prompt)
+  }
+  return {
+    prompts: visiblePrompts,
+    roles: catalog.roles.map((role) => ({
+      ...role,
+      prompts: role.prompts.filter((id) => visibleIds.has(id)),
+    })),
+  }
+}
+
 export function registerContextRoutes(router: Router, deps: ContextDeps): void {
   const withDb = async <T>(work: (db: Database) => T | Promise<T>): Promise<T> => {
     const db = openContext(contextDbPath(deps.dataDir))
@@ -230,32 +417,84 @@ export function registerContextRoutes(router: Router, deps: ContextDeps): void {
       db.close()
     }
   }
-  router.on('GET', '/api/context', () =>
-    withDb((db) => ({
-      ...contextCatalog(db),
-      deliveries: recentDeliveries(db, deps.now?.()),
-      recentDays: COST.recentDays,
-      minObservedSessions: COST.minObservedSessions,
-      bytesPerToken: COST.bytesPerToken,
-      at: (deps.now?.() ?? new Date()).toISOString(),
-    })),
+  router.on(
+    'GET',
+    '/api/context',
+    (ctx) =>
+      withDb((db) => {
+        const user = ctx.user
+        const isCollab = Boolean(user?.multiUser && user.role !== 'owner')
+        const perms = isCollab
+          ? resolvePermissions(user?.role ?? 'collaborator', user?.permissions)
+          : null
+        const allowedProjects = perms && Array.isArray(perms.projects) ? perms.projects : null
+        const catalog = scopeCatalogForUser(contextCatalog(db), user, allowedProjects)
+        let deliveries = recentDeliveries(
+          db,
+          deps.now?.(),
+          isCollab && allowedProjects !== null ? { allowedProjects } : undefined,
+        )
+        if (isCollab) {
+          deliveries = deliveries.filter((delivery) => {
+            if (!delivery.project) return false
+            if (!deps.sessionOwner || !delivery.session || !delivery.channel.startsWith('launch')) {
+              return canViewSession(user, delivery.project, null)
+            }
+            const owner = deps.sessionOwner(delivery.session)
+            return canViewSession(user, delivery.project, owner?.email ?? null)
+          })
+          const visiblePromptIds = new Set(catalog.prompts.map((p) => `prompt:${p.slug}`))
+          const callerEmail = user?.email?.trim().toLowerCase() || null
+          deliveries = scrubCollaboratorDeliveries(
+            db,
+            deliveries,
+            visiblePromptIds,
+            callerEmail,
+            allowedProjects,
+          )
+        }
+        return {
+          ...catalog,
+          deliveries,
+          recentDays: COST.recentDays,
+          minObservedSessions: COST.minObservedSessions,
+          bytesPerToken: COST.bytesPerToken,
+          at: (deps.now?.() ?? new Date()).toISOString(),
+        }
+      }),
+    { collaborator: true },
   )
-  router.on('PUT', '/api/context/prompts/:slug', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    return withDb((db) => {
-      editPrompt(db, ctx.params.slug, body, (deps.now?.() ?? new Date()).toISOString())
-      return { saved: true }
-    })
-  })
-  router.on('PUT', '/api/context/roles/:name', async (ctx) => {
-    const body = objectBody(await ctx.body())
-    return withDb((db) => {
-      editRole(db, ctx.params.name, body, (deps.now?.() ?? new Date()).toISOString())
-      return { saved: true }
-    })
-  })
-  router.on('POST', '/api/context/check', (ctx) => {
-    if (!fromThisMachine(ctx.req)) throw new HttpError(403, 'Run this check on the Aico host.')
-    return withDb((db) => checkContext(db, deps))
-  })
+  router.on(
+    'PUT',
+    '/api/context/prompts/:slug',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      return withDb((db) => {
+        editPrompt(db, ctx.params.slug, body, (deps.now?.() ?? new Date()).toISOString())
+        return { saved: true }
+      })
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'PUT',
+    '/api/context/roles/:name',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      return withDb((db) => {
+        editRole(db, ctx.params.name, body, (deps.now?.() ?? new Date()).toISOString())
+        return { saved: true }
+      })
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'POST',
+    '/api/context/check',
+    (ctx) => {
+      if (!fromThisMachine(ctx.req)) throw new HttpError(403, 'Run this check on the Aico host.')
+      return withDb((db) => checkContext(db, deps))
+    },
+    { ownerOnly: true },
+  )
 }

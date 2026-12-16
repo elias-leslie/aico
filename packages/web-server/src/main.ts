@@ -358,6 +358,7 @@ function serve(): void {
     tether,
     status,
     notifier: notify.notifier,
+    sessionOwner: (id) => store.sessionOwner(id),
   })
   registerDigestRoutes(api, {
     dataDir: config.dataDir,

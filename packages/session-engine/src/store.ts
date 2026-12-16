@@ -33,6 +33,7 @@ import {
   SCHEMA_VERSION,
   SESSION_ENTRIES_SQL,
   SESSION_LAUNCH_OPTIONS_SQL,
+  SESSION_SCOPES_SQL,
   SESSIONS_TABLE_SQL,
   SETTINGS_SQL,
   SHARES_SQL,
@@ -466,6 +467,10 @@ export class Store {
           "UPDATE transcript_owners SET pane_seen_at = NULL WHERE transcript_id LIKE 'pi:%'",
         )
         this.recordVersion(39, now)
+      }
+      if (current < 40) {
+        this.db.exec(SESSION_SCOPES_SQL)
+        this.recordVersion(40, now)
       }
     })
   }

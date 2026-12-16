@@ -27,6 +27,7 @@ import {
   allocateWidgetId,
   clearLaunched,
   coordinatorSubtree,
+  getSessionScope,
   getTmuxServer,
   getWidget,
   insertWidget,
@@ -36,7 +37,9 @@ import {
   recordLauncher,
   rootRequestForWidget,
   type SessionOrigin,
+  type SessionScope,
   setCoordinator,
+  setSessionScope,
   setWidgetName,
   setWidgetProject,
   transferCoordinator,
@@ -719,6 +722,63 @@ export async function conversationHolder(
   }
 }
 
+const SCOPE_VISIBILITIES = new Set<SessionScope['visibility']>(['owner', 'shared', 'collaborator'])
+const SCOPE_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
+const SCOPE_ACCOUNT_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i
+const SCOPE_PROJECT_RE = /^[a-z0-9][a-z0-9._-]{0,79}$/i
+
+function parseSessionScopeBody(body: Record<string, unknown>): SessionScope | null {
+  const hasAny =
+    body.visibility !== undefined ||
+    body.ownerEmail !== undefined ||
+    body.accountId !== undefined ||
+    body.allowedProjects !== undefined
+  if (!hasAny) return null
+  let visibility: SessionScope['visibility'] = 'owner'
+  if (body.visibility !== undefined && body.visibility !== null) {
+    if (
+      typeof body.visibility !== 'string' ||
+      !SCOPE_VISIBILITIES.has(body.visibility as SessionScope['visibility'])
+    ) {
+      throw new HttpError(400, 'invalid_body', { field: 'visibility' })
+    }
+    visibility = body.visibility as SessionScope['visibility']
+  }
+  let ownerEmail: string | null = null
+  if (body.ownerEmail !== undefined && body.ownerEmail !== null) {
+    if (
+      typeof body.ownerEmail !== 'string' ||
+      body.ownerEmail.trim().length > 254 ||
+      !SCOPE_EMAIL_RE.test(body.ownerEmail.trim())
+    ) {
+      throw new HttpError(400, 'invalid_body', { field: 'ownerEmail' })
+    }
+    ownerEmail = body.ownerEmail.trim().toLowerCase()
+  }
+  let accountId: string | null = null
+  if (body.accountId !== undefined && body.accountId !== null) {
+    if (typeof body.accountId !== 'string' || !SCOPE_ACCOUNT_RE.test(body.accountId.trim())) {
+      throw new HttpError(400, 'invalid_body', { field: 'accountId' })
+    }
+    accountId = body.accountId.trim().toLowerCase()
+  }
+  let allowedProjects: string[] | null = null
+  if (body.allowedProjects !== undefined && body.allowedProjects !== null) {
+    if (
+      !Array.isArray(body.allowedProjects) ||
+      body.allowedProjects.some(
+        (entry) => typeof entry !== 'string' || !SCOPE_PROJECT_RE.test(entry.trim()),
+      )
+    ) {
+      throw new HttpError(400, 'invalid_body', { field: 'allowedProjects' })
+    }
+    allowedProjects = [
+      ...new Set((body.allowedProjects as string[]).map((entry) => entry.trim().toLowerCase())),
+    ]
+  }
+  return { visibility, ownerEmail, accountId, allowedProjects }
+}
+
 function createSession(context: LifecycleApiContext): Handler {
   const { store } = context
   return async (req, res) => {
@@ -737,7 +797,12 @@ function createSession(context: LifecycleApiContext): Handler {
       'continueFrom',
       'resumeId',
       'initialPrompt',
+      'visibility',
+      'ownerEmail',
+      'accountId',
+      'allowedProjects',
     ])
+    const sessionScope = parseSessionScopeBody(body)
     const initialPrompt = firstPrompt(body)
     if (body.host !== undefined && body.host !== null) {
       if (body.continueFrom != null) throw new HttpError(400, 'continue_on_this_host_only')
@@ -782,6 +847,14 @@ function createSession(context: LifecycleApiContext): Handler {
     }
     if (body.projectRoot !== undefined && body.projectRoot !== null)
       projectRoot = requireProjectRoot(body.projectRoot)
+    if (
+      sessionScope?.visibility === 'collaborator' &&
+      sessionScope.allowedProjects !== null &&
+      projectId &&
+      !sessionScope.allowedProjects.includes(projectId.toLowerCase())
+    ) {
+      throw new HttpError(403, 'project_not_allowed')
+    }
     if (projectId && !projectRoot) {
       projectRoot = await resolveProject(context, projectId)
       if (!projectRoot) throw new HttpError(400, 'unknown_project')
@@ -888,6 +961,7 @@ function createSession(context: LifecycleApiContext): Handler {
     if (body.blankSlate === true) projectRoot = createBlankSlateWorkspace()
     const id = allocateWidgetId()
     insertWidget(id, tool.slug, Date.now(), { origin: origin as SessionOrigin, aTermSessionId })
+    if (sessionScope) setSessionScope(id, sessionScope)
     if (projectId || projectRoot) setWidgetProject(id, projectId, projectRoot)
     if (name) setWidgetName(id, name)
     if (instructions) saveInstructions(id, instructions)
@@ -1271,6 +1345,16 @@ function registerSessionLifecycleRoutes(router: Router, context: LifecycleApiCon
       const row = requireSession(params.id)
       fence(row, generation)
       const projectId = byId ? (body.projectId as string) : null
+      const scope = getSessionScope(row.id)
+      if (scope?.visibility === 'collaborator') {
+        if (
+          !projectId ||
+          (scope.allowedProjects !== null &&
+            !scope.allowedProjects.includes(projectId.toLowerCase()))
+        ) {
+          throw new HttpError(403, 'project_not_allowed')
+        }
+      }
       const projectRoot = projectId
         ? await resolveProject(context, projectId)
         : requireProjectRoot(body.projectRoot)

@@ -74,6 +74,7 @@ describe('Store schema', () => {
       'session_end_requests',
       'session_entries',
       'session_launch_options',
+      'session_scopes',
       'session_sends',
       'sessions',
       'settings',

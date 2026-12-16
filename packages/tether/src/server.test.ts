@@ -135,7 +135,7 @@ describe('control socket', () => {
       status: 'ok',
       instance: 'test',
       apiVersion: 36,
-      schemaVersion: 39,
+      schemaVersion: 40,
       lifecycle: 'disabled',
     })
     const version = await call('GET', '/v1/version')

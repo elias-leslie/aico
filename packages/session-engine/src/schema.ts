@@ -3,7 +3,19 @@
 // copies rows byte for byte. The only widening is the tmux_servers unit CHECK,
 // which additionally admits non-default instance unit names.
 
-export const SCHEMA_VERSION = 39
+export const SCHEMA_VERSION = 40
+
+/** v40: genuine auth/visibility scope attached to a Tether session at creation time so launch,
+ * respawn, loadTui, switchProject, and daemon restart all preserve collaborator isolation. */
+export const SESSION_SCOPES_SQL = `
+  CREATE TABLE IF NOT EXISTS session_scopes (
+    session_id       TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    visibility       TEXT NOT NULL CHECK(visibility IN ('owner', 'shared', 'collaborator')),
+    owner_email      TEXT,
+    account_id       TEXT,
+    allowed_projects TEXT CHECK(allowed_projects IS NULL OR json_valid(allowed_projects))
+  );
+`
 
 /** Conversations observed in an owned workload survive its retirement and delayed transcript ingestion. */
 export const TRANSCRIPT_OWNERS_SQL = `

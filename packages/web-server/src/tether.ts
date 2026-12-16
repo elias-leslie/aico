@@ -24,6 +24,14 @@ export class HttpError extends Error {
   }
 }
 
+/** Server-verified auth/visibility scope forwarded to Tether when creating a session. */
+export interface SessionAuthScope {
+  visibility?: 'owner' | 'shared' | 'collaborator'
+  ownerEmail?: string | null
+  accountId?: string | null
+  allowedProjects?: readonly string[] | null
+}
+
 export function createSession(
   tether: TetherClient,
   input: {
@@ -40,6 +48,8 @@ export function createSession(
     resumeId?: string | null
     /** What the agent is told first: its launch prompt, as `st aico create` gives a root. */
     initialPrompt?: string | null
+    /** Server-verified auth/visibility boundary for context delivery and account selection. */
+    authScope?: SessionAuthScope
   },
 ): Promise<SessionDescriptor> {
   const body: Record<string, unknown> = { origin: WEB_ORIGIN, tool: input.tool, size: input.size }
@@ -50,6 +60,14 @@ export function createSession(
   if (input.projectId) body.projectId = input.projectId
   if (input.projectRoot) body.projectRoot = input.projectRoot
   if (input.name) body.name = input.name
+  if (input.authScope) {
+    if (input.authScope.visibility !== undefined) body.visibility = input.authScope.visibility
+    if (input.authScope.ownerEmail !== undefined) body.ownerEmail = input.authScope.ownerEmail
+    if (input.authScope.accountId !== undefined) body.accountId = input.authScope.accountId
+    if (input.authScope.allowedProjects !== undefined) {
+      body.allowedProjects = input.authScope.allowedProjects
+    }
+  }
   return tether
     .request<SessionDescriptor>('POST', '/v1/sessions', body, {
       // A host that is off is powered on and waited for first.

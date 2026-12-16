@@ -21,6 +21,7 @@ import {
   HttpError,
   listTools,
   respawnSession,
+  type SessionAuthScope,
   toHttpError,
 } from './tether'
 
@@ -166,6 +167,7 @@ export function createLifecycle(deps: LifecycleDeps) {
     continueFrom?: string | null
     resumeId?: string | null
     firstMessage?: string | null
+    authScope?: SessionAuthScope
   }): Promise<WebSession> {
     const descriptor = await tetherCall(() =>
       createSession(tether, {
@@ -178,6 +180,7 @@ export function createLifecycle(deps: LifecycleDeps) {
         continueFrom: input.continueFrom,
         resumeId: input.resumeId,
         initialPrompt: input.firstMessage,
+        authScope: input.authScope,
       }),
     )
     if (input.host && descriptor.failure?.code === 'workload_unavailable') {
@@ -240,6 +243,8 @@ export function createLifecycle(deps: LifecycleDeps) {
     resumeId?: string | null
     /** What the agent is told first; the shell beside it gets nothing. */
     firstMessage?: string | null
+    /** Server-verified auth/visibility boundary forwarded to Tether. */
+    authScope?: SessionAuthScope
   }): Promise<PaneView> {
     const { paneType, paneName, projectId, workingDir } = input
     const modes = [SHELL_MODE]
@@ -268,6 +273,7 @@ export function createLifecycle(deps: LifecycleDeps) {
             continueFrom: index === modes.length - 1 ? input.continueFrom : null,
             resumeId: index === modes.length - 1 ? input.resumeId : null,
             firstMessage: index === modes.length - 1 ? input.firstMessage : null,
+            authScope: input.authScope,
           }),
         )
     } catch (error) {

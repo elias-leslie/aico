@@ -31,7 +31,7 @@ import { registerPayerRoutes } from './payer'
 import { registerRecoveryRoutes } from './recovery'
 import { byText, SHELL_MODE } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
-import { findSession, HttpError, listTools } from './tether'
+import { findSession, HttpError, listTools, type SessionAuthScope } from './tether'
 import { registerTimeRoutes, type TimeRoutesDeps } from './time'
 import { registerUploadRoutes, uploadTargets } from './uploads'
 import {
@@ -41,8 +41,23 @@ import {
   canViewSession,
   isOwnSession,
   type RequestUser,
+  resolvePermissions,
   sessionVisibilityFor,
 } from './users'
+
+/** Derive Tether launch visibility & project/owner boundaries strictly from verified request auth. */
+function sessionAuthScope(user: RequestUser | undefined): SessionAuthScope | undefined {
+  if (!user?.multiUser) return undefined
+  if (user.role === 'owner') {
+    return { visibility: 'owner', ownerEmail: user.email ?? null }
+  }
+  const perms = resolvePermissions(user.role, user.permissions)
+  return {
+    visibility: 'collaborator',
+    ownerEmail: user.email ?? null,
+    allowedProjects: Array.isArray(perms.projects) ? perms.projects : null,
+  }
+}
 
 export interface ApiDeps {
   tether: TetherClient
@@ -442,6 +457,7 @@ export function buildApi(deps: ApiDeps): Router {
         continueFrom,
         resumeId,
         firstMessage,
+        authScope: sessionAuthScope(ctx.user),
       })
       if (ctx.user?.multiUser && ctx.user.email) {
         for (const session of created.sessions)
@@ -489,6 +505,7 @@ export function buildApi(deps: ApiDeps): Router {
             projectId: pane.project_id,
             workingDir: pane.sessions[0]?.working_dir ?? null,
             host: pane.sessions[0]?.host ?? null,
+            authScope: sessionAuthScope(ctx.user),
           })
           if (ctx.user?.multiUser && ctx.user.email) {
             store.setSessionOwner(created.id, ctx.user.email, ctx.user.name)
@@ -577,6 +594,7 @@ export function buildApi(deps: ApiDeps): Router {
           workingDir: shell.working_dir,
           host: shell.host,
           name: keep,
+          authScope: sessionAuthScope(ctx.user),
         })
         if (ctx.user?.multiUser && ctx.user.email) {
           store.setSessionOwner(created.id, ctx.user.email, ctx.user.name)

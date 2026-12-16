@@ -1296,3 +1296,83 @@ export function removeWidgetIfOwnership(id: string, expected: WidgetOwnershipGen
 export function removeWidget(id: string): void {
   db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
 }
+
+export interface SessionScope {
+  visibility: 'owner' | 'shared' | 'collaborator'
+  ownerEmail: string | null
+  accountId: string | null
+  allowedProjects: string[] | null
+}
+
+interface RawSessionScope {
+  session_id: string
+  visibility: 'owner' | 'shared' | 'collaborator'
+  owner_email: string | null
+  account_id: string | null
+  allowed_projects: string | null
+}
+
+function parseSessionScope(row: RawSessionScope): SessionScope {
+  let allowedProjects: string[] | null = null
+  if (row.allowed_projects !== null) {
+    try {
+      const parsed: unknown = JSON.parse(row.allowed_projects)
+      if (Array.isArray(parsed)) {
+        allowedProjects = parsed
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+      }
+    } catch {
+      allowedProjects = []
+    }
+  }
+  return {
+    visibility: row.visibility,
+    ownerEmail: row.owner_email ?? null,
+    accountId: row.account_id ?? null,
+    allowedProjects,
+  }
+}
+
+export function setSessionScope(widgetId: string, scope: SessionScope): void {
+  db.prepare(
+    `INSERT INTO session_scopes (session_id, visibility, owner_email, account_id, allowed_projects)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(session_id) DO UPDATE SET
+       visibility = excluded.visibility,
+       owner_email = excluded.owner_email,
+       account_id = excluded.account_id,
+       allowed_projects = excluded.allowed_projects`,
+  ).run(
+    widgetId,
+    scope.visibility,
+    scope.ownerEmail?.trim().toLowerCase() || null,
+    scope.accountId?.trim().toLowerCase() || null,
+    scope.allowedProjects === null
+      ? null
+      : JSON.stringify([
+          ...new Set(scope.allowedProjects.map((p) => p.trim().toLowerCase()).filter(Boolean)),
+        ]),
+  )
+}
+
+export function getSessionScope(widgetId: string): SessionScope | null {
+  const row = db
+    .prepare(
+      'SELECT session_id, visibility, owner_email, account_id, allowed_projects FROM session_scopes WHERE session_id = ?',
+    )
+    .get(widgetId) as RawSessionScope | undefined
+  return row ? parseSessionScope(row) : null
+}
+
+export function listSessionScopes(): Map<string, SessionScope> {
+  const rows = db
+    .prepare(
+      'SELECT session_id, visibility, owner_email, account_id, allowed_projects FROM session_scopes',
+    )
+    .all() as unknown as RawSessionScope[]
+  const out = new Map<string, SessionScope>()
+  for (const row of rows) out.set(row.session_id, parseSessionScope(row))
+  return out
+}
