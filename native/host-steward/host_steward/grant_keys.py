@@ -86,7 +86,10 @@ class SigningKey:
         }
         return json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode()
 
-    def verify(self, msg: dict[str, Any], challenge: bytes, trusted: dict[str, Any], site: str) -> None:
+    def verify(self, msg: dict[str, Any], challenge: bytes, trusted: dict[str, Any], site: str,
+               *, tray: bool = False) -> None:
+        if tray and (self.source != "browser" or trusted.get("hardware") is not True):
+            raise ValueError("expected a verified tray key")
         if self.source == "phone":
             try:
                 self.key.verify(decode(msg.get("signature", "")), challenge, ec.ECDSA(hashes.SHA256()))
@@ -99,6 +102,7 @@ class SigningKey:
         rp = urlsplit(site)
         if rp.scheme != "https" or not rp.hostname or rp.username is not None:
             raise ValueError("expected an HTTPS grants site")
+        origin = f"nightshift-desktop://{rp.hostname}" if tray else f"https://{rp.netloc}"
         xy = self.key.public_numbers()
         credential = {
             "sign_count": trusted["sign_count"],
@@ -107,7 +111,7 @@ class SigningKey:
         }
         trusted["sign_count"] = webauthn.verify(
             credential, decode(assertion["authenticatorData"]), decode(assertion["clientDataJSON"]),
-            decode(assertion["signature"]), challenge, f"https://{rp.netloc}", rp.hostname,
+            decode(assertion["signature"]), challenge, origin, rp.hostname,
             hardware=trusted.get("hardware") is True,
         )
 
@@ -126,3 +130,18 @@ def browser_challenge(req: dict, decision: str, registered: dict, hardware: bool
         **{k: req[k] for k in ("id", "agent", "grant", "minutes", "title", "reason")},
     }
     return json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode(), [k[0] for k in keys]
+
+def tray_hardware(req: dict, registered: dict, site: str) -> dict:
+    """Only YubiKeys already attested and confirmed at the desktop, never pending enrollments."""
+    rp = urlsplit(site)
+    if rp.scheme != "https" or not rp.hostname or rp.username is not None:
+        return {}
+    if not any(ref.startswith("browser:") and row.get("hardware") is True for ref, row in registered.items()):
+        return {}
+    challenges = {}
+    for decision in ("approve", "deny"):
+        message, ids = browser_challenge(req, decision, registered, True)
+        # Independent from HTTPS and the original tray RP. Revocation changes the challenge, too.
+        challenges[decision] = hashlib.sha256(b"aico-tray-hardware/v1:" + message).hexdigest()
+    return {"rp": rp.hostname, "origin": f"nightshift-desktop://{rp.hostname}",
+            "creds": ids, "challenges": challenges}

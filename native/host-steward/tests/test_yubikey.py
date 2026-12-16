@@ -99,8 +99,8 @@ def challenge(svc, rid, decision="approve"):
     return browser(svc, "challenge", v=2, id=rid, decision=decision)
 
 
-def assertion(key, device, proof, *, flags=5, count=7):
-    client = json.dumps({"type": "webauthn.get", "origin": ORIGIN, "challenge": proof["challenge"]}).encode()
+def assertion(key, device, proof, *, flags=5, count=7, origin=ORIGIN):
+    client = json.dumps({"type": "webauthn.get", "origin": origin, "challenge": proof["challenge"]}).encode()
     data = hashlib.sha256(HOST.encode()).digest() + struct.pack(">BI", flags, count)
     signature = key.sign(data + hashlib.sha256(client).digest(), SIGN)
     return {"credentialId": device, "clientDataJSON": webauthn.b64url(client),
@@ -232,3 +232,54 @@ def test_travel_drill_matches_hardware_policy_without_opening_admin(service, mon
     assert answer(svc, rid, assertion(key, key_id, proof))["state"] == "approved"
     with pytest.raises(ValueError, match="grant not found"):
         svc.handle({"op": "use", "kind": "github-admin"}, svc.owner)
+
+def tray_proof(svc, rid, key, device, count, *, origin=None, flags=5):
+    hardware = svc.handle({"op": "ask", "id": rid}, svc.owner)["hardware"]
+    assert hardware["rp"] == HOST and hardware["origin"] == "nightshift-desktop://" + HOST
+    proof = {"challenge": webauthn.b64url(bytes.fromhex(hardware["challenges"]["approve"]))}
+    return {"op": "answer", "id": rid, "decision": "approve",
+            "assertion": assertion(key, device, proof, count=count, origin=origin or hardware["origin"], flags=flags)}
+
+
+def test_desktop_uses_either_verified_key_shares_counters_and_respects_revocation(service, monkeypatch):
+    svc, tray, *_ = service
+    desktop, travel, legacy = keypair(), keypair(), keypair()
+    rid = request(svc, "github-admin")
+    a = approve_key(svc, tray, begin(svc, desktop, b"desktop", monkeypatch), 1)
+    b = approve_key(svc, tray, begin(svc, travel, b"travel", monkeypatch), 2)
+    old = approve_key(svc, tray, {"credential_id": webauthn.b64url(b"regular"),
+                                  "public_key": phone_fields(legacy)["public_key"]}, 3)
+    shown = svc.handle({"op": "ask", "id": rid}, svc.owner)
+    assert shown["hardware"]["creds"] == sorted([a, b])
+    assert shown["creds"] == ["fixture"]
+    for bad in (tray_proof(svc, rid, legacy, old, 7), tray_proof(svc, rid, desktop, a, 7, origin=ORIGIN),
+                tray_proof(svc, rid, travel, b, 7, flags=13), {**tray_proof(svc, rid, travel, b, 7), "decision": "deny"}):
+        with pytest.raises(ValueError):
+            svc.handle(bad, svc.owner)
+    assert svc.handle(tray_proof(svc, rid, desktop, a, 7), svc.owner)["state"] == "approved"
+    second = request(svc, "test")
+    with pytest.raises(ValueError, match="signCount"):
+        answer(svc, second, assertion(desktop, a, challenge(svc, second)))
+    assert svc.handle(tray_proof(svc, second, travel, b, 7), svc.owner)["state"] == "approved"
+    third = request(svc, "test")
+    before = tray_proof(svc, third, desktop, a, 8)
+    browser(svc, "revoke", credential_id=b)
+    assert [g["id"] for g in svc.public()["grants"]] == [rid]
+    with pytest.raises(ValueError):
+        svc.handle(before, svc.owner)
+    assert svc.handle(signed(svc, tray, third, count=4), svc.owner)["state"] == "approved"
+
+
+def test_pending_key_cannot_enroll_itself_or_sign_a_tray_request_from_the_browser(service, monkeypatch):
+    svc, tray, *_ = service
+    first, second = keypair(), keypair()
+    a = approve_key(svc, tray, begin(svc, first, b"desktop", monkeypatch), 1)
+    fields = begin(svc, second, b"travel", monkeypatch)
+    browser(svc, "enroll", **fields)
+    rid = svc.state["requests"][-1]["id"]
+    assert svc.handle({"op": "ask", "id": rid}, svc.owner)["hardware"]["creds"] == [a]
+    with pytest.raises(ValueError, match="unknown security key"):
+        svc.handle(tray_proof(svc, rid, second, fields["credential_id"], 7), svc.owner)
+    with pytest.raises(ValueError, match="desktop"):
+        challenge(svc, rid)
+    assert svc.handle(tray_proof(svc, rid, first, a, 7), svc.owner)["state"] == "applied"

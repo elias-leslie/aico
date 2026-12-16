@@ -194,7 +194,7 @@ function KeyRow({
           <code className="break-all">{device.fingerprint}</code>
           <div>
             {!phone && device.hardware
-              ? 'Routine approvals and GitHub admin'
+              ? 'Routine approvals and GitHub admin · Browser and desktop tray'
               : 'Routine approvals'}
           </div>
         </div>
@@ -464,8 +464,9 @@ export function ApprovalKeySettings() {
             'Key ready.'
           ) : (
             <>
-              Match <strong>{pending.fingerprint}</strong> in the desktop tray
-              before approving.
+              Match <strong>{pending.fingerprint}</strong> in the desktop tray.
+              Approve with a key the tray already trusts. With one USB port,
+              swap keys now and leave this page open.
               <button
                 type="button"
                 className="lantern-btn small"

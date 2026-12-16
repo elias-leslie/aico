@@ -325,7 +325,9 @@ class Grants:
             details = [["Key fingerprint", req["enroll"]["fingerprint"]], ["Duration", "Until you revoke this key"]]
         else:
             details = [["Access", self.cfg["kinds"][req["grant"]]["what"]], ["Requested by", req["agent"]]]
+        hardware = grant_keys.tray_hardware(req, self.state.get("approvers", {}), self.cfg["public_url"])
         return {"id": req["id"], "kind": "elevate", "grant": req["grant"], "title": req["title"], "lead": req["reason"],
+                **({"hardware": hardware} if hardware else {}),
                 "details": details,
                 "state": req["state"], "label": req["state"].capitalize(), "text": "", "yes": "Approve",
                 "final": req["state"] != "pending", "expires": req["expires"], "now": self.now(),
@@ -340,13 +342,23 @@ class Grants:
             raise ValueError("this tap is no longer pending or the decision is invalid")
         shown = self.ask(req)
         creds = self.credentials()
-        cred = next((c for c in creds if c["credential_id"] == assertion.get("credentialId")), None)
-        if cred is None:
-            raise ValueError("unknown security key")
-        cred["sign_count"] = webauthn.verify(
-            cred, webauthn.unb64url(assertion["authenticatorData"]), webauthn.unb64url(assertion["clientDataJSON"]),
-            webauthn.unb64url(assertion["signature"]), bytes.fromhex(shown["challenges"][decision]), shown["origin"], shown["rp"])
-        core.write_json(self.cfg["credentials_file"], {"v": 2, "credentials": creds}, mode=0o600)
+        device = assertion.get("credentialId")
+        hardware = shown.get("hardware")
+        if hardware and device in hardware["creds"]:
+            ref = "browser:" + device
+            saved = self.state["approvers"][ref]
+            key = grant_keys.SigningKey.read("browser", device, saved)
+            key.verify(msg, bytes.fromhex(hardware["challenges"][decision]), saved, self.cfg["public_url"], tray=True)
+            req["approved_by"] = ref
+        else:
+            cred = next((c for c in creds if c["credential_id"] == device), None)
+            if cred is None:
+                raise ValueError("unknown security key")
+            cred["sign_count"] = webauthn.verify(
+                cred, webauthn.unb64url(assertion["authenticatorData"]), webauthn.unb64url(assertion["clientDataJSON"]),
+                webauthn.unb64url(assertion["signature"]), bytes.fromhex(shown["challenges"][decision]),
+                shown["origin"], shown["rp"])
+            core.write_json(self.cfg["credentials_file"], {"v": 2, "credentials": creds}, mode=0o600)
         if decision == "approve" and req["grant"] in ENROLLMENTS:
             # Never turn an enrollment into an open grant. Only this desktop FIDO path
             # installs an approval key, including replacement after biometric changes.
@@ -486,10 +498,10 @@ class Grants:
                 if hardware:
                     name = "verified YubiKey for GitHub admin"
                 where = "on your phone" if source == "phone" else "in your browser"
-                scope = ("Also permits timed GitHub admin access." if hardware
+                scope = ("Also works in the desktop tray and permits timed GitHub admin access." if hardware
                          else "GitHub admin requires a verified YubiKey.")
                 self.new_request(f"{source}-enroll",
-                                 f"Compare the key fingerprint below with the code {where}. "
+                                 f"Match the fingerprint {where}. Approve with a key already trusted by the tray. "
                                  "This key can approve Chrome and email access, single DNS changes "
                                  f"and individual releases. {scope}",
                                  0, "Aico", f"Trust this {name}?", uid, entry)
