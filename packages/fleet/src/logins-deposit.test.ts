@@ -10,6 +10,7 @@ const owner = { role: 'owner', owner: true, machine: 'alpha' }
 const agent = { role: 'agent', session: 'local-agent', machine: 'alpha', personalOwnerAgent: true }
 const value = Buffer.from('fixture-private-value')
 const name = 'example-records'
+const privateFileName = `.deposit-${name}`
 const tool = { tool: 'pi', name: 'opencode-go', file: name, envVar: 'OPENCODE_API_KEY' }
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'aico-deposit-'))
@@ -29,7 +30,7 @@ it('stores new values privately, records who saved them and does not give that a
   expect(store.audit(owner)).toContainEqual(
     expect.objectContaining({ actor: agent.session, action: 'deposit', name }),
   )
-  expect(lstatSync(join(store.folder, name)).mode & 0o777).toBe(0o600)
+  expect(lstatSync(join(store.folder, privateFileName)).mode & 0o777).toBe(0o600)
   expect(readFileSync(store.path, 'utf8')).not.toContain(value.toString())
   expect(readdirSync(store.folder)).not.toContainEqual(expect.stringMatching(/^\.new-/))
   expect(store.value(name, owner)).toEqual(value)
@@ -130,7 +131,7 @@ it('never promotes a deposited value to a tool login through legacy or current t
 })
 
 it('rolls back the private row when another writer takes the destination during creation', () => {
-  const file = join(store.folder, name)
+  const file = join(store.folder, privateFileName)
   const racing = new LoginStore(
     store.env,
     () => {
@@ -144,6 +145,51 @@ it('rolls back the private row when another writer takes the destination during 
   expect(store.list()).toEqual([])
   expect(store.audit(owner)).toEqual([])
   expect(readdirSync(store.folder)).not.toContainEqual(expect.stringMatching(/^\.new-/))
+})
+
+it.each(['missing', 'stale'])('keeps deposits private with a %s index', (state) => {
+  const original = readFileSync(store.path)
+  store.deposit(name, value, 'API key', agent)
+  store.set(name, 'rotated', {}, owner, true)
+  expect(store.value(name, owner).toString()).toBe('rotated')
+  const current = readFileSync(store.path)
+  if (state === 'missing') rmSync(store.path)
+  else writePrivate(store.path, original)
+
+  const rebuilt = new LoginStore(store.env, store.now, 'alpha')
+  rebuilt.discover()
+  expect(rebuilt.list()).toEqual([])
+  expect(() => rebuilt.value(name, agent)).toThrow()
+  expect(() => rebuilt.deposit(name, value, 'API key', agent)).toThrow()
+  expect(() => rebuilt.set(name, 'different', {}, owner)).toThrow()
+  expect(() => rebuilt.syncTools([tool])).toThrow()
+  const peer = new LoginStore({ HOME: join(home, 'peer') }, store.now, 'beta')
+  peer.set(name, 'other', {}, owner)
+  rebuilt.mergeSnapshot(peer.snapshot('alpha', true))
+  expect(rebuilt.list()).toEqual([])
+  expect(rebuilt.snapshot('beta', true).entries).toEqual([])
+  expect(rebuilt.snapshot('beta', false).entries).toEqual([])
+  expect(readdirSync(store.folder)).not.toContain(name)
+
+  writePrivate(store.path, current)
+  expect(rebuilt.value(name, owner).toString()).toBe('rotated')
+  rebuilt.remove(name, owner, true)
+  expect(readdirSync(store.folder)).not.toContain(privateFileName)
+})
+
+it('uses logical names for explicitly shared deposits and retains a private path on peer updates', () => {
+  store.deposit(name, value, 'API key', agent)
+  store.setScope(name, owner, { localOnly: false })
+  const peer = new LoginStore({ HOME: join(home, 'peer') }, store.now, 'beta')
+  const snapshot = store.snapshot('beta', true)
+  expect(snapshot.entries[0]?.entry.file).toBe(name)
+  peer.mergeSnapshot(snapshot)
+  expect(peer.value(name, owner)).toEqual(value)
+  peer.set(name, 'changed', {}, owner, true)
+  store.mergeSnapshot(peer.snapshot('alpha', true))
+  expect(store.value(name, owner).toString()).toBe('changed')
+  expect(readdirSync(store.folder)).not.toContain(name)
+  expect(store.show(name, owner).file).toBe(privateFileName)
 })
 
 it('keeps private deposits independent of same-name logins and deletions on full peers', () => {
