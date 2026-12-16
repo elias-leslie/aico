@@ -33,33 +33,6 @@
   padding: 6px 18px 14px;
 }
 
-.release {
-  display: grid;
-  gap: 4px;
-  padding: 6px 0 12px;
-  border-bottom: 1px solid var(--paper-veil);
-  font: 13px / 1.45 var(--font-ui);
-  overflow-wrap: anywhere;
-}
-.release strong {
-  margin-right: auto;
-  font-size: 15px;
-}
-.release small,
-.release [data-state] {
-  color: color-mix(in srgb, var(--mist) 75%, var(--bone));
-  font-size: 12px;
-}
-.release [data-state="Current"] {
-  color: var(--jade);
-}
-.release [data-state="Ready to update"] {
-  color: var(--lantern);
-}
-.release [data-state="Fault"] {
-  color: var(--term-error-text);
-}
-
 .list {
   display: flex;
   flex-direction: column;
