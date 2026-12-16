@@ -41,7 +41,7 @@ id = "python-host-ruff"
 kind = "check"
 coverage = "full"
 quick = true
-quick_paths = ["native/host-steward/**", "native/pve-sender/**", "native/git-outgoing/**", "packages/tether/scripts/**", "scripts/**", "ruff.toml"]
+quick_paths = ["native/host-steward/**", "native/pve-sender/**", "native/git-outgoing/**", "packages/tether/scripts/**", "scripts/**/*.py", "ruff.toml"]
 argv = ["native/host-steward/.venv/bin/ruff", "check", "native/host-steward", "native/pve-sender", "native/git-outgoing", "packages/tether/scripts", "scripts"]
 
 [[native.stages]]
@@ -49,7 +49,7 @@ id = "python-host-types"
 kind = "check"
 coverage = "full"
 quick = true
-quick_paths = ["native/host-steward/**", "native/pve-sender/**", "native/git-outgoing/**", "packages/tether/scripts/**", "scripts/**", "ty.toml"]
+quick_paths = ["native/host-steward/**", "native/pve-sender/**", "native/git-outgoing/**", "packages/tether/scripts/**", "scripts/**/*.py", "ty.toml"]
 argv = ["native/host-steward/.venv/bin/ty", "check"]
 
 [[native.stages]]
@@ -57,8 +57,16 @@ id = "python-host-tests"
 kind = "check"
 coverage = "full"
 quick = true
-quick_paths = ["native/host-steward/**", "native/pve-sender/**", "native/git-outgoing/**", "packages/tether/scripts/**", "scripts/**", "pytest.ini"]
+quick_paths = ["native/host-steward/**", "native/pve-sender/**", "native/git-outgoing/**", "packages/tether/scripts/**", "scripts/install.sh", "scripts/systemd/**", "scripts/**/*.py", "pytest.ini"]
 argv = ["bash", "-c", "set -e; test_tmp=$(mktemp -d /tmp/aico-pytest.XXXXXX); trap 'rm -rf -- \"$test_tmp\"' EXIT; native/host-steward/.venv/bin/pytest --basetemp \"$test_tmp\" -q native/host-steward/tests native/git-outgoing/tests"]
+
+[[native.stages]]
+id = "collab-install"
+kind = "check"
+coverage = "full"
+quick = true
+quick_paths = ["scripts/collab*", "scripts/vitest.config.mjs", "scripts/install.sh", "docs/collab/lima-collab.yaml", "native/hook/install.sh"]
+argv = ["bash", "-ec", "python3 -B scripts/collab-toolkit.test.py && node_modules/.bin/vitest run --config scripts/vitest.config.mjs"]
 
 [[native.stages]]
 id = "tsc"

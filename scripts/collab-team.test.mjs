@@ -54,7 +54,7 @@ function run(action, env = {}) {
   const args = [script, action, team, '--root', root]
   if (action === '--pack') args.push('--project', 'site')
   return spawnSync('bash', args, {
-    env: { PATH: process.env.PATH, HOME: root, TRACE: trace, CHANGED: 'true', ...env },
+    env: { PATH: '/usr/bin:/bin', HOME: root, TRACE: trace, CHANGED: 'true', ...env },
     encoding: 'utf8',
   })
 }
