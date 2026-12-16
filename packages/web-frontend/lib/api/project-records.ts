@@ -35,6 +35,19 @@ interface RecordFields {
   revision?: string
   status?: string
   timeZone?: string
+  estimate?: string
+  environment?: string
+  rollback?: string
+  deployment?: string
+  rationale?: string
+  role?: string
+  constraint?: string
+  question?: string
+  resolution?: string
+  risk?: string
+  owner?: string
+  base?: string
+  preview?: string
   dependencies?: string[]
   files?: string[]
   checks?: string[]
@@ -62,6 +75,26 @@ export interface SharedRecord {
   id: string
   heads: Head[]
   history?: Head[]
+}
+
+// Sharing a commit review assigns a new record ID, unrelated to the change key.
+export function sharedReview(
+  records: SharedRecord[],
+  author: string | undefined,
+  data: Content,
+) {
+  if (!('revision' in data) || !data.revision) return
+  const matches = (head: Head) =>
+    head.author === author &&
+    head.data &&
+    'revision' in head.data &&
+    head.data.revision === data.revision
+  // Removed copies keep their revision only in history. Prefer a live review
+  // if the reviewer has since created another one.
+  return (
+    records.find((r) => r.kind === 'review' && r.heads.some(matches)) ??
+    records.find((r) => r.kind === 'review' && r.history?.some(matches))
+  )
 }
 
 export interface RecordsSnapshot {

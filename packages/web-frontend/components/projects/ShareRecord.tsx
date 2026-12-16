@@ -2,10 +2,11 @@ import type { WorkflowList } from '@aico/shared/project-workflow'
 import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { fetchChanges } from '@/lib/api/changes'
-import type {
-  RecordAction,
-  SharedMilestone,
-  SharedRecord,
+import {
+  type RecordAction,
+  type SharedMilestone,
+  type SharedRecord,
+  sharedReview,
 } from '@/lib/api/project-records'
 import { apiFetch } from '@/lib/api-fetch'
 import css from './ProjectRecords.module.css'
@@ -27,6 +28,7 @@ async function sources(
 ) {
   if (kind === 'review') {
     const { items } = await fetchChanges({ project, window: 'all' }, signal)
+    const seen = new Set<string>()
     return items.flatMap(({ review, reviewVersion, sha, change_key }) => {
       if (
         !sha ||
@@ -34,9 +36,11 @@ async function sources(
         !review ||
         review.updated_by_email !== viewer ||
         change_key !== `${project}:${sha}` ||
-        review.project_id !== project
+        review.project_id !== project ||
+        seen.has(sha)
       )
         return []
+      seen.add(sha)
       return [
         {
           id: change_key,
@@ -76,6 +80,7 @@ async function sources(
 export function ShareRecord({
   project,
   viewer,
+  author,
   owner,
   canReview,
   records,
@@ -85,6 +90,7 @@ export function ShareRecord({
 }: {
   project: string
   viewer: string | null
+  author?: string
   owner: boolean
   canReview: boolean
   records: SharedRecord[]
@@ -104,7 +110,10 @@ export function ShareRecord({
   const item = query.data?.find(
     (row) => `${row.id}:${row.version}` === selection,
   )
-  const existing = records.find((r) => r.kind === kind && r.id === item?.id)
+  const existing =
+    item && kind === 'review'
+      ? sharedReview(records, author, item.data)
+      : records.find((r) => r.kind === kind && r.id === item?.id)
   return (
     <section className={css.section}>
       <div className={css.row}>

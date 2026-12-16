@@ -1,7 +1,12 @@
 'use client'
 
 import { localTime } from '@aico/shared/time'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  onlineManager,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import {
   BookOpen,
   CheckSquare,
@@ -20,7 +25,7 @@ import {
   Send,
   Workflow,
 } from 'lucide-react'
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   type Content,
   type Head,
@@ -30,12 +35,13 @@ import {
   type RecordsSnapshot,
   recordKinds,
   type SharedRecord,
+  sharedReview,
 } from '@/lib/api/project-records'
 import { ApiError } from '@/lib/api-fetch'
 import css from './ProjectRecords.module.css'
 import shared from './ProjectsPage.module.css'
 import workflow from './ProjectWorkflows.module.css'
-import { RecordContent, RecordEditor } from './RecordContent'
+import { RecordContent, RecordEditor, statusLabel } from './RecordContent'
 import { ShareRecord } from './ShareRecord'
 
 const icons = {
@@ -69,6 +75,7 @@ type Editor = {
 }
 const versions = (record: SharedRecord) =>
   record.heads.map((h) => h.version).sort()
+const offline = () => !onlineManager.isOnline() || navigator.onLine === false
 
 function reveal(node: HTMLElement | null) {
   node?.scrollIntoView?.({ block: 'center' })
@@ -102,6 +109,10 @@ function RecordRow({
   const { kind, heads } = record
   const first = heads.find((h) => h.data) ?? heads[0]
   const conflict = heads.length > 1
+  const delivery =
+    kind === 'delivery' && !conflict && first.data && 'body' in first.data
+      ? first.data
+      : undefined
   const Icon = icons[kind]
   const history = record.history
   const editButton = (data: Content | null) =>
@@ -126,7 +137,15 @@ function RecordRow({
         <div>
           <strong>{first.data?.title ?? 'Removed'}</strong>
           <small>
-            {recordKinds[kind]} · {first.author} · {localTime(first.at)}
+            {[
+              recordKinds[kind],
+              delivery?.environment,
+              delivery?.status && statusLabel(delivery.status),
+              first.author,
+              localTime(first.at),
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </small>
         </div>
         <span
@@ -207,20 +226,49 @@ export default function ProjectRecords({
   const query = useQuery({
     queryKey,
     queryFn: async ({ signal }) => {
-      // Display the local copy while the exchange started by GET completes.
-      if (!client.getQueryData<RecordsSnapshot>(queryKey)?.enabled) {
-        const cached = await projectRecords(project, undefined, signal)
-        if (!cached.enabled || signal.aborted) return cached
+      const read = () => projectRecords(project, undefined, signal)
+      // GET only reads the local copy. Show it while the explicit sync runs.
+      if (
+        offline() ||
+        !client.getQueryData<RecordsSnapshot>(queryKey)?.enabled
+      ) {
+        const cached = await read()
+        if (!cached.enabled || signal.aborted || offline()) return cached
         client.setQueryData(queryKey, cached)
       }
-      return projectRecords(project, { action: 'sync' }, signal)
+      try {
+        return await projectRecords(project, { action: 'sync' }, signal)
+      } catch (error) {
+        // Permissions or connectivity may have changed. Read once, without
+        // starting a second sync even if the local copy still has pending edits.
+        if (signal.aborted) throw error
+        if (error instanceof TypeError) return read()
+        if (!(error instanceof ApiError) || ![403, 409].includes(error.status))
+          throw error
+        try {
+          return await read()
+        } catch (failure) {
+          // A failed read must not expose cached data after access was denied.
+          throw error.status === 403 ? error : failure
+        }
+      }
     },
+    networkMode: 'always',
     refetchOnMount: 'always',
     refetchOnReconnect: 'always',
     refetchOnWindowFocus: false,
     retry: false,
     gcTime: 0,
   })
+  const { refetch } = query
+  useEffect(() => {
+    // React Query starts online. If the page loaded offline, its first
+    // online event won't be a transition for refetchOnReconnect.
+    if (navigator.onLine !== false || !onlineManager.isOnline()) return
+    const reconnect = () => void refetch({ cancelRefetch: false })
+    window.addEventListener('online', reconnect, { once: true })
+    return () => window.removeEventListener('online', reconnect)
+  }, [refetch])
   const [panel, setPanel] = useState<'new' | 'copy' | Editor>()
   const [filter, setFilter] = useState('')
   const top = useRef<HTMLElement>(null)
@@ -231,12 +279,29 @@ export default function ProjectRecords({
     top.current?.scrollIntoView?.({ block: 'start' })
   }
   const update = useMutation({
-    mutationFn: (action: RecordAction) => projectRecords(project, action),
+    mutationFn: async (action: RecordAction) => {
+      const snapshot = query.data
+      if (
+        snapshot &&
+        action.action === 'save' &&
+        action.kind === 'review' &&
+        !action.parents?.length &&
+        sharedReview(
+          snapshot.records,
+          snapshot.author,
+          action.data,
+        )?.heads.some((head) => head.data)
+      )
+        throw new Error(
+          'You already shared a review for this revision. Edit that review instead.',
+        )
+      return projectRecords(project, action)
+    },
     retry: false,
     onSuccess: async (snapshot, action) => {
       await client.cancelQueries({ queryKey })
       client.setQueryData(queryKey, snapshot)
-      if (snapshot.pending) void query.refetch()
+      if (snapshot.pending) void refetch()
       if (action.action === 'save' || action.action === 'share') {
         setFilter('')
         show()
@@ -244,7 +309,7 @@ export default function ProjectRecords({
     },
     onError: (error, action) => {
       if (error instanceof ApiError && [403, 409].includes(error.status)) {
-        void query.refetch()
+        void refetch()
         if (action.action === 'share')
           void client.invalidateQueries({
             queryKey: ['record-sources', project],
@@ -259,7 +324,7 @@ export default function ProjectRecords({
       type="button"
       className="lantern-btn"
       disabled={query.isFetching}
-      onClick={() => void query.refetch()}
+      onClick={() => void refetch()}
     >
       Retry
     </button>
@@ -339,7 +404,7 @@ export default function ProjectRecords({
             type="button"
             className="lantern-btn"
             disabled={busy || query.isFetching}
-            onClick={() => void query.refetch()}
+            onClick={() => void refetch()}
           >
             <RefreshCw size={14} aria-hidden />
             {query.isFetching ? 'Syncing…' : enabled ? 'Sync' : 'Refresh'}
@@ -464,6 +529,7 @@ export default function ProjectRecords({
           project={project}
           owner={owner}
           viewer={viewer}
+          author={snapshot.author}
           canReview={canReview}
           records={records}
           busy={busy}

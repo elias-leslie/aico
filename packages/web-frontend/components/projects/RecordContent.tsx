@@ -15,20 +15,33 @@ import { WorkflowWorkspace } from './WorkflowWorkspace'
 
 const fields = {
   status: 'Status',
+  environment: 'Environment',
+  owner: 'Owner',
   assignee: 'Assignee',
+  role: 'Role',
+  estimate: 'Estimate',
   next: 'Next step',
   blocker: 'Blocker',
+  constraint: 'Constraint',
+  question: 'Question',
+  resolution: 'Resolution',
+  rationale: 'Rationale',
+  risk: 'Risk',
   target: 'Target',
   timeZone: 'Time zone',
   source: 'Source',
   url: 'Link',
+  preview: 'Preview',
   branch: 'Branch',
+  base: 'Base',
   commit: 'Commit',
   revision: 'Revision',
+  deployment: 'Deployment',
+  rollback: 'Rollback',
   dependencies: 'Dependencies',
   files: 'Files',
   checks: 'Checks',
-}
+} satisfies Record<Exclude<keyof RecordNote, 'title' | 'body'>, string>
 const reviewStates = {
   needs_review: 'Needs review',
   reviewed: 'Reviewed',
@@ -40,6 +53,13 @@ type Field = keyof typeof fields
 const keys = Object.keys(fields) as Field[]
 const listField = (key: Field) =>
   key === 'dependencies' || key === 'files' || key === 'checks'
+const linkField = (key: Field) => key === 'url' || key === 'preview'
+
+export function statusLabel(value: string) {
+  return Object.hasOwn(reviewStates, value)
+    ? reviewStates[value as keyof typeof reviewStates]
+    : value
+}
 
 export function RecordContent({ data }: { data: Content }) {
   if ('steps' in data)
@@ -59,18 +79,19 @@ export function RecordContent({ data }: { data: Content }) {
         )}
       </div>
     )
-  if ('done' in data)
-    return (
-      <p>
-        {data.done ? 'Completed' : data.confirmed ? 'Confirmed' : 'Tentative'}
-        {data.target ? ` · ${formatDateLong(data.target)}` : ' · No date set'}
-      </p>
-    )
   return (
     <>
-      <p className={css.text}>{data.body}</p>
+      {'done' in data ? (
+        <p>
+          {data.done ? 'Completed' : data.confirmed ? 'Confirmed' : 'Tentative'}
+          {data.target ? ` · ${formatDateLong(data.target)}` : ' · No date set'}
+        </p>
+      ) : (
+        data.body && <p className={css.text}>{data.body}</p>
+      )}
       <dl className={css.facts}>
         {keys.map((key) => {
+          if (key === 'target' && 'done' in data) return null
           const value = data[key]
           if (!value?.length) return null
           return (
@@ -79,9 +100,9 @@ export function RecordContent({ data }: { data: Content }) {
               <dd>
                 {Array.isArray(value) ? (
                   value.join('\n')
-                ) : key === 'status' && Object.hasOwn(reviewStates, value) ? (
-                  (reviewStates[value as keyof typeof reviewStates] ?? value)
-                ) : key === 'url' && /^https:\/\//i.test(value) ? (
+                ) : key === 'status' ? (
+                  statusLabel(value)
+                ) : linkField(key) && /^https:\/\//i.test(value) ? (
                   <a href={value} target="_blank" rel="noopener noreferrer">
                     {value}
                   </a>
@@ -97,100 +118,95 @@ export function RecordContent({ data }: { data: Content }) {
   )
 }
 
-function NoteFields({ note, review }: { note?: RecordNote; review: boolean }) {
+function fieldText(value: string | string[] | null | undefined) {
+  return Array.isArray(value) ? value.join('\n') : (value ?? '')
+}
+
+function MetadataFields({
+  kind,
+  item,
+}: {
+  kind: Kind
+  item?: RecordNote | SharedMilestone
+}) {
+  const primary: Field[] =
+    kind === 'review'
+      ? ['revision', 'status']
+      : kind === 'delivery'
+        ? ['environment', 'status', 'revision']
+        : []
+  const extra: Field[] = []
+  for (const key of keys) {
+    if (primary.includes(key) || (kind === 'milestone' && key === 'target'))
+      continue
+    if (item?.[key]?.length) primary.push(key)
+    else extra.push(key)
+  }
+  function field(key: Field) {
+    const value = fieldText(item?.[key])
+    const revision = kind === 'review' && key === 'revision'
+    const hash = key === 'commit' || key === 'base'
+    const list = listField(key)
+    return (
+      <label key={key}>
+        {fields[key]}
+        {kind === 'review' && key === 'status' ? (
+          <select className={shared.input} name={key} defaultValue={value}>
+            {Object.entries(reviewStates).map(([status, label]) => (
+              <option key={status} value={status}>
+                {label}
+              </option>
+            ))}
+          </select>
+        ) : list ||
+          key === 'next' ||
+          key === 'blocker' ||
+          value.includes('\n') ? (
+          <textarea
+            name={key}
+            rows={list ? 3 : 2}
+            maxLength={list ? undefined : 2000}
+            placeholder={list ? 'One per line' : undefined}
+            defaultValue={value}
+            className={shared.input}
+            readOnly={revision && !!item}
+          />
+        ) : (
+          <input
+            name={key}
+            defaultValue={value}
+            className={shared.input}
+            required={revision}
+            readOnly={revision && !!item}
+            maxLength={2000}
+            pattern={hash ? '[a-fA-F0-9]{7,64}' : undefined}
+            title={hash ? 'Use 7 to 64 hexadecimal characters.' : undefined}
+            type={linkField(key) ? 'url' : key === 'target' ? 'date' : 'text'}
+            placeholder={
+              key === 'timeZone'
+                ? 'America/New_York'
+                : linkField(key)
+                  ? 'https://'
+                  : undefined
+            }
+          />
+        )}
+      </label>
+    )
+  }
   return (
     <>
-      <label>
-        Details
-        <textarea
-          className={shared.input}
-          required
-          maxLength={32000}
-          name="body"
-          rows={5}
-          defaultValue={note?.body}
-        />
-      </label>
-      {review && (
-        <div className={css.grid}>
-          <label>
-            Revision
-            <input
-              className={shared.input}
-              name="revision"
-              required
-              readOnly={!!note}
-              defaultValue={note?.revision}
-            />
-          </label>
-          <label>
-            Status
-            <select
-              className={shared.input}
-              name="status"
-              defaultValue={note?.status}
-            >
-              {Object.entries(reviewStates).map(([key, label]) => (
-                <option key={key} value={key}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+      {primary.length > 0 && (
+        <div className={css.grid}>{primary.map(field)}</div>
       )}
-      <details open={keys.some((key) => !!note?.[key]?.length)}>
-        <summary>People, status, links and more</summary>
-        <div className={css.grid}>
-          {keys.map((key) => {
-            if (review && (key === 'revision' || key === 'status')) return null
-            const value = note?.[key]
-            return (
-              <label key={key}>
-                {fields[key]}
-                {listField(key) ||
-                key === 'next' ||
-                key === 'blocker' ||
-                value?.includes('\n') ? (
-                  <textarea
-                    name={key}
-                    rows={listField(key) ? 3 : 2}
-                    maxLength={listField(key) ? undefined : 2000}
-                    placeholder={listField(key) ? 'One per line' : undefined}
-                    defaultValue={
-                      Array.isArray(value) ? value.join('\n') : (value ?? '')
-                    }
-                    className={shared.input}
-                  />
-                ) : (
-                  <input
-                    name={key}
-                    defaultValue={value ?? undefined}
-                    className={shared.input}
-                    maxLength={2000}
-                    pattern={key === 'commit' ? '[a-fA-F0-9]{7,64}' : undefined}
-                    title={
-                      key === 'commit'
-                        ? 'Use 7 to 64 hexadecimal characters.'
-                        : undefined
-                    }
-                    type={
-                      key === 'url' ? 'url' : key === 'target' ? 'date' : 'text'
-                    }
-                    placeholder={
-                      key === 'timeZone'
-                        ? 'America/New_York'
-                        : key === 'url'
-                          ? 'https://'
-                          : undefined
-                    }
-                  />
-                )}
-              </label>
-            )
-          })}
-        </div>
-      </details>
+      {extra.length > 0 && (
+        <details>
+          <summary>
+            {primary.length ? 'More fields' : 'People, status, links and more'}
+          </summary>
+          <div className={css.grid}>{extra.map(field)}</div>
+        </details>
+      )}
     </>
   )
 }
@@ -240,33 +256,34 @@ function readFields(
 ): SharedMilestone | RecordNote {
   const read = (key: string) => String(form.get(key) ?? '').trim()
   const title = read('title')
-  if (kind === 'milestone')
-    return {
-      ...(data && 'done' in data ? data : {}),
-      title,
-      target: read('target') || null,
-      confirmed: form.has('confirmed'),
-      done: form.has('done'),
-    }
-  const note: RecordNote = {
-    ...(data && 'body' in data ? data : {}),
-    title,
-    body: read('body'),
-  }
+  const item: SharedMilestone | RecordNote =
+    kind === 'milestone'
+      ? {
+          ...(data && 'done' in data ? data : {}),
+          title,
+          target: read('target') || null,
+          confirmed: form.has('confirmed'),
+          done: form.has('done'),
+        }
+      : {
+          ...(data && 'body' in data ? data : {}),
+          title,
+          body: read('body'),
+        }
   for (const key of keys) {
-    const value = read(key)
-    if (!value) {
-      delete note[key]
-      continue
-    }
-    if (listField(key))
-      note[key] = value
+    if (key === 'target' && kind === 'milestone') continue
+    const raw = String(form.get(key) ?? '')
+    if (raw === fieldText(item[key])) continue
+    const value = raw.trim()
+    if (!value) delete item[key]
+    else if (listField(key))
+      item[key] = value
         .split('\n')
         .map((line) => line.trim())
         .filter(Boolean)
-    else note[key] = value
+    else item[key] = value
   }
-  return note
+  return item
 }
 
 interface EditorProps {
@@ -334,11 +351,22 @@ export function RecordEditor({
         {kind === 'milestone' ? (
           <MilestoneFields item={data && 'done' in data ? data : undefined} />
         ) : (
-          <NoteFields
-            review={kind === 'review'}
-            note={data && 'body' in data ? data : undefined}
-          />
+          <label>
+            Details
+            <textarea
+              className={shared.input}
+              required={kind !== 'review'}
+              maxLength={32000}
+              name="body"
+              rows={5}
+              defaultValue={data && 'body' in data ? data.body : undefined}
+            />
+          </label>
         )}
+        <MetadataFields
+          kind={kind}
+          item={data && !('steps' in data) ? data : undefined}
+        />
       </fieldset>
     </form>
   )

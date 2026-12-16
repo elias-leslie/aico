@@ -69,6 +69,7 @@ function show(overrides: Partial<RecordsSnapshot> = {}, owner = true) {
     ...overrides,
   }
   const actions: RecordAction[] = []
+  const read = vi.fn(async () => Response.json(snapshot))
   const submit = vi
     .fn<(action: RecordAction) => Response>()
     .mockImplementation(() => Response.json(snapshot))
@@ -77,12 +78,14 @@ function show(overrides: Partial<RecordsSnapshot> = {}, owner = true) {
     .mockImplementation(async () => Response.json(snapshot))
   const sources: Record<string, unknown> = {}
   const project = '/api/projects/atlas'
+  const requests: string[] = []
   vi.stubGlobal('fetch', async (url: string, opts?: RequestInit) => {
     if (url !== `${project}/records`)
       return Response.json(sources[url.replace(`${project}/`, '')] ?? {}, {
         status: sources[url.replace(`${project}/`, '')] ? 200 : 404,
       })
-    if (!opts?.body) return Response.json(snapshot)
+    requests.push(opts?.method ?? 'GET')
+    if (!opts?.body) return read()
     const action: RecordAction = JSON.parse(String(opts.body))
     actions.push(action)
     return action.action === 'sync' ? sync() : submit(action)
@@ -93,12 +96,59 @@ function show(overrides: Partial<RecordsSnapshot> = {}, owner = true) {
       <ProjectRecords project="atlas" viewer="lee@example.org" owner={owner} />
     </QueryClientProvider>,
   )
-  return { snapshot, actions, sync, submit, sources }
+  return { snapshot, actions, read, sync, submit, sources, requests }
 }
 afterEach(() => {
   cleanup()
+  onlineManager.setOnline(true)
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+})
+
+it.each([403, 409, 'offline'])(
+  'reads the local snapshot once after sync fails (%s), even with pending records',
+  async (failure) => {
+    const { sync, requests, snapshot } = show({ pending: 1 })
+    sync.mockImplementation(async () => {
+      snapshot.detail = 'Local copy.'
+      if (failure === 'offline') throw new TypeError('Failed to fetch')
+      return Response.json({}, { status: Number(failure) })
+    })
+    expect(await screen.findByText('Local copy.')).toBeVisible()
+    expect(screen.getByText(note.title)).toBeVisible()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(requests).toEqual(['GET', 'POST', 'GET'])
+  },
+)
+
+it.each(['before', 'after'])(
+  'opens offline %s the offline event reaches React Query and syncs once per reconnect',
+  async (when) => {
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false)
+    if (when === 'after') onlineManager.setOnline(false)
+    const { requests, actions, snapshot } = show()
+    expect(await screen.findByText(note.title)).toBeVisible()
+    expect(requests).toEqual(['GET'])
+    online.mockReturnValue(true)
+    snapshot.detail = 'Reconnected.'
+    fireEvent(window, new Event('online'))
+    expect(await screen.findByText(snapshot.detail)).toBeVisible()
+    snapshot.detail = 'Back again.'
+    fireEvent(window, new Event('offline'))
+    fireEvent(window, new Event('online'))
+    expect(await screen.findByText(snapshot.detail)).toBeVisible()
+    expect(actions).toEqual([{ action: 'sync' }, { action: 'sync' }])
+    expect(requests).toEqual(['GET', 'POST', 'POST'])
+  },
+)
+
+it('hides stale records when sync is denied and the fallback read fails', async () => {
+  const { read, sync, requests } = show()
+  sync.mockResolvedValueOnce(Response.json({}, { status: 403 }))
+  read.mockRejectedValueOnce(new TypeError('Offline'))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t load')
+  expect(screen.queryByText(note.title)).toBeNull()
+  expect(requests).toEqual(['GET', 'POST', 'GET'])
 })
 
 it('shows cached data during exchange, syncs on reconnect and respects read-only and disabled projects', async () => {
@@ -310,9 +360,33 @@ it('requires the exact version when removing and confirms before submitting', as
   )
 })
 
-it('offers only the signed-in reviewer’s versioned commit reviews for sharing', async () => {
-  const { sources, submit } = show({}, false)
+it('matches copies by reviewer and revision across different record IDs and repeated change rows', async () => {
   const sha = 'a'.repeat(40)
+  const mine = 'b'.repeat(40)
+  const removed = 'c'.repeat(40)
+  const { sources, submit } = show(
+    {
+      records: [
+        {
+          kind: 'review',
+          id: 'theirs',
+          heads: [head('1', { ...note, revision: sha }, 'sam')],
+        },
+        {
+          kind: 'review',
+          id: 'ours',
+          heads: [head('2', { ...note, revision: mine })],
+        },
+        {
+          kind: 'review',
+          id: 'removed',
+          heads: [head('4', null)],
+          history: [head('3', { ...note, revision: removed })],
+        },
+      ],
+    },
+    false,
+  )
   const review = {
     project_id: 'atlas',
     updated_by_email: 'lee@example.org',
@@ -327,14 +401,25 @@ it('offers only the signed-in reviewer’s versioned commit reviews for sharing'
   }
   sources['/api/changes?project=atlas&window=all'] = {
     items: [
+      {
+        ...item,
+        reviewVersion: 'other',
+        review: { ...review, updated_by_email: 'sam@example.org' },
+      },
       item,
-      { ...item, review: { ...review, updated_by_email: 'sam@example.org' } },
+      item,
+      { ...item, sha: mine, change_key: `atlas:${mine}` },
+      { ...item, sha: removed, change_key: `atlas:${removed}` },
     ],
   }
-  await screen.findByText(note.title)
-  click('Share a copy')
+  fireEvent.click(await screen.findByRole('button', { name: 'Share a copy' }))
   await screen.findByLabelText('Original')
-  expect(screen.getAllByRole('option', { name: /^Review / })).toHaveLength(1)
+  expect(screen.getAllByRole('option', { name: /^Review / })).toHaveLength(3)
+  change('Original', `atlas:${removed}:checksum`)
+  expect(screen.getByText(/The shared copy was removed/)).toBeVisible()
+  change('Original', `atlas:${mine}:checksum`)
+  expect(screen.getByText(/A copy already exists/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Share this copy' })).toBeNull()
   change('Original', `${item.change_key}:checksum`)
   click('Share this copy')
   await waitFor(() =>
@@ -344,6 +429,113 @@ it('offers only the signed-in reviewer’s versioned commit reviews for sharing'
       id: item.change_key,
       version: 'checksum',
     }),
+  )
+})
+
+it('shows the delivery environment and status up front and round-trips shared metadata', async () => {
+  const data = {
+    title: 'Production release requested',
+    body: 'Please review for production.',
+    revision: 'a'.repeat(40),
+    environment: 'production',
+    status: 'needs_review',
+    estimate: '2 hours',
+    rollback: 'Restore previous version',
+    deployment: 'Release 12',
+    rationale: 'Fix the map',
+    role: 'Editor',
+    constraint: 'No downtime',
+    question: 'When?',
+    resolution: 'Friday',
+    risk: 'Low',
+    owner: 'Lee',
+    base: 'ab12345',
+    preview: 'https://preview.example.org/map',
+  }
+  const { submit } = show({
+    records: [{ ...record, kind: 'delivery', heads: [head('1', data)] }],
+  })
+  const title = await screen.findByText(data.title)
+  expect(title.closest('summary')).toHaveTextContent('production')
+  expect(title.closest('summary')).toHaveTextContent('Needs review')
+  fireEvent.click(title)
+  expect(
+    await screen.findByRole('link', { name: data.preview }),
+  ).toHaveAttribute('href', data.preview)
+  for (const value of Object.values(data)) {
+    expect(
+      screen.getByText(value === data.status ? 'Needs review' : value),
+    ).toBeVisible()
+  }
+  click('Edit')
+  expect(screen.getByLabelText('Environment')).toHaveValue('production')
+  expect(screen.getByLabelText('Status')).toHaveValue('needs_review')
+  expect(screen.getByLabelText('Risk')).toBeVisible()
+  expect(screen.getByLabelText('Blocker')).not.toBeVisible()
+  change('Risk', 'Medium')
+  click('Save')
+  await waitFor(() =>
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { ...data, risk: 'Medium' },
+      }),
+    ),
+  )
+})
+
+it('shows and edits shared milestone fields alongside its date and completion state', async () => {
+  const data = {
+    ...milestone,
+    owner: 'Lee',
+    checks: ['Build', 'Review'],
+    status: 'On track',
+  }
+  const { submit } = show({
+    records: [{ ...record, kind: 'milestone', heads: [head('1', data)] }],
+  })
+  fireEvent.click(await screen.findByText(data.title))
+  expect(await screen.findByText('On track')).toBeVisible()
+  expect(screen.getByText('Lee')).toBeVisible()
+  click('Edit')
+  change('Owner', 'Sam')
+  click('Save')
+  await waitFor(() =>
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { ...data, owner: 'Sam' },
+      }),
+    ),
+  )
+})
+
+it('allows a review without notes and prevents a second assessment by the same author', async () => {
+  const data = {
+    title: 'Map review',
+    body: '',
+    revision: 'abc1234',
+    status: 'reviewed',
+  }
+  const { submit } = show({
+    records: [{ kind: 'review', id: 'mine', heads: [head('1', data)] }],
+  })
+  await screen.findByText(data.title)
+  click('New record')
+  click('Review')
+  expect(screen.getByLabelText('Details')).not.toBeRequired()
+  change('Title', data.title)
+  change('Revision', data.revision)
+  change('Status', data.status)
+  click('Save')
+  expect(await screen.findByRole('alert')).toHaveTextContent(/already/)
+  expect(submit).not.toHaveBeenCalled()
+  change('Revision', 'def5678')
+  click('Save')
+  await waitFor(() =>
+    expect(submit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { ...data, revision: 'def5678' },
+      }),
+    ),
   )
 })
 
