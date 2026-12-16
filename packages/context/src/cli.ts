@@ -55,6 +55,7 @@ import {
   schemaVersion,
 } from './replica'
 import { route, UnknownLaunchKey } from './route'
+import { checkTeam, syncTeam, teamBaseline } from './team'
 
 export const CONTEXT_COMMANDS = ['memory', 'prompt', 'models', 'context'] as const
 
@@ -96,6 +97,9 @@ const USAGE = `Usage: aico <memory|prompt|models|context> ...
   aico prompt revisions SLUG [--limit N] [--json]
   aico prompt update SLUG --content-file F [--reason R]
   aico prompt measure [SLUG...] [--audit] [--json]   (none: the global prompts; --audit checks all prompts, memories & NEVER_CUT budgets)
+  aico prompt team export --project ID                     (approved release JSON to stdout)
+  aico prompt team check|apply --project ID [--file F]     (default: bundled baseline, check runs in memory)
+  aico prompt team status|rollback --project ID            (rollback undoes the last changed apply, preserving local edits)
   aico models route --role R [--tool T] [--model M] [--project P] [--json]
   aico context deliver --tool T [--project P] [--session S] [--role R] [--coordinator]
                        [--event E] [--format text|json|claude|codex|pi] [--force]
@@ -303,6 +307,41 @@ function memory(db: Database, argv: string[], io: ContextCliIo): number {
     return 0
   }
   throw new UsageError(`unknown memory command ${sub ?? '(none)'}`)
+}
+
+function team(argv: string[], io: ContextCliIo): number {
+  const parsed = parse(argv, { '--project': 'project', '--file': 'file' }, ['--json'])
+  const [action, ...extra] = parsed.args
+  const project = str(parsed, 'project')
+  const file = str(parsed, 'file')
+  if (
+    extra.length ||
+    !project ||
+    !['export', 'check', 'apply', 'status', 'rollback'].includes(action)
+  )
+    throw new UsageError(
+      'prompt team needs export, check, apply, status or rollback and --project ID',
+    )
+  if (file !== undefined && (!file || (action !== 'check' && action !== 'apply')))
+    throw new UsageError('prompt team --file needs a path and check or apply')
+  try {
+    const baseline = teamBaseline(project, file ? readFileSync(file, 'utf8') : undefined)
+    if (action === 'export') io.out(`${JSON.stringify(baseline, null, 2)}\n`)
+    else if (action === 'check')
+      io.out(`${JSON.stringify(checkTeam(baseline, io.now().toISOString()))}\n`)
+    else if (action === 'apply' || action === 'status' || action === 'rollback') {
+      const db = openContext(io.dbPath)
+      try {
+        io.out(`${JSON.stringify(syncTeam(db, baseline, action, io.now().toISOString()))}\n`)
+      } finally {
+        db.close()
+      }
+    }
+    return 0
+  } catch (error) {
+    io.err(`prompt team: ${(error as Error).message}\n`)
+    return 1
+  }
 }
 
 function prompt(db: Database, argv: string[], io: ContextCliIo): number {
@@ -615,6 +654,8 @@ export async function runContextCli(
   }
   let db: Database | null = null
   try {
+    // Export and preflight never open the personal or guest database.
+    if (command === 'prompt' && argv[0] === 'team') return team(argv.slice(1), io)
     // Deliver opens the file itself, after its fast already-delivered check, and
     // answers a broken file with one line instead of a stack.
     if (command === 'context' && argv[0] === 'deliver')

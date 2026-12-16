@@ -1,0 +1,171 @@
+{
+  "format": "aico.team-context.v1",
+  "version": 2,
+  "source": "aico/packages/context/src/team-baseline.json",
+  "projectMemory": {
+    "scope": "project",
+    "tier": "guardrail",
+    "source": "aico/packages/context/src/team-baseline.json",
+    "summary": "Shared project records",
+    "content": "Use st -P {project} records list or st -P {project} records sync for shared work. For st -P {project} records save|remove|share < JSON, omit action from the JSON. Share only approved project material."
+  },
+  "launch": {
+    "version": 5,
+    "about": "Team launch defaults. Account availability, model listings and usage come from this machine.",
+    "usage_providers": ["claude", "codex", "opencode-go", "google-ai-ultra"]
+  },
+  "roles": [
+    { "name": "coordinator", "label": "Coordinator", "workRoles": ["coordinator"] },
+    { "name": "implementation", "label": "Implementation", "workRoles": ["implementation"] },
+    { "name": "design", "label": "Design", "workRoles": ["design"] },
+    {
+      "name": "research",
+      "label": "Research",
+      "workRoles": ["research", "selection", "reporting"]
+    },
+    { "name": "mapping", "label": "Mapping", "workRoles": ["mapping"] },
+    { "name": "review", "label": "Review", "workRoles": ["review"] },
+    { "name": "testing", "label": "Testing", "workRoles": ["verification"] },
+    { "name": "lookup", "label": "Lookup", "workRoles": [] },
+    { "name": "operations", "label": "Operations", "workRoles": ["operations"] },
+    { "name": "other", "label": "Other", "workRoles": ["other"] }
+  ],
+  "overrides": {
+    "coordinator": {
+      "claude-code": {
+        "model": "claude-opus-5-5",
+        "effort": "medium",
+        "why": "Coordinate work across sessions."
+      }
+    },
+    "operations": {
+      "codex": {
+        "model": "gpt-6.3-astra",
+        "effort": "xhigh",
+        "daybreak": false,
+        "follow_provider_default": true,
+        "why": "Use Astra when the local Codex account has no compatible recommendation."
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "claude-code",
+      "label": "Claude Code",
+      "usageProvider": "claude",
+      "defaultRow": {
+        "model": "claude-sonnet-5-5",
+        "effort": "high",
+        "why": "Use Sonnet for routine changes.",
+        "alternates": [
+          { "model": "claude-opus-5-5", "effort": "high", "when": "design or complex debugging" }
+        ]
+      }
+    },
+    {
+      "name": "codex",
+      "label": "Codex",
+      "usageProvider": "codex",
+      "defaultRow": {
+        "model": "gpt-6.2-sol",
+        "effort": "xhigh",
+        "daybreak": false,
+        "why": "Use Sol for general Codex work.",
+        "alternates": [{ "model": "gpt-6.1-terra", "effort": "high", "when": "Sol is unavailable" }]
+      }
+    },
+    {
+      "name": "pi",
+      "label": "Pi",
+      "usageProvider": null,
+      "defaultRow": {
+        "model": "opencode-go/deepseek-v4.1-flash",
+        "effort": "high",
+        "why": "Use DeepSeek Flash on OpenCode Go.",
+        "alternates": [
+          { "model": "opencode-go/glm-5.4", "effort": "high", "when": "DeepSeek is unavailable" }
+        ]
+      }
+    },
+    {
+      "name": "antigravity",
+      "label": "Antigravity",
+      "usageProvider": null,
+      "defaultRow": {
+        "model": "gemini-4-neon-medium",
+        "effort": null,
+        "why": "Use Neon for general Antigravity work.",
+        "alternates": [
+          { "model": "gemini-4-carbon-low", "effort": null, "when": "Neon is unavailable" }
+        ]
+      }
+    },
+    {
+      "name": "aico-agent",
+      "label": "Aico agent",
+      "usageProvider": null,
+      "defaultRow": { "model": null, "effort": null, "why": "Use the role's Codex and Pi chain." }
+    }
+  ],
+  "providers": [
+    {
+      "name": "claude",
+      "label": "Claude",
+      "tools": ["claude-code"],
+      "catalogProviders": ["claude", "anthropic"],
+      "nameTokens": ["claude", "opus", "sonnet", "haiku"],
+      "why": "Claude models run through Claude Code."
+    }
+  ],
+  "prompts": [
+    {
+      "slug": "team-work",
+      "name": "Team practice",
+      "kind": "global_guardrail",
+      "contextPolicy": { "scope": "global" },
+      "content": "Check the branch and working tree. Coordinate overlapping edits and preserve others’ work. Run focused st check tests and commit your files with st commit --paths. Report changes, evidence and remaining risk. Keep credentials and personal data out of logs, commits and handoffs. Get explicit authorization before publishing, deploying or deleting durable data."
+    },
+    {
+      "slug": "team-delivery",
+      "name": "Project delivery",
+      "kind": "standard",
+      "contextPolicy": { "scope": "global" },
+      "content": "Use st delivery preview --target mine|review. Inspect releases with st delivery history|status --target mine|review|production. When authorized, use st delivery production --revision SHA or st delivery rollback --version ID --target NAME. Reserve st deploy for services."
+    },
+    {
+      "slug": "team-review",
+      "name": "Review and verification",
+      "kind": "standard",
+      "contextPolicy": { "scope": "agent", "targets": ["review", "testing", "verification"] },
+      "content": "Report reproducible regressions first. Give the affected file, the user impact and the smallest failing example. Distinguish test results from behavior observed in a running app."
+    }
+  ],
+  "memories": [
+    {
+      "id": "05f9aea1-edd4-4a24-8af8-e85fc8c39346",
+      "scope": "global",
+      "tier": "guardrail",
+      "source": "aico/docs/collab/project-conventions.md",
+      "summary": "Offline team handoffs",
+      "content": "A teammate may be offline. Use the project roadmap and recorded decisions for context. Include the branch, commit, checks and next action in a handoff. Keep personal sessions and account settings local."
+    },
+    {
+      "id": "e09dec57-00e1-4efc-b6f3-63e19a5b723e",
+      "project": "seeyousunday",
+      "scope": "project",
+      "tier": "guardrail",
+      "source": "seeyousunday/README.md",
+      "summary": "SeeYouSunday Test and previews",
+      "content": "Keep SeeYouSunday previews private. Simulated staff and campus identities are for loopback Test only. Use sample data and a separate database copy for rehearsals. Back up existing data before migrations."
+    },
+    {
+      "id": "92f922e1-32f3-40d2-8f02-35503de3acb4",
+      "project": "seeyousunday",
+      "scope": "project",
+      "tier": "reference",
+      "source": "seeyousunday/README.md",
+      "summary": "SeeYouSunday directory data",
+      "content": "The directory web app and Python pipeline share one SQLite database. A frontend rebuild does not run pipeline migrations. Check README.md and docs/data-sources.md for the current migration and import steps."
+    }
+  ]
+}
