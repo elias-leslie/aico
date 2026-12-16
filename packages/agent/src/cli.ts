@@ -134,6 +134,11 @@ export async function main(
         rules,
         db,
         contextDbPath: contextDbPath(dir),
+        // A resume from another checkout belongs to its stored working folder.
+        selectedProject:
+          request.cwd === (deps.cwd ?? process.cwd())
+            ? env.AICO_PROJECT_ID?.trim() || env.ST_PROJECT_ID?.trim() || undefined
+            : undefined,
         ...(deps.models && { models: deps.models }),
         log,
         onStart: tell,

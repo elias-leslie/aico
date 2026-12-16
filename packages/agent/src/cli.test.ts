@@ -2,10 +2,16 @@
 // swapped, 1 an error (with the runs row finished and one clean line), plus the notice when
 // the test refusal hook comes from the environment.
 
-import { mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai'
+import { contextDbPath, runContextCli } from '@aico/context'
+import {
+  createModels,
+  fauxAssistantMessage,
+  fauxProvider,
+  type TranscriptContext,
+} from '@earendil-works/pi-ai'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { main } from './cli'
 import type { RoleRules } from './rules'
@@ -55,6 +61,70 @@ const deps = (models: ReturnType<typeof faux>['models']) => ({
 afterEach(() => vi.restoreAllMocks())
 
 describe('aico agent run', () => {
+  it('uses the pane selection and resolves a resumed run from its own registered guest checkout', async () => {
+    const dir = dataDir()
+    const cwd = mkdtempSync(join(dir, 'checkout-'))
+    const { provider, models } = faux()
+    const requests: string[] = []
+    provider.setResponses(
+      [1, 2, 3].map(() => (request: TranscriptContext) => {
+        requests.push(JSON.stringify(request.messages))
+        return fauxAssistantMessage('Ready')
+      }),
+    )
+    const id = 'eb19f05e-37e7-4289-880b-d6ec19060245'
+    const env = { AICO_DATA_DIR: dir, AICO_PROJECT_ID: 'example' }
+    const local = { rules: () => rules, models, push: async () => {}, cwd }
+    const output = io()
+    try {
+      const run = async (action: string) => {
+        expect(
+          await runContextCli('prompt', ['team', action, '--project', 'example'], {
+            dbPath: contextDbPath(dir),
+            now: () => new Date(),
+            out: () => {},
+            err: (error) => {
+              throw new Error(error)
+            },
+          }),
+        ).toBe(0)
+      }
+      await run('apply')
+      vi.stubEnv('PI_CODING_AGENT_DIR', dir)
+      vi.stubEnv('PATH', dir)
+      expect(
+        await main(['run', '--role', 'implementation', '--run-id', id, 'start'], env, local),
+        output.err(),
+      ).toBe(0)
+      expect(requests[0]).toContain('st -P example records')
+      // Simulate the installed project's registry with no live ST, Tether or model connection.
+      const projects = [
+        { id: 'elsewhere', root_path: dir },
+        { id: 'example', root_path: cwd },
+      ]
+      writeFileSync(
+        join(dir, 'st'),
+        `#!/bin/sh\n[ "$*" = "projects list" ] || exit 1\necho '${JSON.stringify(projects)}'\n`,
+        { mode: 0o700 },
+      )
+      expect(
+        await main(
+          ['run', '--resume', id, 'continue'],
+          { ...env, AICO_PROJECT_ID: 'elsewhere' },
+          { ...local, cwd: dir },
+        ),
+        output.err(),
+      ).toBe(0)
+      expect(requests[1]).toContain('st -P example records')
+      await run('rollback')
+      expect(await main(['run', '--resume', id, 'again'], env, local), output.err()).toBe(0)
+      expect(requests[2]).not.toContain('Team practice')
+    } finally {
+      vi.unstubAllEnvs()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('exits 2 on a usage error', async () => {
     const out = io()
     expect(await main(['run', 'task'], {})).toBe(2)

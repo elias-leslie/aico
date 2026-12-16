@@ -16,6 +16,13 @@ import {
 import { createServer, type Server } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  contextDbPath,
+  openContext,
+  recentDeliveries,
+  runContextCli,
+  setDeliveryTool,
+} from '@aico/context'
 import { openDatabase } from '@aico/store'
 import {
   type AssistantMessage,
@@ -30,7 +37,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { refusalOf, swapOf } from './outcomes'
 import type { RoleRules } from './rules'
 import { HARNESS } from './rules'
-import { runAgent } from './run'
+import { runAgent, systemPrompt } from './run'
 import {
   type Contain,
   credentialMarkers,
@@ -82,6 +89,98 @@ function setup(guardHook: string | null = null, firstApi = 'faux-openai') {
 }
 
 const texts = (context: TranscriptContext) => JSON.stringify(context.messages)
+
+it('delivers the selected guest context once to the model, through a resume, with one matching inventory', async () => {
+  const { first, cwd, db, run, rules } = setup()
+  const project = 'seeyousunday'
+  const path = contextDbPath(cwd)
+  const context = openContext(path)
+  const files = [{ path: join(cwd, 'AGENTS.md'), content: 'Local project file.' }]
+  const options = { contextDbPath: path, contextFiles: files, rules: { ...rules, project } }
+  const received: string[] = []
+  first.setResponses(
+    Array.from({ length: 7 }, () => (request: TranscriptContext) => {
+      received.push(texts(request))
+      return fauxAssistantMessage('Ready')
+    }),
+  )
+  const install = async (action: string, id = project) => {
+    const code = await runContextCli('prompt', ['team', action, '--project', id], {
+      dbPath: path,
+      out: () => {},
+      err: (error) => {
+        throw new Error(error)
+      },
+      now: () => new Date(),
+    })
+    expect(code).toBe(0)
+  }
+  try {
+    // Other harnesses' switches are independent. No team install means the native prompt.
+    setDeliveryTool(context, 'pi', true)
+    context
+      .prepare(`INSERT INTO prompts (slug, name, content, kind, is_global, context_policy, updated_at)
+      VALUES ('pi-only', 'Pi only', 'Pi exclusive.', 'standard', 1,
+        '{"scope":"global","applicability":{"consumer_surfaces":["pi"]}}', ?),
+      ('own-only', 'Own only', 'Own harness only.', 'standard', 1,
+        '{"scope":"global","applicability":{"consumer_surfaces":["aico-agent"]}}', ?)`)
+      .run('now', 'now')
+    await run('Before install', options)
+    expect(received[0]).not.toContain('Own harness only.')
+    expect(received[0]).toContain(JSON.stringify(systemPrompt(HARNESS, cwd, files)).slice(1, -1))
+    await install('apply')
+    const started = await run('First question', options)
+    await run('Next question', { ...options, resume: findRun(db, started.runId) })
+    for (const prompt of received.slice(1)) {
+      for (const marker of [
+        'Team practice',
+        'SeeYouSunday',
+        'Local project file.',
+        'Own harness only.',
+      ])
+        expect(prompt.split(marker)).toHaveLength(2)
+      expect(prompt).not.toContain('Pi exclusive.')
+      expect(prompt).not.toContain('Review and verification')
+      expect(prompt).not.toContain('tether ask create')
+    }
+    const deliveries = recentDeliveries(context).filter((d) => d.session === started.runId)
+    expect(deliveries).toHaveLength(2)
+    for (const d of deliveries) {
+      expect(d).toMatchObject({ tool: 'aico-agent', project, role: rules.role, missing: [] })
+      const ids = d.items.map((item) => item.id)
+      expect(ids).toContain('prompt:team-work')
+      expect(ids).toContain('rule:aico-agent')
+      expect(ids).toContain(`file:${files[0].path}`)
+      expect(new Set(ids).size).toBe(ids.length)
+    }
+    // A registered sibling project gets its own scope. Chat and role instructions survive.
+    await install('apply', 'sibling')
+    await run('Review', {
+      ...options,
+      sessionId: 'chat',
+      rules: { ...rules, project: 'sibling', role: 'review' },
+    })
+    expect(received[3]).toContain('st -P sibling records')
+    expect(received[3]).not.toMatch(/seeyousunday/i)
+    expect(received[3]).toContain('Review and verification')
+    expect(received[3].split('tether ask create')).toHaveLength(2)
+    await run('Other', { ...options, rules: { ...rules, project: 'not-installed' } })
+    expect(received[4]).not.toMatch(/seeyousunday|sibling/i)
+    expect(received[4]).toContain('Team practice')
+    context.prepare("INSERT INTO role_context_overrides VALUES (?, 'blank-slate')").run(rules.role)
+    await run('Blank', options)
+    expect(received[5]).not.toContain('Team practice')
+    expect(received[5]).toContain('Local project file.')
+    context.prepare('DELETE FROM role_context_overrides WHERE role = ?').run(rules.role)
+    await install('rollback', 'sibling')
+    await run('After rollback', { ...options, rules: { ...rules, project: 'sibling' } })
+    expect(received[6]).not.toContain('st -P sibling records')
+  } finally {
+    context.close()
+    db.close()
+    rmSync(cwd, { recursive: true, force: true })
+  }
+})
 
 it('delivers the Needs you filing instruction to chat runs without adding it to ordinary runs', async () => {
   const { first, run } = setup()

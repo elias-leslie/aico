@@ -40,6 +40,7 @@ import { type ModelHealth, observeModel, recordModelHealth } from './model-healt
 import { type ModelRefusal, type ModelSwap, refusalOf, swapOf } from './outcomes'
 import { allowedModels, sessionHeaders } from './providers'
 import { type ChainModel, HARNESS, type Harness, type Refused, type RoleRules } from './rules'
+import { type PreludePart, teamContext } from './team-context'
 import { credentialMarkers, guardBash, leanTools, touchesCredentials } from './tools'
 import { type StoredRun, type Tokens, Transcript } from './transcript'
 import { transportHost, transportRefusal } from './transport'
@@ -109,8 +110,10 @@ export interface RunOptions {
   models?: Models
   /** Project context files (AGENTS.md and the like); defaults to Pi's loader for `cwd`. */
   contextFiles?: { path: string; content: string }[]
-  /** Inventory destination; supplied by CLI/chat, absent in isolated runs/tests. */
+  /** Guest context and inventory; supplied by CLI/chat, absent in isolated runs/tests. */
   contextDbPath?: string
+  /** CLI/Tether selection for a guest whose launch rules carry no checkout paths. */
+  selectedProject?: string
   harness?: Harness
   log?: (line: string) => void
 }
@@ -125,17 +128,41 @@ export function thinking(model: Model<Api>, effort: string | null | undefined): 
   return clampThinkingLevel(model, wanted) as ThinkingLevel
 }
 
-export function systemPrompt(
+function preludeParts(
   harness: Harness,
   cwd: string,
   contextFiles: { path: string; content: string }[],
   chat = false,
-): string {
-  const parts = [harness.prompt.join('\n').replaceAll('{cwd}', cwd)]
-  if (chat) parts.push(harness.chat.prompt.join('\n'))
+): PreludePart[] {
+  const parts: PreludePart[] = [
+    {
+      id: 'rule:aico-agent',
+      title: 'Aico agent instructions',
+      type: 'rule',
+      text: harness.prompt.join('\n').replaceAll('{cwd}', cwd),
+    },
+  ]
+  if (chat)
+    parts.push({
+      id: 'rule:aico-chat',
+      title: 'Chat instructions',
+      type: 'rule',
+      text: harness.chat.prompt.join('\n'),
+    })
   for (const { path, content } of contextFiles)
-    parts.push(`<project_instructions path="${path}">\n${content}\n</project_instructions>`)
-  return parts.join('\n\n')
+    parts.push({
+      id: `file:${path}`,
+      title: path,
+      type: 'file',
+      text: `<project_instructions path="${path}">\n${content}\n</project_instructions>`,
+    })
+  return parts
+}
+
+const joinParts = (parts: PreludePart[]) => parts.map((part) => part.text).join('\n\n')
+
+export function systemPrompt(...args: Parameters<typeof preludeParts>): string {
+  return joinParts(preludeParts(...args))
 }
 
 const tokensOf = (messages: readonly AgentMessage[]) =>
@@ -310,35 +337,15 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
 
     const contextFiles =
       options.contextFiles ?? loadProjectContextFiles({ cwd, agentDir: getAgentDir() })
-    recordUse = recordAgentContext(
-      options.contextDbPath,
-      { id: runId, role: rules.role, cwd },
-      [
-        {
-          id: 'rule:aico-agent',
-          title: 'Aico agent instructions',
-          type: 'rule',
-          text: harness.prompt.join('\n').replaceAll('{cwd}', cwd),
-        },
-        ...(options.sessionId
-          ? [
-              {
-                id: 'rule:aico-chat',
-                title: 'Chat instructions',
-                type: 'rule' as const,
-                text: harness.chat.prompt.join('\n'),
-              },
-            ]
-          : []),
-        ...contextFiles.map(({ path, content }) => ({
-          id: `file:${path}`,
-          title: path,
-          type: 'file' as const,
-          text: `<project_instructions path="${path}">\n${content}\n</project_instructions>`,
-        })),
-      ],
-      log,
-    )
+    const parts = preludeParts(harness, cwd, contextFiles, Boolean(options.sessionId))
+    const run = {
+      id: runId,
+      role: rules.role,
+      cwd,
+      project: rules.project ?? options.selectedProject,
+    }
+    const team = await teamContext(options.contextDbPath, run, parts, log)
+    recordUse = recordAgentContext(options.contextDbPath, run, parts, log, team)
     const markers = credentialMarkers([getAgentDir(), ...harness.credential_paths], homedir())
     const withheld = new Set<string>()
     /** Responses the provider's own stream ended in error: only these fall back down the chain. */
@@ -392,7 +399,7 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
 
     const agent: Agent = new Agent({
       initialState: {
-        systemPrompt: systemPrompt(harness, cwd, contextFiles, Boolean(options.sessionId)),
+        systemPrompt: team?.text ?? joinParts(parts),
         model: at().model,
         thinkingLevel: thinking(at().model, options.effort ?? at().entry.effort),
         tools: leanTools(

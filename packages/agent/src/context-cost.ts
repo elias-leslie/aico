@@ -15,6 +15,7 @@ import {
 } from '@aico/context'
 import type { AgentMessage } from '@earendil-works/pi-agent-core'
 import { projectFor } from './rules'
+import type { PreludePart } from './team-context'
 
 const hash = (text: string) => createHash('sha256').update(text).digest('hex')
 export interface ContextRecorder {
@@ -23,11 +24,12 @@ export interface ContextRecorder {
 }
 export function recordAgentContext(
   path: string | undefined,
-  run: { id: string; role: string; cwd: string },
-  parts: { id: string; title: string; text: string; type: 'rule' | 'file' }[],
+  run: { id: string; role: string; cwd: string; project?: string },
+  parts: PreludePart[],
   log: (line: string) => void,
+  prepared?: Delivery,
 ): ContextRecorder | undefined {
-  if (!path || !existsSync(path)) return
+  if (!path || !existsSync(path) || COST.excludedProjects.includes(run.project ?? '')) return
   try {
     const db = openContext(path)
     let id: number
@@ -40,10 +42,10 @@ export function recordAgentContext(
           )
           .all() as { project_id: string; root_path: string }[]
       ).map((r) => ({ id: r.project_id, root: r.root_path }))
-      const project = projectFor(roots, run.cwd) ?? null
+      const project = prepared?.project ?? projectFor(roots, run.cwd) ?? null
       if (COST.excludedProjects.includes(project ?? '')) return
-      const text = parts.map((p) => p.text).join('\n\n')
-      const delivery: Delivery = {
+      const text = prepared?.text ?? parts.map((p) => p.text).join('\n\n')
+      const delivery: Delivery = prepared ?? {
         tool: 'aico-agent',
         role: run.role,
         project,
