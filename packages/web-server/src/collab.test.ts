@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -198,6 +199,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       }),
     })
     expect(createRes.status).toBe(200)
+    expect(userChangedCalls).toEqual([])
     const created = (await createRes.json()) as {
       invite: { id: string; peerHostname: string; inviteUrl: string; status: string }
       cloudflare: { policySynced: boolean; tunnelProvisioned: boolean }
@@ -1200,6 +1202,21 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       ],
     })
 
+    const onUserChanged = vi.fn((email: string) => terminals.disconnectUser(email))
+    registerCollabRoutes(api, {
+      store,
+      registry,
+      users,
+      usersFile: join(dir, 'users.json'),
+      fleetAllowlistPath: join(dir, 'fleet-peers.json'),
+      fleetConfigPath: join(dir, 'fleet.json'),
+      hostName: 'collab-gem',
+      publicHost: 'collab.example',
+      accessTeamDomain: null,
+      cloudflare: makeFakeCloudflare().client,
+      onUserChanged,
+    })
+
     const server = createWebServer(
       {
         allowedHostnames: ['127.0.0.1', 'collab.example'],
@@ -1295,21 +1312,43 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       })
       expect(closeCode).toBe(4003)
 
-      // Active WebSocket to granted project is closed with 4003 when disconnectUser(email) is called.
-      const liveWs = new WebSocket(`ws://127.0.0.1:${port}/ws/aaaa1111`, {
-        headers: { host: 'collab.example', origin: 'https://collab.example' },
-      })
-      await new Promise<void>((resolve, reject) => {
-        liveWs.once('open', resolve)
-        liveWs.once('error', reject)
-      })
-      await new Promise((resolve) => setTimeout(resolve, 40))
-      const disconnectedCode = new Promise<number>((resolve) => {
-        liveWs.once('close', (code) => resolve(code))
-      })
-      expect(terminals.disconnectUser('scoped@example.com')).toBe(1)
-      expect(terminals.disconnectUser('scoped@example.com')).toBe(0)
-      expect(await disconnectedCode).toBe(4003)
+      // Replacing a grant must disconnect only the affected user's open views.
+      const connect = () =>
+        new WebSocket(`ws://127.0.0.1:${port}/ws/aaaa1111`, {
+          headers: { host: 'collab.example', origin: 'https://collab.example' },
+        })
+      const liveWs = connect()
+      await once(liveWs, 'open')
+      currentEmail = 'watcher@example.com'
+      const watcher = connect()
+      try {
+        await once(watcher, 'open')
+        currentEmail = 'owner@example.com'
+        const disconnected = once(liveWs, 'close')
+        const replaced = await call('/api/collab/invites', {
+          method: 'POST',
+          body: JSON.stringify({
+            email: 'Scoped@example.com',
+            name: 'Scoped',
+            permissions: {
+              projects: ['seeyousunday'],
+              hosts: ['collab-gem'],
+              interactiveTerminals: false,
+              yourSessions: 'watch',
+            },
+          }),
+        })
+        expect(replaced.status).toBe(200)
+        expect(onUserChanged).toHaveBeenCalledExactlyOnceWith('scoped@example.com')
+        expect((await disconnected)[0]).toBe(4003)
+        expect(terminals.disconnectUser('scoped@example.com')).toBe(0)
+        expect(watcher.readyState).toBe(WebSocket.OPEN)
+        currentEmail = 'scoped@example.com'
+        expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
+      } finally {
+        liveWs.terminate()
+        watcher.terminate()
+      }
 
       // Watch-only collaborator (interactiveTerminals: false) cannot mutate panes/sessions.
       currentEmail = 'watcher@example.com'

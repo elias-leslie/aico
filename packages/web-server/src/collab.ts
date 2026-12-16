@@ -1178,6 +1178,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           ? currentUsers.map((u, i) => (i === existingIdx ? nextRecord : u))
           : [...currentUsers, nextRecord]
       persistUsers(updatedUsers)
+      if (existingIdx >= 0) options.onUserChanged?.(email)
 
       // Option 1A: automatically sync Cloudflare Access email + optional peer tunnel.
       let cloudflareResult: {
