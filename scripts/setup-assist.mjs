@@ -62,7 +62,8 @@ Use one short sentence for details. Omit credentials, access codes and raw logs.
 Reports stay queued locally until you click Connect in the signed-in Aico tab.
 To switch threads, stop the helper and start with --new-session to keep the previous queue separate.
 Set AICO_SETUP_ASSIST_HUB and AICO_SETUP_ASSIST_PROJECT together to select a specific project for local commands.
-Wait prints the next support reply or reports when the active helper or thread closes.`
+Wait prints the latest new reply and includes any others in the same batch.
+Status shows the link to reopen if the browser disconnects. Keep both windows open.`
 
 const fail = (message) => {
   throw new Error(message)
@@ -219,7 +220,7 @@ class LocalState {
       rmSync(first.path, { force: true })
       return { advance: true, closed: next.closed, rejection: retryMessage }
     }
-    return { advance: false, closed: next.closed }
+    return { advance: next.replies.length > (previous?.replies.length ?? 0), closed: next.closed }
   }
 
   active() {
@@ -234,7 +235,8 @@ class LocalState {
   }
 
   async status() {
-    const live = await control(this.active(), 'status')
+    const active = this.active()
+    const live = await control(active, 'status')
     const cached = this.thread()
     const thread = live?.threadId === cached?.id ? cached : null
     return {
@@ -244,7 +246,14 @@ class LocalState {
       pending: this.pending().length,
       rejected: thread ? (readJson(join(this.folder, 'rejected.json')) ?? []) : [],
       thread,
-      ...(live?.mismatch ? { problem: switchMessage } : {}),
+      ...(live?.mismatch
+        ? { problem: switchMessage }
+        : live && !live.connected && !thread?.closed
+          ? {
+              problem: 'Open the setup link, click Connect and leave both windows open.',
+              setupUrl: setupLink(active),
+            }
+          : {}),
     }
   }
 
@@ -263,8 +272,13 @@ class LocalState {
         if (initial && after === undefined) after = thread.replies.at(-1)?.id
         const cursor = thread.replies.findIndex((reply) => reply.id === after)
         if (after !== undefined && cursor === -1) fail('Reply ID is not in this project thread.')
-        const reply = thread.replies[cursor + 1]
-        if (reply) return { thread: thread.id, reply }
+        const replies = thread.replies.slice(cursor + 1)
+        if (replies.length)
+          return {
+            thread: thread.id,
+            reply: replies.at(-1),
+            ...(replies.length > 1 ? { replies } : {}),
+          }
         if (thread.closed) return { thread: thread.id, closed: true }
       }
       initial = false
@@ -290,7 +304,7 @@ async function control(active, action) {
   return null
 }
 
-function browserRelay(hub, project, interval, switchHelp) {
+function browserRelay(hub, project, interval, switchHelp, popupId) {
   const parent = window.opener
   const status = document.getElementById('status')
   let verifiedThread = null
@@ -329,7 +343,14 @@ function browserRelay(hub, project, interval, switchHelp) {
       const next = await local({ action: 'next', threadId: verifiedThread })
       sent = next.report
       parent.postMessage(
-        { type: 'aico-setup-report', project, threadId: next.threadId, report: sent },
+        {
+          type: 'aico-setup-report',
+          project,
+          popupId,
+          threadId: next.threadId,
+          report: sent,
+          savedReplyIds: next.savedReplyIds,
+        },
         hub,
       )
     } catch {
@@ -390,7 +411,12 @@ function browserRelay(hub, project, interval, switchHelp) {
     if (advance && !closed) await pulse()
   })
 
-  if (parent && !parent.closed) timer = setInterval(pulse, interval)
+  if (parent && !parent.closed) {
+    timer = setInterval(pulse, interval)
+    window.addEventListener('online', pulse)
+    window.addEventListener('focus', pulse)
+    window.addEventListener('pageshow', pulse)
+  }
   void pulse()
 }
 
@@ -401,6 +427,7 @@ function servePage(response, state) {
     state.selection.project,
     relayInterval,
     switchMessage,
+    randomUUID(),
   ])
   response.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
@@ -436,6 +463,8 @@ async function acceptBridge(request, response, state, link) {
       return json(response, 200, {
         threadId: thread?.id ?? null,
         report: canReport ? (state.firstReport()?.report ?? null) : null,
+        // Only acknowledge the replies read back from this verified session on disk.
+        savedReplyIds: canReport ? thread.replies.map((reply) => reply.id) : [],
       })
     }
     if (data?.action === 'refused') {
@@ -455,6 +484,13 @@ async function acceptBridge(request, response, state, link) {
     // Keep parse and local filesystem failures out of HTTP responses.
   }
   return json(response, 400, { error: 'Invalid Setup Assist request.' })
+}
+
+function setupLink({ hub, project, port }) {
+  const url = new URL('/setup-assist', hub)
+  url.searchParams.set('project', project)
+  url.searchParams.set('port', String(port))
+  return url.href
 }
 
 async function start(state, printOnly, newSession) {
@@ -529,14 +565,10 @@ async function start(state, printOnly, newSession) {
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
 
-  const url = new URL('/setup-assist', state.selection.hub)
-  url.searchParams.set('project', state.selection.project)
-  url.searchParams.set('port', String(port))
-  console.log(
-    `Open this in the browser where you sign in to Aico, then click Connect:\n${url.href}`,
-  )
+  const url = setupLink({ ...state.selection, port })
+  console.log(`Open this in the browser where you sign in to Aico, then click Connect:\n${url}`)
   if (process.platform === 'darwin' && !printOnly) {
-    execFile('/usr/bin/open', [url.href], (error) => {
+    execFile('/usr/bin/open', [url], (error) => {
       if (error) console.error('Open the URL above in your browser.')
     })
   }
@@ -569,7 +601,7 @@ const toolSpecs = [
   {
     name: 'setup_wait',
     description:
-      'Wait for the next support reply or closure. Pass the last reply ID to receive replies already queued after it.',
+      'Wait for the latest new support reply or closure. Pass the last reply ID to receive all newer replies together.',
     inputSchema: {
       type: 'object',
       properties: { after: { type: 'string' } },

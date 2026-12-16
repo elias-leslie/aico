@@ -36,7 +36,14 @@ export type Report = {
 
 export type SetupEvent =
   | (Report & { detail: string; at: number })
-  | { id: string; step: 'support'; state: 'reply'; detail: string; at: number }
+  | {
+      id: string
+      step: 'support'
+      state: 'reply'
+      detail: string
+      at: number
+      helperSavedAt?: number
+    }
 
 export type SetupThread = {
   id: string
@@ -47,6 +54,7 @@ export type SetupThread = {
   updatedAt: number
   wake: 'idle' | 'pending' | 'sent' | 'failed'
   events: SetupEvent[]
+  helper?: { connected: boolean; lastSeenAt?: number; receipts?: boolean }
 }
 
 export type SetupProject = {
@@ -90,15 +98,21 @@ export function fetchSetupAssist(
 
 export type SetupAction =
   | { action: 'start'; project: string }
+  | { action: 'helper'; project: string; id: string; savedReplyIds?: string[] }
   | { action: 'report'; id: string; report: Report }
   | { action: 'reply'; id: string; detail: string }
   | { action: 'close' | 'retry'; id: string }
 
-export async function changeSetupThread(action: SetupAction, viewer: string) {
+export async function changeSetupThread(
+  action: SetupAction,
+  viewer: string,
+  signal?: AbortSignal,
+) {
   const result = await apiFetch<{ thread: SetupThread }>(
     endpoint,
     {
       method: 'POST',
+      signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...action, viewer }),
     },
@@ -140,8 +154,20 @@ export function readHelperMessage(data: unknown, project: string) {
     (typeof threadId !== 'string' || !reportId.test(threadId))
   )
     return
-  const report = data.report
-  if (report === null) return { threadId, report }
+  const { popupId, savedReplyIds, report } = data
+  if (
+    popupId !== undefined &&
+    (typeof popupId !== 'string' || !reportId.test(popupId))
+  )
+    return
+  if (
+    savedReplyIds !== undefined &&
+    (!Array.isArray(savedReplyIds) ||
+      !savedReplyIds.every((id) => typeof id === 'string' && reportId.test(id)))
+  )
+    return
+  const pulse = { threadId, popupId, savedReplyIds }
+  if (report === null) return { ...pulse, report }
   if (threadId === null || !record(report)) return
   const { id, step, state, detail } = report
   if (
@@ -153,5 +179,5 @@ export function readHelperMessage(data: unknown, project: string) {
       (typeof detail !== 'string' || detail.length > REPORT_DETAIL_LIMIT))
   )
     return
-  return { threadId, report: { id, step, state, detail } }
+  return { ...pulse, report: { id, step, state, detail } }
 }

@@ -55,6 +55,17 @@ function show(
         { detail: 'The signed-in account changed.' },
         { status: 403 },
       )
+    if (action.action === 'helper') {
+      const match = data.threads.find(
+        (entry) =>
+          entry.mine &&
+          entry.id === action.id &&
+          entry.project === action.project,
+      )
+      return match
+        ? Response.json({ thread: match })
+        : Response.json({}, { status: 403 })
+    }
     const result = onAction(action)
     if (result instanceof Response) return result
     data.threads = [
@@ -74,13 +85,17 @@ function show(
       />
     </QueryClientProvider>,
   )
-  const posts = () =>
+  const allPosts = () =>
     fetch.mock.calls.flatMap(([_input, init]) =>
       init?.method === 'POST'
         ? [JSON.parse(String(init.body)) as SetupAction & { viewer: string }]
         : [],
     )
-  return { client, posts }
+  return {
+    client,
+    posts: () => allPosts().filter((item) => item.action !== 'helper'),
+    pulses: () => allPosts().filter((item) => item.action === 'helper'),
+  }
 }
 
 const projectData = {
@@ -97,12 +112,16 @@ function helperMessage(
     forProject = project,
     body = null,
     threadId = body === null ? null : thread.id,
+    popupId,
+    savedReplyIds,
   }: {
     from?: string
     type?: string
     forProject?: string
     body?: unknown
     threadId?: string | null
+    popupId?: string
+    savedReplyIds?: string[]
   } = {},
 ) {
   const message = new MessageEvent('message', {
@@ -111,6 +130,8 @@ function helperMessage(
       type,
       project: forProject,
       threadId,
+      popupId,
+      savedReplyIds,
       report: body,
     },
   })
@@ -123,6 +144,7 @@ describe('Setup assistance', () => {
     cleanup()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
+    sessionStorage.clear()
     window.history.replaceState(null, '', '/')
   })
 
@@ -152,7 +174,7 @@ describe('Setup assistance', () => {
       projects: [projectData],
       threads: [],
     }
-    const { client, posts } = show(data, (action) => {
+    const { client, posts, pulses } = show(data, (action) => {
       if (action.action !== 'report') return thread
       if (action.report.id === rejectedReport.id)
         return Response.json(
@@ -201,6 +223,9 @@ describe('Setup assistance', () => {
     helperMessage(popup, { threadId: thread.id })
     expect(await screen.findByText(/Connected. This page/)).toBeVisible()
     expect(posts()).toEqual([{ action: 'start', project, viewer }])
+    expect(pulses()).toEqual([
+      { action: 'helper', project, viewer, id: thread.id },
+    ])
 
     helperMessage(popup, { body: report })
     expect(await screen.findByRole('alert')).toHaveTextContent(
@@ -248,7 +273,7 @@ describe('Setup assistance', () => {
       await client.invalidateQueries({ queryKey: ['setup-assist', project] })
     })
     expect(await screen.findByText(supportReply.detail)).toBeVisible()
-    helperMessage(popup, { threadId: thread.id })
+    // The page refresh forwards replies even before the next helper poll.
     await waitFor(() =>
       expect(postMessage).toHaveBeenLastCalledWith(
         {
@@ -259,6 +284,15 @@ describe('Setup assistance', () => {
         },
         origin,
       ),
+    )
+    helperMessage(popup, {
+      threadId: thread.id,
+      savedReplyIds: [supportReply.id],
+    })
+    await waitFor(() =>
+      expect(pulses().at(-1)).toMatchObject({
+        savedReplyIds: [supportReply.id],
+      }),
     )
 
     await act(async () => {
@@ -341,6 +375,7 @@ describe('Setup assistance', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Share update' }))
     expect(await screen.findByText('Update shared.')).toBeVisible()
+    expect(screen.getByText('node setup-assist.mjs status')).toBeVisible()
     expect(await screen.findByText(report.detail)).toBeVisible()
     expect(posts()).toEqual([
       { action: 'start', project, viewer },
@@ -352,6 +387,91 @@ describe('Setup assistance', () => {
       },
     ])
     expect(open).not.toHaveBeenCalled()
+  })
+
+  it('resumes only a previously connected popup in the same tab, project, port and thread', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      `/setup-assist?project=${project}&port=43127`,
+    )
+    const popup = {
+      close: vi.fn(),
+      postMessage: vi.fn(),
+      closed: false,
+      opener: window,
+    }
+    const source = popup as unknown as Window
+    const open = vi.spyOn(window, 'open').mockReturnValue(source)
+    const data = {
+      viewer,
+      owner: false,
+      projects: [projectData],
+      threads: [thread],
+    }
+    const pulse = {
+      threadId: thread.id,
+      popupId: crypto.randomUUID(),
+      savedReplyIds: [],
+    }
+    const initial = show(data)
+    const connect = await screen.findByRole('button', { name: 'Connect' })
+    helperMessage(source, pulse)
+    expect(initial.pulses()).toEqual([])
+    fireEvent.click(connect)
+    helperMessage(source, pulse)
+    expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+    cleanup()
+    popup.postMessage.mockClear()
+    const refreshed = show(data)
+    await screen.findByRole('button', { name: 'Connect' })
+    helperMessage(source, { ...pulse, popupId: crypto.randomUUID() })
+    helperMessage(source, { ...pulse, threadId: crypto.randomUUID() })
+    helperMessage({ ...popup, opener: null } as unknown as Window, pulse)
+    expect(refreshed.pulses()).toEqual([])
+    expect(popup.postMessage).not.toHaveBeenCalled()
+    helperMessage(source, pulse)
+    expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+    expect(open).toHaveBeenCalledTimes(1)
+    expect(refreshed.pulses()).toHaveLength(1)
+  })
+
+  it('distinguishes an open thread, a live legacy helper, a receipt and a disconnect', async () => {
+    const data: SetupOverview = {
+      viewer,
+      owner: true,
+      projects: [projectData],
+      threads: [{ ...thread, mine: false, events: [supportReply] }],
+    }
+    const { client } = show(data)
+    expect(await screen.findByText('No connection confirmed')).toBeVisible()
+    expect(
+      screen.getByText(/Saved in Aico · Mac delivery unconfirmed/),
+    ).toBeVisible()
+    async function refresh(helper: SetupThread['helper']) {
+      data.threads[0].helper = helper
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ['setup-assist', project] })
+      })
+    }
+    await refresh({ connected: true, receipts: false, lastSeenAt: timestamp })
+    expect(await screen.findByText('Mac helper connected')).toBeVisible()
+    expect(
+      screen.getByText('This helper can’t confirm delivery.'),
+    ).toBeVisible()
+    data.threads[0].events = [
+      { ...supportReply, helperSavedAt: timestamp + 200 },
+    ]
+    await refresh({
+      connected: true,
+      receipts: true,
+      lastSeenAt: timestamp + 200,
+    })
+    expect(await screen.findByText(/Saved on the Mac/)).toBeVisible()
+    await refresh({ connected: false, lastSeenAt: timestamp + 200 })
+    expect(await screen.findByText('Mac helper disconnected')).toBeVisible()
+    expect(screen.getByText(/reopen the helper link/)).toBeVisible()
+    expect(screen.getByText(/Saved on the Mac/)).toBeVisible()
   })
 
   it('resumes an exact thread and drops its history and popup when the account changes', async () => {

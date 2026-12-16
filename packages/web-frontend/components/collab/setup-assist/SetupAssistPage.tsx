@@ -33,12 +33,16 @@ const updatedLabel = new Intl.DateTimeFormat(undefined, {
 })
 
 const connectionStatus = {
-  idle: 'Keep this page open while your Mac shares setup progress.',
+  idle: 'Click Connect to share progress and receive replies. Keep this page and the helper window open.',
   waiting: 'Waiting for the helper. Check that it’s running on this Mac.',
-  connected: 'Connected. This page updates as setup steps finish.',
+  connected:
+    'Connected. This page and the helper window must stay open to share updates.',
+  stale:
+    'The helper stopped checking in. Bring its window to the front or click Connect again.',
   unavailable:
     'This Mac stopped sharing updates. Restart the helper and click Connect on the new Aico page.',
-  disconnected: 'The helper window closed. Connect again to resume sharing.',
+  disconnected:
+    'The helper window closed. Connect again to resume sharing. Your saved replies are still here.',
   ended: 'Setup session closed.',
 }
 
@@ -142,6 +146,48 @@ function eventTitle(event: SetupEvent) {
   return event.step === 'support' ? 'Support reply' : setupSteps[event.step]
 }
 
+function HelperStatus({ thread }: { thread: SetupThread }) {
+  const { helper } = thread
+  return (
+    <div className={styles.helper} aria-live="polite">
+      <strong>
+        {helper?.connected
+          ? 'Mac helper connected'
+          : helper?.lastSeenAt
+            ? 'Mac helper disconnected'
+            : 'No connection confirmed'}
+      </strong>
+      {helper?.connected ? (
+        helper.receipts === false && (
+          <span>This helper can’t confirm delivery.</span>
+        )
+      ) : (
+        <span>
+          {helper?.lastSeenAt
+            ? `Last contact ${updatedLabel.format(helper.lastSeenAt)}. `
+            : 'Older setup pages may not show a connection. '}
+          Ask {thread.name} to reopen the helper link, click Connect and keep
+          both windows open.
+        </span>
+      )}
+    </div>
+  )
+}
+
+function ReplyState({
+  event,
+}: {
+  event: Extract<SetupEvent, { step: 'support' }>
+}) {
+  return (
+    <span>
+      {event.helperSavedAt
+        ? `Saved on the Mac · ${updatedLabel.format(event.helperSavedAt)}`
+        : 'Saved in Aico · Mac delivery unconfirmed'}
+    </span>
+  )
+}
+
 function ThreadPanel({
   thread,
   projectName,
@@ -210,13 +256,18 @@ function ThreadPanel({
           {status}
         </span>
       </header>
+      {owner && !thread.mine && !thread.closed && (
+        <HelperStatus thread={thread} />
+      )}
       {thread.events.length > 0 && (
         <ol className={styles.timeline} aria-label="Setup updates">
           {visible.map((event) => (
             <li key={event.id}>
               <div>
                 <strong>{eventTitle(event)}</strong>
-                {event.step !== 'support' && (
+                {event.step === 'support' ? (
+                  owner && <ReplyState event={event} />
+                ) : (
                   <span>{setupStates[event.state]}</span>
                 )}
               </div>
@@ -232,7 +283,14 @@ function ThreadPanel({
             {earlier.map((event) => (
               <li key={event.id}>
                 <strong>{eventTitle(event)}</strong>
-                {event.step !== 'support' && ` · ${setupStates[event.state]}`}
+                {event.step === 'support'
+                  ? owner && (
+                      <>
+                        {' '}
+                        · <ReplyState event={event} />
+                      </>
+                    )
+                  : ` · ${setupStates[event.state]}`}
                 {event.detail && <p>{event.detail}</p>}
               </li>
             ))}
@@ -316,17 +374,32 @@ function MacSetup({
   port,
   invite,
   save,
+  threads,
 }: {
   project: SetupProject
   viewer: string
   port: string | null
   invite: string
   save: (action: SetupAction) => Promise<SetupThread>
+  threads: SetupThread[]
 }) {
-  const helper = useSetupHelper(project.id, viewer, port, save)
+  const helper = useSetupHelper(project.id, viewer, port, save, threads)
+  const openSession = threads.some(
+    (t) => t.mine && !t.closed && t.project === project.id,
+  )
   return (
     <section className={styles.card} aria-labelledby="mac-setup-title">
       <h2 id="mac-setup-title">Set up this Mac</h2>
+      {!helper.available && openSession && (
+        <div className={styles.helper}>
+          <strong>This page isn’t linked to your Mac helper.</strong>
+          <span>
+            In the kit folder, run <code>node setup-assist.mjs status</code>.
+            Open the link from the helper and click Connect. If it stopped,
+            start it again. Keep both windows open.
+          </span>
+        </div>
+      )}
       {helper.available ? (
         <>
           <div className={styles.connection}>
@@ -341,7 +414,7 @@ function MacSetup({
               onClick={helper.open}
             >
               <Laptop size={16} aria-hidden="true" />
-              {helper.phase === 'connected' || helper.phase === 'unavailable'
+              {helper.phase === 'connected'
                 ? 'Open helper window'
                 : helper.phase === 'idle'
                   ? 'Connect'
@@ -536,6 +609,7 @@ export function SetupAssistPage({
                 viewer={data.viewer}
                 port={port}
                 invite={invite}
+                threads={data.threads}
                 save={save}
               />
             )}

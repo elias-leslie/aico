@@ -147,7 +147,7 @@ function wrongHost(local) {
 
 it('checks the opener, retries unacknowledged reports and recovers explicit rejections', async () => {
   const { cli, rejected, start, state } = fixture()
-  const { local, exited } = await start()
+  const { local, exited, address } = await start()
   expect(lstatSync(state).mode & 0o777).toBe(0o700)
   expect(lstatSync(join(state, 'active.json')).mode & 0o777).toBe(0o600)
   expect(rejected('start', '--hub', hub, '--project', 'other', '--print-url')).toContain(
@@ -160,6 +160,7 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   expect(JSON.parse(cli('status'))).toMatchObject({
     running: true,
     connected: false,
+    setupUrl: address.href,
     pending: 3,
     thread: null,
   })
@@ -183,7 +184,14 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   await browser.ready
   expect(browser.outbound).toEqual([
     {
-      message: { type: 'aico-setup-report', project, threadId: null, report: null },
+      message: {
+        type: 'aico-setup-report',
+        project,
+        popupId: expect.any(String),
+        savedReplyIds: [],
+        threadId: null,
+        report: null,
+      },
       destination: hub,
     },
   ])
@@ -205,7 +213,14 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   })
   await browser.tick()
   expect(browser.outbound.at(-1)).toEqual({
-    message: { type: 'aico-setup-report', project, threadId: thread.id, report: first },
+    message: {
+      type: 'aico-setup-report',
+      project,
+      popupId: browser.outbound[0].message.popupId,
+      savedReplyIds: [],
+      threadId: thread.id,
+      report: first,
+    },
     destination: hub,
   })
   await browser.update(thread, { data: { rejected: second.id } })
@@ -223,6 +238,7 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   thread.events.push(reply)
   await browser.update(thread, { data: { ack: first.id } })
   expect(browser.outbound.at(-1).message.report).toEqual(second)
+  expect(browser.outbound.at(-1).message.savedReplyIds).toEqual([reply.id])
   await browser.update(thread, { data: { rejected: second.id } })
   expect(browser.outbound.at(-1).message.report).toEqual(third)
   expect(browser.status.textContent).toContain('Submit it again with a shorter, plain description.')
@@ -242,6 +258,20 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
     rejected: [{ id: second.id, step: second.step, state: second.state }],
     thread: { id: thread.id, replies: [{ detail: reply.detail }, { detail: next.detail }] },
   })
+  const latest = { ...next, id: randomUUID(), detail: 'Use this newer link.', at: 3 }
+  thread.events.push(latest)
+  await browser.update(thread)
+  expect(browser.outbound.at(-1).message.savedReplyIds).toEqual([reply.id, next.id, latest.id])
+  expect(JSON.parse(cli('wait', '--after', reply.id))).toMatchObject({
+    thread: thread.id,
+    reply: { id: latest.id },
+    replies: [{ id: next.id }, { id: latest.id }],
+  })
+  expect(JSON.parse(cli('status')).thread.replies.map((item) => item.id)).toEqual([
+    reply.id,
+    next.id,
+    latest.id,
+  ])
   await browser.update({ ...thread, closed: true })
   expect(browser.clear).toHaveBeenCalled()
   expect(JSON.parse(cli('wait'))).toEqual({ thread: thread.id, closed: true })

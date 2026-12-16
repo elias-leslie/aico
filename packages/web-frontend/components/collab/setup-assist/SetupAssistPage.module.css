@@ -92,6 +92,24 @@
   align-items: center;
 }
 
+.helper {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.helper span {
+  color: var(--mist);
+}
+
+.connection p {
+  flex: 1 1 230px;
+}
+
 .manual {
   padding-top: 10px;
   border-top: 1px solid var(--term-border);
