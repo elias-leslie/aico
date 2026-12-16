@@ -63,6 +63,7 @@ export type SetupProject = {
   name: string
   assisted: boolean
   kit?: { url: string; sha256: string }
+  connect?: { url: string; sha256: string }
 }
 
 export type SetupOverview = {

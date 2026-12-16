@@ -66,7 +66,16 @@ function viewer(ctx: RequestContext) {
 
 // Only owner-installed policy can choose the agent project or a download.
 // Check on use so withdrawing a kit or an account takes effect immediately.
-type Grant = { support?: string; kit?: { file: string; sha256: string } }
+type Download = { file: string; sha256: string }
+type Grant = { support?: string; kit?: Download; connect?: Download }
+function download(value?: Download) {
+  return typeof value?.file === 'string' &&
+    isAbsolute(value.file) &&
+    /^[\w.-]+\.zip$/.test(basename(value.file)) &&
+    /^[a-f0-9]{64}$/.test(value.sha256)
+    ? value
+    : undefined
+}
 function policy(file: string, email?: string | null) {
   const result = new Map<string, Grant>()
   if (!email) return result
@@ -78,19 +87,13 @@ function policy(file: string, email?: string | null) {
       const row = projects[project]
       const member = row?.members?.[email.toLowerCase()]
       if (!member || !projectId.test(project)) continue
-      const kit = member.kit
       result.set(project, {
         support:
           typeof row.supportProject === 'string' && projectId.test(row.supportProject)
             ? row.supportProject
             : undefined,
-        kit:
-          typeof kit?.file === 'string' &&
-          isAbsolute(kit.file) &&
-          /^[\w.-]+\.zip$/.test(basename(kit.file)) &&
-          /^[a-f0-9]{64}$/.test(kit.sha256)
-            ? kit
-            : undefined,
+        kit: download(member.kit),
+        connect: download(member.connect),
       })
     }
   } catch {
@@ -175,6 +178,12 @@ export function registerSetupAssist(router: Router, deps: Deps) {
             id,
             name,
             assisted: !!grant?.support,
+            connect: grant?.connect
+              ? {
+                  url: path + '/kit?project=' + encodeURIComponent(id) + '&download=connect',
+                  sha256: grant.connect.sha256,
+                }
+              : undefined,
             kit: grant?.kit
               ? { url: path + '/kit?project=' + encodeURIComponent(id), sha256: grant.kit.sha256 }
               : undefined,
@@ -216,7 +225,10 @@ export function registerSetupAssist(router: Router, deps: Deps) {
     async (ctx) => {
       viewer(ctx)
       const project = ctx.query.get('project') ?? ''
-      const kit = policy(deps.config, ctx.user?.email).get(project)?.kit
+      const grant = policy(deps.config, ctx.user?.email).get(project)
+      const requested = ctx.query.get('download')
+      const kit =
+        requested === 'connect' ? grant?.connect : requested === null ? grant?.kit : undefined
       if (!kit || !allowed(ctx).some((p) => p.id === project)) throw denial()
       let bytes: Buffer
       try {

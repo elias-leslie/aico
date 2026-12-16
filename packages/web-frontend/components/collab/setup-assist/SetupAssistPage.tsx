@@ -397,7 +397,34 @@ function MacSetup({
   return (
     <section className={styles.card} aria-labelledby="mac-setup-title">
       <h2 id="mac-setup-title">Set up this Mac</h2>
-      {!helper.available && openSession && (
+      {project.connect && (
+        <>
+          <h3>Connect records and Team on this Mac</h3>
+          <p>
+            Already have the Ubuntu guest? Unzip the download and open{' '}
+            <strong>Connect.command</strong>. Review the account and repository
+            once. Aico checks the signed update, installs it if needed and syncs
+            using the guest’s GitHub sign-in. You can close this page during
+            setup.
+          </p>
+          <Actions>
+            <a
+              href={project.connect.url}
+              className="lantern-btn primary"
+              download
+            >
+              <Download size={16} aria-hidden="true" />
+              Download Connect.zip
+            </a>
+          </Actions>
+          <details className={styles.checksum}>
+            <summary>Connection checksum (SHA-256)</summary>
+            <code>{project.connect.sha256}</code>
+          </details>
+          <h3>Setup help</h3>
+        </>
+      )}
+      {!project.connect && !helper.available && openSession && (
         <div className={styles.helper}>
           <strong>This page isn’t linked to your Mac helper.</strong>
           <span>
@@ -430,6 +457,11 @@ function MacSetup({
           </div>
           {helper.problem && <Notice failed>{helper.problem}</Notice>}
         </>
+      ) : project.connect ? (
+        <Quiet>
+          Sharing progress is optional. You can send an update here if you need
+          help.
+        </Quiet>
       ) : project.kit ? (
         <>
           <p>
@@ -609,17 +641,18 @@ export function SetupAssistPage({
                   </button>
                 </form>
               )}
-            {selected && (!owner || selected.kit || port) && (
-              <MacSetup
-                key={data.viewer}
-                project={selected}
-                viewer={data.viewer}
-                port={port}
-                invite={invite}
-                threads={data.threads}
-                save={save}
-              />
-            )}
+            {selected &&
+              (!owner || selected.kit || selected.connect || port) && (
+                <MacSetup
+                  key={data.viewer}
+                  project={selected}
+                  viewer={data.viewer}
+                  port={port}
+                  invite={invite}
+                  threads={data.threads}
+                  save={save}
+                />
+              )}
             <section
               className={styles.sessions}
               aria-labelledby="setup-sessions-title"

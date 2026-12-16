@@ -319,6 +319,28 @@ describe('Setup assistance', () => {
     expect(posts()).toHaveLength(4)
   })
 
+  it('offers the device-specific connection without requiring the live helper or showing a reinstall path', async () => {
+    const url = '/api/setup-assist/kit?project=seeyousunday&download=connect'
+    show({
+      viewer,
+      owner: false,
+      projects: [
+        {
+          ...projectData,
+          kit: { url: '/kit', sha256: 'a'.repeat(64) },
+          connect: { url, sha256: 'b'.repeat(64) },
+        },
+      ],
+      threads: [thread],
+    })
+    expect(
+      await screen.findByRole('link', { name: 'Download Connect.zip' }),
+    ).toHaveAttribute('href', url)
+    expect(screen.getByText('Connect.command')).toBeVisible()
+    expect(screen.queryByText(/isn’t linked to your Mac helper/)).toBeNull()
+    expect(screen.queryByText('Download Mac setup kit')).toBeNull()
+  })
+
   it('shares progress manually from a setup page without a helper', async () => {
     window.history.replaceState(
       null,

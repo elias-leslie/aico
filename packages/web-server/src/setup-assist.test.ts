@@ -44,7 +44,9 @@ function fixture() {
   writeFileSync(
     config,
     JSON.stringify({
-      projects: { app: { supportProject: 'aico', members: { 'alice@example.com': { kit } } } },
+      projects: {
+        app: { supportProject: 'aico', members: { 'alice@example.com': { kit, connect: kit } } },
+      },
     }),
     { mode: 0o600 },
   )
@@ -241,10 +243,18 @@ it('serves only the signed-in recipient’s pinned kit, checks changes and revoc
   expect((await req(bob)).projects[0].kit).toBeUndefined()
   await req(bob, undefined, 403, suffix)
   expect(await req(alice, undefined, 200, suffix)).toBe('kit')
+  const connection = suffix + '&download=connect'
+  expect((await req(alice)).projects[0].connect.url).toBe('/api/setup-assist' + connection)
+  expect((await req(bob)).projects[0].connect).toBeUndefined()
+  await req(bob, undefined, 403, connection)
+  await req(alice, undefined, 403, suffix + '&download=unknown')
+  expect(await req(alice, undefined, 200, connection)).toBe('kit')
   writeFileSync(file, 'other')
+  await req(alice, undefined, 409, connection)
   await req(alice, undefined, 409, suffix)
   writeFileSync(config, '{}')
   await req(alice, undefined, 403, suffix)
+  await req(alice, undefined, 403, connection)
 })
 
 it('keeps support agents in owner-only projects and verifies a running launch before claiming delivery', async () => {

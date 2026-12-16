@@ -48,6 +48,8 @@ node scripts/setup-assist-pack.mjs --kit "$KIT" --channel "$CHANNEL" \
   --signing-key "$KEY_PATH" --out "$NEW_FOLDER"
 ```
 
+To offer the signed connection directly in Setup Assist, give only the intended member a `connect` entry alongside `kit`, with the same `file` and `sha256` fields for the new ZIP. The signed-in page offers that member the connection download in place of the initial installation instructions. Remove the entry to withdraw the download.
+
 To provide an installer and automated help, add `setup-assist.json` beside the hub's users configuration. Use an owner-controlled file with mode 0600. Each project maps authorized sign-in addresses to their individual kits. Set `supportProject` to the owner-only local project that maintains the installer. Keep it private even after setup, since agent sessions can show diagnostic details. For manual replies leave it out. Omit `kit` for an existing installation.
 
 ```json
