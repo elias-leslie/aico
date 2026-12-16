@@ -159,6 +159,13 @@ NODE
         # Use the signed Ubuntu package for the module, even if /usr/bin/go is older.
         go_series=$(sed -nE "s/^go ([0-9]+\.[0-9]+).*$/\1/p" "$release/native/hook/go.mod")
         sudo bash "$release/scripts/collab-guest.sh" "$2" "$go_series" < /dev/null
+        if [[ -d $release/team && ! -x /snap/bin/chromium ]]; then
+          if ! command -v snap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y snapd
+          fi
+          sudo snap install chromium
+        fi
         AICO_HOOK_REL="$1" AICO_HOOK_GO="/usr/lib/go-$go_series/bin/go" \
           bash "$release/native/hook/install.sh" --binary-only < /dev/null
       ' bash "$SOURCE_SHA" "$NETWORK"
@@ -430,4 +437,10 @@ check_aico || {
   echo "collab-join: Aico or Tether is not ready in Ubuntu. Check journalctl --user -u aico-web -u tether@default." >&2
   exit 1
 }
+if [ -d "$REPO/team" ]; then
+  echo "==> Checking agent integrations and installing the approved team tools"
+  bash "$REPO/scripts/collab-team.sh" --apply "$REPO/team" --root "$REPO"
+elif [ -f "$REPO/scripts/collab-adapters.sh" ]; then
+  bash "$REPO/scripts/collab-adapters.sh" --apply --root "$REPO"
+fi
 if [ "${AICO_LIMA_JOIN:-}" != 1 ]; then finish_join "$HOME/.local/bin/tether"; fi
