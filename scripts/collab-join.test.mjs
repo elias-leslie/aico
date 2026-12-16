@@ -32,7 +32,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-function fixture() {
+function fixture(team = false) {
   const root = mkdtempSync(join(tmpdir(), 'join-'))
   roots.push(root)
   const home = join(root, 'mac & user')
@@ -136,6 +136,7 @@ case "$1" in
     [[ "$2 $3" == "- /etc/aico/fleet-peers.json" ]]
     shift 3
     exec node - "$ROOT/fleet-peers.json" "$@" ;;
+  snap|apt-get) exit 0 ;;
   hostnamectl|systemctl) exit 0 ;;
   test) [[ "$2" == -f && "$3" == /etc/cloud/cloud.cfg.d/99-aico-hostname.cfg && -z "\${FOREIGN_VM:-}" ]] ;;
   bash)
@@ -182,6 +183,11 @@ ln -sf "$ROOT/bin/tether" "$HOME/.local/bin/tether"`,
   git('init', '--quiet', '--template=')
   writeFileSync(join(repo, 'scripts/committed'), 'source')
   writeFileSync(join(repo, 'scripts/local.db'), 'synthetic')
+  if (team) {
+    mkdirSync(join(repo, 'team'))
+    writeFileSync(join(repo, 'team/context.json'), '{}')
+    writeFileSync(join(repo, 'scripts/collab-team.sh'), '[[ "$1" == --apply ]]')
+  }
   git('add', '.')
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.org', 'commit', '-qm', 'fixture')
   const release = join(guest, '.local/lib/aico/releases', git('rev-parse', 'HEAD'))
@@ -384,4 +390,15 @@ it('repairs missing GitHub and Go tools and avoids package downloads on a prepar
   expect(prepare()).toContain('golang-1.26-go')
   stub('dpkg-query', '[[ "$3" == golang-1.26-go ]] && echo "install ok installed"')
   expect(prepare()).toBe('')
+})
+
+it('gives the guest services a local browser on first startup', () => {
+  const { run, guest } = fixture(true)
+  const result = run()
+  expect(result.status, result.stderr).toBe(0)
+  for (const service of ['tether@default', 'aico-web']) {
+    const conf = read(join(guest, '.config/systemd/user', service + '.service.d/10-collab.conf'))
+    expect(conf).toContain('ST_BROWSER_LOCAL_CHROME=/snap/bin/chromium')
+    expect(conf).toContain('ST_BROWSER_DISABLE_DEFAULT_VM_HOST=1')
+  }
 })

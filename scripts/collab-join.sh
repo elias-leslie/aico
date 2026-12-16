@@ -159,15 +159,6 @@ NODE
         # Use the signed Ubuntu package for the module, even if /usr/bin/go is older.
         go_series=$(sed -nE "s/^go ([0-9]+\.[0-9]+).*$/\1/p" "$release/native/hook/go.mod")
         sudo bash "$release/scripts/collab-guest.sh" "$2" "$go_series" < /dev/null
-        if [[ -d $release/team && ! -x /snap/bin/chromium ]]; then
-          if ! command -v snap >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y snapd
-          fi
-          sudo snap install chromium
-        fi
-        AICO_HOOK_REL="$1" AICO_HOOK_GO="/usr/lib/go-$go_series/bin/go" \
-          bash "$release/native/hook/install.sh" --binary-only < /dev/null
       ' bash "$SOURCE_SHA" "$NETWORK"
   "${guest[@]}" '
     bundle=$(mktemp)
@@ -239,8 +230,33 @@ else
   echo "==> Fleet link off. Pairing requires an isolated collab-* hub with a public key and fleet hostname."
 fi
 
+# The guest phase runs for direct Ubuntu installs and for Lima. Set up
+# runtime prerequisites before starting either service on a fresh machine.
+if [[ -d $REPO/team && ! -x /snap/bin/chromium ]]; then
+  if ! command -v snap >/dev/null; then
+    sudo apt-get update
+    sudo apt-get install -y snapd
+  fi
+  sudo snap install chromium
+fi
+if [[ -d $REPO/team || ${AICO_LIMA_JOIN:-} == 1 ]]; then
+  go_series=$(sed -nE 's/^go ([0-9]+\.[0-9]+).*$/\1/p' "$REPO/native/hook/go.mod")
+  [[ $go_series =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Missing hook Go version" >&2; exit 1; }
+  hook_go="/usr/lib/go-$go_series/bin/go"
+  if [[ ${AICO_LIMA_JOIN:-} != 1 && ! -x $hook_go ]]; then
+    if command -v go >/dev/null && [[ $(go env GOVERSION) == go"$go_series".* ]]; then
+      hook_go=$(command -v go)
+    else
+      sudo apt-get update
+      sudo apt-get install -y "golang-$go_series-go"
+    fi
+  fi
+  AICO_HOOK_REL="${AICO_INSTALL_SOURCE_SHA:-}" AICO_HOOK_GO="$hook_go" \
+    bash "$REPO/native/hook/install.sh" --binary-only < /dev/null
+fi
+
 # Write identity.json, users.json, previews.caddy and the peer config without echoing secrets.
-node - "$BUNDLE" "$REMOTE_FLEET_HOST" <<'NODE'
+node - "$BUNDLE" "$REMOTE_FLEET_HOST" "$REPO/team" <<'NODE'
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -259,8 +275,13 @@ writeJson(path.join(home, '.config/aico/identity.json'), bundle.identity)
 const usersPath = path.join(home, '.config/aico/users.json')
 if (!fs.existsSync(usersPath)) writeJson(usersPath, bundle.users)
 
+const browserEnv = fs.existsSync(process.argv[4]) ? [
+  'Environment=ST_BROWSER_DISABLE_DEFAULT_VM_HOST=1',
+  'Environment=ST_BROWSER_LOCAL_CHROME=/snap/bin/chromium',
+] : []
 const dropIn = [
   '[Service]',
+  ...browserEnv,
   'Environment=AICO_IDENTITY_FILE=%h/.config/aico/identity.json',
   'Environment=AICO_HOST_NAME=' + bundle.peerName,
   'Environment=AICO_USERS_CONFIG=%h/.config/aico/users.json',
@@ -282,7 +303,7 @@ const publicHost = bundle.identity.hosts?.browser_frontend
 const origin = bundle.cloudflare?.tunnelToken && /^[a-z0-9][a-z0-9.-]+$/.test(publicHost ?? '')
   ? 'Environment=TETHER_AICO_URL=https://' + publicHost
   : 'UnsetEnvironment=TETHER_AICO_URL'
-fs.writeFileSync(path.join(tetherDropIn, '10-collab.conf'), '[Service]\n' + origin + '\n')
+fs.writeFileSync(path.join(tetherDropIn, '10-collab.conf'), ['[Service]', ...browserEnv, origin, ''].join('\n'))
 
 const previewsCaddy = path.join(home, '.local/state/aico/previews.caddy')
 if (!fs.existsSync(previewsCaddy)) {
