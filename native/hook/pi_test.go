@@ -20,6 +20,12 @@ const ctx = { cwd: process.cwd(), isIdle: () => false,
 	sessionManager: { getSessionId: () => "0f0e0d0c-0000-4000-8000-00000000000a", getCwd: () => process.cwd() } };
 const out = [];
 for (const [toolName, input] of JSON.parse(process.argv[2])) {
+	if (toolName === "before_agent_start") {
+		const turn = await on.before_agent_start({ systemPrompt: "base" }, ctx);
+		if (turn?.systemPrompt) throw Error("mail cannot change the system prompt");
+		out.push({ note: turn?.message?.content });
+		continue;
+	}
 	const event = { toolName, toolCallId: "c" + out.length, input };
 	const call = (await on.tool_call(event, ctx)) ?? null;
 	let note = null;
@@ -88,6 +94,14 @@ func runPi(t *testing.T, hook string, calls [][2]any) []piAnswer {
 		t.Fatalf("fixture printed %q: %v", out, err)
 	}
 	return got
+}
+
+func TestPiNaturalTurnCarriesQuietMail(t *testing.T) {
+	answer := runPi(t, `[ "$*" = "inbox turn pi" ] && echo '{"hookSpecificOutput":{"additionalContext":"FYI note"}}'`,
+		[][2]any{{"before_agent_start", nil}})
+	if len(answer) != 1 || answer[0].Note == nil || *answer[0].Note != "FYI note" {
+		t.Fatalf("missing FYI on natural turn: %+v", answer)
+	}
 }
 
 // tsNode is the first node on PATH that strips TypeScript types (a distro build may lack it).

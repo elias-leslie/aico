@@ -71,6 +71,28 @@ func TestSendTargetPrefersExactLiveWindowOverSessionPrefix(t *testing.T) {
 	}
 }
 
+func TestPiIdleWakesOnlyForActionableMail(t *testing.T) {
+	sandbox(t)
+	sender, recipient := agent(sidA, ""), agent(sidB, "PiIdle")
+	register(t, sender, recipient)
+	recipient.Extra = func(string) string { return "memory notice" }
+	if _, _, err := sender.Send(SendOpts{To: recipient.ID.AgentID, Text: "just so you know", FYI: true}); err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := recipient.InboxHook("turn", "pi"); text != "" {
+		t.Fatalf("an FYI should not start an idle Pi turn: %q", text)
+	}
+	if text, _ := agent(sidB, "UserPromptSubmit").InboxHook("turn", "pi"); !strings.Contains(text, "just so you know") {
+		t.Fatalf("FYI lost before the next turn: %q", text)
+	}
+	if _, _, err := sender.Send(SendOpts{To: recipient.ID.AgentID, Text: "please review"}); err != nil {
+		t.Fatal(err)
+	}
+	if text, _ := agent(sidB, "PiIdle").InboxHook("turn", "pi"); !strings.Contains(text, "please review") {
+		t.Fatalf("request did not reach idle Pi: %q", text)
+	}
+}
+
 func TestAgentWithoutHookCanReadAndReplyUsingItsLiveWidget(t *testing.T) {
 	sandbox(t)
 	const widget = "abcd1234"

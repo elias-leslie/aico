@@ -10,7 +10,7 @@
  * The guard fails closed: when aico-hook does not start, exits non-zero, is killed (timeout) or prints something
  * unreadable, a bash or connector call is refused. An edit goes ahead and its result says it went unchecked.
  * The coordination inbox is `aico-hook inbox turn pi` (the handshake requests and acks in Tether's coordination
- * store), checked after each tool result and every 15 s while idle.
+ * store), checked at turn start, after tool results and every 15 s while idle. An FYI alone waits for a turn.
  */
 
 import { spawn } from "node:child_process";
@@ -120,11 +120,15 @@ export default function (pi: ExtensionAPI) {
 		if (inboxTimer) clearInterval(inboxTimer);
 		inboxTimer = undefined;
 	});
-	pi.on("before_agent_start", async (event) => {
-		if (!notice) return;
+	pi.on("before_agent_start", async (event, ctx) => {
+		const { context } = await run(["inbox", "turn", "pi"], { ...base(ctx), hook_event_name: "UserPromptSubmit" });
+		if (!notice && !context) return;
 		const line = notice;
 		notice = undefined;
-		return { systemPrompt: `${event.systemPrompt}\n\n${line}` };
+		return {
+			...(line && { systemPrompt: `${event.systemPrompt}\n\n${line}` }),
+			...(context && { message: { customType: "aico-inbox", content: context, display: false } }),
+		};
 	});
 
 	pi.on("tool_call", async (event, ctx) => {

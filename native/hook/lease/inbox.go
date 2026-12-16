@@ -218,8 +218,11 @@ func (h *Hook) InboxHook(mode, provider string) (context, block string) {
 	if mode == "turn" && postTool && (subagent != "" || h.throttled(event)) {
 		return "", ""
 	}
+	// A nonempty idle result starts a Pi turn. Leave FYIs and memory
+	// notices for the next turn unless someone needs an answer.
+	idle := provider == "pi" && event == "PiIdle"
 	var notice chan string // the memory notice runs beside the store calls, within its own short timeout
-	if mode == "turn" && h.Extra != nil {
+	if mode == "turn" && !idle && h.Extra != nil {
 		notice = make(chan string, 1)
 		go func() { notice <- h.Extra(event) }()
 	}
@@ -243,11 +246,12 @@ func (h *Hook) InboxHook(mode, provider string) (context, block string) {
 	if seen, err := h.seenFor(h.lineage().SelfIDs(h.ID)); err == nil { // unread seen state: show nothing this turn
 		fresh = due(seen, h.Pending())
 	}
-	waiting := false
+	waiting, actionable := false, false
 	for _, it := range fresh {
 		waiting = waiting || strings.HasSuffix(it.Key, ":req") // only a waiting requester justifies continuing Stop
+		actionable = actionable || !it.Ride
 	}
-	if mode == "stop" && !waiting {
+	if (mode == "stop" && !waiting) || (idle && !actionable) {
 		fresh = nil
 	}
 	// What is shown is recorded first and shown only once recorded: a record that fails shows nothing now (it
