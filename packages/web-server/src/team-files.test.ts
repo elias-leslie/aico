@@ -1,24 +1,49 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, statSync, unlinkSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { blobPath, sha256 } from '@aico/notes/blobs'
-import { expect, it, onTestFinished } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import { type RequestContext, Router } from './http'
-import { registerTeamFiles, type TeamFile } from './team-files'
+import { registerTeamFiles, safeDesktopFilename, type TeamFile } from './team-files'
 import { HttpError } from './tether'
 import { canAccessProject, type RequestUser, resolvePermissions } from './users'
 
 const author = 'private-member-1'
 const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
 const mp4 = Buffer.from('000000106674797069736f6d00000000', 'hex')
+const docx = Buffer.from('504b030414000600', 'hex')
+
+const localOwner: RequestUser = {
+  role: 'owner',
+  multiUser: true,
+  mode: 'local',
+  name: 'Owner',
+  email: 'owner@example.com',
+  permissions: resolvePermissions('owner'),
+}
+
+const remoteOwner: RequestUser = {
+  ...localOwner,
+  mode: 'cloudflare-access',
+}
 
 async function fixture() {
   const dataDir = mkdtempSync(join(tmpdir(), 'aico-team-files-'))
-  const user: RequestUser = {
+  let currentUser: RequestUser = {
     role: 'collaborator',
     multiUser: true,
     mode: 'cloudflare-access',
@@ -27,10 +52,13 @@ async function fixture() {
     permissions: resolvePermissions('collaborator', { projects: ['app', 'other'] }),
   }
   let member = author
+  const launch = vi.fn(async (_path: string) => {})
   const options = {
     access: { collaborator: true },
     dataDir,
     maxBytes: 256,
+    hostName: 'workstation',
+    launch,
     authorize(ctx: RequestContext) {
       if (!member || !canAccessProject(ctx.user, ctx.params.id)) throw new HttpError(403, 'Denied')
       return member
@@ -39,7 +67,7 @@ async function fixture() {
   const router = new Router()
   const { attachments } = registerTeamFiles(router, options)
   const server = createServer((req, res) => {
-    void router.handle(req, res, new URL(req.url ?? '/', 'http://localhost'), user)
+    void router.handle(req, res, new URL(req.url ?? '/', 'http://localhost'), currentUser)
   })
   await once(server.listen(0, '127.0.0.1'), 'listening')
   onTestFinished(async () => {
@@ -66,8 +94,12 @@ async function fixture() {
     options,
     post,
     upload,
+    launch,
     as: (id: string) => {
       member = id
+    },
+    asUser: (user: RequestUser) => {
+      currentUser = user
     },
   }
 }
@@ -207,4 +239,119 @@ it('streams mobile media probes, seeks and suffix ranges and reports impossible 
     expect(response.headers.get('content-range')).toBe('bytes */16')
     expect(await response.text()).toBe('')
   }
+})
+
+it('opens verified team attachments in the system default app for the local owner using a private contained copy', async () => {
+  const { upload, base, asUser, launch, options } = await fixture()
+  const shot = await upload(png, '../-shot.png', 'image/png')
+  const pdf = await upload('%PDF-1.7\nbody', 'Contract (Final).PDF', 'application/pdf')
+  const word = await upload(docx, 'Spec.docx', 'application/octet-stream')
+  const unnamed = await upload(png, 'clipboard', 'image/png')
+
+  asUser(localOwner)
+  for (const [file, expectedName] of [
+    [shot, 'shot.png'],
+    [pdf, 'Contract (Final).pdf'],
+    [word, 'Spec.docx'],
+    [unnamed, 'clipboard.png'],
+  ] as const) {
+    launch.mockClear()
+    const res = await fetch(`${base}/${file.id}/open-in-app`, { method: 'POST' })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { host: string }
+    expect(body).toEqual({ host: 'workstation' })
+    expect(launch).toHaveBeenCalledTimes(1)
+    const launchedPath = launch.mock.calls[0][0]
+    expect(basename(launchedPath)).toBe(expectedName)
+    expect(dirname(launchedPath)).toBe(join(options.dataDir, 'team-files', 'opened', file.id))
+    expect(statSync(launchedPath).mode & 0o777).toBe(0o600)
+    expect(statSync(dirname(launchedPath)).mode & 0o777).toBe(0o700)
+    expect(statSync(dirname(dirname(launchedPath))).mode & 0o777).toBe(0o700)
+  }
+
+  // Allows local loopback Caddy forwarding, reuses cached copy, and replaces any symlink placed there.
+  launch.mockClear()
+  const cachedPath = join(options.dataDir, 'team-files', 'opened', shot.id, 'shot.png')
+  unlinkSync(cachedPath)
+  symlinkSync('/etc/passwd', cachedPath)
+  const retry = await fetch(`${base}/${shot.id}/open-in-app`, {
+    method: 'POST',
+    headers: { 'x-forwarded-for': '127.0.0.1' },
+  })
+  expect(retry.status).toBe(200)
+  expect(lstatSync(cachedPath).isSymbolicLink()).toBe(false)
+  expect(readFileSync(cachedPath)).toEqual(png)
+  expect(existsSync(blobPath(join(options.dataDir, 'team-files'), sha256(png)))).toBe(true)
+})
+
+it('refuses desktop open for collaborators, remote Cloudflare viewers, proxied peers, unsafe types, and bad IDs', async () => {
+  const { upload, base, as, asUser, launch, options } = await fixture()
+  const shot = await upload(png, 'shot.png', 'image/png')
+  const html = await upload('<script>alert(1)</script>', 'page.html', 'text/html')
+  const svg = await upload('<svg onload="alert(1)"/>', 'logo.svg', 'image/svg+xml')
+  const desktopEntry = await upload('[Desktop Entry]\nExec=id', 'run.desktop', 'text/plain')
+  const shellScript = await upload('#!/bin/sh\nid', 'run.sh', 'text/plain')
+  const fakePng = await upload('<html>not png</html>', 'fake.png', 'image/png')
+  const fakePdf = await upload('not a pdf', 'fake.pdf', 'application/pdf')
+  const fakeTxt = await upload(Buffer.from([0x00, 0x01]), 'fake.txt', 'text/plain')
+  const secretNamed = await upload('KEY=1', '.env.txt', 'text/plain')
+
+  // Collaborator is refused by router ownerOnly before touching handler.
+  const collab = await fetch(`${base}/${shot.id}/open-in-app`, { method: 'POST' })
+  expect(collab.status).toBe(403)
+  expect(await collab.json()).toMatchObject({ error: 'owner_required' })
+
+  // Owner browsing via Cloudflare Access or proxy headers is refused (never opens on the wrong host).
+  asUser(remoteOwner)
+  expect((await fetch(`${base}/${shot.id}/open-in-app`, { method: 'POST' })).status).toBe(403)
+
+  asUser(localOwner)
+  const proxiedHeaders: Record<string, string>[] = [
+    { 'cf-ray': 'abc123' },
+    { 'cf-connecting-ip': '203.0.113.10' },
+    { 'x-forwarded-for': '203.0.113.10' },
+    { 'x-forwarded-for': '127.0.0.1, 198.51.100.4' },
+    { 'x-real-ip': '198.51.100.4' },
+    { forwarded: 'for=198.51.100.4' },
+  ]
+  for (const headers of proxiedHeaders) {
+    expect(
+      (await fetch(`${base}/${shot.id}/open-in-app`, { method: 'POST', headers })).status,
+    ).toBe(403)
+  }
+
+  // Method and ID / project containment checks.
+  expect((await fetch(`${base}/${shot.id}/open-in-app`, { method: 'GET' })).status).toBe(405)
+  expect((await fetch(`${base}/..%2Foutside/open-in-app`, { method: 'POST' })).status).toBe(404)
+  expect(
+    (await fetch(`${base.replace('/app/', '/other/')}/${shot.id}/open-in-app`, { method: 'POST' }))
+      .status,
+  ).toBe(404)
+
+  // Unsafe extensions, spoofed payloads, and secret filenames are refused with 415.
+  for (const unsafe of [
+    html,
+    svg,
+    desktopEntry,
+    shellScript,
+    fakePng,
+    fakePdf,
+    fakeTxt,
+    secretNamed,
+  ]) {
+    expect(safeDesktopFilename(unsafe)).toBeNull()
+    expect((await fetch(`${base}/${unsafe.id}/open-in-app`, { method: 'POST' })).status).toBe(415)
+  }
+
+  // Symlinked opened directory is refused.
+  const openedRoot = join(options.dataDir, 'team-files', 'opened')
+  mkdirSync(join(options.dataDir, 'elsewhere'), { recursive: true })
+  symlinkSync(join(options.dataDir, 'elsewhere'), openedRoot)
+  expect((await fetch(`${base}/${shot.id}/open-in-app`, { method: 'POST' })).status).toBe(403)
+  unlinkSync(openedRoot)
+
+  // Revoked member is refused by authorize().
+  as('')
+  expect((await fetch(`${base}/${shot.id}/open-in-app`, { method: 'POST' })).status).toBe(403)
+  expect(launch).not.toHaveBeenCalled()
 })

@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { TetherClient } from '@aico/tether-client'
 import type { TeamMessage, WebStore } from './db'
+import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import {
   objectBody,
   optionalString,
@@ -16,7 +17,12 @@ import { active, memberFor, type RecordProject } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
 import type { Sync } from './sync/start'
-import { registerTeamFiles, type TeamFile } from './team-files'
+import {
+  isLocalDesktopRequest,
+  registerTeamFiles,
+  safeDesktopFilename,
+  type TeamFile,
+} from './team-files'
 import { HttpError } from './tether'
 import {
   canAccessHost,
@@ -50,6 +56,8 @@ interface Deps {
   heartbeatMs?: number
   refreshMs?: number
   pageSize?: number
+  launch?: typeof launchDocument
+  canOpenDesktop?: () => boolean
 }
 interface Room {
   id: string
@@ -202,18 +210,23 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
+  const canOpenDesktop = (ctx: RequestContext) =>
+    isLocalDesktopRequest(ctx) && (deps.canOpenDesktop ?? hasDesktopOpener)()
+
   const files = registerTeamFiles(router, {
     dataDir: deps.dataDir,
     maxBytes: deps.maxBytes,
+    hostName,
+    launch: deps.launch,
     access,
     authorize(ctx) {
       const team = room(ctx.params.id, ctx.user)
-      if (ctx.req.method === 'POST') {
+      if (ctx.req.method === 'POST' && !ctx.params.fileId) {
         if (!team.canSend) throw denied()
         confirmAudience(team, ctx.query.get('roomId'))
       }
       if (
-        ctx.req.method === 'GET' &&
+        ctx.params.fileId &&
         !store.teamHasFile(team.scope, ctx.params.fileId, team.viewer) &&
         !(team.config && store.teamHasFile(localScope(team.id), ctx.params.fileId, team.viewer))
       )
@@ -423,7 +436,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     insert(team, { id, at: now(), author: team.me, version: null }, { ...data, local })
   }
 
-  function message(team: Room, row: ReturnType<WebStore['teamMessages']>[number]) {
+  function message(
+    team: Room,
+    row: ReturnType<WebStore['teamMessages']>[number],
+    desktopOpen = false,
+  ) {
     const { text, notify, files, local, origin }: Stored = JSON.parse(row.data)
     const device = [...(team.config?.devices.values() ?? [])].find((d) => d.id === origin)
     const url = active(device, now()) ? device.hubUrl : undefined
@@ -439,6 +456,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
               : [],
           }
         : undefined
+    const attachments = desktopOpen
+      ? local.map((item) => (safeDesktopFilename(item) ? { ...item, desktop: true } : item))
+      : local
     return {
       id: row.id,
       author: row.author,
@@ -446,7 +466,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       at: row.at,
       state: row.state,
       text,
-      attachments: local,
+      attachments,
       remoteFiles,
       unread: !!row.unread,
       mentions: notify,
@@ -454,13 +474,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
-  function page(team: Room, before?: string, local = false) {
+  function page(team: Room, before?: string, local = false, desktopOpen = false) {
     const scope = local ? localScope(team.id) : team.scope
     const rows = store.teamMessages(scope, team.me, team.viewer, pageSize + 1, before)
     const older = rows.length > pageSize
     if (older) rows.shift()
     const messages = rows.map((row) => {
-      const item = message(team, row)
+      const item = message(team, row, desktopOpen)
       if (!local) return item
       const member =
         row.author === 'owner'
@@ -521,8 +541,9 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         sessions: visible,
       }
     })
-    const { messages, older } = page(team)
-    const revision = digest([team.roomId, messages])
+    const desktopOpen = canOpenDesktop(ctx)
+    const { messages, older } = page(team, undefined, false, desktopOpen)
+    const revision = digest([team.roomId, desktopOpen, messages])
     const unchanged = revision === knownRevision
     return {
       enabled: true,
@@ -534,6 +555,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       me: team.me,
       canSend: team.canSend,
       remote: !!team.config,
+      desktopOpen,
+      maxFileBytes: deps.maxBytes,
       members,
       messages: unchanged ? [] : messages,
       unread: store.teamUnread(team.scope, team.me, team.viewer).unread,
@@ -551,7 +574,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       confirmAudience(team, ctx.query.get('roomId'))
       const local = ctx.query.get('local') === '1'
       if (local && !team.config) throw denied()
-      return page(team, ctx.query.get('before') ?? undefined, local)
+      return page(team, ctx.query.get('before') ?? undefined, local, canOpenDesktop(ctx))
     },
     access,
   )

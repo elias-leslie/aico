@@ -1,21 +1,214 @@
 // Project chat keeps its own private files. Only the public description goes into a message.
 import { randomUUID } from 'node:crypto'
-import { createReadStream, lstatSync, readFileSync } from 'node:fs'
-import { writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { createReadStream, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import {
+  chmod,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  unlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
+import { dirname, extname, join, resolve } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { blobPath, isBlobHash, putOriginal } from '@aico/notes/blobs'
+import { blobPath, isBlobHash, putOriginal, sha256 } from '@aico/notes/blobs'
 import { sniffCapture } from '@aico/notes/capture-files'
+import { isDenied } from '@aico/tether-client/files'
+import { viaCloudflare } from './access'
+import { DESKTOP_FILE_EXTENSIONS } from './config'
 import { IMAGE_CSP, PDF_CSP, sniffMedia } from './design-render'
+import { desktopFile, launchDocument } from './desktop-file'
 import { RAW, type RequestContext, type RouteOptions, type Router } from './http'
+import { translate } from './pane-files'
 import { HttpError } from './tether'
 import { readUploadForm } from './uploads'
 
-export type TeamFile = { id: string; name: string; size: number; type: string }
+export type TeamFile = { id: string; name: string; size: number; type: string; desktop?: boolean }
 
 const FILE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const MAX_ATTACHMENTS = 8
+const MAX_OPENED_CACHE = 64
 const DOWNLOAD = 'application/octet-stream'
+const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+
+// Extensions whose magic bytes are verified by fileType(); spoofed content is refused for desktop open.
+const VERIFIED_EXT_MIME: Readonly<Record<string, string>> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.pdf': 'application/pdf',
+  '.txt': 'text/plain',
+  '.md': 'text/plain',
+  '.csv': 'text/plain',
+}
+
+const MIME_TO_EXT: Readonly<Record<string, string>> = {
+  'image/png': '.png',
+  'image/jpeg': '.jpg',
+  'image/gif': '.gif',
+  'image/webp': '.webp',
+  'application/pdf': '.pdf',
+  'text/plain': '.txt',
+  'audio/mpeg': '.mp3',
+  'audio/wav': '.wav',
+  'audio/ogg': '.ogg',
+  'audio/mp4': '.m4a',
+  'audio/webm': '.webm',
+  'video/mp4': '.mp4',
+  'video/quicktime': '.mov',
+  'video/webm': '.webm',
+}
+
+/**
+ * True only when the request comes from the hub owner browsing directly on this
+ * same computer (loopback or local loopback Caddy), never via Cloudflare Access
+ * or another machine over the network.
+ */
+export function isLocalDesktopRequest(ctx: RequestContext): boolean {
+  if (viaCloudflare(ctx.req.headers)) return false
+  if (ctx.user?.role !== 'owner' || ctx.user.mode !== 'local') return false
+  const peer = ctx.req.socket?.remoteAddress
+  if (peer && !LOOPBACK_IPS.has(peer)) return false
+  if (ctx.req.headers.forwarded !== undefined) return false
+  const realIp = ctx.req.headers['x-real-ip']
+  if (typeof realIp === 'string' && !LOOPBACK_IPS.has(realIp.trim())) return false
+  const xff = ctx.req.headers['x-forwarded-for']
+  if (typeof xff === 'string') {
+    const hops = xff
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+    if (hops.length > 0 && !hops.every((ip) => LOOPBACK_IPS.has(ip))) return false
+  }
+  return true
+}
+
+/**
+ * Safe basename for materializing an attachment to open in a system desktop app,
+ * or null if its extension or verified content is not desktop-openable.
+ */
+export function safeDesktopFilename(file: Pick<TeamFile, 'name' | 'type'>): string | null {
+  const raw = file.name
+  if (isDenied(raw)) return null
+  const base = (raw.split(/[\\/]/).pop() ?? '')
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, '')
+    .replace(/^[\s.-]+/, '')
+    .trim()
+  let ext = extname(base).toLowerCase()
+  let candidate = base
+  if (!ext) {
+    const inferred = MIME_TO_EXT[file.type]
+    if (!inferred) return null
+    ext = inferred
+    candidate = `${candidate || 'file'}${ext}`
+  }
+  if (!DESKTOP_FILE_EXTENSIONS.has(ext)) return null
+  const requiredMime = VERIFIED_EXT_MIME[ext]
+  if (requiredMime && file.type !== requiredMime) return null
+  let stem = candidate.slice(0, candidate.length - ext.length).trim()
+  if (!stem) stem = 'file'
+  const maxStem = 200 - ext.length
+  if ([...stem].length > maxStem) stem = [...stem].slice(0, maxStem).join('')
+  const clean = `${stem}${ext}`
+  if (clean === '.' || clean === '..' || isDenied(clean)) return null
+  return clean
+}
+
+async function ensurePrivateDir(path: string): Promise<void> {
+  try {
+    const info = await lstat(path)
+    if (info.isSymbolicLink() || !info.isDirectory())
+      throw new HttpError(403, 'Refusing to open through an unsafe path.')
+    if ((info.mode & 0o777) !== 0o700) await chmod(path, 0o700)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    await mkdir(path, { recursive: true, mode: 0o700 })
+  }
+}
+
+async function pruneOpenedCache(openedRoot: string, keepId: string): Promise<void> {
+  try {
+    const names = await readdir(openedRoot)
+    if (names.length <= MAX_OPENED_CACHE) return
+    const entries = await Promise.all(
+      names
+        .filter((name) => name !== keepId)
+        .map(async (name) => {
+          const full = join(openedRoot, name)
+          const info = await lstat(full).catch(() => null)
+          return info ? { full, mtimeMs: info.mtimeMs } : null
+        }),
+    )
+    const stale = entries
+      .filter((entry): entry is { full: string; mtimeMs: number } => entry !== null)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs)
+      .slice(0, Math.max(0, names.length - MAX_OPENED_CACHE))
+    await Promise.all(stale.map((entry) => rm(entry.full, { recursive: true, force: true })))
+  } catch {
+    /* Best-effort cache pruning never fails an open. */
+  }
+}
+
+async function materializeOpenedFile(
+  dir: string,
+  row: { file: TeamFile; hash: string; path: string },
+  safeName: string,
+): Promise<string> {
+  const openedRoot = join(dir, 'opened')
+  await ensurePrivateDir(openedRoot)
+  const fileDir = join(openedRoot, row.file.id)
+  await ensurePrivateDir(fileDir)
+  const target = join(fileDir, safeName)
+  if (dirname(resolve(target)) !== resolve(fileDir))
+    throw new HttpError(403, 'Refusing to open outside the attachment folder.')
+
+  const existing = await lstat(target).catch(() => null)
+  if (existing?.isSymbolicLink()) {
+    await unlink(target)
+  } else if (existing?.isFile() && existing.size === row.file.size) {
+    const cached = await readFile(target).catch(() => null)
+    if (cached && sha256(cached) === row.hash) {
+      if ((existing.mode & 0o777) !== 0o600) await chmod(target, 0o600)
+      const now = new Date()
+      await utimes(target, now, now).catch(() => {})
+      await utimes(fileDir, now, now).catch(() => {})
+      return realpathSync(target)
+    }
+  }
+
+  const bytes = await readFile(row.path)
+  if (sha256(bytes) !== row.hash) throw new HttpError(404, 'Attachment not found.')
+  const tmp = join(fileDir, `.${randomUUID()}.tmp`)
+  const handle = await open(tmp, 'wx', 0o600)
+  try {
+    await handle.writeFile(bytes)
+    await handle.sync()
+  } catch (error) {
+    await handle.close().catch(() => {})
+    await unlink(tmp).catch(() => {})
+    throw error
+  }
+  await handle.close()
+  try {
+    await rename(tmp, target)
+  } catch (error) {
+    await unlink(tmp).catch(() => {})
+    throw error
+  }
+  const realTarget = realpathSync(target)
+  const realDir = realpathSync(fileDir)
+  if (dirname(realTarget) !== realDir)
+    throw new HttpError(403, 'Refusing to open outside the attachment folder.')
+  void pruneOpenedCache(openedRoot, row.file.id)
+  return realTarget
+}
 
 function filename(raw: string) {
   const base = raw.split(/[\\/]/).pop() ?? ''
@@ -102,11 +295,15 @@ export function registerTeamFiles(
     access,
     authorize,
     maxBytes = 10 * 1024 * 1024,
+    hostName = 'local',
+    launch,
   }: {
     dataDir: string
     access: RouteOptions
     authorize: (ctx: RequestContext) => string
     maxBytes?: number
+    hostName?: string
+    launch?: typeof launchDocument
   },
 ) {
   const dir = join(dataDir, 'team-files')
@@ -127,7 +324,7 @@ export function registerTeamFiles(
     const path = blobPath(dir, row.hash)
     const info = lstatSync(path, { throwIfNoEntry: false })
     if (!info?.isFile() || info.size !== row.file.size) return null
-    return { file: row.file, author: row.author, path }
+    return { file: row.file, author: row.author, hash: row.hash, path }
   }
 
   function attachments(project: string, author: string, ids: string[]): TeamFile[] {
@@ -174,6 +371,41 @@ export function registerTeamFiles(
       return send(ctx, row.file, row.path)
     },
     access,
+  )
+
+  router.on(
+    'POST',
+    `${route}/:fileId/open-in-app`,
+    async (ctx) => {
+      if (!isLocalDesktopRequest(ctx))
+        throw new HttpError(
+          403,
+          'Opening in a desktop app is only available when viewing Aico directly on this computer.',
+        )
+      authorize(ctx)
+      const row = lookup(ctx.params.id, ctx.params.fileId)
+      if (!row) throw new HttpError(404, 'Attachment not found.')
+      const safeName = safeDesktopFilename(row.file)
+      if (!safeName)
+        throw new HttpError(
+          415,
+          'This file can’t be opened in a desktop app. Open it in the browser or use Download.',
+        )
+      const materialized = await materializeOpenedFile(dir, row, safeName)
+      try {
+        const verified = desktopFile(hostName, materialized)
+        if (!verified || verified.path !== materialized)
+          throw new HttpError(
+            415,
+            'This file can’t be opened in a desktop app. Open it in the browser or use Download.',
+          )
+        await (launch ?? launchDocument)(verified.path)
+        return { host: hostName }
+      } catch (error) {
+        throw translate(error)
+      }
+    },
+    { ownerOnly: true },
   )
 
   return { attachments }

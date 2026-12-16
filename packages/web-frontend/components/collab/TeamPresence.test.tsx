@@ -83,8 +83,10 @@ function fixture(sessionProject = 'app') {
   }
   const actions: TeamAction[] = []
   const uploads: string[] = []
+  const openedInApp: string[] = []
   const onSession = vi.fn()
   let failSend = false
+  let failOpenInApp: string | null = null
   const respond = (arg: unknown, status = 200) =>
     new Response(JSON.stringify(arg), { status })
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
@@ -102,6 +104,11 @@ function fixture(sessionProject = 'app') {
         ],
         older: false,
       })
+    if (url.endsWith('/open-in-app')) {
+      openedInApp.push(url)
+      if (failOpenInApp) return respond({ detail: failOpenInApp }, 503)
+      return respond({ host: 'workstation' })
+    }
     if (url.endsWith('/files?roomId=room')) {
       if (!(init?.body instanceof FormData)) throw new Error('Expected upload')
       const file = init.body.get('file') as File
@@ -148,12 +155,16 @@ function fixture(sessionProject = 'app') {
     team,
     actions,
     uploads,
+    openedInApp,
     fetch,
     projects,
     client,
     result,
     fail: (value: boolean) => {
       failSend = value
+    },
+    failOpen: (detail: string | null) => {
+      failOpenInApp = detail
     },
   }
 }
@@ -337,5 +348,177 @@ it('keeps history readable without sharing an earlier draft across room changes'
   })
   await waitFor(() =>
     expect(screen.getByLabelText('Message the team')).toHaveValue(''),
+  )
+})
+
+it('opens Team chat in a separate window synchronously on click and reports blocked pop-ups', async () => {
+  const { open } = fixture()
+  await open()
+  const focus = vi.fn()
+  const openSpy = vi.fn().mockReturnValueOnce(null).mockReturnValueOnce({
+    closed: false,
+    focus,
+  })
+  vi.stubGlobal('open', openSpy)
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }))
+  expect(openSpy).toHaveBeenCalledWith(
+    '/team?project=app',
+    'aico-team',
+    'popup,width=840,height=720',
+  )
+  expect(await screen.findByRole('alert')).toHaveTextContent(/Allow pop-ups/)
+  expect(screen.getByText('Hello team')).toBeVisible()
+
+  fireEvent.click(screen.getByRole('button', { name: 'Open in new window' }))
+  expect(focus).toHaveBeenCalledOnce()
+  await waitFor(() => expect(screen.queryByText('Hello team')).toBeNull())
+})
+
+it('pastes screenshots via clipboardData.items with generated names, inline thumbnails, preview lightbox, drag-drop, and limits', async () => {
+  const createObjectURL = vi.fn(() => 'blob:shot-preview')
+  const revokeObjectURL = vi.fn()
+  const originalCreate = URL.createObjectURL
+  const originalRevoke = URL.revokeObjectURL
+  URL.createObjectURL = createObjectURL
+  URL.revokeObjectURL = revokeObjectURL
+  try {
+    const { open, team, uploads } = fixture()
+    team.maxFileBytes = 50
+    await open()
+
+    // Paste unnamed screenshot anywhere inside the Team chat container.
+    const pastedShot = new File(['png-data'], 'image.png', {
+      type: 'image/png',
+    })
+    fireEvent.paste(screen.getByRole('log', { name: 'Team messages' }), {
+      clipboardData: {
+        items: [
+          { kind: 'file', type: 'image/png', getAsFile: () => pastedShot },
+        ],
+        files: [],
+      },
+    })
+    const generated = await screen.findByText(/^screenshot-\d{8}-\d{6}\.png$/)
+    expect(generated).toBeVisible()
+    const thumbBtn = screen.getByRole('button', {
+      name: /^Preview screenshot-\d{8}-\d{6}\.png$/,
+    })
+    expect(thumbBtn.querySelector('img')).toHaveAttribute(
+      'src',
+      'blob:shot-preview',
+    )
+
+    // Preview pending screenshot in lightbox before sending, then close lightbox without closing Team dialog.
+    fireEvent.click(thumbBtn)
+    expect(
+      await screen.findByRole('button', { name: 'Close image preview' }),
+    ).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Close image preview' }))
+    expect(screen.getByText('Hello team')).toBeVisible()
+
+    // Reject oversized file before uploading.
+    const tooBig = new File([new Uint8Array(64)], 'huge.png', {
+      type: 'image/png',
+    })
+    fireEvent.drop(
+      screen.getByLabelText('Message the team').closest('form') as Element,
+      {
+        dataTransfer: { types: ['Files'], files: [tooBig] },
+      },
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(/50 B or less/)
+    expect(uploads).toHaveLength(0)
+  } finally {
+    URL.createObjectURL = originalCreate
+    URL.revokeObjectURL = originalRevoke
+  }
+})
+
+it('defaults to opening attachments in the system default app for local desktop viewers and shows fallback on error', async () => {
+  const { open, team, openedInApp, failOpen } = fixture()
+  team.desktopOpen = true
+  team.messages[0].attachments = [
+    {
+      id: 'shot-1',
+      name: 'ui.png',
+      type: 'image/png',
+      size: 512,
+      desktop: true,
+    },
+    {
+      id: 'doc-1',
+      name: 'Spec.pdf',
+      type: 'application/pdf',
+      size: 2048,
+      desktop: true,
+    },
+  ]
+  await open()
+
+  // Clicking image thumbnail opens in default app.
+  fireEvent.click(screen.getByRole('button', { name: 'ui.png' }))
+  await waitFor(() =>
+    expect(openedInApp).toContain(
+      '/api/projects/app/team/files/shot-1/open-in-app',
+    ),
+  )
+  expect(await screen.findByText('Opened in app')).toBeVisible()
+
+  // Secondary Preview button opens in-chat lightbox (with Open in app + Download).
+  fireEvent.click(screen.getByRole('button', { name: 'Preview ui.png' }))
+  expect(
+    await screen.findByRole('button', { name: 'Open in app' }),
+  ).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Close image preview' }))
+
+  // Clicking non-image PDF opens in default app; error surfaces cleanly with browser fallback.
+  failOpen('No desktop is signed in.')
+  fireEvent.click(screen.getByRole('button', { name: /Spec\.pdf/ }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'No desktop is signed in.',
+  )
+  expect(screen.getByRole('link', { name: 'Open in browser' })).toHaveAttribute(
+    'href',
+    '/api/projects/app/team/files/doc-1',
+  )
+})
+
+it('degrades cleanly to in-chat lightbox, browser tab, and download when viewing remotely over Cloudflare Access', async () => {
+  const { open, team, openedInApp } = fixture()
+  team.desktopOpen = false
+  team.messages[0].attachments = [
+    { id: 'img-r', name: 'remote.png', type: 'image/png', size: 400 },
+    { id: 'pdf-r', name: 'guide.pdf', type: 'application/pdf', size: 1200 },
+    {
+      id: 'bin-r',
+      name: 'archive.zip',
+      type: 'application/octet-stream',
+      size: 900,
+    },
+  ]
+  await open()
+
+  // Clicking image opens in-chat lightbox, never calling /open-in-app.
+  fireEvent.click(screen.getByRole('button', { name: 'remote.png' }))
+  expect(
+    await screen.findByRole('dialog', { name: 'remote.png' }),
+  ).toBeVisible()
+  expect(screen.queryByRole('button', { name: 'Open in app' })).toBeNull()
+  expect(openedInApp).toEqual([])
+  fireEvent.click(screen.getByRole('button', { name: 'Close image preview' }))
+
+  // PDF links to inline browser view; download-only binary links directly to ?download=1.
+  expect(screen.getByRole('link', { name: /^guide\.pdf/ })).toHaveAttribute(
+    'href',
+    '/api/projects/app/team/files/pdf-r',
+  )
+  expect(screen.getByRole('link', { name: /^archive\.zip/ })).toHaveAttribute(
+    'href',
+    '/api/projects/app/team/files/bin-r?download=1',
+  )
+  expect(screen.getByLabelText('Download guide.pdf')).toHaveAttribute(
+    'href',
+    '/api/projects/app/team/files/pdf-r?download=1',
   )
 })

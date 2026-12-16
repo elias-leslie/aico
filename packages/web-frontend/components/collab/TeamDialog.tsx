@@ -1,19 +1,21 @@
 'use client'
 
 import * as Dialog from '@radix-ui/react-dialog'
-import { ArrowUpRight, Users, X } from 'lucide-react'
+import { ArrowUpRight, SquareArrowOutUpRight, Users, X } from 'lucide-react'
 import { useCallback, useRef, useState } from 'react'
-import type { Team, TeamAction, TeamProject } from '@/lib/api/project-team'
+import type { Team, TeamProject } from '@/lib/api/project-team'
 import { shortWhen } from '@/lib/short-when'
+import { canOpenSideWindow } from '@/lib/utils/device'
 import styles from './Team.module.css'
-import { emptyDraft, TeamComposer, type TeamDraft } from './TeamComposer'
+import {
+  emptyDraft,
+  TeamComposer,
+  type TeamComposerHandle,
+  type TeamDraft,
+} from './TeamComposer'
 import { TeamMessages } from './TeamMessages'
-
-type Act = (
-  body:
-    | Extract<TeamAction, { action: 'read' | 'send' }>
-    | { action: 'focus'; focus: string; roomId: string },
-) => Promise<void>
+import { extractClipboardFiles } from './team-clipboard'
+import { openTeamWindow, type TeamAct } from './use-team'
 
 function Members({
   team,
@@ -21,7 +23,7 @@ function Members({
   onSession,
 }: {
   team: Team
-  act: Act
+  act: TeamAct
   onSession: (id: string) => void
 }) {
   const [focus, setFocus] = useState<string | null>(null)
@@ -134,6 +136,190 @@ function Members({
   )
 }
 
+export interface TeamViewProps {
+  project: TeamProject
+  projects: TeamProject[]
+  select: (id: string | null) => void
+  team: Team | null
+  visible: boolean
+  error: boolean
+  retry: () => void
+  act: TeamAct
+  onSession: (id: string) => void
+  standalone?: boolean
+  onPopOut?: () => void
+  popOutBlocked?: boolean
+}
+
+/** Shared Team chat surface rendered identically inside the in-app dialog and
+ * the standalone `/team` window. */
+export function TeamView({
+  project,
+  projects,
+  select,
+  team,
+  visible,
+  error,
+  retry,
+  act,
+  onSession,
+  standalone = false,
+  onPopOut,
+  popOutBlocked = false,
+}: TeamViewProps) {
+  const [people, setPeople] = useState(false)
+  const [drafts, setDrafts] = useState<Record<string, TeamDraft>>({})
+  const composerRef = useRef<TeamComposerHandle | null>(null)
+  const roomId = team?.roomId ?? ''
+  const [archive, setArchive] = useState<string | null>(null)
+  const local = !!team?.localHistory && archive === roomId
+  const read = useCallback(
+    (ids: string[]) => act({ action: 'read', ids, roomId }),
+    [act, roomId],
+  )
+  const draftKey = JSON.stringify([project.id, roomId])
+  const draft = drafts[draftKey] ?? emptyDraft
+  const save = (next: TeamDraft) =>
+    setDrafts((current) => ({ ...current, [draftKey]: next }))
+  const online = team?.members
+    .filter((m) => m.state === 'online' && m.id !== team.me)
+    .map((m) => m.name)
+  const showPopOut = !standalone && !!onPopOut && canOpenSideWindow()
+
+  return (
+    <div
+      className={styles.surface}
+      onPaste={(event) => {
+        if (local || !team?.canSend) return
+        const pasted = extractClipboardFiles(event.clipboardData)
+        if (!pasted.length) return
+        event.preventDefault()
+        composerRef.current?.addFiles(pasted)
+        composerRef.current?.focus()
+      }}
+    >
+      <header className={styles.top}>
+        {standalone ? (
+          <h1>Team chat</h1>
+        ) : (
+          <Dialog.Title>Team chat</Dialog.Title>
+        )}
+        {projects.length > 1 ? (
+          <select
+            aria-label="Project"
+            value={project.id}
+            onChange={(event) => select(event.target.value)}
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+                {p.unread ? ` · ${p.unread} unread` : ''}
+                {p.online && p.id !== project.id ? ` · ${p.online} online` : ''}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <strong title={project.name}>{project.name}</strong>
+        )}
+        {showPopOut && (
+          <button
+            type="button"
+            className="lantern-icon-btn"
+            aria-label="Open in new window"
+            title="Open in new window"
+            onClick={onPopOut}
+          >
+            <SquareArrowOutUpRight size={17} aria-hidden />
+          </button>
+        )}
+        {!standalone && (
+          <Dialog.Close
+            className="lantern-icon-btn"
+            aria-label="Close team chat"
+          >
+            <X size={18} aria-hidden />
+          </Dialog.Close>
+        )}
+      </header>
+      {popOutBlocked && (
+        <p className={styles.popOutAlert} role="alert">
+          Allow pop-ups for Aico to open Team chat in a separate window.
+        </p>
+      )}
+      {error ? (
+        <div className={styles.empty} role="alert">
+          Couldn’t reach this project.{' '}
+          <button className="lantern-btn small" type="button" onClick={retry}>
+            Retry
+          </button>
+        </div>
+      ) : !team ? (
+        <p className={styles.empty} role="status">
+          Loading team…
+        </p>
+      ) : (
+        <>
+          <button
+            type="button"
+            className={styles.mobilePeople}
+            aria-expanded={people}
+            onClick={() => setPeople(!people)}
+          >
+            <Users size={16} aria-hidden />
+            <span>
+              {online?.length
+                ? `${online.join(', ')} online`
+                : 'Project activity'}
+            </span>
+            <b>{people ? 'Back to chat' : 'People'}</b>
+          </button>
+          <div className={styles.body} key={draftKey} data-people={people}>
+            <Members team={team} act={act} onSession={onSession} />
+            <section
+              className={styles.chat}
+              aria-label={`${project.name} chat`}
+            >
+              {team.localHistory && (
+                <button
+                  type="button"
+                  className="lantern-btn small ghost"
+                  onClick={() => setArchive(local ? null : roomId)}
+                >
+                  {local ? 'Back to team chat' : 'Earlier messages on this hub'}
+                </button>
+              )}
+              <TeamMessages
+                key={local ? 'local' : 'current'}
+                local={local}
+                team={team}
+                project={project.id}
+                visible={visible}
+                read={read}
+              />
+              {local ? (
+                <p className={styles.empty}>
+                  Only the original participants can read this history.
+                </p>
+              ) : team.canSend ? (
+                <TeamComposer
+                  project={project.id}
+                  team={team}
+                  draft={draft}
+                  save={save}
+                  send={act}
+                  composerRef={composerRef}
+                />
+              ) : (
+                <p className={styles.empty}>This chat is read-only for you.</p>
+              )}
+            </section>
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 export function TeamDialog({
   project,
   projects,
@@ -152,34 +338,29 @@ export function TeamDialog({
   visible: boolean
   error: boolean
   retry: () => void
-  act: Act
+  act: TeamAct
   onSession: (id: string) => void
 }) {
-  const [people, setPeople] = useState(false)
-  const [drafts, setDrafts] = useState<Record<string, TeamDraft>>({})
-  const roomId = team?.roomId ?? ''
-  const [archive, setArchive] = useState<string | null>(null)
-  const local = !!team?.localHistory && archive === roomId
-  const read = useCallback(
-    (ids: string[]) => act({ action: 'read', ids, roomId }),
-    [act, roomId],
-  )
+  const [popOutBlocked, setPopOutBlocked] = useState(false)
   const opener = useRef<HTMLElement | null>(null)
   if (!project) return null
-  const draftKey = JSON.stringify([project.id, roomId])
-  const draft = drafts[draftKey] ?? emptyDraft
-  const save = (next: TeamDraft) =>
-    setDrafts((current) => ({ ...current, [draftKey]: next }))
-  const online = team?.members
-    .filter((m) => m.state === 'online' && m.id !== team.me)
-    .map((m) => m.name)
+
+  const popOut = () => {
+    if (openTeamWindow(project.id)) {
+      setPopOutBlocked(false)
+      select(null)
+    } else {
+      setPopOutBlocked(true)
+    }
+  }
+
   return (
     <Dialog.Root
       open
       onOpenChange={(open) => {
         if (!open) {
+          setPopOutBlocked(false)
           select(null)
-          setPeople(false)
         }
       }}
     >
@@ -198,111 +379,22 @@ export function TeamDialog({
             }
           }}
         >
-          <header className={styles.top}>
-            <Dialog.Title>Team chat</Dialog.Title>
-            {projects.length > 1 ? (
-              <select
-                aria-label="Project"
-                value={project.id}
-                onChange={(event) => select(event.target.value)}
-              >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {p.unread ? ` · ${p.unread} unread` : ''}
-                    {p.online && p.id !== project.id
-                      ? ` · ${p.online} online`
-                      : ''}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <strong title={project.name}>{project.name}</strong>
-            )}
-            <Dialog.Close
-              className="lantern-icon-btn"
-              aria-label="Close team chat"
-            >
-              <X size={18} aria-hidden />
-            </Dialog.Close>
-          </header>
-          {error ? (
-            <div className={styles.empty} role="alert">
-              Couldn’t reach this project.{' '}
-              <button
-                className="lantern-btn small"
-                type="button"
-                onClick={retry}
-              >
-                Retry
-              </button>
-            </div>
-          ) : !team ? (
-            <p className={styles.empty} role="status">
-              Loading team…
-            </p>
-          ) : (
-            <>
-              <button
-                type="button"
-                className={styles.mobilePeople}
-                aria-expanded={people}
-                onClick={() => setPeople(!people)}
-              >
-                <Users size={16} aria-hidden />
-                <span>
-                  {online?.length
-                    ? `${online.join(', ')} online`
-                    : 'Project activity'}
-                </span>
-                <b>{people ? 'Back to chat' : 'People'}</b>
-              </button>
-              <div className={styles.body} key={draftKey} data-people={people}>
-                <Members team={team} act={act} onSession={onSession} />
-                <section
-                  className={styles.chat}
-                  aria-label={`${project.name} chat`}
-                >
-                  {team.localHistory && (
-                    <button
-                      type="button"
-                      className="lantern-btn small ghost"
-                      onClick={() => setArchive(local ? null : roomId)}
-                    >
-                      {local
-                        ? 'Back to team chat'
-                        : 'Earlier messages on this hub'}
-                    </button>
-                  )}
-                  <TeamMessages
-                    key={local ? 'local' : 'current'}
-                    local={local}
-                    team={team}
-                    project={project.id}
-                    visible={visible}
-                    read={read}
-                  />
-                  {local ? (
-                    <p className={styles.empty}>
-                      Only the original participants can read this history.
-                    </p>
-                  ) : team.canSend ? (
-                    <TeamComposer
-                      project={project.id}
-                      team={team}
-                      draft={draft}
-                      save={save}
-                      send={act}
-                    />
-                  ) : (
-                    <p className={styles.empty}>
-                      This chat is read-only for you.
-                    </p>
-                  )}
-                </section>
-              </div>
-            </>
-          )}
+          <TeamView
+            project={project}
+            projects={projects}
+            select={(id) => {
+              setPopOutBlocked(false)
+              select(id)
+            }}
+            team={team}
+            visible={visible}
+            error={error}
+            retry={retry}
+            act={act}
+            onSession={onSession}
+            onPopOut={popOut}
+            popOutBlocked={popOutBlocked}
+          />
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

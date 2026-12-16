@@ -100,6 +100,40 @@
   font: 14px / 1.45 var(--font-ui);
   --quiet: color-mix(in srgb, var(--mist) 76%, var(--bone));
 }
+.standalone {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: var(--terminal-viewport-height, 100dvh);
+  background: var(--rim);
+  color: var(--bone);
+  overflow: hidden;
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  font: 14px / 1.45 var(--font-ui);
+  --quiet: color-mix(in srgb, var(--mist) 76%, var(--bone));
+}
+.surface {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+}
+.popOutAlert {
+  margin: 0;
+  padding: 8px 18px;
+  font-size: 13px;
+  color: var(--term-error-text);
+  border-bottom: 1px solid var(--paper-veil);
+}
+.projectChoices {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
 .top {
   display: flex;
   flex: none;
@@ -108,6 +142,7 @@
   padding: 12px 14px 12px 20px;
   border-bottom: 1px solid var(--paper-veil);
 }
+.top h1,
 .top h2 {
   margin: 0;
   white-space: nowrap;
@@ -240,6 +275,7 @@
   font-size: 12px;
 }
 .sheet small,
+.standalone small,
 .thread time,
 .remote,
 .empty,
@@ -253,34 +289,88 @@
   text-align: center;
   font-size: 14px;
 }
+.fileWrap {
+  margin-top: 6px;
+}
 .file,
-.file a,
+.fileMain,
 .remote a {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 .file {
-  margin-top: 6px;
   background: var(--paper);
   border-radius: 10px;
   padding-right: 6px;
   font-size: 13px;
 }
-.file a:first-child {
+.fileMain {
   padding: 8px 10px;
   flex: 1;
   min-width: 0;
+  text-align: left;
+  color: inherit;
 }
-.file small {
+.fileCard {
+  margin-top: 8px;
+  max-width: min(360px, 100%);
+  background: var(--paper);
+  border: 1px solid var(--paper-veil);
+  border-radius: 10px;
+  overflow: hidden;
+  font-size: 13px;
+}
+.fileThumb {
+  display: flex;
+  width: 100%;
+  justify-content: center;
+  padding: 6px;
+  background: var(--ink);
+  cursor: pointer;
+}
+.fileThumb:hover {
+  background: var(--paper-veil);
+}
+.fileThumb img {
   display: block;
-}
-.file img {
-  flex: none;
-  width: 45%;
-  max-height: 180px;
+  max-width: 100%;
+  max-height: 240px;
   border-radius: 6px;
   object-fit: contain;
+}
+.fileMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+}
+.fileInfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.fileInfo > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fileActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+.fileError {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--term-error-text);
+  border-top: 1px solid var(--paper-veil);
 }
 .remote a {
   padding: 6px 0;
@@ -291,6 +381,10 @@
   border-top: 1px solid var(--paper-veil);
   max-height: 62%;
   overflow-y: auto;
+}
+.compose[data-dragging="true"] {
+  background: var(--term-accent-soft);
+  box-shadow: inset 0 0 0 2px var(--lantern);
 }
 .input {
   display: flex;
@@ -342,32 +436,141 @@
 .pending {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 6px;
   padding: 0;
-  margin: 0 0 6px;
+  margin: 0 0 8px;
 }
 .pending li {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   max-width: 100%;
-  padding-left: 6px;
+  padding: 4px 4px 4px 6px;
   border: 1px solid var(--paper-veil);
   border-radius: 8px;
+  background: var(--paper);
   font-size: 13px;
 }
-.pending img {
-  object-fit: cover;
-  border-radius: 5px;
+.pendingThumb {
+  flex: none;
+  padding: 0;
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--ink);
+  cursor: pointer;
 }
-.sheet [role="alert"] {
+.pendingThumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.pendingInfo {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 180px;
+}
+.pendingInfo span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sheet [role="alert"],
+.standalone [role="alert"] {
   color: var(--term-error-text);
   padding: 6px;
 }
 .sheet :is(button, a, select):focus-visible,
+.standalone :is(button, a, select):focus-visible,
+.lightbox :is(button, a):focus-visible,
 .launch:focus-visible {
   outline: 2px solid var(--lantern);
   outline-offset: -2px;
+}
+.lightboxOverlay {
+  position: fixed;
+  inset: 0;
+  background: var(--scrim);
+  z-index: 10020;
+}
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 10021;
+  display: flex;
+  flex-direction: column;
+  background: var(--ink);
+  color: var(--bone);
+  outline: none;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  font: 14px / 1.45 var(--font-ui);
+}
+.lightboxTop {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px 8px 16px;
+  background: var(--rim);
+  border-bottom: 1px solid var(--frame-edge);
+}
+.lightboxTitle {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.lightboxTitle h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.lightboxTitle small {
+  flex: none;
+  color: var(--mist);
+  font-size: 12px;
+}
+.lightboxActions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+.lightboxError {
+  margin: 0;
+  padding: 8px 16px;
+  font-size: 13px;
+  color: var(--term-error-text);
+  background: var(--rim);
+  border-bottom: 1px solid var(--paper-veil);
+}
+.lightboxBody {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px;
+}
+.lightboxBody img {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
+}
+.lightboxBody[data-zoom="true"] img {
+  max-width: none;
+  max-height: none;
 }
 @media (max-width: 640px), (pointer: coarse) {
   .launch[data-compact="true"],
@@ -376,11 +579,14 @@
     min-height: 44px;
   }
   .sheet :is(button, a, select),
+  .standalone :is(button, a, select),
   .notify label {
     min-height: 44px;
   }
   .sheet textarea,
-  .sheet select {
+  .sheet select,
+  .standalone textarea,
+  .standalone select {
     font-size: 16px;
   }
 }
@@ -397,6 +603,7 @@
     padding: 5px 7px 5px 14px;
     gap: 6px;
   }
+  .top h1,
   .top h2 {
     font-size: 18px;
   }

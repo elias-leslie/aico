@@ -24,6 +24,7 @@ export interface TeamFile {
   name: string
   type: string
   size: number
+  desktop?: boolean
 }
 
 export interface TeamMessage {
@@ -50,6 +51,8 @@ export interface Team {
   canSend: boolean
   me: string
   remote: boolean
+  desktopOpen?: boolean
+  maxFileBytes?: number
   members: TeamMember[]
   messages: TeamMessage[]
   unread: number
@@ -130,5 +133,13 @@ export function uploadTeamFile(project: string, file: File, roomId: string) {
     `${teamPath(project)}/files?roomId=${encodeURIComponent(roomId)}`,
     { method: 'POST', body },
     'Couldn’t upload the file.',
+  )
+}
+
+export function openTeamFileInApp(project: string, id: string) {
+  return apiFetch<{ host: string }>(
+    `${teamFileUrl(project, id)}/open-in-app`,
+    { method: 'POST' },
+    'Couldn’t open this file in its default app. Open it in the browser or use Download.',
   )
 }

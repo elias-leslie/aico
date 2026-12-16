@@ -1,9 +1,10 @@
 'use client'
 
 import { useInfiniteQuery } from '@tanstack/react-query'
-import { Download, ExternalLink, FileText } from 'lucide-react'
+import { Download, ExternalLink, FileText, Maximize2 } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
+  openTeamFileInApp,
   type Team,
   type TeamFile,
   type TeamMessage,
@@ -11,7 +12,10 @@ import {
   teamHistory,
 } from '@/lib/api/project-team'
 import { shortWhen } from '@/lib/short-when'
+import { canOpenSideWindow } from '@/lib/utils/device'
 import styles from './Team.module.css'
+import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
+import { formatFileSize, isPreviewableImageType } from './team-clipboard'
 
 const delivery = {
   saved: 'Saved here',
@@ -20,42 +24,229 @@ const delivery = {
   local: 'Sent',
 }
 
-function FileTile({ item, project }: { item: TeamFile; project: string }) {
+function FileTile({
+  item,
+  project,
+  desktopOpen,
+  onPreview,
+}: {
+  item: TeamFile
+  project: string
+  desktopOpen: boolean
+  onPreview: (image: LightboxImage) => void
+}) {
   const url = teamFileUrl(project, item.id)
+  const downloadHref = `${url}?download=1`
   const [failed, setFailed] = useState(false)
-  const image = /^image\/(png|gif|webp|jpeg)$/i.test(item.type)
-  return (
-    <div className={styles.file}>
-      <a target="_blank" rel="noreferrer" href={url}>
-        {image && !failed ? (
+  const [openState, setOpenState] = useState<'ready' | 'opening' | 'opened'>(
+    'ready',
+  )
+  const [openError, setOpenError] = useState<string | null>(null)
+  const image = isPreviewableImageType(item.type)
+  const canInlineOpen = item.type !== 'application/octet-stream'
+  const desktopDefault = Boolean(
+    desktopOpen && item.desktop && canOpenSideWindow(),
+  )
+
+  useEffect(() => {
+    if (openState !== 'opened') return
+    const timer = window.setTimeout(() => setOpenState('ready'), 1800)
+    return () => window.clearTimeout(timer)
+  }, [openState])
+
+  const openInApp = async () => {
+    if (openState === 'opening') return
+    setOpenError(null)
+    setOpenState('opening')
+    try {
+      await openTeamFileInApp(project, item.id)
+      setOpenState('opened')
+    } catch (error) {
+      setOpenState('ready')
+      setOpenError(
+        error instanceof Error
+          ? error.message
+          : 'Couldn’t open this file in its default app.',
+      )
+    }
+  }
+
+  const previewImage: LightboxImage = {
+    name: item.name,
+    src: url,
+    size: item.size,
+    openHref: url,
+    downloadHref,
+    ...(desktopDefault ? { onOpenInApp: openInApp } : {}),
+  }
+
+  const statusText =
+    openState === 'opening'
+      ? 'Opening…'
+      : openState === 'opened'
+        ? 'Opened in app'
+        : failed
+          ? 'Preview unavailable'
+          : formatFileSize(item.size)
+
+  if (image && !failed) {
+    return (
+      <div className={styles.fileCard}>
+        <button
+          type="button"
+          className={styles.fileThumb}
+          disabled={desktopDefault && openState === 'opening'}
+          title={
+            desktopDefault
+              ? `Open ${item.name} in default app`
+              : `Preview ${item.name}`
+          }
+          onClick={() => {
+            if (desktopDefault) void openInApp()
+            else onPreview(previewImage)
+          }}
+        >
+          {/* biome-ignore lint/performance/noImgElement: private authenticated attachment */}
           <img
             loading="lazy"
             src={url}
             alt={item.name}
             onError={() => setFailed(true)}
           />
-        ) : (
-          <FileText size={18} aria-hidden />
+        </button>
+        <div className={styles.fileMeta}>
+          <span className={styles.fileInfo}>
+            <span title={item.name}>{item.name}</span>
+            <small aria-live="polite">{statusText}</small>
+          </span>
+          <div className={styles.fileActions}>
+            {desktopDefault && (
+              <button
+                type="button"
+                className="lantern-icon-btn compact"
+                aria-label={`Preview ${item.name}`}
+                title="Preview in chat"
+                onClick={() => onPreview(previewImage)}
+              >
+                <Maximize2 size={15} aria-hidden />
+              </button>
+            )}
+            <a
+              className="lantern-icon-btn compact"
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={`Open ${item.name} in new tab`}
+              title="Open in new tab"
+            >
+              <ExternalLink size={15} aria-hidden />
+            </a>
+            <a
+              className="lantern-icon-btn compact"
+              href={downloadHref}
+              aria-label={`Download ${item.name}`}
+              title="Download"
+              download={item.name}
+            >
+              <Download size={16} aria-hidden />
+            </a>
+          </div>
+        </div>
+        {openError && (
+          <div className={styles.fileError} role="alert">
+            <span>{openError}</span>
+            <button
+              type="button"
+              className="lantern-btn small ghost"
+              onClick={() => onPreview(previewImage)}
+            >
+              View here
+            </button>
+          </div>
         )}
-        <span>
-          {item.name}
-          <small>
-            {failed
-              ? 'Preview unavailable'
-              : item.size < 1024
-                ? `${item.size} B`
-                : `${Math.ceil(item.size / 1024)} KB`}
-          </small>
-        </span>
-      </a>
-      <a
-        className="lantern-icon-btn compact"
-        href={`${url}?download=1`}
-        aria-label={`Download ${item.name}`}
-        download
-      >
-        <Download size={16} aria-hidden />
-      </a>
+      </div>
+    )
+  }
+
+  return (
+    <div className={styles.fileWrap}>
+      <div className={styles.file}>
+        {desktopDefault ? (
+          <button
+            type="button"
+            className={styles.fileMain}
+            disabled={openState === 'opening'}
+            title={`Open ${item.name} in default app`}
+            onClick={() => void openInApp()}
+          >
+            <FileText size={18} aria-hidden />
+            <span className={styles.fileInfo}>
+              <span title={item.name}>{item.name}</span>
+              <small aria-live="polite">{statusText}</small>
+            </span>
+          </button>
+        ) : (
+          <a
+            className={styles.fileMain}
+            target={canInlineOpen ? '_blank' : undefined}
+            rel={canInlineOpen ? 'noreferrer' : undefined}
+            href={canInlineOpen ? url : downloadHref}
+            download={canInlineOpen ? undefined : item.name}
+          >
+            <FileText size={18} aria-hidden />
+            <span className={styles.fileInfo}>
+              <span title={item.name}>{item.name}</span>
+              <small>{statusText}</small>
+            </span>
+          </a>
+        )}
+        <div className={styles.fileActions}>
+          {desktopDefault && canInlineOpen && (
+            <a
+              className="lantern-icon-btn compact"
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+              aria-label={`Open ${item.name} in browser`}
+              title="Open in browser"
+            >
+              <ExternalLink size={15} aria-hidden />
+            </a>
+          )}
+          <a
+            className="lantern-icon-btn compact"
+            href={downloadHref}
+            aria-label={`Download ${item.name}`}
+            title="Download"
+            download={item.name}
+          >
+            <Download size={16} aria-hidden />
+          </a>
+        </div>
+      </div>
+      {openError && (
+        <div className={styles.fileError} role="alert">
+          <span>{openError}</span>
+          {canInlineOpen ? (
+            <a
+              className="lantern-btn small ghost"
+              href={url}
+              target="_blank"
+              rel="noreferrer"
+            >
+              Open in browser
+            </a>
+          ) : (
+            <a
+              className="lantern-btn small ghost"
+              href={downloadHref}
+              download={item.name}
+            >
+              Download
+            </a>
+          )}
+        </div>
+      )}
     </div>
   )
 }
@@ -100,6 +291,7 @@ export function TeamMessages({
   const nearEnd = useRef(true)
   const initialized = useRef(false)
   const [failed, setFailed] = useState(false)
+  const [lightbox, setLightbox] = useState<LightboxImage | null>(null)
   // Keep the page boundary fixed only while reading older pages. If the
   // entire visible window rotated offline, start from the latest page again.
   const [scrollback, setScrollback] = useState<TeamMessage[]>([])
@@ -204,6 +396,8 @@ export function TeamMessages({
     return () => observer.disconnect()
   }, [visible, read, unread, failed, older.length])
 
+  const desktopOpen = Boolean(team.desktopOpen)
+
   return (
     <>
       <div
@@ -281,7 +475,13 @@ export function TeamMessages({
                 </small>
               )}
               {message.attachments.map((item) => (
-                <FileTile key={item.id} item={item} project={project} />
+                <FileTile
+                  key={item.id}
+                  item={item}
+                  project={project}
+                  desktopOpen={desktopOpen}
+                  onPreview={setLightbox}
+                />
               ))}
               {message.remoteFiles && message.remoteFiles.count > 0 && (
                 <RemoteFiles files={message.remoteFiles} />
@@ -303,6 +503,9 @@ export function TeamMessages({
             Retry
           </button>
         </div>
+      )}
+      {lightbox && (
+        <TeamImageLightbox image={lightbox} onClose={() => setLightbox(null)} />
       )}
     </>
   )

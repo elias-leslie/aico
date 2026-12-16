@@ -1,6 +1,5 @@
 'use client'
 
-import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { MessageCircle, X } from 'lucide-react'
 import {
   createContext,
@@ -14,17 +13,16 @@ import {
   useRef,
   useState,
 } from 'react'
-import {
-  type Team,
-  type TeamAction,
-  type TeamProject,
-  teamAction,
-  teamProjects,
-} from '@/lib/api/project-team'
-import { isPermanentRefusal } from '@/lib/api-fetch'
+import type { TeamProject } from '@/lib/api/project-team'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import { useFrame } from '../frame/FrameContext'
 import styles from './Team.module.css'
+import {
+  EMPTY_STRINGS,
+  useProjectPresence,
+  useTeamProjects,
+  useVisible,
+} from './use-team'
 
 const LazyTeamDialog = lazy(() =>
   import('./TeamDialog').then((mod) => ({ default: mod.TeamDialog })),
@@ -101,115 +99,6 @@ export function TeamButton({
   )
 }
 
-function useVisible() {
-  const [visible, setVisible] = useState(
-    () => typeof document === 'undefined' || !document.hidden,
-  )
-  useEffect(() => {
-    const sync = () => setVisible(!document.hidden)
-    sync()
-    document.addEventListener('visibilitychange', sync)
-    return () => document.removeEventListener('visibilitychange', sync)
-  }, [])
-  return visible
-}
-
-function useProjectPresence(project: string, actor: string, visible: boolean) {
-  const client = useQueryClient()
-  const lastInput = useRef(Date.now())
-  const [viewId] = useState(() => crypto.randomUUID?.())
-  const key = useMemo(() => ['project-team', actor, project], [actor, project])
-  const query = useQuery({
-    queryKey: key,
-    enabled: !!project && visible,
-    retry: false,
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-    queryFn: async ({ signal }): Promise<Team> => {
-      const previous = client.getQueryData<Team>(key)
-      const next = await teamAction(
-        project,
-        {
-          action: 'heartbeat',
-          viewId,
-          knownRevision: previous?.revision,
-          active: Date.now() - lastInput.current < 60_000,
-        },
-        signal,
-      )
-      if (
-        next.unchanged &&
-        previous &&
-        next.roomId === previous.roomId &&
-        next.revision === previous.revision
-      )
-        return { ...next, messages: previous.messages }
-      return next
-    },
-    refetchInterval: (q) =>
-      isPermanentRefusal(q.state.error)
-        ? false
-        : (q.state.data?.heartbeatMs ?? 5000),
-    gcTime: 0,
-  })
-  useEffect(() => {
-    if (!visible || !project) return
-    const active = () => {
-      lastInput.current = Date.now()
-    }
-    active()
-    const events = [
-      'keydown',
-      'pointerdown',
-      'pointermove',
-      'wheel',
-      'touchstart',
-      'focus',
-    ]
-    for (const event of events)
-      window.addEventListener(event, active, { passive: true })
-    const leave = () => {
-      void teamAction(project, { action: 'leave', viewId }).catch(() => {})
-    }
-    window.addEventListener('pagehide', leave)
-    return () => {
-      for (const event of events) window.removeEventListener(event, active)
-      window.removeEventListener('pagehide', leave)
-      leave()
-    }
-  }, [project, visible, viewId])
-
-  const act = useCallback(
-    async (
-      body:
-        | Extract<TeamAction, { action: 'send' | 'read' }>
-        | { action: 'focus'; focus: string; roomId: string },
-    ) => {
-      const next = await teamAction(
-        project,
-        body.action === 'focus'
-          ? {
-              action: 'heartbeat',
-              viewId,
-              active: true,
-              focus: body.focus,
-              roomId: body.roomId,
-            }
-          : body,
-      )
-      // A heartbeat already in flight can predate this action.
-      await client.cancelQueries({ queryKey: key })
-      client.setQueryData(key, next)
-      void client.invalidateQueries({ queryKey: ['team-projects', actor] })
-    },
-    [project, actor, key, viewId, client],
-  )
-  return { query, act }
-}
-
-const EMPTY_TEAM_PROJECTS: TeamProject[] = []
-const EMPTY_STRINGS: string[] = []
-
 /** Query the authorized project list once per frame. Never infer membership
  * from project IDs, open sessions or the ability to edit project records. */
 export function TeamPresence({
@@ -229,25 +118,10 @@ export function TeamPresence({
   const [openedForActor, setOpenedForActor] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const latest = useRef<Map<string, string | null> | null>(null)
-  const summary = useQuery({
-    queryKey: ['team-projects', actor],
-    enabled: auth.status === 'ready' && visible,
-    queryFn: ({ signal }) => teamProjects(signal),
-    retry: false,
-    staleTime: 0,
-    refetchOnWindowFocus: true,
-    refetchInterval: (q) =>
-      isPermanentRefusal(q.state.error) || !q.state.data?.length
-        ? false
-        : 10_000,
-    gcTime: 0,
-  })
-  const projects = useMemo(
-    () =>
-      auth.status === 'ready' && !isPermanentRefusal(summary.error)
-        ? (summary.data ?? EMPTY_TEAM_PROJECTS)
-        : EMPTY_TEAM_PROJECTS,
-    [auth.status, summary.data, summary.error],
+  const { summary, projects } = useTeamProjects(
+    actor,
+    auth.status === 'ready',
+    visible,
   )
   const page =
     frame?.page &&

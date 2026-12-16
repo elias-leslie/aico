@@ -118,7 +118,10 @@ function fixture() {
       identity: { key: keys[hostName].privateKey, publicKey: devices[hostName].publicKey },
       now: () => clock,
     })
-    async function chat(pageSize?: number) {
+    async function chat(
+      pageSize?: number,
+      extra?: { launch?: (path: string) => Promise<void>; canOpenDesktop?: () => boolean },
+    ) {
       const sessions: Partial<SessionDescriptor>[] = []
       const peers: { name: string; pin: string; read: () => Promise<unknown> }[] = []
       const receive = vi.fn<(notice: unknown, via: 'local') => unknown>()
@@ -136,6 +139,8 @@ function fixture() {
         notifier: { receive },
         teamPeers: () => peers,
         tether: { listSessions: async () => sessions as SessionDescriptor[] },
+        launch: extra?.launch,
+        canOpenDesktop: extra?.canOpenDesktop,
       })
       let caller = owner
       const server = createServer((req, res) => {
@@ -990,4 +995,85 @@ it('pages by date and ID, tracks new arrivals separately, and reuses unchanged c
   await request({ action: 'read', ids: [ids[1]] })
   expect(await request(pulse)).toMatchObject({ unchanged: false, unread: 2 })
   expect((await unread()).projects[0].notified).toBe(false)
+})
+
+it('enables desktop attachment open only for local owner sessions and enforces message membership', async () => {
+  const { hub } = fixture()
+  const a = hub('alpha')
+  const launch = vi.fn(async (_path: string) => {})
+  let desktopAvailable = true
+  const { request, local } = await a.chat(undefined, {
+    launch,
+    canOpenDesktop: () => desktopAvailable,
+  })
+  local()
+  const localOwner: RequestUser = { ...owner, mode: 'local' }
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex')
+  const uploadForm = (bytes: Buffer | string, name: string, type: string) => {
+    const form = new FormData()
+    form.append('file', new Blob([bytes], { type }), name)
+    return form
+  }
+
+  // Collaborator uploads a screenshot and an HTML file, but has not sent them yet.
+  const shot = await request(
+    uploadForm(png, 'bug-screen.png', 'image/png'),
+    editor,
+    200,
+    '/projects/app/team/files',
+  )
+  const html = await request(
+    uploadForm('<script>x</script>', 'bad.html', 'text/html'),
+    editor,
+    200,
+    '/projects/app/team/files',
+  )
+
+  // Unsent files cannot be opened even by the local owner (teamHasFile enforced).
+  await request({}, localOwner, 403, `/projects/app/team/files/${shot.id}/open-in-app`)
+
+  // Once sent in chat, local owner sees desktopOpen: true and desktop: true only on safe files.
+  await request(
+    {
+      action: 'send',
+      id: randomUUID(),
+      text: 'Look at this screenshot',
+      attachments: [shot.id, html.id],
+      notify: [],
+    },
+    editor,
+  )
+  const localSnap = await request(undefined, localOwner)
+  expect(localSnap.desktopOpen).toBe(true)
+  expect(localSnap.messages[0].attachments).toEqual([{ ...shot, desktop: true }, html])
+
+  // Local owner opens the collaborator's screenshot in the system default app.
+  const opened = await request(
+    {},
+    localOwner,
+    200,
+    `/projects/app/team/files/${shot.id}/open-in-app`,
+  )
+  expect(opened).toEqual({ host: 'alpha' })
+  expect(launch).toHaveBeenCalledTimes(1)
+  expect(launch.mock.calls[0][0]).toMatch(/team-files\/opened\/.*\/bug-screen\.png$/)
+
+  // HTML attachment is still refused with 415.
+  await request({}, localOwner, 415, `/projects/app/team/files/${html.id}/open-in-app`)
+
+  // Remote owner (Cloudflare Access) and collaborator never get desktopOpen and are refused 403.
+  const remoteSnap = await request(undefined, owner)
+  expect(remoteSnap.desktopOpen).toBe(false)
+  expect(remoteSnap.messages[0].attachments).toEqual([shot, html])
+  await request({}, owner, 403, `/projects/app/team/files/${shot.id}/open-in-app`)
+
+  const collabSnap = await request(undefined, editor)
+  expect(collabSnap.desktopOpen).toBe(false)
+  expect(collabSnap.messages[0].attachments).toEqual([shot, html])
+  await request({}, editor, 403, `/projects/app/team/files/${shot.id}/open-in-app`)
+
+  // Headless local server advertises desktopOpen: false.
+  desktopAvailable = false
+  expect((await request(undefined, localOwner)).desktopOpen).toBe(false)
+  expect(launch).toHaveBeenCalledTimes(1)
 })

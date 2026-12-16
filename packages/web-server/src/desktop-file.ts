@@ -18,8 +18,52 @@ export function desktopFile(host: string | undefined, path: string) {
   return { host, path: target }
 }
 
+/** True when this host has a desktop session that can open local files. */
+export function hasDesktopOpener(): boolean {
+  if (process.platform === 'darwin') return true
+  return Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
+}
+
+function runOpener(
+  command: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+): Promise<'ok' | 'missing'> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const child = spawn(command, args, { cwd: homedir(), env, stdio: 'ignore' })
+    child.once('error', (error: NodeJS.ErrnoException) => {
+      if (settled) return
+      settled = true
+      if (error.code === 'ENOENT') resolve('missing')
+      else reject(new HttpError(503, 'The desktop opener is unavailable. Try Download.'))
+    })
+    child.once('exit', (code) => {
+      if (settled) return
+      settled = true
+      if (code === 0) resolve('ok')
+      else
+        reject(
+          new HttpError(
+            503,
+            'Couldn’t open this file. Check the default app on the desktop or try Download.',
+          ),
+        )
+    })
+  })
+}
+
 /** The app gets desktop settings, never the web server's credentials. No shell or user-supplied command. */
 export async function launchDocument(path: string): Promise<void> {
+  if (process.platform === 'darwin') {
+    const env: NodeJS.ProcessEnv = {}
+    for (const key of ['HOME', 'USER', 'LOGNAME', 'PATH', 'LANG', 'TMPDIR'])
+      env[key] = process.env[key]
+    const result = await runOpener('open', [path], env)
+    if (result === 'missing')
+      throw new HttpError(503, 'The desktop opener is unavailable. Try Download.')
+    return
+  }
   if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY)
     throw new HttpError(503, 'No desktop is signed in. Download the file to open a copy here.')
   const env: NodeJS.ProcessEnv = {}
@@ -41,20 +85,9 @@ export async function launchDocument(path: string): Promise<void> {
     'XDG_SESSION_TYPE',
   ])
     env[key] = process.env[key]
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('gio', ['open', path], { cwd: homedir(), env, stdio: 'ignore' })
-    child.once('error', () =>
-      reject(new HttpError(503, 'The desktop opener is unavailable. Try Download.')),
-    )
-    child.once('exit', (code) => {
-      if (code === 0) resolve()
-      else
-        reject(
-          new HttpError(
-            503,
-            'Couldn’t open this file. Check the default app on the desktop or try Download.',
-          ),
-        )
-    })
-  })
+  const gio = await runOpener('gio', ['open', path], env)
+  if (gio === 'ok') return
+  const xdg = await runOpener('xdg-open', [path], env)
+  if (xdg === 'missing')
+    throw new HttpError(503, 'The desktop opener is unavailable. Try Download.')
 }

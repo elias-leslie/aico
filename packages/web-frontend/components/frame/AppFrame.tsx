@@ -13,6 +13,7 @@ const STANDALONE = [
   '/projects/window',
   '/invite',
   '/setup-assist',
+  '/team',
   '/notes',
   '/workbench',
   '/images',

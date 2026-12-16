@@ -1,0 +1,353 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Team, TeamAction, TeamProject } from '@/lib/api/project-team'
+import { TeamWindow } from './TeamWindow'
+import { extractClipboardFiles, validateIncomingFiles } from './team-clipboard'
+
+const nav = vi.hoisted(() => ({
+  params: new URLSearchParams('project=app'),
+  replace: vi.fn(),
+  push: vi.fn(),
+}))
+vi.mock('next/navigation', () => ({
+  useSearchParams: () => nav.params,
+  useRouter: () => ({ replace: nav.replace, push: nav.push }),
+}))
+
+const auth = vi.hoisted(() => ({
+  status: 'ready' as 'checking' | 'ready' | 'failed',
+  role: 'owner' as 'owner' | 'collaborator',
+  email: 'owner@example.org' as string | null,
+}))
+vi.mock('@/lib/hooks/use-auth-session', () => ({
+  useAuthSession: () => auth,
+  retryAuthSession: vi.fn(),
+}))
+
+function createFixture(
+  projects: TeamProject[] = [
+    {
+      id: 'app',
+      roomId: 'room-app',
+      name: 'Community',
+      online: 1,
+      unread: 0,
+      latestId: null,
+    },
+    {
+      id: 'two',
+      roomId: 'room-two',
+      name: 'Billing',
+      online: 0,
+      unread: 2,
+      latestId: 'm2',
+    },
+  ],
+) {
+  const teams: Record<string, Team> = {
+    app: {
+      enabled: true,
+      canSend: true,
+      roomId: 'room-app',
+      revision: 'v1',
+      older: false,
+      localHistory: false,
+      remote: false,
+      desktopOpen: true,
+      maxFileBytes: 1024 * 1024,
+      me: 'owner',
+      unread: 0,
+      heartbeatMs: 5000,
+      members: [
+        {
+          id: 'owner',
+          name: 'Owner',
+          state: 'online',
+          focus: null,
+          lastSeen: null,
+          sessions: [],
+        },
+        {
+          id: 'nate',
+          name: 'Nate',
+          state: 'online',
+          focus: 'Testing chat',
+          lastSeen: null,
+          sessions: [{ id: 'sess-1', name: 'Chat polish', state: 'working' }],
+        },
+      ],
+      messages: [
+        {
+          id: 'm1',
+          author: 'nate',
+          name: 'Nate',
+          text: 'Standalone works!',
+          at: 10_000,
+          state: 'local',
+          unread: false,
+          notified: false,
+          mentions: [],
+          attachments: [
+            {
+              id: 'img-1',
+              name: 'capture.png',
+              type: 'image/png',
+              size: 420,
+              desktop: true,
+            },
+          ],
+        },
+      ],
+    },
+    two: {
+      enabled: true,
+      canSend: true,
+      roomId: 'room-two',
+      revision: 'v2',
+      older: false,
+      localHistory: false,
+      remote: false,
+      desktopOpen: true,
+      maxFileBytes: 1024 * 1024,
+      me: 'owner',
+      unread: 2,
+      heartbeatMs: 5000,
+      members: [
+        {
+          id: 'owner',
+          name: 'Owner',
+          state: 'online',
+          focus: null,
+          lastSeen: null,
+          sessions: [],
+        },
+      ],
+      messages: [
+        {
+          id: 'm2',
+          author: 'owner',
+          name: 'Owner',
+          text: 'Billing thread',
+          at: 20_000,
+          state: 'local',
+          unread: false,
+          notified: false,
+          mentions: [],
+          attachments: [],
+        },
+      ],
+    },
+  }
+  const actions: TeamAction[] = []
+  const opened: string[] = []
+  const uploads: string[] = []
+  const fetch = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url === '/api/team/unread')
+      return new Response(JSON.stringify({ projects }))
+    if (url.endsWith('/open-in-app')) {
+      opened.push(url)
+      return new Response(JSON.stringify({ host: 'davion-sidarli' }))
+    }
+    if (url.includes('/files?roomId=')) {
+      const form = init?.body as FormData
+      const file = form.get('file') as File
+      uploads.push(file.name)
+      return new Response(
+        JSON.stringify({
+          id: 'up-1',
+          name: file.name,
+          size: file.size,
+          type: file.type,
+        }),
+      )
+    }
+    const match = /\/api\/projects\/([^/]+)\/team$/.exec(url)
+    if (match) {
+      const id = decodeURIComponent(match[1])
+      const body: TeamAction = JSON.parse(String(init?.body))
+      actions.push(body)
+      return new Response(JSON.stringify(teams[id]))
+    }
+    return new Response('{}', { status: 404 })
+  })
+  vi.stubGlobal('fetch', fetch)
+  const client = new QueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <TeamWindow />
+    </QueryClientProvider>,
+  )
+  return { actions, opened, uploads, fetch }
+}
+
+describe('TeamWindow standalone page', () => {
+  beforeEach(() => {
+    auth.status = 'ready'
+    auth.role = 'owner'
+    auth.email = 'owner@example.org'
+    nav.params = new URLSearchParams('project=app')
+    nav.replace.mockClear()
+    nav.push.mockClear()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('renders full standalone Team chat for ?project=, updates title, switches projects, and opens attachments in default app', async () => {
+    const { opened, uploads, actions } = createFixture()
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+    expect(
+      screen.getByRole('heading', { level: 1, name: 'Team chat' }),
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Open in new window' }),
+    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Close team chat' })).toBeNull()
+    expect(document.title).toBe('Community · Team chat · Aico')
+
+    // Default click on local desktop opens in system default app.
+    fireEvent.click(screen.getByRole('button', { name: 'capture.png' }))
+    await waitFor(() =>
+      expect(opened).toEqual([
+        '/api/projects/app/team/files/img-1/open-in-app',
+      ]),
+    )
+
+    // Paste a screenshot via clipboardData.items in standalone window.
+    const shot = new File(['png-bytes'], 'image.png', { type: 'image/png' })
+    fireEvent.paste(screen.getByLabelText('Message the team'), {
+      clipboardData: {
+        items: [{ kind: 'file', type: 'image/png', getAsFile: () => shot }],
+        files: [],
+      },
+    })
+    expect(
+      await screen.findByText(/^screenshot-\d{8}-\d{6}\.png$/),
+    ).toBeVisible()
+    fireEvent.click(screen.getByLabelText('Send message'))
+    await waitFor(() => expect(uploads).toHaveLength(1))
+    expect(uploads[0]).toMatch(/^screenshot-\d{8}-\d{6}\.png$/)
+    expect(actions.some((a) => a.action === 'send')).toBe(true)
+
+    // Switching projects updates the URL query.
+    fireEvent.change(screen.getByRole('combobox', { name: 'Project' }), {
+      target: { value: 'two' },
+    })
+    expect(nav.replace).toHaveBeenCalledWith('/team?project=two')
+    expect(await screen.findByText('Billing thread')).toBeVisible()
+  })
+
+  it('defaults to the unread project when ?project= is omitted', async () => {
+    nav.params = new URLSearchParams()
+    createFixture()
+    expect(await screen.findByText('Billing thread')).toBeVisible()
+    expect(document.title).toBe('Billing · Team chat · Aico')
+  })
+
+  it('refuses to silently switch rooms when an unknown ?project= is requested', async () => {
+    nav.params = new URLSearchParams('project=revoked')
+    createFixture()
+    expect(
+      await screen.findByText('This project chat isn’t available.'),
+    ).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Open Community' }))
+    expect(nav.replace).toHaveBeenCalledWith('/team?project=app')
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+  })
+
+  it('shows a clean empty state when no team chats are available', async () => {
+    nav.params = new URLSearchParams()
+    createFixture([])
+    expect(
+      await screen.findByText('No team chats are available here.'),
+    ).toBeVisible()
+  })
+
+  it('opens a teammate session in a separate browser tab without closing Team chat', async () => {
+    const popup = { focus: vi.fn() }
+    const openSpy = vi.fn().mockReturnValue(popup)
+    vi.stubGlobal('open', openSpy)
+    createFixture()
+    expect(await screen.findByText('Standalone works!')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /Chat polish/ }))
+    expect(openSpy).toHaveBeenCalledWith(
+      '/?session=sess-1',
+      '_blank',
+      'noopener',
+    )
+  })
+})
+
+describe('team-clipboard helpers', () => {
+  it('prefers clipboardData.items without duplicating files, names pasted screenshots cleanly, and preserves real filenames', () => {
+    const now = new Date(2026, 11, 16, 9, 5, 4)
+    const generic = new File(['pixels'], 'image.png', { type: 'image/png' })
+    const emptyName = new File(['jpg'], '', { type: 'image/jpeg' })
+    const named = new File(['pdf'], 'invoice.pdf', { type: 'application/pdf' })
+
+    const single = extractClipboardFiles(
+      {
+        items: [
+          { kind: 'string', type: 'text/plain', getAsFile: () => null },
+          { kind: 'file', type: 'image/png', getAsFile: () => generic },
+        ],
+        files: [generic],
+      } as unknown as DataTransfer,
+      now,
+    )
+    expect(single).toHaveLength(1)
+    expect(single[0].name).toBe('screenshot-20261216-090504.png')
+
+    const multi = extractClipboardFiles(
+      {
+        items: [
+          { kind: 'file', type: 'image/png', getAsFile: () => generic },
+          { kind: 'file', type: 'image/jpeg', getAsFile: () => emptyName },
+          { kind: 'file', type: 'application/pdf', getAsFile: () => named },
+        ],
+        files: [],
+      } as unknown as DataTransfer,
+      now,
+    )
+    expect(multi.map((f) => f.name)).toEqual([
+      'screenshot-20261216-090504-1.png',
+      'screenshot-20261216-090504-2.jpg',
+      'invoice.pdf',
+    ])
+
+    const textOnly = extractClipboardFiles(
+      {
+        items: [{ kind: 'string', type: 'text/plain', getAsFile: () => null }],
+        files: [],
+      } as unknown as DataTransfer,
+      now,
+    )
+    expect(textOnly).toEqual([])
+  })
+
+  it('enforces attachment count, non-empty files, and max file size', () => {
+    const ok = new File(['data'], 'note.txt', { type: 'text/plain' })
+    const empty = new File([], 'empty.txt', { type: 'text/plain' })
+    const big = new File([new Uint8Array(2048)], 'big.png', {
+      type: 'image/png',
+    })
+    expect(validateIncomingFiles(0, [empty], 1024)).toEqual({
+      ok: false,
+      error: 'Empty files can’t be attached.',
+    })
+    expect(validateIncomingFiles(0, [big], 1024)).toEqual({
+      ok: false,
+      error: 'Choose files of 1 KB or less.',
+    })
+    expect(validateIncomingFiles(7, [ok, ok], 1024)).toEqual({
+      ok: false,
+      error: 'Choose up to 8 files per message.',
+    })
+    expect(validateIncomingFiles(7, [ok], 1024)).toEqual({
+      ok: true,
+      files: [ok],
+    })
+  })
+})
