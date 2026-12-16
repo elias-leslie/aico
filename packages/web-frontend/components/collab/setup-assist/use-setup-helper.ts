@@ -5,6 +5,8 @@ import { useEffect, useRef, useState } from 'react'
 import { ApiError, isPermanentRefusal } from '@/lib/api-fetch'
 import {
   changeSetupThread,
+  connectChecksum,
+  fetchConnectPackage,
   loopbackOrigin,
   readHelperMessage,
   type SetupAction,
@@ -29,6 +31,7 @@ type Connection = {
   confirmed: boolean
   lastPulse: number
   popupId?: string
+  connectRequest?: string
   refused: 'outdated' | 'thread-mismatch' | null
 }
 
@@ -72,7 +75,10 @@ function sendUpdate(
   project: string,
   { id, closed, events }: SetupThread,
   ack: string | null,
-  rejected?: string,
+  {
+    rejected,
+    connectSha256,
+  }: { rejected?: string; connectSha256?: string } = {},
 ) {
   popup.postMessage(
     {
@@ -83,6 +89,7 @@ function sendUpdate(
       thread: {
         id,
         closed,
+        ...(connectSha256 ? { connectSha256 } : {}),
         events: events
           .filter(
             (event) => event.step === 'support' && event.state === 'reply',
@@ -155,10 +162,20 @@ export function useSetupHelper(
       reply &&
       !active.thread.events.some((entry) => entry.id === reply.id)
     ) {
-      sendUpdate(active.popup, origin, project, live, null)
+      // This refresh can arrive during a transfer. Carry forward only a
+      // still-authorized checksum so a support reply doesn't cancel the ZIP.
+      const query = client.getQueryState<SetupOverview>([
+        'setup-assist',
+        project,
+      ])
+      const connectSha256 =
+        query?.status === 'success'
+          ? connectChecksum(query.data, viewer, project, live.id)
+          : undefined
+      sendUpdate(active.popup, origin, project, live, null, { connectSha256 })
       active.thread = live
     }
-  }, [threads, phase, origin, project])
+  }, [threads, phase, origin, project, client, viewer])
 
   useEffect(() => {
     setPhase('idle')
@@ -176,6 +193,50 @@ export function useSetupHelper(
         query?.data?.viewer === viewer &&
         !isPermanentRefusal(query.error)
       )
+    }
+    const checksum = (active: Connection) => {
+      const query = client.getQueryState<SetupOverview>(scope)
+      if (
+        active.confirmed &&
+        active.thread &&
+        !active.thread.closed &&
+        query?.status === 'success'
+      )
+        return connectChecksum(query.data, viewer, project, active.thread.id)
+    }
+    const transfer = async (
+      active: Connection,
+      threadId: string,
+      connectRequest: string,
+      sha256?: string,
+    ) => {
+      active.connectRequest = connectRequest
+      const bytes = sha256
+        ? await fetchConnectPackage(
+            viewer,
+            project,
+            threadId,
+            sha256,
+            active.abort.signal,
+          ).catch(() => undefined)
+        : undefined
+      if (
+        !current(active) ||
+        active.refused ||
+        active.popup.closed ||
+        active.thread?.id !== threadId ||
+        active.connectRequest !== connectRequest
+      )
+        return
+      const message = {
+        type: 'aico-setup-package',
+        project,
+        threadId,
+        connectRequest,
+      }
+      if (bytes && checksum(active) === sha256)
+        active.popup.postMessage({ ...message, bytes }, origin, [bytes])
+      else active.popup.postMessage(message, origin)
     }
     const refuse = (active: Connection) => {
       remember()
@@ -242,7 +303,8 @@ export function useSetupHelper(
         setProblem('Download the latest Mac setup kit to connect this helper.')
         return
       }
-      const { report, threadId, popupId, savedReplyIds } = message
+      const { report, threadId, popupId, savedReplyIds, connectRequest } =
+        message
       if (active.popupId && active.popupId !== popupId) {
         refuse(active)
         return
@@ -292,10 +354,29 @@ export function useSetupHelper(
             report,
           })
           if (!current(active)) return
+          if (
+            !updated.mine ||
+            updated.project !== project ||
+            updated.id !== thread.id
+          ) {
+            refuse(active)
+            return
+          }
           active.thread = updated
           if (!active.thread.closed) ack = report.id
         }
-        sendUpdate(active.popup, origin, project, active.thread, ack)
+        const connectSha256 = checksum(active)
+        sendUpdate(active.popup, origin, project, active.thread, ack, {
+          connectSha256,
+        })
+        // Downloads must not hold up the next heartbeat or progress report.
+        if (
+          threadId &&
+          !active.thread.closed &&
+          connectRequest &&
+          active.connectRequest !== connectRequest
+        )
+          void transfer(active, threadId, connectRequest, connectSha256)
         if (active.thread.closed) remember()
         setPhase(active.thread.closed ? 'ended' : 'connected')
         if (firstUpdate || report || active.thread.closed) setProblem('')
@@ -317,14 +398,9 @@ export function useSetupHelper(
             error instanceof ApiError &&
             error.status === 422
           ) {
-            sendUpdate(
-              active.popup,
-              origin,
-              project,
-              active.thread,
-              null,
-              report.id,
-            )
+            sendUpdate(active.popup, origin, project, active.thread, null, {
+              rejected: report.id,
+            })
             setProblem(
               'A setup report was rejected. Submit it again with a shorter, plain description.',
             )

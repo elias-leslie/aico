@@ -2,9 +2,12 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import {
+  closeSync,
   linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -51,6 +54,7 @@ const usage = `Setup Assist needs Node 22 or newer.
   node setup-assist.mjs start --hub https://aico.example --project PROJECT [--print-url] [--new-session]
   node setup-assist.mjs report STEP STATE [DETAIL]
   node setup-assist.mjs status
+  node setup-assist.mjs download-connect
   node setup-assist.mjs wait [--after REPLY_ID]
   node setup-assist.mjs stop
   node setup-assist.mjs mcp --hub https://aico.example --project PROJECT
@@ -243,6 +247,12 @@ class LocalState {
       ...this.selection,
       running: live !== null,
       connected: live?.connected ?? false,
+      ...(live?.canDownloadConnect && thread && !thread.closed
+        ? {
+            connectionPackage:
+              'Run node setup-assist.mjs download-connect to save the verified ZIP from the signed-in tab.',
+          }
+        : {}),
       pending: this.pending().length,
       rejected: thread ? (readJson(join(this.folder, 'rejected.json')) ?? []) : [],
       thread,
@@ -255,6 +265,13 @@ class LocalState {
             }
           : {}),
     }
+  }
+
+  async downloadConnect(signal) {
+    const result = await control(this.active(), 'download-connect', signal)
+    if (!result) fail('Connect the Mac helper to the signed-in Setup Assist page.')
+    if (result.error) fail(result.error)
+    return result
   }
 
   async wait(after, signal) {
@@ -287,14 +304,14 @@ class LocalState {
   }
 }
 
-async function control(active, action) {
+async function control(active, action, signal) {
   if (!Number.isInteger(active?.port) || active.port < 1 || active.port > 65535) return null
   try {
     const response = await fetch(`http://127.0.0.1:${active.port}/${action}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${active.key}` },
       redirect: 'error',
-      signal: AbortSignal.timeout(1500),
+      signal: action === 'download-connect' ? signal : AbortSignal.timeout(1500),
     })
     if (response.ok && response.headers.get('content-type') === 'application/json')
       return await response.json()
@@ -313,6 +330,8 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
   let busy = false
   let sent = null
   let rejection = ''
+  let requested = null
+  let failedPackage = null
   let timer
 
   function unavailable() {
@@ -340,8 +359,11 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
     if (busy || closed || mismatched) return
     busy = true
     try {
-      const next = await local({ action: 'next', threadId: verifiedThread })
+      const failed = failedPackage
+      const next = await local({ action: 'next', threadId: verifiedThread, failedPackage: failed })
+      if (failed === failedPackage) failedPackage = null
       sent = next.report
+      if (next.connectRequest) requested = next.connectRequest
       parent.postMessage(
         {
           type: 'aico-setup-report',
@@ -350,6 +372,7 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
           threadId: next.threadId,
           report: sent,
           savedReplyIds: next.savedReplyIds,
+          ...(next.connectRequest ? { connectRequest: next.connectRequest } : {}),
         },
         hub,
       )
@@ -361,17 +384,39 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
   }
 
   window.addEventListener('message', async (event) => {
-    if (
-      !parent ||
-      parent.closed ||
-      event.origin !== hub ||
-      event.source !== parent ||
-      busy ||
-      mismatched
-    )
+    if (!parent || parent.closed || event.origin !== hub || event.source !== parent || mismatched)
       return
     const update = event.data
     if (update?.project !== project) return
+    if (update.type === 'aico-setup-package') {
+      if (
+        !requested ||
+        requested !== update.connectRequest ||
+        closed ||
+        !verifiedThread ||
+        verifiedThread !== update.threadId
+      )
+        return
+      const id = requested
+      requested = null
+      try {
+        const result = await fetch('/package/' + id, {
+          method: 'POST',
+          credentials: 'omit',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: update.bytes instanceof ArrayBuffer ? update.bytes : null,
+        })
+        if (!result.ok) {
+          failedPackage = id
+          status.textContent = 'Could not verify the connection download.'
+        }
+      } catch {
+        failedPackage = id
+        status.textContent = 'The download did not reach this Mac.'
+      }
+      return
+    }
+    if (busy) return
     const refused = update.type === 'aico-setup-refused' && update.reason === 'thread-mismatch'
     if (!refused && update.type !== 'aico-setup-update') return
     busy = true
@@ -460,7 +505,14 @@ async function acceptBridge(request, response, state, link) {
       const thread = state.thread()
       const canReport =
         thread && !thread.closed && link.threadId === thread.id && data.threadId === thread.id
+      // A lost local upload can coexist with healthy pulses. End only that request.
+      if (canReport && link.transfer?.sent && link.transfer.id === data.failedPackage)
+        link.transfer.finish()
+      const transfer = canReport && link.transfer
+      const connectRequest = transfer && !transfer.saving ? transfer.id : null
+      if (connectRequest) transfer.sent = true
       return json(response, 200, {
+        ...(connectRequest ? { connectRequest } : {}),
         threadId: thread?.id ?? null,
         report: canReport ? (state.firstReport()?.report ?? null) : null,
         // Only acknowledge the replies read back from this verified session on disk.
@@ -468,12 +520,24 @@ async function acceptBridge(request, response, state, link) {
       })
     }
     if (data?.action === 'refused') {
+      link.transfer?.finish()
       link.threadId = null
+      link.digest = null
       link.mismatch = true
       return json(response, 200, { mismatch: true })
     }
     if (data?.action === 'update') {
       const saved = state.saveUpdate(data.thread, data.ack, data.rejected ?? null)
+      const digest = data.thread.connectSha256
+      link.digest =
+        !saved.closed &&
+        !saved.mismatch &&
+        link.threadId === data.thread.id &&
+        typeof digest === 'string' &&
+        /^[0-9a-f]{64}$/.test(digest)
+          ? digest
+          : null
+      if (link.digest !== link.transfer?.digest) link.transfer?.finish()
       link.threadId = saved.mismatch ? null : data.thread.id
       link.updatedAt = Date.now()
       link.mismatch = saved.mismatch === true
@@ -493,6 +557,80 @@ function setupLink({ hub, project, port }) {
   return url.href
 }
 
+function connected(link) {
+  return !!link.threadId && !link.closed && Date.now() - link.updatedAt < 3 * relayInterval
+}
+
+// Only the authenticated local client can request a download. Never accept a URL,
+// destination path or installation instructions from the browser.
+function requestPackage(link, response) {
+  if (!connected(link) || !link.digest)
+    return json(response, 200, {
+      error: 'No connection download is available for this signed-in project.',
+    })
+  if (link.transfer)
+    return json(response, 200, { error: 'A connection download is already in progress.' })
+  const transfer = {
+    id: randomUUID(),
+    digest: link.digest,
+    finish(file) {
+      if (transfer !== link.transfer) return
+      link.transfer = null
+      clearInterval(watch)
+      if (!response.destroyed)
+        json(
+          response,
+          200,
+          file
+            ? { file, sha256: transfer.digest }
+            : {
+                error:
+                  'Connection download interrupted or changed. Check the signed-in Setup Assist page.',
+              },
+        )
+    },
+  }
+  link.transfer = transfer
+  const watch = setInterval(() => {
+    if (!connected(link)) transfer.finish()
+  }, relayInterval)
+  response.once('close', () => transfer.finish())
+}
+
+async function receivePackage(request, response, state, link) {
+  const transfer = link.transfer
+  if (!transfer?.sent || transfer.saving || request.url !== '/package/' + transfer.id)
+    return json(response, 403, {})
+  transfer.saving = true
+  let dir
+  let keep = false
+  try {
+    dir = mkdtempSync(join(state.folder, 'connection-'))
+    const file = join(dir, 'Connect.zip')
+    const hash = createHash('sha256')
+    const fd = openSync(file, 'wx', 0o600)
+    try {
+      for await (const chunk of request) {
+        if (transfer !== link.transfer) return
+        hash.update(chunk)
+        writeFileSync(fd, chunk)
+      }
+    } finally {
+      closeSync(fd)
+    }
+    if (transfer === link.transfer && connected(link) && hash.digest('hex') === transfer.digest) {
+      transfer.finish(file)
+      keep = true
+    }
+  } finally {
+    if (!keep) {
+      transfer.finish()
+      if (dir) rmSync(dir, { force: true, recursive: true })
+    }
+    json(response, keep ? 200 : 409, {})
+  }
+}
+
 async function start(state, printOnly, newSession) {
   const activePath = join(state.root, 'active.json')
   const key = randomBytes(32).toString('hex')
@@ -506,6 +644,15 @@ async function start(state, printOnly, newSession) {
     if (request.headers.host !== host) return json(response, 403, { error: 'Invalid host.' })
     if (request.method === 'GET' && request.url === '/') return servePage(response, state)
     if (request.method !== 'POST') return json(response, 404, { error: 'Unknown request.' })
+    if (request.url.startsWith('/package/')) {
+      if (
+        request.headers.origin !== `http://${host}` ||
+        request.headers['content-type'] !== 'application/octet-stream'
+      )
+        return json(response, 403, {})
+      void receivePackage(request, response, state, link).catch(() => response.destroy())
+      return
+    }
     if (request.url === '/bridge') {
       if (
         request.headers.origin !== `http://${host}` ||
@@ -523,9 +670,10 @@ async function start(state, printOnly, newSession) {
       return json(response, 200, {
         threadId: link.threadId,
         mismatch: link.mismatch,
-        connected:
-          !!link.threadId && !link.closed && Date.now() - link.updatedAt < 3 * relayInterval,
+        connected: connected(link),
+        canDownloadConnect: connected(link) && !!link.digest,
       })
+    if (request.url === '/download-connect') return requestPackage(link, response)
     if (request.url === '/stop') {
       response.once('finish', stop)
       return json(response, 200, { stopped: true })
@@ -534,6 +682,7 @@ async function start(state, printOnly, newSession) {
   })
 
   function stop() {
+    link.transfer?.finish()
     if (readJson(activePath)?.key === key) rmSync(activePath, { force: true })
     process.removeListener('SIGINT', stop)
     process.removeListener('SIGTERM', stop)
@@ -575,6 +724,13 @@ async function start(state, printOnly, newSession) {
 }
 
 const toolSpecs = [
+  {
+    name: 'setup_download_connect',
+    description:
+      'Save Connect.zip from the connected Aico tab and verify its checksum. Does not install anything.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { destructiveHint: false },
+  },
   {
     name: 'setup_status',
     description:
@@ -673,6 +829,8 @@ function mcp(state) {
       }
       let result
       if (spec.name === 'setup_status') result = await current.status()
+      if (spec.name === 'setup_download_connect')
+        result = await current.downloadConnect(controller.signal)
       if (spec.name === 'setup_report') result = current.report(args.step, args.state, args.detail)
       if (spec.name === 'setup_wait') result = await current.wait(args.after, controller.signal)
       if (!controller.signal.aborted)
@@ -716,6 +874,8 @@ async function main([command, ...args]) {
     return console.log(JSON.stringify(state.report(...args)))
   if (command === 'status' && args.length === 0)
     return console.log(JSON.stringify(await state.status(), null, 2))
+  if (command === 'download-connect' && args.length === 0)
+    return console.log(JSON.stringify(await state.downloadConnect()))
   if (command === 'wait') {
     const { values } = parseArgs({ args, options: { after: { type: 'string' } } })
     return console.log(JSON.stringify(await state.wait(values.after), null, 2))

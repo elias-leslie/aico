@@ -1,3 +1,4 @@
+import { createHash, webcrypto } from 'node:crypto'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   act,
@@ -45,7 +46,11 @@ function show(
   onAction: (action: SetupAction) => SetupThread | Response = () => thread,
   selected = project,
 ) {
+  const download =
+    vi.fn<(path: string, init?: RequestInit) => Promise<Response>>()
   const fetch = vi.fn(async (_input: string, init?: RequestInit) => {
+    if (_input.startsWith('/api/setup-assist/kit?'))
+      return download(_input, init)
     if (init?.method !== 'POST') return Response.json(data)
     const { viewer: expected, ...action } = JSON.parse(
       String(init.body),
@@ -93,6 +98,7 @@ function show(
     )
   return {
     client,
+    download,
     posts: () => allPosts().filter((item) => item.action !== 'helper'),
     pulses: () => allPosts().filter((item) => item.action === 'helper'),
   }
@@ -102,6 +108,10 @@ const projectData = {
   id: project,
   name: 'SeeYouSunday',
   assisted: true,
+}
+const connection = {
+  url: '/api/setup-assist/kit?project=seeyousunday&download=connect',
+  sha256: 'b'.repeat(64),
 }
 
 function helperMessage(
@@ -114,6 +124,7 @@ function helperMessage(
     threadId = body === null ? null : thread.id,
     popupId,
     savedReplyIds,
+    connectRequest,
   }: {
     from?: string
     type?: string
@@ -122,6 +133,7 @@ function helperMessage(
     threadId?: string | null
     popupId?: string
     savedReplyIds?: string[]
+    connectRequest?: string
   } = {},
 ) {
   const message = new MessageEvent('message', {
@@ -132,6 +144,7 @@ function helperMessage(
       threadId,
       popupId,
       savedReplyIds,
+      connectRequest,
       report: body,
     },
   })
@@ -171,7 +184,7 @@ describe('Setup assistance', () => {
     const data: SetupOverview = {
       viewer,
       owner: false,
-      projects: [projectData],
+      projects: [{ ...projectData, connect: connection }],
       threads: [],
     }
     const { client, posts, pulses } = show(data, (action) => {
@@ -226,6 +239,20 @@ describe('Setup assistance', () => {
     expect(pulses()).toEqual([
       { action: 'helper', project, viewer, id: thread.id },
     ])
+    expect(postMessage).toHaveBeenLastCalledWith(
+      {
+        type: 'aico-setup-update',
+        project,
+        ack: null,
+        thread: {
+          id: thread.id,
+          closed: false,
+          events: [],
+          connectSha256: connection.sha256,
+        },
+      },
+      origin,
+    )
 
     helperMessage(popup, { body: report })
     expect(await screen.findByRole('alert')).toHaveTextContent(
@@ -280,7 +307,12 @@ describe('Setup assistance', () => {
           type: 'aico-setup-update',
           project,
           ack: null,
-          thread: { id: thread.id, closed: false, events: [supportReply] },
+          thread: {
+            id: thread.id,
+            closed: false,
+            events: [supportReply],
+            connectSha256: connection.sha256,
+          },
         },
         origin,
       ),
@@ -319,8 +351,129 @@ describe('Setup assistance', () => {
     expect(posts()).toHaveLength(4)
   })
 
+  it('uses only the current project’s valid Connect checksum on each authorized pulse', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      `/setup-assist?project=${project}&port=43127`,
+    )
+    const postMessage = vi.fn()
+    const popup = {
+      postMessage,
+      close: vi.fn(),
+      closed: false,
+    } as unknown as Window
+    vi.spyOn(window, 'open').mockReturnValue(popup)
+    const data: SetupOverview = {
+      viewer,
+      owner: false,
+      projects: [
+        { ...projectData, id: 'other', connect: connection },
+        { ...projectData, kit: { url: '/kit', sha256: 'a'.repeat(64) } },
+      ],
+      threads: [thread],
+    }
+    const { client } = show(data)
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+    const pulse = async (sha256?: string) => {
+      data.projects[1].connect = sha256 ? { ...connection, sha256 } : undefined
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ['setup-assist', project] })
+      })
+      postMessage.mockClear()
+      helperMessage(popup, { threadId: thread.id })
+      await waitFor(() => expect(postMessage).toHaveBeenCalledOnce())
+      return postMessage.mock.calls[0][0].thread
+    }
+    expect(await pulse()).not.toHaveProperty('connectSha256')
+    const next = 'c'.repeat(64)
+    expect(await pulse(next)).toHaveProperty('connectSha256', next)
+    expect(await pulse(next.toUpperCase())).not.toHaveProperty('connectSha256')
+    expect(await pulse(next.slice(1))).not.toHaveProperty('connectSha256')
+    expect(await pulse()).not.toHaveProperty('connectSha256')
+  })
+
+  it.each(['valid', 'revoked', 'closed', 'altered'])(
+    'keeps heartbeats live during a requested package transfer (%s)',
+    async (outcome) => {
+      vi.stubGlobal('crypto', webcrypto)
+      window.history.replaceState(
+        null,
+        '',
+        `/setup-assist?project=${project}&port=43127`,
+      )
+      const postMessage = vi.fn()
+      const popup = {
+        postMessage,
+        close: vi.fn(),
+        closed: false,
+      } as unknown as Window
+      vi.spyOn(window, 'open').mockReturnValue(popup)
+      const sha256 = createHash('sha256').update('package').digest('hex')
+      const data: SetupOverview = {
+        viewer,
+        owner: false,
+        projects: [{ ...projectData, connect: { ...connection, sha256 } }],
+        threads: [thread],
+      }
+      const { pulses, download } = show(data)
+      const pending = Promise.withResolvers<Response>()
+      download.mockReturnValue(pending.promise)
+      const request = {
+        threadId: thread.id,
+        connectRequest: crypto.randomUUID(),
+      }
+      fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+      helperMessage(popup, { connectRequest: request.connectRequest })
+      expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+      helperMessage(popup, {
+        ...request,
+        connectRequest: 'https://other.invalid',
+      })
+      expect(pulses()).toHaveLength(0)
+      expect(download).not.toHaveBeenCalled()
+      helperMessage(popup, request)
+      await waitFor(() =>
+        expect(download).toHaveBeenCalledExactlyOnceWith(
+          connection.url,
+          expect.objectContaining({
+            cache: 'no-store',
+            redirect: 'error',
+            mode: 'same-origin',
+          }),
+        ),
+      )
+      expect(postMessage.mock.calls.at(-1)?.[0].thread.connectSha256).toBe(
+        sha256,
+      )
+      helperMessage(popup, request)
+      await waitFor(() => expect(postMessage).toHaveBeenCalledTimes(3))
+      expect(pulses()).toHaveLength(2)
+      expect(download).toHaveBeenCalledOnce()
+
+      // The cached overview is still valid, but authorization can change on the hub.
+      if (outcome === 'revoked') delete data.projects[0].connect
+      if (outcome === 'closed') data.threads = [{ ...thread, closed: true }]
+      pending.resolve(
+        new Response(outcome === 'altered' ? 'changed' : 'package', {
+          headers: { 'Content-Type': 'application/zip' },
+        }),
+      )
+      await waitFor(() => expect(postMessage).toHaveBeenCalledTimes(4))
+      const reply = { type: 'aico-setup-package', project, ...request }
+      if (outcome === 'valid') {
+        const bytes = postMessage.mock.calls.at(-1)?.[0].bytes
+        expect(new TextDecoder().decode(bytes)).toBe('package')
+        expect(postMessage).toHaveBeenLastCalledWith(
+          { ...reply, bytes },
+          origin,
+          [bytes],
+        )
+      } else expect(postMessage).toHaveBeenLastCalledWith(reply, origin)
+    },
+  )
+
   it('offers the device-specific connection without requiring the live helper or showing a reinstall path', async () => {
-    const url = '/api/setup-assist/kit?project=seeyousunday&download=connect'
     show({
       viewer,
       owner: false,
@@ -328,14 +481,14 @@ describe('Setup assistance', () => {
         {
           ...projectData,
           kit: { url: '/kit', sha256: 'a'.repeat(64) },
-          connect: { url, sha256: 'b'.repeat(64) },
+          connect: connection,
         },
       ],
       threads: [thread],
     })
     expect(
       await screen.findByRole('link', { name: 'Download Connect.zip' }),
-    ).toHaveAttribute('href', url)
+    ).toHaveAttribute('href', connection.url)
     expect(screen.getByText('Connect.command')).toBeVisible()
     expect(screen.queryByText(/isn’t linked to your Mac helper/)).toBeNull()
     expect(screen.queryByText('Download Mac setup kit')).toBeNull()
@@ -520,7 +673,7 @@ describe('Setup assistance', () => {
     const data: SetupOverview = {
       viewer,
       owner: false,
-      projects: [projectData],
+      projects: [{ ...projectData, connect: connection }],
       threads: [{ ...thread, events: [supportReply] }],
     }
     const { posts } = show(data)

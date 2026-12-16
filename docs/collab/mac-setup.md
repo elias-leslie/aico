@@ -28,6 +28,8 @@ Only step names, states and brief descriptions belong in the thread. Keep accoun
 
 ### Connect an existing Mac guest
 
+If Setup Assist is connected and the owner has offered a package for this Mac, a local agent can run `node setup-assist.mjs download-connect` in the kit folder or use `setup_download_connect` over MCP. The signed-in Aico tab fetches the package for this project. The helper checks the ZIP against the account’s current download, saves it in a private folder and returns its path and SHA-256. It never opens a second browser, uses the browser’s Downloads folder or starts an installation. A support reply cannot trigger a download.
+
 If the project owner sent you a private **Connect.zip**, extract it and open **Connect.command** on the Mac. Review the guest name, GitHub account and repository, then choose whether to connect. A local agent with your permission can run `node setup-assist-connect.mjs --accept` in the extracted folder. The package works without an agent conversation or a connected support tab. If Setup Assist is running, the helper also queues a short progress report.
 
 The installer checks the connection against the signing key in your original guest kit. It verifies the guest identity and the GitHub account already signed in there. If the records command needs an update, the installer uses the bundled signed release in manual mode on an idle guest. It leaves sessions, unrelated channels and pins alone. Your GitHub CLI sign-in retains its existing scope. Aico checks the pinned account and private repository on sync. To use a separate repository-only login, choose **Shared → Connect shared records** in local Aico instead.

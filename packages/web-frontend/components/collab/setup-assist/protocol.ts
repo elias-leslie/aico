@@ -98,6 +98,63 @@ export function fetchSetupAssist(
   )
 }
 
+function connectPath(project: string) {
+  return `${endpoint}/kit?project=${encodeURIComponent(project)}&download=connect`
+}
+
+export function connectChecksum(
+  overview: SetupOverview | undefined,
+  viewer: string,
+  project: string,
+  threadId: string,
+) {
+  if (
+    overview?.viewer !== viewer ||
+    !overview.threads.some(
+      (t) => t.id === threadId && t.project === project && t.mine && !t.closed,
+    )
+  )
+    return
+  const grant = overview.projects.find((p) => p.id === project)?.connect
+  if (
+    grant?.url === connectPath(project) &&
+    typeof grant.sha256 === 'string' &&
+    /^[a-f0-9]{64}$/.test(grant.sha256)
+  )
+    return grant.sha256
+}
+
+// Never fetch a URL supplied by the popup. The invitation and its owner can
+// change while downloading, so recheck both before releasing the bytes.
+export async function fetchConnectPackage(
+  viewer: string,
+  project: string,
+  threadId: string,
+  sha256: string,
+  signal: AbortSignal,
+) {
+  const response = await fetch(connectPath(project), {
+    signal,
+    cache: 'no-store',
+    mode: 'same-origin',
+    redirect: 'error',
+  })
+  if (
+    !response.ok ||
+    response.redirected ||
+    response.headers.get('Content-Type') !== 'application/zip'
+  )
+    return
+  const bytes = await response.arrayBuffer()
+  const digest = Array.from(
+    new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+    (n) => n.toString(16).padStart(2, '0'),
+  ).join('')
+  if (digest !== sha256) return
+  const fresh = await fetchSetupAssist(project, signal)
+  if (connectChecksum(fresh, viewer, project, threadId) === sha256) return bytes
+}
+
 export type SetupAction =
   | { action: 'start'; project: string }
   | { action: 'helper'; project: string; id: string; savedReplyIds?: string[] }
@@ -156,7 +213,7 @@ export function readHelperMessage(data: unknown, project: string) {
     (typeof threadId !== 'string' || !reportId.test(threadId))
   )
     return
-  const { popupId, savedReplyIds, report } = data
+  const { popupId, savedReplyIds, connectRequest, report } = data
   if (
     popupId !== undefined &&
     (typeof popupId !== 'string' || !reportId.test(popupId))
@@ -168,7 +225,12 @@ export function readHelperMessage(data: unknown, project: string) {
       !savedReplyIds.every((id) => typeof id === 'string' && reportId.test(id)))
   )
     return
-  const pulse = { threadId, popupId, savedReplyIds }
+  if (
+    connectRequest !== undefined &&
+    (typeof connectRequest !== 'string' || !reportId.test(connectRequest))
+  )
+    return
+  const pulse = { threadId, popupId, savedReplyIds, connectRequest }
   if (report === null) return { ...pulse, report }
   if (threadId === null || !record(report)) return
   const { id, step, state, detail } = report

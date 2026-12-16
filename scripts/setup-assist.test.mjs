@@ -2,7 +2,7 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -110,6 +110,7 @@ function simulateBrowser(source, local, opener = {}) {
       },
     },
     fetch: localFetch,
+    ArrayBuffer,
     setInterval(selected) {
       pulse = selected
       return 1
@@ -420,6 +421,75 @@ it('keeps offline reports and private replies bound through account switches and
   await fresh.exited
 })
 
+it('downloads a single verified ZIP through the connected tab only on local request', async () => {
+  const { start, cli, rejected, launch, state } = fixture()
+  const { local, exited } = await start()
+  const browser = simulateBrowser(pageScript(await (await fetch(local)).text()), local)
+  await browser.ready
+  const payload = new Uint8Array(1024 * 1024).fill(17)
+  const digest = createHash('sha256').update(payload).digest('hex')
+  const thread = { id: randomUUID(), events: [], closed: false, connectSha256: digest }
+  await browser.update(thread)
+  expect(rejected('download-connect')).toContain('No connection download')
+  await browser.tick()
+  await browser.update(thread)
+  expect(JSON.parse(cli('status')).connectionPackage).toContain('download-connect')
+  expect((await fetch(new URL('/download-connect', local), { method: 'POST' })).status).toBe(403)
+  expect(browser.outbound.at(-1).message.connectRequest).toBeUndefined()
+  const request = async () => {
+    const child = launch('download-connect')
+    const id = await vi.waitFor(async () => {
+      await browser.tick()
+      const value = browser.outbound.at(-1).message.connectRequest
+      expect(value).toBeTruthy()
+      return value
+    })
+    return {
+      child,
+      data: {
+        type: 'aico-setup-package',
+        connectRequest: id,
+        threadId: thread.id,
+        bytes: payload.buffer,
+      },
+    }
+  }
+  const { child, data } = await request()
+  expect(rejected('download-connect')).toContain('already in progress')
+  const attempts = browser.localFetch.mock.calls.length
+  await browser.update(null, { data, event: { origin: 'https://other.example.test' } })
+  await browser.update(null, { data: { ...data, threadId: randomUUID() } })
+  await browser.update(null, { data: { ...data, connectRequest: randomUUID() } })
+  expect(browser.localFetch.mock.calls.length).toBe(attempts)
+  const ack = browser.update(thread)
+  await browser.update(null, { data })
+  await ack
+  const result = JSON.parse((await child.lines.next()).value)
+  expect(await child.exited).toEqual([0, null])
+  expect(result.sha256).toBe(digest)
+  expect(result.file.startsWith(state + '/')).toBe(true)
+  expect(lstatSync(result.file).mode & 0o777).toBe(0o600)
+  expect(readFileSync(result.file).equals(payload)).toBe(true)
+  const second = await request()
+  await browser.update(null, { data: { ...second.data, bytes: new ArrayBuffer(3) } })
+  expect(await second.child.exited).toEqual([1, null])
+  const interrupted = await request()
+  browser.localFetch.mockRejectedValueOnce(new Error('Upload unavailable'))
+  await browser.update(null, { data: interrupted.data })
+  await browser.tick()
+  expect(await interrupted.child.exited).toEqual([1, null])
+  expect(JSON.parse(cli('status')).connected).toBe(true)
+  const third = await request()
+  await browser.update({ ...thread, closed: true })
+  expect(await third.child.exited).toEqual([1, null])
+  await browser.update(null, { data: third.data })
+  expect(
+    readdirSync(state, { recursive: true }).filter((name) => name.endsWith('.zip')),
+  ).toHaveLength(1)
+  cli('stop')
+  await exited
+})
+
 it('offers a project-pinned MCP tool surface over stdio', async () => {
   const { launch, start, cli } = fixture()
   const node = await start()
@@ -436,6 +506,7 @@ it('offers a project-pinned MCP tool surface over stdio', async () => {
     '2024-11-05',
   )
   expect((await rpc('tools/list')).result.tools.map(({ name }) => name)).toEqual([
+    'setup_download_connect',
     'setup_status',
     'setup_report',
     'setup_wait',
