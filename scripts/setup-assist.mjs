@@ -301,6 +301,11 @@ function browserRelay(hub, project, interval, switchHelp) {
   let rejection = ''
   let timer
 
+  function unavailable() {
+    status.textContent = 'Restart the helper and click Connect on the new Aico page.'
+    parent.postMessage({ type: 'aico-setup-unavailable', project }, hub)
+  }
+
   async function local(message) {
     const response = await fetch('/bridge', {
       method: 'POST',
@@ -328,7 +333,7 @@ function browserRelay(hub, project, interval, switchHelp) {
         hub,
       )
     } catch {
-      status.textContent = 'Start Setup Assist again and reconnect from Aico.'
+      unavailable()
     } finally {
       busy = false
     }
@@ -378,7 +383,7 @@ function browserRelay(hub, project, interval, switchHelp) {
       status.textContent = rejection ? `${connection} ${rejection}` : connection
       if (closed) clearInterval(timer)
     } catch {
-      status.textContent = 'Setup Assist could not save the latest update.'
+      unavailable()
     } finally {
       busy = false
     }
@@ -486,7 +491,7 @@ async function start(state, printOnly, newSession) {
           !!link.threadId && !link.closed && Date.now() - link.updatedAt < 3 * relayInterval,
       })
     if (request.url === '/stop') {
-      stop()
+      response.once('finish', stop)
       return json(response, 200, { stopped: true })
     }
     return json(response, 404, { error: 'Unknown request.' })
@@ -497,6 +502,8 @@ async function start(state, printOnly, newSession) {
     process.removeListener('SIGINT', stop)
     process.removeListener('SIGTERM', stop)
     server.close()
+    // Browsers can leave a speculative connection open without sending a request.
+    server.closeAllConnections()
   }
 
   const previous = readJson(activePath)

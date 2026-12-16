@@ -130,12 +130,9 @@ const reportId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/
 
 /** A fresh helper sends a null thread ID until it has saved the first update. */
 export function readHelperMessage(data: unknown, project: string) {
-  if (
-    !record(data) ||
-    data.type !== 'aico-setup-report' ||
-    data.project !== project
-  )
-    return
+  if (!record(data) || data.project !== project) return
+  if (data.type === 'aico-setup-unavailable') return 'unavailable'
+  if (data.type !== 'aico-setup-report') return
   const threadId = data.threadId
   if (threadId === undefined) return 'outdated'
   if (

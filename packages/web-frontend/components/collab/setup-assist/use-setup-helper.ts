@@ -12,7 +12,13 @@ import {
   type SetupThread,
 } from './protocol'
 
-type Phase = 'idle' | 'waiting' | 'connected' | 'disconnected' | 'ended'
+type Phase =
+  | 'idle'
+  | 'waiting'
+  | 'connected'
+  | 'unavailable'
+  | 'disconnected'
+  | 'ended'
 
 type Connection = {
   popup: Window
@@ -124,12 +130,18 @@ export function useSetupHelper(
       )
         return
       const message = readHelperMessage(event.data, project)
-      if (!message || active.pending) return
+      if (!message) return
       if (active.refused === 'thread-mismatch') {
         refuse(active)
         return
       }
       if (active.refused === 'outdated') return
+      if (message === 'unavailable') {
+        setProblem('')
+        setPhase('unavailable')
+        return
+      }
+      if (active.pending) return
       if (message === 'outdated') {
         active.refused = 'outdated'
         setPhase('disconnected')

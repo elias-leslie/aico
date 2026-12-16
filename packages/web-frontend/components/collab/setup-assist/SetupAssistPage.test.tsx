@@ -93,11 +93,13 @@ function helperMessage(
   source: Window,
   {
     from = origin,
+    type = 'aico-setup-report',
     forProject = project,
     body = null,
     threadId = body === null ? null : thread.id,
   }: {
     from?: string
+    type?: string
     forProject?: string
     body?: unknown
     threadId?: string | null
@@ -106,7 +108,7 @@ function helperMessage(
   const message = new MessageEvent('message', {
     origin: from,
     data: {
-      type: 'aico-setup-report',
+      type,
       project: forProject,
       threadId,
       report: body,
@@ -191,6 +193,14 @@ describe('Setup assistance', () => {
       },
       origin,
     )
+
+    helperMessage(window, { type: 'aico-setup-unavailable' })
+    expect(screen.getByText(/Connected. This page/)).toBeVisible()
+    helperMessage(popup, { type: 'aico-setup-unavailable' })
+    expect(await screen.findByText(/Restart the helper/)).toBeVisible()
+    helperMessage(popup, { threadId: thread.id })
+    expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+    expect(posts()).toEqual([{ action: 'start', project, viewer }])
 
     helperMessage(popup, { body: report })
     expect(await screen.findByRole('alert')).toHaveTextContent(

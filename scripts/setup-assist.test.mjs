@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -196,6 +197,12 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
 
   await browser.update(thread)
   expect(browser.status.textContent).toBe('Connected to Aico Setup Assist.')
+  browser.localFetch.mockRejectedValueOnce(new Error('Local helper stopped'))
+  await browser.tick()
+  expect(browser.outbound.at(-1)).toEqual({
+    message: { type: 'aico-setup-unavailable', project },
+    destination: hub,
+  })
   await browser.tick()
   expect(browser.outbound.at(-1)).toEqual({
     message: { type: 'aico-setup-report', project, threadId: thread.id, report: first },
@@ -241,6 +248,9 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   browser.parent.closed = true
   await browser.tick()
   expect(browser.status.textContent).toContain('click Connect')
+  const speculative = connect(Number(local.port), local.hostname)
+  onTestFinished(() => speculative.destroy())
+  await once(speculative, 'connect')
   expect(cli('stop')).toContain('stopped')
   await exited
   expect(JSON.parse(cli('status')).running).toBe(false)

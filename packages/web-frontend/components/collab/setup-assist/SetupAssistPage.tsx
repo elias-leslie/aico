@@ -36,6 +36,8 @@ const connectionStatus = {
   idle: 'Keep this page open while your Mac shares setup progress.',
   waiting: 'Waiting for the helper. Check that it’s running on this Mac.',
   connected: 'Connected. This page updates as setup steps finish.',
+  unavailable:
+    'This Mac stopped sharing updates. Restart the helper and click Connect on the new Aico page.',
   disconnected: 'The helper window closed. Connect again to resume sharing.',
   ended: 'Setup session closed.',
 }
@@ -339,7 +341,7 @@ function MacSetup({
               onClick={helper.open}
             >
               <Laptop size={16} aria-hidden="true" />
-              {helper.phase === 'connected'
+              {helper.phase === 'connected' || helper.phase === 'unavailable'
                 ? 'Open helper window'
                 : helper.phase === 'idle'
                   ? 'Connect'
