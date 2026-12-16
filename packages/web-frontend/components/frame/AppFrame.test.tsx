@@ -143,6 +143,7 @@ describe('AppFrame', () => {
   it.each([
     '/notes?new=note',
     '/invite?id=one',
+    '/setup-assist?project=sample',
     '/approve-hours?project=sample&id=one',
     '/review-timeline?project=sample&id=one',
     '/projects/window?id=sample&settings=1',

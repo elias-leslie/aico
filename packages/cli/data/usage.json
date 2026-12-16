@@ -124,6 +124,13 @@
     "examples": ["st -P PROJECT delivery status", "st -P PROJECT delivery preview --target review"]
   },
   {
+    "surface": "st.setup-assist",
+    "tier": "reference",
+    "cmd": "st setup-assist list | show ID | reply ID < message.txt | close ID",
+    "when": "check an installation or reply to a collaborator from the original hub",
+    "examples": ["st -P PROJECT setup-assist list", "st -P PROJECT setup-assist --help"]
+  },
+  {
     "surface": "st.records",
     "tier": "reference",
     "cmd": "st records list | sync | save|remove|share < record.json",

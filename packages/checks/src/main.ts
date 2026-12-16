@@ -36,7 +36,8 @@ function copyToPeers(root: string, env: NodeJS.ProcessEnv): void {
 
 export async function main(argv: string[], env = process.env): Promise<number> {
   const [verb, ...rest] = argv
-  if (verb === 'records' || verb === 'delivery') return collaborationCli(verb, rest, env)
+  if (verb === 'records' || verb === 'delivery' || verb === 'setup-assist')
+    return collaborationCli(verb, rest, env)
   if (verb === 'publish') return publishCli(rest, env)
   if (verb === 'nightly') return nightlyCli(rest, env)
   const coordination = hookCoordination(env)

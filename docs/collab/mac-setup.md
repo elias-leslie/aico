@@ -12,6 +12,43 @@ Only the person running the coding session needs an agent. Both people can use A
 
 To end viewing, change the project exception to **Hidden**. Changes has separate switches. Canceling a setup link leaves existing browser access in place.
 
+## Setup Assist
+
+Open **Setup Assist** from your invitation on the original hub. Sign in with your invited account. If you have a Mac kit, download the ZIP, extract the whole folder and open `START-HERE.md`. You can report a step in the browser even before installing Node, Lima or Aico.
+
+To share progress, run the helper in the kit on your Mac. Replace the example origin and project with yours.
+
+```bash
+node setup-assist.mjs start --hub https://aico.example.org --project site
+```
+
+Click **Connect** on the signed-in setup page and keep both windows open. In a second window, follow the kit instructions. Any agent with shell access can use `node setup-assist.mjs report vm working`, `status` and `wait` from that folder. For a desktop client with local MCP tools, start the same helper first and configure a stdio connector with the absolute Node executable and arguments `/absolute/path/setup-assist.mjs mcp --hub https://aico.example.org --project site`. The connector can read progress, report a step and wait for support. Review guidance locally before acting on it.
+
+Only step names, states and brief descriptions belong in the thread. Keep accounts, raw logs, private paths, codes, device identity and join files private. Browser interruptions leave unacknowledged reports on the Mac. Reopen the helper link and reconnect. Check status for rejected reports. Close the thread when finished and run `node setup-assist.mjs stop`. This does not pair peers or end the VM.
+
+### On the original hub
+
+From **Collaborators**, open Setup Assist to view, reply or close. Use `st -P site setup-assist list`, `show ID`, `reply ID` (one line on standard input) or `close ID` locally. Only the authenticated participant and hub owners can see the thread. Project access is checked on every request. Keep this hub reachable during setup.
+
+To provide an installer and automated help, add `setup-assist.json` beside the hub's users configuration. Use an owner-controlled file with mode 0600. Each project maps authorized sign-in addresses to their individual kits. Set `supportProject` to the local project that maintains the installer. For manual replies leave it out. Omit `kit` for an existing installation.
+
+```json
+{
+  "projects": {
+    "site": {
+      "supportProject": "aico",
+      "members": {
+        "invited@example.org": {
+          "kit": { "file": "/absolute/path/Mac.zip", "sha256": "replace-with-verified-zip-digest" }
+        }
+      }
+    }
+  }
+}
+```
+
+A blocked or failed step requests an agent through the hub's default tool. The agent checks the thread with ST. A reply allows the next failure to request help. Only the signed-in participant can retry an interrupted request. Replacing a kit requires updating its digest. Removing the member from this file stops new downloads and automated launches. Revoke project access to stop all access. Browser reports remain on the original hub.
+
 ## Optional local Ubuntu VM
 
 Use this when the collaborator wants an independent Linux workspace on the Mac. Browser viewing and review work without a VM, subscription or downloaded bundle.

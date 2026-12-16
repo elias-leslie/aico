@@ -221,6 +221,9 @@ export function CollaboratorsPage() {
             : 'People, invites, and paired peer hubs'
         }
       >
+        <a href="/setup-assist" className="lantern-btn small">
+          Setup assistance
+        </a>
         <button
           type="button"
           className="lantern-btn small"

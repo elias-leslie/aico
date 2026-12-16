@@ -1,0 +1,211 @@
+.shell {
+  min-height: var(--terminal-viewport-height, 100dvh);
+  height: var(--terminal-viewport-height, 100dvh);
+  overflow-y: auto;
+  color: var(--bone);
+  background: var(--ink);
+}
+
+.page {
+  display: grid;
+  gap: 24px;
+  width: min(100%, 760px);
+  margin-inline: auto;
+  padding: clamp(20px, 5vw, 44px) clamp(16px, 4vw, 32px) 40px;
+  font-family: var(--font-ui);
+  overflow-wrap: anywhere;
+}
+
+.heading h1 {
+  margin: 16px 0 2px;
+  font-size: clamp(27px, 4vw, 36px);
+  line-height: 1.1;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.heading p,
+.sessionHeader p {
+  margin: 4px 0 0;
+  color: var(--mist);
+}
+
+.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  color: var(--mist);
+  font-size: 13px;
+}
+
+.back:hover {
+  color: var(--bone);
+}
+
+.card,
+.session {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(14px, 3vw, 22px);
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--wash);
+}
+
+.card h2,
+.sessions h2,
+.sessionHeader h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.card > p,
+.connection p,
+.form > p {
+  margin: 0;
+  color: var(--mist);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.card p a {
+  color: var(--lantern);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.connection,
+.sessionHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.connection {
+  align-items: center;
+}
+
+.manual {
+  padding-top: 10px;
+  border-top: 1px solid var(--line-2);
+}
+
+.manual summary,
+.checksum summary {
+  min-height: 34px;
+  width: fit-content;
+  padding-block: 6px;
+  cursor: pointer;
+  color: var(--bone);
+  font-size: 13px;
+}
+
+.checksum > code {
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.form,
+.form label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.form {
+  gap: 10px;
+}
+
+.form label {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.form select,
+.form textarea {
+  display: block;
+  min-height: 36px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--bone);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.form textarea {
+  resize: vertical;
+}
+
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  gap: 10px;
+}
+
+.filter {
+  grid-template-columns: minmax(0, 280px) max-content;
+  align-items: end;
+}
+
+.sessions {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+
+.sessionHeader p,
+.status {
+  font-size: 12px;
+}
+
+.status {
+  flex: none;
+  padding: 3px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  color: var(--mist);
+}
+
+.status:is([data-state="blocked"], [data-state="failed"]) {
+  color: var(--lantern);
+}
+
+.timeline {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.timeline li {
+  padding-top: 8px;
+  border-top: 1px solid var(--line-2);
+  font-size: 13px;
+}
+
+.timeline li > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.timeline span {
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.timeline p {
+  margin: 3px 0 0;
+  white-space: pre-wrap;
+}

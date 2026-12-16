@@ -9,6 +9,7 @@ import {
   productionIntent,
   recordRequest,
   selectedCheckout,
+  setupRequest,
 } from './collaboration'
 
 let home: string
@@ -127,4 +128,27 @@ it('reports an offline sync as incomplete and keeps record bodies and older vers
   expect(out.mock.calls[1][0]).not.toContain('old')
   expect(await recordRequest('site', 'list', env, undefined, req, { history: true })).toBe(0)
   expect(out.mock.calls[2][0]).toContain('old')
+})
+
+it('sends setup replies from stdin to the project thread on this hub and prints only a receipt', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const request = vi.fn(async () =>
+    Response.json({ thread: { id, updatedAt: 100, closed: false, events: ['private detail'] } }),
+  )
+  const env = { AICO_WEB_PORT: '4040', AICO_WEB_URL: 'https://elsewhere.invalid' }
+  expect(await setupRequest('site', ['reply', id], env, () => 'Check the VM.\n', request)).toBe(0)
+  expect(request).toHaveBeenCalledWith(
+    new URL('http://127.0.0.1:4040/api/setup-assist?project=site&id=' + id),
+    expect.objectContaining({
+      redirect: 'error',
+      method: 'POST',
+      body: JSON.stringify({ action: 'reply', id, project: 'site', detail: 'Check the VM.' }),
+    }),
+  )
+  expect(output).toHaveBeenCalledWith(JSON.stringify({ id, updatedAt: 100, closed: false }))
+  await expect(
+    setupRequest('site', ['reply', id, 'extra'], env, () => '', request),
+  ).rejects.toThrow()
+  expect(request).toHaveBeenCalledTimes(1)
 })

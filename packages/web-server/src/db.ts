@@ -463,6 +463,12 @@ CREATE TABLE IF NOT EXISTS team_reads (
   PRIMARY KEY (scope,reader,message)
 );
 
+-- Local support conversations are never replicated into project records or Team.
+CREATE TABLE IF NOT EXISTS setup_threads (
+  id TEXT PRIMARY KEY, project TEXT NOT NULL, participant TEXT NOT NULL,
+  updated_at INTEGER NOT NULL, data TEXT NOT NULL
+);
+
 -- A project tab: the sessions of one project (or one ad hoc shell) shown together.
 CREATE TABLE IF NOT EXISTS panes (
   id          TEXT PRIMARY KEY,
@@ -943,6 +949,35 @@ export class WebStore {
 
   meta(key: string): string | null {
     return readMeta(this.db, key)
+  }
+
+  setupThreads(participant?: string, project?: string, id?: string): string[] {
+    return this.db
+      .prepare(
+        'SELECT data FROM setup_threads WHERE (? IS NULL OR participant=?) AND (? IS NULL OR project=?) AND (? IS NULL OR id=?) ORDER BY updated_at DESC',
+      )
+      .all(
+        participant ?? null,
+        participant ?? null,
+        project ?? null,
+        project ?? null,
+        id ?? null,
+        id ?? null,
+      )
+      .map((row) => String(row.data))
+  }
+
+  saveSetupThread(thread: {
+    id: string
+    project: string
+    participant: string
+    updatedAt: number
+  }): void {
+    this.db
+      .prepare(
+        'INSERT INTO setup_threads VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET updated_at=excluded.updated_at,data=excluded.data',
+      )
+      .run(thread.id, thread.project, thread.participant, thread.updatedAt, JSON.stringify(thread))
   }
 
   private setMeta(key: string, value: string): void {

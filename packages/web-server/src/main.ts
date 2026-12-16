@@ -3,7 +3,7 @@
 // (`tsession`, `tclaude`, `tcodex`) the same bundle is the terminal CLI.
 
 import { execFile } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import {
   agentDbPath,
@@ -90,6 +90,7 @@ import { createServiceAppsServer } from './service-apps'
 import { primaryAnswers, primaryUrl } from './service-primary'
 import { ServiceUnits } from './service-units'
 import { registerServiceRoutes } from './services'
+import { registerSetupAssist, wakeSetupSupport } from './setup-assist'
 import { registerSharedPageRoutes } from './shared-pages'
 import { Shows } from './shows'
 import { monitoredSites, reportSiteChanges, siteId } from './site-monitoring'
@@ -463,6 +464,12 @@ function serve(): void {
     users: () => users,
     registry,
     store,
+  })
+  registerSetupAssist(api, {
+    registry,
+    store,
+    config: join(dirname(config.usersFile), 'setup-assist.json'),
+    wake: (...args) => wakeSetupSupport(tether, ...args),
   })
   const team = registerProjectTeam(api, {
     records: projectRecords,

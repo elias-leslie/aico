@@ -18,6 +18,7 @@ const STANDALONE = [
   '/review-timeline',
   '/projects/window',
   '/invite',
+  '/setup-assist',
   '/notes',
   '/workbench',
   '/images',

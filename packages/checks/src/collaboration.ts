@@ -9,6 +9,9 @@ import { commonDir, repoRoot } from './git'
 import { webUrl } from './status'
 
 const help = {
+  'setup-assist': `st -P PROJECT setup-assist list | show ID | reply ID < message.txt | close ID
+Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
+Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
 st -P PROJECT delivery status|history [--target mine|review|production]
 st -P PROJECT delivery production --revision FULL_SHA
@@ -177,6 +180,15 @@ export async function collaborationCli(
     console.error(`Select a registered project with st -P PROJECT ${verb}.`)
     return 2
   }
+  if (verb === 'setup-assist') {
+    try {
+      return await setupRequest(selected.id, args, env)
+    } catch {
+      console.error('Check local Aico and the setup thread ID.')
+      console.error(help['setup-assist'])
+      return 1
+    }
+  }
   if (verb === 'records') {
     try {
       const [action, ...options] = args
@@ -235,4 +247,73 @@ export async function collaborationCli(
     console.error('Check ~/.config/aico/delivery.json and the selected project checkout.')
     return 1
   }
+}
+
+export async function setupRequest(
+  project: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  input = () => readFileSync(0, 'utf8'),
+  request = fetch,
+) {
+  const [action, id] = args
+  if (
+    !action ||
+    !['list', 'show', 'reply', 'close'].includes(action) ||
+    args.length !== (action === 'list' ? 1 : 2) ||
+    (action !== 'list' && !/^[a-f0-9-]{36}$/.test(id ?? ''))
+  )
+    throw new Error('Invalid arguments')
+  const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
+  if (!origin) throw new Error('No local service')
+  const url = new URL('/api/setup-assist', origin)
+  url.searchParams.set('project', project)
+  if (id) url.searchParams.set('id', id)
+  const post = action === 'reply' || action === 'close'
+  const response = await request(url, {
+    redirect: 'error',
+    ...(post && {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        action,
+        id,
+        project,
+        detail: action === 'reply' ? input().trim() : undefined,
+      }),
+    }),
+  })
+  const data = (await response.json()) as {
+    detail?: string
+    owner?: boolean
+    thread?: { id: string; updatedAt: number; closed: boolean }
+    threads?: { id: string; events: unknown[] }[]
+  }
+  if (!response.ok) {
+    console.error(data?.detail ?? 'Setup Assist unavailable')
+    return 1
+  }
+  if (post) {
+    if (!data.thread || data.thread.id !== id) throw new Error('No receipt')
+    console.log(
+      JSON.stringify({ id, updatedAt: data.thread.updatedAt, closed: data.thread.closed }),
+    )
+  } else {
+    if (!data.owner || !Array.isArray(data.threads)) throw new Error('Invalid thread list')
+    if (id && !data.threads.length) {
+      console.error('Setup thread not found.')
+      return 1
+    }
+    console.log(
+      JSON.stringify(
+        id
+          ? data.threads[0]
+          : data.threads.map(({ events, ...thread }: { events: unknown[] }) => ({
+              ...thread,
+              last: events.at(-1),
+            })),
+      ),
+    )
+  }
+  return 0
 }

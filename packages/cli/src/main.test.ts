@@ -60,6 +60,7 @@ describe('CLI cutover', () => {
       ['deploy', 'status', '--detach'],
       ['delivery', 'status', '--target', 'review'],
       ['records', 'list', '--help'],
+      ['setup-assist', 'list', '--help'],
     ]) {
       expect(await h.go(['-P', 'shared', ...args])).toBe(0)
       expect(h.calls.at(-1)?.argv).toEqual([web, ...args])
@@ -70,7 +71,7 @@ describe('CLI cutover', () => {
       argv: ['python3', join(root, 'scripts/collab-release.py'), 'status'],
       env,
     })
-    for (const verb of ['deploy', 'delivery', 'records', 'collab-release']) {
+    for (const verb of ['deploy', 'delivery', 'records', 'setup-assist', 'collab-release']) {
       expect(await h.go(['tools', 'manifest', '--surface', `st.${verb}`])).toBe(0)
       expect(h.output.at(-1)).toContain(`st ${verb}`)
     }

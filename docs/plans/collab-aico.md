@@ -24,6 +24,10 @@ Use [Mac setup](../collab/mac-setup.md), [project conventions](../collab/project
 - For context cost, inspect actual delivery with `st prompt measure --audit` and `st tools manifest --density adaptive --format json --profile agent_startup --project PROJECT`. Check CLI, web, resumed and blank sessions separately. Reuse startup context and request history only when useful. Avoid extra model calls for presence, sync or delivery.
 - The design follows [Anthropic’s harness review](https://claude.dev/blog/unhobbling-agent-harnesses/) and the [T3 comparison](t3-learnings/plan.md). Keep interactive work on its host, use a small shared state layer, and measure cost before adding helpers.
 
+## Setup Assist
+
+Use the original hub and the collaborator's own browser login before the guest is ready. Bind the Mac helper to loopback. Exchange progress and plain replies through the signed-in tab, with manual reporting if local tools are unavailable. A failed step wakes a support agent on the owner's selected project. Keep the installer, replies and diagnostic text separate from commands, credentials and machine pairing. Test duplicate delivery, a disconnected tab, access changes, interrupted installation and a signed-in resume. Check the real Mac separately when its owner is available.
+
 ## Release and acceptance
 
 Start from the accepted Aico commit and accepted tool sources. Pack the reviewed project baseline and toolkit with `bash scripts/collab-team.sh --pack NEW_DIR --root "$PWD" --project PROJECT`. Build a first-install bundle with `python3 scripts/collab-bundle.py --commit FULL_SHA --team NEW_DIR --out Aico.bundle`. Both use the same filtered source export. The bundle adds the Lima bootstrap and excludes Git history.

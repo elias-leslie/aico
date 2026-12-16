@@ -27,6 +27,7 @@ import {
   SectionHead,
 } from '../settings/kit'
 import kit from '../settings/kit.module.css'
+import { setupAssistHref } from './setup-assist/protocol'
 
 export function InviteJoinPage({ inviteId }: { inviteId: string }) {
   const [detail, setDetail] = useState<InviteDetailResponse | null>(null)
@@ -253,6 +254,20 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
               .filter(Boolean)
               .join(' · ')}
           />
+          {!invite.expired && projects.length > 0 && (
+            <Row
+              name="Mac setup assistance"
+              meta={projects.map((project) => (
+                <a
+                  key={project.id}
+                  href={setupAssistHref(project.id, invite.id)}
+                  className="lantern-btn small"
+                >
+                  {project.name} setup
+                </a>
+              ))}
+            />
+          )}
         </Group>
       )}
 

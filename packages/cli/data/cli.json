@@ -147,6 +147,7 @@
         ["commit", "commit only your paths, after the quick check"],
         ["publish", "publish a checked main to GitHub"],
         ["delivery", "preview, review and release project changes"],
+        ["setup-assist", "view and answer private setup reports"],
         ["records", "list, save, share and sync project records"],
         ["nightly", "the nightly full gate and live checks"],
         ["snapshots", "Btrfs work points of a project: take, list, restore"]

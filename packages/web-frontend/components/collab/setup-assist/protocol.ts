@@ -1,0 +1,150 @@
+import { apiFetch } from '@/lib/api-fetch'
+
+export const setupSteps = {
+  mac: 'Mac readiness',
+  kit: 'Setup kit',
+  lima: 'Lima',
+  vm: 'Ubuntu VM',
+  aico: 'Aico',
+  tether: 'Tether',
+  tools: 'Team tools',
+  github: 'GitHub access',
+  project: 'Project checkout',
+  preview: 'Project preview',
+  sync: 'Project sync',
+  agent: 'Coding agent',
+} as const
+
+export const setupStates = {
+  working: 'In progress',
+  passed: 'Passed',
+  blocked: 'Blocked',
+  failed: 'Failed',
+} as const
+
+export const REPORT_DETAIL_LIMIT = 500
+export const REPLY_DETAIL_LIMIT = 1500
+
+export type Step = keyof typeof setupSteps
+export type StepState = keyof typeof setupStates
+export type Report = {
+  id: string
+  step: Step
+  state: StepState
+  detail?: string
+}
+
+export type SetupEvent =
+  | (Report & { detail: string; at: number })
+  | { id: string; step: 'support'; state: 'reply'; detail: string; at: number }
+
+export type SetupThread = {
+  id: string
+  project: string
+  name: string
+  mine: boolean
+  closed: boolean
+  updatedAt: number
+  wake: 'idle' | 'pending' | 'sent' | 'failed'
+  events: SetupEvent[]
+}
+
+export type SetupProject = {
+  id: string
+  name: string
+  assisted: boolean
+  kit?: { url: string; sha256: string }
+}
+
+export type SetupOverview = {
+  owner: boolean
+  projects: SetupProject[]
+  threads: SetupThread[]
+}
+
+const endpoint = '/api/setup-assist'
+
+export function setupAssistHref(project = '', invite = '') {
+  const params = new URLSearchParams()
+  if (project) params.set('project', project)
+  if (invite) params.set('invite', invite)
+  return params.size ? `/setup-assist?${params}` : '/setup-assist'
+}
+
+export function fetchSetupAssist(project: string, signal: AbortSignal) {
+  const url = project
+    ? `${endpoint}?${new URLSearchParams({ project })}`
+    : endpoint
+  return apiFetch<SetupOverview>(
+    url,
+    { signal, cache: 'no-store' },
+    'Couldn’t load setup assistance.',
+  )
+}
+
+export type SetupAction =
+  | { action: 'start'; project: string }
+  | { action: 'report'; id: string; report: Report }
+  | { action: 'reply'; id: string; detail: string }
+  | { action: 'close' | 'retry'; id: string }
+
+export async function changeSetupThread(action: SetupAction) {
+  const result = await apiFetch<{ thread: SetupThread }>(
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(action),
+    },
+    'Couldn’t save the setup update.',
+  )
+  return result.thread
+}
+
+export function loopbackOrigin(hash: string) {
+  const port = Number(/^#port=(\d{1,5})$/.exec(hash)?.[1])
+  return port > 0 && port <= 65535
+    ? new URL(`http://127.0.0.1:${port}`).origin
+    : null
+}
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isStep(value: unknown): value is Step {
+  return typeof value === 'string' && Object.hasOwn(setupSteps, value)
+}
+
+function isStepState(value: unknown): value is StepState {
+  return typeof value === 'string' && Object.hasOwn(setupStates, value)
+}
+
+const reportId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/
+
+/** Return undefined for malformed messages and null for a connection or update check. */
+export function readHelperReport(
+  data: unknown,
+  project: string,
+): Report | null | undefined {
+  if (
+    !record(data) ||
+    data.type !== 'aico-setup-report' ||
+    data.project !== project
+  )
+    return
+  const report = data.report
+  if (report === null) return null
+  if (!record(report)) return
+  const { id, step, state, detail } = report
+  if (
+    typeof id !== 'string' ||
+    !reportId.test(id) ||
+    !isStep(step) ||
+    !isStepState(state) ||
+    (detail !== undefined &&
+      (typeof detail !== 'string' || detail.length > REPORT_DETAIL_LIMIT))
+  )
+    return
+  return { id, step, state, detail }
+}

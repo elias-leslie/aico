@@ -1,0 +1,164 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { WebStore } from './db'
+import { Router } from './http'
+import { registerSetupAssist } from './setup-assist'
+import { type RequestUser, resolvePermissions } from './users'
+
+function user(
+  name: string,
+  role: RequestUser['role'] = 'collaborator',
+  projects = ['app'],
+): RequestUser {
+  return {
+    role,
+    email: name + '@example.com',
+    name,
+    permissions: resolvePermissions(role, { projects }),
+    mode: 'cloudflare-access',
+    multiUser: true,
+  }
+}
+const alice = user('alice')
+const bob = user('bob')
+const owner = user('owner', 'owner')
+const start = { action: 'start', project: 'app' }
+const failure = () => ({
+  id: randomUUID(),
+  step: 'lima',
+  state: 'failed',
+  detail: 'VM stopped before health check',
+})
+function fixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'setup-assist-'))
+  const store = new WebStore(':memory:')
+  const file = join(dir, 'Mac.zip')
+  const config = join(dir, 'setup-assist.json')
+  const kit = { file, sha256: createHash('sha256').update('kit').digest('hex') }
+  writeFileSync(file, 'kit')
+  writeFileSync(
+    config,
+    JSON.stringify({
+      projects: { app: { supportProject: 'aico', members: { 'alice@example.com': { kit } } } },
+    }),
+    { mode: 0o600 },
+  )
+  onTestFinished(() => {
+    store.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const wake = vi.fn(async (_project: string, _support: string, _id: string, _event: string) => {})
+  function boot() {
+    const router = new Router()
+    registerSetupAssist(router, {
+      store,
+      config,
+      registry: {
+        list: () => [
+          { id: 'app', name: 'App' },
+          { id: 'other', name: 'Other' },
+        ],
+      },
+      wake,
+    })
+    return async (caller: RequestUser, input?: unknown, status = 200, suffix = '') => {
+      const req = Readable.from(
+        input ? [Buffer.from(JSON.stringify(input))] : [],
+      ) as IncomingMessage
+      req.method = input ? 'POST' : 'GET'
+      let out = ''
+      const res = {
+        setHeader() {},
+        end(data: Buffer | string) {
+          out = data.toString()
+        },
+      } as unknown as ServerResponse
+      expect(
+        await router.handle(
+          req,
+          res,
+          new URL('http://localhost/api/setup-assist' + suffix),
+          caller,
+        ),
+      ).toBe(true)
+      expect(res.statusCode, out).toBe(status)
+      return out === 'kit' ? out : JSON.parse(out)
+    }
+  }
+  return { req: boot(), boot, wake, config, file }
+}
+it('keeps the conversation private, resumes after reboot, and applies current project grants', async () => {
+  const { req, boot } = fixture()
+  const {
+    thread: { id },
+  } = await req(alice, start)
+  expect((await boot()(alice, start)).thread.id).toBe(id)
+  expect((await req(bob)).threads).toEqual([])
+  expect((await req(owner)).threads[0]).toMatchObject({ id, mine: false })
+  expect(JSON.stringify(await req(owner))).not.toContain('alice@example')
+  await req(bob, { action: 'report', id, report: failure() }, 403)
+  await req(alice, { action: 'reply', id, detail: 'pretend' }, 403)
+  await req(owner, { action: 'report', id, report: failure() }, 403)
+  const revoked = user('alice', 'collaborator', [])
+  await req(revoked, { action: 'report', id, report: failure() }, 403)
+  expect((await req(revoked)).threads).toEqual([])
+  const reply = await req(owner, { action: 'reply', id, detail: 'Retry the VM check' })
+  expect(reply.thread.events[0]).toMatchObject({ step: 'support', state: 'reply' })
+  await req(alice, { action: 'close', id })
+  await req(alice, { action: 'report', id, report: failure() }, 409)
+  expect((await req(alice, start)).thread.id).not.toBe(id)
+})
+it('wakes only for opted-in failures, deduplicates delivery and separates each repair attempt', async () => {
+  const { req, wake } = fixture()
+  const {
+    thread: { id },
+  } = await req(alice, start)
+  const report = failure()
+  const send = (item: unknown) => req(alice, { action: 'report', id, report: item })
+  await send({ ...failure(), state: 'working' })
+  const other = (await req(bob, start)).thread
+  await req(bob, { action: 'report', id: other.id, report: failure() })
+  expect(wake).not.toHaveBeenCalled()
+  await Promise.all([send(report), send(report)])
+  await send(failure())
+  expect(wake.mock.calls).toEqual([['app', 'aico', id, report.id]])
+  expect((await req(alice)).threads[0]).toMatchObject({ wake: 'sent', events: expect.any(Array) })
+  await req(owner, { action: 'reply', id, detail: 'Please run the check again.' })
+  await send(report)
+  expect(wake).toHaveBeenCalledTimes(1)
+  await send(failure())
+  expect(wake).toHaveBeenCalledTimes(2)
+})
+it('preserves failed notifications for an idempotent retry, with no raw logs', async () => {
+  const { req, wake } = fixture()
+  wake.mockRejectedValueOnce(new Error('offline'))
+  const {
+    thread: { id },
+  } = await req(alice, start)
+  const send = (report: unknown, status = 200) =>
+    req(alice, { action: 'report', id, report }, status)
+  await send({ ...failure(), step: 'support' }, 422)
+  await send({ ...failure(), detail: 'password=example-for-test' }, 422)
+  await send({ ...failure(), detail: 'line one\nline two' }, 422)
+  await send({ ...failure(), detail: 'x'.repeat(501) }, 422)
+  expect((await send(failure())).thread.wake).toBe('failed')
+  expect((await req(alice, { action: 'retry', id })).thread.wake).toBe('sent')
+  expect(wake.mock.calls[0]).toEqual(wake.mock.calls[1])
+})
+it('serves only the signed-in recipient’s pinned kit, checks changes and revocation on read', async () => {
+  const { req, file, config } = fixture()
+  const suffix = '/kit?project=app'
+  expect((await req(alice)).projects[0].kit.url).toBe('/api/setup-assist' + suffix)
+  expect((await req(bob)).projects[0].kit).toBeUndefined()
+  await req(bob, undefined, 403, suffix)
+  expect(await req(alice, undefined, 200, suffix)).toBe('kit')
+  writeFileSync(file, 'other')
+  await req(alice, undefined, 409, suffix)
+  writeFileSync(config, '{}')
+  await req(alice, undefined, 403, suffix)
+})
