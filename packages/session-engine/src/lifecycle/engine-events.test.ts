@@ -1,8 +1,25 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { EventBus } from '../events'
 import { Store } from '../store'
-import { bindCatalog, getWidget, insertWidget } from './catalog'
-import { contextStatus, probeRunningContexts, verifySessionStatus } from './engine-events'
+import {
+  bindCatalog,
+  getWidget,
+  insertWidget,
+  recordLauncher,
+  removeWidget,
+  setCoordinator,
+  setWidgetName,
+} from './catalog'
+import {
+  clearRetiredSessionCaches,
+  contextStatus,
+  flushSessionEvents,
+  probeRunningContexts,
+  publishSession,
+  verifySessionStatus,
+} from './engine-events'
 import * as enginePane from './engine-pane'
+import * as engineRuntime from './engine-runtime'
 import * as tuiContext from './tui/context'
 import { bindToolSource } from './tui/registry'
 
@@ -50,6 +67,46 @@ describe('probeRunningContexts host-probe deduplication', () => {
         state: 'available',
         detail: 'Codex hooks verified',
       })
+    }
+  })
+
+  it('evicts publishedTitles in clearRetiredSessionCaches so retired coordinator titles are not retained', async () => {
+    const events = new EventBus()
+    vi.spyOn(engineRuntime, 'getConfig').mockReturnValue({ events } as never)
+    const published: { event: string; id: string }[] = []
+    const unsub = events.subscribe((env) => {
+      const id = (env.data as { id?: string }).id
+      if (id) published.push({ event: env.type, id })
+    })
+    try {
+      const lead = 'e0000001'
+      const lane = 'e0000002'
+      insertWidget(lead, 'codex', 1)
+      setCoordinator(lead, true)
+      setWidgetName(lead, 'Lead One')
+      insertWidget(lane, 'codex', 2)
+      recordLauncher(lane, lead)
+
+      publishSession(lead, { force: true })
+      await flushSessionEvents()
+      published.length = 0
+
+      // Retire and clear caches; re-inserting the same id with a different title must treat it
+      // as having no previous cached title (so it does not spuriously retitle lanes on first publish).
+      removeWidget(lead)
+      clearRetiredSessionCaches(lead)
+      publishSession(lead)
+      await flushSessionEvents()
+      published.length = 0
+
+      insertWidget(lead, 'codex', 3)
+      setCoordinator(lead, true)
+      setWidgetName(lead, 'Lead Two')
+      publishSession(lead, { force: true })
+      await flushSessionEvents()
+      expect(published.filter((p) => p.id === lane)).toEqual([])
+    } finally {
+      unsub()
     }
   })
 })

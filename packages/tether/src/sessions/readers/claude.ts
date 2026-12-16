@@ -9,6 +9,7 @@ import { readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { INJECTED_PROMPT, lastSentence, promptName, THINKING, toolDoing } from '../doing'
 import {
+  type AsyncListDir,
   clip,
   type EventRole,
   type Fold,
@@ -215,6 +216,26 @@ function discover(home: string): TranscriptFile[] {
   return found
 }
 
+async function discoverAsync(home: string, list: AsyncListDir): Promise<TranscriptFile[]> {
+  const root = join(home, '.claude', 'projects')
+  const found: TranscriptFile[] = []
+  for (const project of await list(root)) {
+    const dir = join(root, project)
+    for (const name of await list(dir)) {
+      const path = join(dir, name)
+      if (name.endsWith('.jsonl')) found.push({ path })
+      else if (!name.includes('.')) {
+        for (const sub of await list(join(path, 'subagents'))) {
+          if (sub.endsWith('.jsonl')) {
+            found.push({ path: join(path, 'subagents', sub), parentNativeId: name })
+          }
+        }
+      }
+    }
+  }
+  return found
+}
+
 function listDir(path: string): string[] {
   try {
     return readdirSync(path)
@@ -226,6 +247,7 @@ function listDir(path: string): string[] {
 export const claudeReader: Reader = {
   tool: 'claude-code',
   discover,
+  discoverAsync,
   nativeIdOf: (path) => basename(path, '.jsonl'),
   // The request dumps hold whole prompts and nothing a reader uses.
   skip: (line) => line.startsWith('{"type":"api-request'),

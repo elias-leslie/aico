@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { Store } from '../store'
 import {
   bindCatalog,
@@ -7,6 +7,7 @@ import {
   insertWidget,
   recordLauncher,
   reserveRootRequest,
+  rootRequestForWidget,
   setWidgetName,
   setWidgetProject,
   type WidgetRow,
@@ -17,6 +18,7 @@ import {
   displayTitle,
   FALLBACK_BADGE_COLOR,
   rememberProjects,
+  sessionDisplay,
   setPersonalWorkspaceRoot,
   taskName,
   useConversationNames,
@@ -149,5 +151,55 @@ describe('badge', () => {
       text: '↳ Coordinator',
       color: FALLBACK_BADGE_COLOR,
     })
+  })
+
+  it('sessionDisplay matches individual helpers while deduplicating conversation and root lookups', () => {
+    const id = 'd0000099'
+    reserveRootRequest(
+      {
+        requestId: 'req-dedup-1',
+        digest: '0'.repeat(64),
+        widgetId: id,
+        logicalSessionId: 'log-dedup-1',
+        role: 'worker',
+        workRole: 'reviewer',
+        workRoleDisplayName: 'Reviewer',
+        leadRootReference: null,
+        facetCapsuleRef: null,
+        createdAt: 100,
+        origin: 'aico',
+      },
+      'claude-code',
+      'summitflow',
+      '/srv/summitflow',
+    )
+    const row = getWidget(id) as WidgetRow
+    const root = rootRequestForWidget(id)
+    let nameLookups = 0
+    useConversationNames((lookupId) => {
+      if (lookupId === id) {
+        nameLookups += 1
+        return { title: null, prompt: 'Inspect the diff', doing: 'Reading store.ts' }
+      }
+      return undefined
+    })
+    try {
+      const prepare = vi.spyOn(store.db, 'prepare')
+      const combined = sessionDisplay(row, root ?? null)
+      expect(nameLookups).toBe(1)
+      expect(prepare.mock.calls.filter(([sql]) => sql.includes('root_requests'))).toHaveLength(0)
+      prepare.mockRestore()
+      expect(combined).toEqual({
+        autoName: autoName(row.id),
+        taskName: taskName(row),
+        label: row.name ?? autoName(row.id) ?? `Session ${row.seq}`,
+        displayTitle: displayTitle(row),
+        badge: badge(row),
+        doing: 'Reading store.ts',
+        instructions: null,
+      })
+    } finally {
+      useConversationNames(() => undefined)
+    }
   })
 })

@@ -723,3 +723,46 @@ describe('a command job is told its schedule', () => {
     expect(withSchedule(posted, 'home', now)).toBe(posted)
   })
 })
+
+describe('Runner steady-state tick efficiency', () => {
+  it('loads jobs once per tick, skips redundant store.ensure writes, and picks up newly added kinds', async () => {
+    const clock = { now: new Date(2026, 10, 3, 3, 0).getTime() }
+    const store = new JobStore(':memory:')
+    let defs: JobDef[] = [job]
+    let loads = 0
+    const ensureSpy = vi.spyOn(store, 'ensure')
+    const runner = new Runner({
+      store,
+      jobs: () => {
+        loads += 1
+        return defs
+      },
+      machine: A.machine,
+      holder: A.holder,
+      act: async () => ({ state: 'ok', meaning: 'done' }),
+      postRows: async () => {},
+      removeRow: async () => {},
+      now: () => clock.now,
+      log: () => {},
+    })
+
+    await runner.tick()
+    expect(loads).toBe(1)
+    expect(ensureSpy).toHaveBeenCalledTimes(1)
+
+    // Steady-state ticks load jobs once each and skip redundant store.ensure writes.
+    await runner.tick()
+    await runner.tick()
+    expect(loads).toBe(3)
+    expect(ensureSpy).toHaveBeenCalledTimes(1)
+
+    // Adding a new job kind dynamically is ensured immediately on the next tick.
+    const added: JobDef = { ...job, kind: 'export-2' }
+    defs = [job, added]
+    await runner.tick()
+    expect(loads).toBe(4)
+    expect(ensureSpy).toHaveBeenCalledTimes(2)
+    expect(store.get('export-2')).not.toBeNull()
+    store.close()
+  })
+})

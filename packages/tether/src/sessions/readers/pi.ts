@@ -5,6 +5,7 @@ import { readdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { INJECTED_PROMPT, lastSentence, promptName, THINKING, toolDoing } from '../doing'
 import {
+  type AsyncListDir,
   clip,
   type Fold,
   num,
@@ -154,9 +155,21 @@ function discover(home: string): TranscriptFile[] {
   return found
 }
 
+async function discoverAsync(home: string, list: AsyncListDir): Promise<TranscriptFile[]> {
+  const root = join(home, '.pi', 'agent', 'sessions')
+  const found: TranscriptFile[] = []
+  for (const dir of await list(root)) {
+    for (const name of await list(join(root, dir))) {
+      if (name.endsWith('.jsonl')) found.push({ path: join(root, dir, name) })
+    }
+  }
+  return found
+}
+
 export const piReader: Reader = {
   tool: 'pi',
   discover,
+  discoverAsync,
   nativeIdOf: (path) => SESSION_ID.exec(path)?.[1] ?? basename(path, '.jsonl'),
   initialState: () => ({}),
   read,

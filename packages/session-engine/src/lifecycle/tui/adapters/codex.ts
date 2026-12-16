@@ -14,6 +14,7 @@ import {
   type FileTail,
   nodeFileTail,
   type ProcFs,
+  procStartTime,
   UUID_RE,
 } from '../../../proc-fs'
 import { resolveLauncher } from '../context-support'
@@ -49,9 +50,29 @@ function heldRollouts(fs: ProcFs, pid: number): Set<string> | null {
   return paths
 }
 
+const THREAD_HEAD_FAST_BYTES = 16 * 1024
+const THREAD_HEAD_MAX_BYTES = 1024 * 1024
+
+function mayBeCodex(fs: ProcFs, pid: number): boolean {
+  try {
+    const comm = fs.readFile(`/proc/${pid}/comm`).trim()
+    if (!comm) return true
+    return comm === 'codex' || comm.startsWith('codex-') || comm === 'node' || comm === 'MainThread'
+  } catch {
+    // Preserve fallback when /proc/<pid>/comm is unreadable (including fake-ProcFs tests).
+    return true
+  }
+}
+
 function codexThread(fs: ProcFs, path: string) {
   try {
-    const first = fs.readHead(path, 1024 * 1024).split('\n', 1)[0] as string
+    let head = fs.readHead(path, THREAD_HEAD_FAST_BYTES)
+    let newline = head.indexOf('\n')
+    if (newline < 0 && Buffer.byteLength(head, 'utf8') >= THREAD_HEAD_FAST_BYTES - 4) {
+      head = fs.readHead(path, THREAD_HEAD_MAX_BYTES)
+      newline = head.indexOf('\n')
+    }
+    const first = newline >= 0 ? head.slice(0, newline) : head
     const meta = JSON.parse(first) as { type?: string; payload?: Record<string, unknown> }
     const payload = meta.payload ?? {}
     if (meta.type !== 'session_meta') return null
@@ -152,6 +173,7 @@ function isTurnBoundary(line: string): boolean {
 export function findCodexRollout(fs: ProcFs, pids: number[]): CodexRolloutFile | null {
   let fallback: CodexRolloutFile | null = null
   for (const pid of pids) {
+    if (!mayBeCodex(fs, pid)) continue
     for (const path of heldRollouts(fs, pid) ?? []) {
       const thread = codexThread(fs, path)
       if (!thread?.user) continue
@@ -304,7 +326,7 @@ export class CodexRollout {
 
   constructor(
     readonly path: string,
-    threadId: string | null,
+    readonly threadId: string | null,
     readonly tail: FileTail = nodeFileTail,
   ) {
     this.turn = new CodexTurn(threadId)
@@ -588,6 +610,7 @@ class CodexProbe implements AgentProbe {
     readonly pid: number,
     readonly rollout: CodexRollout,
     private readonly fs?: ProcFs,
+    readonly startTime: string | null = null,
   ) {}
 
   poll(): AgentSignal | null {
@@ -626,10 +649,14 @@ function codexProbe(
   previous: AgentProbe | null,
   tail: FileTail | undefined,
   fs?: ProcFs,
+  startTime: string | null = null,
 ): CodexProbe {
-  if (previous instanceof CodexProbe && previous.rollout.path === codex.path)
-    return previous.pid === pid ? previous : new CodexProbe(pid, previous.rollout, fs)
-  return new CodexProbe(pid, new CodexRollout(codex.path, codex.threadId, tail), fs)
+  if (previous instanceof CodexProbe && previous.rollout.path === codex.path) {
+    return previous.pid === pid && previous.startTime === startTime
+      ? previous
+      : new CodexProbe(pid, previous.rollout, fs, startTime)
+  }
+  return new CodexProbe(pid, new CodexRollout(codex.path, codex.threadId, tail), fs, startTime)
 }
 
 export const codex: TuiAdapter = {
@@ -681,8 +708,29 @@ export const codex: TuiAdapter = {
   entryApiVersion: 19,
   state: {
     find: (ctx, previous) => {
+      if (previous instanceof CodexProbe && ctx.pids.includes(previous.pid)) {
+        const currentStart = procStartTime(ctx.fs, previous.pid)
+        if (currentStart === previous.startTime) {
+          const held = heldRollouts(ctx.fs, previous.pid)
+          if (
+            held?.has(previous.rollout.path) &&
+            (previous.rollout.threadId !== null || held.size === 1)
+          ) {
+            return previous
+          }
+        }
+      }
       const rollout = findCodexRollout(ctx.fs, ctx.pids)
-      return rollout ? codexProbe(rollout.pid, rollout, previous, ctx.tail, ctx.fs) : null
+      return rollout
+        ? codexProbe(
+            rollout.pid,
+            rollout,
+            previous,
+            ctx.tail,
+            ctx.fs,
+            procStartTime(ctx.fs, rollout.pid),
+          )
+        : null
     },
     findInEntry: ({ entry, readers, tail }, previous) => {
       const rollout = entryCodexRollout(readers.fs, readers.home, readers.scan)

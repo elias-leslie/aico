@@ -28,7 +28,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { AGY_TURN_FAILED } from '@aico/session-engine/agent-state'
-import type { Db } from '@aico/session-engine/store'
+import { type Db, prepareCached } from '@aico/session-engine/store'
 import { BACKGROUND_SHELLS } from '@aico/session-engine/tui/adapters/contract'
 import { HttpError, onlyFields, type Router, readJsonObject, sendJson } from '@aico/shared/http'
 import {
@@ -220,24 +220,28 @@ export class WaitStore {
   }
 
   get(id: string): Wait | undefined {
-    const raw = this.db.prepare('SELECT * FROM waits WHERE id = ?').get(id) as RawWait | undefined
+    const raw = prepareCached(this.db, 'SELECT * FROM waits WHERE id = ?').get(id) as
+      | RawWait
+      | undefined
     return raw ? toWait(raw) : undefined
   }
 
   /** The armed wait a waiter's key names. A key is let go when its wait is
    * over or kept, so it can be used again. */
   byKey(waiter: string, key: string): Wait | undefined {
-    const raw = this.db
-      .prepare("SELECT * FROM waits WHERE waiter = ? AND key = ? AND state = 'armed'")
-      .get(waiter, key) as RawWait | undefined
+    const raw = prepareCached(
+      this.db,
+      "SELECT * FROM waits WHERE waiter = ? AND key = ? AND state = 'armed'",
+    ).get(waiter, key) as RawWait | undefined
     return raw ? toWait(raw) : undefined
   }
 
   armed(): Wait[] {
     return (
-      this.db
-        .prepare("SELECT * FROM waits WHERE state = 'armed' ORDER BY armed_at, id")
-        .all() as unknown as RawWait[]
+      prepareCached(
+        this.db,
+        "SELECT * FROM waits WHERE state = 'armed' ORDER BY armed_at, id",
+      ).all() as unknown as RawWait[]
     ).map(toWait)
   }
 
@@ -245,18 +249,18 @@ export class WaitStore {
    * over since then, newest first. */
   forWaiter(waiter: string, recentSince?: number): Wait[] {
     const armed = (
-      this.db
-        .prepare("SELECT * FROM waits WHERE waiter = ? AND state = 'armed' ORDER BY armed_at, id")
-        .all(waiter) as unknown as RawWait[]
+      prepareCached(
+        this.db,
+        "SELECT * FROM waits WHERE waiter = ? AND state = 'armed' ORDER BY armed_at, id",
+      ).all(waiter) as unknown as RawWait[]
     ).map(toWait)
     if (recentSince === undefined) return armed
     const over = (
-      this.db
-        .prepare(
-          `SELECT * FROM waits WHERE waiter = ? AND state <> 'armed'
-             AND coalesce(fired_at, armed_at) >= ? ORDER BY coalesce(fired_at, armed_at) DESC LIMIT ?`,
-        )
-        .all(waiter, recentSince, RECENT_MAX) as unknown as RawWait[]
+      prepareCached(
+        this.db,
+        `SELECT * FROM waits WHERE waiter = ? AND state <> 'armed'
+           AND coalesce(fired_at, armed_at) >= ? ORDER BY coalesce(fired_at, armed_at) DESC LIMIT ?`,
+      ).all(waiter, recentSince, RECENT_MAX) as unknown as RawWait[]
     ).map(toWait)
     return [...armed, ...over]
   }
@@ -265,11 +269,10 @@ export class WaitStore {
    * whose delivery may still be queued. No age or recent-list limit. */
   onSession(ref: string, host: string | null, waiter: string): Wait[] {
     return (
-      this.db
-        .prepare(
-          "SELECT * FROM waits WHERE kind = 'session' AND ref = ? AND host = ? AND waiter = ? AND kept = 0",
-        )
-        .all(ref, host ?? '', waiter) as unknown as RawWait[]
+      prepareCached(
+        this.db,
+        "SELECT * FROM waits WHERE kind = 'session' AND ref = ? AND host = ? AND waiter = ? AND kept = 0",
+      ).all(ref, host ?? '', waiter) as unknown as RawWait[]
     ).map(toWait)
   }
 
@@ -279,29 +282,28 @@ export class WaitStore {
     },
   ): Wait {
     const id = this.random()
-    this.db
-      .prepare(
-        `INSERT INTO waits (id, waiter, armed_by, kind, ref, host, until, since, deadline, key, note,
-           armed_at, cursor, kept, ended_session)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        wait.waiter,
-        wait.armedBy ?? null,
-        wait.kind,
-        wait.ref,
-        wait.host ?? '',
-        wait.until,
-        wait.since,
-        wait.deadline,
-        wait.key,
-        wait.note,
-        wait.armedAt,
-        wait.cursor ? JSON.stringify(wait.cursor) : null,
-        wait.kept ? 1 : 0,
-        wait.endedSession ? JSON.stringify(wait.endedSession) : null,
-      )
+    prepareCached(
+      this.db,
+      `INSERT INTO waits (id, waiter, armed_by, kind, ref, host, until, since, deadline, key, note,
+         armed_at, cursor, kept, ended_session)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      wait.waiter,
+      wait.armedBy ?? null,
+      wait.kind,
+      wait.ref,
+      wait.host ?? '',
+      wait.until,
+      wait.since,
+      wait.deadline,
+      wait.key,
+      wait.note,
+      wait.armedAt,
+      wait.cursor ? JSON.stringify(wait.cursor) : null,
+      wait.kept ? 1 : 0,
+      wait.endedSession ? JSON.stringify(wait.endedSession) : null,
+    )
     return this.get(id) as Wait
   }
 
@@ -314,23 +316,26 @@ export class WaitStore {
     now: number,
   ): boolean {
     return (
-      this.db
-        .prepare(
-          `UPDATE waits SET seq = seq + 1, state = ?, outcome = ?, line = ?, fired_at = ?, key = NULL
-           WHERE id = ? AND seq = ? AND state = 'armed'`,
-        )
-        .run(state, outcome, line, now, wait.id, wait.seq).changes === 1
+      prepareCached(
+        this.db,
+        `UPDATE waits SET seq = seq + 1, state = ?, outcome = ?, line = ?, fired_at = ?, key = NULL
+         WHERE id = ? AND seq = ? AND state = 'armed'`,
+      ).run(state, outcome, line, now, wait.id, wait.seq).changes === 1
     )
   }
 
   saveCursor(id: string, cursor: WaitCursor): void {
-    this.db.prepare('UPDATE waits SET cursor = ? WHERE id = ?').run(JSON.stringify(cursor), id)
+    prepareCached(this.db, 'UPDATE waits SET cursor = ? WHERE id = ?').run(
+      JSON.stringify(cursor),
+      id,
+    )
   }
 
   countArmed(waiter: string): number {
-    const row = this.db
-      .prepare("SELECT count(*) AS n FROM waits WHERE waiter = ? AND state = 'armed'")
-      .get(waiter) as { n: number }
+    const row = prepareCached(
+      this.db,
+      "SELECT count(*) AS n FROM waits WHERE waiter = ? AND state = 'armed'",
+    ).get(waiter) as { n: number }
     return row.n
   }
 
@@ -339,45 +344,45 @@ export class WaitStore {
    * ended sessions must not collide once their waiter is cleared. */
   keep(waiter: string, ended: EndedSession): number {
     return Number(
-      this.db
-        .prepare(
-          "UPDATE waits SET kept = 1, ended_session = ?, key = NULL WHERE waiter = ? AND state = 'armed'",
-        )
-        .run(JSON.stringify(ended), waiter).changes,
+      prepareCached(
+        this.db,
+        "UPDATE waits SET kept = 1, ended_session = ?, key = NULL WHERE waiter = ? AND state = 'armed'",
+      ).run(JSON.stringify(ended), waiter).changes,
     )
   }
 
   /** An armed wait kept past this ended session's End: the session it brings back. */
   keptFor(endedId: string): EndedSession | null {
-    const row = this.db
-      .prepare(
-        "SELECT ended_session FROM waits WHERE kept = 1 AND state = 'armed' AND json_extract(ended_session, '$.id') = ? AND json_extract(ended_session, '$.entry') IS NULL LIMIT 1",
-      )
-      .get(endedId) as { ended_session: string } | undefined
+    const row = prepareCached(
+      this.db,
+      "SELECT ended_session FROM waits WHERE kept = 1 AND state = 'armed' AND json_extract(ended_session, '$.id') = ? AND json_extract(ended_session, '$.entry') IS NULL LIMIT 1",
+    ).get(endedId) as { ended_session: string } | undefined
     return row ? (JSON.parse(row.ended_session) as EndedSession) : null
   }
 
   /** Undo `keep` after an End that did not happen. */
   unkeep(waiter: string): void {
-    this.db.prepare('UPDATE waits SET kept = 0, ended_session = NULL WHERE waiter = ?').run(waiter)
+    prepareCached(this.db, 'UPDATE waits SET kept = 0, ended_session = NULL WHERE waiter = ?').run(
+      waiter,
+    )
   }
 
   /** Waits that ended before `before` go. */
   prune(before: number): number {
     return Number(
-      this.db
-        .prepare("DELETE FROM waits WHERE state <> 'armed' AND coalesce(fired_at, armed_at) < ?")
-        .run(before).changes,
+      prepareCached(
+        this.db,
+        "DELETE FROM waits WHERE state <> 'armed' AND coalesce(fired_at, armed_at) < ?",
+      ).run(before).changes,
     )
   }
 
   recordSend(sender: string, target: string, at: number): void {
-    this.db
-      .prepare(
-        `INSERT INTO session_sends (sender, target, at) VALUES (?, ?, ?)
-         ON CONFLICT (sender, target) DO UPDATE SET at = excluded.at`,
-      )
-      .run(sender, target, at)
+    prepareCached(
+      this.db,
+      `INSERT INTO session_sends (sender, target, at) VALUES (?, ?, ?)
+       ON CONFLICT (sender, target) DO UPDATE SET at = excluded.at`,
+    ).run(sender, target, at)
   }
 
   /** Whether one of `by` sent to `target` (a local session) or armed a wait
@@ -466,9 +471,10 @@ export class WaitStore {
   }
 
   lastSend(sender: string, target: string): number | null {
-    const row = this.db
-      .prepare('SELECT at FROM session_sends WHERE sender = ? AND target = ?')
-      .get(sender, target) as { at: number } | undefined
+    const row = prepareCached(
+      this.db,
+      'SELECT at FROM session_sends WHERE sender = ? AND target = ?',
+    ).get(sender, target) as { at: number } | undefined
     return row?.at ?? null
   }
 }

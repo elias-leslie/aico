@@ -45,14 +45,7 @@ import {
   transferCoordinator,
   type WidgetRow,
 } from '@aico/session-engine/catalog'
-import {
-  autoName,
-  badge,
-  conversationDoing,
-  displayTitle,
-  rememberProjects,
-  taskName,
-} from '@aico/session-engine/display'
+import { rememberProjects, sessionDisplay } from '@aico/session-engine/display'
 import {
   agentExitOf,
   cachedSessionStatus,
@@ -118,6 +111,7 @@ import type { Store } from '@aico/session-engine/store'
 import {
   bracketedPasteTargetArgs,
   captureVisibleTargetArgs,
+  internalTarget,
   isBoundedTerminalText,
   sendKeyTargetArgs,
   sendTextTargetArgs,
@@ -132,11 +126,7 @@ import {
   supportsBlankSlate,
 } from '@aico/session-engine/tui/blank-slate'
 import { staticContextStatus } from '@aico/session-engine/tui/context'
-import {
-  parseInstructions,
-  saveInstructions,
-  sessionInstructions,
-} from '@aico/session-engine/tui/instructions'
+import { parseInstructions, saveInstructions } from '@aico/session-engine/tui/instructions'
 import { isResumeSessionId } from '@aico/session-engine/tui/launch'
 import { listsModel } from '@aico/session-engine/tui/models'
 import {
@@ -171,9 +161,10 @@ import type { History } from './sessions/history'
 import { parseViewerLabel, recordSizeHolder, sizeHolderOf } from './size-holder'
 import { registerWaitRoutes, type WaitService } from './waits'
 import {
+  formatSessionWakes,
   registerWakeRoutes,
+  sessionCheckIns,
   sessionWaitingOn,
-  sessionWakes,
   type WakeService,
 } from './wake-runtime'
 
@@ -303,16 +294,12 @@ function contextHookOf(row: WidgetRow): Record<string, unknown> {
   }
 }
 
-/** agy's own database says what it is doing; the others' transcripts do (the session history). */
-function doingNow(row: WidgetRow): string | null {
-  return row.tool === 'agy' ? agyDoing(agentSessionIdOf(row.id)) : conversationDoing(row.id)
-}
-
 function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unknown> {
   const agent = agentStateOf(row.id)
   const request = rootRequestForWidget(row.id)
   const server = row.tmuxServerId ? getTmuxServer(row.tmuxServerId) : undefined
-  const target = tmuxTargetForWidget(row.id)
+  const display = sessionDisplay(row, request ?? null)
+  const checkIns = sessionCheckIns(row.id)
   return {
     id: row.id,
     ownershipId: row.sessionId,
@@ -322,10 +309,10 @@ function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unkno
     tool: row.tool,
     name: row.name,
     // What the tool running in it calls the conversation (or its first prompt): used when no name was typed.
-    autoName: autoName(row.id),
+    autoName: display.autoName,
     // The task part of `displayTitle` (typed name, else autoName...), without the project.
-    taskName: taskName(row),
-    label: row.name ?? autoName(row.id) ?? `Session ${row.seq}`,
+    taskName: display.taskName,
+    label: display.label,
     projectId: row.projectId,
     projectRoot: row.projectRoot,
     origin: row.origin,
@@ -334,26 +321,32 @@ function descriptor(row: WidgetRow, status: SessionStatus): Record<string, unkno
     coordinatorId: row.coordinatorId,
     coordinatorColor: row.coordinatorColor,
     parentId: row.parentId,
-    displayTitle: displayTitle(row),
-    badge: badge(row),
+    displayTitle: display.displayTitle,
+    badge: display.badge,
     rootRequestId: request?.requestId ?? null,
     workRole: request?.workRole ?? null,
     lifecycleVersion: row.lifecycleVersion,
     tmux: {
       serverId: row.tmuxServerId,
       socket:
-        server?.socketPath ?? (row.tmuxAllocationState === 'unallocated' ? null : target.socket),
+        server?.socketPath ??
+        (row.tmuxAllocationState === 'unallocated' ? null : internalTarget(row.id).socket),
       sessionId: row.tmuxSessionId,
       paneId: row.paneId,
       sessionName: sessionName(row.id),
     },
     contextHook: contextHookOf(row),
-    instructions: sessionInstructions(row.id),
+    instructions: display.instructions,
     ...agent,
     // One line on what a working agent is doing now (null when it is not working).
-    doing: agent.state === 'working' ? doingNow(row) : null,
-    wakes: sessionWakes(row.id),
-    waitingOn: sessionWaitingOn(row.id),
+    doing:
+      agent.state === 'working'
+        ? row.tool === 'agy'
+          ? agyDoing(agentSessionIdOf(row.id))
+          : display.doing
+        : null,
+    wakes: formatSessionWakes(checkIns),
+    waitingOn: sessionWaitingOn(row.id, undefined, checkIns),
     modelSwitch: sessionModelSwitch(row.id),
     launched: row.launched,
     asks: sessionAsks(row.id),

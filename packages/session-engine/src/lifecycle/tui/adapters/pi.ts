@@ -14,6 +14,7 @@ import {
   nodeFileTail,
   observeChosenSession,
   type ProcFs,
+  procStartTime,
   UUID_RE,
 } from '../../../proc-fs'
 import type { ContextStatus } from '../spec'
@@ -242,6 +243,7 @@ class PiProbe implements AgentProbe {
     readonly pid: number,
     readonly sessionId: string,
     readonly session: PiSession | null,
+    readonly startTime: string | null = null,
   ) {}
 
   poll(): AgentSignal | null {
@@ -260,14 +262,23 @@ function piProbe(
   pi: { sessionId: string; path: string | null },
   previous: AgentProbe | null,
   tail: FileTail | undefined,
+  startTime: string | null = null,
 ): PiProbe {
   if (
     previous instanceof PiProbe &&
     previous.sessionId === pi.sessionId &&
     (previous.session?.path ?? null) === pi.path
+  ) {
+    return previous.pid === pid && previous.startTime === startTime
+      ? previous
+      : new PiProbe(pid, previous.sessionId, previous.session, startTime)
+  }
+  return new PiProbe(
+    pid,
+    pi.sessionId,
+    pi.path ? new PiSession(pi.path, pi.sessionId, tail) : null,
+    startTime,
   )
-    return new PiProbe(pid, previous.sessionId, previous.session)
-  return new PiProbe(pid, pi.sessionId, pi.path ? new PiSession(pi.path, pi.sessionId, tail) : null)
 }
 
 export const pi: TuiAdapter = {
@@ -330,10 +341,39 @@ export const pi: TuiAdapter = {
   entryApiVersion: 20,
   state: {
     find: (ctx, previous) => {
-      const found = findPiSession(ctx.fs, ctx.home, ctx.pids)
-      return found ? piProbe(found.pid, found, previous, ctx.tail) : null
+      const chosen = observeChosenSession(ctx.fs, ctx.pids)
+      if (!chosen) return null
+      const startTime = procStartTime(ctx.fs, chosen.pid)
+      if (
+        previous instanceof PiProbe &&
+        previous.pid === chosen.pid &&
+        previous.startTime === startTime &&
+        previous.sessionId === chosen.resumeId &&
+        previous.session !== null &&
+        (!ctx.fs.mtimeMs || ctx.fs.mtimeMs(previous.session.path) !== null)
+      ) {
+        return previous
+      }
+      const path = piSessionFile(ctx.fs, ctx.home, chosen.resumeId)
+      return piProbe(
+        chosen.pid,
+        { sessionId: chosen.resumeId, path },
+        previous,
+        ctx.tail,
+        startTime,
+      )
     },
     findInEntry: ({ entry, readers, tail }, previous) => {
+      if (
+        entry.chosenId &&
+        previous instanceof PiProbe &&
+        previous.pid === entry.pid &&
+        previous.sessionId === entry.chosenId &&
+        previous.session !== null &&
+        (!readers.fs.mtimeMs || readers.fs.mtimeMs(previous.session.path) !== null)
+      ) {
+        return previous
+      }
       // Only the conversation this launch was given, read through the home's contained tail.
       const found = entryPiSession(readers.fs, readers.home, entry.chosenId, readers.scan)
       return found ? piProbe(entry.pid, found, previous, readers.tail ?? tail) : null

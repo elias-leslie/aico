@@ -69,7 +69,7 @@
 // the input line is empty.
 
 import { AGENT_STATES, type AgentState } from '@aico/session-engine/agent-state'
-import type { Db } from '@aico/session-engine/store'
+import { type Db, prepareCached } from '@aico/session-engine/store'
 import { BACKGROUND_SHELLS } from '@aico/session-engine/tui/adapters/contract'
 import { HttpError, onlyFields, type Router, readJsonObject, sendJson } from '@aico/shared/http'
 import { type ModelSwitch, modelSwitchOf, modelSwitchText } from './model-switch'
@@ -392,67 +392,67 @@ export class LaneReportStore {
   }
 
   get(host: string, lane: string): LaneCursor | undefined {
-    const raw = this.db
-      .prepare('SELECT * FROM lane_reports WHERE host = ? AND lane = ?')
-      .get(host, lane) as RawCursor | undefined
+    const raw = prepareCached(
+      this.db,
+      'SELECT * FROM lane_reports WHERE host = ? AND lane = ?',
+    ).get(host, lane) as RawCursor | undefined
     return raw ? toCursor(raw) : undefined
   }
 
   cursors(): LaneCursor[] {
-    return (this.db.prepare('SELECT * FROM lane_reports').all() as unknown as RawCursor[]).map(
-      toCursor,
-    )
+    return (
+      prepareCached(this.db, 'SELECT * FROM lane_reports').all() as unknown as RawCursor[]
+    ).map(toCursor)
   }
 
   save(cursor: LaneCursor, now: number): void {
-    this.db
-      .prepare(
-        `INSERT INTO lane_reports (host, lane, generation, finished_at, finished_sent_at,
-           finished_streak, blocked_at, reset, ended, title, request_id, coordinator_id, parent_id,
-           launched, model_key, reached_after, streak_before_reach, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (host, lane) DO UPDATE SET generation = excluded.generation,
-           finished_at = excluded.finished_at, finished_sent_at = excluded.finished_sent_at,
-           finished_streak = excluded.finished_streak,
-           blocked_at = excluded.blocked_at, reset = excluded.reset, ended = excluded.ended,
-           title = excluded.title, request_id = excluded.request_id,
-           coordinator_id = excluded.coordinator_id, parent_id = excluded.parent_id,
-           launched = excluded.launched, model_key = excluded.model_key,
-           reached_after = excluded.reached_after,
-           streak_before_reach = excluded.streak_before_reach,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        cursor.host,
-        cursor.lane,
-        cursor.generation,
-        cursor.finishedAt,
-        cursor.finishedSentAt,
-        cursor.finishedStreak,
-        cursor.blockedAt,
-        cursor.reset ? 1 : 0,
-        cursor.ended ? 1 : 0,
-        cursor.title,
-        cursor.requestId,
-        cursor.coordinatorId,
-        cursor.parentId,
-        cursor.launched ? 1 : 0,
-        cursor.modelKey,
-        cursor.reachedAfter,
-        cursor.streakBeforeReach,
-        now,
-      )
+    prepareCached(
+      this.db,
+      `INSERT INTO lane_reports (host, lane, generation, finished_at, finished_sent_at,
+         finished_streak, blocked_at, reset, ended, title, request_id, coordinator_id, parent_id,
+         launched, model_key, reached_after, streak_before_reach, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (host, lane) DO UPDATE SET generation = excluded.generation,
+         finished_at = excluded.finished_at, finished_sent_at = excluded.finished_sent_at,
+         finished_streak = excluded.finished_streak,
+         blocked_at = excluded.blocked_at, reset = excluded.reset, ended = excluded.ended,
+         title = excluded.title, request_id = excluded.request_id,
+         coordinator_id = excluded.coordinator_id, parent_id = excluded.parent_id,
+         launched = excluded.launched, model_key = excluded.model_key,
+         reached_after = excluded.reached_after,
+         streak_before_reach = excluded.streak_before_reach,
+         updated_at = excluded.updated_at`,
+    ).run(
+      cursor.host,
+      cursor.lane,
+      cursor.generation,
+      cursor.finishedAt,
+      cursor.finishedSentAt,
+      cursor.finishedStreak,
+      cursor.blockedAt,
+      cursor.reset ? 1 : 0,
+      cursor.ended ? 1 : 0,
+      cursor.title,
+      cursor.requestId,
+      cursor.coordinatorId,
+      cursor.parentId,
+      cursor.launched ? 1 : 0,
+      cursor.modelKey,
+      cursor.reachedAfter,
+      cursor.streakBeforeReach,
+      now,
+    )
   }
 
   /** A lane that ended: its cursor and the watches on it go. */
   forget(host: string, lane: string): void {
-    this.db.prepare('DELETE FROM lane_reports WHERE host = ? AND lane = ?').run(host, lane)
-    this.db.prepare('DELETE FROM lane_watches WHERE lane = ?').run(lane)
+    prepareCached(this.db, 'DELETE FROM lane_reports WHERE host = ? AND lane = ?').run(host, lane)
+    prepareCached(this.db, 'DELETE FROM lane_watches WHERE lane = ?').run(lane)
   }
 
   watches(): LaneWatch[] {
     return (
-      this.db.prepare('SELECT * FROM lane_watches ORDER BY created_at').all() as {
+      prepareCached(this.db, 'SELECT * FROM lane_watches ORDER BY created_at').all() as {
         watcher: string
         lane: string
         mode: WatchMode
@@ -468,19 +468,21 @@ export class LaneReportStore {
 
   setWatch(watcher: string, lane: string, mode: WatchMode | null, now: number): void {
     if (mode === null)
-      this.db.prepare('DELETE FROM lane_watches WHERE watcher = ? AND lane = ?').run(watcher, lane)
+      prepareCached(this.db, 'DELETE FROM lane_watches WHERE watcher = ? AND lane = ?').run(
+        watcher,
+        lane,
+      )
     else
-      this.db
-        .prepare(
-          `INSERT INTO lane_watches (watcher, lane, mode, created_at) VALUES (?, ?, ?, ?)
-           ON CONFLICT (watcher, lane) DO UPDATE SET mode = excluded.mode, created_at = excluded.created_at`,
-        )
-        .run(watcher, lane, mode, now)
+      prepareCached(
+        this.db,
+        `INSERT INTO lane_watches (watcher, lane, mode, created_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT (watcher, lane) DO UPDATE SET mode = excluded.mode, created_at = excluded.created_at`,
+      ).run(watcher, lane, mode, now)
   }
 
   outbox(): OutboxRow[] {
     return (
-      this.db.prepare('SELECT * FROM lane_outbox ORDER BY id').all() as {
+      prepareCached(this.db, 'SELECT * FROM lane_outbox ORDER BY id').all() as {
         id: number
         lane: string
         at: number
@@ -508,38 +510,36 @@ export class LaneReportStore {
    * false (nothing written) when another End's mark is already there. */
   markEnd(session: string, endedBy: string, now: number): boolean {
     return (
-      this.db
-        .prepare(
-          `INSERT INTO session_end_requests (session_id, ended_by, at) VALUES (?, ?, ?)
-           ON CONFLICT (session_id) DO NOTHING`,
-        )
-        .run(session, endedBy, now).changes === 1
+      prepareCached(
+        this.db,
+        `INSERT INTO session_end_requests (session_id, ended_by, at) VALUES (?, ?, ?)
+         ON CONFLICT (session_id) DO NOTHING`,
+      ).run(session, endedBy, now).changes === 1
     )
   }
 
   /** The End answered (the delete trigger already copied the mark if it ran). */
   unmarkEnd(session: string): void {
-    this.db.prepare('DELETE FROM session_end_requests WHERE session_id = ?').run(session)
+    prepareCached(this.db, 'DELETE FROM session_end_requests WHERE session_id = ?').run(session)
   }
 
   /** Marks from Ends a crash interrupted. */
   clearEndMarks(): void {
-    this.db.prepare('DELETE FROM session_end_requests').run()
+    prepareCached(this.db, 'DELETE FROM session_end_requests').run()
   }
 
   takeOutbox(id: number): void {
-    this.db.prepare('DELETE FROM lane_outbox WHERE id = ?').run(id)
+    prepareCached(this.db, 'DELETE FROM lane_outbox WHERE id = ?').run(id)
   }
 
   /** Cursors of local sessions that ended without an `ended` to send (a lane
    * that stopped being reported, such as one an owner marked coordinator). */
   pruneLocal(): void {
-    this.db
-      .prepare(
-        `DELETE FROM lane_reports WHERE host = ''
-           AND lane NOT IN (SELECT id FROM sessions) AND lane NOT IN (SELECT lane FROM lane_outbox)`,
-      )
-      .run()
+    prepareCached(
+      this.db,
+      `DELETE FROM lane_reports WHERE host = ''
+         AND lane NOT IN (SELECT id FROM sessions) AND lane NOT IN (SELECT lane FROM lane_outbox)`,
+    ).run()
   }
 }
 

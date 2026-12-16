@@ -100,7 +100,7 @@ export class Runner {
   /** Adds the new kinds homed here (first due at their next scheduled time) and queues their rows. */
   start(): void {
     this.announced.clear()
-    this.sync()
+    this.sync(this.jobs)
   }
 
   /**
@@ -108,24 +108,27 @@ export class Runner {
    * or changed. A job another machine works reports its results to this machine's lease, not to
    * this machine's Status, so the change is picked up here.
    */
-  private sync(): void {
+  private sync(jobs: readonly JobDef[]): void {
     const { store, machine } = this.options
-    for (const job of this.jobs) {
+    for (const job of jobs) {
       this.rowKinds.add(job.kind)
       if ((job.lease_host ?? job.home) !== machine) continue
       const now = this.now()
-      store.ensure(job.kind, job.every_min === undefined ? nextRun(job, now) : now)
-      const state = store.get(job.kind)
+      let state = store.get(job.kind)
+      if (!state) {
+        store.ensure(job.kind, job.every_min === undefined ? nextRun(job, now) : now)
+        state = store.get(job.kind)
+      }
       if (state && this.announced.get(job.kind)?.signature !== rowSignature(state, now))
         this.queueRow(job, state, now)
     }
   }
 
   /** Takes down the Status row of each routine this process wrote one for and that was removed since. */
-  private async purge(): Promise<void> {
+  private async purge(jobs: readonly JobDef[]): Promise<void> {
     const { removeRow } = this.options
     if (!removeRow) return
-    const kinds = new Set(this.jobs.map((job) => job.kind))
+    const kinds = new Set(jobs.map((job) => job.kind))
     for (const kind of [...this.rowKinds]) {
       if (kinds.has(kind)) continue
       try {
@@ -145,8 +148,9 @@ export class Runner {
   /** Claims and starts what is due among the jobs homed here, then sends the rows waiting to go out. */
   async tick(): Promise<void> {
     const { store, machine } = this.options
-    this.sync()
-    for (const job of this.jobs) {
+    const jobs = this.jobs
+    this.sync(jobs)
+    for (const job of jobs) {
       if (!(job.workers ?? [job.home]).includes(machine) || this.running.has(job.kind)) continue
       const remote = this.options.authority?.(job) ?? store
       const standsIn = remote !== store && (job.fallback ?? []).includes(machine)
@@ -212,7 +216,7 @@ export class Runner {
     }
     await this.flush()
     // Last: a hung aico-web must not hold up what is due.
-    await this.purge()
+    await this.purge(jobs)
   }
 
   /**

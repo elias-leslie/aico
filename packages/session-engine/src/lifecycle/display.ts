@@ -5,7 +5,7 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import type { Project } from '../project'
-import { getWidget, rootRequestForWidget, type WidgetRow } from './catalog'
+import { getWidget, type RootRequestRow, rootRequestForWidget, type WidgetRow } from './catalog'
 import { instructionsLabel, sessionInstructions } from './tui/instructions'
 
 const PERSONAL_WORKSPACE_NAME = 'Personal Workspace'
@@ -90,23 +90,38 @@ function typedName(row: WidgetRow, project: string | null): string | null {
  * terminal title, thread name, session name), else the work role of a root, else the first prompt,
  * else a root's request ID. A name that only repeats the project is no task. An unnamed root goes
  * by its work-role name, so roots a coordinator started are told apart before anyone titles them. */
-function task(row: WidgetRow, project: string | null): string | null {
-  const conversation = conversationNames(row.id)
+function taskOf(
+  row: WidgetRow,
+  project: string | null,
+  conversation: ConversationName | undefined,
+  prefetchedRoot?: RootRequestRow | null,
+): string | null {
+  let loadedRoot = prefetchedRoot !== undefined
+  let cachedRoot: RootRequestRow | null = prefetchedRoot ?? null
+  const getRoot = (): RootRequestRow | null => {
+    if (!loadedRoot) {
+      cachedRoot = rootRequestForWidget(row.id) ?? null
+      loadedRoot = true
+    }
+    return cachedRoot
+  }
+  const rootName = (roleOnly: boolean): string | null => {
+    const root = getRoot()
+    if (!root) return null
+    return root.workRoleDisplayName?.trim() || (roleOnly ? null : root.requestId)
+  }
   const name =
     typedName(row, project) ||
     conversation?.title?.trim() ||
-    rootName(row.id, true) ||
+    rootName(true) ||
     conversation?.prompt?.trim() ||
-    rootName(row.id, false)
+    rootName(false)
   if (!name || (project && name.toLowerCase() === project.toLowerCase())) return null
   return name
 }
 
-/** A root's work-role name, or (not `roleOnly`) its request ID when it has no role. */
-function rootName(id: string, roleOnly: boolean): string | null {
-  const root = rootRequestForWidget(id)
-  if (!root) return null
-  return root.workRoleDisplayName?.trim() || (roleOnly ? null : root.requestId)
+function task(row: WidgetRow, project: string | null): string | null {
+  return taskOf(row, project, conversationNames(row.id))
 }
 
 /** The task part of the display title (what follows the project), or null. */
@@ -122,6 +137,37 @@ export function displayTitle(row: WidgetRow): string {
   const title = parts.length ? parts.join(' — ') : `Session ${row.seq}`
   const instructions = sessionInstructions(row.id)
   return instructions ? `${title} · ${instructionsLabel(instructions)}` : title
+}
+
+export interface SessionDisplay {
+  autoName: string | null
+  taskName: string | null
+  label: string
+  displayTitle: string
+  badge: Badge | null
+  doing: string | null
+  instructions: ReturnType<typeof sessionInstructions>
+}
+
+/** Compute a session's descriptor display fields in one pass, reusing one
+ * conversation-name lookup, one root-request lookup and one instructions read. */
+export function sessionDisplay(row: WidgetRow, root?: RootRequestRow | null): SessionDisplay {
+  const conversation = conversationNames(row.id)
+  const auto = conversation?.title?.trim() || conversation?.prompt?.trim() || null
+  const project = projectName(row)
+  const resolvedTask = taskOf(row, project, conversation, root)
+  const parts = [project, resolvedTask].filter(Boolean)
+  const baseTitle = parts.length ? parts.join(' — ') : `Session ${row.seq}`
+  const instructions = sessionInstructions(row.id)
+  return {
+    autoName: auto,
+    taskName: resolvedTask,
+    label: row.name ?? auto ?? `Session ${row.seq}`,
+    displayTitle: instructions ? `${baseTitle} · ${instructionsLabel(instructions)}` : baseTitle,
+    badge: badge(row),
+    doing: conversation?.doing?.trim() || null,
+    instructions,
+  }
 }
 
 /** `Coordinator` on a coordinator; `↳ <coordinator>` on a session it launched. */

@@ -1,9 +1,9 @@
 import { mkdtempSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AGENT_TOOLS_TABLE_SQL, LEGACY_CHAT_TABLES_SQL, SCHEMA_VERSION } from './schema'
-import { Store } from './store'
+import { clearPreparedCache, prepareCached, Store } from './store'
 import { ToolValidationError } from './tools'
 
 const stores: Store[] = []
@@ -436,15 +436,43 @@ describe('agent tools', () => {
   })
 })
 
-describe('settings', () => {
-  it('stores one JSON value per key and replaces it', () => {
+describe('settings and prepared statement cache', () => {
+  it('stores one JSON value per key, replaces it, and tracks per-key versions', () => {
     const store = open(':memory:')
     expect(store.getSetting('memory_policy')).toBeNull()
+    expect(store.settingVersion('memory_policy')).toBe(0)
+    expect(store.settingVersion('wake_policy')).toBe(0)
     store.putSetting('memory_policy', '{"killMinGib":2}', 1)
+    expect(store.settingVersion('memory_policy')).toBe(1)
+    expect(store.settingVersion('wake_policy')).toBe(0)
     store.putSetting('memory_policy', '{"killMinGib":3}', 2)
+    expect(store.settingVersion('memory_policy')).toBe(2)
     expect(store.getSetting('memory_policy')).toBe('{"killMinGib":3}')
     expect(() => store.putSetting('bad', 'not json', 3)).toThrow()
+    expect(store.settingVersion('bad')).toBe(0)
     store.close()
+  })
+
+  it('caches prepared statements per connection and isolates distinct connections', () => {
+    const first = open(':memory:')
+    const second = open(':memory:')
+    const spyFirst = vi.spyOn(first.db, 'prepare')
+    const spySecond = vi.spyOn(second.db, 'prepare')
+    const sql = 'SELECT value FROM settings WHERE key = ?'
+    first.putSetting('k', '{"a":1}', 1)
+    second.putSetting('k', '{"a":2}', 1)
+    spyFirst.mockClear()
+    spySecond.mockClear()
+    for (let i = 0; i < 25; i += 1) {
+      expect(prepareCached(first.db, sql).get('k')).toEqual({ value: '{"a":1}' })
+      expect(prepareCached(second.db, sql).get('k')).toEqual({ value: '{"a":2}' })
+    }
+    expect(spyFirst).toHaveBeenCalledTimes(1)
+    expect(spySecond).toHaveBeenCalledTimes(1)
+    clearPreparedCache(first.db)
+    expect(prepareCached(first.db, sql).get('k')).toEqual({ value: '{"a":1}' })
+    expect(spyFirst).toHaveBeenCalledTimes(2)
+    expect(spySecond).toHaveBeenCalledTimes(1)
   })
 })
 

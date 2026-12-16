@@ -8,7 +8,7 @@
 // it has no transcript Tether follows: capabilities set to false below. Tether
 // delivers to it by the gated paste.
 
-import { existsSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { AGY_TURN_FAILED, type AgentSignal } from '../../../agent-signal'
@@ -270,11 +270,76 @@ const AGY_FRESH: AgentSignal = {
   agentSessionId: null,
 }
 
+/** Coarse kernel mtime settle window before caching a SQLite `(db, wal)` signature. */
+const AGY_CACHE_SETTLE_MS = 1_000
+
+interface SqliteSignature {
+  key: string
+  cacheable: boolean
+  mainPart: string
+  walSize: bigint | null
+}
+
+function statPart(path: string): { part: string; mtimeMs: number; size: bigint } | null {
+  try {
+    const st = statSync(path, { bigint: true, throwIfNoEntry: false })
+    if (!st) return null
+    return {
+      part: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
+      mtimeMs: Number(st.mtimeMs),
+      size: st.size,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Signature of a SQLite database and its optional `-wal` file, detecting writes,
+ * WAL replacement, truncation, and checkpoints. Returns null when the main DB is absent. */
+function sqliteSignature(dbPath: string): SqliteSignature | null {
+  const main = statPart(dbPath)
+  if (!main) return null
+  const wal = statPart(`${dbPath}-wal`)
+  const now = Date.now()
+  const mainSettled = now - main.mtimeMs >= AGY_CACHE_SETTLE_MS
+  const walSettled = wal ? now - wal.mtimeMs >= AGY_CACHE_SETTLE_MS : true
+  return {
+    key: wal ? `${main.part}|${wal.part}` : main.part,
+    cacheable: mainSettled && (walSettled || wal?.size === 0n),
+    mainPart: main.part,
+    walSize: wal ? wal.size : null,
+  }
+}
+
+/** True when a freshly computed post-read signature is safe to cache: either unchanged
+ * and cacheable, or only gained an empty 0-byte `-wal` created by our own read-only WAL
+ * open while the main DB itself remained settled and unchanged. */
+function cacheableAfterRead(
+  before: SqliteSignature | null,
+  after: SqliteSignature | null,
+): string | null {
+  if (!before || !after || !after.cacheable) return null
+  if (before.key === after.key) return after.key
+  if (before.walSize === null && after.mainPart === before.mainPart && after.walSize === 0n) {
+    return after.key
+  }
+  return null
+}
+
+function sameSignalBase(a: AgentSignal, b: AgentSignal): boolean {
+  return (
+    a.state === b.state &&
+    a.detail === b.detail &&
+    a.at === b.at &&
+    a.agentSessionId === b.agentSessionId
+  )
+}
+
+export type AgySwarmRead = (summariesPath: string, signal: AgentSignal) => AgentSignal | null
+
 // The step log only covers the main turn. During SwarmWait the parent can
 // report IDLE while its summary still reports not_fully_idle for the team.
-function withSwarmState(path: string, signal: AgentSignal): AgentSignal | null {
-  const summaries = join(dirname(dirname(path)), 'conversation_summaries.db')
-  if (!existsSync(summaries)) return signal
+const nodeSwarmRead: AgySwarmRead = (summaries, signal) => {
   let db: DatabaseSync | undefined
   try {
     db = new DatabaseSync(summaries, { readOnly: true, timeout: 50 })
@@ -303,19 +368,43 @@ function withSwarmState(path: string, signal: AgentSignal): AgentSignal | null {
   }
 }
 
-/** Reader of one agy conversation. */
+/** Reader of one agy conversation. Caches the last `(db, wal)` signature per
+ * probe instance so idle sessions avoid reopening SQLite every 2s, while
+ * evicting automatically when the probe is replaced or disposed. */
 export class AgyConversation {
+  private cachedDb: { signature: string; signal: AgentSignal } | null = null
+  private cachedSwarm: { signature: string; base: AgentSignal; result: AgentSignal } | null = null
+
   constructor(
     readonly path: string,
     readonly conversationId: string,
     private readonly read: AgyRead = nodeAgyRead,
+    private readonly options: {
+      useSignatureCache?: boolean
+      readSwarm?: AgySwarmRead
+    } = {},
   ) {}
 
   poll(): AgentSignal | null {
+    const useCache = this.options.useSignatureCache ?? this.read === nodeAgyRead
     try {
-      const signal = agySignal(this.read(this.path), this.conversationId)
-      return signal.state === 'idle' ? withSwarmState(this.path, signal) : signal
+      let signal: AgentSignal
+      if (useCache) {
+        const sig = sqliteSignature(this.path)
+        if (sig?.cacheable && this.cachedDb?.signature === sig.key) {
+          signal = this.cachedDb.signal
+        } else {
+          signal = agySignal(this.read(this.path), this.conversationId)
+          const cacheKey = cacheableAfterRead(sig, sqliteSignature(this.path))
+          this.cachedDb = cacheKey ? { signature: cacheKey, signal } : null
+        }
+      } else {
+        signal = agySignal(this.read(this.path), this.conversationId)
+      }
+      return signal.state === 'idle' ? this.pollSwarm(signal) : signal
     } catch (error) {
+      this.cachedDb = null
+      this.cachedSwarm = null
       // agy holds the conversation's lock before it writes the database or its
       // tables: that is agy fresh at its input, not unknown.
       const message = error instanceof Error ? error.message : ''
@@ -323,6 +412,27 @@ export class AgyConversation {
         return { ...AGY_FRESH, agentSessionId: this.conversationId }
       return null
     }
+  }
+
+  private pollSwarm(signal: AgentSignal): AgentSignal | null {
+    const summaries = join(dirname(dirname(this.path)), 'conversation_summaries.db')
+    const sig = sqliteSignature(summaries)
+    if (!sig) {
+      this.cachedSwarm = null
+      return signal
+    }
+    if (
+      sig.cacheable &&
+      this.cachedSwarm &&
+      this.cachedSwarm.signature === sig.key &&
+      sameSignalBase(this.cachedSwarm.base, signal)
+    ) {
+      return this.cachedSwarm.result
+    }
+    const result = (this.options.readSwarm ?? nodeSwarmRead)(summaries, signal)
+    const cacheKey = result ? cacheableAfterRead(sig, sqliteSignature(summaries)) : null
+    this.cachedSwarm = result && cacheKey ? { signature: cacheKey, base: signal, result } : null
+    return result
   }
 }
 

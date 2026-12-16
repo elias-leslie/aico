@@ -68,10 +68,14 @@ export interface Reading {
   events: Omit<SessionEvent, 'offset'>[]
 }
 
+export type AsyncListDir = (path: string) => Promise<string[]>
+
 export interface Reader<S = Record<string, unknown>> {
   tool: HistoryTool
   /** Transcript files under one native home (its `.claude`, `.codex`, `.pi`). */
   discover(home: string): TranscriptFile[]
+  /** Async discovery using a caller-provided directory lister (e.g. mtime-cached). */
+  discoverAsync?(home: string, listDir: AsyncListDir): Promise<TranscriptFile[]>
   /** The tool's own id for a transcript path, before any record is read. */
   nativeIdOf(path: string): string
   initialState(): S

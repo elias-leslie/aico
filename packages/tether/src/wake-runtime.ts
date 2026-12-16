@@ -93,8 +93,12 @@ export function bindWakeStore(store: WakeStore | null): void {
   bound = store
 }
 
-export function sessionWakes(sessionId: string): Record<string, unknown>[] {
-  return (bound?.checkIns(sessionId) ?? []).map((wake) => ({
+export function sessionCheckIns(sessionId: string): Wake[] {
+  return bound?.checkIns(sessionId) ?? []
+}
+
+export function formatSessionWakes(checkIns: readonly Wake[]): Record<string, unknown>[] {
+  return checkIns.map((wake) => ({
     id: wake.id,
     dueAt: wake.dueAt,
     note: wake.note,
@@ -112,10 +116,14 @@ export function bindWaitingOn(waitingOn: ((sessionId: string) => string | null) 
 /** What the session's agent waits on, for its descriptor (`waitingOn`): its
  * oldest armed wait, else its earliest check-in. A lane that waits is not
  * reported as finished. */
-export function sessionWaitingOn(sessionId: string, now = Date.now()): string | null {
+export function sessionWaitingOn(
+  sessionId: string,
+  now = Date.now(),
+  checkIns?: readonly Wake[],
+): string | null {
   const wait = boundWaits?.(sessionId)
   if (wait) return wait
-  const first = bound?.checkIns(sessionId)[0]
+  const first = (checkIns ?? bound?.checkIns(sessionId))?.[0]
   if (!first) return null
   return first.dueAt <= now
     ? 'a check-in that is due'
@@ -141,6 +149,7 @@ export class WakeService {
   readonly deliveries: DeliveryLog
   private readonly home: string
   private readonly now: () => number
+  private cachedPolicy: { version: number; value: Readonly<WakePolicy> } | null = null
 
   constructor(
     private readonly context: WakeContext,
@@ -171,12 +180,26 @@ export class WakeService {
   }
 
   policy(): WakePolicy {
-    return parseStoredWakePolicy(this.context.store.getSetting(POLICY_KEY))
+    const version =
+      typeof this.context.store.settingVersion === 'function'
+        ? this.context.store.settingVersion(POLICY_KEY)
+        : null
+    if (version !== null && this.cachedPolicy && this.cachedPolicy.version === version) {
+      return this.cachedPolicy.value
+    }
+    const parsed = Object.freeze(parseStoredWakePolicy(this.context.store.getSetting(POLICY_KEY)))
+    if (version !== null) this.cachedPolicy = { version, value: parsed }
+    return parsed
   }
 
   setPolicy(patch: Record<string, unknown>, now: number): WakePolicy {
-    const next = applyWakePolicyPatch(this.policy(), patch)
+    const next = Object.freeze(applyWakePolicyPatch(this.policy(), patch))
     this.context.store.putSetting(POLICY_KEY, JSON.stringify(next), now)
+    if (typeof this.context.store.settingVersion === 'function') {
+      this.cachedPolicy = { version: this.context.store.settingVersion(POLICY_KEY), value: next }
+    } else {
+      this.cachedPolicy = null
+    }
     return next
   }
 

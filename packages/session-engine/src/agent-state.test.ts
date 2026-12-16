@@ -1,8 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   AgentStatePoller,
   type AgentStateRecord,
@@ -30,7 +30,7 @@ import {
   SUBAGENTS_WORKING,
   SWARM_ACTIVE,
 } from './lifecycle/tui/adapters/contract'
-import { findPiSession, PiSession } from './lifecycle/tui/adapters/pi'
+import { findPiSession, PiSession, pi as piAdapter } from './lifecycle/tui/adapters/pi'
 import type { FileTail, ProcFs } from './proc-fs'
 
 const CLAUDE = '5a7741ea-e6b1-4062-853b-0d9d2e03d549'
@@ -1189,5 +1189,242 @@ describe('agy conversation', () => {
     await poller.poll()
     expect(changes).toHaveLength(afterError + 1)
     expect(t.get('g').stateAgentAt).toBe(1_800_000_003_500)
+  })
+})
+
+describe('poller and adapter steady-state optimizations', () => {
+  const statWithStart = (pid: number, comm: string, startTicks: number) =>
+    `${pid} (${comm}) S 10 ${Array.from({ length: 17 }, () => '0').join(' ')} ${startTicks} 0`
+
+  it('codex short-circuits matching previous probe, uses 16 KiB head with 1 MiB fallback, respects unreadable comm, and detects PID reuse', () => {
+    const rolloutA = `/h/.codex/sessions/2026/11/04/rollout-a-${AGY}.jsonl`
+    const rolloutB = `/h/.codex/sessions/2026/11/04/rollout-b-${OTHER}.jsonl`
+    const smallMeta = `${JSON.stringify({ type: 'session_meta', payload: { id: AGY } })}\n`
+    const bigMeta = `${JSON.stringify({ type: 'session_meta', payload: { id: OTHER, pad: 'x'.repeat(20_000) } })}\n`
+    const files: Record<string, string> = {
+      '/proc/20/comm': 'bash\n',
+      '/proc/30/comm': 'codex\n',
+      '/proc/30/stat': statWithStart(30, 'codex', 100),
+      [rolloutA]: smallMeta,
+      [rolloutB]: bigMeta,
+    }
+    const links: Record<string, string> = {
+      '/proc/20/fd/3': rolloutB,
+      '/proc/30/fd/4': rolloutA,
+    }
+    const headSizes: number[] = []
+    const base = procfs(files, links)
+    const fs: ProcFs = {
+      ...base,
+      readHead(path, bytes) {
+        headSizes.push(bytes)
+        return base.readHead(path, bytes)
+      },
+    }
+
+    // Initial find skips bash (pid 20), reads 16 KiB head (not 1 MiB) for rolloutA.
+    const probe1 = codexAdapter.state.find({ fs, home: '/h', pids: [20, 30] }, null)
+    expect(probe1).not.toBeNull()
+    expect(headSizes).toEqual([16 * 1024])
+
+    // Steady-state re-search short-circuits on previous probe with zero readHead calls.
+    const probe2 = codexAdapter.state.find({ fs, home: '/h', pids: [20, 30] }, probe1)
+    expect(probe2).toBe(probe1)
+    expect(headSizes).toEqual([16 * 1024])
+
+    // PID reuse (different starttime on pid 30) invalidates previous probe; large session_meta falls back to 1 MiB.
+    files['/proc/30/stat'] = statWithStart(30, 'codex', 999)
+    links['/proc/30/fd/4'] = rolloutB
+    const probe3 = codexAdapter.state.find({ fs, home: '/h', pids: [30] }, probe2)
+    expect(probe3).not.toBe(probe2)
+    expect(headSizes).toEqual([16 * 1024, 16 * 1024, 1024 * 1024])
+
+    // Unreadable /proc/<pid>/comm preserves fallback so fake-ProcFs callers and newly launched roots still discover rollouts.
+    delete files['/proc/30/comm']
+    expect(findCodexRollout(fs, [30])?.threadId).toBe(OTHER)
+  })
+
+  it('pi skips scanning session directories when previous probe matches, and rescans on replacement or PID reuse', () => {
+    const id1 = AGY
+    const id2 = OTHER
+    const dir = '/h/.pi/agent/sessions/--work--'
+    const path1 = `${dir}/2026-11-04_${id1}.jsonl`
+    const path2 = `${dir}/2026-11-04_${id2}.jsonl`
+    const files: Record<string, string> = {
+      '/proc/40/stat': statWithStart(40, 'pi', 500),
+      '/proc/40/environ': `TETHER_AGENT_SESSION_ID=${id1}\0`,
+      [path1]: JSON.stringify({ type: 'session', id: id1 }),
+      [path2]: JSON.stringify({ type: 'session', id: id2 }),
+    }
+    let sessionDirScans = 0
+    const base = procfs(files)
+    const fs: ProcFs = {
+      ...base,
+      readdir(path) {
+        if (path === '/h/.pi/agent/sessions') sessionDirScans += 1
+        return base.readdir(path)
+      },
+      mtimeMs(path) {
+        return path in files ? 1_000 : null
+      },
+    }
+
+    const first = piAdapter.state.find({ fs, home: '/h', pids: [40] }, null)
+    expect(first).not.toBeNull()
+    expect(sessionDirScans).toBe(1)
+
+    // Steady-state re-search reuses previous probe without scanning .pi/agent/sessions.
+    const second = piAdapter.state.find({ fs, home: '/h', pids: [40] }, first)
+    expect(second).toBe(first)
+    expect(sessionDirScans).toBe(1)
+
+    // PID reuse (changed starttime) forces rescan and constructs a fresh probe.
+    files['/proc/40/stat'] = statWithStart(40, 'pi', 777)
+    files['/proc/40/environ'] = `TETHER_AGENT_SESSION_ID=${id2}\0`
+    const third = piAdapter.state.find({ fs, home: '/h', pids: [40] }, second)
+    expect(third).not.toBe(second)
+    expect(sessionDirScans).toBe(2)
+  })
+
+  it('agy caches settled (db, wal) signatures, detects WAL commits/checkpoints/replacements, and evicts on probe disposal', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agy-cache-'))
+    const conversations = join(dir, 'conversations')
+    mkdirSync(conversations)
+    const dbPath = join(conversations, `${AGY}.db`)
+    const summaryPath = join(dir, 'conversation_summaries.db')
+    const db = new DatabaseSync(dbPath)
+    const summary = new DatabaseSync(summaryPath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL')
+      db.exec(
+        'CREATE TABLE steps(idx integer, step_type integer, status integer, metadata blob); CREATE TABLE executor_metadata(idx integer, data blob)',
+      )
+      db.exec('INSERT INTO steps VALUES (1, 15, 3, NULL)')
+      db.prepare('INSERT INTO executor_metadata VALUES (1, ?)').run(
+        new Uint8Array([24, 1]), // field 3 = 1 (idle)
+      )
+      summary.exec('PRAGMA journal_mode = WAL')
+      summary.exec(
+        'CREATE TABLE conversation_summaries(conversation_id text primary key, status text, not_fully_idle integer, killed integer, parent_conversation_id text)',
+      )
+      summary
+        .prepare(
+          "INSERT INTO conversation_summaries VALUES (?, 'CASCADE_RUN_STATUS_IDLE', 0, 0, NULL)",
+        )
+        .run(AGY)
+
+      const agePastSettle = (file: string) => {
+        const old = new Date(Date.now() - 5_000)
+        if (existsSync(file)) utimesSync(file, old, old)
+        if (existsSync(`${file}-wal`)) utimesSync(`${file}-wal`, old, old)
+      }
+      agePastSettle(dbPath)
+      agePastSettle(summaryPath)
+
+      const dbReads = vi.fn((path: string) => nodeAgyRead(path))
+      const swarmReads = vi.fn((_summaries: string, signal: ReturnType<typeof agySignal>) => signal)
+      const conv = new AgyConversation(dbPath, AGY, dbReads, {
+        useSignatureCache: true,
+        readSwarm: swarmReads,
+      })
+
+      expect(conv.poll()?.state).toBe('idle')
+      expect(dbReads).toHaveBeenCalledTimes(1)
+      expect(swarmReads).toHaveBeenCalledTimes(1)
+
+      // Steady-state polls hit signature cache with zero SQLite re-opens.
+      for (let i = 0; i < 5; i += 1) expect(conv.poll()?.state).toBe('idle')
+      expect(dbReads).toHaveBeenCalledTimes(1)
+      expect(swarmReads).toHaveBeenCalledTimes(1)
+
+      // WAL write invalidates immediately.
+      db.exec('INSERT INTO steps VALUES (2, 15, 2, NULL)')
+      expect(conv.poll()?.state).toBe('working')
+      expect(dbReads).toHaveBeenCalledTimes(2)
+
+      // Finish turn + checkpoint WAL -> settles and re-caches, then WAL replacement invalidates.
+      db.prepare('INSERT INTO executor_metadata VALUES (2, ?)').run(new Uint8Array([24, 2]))
+      db.exec('PRAGMA wal_checkpoint(TRUNCATE)')
+      agePastSettle(dbPath)
+      expect(conv.poll()?.state).toBe('idle')
+      const readsBeforeWalReplace = dbReads.mock.calls.length
+      expect(conv.poll()?.state).toBe('idle')
+      expect(dbReads).toHaveBeenCalledTimes(readsBeforeWalReplace)
+
+      // Simulate WAL replacement (new inode/mtime on -wal).
+      writeFileSync(`${dbPath}-wal`, Buffer.alloc(0))
+      expect(conv.poll()?.state).toBe('idle')
+      expect(dbReads).toHaveBeenCalledTimes(readsBeforeWalReplace + 1)
+
+      // Probe disposal/replacement starts with an empty instance cache (no cross-probe leak).
+      const replacement = new AgyConversation(dbPath, AGY, dbReads, {
+        useSignatureCache: true,
+        readSwarm: swarmReads,
+      })
+      agePastSettle(dbPath)
+      expect(replacement.poll()?.state).toBe('idle')
+      expect(dbReads).toHaveBeenCalledTimes(readsBeforeWalReplace + 2)
+    } finally {
+      db.close()
+      summary.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('staggers subsequent poller re-searches while keeping newly launched sessions immediately discoverable', async () => {
+    const files: Record<string, string> = {}
+    const sessions: { id: string; generation: string; panePid: () => Promise<number | null> }[] = []
+    const rootPids = new Map<number, number>()
+    for (let i = 0; i < 12; i += 1) {
+      const id = `0000000${i.toString(16)}`
+      const panePid = 100 + i * 10
+      const agentPid = panePid + 1
+      files[`/proc/${panePid}/task/${panePid}/children`] = String(agentPid)
+      files[`/proc/${agentPid}/task/${agentPid}/children`] = ''
+      files[`/proc/${agentPid}/stat`] = statWithStart(agentPid, 'claude', 100 + i)
+      files[`/h/.claude/sessions/${agentPid}.json`] = JSON.stringify({
+        pid: agentPid,
+        sessionId: AGY,
+        status: 'idle',
+        statusUpdatedAt: 1,
+      })
+      rootPids.set(panePid, 0)
+      sessions.push({ id, generation: 'g1', panePid: async () => panePid })
+    }
+    const base = procfs(files)
+    const fs: ProcFs = {
+      ...base,
+      readdir(path) {
+        const match = /^\/proc\/(\d+)\/task$/.exec(path)
+        if (match) {
+          const pid = Number(match[1])
+          if (rootPids.has(pid)) rootPids.set(pid, (rootPids.get(pid) ?? 0) + 1)
+        }
+        return base.readdir(path)
+      },
+    }
+    const { t } = tracker()
+    let now = 0
+    const poller = new AgentStatePoller(t, { sessions: () => sessions }, fs, '/h', {
+      now: () => now,
+    })
+
+    // Poll 1: every newly launched session is discovered immediately.
+    await poller.poll()
+    for (const s of sessions) expect(t.get(s.id).state).toBe('idle')
+    for (const count of rootPids.values()) expect(count).toBe(1)
+
+    // Step forward in 2s ticks up to 16s: re-searches spread across ticks (not all on one tick!).
+    const perTickCounts: number[] = []
+    for (let tick = 1; tick <= 8; tick += 1) {
+      const before = [...rootPids.values()].reduce((a, b) => a + b, 0)
+      now = tick * 2_000
+      await poller.poll()
+      const after = [...rootPids.values()].reduce((a, b) => a + b, 0)
+      perTickCounts.push(after - before)
+    }
+    // Every session re-searched at least once by 16s, and no single tick re-searched all 12 at once.
+    for (const count of rootPids.values()) expect(count).toBeGreaterThanOrEqual(2)
+    expect(Math.max(...perTickCounts)).toBeLessThan(sessions.length)
   })
 })

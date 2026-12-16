@@ -129,6 +129,36 @@ export function openDatabase(path: string, options?: { readOnly?: boolean }): Db
   return options ? new DatabaseSync(path, options) : new DatabaseSync(path)
 }
 
+const statementCaches = new WeakMap<object, Map<string, unknown>>()
+
+/**
+ * Returns a connection-scoped prepared statement for static SQL, caching by
+ * `(db, sql)` via a WeakMap so entries are released when the connection is
+ * garbage-collected. Only pass static SQL templates — never dynamic SQL such
+ * as variable-length `IN (...)` lists.
+ */
+export function prepareCached<Db extends { prepare(sql: string): unknown }>(
+  db: Db,
+  sql: string,
+): ReturnType<Db['prepare']> {
+  let cache = statementCaches.get(db)
+  if (!cache) {
+    cache = new Map<string, unknown>()
+    statementCaches.set(db, cache)
+  }
+  let stmt = cache.get(sql)
+  if (stmt === undefined) {
+    stmt = db.prepare(sql)
+    cache.set(sql, stmt)
+  }
+  return stmt as ReturnType<Db['prepare']>
+}
+
+/** Clears cached prepared statements for a connection (called on close). */
+export function clearPreparedCache(db: object): void {
+  statementCaches.delete(db)
+}
+
 export interface SessionSummary {
   id: string
   ownershipId: string
@@ -149,6 +179,7 @@ export interface SessionSummary {
  */
 export class Store {
   readonly db: DatabaseSync
+  private readonly settingVersions = new Map<string, number>()
 
   constructor(path: string, now: () => number = Date.now) {
     if (path !== ':memory:') {
@@ -164,6 +195,7 @@ export class Store {
   }
 
   close(): void {
+    clearPreparedCache(this.db)
     this.db.close()
   }
 
@@ -477,19 +509,23 @@ export class Store {
 
   // --- settings --------------------------------------------------------------
 
+  settingVersion(key: string): number {
+    return this.settingVersions.get(key) ?? 0
+  }
+
   getSetting(key: string): string | null {
-    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key) as
+    const row = prepareCached(this.db, 'SELECT value FROM settings WHERE key = ?').get(key) as
       | { value: string }
       | undefined
     return row?.value ?? null
   }
 
   putSetting(key: string, value: string, now: number): void {
-    this.db
-      .prepare(
-        'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
-      )
-      .run(key, value, now)
+    prepareCached(
+      this.db,
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at',
+    ).run(key, value, now)
+    this.settingVersions.set(key, (this.settingVersions.get(key) ?? 0) + 1)
   }
 
   transaction<T>(work: () => T): T {
@@ -507,17 +543,18 @@ export class Store {
   // --- agent tools ---------------------------------------------------------
 
   listTools(options: { enabledOnly?: boolean } = {}): AgentTool[] {
-    const where = options.enabledOnly ? 'WHERE enabled = 1' : ''
-    const rows = this.db
-      .prepare(`SELECT * FROM agent_tools ${where} ORDER BY display_order, name`)
-      .all() as unknown as RawTool[]
+    const sql = options.enabledOnly
+      ? 'SELECT * FROM agent_tools WHERE enabled = 1 ORDER BY display_order, name'
+      : 'SELECT * FROM agent_tools ORDER BY display_order, name'
+    const rows = prepareCached(this.db, sql).all() as unknown as RawTool[]
     return rows.map(toTool)
   }
 
   getTool(idOrSlug: string): AgentTool | undefined {
-    const raw = this.db
-      .prepare('SELECT * FROM agent_tools WHERE id = ? OR slug = ?')
-      .get(idOrSlug, idOrSlug) as RawTool | undefined
+    const raw = prepareCached(this.db, 'SELECT * FROM agent_tools WHERE id = ? OR slug = ?').get(
+      idOrSlug,
+      idOrSlug,
+    ) as RawTool | undefined
     return raw ? toTool(raw) : undefined
   }
 
@@ -547,28 +584,27 @@ export class Store {
 
   private insertTool(seed: ToolSeed, now: number): AgentTool {
     const id = randomUUID()
-    this.db
-      .prepare(
-        `INSERT INTO agent_tools (id, slug, name, argv, process_name, description, color,
-           display_order, is_default, enabled, aliases, context_hook, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        seed.slug,
-        seed.name,
-        JSON.stringify(seed.argv),
-        seed.processName,
-        seed.description,
-        seed.color,
-        seed.displayOrder,
-        seed.isDefault ? 1 : 0,
-        seed.enabled ? 1 : 0,
-        JSON.stringify(seed.aliases),
-        seed.contextHook,
-        now,
-        now,
-      )
+    prepareCached(
+      this.db,
+      `INSERT INTO agent_tools (id, slug, name, argv, process_name, description, color,
+         display_order, is_default, enabled, aliases, context_hook, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      seed.slug,
+      seed.name,
+      JSON.stringify(seed.argv),
+      seed.processName,
+      seed.description,
+      seed.color,
+      seed.displayOrder,
+      seed.isDefault ? 1 : 0,
+      seed.enabled ? 1 : 0,
+      JSON.stringify(seed.aliases),
+      seed.contextHook,
+      now,
+      now,
+    )
     return this.getTool(id) as AgentTool
   }
 
@@ -657,32 +693,32 @@ export class Store {
 
   private applyToolPatch(existing: AgentTool, patch: ToolPatch, now: number): void {
     if (patch.isDefault === true) {
-      this.db
-        .prepare('UPDATE agent_tools SET is_default = 0 WHERE is_default = 1 AND id <> ?')
-        .run(existing.id)
+      prepareCached(
+        this.db,
+        'UPDATE agent_tools SET is_default = 0 WHERE is_default = 1 AND id <> ?',
+      ).run(existing.id)
     }
     const next = { ...existing, ...patch }
-    this.db
-      .prepare(
-        `UPDATE agent_tools SET name = ?, argv = ?, process_name = ?, description = ?, color = ?,
-         display_order = ?, is_default = ?, enabled = ?, aliases = ?, context_hook = ?,
-         updated_at = max(?, created_at)
-         WHERE id = ?`,
-      )
-      .run(
-        next.name,
-        JSON.stringify(next.argv),
-        next.processName,
-        next.description,
-        next.color,
-        next.displayOrder,
-        next.isDefault ? 1 : 0,
-        next.enabled ? 1 : 0,
-        JSON.stringify(next.aliases),
-        next.contextHook,
-        now,
-        existing.id,
-      )
+    prepareCached(
+      this.db,
+      `UPDATE agent_tools SET name = ?, argv = ?, process_name = ?, description = ?, color = ?,
+       display_order = ?, is_default = ?, enabled = ?, aliases = ?, context_hook = ?,
+       updated_at = max(?, created_at)
+       WHERE id = ?`,
+    ).run(
+      next.name,
+      JSON.stringify(next.argv),
+      next.processName,
+      next.description,
+      next.color,
+      next.displayOrder,
+      next.isDefault ? 1 : 0,
+      next.enabled ? 1 : 0,
+      JSON.stringify(next.aliases),
+      next.contextHook,
+      now,
+      existing.id,
+    )
   }
 
   /** Refuses the default tool and any tool a catalogued session still runs. */
@@ -698,7 +734,7 @@ export class Store {
         )
         .get(...names)
       if (inUse) return 'tool_in_use'
-      this.db.prepare('DELETE FROM agent_tools WHERE id = ?').run(tool.id)
+      prepareCached(this.db, 'DELETE FROM agent_tools WHERE id = ?').run(tool.id)
       return 'deleted'
     })
   }
@@ -706,13 +742,12 @@ export class Store {
   // --- sessions (read side; lifecycle writes arrive in Phase 3) ------------
 
   listSessions(): SessionSummary[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, session_id, tool, name, project_id, tmux_server_id, launch_state,
-           lifecycle_version, origin, created_at
-         FROM sessions ORDER BY seq, id`,
-      )
-      .all() as {
+    const rows = prepareCached(
+      this.db,
+      `SELECT id, session_id, tool, name, project_id, tmux_server_id, launch_state,
+         lifecycle_version, origin, created_at
+       FROM sessions ORDER BY seq, id`,
+    ).all() as {
       id: string
       session_id: string | null
       tool: string

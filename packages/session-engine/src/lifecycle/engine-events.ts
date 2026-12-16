@@ -122,6 +122,7 @@ async function publishSessionNow(widgetId: string, options: PublishOptions): Pro
   if (!events) return
   let row = getWidget(widgetId)
   if (!row) {
+    publishedTitles.delete(widgetId)
     if (publishedGenerations.delete(widgetId) || options.ended)
       events.publish('session.ended', { id: widgetId })
     return
@@ -136,6 +137,7 @@ async function publishSessionNow(widgetId: string, options: PublishOptions): Pro
     }
     row = getWidget(widgetId)
     if (!row) {
+      publishedTitles.delete(widgetId)
       if (publishedGenerations.delete(widgetId) || options.ended)
         events.publish('session.ended', { id: widgetId })
       return
@@ -276,6 +278,7 @@ export async function probeRunningContexts(): Promise<void> {
 export function clearRetiredSessionCaches(widgetId: string): void {
   statusCache.delete(widgetId)
   contextStatuses.delete(widgetId)
+  publishedTitles.delete(widgetId)
   forgetDelivery(widgetId)
   clearEnsureFailure(widgetId)
 }

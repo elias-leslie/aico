@@ -16,6 +16,7 @@ import {
   toolDoing,
 } from '../doing'
 import {
+  type AsyncListDir,
   clip,
   type Fold,
   num,
@@ -172,9 +173,27 @@ function discover(home: string): TranscriptFile[] {
   return found
 }
 
+async function discoverAsync(home: string, list: AsyncListDir): Promise<TranscriptFile[]> {
+  const root = join(home, '.codex', 'sessions')
+  const found: TranscriptFile[] = []
+  for (const year of await list(root)) {
+    for (const month of await list(join(root, year))) {
+      for (const day of await list(join(root, year, month))) {
+        for (const name of await list(join(root, year, month, day))) {
+          if (name.startsWith('rollout-') && name.endsWith('.jsonl')) {
+            found.push({ path: join(root, year, month, day, name) })
+          }
+        }
+      }
+    }
+  }
+  return found
+}
+
 export const codexReader: Reader = {
   tool: 'codex',
   discover,
+  discoverAsync,
   nativeIdOf: (path) => THREAD_ID.exec(path)?.[1] ?? basename(path, '.jsonl'),
   initialState: () => ({}),
   read,

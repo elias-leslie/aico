@@ -10,9 +10,10 @@
 // from the start. A tick reads at most `budget` bytes, newest files first, so a
 // first run over old files spreads over many ticks.
 
-import { readFileSync } from 'node:fs'
+import { readdir, readFile, stat as statAsync } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, delimiter, join } from 'node:path'
+import { prepareCached } from '@aico/session-engine/store'
 import {
   CONVERSATION_LIMIT,
   conversationMatcher,
@@ -21,7 +22,14 @@ import {
 } from '@aico/shared/conversation-search'
 import { maskKnownSecrets } from '@aico/shared/secrets'
 import { isTestRun } from '@aico/shared/test-runs'
-import { completeEnd, edgeHash, fileFacts, readBackward, readForward } from './lines'
+import {
+  completeEnd,
+  edgeHash,
+  fileFacts,
+  fileFactsAsync,
+  readBackward,
+  readForward,
+} from './lines'
 import { MessageIndex } from './message-search'
 import { READERS, readerFor, readLine } from './readers'
 import { type SearchHit, type SearchRun, searchFile, stopOf } from './search'
@@ -172,6 +180,9 @@ export interface EventPage {
 }
 
 const DAY = 24 * 3600_000
+const PRUNE_INTERVAL_MS = 3600_000
+const DIR_CACHE_MIN_AGE_MS = 2_000
+const STAT_BATCH_SIZE = 64
 const SLICE = 4 << 20
 /** Bytes of old transcripts one pass starts reading for names. */
 const HARVEST_BUDGET = 32 << 20
@@ -217,6 +228,15 @@ interface Known {
   ignored: number
 }
 
+interface DirCacheEntry {
+  ino: bigint
+  mtimeNs: bigint
+  ctimeNs: bigint
+  entries: string[]
+  safeToCache: boolean
+  epoch: number
+}
+
 function tokensOf(row: Row): Tokens {
   return {
     input: row.input_tokens,
@@ -250,8 +270,23 @@ export class History {
     []
   /** Newest conversation name per running session; null: rebuild on next ask. */
   private owned: Map<string, ConversationName> | null = null
+  /** Known ownership bindings (`transcript_id -> session_id`) to skip steady-state re-binds. */
+  private readonly bound = new Map<string, string>()
   /** The conversation last written as seen in each session's pane. */
   private readonly inPane = new Map<string, string>()
+  /** In-memory mirror of `transcripts` metadata keyed by file path; null until first scan. */
+  private known: Map<string, Known> | null = null
+  /** Directory listing cache keyed by dir path and invalidated on `(ino, mtimeNs, ctimeNs)` change. */
+  private readonly dirCache = new Map<string, DirCacheEntry>()
+  private scanEpoch = 0
+  /** In-flight scan promise so overlapping `scan()` calls never run concurrently. */
+  private scanning: Promise<{ files: number; bytes: number }> | null = null
+  /** Last timestamp (in `this.now()` units) when `prune()` ran. */
+  private lastPruneAt: number | null = null
+  /** True until `settleEnded()` has run after startup or any ownership/transcript change. */
+  private needsSettle = true
+  /** True once all legacy `names_read = 0` rows have been drained. */
+  private namesHarvested = false
   private readonly options: Required<Omit<HistoryOptions, 'now' | 'projectOf'>> &
     Pick<HistoryOptions, 'projectOf'>
 
@@ -279,20 +314,24 @@ export class History {
   /** Bind an observed native conversation to the workload Tether owns. */
   bind(session: string, tool: string, nativeId: string): boolean {
     if (tool === 'claude') tool = 'claude-code'
-    this.owned = null
-    const result = this.db
-      .prepare(`INSERT INTO transcript_owners (transcript_id, session_id, ended_at)
+    const id = `${tool}:${nativeId}`
+    const result = prepareCached(
+      this.db,
+      `INSERT INTO transcript_owners (transcript_id, session_id, ended_at)
       VALUES (?, ?, (SELECT retired_at FROM retired_session_ids WHERE id = ?))
       ON CONFLICT(transcript_id) DO UPDATE SET session_id = excluded.session_id,
       pane_seen_at = CASE WHEN session_id = excluded.session_id THEN pane_seen_at END,
       ended_at = CASE WHEN session_id = excluded.session_id THEN coalesce(ended_at, excluded.ended_at) ELSE excluded.ended_at END
-      WHERE session_id != excluded.session_id OR (ended_at IS NULL AND excluded.ended_at IS NOT NULL)`)
-      .run(`${tool}:${nativeId}`, session, session)
+      WHERE session_id != excluded.session_id OR (ended_at IS NULL AND excluded.ended_at IS NOT NULL)`,
+    ).run(id, session, session)
     const moved = Number((result as { changes?: number | bigint }).changes ?? 0) > 0
+    this.bound.set(id, session)
     // Its pane mark went with the old owner: seen in a pane again, it gets a new one.
-    if (moved)
-      for (const [pane, id] of this.inPane)
-        if (id === `${tool}:${nativeId}`) this.inPane.delete(pane)
+    if (moved) {
+      this.owned = null
+      this.needsSettle = true
+      for (const [pane, seenId] of this.inPane) if (seenId === id) this.inPane.delete(pane)
+    }
     return moved
   }
 
@@ -301,66 +340,156 @@ export class History {
    * Pi's probe stays on its launch conversation past a `/new`, so it says nothing about the pane. */
   seenInPane(session: string, tool: string, nativeId: string): void {
     if (tool === 'claude') tool = 'claude-code'
-    const moved = this.bind(session, tool, nativeId)
     const id = `${tool}:${nativeId}`
+    const alreadyBound = this.bound.get(id) === session
+    if (alreadyBound && (tool === 'pi' || this.inPane.get(session) === id)) return
+    const moved = alreadyBound ? false : this.bind(session, tool, nativeId)
     if (tool === 'pi' || (!moved && this.inPane.get(session) === id)) return
-    this.db
-      .prepare('UPDATE transcript_owners SET pane_seen_at = ? WHERE transcript_id = ?')
-      .run(Date.now(), id)
+    prepareCached(
+      this.db,
+      'UPDATE transcript_owners SET pane_seen_at = ? WHERE transcript_id = ?',
+    ).run(Date.now(), id)
     this.inPane.set(session, id)
   }
 
   endOwned(session: string): void {
     this.inPane.delete(session)
-    this.db
-      .prepare(
-        'UPDATE transcript_owners SET ended_at = ? WHERE session_id = ? AND ended_at IS NULL',
-      )
-      .run(this.now(), session)
+    for (const [id, owner] of this.bound) if (owner === session) this.bound.delete(id)
+    const result = prepareCached(
+      this.db,
+      'UPDATE transcript_owners SET ended_at = ? WHERE session_id = ? AND ended_at IS NULL',
+    ).run(this.now(), session)
+    if (Number((result as { changes?: number | bigint }).changes ?? 0) > 0) this.owned = null
     this.settleEnded()
   }
 
-  private settleEnded(): void {
-    this.db.exec(`UPDATE transcripts SET outcome = 'aborted'
+  private settleEnded(): number {
+    const result = prepareCached(
+      this.db,
+      `UPDATE transcripts SET outcome = 'aborted'
       WHERE ignored = 0 AND outcome IS NULL AND id IN
-      (SELECT transcript_id FROM transcript_owners WHERE ended_at IS NOT NULL)`)
+      (SELECT transcript_id FROM transcript_owners WHERE ended_at IS NOT NULL)`,
+    ).run()
+    return Number((result as { changes?: number | bigint }).changes ?? 0)
   }
 
   endRetired(): void {
-    this.db.exec(`UPDATE transcript_owners SET ended_at =
-      (SELECT retired_at FROM retired_session_ids WHERE id = transcript_owners.session_id)
-      WHERE ended_at IS NULL AND session_id IN (SELECT id FROM retired_session_ids)`)
+    const retired = prepareCached(
+      this.db,
+      `UPDATE transcript_owners SET ended_at =
+        (SELECT retired_at FROM retired_session_ids WHERE id = transcript_owners.session_id)
+       WHERE ended_at IS NULL AND session_id IN (SELECT id FROM retired_session_ids)
+       RETURNING transcript_id, session_id`,
+    ).all() as unknown as { transcript_id: string; session_id: string }[]
+    for (const row of retired) {
+      if (this.bound.get(row.transcript_id) === row.session_id) this.bound.delete(row.transcript_id)
+      if (this.inPane.get(row.session_id) === row.transcript_id) this.inPane.delete(row.session_id)
+    }
+    if (retired.length > 0) this.owned = null
     this.settleEnded()
   }
 
-  /** One pass over the transcripts; returns how many it read from. */
-  async scan(): Promise<{ files: number; bytes: number }> {
+  private ensureKnown(): Map<string, Known> {
+    if (this.known) return this.known
     const known = new Map<string, Known>()
-    for (const row of this.db
-      .prepare('SELECT id, path, file_size, file_mtime, file_inode, ignored FROM transcripts')
-      .all() as unknown as Known[]) {
+    for (const row of prepareCached(
+      this.db,
+      'SELECT id, path, file_size, file_mtime, file_inode, ignored FROM transcripts',
+    ).all() as unknown as Known[]) {
       known.set(row.path, row)
+    }
+    this.known = known
+    return known
+  }
+
+  private async listDirCached(dir: string, epoch: number): Promise<string[]> {
+    let st: Awaited<ReturnType<typeof statAsync>>
+    try {
+      st = await statAsync(dir, { bigint: true })
+    } catch {
+      this.dirCache.delete(dir)
+      return []
+    }
+    if (!st.isDirectory()) {
+      this.dirCache.delete(dir)
+      return []
+    }
+    const cached = this.dirCache.get(dir)
+    if (
+      cached?.safeToCache &&
+      cached.ino === st.ino &&
+      cached.mtimeNs === st.mtimeNs &&
+      cached.ctimeNs === st.ctimeNs
+    ) {
+      cached.epoch = epoch
+      return cached.entries
+    }
+    let entries: string[]
+    try {
+      entries = await readdir(dir)
+    } catch {
+      this.dirCache.delete(dir)
+      return []
+    }
+    const safeToCache = Date.now() - Number(st.mtimeMs) >= DIR_CACHE_MIN_AGE_MS
+    this.dirCache.set(dir, {
+      ino: st.ino,
+      mtimeNs: st.mtimeNs,
+      ctimeNs: st.ctimeNs,
+      entries,
+      safeToCache,
+      epoch,
+    })
+    return entries
+  }
+
+  /** One pass over the transcripts; returns how many it read from. */
+  scan(): Promise<{ files: number; bytes: number }> {
+    if (this.scanning) return this.scanning
+    this.scanning = this.runScan().finally(() => {
+      this.scanning = null
+    })
+    return this.scanning
+  }
+
+  private async runScan(): Promise<{ files: number; bytes: number }> {
+    const known = this.ensureKnown()
+    const epoch = ++this.scanEpoch
+    const listDir = (dir: string) => this.listDirCached(dir, epoch)
+    const discovered: { reader: Reader; file: TranscriptFile }[] = []
+    for (const home of this.options.homes) {
+      for (const reader of READERS) {
+        const files = reader.discoverAsync
+          ? await reader.discoverAsync(home, listDir)
+          : reader.discover(home)
+        for (const file of files) discovered.push({ reader, file })
+      }
+    }
+    for (const [dir, entry] of this.dirCache) {
+      if (entry.epoch !== epoch) this.dirCache.delete(dir)
     }
     const due: { reader: Reader; file: TranscriptFile; mtime: number }[] = []
     const cutoff = this.now() - this.options.sinceMs
-    for (const home of this.options.homes) {
-      for (const reader of READERS) {
-        for (const file of reader.discover(home)) {
-          const facts = fileFacts(file.path)
-          if (!facts) continue
-          const seen = known.get(file.path)
-          if (seen) {
-            if (
-              seen.file_size === facts.size &&
-              seen.file_mtime === facts.mtime &&
-              seen.file_inode === facts.inode
-            ) {
-              continue
-            }
-          } else if (facts.mtime < cutoff) continue
-          due.push({ reader, file, mtime: facts.mtime })
-        }
+    for (let i = 0; i < discovered.length; i += STAT_BATCH_SIZE) {
+      const batch = discovered.slice(i, i + STAT_BATCH_SIZE)
+      const stats = await Promise.all(batch.map((item) => fileFactsAsync(item.file.path)))
+      for (let j = 0; j < batch.length; j += 1) {
+        const facts = stats[j]
+        if (!facts) continue
+        const item = batch[j]
+        const seen = known.get(item.file.path)
+        if (seen) {
+          if (
+            seen.file_size === facts.size &&
+            seen.file_mtime === facts.mtime &&
+            seen.file_inode === facts.inode
+          ) {
+            continue
+          }
+        } else if (facts.mtime < cutoff) continue
+        due.push({ reader: item.reader, file: item.file, mtime: facts.mtime })
       }
+      if (i + STAT_BATCH_SIZE < discovered.length) await yieldLoop()
     }
     due.sort((a, b) => b.mtime - a.mtime)
     let bytes = 0
@@ -371,11 +500,27 @@ export class History {
       bytes += await this.follow(item.reader, item.file, this.options.budget - bytes)
       await yieldLoop()
     }
-    bytes += await this.harvestNames(HARVEST_BUDGET)
-    this.refreshCodexNames()
-    this.prune()
-    this.settleEnded()
-    this.owned = null
+    const harvested = this.namesHarvested
+      ? { bytes: 0, rows: 0 }
+      : await this.harvestNames(HARVEST_BUDGET)
+    bytes += harvested.bytes
+    const codexChanged = await this.refreshCodexNames()
+    const now = this.now()
+    const pruneInterval = Math.min(PRUNE_INTERVAL_MS, Math.max(1, this.options.keepMs))
+    let pruned = 0
+    if (
+      this.lastPruneAt === null ||
+      now - this.lastPruneAt >= pruneInterval ||
+      now < this.lastPruneAt
+    ) {
+      pruned = this.prune()
+      this.lastPruneAt = now
+    }
+    if (this.needsSettle || files > 0) {
+      this.settleEnded()
+      this.needsSettle = false
+    }
+    if (files > 0 || harvested.rows > 0 || codexChanged || pruned > 0) this.owned = null
     return { files, bytes }
   }
 
@@ -383,46 +528,52 @@ export class History {
 
   /** Codex names a thread in ~/.codex/session_index.jsonl (the latest line of an id wins);
    * its rows take the name from there. */
-  private refreshCodexNames(): void {
+  private async refreshCodexNames(): Promise<boolean> {
     let changed = false
-    const seen = this.options.homes.map((home) => {
-      const path = join(home, '.codex', 'session_index.jsonl')
-      const facts = fileFacts(path)
-      const before = this.codexIndex.find((item) => item.path === path)
-      if (!facts)
-        return before ? null : { path, mtime: 0, size: 0, names: new Map<string, string>() }
-      if (before && before.mtime === facts.mtime && before.size === facts.size) return before
-      changed = true
-      const names = new Map<string, string>()
-      try {
-        for (const line of readFileSync(path, 'utf8').split('\n')) {
-          if (!line) continue
-          try {
-            const entry = JSON.parse(line) as { id?: unknown; thread_name?: unknown }
-            if (typeof entry.id === 'string' && typeof entry.thread_name === 'string') {
-              const name = entry.thread_name.replace(/\s+/g, ' ').trim()
-              if (name) names.set(entry.id, name)
-              else names.delete(entry.id)
+    const seen = await Promise.all(
+      this.options.homes.map(async (home) => {
+        const path = join(home, '.codex', 'session_index.jsonl')
+        const facts = await fileFactsAsync(path)
+        const before = this.codexIndex.find((item) => item.path === path)
+        if (!facts)
+          return before ? null : { path, mtime: 0, size: 0, names: new Map<string, string>() }
+        if (before && before.mtime === facts.mtime && before.size === facts.size) return before
+        changed = true
+        const names = new Map<string, string>()
+        try {
+          for (const line of (await readFile(path, 'utf8')).split('\n')) {
+            if (!line) continue
+            try {
+              const entry = JSON.parse(line) as { id?: unknown; thread_name?: unknown }
+              if (typeof entry.id === 'string' && typeof entry.thread_name === 'string') {
+                const name = entry.thread_name.replace(/\s+/g, ' ').trim()
+                if (name) names.set(entry.id, name)
+                else names.delete(entry.id)
+              }
+            } catch {
+              // a half-written last line
             }
-          } catch {
-            // a half-written last line
           }
+        } catch {
+          // gone between the stat and the read: the next pass tries again
         }
-      } catch {
-        // gone between the stat and the read: the next pass tries again
-      }
-      return { path, mtime: facts.mtime, size: facts.size, names }
-    })
+        return { path, mtime: facts.mtime, size: facts.size, names }
+      }),
+    )
     this.codexIndex = seen.filter((item): item is NonNullable<typeof item> => item !== null)
-    if (!changed) return
-    const update = this.db.prepare(
+    if (!changed) return false
+    const update = prepareCached(
+      this.db,
       "UPDATE transcripts SET title = ? WHERE id = ? AND tool = 'codex' AND title IS NOT ?",
     )
+    let updated = false
     for (const { names } of this.codexIndex)
       for (const [id, raw] of names) {
         const name = maskKnownSecrets(raw)
-        update.run(name, `codex:${id}`, name)
+        const result = update.run(name, `codex:${id}`, name)
+        if (Number((result as { changes?: number | bigint }).changes ?? 0) > 0) updated = true
       }
+    return updated
   }
 
   private codexName(nativeId: string): string | null {
@@ -436,20 +587,25 @@ export class History {
   /** Rows read before names existed: one more read of each transcript for its name and
    * its last line, newest first. A file is read whole, so at most `budget` bytes of
    * further files are started. */
-  private async harvestNames(budget: number): Promise<number> {
-    const rows = this.db
-      .prepare(
-        `SELECT id, tool, path FROM transcripts WHERE ignored = 0 AND names_read = 0 AND tool != ?
-         ORDER BY COALESCE(ended_at, file_mtime) DESC LIMIT 40`,
-      )
-      .all(PUSHED_TOOL) as unknown as { id: string; tool: string; path: string }[]
+  private async harvestNames(budget: number): Promise<{ bytes: number; rows: number }> {
+    const rows = prepareCached(
+      this.db,
+      `SELECT id, tool, path FROM transcripts WHERE ignored = 0 AND names_read = 0 AND tool != ?
+       ORDER BY COALESCE(ended_at, file_mtime) DESC LIMIT 40`,
+    ).all(PUSHED_TOOL) as unknown as { id: string; tool: string; path: string }[]
+    if (rows.length === 0) {
+      this.namesHarvested = true
+      return { bytes: 0, rows: 0 }
+    }
     let spent = 0
+    let processed = 0
     for (const row of rows) {
       if (spent >= budget) break
+      processed += 1
       const reader = readerFor(row.tool)
       const facts = fileFacts(row.path)
       if (!reader || !facts) {
-        this.db.prepare('UPDATE transcripts SET names_read = 1 WHERE id = ?').run(row.id)
+        prepareCached(this.db, 'UPDATE transcripts SET names_read = 1 WHERE id = ?').run(row.id)
         continue
       }
       const found: { title?: string | null; prompt?: string; doing?: string | null } = {}
@@ -471,28 +627,27 @@ export class History {
         offset = end
         await yieldLoop()
       }
-      this.db
-        .prepare(
-          `UPDATE transcripts SET title = coalesce(?, title), first_prompt = coalesce(first_prompt, ?),
-             doing = ?, names_read = 1 WHERE id = ?`,
-        )
-        .run(found.title ?? null, found.prompt ?? null, found.doing ?? null, row.id)
+      prepareCached(
+        this.db,
+        `UPDATE transcripts SET title = coalesce(?, title), first_prompt = coalesce(first_prompt, ?),
+           doing = ?, names_read = 1 WHERE id = ?`,
+      ).run(found.title ?? null, found.prompt ?? null, found.doing ?? null, row.id)
     }
-    return spent
+    if (processed === rows.length && rows.length < 40) this.namesHarvested = true
+    return { bytes: spent, rows: processed }
   }
 
   /** What the newest named conversation of each running session is called. */
   private ownedNames(): Map<string, ConversationName> {
     if (this.owned) return this.owned
     const names = new Map<string, ConversationName>()
-    const rows = this.db
-      .prepare(
-        `SELECT o.session_id AS session, t.title AS title, t.first_prompt AS prompt, t.doing AS doing
-         FROM transcript_owners o JOIN transcripts t ON t.id = o.transcript_id
-         WHERE t.ignored = 0 AND t.parent_id IS NULL AND (t.title IS NOT NULL OR t.first_prompt IS NOT NULL OR t.doing IS NOT NULL)
-         ORDER BY COALESCE(t.ended_at, t.file_mtime)`,
-      )
-      .all() as unknown as ({ session: string } & ConversationName)[]
+    const rows = prepareCached(
+      this.db,
+      `SELECT o.session_id AS session, t.title AS title, t.first_prompt AS prompt, t.doing AS doing
+       FROM transcript_owners o JOIN transcripts t ON t.id = o.transcript_id
+       WHERE t.ignored = 0 AND t.parent_id IS NULL AND (t.title IS NOT NULL OR t.first_prompt IS NOT NULL OR t.doing IS NOT NULL)
+       ORDER BY COALESCE(t.ended_at, t.file_mtime)`,
+    ).all() as unknown as ({ session: string } & ConversationName)[]
     for (const row of rows)
       names.set(row.session, { title: row.title, prompt: row.prompt, doing: row.doing })
     this.owned = names
@@ -513,7 +668,7 @@ export class History {
     const facts = fileFacts(file.path)
     if (!facts) return 0
     const id = `${reader.tool}:${reader.nativeIdOf(file.path)}`
-    const row = this.db.prepare('SELECT * FROM transcripts WHERE path = ?').get(file.path) as
+    const row = prepareCached(this.db, 'SELECT * FROM transcripts WHERE path = ?').get(file.path) as
       | Row
       | undefined
     if (row?.ignored) {
@@ -566,7 +721,8 @@ export class History {
     }
     if (blockedCwd) {
       this.messages.remove(file.path)
-      this.db.prepare('DELETE FROM transcripts WHERE path = ?').run(file.path)
+      prepareCached(this.db, 'DELETE FROM transcripts WHERE path = ?').run(file.path)
+      this.known?.delete(file.path)
       this.insertIgnored(id, reader.tool, file.path, facts)
       return spent
     }
@@ -635,90 +791,115 @@ export class History {
     path: string,
     facts: NonNullable<ReturnType<typeof fileFacts>>,
   ): void {
-    this.db
-      .prepare(
-        `INSERT INTO transcripts (id, tool, native_id, path, ignored, file_size, file_mtime, file_inode)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET ignored = 1, path = excluded.path`,
-      )
-      .run(id, tool, id.slice(tool.length + 1), path, facts.size, facts.mtime, facts.inode)
+    prepareCached(
+      this.db,
+      `INSERT INTO transcripts (id, tool, native_id, path, ignored, file_size, file_mtime, file_inode)
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET ignored = 1, path = excluded.path`,
+    ).run(id, tool, id.slice(tool.length + 1), path, facts.size, facts.mtime, facts.inode)
+    this.known?.set(path, {
+      id,
+      path,
+      file_size: facts.size,
+      file_mtime: facts.mtime,
+      file_inode: facts.inode,
+      ignored: 1,
+    })
   }
 
   private touch(path: string, facts: NonNullable<ReturnType<typeof fileFacts>>): void {
-    this.db
-      .prepare(
-        'UPDATE transcripts SET file_size = ?, file_mtime = ?, file_inode = ? WHERE path = ?',
-      )
-      .run(facts.size, facts.mtime, facts.inode, path)
+    prepareCached(
+      this.db,
+      'UPDATE transcripts SET file_size = ?, file_mtime = ?, file_inode = ? WHERE path = ?',
+    ).run(facts.size, facts.mtime, facts.inode, path)
+    const existing = this.known?.get(path)
+    if (existing) {
+      existing.file_size = facts.size
+      existing.file_mtime = facts.mtime
+      existing.file_inode = facts.inode
+    }
   }
 
   private save(row: Row, written: Map<string, number>, reset: boolean): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const exists = this.db.prepare('SELECT 1 FROM transcripts WHERE id = ?').get(row.id)
+      const exists = prepareCached(this.db, 'SELECT 1 FROM transcripts WHERE id = ?').get(row.id)
       if (!exists) {
-        this.db
-          .prepare(
-            `INSERT INTO transcripts (id, tool, native_id, path, file_size, file_mtime, file_inode)
-             VALUES (?, ?, ?, ?, 0, 0, 0)`,
-          )
-          .run(row.id, row.tool, row.id.slice(row.tool.length + 1), row.path)
+        prepareCached(
+          this.db,
+          `INSERT INTO transcripts (id, tool, native_id, path, file_size, file_mtime, file_inode)
+           VALUES (?, ?, ?, ?, 0, 0, 0)`,
+        ).run(row.id, row.tool, row.id.slice(row.tool.length + 1), row.path)
       }
-      this.db
-        .prepare(
-          `UPDATE transcripts SET parent_id = ?, project = ?, cwd = ?, model = ?, path = ?,
-             started_at = ?, ended_at = ?, outcome = ?, input_tokens = ?, cache_read_tokens = ?,
-             cache_write_tokens = ?, output_tokens = ?, context_tokens = ?, tool_calls = ?, read_offset = ?,
-             file_size = ?, file_mtime = ?, file_inode = ?, head_hash = ?, tail_hash = ?,
-             reader_state = ?, title = ?, first_prompt = ?, doing = ?, names_read = ?
-           WHERE id = ?`,
-        )
-        .run(
-          row.parent_id,
-          row.project,
-          row.cwd,
-          row.model,
-          row.path,
-          row.started_at,
-          row.ended_at,
-          row.outcome,
-          row.input_tokens,
-          row.cache_read_tokens,
-          row.cache_write_tokens,
-          row.output_tokens,
-          row.context_tokens,
-          row.tool_calls,
-          row.read_offset,
-          row.file_size,
-          row.file_mtime,
-          row.file_inode,
-          row.head_hash,
-          row.tail_hash,
-          row.reader_state,
-          row.title,
-          row.first_prompt,
-          row.doing,
-          row.names_read,
-          row.id,
-        )
-      if (reset) this.db.prepare('DELETE FROM transcript_files WHERE transcript_id = ?').run(row.id)
-      const upsert = this.db.prepare(
+      prepareCached(
+        this.db,
+        `UPDATE transcripts SET parent_id = ?, project = ?, cwd = ?, model = ?, path = ?,
+           started_at = ?, ended_at = ?, outcome = ?, input_tokens = ?, cache_read_tokens = ?,
+           cache_write_tokens = ?, output_tokens = ?, context_tokens = ?, tool_calls = ?, read_offset = ?,
+           file_size = ?, file_mtime = ?, file_inode = ?, head_hash = ?, tail_hash = ?,
+           reader_state = ?, title = ?, first_prompt = ?, doing = ?, names_read = ?
+         WHERE id = ?`,
+      ).run(
+        row.parent_id,
+        row.project,
+        row.cwd,
+        row.model,
+        row.path,
+        row.started_at,
+        row.ended_at,
+        row.outcome,
+        row.input_tokens,
+        row.cache_read_tokens,
+        row.cache_write_tokens,
+        row.output_tokens,
+        row.context_tokens,
+        row.tool_calls,
+        row.read_offset,
+        row.file_size,
+        row.file_mtime,
+        row.file_inode,
+        row.head_hash,
+        row.tail_hash,
+        row.reader_state,
+        row.title,
+        row.first_prompt,
+        row.doing,
+        row.names_read,
+        row.id,
+      )
+      if (reset)
+        prepareCached(this.db, 'DELETE FROM transcript_files WHERE transcript_id = ?').run(row.id)
+      const upsert = prepareCached(
+        this.db,
         `INSERT INTO transcript_files (transcript_id, path, writes) VALUES (?, ?, ?)
          ON CONFLICT(transcript_id, path) DO UPDATE SET writes = writes + excluded.writes`,
       )
       for (const [path, writes] of written) upsert.run(row.id, path, writes)
       this.db.exec('COMMIT')
+      this.known?.set(row.path, {
+        id: row.id,
+        path: row.path,
+        file_size: row.file_size,
+        file_mtime: row.file_mtime,
+        file_inode: row.file_inode,
+        ignored: row.ignored,
+      })
     } catch (error) {
       this.db.exec('ROLLBACK')
       throw error
     }
   }
 
-  private prune(): void {
-    const expired = this.db
-      .prepare('DELETE FROM transcripts WHERE COALESCE(ended_at, file_mtime) < ? RETURNING path')
-      .all(this.now() - this.options.keepMs) as { path: string }[]
-    for (const { path } of expired) this.messages.remove(path)
+  private prune(): number {
+    const expired = prepareCached(
+      this.db,
+      'DELETE FROM transcripts WHERE COALESCE(ended_at, file_mtime) < ? RETURNING path',
+    ).all(this.now() - this.options.keepMs) as { path: string }[]
+    for (const { path } of expired) {
+      this.messages.remove(path)
+      this.known?.delete(path)
+    }
+    return expired.length
   }
 
   // --- pushed runs ----------------------------------------------------------
@@ -731,53 +912,51 @@ export class History {
     const id = `${PUSHED_TOOL}:${run.runId}`
     const model = run.turns.at(-1)?.model ?? null
     const project = this.options.projectOf?.(run.cwd) ?? basename(run.cwd)
-    this.db
-      .prepare(
-        `INSERT INTO transcripts (id, tool, native_id, path, project, cwd, model, started_at, ended_at,
-           outcome, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, tool_calls,
-           file_mtime, reader_state, title, names_read)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
-         ON CONFLICT(id) DO UPDATE SET project = excluded.project, cwd = excluded.cwd,
-           model = excluded.model, started_at = excluded.started_at, ended_at = excluded.ended_at,
-           outcome = excluded.outcome, input_tokens = excluded.input_tokens,
-           cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
-           output_tokens = excluded.output_tokens, tool_calls = excluded.tool_calls,
-           file_mtime = excluded.file_mtime, reader_state = excluded.reader_state,
-           title = excluded.title`,
-      )
-      .run(
-        id,
-        PUSHED_TOOL,
-        run.runId,
-        `aico agent show ${run.runId}`,
-        project,
-        run.cwd,
-        model,
-        run.startedAt,
-        run.endedAt,
-        run.outcome,
-        run.tokens.input,
-        run.tokens.cacheRead,
-        run.tokens.cacheWrite,
-        run.tokens.output,
-        run.toolCalls,
-        this.now(),
-        JSON.stringify({ role: run.role, turns: run.turns, ...(run.chat && { chat: run.chat }) }),
-        run.chat?.title ? maskKnownSecrets(run.chat.title) : null,
-      )
+    prepareCached(
+      this.db,
+      `INSERT INTO transcripts (id, tool, native_id, path, project, cwd, model, started_at, ended_at,
+         outcome, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, tool_calls,
+         file_mtime, reader_state, title, names_read)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+       ON CONFLICT(id) DO UPDATE SET project = excluded.project, cwd = excluded.cwd,
+         model = excluded.model, started_at = excluded.started_at, ended_at = excluded.ended_at,
+         outcome = excluded.outcome, input_tokens = excluded.input_tokens,
+         cache_read_tokens = excluded.cache_read_tokens, cache_write_tokens = excluded.cache_write_tokens,
+         output_tokens = excluded.output_tokens, tool_calls = excluded.tool_calls,
+         file_mtime = excluded.file_mtime, reader_state = excluded.reader_state,
+         title = excluded.title`,
+    ).run(
+      id,
+      PUSHED_TOOL,
+      run.runId,
+      `aico agent show ${run.runId}`,
+      project,
+      run.cwd,
+      model,
+      run.startedAt,
+      run.endedAt,
+      run.outcome,
+      run.tokens.input,
+      run.tokens.cacheRead,
+      run.tokens.cacheWrite,
+      run.tokens.output,
+      run.toolCalls,
+      this.now(),
+      JSON.stringify({ role: run.role, turns: run.turns, ...(run.chat && { chat: run.chat }) }),
+      run.chat?.title ? maskKnownSecrets(run.chat.title) : null,
+    )
     return true
   }
 
   /** A built-in chat has no terminal widget. Only an open chat can receive local mail. */
   openChat(id: string): boolean {
     return Boolean(
-      this.db
-        .prepare(
-          `SELECT 1 FROM transcripts WHERE id = ? AND ignored = 0
-           AND json_extract(reader_state, '$.chat.state') != 'ended'
-           AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
-        )
-        .get(`${PUSHED_TOOL}:${id}`, id),
+      prepareCached(
+        this.db,
+        `SELECT 1 FROM transcripts WHERE id = ? AND ignored = 0
+         AND json_extract(reader_state, '$.chat.state') != 'ended'
+         AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
+      ).get(`${PUSHED_TOOL}:${id}`, id),
     )
   }
 
@@ -785,9 +964,10 @@ export class History {
   readonly agentRun = (
     runId: string,
   ): { startedAt: number | null; endedAt: number | null } | null => {
-    const row = this.db
-      .prepare('SELECT started_at, ended_at FROM transcripts WHERE id = ?')
-      .get(`${PUSHED_TOOL}:${runId}`) as
+    const row = prepareCached(
+      this.db,
+      'SELECT started_at, ended_at FROM transcripts WHERE id = ?',
+    ).get(`${PUSHED_TOOL}:${runId}`) as
       | { started_at: number | null; ended_at: number | null }
       | undefined
     return row ? { startedAt: row.started_at, endedAt: row.ended_at } : null
@@ -809,9 +989,10 @@ export class History {
     // lookup may use the observed binding below instead. Never assign a project
     // from the current pane, which may have resumed an older conversation.
     if (options.tool === 'agy' && options.session) {
-      const owner = this.db
-        .prepare('SELECT project_id, project_root FROM sessions WHERE id = ?')
-        .get(options.session) as
+      const owner = prepareCached(
+        this.db,
+        'SELECT project_id, project_root FROM sessions WHERE id = ?',
+      ).get(options.session) as
         | { project_id: string | null; project_root: string | null }
         | undefined
       if (owner && (this.blocked(owner.project_id ?? '') || this.blocked(owner.project_root ?? '')))
@@ -872,11 +1053,10 @@ export class History {
     // Antigravity has no cwd. Search only explicit bindings to local open sessions,
     // under the same budget and project exclusions as the other providers.
     if (options.messages && !options.session && !options.project && !options.tool) {
-      const owners = this.db
-        .prepare(
-          "SELECT id,project_id as project,project_root as cwd FROM sessions WHERE tool='agy'",
-        )
-        .all() as { id: string; project: string | null; cwd: string | null }[]
+      const owners = prepareCached(
+        this.db,
+        "SELECT id,project_id as project,project_root as cwd FROM sessions WHERE tool='agy'",
+      ).all() as { id: string; project: string | null; cwd: string | null }[]
       for (const owner of owners) {
         if (!isTestRun(owner)) rows.push(...this.rows({ tool: 'agy', session: owner.id }))
       }
@@ -1000,33 +1180,31 @@ export class History {
 
   /** A session by its full id or the start of its tool's own id. */
   find(idOrPrefix: string): Row | 'ambiguous' | undefined {
-    const exact = this.db
-      .prepare('SELECT * FROM transcripts WHERE id = ? AND ignored = 0')
-      .get(idOrPrefix)
+    const exact = prepareCached(
+      this.db,
+      'SELECT * FROM transcripts WHERE id = ? AND ignored = 0',
+    ).get(idOrPrefix)
     if (exact) return exact as unknown as Row
     const like = `${idOrPrefix.replace(/[\\%_]/g, '\\$&')}%`
-    const rows = this.db
-      .prepare(
-        `SELECT * FROM transcripts WHERE ignored = 0 AND (native_id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\') LIMIT 2`,
-      )
-      .all(like, like) as unknown as Row[]
+    const rows = prepareCached(
+      this.db,
+      `SELECT * FROM transcripts WHERE ignored = 0 AND (native_id LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\') LIMIT 2`,
+    ).all(like, like) as unknown as Row[]
     return rows.length > 1 ? 'ambiguous' : rows[0]
   }
 
   get(row: Row): SessionDetail {
-    const files = this.db
-      .prepare(
-        'SELECT path, writes FROM transcript_files WHERE transcript_id = ? ORDER BY writes DESC, path',
-      )
-      .all(row.id) as { path: string; writes: number }[]
-    const kids = this.db
-      .prepare(
-        `SELECT count(*) AS count, COALESCE(sum(input_tokens), 0) AS input, COALESCE(sum(cache_read_tokens), 0) AS cacheRead,
-                COALESCE(sum(cache_write_tokens), 0) AS cacheWrite, COALESCE(sum(output_tokens), 0) AS output,
-                COALESCE(sum(tool_calls), 0) AS toolCalls
-         FROM transcripts WHERE parent_id = ? AND ignored = 0`,
-      )
-      .get(row.id) as unknown as {
+    const files = prepareCached(
+      this.db,
+      'SELECT path, writes FROM transcript_files WHERE transcript_id = ? ORDER BY writes DESC, path',
+    ).all(row.id) as { path: string; writes: number }[]
+    const kids = prepareCached(
+      this.db,
+      `SELECT count(*) AS count, COALESCE(sum(input_tokens), 0) AS input, COALESCE(sum(cache_read_tokens), 0) AS cacheRead,
+              COALESCE(sum(cache_write_tokens), 0) AS cacheWrite, COALESCE(sum(output_tokens), 0) AS output,
+              COALESCE(sum(tool_calls), 0) AS toolCalls
+       FROM transcripts WHERE parent_id = ? AND ignored = 0`,
+    ).get(row.id) as unknown as {
       count: number
       input: number
       cacheRead: number
@@ -1055,13 +1233,12 @@ export class History {
   /** The session's current conversation in its own tool: the one last seen in its pane (a session
    * also owns side runs: an agent's `claude -p` or `codex exec`), else the one written last. */
   private currentOf(session: string, tool?: string): Row | undefined {
-    const rows = this.db
-      .prepare(
-        `SELECT t.* FROM transcript_owners o JOIN transcripts t ON t.id = o.transcript_id
-         WHERE o.session_id = ? AND t.ignored = 0 AND t.parent_id IS NULL
-         ORDER BY o.pane_seen_at IS NULL, o.pane_seen_at DESC, COALESCE(t.ended_at, t.file_mtime) DESC`,
-      )
-      .all(session) as unknown as Row[]
+    const rows = prepareCached(
+      this.db,
+      `SELECT t.* FROM transcript_owners o JOIN transcripts t ON t.id = o.transcript_id
+       WHERE o.session_id = ? AND t.ignored = 0 AND t.parent_id IS NULL
+       ORDER BY o.pane_seen_at IS NULL, o.pane_seen_at DESC, COALESCE(t.ended_at, t.file_mtime) DESC`,
+    ).all(session) as unknown as Row[]
     return rows.find((row) => row.tool === tool) ?? rows[0]
   }
 

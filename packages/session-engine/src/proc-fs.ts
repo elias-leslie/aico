@@ -57,6 +57,28 @@ export const nodeProcFs: ProcFs = {
   entryHome: (home) => entryHomeReaders(home),
 }
 
+/** Parse field 22 (starttime) from Linux `/proc/<pid>/stat`, or null when unparseable. */
+export function parseProcStartTime(raw: string): string | null {
+  const close = raw.lastIndexOf(')')
+  if (close < 0) return null
+  const fields = raw
+    .slice(close + 1)
+    .trim()
+    .split(/\s+/)
+  // Field 3 (state) is fields[0], so field 22 (starttime) is fields[19].
+  const start = fields[19]
+  return start && /^\d+$/.test(start) ? start : null
+}
+
+/** Read process starttime from `/proc/<pid>/stat` for PID-reuse detection, or null when unavailable. */
+export function procStartTime(fs: ProcFs, pid: number): string | null {
+  try {
+    return parseProcStartTime(fs.readFile(`/proc/${pid}/stat`))
+  } catch {
+    return null
+  }
+}
+
 /** The pane process and all its descendants (bounded). */
 export function processTree(fs: ProcFs, root: number, limit = 512): number[] {
   const seen = new Set<number>()

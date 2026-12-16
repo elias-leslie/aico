@@ -5,6 +5,7 @@ import {
   rmSync,
   statSync,
   truncateSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -17,7 +18,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { callSocket } from '../client'
 import { registerHistoryRoutes } from './api'
 import { formatEvent, runHistory, shortIds } from './cli'
-import { History } from './history'
+import { History, type HistoryDb } from './history'
 import { completeEnd, readBackward, readForward } from './lines'
 
 // Fixture transcripts are made up here: no real conversation text.
@@ -917,5 +918,184 @@ describe('routes and command', () => {
       'codex:01a1b190-b3c9-7541-a2fc-0',
       'pi:abc',
     ])
+  })
+})
+
+function countingDb(db: HistoryDb): { db: HistoryDb; calls: { exec: number; stmt: number } } {
+  const calls = { exec: 0, stmt: 0 }
+  return {
+    calls,
+    db: {
+      exec(sql: string) {
+        calls.exec += 1
+        return db.exec(sql)
+      },
+      prepare(sql: string) {
+        const inner = db.prepare(sql)
+        return {
+          all(...args) {
+            calls.stmt += 1
+            return inner.all(...args)
+          },
+          get(...args) {
+            calls.stmt += 1
+            return inner.get(...args)
+          },
+          run(...args) {
+            calls.stmt += 1
+            return inner.run(...args)
+          },
+        }
+      },
+    },
+  }
+}
+
+describe('steady-state scan and ownership caching', () => {
+  it('steady-state seenInPane executes zero DB queries and keeps owned names warm (including Pi)', async () => {
+    claudeFile('-work-demo', 's1', claudeSession())
+    const tracked = countingDb(store.db)
+    const h = new History(tracked.db, { homes: [home], now: () => now, skip: [] })
+    await h.scan()
+
+    h.seenInPane('aaaa1111', 'claude', 's1')
+    h.seenInPane('bbbb2222', 'pi', 'launch')
+    // Populate owned-names cache once.
+    expect(h.conversationName('aaaa1111')?.prompt).toBe('make a file')
+
+    // Steady-state repeat polls do zero DB operations and do not invalidate owned names.
+    const before = { ...tracked.calls }
+    for (let i = 0; i < 5; i += 1) {
+      h.seenInPane('aaaa1111', 'claude', 's1')
+      h.seenInPane('bbbb2222', 'pi', 'launch')
+      expect(h.conversationName('aaaa1111')?.prompt).toBe('make a file')
+    }
+    expect(tracked.calls).toEqual(before)
+
+    // Pi still never writes pane_seen_at.
+    expect(
+      store.db
+        .prepare(
+          "SELECT pane_seen_at AS at FROM transcript_owners WHERE transcript_id = 'pi:launch'",
+        )
+        .get(),
+    ).toEqual({ at: null })
+
+    // Reassignment invalidates bound/inPane/owned cleanly and updates ownership.
+    h.bind('cccc3333', 'claude', 's1')
+    expect(h.conversationName('cccc3333')?.prompt).toBe('make a file')
+    expect(h.conversationName('aaaa1111')).toBeUndefined()
+    // Re-seen in aaaa1111's pane reclaims ownership and restores pane_seen_at.
+    h.seenInPane('aaaa1111', 'claude', 's1')
+    expect(h.conversationName('aaaa1111')?.prompt).toBe('make a file')
+    const ownerRow = store.db
+      .prepare(
+        "SELECT session_id, pane_seen_at FROM transcript_owners WHERE transcript_id = 'claude-code:s1'",
+      )
+      .get() as { session_id: string; pane_seen_at: number | null }
+    expect(ownerRow.session_id).toBe('aaaa1111')
+    expect(ownerRow.pane_seen_at).not.toBeNull()
+
+    // endOwned clears cached binding and marks ownership ended.
+    h.endOwned('aaaa1111')
+    const ended = store.db
+      .prepare("SELECT ended_at FROM transcript_owners WHERE transcript_id = 'claude-code:s1'")
+      .get() as { ended_at: number | null }
+    expect(ended.ended_at).toBe(now)
+
+    // endRetired clears retired session bindings cleanly.
+    h.seenInPane('dddd4444', 'claude', 's1')
+    store.db
+      .prepare('INSERT INTO retired_session_ids (id, retired_at) VALUES (?, ?)')
+      .run('dddd4444', now + 10)
+    h.endRetired()
+    const retired = store.db
+      .prepare("SELECT ended_at FROM transcript_owners WHERE transcript_id = 'claude-code:s1'")
+      .get() as { ended_at: number | null }
+    expect(retired.ended_at).toBe(now + 10)
+  })
+
+  it('picks up appends inside mtime-cached directories, coalesces overlapping scans, and keeps owned warm on no-op scans', async () => {
+    const path = claudeFile('-work-demo', 'cached1', claudeSession())
+    const dir = join(home, '.claude', 'projects', '-work-demo')
+    const root = join(home, '.claude', 'projects')
+    // Age directories past the 2s racy-clean threshold so dirCache caches their listings.
+    const old = new Date(Date.now() - 10_000)
+    utimesSync(dir, old, old)
+    utimesSync(root, old, old)
+
+    const tracked = countingDb(store.db)
+    const h = new History(tracked.db, { homes: [home], now: () => now, skip: [] })
+    h.seenInPane('aaaa1111', 'claude', 'cached1')
+    await h.scan()
+    expect(h.conversationName('aaaa1111')?.prompt).toBe('make a file')
+
+    // No-op scan executes zero DB queries and keeps owned cache warm.
+    const beforeNoOpScan = { ...tracked.calls }
+    const afterFirst = await h.scan()
+    expect(afterFirst).toEqual({ files: 0, bytes: 0 })
+    expect(h.conversationName('aaaa1111')?.prompt).toBe('make a file')
+    expect(tracked.calls).toEqual(beforeNoOpScan)
+
+    // Append to existing file while keeping directory mtime unchanged (cached dir!).
+    const dirMtimeBefore = statSync(dir).mtimeMs
+    appendFileSync(
+      path,
+      jsonl({
+        type: 'assistant',
+        timestamp: '2026-11-04T10:05:00Z',
+        message: {
+          id: 'm3',
+          model: 'claude-test-1',
+          stop_reason: 'end_turn',
+          usage: usage(2, 10, 5),
+          content: [{ type: 'text', text: 'appended reply' }],
+        },
+      }),
+    )
+    expect(statSync(dir).mtimeMs).toBe(dirMtimeBefore)
+
+    // Overlapping concurrent scan() calls coalesce into a single pass without double-ingesting.
+    const [first, second] = await Promise.all([h.scan(), h.scan()])
+    expect(first).toEqual(second)
+    expect(first.files).toBe(1)
+    expect(h.list()[0]?.tokens.output).toBe(39)
+
+    // A brand-new file created in the previously cached directory is still discovered immediately.
+    claudeFile('-work-demo', 'cached2', claudeSession())
+    const third = await h.scan()
+    expect(third.files).toBe(1)
+    expect(
+      h
+        .list()
+        .map((s) => s.id)
+        .sort(),
+    ).toEqual(['claude-code:cached1', 'claude-code:cached2'])
+  })
+
+  it('throttles prune between hourly intervals and prunes once due', async () => {
+    now = Date.parse('2026-11-04T10:30:00Z')
+    claudeFile('-work-demo', 'old1', claudeSession())
+    const tracked = countingDb(store.db)
+    const h = new History(tracked.db, {
+      homes: [home],
+      now: () => now,
+      skip: [],
+      keepMs: 2 * 3600_000,
+    })
+    await h.scan()
+    expect(h.list()).toHaveLength(1)
+
+    // Within the hourly prune throttle window, no-op scan does zero DB queries.
+    const beforeMidScan = { ...tracked.calls }
+    now += 30 * 60_000
+    await h.scan()
+    expect(tracked.calls).toEqual(beforeMidScan)
+    expect(h.list()).toHaveLength(1)
+
+    // Advance clock past keepMs: prune runs on the next scan and deletes expired rows.
+    now += 3 * 3600_000
+    await h.scan()
+    expect(h.list()).toEqual([])
   })
 })

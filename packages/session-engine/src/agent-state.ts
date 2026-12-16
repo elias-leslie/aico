@@ -26,7 +26,13 @@ import type {
 } from './lifecycle/tui/adapters/contract'
 import { ADAPTERS, adapterOf } from './lifecycle/tui/registry'
 import type { ModelSource } from './model-record'
-import { type FileTail, type ProcFs, processTree } from './proc-fs'
+import {
+  type FileTail,
+  type ProcFs,
+  parseProcStartTime,
+  processTree,
+  procStartTime,
+} from './proc-fs'
 
 export type { AgentSignal, AgentState } from './agent-signal'
 export { AGENT_STATES, AGY_TURN_FAILED } from './agent-signal'
@@ -244,6 +250,8 @@ interface Watched {
   generation: string
   panePid: number | null
   found: Found | null
+  /** Starttime of `found.probe.pid` when discovered (null if `/proc/<pid>/stat` had none). */
+  probeStartTime: string | null
   /** When the process tree was last searched. */
   searchedAt: number
 }
@@ -254,6 +262,19 @@ export interface AgentStateSource {
 }
 
 const SEARCH_EVERY_MS = 15_000
+const SEARCH_STAGGER_SLOTS = 7
+const SEARCH_STAGGER_STEP_MS = 2_000
+
+/** Deterministic stagger offset in `[0, (SEARCH_STAGGER_SLOTS - 1) * SEARCH_STAGGER_STEP_MS]`
+ * applied only after a session's immediate initial search so steady-state re-searches spread
+ * across poll ticks without ever delaying discovery of newly launched sessions. */
+function searchStaggerMs(sessionId: string): number {
+  let hash = 0
+  for (let i = 0; i < sessionId.length; i += 1) {
+    hash = (hash * 31 + sessionId.charCodeAt(i)) >>> 0
+  }
+  return (hash % SEARCH_STAGGER_SLOTS) * SEARCH_STAGGER_STEP_MS
+}
 
 /** Polls each running session's agent and feeds the tracker. */
 export class AgentStatePoller {
@@ -302,10 +323,13 @@ export class AgentStatePoller {
     return this.polling
   }
 
-  private alive(pid: number): boolean {
+  private alive(pid: number, expectedStartTime: string | null): boolean {
     if (this.options.alive) return this.options.alive(pid)
     try {
-      this.fs.readFile(`/proc/${pid}/stat`)
+      const stat = this.fs.readFile(`/proc/${pid}/stat`)
+      if (expectedStartTime !== null && parseProcStartTime(stat) !== expectedStartTime) {
+        return false
+      }
       return true
     } catch {
       return false
@@ -334,6 +358,7 @@ export class AgentStatePoller {
           generation: session.generation,
           panePid: await session.panePid().catch(() => null),
           found: null,
+          probeStartTime: null,
           searchedAt: Number.NEGATIVE_INFINITY,
         }
         this.watched.set(session.id, watched)
@@ -342,12 +367,21 @@ export class AgentStatePoller {
         this.tracker.observe(session.id, null)
         continue
       }
-      const lost = watched.found !== null && !this.alive(watched.found.probe.pid)
+      const lost =
+        watched.found !== null && !this.alive(watched.found.probe.pid, watched.probeStartTime)
       if (lost || now - watched.searchedAt >= SEARCH_EVERY_MS) {
-        watched.found = this.search(watched.panePid, watched.found)
-        watched.searchedAt = now
+        const firstSearch = watched.searchedAt === Number.NEGATIVE_INFINITY
+        watched.found = this.search(watched.panePid, lost ? null : watched.found)
+        watched.probeStartTime = watched.found
+          ? procStartTime(this.fs, watched.found.probe.pid)
+          : null
+        watched.searchedAt = firstSearch ? now - searchStaggerMs(session.id) : now
       } else if (watched.found?.probe.follow) {
+        const prevPid = watched.found.probe.pid
         watched.found.probe = watched.found.probe.follow(this.context([watched.found.probe.pid]))
+        if (watched.found.probe.pid !== prevPid) {
+          watched.probeStartTime = procStartTime(this.fs, watched.found.probe.pid)
+        }
       }
       const signal = watched.found?.probe.poll() ?? null
       if (signal?.agentSessionId && watched.found)

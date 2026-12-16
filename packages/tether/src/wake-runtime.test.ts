@@ -249,3 +249,34 @@ describe('agentBusyReason', () => {
     )
   })
 })
+
+describe('WakeService.policy cache invalidation', () => {
+  it('caches parsed policy across reads and invalidates on setPolicy and direct store.putSetting', () => {
+    const store = new Store(':memory:', () => 1_000)
+    stores.push(store)
+    const context = { store } as unknown as LifecycleApiContext
+    const wakes = new WakeService(context, { now: () => 5_000 })
+    const getSetting = vi.spyOn(store, 'getSetting')
+
+    const first = wakes.policy()
+    const second = wakes.policy()
+    expect(second).toEqual(first)
+    expect(getSetting).toHaveBeenCalledTimes(1)
+
+    // Unrelated setting writes do not bust the wake_policy cache.
+    store.putSetting('memory_policy', '{"killMinGib":2}', 5_001)
+    expect(wakes.policy()).toEqual(first)
+    expect(getSetting).toHaveBeenCalledTimes(1)
+
+    // setPolicy updates the cached policy immediately without re-reading SQLite.
+    const patched = wakes.setPolicy({ quietSeconds: 42 }, 5_002)
+    expect(patched.quietSeconds).toBe(42)
+    expect(wakes.policy().quietSeconds).toBe(42)
+    expect(getSetting).toHaveBeenCalledTimes(1)
+
+    // Direct store.putSetting('wake_policy', ...) also invalidates the cache immediately.
+    store.putSetting('wake_policy', JSON.stringify({ ...patched, quietSeconds: 7 }), 5_003)
+    expect(wakes.policy().quietSeconds).toBe(7)
+    expect(getSetting).toHaveBeenCalledTimes(2)
+  })
+})

@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync } from 'node:fs'
+import { stat as statAsync } from 'node:fs/promises'
 
 const CHUNK = 1 << 20
 const MAX_LINE = 16 << 20
@@ -29,6 +30,15 @@ export interface FileFacts {
 export function fileFacts(path: string): FileFacts | null {
   try {
     const stat = statSync(path)
+    return { size: stat.size, mtime: Math.floor(stat.mtimeMs), inode: stat.ino }
+  } catch {
+    return null
+  }
+}
+
+export async function fileFactsAsync(path: string): Promise<FileFacts | null> {
+  try {
+    const stat = await statAsync(path)
     return { size: stat.size, mtime: Math.floor(stat.mtimeMs), inode: stat.ino }
   } catch {
     return null

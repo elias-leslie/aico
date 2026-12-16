@@ -12,7 +12,7 @@ import { accessSync, constants, statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { Hub } from '@aico/fleet/hub/hub'
 import type { EventBus } from '@aico/session-engine/events'
-import type { Db } from '@aico/session-engine/store'
+import { type Db, prepareCached } from '@aico/session-engine/store'
 import { HttpError, onlyFields, type Router, readJsonObject, sendJson } from '@aico/shared/http'
 import { ASK_LIMITS, ASK_OPEN_LINK, ASK_ORIGINS, type AskOrigin } from '@aico/tether-client/asks'
 import type { ShowConfig } from './config'
@@ -485,7 +485,7 @@ export class AskStore {
   }
 
   private row(id: string): AskRow | undefined {
-    return this.db.prepare('SELECT * FROM asks WHERE id = ?').get(id) as unknown as
+    return prepareCached(this.db, 'SELECT * FROM asks WHERE id = ?').get(id) as unknown as
       | AskRow
       | undefined
   }
@@ -495,13 +495,12 @@ export class AskStore {
    * back as it is so the asker reads the answer. */
   add(request: AskRequest, now: number): { ask: Ask; created: boolean } {
     const hash = questionHash(request.question)
-    const existing = this.db
-      .prepare(
-        `SELECT * FROM asks WHERE question_hash = ? AND state IN ('open', 'answered')
-           AND ((? IS NOT NULL AND session_id = ?) OR (? IS NULL AND session_id IS NULL AND requester = ?))
-         ORDER BY created_at DESC LIMIT 1`,
-      )
-      .get(hash, request.session, request.session, request.session, request.requester) as unknown as
+    const existing = prepareCached(
+      this.db,
+      `SELECT * FROM asks WHERE question_hash = ? AND state IN ('open', 'answered')
+         AND ((? IS NOT NULL AND session_id = ?) OR (? IS NULL AND session_id IS NULL AND requester = ?))
+       ORDER BY created_at DESC LIMIT 1`,
+    ).get(hash, request.session, request.session, request.session, request.requester) as unknown as
       | AskRow
       | undefined
     if (existing?.state === 'answered') return { ask: fromRow(existing), created: false }
@@ -523,24 +522,22 @@ export class AskStore {
       request.wantsFiles?.hint ?? null,
     ]
     if (existing) {
-      this.db
-        .prepare(
-          `UPDATE asks SET requester = ?, question = ?, options = ?, recommended = ?, body = ?,
-             command = ?, open_url = ?, origin = ?, share_id = ?, blocking = ?, files_min = ?, files_max = ?, files_hint = ?,
-             updated_at = ? WHERE id = ?`,
-        )
-        .run(...values, ...wants, now, existing.id)
+      prepareCached(
+        this.db,
+        `UPDATE asks SET requester = ?, question = ?, options = ?, recommended = ?, body = ?,
+           command = ?, open_url = ?, origin = ?, share_id = ?, blocking = ?, files_min = ?, files_max = ?, files_hint = ?,
+           updated_at = ? WHERE id = ?`,
+      ).run(...values, ...wants, now, existing.id)
       return { ask: this.get(existing.id) as Ask, created: false }
     }
     const id = this.random()
-    this.db
-      .prepare(
-        `INSERT INTO asks (id, session_id, requester, question, options, recommended, body,
-           command, open_url, origin, share_id, blocking, files_min, files_max, files_hint, question_hash,
-           created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(id, request.session, ...values, ...wants, hash, now, now)
+    prepareCached(
+      this.db,
+      `INSERT INTO asks (id, session_id, requester, question, options, recommended, body,
+         command, open_url, origin, share_id, blocking, files_min, files_max, files_hint, question_hash,
+         created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(id, request.session, ...values, ...wants, hash, now, now)
     return { ask: this.get(id) as Ask, created: true }
   }
 
@@ -549,38 +546,40 @@ export class AskStore {
     answer: { answer: string | null; note: string | null; files?: AnswerFile[] },
     now: number,
   ): Ask | undefined {
-    this.db
-      .prepare(
-        `UPDATE asks SET state = 'answered', answer = ?, note = ?, files = ?, answered_at = ?,
-           updated_at = ?, wake_id = NULL, delivery = NULL WHERE id = ?`,
-      )
-      .run(
-        answer.answer,
-        answer.note,
-        answer.files?.length ? JSON.stringify(answer.files) : null,
-        now,
-        now,
-        id,
-      )
+    prepareCached(
+      this.db,
+      `UPDATE asks SET state = 'answered', answer = ?, note = ?, files = ?, answered_at = ?,
+         updated_at = ?, wake_id = NULL, delivery = NULL WHERE id = ?`,
+    ).run(
+      answer.answer,
+      answer.note,
+      answer.files?.length ? JSON.stringify(answer.files) : null,
+      now,
+      now,
+      id,
+    )
     return this.get(id)
   }
 
   delivered(id: string, wakeId: string | null, to: string | null = null): void {
-    this.db
-      .prepare('UPDATE asks SET wake_id = ?, delivery = ?, answer_to = ? WHERE id = ?')
-      .run(wakeId, wakeId ? 'wake' : 'pull', wakeId ? to : null, id)
+    prepareCached(
+      this.db,
+      'UPDATE asks SET wake_id = ?, delivery = ?, answer_to = ? WHERE id = ?',
+    ).run(wakeId, wakeId ? 'wake' : 'pull', wakeId ? to : null, id)
   }
 
   /** Record the session that launched the asker. */
   setLauncher(id: string, launcher: string | null): void {
-    this.db.prepare('UPDATE asks SET launcher_id = ? WHERE id = ?').run(launcher, id)
+    prepareCached(this.db, 'UPDATE asks SET launcher_id = ? WHERE id = ?').run(launcher, id)
   }
 
   /** Record the asker's lineage when filed: its launcher and coordinator. */
   setLineage(id: string, launcher: string | null, coordinator: string | null): void {
-    this.db
-      .prepare('UPDATE asks SET launcher_id = ?, coordinator_id = ? WHERE id = ?')
-      .run(launcher, coordinator, id)
+    prepareCached(this.db, 'UPDATE asks SET launcher_id = ?, coordinator_id = ? WHERE id = ?').run(
+      launcher,
+      coordinator,
+      id,
+    )
   }
 
   /** Transfer open questions with their still-running lane. Answered questions
@@ -598,31 +597,30 @@ export class AskStore {
   /** Open asks another session filed that this one holds as launcher. */
   openLaunchedBy(sessionId: string): Ask[] {
     return (
-      this.db
-        .prepare(
-          `SELECT * FROM asks WHERE launcher_id = ? AND state = 'open'
-             AND (session_id IS NULL OR session_id != ?) ORDER BY created_at, rowid`,
-        )
-        .all(sessionId, sessionId) as unknown as AskRow[]
+      prepareCached(
+        this.db,
+        `SELECT * FROM asks WHERE launcher_id = ? AND state = 'open'
+           AND (session_id IS NULL OR session_id != ?) ORDER BY created_at, rowid`,
+      ).all(sessionId, sessionId) as unknown as AskRow[]
     ).map(fromRow)
   }
 
   /** Answered asks whose answer line was queued to this session. */
   answeredTo(sessionId: string): Ask[] {
     return (
-      this.db
-        .prepare(
-          `SELECT * FROM asks WHERE answer_to = ? AND state = 'answered' AND delivery = 'wake'
-             AND wake_id IS NOT NULL ORDER BY answered_at, rowid`,
-        )
-        .all(sessionId) as unknown as AskRow[]
+      prepareCached(
+        this.db,
+        `SELECT * FROM asks WHERE answer_to = ? AND state = 'answered' AND delivery = 'wake'
+           AND wake_id IS NOT NULL ORDER BY answered_at, rowid`,
+      ).all(sessionId) as unknown as AskRow[]
     ).map(fromRow)
   }
 
   close(id: string, state: 'done' | 'withdrawn', now: number): Ask | undefined {
-    this.db
-      .prepare('UPDATE asks SET state = ?, wake_id = NULL, updated_at = ? WHERE id = ?')
-      .run(state, now, id)
+    prepareCached(
+      this.db,
+      'UPDATE asks SET state = ?, wake_id = NULL, updated_at = ? WHERE id = ?',
+    ).run(state, now, id)
     return this.get(id)
   }
 
@@ -654,26 +652,23 @@ export class AskStore {
   /** A session's open asks, oldest first (the descriptor's `asks`). */
   openFor(sessionId: string): Ask[] {
     return (
-      this.db
-        .prepare(
-          "SELECT * FROM asks WHERE session_id = ? AND state = 'open' ORDER BY created_at, rowid",
-        )
-        .all(sessionId) as unknown as AskRow[]
+      prepareCached(
+        this.db,
+        "SELECT * FROM asks WHERE session_id = ? AND state = 'open' ORDER BY created_at, rowid",
+      ).all(sessionId) as unknown as AskRow[]
     ).map(fromRow)
   }
 
   /** How many asks are open and how many block, with the newest open one. */
   openSummary(): { open: number; blocking: number; newest: Ask | null } {
-    const counts = this.db
-      .prepare(
-        "SELECT COUNT(*) AS open, COALESCE(SUM(blocking), 0) AS blocking FROM asks WHERE state = 'open'",
-      )
-      .get() as { open: number; blocking: number }
-    const newest = this.db
-      .prepare(
-        "SELECT * FROM asks WHERE state = 'open' ORDER BY created_at DESC, rowid DESC LIMIT 1",
-      )
-      .get() as unknown as AskRow | undefined
+    const counts = prepareCached(
+      this.db,
+      "SELECT COUNT(*) AS open, COALESCE(SUM(blocking), 0) AS blocking FROM asks WHERE state = 'open'",
+    ).get() as { open: number; blocking: number }
+    const newest = prepareCached(
+      this.db,
+      "SELECT * FROM asks WHERE state = 'open' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    ).get() as unknown as AskRow | undefined
     return {
       open: Number(counts.open),
       blocking: Number(counts.blocking),
@@ -683,9 +678,10 @@ export class AskStore {
 
   /** Drop closed asks past the retention. */
   prune(before: number): void {
-    this.db
-      .prepare("DELETE FROM asks WHERE state IN ('done', 'withdrawn') AND updated_at < ?")
-      .run(before)
+    prepareCached(
+      this.db,
+      "DELETE FROM asks WHERE state IN ('done', 'withdrawn') AND updated_at < ?",
+    ).run(before)
   }
 }
 

@@ -6,7 +6,7 @@
 // Tether is the only scheduler; the wakes table survives restarts and reboots.
 
 import { createHash, randomBytes } from 'node:crypto'
-import type { Db } from '@aico/session-engine/store'
+import { type Db, prepareCached } from '@aico/session-engine/store'
 
 // --- policy ----------------------------------------------------------------------
 
@@ -344,28 +344,30 @@ export class WakeStore {
   /** Older daemons labelled every wait alike. Mark pending replies before
    * the first delivery pass, using the wait kind rather than its text. */
   markReplyWaits(): void {
-    this.db
-      .prepare(
-        `UPDATE wakes SET source = ? || substr(source, 6)
-         WHERE kind = 'event' AND source GLOB 'wait:*'
-           AND EXISTS (SELECT 1 FROM waits WHERE id = substr(wakes.source, 6) AND kind = 'reply')`,
-      )
-      .run(REPLY_WAIT_SOURCE)
+    prepareCached(
+      this.db,
+      `UPDATE wakes SET source = ? || substr(source, 6)
+       WHERE kind = 'event' AND source GLOB 'wait:*'
+         AND EXISTS (SELECT 1 FROM waits WHERE id = substr(wakes.source, 6) AND kind = 'reply')`,
+    ).run(REPLY_WAIT_SOURCE)
   }
 
   /** Every row, check-ins and events: what the scheduler delivers. */
   list(): Wake[] {
     return (
-      this.db.prepare('SELECT * FROM wakes ORDER BY due_at, id').all() as unknown as RawWake[]
+      prepareCached(
+        this.db,
+        'SELECT * FROM wakes ORDER BY due_at, id',
+      ).all() as unknown as RawWake[]
     ).map(toWake)
   }
 
   /** Every row of a session, check-ins and events. */
   forSession(sessionId: string): Wake[] {
     return (
-      this.db
-        .prepare('SELECT * FROM wakes WHERE session_id = ? ORDER BY due_at, id')
-        .all(sessionId) as unknown as RawWake[]
+      prepareCached(this.db, 'SELECT * FROM wakes WHERE session_id = ? ORDER BY due_at, id').all(
+        sessionId,
+      ) as unknown as RawWake[]
     ).map(toWake)
   }
 
@@ -373,12 +375,14 @@ export class WakeStore {
   checkIns(sessionId?: string): Wake[] {
     return (
       sessionId === undefined
-        ? this.db.prepare("SELECT * FROM wakes WHERE kind = 'time' ORDER BY due_at, id").all()
-        : this.db
-            .prepare(
-              "SELECT * FROM wakes WHERE kind = 'time' AND session_id = ? ORDER BY due_at, id",
-            )
-            .all(sessionId)
+        ? prepareCached(
+            this.db,
+            "SELECT * FROM wakes WHERE kind = 'time' ORDER BY due_at, id",
+          ).all()
+        : prepareCached(
+            this.db,
+            "SELECT * FROM wakes WHERE kind = 'time' AND session_id = ? ORDER BY due_at, id",
+          ).all(sessionId)
     ).map((raw) => toWake(raw as unknown as RawWake))
   }
 
@@ -405,36 +409,35 @@ export class WakeStore {
       input.reached ?? REACHING_SOURCES.some((prefix) => input.source.startsWith(prefix))
     const reached = outside && !input.ride ? 1 : 0
     const replyFrom = input.replyFrom ?? []
-    const pending = this.db
-      .prepare("SELECT id FROM wakes WHERE kind = 'event' AND session_id = ? AND source = ?")
-      .get(input.sessionId, input.source) as { id: string } | undefined
+    const pending = prepareCached(
+      this.db,
+      "SELECT id FROM wakes WHERE kind = 'event' AND session_id = ? AND source = ?",
+    ).get(input.sessionId, input.source) as { id: string } | undefined
     if (pending) {
       const ids = [...new Set([...(this.get(pending.id)?.replyFrom ?? []), ...replyFrom])]
-      this.db
-        .prepare(
-          'UPDATE wakes SET note = ?, ride = min(ride, ?), reached = max(reached, ?), reply_from = ? WHERE id = ?',
-        )
-        .run(input.note, ride, reached, ids.length ? JSON.stringify(ids) : null, pending.id)
+      prepareCached(
+        this.db,
+        'UPDATE wakes SET note = ?, ride = min(ride, ?), reached = max(reached, ?), reply_from = ? WHERE id = ?',
+      ).run(input.note, ride, reached, ids.length ? JSON.stringify(ids) : null, pending.id)
       return this.get(pending.id) as Wake
     }
     const id = this.random()
-    this.db
-      .prepare(
-        `INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by, kind, source, ride,
-           reached, reply_from)
-         VALUES (?, ?, ?, ?, ?, 'agent', 'event', ?, ?, ?, ?)`,
-      )
-      .run(
-        id,
-        input.sessionId,
-        input.now,
-        input.note,
-        input.now,
-        input.source,
-        ride,
-        reached,
-        replyFrom.length ? JSON.stringify([...new Set(replyFrom)]) : null,
-      )
+    prepareCached(
+      this.db,
+      `INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by, kind, source, ride,
+         reached, reply_from)
+       VALUES (?, ?, ?, ?, ?, 'agent', 'event', ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.sessionId,
+      input.now,
+      input.note,
+      input.now,
+      input.source,
+      ride,
+      reached,
+      replyFrom.length ? JSON.stringify([...new Set(replyFrom)]) : null,
+    )
     return this.get(id) as Wake
   }
 
@@ -443,7 +446,8 @@ export class WakeStore {
    * rows carrying one to these receivers become wakes, from outside as a
    * reply posted as a wake is. Returns the sessions whose row changed. */
   promoteReplies(lane: string, receivers: readonly string[]): string[] {
-    const promote = this.db.prepare(
+    const promote = prepareCached(
+      this.db,
       `UPDATE wakes SET ride = 0, reached = 1
         WHERE kind = 'event' AND ride = 1 AND session_id = ? AND reply_from IS NOT NULL
           AND EXISTS (SELECT 1 FROM json_each(wakes.reply_from) WHERE value = ?)`,
@@ -456,10 +460,13 @@ export class WakeStore {
   removeEvents(sessionId: string | null, source: string): Wake[] {
     const rows = (
       sessionId === null
-        ? this.db.prepare("SELECT * FROM wakes WHERE kind = 'event' AND source = ?").all(source)
-        : this.db
-            .prepare("SELECT * FROM wakes WHERE kind = 'event' AND session_id = ? AND source = ?")
-            .all(sessionId, source)
+        ? prepareCached(this.db, "SELECT * FROM wakes WHERE kind = 'event' AND source = ?").all(
+            source,
+          )
+        : prepareCached(
+            this.db,
+            "SELECT * FROM wakes WHERE kind = 'event' AND session_id = ? AND source = ?",
+          ).all(sessionId, source)
     ).map((raw) => toWake(raw as unknown as RawWake))
     for (const row of rows) this.remove(row.id)
     return rows
@@ -469,17 +476,18 @@ export class WakeStore {
    * ready): the scheduler relaunches its conversation with the note. */
   addKept(input: { ended: EndedSession; note: string; now: number; source?: string }): Wake {
     const id = this.random()
-    this.db
-      .prepare(
-        `INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by, kept, ended_session, source)
-         VALUES (?, NULL, ?, ?, ?, 'agent', 1, ?, ?)`,
-      )
-      .run(id, input.now, input.note, input.now, JSON.stringify(input.ended), input.source ?? null)
+    prepareCached(
+      this.db,
+      `INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by, kept, ended_session, source)
+       VALUES (?, NULL, ?, ?, ?, 'agent', 1, ?, ?)`,
+    ).run(id, input.now, input.note, input.now, JSON.stringify(input.ended), input.source ?? null)
     return this.get(id) as Wake
   }
 
   get(id: string): Wake | undefined {
-    const raw = this.db.prepare('SELECT * FROM wakes WHERE id = ?').get(id) as RawWake | undefined
+    const raw = prepareCached(this.db, 'SELECT * FROM wakes WHERE id = ?').get(id) as
+      | RawWake
+      | undefined
     return raw ? toWake(raw) : undefined
   }
 
@@ -491,11 +499,10 @@ export class WakeStore {
     now: number
   }): Wake {
     const id = this.random()
-    this.db
-      .prepare(
-        'INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
-      )
-      .run(id, input.sessionId, input.dueAt, input.note, input.now, input.createdBy)
+    prepareCached(
+      this.db,
+      'INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
+    ).run(id, input.sessionId, input.dueAt, input.note, input.now, input.createdBy)
     return this.get(id) as Wake
   }
 
@@ -505,97 +512,95 @@ export class WakeStore {
     // stands, and stays a wake when the line it replaces was one.
     const newer =
       wake.kind === 'event'
-        ? (this.db
-            .prepare("SELECT id FROM wakes WHERE kind = 'event' AND session_id = ? AND source = ?")
-            .get(wake.sessionId, wake.source) as { id: string } | undefined)
+        ? (prepareCached(
+            this.db,
+            "SELECT id FROM wakes WHERE kind = 'event' AND session_id = ? AND source = ?",
+          ).get(wake.sessionId, wake.source) as { id: string } | undefined)
         : undefined
     if (newer) {
-      if (!wake.ride) this.db.prepare('UPDATE wakes SET ride = 0 WHERE id = ?').run(newer.id)
+      if (!wake.ride) prepareCached(this.db, 'UPDATE wakes SET ride = 0 WHERE id = ?').run(newer.id)
       const ids = [...new Set([...(this.get(newer.id)?.replyFrom ?? []), ...wake.replyFrom])]
-      this.db
-        .prepare('UPDATE wakes SET reached = max(reached, ?), reply_from = ? WHERE id = ?')
-        .run(wake.reached ? 1 : 0, ids.length ? JSON.stringify(ids) : null, newer.id)
+      prepareCached(
+        this.db,
+        'UPDATE wakes SET reached = max(reached, ?), reply_from = ? WHERE id = ?',
+      ).run(wake.reached ? 1 : 0, ids.length ? JSON.stringify(ids) : null, newer.id)
       return
     }
-    this.db
-      .prepare(
-        `INSERT OR IGNORE INTO wakes (id, session_id, due_at, note, created_at, created_by, kept,
-           ended_session, attempts, last_error, kind, source, ride, reached, reply_from)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        wake.id,
-        wake.sessionId,
-        wake.dueAt,
-        wake.note,
-        wake.createdAt,
-        wake.createdBy,
-        wake.kept ? 1 : 0,
-        wake.endedSession ? JSON.stringify(wake.endedSession) : null,
-        wake.attempts,
-        wake.lastError,
-        wake.kind,
-        wake.source,
-        wake.ride ? 1 : 0,
-        wake.reached ? 1 : 0,
-        wake.replyFrom.length ? JSON.stringify(wake.replyFrom) : null,
-      )
+    prepareCached(
+      this.db,
+      `INSERT OR IGNORE INTO wakes (id, session_id, due_at, note, created_at, created_by, kept,
+         ended_session, attempts, last_error, kind, source, ride, reached, reply_from)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      wake.id,
+      wake.sessionId,
+      wake.dueAt,
+      wake.note,
+      wake.createdAt,
+      wake.createdBy,
+      wake.kept ? 1 : 0,
+      wake.endedSession ? JSON.stringify(wake.endedSession) : null,
+      wake.attempts,
+      wake.lastError,
+      wake.kind,
+      wake.source,
+      wake.ride ? 1 : 0,
+      wake.reached ? 1 : 0,
+      wake.replyFrom.length ? JSON.stringify(wake.replyFrom) : null,
+    )
   }
 
   update(id: string, patch: { dueAt?: number; note?: string }): Wake | undefined {
     const wake = this.get(id)
     if (!wake) return undefined
-    this.db
-      .prepare(
-        'UPDATE wakes SET due_at = ?, note = ?, attempts = 0, last_error = NULL WHERE id = ?',
-      )
-      .run(patch.dueAt ?? wake.dueAt, patch.note ?? wake.note, id)
+    prepareCached(
+      this.db,
+      'UPDATE wakes SET due_at = ?, note = ?, attempts = 0, last_error = NULL WHERE id = ?',
+    ).run(patch.dueAt ?? wake.dueAt, patch.note ?? wake.note, id)
     return this.get(id)
   }
 
   remove(id: string): boolean {
-    return this.db.prepare('DELETE FROM wakes WHERE id = ?').run(id).changes === 1
+    return prepareCached(this.db, 'DELETE FROM wakes WHERE id = ?').run(id).changes === 1
   }
 
   /** Mark a session's check-ins to outlive its End, with what a relaunch
    * needs (event lines go with the session). Returns how many. */
   keep(sessionId: string, ended: EndedSession): number {
     return Number(
-      this.db
-        .prepare(
-          "UPDATE wakes SET kept = 1, ended_session = ? WHERE session_id = ? AND kind = 'time'",
-        )
-        .run(JSON.stringify(ended), sessionId).changes,
+      prepareCached(
+        this.db,
+        "UPDATE wakes SET kept = 1, ended_session = ? WHERE session_id = ? AND kind = 'time'",
+      ).run(JSON.stringify(ended), sessionId).changes,
     )
   }
 
   /** A check-in kept past this ended session's End that can still relaunch it: the session it brings back. */
   keptFor(endedId: string, relaunchAttempts: number): EndedSession | null {
-    const row = this.db
-      .prepare(
-        "SELECT ended_session FROM wakes WHERE kept = 1 AND attempts < ? AND json_extract(ended_session, '$.id') = ? AND json_extract(ended_session, '$.entry') IS NULL LIMIT 1",
-      )
-      .get(relaunchAttempts, endedId) as { ended_session: string } | undefined
+    const row = prepareCached(
+      this.db,
+      "SELECT ended_session FROM wakes WHERE kept = 1 AND attempts < ? AND json_extract(ended_session, '$.id') = ? AND json_extract(ended_session, '$.entry') IS NULL LIMIT 1",
+    ).get(relaunchAttempts, endedId) as { ended_session: string } | undefined
     return row ? (JSON.parse(row.ended_session) as EndedSession) : null
   }
 
   /** Remember the session an ended one came back as. Old links go here: a handshake waits a day at most. */
   linkRelaunch(ended: EndedSession, sessionId: string, now: number): void {
-    this.db.prepare('DELETE FROM relaunched_sessions WHERE at < ?').run(now - RELAUNCH_LINK_KEEP_MS)
-    this.db
-      .prepare(
-        'INSERT OR REPLACE INTO relaunched_sessions (ended_id, session_id, ended_session, at) VALUES (?, ?, ?, ?)',
-      )
-      .run(ended.id, sessionId, JSON.stringify(ended), now)
+    prepareCached(this.db, 'DELETE FROM relaunched_sessions WHERE at < ?').run(
+      now - RELAUNCH_LINK_KEEP_MS,
+    )
+    prepareCached(
+      this.db,
+      'INSERT OR REPLACE INTO relaunched_sessions (ended_id, session_id, ended_session, at) VALUES (?, ?, ?, ?)',
+    ).run(ended.id, sessionId, JSON.stringify(ended), now)
   }
 
   /** The sessions this ended one came back as, newest first. */
   relaunchesOf(endedId: string): { sessionId: string; ended: EndedSession }[] {
-    const rows = this.db
-      .prepare(
-        'SELECT session_id, ended_session FROM relaunched_sessions WHERE ended_id = ? ORDER BY at DESC',
-      )
-      .all(endedId) as { session_id: string; ended_session: string }[]
+    const rows = prepareCached(
+      this.db,
+      'SELECT session_id, ended_session FROM relaunched_sessions WHERE ended_id = ? ORDER BY at DESC',
+    ).all(endedId) as { session_id: string; ended_session: string }[]
     return rows.map((row) => ({
       sessionId: row.session_id,
       ended: JSON.parse(row.ended_session) as EndedSession,
@@ -604,24 +609,25 @@ export class WakeStore {
 
   /** Undo `keep` after an End that did not happen. */
   unkeep(sessionId: string): void {
-    this.db
-      .prepare('UPDATE wakes SET kept = 0, ended_session = NULL WHERE session_id = ?')
-      .run(sessionId)
+    prepareCached(
+      this.db,
+      'UPDATE wakes SET kept = 0, ended_session = NULL WHERE session_id = ?',
+    ).run(sessionId)
   }
 
   /** Give a kept wake back to a running session that holds its conversation. */
   attach(id: string, sessionId: string): void {
-    this.db
-      .prepare(
-        'UPDATE wakes SET session_id = ?, kept = 0, ended_session = NULL, attempts = 0, last_error = NULL WHERE id = ?',
-      )
-      .run(sessionId, id)
+    prepareCached(
+      this.db,
+      'UPDATE wakes SET session_id = ?, kept = 0, ended_session = NULL, attempts = 0, last_error = NULL WHERE id = ?',
+    ).run(sessionId, id)
   }
 
   failed(id: string, error: string): void {
-    this.db
-      .prepare('UPDATE wakes SET attempts = attempts + 1, last_error = ? WHERE id = ?')
-      .run(error.slice(0, 500), id)
+    prepareCached(
+      this.db,
+      'UPDATE wakes SET attempts = attempts + 1, last_error = ? WHERE id = ?',
+    ).run(error.slice(0, 500), id)
   }
 }
 

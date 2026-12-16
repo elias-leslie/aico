@@ -7,6 +7,7 @@ import { readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lastSentence, promptName, toolDoing } from '../doing'
 import {
+  type AsyncListDir,
   clip,
   type Fold,
   num,
@@ -102,9 +103,17 @@ function discover(home: string): TranscriptFile[] {
   }
 }
 
+async function discoverAsync(home: string, list: AsyncListDir): Promise<TranscriptFile[]> {
+  const root = join(home, '.gemini', 'antigravity-cli', 'brain')
+  return (await list(root)).map((id) => ({
+    path: join(root, id, '.system_generated', 'logs', 'transcript_full.jsonl'),
+  }))
+}
+
 export const agyReader: Reader = {
   tool: 'agy',
   discover,
+  discoverAsync,
   nativeIdOf: (path) => CONVERSATION.exec(path)?.[1] ?? path,
   initialState: () => ({}),
   read,

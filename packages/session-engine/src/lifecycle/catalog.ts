@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
-import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import type { DatabaseSync } from 'node:sqlite'
 import { MAX_UNIX_SOCKET_PATH_BYTES } from '../paths'
+import { clearPreparedCache, prepareCached } from '../store'
 import { durableTmuxServerUnit, MANAGED_LIFECYCLE_VERSION } from './ownership'
 import type { RootLaunchOptions } from './types'
 
@@ -118,14 +119,11 @@ interface Raw {
 }
 
 let db: DatabaseSync
-let widgetById: StatementSync | undefined
-let rootRequests: StatementSync | undefined
 
 /** Bind the catalog to the daemon's database (src/store.ts owns the schema). */
 export function bindCatalog(database: DatabaseSync): void {
   db = database
-  widgetById = undefined
-  rootRequests = undefined
+  clearPreparedCache(database)
 }
 
 function toRow(r: Raw): WidgetRow {
@@ -298,7 +296,8 @@ export function insertProvisioningTmuxServer(input: ProvisioningTmuxServer): Tmu
   }
   const createdAt = input.createdAt ?? Date.now()
   assertCreatedAt(createdAt)
-  db.prepare(
+  prepareCached(
+    db,
     `INSERT INTO tmux_servers (
        id, kind, phase, socket_path, scope_unit, created_at
      ) VALUES (?, 'managed', 'provisioning', ?, ?, ?)`,
@@ -313,22 +312,21 @@ export function activateTmuxServer(id: string, identity: ActiveTmuxServerIdentit
   const current = getTmuxServer(id)
   if (current?.kind !== 'managed' || current.phase !== 'provisioning') return false
   assertActiveIdentity(current.scopeUnit, identity)
-  const result = db
-    .prepare(
-      `UPDATE tmux_servers
-       SET phase = 'active', control_group = ?, invocation_id = ?,
-           server_pid = ?, proc_starttime = ?
-       WHERE id = ? AND kind = 'managed' AND phase = 'provisioning'
-         AND control_group IS NULL AND invocation_id IS NULL
-         AND server_pid IS NULL AND proc_starttime IS NULL`,
-    )
-    .run(
-      identity.controlGroup,
-      identity.invocationId,
-      identity.serverPid,
-      identity.procStartTime,
-      id,
-    )
+  const result = prepareCached(
+    db,
+    `UPDATE tmux_servers
+     SET phase = 'active', control_group = ?, invocation_id = ?,
+         server_pid = ?, proc_starttime = ?
+     WHERE id = ? AND kind = 'managed' AND phase = 'provisioning'
+       AND control_group IS NULL AND invocation_id IS NULL
+       AND server_pid IS NULL AND proc_starttime IS NULL`,
+  ).run(
+    identity.controlGroup,
+    identity.invocationId,
+    identity.serverPid,
+    identity.procStartTime,
+    id,
+  )
   return result.changes === 1
 }
 
@@ -342,7 +340,8 @@ export function adoptActiveLegacyTmuxServer(input: LegacyTmuxServerObservation):
   assertActiveIdentity(input.scopeUnit, input)
   const createdAt = input.createdAt ?? Date.now()
   assertCreatedAt(createdAt)
-  db.prepare(
+  prepareCached(
+    db,
     `INSERT INTO tmux_servers (
        id, kind, phase, socket_path, scope_unit, control_group,
        invocation_id, server_pid, proc_starttime, created_at
@@ -361,7 +360,7 @@ export function adoptActiveLegacyTmuxServer(input: LegacyTmuxServerObservation):
 }
 
 export function getTmuxServer(id: string): TmuxServerRow | undefined {
-  const row = db.prepare('SELECT * FROM tmux_servers WHERE id = ?').get(id) as
+  const row = prepareCached(db, 'SELECT * FROM tmux_servers WHERE id = ?').get(id) as
     | RawTmuxServer
     | undefined
   return row ? toTmuxServerRow(row) : undefined
@@ -369,17 +368,19 @@ export function getTmuxServer(id: string): TmuxServerRow | undefined {
 
 export function listTmuxServers(): TmuxServerRow[] {
   return (
-    db.prepare('SELECT * FROM tmux_servers ORDER BY created_at ASC, id ASC').all() as unknown[]
+    prepareCached(
+      db,
+      'SELECT * FROM tmux_servers ORDER BY created_at ASC, id ASC',
+    ).all() as unknown[]
   ).map((row) => toTmuxServerRow(row as RawTmuxServer))
 }
 
 export function getCurrentManagedTmuxServer(): TmuxServerRow | undefined {
-  const row = db
-    .prepare(
-      `SELECT * FROM tmux_servers
-       WHERE kind = 'managed' AND phase <> 'dead' AND scope_unit GLOB '*.service'`,
-    )
-    .get() as RawTmuxServer | undefined
+  const row = prepareCached(
+    db,
+    `SELECT * FROM tmux_servers
+     WHERE kind = 'managed' AND phase <> 'dead' AND scope_unit GLOB '*.service'`,
+  ).get() as RawTmuxServer | undefined
   return row ? toTmuxServerRow(row) : undefined
 }
 
@@ -388,13 +389,12 @@ export function getCurrentManagedTmuxServer(): TmuxServerRow | undefined {
 export function markTmuxServerDead(id: string, deadAt = Date.now()): boolean {
   assertTmuxServerId(id)
   assertCreatedAt(deadAt)
-  const result = db
-    .prepare(
-      `UPDATE tmux_servers
-       SET phase = 'dead', dead_at = ?
-       WHERE id = ? AND phase IN ('active', 'provisioning') AND created_at <= ?`,
-    )
-    .run(deadAt, id, deadAt)
+  const result = prepareCached(
+    db,
+    `UPDATE tmux_servers
+     SET phase = 'dead', dead_at = ?
+     WHERE id = ? AND phase IN ('active', 'provisioning') AND created_at <= ?`,
+  ).run(deadAt, id, deadAt)
   return result.changes === 1
 }
 
@@ -421,50 +421,50 @@ export function bindWidgetTmuxServer(
   if (paneId !== null && !TMUX_STABLE_PANE_ID_RE.test(paneId)) {
     throw new Error(`invalid stable tmux pane id: ${paneId}`)
   }
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET tmux_server_id = ?, tmux_allocation_state = 'bound',
-           tmux_session_id = COALESCE(tmux_session_id, ?),
-           pane_id = COALESCE(pane_id, ?)
-       WHERE id = ? AND tmux_server_id IS ? 
-         AND tmux_allocation_state IN ('unallocated', 'legacy-unclassified', 'bound')
-         AND EXISTS (
-           SELECT 1 FROM tmux_servers
-           WHERE tmux_servers.id = ? AND tmux_servers.phase <> 'dead'
-         )
-         AND (
-           tmux_server_id IS ?
-           OR (scope_unit IS NULL AND pending_scope_unit IS NULL)
-         )
-         AND (tmux_server_id IS NULL OR tmux_server_id IS ?)
-         AND (
-           ? IS NULL
-           OR (tmux_session_id IS NULL AND pane_id IS NULL)
-           OR (tmux_session_id IS ? AND pane_id IS ?)
-         )`,
-    )
-    .run(
-      tmuxServerId,
-      tmuxSessionId,
-      paneId,
-      id,
-      expectedTmuxServerId,
-      tmuxServerId,
-      tmuxServerId,
-      tmuxServerId,
-      tmuxSessionId,
-      tmuxSessionId,
-      paneId,
-    )
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET tmux_server_id = ?, tmux_allocation_state = 'bound',
+         tmux_session_id = COALESCE(tmux_session_id, ?),
+         pane_id = COALESCE(pane_id, ?)
+     WHERE id = ? AND tmux_server_id IS ? 
+       AND tmux_allocation_state IN ('unallocated', 'legacy-unclassified', 'bound')
+       AND EXISTS (
+         SELECT 1 FROM tmux_servers
+         WHERE tmux_servers.id = ? AND tmux_servers.phase <> 'dead'
+       )
+       AND (
+         tmux_server_id IS ?
+         OR (scope_unit IS NULL AND pending_scope_unit IS NULL)
+       )
+       AND (tmux_server_id IS NULL OR tmux_server_id IS ?)
+       AND (
+         ? IS NULL
+         OR (tmux_session_id IS NULL AND pane_id IS NULL)
+         OR (tmux_session_id IS ? AND pane_id IS ?)
+       )`,
+  ).run(
+    tmuxServerId,
+    tmuxSessionId,
+    paneId,
+    id,
+    expectedTmuxServerId,
+    tmuxServerId,
+    tmuxServerId,
+    tmuxServerId,
+    tmuxSessionId,
+    tmuxSessionId,
+    paneId,
+  )
   return result.changes === 1
 }
 
 export function countTmuxServerReferences(id: string): number {
   assertTmuxServerId(id)
-  const row = db
-    .prepare('SELECT COUNT(*) AS count FROM sessions WHERE tmux_server_id = ?')
-    .get(id) as { count: number }
+  const row = prepareCached(
+    db,
+    'SELECT COUNT(*) AS count FROM sessions WHERE tmux_server_id = ?',
+  ).get(id) as { count: number }
   return row.count
 }
 
@@ -475,22 +475,21 @@ export function clearReconciledDeadTmuxServerBinding(
   expectedTmuxServerId: string,
 ): boolean {
   assertTmuxServerId(expectedTmuxServerId)
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET tmux_server_id = NULL, tmux_allocation_state = 'unallocated',
-           launch_state = 'none', launch_nonce = NULL
-       WHERE id = ? AND tmux_server_id = ? AND tmux_allocation_state = 'bound'
-         
-         AND scope_unit IS NULL AND scope_invocation_id IS NULL
-         AND pending_scope_unit IS NULL AND pending_scope_invocation_id IS NULL
-         AND tmux_session_id IS NULL AND pane_id IS NULL
-         AND EXISTS (
-           SELECT 1 FROM tmux_servers
-           WHERE tmux_servers.id = ? AND tmux_servers.phase = 'dead'
-         )`,
-    )
-    .run(id, expectedTmuxServerId, expectedTmuxServerId)
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET tmux_server_id = NULL, tmux_allocation_state = 'unallocated',
+         launch_state = 'none', launch_nonce = NULL
+     WHERE id = ? AND tmux_server_id = ? AND tmux_allocation_state = 'bound'
+       
+       AND scope_unit IS NULL AND scope_invocation_id IS NULL
+       AND pending_scope_unit IS NULL AND pending_scope_invocation_id IS NULL
+       AND tmux_session_id IS NULL AND pane_id IS NULL
+       AND EXISTS (
+         SELECT 1 FROM tmux_servers
+         WHERE tmux_servers.id = ? AND tmux_servers.phase = 'dead'
+       )`,
+  ).run(id, expectedTmuxServerId, expectedTmuxServerId)
   return result.changes === 1
 }
 
@@ -506,27 +505,26 @@ export function clearReconciledHistoricalTmuxServerBinding(
   expectedTmuxServerId: string,
 ): boolean {
   assertTmuxServerId(expectedTmuxServerId)
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET tmux_server_id = NULL, tmux_allocation_state = 'unallocated',
-           launch_state = 'none', launch_nonce = NULL
-       WHERE id = ? AND tmux_server_id = ? AND tmux_allocation_state = 'bound'
-         
-         AND lifecycle_version >= ?
-         AND scope_unit IS NULL AND scope_invocation_id IS NULL
-         AND pending_scope_unit IS NULL AND pending_scope_invocation_id IS NULL
-         AND tmux_session_id IS NULL AND pane_id IS NULL
-         AND EXISTS (
-           SELECT 1 FROM tmux_servers
-           WHERE tmux_servers.id = ?
-             AND tmux_servers.kind = 'managed'
-             AND tmux_servers.phase = 'active'
-             AND tmux_servers.scope_unit =
-               'aico-tmux-server-' || tmux_servers.id || '.scope'
-         )`,
-    )
-    .run(id, expectedTmuxServerId, MANAGED_LIFECYCLE_VERSION, expectedTmuxServerId)
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET tmux_server_id = NULL, tmux_allocation_state = 'unallocated',
+         launch_state = 'none', launch_nonce = NULL
+     WHERE id = ? AND tmux_server_id = ? AND tmux_allocation_state = 'bound'
+       
+       AND lifecycle_version >= ?
+       AND scope_unit IS NULL AND scope_invocation_id IS NULL
+       AND pending_scope_unit IS NULL AND pending_scope_invocation_id IS NULL
+       AND tmux_session_id IS NULL AND pane_id IS NULL
+       AND EXISTS (
+         SELECT 1 FROM tmux_servers
+         WHERE tmux_servers.id = ?
+           AND tmux_servers.kind = 'managed'
+           AND tmux_servers.phase = 'active'
+           AND tmux_servers.scope_unit =
+             'aico-tmux-server-' || tmux_servers.id || '.scope'
+       )`,
+  ).run(id, expectedTmuxServerId, MANAGED_LIFECYCLE_VERSION, expectedTmuxServerId)
   return result.changes === 1
 }
 
@@ -537,33 +535,32 @@ export function clearReconciledHistoricalTmuxServerBinding(
  * server are untouched. */
 export function clearCrashedTmuxServerBinding(id: string, expectedTmuxServerId: string): boolean {
   assertTmuxServerId(expectedTmuxServerId)
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET tmux_server_id = NULL, tmux_allocation_state = 'unallocated',
-           launch_state = 'none', launch_nonce = NULL
-       WHERE id = ? AND tmux_server_id = ? AND tmux_allocation_state = 'bound'
-         AND lifecycle_version >= ?
-         AND scope_unit IS NULL AND scope_invocation_id IS NULL
-         AND pending_scope_unit IS NULL AND pending_scope_invocation_id IS NULL
-         AND tmux_session_id IS NULL AND pane_id IS NULL
-         AND EXISTS (
-           SELECT 1 FROM tmux_servers
-           WHERE tmux_servers.id = ?
-             AND tmux_servers.kind = 'managed'
-             AND tmux_servers.phase = 'active'
-         )`,
-    )
-    .run(id, expectedTmuxServerId, MANAGED_LIFECYCLE_VERSION, expectedTmuxServerId)
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET tmux_server_id = NULL, tmux_allocation_state = 'unallocated',
+         launch_state = 'none', launch_nonce = NULL
+     WHERE id = ? AND tmux_server_id = ? AND tmux_allocation_state = 'bound'
+       AND lifecycle_version >= ?
+       AND scope_unit IS NULL AND scope_invocation_id IS NULL
+       AND pending_scope_unit IS NULL AND pending_scope_invocation_id IS NULL
+       AND tmux_session_id IS NULL AND pane_id IS NULL
+       AND EXISTS (
+         SELECT 1 FROM tmux_servers
+         WHERE tmux_servers.id = ?
+           AND tmux_servers.kind = 'managed'
+           AND tmux_servers.phase = 'active'
+       )`,
+  ).run(id, expectedTmuxServerId, MANAGED_LIFECYCLE_VERSION, expectedTmuxServerId)
   return result.changes === 1
 }
 
 /** Every session, oldest first. Reconciliation, recovery, reboot continuity,
  * the agent-state poll and the memory guard iterate this list. */
 export function listWidgets(): WidgetRow[] {
-  return (db.prepare('SELECT * FROM sessions ORDER BY created_at ASC').all() as unknown[]).map(
-    (r) => toRow(r as Raw),
-  )
+  return (
+    prepareCached(db, 'SELECT * FROM sessions ORDER BY created_at ASC').all() as unknown[]
+  ).map((r) => toRow(r as Raw))
 }
 
 /** The API list, session events and project-name retitling read the same rows. */
@@ -572,11 +569,7 @@ export function listSessions(): WidgetRow[] {
 }
 
 export function getWidget(id: string): WidgetRow | undefined {
-  // This is also the lifecycle's hot lookup. Re-preparing it for every read
-  // allocates native SQLite statements until GC, inflating the daemon and
-  // making its tmux/systemctl forks increasingly expensive.
-  widgetById ??= db.prepare('SELECT * FROM sessions WHERE id = ?')
-  const r = widgetById.get(id) as Raw | undefined
+  const r = prepareCached(db, 'SELECT * FROM sessions WHERE id = ?').get(id) as Raw | undefined
   return r ? toRow(r) : undefined
 }
 
@@ -588,7 +581,8 @@ export function getWidget(id: string): WidgetRow | undefined {
 export function allocateWidgetId(
   random: () => string = () => randomBytes(4).toString('hex'),
 ): string {
-  const taken = db.prepare(
+  const taken = prepareCached(
+    db,
     `SELECT 1 FROM sessions WHERE id = ?1
      UNION ALL SELECT 1 FROM root_requests WHERE widget_id = ?1
      UNION ALL SELECT 1 FROM retired_session_ids WHERE id = ?1`,
@@ -603,11 +597,13 @@ export function allocateWidgetId(
 /** A session ID that belonged to a session that has ended (End deletes the
  * row; the retired ID stays). */
 export function isRetiredSessionId(id: string): boolean {
-  return db.prepare('SELECT 1 FROM retired_session_ids WHERE id = ?').get(id) !== undefined
+  return prepareCached(db, 'SELECT 1 FROM retired_session_ids WHERE id = ?').get(id) !== undefined
 }
 
 function nextSeq(): number {
-  const r = db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM sessions').get() as { n: number }
+  const r = prepareCached(db, 'SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM sessions').get() as {
+    n: number
+  }
   return r.n
 }
 
@@ -623,7 +619,8 @@ function insertInternalWidget(
   allocationState: Extract<TmuxAllocationState, 'unallocated' | 'legacy-unclassified'>,
   options: SessionInsertOptions = {},
 ): WidgetRow {
-  db.prepare(
+  prepareCached(
+    db,
     `INSERT INTO sessions (
        id, seq, created_at, tool, session_id, tmux_allocation_state, origin, a_term_session_id
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -683,12 +680,12 @@ function rootRequestRow(row: Record<string, unknown>): RootRequestRow {
 }
 
 export function getRootRequest(requestId: string): RootRequestRow | undefined {
-  const row = db.prepare('SELECT * FROM root_requests WHERE request_id = ?').get(requestId)
+  const row = prepareCached(db, 'SELECT * FROM root_requests WHERE request_id = ?').get(requestId)
   return row ? rootRequestRow(row) : undefined
 }
 
 export function rootRequestForWidget(widgetId: string): RootRequestRow | undefined {
-  const row = db.prepare('SELECT * FROM root_requests WHERE widget_id = ?').get(widgetId)
+  const row = prepareCached(db, 'SELECT * FROM root_requests WHERE widget_id = ?').get(widgetId)
   return row ? rootRequestRow(row) : undefined
 }
 
@@ -697,11 +694,13 @@ export function listRootRequests(
 ): RootRequestRow[] {
   // Tombstones grow with every ended root. Filter them in SQLite instead of
   // materializing the entire history and looking up a session for each row.
-  rootRequests ??= db.prepare(`SELECT r.* FROM root_requests r
+  return prepareCached(
+    db,
+    `SELECT r.* FROM root_requests r
     WHERE (? IS NULL OR r.origin = ?)
       AND (? OR EXISTS (SELECT 1 FROM sessions s WHERE s.id = r.widget_id))
-    ORDER BY r.created_at, r.request_id`)
-  return rootRequests
+    ORDER BY r.created_at, r.request_id`,
+  )
     .all(options.origin ?? null, options.origin ?? null, options.includeEnded === false ? 0 : 1)
     .map(rootRequestRow)
 }
@@ -728,16 +727,19 @@ export function reserveRootRequest(
       aTermSessionId: request.origin === 'a-term' ? aTermSessionId : null,
     })
     if (entry)
-      db.prepare('INSERT INTO session_entries (session_id, name, arg) VALUES (?, ?, ?)').run(
+      prepareCached(db, 'INSERT INTO session_entries (session_id, name, arg) VALUES (?, ?, ?)').run(
         request.widgetId,
         entry.name,
         entry.arg,
       )
     if (launch) saveLaunchOptions(request.widgetId, launch)
     setWidgetProject(request.widgetId, projectId, projectRoot)
-    db.prepare(`INSERT INTO root_requests
+    prepareCached(
+      db,
+      `INSERT INTO root_requests
       (request_id, digest, widget_id, logical_session_id, role, lead_root_reference, facet_capsule_ref, created_at, origin, work_role, work_role_display_name)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
       request.requestId,
       request.digest,
       request.widgetId,
@@ -768,9 +770,9 @@ export interface SessionEntry {
 
 /** The entry a session's agent runs through, or null for a normal session. */
 export function getSessionEntry(sessionId: string): SessionEntry | null {
-  const row = db
-    .prepare('SELECT name, arg FROM session_entries WHERE session_id = ?')
-    .get(sessionId) as { name: string; arg: string } | undefined
+  const row = prepareCached(db, 'SELECT name, arg FROM session_entries WHERE session_id = ?').get(
+    sessionId,
+  ) as { name: string; arg: string } | undefined
   return row ? { name: row.name, arg: row.arg } : null
 }
 
@@ -779,23 +781,20 @@ export function getSessionEntry(sessionId: string): SessionEntry | null {
 const flag = (value: boolean | null | undefined) => (value == null ? null : value ? 1 : 0)
 
 function saveLaunchOptions(sessionId: string, options: RootLaunchOptions): void {
-  db.prepare(`INSERT OR IGNORE INTO session_launch_options
-    (session_id, model, reasoning_effort, daybreak) VALUES (?, ?, ?, ?)`).run(
-    sessionId,
-    options.model || null,
-    options.reasoningEffort || null,
-    flag(options.daybreak),
-  )
+  prepareCached(
+    db,
+    `INSERT OR IGNORE INTO session_launch_options
+    (session_id, model, reasoning_effort, daybreak) VALUES (?, ?, ?, ?)`,
+  ).run(sessionId, options.model || null, options.reasoningEffort || null, flag(options.daybreak))
 }
 
 /** The explicit launch options a root was created with, or null (none given,
  * or created before schema 23). */
 export function getLaunchOptions(sessionId: string): RootLaunchOptions | null {
-  const row = db
-    .prepare(
-      'SELECT model, reasoning_effort, daybreak FROM session_launch_options WHERE session_id = ?',
-    )
-    .get(sessionId) as
+  const row = prepareCached(
+    db,
+    'SELECT model, reasoning_effort, daybreak FROM session_launch_options WHERE session_id = ?',
+  ).get(sessionId) as
     | {
         model: string | null
         reasoning_effort: string | null
@@ -824,7 +823,7 @@ export function insertLegacyUnclassifiedWidget(
 /** Update a widget's TUI slug (e.g. after "Replace with <TUI>" in the widget),
  * so a later kill+recreate launches the TUI that's actually running there now. */
 export function setWidgetTool(id: string, tool: string): void {
-  db.prepare('UPDATE sessions SET tool = ? WHERE id = ?').run(tool, id)
+  prepareCached(db, 'UPDATE sessions SET tool = ? WHERE id = ?').run(tool, id)
 }
 
 /** Coordinator colours, in order of assignment. The first is Aico's original
@@ -845,7 +844,10 @@ export const COORDINATOR_COLORS = [
 function freeCoordinatorColor(): string {
   const taken = new Set(
     (
-      db.prepare('SELECT coordinator_color AS color FROM sessions WHERE coordinator = 1').all() as {
+      prepareCached(
+        db,
+        'SELECT coordinator_color AS color FROM sessions WHERE coordinator = 1',
+      ).all() as {
         color: string | null
       }[]
     ).map((row) => row.color),
@@ -862,7 +864,7 @@ export function setCoordinator(id: string, coordinator: boolean): void {
   const row = getWidget(id)
   if (!row || row.coordinator === coordinator) return
   if (!coordinator) {
-    db.prepare('UPDATE sessions SET coordinator = 0 WHERE id = ?').run(id)
+    prepareCached(db, 'UPDATE sessions SET coordinator = 0 WHERE id = ?').run(id)
     return
   }
   // A lane's colour is its coordinator's; a lane promoted to coordinator
@@ -871,7 +873,8 @@ export function setCoordinator(id: string, coordinator: boolean): void {
     row.coordinatorId === null && row.coordinatorColor
       ? row.coordinatorColor
       : freeCoordinatorColor()
-  db.prepare(
+  prepareCached(
+    db,
     'UPDATE sessions SET coordinator = 1, coordinator_id = NULL, coordinator_color = ?, parent_id = NULL, launched = 0 WHERE id = ?',
   ).run(color, id)
 }
@@ -879,14 +882,19 @@ export function setCoordinator(id: string, coordinator: boolean): void {
 /** Ids of the sessions that belong to coordinator `id`. */
 export function listLanes(id: string): string[] {
   return (
-    db.prepare('SELECT id FROM sessions WHERE coordinator_id = ?').all(id) as { id: string }[]
+    prepareCached(db, 'SELECT id FROM sessions WHERE coordinator_id = ?').all(id) as {
+      id: string
+    }[]
   ).map((lane) => lane.id)
 }
 
 /** Ids of the lanes of coordinator `endedId` whose root work role is `coordinator`:
  * the ones promotion may make coordinators once they are known to be running. */
 export function coordinatorRoleLanes(endedId: string): string[] {
-  const roles = db.prepare('SELECT 1 FROM root_requests WHERE widget_id = ? AND work_role = ?')
+  const roles = prepareCached(
+    db,
+    'SELECT 1 FROM root_requests WHERE widget_id = ? AND work_role = ?',
+  )
   return listLanes(endedId).filter((id) => roles.get(id, 'coordinator') !== undefined)
 }
 
@@ -901,9 +909,10 @@ export function promoteCoordinatorLanes(
   endedId: string,
   isRunning: (id: string) => boolean = () => true,
 ): string[] {
-  const lanes = db
-    .prepare('SELECT id, parent_id AS parentId FROM sessions WHERE coordinator_id = ?')
-    .all(endedId) as { id: string; parentId: string | null }[]
+  const lanes = prepareCached(
+    db,
+    'SELECT id, parent_id AS parentId FROM sessions WHERE coordinator_id = ?',
+  ).all(endedId) as { id: string; parentId: string | null }[]
   if (lanes.length === 0) return []
   const parents = new Map(lanes.map((lane) => [lane.id, lane.parentId]))
   const candidates = new Set(coordinatorRoleLanes(endedId).filter(isRunning))
@@ -920,6 +929,10 @@ export function promoteCoordinatorLanes(
   if (promoted.size === 0) return []
   const changed = [...promoted]
   for (const id of promoted) setCoordinator(id, true)
+  const reassign = prepareCached(
+    db,
+    'UPDATE sessions SET coordinator_id = ?, coordinator_color = ? WHERE id = ?',
+  )
   for (const lane of lanes) {
     if (promoted.has(lane.id)) continue
     const seen = new Set<string>()
@@ -929,11 +942,7 @@ export function promoteCoordinatorLanes(
       up = parents.get(up) ?? null
     }
     if (!up || !promoted.has(up)) continue
-    db.prepare('UPDATE sessions SET coordinator_id = ?, coordinator_color = ? WHERE id = ?').run(
-      up,
-      getWidget(up)?.coordinatorColor ?? null,
-      lane.id,
-    )
+    reassign.run(up, getWidget(up)?.coordinatorColor ?? null, lane.id)
     changed.push(lane.id)
   }
   return changed
@@ -954,18 +963,19 @@ export function joinCoordinator(id: string, coordinatorId: string): string[] {
   if (!getWidget(rootId)?.coordinator && rootId === lead.id) setCoordinator(rootId, true)
   const color = getWidget(rootId)?.coordinatorColor ?? lead.coordinatorColor
   const lanes = listLanes(id)
-  db.prepare(
+  prepareCached(
+    db,
     'UPDATE sessions SET coordinator = 0, coordinator_id = ?, coordinator_color = ? WHERE id = ? OR coordinator_id = ?',
   ).run(rootId, color, id, id)
   // The named session is now its parent; its lanes keep theirs.
-  db.prepare('UPDATE sessions SET parent_id = ? WHERE id = ?').run(lead.id, id)
+  prepareCached(db, 'UPDATE sessions SET parent_id = ? WHERE id = ?').run(lead.id, id)
   return [id, rootId, ...lanes]
 }
 
 /** An owner's join is not a launch: the joined session stops being `launched`
  * (its own lanes keep theirs). */
 export function clearLaunched(id: string): void {
-  db.prepare('UPDATE sessions SET launched = 0 WHERE id = ?').run(id)
+  prepareCached(db, 'UPDATE sessions SET launched = 0 WHERE id = ?').run(id)
 }
 
 /** The lane and its descendants by parent, including helpers at any depth. */
@@ -989,7 +999,8 @@ export function transferCoordinator(
   lead: WidgetRow,
   members: readonly WidgetRow[],
 ): void {
-  const update = db.prepare(
+  const update = prepareCached(
+    db,
     'UPDATE sessions SET coordinator_id = ?, coordinator_color = ?, parent_id = ? WHERE id = ?',
   )
   for (const row of members)
@@ -1053,7 +1064,8 @@ export interface Lineage {
  * on another machine (the hub passes it on). The lineage came from a launch,
  * so the session is `launched`. */
 export function adoptLineage(id: string, lineage: Lineage): void {
-  db.prepare(
+  prepareCached(
+    db,
     'UPDATE sessions SET coordinator_id = ?, coordinator_color = ?, parent_id = ?, launched = 1 WHERE id = ?',
   ).run(
     lineage.coordinatorId,
@@ -1066,7 +1078,7 @@ export function adoptLineage(id: string, lineage: Lineage): void {
 /** Set (or clear, with null/empty) a widget's user-chosen title-bar name. */
 export function setWidgetName(id: string, name: string | null): void {
   const trimmed = name?.trim()
-  db.prepare('UPDATE sessions SET name = ? WHERE id = ?').run(trimmed || null, id)
+  prepareCached(db, 'UPDATE sessions SET name = ? WHERE id = ?').run(trimmed || null, id)
 }
 
 /** Bind a widget to a workspace/project (slug + its resolved fs root), or clear
@@ -1077,7 +1089,7 @@ export function setWidgetProject(
   projectId: string | null,
   projectRoot: string | null,
 ): void {
-  db.prepare('UPDATE sessions SET project_id = ?, project_root = ? WHERE id = ?').run(
+  prepareCached(db, 'UPDATE sessions SET project_id = ?, project_root = ? WHERE id = ?').run(
     projectId || null,
     projectRoot || null,
     id,
@@ -1098,7 +1110,8 @@ export function setWidgetOwnership(
   // Omitted or null preserves the binding; clearing a non-null generation
   // requires one of the exact reconciled-server clearing APIs above.
   if (tmuxServerId === undefined || tmuxServerId === null) {
-    db.prepare(
+    prepareCached(
+      db,
       `UPDATE sessions
        SET scope_unit = ?, scope_invocation_id = ?, lifecycle_version = ?,
            tmux_session_id = ?, pane_id = ?
@@ -1107,7 +1120,8 @@ export function setWidgetOwnership(
     return
   }
   assertTmuxServerId(tmuxServerId)
-  db.prepare(
+  prepareCached(
+    db,
     `UPDATE sessions
      SET scope_unit = ?, scope_invocation_id = ?, lifecycle_version = ?,
          tmux_session_id = ?, pane_id = ?, tmux_server_id = ?,
@@ -1146,45 +1160,44 @@ export function compareAndSetWidgetOwnership(
   ) {
     return false
   }
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET scope_unit = ?, scope_invocation_id = ?,
-           pending_scope_unit = ?, pending_scope_invocation_id = ?,
-           lifecycle_version = ?, tmux_server_id = ?, tmux_allocation_state = ?,
-           tmux_session_id = ?, pane_id = ?, launch_state = ?, launch_nonce = ?
-       WHERE id = ?
-         AND scope_unit IS ? AND scope_invocation_id IS ?
-         AND pending_scope_unit IS ? AND pending_scope_invocation_id IS ?
-         AND lifecycle_version = ? AND tmux_server_id IS ? AND tmux_allocation_state = ?
-         AND tmux_session_id IS ? AND pane_id IS ?
-         AND launch_state = ? AND launch_nonce IS ?`,
-    )
-    .run(
-      next.scopeUnit,
-      next.scopeInvocationId,
-      next.pendingScopeUnit,
-      next.pendingScopeInvocationId,
-      next.lifecycleVersion,
-      next.tmuxServerId,
-      next.tmuxAllocationState,
-      next.tmuxSessionId,
-      next.paneId,
-      next.launchState,
-      next.launchNonce,
-      id,
-      expected.scopeUnit,
-      expected.scopeInvocationId,
-      expected.pendingScopeUnit,
-      expected.pendingScopeInvocationId,
-      expected.lifecycleVersion,
-      expected.tmuxServerId,
-      expected.tmuxAllocationState,
-      expected.tmuxSessionId,
-      expected.paneId,
-      expected.launchState,
-      expected.launchNonce,
-    )
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET scope_unit = ?, scope_invocation_id = ?,
+         pending_scope_unit = ?, pending_scope_invocation_id = ?,
+         lifecycle_version = ?, tmux_server_id = ?, tmux_allocation_state = ?,
+         tmux_session_id = ?, pane_id = ?, launch_state = ?, launch_nonce = ?
+     WHERE id = ?
+       AND scope_unit IS ? AND scope_invocation_id IS ?
+       AND pending_scope_unit IS ? AND pending_scope_invocation_id IS ?
+       AND lifecycle_version = ? AND tmux_server_id IS ? AND tmux_allocation_state = ?
+       AND tmux_session_id IS ? AND pane_id IS ?
+       AND launch_state = ? AND launch_nonce IS ?`,
+  ).run(
+    next.scopeUnit,
+    next.scopeInvocationId,
+    next.pendingScopeUnit,
+    next.pendingScopeInvocationId,
+    next.lifecycleVersion,
+    next.tmuxServerId,
+    next.tmuxAllocationState,
+    next.tmuxSessionId,
+    next.paneId,
+    next.launchState,
+    next.launchNonce,
+    id,
+    expected.scopeUnit,
+    expected.scopeInvocationId,
+    expected.pendingScopeUnit,
+    expected.pendingScopeInvocationId,
+    expected.lifecycleVersion,
+    expected.tmuxServerId,
+    expected.tmuxAllocationState,
+    expected.tmuxSessionId,
+    expected.paneId,
+    expected.launchState,
+    expected.launchNonce,
+  )
   return result.changes === 1
 }
 
@@ -1198,34 +1211,33 @@ export function compareAndSetWidgetLaunchMetadata(
   projectId: string | null,
   projectRoot: string | null,
 ): boolean {
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET tool = ?, project_id = ?, project_root = ?
-       WHERE id = ?
-         AND scope_unit IS ? AND scope_invocation_id IS ?
-         AND pending_scope_unit IS ? AND pending_scope_invocation_id IS ?
-         AND lifecycle_version = ? AND tmux_server_id IS ? AND tmux_allocation_state = ?
-         AND tmux_session_id IS ? AND pane_id IS ?
-         AND launch_state = ? AND launch_nonce IS ?`,
-    )
-    .run(
-      tool,
-      projectId,
-      projectRoot,
-      id,
-      expected.scopeUnit,
-      expected.scopeInvocationId,
-      expected.pendingScopeUnit,
-      expected.pendingScopeInvocationId,
-      expected.lifecycleVersion,
-      expected.tmuxServerId,
-      expected.tmuxAllocationState,
-      expected.tmuxSessionId,
-      expected.paneId,
-      expected.launchState,
-      expected.launchNonce,
-    )
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET tool = ?, project_id = ?, project_root = ?
+     WHERE id = ?
+       AND scope_unit IS ? AND scope_invocation_id IS ?
+       AND pending_scope_unit IS ? AND pending_scope_invocation_id IS ?
+       AND lifecycle_version = ? AND tmux_server_id IS ? AND tmux_allocation_state = ?
+       AND tmux_session_id IS ? AND pane_id IS ?
+       AND launch_state = ? AND launch_nonce IS ?`,
+  ).run(
+    tool,
+    projectId,
+    projectRoot,
+    id,
+    expected.scopeUnit,
+    expected.scopeInvocationId,
+    expected.pendingScopeUnit,
+    expected.pendingScopeInvocationId,
+    expected.lifecycleVersion,
+    expected.tmuxServerId,
+    expected.tmuxAllocationState,
+    expected.tmuxSessionId,
+    expected.paneId,
+    expected.launchState,
+    expected.launchNonce,
+  )
   return result.changes === 1
 }
 
@@ -1251,13 +1263,12 @@ export function clearWidgetPendingScope(
   expectedScopeUnit: string,
   expectedScopeInvocationId: string | null,
 ): boolean {
-  const result = db
-    .prepare(
-      `UPDATE sessions
-       SET pending_scope_unit = NULL, pending_scope_invocation_id = NULL
-       WHERE id = ? AND pending_scope_unit = ? AND pending_scope_invocation_id IS ?`,
-    )
-    .run(id, expectedScopeUnit, expectedScopeInvocationId)
+  const result = prepareCached(
+    db,
+    `UPDATE sessions
+     SET pending_scope_unit = NULL, pending_scope_invocation_id = NULL
+     WHERE id = ? AND pending_scope_unit = ? AND pending_scope_invocation_id IS ?`,
+  ).run(id, expectedScopeUnit, expectedScopeInvocationId)
   return result.changes === 1
 }
 
@@ -1266,35 +1277,34 @@ export function removeWidgetIfOwnership(id: string, expected: WidgetOwnershipGen
   if (expected.pendingScopeUnit !== null || expected.pendingScopeInvocationId !== null) {
     return false
   }
-  const result = db
-    .prepare(
-      `DELETE FROM sessions
-       WHERE id = ?
-         AND scope_unit IS ? AND scope_invocation_id IS ?
-         AND pending_scope_unit IS ? AND pending_scope_invocation_id IS ?
-         AND lifecycle_version = ? AND tmux_server_id IS ? AND tmux_allocation_state = ?
-         AND tmux_session_id IS ? AND pane_id IS ?
-         AND launch_state = ? AND launch_nonce IS ?`,
-    )
-    .run(
-      id,
-      expected.scopeUnit,
-      expected.scopeInvocationId,
-      expected.pendingScopeUnit,
-      expected.pendingScopeInvocationId,
-      expected.lifecycleVersion,
-      expected.tmuxServerId,
-      expected.tmuxAllocationState,
-      expected.tmuxSessionId,
-      expected.paneId,
-      expected.launchState,
-      expected.launchNonce,
-    )
+  const result = prepareCached(
+    db,
+    `DELETE FROM sessions
+     WHERE id = ?
+       AND scope_unit IS ? AND scope_invocation_id IS ?
+       AND pending_scope_unit IS ? AND pending_scope_invocation_id IS ?
+       AND lifecycle_version = ? AND tmux_server_id IS ? AND tmux_allocation_state = ?
+       AND tmux_session_id IS ? AND pane_id IS ?
+       AND launch_state = ? AND launch_nonce IS ?`,
+  ).run(
+    id,
+    expected.scopeUnit,
+    expected.scopeInvocationId,
+    expected.pendingScopeUnit,
+    expected.pendingScopeInvocationId,
+    expected.lifecycleVersion,
+    expected.tmuxServerId,
+    expected.tmuxAllocationState,
+    expected.tmuxSessionId,
+    expected.paneId,
+    expected.launchState,
+    expected.launchNonce,
+  )
   return result.changes === 1
 }
 
 export function removeWidget(id: string): void {
-  db.prepare('DELETE FROM sessions WHERE id = ?').run(id)
+  prepareCached(db, 'DELETE FROM sessions WHERE id = ?').run(id)
 }
 
 export interface SessionScope {
@@ -1336,7 +1346,8 @@ function parseSessionScope(row: RawSessionScope): SessionScope {
 }
 
 export function setSessionScope(widgetId: string, scope: SessionScope): void {
-  db.prepare(
+  prepareCached(
+    db,
     `INSERT INTO session_scopes (session_id, visibility, owner_email, account_id, allowed_projects)
      VALUES (?, ?, ?, ?, ?)
      ON CONFLICT(session_id) DO UPDATE SET
@@ -1358,20 +1369,18 @@ export function setSessionScope(widgetId: string, scope: SessionScope): void {
 }
 
 export function getSessionScope(widgetId: string): SessionScope | null {
-  const row = db
-    .prepare(
-      'SELECT session_id, visibility, owner_email, account_id, allowed_projects FROM session_scopes WHERE session_id = ?',
-    )
-    .get(widgetId) as RawSessionScope | undefined
+  const row = prepareCached(
+    db,
+    'SELECT session_id, visibility, owner_email, account_id, allowed_projects FROM session_scopes WHERE session_id = ?',
+  ).get(widgetId) as RawSessionScope | undefined
   return row ? parseSessionScope(row) : null
 }
 
 export function listSessionScopes(): Map<string, SessionScope> {
-  const rows = db
-    .prepare(
-      'SELECT session_id, visibility, owner_email, account_id, allowed_projects FROM session_scopes',
-    )
-    .all() as unknown as RawSessionScope[]
+  const rows = prepareCached(
+    db,
+    'SELECT session_id, visibility, owner_email, account_id, allowed_projects FROM session_scopes',
+  ).all() as unknown as RawSessionScope[]
   const out = new Map<string, SessionScope>()
   for (const row of rows) out.set(row.session_id, parseSessionScope(row))
   return out
