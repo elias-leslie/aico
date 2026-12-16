@@ -41,3 +41,11 @@ The installer adds Git, GitHub CLI, ripgrep, Node, Aico, ST and Tether to Ubuntu
 A personal workstation is a browser host for shared sessions. Keep it out of fleet pairing. A standalone VM created from its bundle has no automatic link back. Continue to use the original workspace in the browser.
 
 For two isolated collaboration hubs, submit the pairing string if the script prints one. Approval records the peer configuration. Check the pinned identities, forwarder on the dialing side, both host registries and the actual connection before relying on sync. Verify each feature separately. A saved pairing does not establish live session sharing, a preview route or an asynchronous review repository.
+
+## Team tools and updates
+
+A complete team kit installs browser checks with the guest’s Chromium Snap, search, UI checks, reviewed skills, hook integrations and team context. Verify with `st tools extensions --check` and `st prompt team status --project PROJECT`. Providers still need individual sign-in. In a project, **Team** shows people and messages. **Shared records** shows sync and the team copies of work. Check `st -P PROJECT records sync` for a confirmed exchange. `records list` is a local summary. Use `--id ID` for details or `--history` for versions.
+
+After access is available, use a dedicated GitHub CLI configuration directory with read access to the private release repository. Verify the release signing fingerprint separately. Enrollment takes a JSON file with `repository` (owner/repository), `ghConfigDir` (absolute guest path) and `keys` (pinned Ed25519 public keys in base64 DER). Run `st collab-release enable --config FILE` on that guest. Never put a token in this file. Local channels use an absolute `directory` in place of the two GitHub fields.
+
+Use `st collab-release status` or **Settings → AI providers → Updates** for cached state. Use `check` to verify the latest manifest, `update` to apply, `disable` to stop automatic checks and `rollback` to restore the previous installation. Updates wait for live sessions to end. A rollback holds that release until a newer signed one arrives.

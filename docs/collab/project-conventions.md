@@ -5,7 +5,7 @@
 - **In the project Git repo (shared, works offline on every hub):**
   - `ROADMAP.md` (Now / Next / Later)
   - `docs/plan.md` and `docs/adr/` (architecture & decisions)
-  - `.aico/instructions.md` (project-specific agent rules, test commands, safety notes)
+  - Project documentation for humans and agents. Reusable agent prompts live in the Aico context database.
   - `project.identity.json` (project id, runtime metadata, optional preview prefix/domain)
 - **In a dedicated private [project records repository](project-records.md)**, team edits to shared workflows, timelines, decisions, handoffs and reviews travel as signed changes. A machine can publish them while its teammates are offline. GitHub access exposes the entire repository, including its history. Personal notes, billing, credentials and attachments stay out. The older `aico-collab-state` exporter can include time, invoices and secrets. Keep it separate and disabled for team use.
 - **Local to each hub (never committed, never synced to collab peers):**
@@ -59,8 +59,8 @@ The Changes switches apply across the granted projects and machines. The session
 
 ## 4. Per-Project Secrets & Multi-Subscription Profiles
 
-- **Shared project dev `.env` secrets** (e.g., `SEEYOUSUNDAY_MODERATOR_TOKEN`): encrypt with `age` to each collab hub's public key and store in `aico-collab-state` at `secrets/<project>.env.age` (zero plaintext in Git; crosses non-overlapping shifts without an always-on relay; decrypted locally for offline use). Keep each hub's `age` private key in local Aico Logins.
-- **Per-project tool tokens** (GitHub org PAT/deploy key, Cloudflare token): store in **Aico Logins** with explicit `projects: ["seeyousunday"]`. Logins without a `projects` list grant **zero** projects to collaborators (fail-closed). Keep the `aico-collab-state` sync PAT strictly scoped to the state repo only (owner-created key).
+- Keep development credentials in authorized local stores. Supply each teammate with their own project-scoped access. Never put a secret in shared records, chat, team memory or a build.
+- Use the dedicated records login only for that records repository. Keep publisher credentials in the trusted executor and use the [delivery policy](delivery.md) for each actor.
 - **Personal AI subscriptions** (Claude, Codex, Antigravity, Gemini): keep `localOnly: true` + `ownerEmail` in Aico Logins and list non-secret config directories (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` + optional `shadowHome`, `ANTIGRAVITY_DATA_DIR`) in `~/.config/aico/accounts.json`.
 
 ## 5. Gitignored Dev Database Snapshots (e.g. `seeyousunday.db`)
