@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from host_steward import github_release
+from host_steward import github_release, worker_release
 from host_steward.grants import ONE_SHOTS, call, config
 
 REASON_CHARS = 100
@@ -47,6 +47,10 @@ def main(argv=None) -> int:
                              usage="aico grants release PROJECT RUN_ID | aico grants release RUN_URL")
     release.add_argument("locator", metavar="PROJECT_OR_RUN_URL")
     release.add_argument("run_id", nargs="?")
+    worker = sub.add_parser("worker-release", help="review a staged production version on this Aico hub")
+    worker.add_argument("project")
+    worker.add_argument("action", choices=["production", "rollback"])
+    worker.add_argument("value")
     releases = sub.add_parser("releases", help="list verified GitHub runs waiting on production review")
     releases.add_argument("project", nargs="?")
     status = sub.add_parser("status", aliases=["list"], help="open access and taps waiting")
@@ -72,6 +76,11 @@ def main(argv=None) -> int:
             if not args.json:
                 print(summary(out))
                 return 0
+        elif args.op == "worker-release":
+            msg = {"op": worker_release.KIND, "project": args.project, "action": args.action, "value": args.value}
+            out = call(msg, pending=lambda row: print(json.dumps(row), file=sys.stderr, flush=True))
+            print(json.dumps(out), flush=True)
+            return 0 if out.get("state") == worker_release.RESULT else 3
         elif args.op == "release":
             if args.run_id is None and github_release.RUN_URL.fullmatch(args.locator):
                 msg = {"op": github_release.KIND, "url": args.locator}

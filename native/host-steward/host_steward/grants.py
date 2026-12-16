@@ -31,12 +31,21 @@ from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
 import aico_status
-from host_steward import attribution, cloudflare_dns, core, github_release, grant_keys, webauthn
+from host_steward import (
+    attribution,
+    cloudflare_dns,
+    core,
+    github_release,
+    grant_keys,
+    webauthn,
+    worker_release,
+)
 from host_steward.one_shot import FAILURES, Provider, Refused, operation_key, unique_fields
 
 ONE_SHOTS: dict[str, Provider] = {
     cloudflare_dns.KIND: cloudflare_dns,
     github_release.KIND: github_release,
+    worker_release.KIND: worker_release,
 }
 
 ENROLLMENTS = ("phone-enroll", "browser-enroll")
@@ -219,6 +228,7 @@ class Grants:
                         "applied": "Approval key enrolled.",
                         "unconfirmed": ONE_SHOTS[r["grant"]].UNCONFIRMED if r["grant"] in ONE_SHOTS else "",
                         "changed": "Verified the DNS change.",
+                        "deployed": "Verified the production version now serving traffic.",
                         "reviewed": "GitHub accepted the production review. Check Actions for the release result.",
                         "approved": "Checking the approved request." if r["grant"] in ONE_SHOTS
                                     else "Access is open until " + core.iso_time(r["expires"])}.get(r["state"], f"Access {r['state']}."),

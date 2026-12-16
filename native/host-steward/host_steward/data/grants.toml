@@ -59,3 +59,15 @@ api_host = "api.github.com"
 api_version = "2026-03-10"
 timeout_seconds = 10
 apply_minutes = 1
+
+[kinds.worker-release]
+mobile_approval = true
+label = "Worker release"
+what = "one production version change on the named site"
+env = []
+
+[worker_release]
+credential = "worker-release.json"
+api_host = "api.cloudflare.com"
+timeout_seconds = 10
+apply_minutes = 1
