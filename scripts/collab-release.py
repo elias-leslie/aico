@@ -440,8 +440,9 @@ def extract(asset, root):
             dest.chmod(member.mode)
 
 
-def systemctl(*args):
-    return run("systemctl", "--user", "--no-ask-password", *args, error=f"User systemd {args[0]} failed.")
+def systemctl(*args, error=None):
+    return run("systemctl", "--user", "--no-ask-password", *args,
+               error=error or f"User systemd {args[0]} failed.")
 
 
 def busy():
@@ -470,7 +471,7 @@ def restart():
     require(health.get("service") == "aico-web" and health.get("status") == "healthy"
             and health.get("tether", {}).get("status") == "healthy", "Aico or Tether is unhealthy.")
     for unit in SERVICES:
-        systemctl("is-active", "--quiet", unit)
+        systemctl("is-active", "--quiet", unit, error=f"User systemd is-active failed for {unit}.")
 
 
 def team_action(root, action):

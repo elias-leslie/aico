@@ -56,7 +56,16 @@ function fixture(omitBundle = '') {
   put(join(home, '.config/aico/users.json'), '{"users":[]}')
   const stub = (name, script) =>
     put(join(tools, name), '#!/bin/bash\nset -eu\n' + script + '\n', 0o755)
-  stub('systemctl', '[[ "$1 $2" == "--user --no-ask-password" ]]\necho "$*" >> "$HOME/calls"')
+  stub(
+    'systemctl',
+    `[[ "$1 $2" == "--user --no-ask-password" ]]
+echo "$*" >> "$HOME/calls"
+if [[ "$3" == is-active && "$5" == aico-jobs.service && -f "$HOME/inactive-jobs" ]]; then
+  rm "$HOME/inactive-jobs"
+  echo "private diagnostic" >&2
+  exit 3
+fi`,
+  )
   stub('gitleaks', '[[ "$1" == dir ]]')
   stub('go', 'echo go1.26.1')
   stub(
@@ -281,6 +290,23 @@ it('defers both before and after building and recovers on failed health without 
   renameSync(channel, channel + '-offline')
   expect(run('update')).toMatchObject({ state: 'Offline', installed: first })
 }, 15000)
+
+it('names the inactive unit after healthy web and Tether checks and restores the original install', () => {
+  const { pack, enableDefault, run, home, current, original, state, log } = fixture()
+  pack(1)
+  enableDefault()
+  put(join(home, 'inactive-jobs'), '')
+  expect(run('update')).toMatchObject({
+    state: 'Fault',
+    detail:
+      'User systemd is-active failed for aico-jobs.service. Restored the previous installation.',
+    installed: null,
+  })
+  expect(read(log).match(/is-active --quiet aico-jobs\.service/g)).toHaveLength(2)
+  expect(read(original)).toBe('old')
+  expect(existsSync(current)).toBe(false)
+  expect(existsSync(join(state, 'pending.json'))).toBe(false)
+})
 
 it('undoes only the outgoing release and re-applies it if the prior service cannot restart', () => {
   const { run, pack, enable, home, log, state } = fixture()
