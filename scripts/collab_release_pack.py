@@ -21,7 +21,7 @@ TEAM_SCRIPTS = {
 ROOT_FILES = {
     "LICENSE", "NOTICE", "package-lock.json", "package.json", "project.identity.json",
     "tsconfig.base.json", "tsconfig.json", "ui-spec.json",
-    "native/host-steward/aico-root-watch.py", "scripts/install.sh",
+    "native/host-steward/aico-root-watch.py", "native/host-steward/aico-due.py", "scripts/install.sh",
     "scripts/collab-release.py", "scripts/collab_release_pack.py",
     "scripts/systemd/aico-web.service", "scripts/systemd/aico-jobs.service",
 }
