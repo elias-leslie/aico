@@ -11,6 +11,7 @@ const LazyGrantDecision = lazy(() =>
 )
 
 export function ApprovalCard({ tap }: { tap: Approval }) {
+  const hardware = tap.approval_tier === 'hardware_key'
   const minutes = Math.max(1, Math.round(tap.expiresInS / 60))
   return (
     <li className="lantern-ask" data-blocking="true">
@@ -19,9 +20,11 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
           Grant request
         </span>
         <span className="min-w-0" style={{ color: 'var(--mist)' }}>
-          {tap.mobile_approval
-            ? 'Phone or security key'
-            : 'Security key in the Aico tray'}{' '}
+          {hardware
+            ? 'Verified YubiKey or desktop tray'
+            : tap.mobile_approval
+              ? 'Phone or security key'
+              : 'Security key in the Aico tray'}{' '}
           · expires in{' '}
           {minutes >= 60
             ? `${Math.floor(minutes / 60)}h ${minutes % 60}m`
@@ -38,7 +41,7 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
       )}
       {tap.requester && <small>Requested by {tap.requester}</small>}
       <div className="lantern-ask-actions" style={{ marginTop: 0 }}>
-        {tap.mobile_approval && (
+        {(tap.mobile_approval || hardware) && (
           <Suspense fallback={null}>
             <LazyGrantDecision
               request={{ ...tap, agent: tap.requester ?? '' }}
@@ -50,7 +53,7 @@ export function ApprovalCard({ tap }: { tap: Approval }) {
           target="_blank"
           rel="noreferrer noopener"
           className={
-            tap.mobile_approval
+            tap.mobile_approval || hardware
               ? 'lantern-btn small'
               : 'lantern-btn primary small'
           }

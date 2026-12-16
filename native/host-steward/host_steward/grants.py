@@ -34,6 +34,7 @@ import aico_status
 from host_steward import (
     attribution,
     cloudflare_dns,
+    collab_release,
     core,
     github_release,
     grant_keys,
@@ -44,6 +45,7 @@ from host_steward.one_shot import FAILURES, Provider, Refused, operation_key, un
 
 ONE_SHOTS: dict[str, Provider] = {
     cloudflare_dns.KIND: cloudflare_dns,
+    collab_release.KIND: collab_release,
     github_release.KIND: github_release,
     worker_release.KIND: worker_release,
 }
@@ -51,10 +53,21 @@ ONE_SHOTS: dict[str, Provider] = {
 ENROLLMENTS = ("phone-enroll", "browser-enroll")
 
 
-def mobile_approval(cfg: dict[str, Any], kind: str) -> bool:
+def approval_tier(cfg: dict[str, Any], kind: str) -> str:
     spec = cfg["kinds"].get(kind, {})
-    return bool(spec.get("mobile_approval") and not spec.get("env")
-                and kind != "github-admin" and kind not in ENROLLMENTS)
+    configured = spec.get("approval_tier")
+    if kind in ENROLLMENTS:
+        return "desktop_only"
+    if kind == "github-admin":
+        return "hardware_key" if configured == "hardware_key" else "desktop_only"
+    if spec.get("env") or configured != "routine":
+        return "desktop_only"
+    return "routine"
+
+
+def mobile_approval(cfg: dict[str, Any], kind: str) -> bool:
+    # Legacy Android treats this bit as permission to sign with biometrics.
+    return approval_tier(cfg, kind) == "routine"
 
 
 def config() -> dict[str, Any]:
@@ -87,6 +100,8 @@ def post_notice(cfg: dict[str, Any], req: dict[str, Any]) -> bool:
         return False
     eligible = mobile_approval(cfg, req["grant"])
     where = "Review on your enrolled phone or in the Aico tray." if eligible else "Review in the Aico tray."
+    if approval_tier(cfg, req["grant"]) == "hardware_key":
+        where = "Use your verified YubiKey in the phone browser or the desktop tray."
     # Keep one-shot details on the signed card, off lock-screen previews.
     provider = ONE_SHOTS.get(req["grant"])
     reason = provider.NOTICE if provider else req["reason"]
@@ -146,6 +161,7 @@ class Grants:
         self._removed: list[str] = []
         self._commits = {kind: threading.Lock() for kind in ONE_SHOTS}
         self._waiters: dict[str, socket.socket] = {}
+        self._registrations: dict[str, float] = {}
         for req in self.state["requests"]:
             if req["grant"] in ONE_SHOTS and req["state"] in ("pending", "approved"):
                 req["state"] = "revoked"  # The original connection died with the service.
@@ -223,9 +239,10 @@ class Grants:
         rows = [{
             "id": f"{aico_status.machine_id()}/grant-{r['id']}", "what": r["title"], "kind": "grant",
             "machine": aico_status.machine_id(), "state": "ok" if r["state"] == "approved" else "off",
-            "meaning": {"pending": "Waiting for your approval." if mobile_approval(self.cfg, r["grant"])
+            "meaning": {"pending": "Waiting for your approval." if approval_tier(self.cfg, r["grant"]) != "desktop_only"
                                      else "Waiting for your security key in the Aico tray.",
                         "applied": "Approval key enrolled.",
+                        "published": "Verified the signed collaborator release on GitHub.",
                         "unconfirmed": ONE_SHOTS[r["grant"]].UNCONFIRMED if r["grant"] in ONE_SHOTS else "",
                         "changed": "Verified the DNS change.",
                         "deployed": "Verified the production version now serving traffic.",
@@ -241,6 +258,7 @@ class Grants:
     def public(self) -> dict[str, Any]:
         requests = [
             {**{k: v for k, v in req.items() if k not in ("challenge", "enroll", "approved_by", "op_key")},
+             "approval_tier": approval_tier(self.cfg, req["grant"]),
              "mobile_approval": mobile_approval(self.cfg, req["grant"])}
             for req in self.state["requests"]
         ]
@@ -261,14 +279,15 @@ class Grants:
             raise ValueError("a reason is required")
         if kind == "github-admin" and re.search(r"check[ _-]?runs?\b|checks? api|commit status", reason, re.IGNORECASE):
             raise ValueError("Check-runs 403 uses the Actions fallback; it does not need GitHub admin.")
-        minutes = msg.get("minutes", self.cfg["default_minutes"])
-        if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= self.cfg["max_minutes"]:
+        maximum = min(self.cfg["max_minutes"], self.cfg["kinds"][kind].get("max_minutes", self.cfg["max_minutes"]))
+        minutes = msg.get("minutes", min(self.cfg["default_minutes"], maximum))
+        if isinstance(minutes, bool) or not isinstance(minutes, int) or not 1 <= minutes <= maximum:
             raise ValueError("minutes outside the grant limit")
         return self.new_request(kind, reason, minutes, " ".join(str(msg.get("requester", "")).split())[:80] or "agent",
                                 f"Open {self.cfg['kinds'][kind]['label']} for {minutes} min?", uid)
 
     def new_request(self, kind: str, reason: str, minutes: int, agent: str, title: str, uid: int,
-                    enroll: dict[str, str] | None = None, *, binding: str = "",
+                    enroll: dict[str, Any] | None = None, *, binding: str = "",
                     op_key: str | None = None) -> dict[str, Any]:
         now = self.now()
         req = {"id": secrets.token_hex(16), "kind": "elevate", "grant": kind, "reason": reason,
@@ -336,7 +355,7 @@ class Grants:
             data = req["enroll"]
             self.revoke_key(data["ref"], uid)
             self.state.setdefault("approvers", {})[data["ref"]] = {
-                **data, "enrollment": req["id"], "sign_count": 0,
+                **data, "enrollment": req["id"], "sign_count": data.get("sign_count", 0),
             }
             return
         self.finish(req, decision)
@@ -358,7 +377,8 @@ class Grants:
     def cancel_enrollment(self, ref: str, uid: int, match: dict[str, str] | None = None) -> None:
         for req in self.state["requests"]:
             data = req.get("enroll", {})
-            if req["state"] == "pending" and data.get("ref") == ref and (match is None or data == match):
+            if (req["state"] == "pending" and data.get("ref") == ref
+                    and (match is None or all(data.get(k) == v for k, v in match.items()))):
                 req["state"] = "revoked"
                 self.audit("revoke", req, uid)
 
@@ -407,11 +427,20 @@ class Grants:
             if source == "browser":
                 return {"rp": urlsplit(self.cfg["public_url"]).hostname, "keys": [
                     {"credential_id": ref.split(":", 1)[1], "public_key": entry["public_key"],
-                     "fingerprint": entry["fingerprint"], **({"name": entry["name"]} if "name" in entry else {})}
+                     "fingerprint": entry["fingerprint"], **({"hardware": True} if entry.get("hardware") is True else {}),
+                     **({"name": entry["name"]} if "name" in entry else {})}
                     for ref, entry in registered.items() if ref.startswith("browser:")]}
             return {"keys": [{"phone": ref.split(":", 1)[1], "fingerprint": entry["fingerprint"],
                               **({"name": entry["name"]} if "name" in entry else {})}
                              for ref, entry in registered.items() if ref.startswith("phone:")]}
+        if source == "browser" and op == "register":
+            now = self.now()
+            self._registrations = {k: v for k, v in self._registrations.items() if v > now}
+            challenge = webauthn.b64url(secrets.token_bytes(32))
+            self._registrations[challenge] = now + self.cfg["request_seconds"]
+            return {"challenge": challenge}
+        if source == "browser" and op in ("challenge", "answer") and msg.get("v") == 2:
+            return self.browser_decision(msg, uid, registered)
         device = grant_keys.device_id(source, msg)
         ref = f"{source}:{device}"
         saved = registered.get(ref)
@@ -421,7 +450,7 @@ class Grants:
             self.refresh(changed=bool(saved))
             return {"state": "unregistered", "fingerprint": saved["fingerprint"] if saved else ""}
         key = grant_keys.SigningKey.read(source, device, msg)
-        entry = {"ref": ref, "public_key": key.encoded, "fingerprint": key.fingerprint}
+        entry: dict[str, Any] = {"ref": ref, "public_key": key.encoded, "fingerprint": key.fingerprint}
         if source == "phone":
             entry["pairing_id"] = grant_keys.pairing_id(msg.get("pairing_id"))
         trusted = saved and all(saved.get(k) == v for k, v in entry.items())
@@ -433,18 +462,39 @@ class Grants:
             self.refresh(changed=bool(trusted))
             return {"state": "unregistered", "fingerprint": key.fingerprint}
         if op in ("status", "enroll"):
-            pending = any(req["state"] == "pending" and req.get("enroll") == entry for req in self.state["requests"])
-            if op == "enroll" and not trusted and not pending:
+            waiting = next((r["enroll"] for r in self.state["requests"]
+                            if r["state"] == "pending" and r.get("enroll")
+                            and all(r["enroll"].get(k) == v for k, v in entry.items())), None)
+            hardware = source == "browser" and "attestation" in msg
+            if op == "enroll" and hardware:
+                # New credential only. A label or a matching legacy public key is not attestation.
+                if saved or waiting or self._registrations.pop(msg.get("challenge"), 0) <= self.now():
+                    raise ValueError("registration expired or key already registered")
+                try:
+                    from host_steward import yubikey
+                except ImportError:
+                    return {"error": "Install Python FIDO2 on the workstation to verify a YubiKey."}
+                try:
+                    count = yubikey.registration(self.cfg["public_url"], key, msg["challenge"], msg)
+                except yubikey.PROOF_ERRORS:
+                    # No authenticator data or third-party parser diagnostics in the journal.
+                    return {"error": "YubiKey verification failed. Use USB, allow attestation and retry in Chrome."}
+                entry.update(hardware=True, sign_count=count)
+            if op == "enroll" and not trusted and not waiting:
                 self.cancel_enrollment(ref, uid)
-                name = "phone" if source == "phone" else "browser security key"
+                name = "phone" if source == "phone" else "browser key"
+                if hardware:
+                    name = "verified YubiKey for GitHub admin"
                 where = "on your phone" if source == "phone" else "in your browser"
+                scope = ("Also permits timed GitHub admin access." if hardware
+                         else "GitHub admin requires a verified YubiKey.")
                 self.new_request(f"{source}-enroll",
                                  f"Compare the key fingerprint below with the code {where}. "
-                                 "Until you revoke it, this key can approve timed Chrome and email access, "
-                                 "single Cloudflare DNS changes and individual production releases.",
+                                 "This key can approve Chrome and email access, single DNS changes "
+                                 f"and individual releases. {scope}",
                                  0, "Aico", f"Trust this {name}?", uid, entry)
-                pending = True
-            return {"state": "registered" if trusted else "pending" if pending else "unregistered",
+                waiting = entry
+            return {"state": "registered" if trusted else "pending" if waiting else "unregistered",
                     "fingerprint": key.fingerprint}
         decision = msg.get("decision")
         if not trusted or not saved or decision not in ("approve", "deny") or op not in ("challenge", "answer"):
@@ -456,6 +506,32 @@ class Grants:
         if op == "challenge":
             return {"id": req["id"], "decision": decision, "title": req["title"], "reason": req["reason"],
                     "agent": req["agent"], "expires": int(req["expires"]), "challenge": webauthn.b64url(challenge)}
+        key.verify(msg, challenge, saved, self.cfg["public_url"])
+        self.finish(req, decision)
+        req["approved_by"] = ref
+        self.audit(req["state"], req, uid)
+        self.refresh(changed=True)
+        return {"state": req["state"]}
+
+    def browser_decision(self, msg: dict, uid: int, registered: dict) -> dict:
+        decision = msg.get("decision")
+        req = next((r for r in self.state["requests"] if r["id"] == msg.get("id")), None)
+        if not req or decision not in ("approve", "deny"):
+            raise ValueError("invalid approval request")
+        self.check_pending(req)
+        tier = approval_tier(self.cfg, req["grant"])
+        if tier == "desktop_only" or (tier == "hardware_key"
+                                      and req["minutes"] > self.cfg["kinds"][req["grant"]]["max_minutes"]):
+            raise ValueError("use desktop tray")
+        challenge, ids = grant_keys.browser_challenge(req, decision, registered, tier == "hardware_key")
+        if msg["op"] == "browser-challenge":
+            return {"challenge": webauthn.b64url(challenge), "credentials": ids}
+        device = grant_keys.device_id("browser", {"credential_id": msg["assertion"]["credentialId"]})
+        if device not in ids:
+            raise ValueError("ineligible browser key")
+        ref = "browser:" + device
+        saved = registered[ref]
+        key = grant_keys.SigningKey.read("browser", device, saved)
         key.verify(msg, challenge, saved, self.cfg["public_url"])
         self.finish(req, decision)
         req["approved_by"] = ref

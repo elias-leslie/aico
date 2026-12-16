@@ -483,7 +483,7 @@ def test_notice_marks_only_eligible_grants_and_handles_an_older_receiver(service
     assert sent[0]["mobile_approval"] and sent[0]["expires"] == svc.cfg["request_seconds"]
     assert sent[0]["key"] == sent[1]["key"] and "enrolled phone" in sent[0]["body"]
     assert "mobile_approval" not in sent[1] and "mobile_approval" not in sent[2]
-    assert "phone" not in sent[2]["body"]
+    assert "verified YubiKey" in sent[2]["body"]
 
 
 def test_new_pairing_must_enroll_even_with_the_same_phone_and_key(service):

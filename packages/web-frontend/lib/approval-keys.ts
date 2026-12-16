@@ -6,6 +6,7 @@ export interface ApprovalKey {
 }
 
 export interface BrowserKey extends ApprovalKey {
+  hardware?: boolean
   credential_id: string
   public_key: string
 }
@@ -22,6 +23,7 @@ export interface GrantPrompt {
   agent: string
   grant: string
   minutes: number
+  hardware?: boolean
   expires: number
 }
 
@@ -61,8 +63,16 @@ function checkHost(rp: string) {
     )
 }
 
-export async function enrollBrowser({ browser: { rp, keys } }: ApprovalKeys) {
+export async function enrollBrowser(
+  { browser: { rp, keys } }: ApprovalKeys,
+  mode: 'key' | 'passkey' | 'hardware' = 'key',
+) {
   checkHost(rp)
+  const hardware = mode === 'hardware'
+  const passkey = mode === 'passkey'
+  const registration = hardware
+    ? await requestApproval<{ challenge: string }>('browser/register', {})
+    : null
   const credential = (await navigator.credentials.create({
     publicKey: {
       rp: { id: rp, name: 'Aico' },
@@ -71,18 +81,23 @@ export async function enrollBrowser({ browser: { rp, keys } }: ApprovalKeys) {
         name: 'Aico owner',
         displayName: 'Aico approvals',
       },
-      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      challenge: registration
+        ? bytes(registration.challenge)
+        : crypto.getRandomValues(new Uint8Array(32)),
       pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
       authenticatorSelection: {
         userVerification: 'required',
-        authenticatorAttachment: 'cross-platform',
-        residentKey: 'discouraged',
+        authenticatorAttachment: passkey ? 'platform' : 'cross-platform',
+        residentKey: passkey ? 'preferred' : 'discouraged',
       },
-      excludeCredentials: keys.map((k) => ({
-        type: 'public-key',
-        id: bytes(k.credential_id),
-      })),
-      attestation: 'none',
+      // A routine registration lacks attestation. Let the same physical key create a verified credential.
+      excludeCredentials: keys
+        .filter((k) => !hardware || k.hardware)
+        .map((k) => ({
+          type: 'public-key',
+          id: bytes(k.credential_id),
+        })),
+      attestation: hardware ? 'direct' : 'none',
     },
   })) as PublicKeyCredential | null
   const key = (
@@ -102,9 +117,17 @@ export async function enrollBrowser({ browser: { rp, keys } }: ApprovalKeys) {
     credential_id: encode(credential.rawId),
     public_key: encode(key),
   }
+  const response = credential.response as AuthenticatorAttestationResponse
   const result = await requestApproval<{ state: string; fingerprint: string }>(
     'browser/enroll',
-    enrollment,
+    registration
+      ? {
+          ...enrollment,
+          challenge: registration.challenge,
+          attestation: encode(response.attestationObject),
+          client_data: encode(response.clientDataJSON),
+        }
+      : enrollment,
   )
   if (result.fingerprint !== fingerprint)
     throw new Error(
@@ -115,26 +138,28 @@ export async function enrollBrowser({ browser: { rp, keys } }: ApprovalKeys) {
 
 export async function decideInBrowser(
   rp: string,
-  key: BrowserKey,
+  keys: BrowserKey[],
   prompt: GrantPrompt,
   decision: 'approve' | 'deny',
 ) {
   checkHost(rp)
-  const input = {
-    credential_id: key.credential_id,
-    public_key: key.public_key,
-    id: prompt.id,
-    decision,
-  }
-  const { challenge } = await requestApproval<{ challenge: string }>(
-    'browser/challenge',
-    input,
+  const input = { v: 2, id: prompt.id, decision }
+  const { challenge, credentials } = await requestApproval<{
+    challenge: string
+    credentials: string[]
+  }>('browser/challenge', input)
+  const allowed = credentials.filter((id) =>
+    keys.some(
+      (key) => key.credential_id === id && (!prompt.hardware || key.hardware),
+    ),
   )
+  if (!allowed.length)
+    throw new Error('The available keys changed. Refresh and try again.')
   const raw = bytes(challenge)
   const bound = JSON.parse(new TextDecoder().decode(raw))
   const expected = {
     ...input,
-    v: 1,
+    hardware: prompt.hardware === true,
     purpose: 'aico-browser-grant',
     agent: prompt.agent,
     grant: prompt.grant,
@@ -156,11 +181,14 @@ export async function decideInBrowser(
       rpId: rp,
       challenge: raw,
       userVerification: 'required',
-      allowCredentials: [{ type: 'public-key', id: bytes(key.credential_id) }],
+      allowCredentials: allowed.map((id) => ({
+        type: 'public-key',
+        id: bytes(id),
+      })),
     },
   })) as PublicKeyCredential | null
-  if (!credential || encode(credential.rawId) !== key.credential_id)
-    throw new Error('Use the selected security key.')
+  if (!credential || !allowed.includes(encode(credential.rawId)))
+    throw new Error('Use a registered key for this request.')
   const result = credential.response as AuthenticatorAssertionResponse
   const answer = await requestApproval<{ state: string }>('browser/answer', {
     ...input,

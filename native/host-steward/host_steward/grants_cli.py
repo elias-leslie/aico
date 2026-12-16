@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from host_steward import github_release, worker_release
+from host_steward import collab_release, github_release, worker_release
 from host_steward.grants import ONE_SHOTS, call, config
 
 REASON_CHARS = 100
@@ -37,16 +37,18 @@ def summary(listed: dict) -> str:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="aico grants")
     sub = parser.add_subparsers(dest="op", required=True)
-    request = sub.add_parser("request", help="ask for a tray security-key tap")
+    request = sub.add_parser("request", help="request timed access")
     request.add_argument("kind")
     request.add_argument("--reason", required=True)
-    request.add_argument("--minutes", type=int, default=config()["default_minutes"])
+    request.add_argument("--minutes", type=int, help="defaults to the grant's policy")
     request.add_argument("--requester", default=os.environ.get("AICO_SESSION_ID", "agent"))
     request.add_argument("--wait", action="store_true")
     release = sub.add_parser("release", help="ask the owner to review one waiting production run",
                              usage="aico grants release PROJECT RUN_ID | aico grants release RUN_URL")
     release.add_argument("locator", metavar="PROJECT_OR_RUN_URL")
     release.add_argument("run_id", nargs="?")
+    collab = sub.add_parser("collab-release", help="publish one staged, signed collaborator release")
+    collab.add_argument("sequence", type=int, help="release number staged in the configured publish folder")
     worker = sub.add_parser("worker-release", help="review a staged production version on this Aico hub")
     worker.add_argument("project")
     worker.add_argument("action", choices=["production", "rollback"])
@@ -76,11 +78,14 @@ def main(argv=None) -> int:
             if not args.json:
                 print(summary(out))
                 return 0
-        elif args.op == "worker-release":
-            msg = {"op": worker_release.KIND, "project": args.project, "action": args.action, "value": args.value}
+        elif args.op in ("worker-release", "collab-release"):
+            if args.op == "collab-release":
+                msg = {"op": collab_release.KIND, "sequence": args.sequence}
+            else:
+                msg = {"op": worker_release.KIND, "project": args.project, "action": args.action, "value": args.value}
             out = call(msg, pending=lambda row: print(json.dumps(row), file=sys.stderr, flush=True))
             print(json.dumps(out), flush=True)
-            return 0 if out.get("state") == worker_release.RESULT else 3
+            return 0 if out.get("state") == ONE_SHOTS[args.op].RESULT else 3
         elif args.op == "release":
             if args.run_id is None and github_release.RUN_URL.fullmatch(args.locator):
                 msg = {"op": github_release.KIND, "url": args.locator}
@@ -96,7 +101,7 @@ def main(argv=None) -> int:
             out = call({"op": github_release.LIST, **({"project": args.project} if args.project is not None else {})})
         elif args.op == "request":
             out = call({"op": "request", "kind": args.kind, "reason": args.reason,
-                        "minutes": args.minutes, "requester": args.requester})
+                        "requester": args.requester, **({"minutes": args.minutes} if args.minutes is not None else {})})
             print(json.dumps(out), flush=True)
             if not args.wait:
                 return 0

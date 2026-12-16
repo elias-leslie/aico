@@ -1,9 +1,17 @@
 # Approvals away from the workstation
 
-Keep one live card per approval or question on Android and in the desktop tray. Show pending approvals first. Leave routine history in Notifications. Preserve per-type notification choices, quiet channels, critical alerts and Do Not Disturb.
+Open **Agent access requests → Approval keys and phones** at the secure Aico address. Registered keys work from a phone browser. The browser asks for any eligible key, so the order of the list and the names you give keys have no effect on access.
 
-The existing workstation key authorizes each new approval key. Confirm the same fingerprint on both devices before tapping the desktop key. Pairing a phone and signing in to Aico do not grant approval rights. Use a separate biometric key for Android and an Aico web credential on a portable FIDO key for a replacement computer. Only timed browser and inbox requests and the harmless test are eligible. Keep GitHub admin and trusted-key enrollment on the workstation.
+| Request | Approval options |
+| --- | --- |
+| Test, Chrome, email, individual DNS changes, GitHub production reviews, Worker releases and [signed collaborator updates](../../native/host-steward/collab-release.md) | Enrolled Android biometrics, a registered passkey or security key, or the desktop tray |
+| GitHub admin, up to five minutes | Verified YubiKey by USB or NFC in the browser, or the desktop tray |
+| Trust a new phone, passkey or YubiKey | Desktop tray only |
 
-Before travel, exercise a harmless request through the phone and browser. Check that the same decision cannot be reused, approval on one surface clears the others and expired requests stay closed. Test the portable key from a fresh browser profile. Keep a trusted device on hand. Sign out of borrowed machines.
+Before leaving, choose **Register YubiKey for GitHub admin** and use the key you will carry. Allow attestation when prompted. Even a previously registered key needs this step once because the original registration did not supply hardware proof. Compare the fingerprint and request type on your workstation before confirming with the desktop key. Existing routine registrations remain usable.
 
-Give each registered key or phone an optional display name. Show the same name in every browser next to a short fingerprint, with the full fingerprint in settings. Keep names out of signed requests and trust decisions. Removing a registration also removes its name.
+Run **Test an approval** from the phone and confirm with biometrics. Check the card clears on the desktop. Repeat in the browser using the travel key. For a real GitHub admin request, open the specific request in the phone browser. Older Android builds label the link **Review in Aico**. Check the reason and duration, use the verified key, and revoke the grant as soon as the operation finishes.
+
+The workstation needs Python FIDO2 and cryptography. The verification service uses the production roots and FIDO intermediates from [Yubico’s attestation directory](https://developers.yubico.com/U2F/Attestation_and_Metadata/), stored as DER in the signed host package. Renew the pins from that directory if the production hierarchy changes. Self-attestation, preview roots, backup-eligible credentials and software passkeys cannot authorize GitHub admin. Each provider operation also needs its own scoped credential.
+
+Enrollment, grant policy and key revocation are enforced on the host. Revoking a device ends its active grants. Names are display metadata. Notification preferences, quiet channels and Do Not Disturb stay in effect.

@@ -26,39 +26,37 @@ function useKeys(enabled: boolean) {
   })
 }
 
-function failure(e: unknown) {
+function failure(e: unknown, adding = false) {
   if (e instanceof Error && e.name === 'NotAllowedError')
-    return 'Key check canceled or timed out. Nothing was approved.'
+    return adding
+      ? 'Setup was canceled or timed out. Try again or check the keys listed below.'
+      : 'Key check canceled or timed out. Nothing was approved.'
   if (e instanceof Error && e.name === 'InvalidStateError')
-    return 'This security key is already registered.'
+    return 'Already registered. You can use this key in your phone browser.'
   return e instanceof Error ? e.message : 'Could not complete the key check.'
 }
 
-type Request = Partial<GrantPrompt> & { mobile_approval?: boolean }
+type Request = Partial<GrantPrompt> & {
+  mobile_approval?: boolean
+  approval_tier?: 'routine' | 'desktop_only' | 'hardware_key'
+}
 
 function shortLabel(key: ApprovalKey, fallback = 'Key') {
   return `${key.name || fallback} · ${key.fingerprint.slice(-6)}`
 }
 
 export function GrantDecision({ request }: { request: Request }) {
-  const query = useKeys(request.mobile_approval === true)
+  const hardware = request.approval_tier === 'hardware_key'
+  const query = useKeys(request.mobile_approval === true || hardware)
   const client = useQueryClient()
-  const [selected, setSelected] = useState('')
   const [error, setError] = useState('')
   const [decisionPending, setBusy] = useState<'approve' | 'deny' | null>(null)
   const busy = decisionPending !== null
   const browser = query.data?.browser
-  const keys = browser?.keys ?? []
-  const key = selected
-    ? keys.find((k) => k.credential_id === selected)
-    : keys[0]
-  // Pin even the initial choice across a refresh that reorders or removes keys.
-  useEffect(() => {
-    if (!selected && key) setSelected(key.credential_id)
-  }, [selected, key])
+  const keys = (browser?.keys ?? []).filter((k) => !hardware || k.hardware)
   const { id, minutes, title, grant, agent, reason, expires } = request
   if (
-    !request.mobile_approval ||
+    (!request.mobile_approval && !hardware) ||
     !id ||
     !minutes ||
     !title ||
@@ -80,7 +78,7 @@ export function GrantDecision({ request }: { request: Request }) {
         className="lantern-btn small"
         href={
           browser
-            ? `https://${browser.rp}/grants#approval-keys`
+            ? `https://${browser.rp}/grants${keys.length ? '?request=' + id : '#approval-keys'}`
             : '/grants#approval-keys'
         }
       >
@@ -88,19 +86,17 @@ export function GrantDecision({ request }: { request: Request }) {
           ? 'Check approval keys'
           : keys.length
             ? 'Open secure Aico'
-            : 'Set up a security key'}
+            : hardware
+              ? 'Set up a YubiKey for GitHub admin'
+              : 'Set up a security key'}
       </a>
     )
-  const prompt = { id, minutes, title, grant, agent, reason, expires }
-  async function sign(
-    decision: 'approve' | 'deny',
-    chosen: BrowserKey,
-    rp: string,
-  ) {
+  const prompt = { id, minutes, title, grant, agent, reason, expires, hardware }
+  async function sign(decision: 'approve' | 'deny', rp: string) {
     setError('')
     setBusy(decision)
     try {
-      await decideInBrowser(rp, chosen, prompt, decision)
+      await decideInBrowser(rp, keys, prompt, decision)
     } catch (e) {
       setError(failure(e))
     } finally {
@@ -114,41 +110,28 @@ export function GrantDecision({ request }: { request: Request }) {
   }
   return (
     <>
-      {keys.length > 1 || !key ? (
-        <select
-          aria-label="Security key"
-          className="status-select min-w-0 max-w-full"
-          disabled={busy}
-          value={key?.credential_id ?? ''}
-          onChange={(e) => setSelected(e.target.value)}
-        >
-          {!key && (
-            <option disabled value="">
-              Choose another key
-            </option>
-          )}
-          {keys.map((k) => (
-            <option key={k.credential_id} value={k.credential_id}>
-              {shortLabel(k)}
-            </option>
-          ))}
-        </select>
-      ) : key.name ? (
-        <span className="self-center break-all">{shortLabel(key)}</span>
-      ) : null}
+      {hardware && (
+        <span className="self-center">
+          Use your verified YubiKey via NFC or USB-C.
+        </span>
+      )}
       <button
         type="button"
         className="lantern-btn primary small"
-        disabled={busy || !key}
-        onClick={() => key && void sign('approve', key, browser.rp)}
+        disabled={busy}
+        onClick={() => void sign('approve', browser.rp)}
       >
-        {decisionPending === 'approve' ? 'Checking key…' : 'Approve with key'}
+        {decisionPending === 'approve'
+          ? 'Checking key…'
+          : hardware
+            ? 'Approve with YubiKey'
+            : 'Approve with key'}
       </button>
       <button
         type="button"
         className="lantern-btn small"
-        disabled={busy || !key}
-        onClick={() => key && void sign('deny', key, browser.rp)}
+        disabled={busy}
+        onClick={() => void sign('deny', browser.rp)}
       >
         {decisionPending === 'deny' ? 'Checking key…' : 'Deny'}
       </button>
@@ -209,6 +192,11 @@ function KeyRow({
         <div className="text-sm" style={{ color: 'var(--mist)' }}>
           {device.name && `${kind} · `}
           <code className="break-all">{device.fingerprint}</code>
+          <div>
+            {!phone && device.hardware
+              ? 'Routine approvals and GitHub admin'
+              : 'Routine approvals'}
+          </div>
         </div>
       </div>
       {editing ? (
@@ -307,6 +295,7 @@ export function ApprovalKeySettings() {
   const [pending, setPending] = useState<BrowserKey | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const [adding, setAdding] = useState<string | null>(null)
   const client = useQueryClient()
   const query = useKeys(open)
   const data = query.data
@@ -338,14 +327,16 @@ export function ApprovalKeySettings() {
       setError('Enrollment closed. No key was added.')
     }
   }, [status.data, current, pending, client])
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, mode?: string) {
+    setAdding(mode ?? null)
     setError('')
     setBusy(true)
     try {
       await action()
     } catch (e) {
-      setError(failure(e))
+      setError(failure(e, !!mode))
     } finally {
+      setAdding(null)
       await Promise.all(
         [keysQuery, ['grants'], ['owner-approvals']].map((queryKey) =>
           client.invalidateQueries({ queryKey }),
@@ -385,9 +376,9 @@ export function ApprovalKeySettings() {
         Approval keys and phones
       </summary>
       <p className="my-2">
-        Use a travel security key on any computer signed in to Aico. To add a
-        phone, open This phone in the Android app. Each new key needs one
-        confirmation in the desktop tray.
+        Registered keys work in your phone browser. For fingerprint or face
+        approval, open This phone in the Android app. Confirm each new key once
+        in the desktop tray.
       </p>
       {query.isError && (
         <button
@@ -401,16 +392,51 @@ export function ApprovalKeySettings() {
       {data?.browser &&
         (location.protocol === 'https:' &&
         location.hostname === data.browser.rp ? (
-          <button
-            type="button"
-            className="lantern-btn small"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => setPending(await enrollBrowser(data)))
-            }
-          >
-            Add a security key
-          </button>
+          <>
+            <div className="flex flex-wrap gap-2">
+              {(
+                [
+                  ['passkey', 'Add a passkey'],
+                  ['key', 'Add a security key'],
+                ] as const
+              ).map(([mode, label]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  className="lantern-btn small"
+                  disabled={busy || !!(pending && !current)}
+                  onClick={() =>
+                    void run(
+                      async () => setPending(await enrollBrowser(data, mode)),
+                      mode,
+                    )
+                  }
+                >
+                  {adding === mode ? 'Waiting for your browser…' : label}
+                </button>
+              ))}
+            </div>
+            <p className="my-2">
+              GitHub admin needs a verified YubiKey. Even if your key is listed
+              below, register it here once for admin access. Allow the browser
+              to verify the key.
+            </p>
+            <button
+              type="button"
+              className="lantern-btn small"
+              disabled={busy || !!(pending && !current)}
+              onClick={() =>
+                void run(
+                  async () => setPending(await enrollBrowser(data, 'hardware')),
+                  'hardware',
+                )
+              }
+            >
+              {adding === 'hardware'
+                ? 'Waiting for your YubiKey…'
+                : 'Register YubiKey for GitHub admin'}
+            </button>
+          </>
         ) : (
           <a
             className="lantern-btn small"
@@ -419,6 +445,11 @@ export function ApprovalKeySettings() {
             Open secure Aico to add a key
           </a>
         ))}
+      {error && (
+        <p className="my-2 font-semibold" role="alert">
+          {error}
+        </p>
+      )}
       {pending && (
         <div className="mt-3" role="status">
           {current ? (
@@ -439,7 +470,6 @@ export function ApprovalKeySettings() {
           )}
         </div>
       )}
-      {error && <p role="alert">{error}</p>}
       {(active.length > 0 || phones.length > 0) && (
         <p className="mt-3 flex flex-wrap items-center gap-2">
           <button

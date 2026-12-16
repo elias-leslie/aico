@@ -313,6 +313,7 @@ export interface Approval {
   grant?: string
   expires?: number
   minutes?: number
+  approval_tier?: 'routine' | 'hardware_key' | 'desktop_only'
   mobile_approval?: boolean
   id: string
   title: string

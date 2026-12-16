@@ -37,7 +37,7 @@ const request = {
   expires: Date.now() / 1000 + 300,
 }
 
-function showKeys() {
+function showKeys(hardware = false) {
   const devices: ApprovalKeys = {
     browser: { rp: 'aico.example', keys: [{ ...desktop }, { ...travel }] },
     phones: { keys: [{ ...phone }] },
@@ -60,7 +60,18 @@ function showKeys() {
   render(
     <QueryClientProvider client={client}>
       <ApprovalKeySettings />
-      <GrantDecision request={request} />
+      <GrantDecision
+        request={
+          hardware
+            ? {
+                ...request,
+                mobile_approval: false,
+                approval_tier: 'hardware_key',
+                grant: 'github-admin',
+              }
+            : request
+        }
+      />
     </QueryClientProvider>,
   )
   return { client, devices, posts, fetch }
@@ -72,33 +83,30 @@ afterEach(() => {
   vi.clearAllMocks()
 })
 
-it('renames the selected key by its full fingerprint and keeps it selected', async () => {
+it('renames by full fingerprint and offers both registered credentials', async () => {
   const { posts } = showKeys()
-  const selector = await screen.findByRole('combobox', { name: 'Security key' })
+  await screen.findByText(travel.fingerprint)
+  expect(screen.queryByRole('combobox')).toBeNull()
   expect(screen.getByText(travel.fingerprint)).toBeVisible()
-  expect(screen.getByRole('option', { name: 'Desktop · ABCDEF' })).toBeVisible()
-  fireEvent.change(selector, { target: { value: travel.credential_id } })
+  expect(screen.getByText('Desktop')).toBeVisible()
   fireEvent.click(screen.getByRole('button', { name: /Rename Security key/ }))
   const input = screen.getByRole('textbox')
   expect(input).toHaveFocus()
   expect(input).toHaveAttribute('maxlength', '40')
   fireEvent.change(input, { target: { value: '  Keychain  ' } })
   fireEvent.submit(input)
-  expect(
-    await screen.findByRole('option', { name: 'Keychain · ABCDEF' }),
-  ).toBeVisible()
+  expect(await screen.findByText('Keychain')).toBeVisible()
   expect(posts).toEqual([
     [
       '/api/grants/keys/name',
       { fingerprint: travel.fingerprint, name: 'Keychain' },
     ],
   ])
-  expect(selector).toHaveValue(travel.credential_id)
   expect(screen.getByRole('button', { name: /Rename Keychain/ })).toHaveFocus()
   fireEvent.click(screen.getByRole('button', { name: 'Approve with key' }))
   expect(decideInBrowser).toHaveBeenCalledWith(
     'aico.example',
-    expect.objectContaining(travel),
+    [desktop, expect.objectContaining(travel)],
     expect.objectContaining({ id: request.id }),
     'approve',
   )
@@ -140,34 +148,41 @@ it('keeps the draft open on invalid input or a failed save', async () => {
   fireEvent.submit(input)
   expect(await screen.findByRole('alert')).toHaveTextContent('Key unavailable')
   expect(input).toHaveValue('Home')
-  expect(screen.getByRole('option', { name: 'Desktop · ABCDEF' })).toBeVisible()
+  expect(screen.getByText('Desktop')).toBeVisible()
 })
 
-it('preserves the default choice when the list changes order', async () => {
-  const { client, devices } = showKeys()
-  const selector = await screen.findByRole('combobox')
-  expect(selector).toHaveValue(desktop.credential_id)
-  devices.browser.keys.reverse()
+it('never suggests a routine key for admin and reacts to a verified registration', async () => {
+  const { client, devices } = showKeys(true)
+  expect(
+    await screen.findByRole('link', { name: /Set up a YubiKey/ }),
+  ).toHaveAttribute('href', 'https://aico.example/grants#approval-keys')
+  expect(screen.queryByRole('button', { name: 'Approve with key' })).toBeNull()
+  devices.browser.keys[1] = { ...travel, hardware: true }
   await client.invalidateQueries({ queryKey: ['grant-keys'] })
-  await waitFor(() =>
-    expect(screen.getAllByRole('option')[0]).toHaveValue(travel.credential_id),
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Approve with YubiKey' }),
   )
-  expect(selector).toHaveValue(desktop.credential_id)
+  expect(decideInBrowser).toHaveBeenCalledWith(
+    'aico.example',
+    [{ ...travel, hardware: true }],
+    expect.objectContaining({ hardware: true }),
+    'approve',
+  )
 })
 
-it('waits for a new selection if the selected key is removed', async () => {
+it('does not offer removed keys after a refresh', async () => {
   const { client, devices } = showKeys()
-  const selector = await screen.findByRole('combobox')
-  fireEvent.change(selector, { target: { value: travel.credential_id } })
+  await screen.findByText(travel.fingerprint)
   devices.browser.keys.pop()
   await client.invalidateQueries({ queryKey: ['grant-keys'] })
-  await waitFor(() => expect(selector).toHaveValue(''))
-  expect(
-    screen.getByRole('button', { name: 'Approve with key' }),
-  ).toBeDisabled()
-  expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled()
-  fireEvent.change(selector, { target: { value: desktop.credential_id } })
-  expect(screen.getByRole('button', { name: 'Approve with key' })).toBeEnabled()
+  await waitFor(() => expect(screen.queryByText(travel.fingerprint)).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: 'Deny' }))
+  expect(decideInBrowser).toHaveBeenCalledWith(
+    'aico.example',
+    [desktop],
+    expect.anything(),
+    'deny',
+  )
 })
 
 it('identifies the device at removal and keeps the label out of revocation', async () => {

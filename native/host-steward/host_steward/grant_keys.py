@@ -108,4 +108,21 @@ class SigningKey:
         trusted["sign_count"] = webauthn.verify(
             credential, decode(assertion["authenticatorData"]), decode(assertion["clientDataJSON"]),
             decode(assertion["signature"]), challenge, f"https://{rp.netloc}", rp.hostname,
+            hardware=trusted.get("hardware") is True,
         )
+
+
+def browser_challenge(req: dict, decision: str, registered: dict, hardware: bool) -> tuple[bytes, list[str]]:
+    """Bind every eligible registration and the frozen decision before the authenticator chooses one."""
+    keys = sorted((ref.split(":", 1)[1], row["public_key"], row["enrollment"])
+                  for ref, row in registered.items()
+                  if ref.startswith("browser:") and (not hardware or row.get("hardware") is True))
+    if not keys:
+        raise ValueError("no eligible security key")
+    binding = json.dumps([req["challenge"], keys], separators=(",", ":")).encode()
+    message = {
+        "v": 2, "purpose": "aico-browser-grant", "decision": decision, "expires": int(req["expires"]),
+        "nonce": hashlib.sha256(binding).hexdigest(), "hardware": hardware,
+        **{k: req[k] for k in ("id", "agent", "grant", "minutes", "title", "reason")},
+    }
+    return json.dumps(message, ensure_ascii=False, separators=(",", ":")).encode(), [k[0] for k in keys]

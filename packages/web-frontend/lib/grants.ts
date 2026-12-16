@@ -8,6 +8,7 @@ export interface GrantRequest {
   reason: string
   agent: string
   state: string
+  approval_tier?: 'routine' | 'hardware_key' | 'desktop_only'
   mobile_approval?: boolean
   minutes?: number
   grant?: string
@@ -92,9 +93,11 @@ function classify(
         ? make(
             'waiting',
             'Waiting',
-            request.mobile_approval
-              ? `Expires ${formatWhen(expiresMs, now)}`
-              : `Approve or deny with your security key in the Aico tray on your computer. Expires ${formatWhen(expiresMs, now)}`,
+            request.approval_tier === 'hardware_key'
+              ? `Use your verified YubiKey on your phone or the desktop tray. Expires ${formatWhen(expiresMs, now)}`
+              : request.mobile_approval
+                ? `Expires ${formatWhen(expiresMs, now)}`
+                : `Approve or deny with your security key in the Aico tray on your computer. Expires ${formatWhen(expiresMs, now)}`,
             true,
           )
         : make(

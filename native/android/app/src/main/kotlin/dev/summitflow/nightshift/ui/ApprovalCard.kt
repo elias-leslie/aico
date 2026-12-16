@@ -110,10 +110,12 @@ internal fun ApprovalCard(
                 expired -> Text("This request is closed.", color = Ns.dim)
                 !current -> Text("Waiting for a current request from home.", color = Ns.dim)
                 !mobile -> {
-                    if (item.requester != null) Text("Use your security key in the desktop tray.", color = Ns.text)
+                    val hardware = item.approvalTier == "hardware_key"
+                    if (hardware) Text("Use your verified YubiKey with NFC or USB-C in your browser, or use the desktop tray.", color = Ns.text)
+                    else if (item.requester != null) Text("Use your security key in the desktop tray.", color = Ns.text)
                     val ctx = LocalContext.current
                     item.usableActions(vm.config.value?.origins.orEmpty()).firstNotNullOfOrNull { it.url }?.let { url ->
-                        TextButton(onClick = { OpenLinkActivity.launchTab(ctx, url) }) { Text("Review in Aico") }
+                        TextButton(onClick = { OpenLinkActivity.launchTab(ctx, url) }) { Text(if (hardware) "Use YubiKey in browser" else "Review in Aico") }
                     }
                 }
                 acting == item.id -> Text("Waiting for confirmation…", color = Ns.amber)
@@ -162,7 +164,7 @@ internal fun ApprovalSettings(vm: MainViewModel) {
             Text(fingerprint.chunked(4).joinToString(" "), color = Ns.text, fontSize = 20.sp, fontFamily = FontFamily.Monospace)
         }
         trusted -> Text("Ready. Each Chrome or email decision requires a fresh biometric check.", color = Ns.green)
-        else -> Text("Use biometrics on this phone for Chrome and email requests. Setup requires your desktop security key once.", color = Ns.text)
+        else -> Text("Use biometrics on this phone for routine approvals. GitHub admin needs a verified YubiKey. Setup requires your desktop security key once.", color = Ns.text)
     }
     state.error?.let { Text(it, color = Ns.amber) }
     if (state.busy || (state.trust == null && state.error == null)) Text("Checking approval settings…", color = Ns.dim)

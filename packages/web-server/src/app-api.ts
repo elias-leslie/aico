@@ -123,6 +123,7 @@ interface Row {
   item: string | null
   actions: Action[]
   requester?: string
+  approval_tier?: 'routine' | 'hardware_key' | 'desktop_only'
   mobile_approval?: boolean
   grant?: string
   minutes?: number
@@ -226,6 +227,7 @@ function approvalRow(tap: Approval): Row {
     body: tap.reason || 'Approve or deny with your security key in the Aico tray on your computer.',
     ...(tap.requester ? { requester: tap.requester } : {}),
     ...(tap.expires ? { ends: tap.expires } : {}),
+    ...(tap.approval_tier ? { approval_tier: tap.approval_tier } : {}),
     ...(tap.mobile_approval && tap.grant && tap.minutes
       ? { mobile_approval: true, grant: tap.grant, minutes: tap.minutes }
       : {}),

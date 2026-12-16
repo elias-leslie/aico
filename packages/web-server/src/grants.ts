@@ -10,6 +10,7 @@ interface GrantRequest {
   reason: string
   agent: string
   state: string
+  approval_tier?: 'routine' | 'hardware_key' | 'desktop_only'
   mobile_approval?: boolean
   minutes: number
   created: number
@@ -65,6 +66,7 @@ export async function pendingGrants(run: GrantCall = grantCall) {
         grant: r.grant,
         minutes: r.minutes,
         expires: Math.floor(r.expires),
+        approval_tier: r.approval_tier,
         mobile_approval: r.mobile_approval === true,
         url: `${result.public_url}?request=${r.id}`,
         expiresInS: Math.max(0, Math.ceil(r.expires - Date.now() / 1000)),
@@ -93,15 +95,24 @@ export async function remoteApproval(
 ) {
   const binary = (obj: Record<string, unknown>, key: string) =>
     requiredString(obj, key, { pattern: /^[a-zA-Z0-9_-]+$/, max: 8192 })
-  const device =
-    phone === null
-      ? { credential_id: binary(input, 'credential_id') }
-      : { phone: phone.id, pairing_id: phone.pairing_id ?? 'legacy' }
-  const request = {
-    op: (phone === null ? 'browser-' : 'phone-') + operation,
-    ...device,
-    public_key: binary(input, 'public_key'),
-  }
+  const multi =
+    phone === null && input.v === 2 && (operation === 'challenge' || operation === 'answer')
+  const request = multi
+    ? { op: 'browser-' + operation, v: 2 }
+    : {
+        op: (phone === null ? 'browser-' : 'phone-') + operation,
+        ...(phone === null
+          ? { credential_id: binary(input, 'credential_id') }
+          : { phone: phone.id, pairing_id: phone.pairing_id ?? 'legacy' }),
+        public_key: binary(input, 'public_key'),
+      }
+  if (operation === 'enroll' && phone === null && input.attestation !== undefined)
+    return run({
+      ...request,
+      attestation: binary(input, 'attestation'),
+      client_data: binary(input, 'client_data'),
+      challenge: binary(input, 'challenge'),
+    })
   if (operation !== 'answer' && operation !== 'challenge') return run(request)
   const id = requiredString(input, 'id', { pattern: /^[a-f0-9]{32}$/ })
   const decision = requiredString(input, 'decision', { pattern: /^(approve|deny)$/ })
@@ -168,6 +179,9 @@ export function registerGrantRoutes(router: Router, run: GrantCall = grantCall):
       }),
     { ownerOnly: true },
   )
+  router.on('POST', '/api/grants/browser/register', () => run({ op: 'browser-register' }), {
+    ownerOnly: true,
+  })
   for (const operation of APPROVAL_OPERATIONS) {
     router.on(
       'POST',

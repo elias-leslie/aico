@@ -48,6 +48,7 @@ data class Item(
     val itemId: String? = null,
     val approvalId: String? = null,
     val mobileApproval: Boolean = false,
+    val approvalTier: String? = null,
     val requester: String? = null,
     val grant: String? = null,
     val minutes: Long? = null,
@@ -83,6 +84,7 @@ data class Item(
         put("close", JsonArray(close.map { JsonPrimitive(it) }))
         itemId?.let { put("item", it) }
         approvalId?.let { put("approval_id", it) }
+        approvalTier?.let { put("approval_tier", it) }
         if (mobileApproval) put("mobile_approval", true)
         requester?.let { put("requester", it) }
         grant?.let { put("grant", it) }
@@ -120,6 +122,7 @@ data class Item(
                 close = o.strings("close"),
                 itemId = o.str("item")?.takeIf { it.isNotBlank() },
                 approvalId = o.str("approval_id"),
+                approvalTier = o.str("approval_tier"),
                 mobileApproval = o.bool("mobile_approval") == true,
                 requester = o.str("requester"),
                 grant = o.str("grant"),

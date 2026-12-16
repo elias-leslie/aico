@@ -823,6 +823,29 @@ describe('items', () => {
     expect(body.recent).toHaveLength(1)
   })
 
+  it('links hardware requests to the browser without enabling phone biometrics', async () => {
+    const url = 'https://aico.example.dev/grants?request=abc'
+    grants = [
+      {
+        id: 'abc',
+        url,
+        title: 'GitHub admin?',
+        reason: 'Review',
+        grant: 'github-admin',
+        minutes: 5,
+        expiresInS: 180,
+        mobile_approval: false,
+        approval_tier: 'hardware_key',
+      },
+    ]
+    const { body } = await call('GET', '/api/app/items')
+    expect(body.needs_you[0]).toMatchObject({
+      approval_tier: 'hardware_key',
+      actions: [{ id: 'open', url }],
+    })
+    expect(body.needs_you[0].mobile_approval).toBeUndefined()
+  })
+
   it('keeps snoozes and directs approvals to the tray, with a review link on the phone', async () => {
     asks = [ask({ snoozedUntil: NOW + MINUTE })]
     const url = 'https://aico.example.dev/grants?request=abc'

@@ -12,30 +12,32 @@ max_minutes = 120
 refresh_seconds = 30
 
 [kinds.github-admin]
+approval_tier = "hardware_key"
+max_minutes = 5
 label = "GitHub admin"
 what = "repo settings, visibility, deploy keys, Actions secrets and your profile"
 env = ["GH_TOKEN", "GITHUB_TOKEN"]
 
 [kinds.owner-chrome]
-mobile_approval = true
+approval_tier = "routine"
 label = "your main Chrome"
 what = "tabs in your main Chrome profile; Gmail needs its own grant"
 env = []
 
 [kinds.owner-email]
-mobile_approval = true
+approval_tier = "routine"
 label = "your email inbox"
 what = "reading and using Gmail in your main Chrome"
 env = []
 
 [kinds.test]
-mobile_approval = true
+approval_tier = "routine"
 label = "test access"
 what = "a drill only; no credential or access to anything"
 env = []
 
 [kinds.cloudflare-dns]
-mobile_approval = true
+approval_tier = "routine"
 label = "Cloudflare DNS"
 what = "one CNAME destination change"
 env = []
@@ -48,7 +50,7 @@ timeout_seconds = 10
 apply_minutes = 1
 
 [kinds.github-release]
-mobile_approval = true
+approval_tier = "routine"
 label = "Production release"
 what = "one GitHub production review for this run"
 env = []
@@ -61,7 +63,7 @@ timeout_seconds = 10
 apply_minutes = 1
 
 [kinds.worker-release]
-mobile_approval = true
+approval_tier = "routine"
 label = "Worker release"
 what = "one production version change on the named site"
 env = []
@@ -71,3 +73,19 @@ credential = "worker-release.json"
 api_host = "api.cloudflare.com"
 timeout_seconds = 10
 apply_minutes = 1
+
+[kinds.collab-release]
+approval_tier = "routine"
+label = "Collaborator update"
+what = "publish one signed collaborator update on GitHub"
+env = []
+
+[collab_release]
+credential = "collab-release.json"
+repository = "elias-leslie/aico-releases"
+repository_id = 1499279062
+public_key = "MCowBQYDK2VwAyEAe8qsbpl4ITPrKwIem3UZn4EzpsS8c0p3GubgdywHARA="
+stage_dir = "/home/kasadis/.local/state/aico/collab-publish"
+upload_host = "uploads.github.com"
+max_archive_bytes = 67108864
+apply_minutes = 2

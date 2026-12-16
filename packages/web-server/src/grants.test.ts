@@ -87,3 +87,45 @@ describe('browser decision bridge', () => {
     ).rejects.toThrow()
   })
 })
+
+it('takes the browser key set and assurance level only from the service', async () => {
+  const id = 'f'.repeat(32)
+  const body = {
+    v: 2,
+    id,
+    decision: 'approve',
+    hardware: true,
+    credential_id: 'abc',
+    public_key: 'def',
+    op: 'use',
+  }
+  expect(await remoteApproval('challenge', body, null, async (msg) => msg)).toEqual({
+    op: 'browser-challenge',
+    v: 2,
+    id,
+    decision: 'approve',
+  })
+  expect(
+    await remoteApproval(
+      'enroll',
+      { ...body, challenge: 'aa', client_data: 'bb', attestation: 'cc' },
+      null,
+      async (msg) => msg,
+    ),
+  ).toEqual({
+    op: 'browser-enroll',
+    credential_id: 'abc',
+    public_key: 'def',
+    challenge: 'aa',
+    client_data: 'bb',
+    attestation: 'cc',
+  })
+  expect(await remoteApproval('challenge', body, { id: 'paired' }, async (msg) => msg)).toEqual({
+    op: 'phone-challenge',
+    phone: 'paired',
+    pairing_id: 'legacy',
+    public_key: 'def',
+    id,
+    decision: 'approve',
+  })
+})

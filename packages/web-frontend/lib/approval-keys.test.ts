@@ -16,11 +16,10 @@ const prompt = {
 const request = {
   ...prompt,
   expires: Math.floor(prompt.expires),
-  credential_id: key.credential_id,
-  public_key: key.public_key,
+  hardware: false,
   purpose: 'aico-browser-grant',
   decision: 'approve',
-  v: 1,
+  v: 2,
   nonce: 'random',
 }
 function mock(data: object) {
@@ -36,6 +35,7 @@ function mock(data: object) {
     .fn()
     .mockResolvedValueOnce(
       Response.json({
+        credentials: [key.credential_id, 'Yg'],
         challenge: Buffer.from(JSON.stringify(data)).toString('base64url'),
       }),
     )
@@ -79,18 +79,19 @@ describe('portable security key', () => {
       .mockReset()
       .mockResolvedValueOnce(
         Response.json({
+          credentials: [key.credential_id, 'Yg'],
           challenge: Buffer.from(
             JSON.stringify({ ...request, decision: 'deny' }),
           ).toString('base64url'),
         }),
       )
       .mockResolvedValueOnce(Response.json({ state: 'denied' }))
-    await decideInBrowser(rp, key, prompt, 'deny')
+    await decideInBrowser(rp, [key], prompt, 'deny')
     expect(JSON.parse(fetch.mock.calls[1][1].body).decision).toBe('deny')
   })
   it('requests user verification for the registered credential on a fresh browser', async () => {
     const { get, fetch } = mock(request)
-    await decideInBrowser(rp, key, prompt, 'approve')
+    await decideInBrowser(rp, [key], prompt, 'approve')
     expect(get.mock.calls[0]?.[0].publicKey).toMatchObject({
       rpId: rp,
       userVerification: 'required',
@@ -98,16 +99,49 @@ describe('portable security key', () => {
     })
     expect(fetch.mock.calls[1]?.[0]).toBe('/api/grants/browser/answer')
   })
+  it('lets the returned credential choose between multiple registered keys', async () => {
+    const { get, fetch } = mock(request)
+    await decideInBrowser(
+      rp,
+      [{ ...key, credential_id: 'Yg' }, key],
+      prompt,
+      'approve',
+    )
+    expect(get.mock.calls[0][0].publicKey.allowCredentials).toHaveLength(2)
+    expect(JSON.parse(fetch.mock.calls[1][1].body).assertion.credentialId).toBe(
+      key.credential_id,
+    )
+  })
+  it('requests direct proof only for hardware and permits a new registration on a legacy key', async () => {
+    const { fetch } = mock(request)
+    fetch
+      .mockReset()
+      .mockResolvedValueOnce(Response.json({ challenge: 'AQID' }))
+    const create = vi.fn().mockResolvedValue(null)
+    vi.stubGlobal('navigator', { credentials: { create } })
+    const data = { browser: { rp, keys: [key] }, phones: { keys: [] } }
+    await expect(enrollBrowser(data, 'hardware')).rejects.toThrow()
+    expect(create.mock.calls[0][0].publicKey).toMatchObject({
+      attestation: 'direct',
+      excludeCredentials: [],
+      challenge: Uint8Array.of(1, 2, 3),
+    })
+    await expect(enrollBrowser(data, 'passkey')).rejects.toThrow()
+    expect(create.mock.calls[1][0].publicKey).toMatchObject({
+      attestation: 'none',
+      authenticatorSelection: { authenticatorAttachment: 'platform' },
+    })
+  })
   it.each([
     { decision: 'deny' },
     { minutes: 15 },
     { agent: 'another' },
     { reason: 'Other purpose' },
-    { credential_id: 'Yg' },
+    { hardware: true },
     { grant: 'github-admin' },
   ])('refuses changed fields before touching the key %j', async (changed) => {
     const { get, fetch } = mock({ ...request, ...changed })
-    await expect(decideInBrowser(rp, key, prompt, 'approve')).rejects.toThrow(
+    await expect(decideInBrowser(rp, [key], prompt, 'approve')).rejects.toThrow(
       /changed/,
     )
     expect(get).not.toHaveBeenCalled()

@@ -89,6 +89,7 @@ export interface Approval {
   requester?: string
   grant?: string
   minutes?: number
+  approval_tier?: 'routine' | 'hardware_key' | 'desktop_only'
   mobile_approval?: boolean
 }
 
