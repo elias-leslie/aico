@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { request, type Server } from 'node:http'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -140,6 +140,42 @@ describe('control socket', () => {
     })
     const version = await call('GET', '/v1/version')
     expect(version.body).toMatchObject({ name: 'tether', apiVersion: 36, minApiVersion: 1 })
+  })
+
+  it('reports release-pin.json fail-closed on /v1/health without leaking pinReason', async () => {
+    const pinDir = join(dir, 'config', 'aico')
+    const pinFile = join(pinDir, 'release-pin.json')
+    // Absent => omit pinned.
+    const absent = (await call('GET', '/v1/health')).body as Record<string, unknown>
+    expect(absent.pinned).toBeUndefined()
+
+    // Explicit false => omit pinned.
+    mkdirSync(pinDir, { recursive: true })
+    writeFileSync(pinFile, JSON.stringify({ pinned: false }))
+    expect(
+      ((await call('GET', '/v1/health')).body as Record<string, unknown>).pinned,
+    ).toBeUndefined()
+
+    // Pinned true => pinned: true, never exposes reason.
+    writeFileSync(pinFile, JSON.stringify({ pinned: true, reason: 'Secret demo note' }))
+    const pinnedBody = (await call('GET', '/v1/health')).body as Record<string, unknown>
+    expect(pinnedBody.pinned).toBe(true)
+    expect(JSON.stringify(pinnedBody)).not.toContain('Secret demo note')
+
+    // Malformed JSON => fail closed (pinned: true).
+    writeFileSync(pinFile, '{corrupt')
+    expect(((await call('GET', '/v1/health')).body as Record<string, unknown>).pinned).toBe(true)
+
+    // Non-boolean pinned => fail closed.
+    writeFileSync(pinFile, JSON.stringify({ pinned: 'false' }))
+    expect(((await call('GET', '/v1/health')).body as Record<string, unknown>).pinned).toBe(true)
+
+    // Symlink => fail closed.
+    rmSync(pinFile)
+    const target = join(pinDir, 'other.json')
+    writeFileSync(target, JSON.stringify({ pinned: false }))
+    symlinkSync(target, pinFile)
+    expect(((await call('GET', '/v1/health')).body as Record<string, unknown>).pinned).toBe(true)
   })
 
   it('returns 404 and 405 with stable error codes', async () => {

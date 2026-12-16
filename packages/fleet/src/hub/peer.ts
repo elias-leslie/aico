@@ -141,6 +141,8 @@ export class Peer {
   apiVersion: number | null = null
   /** The peer Tether's installed release from its last health answer (null when it names none). */
   release: ReleaseIdentity | null = null
+  /** True when the peer Tether reports an active or unreadable release pin (fail-closed). */
+  pinned = false
   /** The peer Tether's instance from its last health answer. */
   instance: string | null = null
   /** The last update of its Tether to this hub's API, if one was needed. */
@@ -512,6 +514,9 @@ export class Peer {
             issuedAt: typeof release.issuedAt === 'number' ? release.issuedAt : null,
           }
         : null
+    const rawPinned = record(health.body)?.pinned
+    // Absent or explicit false => not pinned; true or any malformed non-boolean => fail closed.
+    this.pinned = rawPinned !== undefined && rawPinned !== false
     const instance = record(health.body)?.instance
     this.instance = typeof instance === 'string' ? instance : null
     const host = record(record(health.body)?.host)

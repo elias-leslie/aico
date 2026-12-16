@@ -1056,6 +1056,28 @@ describe('hub', () => {
       await new Promise((resolve) => setTimeout(resolve, 400))
       expect(calls).toBe(0)
     })
+
+    it('skips both checkBuild and checkRelease when peer health reports pinned: true', async () => {
+      peer.pinned = true
+      peer.release = older
+      let calls = 0
+      const updater = async () => {
+        calls += 1
+        return { code: 0, stdout: '', output: '' }
+      }
+      await startHub({ update: updater })
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      expect(calls).toBe(0)
+      expect(hub.hosts()[0]?.pinned).toBe(true)
+      expect(hub.peerView('vm')?.pinned).toBe(true)
+
+      // Even an older API is skipped while pinned.
+      peer.apiVersion = 20
+      await startHub({ update: updater })
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      expect(calls).toBe(0)
+      expect(hub.hosts()[0]?.pinned).toBe(true)
+    })
   })
 
   describe('a host whose Tether is on an older API', () => {

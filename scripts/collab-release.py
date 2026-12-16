@@ -19,13 +19,32 @@ from pathlib import Path
 
 HOME = Path.home()
 CONFIG = HOME / ".config/aico/collab-release.json"
+PIN_FILE = HOME / ".config/aico/release-pin.json"
 STATE = HOME / ".local/state/aico/collab-release"
+MODE_FILE = STATE / "mode.json"
+OP_FILE = STATE / "op.json"
 BASE = HOME / ".local/lib/aico/collab"
 CURRENT = BASE / "current"
 UNITS = HOME / ".config/systemd/user"
 SERVICES = ("tether@default.service", "aico-web.service", "aico-jobs.service")
 TRIGGERS = ("aico-collab-release.timer", "aico-collab-release.path")
 MANIFEST = "collab-release.json"
+VALID_MODES = ("auto", "manual", "pinned")
+MAX_PIN_REASON_LEN = 160
+SECRET_REASON_RE = re.compile(
+    r"(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|"
+    r"sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"\bBearer\s+[A-Za-z0-9._-]{16,})",
+    re.IGNORECASE,
+)
+SERVICE_UNIT = b"""[Unit]
+Description=Check signed Collab Aico releases
+After=network-online.target tether@default.service aico-web.service
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/lib/aico/collab/updater.py timer
+"""
 DOMAIN = b"aico-collab-release-v1\n"
 # DER SubjectPublicKeyInfo for RFC 8410 id-Ed25519 and a 32-byte public key.
 ED25519 = bytes.fromhex("302a300506032b6570032100")
@@ -77,21 +96,185 @@ def run(*args, error, env=ENV, data=b"", cwd=HOME):
     return result.stdout
 
 
-def atomic(path, body):
+def atomic(path, body, mode=0o600):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         out.write(body)
         out.flush()
         os.fsync(out.fileno())
+    os.chmod(out.name, mode)
     os.replace(out.name, path)
 
 
-def write(path, value):
-    atomic(path, (json.dumps(value, sort_keys=True) + "\n").encode())
+def write(path, value, mode=0o600):
+    atomic(path, (json.dumps(value, sort_keys=True) + "\n").encode(), mode=mode)
 
 
 def read(path):
     return json.loads(path.read_bytes()) if path.exists() else {}
+
+
+def utc_now():
+    return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def validate_reason(raw):
+    if raw is None:
+        return None
+    require(isinstance(raw, str), "Pin reason must be plain text.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    require(len(cleaned) <= MAX_PIN_REASON_LEN,
+            f"Pin reason must be at most {MAX_PIN_REASON_LEN} characters.")
+    require(all(32 <= ord(ch) != 127 for ch in cleaned),
+            "Pin reason must be single-line plain text without control characters.")
+    require(not SECRET_REASON_RE.search(cleaned),
+            "Pin reason must not contain tokens or private keys.")
+    return cleaned
+
+
+def parse_sequence(release_id):
+    if not isinstance(release_id, str):
+        return None
+    match = re.match(r"^(\d+)-[0-9a-f]{12}$", release_id)
+    return int(match[1]) if match else None
+
+
+def installed_meta(active):
+    current = active.get("current") if isinstance(active, dict) else None
+    if not isinstance(current, dict):
+        current = None
+    installed = current.get("id") if current and isinstance(current.get("id"), str) else None
+    commit = current.get("commit") if current and isinstance(current.get("commit"), str) else None
+    if commit and not re.fullmatch(r"[0-9a-f]{40}", commit):
+        commit = None
+    if not commit:
+        meta_file = CURRENT / "release-meta.json"
+        try:
+            if meta_file.is_file():
+                meta = json.loads(meta_file.read_bytes())
+                candidate = meta.get("sourceCommit")
+                if isinstance(candidate, str) and re.fullmatch(r"[0-9a-f]{40}", candidate):
+                    commit = candidate
+        except (OSError, ValueError, TypeError):
+            pass
+    if not commit:
+        ops = HOME / ".local/lib/aico/ops"
+        try:
+            if ops.exists():
+                name = ops.resolve().name
+                if re.fullmatch(r"[0-9a-f]{40}", name):
+                    commit = name
+        except OSError:
+            pass
+    seq = current.get("sequence") if current and type(current.get("sequence")) is int else None
+    if seq is None:
+        seq = parse_sequence(installed)
+    can_rollback = bool(current and isinstance(active, dict) and "previous" in active)
+    return installed, commit, seq, can_rollback
+
+
+def read_pin_state():
+    """Read mode.json and release-pin.json. Fail closed if either exists and is malformed/unreadable."""
+    pin_corrupt = False
+    pin_active = False
+    pin_reason = None
+    pinned_version = None
+
+    if PIN_FILE.exists() or PIN_FILE.is_symlink():
+        try:
+            if PIN_FILE.is_symlink() or not PIN_FILE.is_file():
+                pin_corrupt = True
+            else:
+                doc = json.loads(PIN_FILE.read_bytes())
+                if not isinstance(doc, dict) or type(doc.get("pinned")) is not bool:
+                    pin_corrupt = True
+                elif doc["pinned"] is True:
+                    pin_active = True
+                    reason = doc.get("reason")
+                    if isinstance(reason, str):
+                        pin_reason = reason.strip()[:MAX_PIN_REASON_LEN] or None
+                    version = doc.get("version")
+                    if isinstance(version, str) and version.strip():
+                        pinned_version = version.strip()[:64]
+        except (OSError, ValueError, TypeError):
+            pin_corrupt = True
+
+    mode_doc = None
+    mode_corrupt = False
+    if MODE_FILE.exists() or MODE_FILE.is_symlink():
+        try:
+            if MODE_FILE.is_symlink() or not MODE_FILE.is_file():
+                mode_corrupt = True
+            else:
+                doc = json.loads(MODE_FILE.read_bytes())
+                if not isinstance(doc, dict) or doc.get("mode") not in VALID_MODES:
+                    mode_corrupt = True
+                else:
+                    mode_doc = doc
+        except (OSError, ValueError, TypeError):
+            mode_corrupt = True
+
+    corrupt = pin_corrupt or mode_corrupt
+    if mode_doc and mode_doc["mode"] == "pinned":
+        pin_active = True
+        if pin_reason is None and isinstance(mode_doc.get("pinReason"), str):
+            pin_reason = mode_doc["pinReason"].strip()[:MAX_PIN_REASON_LEN] or None
+        if pinned_version is None and isinstance(mode_doc.get("pinnedVersion"), str):
+            pinned_version = mode_doc["pinnedVersion"].strip()[:64] or None
+
+    if corrupt or pin_active:
+        mode = "pinned"
+    elif not enabled():
+        mode = "disabled"
+    elif mode_doc:
+        mode = mode_doc["mode"]
+    else:
+        # Migration compatibility: already-enrolled guest without mode.json preserves auto mode.
+        mode = "auto"
+
+    return {
+        "mode": mode,
+        "pinned": pin_active or corrupt,
+        "corrupt": corrupt,
+        "pinReason": pin_reason,
+        "pinnedVersion": pinned_version,
+    }
+
+
+def ensure_timer_unit(*, reload_daemon=True):
+    """Ensure aico-collab-release.service invokes `updater.py timer` (not `update`)."""
+    service = UNITS / "aico-collab-release.service"
+    changed = True
+    try:
+        if service.is_file() and service.read_bytes() == SERVICE_UNIT:
+            changed = False
+    except OSError:
+        changed = True
+    if changed:
+        atomic(service, SERVICE_UNIT, mode=0o644)
+        if reload_daemon:
+            systemctl("daemon-reload")
+    return changed
+
+
+def resolve_op_file(op_file):
+    if op_file is None:
+        return None
+    STATE.mkdir(parents=True, exist_ok=True)
+    expected = (STATE / "op.json").resolve()
+    require(not op_file.is_symlink(), "Invalid operation state file.")
+    parent = op_file.parent.resolve()
+    require(parent == expected.parent and op_file.name == expected.name,
+            "Operation state file must be ~/.local/state/aico/collab-release/op.json.")
+    return expected
+
+
+def write_op_state(path, record):
+    if path is None:
+        return
+    write(path, record, mode=0o600)
 
 
 def digest(file):
@@ -422,6 +605,11 @@ def activate(previous, updated):
     try:
         transition(previous.get("current"), updated["current"], undo="held" in updated)
         write(STATE / "active.json", updated)
+        if "held" not in updated and CONFIG.is_file():
+            try:
+                ensure_timer_unit(reload_daemon=True)
+            except ERRORS:
+                pass
     except ERRORS as exc:
         try:
             restore(previous, updated)
@@ -439,15 +627,8 @@ def install_schedule(config):
     validate(config)
     # Keep a bootstrap independent of the checkout and the first activation.
     if not CURRENT.is_symlink():
-        atomic(BASE / "updater.py", Path(__file__).read_bytes())
-    atomic(UNITS / "aico-collab-release.service", b"""[Unit]
-Description=Check signed Collab Aico releases
-After=network-online.target tether@default.service aico-web.service
-[Service]
-Type=oneshot
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 %h/.local/lib/aico/collab/updater.py update
-""")
+        atomic(BASE / "updater.py", Path(__file__).read_bytes(), mode=0o755)
+    atomic(UNITS / "aico-collab-release.service", SERVICE_UNIT, mode=0o644)
     atomic(UNITS / TRIGGERS[0], b"""[Unit]
 Description=Refresh the Collab Aico release at login and while online
 [Timer]
@@ -455,7 +636,7 @@ OnStartupSec=1min
 OnUnitInactiveSec=1h
 [Install]
 WantedBy=timers.target
-""")
+""", mode=0o644)
     atomic(UNITS / TRIGGERS[1], b"""[Unit]
 Description=Refresh the Collab Aico release when network configuration changes
 [Path]
@@ -463,24 +644,44 @@ PathChanged=/etc/resolv.conf
 PathChanged=/run/systemd/netif/links
 [Install]
 WantedBy=default.target
-""")
+""", mode=0o644)
     systemctl("daemon-reload")
     systemctl("enable", "--now", *TRIGGERS)
     write(CONFIG, config)
+
+
+def enforce_pin_unlocked(action):
+    """Fail-closed pin check called under flock before mutating or activating releases."""
+    pin = read_pin_state()
+    if pin["corrupt"]:
+        raise Fault("Release pin or mode state is unreadable or malformed. Run 'mode manual' or 'mode auto' to reset.")
+    if pin["pinned"]:
+        if action == "rollback":
+            raise Fault("Updates are pinned. Unpin with 'mode manual' or 'mode auto' before rolling back.")
+        return pin
+    return None
 
 
 def follow(action, active, temp):
     current = active.get("current")
     installed = current and current["id"]
     if action == "rollback":
+        enforce_pin_unlocked("rollback")
         require(current and "previous" in active, "There is no earlier release to restore.")
         if busy():
-            return "Ready to update", installed, "Close live Tether sessions before rollback."
+            return "Deferred", installed, None, "Close live Tether sessions before rollback."
         previous = active.get("previous")
         updated = dict(active, current=previous, held=installed)
         del updated["previous"]
         activate(active, updated)
-        return "Ready to update", installed, "Previous version restored. Waiting for a newer release."
+        return "Ready to update", installed, current.get("commit"), "Previous version restored. Waiting for a newer release."
+    if action == "update":
+        pinned = enforce_pin_unlocked("update")
+        if pinned is not None:
+            prior = read(STATE / "status.json")
+            detail = (f"Updates are pinned: {pinned['pinReason']}"
+                      if pinned["pinReason"] else "Updates are pinned. Unpin before updating.")
+            return "Pinned", prior.get("available"), prior.get("availableCommit"), detail
     config = validate(read(CONFIG))
     fetch = channel(config)
     fetch(MANIFEST, temp / MANIFEST)
@@ -488,20 +689,36 @@ def follow(action, active, temp):
     release = verify(envelope, config["keys"], temp)
     sequence = release["sequence"]
     sha = release["sha256"]
-    candidate = f"{sequence}-{release['commit'][:12]}"
+    commit = release["commit"]
+    candidate = f"{sequence}-{commit[:12]}"
     require(sequence > active.get("sequence", 0)
             or (sequence == active.get("sequence") and sha == active.get("sha256")
                 and candidate == active.get("id")), "Stale or conflicting release sequence.")
+    pin_state = read_pin_state()
     if installed == candidate:
         require(CURRENT.resolve() == BASE / "releases" / current["folder"] and CURRENT.is_dir(),
                 "The installed release pointer has changed.")
-        return "Current", candidate, "The installed version matches the signed release."
+        if pin_state["pinned"] and not pin_state["corrupt"]:
+            detail = (f"Pinned: {pin_state['pinReason']}"
+                      if pin_state["pinReason"] else "Updates are pinned.")
+            return "Pinned", candidate, commit, detail
+        return "Current", candidate, commit, "The installed version matches the signed release."
     if candidate == active.get("held"):
-        return "Ready to update", candidate, "Rolled back locally. Waiting for a newer release."
+        if pin_state["pinned"] and not pin_state["corrupt"]:
+            detail = (f"Pinned: {pin_state['pinReason']}"
+                      if pin_state["pinReason"] else "Updates are pinned.")
+            return "Pinned", candidate, commit, detail
+        return "Ready to update", candidate, commit, "Rolled back locally. Waiting for a newer release."
     if action == "check":
-        return "Ready to update", candidate, "Verified a newer signed manifest."
+        if pin_state["corrupt"]:
+            raise Fault("Release pin or mode state is unreadable or malformed. Run 'mode manual' or 'mode auto' to reset.")
+        if pin_state["pinned"]:
+            detail = (f"Pinned: {pin_state['pinReason']}"
+                      if pin_state["pinReason"] else "Updates are pinned; newer release verified.")
+            return "Pinned", candidate, commit, detail
+        return "Ready to update", candidate, commit, "Verified a newer signed manifest."
     if busy():
-        return "Ready to update", candidate, "Waiting for live Tether sessions to finish."
+        return "Deferred", candidate, commit, "Waiting for live Tether sessions to finish."
     asset = temp / "payload"
     fetch(f"{sha}.tar.gz", asset)
     require(asset.stat().st_size == release["size"] and digest(asset) == sha,
@@ -514,14 +731,27 @@ def follow(action, active, temp):
         build(root, release, guest=True)
         write(root / MANIFEST, envelope)
         if busy():
-            return "Ready to update", candidate, "A session started during the build. Update deferred."
-        updated = {"current": {"id": candidate, "folder": root.name}, "previous": current,
-                   "sequence": sequence, "sha256": sha, "id": candidate}
+            return "Deferred", candidate, commit, "A session started during the build. Update deferred."
+        # Re-check pin right before activation under the lock.
+        if enforce_pin_unlocked("update") is not None:
+            return "Pinned", candidate, commit, "Updates were pinned during the build. Activation skipped."
+        updated = {
+            "current": {
+                "id": candidate,
+                "folder": root.name,
+                "commit": commit,
+                "sequence": sequence,
+            },
+            "previous": current,
+            "sequence": sequence,
+            "sha256": sha,
+            "id": candidate,
+        }
         activate(active, updated)
     finally:
         if root != CURRENT.resolve() and not (STATE / "pending.json").exists():
             shutil.rmtree(root)
-    return "Current", candidate, "Installed and verified Aico, Tether and the native guard."
+    return "Current", candidate, commit, "Installed and verified Aico, Tether and the native guard."
 
 
 def enabled():
@@ -529,11 +759,138 @@ def enabled():
 
 
 def status():
-    result = read(STATE / "status.json")
-    if not result or not enabled():
-        result.update(state="Disabled", detail="Automatic updates are off.", available=None, checkedAt=None)
-    current = read(STATE / "active.json").get("current")
-    return dict(result, enabled=enabled(), platform=HOST, installed=current and current["id"])
+    result = {}
+    try:
+        raw = read(STATE / "status.json")
+        if isinstance(raw, dict):
+            result = raw
+    except (OSError, ValueError):
+        result = {}
+    try:
+        active = read(STATE / "active.json")
+    except (OSError, ValueError):
+        active = {}
+    installed, installed_commit, installed_sequence, can_rollback = installed_meta(active)
+    pin = read_pin_state()
+    is_enabled = enabled()
+    available = result.get("available") if isinstance(result.get("available"), str) else None
+    raw_avail_commit = result.get("availableCommit")
+    available_commit = (
+        raw_avail_commit
+        if isinstance(raw_avail_commit, str) and re.fullmatch(r"[0-9a-f]{40}", raw_avail_commit)
+        else None
+    )
+    checked_at = result.get("checkedAt") if isinstance(result.get("checkedAt"), str) else None
+    state = result.get("state") if isinstance(result.get("state"), str) else None
+    detail = result.get("detail") if isinstance(result.get("detail"), str) else ""
+
+    if pin["corrupt"]:
+        state = "Fault"
+        detail = "Release pin or mode state is unreadable or malformed."
+    elif pin["pinned"]:
+        state = "Pinned"
+        if not detail or detail == "Automatic updates are off.":
+            detail = (f"Pinned: {pin['pinReason']}"
+                      if pin["pinReason"] else "Updates are pinned.")
+    elif not is_enabled or not state:
+        state = "Disabled"
+        detail = "Automatic updates are off."
+        available = None
+        available_commit = None
+        checked_at = None
+
+    return {
+        "platform": HOST,
+        "enabled": is_enabled,
+        "mode": pin["mode"],
+        "state": state,
+        "installed": installed,
+        "installedCommit": installed_commit,
+        "installedSequence": installed_sequence,
+        "available": available,
+        "availableCommit": available_commit,
+        "pinReason": pin["pinReason"],
+        "pinnedVersion": pin["pinnedVersion"],
+        "canRollback": can_rollback,
+        "detail": detail,
+        "checkedAt": checked_at,
+    }
+
+
+def apply_mode(mode_value, reason_raw, active):
+    require(mode_value in VALID_MODES, "Mode must be auto, manual, or pinned.")
+    reason = validate_reason(reason_raw) if mode_value == "pinned" else None
+    now = utc_now()
+    installed, installed_commit, _, _ = installed_meta(active)
+    if mode_value == "pinned":
+        pinned_version = installed or installed_commit
+        write(PIN_FILE, {
+            "pinned": True,
+            "version": pinned_version,
+            "reason": reason,
+            "updatedAt": now,
+        })
+        if CONFIG.is_file() or MODE_FILE.exists() or STATE.is_dir():
+            write(MODE_FILE, {
+                "mode": "pinned",
+                "pinnedVersion": pinned_version,
+                "pinReason": reason,
+                "updatedAt": now,
+            })
+        if CONFIG.is_file() and (UNITS / "aico-collab-release.service").exists():
+            try:
+                ensure_timer_unit(reload_daemon=True)
+            except ERRORS:
+                pass
+        detail = f"Pinned: {reason}" if reason else "Updates are pinned."
+        base = status()
+        result = dict(base, mode="pinned", state="Pinned", pinReason=reason,
+                      pinnedVersion=pinned_version, detail=detail)
+        if CONFIG.is_file():
+            write(STATE / "status.json", result)
+        return result
+
+    require(enabled(), "No signed release channel is enabled on this host.")
+    PIN_FILE.unlink(missing_ok=True)
+    write(MODE_FILE, {
+        "mode": mode_value,
+        "pinnedVersion": None,
+        "pinReason": None,
+        "updatedAt": now,
+    })
+    ensure_timer_unit(reload_daemon=True)
+    base = status()
+    prior_state = base.get("state")
+    available = base.get("available")
+    available_commit = base.get("availableCommit")
+    if prior_state in ("Pinned", "Fault", "Disabled", None):
+        if available and available != installed:
+            next_state = "Ready to update"
+            next_detail = (
+                "Switched to manual mode. Newer release is ready to install."
+                if mode_value == "manual"
+                else "Switched to automatic mode. Newer release is ready to install."
+            )
+        elif installed:
+            next_state = "Current"
+            next_detail = (
+                "Switched to manual mode."
+                if mode_value == "manual"
+                else "Switched to automatic mode."
+            )
+        else:
+            next_state = "Ready to update" if available else "Fault"
+            next_detail = "Run check to verify the latest signed release."
+    else:
+        next_state = prior_state
+        next_detail = base.get("detail") or (
+            "Switched to manual mode." if mode_value == "manual" else "Switched to automatic mode."
+        )
+    result = dict(base, mode=mode_value, state=next_state, available=available,
+                  availableCommit=available_commit, pinReason=None, pinnedVersion=None,
+                  detail=next_detail)
+    write(STATE / "status.json", result)
+    return result
 
 
 def execute(args):
@@ -541,46 +898,134 @@ def execute(args):
         return status()
     STATE.mkdir(parents=True, exist_ok=True)
     BASE.mkdir(parents=True, exist_ok=True)
-    with (STATE / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        active = read(STATE / "active.json")
+    op_path = resolve_op_file(getattr(args, "op_file", None))
+    op_record = None
+    if op_path is not None:
         try:
-            if args.action == "disable":
-                if enabled():
-                    systemctl("disable", "--now", *TRIGGERS)
-                    atomic(STATE / "disabled", b"")
-                    write(STATE / "status.json", status())
-                return status()
-            if args.action == "enable":
-                install_schedule(read(args.config))
-                (STATE / "disabled").unlink(missing_ok=True)
-            if not enabled():
-                return status()
-            port()
-            pending = STATE / "pending.json"
-            if pending.exists():
-                if read(pending) != active:
-                    require(args.action != "check", "Interrupted activation. Run the updater to recover.")
-                    # An interrupted switch may have left Tether down. If it
-                    # came back up, respect sessions started in the meantime.
-                    service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
-                    if service not in (b"inactive", b"failed"):
-                        require(not busy(), "Recovery deferred until live Tether sessions finish.")
-                    restore(active, read(pending))
+            existing_op = read(op_path)
+        except (OSError, ValueError):
+            existing_op = {}
+        if (isinstance(existing_op, dict) and isinstance(existing_op.get("id"), str)
+                and existing_op.get("action") == args.action
+                and isinstance(existing_op.get("startedAt"), str)):
+            op_record = dict(existing_op, status="running", finishedAt=None)
+        else:
+            op_record = {
+                "id": hashlib.sha256(utc_now().encode()).hexdigest()[:16],
+                "action": args.action,
+                "startedAt": utc_now(),
+                "finishedAt": None,
+                "status": "running",
+                "detail": f"Running {args.action}...",
+            }
+        write_op_state(op_path, op_record)
+
+    result = None
+    try:
+        with (STATE / "lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            active = read(STATE / "active.json")
+            try:
+                if args.action == "disable":
+                    if enabled():
+                        systemctl("disable", "--now", *TRIGGERS)
+                        atomic(STATE / "disabled", b"")
+                        write(STATE / "status.json", status())
+                    result = status()
+                    return result
+                if args.action == "mode":
+                    try:
+                        result = apply_mode(args.value, args.reason, active)
+                    except Fault as exc:
+                        result = {"state": "Fault", "detail": str(exc)}
+                    return result
+                if args.action == "rollback":
+                    pin = read_pin_state()
+                    if pin["pinned"] and not pin["corrupt"]:
+                        result = {
+                            "state": "Fault",
+                            "detail": "Updates are pinned. Unpin with 'mode manual' or 'mode auto' before rolling back.",
+                        }
+                        return result
+                effective_action = args.action
+                if args.action == "enable":
+                    enable_mode = getattr(args, "mode", "manual") or "manual"
+                    require(enable_mode in ("manual", "auto"), "Enable mode must be manual or auto.")
+                    install_schedule(read(args.config))
+                    (STATE / "disabled").unlink(missing_ok=True)
+                    PIN_FILE.unlink(missing_ok=True)
+                    write(MODE_FILE, {
+                        "mode": enable_mode,
+                        "pinnedVersion": None,
+                        "pinReason": None,
+                        "updatedAt": utc_now(),
+                    })
+                    # CRITICAL: manual-mode enrollment checks only; never installs automatically.
+                    effective_action = "check" if enable_mode == "manual" else "update"
+                elif args.action == "timer":
+                    if not enabled():
+                        result = status()
+                        return result
+                    pin = read_pin_state()
+                    if pin["corrupt"]:
+                        raise Fault("Release pin or mode state is unreadable or malformed.")
+                    if pin["pinned"] or pin["mode"] in ("pinned", "disabled"):
+                        result = status()
+                        return result
+                    effective_action = "check" if pin["mode"] == "manual" else "update"
+
+                if not enabled():
+                    result = status()
+                    return result
+                port()
+                pending = STATE / "pending.json"
+                if pending.exists():
+                    if read(pending) != active:
+                        require(effective_action != "check",
+                                "Interrupted activation. Run the updater to recover.")
+                        # An interrupted switch may have left Tether down. If it
+                        # came back up, respect sessions started in the meantime.
+                        service = systemctl("show", "--property=ActiveState", "--value", SERVICES[0]).strip()
+                        if service not in (b"inactive", b"failed"):
+                            require(not busy(), "Recovery deferred until live Tether sessions finish.")
+                        restore(active, read(pending))
+                        pending.unlink()
+                        raise Fault("Recovered the previous installation after an interrupted update.")
                     pending.unlink()
-                    raise Fault("Recovered the previous installation after an interrupted update.")
-                pending.unlink()
-            with tempfile.TemporaryDirectory(dir=STATE) as work:
-                state, available, detail = follow(args.action, active, Path(work))
-        except Offline:
-            state, available, detail = "Offline", None, "Release source offline. Keeping the local installation."
-        except ERRORS as exc:
-            state, available = "Fault", None
-            detail = str(exc) if isinstance(exc, Fault) else "Invalid release data or missing guest tools."
-        result = dict(status(), state=state, available=available, detail=detail,
-                      checkedAt=datetime.datetime.now(datetime.UTC).isoformat())
-        write(STATE / "status.json", result)
-        return result
+                with tempfile.TemporaryDirectory(dir=STATE) as work:
+                    state, available, available_commit, detail = follow(effective_action, active, Path(work))
+            except Offline:
+                state, available, available_commit, detail = (
+                    "Offline", None, None, "Release source offline. Keeping the local installation."
+                )
+            except ERRORS as exc:
+                state, available, available_commit = "Fault", None, None
+                detail = str(exc) if isinstance(exc, Fault) else "Invalid release data or missing guest tools."
+            result = dict(
+                status(),
+                state=state,
+                available=available,
+                availableCommit=available_commit,
+                detail=detail,
+                checkedAt=utc_now(),
+            )
+            write(STATE / "status.json", result)
+            return result
+    finally:
+        if op_path is not None and op_record is not None:
+            res_state = result.get("state") if isinstance(result, dict) else "Fault"
+            raw_detail = result.get("detail") if isinstance(result, dict) else None
+            res_detail = raw_detail if isinstance(raw_detail, str) else "Operation failed."
+            failed = res_state in ("Fault", "Offline", "Disabled") or (
+                args.action in ("update", "rollback") and res_state == "Pinned"
+            )
+            clean_detail = re.sub(r"[\x00-\x1f\x7f]+", " ", res_detail).strip()[:240]
+            op_record.update(
+                finishedAt=utc_now(),
+                status="failed" if failed else "done",
+                detail=clean_detail,
+            )
+            write_op_state(op_path, op_record)
 
 
 def main():
@@ -593,10 +1038,17 @@ def main():
     packer.add_argument("--signing-key", type=Path, required=True)
     packer.add_argument("--out", type=Path, required=True)
     packer.add_argument("--team", type=Path)
-    enable = actions.add_parser("enable", help="Opt in, install user triggers and update now.")
+    enable = actions.add_parser("enable", help="Opt in and install user triggers (defaults to manual mode).")
     enable.add_argument("--config", required=True, type=Path)
-    for name in ("disable", "status", "check", "update", "rollback"):
+    enable.add_argument("--mode", choices=("manual", "auto"), default="manual")
+    mode_cmd = actions.add_parser("mode", help="Switch update mode (auto, manual, or pinned).")
+    mode_cmd.add_argument("value", choices=VALID_MODES)
+    mode_cmd.add_argument("--reason", default=None)
+    for name in ("disable", "status", "timer"):
         actions.add_parser(name)
+    for name in ("check", "update", "rollback"):
+        sub = actions.add_parser(name)
+        sub.add_argument("--op-file", type=Path, default=None)
     args = parser.parse_args()
     try:
         result = pack(args) if args.action == "pack" else execute(args)

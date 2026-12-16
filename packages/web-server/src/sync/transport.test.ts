@@ -1394,4 +1394,91 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       collab.web.close()
     }
   })
+
+  it('exchanges sanitized /sync/hello release metadata via SyncLoop while staying compatible with fa6413c5 peers', async () => {
+    const local = openHost('davion-sidarli')
+    const remote = openHost('collab-nate-mbp')
+    const legacy = openHost('collab-legacy')
+    const remoteSock = join(root, 'rel-remote.sock')
+    const legacySock = join(root, 'rel-legacy.sock')
+    const sha = 'd'.repeat(40)
+    const remoteServer = createSyncServer({
+      hostName: remote.name,
+      handles: [remote.handles.web],
+      blobsDir: join(root, 'rel-r-blobs'),
+      now: remote.clock.now,
+      nudged: () => {},
+      releaseSnapshot: () =>
+        ({
+          commit: sha,
+          sequence: 3,
+          teamVersion: 2,
+          mode: 'manual',
+          state: 'Ready to update',
+          available: '4-eeeeeeeeeeee',
+          pinReason: 'SECRET_REASON',
+          ghConfigDir: '/home/nate/.config/gh-secret',
+        }) as never,
+    })
+    const legacyServer = createSyncServer({
+      hostName: legacy.name,
+      handles: [legacy.handles.web],
+      blobsDir: join(root, 'rel-l-blobs'),
+      now: legacy.clock.now,
+      nudged: () => {},
+      // fa6413c5 peer: no releaseSnapshot provider.
+    })
+    await listenUnix(remoteServer, remoteSock)
+    await listenUnix(legacyServer, legacySock)
+    const loop = new SyncLoop({
+      notes: local.handles.notes,
+      web: local.handles.web,
+      blobsDir: join(root, 'rel-local-blobs'),
+      peers: () => [
+        { name: 'collab-nate-mbp', socket: remoteSock, databases: ['web'] },
+        { name: 'collab-legacy', socket: legacySock, databases: ['web'] },
+      ],
+      connect: (peer) => unixPeer(peer.socket, { idleMs: 2_000, fleetPeer: peer.name }),
+      now: local.clock.now,
+      tombstoneMs: 180 * DAY,
+      maxAheadMs: DAY,
+      blobGraceMs: 7 * DAY,
+      intervalMs: 60_000,
+      watchMs: 60_000,
+      log: () => {},
+    })
+    try {
+      await loop.run()
+      const statuses = loop.status()
+      const nate = statuses.find((s) => s.name === 'collab-nate-mbp')
+      const old = statuses.find((s) => s.name === 'collab-legacy')
+      expect(nate?.state).toBe('ok')
+      expect(nate?.release).toEqual({
+        commit: sha,
+        sequence: 3,
+        teamVersion: 2,
+        mode: 'manual',
+        state: 'Ready to update',
+        available: '4-eeeeeeeeeeee',
+      })
+      expect(nate?.releaseObservedAt).toBe(local.clock.now())
+      expect(JSON.stringify(nate)).not.toContain('SECRET_REASON')
+      expect(JSON.stringify(nate)).not.toContain('gh-secret')
+
+      expect(old?.state).toBe('ok')
+      expect(old?.release).toBeUndefined()
+      expect(old?.releaseObservedAt).toBeUndefined()
+    } finally {
+      remoteServer.close()
+      remoteServer.closeAllConnections()
+      legacyServer.close()
+      legacyServer.closeAllConnections()
+      local.notes.close()
+      local.web.close()
+      remote.notes.close()
+      remote.web.close()
+      legacy.notes.close()
+      legacy.web.close()
+    }
+  })
 })

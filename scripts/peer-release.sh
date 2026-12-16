@@ -1,36 +1,148 @@
 #!/usr/bin/env bash
-# Keep a standalone full peer (CT 190) on what the workstation runs. The aico-jobs job peer-release
-# (packages/jobs/data/jobs.json) runs this after routine deploys; by hand:
+# Keep a standalone full peer (CT 190) or hosted collab guest on what the workstation runs.
+# The aico-jobs jobs peer-release / peer-release-collab-kasadis-gem (packages/jobs/data/jobs.json)
+# run this after routine deploys; by hand:
 #
-#   scripts/peer-release.sh <ssh-host> <fleet-machine>     e.g. aico-gem aico
+#   scripts/peer-release.sh <ssh-host> <fleet-machine>              e.g. aico-gem aico
+#   scripts/peer-release.sh --collab-build <fleet-machine>          e.g. --collab-build collab-kasadis-gem
+#     [--fleet-socket PATH] [--collab-dir PATH]
 #
-# - The Aico release: the newest accepted deploy's (releases/.accepted, written by `aico deploy`). A
-#   deploy builds only what changed and carries every other package's build over from an earlier release
-#   with no source change since, so each accepted release holds everything a peer runs, including an ops,
-#   jobs or CLI-only one. Without that file (before the first such deploy) it is the release the web app runs.
-#   When the peer runs another commit, scripts/deploy-remote.sh sends it (and keeps the peer's Tether when
-#   that release built none).
-# - Tether: the workstation's installed, signed Tether goes over the fleet link with
-#   `tether fleet push-update`; the peer installs it only when it differs and is newer.
-# - The tools st shells out to that are no part of the release: aico-hook and the browser runtime
-#   (scripts/peer-tools.sh; a no-op when the peer already has them).
+# - Checks receiver ~/.config/aico/release-pin.json BEFORE deploying (pinned or malformed =>
+#   calm message, exit 0, never fails/alerts).
+# - In normal mode: deploys accepted full release via SSH, pushes signed Tether over Fleet,
+#   and runs peer-tools.sh.
+# - In --collab-build mode: strictly uses Fleet transport (deploy-remote.sh --collab-build
+#   --fleet-socket), never SSH full-owner artifacts, never owner peer-tools.sh, and never
+#   transfers personal context. Preserves calm exit 0 when the host is powered off / away.
 # While a deploy holds this machine's releases lock, the run does nothing and the next one sends it.
 # The last line says what happened (the job's Status meaning).
 set -euo pipefail
 
-HOST="${1:?usage: scripts/peer-release.sh <ssh-host> <fleet-machine>}"
-MACHINE="${2:?usage: scripts/peer-release.sh <ssh-host> <fleet-machine>}"
+COLLAB_BUILD=0
+FLEET_SOCKET=""
+COLLAB_DIR="${AICO_COLLAB_BUILD_DIR:-}"
+OP_FILE=""
+POSITIONAL=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --collab-build)
+      COLLAB_BUILD=1
+      ;;
+    --fleet-socket)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "peer-release: --fleet-socket needs a socket path" >&2; exit 2; }
+      FLEET_SOCKET="$2"
+      shift
+      ;;
+    --collab-dir)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "peer-release: --collab-dir needs a directory path" >&2; exit 2; }
+      COLLAB_DIR="$2"
+      shift
+      ;;
+    --op-file)
+      [ $# -ge 2 ] && [ -n "$2" ] || { echo "peer-release: --op-file needs a path" >&2; exit 2; }
+      OP_FILE="$2"
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    -*)
+      echo "peer-release: unknown argument: $1" >&2
+      exit 2
+      ;;
+    *)
+      POSITIONAL+=("$1")
+      ;;
+  esac
+  shift
+done
+
+if [ "$COLLAB_BUILD" = 1 ]; then
+  if [ "${#POSITIONAL[@]}" -eq 1 ]; then
+    HOST="${POSITIONAL[0]}"
+    MACHINE="${POSITIONAL[0]}"
+  elif [ "${#POSITIONAL[@]}" -eq 2 ]; then
+    HOST="${POSITIONAL[0]}"
+    MACHINE="${POSITIONAL[1]}"
+  else
+    echo "usage: scripts/peer-release.sh --collab-build <fleet-machine> [--fleet-socket PATH] [--collab-dir PATH]" >&2
+    exit 2
+  fi
+else
+  HOST="${POSITIONAL[0]:?usage: scripts/peer-release.sh <ssh-host> <fleet-machine>}"
+  MACHINE="${POSITIONAL[1]:?usage: scripts/peer-release.sh <ssh-host> <fleet-machine>}"
+fi
+
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELEASES="${AICO_RELEASES_DIR:-$HOME/.local/lib/aico/releases}"
 TETHER="${TETHER_BIN:-$HOME/.local/bin/tether}"
 TETHER_LIB="${TETHER_LIB_DIR:-$HOME/.local/lib/tether}"
 
+if [ "$COLLAB_BUILD" = 1 ] && [ -z "$FLEET_SOCKET" ]; then
+  FLEET_SOCKET="${AICO_FLEET_SOCKET:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/aico/fleet/$MACHINE/exec.sock}"
+fi
+
+OP_LAST_MSG=""
+say_exit() {
+  OP_LAST_MSG="$1"
+  echo "$1"
+  exit "$2"
+}
+
+COLLAB_TMP=""
+on_exit() {
+  local code=$?
+  [ -z "$COLLAB_TMP" ] || rm -rf "$COLLAB_TMP"
+  if [ -n "$OP_FILE" ]; then
+    python3 - "$OP_FILE" "$MACHINE" "$code" "$OP_LAST_MSG" <<'PY' || true
+import datetime, json, os, re, sys, tempfile
+from pathlib import Path
+raw_path, machine, code_str, msg = sys.argv[1:5]
+code = int(code_str)
+state_root = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+expected_dir = (state_root / "aico/collab-release/peer-ops").resolve()
+target = Path(raw_path)
+if target.is_symlink():
+    sys.exit(0)
+if target.parent.resolve() != expected_dir or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}\.json", target.name):
+    sys.exit(0)
+existing = {}
+try:
+    if target.is_file():
+        parsed = json.loads(target.read_bytes())
+        if isinstance(parsed, dict):
+            existing = parsed
+except Exception:
+    existing = {}
+now = datetime.datetime.now(datetime.UTC).isoformat()
+clean = re.sub(r"[\x00-\x1f\x7f]+", " ", msg or "").strip()[:200]
+if not clean:
+    clean = f"Updated {machine}." if code == 0 else f"Update failed for {machine}."
+record = {
+    "id": existing.get("id") if isinstance(existing.get("id"), str) else machine,
+    "startedAt": existing.get("startedAt") if isinstance(existing.get("startedAt"), str) else now,
+    "finishedAt": now,
+    "status": "done" if code == 0 else "failed",
+    "detail": clean,
+}
+target.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+    out.write((json.dumps(record, sort_keys=True) + "\n").encode())
+    out.flush()
+    os.fsync(out.fileno())
+os.chmod(out.name, 0o600)
+os.replace(out.name, target)
+PY
+  fi
+}
+trap on_exit EXIT
+
 mkdir -p "$RELEASES"
 # Shared: a deploy (exclusive) waits for this run, and this run never starts during a deploy.
 exec 9>>"$RELEASES/.deploy.flock"
 flock -s -n 9 || {
-  echo "A deploy is running here; the next run sends its release to $MACHINE."
-  exit 0
+  say_exit "A deploy is running here; the next run sends its release to $MACHINE." 0
 }
 
 want="$(tr -d '[:space:]' <"$RELEASES/.accepted" 2>/dev/null || true)"
@@ -39,22 +151,120 @@ if [ -z "$want" ]; then
   want="$(basename "$(dirname "$(dirname "$web")")")"
 fi
 [[ "$want" =~ ^[0-9a-f]{40}$ ]] || {
-  echo "Not sent: no accepted release folder here (${want:-none})"
-  exit 1
+  say_exit "Not sent: no accepted release folder here (${want:-none})" 1
 }
+
+remote_sh() {
+  if [ "$COLLAB_BUILD" = 1 ]; then
+    "$TETHER" fleet exec "$FLEET_SOCKET" -- bash -c "$1"
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" "$1"
+  fi
+}
+
 # Off or restarting isn't a failed release: say so and let the next run send it. Any other failure stays one.
 stop_if_away() {
   local code=0
-  ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" true >/dev/null 2>&1 || code=$?
+  if [ "$COLLAB_BUILD" = 1 ]; then
+    "$TETHER" fleet exec "$FLEET_SOCKET" -- true >/dev/null 2>&1 || code=$?
+  else
+    ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" true >/dev/null 2>&1 || code=$?
+  fi
   [ "$code" -eq 255 ] || return 0
-  echo "$MACHINE isn't answering; the next run sends its release."
-  exit 0
+  say_exit "$MACHINE isn't answering; the next run sends its release." 0
 }
-have="$(ssh -o BatchMode=yes -o ConnectTimeout=10 "$HOST" 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')" || {
+
+# Check receiver's release-pin.json BEFORE deploying (fail-closed, calm exit 0).
+# shellcheck disable=SC2016
+pin_status="$(remote_sh 'python3 -c '\''
+import json, os, sys
+from pathlib import Path
+p = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "aico" / "release-pin.json"
+if not p.exists() and not p.is_symlink():
+    print("unpinned")
+    sys.exit(0)
+try:
+    if p.is_symlink() or not p.is_file():
+        print("corrupt")
+        sys.exit(0)
+    doc = json.loads(p.read_bytes())
+    if not isinstance(doc, dict) or type(doc.get("pinned")) is not bool:
+        print("corrupt")
+        sys.exit(0)
+    if doc["pinned"]:
+        reason = doc.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            print("pinned:" + " ".join(reason.strip().split())[:160])
+        else:
+            print("pinned")
+    else:
+        print("unpinned")
+except Exception:
+    print("corrupt")
+'\''')" || {
   code=$?
   stop_if_away
   exit "$code"
 }
+case "$pin_status" in
+  unpinned) ;;
+  pinned:*)
+    say_exit "$MACHINE is pinned (${pin_status#pinned:}); skipping release." 0
+    ;;
+  pinned)
+    say_exit "$MACHINE is pinned; skipping release." 0
+    ;;
+  *)
+    say_exit "$MACHINE has an unreadable release pin; skipping release." 0
+    ;;
+esac
+
+# shellcheck disable=SC2016
+have="$(remote_sh 'basename "$(readlink -f "$HOME/.local/lib/aico/ops")"')" || {
+  code=$?
+  stop_if_away
+  exit "$code"
+}
+
+prepare_collab_build() {
+  local target_dir="$1"
+  if [ -n "$COLLAB_DIR" ]; then
+    printf '%s\n' "$COLLAB_DIR"
+    return 0
+  fi
+  local cached="$RELEASES/.collab-builds/$want"
+  if [ -d "$cached/.git" ] && [ -f "$cached/packages/web-server/dist/aico-web.mjs" ] &&
+    [ -f "$cached/packages/web-frontend/out/index.html" ] &&
+    [ -f "$cached/team/toolkit/manifest.json" ]; then
+    printf '%s\n' "$cached"
+    return 0
+  fi
+  local repo_root="${AICO_REPO_ROOT:-$(cd "$HERE/.." && pwd)}"
+  local team_project="${AICO_COLLAB_TEAM_PROJECT:-seeyousunday}"
+  local work="$target_dir"
+  bash "$HERE/collab-team.sh" --pack "$work/team" --root "$repo_root" --project "$team_project" >&2
+  (cd "$repo_root" && python3 "$HERE/collab-bundle.py" --commit "$want" --team "$work/team" --out "$work/Aico.bundle") >&2
+  git clone --quiet --template= "$work/Aico.bundle" "$work/build" >&2
+  local isolated="$work/isolated"
+  mkdir -p "$isolated"
+  local hook_id
+  hook_id="$(git -C "$work/build" rev-parse HEAD)"
+  (
+    cd "$work/build"
+    HOME="$isolated" NEXT_TELEMETRY_DISABLED=1 bash scripts/install.sh --skip-systemd >&2
+    HOME="$isolated" AICO_HOOK_REL="$hook_id" bash native/hook/install.sh --binary-only >&2
+  )
+  mkdir -p "$work/build/.home/.local"
+  mv "$isolated/.local/lib" "$work/build/.home/.local/lib"
+  mkdir -p "$RELEASES/.collab-builds"
+  if [ ! -e "$cached" ]; then
+    mv "$work/build" "$cached"
+    printf '%s\n' "$cached"
+  else
+    printf '%s\n' "$work/build"
+  fi
+}
+
 release="already ran ${want:0:8}"
 if [ "$have" != "$want" ]; then
   if command -v nightshift >/dev/null; then
@@ -62,22 +272,33 @@ if [ "$have" != "$want" ]; then
       --reason "Aico release ${want:0:8} to $MACHINE (peer-release job: copy, install --prebuilt, restart Aico units)" >/dev/null ||
       echo "peer-release: could not declare the change to Nightshift; deploying anyway" >&2
   fi
-  "$HERE/deploy-remote.sh" "$HOST" --sha "$want" || {
-    code=$?
-    stop_if_away
-    exit "$code"
-  }
+  if [ "$COLLAB_BUILD" = 1 ]; then
+    COLLAB_TMP="$(mktemp -d "${TMPDIR:-/tmp}/aico-collab-build.XXXXXX")"
+    collab_snapshot="$(prepare_collab_build "$COLLAB_TMP")"
+    "$HERE/deploy-remote.sh" "$MACHINE" --sha "$want" --fleet-socket "$FLEET_SOCKET" --collab-build "$collab_snapshot" || {
+      code=$?
+      stop_if_away
+      exit "$code"
+    }
+  else
+    "$HERE/deploy-remote.sh" "$HOST" --sha "$want" || {
+      code=$?
+      stop_if_away
+      exit "$code"
+    }
+  fi
   release="now runs ${want:0:8} (was ${have:0:8})"
 fi
 
 tether="$("$TETHER" fleet push-update "$MACHINE" "$TETHER_LIB" 2>&1 | tail -n 1)" || {
   stop_if_away
-  echo "$MACHINE $release, but its Tether update failed: $tether"
-  exit 1
+  say_exit "$MACHINE $release, but its Tether update failed: $tether" 1
 }
+if [ "$COLLAB_BUILD" = 1 ]; then
+  say_exit "$MACHINE $release. Tether: ${tether:-sent}." 0
+fi
 tools="$("$HERE/peer-tools.sh" "$HOST" 2>&1 | tail -n 1)" || {
   stop_if_away
-  echo "$MACHINE $release. Tether: ${tether:-sent}. Peer tools failed: $tools"
-  exit 1
+  say_exit "$MACHINE $release. Tether: ${tether:-sent}. Peer tools failed: $tools" 1
 }
-echo "$MACHINE $release. Tether: ${tether:-sent}. ${tools#"$HOST "}"
+say_exit "$MACHINE $release. Tether: ${tether:-sent}. ${tools#"$HOST "}" 0

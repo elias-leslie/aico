@@ -404,6 +404,7 @@ export class Hub {
       canWake: Boolean(peer.entry.wake),
       canSleep: peer.entry.sleep !== null,
       ...(peer.entry.peerHub ? { peerHub: true } : {}),
+      ...(peer.pinned ? { pinned: true } : {}),
     }))
   }
 
@@ -419,6 +420,8 @@ export class Hub {
   private checkRelease(peer: Peer): void {
     // Independent collaborator hubs manage their own releases; never auto-overwrite them.
     if (peer.entry.peerHub) return
+    // A pinned host refuses automatic Tether updates (fail-closed).
+    if (peer.pinned) return
     // The production updater sends only verified, signed releases.
     const from = peer.apiVersion
     if (
@@ -447,6 +450,7 @@ export class Hub {
   private checkBuild(peer: Peer): void {
     if (peer.entry.peerHub) return
     const name = peer.name
+    if (peer.pinned) return void this.awaiting.delete(name)
     if (!peer.live || this.updates.has(name)) return
     const api = peer.apiVersion
     // An older API is `checkRelease`'s; a newer or unnamed one is left alone.
@@ -793,6 +797,7 @@ export class Hub {
       state: peer.state,
       socket: peer.socket,
       control: peer.control,
+      pinned: peer.pinned,
     }
   }
 

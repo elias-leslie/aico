@@ -20,7 +20,7 @@ import { createStaticSite } from './static'
 import { TerminalHub } from './terminal'
 import { descriptor, FakeTether } from './testing'
 import { QUIET } from './testing-notices'
-import { loadUsersConfig, saveUsersConfig, UserDirectory } from './users'
+import { loadUsersConfig, resolvePermissions, saveUsersConfig, UserDirectory } from './users'
 
 const TEST_PUBKEY = 'MCowBQYDK2VwAyEAHl8owOue5idM3OQjVTO5i2oEeGItliR4XjhXmzUOukA='
 const NATE_PUBKEY = 'MCowBQYDK2VwAyEAxDaYEt1Qk6qh5G/pDsSdCtO0MCW3UOgC0NFkyiJ8PzI='
@@ -1544,6 +1544,267 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     } finally {
       migStore.close()
       rmSync(migDir, { recursive: true, force: true })
+    }
+  })
+
+  it('serves owner-only release mode, detached op dispatch, and peer release/update endpoints with strict boundaries', async () => {
+    const relDir = mkdtempSync(join(tmpdir(), 'aico-rel-api-'))
+    const relStore = new WebStore(join(relDir, 'web.db'), { hostName: 'davion-sidarli' })
+    const relReg = new Registry(openTasksDb(join(relDir, 'tasks.db')))
+    const relUsersFile = join(relDir, 'users.json')
+    const relFleet = join(relDir, 'fleet.json')
+    const relPins = join(relDir, 'fleet-peers.json')
+    const relHosts = join(relDir, 'hosts.json')
+    const updaterPath = join(relDir, 'updater.py')
+    const peerScript = join(relDir, 'peer-release.sh')
+    const stateDir = join(relDir, '.local/state/aico/collab-release')
+    const configDir = join(relDir, '.config/aico')
+    mkdirSync(stateDir, { recursive: true })
+    mkdirSync(configDir, { recursive: true })
+    writeFileSync(updaterPath, '#!/usr/bin/env python3\n')
+    writeFileSync(peerScript, '#!/bin/sh\n', { mode: 0o755 })
+    writeFileSync(
+      join(configDir, 'collab-release.json'),
+      JSON.stringify({ keys: [], directory: '/tmp/ch' }),
+    )
+    writeFileSync(
+      join(stateDir, 'active.json'),
+      JSON.stringify({
+        current: { id: '2-bbbbbbbbbbbb', commit: 'b'.repeat(40), sequence: 2 },
+        previous: { id: '1-aaaaaaaaaaaa', commit: 'a'.repeat(40), sequence: 1 },
+      }),
+    )
+    writeFileSync(
+      join(stateDir, 'status.json'),
+      JSON.stringify({
+        installed: '2-bbbbbbbbbbbb',
+        state: 'Ready to update',
+        available: '3-cccccccccccc',
+        availableCommit: 'c'.repeat(40),
+      }),
+    )
+    writeFileSync(
+      relFleet,
+      JSON.stringify({
+        peers: [
+          { name: 'aico', endpoint: { address: '192.168.86.59', port: 7449 }, personal: true },
+          { name: 'collab-kasadis-gem', endpoint: { address: '192.168.86.60', port: 7449 } },
+          {
+            name: 'collab-nate-mbp',
+            endpoint: { address: '127.0.0.1', port: 17449 },
+            wan: true,
+            peerHub: true,
+          },
+        ],
+      }),
+    )
+    writeFileSync(
+      relPins,
+      JSON.stringify({
+        pins: [
+          { name: 'aico', publicKey: TEST_PUBKEY, role: 'full' },
+          { name: 'collab-kasadis-gem', publicKey: TEST_PUBKEY, role: 'worker' },
+          { name: 'collab-nate-mbp', publicKey: NATE_PUBKEY, role: 'collaborator' },
+        ],
+      }),
+    )
+    writeFileSync(
+      relHosts,
+      JSON.stringify([
+        { name: 'aico', ssh: 'aico-gem' },
+        { name: 'collab-kasadis-gem', ssh: 'collab-kasadis-gem' },
+        { name: 'collab-nate-mbp', ssh: 'collab-nate-mbp', peerHub: true },
+      ]),
+    )
+    saveUsersConfig(relUsersFile, {
+      users: [
+        { email: 'eliasleslie@gmail.com', name: 'Elias', role: 'owner' },
+        {
+          email: 'nate@example.com',
+          name: 'Nate',
+          role: 'collaborator',
+          permissions: resolvePermissions('collaborator', { projects: ['seeyousunday'] }),
+        },
+      ],
+    })
+    const relUsers = new UserDirectory(loadUsersConfig(relUsersFile))
+    const systemdCalls: { cmd: string; argv: readonly string[] }[] = []
+    let failSystemd = false
+    let busyCount = 0
+    let actor = 'eliasleslie@gmail.com'
+    const relRouter = new Router()
+    registerCollabRoutes(relRouter, {
+      store: relStore,
+      users: relUsers,
+      usersFile: relUsersFile,
+      registry: relReg,
+      hostName: 'davion-sidarli',
+      publicHost: 'aico.summitflow.dev',
+      accessTeamDomain: 'summitflow.cloudflareaccess.com',
+      cloudflare: createCollabCloudflareClient(null),
+      homeDir: relDir,
+      dataDir: join(relDir, '.local/state/aico'),
+      fleetConfigPath: relFleet,
+      fleetAllowlistPath: relPins,
+      hostsFile: relHosts,
+      updaterPath,
+      peerReleaseScriptPath: peerScript,
+      tether: {
+        listSessions: async () =>
+          Array.from({ length: busyCount }, (_, i) => ({
+            host: null,
+            status: 'running',
+            id: `s${i}`,
+          })),
+        hosts: async () => [
+          { name: 'aico', hostname: 'aico-gem', ssh: 'aico-gem', state: 'offline' },
+          { name: 'collab-kasadis-gem', hostname: 'collab-kasadis-gem', state: 'connected' },
+          {
+            name: 'collab-nate-mbp',
+            hostname: 'collab-nate-mbp',
+            state: 'connected',
+            peerHub: true,
+          },
+        ],
+      },
+      syncLoop: {
+        status: () => [
+          { name: 'collab-nate-mbp', host: 'collab-nate-mbp', state: 'ok', lastSyncAt: Date.now() },
+        ],
+      },
+      runSystemd: async (cmd, argv) => {
+        if (failSystemd) throw new Error('systemd down')
+        systemdCalls.push({ cmd, argv })
+      },
+    })
+    const server = createWebServer(
+      {
+        host: '127.0.0.1',
+        port: 0,
+        publicHost: 'aico.summitflow.dev',
+        allowedHostnames: ['localhost', '127.0.0.1', 'aico.summitflow.dev'],
+        allowedOrigins: ['https://aico.summitflow.dev'],
+        phoneHosts: [],
+        access: null,
+        usersFile: relUsersFile,
+      } as never,
+      relRouter,
+      { serve: vi.fn(), closeAll: vi.fn() } as never,
+      createStaticSite(join(relDir, 'static')),
+      {
+        verify: async () => ({ ok: true, identity: { email: actor, viaCloudflare: true } }),
+      } as never,
+      relUsers,
+    )
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address() as { port: number }
+    const call = (path: string, init: RequestInit = {}) =>
+      fetch(`http://127.0.0.1:${addr.port}${path}`, {
+        ...init,
+        headers: {
+          host: 'aico.summitflow.dev',
+          origin: 'https://aico.summitflow.dev',
+          'cf-ray': 'ray',
+          'content-type': 'application/json',
+          ...(init.headers ?? {}),
+        },
+      })
+    try {
+      // Collaborator is refused (403) on every release endpoint.
+      actor = 'nate@example.com'
+      for (const [method, path] of [
+        ['GET', '/api/collab/release'],
+        ['POST', '/api/collab/release/mode'],
+        ['POST', '/api/collab/release/check'],
+        ['POST', '/api/collab/release/update'],
+        ['POST', '/api/collab/release/rollback'],
+        ['GET', '/api/collab/releases/peers'],
+        ['POST', '/api/collab/releases/peers/collab-kasadis-gem/update'],
+      ]) {
+        expect(
+          (await call(path, { method, body: method === 'POST' ? '{}' : undefined })).status,
+        ).toBe(403)
+      }
+
+      // Owner switches mode to pinned, tries update/rollback -> 409, then switches to manual.
+      actor = 'eliasleslie@gmail.com'
+      const pinRes = await call('/api/collab/release/mode', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'pinned', reason: 'Keep stable' }),
+      })
+      expect(pinRes.status).toBe(200)
+      expect(await pinRes.json()).toMatchObject({
+        mode: 'pinned',
+        state: 'Pinned',
+        pinReason: 'Keep stable',
+      })
+      expect((await call('/api/collab/release/update', { method: 'POST' })).status).toBe(409)
+      expect((await call('/api/collab/release/rollback', { method: 'POST' })).status).toBe(409)
+
+      const manualRes = await call('/api/collab/release/mode', {
+        method: 'POST',
+        body: JSON.stringify({ mode: 'manual' }),
+      })
+      expect(manualRes.status).toBe(200)
+      expect(await manualRes.json()).toMatchObject({
+        mode: 'manual',
+        state: 'Ready to update',
+        pinReason: null,
+      })
+
+      // Busy session blocks update with 409; once 0, update dispatches detached systemd-run -> 202.
+      busyCount = 1
+      expect((await call('/api/collab/release/update', { method: 'POST' })).status).toBe(409)
+      busyCount = 0
+      const updRes = await call('/api/collab/release/update', { method: 'POST' })
+      expect(updRes.status).toBe(202)
+      expect(await updRes.json()).toMatchObject({ op: { action: 'update', status: 'running' } })
+      expect(systemdCalls.at(-1)?.argv).toContain('--service-type=exec')
+      expect(systemdCalls.at(-1)?.argv).not.toContain('--wait')
+
+      // Systemd failure returns 503 with no fallback.
+      writeFileSync(
+        join(stateDir, 'op.json'),
+        JSON.stringify({
+          id: 'old',
+          action: 'update',
+          startedAt: '2026-12-16T00:00:00Z',
+          status: 'done',
+        }),
+      )
+      failSystemd = true
+      expect((await call('/api/collab/release/check', { method: 'POST' })).status).toBe(503)
+      failSystemd = false
+
+      // Linked peers list & remote update gates: 403 collaborator VM, 409 offline standby, 202 hosted guest with --collab-build!
+      const peersRes = await call('/api/collab/releases/peers')
+      expect(peersRes.status).toBe(200)
+      const peersBody = (await peersRes.json()) as {
+        peers: { name: string; drift: string; canRemoteUpdate: boolean }[]
+      }
+      expect(peersBody.peers.find((p) => p.name === 'collab-nate-mbp')).toMatchObject({
+        drift: 'unknown',
+        canRemoteUpdate: false,
+      })
+      expect(
+        (await call('/api/collab/releases/peers/collab-nate-mbp/update', { method: 'POST' }))
+          .status,
+      ).toBe(403)
+      expect(
+        (await call('/api/collab/releases/peers/aico/update', { method: 'POST' })).status,
+      ).toBe(409)
+      const guestUpd = await call('/api/collab/releases/peers/collab-kasadis-gem/update', {
+        method: 'POST',
+      })
+      expect(guestUpd.status).toBe(202)
+      expect(await guestUpd.json()).toMatchObject({ host: 'collab-kasadis-gem', status: 'running' })
+      expect(systemdCalls.at(-1)?.argv).toContain('--collab-build')
+      expect(systemdCalls.at(-1)?.argv).toContain('collab-kasadis-gem')
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      relStore.close()
+      relReg.db.close()
+      rmSync(relDir, { recursive: true, force: true })
     }
   })
 })

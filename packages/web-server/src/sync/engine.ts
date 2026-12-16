@@ -22,6 +22,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { FleetRole } from '@aico/fleet/trust'
 import { baseOf } from '@aico/shared/hlc'
 import type { Database } from '@aico/store'
+import { type PeerReleaseSnapshot, sanitizePeerReleaseSnapshot } from '../collab-release'
 import { DEFAULT_MAX_AHEAD_HOURS } from '../config'
 import {
   canAccessHost,
@@ -151,6 +152,8 @@ export interface ChangePage {
   more: boolean
 }
 
+export type { PeerReleaseSnapshot }
+
 export interface Hello {
   host: string
   /** The listener's served:/handed: key for this caller. Older listeners omit it. */
@@ -162,6 +165,8 @@ export interface Hello {
   build_id?: string
   /** This Aico stands in for a primary (AICO_PRIMARY_HOST): it sends only when none is alive. */
   standby?: boolean
+  /** Bounded, sanitized optional release metadata (never includes pinReason, paths, projects, or secrets). */
+  release?: PeerReleaseSnapshot
 }
 
 export const SYNC_DATABASES = ['web', 'notes', 'notify'] as const
@@ -512,6 +517,7 @@ export function serveHello(
   standby = false,
   allowedSets?: readonly SyncDatabase[],
   webFilter?: SyncRowFilter,
+  release?: PeerReleaseSnapshot | null,
 ): Hello {
   const sets: Hello['sets'] = {}
   for (const handle of handles) {
@@ -522,12 +528,14 @@ export function serveHello(
       seq: Number(handle.meta('seq') ?? 0),
     }
   }
+  const sanitizedRelease = sanitizePeerReleaseSnapshot(release)
   return {
     host,
     now,
     sets,
     ...(buildId ? { build_id: buildId } : {}),
     ...(standby ? { standby } : {}),
+    ...(sanitizedRelease ? { release: sanitizedRelease } : {}),
   }
 }
 
@@ -942,6 +950,8 @@ export interface PullResult {
   buildId?: string
   /** The peer stands in for a primary. */
   standby?: boolean
+  /** Optional sanitized release snapshot from `/sync/hello` (omitted by older peers). */
+  release?: PeerReleaseSnapshot
   applied: number
   pages: number
   /** Peer clock minus ours, estimated; null when the peer was not reached. */
@@ -987,6 +997,8 @@ export async function pullSet(
   result.host = hello.host
   if (hello.build_id) result.buildId = hello.build_id
   result.standby = hello.standby === true
+  const peerRelease = sanitizePeerReleaseSnapshot(hello.release)
+  if (peerRelease) result.release = peerRelease
   result.skewMs = Math.round(hello.now - (started + finished) / 2)
   const theirs = hello.sets[handle.set]
   const remember = (state: Partial<PeerState>) =>

@@ -170,12 +170,20 @@ it('serves only the signed-in recipient’s pinned kit, checks changes and revoc
 
 it('keeps support agents in owner-only projects and verifies a running launch before claiming delivery', async () => {
   const roots: string[] = []
+  const prompts: string[] = []
   let status = 'pending'
   const tether = {
     projects: async () => [{ id: 'aico', root: '/app' }],
-    request: async (_method: string, path: string, body?: { requestId: string }) => {
+    request: async (
+      _method: string,
+      path: string,
+      body?: { requestId: string; initialPrompt?: string },
+    ) => {
       if (path === '/v1/tools') return { body: { defaultSlug: 'test' } }
-      if (body) roots.push(body.requestId)
+      if (body) {
+        roots.push(body.requestId)
+        if (body.initialPrompt) prompts.push(body.initialPrompt)
+      }
       return { body: { hostIdentity: 'example', status } }
     },
   } as unknown as Parameters<typeof wakeSetupSupport>[0]
@@ -202,4 +210,7 @@ it('keeps support agents in owner-only projects and verifies a running launch be
   status = 'running'
   await launch(['app'])
   expect(new Set(roots).size).toBe(1)
+  expect(prompts.at(-1)).toContain('tether ask create')
+  expect(prompts.at(-1)).toContain('Do not publish')
+  expect(prompts.at(-1)).toContain('Never request credentials')
 })

@@ -26,6 +26,7 @@ import {
 import {
   createCollaboratorWebFilter,
   isCollabSyncPeer,
+  type PeerReleaseSnapshot,
   type PeerSyncPolicy,
   resolvePeerDatabases,
   SYNC_DATABASES,
@@ -331,6 +332,8 @@ export function startSync(options: {
   standby?: boolean
   log?: (message: string) => void
   team?: (name: string, pin: string, id: string, repo: number) => unknown
+  /** Optional cheap cached provider for sanitized release metadata advertised on `/sync/hello`. */
+  releaseSnapshot?: () => PeerReleaseSnapshot | null | undefined
 }): Sync {
   const { config, store, notes, blobsDir, notify, standby } = options
   const log = options.log ?? ((message) => console.log(`[aico-web] sync ${message}`))
@@ -401,6 +404,7 @@ export function startSync(options: {
     now: Date.now,
     nudged: () => loop.nudged(),
     requireAuthenticatedPeer: true,
+    releaseSnapshot: options.releaseSnapshot,
     coordinationAccess: (peer, project, target) => {
       const { peerPolicies, usersConfig } = readLiveSyncPolicies(config)
       return coordinationAccess(

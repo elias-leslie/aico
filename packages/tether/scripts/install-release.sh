@@ -27,6 +27,72 @@ if [ ! -f "$root_watch" ]; then
   fi
 fi
 lib_dir="${TETHER_LIB_DIR:-$HOME/.local/lib/tether}"
+mkdir -p "$lib_dir"
+
+# Acquire the update lock when called standalone; update.ts already holds it
+# on fd 9 and sets TETHER_UPDATE_LOCKED=1 so we never deadlock with our parent.
+if [ "${TETHER_UPDATE_LOCKED:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
+  exec 8>"$lib_dir/.update.lock"
+  flock 8
+fi
+
+# Receiver-side fail-closed release pin enforcement under the update lock.
+# An idempotent restart (ExecStartPre) whose files already match byte-for-byte
+# changes nothing and stays allowed; any actual replacement while pinned or with
+# a malformed/unreadable release-pin.json is refused before touching $lib_dir.
+pin_file="${XDG_CONFIG_HOME:-$HOME/.config}/aico/release-pin.json"
+needs_replacement() {
+  local src dst
+  for pair in \
+    "$repo/dist/tether.mjs:$lib_dir/dist/tether.mjs" \
+    "$repo/bin/tether:$lib_dir/bin/tether" \
+    "$root_watch:$lib_dir/scripts/aico-root-watch.py" \
+    "$repo/scripts/aico-blank-slate:$lib_dir/scripts/aico-blank-slate" \
+    "$repo/scripts/install-release.sh:$lib_dir/scripts/install-release.sh" \
+    "$repo/scripts/install-shims.sh:$lib_dir/scripts/install-shims.sh"; do
+    src="${pair%%:*}"
+    dst="${pair#*:}"
+    if [ ! -f "$dst" ] || ! cmp -s "$src" "$dst"; then
+      return 0
+    fi
+  done
+  if [ -f "$repo/signed-update.json" ]; then
+    if [ ! -f "$lib_dir/signed-update.json" ] || ! cmp -s "$repo/signed-update.json" "$lib_dir/signed-update.json"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+if needs_replacement && { [ -e "$pin_file" ] || [ -L "$pin_file" ]; }; then
+  pin_verdict="$(python3 - "$pin_file" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    if p.is_symlink() or not p.is_file():
+        print("corrupt")
+    else:
+        doc = json.loads(p.read_bytes())
+        if not isinstance(doc, dict) or type(doc.get("pinned")) is not bool:
+            print("corrupt")
+        elif doc["pinned"]:
+            print("pinned")
+        else:
+            print("unpinned")
+except Exception:
+    print("corrupt")
+PY
+  )" || pin_verdict="corrupt"
+  if [ "$pin_verdict" != "unpinned" ]; then
+    if [ "$pin_verdict" = "pinned" ]; then
+      echo "tether install-release: host release is pinned; refusing replacement" >&2
+    else
+      echo "tether install-release: release pin is malformed or unreadable; refusing replacement (fail-closed)" >&2
+    fi
+    exit 76
+  fi
+fi
 
 install_copy() {
   local source="$1" target="$2" mode="$3"

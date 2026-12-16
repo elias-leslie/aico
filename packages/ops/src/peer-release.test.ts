@@ -237,3 +237,214 @@ esac
   expect(corrupt.stderr).toContain('pkg/file')
   expect(corrupt.stdout).not.toContain('Ready to promote')
 })
+
+it('skips deploy calmly (exit 0) when receiver release-pin.json is pinned or malformed', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peer-pin-'))
+  dirs.push(dir)
+  const sha = 'd'.repeat(40)
+  const bin = join(dir, 'bin')
+  const releases = join(dir, 'releases')
+  const peerHome = join(dir, 'peer-home')
+  const workDir = join(dir, 'scripts')
+  const marker = join(dir, 'called')
+  mkdirSync(bin, { recursive: true })
+  mkdirSync(releases, { recursive: true })
+  mkdirSync(join(peerHome, '.config/aico'), { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  writeFileSync(join(releases, '.accepted'), `${sha}\n`)
+  writeFileSync(join(workDir, 'peer-release.sh'), readFileSync(script))
+  chmodSync(join(workDir, 'peer-release.sh'), 0o755)
+  writeFileSync(join(workDir, 'deploy-remote.sh'), `#!/bin/sh\necho deploy >> "${marker}"\n`, {
+    mode: 0o755,
+  })
+  writeFileSync(join(workDir, 'peer-tools.sh'), `#!/bin/sh\necho tools >> "${marker}"\n`, {
+    mode: 0o755,
+  })
+  writeFileSync(
+    join(bin, 'ssh'),
+    `#!/bin/sh
+shift 5
+HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec bash -c "$1"
+`,
+    { mode: 0o755 },
+  )
+  writeFileSync(join(bin, 'tether'), `#!/bin/sh\necho tether >> "${marker}"\n`, { mode: 0o755 })
+
+  // 1. Valid pin with reason => calm skip, exit 0, zero deploy/tether/tools calls.
+  writeFileSync(
+    join(peerHome, '.config/aico/release-pin.json'),
+    JSON.stringify({ pinned: true, reason: 'client demo' }),
+  )
+  const pinned = spawnSync('bash', [join(workDir, 'peer-release.sh'), 'aico-gem', 'aico'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      AICO_RELEASES_DIR: releases,
+      TETHER_BIN: join(bin, 'tether'),
+    },
+  })
+  expect(pinned.status, pinned.stderr).toBe(0)
+  expect(pinned.stdout).toContain('aico is pinned (client demo); skipping release.')
+  expect(existsSync(marker)).toBe(false)
+
+  // 2. Malformed release-pin.json => fail-closed calm skip, exit 0.
+  writeFileSync(join(peerHome, '.config/aico/release-pin.json'), '{not-json')
+  const corrupt = spawnSync('bash', [join(workDir, 'peer-release.sh'), 'aico-gem', 'aico'], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      AICO_RELEASES_DIR: releases,
+      TETHER_BIN: join(bin, 'tether'),
+    },
+  })
+  expect(corrupt.status, corrupt.stderr).toBe(0)
+  expect(corrupt.stdout).toContain('unreadable release pin; skipping release')
+  expect(existsSync(marker)).toBe(false)
+})
+
+it('uses Fleet transport only in --collab-build mode, skips peer-tools/SSH, honors off-machine exit 0 and writes --op-file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'peer-collab-'))
+  dirs.push(dir)
+  const sha = 'e'.repeat(40)
+  const bin = join(dir, 'bin')
+  const releases = join(dir, 'releases')
+  const peerHome = join(dir, 'peer-home')
+  const localHome = join(dir, 'local-home')
+  const workDir = join(dir, 'scripts')
+  const collabBuild = join(dir, 'portable-build')
+  const log = join(dir, 'log')
+  const socket = join(dir, 'collab-kasadis-gem/exec.sock')
+  const opFile = join(
+    localHome,
+    '.local/state/aico/collab-release/peer-ops/collab-kasadis-gem.json',
+  )
+  mkdirSync(bin, { recursive: true })
+  mkdirSync(releases, { recursive: true })
+  mkdirSync(peerHome, { recursive: true })
+  mkdirSync(join(localHome, '.local/state/aico/collab-release/peer-ops'), { recursive: true })
+  mkdirSync(workDir, { recursive: true })
+  mkdirSync(collabBuild, { recursive: true })
+  writeFileSync(join(releases, '.accepted'), `${sha}\n`)
+  writeFileSync(join(workDir, 'peer-release.sh'), readFileSync(script))
+  chmodSync(join(workDir, 'peer-release.sh'), 0o755)
+  writeFileSync(join(workDir, 'deploy-remote.sh'), `#!/bin/sh\necho "deploy:$*" >> "${log}"\n`, {
+    mode: 0o755,
+  })
+  writeFileSync(
+    join(workDir, 'peer-tools.sh'),
+    `#!/bin/sh\necho "tools:$*" >> "${log}"\nexit 99\n`,
+    {
+      mode: 0o755,
+    },
+  )
+  // Fail loudly if ssh is ever invoked in --collab-build mode.
+  writeFileSync(join(bin, 'ssh'), `#!/bin/sh\necho "ssh-forbidden" >> "${log}"\nexit 98\n`, {
+    mode: 0o755,
+  })
+  writeFileSync(
+    join(bin, 'tether'),
+    `#!/bin/sh
+set -eu
+if [ "$1 $2" = "fleet push-update" ]; then
+  echo "push:$3" >> "${log}"
+  echo "Tether up to date"
+  exit 0
+fi
+[ "$1 $2 $3 $4" = "fleet exec ${socket} --" ] || exit 90
+shift 4
+if [ "\${AWAY:-0}" = "1" ]; then
+  exit 255
+fi
+if [ "$1" = "true" ]; then
+  exit 0
+fi
+if [ "$1" = "bash" ] && [ "$2" = "-c" ]; then
+  case "$3" in
+    *readlink*) echo "0000000000000000000000000000000000000000"; exit 0 ;;
+    *) HOME="${peerHome}" XDG_CONFIG_HOME="${peerHome}/.config" exec bash -c "$3" ;;
+  esac
+fi
+exit 91
+`,
+    { mode: 0o755 },
+  )
+
+  const runCollab = (extraEnv: Record<string, string> = {}) =>
+    spawnSync(
+      'bash',
+      [
+        join(workDir, 'peer-release.sh'),
+        '--collab-build',
+        'collab-kasadis-gem',
+        '--fleet-socket',
+        socket,
+        '--collab-dir',
+        collabBuild,
+        '--op-file',
+        opFile,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          HOME: localHome,
+          XDG_STATE_HOME: join(localHome, '.local/state'),
+          PATH: `${bin}:${process.env.PATH}`,
+          AICO_RELEASES_DIR: releases,
+          TETHER_BIN: join(bin, 'tether'),
+          ...extraEnv,
+        },
+      },
+    )
+
+  // 1. Powered off / away guest exits 0 calmly.
+  const away = runCollab({ AWAY: '1' })
+  expect(away.status, away.stderr).toBe(0)
+  expect(away.stdout).toContain("collab-kasadis-gem isn't answering")
+  expect(existsSync(log)).toBe(false)
+
+  // 2. Online unpinned guest deploys via deploy-remote.sh --fleet-socket --collab-build (no SSH, no peer-tools) and records opFile.
+  writeFileSync(
+    opFile,
+    JSON.stringify({ id: 'peer-op-1', startedAt: '2026-12-16T00:00:00Z', status: 'running' }),
+  )
+  const ok = runCollab()
+  expect(ok.status, ok.stderr).toBe(0)
+  const calls = readFileSync(log, 'utf8')
+  expect(calls).toContain(
+    `deploy:collab-kasadis-gem --sha ${sha} --fleet-socket ${socket} --collab-build ${collabBuild}`,
+  )
+  expect(calls).toContain('push:collab-kasadis-gem')
+  expect(calls).not.toContain('ssh-forbidden')
+  expect(calls).not.toContain('tools:')
+  const opDoc = JSON.parse(readFileSync(opFile, 'utf8'))
+  expect(opDoc).toMatchObject({ id: 'peer-op-1', status: 'done' })
+})
+
+it('schedules peer-release-collab-kasadis-gem in jobs.json and strips jobs.json in portable builds', () => {
+  const jobsPath = new URL('../../jobs/data/jobs.json', import.meta.url).pathname
+  const jobsDoc = JSON.parse(readFileSync(jobsPath, 'utf8')) as {
+    jobs: { kind: string; run: { command?: string[] } }[]
+  }
+  const job = jobsDoc.jobs.find((entry) => entry.kind === 'peer-release-collab-kasadis-gem')
+  expect(job).toBeDefined()
+  expect(job?.run.command).toEqual([
+    '../../../scripts/peer-release.sh',
+    '--collab-build',
+    'collab-kasadis-gem',
+  ])
+  const packDir = new URL('../../../scripts', import.meta.url).pathname
+  const stripped = execFileSync(
+    'python3',
+    [
+      '-c',
+      'import sys; sys.path.insert(0, sys.argv[1]); import collab_release_pack as p; from pathlib import Path; sys.stdout.buffer.write(p.portable("packages/jobs/data/jobs.json", Path(sys.argv[2]).read_bytes()))',
+      packDir,
+      jobsPath,
+    ],
+    { encoding: 'utf8' },
+  )
+  expect(JSON.parse(stripped)).toEqual({ jobs: [] })
+})

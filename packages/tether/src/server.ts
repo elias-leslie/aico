@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { hostname } from 'node:os'
+import { dirname, join } from 'node:path'
 import { HostAdmin } from '@aico/fleet/hub/host-admin'
 import type { Hub } from '@aico/fleet/hub/hub'
 import { installedRelease } from '@aico/fleet/hub/update'
@@ -111,6 +112,24 @@ function machineIdentity(): { name: string; machineId: string | null } {
   }
   machine = { name: hostname(), machineId }
   return machine
+}
+
+/** Fail-closed local/Fleet pin check on `~/.config/aico/release-pin.json`.
+ * Absent => false (omitted on /v1/health); pinned or unreadable/malformed => true. */
+function isReleasePinned(configDir: string): boolean {
+  const pinPath = join(dirname(configDir), 'aico', 'release-pin.json')
+  try {
+    const stat = lstatSync(pinPath)
+    if (!stat.isFile()) return true
+    const parsed: unknown = JSON.parse(readFileSync(pinPath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return true
+    const pinned = (parsed as Record<string, unknown>).pinned
+    if (typeof pinned !== 'boolean') return true
+    return pinned
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    return true
+  }
 }
 
 /** The request path without `host` in its query, for asking that host. */
@@ -275,6 +294,7 @@ function buildRouter(context: ServerContext): Router {
     // Health never touches tmux; it proves the socket, the event loop and the
     // database are responsive.
     .add('GET', '/v1/health', (_req, res) => {
+      const pinned = isReleasePinned(paths.configDir)
       sendJson(res, 200, {
         status: 'ok',
         name: 'tether',
@@ -284,6 +304,7 @@ function buildRouter(context: ServerContext): Router {
         /** The installed files this Tether runs from (null from a checkout); a hub
          * compares it to its own to bring a worker up to the same build. */
         release: installedRelease(),
+        ...(pinned ? { pinned: true } : {}),
         schemaVersion: store.schemaVersion(),
         uptimeMs: Math.max(0, now() - context.startedAt),
         bootId: events.bootId,

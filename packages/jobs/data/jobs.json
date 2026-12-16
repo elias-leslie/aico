@@ -367,6 +367,17 @@
         "command": ["../../../scripts/peer-release.sh", "aico-gem", "aico"]
       },
       "lease_s": 900
+    },
+    {
+      "kind": "peer-release-collab-kasadis-gem",
+      "what": "Hosted collab guest on the workstation's portable release",
+      "project": "aico",
+      "home": "davion-sidarli",
+      "every_min": 15,
+      "run": {
+        "command": ["../../../scripts/peer-release.sh", "--collab-build", "collab-kasadis-gem"]
+      },
+      "lease_s": 900
     }
   ]
 }

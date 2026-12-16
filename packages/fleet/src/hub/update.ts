@@ -3,7 +3,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { requestExec } from '../exec'
@@ -34,6 +34,8 @@ const UPDATE_RUN_MS = 300_000
 const UPDATE_ANSWER_SEC = 90
 /** The host script's exit when another update holds the host's lock. */
 export const UPDATE_BUSY_EXIT = 75
+/** The host script's exit when the host's release-pin.json is pinned or malformed (fail-closed). */
+export const UPDATE_PINNED_EXIT = 76
 /** The line the host script prints just before it installs anything. */
 export const UPDATE_INSTALLING = 'tether-update: installing'
 /** RunResult stdout: this host neither has a signed release nor the key to make one, so it sends none. */
@@ -120,10 +122,31 @@ export type ReleaseAction = 'current' | 'update' | 'defer'
  *   deploy); otherwise `update`, but `defer` while sessions run there, since the
  *   update restarts its Tether. A host that reports no release (it predates this)
  *   is updated; its own receiver still refuses an older signed release. */
+export type ReleasePinState = 'unpinned' | 'pinned' | 'corrupt'
+
+/** Read `~/.config/aico/release-pin.json` fail-closed. Absent => unpinned; malformed/unreadable => corrupt. */
+export function readReleasePin(env = process.env): ReleasePinState {
+  const configRoot = env.XDG_CONFIG_HOME || join(env.HOME || homedir(), '.config')
+  const pinPath = join(configRoot, 'aico', 'release-pin.json')
+  try {
+    const stat = lstatSync(pinPath)
+    if (!stat.isFile()) return 'corrupt'
+    const parsed: unknown = JSON.parse(readFileSync(pinPath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'corrupt'
+    const pinned = (parsed as Record<string, unknown>).pinned
+    if (typeof pinned !== 'boolean') return 'corrupt'
+    return pinned ? 'pinned' : 'unpinned'
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'unpinned'
+    return 'corrupt'
+  }
+}
+
 export function releaseAction(
   hub: { api: number; release: ReleaseIdentity | null },
-  host: { api: number | null; release: ReleaseIdentity | null; busy: boolean },
+  host: { api: number | null; release: ReleaseIdentity | null; busy: boolean; pinned?: boolean },
 ): ReleaseAction {
+  if (host.pinned) return 'current'
   if (host.api === null || host.api > hub.api) return 'current'
   if (host.api < hub.api) return 'update'
   if (!hub.release) return 'current'
@@ -163,6 +186,14 @@ function updateLine(
     'command -v flock >/dev/null || { echo "the host has no flock" >&2; exit 1; }',
     'exec 9>"$lib/.update.lock"',
     `flock -n 9 || { echo "another update of this host's Tether is still running" >&2; exit ${UPDATE_BUSY_EXIT}; }`,
+    'pin_file="${XDG_CONFIG_HOME:-$HOME/.config}/aico/release-pin.json"',
+    'if [ -e "$pin_file" ] || [ -L "$pin_file" ]; then',
+    `  pin_check="$(python3 -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); print("corrupt" if (p.is_symlink() or not p.is_file()) else (lambda d: "corrupt" if (not isinstance(d,dict) or type(d.get("pinned")) is not bool) else ("pinned" if d["pinned"] else "unpinned"))(json.loads(p.read_bytes())))' "$pin_file" 2>/dev/null || echo corrupt)"`,
+    '  if [ "$pin_check" != "unpinned" ]; then',
+    `    echo "host release is pinned ($pin_check); refusing Tether update" >&2`,
+    `    exit ${UPDATE_PINNED_EXIT}`,
+    '  fi',
+    'fi',
     'stage=$(mktemp -d -t tether-update.XXXXXX)',
     `trap 'rm -rf "$stage"' EXIT`,
     'mkdir "$stage/new" "$stage/old" "$stage/db"',
@@ -205,7 +236,7 @@ function updateLine(
     // back: stop before anything is installed.
     `[ -f "$state/${dbFile}" ] || { echo "no Tether database at $state; nothing installed" >&2; exit 1; }`,
     `echo ${shellQuote(UPDATE_INSTALLING)}`,
-    'if TETHER_LIB_DIR="$lib" bash "$stage/new/scripts/install-release.sh" >/dev/null; then',
+    'if TETHER_UPDATE_LOCKED=1 TETHER_LIB_DIR="$lib" bash "$stage/new/scripts/install-release.sh" >/dev/null; then',
     '  why="$unit did not stop"',
     '  if systemctl --user --no-ask-password stop "$unit"; then',
     '    stopped=1',
@@ -287,6 +318,16 @@ export function receiveUpdate(
     : undefined
   if (!newerRelease(candidate, ports.apiVersion, releaseHash(lib), installed))
     return { code: 0, stdout: 'Already installed', output: '' }
+  const pin = readReleasePin(env)
+  if (pin !== 'unpinned')
+    return {
+      code: UPDATE_PINNED_EXIT,
+      stdout: '',
+      output:
+        pin === 'pinned'
+          ? 'Host release is pinned; refusing Tether update'
+          : 'Host release pin is malformed or unreadable; refusing Tether update',
+    }
   const resultFile = jobFile(settings.stateDir, target.id)
   if (existsSync(resultFile)) return updateResult(target.id, candidate.releaseHash, env)
   const stage = stageRelease(input, join(settings.stateDir, 'updates'), keys)

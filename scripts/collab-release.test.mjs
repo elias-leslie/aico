@@ -170,7 +170,8 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
       '--team',
       team,
     )
-  const enable = () => run('enable', '--config', config)
+  const enable = (mode = 'auto') => run('enable', '--config', config, '--mode', mode)
+  const enableDefault = () => run('enable', '--config', config)
   const resign = (fields) => {
     const payload = JSON.stringify({ ...JSON.parse(json(manifest).payload), ...fields })
     const signature = sign(null, Buffer.from('aico-collab-release-v1\n' + payload), privateKey)
@@ -180,6 +181,7 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
     home,
     pack,
     enable,
+    enableDefault,
     run,
     team,
     channel,
@@ -192,17 +194,26 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
     log,
     stub,
     resign,
+    commit,
   }
 }
 
 it('signs a portable commit, switches the guest once, rolls back and disables the triggers', () => {
-  const { run, pack, enable, home, channel, current, state, log, original } = fixture()
-  expect(run('status')).toMatchObject({ state: 'Disabled', enabled: false })
+  const { run, pack, enable, home, channel, current, state, log, original, commit } = fixture()
+  expect(run('status')).toMatchObject({ state: 'Disabled', enabled: false, mode: 'disabled' })
   const first = pack(1)
   expect(first.sha256, first.detail).toMatch(/^[0-9a-f]{64}$/)
   expect(pack(1)).toEqual(first)
   const result = enable()
   expect(result.state, result.detail).toBe('Current')
+  expect(result.mode).toBe('auto')
+  expect(result.installedCommit).toBe(commit)
+  expect(result.installedSequence).toBe(1)
+  expect(json(join(current, 'release-meta.json'))).toEqual({ sourceCommit: commit, team: true })
+  expect(json(join(state, 'active.json')).current).toMatchObject({ commit, sequence: 1 })
+  expect(read(join(home, '.config/systemd/user/aico-collab-release.service'))).toContain(
+    'updater.py timer',
+  )
   expect(read(log)).toContain('enable --now aico-collab-release.timer aico-collab-release.path')
   expect(read(log)).toContain('--apply')
   for (const unit of ['tether@default.service', 'aico-web.service']) {
@@ -240,7 +251,7 @@ it('defers both before and after building and recovers on failed health without 
   const { run, pack, enable, home, log, current, channel } = fixture()
   pack(1)
   put(join(home, 'busy'), '')
-  expect(enable().state).toBe('Ready to update')
+  expect(enable().state).toBe('Deferred')
   expect(read(log)).not.toContain('--preflight')
   rmSync(join(home, 'busy'))
   put(join(home, 'no-snap'), '')
@@ -374,3 +385,148 @@ it('refuses a portable build missing aico-web-cli.mjs or aico-caretaker.mjs', ()
     expect(result.detail).toContain(`packages/web-server/dist/${missing}`)
   }
 })
+
+it('defaults enable to manual mode without installing, and migrates + obeys timer across all 4 modes', () => {
+  const { run, pack, enableDefault, home, current, state, log, commit } = fixture()
+  pack(1)
+  const enrolled = enableDefault()
+  expect(enrolled).toMatchObject({
+    enabled: true,
+    mode: 'manual',
+    state: 'Ready to update',
+    installed: null,
+    availableCommit: commit,
+  })
+  expect(existsSync(current)).toBe(false)
+  expect(read(log)).not.toContain('--apply')
+  expect(read(log)).not.toContain('restart')
+  const unitPath = join(home, '.config/systemd/user/aico-collab-release.service')
+  expect(read(unitPath)).toContain('updater.py timer')
+  expect(read(unitPath)).not.toContain('updater.py update')
+  expect(json(join(state, 'mode.json'))).toMatchObject({ mode: 'manual' })
+
+  // Manual timer checks only; never installs.
+  expect(run('timer')).toMatchObject({ mode: 'manual', state: 'Ready to update', installed: null })
+  expect(existsSync(current)).toBe(false)
+
+  // Explicit update in manual mode installs seq 1.
+  const installed1 = run('update')
+  expect(installed1).toMatchObject({
+    mode: 'manual',
+    state: 'Current',
+    installedCommit: commit,
+    installedSequence: 1,
+  })
+
+  // Manual mode holds seq 2 on timer (check only).
+  pack(2)
+  expect(run('timer')).toMatchObject({
+    mode: 'manual',
+    state: 'Ready to update',
+    installedSequence: 1,
+  })
+
+  // Switch to pinned mode with reason: writes release-pin.json (0600) and blocks timer, update, and rollback.
+  const pinned = run('mode', 'pinned', '--reason', 'Holding for demo')
+  expect(pinned).toMatchObject({
+    mode: 'pinned',
+    state: 'Pinned',
+    pinReason: 'Holding for demo',
+  })
+  const pinFile = join(home, '.config/aico/release-pin.json')
+  expect(json(pinFile)).toMatchObject({ pinned: true, reason: 'Holding for demo' })
+  const callsBeforePin = read(log)
+  expect(run('timer')).toMatchObject({ mode: 'pinned', state: 'Pinned', installedSequence: 1 })
+  expect(read(log)).toBe(callsBeforePin)
+  expect(run('update')).toMatchObject({ mode: 'pinned', state: 'Pinned', installedSequence: 1 })
+  expect(run('rollback')).toMatchObject({ state: 'Fault' })
+  // Refused rollback must not overwrite status.json out of Pinned.
+  expect(run('status')).toMatchObject({ mode: 'pinned', state: 'Pinned', installedSequence: 1 })
+
+  // Bad pin reasons (multiline, secret, >160 chars) are rejected without clobbering status.
+  expect(run('mode', 'pinned', '--reason', 'bad\nline').state).toBe('Fault')
+  expect(run('mode', 'pinned', '--reason', 'ghp_1234567890abcdef').state).toBe('Fault')
+  expect(run('mode', 'pinned', '--reason', 'x'.repeat(161)).state).toBe('Fault')
+  expect(run('status')).toMatchObject({ mode: 'pinned', state: 'Pinned' })
+
+  // Switch to auto mode: removes release-pin.json; timer installs seq 2!
+  const autoMode = run('mode', 'auto')
+  expect(autoMode).toMatchObject({ mode: 'auto', pinReason: null })
+  expect(existsSync(pinFile)).toBe(false)
+  const installed2 = run('timer')
+  expect(installed2).toMatchObject({ mode: 'auto', state: 'Current', installedSequence: 2 })
+
+  // Disabled mode: timer is a no-op.
+  expect(run('disable')).toMatchObject({ enabled: false, mode: 'disabled', state: 'Disabled' })
+  pack(3)
+  expect(run('timer')).toMatchObject({ enabled: false, mode: 'disabled', state: 'Disabled' })
+}, 20000)
+
+it('preserves auto behavior for migrated guests without mode.json and rewrites legacy update unit on activate', () => {
+  const { run, pack, enable, home, state } = fixture()
+  pack(1)
+  expect(enable('auto').state).toBe('Current')
+  // Simulate pre-Wave-2 guest: no mode.json and legacy unit invoking `updater.py update`.
+  rmSync(join(state, 'mode.json'))
+  const unitPath = join(home, '.config/systemd/user/aico-collab-release.service')
+  put(
+    unitPath,
+    '[Unit]\nDescription=Legacy\n[Service]\nType=oneshot\nExecStart=/usr/bin/python3 %h/.local/lib/aico/collab/updater.py update\n',
+    0o644,
+  )
+  expect(run('status')).toMatchObject({ enabled: true, mode: 'auto', state: 'Current' })
+  pack(2)
+  const migrated = run('timer')
+  expect(migrated).toMatchObject({ mode: 'auto', state: 'Current', installedSequence: 2 })
+  expect(read(unitPath)).toContain('updater.py timer')
+}, 15000)
+
+it('fails closed on corrupt release-pin.json, keeps rollback held separate from pin, and writes --op-file', () => {
+  const { run, pack, enable, home, state } = fixture()
+  pack(1)
+  expect(enable('auto').state).toBe('Current')
+  const pinFile = join(home, '.config/aico/release-pin.json')
+  put(pinFile, '{not valid json')
+  pack(2)
+  expect(run('update')).toMatchObject({ state: 'Fault', installedSequence: 1 })
+  expect(run('timer')).toMatchObject({ state: 'Fault', installedSequence: 1 })
+  expect(run('rollback')).toMatchObject({ state: 'Fault' })
+  expect(run('status')).toMatchObject({ mode: 'pinned', state: 'Fault', installedSequence: 1 })
+
+  // Explicit unpin clears the corrupt pin file cleanly.
+  expect(run('mode', 'auto')).toMatchObject({ mode: 'auto', pinReason: null })
+  expect(existsSync(pinFile)).toBe(false)
+
+  // --op-file persists sanitized state inside ~/.local/state/aico/collab-release/op.json and rejects outside paths.
+  expect(run('check', '--op-file', join(home, 'escape.json')).state).toBe('Fault')
+  const opFile = join(state, 'op.json')
+  put(
+    opFile,
+    JSON.stringify({
+      id: 'op-test-1',
+      action: 'update',
+      startedAt: '2026-12-16T00:00:00Z',
+      finishedAt: null,
+      status: 'running',
+    }),
+  )
+  expect(run('update', '--op-file', opFile)).toMatchObject({
+    state: 'Current',
+    installedSequence: 2,
+  })
+  expect(json(opFile)).toMatchObject({
+    id: 'op-test-1',
+    action: 'update',
+    status: 'done',
+    finishedAt: expect.any(String),
+  })
+
+  // Rollback sets active.json.held without creating release-pin.json or changing mode to pinned.
+  expect(run('rollback')).toMatchObject({ installedSequence: 1 })
+  expect(existsSync(pinFile)).toBe(false)
+  expect(run('status').mode).toBe('auto')
+  expect(json(join(state, 'active.json')).held).toBeTruthy()
+  // Newer seq 3 still updates cleanly despite held seq 2.
+  pack(3)
+  expect(run('update')).toMatchObject({ state: 'Current', installedSequence: 3 })
+}, 20000)

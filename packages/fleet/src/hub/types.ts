@@ -53,4 +53,6 @@ export interface PeerView {
   state: string
   socket: string
   control: string
+  /** True when the remote Tether reported a local release pin (or fail-closed malformed pin). */
+  pinned?: boolean
 }

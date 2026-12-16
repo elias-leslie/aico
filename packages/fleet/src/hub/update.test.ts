@@ -21,6 +21,7 @@ import {
   pushRelease,
   receiveUpdate,
   UPDATE_BUSY_EXIT,
+  UPDATE_PINNED_EXIT,
   updateResult,
 } from './update'
 
@@ -110,6 +111,7 @@ beforeEach(async () => {
     }),
   )
   vi.stubEnv('HOME', join(dir, 'home'))
+  vi.stubEnv('XDG_CONFIG_HOME', join(dir, 'home/.config'))
   vi.stubEnv('XDG_STATE_HOME', join(dir, 'home/.local/state'))
   vi.stubEnv('AICO_FLEET_CONFIG', config)
   vi.stubEnv('TETHER_LIB_DIR', lib)
@@ -324,4 +326,66 @@ it('reports a failed health check and restores the prior release and database', 
     'fixture db',
   )
   expect(existsSync(join(lib, SIGNED_RELEASE))).toBe(false)
+})
+
+it('enforces receiver-side release-pin.json fail-closed in receiveUpdate and install-release.sh', () => {
+  const pinFile = join(dir, 'home/.config/aico/release-pin.json')
+  const before = readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')
+  const envelope = sign()
+
+  // 1. Pinned host refuses receiveUpdate before staging/systemd-run.
+  put(pinFile, JSON.stringify({ pinned: true, reason: 'stay put' }), 0o600)
+  const pinnedRes = receiveUpdate(
+    envelope,
+    { instance: 'default', socket: entry.socket, stateDir: null, id },
+    PORTS,
+  )
+  expect(pinnedRes.code).toBe(UPDATE_PINNED_EXIT)
+  expect(installStarted(pinnedRes)).toBe(false)
+  expect(report).toBe('')
+  expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe(before)
+
+  // 2. Malformed release-pin.json fails closed in receiveUpdate.
+  put(pinFile, '{broken', 0o600)
+  const corruptRes = receiveUpdate(
+    envelope,
+    { instance: 'default', socket: entry.socket, stateDir: null, id },
+    PORTS,
+  )
+  expect(corruptRes.code).toBe(UPDATE_PINNED_EXIT)
+  expect(installStarted(corruptRes)).toBe(false)
+  expect(report).toBe('')
+
+  // 3. Direct install-release.sh enforces pin fail-closed when files differ, and stays idempotent when files already match.
+  mkdirSync(join(release, 'scripts/shims'), { recursive: true })
+  for (const file of ['tether-shim', 'shims.list'])
+    copyFileSync(join(release, 'shims', file), join(release, 'scripts/shims', file))
+  expect(() =>
+    execFileSync('bash', [join(release, 'scripts/install-release.sh')], {
+      env: process.env,
+      stdio: 'pipe',
+    }),
+  ).toThrow()
+  expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe(before)
+
+  put(pinFile, JSON.stringify({ pinned: true }), 0o600)
+  expect(() =>
+    execFileSync('bash', [join(release, 'scripts/install-release.sh')], {
+      env: process.env,
+      stdio: 'pipe',
+    }),
+  ).toThrow()
+  expect(readFileSync(join(lib, 'dist/tether.mjs'), 'utf8')).toBe(before)
+
+  // Unpin -> installs; re-pin -> idempotent ExecStartPre with matching bytes still exits 0.
+  rmSync(pinFile)
+  execFileSync('bash', [join(release, 'scripts/install-release.sh')], {
+    env: process.env,
+    stdio: 'pipe',
+  })
+  put(pinFile, JSON.stringify({ pinned: true }), 0o600)
+  execFileSync('bash', [join(release, 'scripts/install-release.sh')], {
+    env: process.env,
+    stdio: 'pipe',
+  })
 })

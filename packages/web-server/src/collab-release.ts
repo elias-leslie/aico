@@ -1,46 +1,1552 @@
-import { existsSync, readFileSync } from 'node:fs'
+import { execFile } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { contextDbPath } from '@aico/context'
+import { openPrivateDb } from '@aico/store'
+import { HttpError } from './tether'
+import { PERSONAL_WORKSTATION_HOSTS } from './users'
 
-// The updater owns the channel. Opening Settings never starts a check, reads
-// its credentials, or mistakes a stale result for an enabled subscription.
-export function collabReleaseStatus(home = homedir()) {
-  const dir = join(home, '.local/state/aico/collab-release')
-  const enabled =
-    existsSync(join(home, '.config/aico/collab-release.json')) && !existsSync(join(dir, 'disabled'))
-  const platform = `${process.platform}-${process.arch}`
-  const base = { platform, enabled, installed: null, available: null, checkedAt: null }
-  const text = (value: unknown) => (typeof value === 'string' ? value : null)
-  try {
-    const active = join(dir, 'active.json')
-    const installed = existsSync(active)
-      ? text(JSON.parse(readFileSync(active, 'utf8')).current?.id)
-      : null
-    if (!enabled) {
-      return { ...base, installed, state: 'Disabled', detail: 'Automatic updates are off.' }
+const execFileAsync = promisify(execFile)
+
+export type AicoUpdateMode = 'disabled' | 'manual' | 'auto' | 'pinned'
+export type AicoReleaseState =
+  | 'Disabled'
+  | 'Current'
+  | 'Ready to update'
+  | 'Pinned'
+  | 'Deferred'
+  | 'Offline'
+  | 'Fault'
+export type AicoInstallKind = 'workstation' | 'collab-guest' | 'standby'
+export type PeerDriftState =
+  | 'current'
+  | 'behind'
+  | 'ahead'
+  | 'pinned'
+  | 'deferred'
+  | 'offline'
+  | 'stale'
+  | 'unknown'
+
+export interface AicoTeamBaselineStatus {
+  version: number | null
+  latestVersion: number | null
+  projects: string[]
+  preservedCount: number
+  toolkitHash: string | null
+}
+
+export interface AicoReleaseOp {
+  id: string
+  action: 'check' | 'update' | 'rollback'
+  startedAt: string
+  finishedAt?: string | null
+  status: 'running' | 'done' | 'failed'
+  detail?: string
+}
+
+/** Returned by GET /api/collab/release (and POST /api/collab/release/mode). Backward-compatible with existing fields. */
+export interface AicoReleaseStatus {
+  platform: string
+  enabled: boolean
+  installKind: AicoInstallKind
+  mode: AicoUpdateMode
+  state: AicoReleaseState
+  /** Signed release id (e.g. "3-abcd1234ef56") if enrolled & activated, else null. */
+  installed: string | null
+  /** Real 40-char Git source SHA of the running Aico release (never synthetic bundle SHA). */
+  installedCommit: string | null
+  installedSequence: number | null
+  available: string | null
+  availableCommit: string | null
+  /** Local owner-only pin note (<=160 chars, never exported over collaborator /sync/hello). */
+  pinReason: string | null
+  pinnedVersion: string | null
+  canRollback: boolean
+  busySessions: number
+  detail: string
+  checkedAt: string | null
+  team: AicoTeamBaselineStatus | null
+  activeOp: AicoReleaseOp | null
+}
+
+/**
+ * Bounded, sanitized optional metadata advertised on authenticated /sync/hello (NEVER public /health).
+ * Omitted by fa6413c5 peers -> receiver treats as unknown.
+ * PRIVACY: NEVER includes pinReason, project lists, local paths, credentials, or private memories.
+ */
+export interface PeerReleaseSnapshot {
+  commit: string | null
+  sequence: number | null
+  teamVersion: number | null
+  mode: AicoUpdateMode
+  state: AicoReleaseState
+  available?: string | null
+}
+
+export interface LinkedPeerOp {
+  id: string
+  startedAt: string
+  status: 'running' | 'done' | 'failed'
+  detail?: string
+}
+
+export interface LinkedPeerRelease {
+  name: string
+  hostname: string | null
+  kind: 'workstation' | 'standby' | 'hosted-guest' | 'collaborator-vm' | 'worker'
+  online: boolean
+  hostState: 'connected' | 'connecting' | 'offline' | 'powered_off' | 'identity_changed' | 'unknown'
+  /** True ONLY for owner-managed hosts (standby, hosted guest, owned worker); false for independent collab VMs. */
+  managedByOwner: boolean
+  canRemoteUpdate: boolean
+  drift: PeerDriftState
+  installedCommit: string | null
+  installedSequence: number | null
+  teamVersion: number | null
+  mode: AicoUpdateMode | null
+  /** Shown only for this host or owner-managed hosts when known; never exported to/from external collaborators. */
+  pinReason: string | null
+  available: string | null
+  observedAt: string | null
+  detail: string
+  activeOp: LinkedPeerOp | null
+}
+
+export interface LinkedPeersResponse {
+  local: {
+    name: string
+    commit: string | null
+    sequence: number | null
+    teamVersion: number | null
+    mode: AicoUpdateMode
+  }
+  peers: LinkedPeerRelease[]
+}
+
+export type SystemdRunner = (command: string, argv: readonly string[]) => Promise<void>
+
+export interface CollabReleaseStatusOptions {
+  hostName?: string
+  standby?: boolean
+  dataDir?: string
+  busySessions?: number
+  installedCommit?: string | null
+  teamBaselineFile?: string
+}
+
+export interface CollabReleaseOpOptions extends CollabReleaseStatusOptions {
+  home?: string
+  now?: () => number
+  updaterPath?: string
+  runSystemd?: SystemdRunner
+  /** Optional unit-liveness check (returns false only when definitely dead after crash/reboot). */
+  isUnitActive?: (unit: string) => Promise<boolean>
+}
+
+export interface PeerReleaseDispatchOptions {
+  home?: string
+  hostName: string
+  standby?: boolean
+  fleetConfigPath: string
+  fleetAllowlistPath: string
+  hostsFile?: string
+  now?: () => number
+  peerReleaseScriptPath?: string
+  runSystemd?: SystemdRunner
+  isUnitActive?: (unit: string) => Promise<boolean>
+  tetherHosts?: readonly TetherHostLike[]
+  syncPeers?: readonly SyncPeerLike[]
+}
+
+export interface TetherHostLike {
+  name: string
+  hostname?: string | null
+  ssh?: string
+  state?: string
+  peerHub?: boolean
+  pinned?: boolean
+}
+
+export interface SyncPeerLike {
+  name: string
+  host: string | null
+  state: 'ok' | 'down' | 'paused' | 'error' | 'waiting'
+  lastSyncAt: number | null
+  standby?: boolean
+  buildMismatch?: boolean
+  release?: PeerReleaseSnapshot
+  releaseObservedAt?: number | null
+}
+
+const VALID_MODES = new Set<AicoUpdateMode>(['disabled', 'manual', 'auto', 'pinned'])
+const VALID_STATES = new Set<AicoReleaseState>([
+  'Disabled',
+  'Current',
+  'Ready to update',
+  'Pinned',
+  'Deferred',
+  'Offline',
+  'Fault',
+])
+const COMMIT_RE = /^[0-9a-f]{40}$/
+const RELEASE_ID_RE = /^(\d+)-[0-9a-f]{12}$/
+const AVAILABLE_RE = /^[A-Za-z0-9._-]{1,64}$/
+const HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
+const SSH_ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+const MAX_PIN_REASON_LEN = 160
+const MAX_DETAIL_LEN = 240
+const STALE_RELEASE_MS = 24 * 60 * 60 * 1000
+const SECRET_PATTERN =
+  /(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._-]{16,})/i
+
+const SERVICE_UNIT_CONTENT = `[Unit]
+Description=Check signed Collab Aico releases
+After=network-online.target tether@default.service aico-web.service
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 %h/.local/lib/aico/collab/updater.py timer
+`
+
+function stateDirOf(home: string): string {
+  return join(home, '.local/state/aico/collab-release')
+}
+
+function configDirOf(home: string): string {
+  return join(home, '.config/aico')
+}
+
+function pinFileOf(home: string): string {
+  return join(configDirOf(home), 'release-pin.json')
+}
+
+function modeFileOf(home: string): string {
+  return join(stateDirOf(home), 'mode.json')
+}
+
+function opFileOf(home: string): string {
+  return join(stateDirOf(home), 'op.json')
+}
+
+function peerOpFileOf(home: string, host: string): string {
+  return join(stateDirOf(home), 'peer-ops', `${host}.json`)
+}
+
+function text(value: unknown): string | null {
+  return typeof value === 'string' ? value : null
+}
+
+function stripControlChars(raw: string): string {
+  let out = ''
+  let prevSpace = false
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i)
+    if (code < 32 || code === 127) {
+      if (!prevSpace) {
+        out += ' '
+        prevSpace = true
+      }
+    } else {
+      out += raw[i]
+      prevSpace = false
     }
-    const row = JSON.parse(readFileSync(join(dir, 'status.json'), 'utf8'))
-    if (
-      ['Current', 'Ready to update', 'Offline', 'Fault'].includes(row.state) &&
-      text(row.installed) === installed &&
-      (row.state !== 'Current' || installed) &&
-      (row.state !== 'Ready to update' || text(row.available))
-    ) {
-      return {
-        ...base,
-        installed,
-        state: row.state as string,
-        detail: text(row.detail) ?? '',
-        available: text(row.available),
-        checkedAt: text(row.checkedAt),
+  }
+  return out.trim()
+}
+
+function sanitizeDetail(raw: string | null | undefined, fallback = ''): string {
+  if (!raw) return fallback
+  const cleaned = stripControlChars(raw)
+  if (!cleaned || SECRET_PATTERN.test(cleaned)) return fallback
+  return cleaned.slice(0, MAX_DETAIL_LEN)
+}
+
+function writeJsonAtomic(path: string, value: unknown, mode = 0o600): void {
+  mkdirSync(dirname(path), { recursive: true })
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, { mode })
+  renameSync(tmp, path)
+}
+
+function parseSequence(releaseId: string | null): number | null {
+  if (!releaseId) return null
+  const match = RELEASE_ID_RE.exec(releaseId)
+  return match ? Number(match[1]) : null
+}
+
+/** Validate and bound a `PeerReleaseSnapshot` so pinReason, paths, projects, and secrets can NEVER cross `/sync/hello`. */
+export function sanitizePeerReleaseSnapshot(raw: unknown): PeerReleaseSnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.mode !== 'string' || !VALID_MODES.has(rec.mode as AicoUpdateMode)) return undefined
+  if (typeof rec.state !== 'string' || !VALID_STATES.has(rec.state as AicoReleaseState)) {
+    return undefined
+  }
+  const commit = typeof rec.commit === 'string' && COMMIT_RE.test(rec.commit) ? rec.commit : null
+  const sequence =
+    typeof rec.sequence === 'number' && Number.isSafeInteger(rec.sequence) && rec.sequence > 0
+      ? rec.sequence
+      : null
+  const teamVersion =
+    typeof rec.teamVersion === 'number' &&
+    Number.isSafeInteger(rec.teamVersion) &&
+    rec.teamVersion >= 0
+      ? rec.teamVersion
+      : null
+  const available =
+    rec.available === null
+      ? null
+      : typeof rec.available === 'string' && AVAILABLE_RE.test(rec.available)
+        ? rec.available
+        : undefined
+  return {
+    commit,
+    sequence,
+    teamVersion,
+    mode: rec.mode as AicoUpdateMode,
+    state: rec.state as AicoReleaseState,
+    ...(available !== undefined ? { available } : {}),
+  }
+}
+
+/** Build a strictly sanitized `/sync/hello` snapshot from a full local `AicoReleaseStatus`. */
+export function toPeerReleaseSnapshot(status: AicoReleaseStatus): PeerReleaseSnapshot {
+  return {
+    commit:
+      status.installedCommit && COMMIT_RE.test(status.installedCommit)
+        ? status.installedCommit
+        : null,
+    sequence: status.installedSequence,
+    teamVersion: status.team?.version ?? null,
+    mode: status.mode,
+    state: status.state,
+    ...(status.available && AVAILABLE_RE.test(status.available)
+      ? { available: status.available }
+      : {}),
+  }
+}
+
+function validatePinReason(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null
+  if (typeof raw !== 'string') throw new HttpError(422, 'Pin reason must be plain text')
+  const trimmed = raw.trim()
+  if (!trimmed) return null
+  if (trimmed.length > MAX_PIN_REASON_LEN) {
+    throw new HttpError(422, `Pin reason must be at most ${MAX_PIN_REASON_LEN} characters`)
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i)
+    if (code < 32 || code === 127) {
+      throw new HttpError(
+        422,
+        'Pin reason must be single-line plain text without control characters',
+      )
+    }
+  }
+  if (SECRET_PATTERN.test(trimmed)) {
+    throw new HttpError(422, 'Pin reason must not contain tokens or private keys')
+  }
+  return trimmed
+}
+
+interface PinState {
+  mode: AicoUpdateMode
+  pinned: boolean
+  corrupt: boolean
+  pinReason: string | null
+  pinnedVersion: string | null
+}
+
+function readLocalPinState(home: string, enabled: boolean): PinState {
+  let pinCorrupt = false
+  let pinActive = false
+  let pinReason: string | null = null
+  let pinnedVersion: string | null = null
+
+  const pinPath = pinFileOf(home)
+  try {
+    const stat = lstatSync(pinPath)
+    if (!stat.isFile()) {
+      pinCorrupt = true
+    } else {
+      const parsed: unknown = JSON.parse(readFileSync(pinPath, 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        pinCorrupt = true
+      } else {
+        const rec = parsed as Record<string, unknown>
+        if (typeof rec.pinned !== 'boolean') {
+          pinCorrupt = true
+        } else if (rec.pinned) {
+          pinActive = true
+          if (typeof rec.reason === 'string') {
+            pinReason = sanitizeDetail(rec.reason).slice(0, MAX_PIN_REASON_LEN) || null
+          }
+          if (typeof rec.version === 'string' && rec.version.trim()) {
+            pinnedVersion = rec.version.trim().slice(0, 64)
+          }
+        }
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      pinCorrupt = true
+    }
+  }
+
+  let modeDoc: Record<string, unknown> | null = null
+  let modeCorrupt = false
+  const modePath = modeFileOf(home)
+  try {
+    const stat = lstatSync(modePath)
+    if (!stat.isFile()) {
+      modeCorrupt = true
+    } else {
+      const parsed: unknown = JSON.parse(readFileSync(modePath, 'utf8'))
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !['auto', 'manual', 'pinned'].includes(String((parsed as Record<string, unknown>).mode))
+      ) {
+        modeCorrupt = true
+      } else {
+        modeDoc = parsed as Record<string, unknown>
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      modeCorrupt = true
+    }
+  }
+
+  const corrupt = pinCorrupt || modeCorrupt
+  if (modeDoc?.mode === 'pinned') {
+    pinActive = true
+    if (pinReason === null && typeof modeDoc.pinReason === 'string') {
+      pinReason = sanitizeDetail(modeDoc.pinReason).slice(0, MAX_PIN_REASON_LEN) || null
+    }
+    if (pinnedVersion === null && typeof modeDoc.pinnedVersion === 'string') {
+      pinnedVersion = modeDoc.pinnedVersion.trim().slice(0, 64) || null
+    }
+  }
+
+  let mode: AicoUpdateMode
+  if (corrupt || pinActive) {
+    mode = 'pinned'
+  } else if (!enabled) {
+    mode = 'disabled'
+  } else if (modeDoc && (modeDoc.mode === 'auto' || modeDoc.mode === 'manual')) {
+    mode = modeDoc.mode
+  } else {
+    // Migration compatibility: already-enrolled guest without mode.json preserves auto mode.
+    mode = 'auto'
+  }
+
+  return { mode, pinned: pinActive || corrupt, corrupt, pinReason, pinnedVersion }
+}
+
+function readReleaseMetaCommit(root: string): string | null {
+  try {
+    const metaPath = join(root, 'release-meta.json')
+    if (!existsSync(metaPath)) return null
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8')) as { sourceCommit?: unknown }
+    if (typeof parsed.sourceCommit === 'string' && COMMIT_RE.test(parsed.sourceCommit)) {
+      return parsed.sourceCommit
+    }
+  } catch {
+    // Display metadata only; ignore unreadable/corrupt meta file.
+  }
+  return null
+}
+
+function resolveInstalledCommit(
+  home: string,
+  activeCurrent: Record<string, unknown> | null,
+  override?: string | null,
+): string | null {
+  if (override && COMMIT_RE.test(override)) return override
+  const fromActive = text(activeCurrent?.commit)
+  if (fromActive && COMMIT_RE.test(fromActive)) return fromActive
+
+  const collabCurrent = join(home, '.local/lib/aico/collab/current')
+  const fromCollabMeta = readReleaseMetaCommit(collabCurrent)
+  if (fromCollabMeta) return fromCollabMeta
+
+  const opsLink = join(home, '.local/lib/aico/ops')
+  try {
+    if (existsSync(opsLink)) {
+      const resolved = realpathSync(opsLink)
+      const fromOpsMeta = readReleaseMetaCommit(resolved)
+      if (fromOpsMeta) return fromOpsMeta
+      const dirName = basename(resolved)
+      if (COMMIT_RE.test(dirName)) return dirName
+    }
+  } catch {
+    // Unresolved ops link.
+  }
+
+  try {
+    const acceptedFile = join(home, '.local/lib/aico/releases/.accepted')
+    if (existsSync(acceptedFile)) {
+      const accepted = readFileSync(acceptedFile, 'utf8').trim()
+      if (COMMIT_RE.test(accepted)) return accepted
+    }
+  } catch {
+    // No accepted release pointer.
+  }
+  return null
+}
+
+function detectInstallKind(home: string, options: CollabReleaseStatusOptions): AicoInstallKind {
+  if (options.standby === true) return 'standby'
+  const host = options.hostName?.trim().toLowerCase() ?? ''
+  if (
+    host.startsWith('collab-') ||
+    existsSync(join(home, '.config/aico/collab-release.json')) ||
+    existsSync(join(home, '.local/lib/aico/collab/current'))
+  ) {
+    return 'collab-guest'
+  }
+  return 'workstation'
+}
+
+function readBundledTeamBaselineVersion(home: string, explicitPath?: string): number | null {
+  const candidates = [
+    ...(explicitPath ? [explicitPath] : []),
+    join(home, '.local/lib/aico/collab/current/packages/context/src/team-baseline.json'),
+    join(home, '.local/lib/aico/ops/packages/context/src/team-baseline.json'),
+    fileURLToPath(new URL('../../context/src/team-baseline.json', import.meta.url)),
+  ]
+  for (const path of candidates) {
+    try {
+      if (!existsSync(path)) continue
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown }
+      if (typeof parsed.version === 'number' && Number.isSafeInteger(parsed.version)) {
+        return parsed.version
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return null
+}
+
+function readToolkitHash(home: string): string | null {
+  const base = join(home, '.local/share/aico/collab-toolkit')
+  for (const manifestPath of [join(base, 'manifest.json'), join(base, 'current/manifest.json')]) {
+    try {
+      if (existsSync(manifestPath)) {
+        return createHash('sha256').update(readFileSync(manifestPath)).digest('hex')
+      }
+    } catch {
+      // Try next path.
+    }
+  }
+  try {
+    const installedPath = join(base, 'installed.json')
+    if (existsSync(installedPath)) {
+      const history = JSON.parse(readFileSync(installedPath, 'utf8')) as unknown
+      if (Array.isArray(history) && history.length > 0) {
+        const last = history[history.length - 1] as { id?: unknown }
+        if (typeof last?.id === 'string' && /^[0-9a-f]{16,64}$/.test(last.id)) {
+          return last.id
+        }
       }
     }
   } catch {
-    // A first check may still be running, or the state may have been interrupted.
+    // Toolkit not installed.
   }
+  return null
+}
+
+/**
+ * Strictly read-only team baseline summary: reads ONLY the `team.baseline` receipt from
+ * the context store, the bundled `team-baseline.json` version, and the local toolkit manifest hash.
+ * NEVER reads personal memories, prompts, roles, or launch rows.
+ */
+function readTeamBaselineStatus(
+  home: string,
+  dataDir?: string,
+  teamBaselineFile?: string,
+): AicoTeamBaselineStatus | null {
+  let version: number | null = null
+  const projects: string[] = []
+  let preservedCount = 0
+
+  const resolvedDataDir = dataDir ?? join(home, '.local/state/aico')
+  const dbPath = contextDbPath(resolvedDataDir)
+  if (existsSync(dbPath)) {
+    try {
+      const db = openPrivateDb(dbPath, { readOnly: true })
+      try {
+        const row = db.prepare("SELECT value FROM settings WHERE key = 'team.baseline'").get() as
+          | { value?: unknown }
+          | undefined
+        if (typeof row?.value === 'string') {
+          const receipt = JSON.parse(row.value) as {
+            projects?: Record<string, { project?: unknown; version?: unknown }>
+            items?: Record<string, { version?: unknown }>
+            preserved?: unknown[]
+            preservedCount?: unknown
+          }
+          if (receipt.projects && typeof receipt.projects === 'object') {
+            for (const entry of Object.values(receipt.projects)) {
+              if (!entry || typeof entry !== 'object') continue
+              if (typeof entry.project === 'string' && entry.project.trim()) {
+                projects.push(entry.project.trim())
+              }
+              if (typeof entry.version === 'number' && Number.isSafeInteger(entry.version)) {
+                version = version === null ? entry.version : Math.max(version, entry.version)
+              }
+            }
+          }
+          if (
+            typeof receipt.preservedCount === 'number' &&
+            Number.isSafeInteger(receipt.preservedCount)
+          ) {
+            preservedCount = Math.max(0, receipt.preservedCount)
+          } else if (Array.isArray(receipt.preserved)) {
+            preservedCount = receipt.preserved.length
+          } else if (version !== null && receipt.items && typeof receipt.items === 'object') {
+            const installedVersion = version
+            preservedCount = Object.values(receipt.items).filter(
+              (item) =>
+                item &&
+                typeof item === 'object' &&
+                typeof item.version === 'number' &&
+                item.version < installedVersion,
+            ).length
+          }
+        }
+      } finally {
+        db.close()
+      }
+    } catch {
+      // Missing table or unreadable context store leaves team receipt absent.
+    }
+  }
+
+  const toolkitHash = readToolkitHash(home)
+  if (version === null && projects.length === 0 && toolkitHash === null) {
+    return null
+  }
+  const latestVersion = readBundledTeamBaselineVersion(home, teamBaselineFile)
+  return {
+    version,
+    latestVersion,
+    projects: [...new Set(projects)].sort((a, b) => a.localeCompare(b)),
+    preservedCount,
+    toolkitHash,
+  }
+}
+
+function readActiveOp(home: string): AicoReleaseOp | null {
+  const path = opFileOf(home)
+  try {
+    if (!existsSync(path) || lstatSync(path).isSymbolicLink()) return null
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const id = text(parsed.id)
+    const action = text(parsed.action)
+    const startedAt = text(parsed.startedAt)
+    const status = text(parsed.status)
+    if (
+      !id ||
+      !startedAt ||
+      (action !== 'check' && action !== 'update' && action !== 'rollback') ||
+      (status !== 'running' && status !== 'done' && status !== 'failed')
+    ) {
+      return null
+    }
+    const finishedAt =
+      parsed.finishedAt === null
+        ? null
+        : typeof parsed.finishedAt === 'string'
+          ? parsed.finishedAt
+          : undefined
+    const detail = typeof parsed.detail === 'string' ? sanitizeDetail(parsed.detail) : undefined
+    return {
+      id: id.slice(0, 64),
+      action,
+      startedAt,
+      ...(finishedAt !== undefined ? { finishedAt } : {}),
+      status,
+      ...(detail ? { detail } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+function readPeerOp(home: string, host: string): LinkedPeerOp | null {
+  if (!HOST_NAME_RE.test(host)) return null
+  const path = peerOpFileOf(home, host)
+  try {
+    if (!existsSync(path) || lstatSync(path).isSymbolicLink()) return null
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    const id = text(parsed.id)
+    const startedAt = text(parsed.startedAt)
+    const status = text(parsed.status)
+    if (!id || !startedAt || (status !== 'running' && status !== 'done' && status !== 'failed')) {
+      return null
+    }
+    const detail = typeof parsed.detail === 'string' ? sanitizeDetail(parsed.detail) : undefined
+    return {
+      id: id.slice(0, 64),
+      startedAt,
+      status,
+      ...(detail ? { detail } : {}),
+    }
+  } catch {
+    return null
+  }
+}
+
+// The updater owns the channel. Opening Settings never starts a check, reads
+// its credentials, or mistakes a stale result for an enabled subscription.
+export function collabReleaseStatus(
+  home = homedir(),
+  options: CollabReleaseStatusOptions = {},
+): AicoReleaseStatus {
+  const dir = stateDirOf(home)
+  const configExists = existsSync(join(configDirOf(home), 'collab-release.json'))
+  const enabled = configExists && !existsSync(join(dir, 'disabled'))
+  const platform = `${process.platform}-${process.arch}`
+  const installKind = detectInstallKind(home, options)
+  const busySessions = Math.max(0, Math.trunc(options.busySessions ?? 0))
+  const team = readTeamBaselineStatus(home, options.dataDir, options.teamBaselineFile)
+  const activeOp = readActiveOp(home)
+
+  let activeDoc: Record<string, unknown> = {}
+  try {
+    const activePath = join(dir, 'active.json')
+    if (existsSync(activePath)) {
+      const parsed = JSON.parse(readFileSync(activePath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        activeDoc = parsed as Record<string, unknown>
+      }
+    }
+  } catch {
+    activeDoc = {}
+  }
+
+  const currentObj =
+    activeDoc.current && typeof activeDoc.current === 'object' && !Array.isArray(activeDoc.current)
+      ? (activeDoc.current as Record<string, unknown>)
+      : null
+  const installed = text(currentObj?.id)
+  const installedCommit = resolveInstalledCommit(home, currentObj, options.installedCommit)
+  const rawSeq = currentObj?.sequence
+  const installedSequence =
+    typeof rawSeq === 'number' && Number.isSafeInteger(rawSeq) && rawSeq > 0
+      ? rawSeq
+      : parseSequence(installed)
+  const canRollback = Boolean(currentObj && Object.hasOwn(activeDoc, 'previous'))
+  const pin = readLocalPinState(home, enabled)
+
+  const base: Omit<
+    AicoReleaseStatus,
+    'state' | 'detail' | 'available' | 'availableCommit' | 'checkedAt'
+  > = {
+    platform,
+    enabled,
+    installKind,
+    mode: pin.mode,
+    installed,
+    installedCommit,
+    installedSequence,
+    pinReason: pin.pinReason,
+    pinnedVersion: pin.pinnedVersion,
+    canRollback,
+    busySessions,
+    team,
+    activeOp,
+  }
+
+  if (pin.corrupt) {
+    return {
+      ...base,
+      state: 'Fault',
+      available: null,
+      availableCommit: null,
+      checkedAt: null,
+      detail: 'Release pin or mode state is malformed or unreadable.',
+    }
+  }
+
+  let cachedRow: Record<string, unknown> | null = null
+  try {
+    const statusPath = join(dir, 'status.json')
+    if (existsSync(statusPath)) {
+      const parsed = JSON.parse(readFileSync(statusPath, 'utf8'))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        cachedRow = parsed as Record<string, unknown>
+      }
+    }
+  } catch {
+    cachedRow = null
+  }
+
+  const cachedAvailable = text(cachedRow?.available)
+  const rawAvailCommit = text(cachedRow?.availableCommit)
+  const cachedAvailableCommit =
+    rawAvailCommit && COMMIT_RE.test(rawAvailCommit) ? rawAvailCommit : null
+  const cachedCheckedAt = text(cachedRow?.checkedAt)
+
+  if (pin.pinned) {
+    const pinDetail = pin.pinReason ? `Pinned: ${pin.pinReason}` : 'Updates are pinned.'
+    const keepCached = cachedRow && text(cachedRow.installed) === installed
+    return {
+      ...base,
+      state: 'Pinned',
+      available: enabled && keepCached ? cachedAvailable : null,
+      availableCommit: enabled && keepCached ? cachedAvailableCommit : null,
+      checkedAt: enabled && keepCached ? cachedCheckedAt : null,
+      detail: pinDetail,
+    }
+  }
+
+  if (!enabled) {
+    return {
+      ...base,
+      state: 'Disabled',
+      available: null,
+      availableCommit: null,
+      checkedAt: null,
+      detail: 'Automatic updates are off.',
+    }
+  }
+
+  if (cachedRow) {
+    const rowState = text(cachedRow.state)
+    if (
+      rowState &&
+      ['Current', 'Ready to update', 'Deferred', 'Offline', 'Fault'].includes(rowState) &&
+      text(cachedRow.installed) === installed &&
+      (rowState !== 'Current' || installed) &&
+      (rowState !== 'Ready to update' || cachedAvailable) &&
+      (rowState !== 'Deferred' || cachedAvailable || installed)
+    ) {
+      return {
+        ...base,
+        state: rowState as AicoReleaseState,
+        detail: sanitizeDetail(text(cachedRow.detail)),
+        available: cachedAvailable,
+        availableCommit: cachedAvailableCommit,
+        checkedAt: cachedCheckedAt,
+      }
+    }
+  }
+
   return {
     ...base,
     state: 'Fault',
+    available: null,
+    availableCommit: null,
+    checkedAt: null,
     detail: 'No verified update status. Run st collab-release check.',
   }
+}
+
+export function setAicoReleaseMode(
+  input: { mode: unknown; reason?: unknown },
+  options: CollabReleaseOpOptions = {},
+): AicoReleaseStatus {
+  const home = options.home ?? homedir()
+  const nowMs = (options.now ?? Date.now)()
+  const nowIso = new Date(nowMs).toISOString()
+
+  const rawMode = input.mode
+  if (
+    rawMode !== 'auto' &&
+    rawMode !== 'manual' &&
+    rawMode !== 'pinned' &&
+    rawMode !== 'disabled'
+  ) {
+    throw new HttpError(422, 'mode must be "auto", "manual", "pinned", or "disabled"')
+  }
+  const mode: AicoUpdateMode = rawMode
+  const reason = mode === 'pinned' ? validatePinReason(input.reason) : null
+
+  const current = collabReleaseStatus(home, options)
+  const dir = stateDirOf(home)
+  const configExists = existsSync(join(configDirOf(home), 'collab-release.json'))
+
+  if (mode === 'pinned') {
+    const pinnedVersion = current.installed ?? current.installedCommit
+    writeJsonAtomic(
+      pinFileOf(home),
+      {
+        pinned: true,
+        version: pinnedVersion,
+        reason,
+        updatedAt: nowIso,
+      },
+      0o600,
+    )
+    if (configExists || existsSync(modeFileOf(home))) {
+      writeJsonAtomic(
+        modeFileOf(home),
+        {
+          mode: 'pinned',
+          pinnedVersion,
+          pinReason: reason,
+          updatedAt: nowIso,
+        },
+        0o600,
+      )
+    }
+    if (current.enabled) {
+      const detail = reason ? `Pinned: ${reason}` : 'Updates are pinned.'
+      writeJsonAtomic(
+        join(dir, 'status.json'),
+        {
+          platform: current.platform,
+          enabled: true,
+          mode: 'pinned',
+          state: 'Pinned',
+          installed: current.installed,
+          installedCommit: current.installedCommit,
+          installedSequence: current.installedSequence,
+          available: current.available,
+          availableCommit: current.availableCommit,
+          pinReason: reason,
+          pinnedVersion,
+          canRollback: current.canRollback,
+          detail,
+          checkedAt: current.checkedAt,
+        },
+        0o600,
+      )
+      migrateTimerServiceUnit(home)
+    }
+    return collabReleaseStatus(home, options)
+  }
+
+  if (mode === 'disabled') {
+    if (current.enabled) {
+      throw new HttpError(
+        400,
+        'Enrolled channels use auto, manual, or pinned; run st collab-release disable to turn off the channel',
+      )
+    }
+    try {
+      unlinkSync(pinFileOf(home))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    try {
+      unlinkSync(modeFileOf(home))
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+    return collabReleaseStatus(home, options)
+  }
+
+  // mode === 'auto' | 'manual'
+  if (!current.enabled) {
+    throw new HttpError(400, 'No signed release channel is configured on this host')
+  }
+  try {
+    unlinkSync(pinFileOf(home))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  writeJsonAtomic(
+    modeFileOf(home),
+    {
+      mode,
+      pinnedVersion: null,
+      pinReason: null,
+      updatedAt: nowIso,
+    },
+    0o600,
+  )
+  migrateTimerServiceUnit(home)
+
+  // Refresh status.json cleanly when transitioning out of Pinned/Fault.
+  let nextState: AicoReleaseState = current.state
+  let nextDetail = current.detail
+  if (current.state === 'Pinned' || current.state === 'Fault') {
+    if (current.available && current.available !== current.installed) {
+      nextState = 'Ready to update'
+      nextDetail =
+        mode === 'manual'
+          ? 'Switched to manual mode. Newer release is ready to install.'
+          : 'Switched to automatic mode. Newer release is ready to install.'
+    } else if (current.installed) {
+      nextState = 'Current'
+      nextDetail = mode === 'manual' ? 'Switched to manual mode.' : 'Switched to automatic mode.'
+    } else {
+      nextState = 'Fault'
+      nextDetail = 'No verified update status. Run st collab-release check.'
+    }
+  }
+  writeJsonAtomic(
+    join(dir, 'status.json'),
+    {
+      platform: current.platform,
+      enabled: true,
+      mode,
+      state: nextState,
+      installed: current.installed,
+      installedCommit: current.installedCommit,
+      installedSequence: current.installedSequence,
+      available: current.available,
+      availableCommit: current.availableCommit,
+      pinReason: null,
+      pinnedVersion: null,
+      canRollback: current.canRollback,
+      detail: nextDetail,
+      checkedAt: current.checkedAt,
+    },
+    0o600,
+  )
+  return collabReleaseStatus(home, options)
+}
+
+function migrateTimerServiceUnit(home: string): void {
+  const unitPath = join(home, '.config/systemd/user/aico-collab-release.service')
+  try {
+    if (!existsSync(unitPath)) return
+    const current = readFileSync(unitPath, 'utf8')
+    if (current === SERVICE_UNIT_CONTENT) return
+    const tmp = `${unitPath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`
+    writeFileSync(tmp, SERVICE_UNIT_CONTENT, { mode: 0o644 })
+    renameSync(tmp, unitPath)
+  } catch {
+    // Best-effort unit migration; collab-release.py also migrates under flock.
+  }
+}
+
+function resolveTrustedUpdaterPath(home: string, override?: string): string {
+  const candidates = [
+    ...(override ? [override] : []),
+    join(home, '.local/lib/aico/collab/updater.py'),
+    join(home, '.local/lib/aico/collab/current/scripts/collab-release.py'),
+    join(home, '.local/lib/aico/ops/scripts/collab-release.py'),
+    fileURLToPath(new URL('../../../scripts/collab-release.py', import.meta.url)),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  throw new HttpError(503, 'Collab release updater is unavailable on this host')
+}
+
+function resolveTrustedPeerReleasePath(home: string, override?: string): string {
+  const candidates = [
+    ...(override ? [override] : []),
+    join(home, '.local/lib/aico/ops/scripts/peer-release.sh'),
+    fileURLToPath(new URL('../../../scripts/peer-release.sh', import.meta.url)),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate
+  }
+  throw new HttpError(503, 'Peer release script is unavailable on this host')
+}
+
+const defaultSystemdRunner: SystemdRunner = async (command, argv) => {
+  await execFileAsync(command, [...argv], { timeout: 10_000 })
+}
+
+async function defaultIsUnitActive(unit: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync(
+      'systemctl',
+      ['--user', '--no-ask-password', 'is-active', unit],
+      { timeout: 4_000 },
+    )
+    const state = stdout.trim()
+    return state === 'active' || state === 'activating'
+  } catch (error) {
+    const stdout = String((error as { stdout?: unknown }).stdout ?? '').trim()
+    // Only treat as definitely dead when systemd itself answered inactive/failed.
+    if (stdout === 'inactive' || stdout === 'failed') return false
+    return true
+  }
+}
+
+/**
+ * Dispatch `check`, `update`, or `rollback` strictly as a detached transient systemd user unit
+ * outside `aico-web.service`'s cgroup (`KillMode=control-group`).
+ * NEVER uses `--wait`, `--pipe`, `--scope`, `PartOf=aico-web.service`, or a Node child fallback.
+ */
+export async function dispatchCollabReleaseOp(
+  action: 'check' | 'update' | 'rollback',
+  options: CollabReleaseOpOptions = {},
+): Promise<AicoReleaseOp> {
+  const home = options.home ?? homedir()
+  const now = options.now ?? Date.now
+  const status = collabReleaseStatus(home, options)
+  const pin = readLocalPinState(home, status.enabled)
+
+  if (action !== 'rollback' && !status.enabled) {
+    throw new HttpError(400, 'No signed release channel is configured on this host')
+  }
+  if (action === 'rollback' && !status.canRollback) {
+    throw new HttpError(409, 'There is no earlier release to roll back to')
+  }
+  if (pin.corrupt) {
+    throw new HttpError(409, 'Release pin state is malformed; unpin before running updates')
+  }
+  if ((action === 'update' || action === 'rollback') && (status.mode === 'pinned' || pin.pinned)) {
+    throw new HttpError(409, 'Updates are pinned. Unpin before updating or rolling back.')
+  }
+  if ((action === 'update' || action === 'rollback') && status.busySessions > 0) {
+    throw new HttpError(
+      409,
+      `Finish ${status.busySessions} active session${status.busySessions === 1 ? '' : 's'} before ${action === 'update' ? 'updating' : 'rolling back'}`,
+    )
+  }
+
+  const existingOp = readActiveOp(home)
+  if (existingOp?.status === 'running') {
+    const checkActive = options.isUnitActive ?? defaultIsUnitActive
+    const stillRunning = await checkActive(`aico-collab-op-${existingOp.id}.service`)
+    if (stillRunning) {
+      throw new HttpError(409, 'Another release operation is already running')
+    }
+  }
+
+  const updaterPath = resolveTrustedUpdaterPath(home, options.updaterPath)
+  const opFile = opFileOf(home)
+  const id = randomBytes(8).toString('hex')
+  const unit = `aico-collab-op-${id}`
+  const op: AicoReleaseOp = {
+    id,
+    action,
+    startedAt: new Date(now()).toISOString(),
+    finishedAt: null,
+    status: 'running',
+    detail:
+      action === 'check'
+        ? 'Checking for signed Aico releases…'
+        : action === 'update'
+          ? 'Updating Aico… Aico will reconnect once restart finishes.'
+          : 'Rolling back Aico… Aico will reconnect once restart finishes.',
+  }
+  writeJsonAtomic(opFile, op, 0o600)
+
+  // CRITICAL ASTRA GATE: fixed trusted argv, detached transient exec service, NO --wait/--pipe/--scope/PartOf, NO Node fallback.
+  const argv = [
+    '--user',
+    '--no-ask-password',
+    '--collect',
+    '--service-type=exec',
+    `--unit=${unit}`,
+    '--',
+    '/usr/bin/python3',
+    updaterPath,
+    action,
+    '--op-file',
+    opFile,
+  ] as const
+
+  const runner = options.runSystemd ?? defaultSystemdRunner
+  try {
+    await runner('systemd-run', argv)
+  } catch {
+    writeJsonAtomic(
+      opFile,
+      {
+        ...op,
+        finishedAt: new Date(now()).toISOString(),
+        status: 'failed',
+        detail: 'Could not start detached update service.',
+      },
+      0o600,
+    )
+    throw new HttpError(503, 'Detached systemd user manager is unavailable')
+  }
+  return op
+}
+
+interface FleetPeerConfig {
+  name: string
+  wan?: boolean
+  peerHub?: boolean
+  personal?: boolean
+  endpoint?: { address?: string; port?: number }
+}
+
+interface FleetPinConfig {
+  name: string
+  role?: 'full' | 'worker' | 'collaborator'
+}
+
+interface HostJsonEntry {
+  name: string
+  ssh?: string
+  peerHub?: boolean
+}
+
+function readJsonSafe<T>(path: string, fallback: T): T {
+  try {
+    if (!existsSync(path)) return fallback
+    return JSON.parse(readFileSync(path, 'utf8')) as T
+  } catch {
+    return fallback
+  }
+}
+
+function readFleetConfigPeers(path: string): Map<string, FleetPeerConfig> {
+  const map = new Map<string, FleetPeerConfig>()
+  const doc = readJsonSafe<{ peers?: unknown[] }>(path, {})
+  if (!Array.isArray(doc.peers)) return map
+  for (const raw of doc.peers) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const rec = raw as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim().toLowerCase() : ''
+    if (!name || !HOST_NAME_RE.test(name)) continue
+    map.set(name, {
+      name,
+      wan: rec.wan === true,
+      peerHub: rec.peerHub === true,
+      personal: rec.personal === true,
+      endpoint:
+        rec.endpoint && typeof rec.endpoint === 'object'
+          ? (rec.endpoint as { address?: string; port?: number })
+          : undefined,
+    })
+  }
+  return map
+}
+
+function readFleetPinsMap(path: string): { present: boolean; pins: Map<string, FleetPinConfig> } {
+  const pins = new Map<string, FleetPinConfig>()
+  if (!existsSync(path)) return { present: false, pins }
+  const doc = readJsonSafe<{ pins?: unknown[] }>(path, {})
+  if (!Array.isArray(doc.pins)) return { present: true, pins }
+  for (const raw of doc.pins) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const rec = raw as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim().toLowerCase() : ''
+    if (!name || !HOST_NAME_RE.test(name)) continue
+    const role =
+      rec.role === 'full' || rec.role === 'worker' || rec.role === 'collaborator'
+        ? rec.role
+        : undefined
+    pins.set(name, { name, role })
+  }
+  return { present: true, pins }
+}
+
+function readHostsJsonMap(path?: string): Map<string, HostJsonEntry> {
+  const map = new Map<string, HostJsonEntry>()
+  if (!path) return map
+  const doc = readJsonSafe<unknown>(path, [])
+  if (!Array.isArray(doc)) return map
+  for (const raw of doc) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue
+    const rec = raw as Record<string, unknown>
+    const name = typeof rec.name === 'string' ? rec.name.trim().toLowerCase() : ''
+    if (!name || !HOST_NAME_RE.test(name)) continue
+    map.set(name, {
+      name,
+      ssh: typeof rec.ssh === 'string' ? rec.ssh.trim() : undefined,
+      peerHub: rec.peerHub === true,
+    })
+  }
+  return map
+}
+
+interface ResolvedPeerTarget {
+  view: LinkedPeerRelease
+  sshAlias: string | null
+  collabGuest: boolean
+}
+
+function resolveLinkedPeers(
+  localStatus: AicoReleaseStatus,
+  options: PeerReleaseDispatchOptions,
+): ResolvedPeerTarget[] {
+  const home = options.home ?? homedir()
+  const nowMs = (options.now ?? Date.now)()
+  const localLower = options.hostName.trim().toLowerCase()
+  const localIsCollab = localLower.startsWith('collab-')
+  const localIsStandby = options.standby === true
+
+  const fleetPeers = readFleetConfigPeers(options.fleetConfigPath)
+  const pinInfo = readFleetPinsMap(options.fleetAllowlistPath)
+  const hostsEntries = readHostsJsonMap(options.hostsFile)
+  const tetherMap = new Map<string, TetherHostLike>()
+  for (const item of options.tetherHosts ?? []) {
+    const key = item.name.trim().toLowerCase()
+    if (key && HOST_NAME_RE.test(key)) tetherMap.set(key, item)
+  }
+  const syncMap = new Map<string, SyncPeerLike>()
+  for (const item of options.syncPeers ?? []) {
+    const key = item.name.trim().toLowerCase()
+    if (key && HOST_NAME_RE.test(key)) syncMap.set(key, item)
+  }
+
+  const names = new Set<string>([
+    ...fleetPeers.keys(),
+    ...hostsEntries.keys(),
+    ...tetherMap.keys(),
+    ...syncMap.keys(),
+  ])
+  names.delete(localLower)
+
+  const results: ResolvedPeerTarget[] = []
+  for (const name of [...names].sort((a, b) => a.localeCompare(b))) {
+    const fleetPeer = fleetPeers.get(name)
+    const pin = pinInfo.pins.get(name)
+    const hostEntry = hostsEntries.get(name)
+    const tetherHost = tetherMap.get(name)
+    const syncPeer = syncMap.get(name)
+
+    const isIndependentCollab =
+      pin?.role === 'collaborator' ||
+      fleetPeer?.peerHub === true ||
+      fleetPeer?.wan === true ||
+      hostEntry?.peerHub === true ||
+      tetherHost?.peerHub === true
+
+    const isStandby =
+      !isIndependentCollab &&
+      (syncPeer?.standby === true || name === 'aico' || fleetPeer?.personal === true)
+    const isWorkstation = !isStandby && !isIndependentCollab && PERSONAL_WORKSTATION_HOSTS.has(name)
+    const isHostedGuest = !isIndependentCollab && !isStandby && name.startsWith('collab-')
+
+    let kind: LinkedPeerRelease['kind']
+    if (isIndependentCollab) kind = 'collaborator-vm'
+    else if (isWorkstation) kind = 'workstation'
+    else if (isStandby) kind = 'standby'
+    else if (isHostedGuest) kind = 'hosted-guest'
+    else kind = 'worker'
+
+    const sshAliasRaw = tetherHost?.ssh || hostEntry?.ssh || null
+    const sshAlias = sshAliasRaw && SSH_ALIAS_RE.test(sshAliasRaw) ? sshAliasRaw : null
+
+    // Explicit owner-managed allowlist check:
+    // - Local hub must be the owner workstation (not a collab guest or standby)
+    // - Target must NOT be collaborator/peerHub/wan/workstation
+    // - If allowlist pins exist, target MUST be explicitly pinned as role 'full' or 'worker'
+    // - Standby/worker targets require a validated ssh alias; hosted collab guests use Fleet --collab-build
+    const roleAllowed = pinInfo.present
+      ? pin?.role === 'full' || pin?.role === 'worker'
+      : Boolean(fleetPeer || hostEntry || tetherHost)
+    const transportAllowed = isHostedGuest
+      ? Boolean(fleetPeer || tetherHost || hostEntry)
+      : Boolean(sshAlias)
+    const managedByOwner =
+      !localIsCollab &&
+      !localIsStandby &&
+      !isIndependentCollab &&
+      !isWorkstation &&
+      roleAllowed &&
+      transportAllowed
+
+    const rawHostState = tetherHost?.state
+    let hostState: LinkedPeerRelease['hostState'] = 'unknown'
+    if (
+      rawHostState === 'connected' ||
+      rawHostState === 'connecting' ||
+      rawHostState === 'offline' ||
+      rawHostState === 'powered_off' ||
+      rawHostState === 'identity_changed'
+    ) {
+      hostState = rawHostState
+    } else if (syncPeer?.state === 'ok') {
+      hostState = 'connected'
+    } else if (syncPeer?.state === 'down') {
+      hostState = 'offline'
+    }
+
+    const online = hostState === 'connected' || syncPeer?.state === 'ok'
+    const release = sanitizePeerReleaseSnapshot(syncPeer?.release) ?? null
+    const observedMs =
+      typeof syncPeer?.releaseObservedAt === 'number' && Number.isFinite(syncPeer.releaseObservedAt)
+        ? syncPeer.releaseObservedAt
+        : null
+    const observedAt = observedMs !== null ? new Date(observedMs).toISOString() : null
+    const isPinned =
+      tetherHost?.pinned === true || release?.mode === 'pinned' || release?.state === 'Pinned'
+
+    let drift: PeerDriftState
+    let detail: string
+    if (!online) {
+      drift = 'offline'
+      detail = hostState === 'powered_off' ? 'Powered off.' : 'Offline.'
+    } else if (isPinned) {
+      drift = 'pinned'
+      detail = 'Updates are pinned on this host.'
+    } else if (release?.state === 'Deferred') {
+      drift = 'deferred'
+      detail = 'Waiting for active sessions to finish.'
+    } else if (!release) {
+      drift = 'unknown'
+      detail = 'Version not yet reported by this peer.'
+    } else if (observedMs !== null && nowMs - observedMs > STALE_RELEASE_MS) {
+      drift = 'stale'
+      detail = 'Release status is stale.'
+    } else if (localStatus.installedCommit && release.commit) {
+      if (release.commit === localStatus.installedCommit) {
+        drift = 'current'
+        detail = 'Matches this Aico release.'
+      } else if (
+        localStatus.installedSequence !== null &&
+        release.sequence !== null &&
+        release.sequence > localStatus.installedSequence
+      ) {
+        drift = 'ahead'
+        detail = `Ahead on release #${release.sequence}.`
+      } else {
+        drift = 'behind'
+        detail = `Running ${release.commit.slice(0, 8)} (behind ${localStatus.installedCommit.slice(0, 8)}).`
+      }
+    } else if (release.state === 'Ready to update') {
+      drift = 'behind'
+      detail = release.available ? `Update ${release.available} ready.` : 'Update available.'
+    } else if (release.state === 'Current') {
+      drift = 'current'
+      detail = 'Up to date.'
+    } else {
+      drift = 'unknown'
+      detail = 'Release status unknown.'
+    }
+
+    const activeOp = managedByOwner ? readPeerOp(home, name) : null
+    const canRemoteUpdate = managedByOwner && online && !isPinned && activeOp?.status !== 'running'
+
+    results.push({
+      view: {
+        name,
+        hostname: tetherHost?.hostname ?? syncPeer?.host ?? null,
+        kind,
+        online,
+        hostState,
+        managedByOwner,
+        canRemoteUpdate,
+        drift,
+        installedCommit: release?.commit ?? null,
+        installedSequence: release?.sequence ?? null,
+        teamVersion: release?.teamVersion ?? null,
+        mode: release?.mode ?? (isPinned ? 'pinned' : null),
+        // Never export or fabricate pinReason for remote peers.
+        pinReason: null,
+        available: release?.available ?? null,
+        observedAt,
+        detail,
+        activeOp,
+      },
+      sshAlias,
+      collabGuest: isHostedGuest,
+    })
+  }
+  return results
+}
+
+export function listLinkedPeerReleases(
+  localStatus: AicoReleaseStatus,
+  options: PeerReleaseDispatchOptions,
+): LinkedPeersResponse {
+  const peers = resolveLinkedPeers(localStatus, options).map((item) => item.view)
+  return {
+    local: {
+      name: options.hostName,
+      commit: localStatus.installedCommit,
+      sequence: localStatus.installedSequence,
+      teamVersion: localStatus.team?.version ?? null,
+      mode: localStatus.mode,
+    },
+    peers,
+  }
+}
+
+export async function dispatchPeerReleaseUpdate(
+  rawHost: string,
+  localStatus: AicoReleaseStatus,
+  options: PeerReleaseDispatchOptions,
+): Promise<{ id: string; host: string; status: 'running'; detail: string }> {
+  const host = rawHost.trim().toLowerCase()
+  if (!host || !HOST_NAME_RE.test(host) || host.startsWith('-') || host.includes('..')) {
+    throw new HttpError(422, 'Invalid host name')
+  }
+  const home = options.home ?? homedir()
+  const now = options.now ?? Date.now
+  const targets = resolveLinkedPeers(localStatus, options)
+  const target = targets.find((item) => item.view.name === host)
+
+  if (!target?.view.managedByOwner) {
+    throw new HttpError(403, 'Remote updates are only permitted for owner-managed hosts')
+  }
+  if (!target.view.online) {
+    throw new HttpError(409, `${host} is offline`)
+  }
+  if (target.view.drift === 'pinned' || target.view.mode === 'pinned') {
+    throw new HttpError(409, `${host} is pinned and cannot be updated remotely`)
+  }
+  const existing = readPeerOp(home, host)
+  if (existing?.status === 'running') {
+    const checkActive = options.isUnitActive ?? defaultIsUnitActive
+    const stillRunning = await checkActive(`aico-collab-peer-op-${existing.id}.service`)
+    if (stillRunning) {
+      throw new HttpError(409, `An update is already running for ${host}`)
+    }
+  }
+
+  const scriptPath = resolveTrustedPeerReleasePath(home, options.peerReleaseScriptPath)
+  const opFile = peerOpFileOf(home, host)
+  const id = randomBytes(8).toString('hex')
+  const unit = `aico-collab-peer-op-${id}`
+  const detail = `Updating ${host}…`
+  const op: LinkedPeerOp = {
+    id,
+    startedAt: new Date(now()).toISOString(),
+    status: 'running',
+    detail,
+  }
+  writeJsonAtomic(opFile, op, 0o600)
+
+  const scriptArgs = target.collabGuest
+    ? ['--collab-build', host, '--op-file', opFile]
+    : ['--op-file', opFile, target.sshAlias as string, host]
+
+  // CRITICAL ASTRA GATE: detached transient systemd user unit, fixed trusted argv, NO --wait/--pipe/--scope/PartOf, NO Node fallback.
+  const argv = [
+    '--user',
+    '--no-ask-password',
+    '--collect',
+    '--service-type=exec',
+    `--unit=${unit}`,
+    '--',
+    '/bin/bash',
+    scriptPath,
+    ...scriptArgs,
+  ] as const
+
+  const runner = options.runSystemd ?? defaultSystemdRunner
+  try {
+    await runner('systemd-run', argv)
+  } catch {
+    writeJsonAtomic(
+      opFile,
+      {
+        ...op,
+        finishedAt: new Date(now()).toISOString(),
+        status: 'failed',
+        detail: `Could not start detached update for ${host}.`,
+      },
+      0o600,
+    )
+    throw new HttpError(503, 'Detached systemd user manager is unavailable')
+  }
+  return { id, host, status: 'running', detail }
 }

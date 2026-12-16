@@ -8,6 +8,7 @@
 import type { SyncPeer } from '@aico/tether-client'
 import { copyMissingBlobs, removeUnreferenced } from './blobs'
 import {
+  type PeerReleaseSnapshot,
   type PullStatus,
   pullSet,
   purgeTombstones,
@@ -66,6 +67,10 @@ export interface PeerStatus {
   standby?: boolean
   /** Databases allowed for this peer when explicitly scoped. */
   databases?: SyncDatabase[]
+  /** Optional sanitized release snapshot last observed on `/sync/hello` (omitted by older peers). */
+  release?: PeerReleaseSnapshot
+  /** Epoch ms when `release` was last observed from a live `/sync/hello`, or null. */
+  releaseObservedAt?: number | null
 }
 
 const PAUSED: Partial<Record<PullStatus, string>> = {
@@ -239,6 +244,14 @@ export class SyncLoop {
       ? !!this.deps.buildId && peerBuild !== this.deps.buildId
       : (before?.buildMismatch ?? false)
     const skew = results.find((result) => result.skewMs !== null)?.skewMs ?? null
+    const reached = results.some((result) => result.host !== undefined)
+    const peerRelease = results.find((result) => result.release)?.release
+    const release = reached ? peerRelease : before?.release
+    const releaseObservedAt = peerRelease
+      ? this.deps.now()
+      : reached
+        ? null
+        : (before?.releaseObservedAt ?? null)
     this.statuses.set(peer.name, {
       name: peer.name,
       host: host ?? before?.host ?? null,
@@ -249,6 +262,8 @@ export class SyncLoop {
       buildMismatch,
       standby: results.some((result) => result.standby) || (before?.standby ?? false),
       ...(peer.databases ? { databases: [...peer.databases] } : {}),
+      ...(release ? { release } : {}),
+      ...(releaseObservedAt !== null ? { releaseObservedAt } : {}),
     })
     // A peer that is down is skipped quietly; say only when something changes.
     if (state !== 'down' && state !== before?.state)

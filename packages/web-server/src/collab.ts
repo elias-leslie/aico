@@ -20,7 +20,16 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Registry } from '@aico/tasks'
 import type { CollabCloudflareClient } from './collab-cloudflare'
-import { collabReleaseStatus } from './collab-release'
+import {
+  collabReleaseStatus,
+  dispatchCollabReleaseOp,
+  dispatchPeerReleaseUpdate,
+  listLinkedPeerReleases,
+  type SyncPeerLike,
+  type SystemdRunner,
+  setAicoReleaseMode,
+  type TetherHostLike,
+} from './collab-release'
 import {
   type CollabStateSync,
   type CollabStateSyncConfigPatch,
@@ -98,6 +107,33 @@ export interface CollabRouteOptions {
   cloudflare: CollabCloudflareClient
   fleetAllowlistPath?: string
   fleetConfigPath?: string
+  /** Optional home directory override for release state/pin paths (tests). */
+  homeDir?: string
+  /** Optional Aico state/data dir for read-only team baseline receipt inspection. */
+  dataDir?: string
+  /** True when this hub runs as a standby (AICO_PRIMARY_HOST). */
+  standby?: boolean
+  /** Optional hosts.json path for linked peer release resolution. */
+  hostsFile?: string
+  /** Optional Tether client for live local busy-session counts and federated host state. */
+  tether?: {
+    listSessions(): Promise<{ host?: string | null; status: string }[]>
+    hosts(): Promise<TetherHostLike[]>
+  }
+  /** Optional SyncLoop view for linked peer release snapshots. */
+  syncLoop?: { status(): SyncPeerLike[] }
+  /** Optional installed commit override (tests/production). */
+  installedCommit?: string | null
+  /** Optional trusted updater path override (tests). */
+  updaterPath?: string
+  /** Optional trusted peer-release.sh path override (tests). */
+  peerReleaseScriptPath?: string
+  /** Optional injectable systemd-run runner (tests). */
+  runSystemd?: SystemdRunner
+  /** Optional injectable unit-liveness check (tests). */
+  isUnitActive?: (unit: string) => Promise<boolean>
+  /** Optional callback fired when local release mode/pin/op changes (e.g. invalidate hello snapshot cache). */
+  onReleaseChanged?: () => void
   /** Optional Option 2 private `aico-collab-state` syncer for owner status/config endpoints. */
   collabStateSync?: CollabStateSync
   /** Optional reader for this hub's public Ed25519 fleet identity. */
@@ -713,7 +749,7 @@ function canAccessInvite(user: RequestUser | undefined, invite: CollabInviteRow)
 export function registerCollabRoutes(router: Router, options: CollabRouteOptions): void {
   const { store, users, usersFile, registry, hostName, publicHost, cloudflare } = options
   const now = options.now ?? Date.now
-  const home = process.env.HOME || homedir()
+  const home = options.homeDir ?? (process.env.HOME || homedir())
   const allowlistPath = options.fleetAllowlistPath || '/etc/aico/fleet-peers.json'
   const fleetConfigPath = options.fleetConfigPath || join(home, '.config', 'aico', 'fleet.json')
   const defaultDomain = cloudflare.domain || baseDomainFromHost(publicHost) || 'summitflow.dev'
@@ -895,7 +931,141 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     { ownerOnly: true },
   )
 
-  router.on('GET', '/api/collab/release', () => collabReleaseStatus(), { ownerOnly: true })
+  const countLocalBusySessions = async (failClosed: boolean): Promise<number> => {
+    if (!options.tether) return 0
+    try {
+      const items = await options.tether.listSessions()
+      return items.filter((item) => !item.host && item.status !== 'ended').length
+    } catch {
+      if (failClosed) {
+        throw new HttpError(503, 'Cannot verify live Tether sessions')
+      }
+      return 0
+    }
+  }
+
+  const readReleaseStatus = async (failClosedBusy = false) => {
+    const busySessions = await countLocalBusySessions(failClosedBusy)
+    return collabReleaseStatus(home, {
+      hostName,
+      standby: options.standby,
+      dataDir: options.dataDir,
+      busySessions,
+      installedCommit: options.installedCommit,
+    })
+  }
+
+  const readTetherHosts = async (): Promise<TetherHostLike[]> => {
+    if (!options.tether) return []
+    try {
+      return await options.tether.hosts()
+    } catch {
+      return []
+    }
+  }
+
+  router.on('GET', '/api/collab/release', () => readReleaseStatus(false), { ownerOnly: true })
+
+  router.on(
+    'POST',
+    '/api/collab/release/mode',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const busySessions = await countLocalBusySessions(false)
+      const updated = setAicoReleaseMode(
+        { mode: body.mode, reason: body.reason },
+        {
+          home,
+          hostName,
+          standby: options.standby,
+          dataDir: options.dataDir,
+          busySessions,
+          installedCommit: options.installedCommit,
+          now,
+        },
+      )
+      options.onReleaseChanged?.()
+      return updated
+    },
+    { ownerOnly: true },
+  )
+
+  for (const action of ['check', 'update', 'rollback'] as const) {
+    router.on(
+      'POST',
+      `/api/collab/release/${action}`,
+      async (ctx) => {
+        const busySessions = await countLocalBusySessions(action !== 'check')
+        const op = await dispatchCollabReleaseOp(action, {
+          home,
+          hostName,
+          standby: options.standby,
+          dataDir: options.dataDir,
+          busySessions,
+          installedCommit: options.installedCommit,
+          now,
+          updaterPath: options.updaterPath,
+          runSystemd: options.runSystemd,
+          isUnitActive: options.isUnitActive,
+        })
+        options.onReleaseChanged?.()
+        sendJson(ctx.res, 202, { op })
+        return RAW
+      },
+      { ownerOnly: true },
+    )
+  }
+
+  router.on(
+    'GET',
+    '/api/collab/releases/peers',
+    async () => {
+      const [localStatus, tetherHosts] = await Promise.all([
+        readReleaseStatus(false),
+        readTetherHosts(),
+      ])
+      return listLinkedPeerReleases(localStatus, {
+        home,
+        hostName,
+        standby: options.standby,
+        fleetConfigPath,
+        fleetAllowlistPath: allowlistPath,
+        hostsFile: options.hostsFile,
+        now,
+        tetherHosts,
+        syncPeers: options.syncLoop?.status() ?? [],
+      })
+    },
+    { ownerOnly: true },
+  )
+
+  router.on(
+    'POST',
+    '/api/collab/releases/peers/:host/update',
+    async (ctx) => {
+      const [localStatus, tetherHosts] = await Promise.all([
+        readReleaseStatus(false),
+        readTetherHosts(),
+      ])
+      const result = await dispatchPeerReleaseUpdate(ctx.params.host, localStatus, {
+        home,
+        hostName,
+        standby: options.standby,
+        fleetConfigPath,
+        fleetAllowlistPath: allowlistPath,
+        hostsFile: options.hostsFile,
+        now,
+        peerReleaseScriptPath: options.peerReleaseScriptPath,
+        runSystemd: options.runSystemd,
+        isUnitActive: options.isUnitActive,
+        tetherHosts,
+        syncPeers: options.syncLoop?.status() ?? [],
+      })
+      sendJson(ctx.res, 202, result)
+      return RAW
+    },
+    { ownerOnly: true },
+  )
 
   router.on('GET', '/api/collab/state-sync', () => ({ status: stateSyncStatus() }), {
     ownerOnly: true,

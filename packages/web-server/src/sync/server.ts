@@ -12,6 +12,7 @@ import { type BlobVariant, blobPath, isBlobHash } from '@aico/notes/blobs'
 import { RAW, type RequestContext, Router, sendJson } from '../http'
 import { HttpError } from '../tether'
 import {
+  type PeerReleaseSnapshot,
   type SyncDatabase,
   SyncForbiddenError,
   type SyncHandle,
@@ -51,6 +52,8 @@ export interface SyncServerDeps {
   requireAuthenticatedPeer?: boolean
   team?: (peer: string, id: string, repo: number) => unknown
   coordinationAccess?: (peer: string, project: string, target?: string) => Promise<boolean>
+  /** Optional cheap cached provider for sanitized release metadata advertised on `/sync/hello`. */
+  releaseSnapshot?: () => PeerReleaseSnapshot | null | undefined
 }
 
 const VARIANTS: Record<string, BlobVariant> = { thumb: 'thumb', preview: 'preview' }
@@ -84,6 +87,12 @@ export function createSyncServer(deps: SyncServerDeps): Server {
   router.on('GET', '/sync/hello', (ctx) => {
     const peer = authenticatedPeer(ctx)
     const allowed = deps.allowedDatabases ? deps.allowedDatabases(peer) : undefined
+    let release: PeerReleaseSnapshot | null | undefined
+    try {
+      release = deps.releaseSnapshot?.()
+    } catch {
+      release = undefined
+    }
     const hello = serveHello(
       deps.handles,
       deps.hostName,
@@ -92,6 +101,7 @@ export function createSyncServer(deps: SyncServerDeps): Server {
       deps.standby,
       allowed,
       !allowed || allowed.includes('web') ? deps.rowFilter?.(peer, 'web') : undefined,
+      release,
     )
     return { ...hello, cursor_host: cursorHost(peer) }
   })

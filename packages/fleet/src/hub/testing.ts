@@ -97,6 +97,8 @@ export class FakePeer {
   apiVersion: number | undefined = undefined
   /** Absent: a Tether from before health named its release. */
   release: { hash: string; issuedAt: number | null } | undefined = undefined
+  /** Optional release pin flag reported on /v1/health. */
+  pinned: boolean | undefined = undefined
   requests: { method: string; url: string; body: unknown }[] = []
   refuseEnd = false
   /** Refuse creates and deliveries as an older Tether refuses a field it
@@ -154,6 +156,7 @@ export class FakePeer {
         instance: 'default',
         apiVersion: this.apiVersion,
         release: this.release,
+        ...(this.pinned !== undefined ? { pinned: this.pinned } : {}),
         host: this.identity,
       })
     }

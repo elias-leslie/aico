@@ -237,6 +237,12 @@ def export(commit, root, team, *, bootstrap=False):
             dest.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
         if not (root / "team").is_dir():
             raise ValueError("Team export is empty.")
+    # Display metadata only (never authenticity proof).
+    meta = root / "release-meta.json"
+    meta.write_bytes(
+        (json.dumps({"sourceCommit": commit, "team": bool(team)}, sort_keys=True) + "\n").encode()
+    )
+    meta.chmod(0o644)
     scan = subprocess.run(
         ["gitleaks", "dir", "--no-banner", "--redact=100", "--ignore-gitleaks-allow",
          "--log-level", "error", str(root)],

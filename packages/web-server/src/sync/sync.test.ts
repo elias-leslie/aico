@@ -12,6 +12,7 @@ import {
   readPeer,
   resetDbId,
   SyncError,
+  serveHello,
 } from './engine'
 import {
   backup,
@@ -952,5 +953,47 @@ describe('monotonic invoice locks in SQLite sync (#13)', () => {
       invoice_id: 'inv-1',
       billable_minutes: 60,
     })
+  })
+
+  it('sanitizes optional /sync/hello release metadata and stays backward-compatible when omitted', async () => {
+    const a = host('workstation')
+    const b = host('collab-nate-mbp')
+    const sha = 'f'.repeat(40)
+    const helloWithRelease = serveHello(
+      [a.handles.web],
+      a.name,
+      a.clock.now(),
+      'build-1',
+      false,
+      ['web'],
+      undefined,
+      {
+        commit: sha,
+        sequence: 3,
+        teamVersion: 2,
+        mode: 'pinned',
+        state: 'Pinned',
+        available: '4-111111111111',
+        // Attempted private field injection MUST be stripped!
+        pinReason: 'PRIVATE_DEMO_NOTE',
+        projects: ['private-proj'],
+      } as never,
+    )
+    expect(helloWithRelease.release).toEqual({
+      commit: sha,
+      sequence: 3,
+      teamVersion: 2,
+      mode: 'pinned',
+      state: 'Pinned',
+      available: '4-111111111111',
+    })
+    expect(JSON.stringify(helloWithRelease)).not.toContain('PRIVATE_DEMO_NOTE')
+    expect(JSON.stringify(helloWithRelease)).not.toContain('private-proj')
+
+    // Peer omitting release (fa6413c5 compat) pulls cleanly with release: undefined.
+    const link = new Link()
+    const pulled = await pullSet(b.handles.web, transport(b, a, link))
+    expect(pulled.status).toBe('ok')
+    expect(pulled.release).toBeUndefined()
   })
 })

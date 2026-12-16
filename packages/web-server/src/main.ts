@@ -40,6 +40,11 @@ import { readChatAttachments } from './chat-attachments'
 import { CLI_COMMANDS, runCli } from './cli'
 import { type HubFleetIdentity, registerCollabRoutes } from './collab'
 import { createCollabCloudflareClient, loadCollabCloudflareConfig } from './collab-cloudflare'
+import {
+  collabReleaseStatus,
+  type PeerReleaseSnapshot,
+  toPeerReleaseSnapshot,
+} from './collab-release'
 import { CollabStateSync } from './collab-state-sync'
 import { HISTORY_LINES, loadConfig } from './config'
 import { registerContextRoutes } from './context'
@@ -333,6 +338,23 @@ function serve(): void {
     },
   })
   const standby = primaryUrl(process.env, 0) !== null
+  const RELEASE_SNAPSHOT_TTL_MS = 15_000
+  let cachedReleaseSnapshot: { at: number; value: PeerReleaseSnapshot } | null = null
+  const readReleaseSnapshot = (): PeerReleaseSnapshot => {
+    const nowMs = Date.now()
+    if (cachedReleaseSnapshot && nowMs - cachedReleaseSnapshot.at < RELEASE_SNAPSHOT_TTL_MS) {
+      return cachedReleaseSnapshot.value
+    }
+    const value = toPeerReleaseSnapshot(
+      collabReleaseStatus(undefined, {
+        hostName: config.hostName,
+        standby,
+        dataDir: config.dataDir,
+      }),
+    )
+    cachedReleaseSnapshot = { at: nowMs, value }
+    return value
+  }
   const sync = startSync({
     team: (...args) => team.presence(...args),
     config,
@@ -341,6 +363,7 @@ function serve(): void {
     blobsDir,
     notify: notify.syncHandle(),
     standby,
+    releaseSnapshot: readReleaseSnapshot,
   })
   const syncStarted = Date.now()
   notify.holding = () =>
@@ -662,8 +685,16 @@ function serve(): void {
     publicHost: config.publicHost,
     accessTeamDomain: config.access?.teamDomain ?? null,
     cloudflare: createCollabCloudflareClient(loadCollabCloudflareConfig(process.env)),
+    dataDir: config.dataDir,
+    standby,
+    hostsFile: config.sync.hostsFile,
+    tether,
+    syncLoop: sync.loop,
     collabStateSync,
     readHubIdentity,
+    onReleaseChanged: () => {
+      cachedReleaseSnapshot = null
+    },
     onUserChanged: (email) => terminals.disconnectUser(email),
   })
   const server = createWebServer(

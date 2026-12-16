@@ -1,32 +1,408 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
-import { collabReleaseStatus } from './collab-release'
+import { openContext } from '@aico/context'
+import { afterEach, expect, it, vi } from 'vitest'
+import {
+  collabReleaseStatus,
+  dispatchCollabReleaseOp,
+  dispatchPeerReleaseUpdate,
+  listLinkedPeerReleases,
+  sanitizePeerReleaseSnapshot,
+  setAicoReleaseMode,
+  toPeerReleaseSnapshot,
+} from './collab-release'
+
+const dirs: string[] = []
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+function tempHome(): string {
+  const home = mkdtempSync(join(tmpdir(), 'release-state-'))
+  dirs.push(home)
+  return home
+}
 
 it('reports the local verified installation, excluding config and obsolete check results', () => {
-  const home = mkdtempSync(join(tmpdir(), 'release-state-'))
-  try {
-    expect(collabReleaseStatus(home).state).toBe('Disabled')
-    const dir = join(home, '.local/state/aico/collab-release')
-    mkdirSync(dir, { recursive: true })
-    mkdirSync(join(home, '.config/aico'), { recursive: true })
-    writeFileSync(join(home, '.config/aico/collab-release.json'), 'not for the UI')
-    expect(collabReleaseStatus(home).state).toBe('Fault')
-    writeFileSync(join(dir, 'active.json'), '{"current":{"id":"one"}}')
-    const cached = { installed: 'one', state: 'Ready to update', available: 'two' }
-    writeFileSync(join(dir, 'status.json'), JSON.stringify({ ...cached, config: 'private' }))
-    expect(collabReleaseStatus(home)).toMatchObject({ ...cached, enabled: true })
-    expect(collabReleaseStatus(home)).not.toHaveProperty('config')
-    writeFileSync(join(dir, 'active.json'), '{"current":{"id":"two"}}')
-    expect(collabReleaseStatus(home).state).toBe('Fault')
-    writeFileSync(join(dir, 'disabled'), '')
-    expect(collabReleaseStatus(home)).toMatchObject({
-      state: 'Disabled',
-      installed: 'two',
-      available: null,
-    })
-  } finally {
-    rmSync(home, { recursive: true, force: true })
+  const home = tempHome()
+  expect(collabReleaseStatus(home)).toMatchObject({
+    state: 'Disabled',
+    mode: 'disabled',
+    enabled: false,
+  })
+  const dir = join(home, '.local/state/aico/collab-release')
+  mkdirSync(dir, { recursive: true })
+  mkdirSync(join(home, '.config/aico'), { recursive: true })
+  writeFileSync(join(home, '.config/aico/collab-release.json'), 'not for the UI')
+  expect(collabReleaseStatus(home)).toMatchObject({ state: 'Fault', mode: 'auto', enabled: true })
+  writeFileSync(join(dir, 'active.json'), '{"current":{"id":"one"}}')
+  const cached = { installed: 'one', state: 'Ready to update', available: 'two' }
+  writeFileSync(join(dir, 'status.json'), JSON.stringify({ ...cached, config: 'private' }))
+  expect(collabReleaseStatus(home)).toMatchObject({ ...cached, enabled: true, mode: 'auto' })
+  expect(collabReleaseStatus(home)).not.toHaveProperty('config')
+  writeFileSync(join(dir, 'active.json'), '{"current":{"id":"two"}}')
+  expect(collabReleaseStatus(home).state).toBe('Fault')
+  writeFileSync(join(dir, 'disabled'), '')
+  expect(collabReleaseStatus(home)).toMatchObject({
+    state: 'Disabled',
+    mode: 'disabled',
+    installed: 'two',
+    available: null,
+  })
+})
+
+it('reads installKind, real sourceCommit, team baseline receipt (read-only), and fail-closed corrupt pin', () => {
+  const home = tempHome()
+  const sha = 'a'.repeat(40)
+  const dataDir = join(home, '.local/state/aico')
+  const releaseDir = join(home, '.local/lib/aico/releases', sha)
+  const toolkitDir = join(home, '.local/share/aico/collab-toolkit')
+  mkdirSync(releaseDir, { recursive: true })
+  mkdirSync(toolkitDir, { recursive: true })
+  mkdirSync(dataDir, { recursive: true })
+  writeFileSync(
+    join(releaseDir, 'release-meta.json'),
+    JSON.stringify({ sourceCommit: sha, team: true }),
+  )
+  symlinkSync(releaseDir, join(home, '.local/lib/aico/ops'))
+  writeFileSync(join(toolkitDir, 'manifest.json'), '{"version":"v1"}')
+
+  // Seed context.db with team.baseline + a personal memory (must never leak).
+  const db = openContext(join(dataDir, 'context.db'))
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?)').run(
+    'team.baseline',
+    JSON.stringify({
+      projects: { 'project:seeyousunday': { project: 'seeyousunday', version: 2, sha256: 'abc' } },
+      items: { 'prompt:a': { version: 2 }, 'prompt:local': { version: 1 } },
+    }),
+  )
+  db.prepare(
+    `INSERT INTO memories (id, scope, scope_id, tier, summary, content, created_at, updated_at)
+     VALUES ('mem-1', 'global', '', 'reference', 'private', 'TOP_SECRET_PERSONAL_MEMORY', '2026-01-01', '2026-01-01')`,
+  ).run()
+  db.close()
+
+  const status = collabReleaseStatus(home, { hostName: 'davion-sidarli', dataDir })
+  expect(status.installKind).toBe('workstation')
+  expect(status.installedCommit).toBe(sha)
+  expect(status.team).toMatchObject({
+    version: 2,
+    latestVersion: expect.any(Number),
+    projects: ['seeyousunday'],
+    preservedCount: 1,
+    toolkitHash: expect.stringMatching(/^[0-9a-f]{64}$/),
+  })
+  expect(JSON.stringify(status)).not.toContain('TOP_SECRET_PERSONAL_MEMORY')
+
+  // Pin on workstation without signed channel (0600), then unpin with mode: 'disabled'.
+  const pinned = setAicoReleaseMode(
+    { mode: 'pinned', reason: 'Demo freeze' },
+    { home, hostName: 'davion-sidarli', dataDir },
+  )
+  expect(pinned).toMatchObject({
+    mode: 'pinned',
+    state: 'Pinned',
+    pinReason: 'Demo freeze',
+    pinnedVersion: sha,
+  })
+  const pinFile = join(home, '.config/aico/release-pin.json')
+  expect(statSync(pinFile).mode & 0o777).toBe(0o600)
+
+  // Peer snapshot MUST strip pinReason, projects, and paths.
+  const snap = toPeerReleaseSnapshot(pinned)
+  expect(snap).toEqual({
+    commit: sha,
+    sequence: null,
+    teamVersion: 2,
+    mode: 'pinned',
+    state: 'Pinned',
+  })
+  expect(JSON.stringify(snap)).not.toContain('Demo freeze')
+  expect(JSON.stringify(snap)).not.toContain('seeyousunday')
+  expect(
+    sanitizePeerReleaseSnapshot({
+      ...snap,
+      pinReason: 'secret',
+      projects: ['seeyousunday'],
+      ghConfigDir: '/home/u/.config/gh',
+    }),
+  ).toEqual(snap)
+
+  // Corrupt pin fails closed.
+  writeFileSync(pinFile, '{bad-json')
+  expect(collabReleaseStatus(home, { hostName: 'davion-sidarli', dataDir })).toMatchObject({
+    mode: 'pinned',
+    state: 'Fault',
+  })
+
+  // Unpin workstation via mode: 'disabled'.
+  const unpinned = setAicoReleaseMode(
+    { mode: 'disabled' },
+    { home, hostName: 'davion-sidarli', dataDir },
+  )
+  expect(unpinned).toMatchObject({ mode: 'disabled', state: 'Disabled', pinReason: null })
+
+  // Unconfigured collab guest rejects auto/manual with 400 and bad mode/reason with 422.
+  expect(() => setAicoReleaseMode({ mode: 'manual' }, { home, hostName: 'collab-nate' })).toThrow()
+  expect(() => setAicoReleaseMode({ mode: 'bogus' }, { home, hostName: 'collab-nate' })).toThrow()
+  expect(() =>
+    setAicoReleaseMode(
+      { mode: 'pinned', reason: 'ghp_1234567890abcdef' },
+      { home, hostName: 'collab-nate' },
+    ),
+  ).toThrow()
+})
+
+it('dispatches detached systemd-run with exact trusted argv, never falls back on 503, and survives restart via op.json', async () => {
+  const home = tempHome()
+  const stateDir = join(home, '.local/state/aico/collab-release')
+  const configDir = join(home, '.config/aico')
+  const updaterPath = join(home, '.local/lib/aico/collab/updater.py')
+  mkdirSync(stateDir, { recursive: true })
+  mkdirSync(configDir, { recursive: true })
+  mkdirSync(join(home, '.local/lib/aico/collab'), { recursive: true })
+  writeFileSync(updaterPath, '#!/usr/bin/env python3\n')
+  writeFileSync(join(configDir, 'collab-release.json'), '{"keys":[]}')
+  writeFileSync(
+    join(stateDir, 'active.json'),
+    JSON.stringify({
+      current: { id: '2-bbbbbbbbbbbb', commit: 'b'.repeat(40), sequence: 2 },
+      previous: { id: '1-aaaaaaaaaaaa', commit: 'a'.repeat(40), sequence: 1 },
+    }),
+  )
+  writeFileSync(
+    join(stateDir, 'status.json'),
+    JSON.stringify({
+      installed: '2-bbbbbbbbbbbb',
+      state: 'Ready to update',
+      available: '3-cccccccccccc',
+      availableCommit: 'c'.repeat(40),
+    }),
+  )
+
+  const calls: { command: string; argv: readonly string[] }[] = []
+  const op = await dispatchCollabReleaseOp('update', {
+    home,
+    hostName: 'collab-nate-mbp',
+    runSystemd: async (command, argv) => {
+      calls.push({ command, argv })
+    },
+  })
+  expect(op.action).toBe('update')
+  expect(op.status).toBe('running')
+  expect(calls).toHaveLength(1)
+  expect(calls[0]?.command).toBe('systemd-run')
+  const argv = calls[0]?.argv ?? []
+  expect(argv).toEqual([
+    '--user',
+    '--no-ask-password',
+    '--collect',
+    '--service-type=exec',
+    `--unit=aico-collab-op-${op.id}`,
+    '--',
+    '/usr/bin/python3',
+    updaterPath,
+    'update',
+    '--op-file',
+    join(stateDir, 'op.json'),
+  ])
+  expect(argv).not.toContain('--wait')
+  expect(argv).not.toContain('--pipe')
+  expect(argv).not.toContain('--scope')
+  expect(argv.join(' ')).not.toContain('PartOf=aico-web.service')
+
+  // Concurrent op blocked with 409 while unit is active.
+  await expect(
+    dispatchCollabReleaseOp('check', {
+      home,
+      hostName: 'collab-nate-mbp',
+      isUnitActive: async () => true,
+      runSystemd: vi.fn(),
+    }),
+  ).rejects.toMatchObject({ status: 409 })
+
+  // Simulate detached updater completing after aico-web restarts -> fresh read sees done op.json.
+  writeFileSync(
+    join(stateDir, 'op.json'),
+    JSON.stringify({
+      ...op,
+      status: 'done',
+      finishedAt: '2026-12-16T18:00:00Z',
+      detail: 'Updated cleanly.',
+    }),
+  )
+  expect(collabReleaseStatus(home, { hostName: 'collab-nate-mbp' }).activeOp).toMatchObject({
+    id: op.id,
+    status: 'done',
+    detail: 'Updated cleanly.',
+  })
+
+  // Busy sessions block update/rollback with 409.
+  await expect(
+    dispatchCollabReleaseOp('update', {
+      home,
+      hostName: 'collab-nate-mbp',
+      busySessions: 2,
+      runSystemd: vi.fn(),
+    }),
+  ).rejects.toMatchObject({ status: 409 })
+
+  // systemd-run failure returns 503 cleanly (NO child process fallback) and marks op.json failed.
+  await expect(
+    dispatchCollabReleaseOp('check', {
+      home,
+      hostName: 'collab-nate-mbp',
+      runSystemd: async () => {
+        throw new Error('systemd user bus unavailable')
+      },
+    }),
+  ).rejects.toMatchObject({ status: 503 })
+  const failedOp = JSON.parse(readFileSync(join(stateDir, 'op.json'), 'utf8'))
+  expect(failedOp.status).toBe('failed')
+})
+
+it('enforces owner-managed allowlist for peer release listing and detached remote updates', async () => {
+  const home = tempHome()
+  const fleetConfig = join(home, 'fleet.json')
+  const allowlist = join(home, 'fleet-peers.json')
+  const hostsFile = join(home, 'hosts.json')
+  const peerScript = join(home, 'peer-release.sh')
+  writeFileSync(peerScript, '#!/bin/sh\n', { mode: 0o755 })
+  writeFileSync(
+    fleetConfig,
+    JSON.stringify({
+      peers: [
+        { name: 'aico', endpoint: { address: '192.168.86.59', port: 7449 }, personal: true },
+        { name: 'collab-kasadis-gem', endpoint: { address: '192.168.86.60', port: 7449 } },
+        {
+          name: 'collab-nate-mbp',
+          endpoint: { address: '127.0.0.1', port: 17449 },
+          wan: true,
+          peerHub: true,
+        },
+      ],
+    }),
+  )
+  writeFileSync(
+    allowlist,
+    JSON.stringify({
+      pins: [
+        { name: 'aico', publicKey: 'k1', role: 'full' },
+        { name: 'collab-kasadis-gem', publicKey: 'k2', role: 'worker' },
+        { name: 'collab-nate-mbp', publicKey: 'k3', role: 'collaborator' },
+      ],
+    }),
+  )
+  writeFileSync(
+    hostsFile,
+    JSON.stringify([
+      { name: 'aico', ssh: 'aico-gem' },
+      { name: 'collab-kasadis-gem', ssh: 'collab-kasadis-gem' },
+      { name: 'collab-nate-mbp', ssh: 'collab-nate-mbp', peerHub: true },
+    ]),
+  )
+
+  const localSha = 'b'.repeat(40)
+  const oldSha = 'a'.repeat(40)
+  const localStatus = collabReleaseStatus(home, {
+    hostName: 'davion-sidarli',
+    installedCommit: localSha,
+  })
+  const opts = {
+    home,
+    hostName: 'davion-sidarli',
+    fleetConfigPath: fleetConfig,
+    fleetAllowlistPath: allowlist,
+    hostsFile,
+    peerReleaseScriptPath: peerScript,
+    tetherHosts: [
+      { name: 'aico', hostname: 'aico-gem', ssh: 'aico-gem', state: 'connected' },
+      {
+        name: 'collab-kasadis-gem',
+        hostname: 'collab-kasadis-gem',
+        state: 'connected',
+        pinned: true,
+      },
+      { name: 'collab-nate-mbp', hostname: 'collab-nate-mbp', state: 'connected', peerHub: true },
+    ],
+    syncPeers: [
+      {
+        name: 'aico',
+        host: 'aico',
+        state: 'ok' as const,
+        lastSyncAt: Date.now(),
+        standby: true,
+        release: {
+          commit: oldSha,
+          sequence: null,
+          teamVersion: null,
+          mode: 'disabled' as const,
+          state: 'Disabled' as const,
+        },
+        releaseObservedAt: Date.now(),
+      },
+      {
+        name: 'collab-nate-mbp',
+        host: 'collab-nate-mbp',
+        state: 'ok' as const,
+        lastSyncAt: Date.now(),
+        // fa6413c5 peer: no release field!
+      },
+    ],
   }
+
+  const list = listLinkedPeerReleases(localStatus, opts)
+  expect(list.local).toMatchObject({ name: 'davion-sidarli', commit: localSha })
+  expect(list.peers.find((p) => p.name === 'aico')).toMatchObject({
+    kind: 'standby',
+    managedByOwner: true,
+    canRemoteUpdate: true,
+    drift: 'behind',
+  })
+  expect(list.peers.find((p) => p.name === 'collab-kasadis-gem')).toMatchObject({
+    kind: 'hosted-guest',
+    managedByOwner: true,
+    canRemoteUpdate: false,
+    drift: 'pinned',
+  })
+  expect(list.peers.find((p) => p.name === 'collab-nate-mbp')).toMatchObject({
+    kind: 'collaborator-vm',
+    managedByOwner: false,
+    canRemoteUpdate: false,
+    drift: 'unknown',
+    pinReason: null,
+  })
+
+  // 422 invalid hostname, 403 collaborator VM, 409 pinned hosted guest.
+  await expect(dispatchPeerReleaseUpdate('../bad', localStatus, opts)).rejects.toMatchObject({
+    status: 422,
+  })
+  await expect(
+    dispatchPeerReleaseUpdate('collab-nate-mbp', localStatus, opts),
+  ).rejects.toMatchObject({ status: 403 })
+  await expect(
+    dispatchPeerReleaseUpdate('collab-kasadis-gem', localStatus, opts),
+  ).rejects.toMatchObject({ status: 409 })
+
+  // 202 detached systemd-run for online unpinned standby.
+  const calls: string[][] = []
+  const started = await dispatchPeerReleaseUpdate('aico', localStatus, {
+    ...opts,
+    runSystemd: async (_cmd, argv) => {
+      calls.push([...argv])
+    },
+  })
+  expect(started).toMatchObject({ host: 'aico', status: 'running' })
+  expect(calls[0]).toContain('--service-type=exec')
+  expect(calls[0]).toContain('aico-gem')
+  expect(calls[0]).toContain('aico')
 })
