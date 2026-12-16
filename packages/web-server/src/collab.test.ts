@@ -224,6 +224,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
     // Collaborator cannot access owner-only /api/collab management endpoint.
     const adminAttempt = await req('/api/collab')
     expect(adminAttempt.status).toBe(403)
+    expect((await req('/api/collab/release')).status).toBe(403)
 
     // 3. Nate opens his invite and generates tailored macOS Lima agent instructions.
     const setupRes = await req(`/api/invites/${created.invite.id}/setup`, {

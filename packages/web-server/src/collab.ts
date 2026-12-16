@@ -20,6 +20,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Registry } from '@aico/tasks'
 import type { CollabCloudflareClient } from './collab-cloudflare'
+import { collabReleaseStatus } from './collab-release'
 import {
   type CollabStateSync,
   type CollabStateSyncConfigPatch,
@@ -893,6 +894,8 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     },
     { ownerOnly: true },
   )
+
+  router.on('GET', '/api/collab/release', () => collabReleaseStatus(), { ownerOnly: true })
 
   router.on('GET', '/api/collab/state-sync', () => ({ status: stateSyncStatus() }), {
     ownerOnly: true,
