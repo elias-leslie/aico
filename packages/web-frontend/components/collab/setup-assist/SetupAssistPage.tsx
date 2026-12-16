@@ -148,6 +148,13 @@ function eventTitle(event: SetupEvent) {
 
 function HelperStatus({ thread }: { thread: SetupThread }) {
   const { helper } = thread
+  if (thread.pageChecking && !helper?.connected)
+    return (
+      <div className={styles.helper} aria-live="polite">
+        <strong>Older setup page is checking for replies</strong>
+        <span>This page can’t confirm whether the Mac received them.</span>
+      </div>
+    )
   return (
     <div className={styles.helper} aria-live="polite">
       <strong>

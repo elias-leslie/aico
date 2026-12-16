@@ -114,6 +114,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
   // Match the Mac helper's three missed 4s pulses. Never restore presence after a restart.
   const { store, helperWindowMs = 3 * 4000 } = deps
   const helpers = new Map<string, { lastSeenAt: number; receipts: boolean }>()
+  const pageChecks = new Map<string, number>()
   const allowed = (ctx: RequestContext) =>
     deps.registry
       .list()
@@ -127,8 +128,16 @@ export function registerSetupAssist(router: Router, deps: Deps) {
   function visible(t: Thread, viewerId: string) {
     const { participant, request: _, ...info } = t
     const helper = helpers.get(t.id)
-    const connected = !!helper && !t.closed && Date.now() - helper.lastSeenAt < helperWindowMs
-    return { ...info, mine: participant === viewerId, helper: { ...helper, connected } }
+    const now = Date.now()
+    const connected = !!helper && !t.closed && now - helper.lastSeenAt < helperWindowMs
+    const checkedAt = pageChecks.get(t.id)
+    const checking = checkedAt !== undefined && now - checkedAt < helperWindowMs
+    return {
+      ...info,
+      mine: participant === viewerId,
+      helper: { ...helper, connected },
+      ...(!connected && !t.closed && checking ? { pageChecking: true } : {}),
+    }
   }
   const inflight = new Set<string>()
   async function dispatch(t: Thread, support: string) {
@@ -157,6 +166,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       const { owner, participant } = viewer(ctx)
       const grants = policy(deps.config, ctx.user?.email)
       const project = ctx.query.get('project') || undefined
+      const id = ctx.query.get('id') ?? undefined
       const projects = allowed(ctx)
         .filter((p) => !project || p.id === project)
         .map(({ id, name }) => {
@@ -172,18 +182,29 @@ export function registerSetupAssist(router: Router, deps: Deps) {
         })
       const permitted = new Set(projects.map((p) => p.id))
       const threads = store
-        .setupThreads(owner ? undefined : participant, project, ctx.query.get('id') ?? undefined)
+        .setupThreads(owner ? undefined : participant, project, id)
         .map((s): Thread => JSON.parse(s))
         .filter((t) => permitted.has(t.project))
-        .map((t) =>
-          visible(
+        .map((t) => {
+          // Older pages check one thread for each pulse. This proves only a page
+          // read, never that the Mac received or saved any reply.
+          if (
+            !owner &&
+            !t.closed &&
+            t.participant === participant &&
+            ctx.query.size === 2 &&
+            t.project === project &&
+            t.id === id
+          )
+            pageChecks.set(t.id, Date.now())
+          return visible(
             {
               ...t,
               wake: t.wake === 'pending' && !inflight.has(t.request ?? '') ? 'failed' : t.wake,
             },
             participant,
-          ),
-        )
+          )
+        })
       return { owner, viewer: participant, projects, threads }
     },
     { collaborator: true },
@@ -294,6 +315,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       let launch = false
       if (action === 'close') {
         helpers.delete(t.id)
+        pageChecks.delete(t.id)
         t.closed = true
         t.wake = 'idle'
         delete t.request

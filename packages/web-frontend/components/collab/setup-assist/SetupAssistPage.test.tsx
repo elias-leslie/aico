@@ -454,6 +454,16 @@ describe('Setup assistance', () => {
         await client.invalidateQueries({ queryKey: ['setup-assist', project] })
       })
     }
+    data.threads[0].pageChecking = true
+    await refresh({ connected: false })
+    expect(
+      await screen.findByText(/Older setup page is checking for replies/),
+    ).toBeVisible()
+    expect(screen.queryByText('Mac helper connected')).not.toBeInTheDocument()
+    expect(screen.getByText(/Mac delivery unconfirmed/)).toBeVisible()
+    delete data.threads[0].pageChecking
+    await refresh({ connected: false })
+    expect(await screen.findByText('No connection confirmed')).toBeVisible()
     await refresh({ connected: true, receipts: false, lastSeenAt: timestamp })
     expect(await screen.findByText('Mac helper connected')).toBeVisible()
     expect(

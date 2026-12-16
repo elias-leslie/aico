@@ -54,6 +54,7 @@ export type SetupThread = {
   updatedAt: number
   wake: 'idle' | 'pending' | 'sent' | 'failed'
   events: SetupEvent[]
+  pageChecking?: boolean
   helper?: { connected: boolean; lastSeenAt?: number; receipts?: boolean }
 }
 

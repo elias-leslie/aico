@@ -160,6 +160,41 @@ it('keeps helper activity separate from reports and records only confirmed reply
   })
 })
 
+it('recognizes only the old participant page’s exact reply check and never infers delivery', async () => {
+  const { req, boot, wake } = fixture()
+  const now = 1800000000000
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  onTestFinished(() => clock.mockRestore())
+  const {
+    thread: { id },
+  } = await req(alice, start)
+  const { thread } = await req(owner, { action: 'reply', id, detail: 'Check the browser.' })
+  const page = `?project=app&id=${id}`
+  const status = async () => (await req(owner)).threads[0]
+  await req(alice, undefined, 200, '?project=app')
+  await req(alice, undefined, 200, `?id=${id}`)
+  await req(alice, undefined, 200, `?project=other&id=${id}`)
+  await req(alice, undefined, 200, page + '&project=other')
+  await req(owner, undefined, 200, page)
+  await req(bob, undefined, 200, page)
+  await req(user('alice', 'collaborator', []), undefined, 200, page)
+  expect((await status()).pageChecking).toBeUndefined()
+
+  await req(alice, undefined, 200, page)
+  expect(await status()).toEqual({ ...thread, pageChecking: true })
+  expect((await boot()(owner)).threads[0].pageChecking).toBeUndefined()
+  clock.mockReturnValue(now + 12000)
+  expect(await status()).toEqual(thread)
+  await req(alice, { action: 'helper', project: 'app', id, viewer: (await req(alice)).viewer })
+  await req(alice, undefined, 200, page)
+  expect((await status()).helper).toMatchObject({ connected: true, receipts: false })
+  expect((await status()).pageChecking).toBeUndefined()
+  await req(owner, { action: 'close', id })
+  await req(alice, undefined, 200, page)
+  expect((await status()).pageChecking).toBeUndefined()
+  expect(wake).not.toHaveBeenCalled()
+})
+
 it('wakes only for opted-in failures, deduplicates delivery and separates each repair attempt', async () => {
   const { req, wake } = fixture()
   const {
