@@ -399,3 +399,29 @@ it('refuses agent writes from workers, unresolved or restricted sessions and uns
   expect(input).not.toHaveBeenCalled()
   expect(mocks.exec).not.toHaveBeenCalled()
 })
+
+it('keeps a deposited login local even when another full hub claims the owner role', async () => {
+  const env = environment()
+  const config = JSON.parse((await import('node:fs')).readFileSync(fleetFile(env), 'utf8'))
+  config.allowlist = '/full-pins'
+  writePrivate(fleetFile(env), JSON.stringify(config))
+  const store = new LoginStore(env)
+  store.deposit('records', Buffer.from('fixture-only'), 'API key', owner)
+  for (const role of ['worker', 'full'] as const) {
+    for (const [operation, args] of [
+      ['value', ['records']],
+      ['grant', ['records', 'role', 'agent', true]],
+    ] as const) {
+      const response = await loginPeerRpc(
+        JSON.stringify({ operation, args, caller: owner }),
+        role + '-peer',
+        role,
+        env,
+        config,
+        true,
+      )
+      expect(JSON.parse(response).ok).toBe(false)
+    }
+  }
+  expect(store.show('records', owner).roles).toEqual([])
+})

@@ -435,11 +435,11 @@ export async function loginPeerRpc(
       return JSON.stringify({ ok: true, value: true })
     }
     if (localFull === false) throw new LoginError('Only a full peer accepts login operations')
-    if (role === 'worker') {
-      if (!request.caller) throw new LoginError('A login caller is required')
-      request.caller.owner = false
-      request.caller.machine = peer
-    }
+    // Full peers use their own local owner interface. Syncing a mirror does
+    // not confer the receiving machine's owner privileges on a remote call.
+    if (!request.caller) throw new LoginError('A login caller is required')
+    request.caller.owner = false
+    request.caller.machine = peer
     return loginRpc(JSON.stringify(request), env)
   } catch (error) {
     return JSON.stringify({
