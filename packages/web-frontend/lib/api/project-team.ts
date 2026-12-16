@@ -1,6 +1,7 @@
 import { apiFetch } from '../api-fetch'
 
 export interface TeamProject {
+  roomId: string
   id: string
   name: string
   online: number
@@ -40,6 +41,11 @@ export interface TeamMessage {
 }
 
 export interface Team {
+  roomId: string
+  revision: string
+  unchanged?: boolean
+  older: boolean
+  localHistory: boolean
   enabled: boolean
   canSend: boolean
   me: string
@@ -51,11 +57,19 @@ export interface Team {
 }
 
 export type TeamAction =
-  | { action: 'heartbeat'; viewId: string; active: boolean; focus?: string }
+  | {
+      action: 'heartbeat'
+      viewId: string
+      active: boolean
+      focus?: string
+      roomId?: string
+      knownRevision?: string
+    }
   | { action: 'leave'; viewId: string }
-  | { action: 'read'; ids: string[] }
+  | { action: 'read'; roomId: string; ids: string[] }
   | {
       action: 'send'
+      roomId: string
       id: string
       text: string
       attachments: string[]
@@ -94,11 +108,26 @@ export function teamAction(
   )
 }
 
-export function uploadTeamFile(project: string, file: File) {
+export function teamHistory(
+  project: string,
+  roomId: string,
+  local: boolean,
+  before?: string,
+) {
+  const params = new URLSearchParams({ roomId })
+  if (local) params.set('local', '1')
+  if (before) params.set('before', before)
+  return apiFetch<Pick<Team, 'messages' | 'older'>>(
+    `${teamPath(project)}/history?${params}`,
+    { cache: 'no-store' },
+  )
+}
+
+export function uploadTeamFile(project: string, file: File, roomId: string) {
   const body = new FormData()
   body.append('file', file)
   return apiFetch<TeamFile>(
-    `${teamPath(project)}/files`,
+    `${teamPath(project)}/files?roomId=${encodeURIComponent(roomId)}`,
     { method: 'POST', body },
     'Couldn’t upload the file.',
   )

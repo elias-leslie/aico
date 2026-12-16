@@ -17,12 +17,30 @@ afterEach(() => vi.unstubAllGlobals())
 
 function fixture(sessionProject = 'app') {
   const projects: TeamProject[] = [
-    { id: 'app', name: 'Community', online: 1, unread: 0, latestId: null },
-    { id: 'two', name: 'Other', online: 0, unread: 0, latestId: null },
+    {
+      id: 'app',
+      roomId: 'room',
+      name: 'Community',
+      online: 1,
+      unread: 0,
+      latestId: null,
+    },
+    {
+      id: 'two',
+      roomId: 'room2',
+      name: 'Other',
+      online: 0,
+      unread: 0,
+      latestId: null,
+    },
   ]
   const team: Team = {
     enabled: true,
     canSend: true,
+    roomId: 'room',
+    revision: 'v1',
+    older: false,
+    localHistory: false,
     remote: true,
     me: 'me',
     unread: 0,
@@ -71,7 +89,20 @@ function fixture(sessionProject = 'app') {
     new Response(JSON.stringify(arg), { status })
   const fetch = vi.fn(async (url: string, init?: RequestInit) => {
     if (url === '/api/team/unread') return respond({ projects })
-    if (url.endsWith('/files')) {
+    if (url.includes('/history?'))
+      return respond({
+        messages: [
+          {
+            ...team.messages[0],
+            id: 'older',
+            text: url.includes('local=1')
+              ? 'Earlier local conversation'
+              : 'Earlier question',
+          },
+        ],
+        older: false,
+      })
+    if (url.endsWith('/files?roomId=room')) {
       if (!(init?.body instanceof FormData)) throw new Error('Expected upload')
       const file = init.body.get('file') as File
       uploads.push(file.name)
@@ -89,6 +120,8 @@ function fixture(sessionProject = 'app') {
     if (body.action === 'read')
       for (const message of team.messages)
         if (body.ids.includes(message.id)) message.unread = false
+    if (body.action === 'heartbeat' && body.knownRevision === team.revision)
+      return respond({ ...team, messages: [], unchanged: true })
     return respond(team)
   })
   vi.stubGlobal('fetch', fetch)
@@ -218,7 +251,11 @@ it('acknowledges only messages visible in the chat, never the sidebar alone', as
   expect(actions.some((a) => a.action === 'read')).toBe(false)
   act(() => entered())
   await waitFor(() =>
-    expect(actions).toContainEqual({ action: 'read', ids: ['first'] }),
+    expect(actions).toContainEqual({
+      action: 'read',
+      roomId: 'room',
+      ids: ['first'],
+    }),
   )
 })
 
@@ -265,5 +302,40 @@ it('publishes only an explicitly entered focus line', async () => {
       action: 'heartbeat',
       focus: 'Checking permissions',
     }),
+  )
+})
+
+it('keeps history readable without sharing an earlier draft across room changes', async () => {
+  const { open, team, client, actions } = fixture()
+  team.older = true
+  team.localHistory = true
+  await open()
+  fireEvent.change(screen.getByLabelText('Message the team'), {
+    target: { value: 'Local draft' },
+  })
+  fireEvent.click(screen.getByText('Load earlier messages'))
+  expect(await screen.findByText('Earlier question')).toBeVisible()
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['project-team'] })
+  })
+  expect(
+    actions.some(
+      (action) =>
+        action.action === 'heartbeat' && action.knownRevision === 'v1',
+    ),
+  ).toBe(true)
+  expect(screen.getByText('Hello team')).toBeVisible()
+  fireEvent.click(screen.getByText('Earlier messages on this hub'))
+  expect(await screen.findByText('Earlier local conversation')).toBeVisible()
+  expect(screen.queryByLabelText('Message the team')).toBeNull()
+  fireEvent.click(screen.getByText('Back to team chat'))
+  expect(screen.getByLabelText('Message the team')).toHaveValue('Local draft')
+  team.roomId = 'changed'
+  team.revision = 'v2'
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['project-team'] })
+  })
+  await waitFor(() =>
+    expect(screen.getByLabelText('Message the team')).toHaveValue(''),
   )
 })

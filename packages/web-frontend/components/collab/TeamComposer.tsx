@@ -86,12 +86,14 @@ export function TeamComposer({
       const attachments: string[] = []
       for (const [index, entry] of files.entries()) {
         const uploaded =
-          entry.uploaded ?? (await uploadTeamFile(project, entry.file))
+          entry.uploaded ??
+          (await uploadTeamFile(project, entry.file, team.roomId))
         files[index] = { ...entry, uploaded }
         attachments.push(uploaded.id)
       }
       await send({
         action: 'send',
+        roomId: team.roomId,
         id: attempt,
         text: draft.text.trim(),
         attachments,

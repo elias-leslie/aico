@@ -1,5 +1,6 @@
 'use client'
 
+import { useInfiniteQuery } from '@tanstack/react-query'
 import { Download, ExternalLink, FileText } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
@@ -7,6 +8,7 @@ import {
   type TeamFile,
   type TeamMessage,
   teamFileUrl,
+  teamHistory,
 } from '@/lib/api/project-team'
 import { shortWhen } from '@/lib/short-when'
 import styles from './Team.module.css'
@@ -83,11 +85,13 @@ function RemoteFiles({
  * at an older message must not clear other people's new messages. */
 export function TeamMessages({
   project,
+  local,
   team,
   visible,
   read,
 }: {
   project: string
+  local: boolean
   team: Team
   visible: boolean
   read: (ids: string[]) => Promise<void>
@@ -96,21 +100,74 @@ export function TeamMessages({
   const nearEnd = useRef(true)
   const initialized = useRef(false)
   const [failed, setFailed] = useState(false)
-  const messages = team.messages
+  // Keep the page boundary fixed only while reading older pages. If the
+  // entire visible window rotated offline, start from the latest page again.
+  const [scrollback, setScrollback] = useState<TeamMessage[]>([])
+  const overlap = scrollback.findIndex(
+    (message) => message.id === team.messages[0]?.id,
+  )
+  const recent =
+    overlap > 0
+      ? [...scrollback.slice(0, overlap), ...team.messages]
+      : team.messages
+  const first = recent[0]?.id
+  const pages = useInfiniteQuery({
+    queryKey: ['team-history', project, team.me, team.roomId, local, first],
+    queryFn: ({ pageParam }) =>
+      teamHistory(project, team.roomId, local, pageParam),
+    initialPageParam: local ? undefined : first,
+    getNextPageParam: (page) => (page.older ? page.messages[0]?.id : undefined),
+    enabled: local,
+    refetchOnWindowFocus: false,
+    gcTime: 0,
+    retry: false,
+  })
+  const [acknowledged, setAcknowledged] = useState<Set<string>>(() => new Set())
+  const older =
+    pages.data?.pages
+      .slice()
+      .reverse()
+      .flatMap((page) => page.messages) ?? []
+  const messages = local ? older : [...older, ...recent]
+  useEffect(() => {
+    if (!local && pages.data && team.messages.length) {
+      setScrollback((previous) => {
+        const index = previous.findIndex(
+          (message) => message.id === team.messages[0].id,
+        )
+        if (index === 0 && previous.at(-1)?.id === team.messages.at(-1)?.id)
+          return previous
+        return index > 0
+          ? [...previous.slice(0, index), ...team.messages]
+          : team.messages
+      })
+    } else setScrollback((previous) => (previous.length ? [] : previous))
+  }, [pages.data, team.messages, local])
+  const hasEarlier = pages.data ? pages.hasNextPage : !local && team.older
   const latest = messages.at(-1)
+  const latestId = latest?.id
+  const latestMine = latest?.author === team.me
+  const anchor = useRef<{ height: number; top: number } | null>(null)
   useLayoutEffect(() => {
     const view = log.current
-    if (!view || !latest) return
+    if (!view || !anchor.current || pages.isFetching) return
+    view.scrollTop =
+      anchor.current.top + view.scrollHeight - anchor.current.height
+    anchor.current = null
+  }, [pages.isFetching])
+  useLayoutEffect(() => {
+    const view = log.current
+    if (!view || !latestId) return
     const firstUnread = view.querySelector<HTMLElement>('[data-unread]')
     if (!initialized.current && firstUnread) {
       view.scrollTop = firstUnread.offsetTop
-    } else if (nearEnd.current || latest.author === team.me) {
+    } else if (nearEnd.current || latestMine) {
       view.scrollTop = view.scrollHeight
     }
     initialized.current = true
-  }, [latest, team.me])
+  }, [latestId, latestMine])
   const unread = messages
-    .filter((message) => message.unread)
+    .filter((message) => message.unread && !acknowledged.has(message.id))
     .map((message) => message.id)
     .join(' ')
   useEffect(() => {
@@ -132,14 +189,20 @@ export function TeamMessages({
           if (id) ids.push(id)
           observer.unobserve(entry.target)
         }
-        if (ids.length) void read(ids).catch(() => setFailed(true))
+        if (ids.length)
+          void read(ids)
+            .then(() => {
+              if (older.length)
+                setAcknowledged((previous) => new Set([...previous, ...ids]))
+            })
+            .catch(() => setFailed(true))
       },
       { root: view },
     )
     for (const node of view.querySelectorAll('[data-unread]'))
       observer.observe(node)
     return () => observer.disconnect()
-  }, [visible, read, unread, failed])
+  }, [visible, read, unread, failed, older.length])
 
   return (
     <>
@@ -155,7 +218,32 @@ export function TeamMessages({
             view.scrollHeight - view.scrollTop - view.clientHeight < 32
         }}
       >
-        {!messages.length && (
+        {(hasEarlier || pages.isError) && (
+          <button
+            type="button"
+            className="lantern-btn small ghost"
+            disabled={pages.isFetching}
+            onClick={() => {
+              const view = log.current
+              if (view)
+                anchor.current = {
+                  height: view.scrollHeight,
+                  top: view.scrollTop,
+                }
+              void pages.fetchNextPage()
+            }}
+          >
+            {pages.isFetching
+              ? 'Loading…'
+              : pages.isError
+                ? 'Retry earlier messages'
+                : 'Load earlier messages'}
+          </button>
+        )}
+        {local && pages.isLoading && (
+          <p role="status">Loading earlier messages…</p>
+        )}
+        {!messages.length && !pages.isFetching && !pages.isError && (
           <p className={styles.empty}>
             No messages yet. This chat is shared with the project team.
           </p>
@@ -165,7 +253,11 @@ export function TeamMessages({
           return (
             <article
               key={message.id}
-              data-unread={message.unread ? message.id : undefined}
+              data-unread={
+                message.unread && !acknowledged.has(message.id)
+                  ? message.id
+                  : undefined
+              }
             >
               <header>
                 <strong data-mine={mine}>

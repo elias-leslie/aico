@@ -13,6 +13,7 @@ import {
   useState,
 } from 'react'
 import {
+  type Team,
   type TeamAction,
   type TeamProject,
   teamAction,
@@ -119,16 +120,27 @@ function useProjectPresence(project: string, actor: string, visible: boolean) {
     retry: false,
     staleTime: 0,
     refetchOnWindowFocus: true,
-    queryFn: ({ signal }) =>
-      teamAction(
+    queryFn: async ({ signal }): Promise<Team> => {
+      const previous = client.getQueryData<Team>(key)
+      const next = await teamAction(
         project,
         {
           action: 'heartbeat',
           viewId,
+          knownRevision: previous?.revision,
           active: Date.now() - lastInput.current < 60_000,
         },
         signal,
-      ),
+      )
+      if (
+        next.unchanged &&
+        previous &&
+        next.roomId === previous.roomId &&
+        next.revision === previous.revision
+      )
+        return { ...next, messages: previous.messages }
+      return next
+    },
     refetchInterval: (q) =>
       isPermanentRefusal(q.state.error)
         ? false
@@ -166,12 +178,18 @@ function useProjectPresence(project: string, actor: string, visible: boolean) {
     async (
       body:
         | Extract<TeamAction, { action: 'send' | 'read' }>
-        | { action: 'focus'; focus: string },
+        | { action: 'focus'; focus: string; roomId: string },
     ) => {
       const next = await teamAction(
         project,
         body.action === 'focus'
-          ? { action: 'heartbeat', viewId, active: true, focus: body.focus }
+          ? {
+              action: 'heartbeat',
+              viewId,
+              active: true,
+              focus: body.focus,
+              roomId: body.roomId,
+            }
           : body,
       )
       // A heartbeat already in flight can predate this action.

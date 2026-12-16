@@ -12,7 +12,7 @@ import { TeamMessages } from './TeamMessages'
 type Act = (
   body:
     | Extract<TeamAction, { action: 'read' | 'send' }>
-    | { action: 'focus'; focus: string },
+    | { action: 'focus'; focus: string; roomId: string },
 ) => Promise<void>
 
 function Members({
@@ -33,7 +33,7 @@ function Members({
     setBusy(true)
     setFailed(false)
     try {
-      await act({ action: 'focus', focus: focus.trim() })
+      await act({ action: 'focus', focus: focus.trim(), roomId: team.roomId })
       setFocus(null)
     } catch {
       setFailed(true)
@@ -157,15 +157,19 @@ export function TeamDialog({
 }) {
   const [people, setPeople] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, TeamDraft>>({})
+  const roomId = team?.roomId ?? ''
+  const [archive, setArchive] = useState<string | null>(null)
+  const local = !!team?.localHistory && archive === roomId
   const read = useCallback(
-    (ids: string[]) => act({ action: 'read', ids }),
-    [act],
+    (ids: string[]) => act({ action: 'read', ids, roomId }),
+    [act, roomId],
   )
   const opener = useRef<HTMLElement | null>(null)
   if (!project) return null
-  const draft = drafts[project.id] ?? emptyDraft
+  const draftKey = JSON.stringify([project.id, roomId])
+  const draft = drafts[draftKey] ?? emptyDraft
   const save = (next: TeamDraft) =>
-    setDrafts((current) => ({ ...current, [project.id]: next }))
+    setDrafts((current) => ({ ...current, [draftKey]: next }))
   const online = team?.members
     .filter((m) => m.state === 'online' && m.id !== team.me)
     .map((m) => m.name)
@@ -253,23 +257,36 @@ export function TeamDialog({
                 </span>
                 <b>{people ? 'Back to chat' : 'People'}</b>
               </button>
-              <div
-                className={styles.body}
-                key={project.id}
-                data-people={people}
-              >
+              <div className={styles.body} key={draftKey} data-people={people}>
                 <Members team={team} act={act} onSession={onSession} />
                 <section
                   className={styles.chat}
                   aria-label={`${project.name} chat`}
                 >
+                  {team.localHistory && (
+                    <button
+                      type="button"
+                      className="lantern-btn small ghost"
+                      onClick={() => setArchive(local ? null : roomId)}
+                    >
+                      {local
+                        ? 'Back to team chat'
+                        : 'Earlier messages on this hub'}
+                    </button>
+                  )}
                   <TeamMessages
+                    key={local ? 'local' : 'current'}
+                    local={local}
                     team={team}
                     project={project.id}
                     visible={visible}
                     read={read}
                   />
-                  {team.canSend ? (
+                  {local ? (
+                    <p className={styles.empty}>
+                      Only the original participants can read this history.
+                    </p>
+                  ) : team.canSend ? (
                     <TeamComposer
                       project={project.id}
                       team={team}
