@@ -952,17 +952,18 @@ def execute(args):
                 if args.action == "enable":
                     enable_mode = getattr(args, "mode", "manual") or "manual"
                     require(enable_mode in ("manual", "auto"), "Enable mode must be manual or auto.")
+                    pinned = enforce_pin_unlocked("enable")
                     install_schedule(read(args.config))
                     (STATE / "disabled").unlink(missing_ok=True)
-                    PIN_FILE.unlink(missing_ok=True)
-                    write(MODE_FILE, {
-                        "mode": enable_mode,
-                        "pinnedVersion": None,
-                        "pinReason": None,
-                        "updatedAt": utc_now(),
-                    })
-                    # CRITICAL: manual-mode enrollment checks only; never installs automatically.
-                    effective_action = "check" if enable_mode == "manual" else "update"
+                    # Enrollment can change the channel. Only an explicit mode change can unpin.
+                    if pinned is None:
+                        write(MODE_FILE, {
+                            "mode": enable_mode,
+                            "pinnedVersion": None,
+                            "pinReason": None,
+                            "updatedAt": utc_now(),
+                        })
+                    effective_action = "update" if pinned is None and enable_mode == "auto" else "check"
                 elif args.action == "timer":
                     if not enabled():
                         result = status()
@@ -1041,7 +1042,8 @@ def main():
     packer.add_argument("--team", type=Path)
     enable = actions.add_parser("enable", help="Opt in and install user triggers (defaults to manual mode).")
     enable.add_argument("--config", required=True, type=Path)
-    enable.add_argument("--mode", choices=("manual", "auto"), default="manual")
+    enable.add_argument("--mode", choices=("manual", "auto"), default="manual",
+                        help="Defaults to manual. An existing local pin stays in effect until changed with 'mode'.")
     mode_cmd = actions.add_parser("mode", help="Switch update mode (auto, manual, or pinned).")
     mode_cmd.add_argument("value", choices=VALID_MODES)
     mode_cmd.add_argument("--reason", default=None)

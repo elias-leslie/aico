@@ -518,6 +518,44 @@ it('defaults enable to manual mode without installing, and migrates + obeys time
   expect(run('timer')).toMatchObject({ enabled: false, mode: 'disabled', state: 'Disabled' })
 }, 20000)
 
+it('keeps the local pin when re-enabling or switching channels until an explicit mode change', () => {
+  const { run, pack, enable, enableDefault, home, state, channel, config, keys } = fixture()
+  pack(1)
+  const first = enable().installed
+  run('mode', 'pinned', '--reason', 'Demo')
+  const pinFile = join(home, '.config/aico/release-pin.json')
+  const modeFile = join(state, 'mode.json')
+  const pin = read(pinFile)
+  const mode = read(modeFile)
+  const pinned = {
+    enabled: true,
+    state: 'Pinned',
+    mode: 'pinned',
+    pinReason: 'Demo',
+    pinnedVersion: first,
+    installedSequence: 1,
+  }
+  pack(2)
+  run('disable')
+  expect(enableDefault()).toMatchObject(pinned)
+  expect(read(pinFile)).toBe(pin)
+  expect(read(modeFile)).toBe(mode)
+
+  const directory = channel + '-new'
+  renameSync(channel, directory)
+  put(config, JSON.stringify({ keys, directory }))
+  expect(enable('auto')).toMatchObject(pinned)
+  expect(json(join(home, '.config/aico/collab-release.json')).directory).toBe(directory)
+  expect(read(pinFile)).toBe(pin)
+  expect(read(modeFile)).toBe(mode)
+  expect(run('timer')).toMatchObject(pinned)
+  expect(run('update')).toMatchObject(pinned)
+
+  expect(run('mode', 'manual')).toMatchObject({ mode: 'manual', pinReason: null })
+  expect(run('timer')).toMatchObject({ state: 'Ready to update', installedSequence: 1 })
+  expect(run('update')).toMatchObject({ state: 'Current', installedSequence: 2 })
+}, 15000)
+
 it('preserves auto behavior for migrated guests without mode.json and rewrites legacy update unit on activate', () => {
   const { run, pack, enable, home, state } = fixture()
   pack(1)
@@ -544,6 +582,8 @@ it('fails closed on corrupt release-pin.json, keeps rollback held separate from 
   const pinFile = join(home, '.config/aico/release-pin.json')
   put(pinFile, '{not valid json')
   pack(2)
+  expect(enable('auto')).toMatchObject({ state: 'Fault', installedSequence: 1 })
+  expect(read(pinFile)).toBe('{not valid json')
   expect(run('update')).toMatchObject({ state: 'Fault', installedSequence: 1 })
   expect(run('timer')).toMatchObject({ state: 'Fault', installedSequence: 1 })
   expect(run('rollback')).toMatchObject({ state: 'Fault' })
