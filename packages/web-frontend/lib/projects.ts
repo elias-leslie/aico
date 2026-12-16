@@ -13,7 +13,7 @@ export type ProblemWorst = 'failed' | 'late' | 'unknown' | 'warn'
 export type PowerAction = 'start' | 'shutdown' | 'restart'
 export type MergeMode = 'changes' | 'pr'
 export type PlaceIntent = 'always' | 'on-demand' | 'off'
-export type ProjectTab = 'roadmap' | 'workflows' | 'changes' | 'time'
+export type ProjectTab = 'roadmap' | 'workflows' | 'shared' | 'changes' | 'time'
 
 interface Problem {
   kind: ProblemKind
@@ -379,6 +379,7 @@ export function resolveProjectTab(
   billingEnabled: boolean,
 ): ProjectTab {
   if (requested === 'workflows') return 'workflows'
+  if (requested === 'shared') return 'shared'
   if (requested === 'changes') return 'changes'
   if (requested === 'time' && billingEnabled) return 'time'
   return 'roadmap'

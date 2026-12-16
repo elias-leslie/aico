@@ -425,6 +425,38 @@ describe('ProviderSignInPanel', () => {
     )
   })
 
+  it('opens the release summary with no tool updates and refreshes it separately', async () => {
+    const release = {
+      state: 'Ready to update',
+      enabled: true,
+      platform: 'linux-x64',
+      detail: 'Ready for this hub.',
+      installed: '0.2.10',
+      available: '0.2.11',
+      checkedAt: '2026-12-01T18:00:00Z',
+    }
+    const fetchRelease = vi.fn(() => Response.json(release))
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/hosts/local/logins') return Response.json(localLogins)
+      if (url === '/api/collab/release') return fetchRelease()
+      if (url.startsWith('/api/provider-updates'))
+        return Response.json({ hosts: [], behindCount: 0, checking: false })
+      return Response.json({}, { status: 404 })
+    })
+    render(<ProviderSignInPanel standalone />)
+    await screen.findByTestId('provider-card-agy')
+    expect(fetchRelease).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Updates' }))
+    const summary = await screen.findByRole('region', { name: 'Aico release' })
+    expect(summary).toHaveTextContent('Ready to update')
+    expect(summary).toHaveTextContent('Installed 0.2.10 · Available 0.2.11')
+    expect(summary).toHaveTextContent(/Checked Dec/)
+    expect(screen.getByTestId('update-confirm-run')).toBeDisabled()
+    release.state = 'Offline'
+    fireEvent.click(screen.getByTestId('update-check-now'))
+    expect(await screen.findByText('Offline')).toBeVisible()
+  })
+
   it('shows installed versions, models + new badges, and per-tool Update button opening the confirm sheet', async () => {
     vi.stubGlobal(
       'fetch',

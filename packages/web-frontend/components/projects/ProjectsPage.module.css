@@ -438,7 +438,9 @@
 
 /* --- Detail tabs --- */
 .subtabs {
+  container: tabs / inline-size;
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
   margin: 14px 0 10px;
   border-bottom: 1px solid rgb(var(--glass-rgb) / 0.08);
@@ -1790,5 +1792,20 @@
     content: "";
     position: absolute;
     inset: -11px -3px;
+  }
+}
+
+@container tabs (max-width: 430px) {
+  .subtabs button {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding-inline: 3px;
+    min-height: 44px;
+  }
+}
+@container tabs (max-width: 302px) {
+  .subtabs button {
+    padding-inline: 1px;
+    font-size: 12px;
   }
 }

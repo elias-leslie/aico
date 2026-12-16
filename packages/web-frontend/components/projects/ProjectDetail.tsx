@@ -36,6 +36,8 @@ import { ProjectServices } from './ServicesDirectory'
 import { Timeline } from './Timeline'
 import { WorkflowWorkspace } from './WorkflowWorkspace'
 
+const ProjectRecords = lazy(() => import('./ProjectRecords'))
+
 const ProjectWorkflows = lazy(() =>
   import('./ProjectWorkflows').then(
     (module) => ({ default: module.ProjectWorkflows }),
@@ -230,7 +232,8 @@ export function ProjectDetail({
   const viewChanges = isOwner || auth.permissions?.viewChanges === true
   const activeTab: ProjectTab = resolveProjectTab(
     (!viewChanges && requestedTab === 'changes') ||
-      (project?.archived && requestedTab === 'workflows')
+      (project?.archived &&
+        (requestedTab === 'workflows' || requestedTab === 'shared'))
       ? null
       : requestedTab,
     billingOn,
@@ -431,6 +434,19 @@ export function ProjectDetail({
                 Workflows
               </button>
             )}
+            {!project.archived && (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'shared'}
+                className={
+                  activeTab === 'shared' ? styles.subtabActive : undefined
+                }
+                onClick={() => setRequestedTab('shared')}
+              >
+                Shared
+              </button>
+            )}
             {viewChanges && (
               <button
                 type="button"
@@ -470,6 +486,16 @@ export function ProjectDetail({
               <WorkflowWorkspace key={project.id} name={project.name}>
                 <ProjectWorkflows project={project.id} viewer={auth.email} />
               </WorkflowWorkspace>
+            </Suspense>
+          )}
+          {activeTab === 'shared' && (
+            <Suspense fallback={<p role="status">Loading shared records…</p>}>
+              <ProjectRecords
+                key={JSON.stringify([project.id, auth.email])}
+                project={project.id}
+                viewer={auth.email}
+                owner={auth.status === 'ready' && isOwner}
+              />
             </Suspense>
           )}
           {activeTab === 'changes' && (

@@ -246,7 +246,7 @@ export function WorkflowEditor({
 }: {
   draft: Draft
   setDraft: (next: Draft) => void
-  list: WorkflowList
+  list?: WorkflowList
 }) {
   const { questions, editors = [] } = draft
   const change = (patch: Partial<Draft>) => setDraft({ ...draft, ...patch })
@@ -285,17 +285,19 @@ export function WorkflowEditor({
           Add question
         </button>
       </div>
-      <label>
-        Shared notes
-        <textarea
-          className={shared.input}
-          rows={5}
-          maxLength={32000}
-          value={draft.notes}
-          onChange={(e) => change({ notes: e.target.value })}
-        />
-      </label>
-      {list.owner && (
+      {list && (
+        <label>
+          Shared notes
+          <textarea
+            className={shared.input}
+            rows={5}
+            maxLength={32000}
+            value={draft.notes}
+            onChange={(e) => change({ notes: e.target.value })}
+          />
+        </label>
+      )}
+      {list?.owner && (
         <>
           <label>
             Source file name (optional)

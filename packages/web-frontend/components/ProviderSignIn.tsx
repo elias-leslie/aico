@@ -279,6 +279,14 @@ export function ProviderSignInPanel({
           <button
             type="button"
             className="lantern-btn small"
+            aria-haspopup="dialog"
+            onClick={() => setUpdateSheetTargets([])}
+          >
+            Updates
+          </button>
+          <button
+            type="button"
+            className="lantern-btn small"
             disabled={loading || updates.isChecking || !selectedConnected}
             onClick={refreshAll}
           >

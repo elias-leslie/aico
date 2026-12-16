@@ -125,7 +125,7 @@ function Choices({
   )
 }
 
-function Steps({
+export function Steps({
   steps,
   selected,
   onSelect,
@@ -400,7 +400,7 @@ export function WorkflowView({
   children,
 }: {
   item: Draft
-  list: WorkflowList
+  list?: WorkflowList
   busy: boolean
   diagram: boolean
   setDiagram: (value: boolean) => void

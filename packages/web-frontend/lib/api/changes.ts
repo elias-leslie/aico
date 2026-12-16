@@ -44,6 +44,7 @@ export interface ChangeItem {
   session_name?: string | null
   pr?: ChangePrInfo | null
   review: ChangeReview | null
+  reviewVersion?: string
 }
 
 export interface ChangesResponse {
