@@ -18,7 +18,12 @@ import { basename, dirname, join } from 'node:path'
 import { blobPath, sha256 } from '@aico/notes/blobs'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { type RequestContext, Router } from './http'
-import { registerTeamFiles, safeDesktopFilename, type TeamFile } from './team-files'
+import {
+  isLocalDesktopRequest,
+  registerTeamFiles,
+  safeDesktopFilename,
+  type TeamFile,
+} from './team-files'
 import { HttpError } from './tether'
 import { canAccessProject, type RequestUser, resolvePermissions } from './users'
 
@@ -246,6 +251,7 @@ it('opens verified team attachments in the system default app for the local owne
   const shot = await upload(png, '../-shot.png', 'image/png')
   const pdf = await upload('%PDF-1.7\nbody', 'Contract (Final).PDF', 'application/pdf')
   const word = await upload(docx, 'Spec.docx', 'application/octet-stream')
+  const movie = await upload(mp4, 'clip.mp4', 'video/mp4')
   const unnamed = await upload(png, 'clipboard', 'image/png')
 
   asUser(localOwner)
@@ -253,6 +259,7 @@ it('opens verified team attachments in the system default app for the local owne
     [shot, 'shot.png'],
     [pdf, 'Contract (Final).pdf'],
     [word, 'Spec.docx'],
+    [movie, 'clip.mp4'],
     [unnamed, 'clipboard.png'],
   ] as const) {
     launch.mockClear()
@@ -294,6 +301,10 @@ it('refuses desktop open for collaborators, remote Cloudflare viewers, proxied p
   const fakePng = await upload('<html>not png</html>', 'fake.png', 'image/png')
   const fakePdf = await upload('not a pdf', 'fake.pdf', 'application/pdf')
   const fakeTxt = await upload(Buffer.from([0x00, 0x01]), 'fake.txt', 'text/plain')
+  const fakeMp4 = await upload('<script>bad</script>', 'fake.mp4', 'video/mp4')
+  const fakeMov = await upload('<script>bad</script>', 'fake.mov', 'video/quicktime')
+  const fakeWebm = await upload('<script>bad</script>', 'fake.webm', 'video/webm')
+  const fakeMp3 = await upload('<script>bad</script>', 'fake.mp3', 'audio/mpeg')
   const secretNamed = await upload('KEY=1', '.env.txt', 'text/plain')
 
   // Collaborator is refused by router ownerOnly before touching handler.
@@ -337,11 +348,27 @@ it('refuses desktop open for collaborators, remote Cloudflare viewers, proxied p
     fakePng,
     fakePdf,
     fakeTxt,
+    fakeMp4,
+    fakeMov,
+    fakeWebm,
+    fakeMp3,
     secretNamed,
   ]) {
     expect(safeDesktopFilename(unsafe)).toBeNull()
     expect((await fetch(`${base}/${unsafe.id}/open-in-app`, { method: 'POST' })).status).toBe(415)
   }
+
+  // Missing socket remoteAddress fails closed.
+  expect(
+    isLocalDesktopRequest({
+      req: { headers: {}, socket: {} } as RequestContext['req'],
+      res: {} as RequestContext['res'],
+      params: {},
+      query: new URLSearchParams(),
+      user: localOwner,
+      body: async () => undefined,
+    }),
+  ).toBe(false)
 
   // Symlinked opened directory is refused.
   const openedRoot = join(options.dataDir, 'team-files', 'opened')

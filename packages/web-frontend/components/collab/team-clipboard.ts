@@ -5,6 +5,9 @@ const IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
   'image/jpeg': 'jpg',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/bmp': 'bmp',
+  'image/tiff': 'tiff',
+  'image/heic': 'heic',
 }
 
 const GENERIC_CLIPBOARD_NAME =
@@ -41,11 +44,8 @@ function normalizePastedFile(
 ): File {
   const trimmed = file.name.trim()
   const suffix = total > 1 ? `-${index + 1}` : ''
-  if (
-    file.type.toLowerCase().startsWith('image/') &&
-    (!trimmed || GENERIC_CLIPBOARD_NAME.test(trimmed))
-  ) {
-    const ext = IMAGE_EXTENSIONS[file.type.toLowerCase()] ?? 'png'
+  const ext = IMAGE_EXTENSIONS[file.type.toLowerCase()]
+  if (ext && (!trimmed || GENERIC_CLIPBOARD_NAME.test(trimmed))) {
     return new File(
       [file],
       `screenshot-${formatTimestamp(now)}${suffix}.${ext}`,

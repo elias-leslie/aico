@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Team, TeamAction, TeamProject } from '@/lib/api/project-team'
 import { TeamWindow } from './TeamWindow'
@@ -178,7 +178,7 @@ function createFixture(
       <TeamWindow />
     </QueryClientProvider>,
   )
-  return { actions, opened, uploads, fetch }
+  return { actions, opened, uploads, fetch, client, projects }
 }
 
 describe('TeamWindow standalone page', () => {
@@ -215,17 +215,20 @@ describe('TeamWindow standalone page', () => {
       ]),
     )
 
-    // Paste a screenshot via clipboardData.items in standalone window.
+    // Paste a screenshot when focus is on document.body (outside textarea) in standalone window.
     const shot = new File(['png-bytes'], 'image.png', { type: 'image/png' })
-    fireEvent.paste(screen.getByLabelText('Message the team'), {
-      clipboardData: {
+    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(pasteEvent, 'clipboardData', {
+      value: {
         items: [{ kind: 'file', type: 'image/png', getAsFile: () => shot }],
         files: [],
       },
     })
+    fireEvent(document.body, pasteEvent)
     expect(
       await screen.findByText(/^screenshot-\d{8}-\d{6}\.png$/),
     ).toBeVisible()
+    expect(screen.getAllByText(/^screenshot-\d{8}-\d{6}\.png$/)).toHaveLength(1)
     fireEvent.click(screen.getByLabelText('Send message'))
     await waitFor(() => expect(uploads).toHaveLength(1))
     expect(uploads[0]).toMatch(/^screenshot-\d{8}-\d{6}\.png$/)
@@ -239,11 +242,27 @@ describe('TeamWindow standalone page', () => {
     expect(await screen.findByText('Billing thread')).toBeVisible()
   })
 
-  it('defaults to the unread project when ?project= is omitted', async () => {
+  it('defaults to the unread project when ?project= is omitted and stays locked after unread counts change', async () => {
     nav.params = new URLSearchParams()
-    createFixture()
+    const { client, projects } = createFixture()
     expect(await screen.findByText('Billing thread')).toBeVisible()
     expect(document.title).toBe('Billing · Team chat · Aico')
+    await waitFor(() =>
+      expect(nav.replace).toHaveBeenCalledWith('/team?project=two'),
+    )
+
+    // Clearing unread on the active room and receiving unread on another project must not jump rooms.
+    projects[1].unread = 0
+    projects[0].unread = 3
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ['team-projects'] })
+    })
+    await waitFor(() =>
+      expect(screen.getByRole('combobox', { name: 'Project' })).toHaveValue(
+        'two',
+      ),
+    )
+    expect(screen.getByText('Billing thread')).toBeVisible()
   })
 
   it('refuses to silently switch rooms when an unknown ?project= is requested', async () => {
@@ -325,6 +344,24 @@ describe('team-clipboard helpers', () => {
       now,
     )
     expect(textOnly).toEqual([])
+
+    // Unmapped image types like SVG never get forged into .png; mapped raster types like BMP keep their real extension.
+    const svg = new File(['<svg/>'], '', { type: 'image/svg+xml' })
+    const bmp = new File(['BM'], 'image.bmp', { type: 'image/bmp' })
+    const mixed = extractClipboardFiles(
+      {
+        items: [
+          { kind: 'file', type: 'image/svg+xml', getAsFile: () => svg },
+          { kind: 'file', type: 'image/bmp', getAsFile: () => bmp },
+        ],
+        files: [],
+      } as unknown as DataTransfer,
+      now,
+    )
+    expect(mixed.map((f) => f.name)).toEqual([
+      'file-20261216-090504-1',
+      'screenshot-20261216-090504-2.bmp',
+    ])
   })
 
   it('enforces attachment count, non-empty files, and max file size', () => {

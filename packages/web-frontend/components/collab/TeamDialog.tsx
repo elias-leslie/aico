@@ -2,7 +2,7 @@
 
 import * as Dialog from '@radix-ui/react-dialog'
 import { ArrowUpRight, SquareArrowOutUpRight, Users, X } from 'lucide-react'
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Team, TeamProject } from '@/lib/api/project-team'
 import { shortWhen } from '@/lib/short-when'
 import { canOpenSideWindow } from '@/lib/utils/device'
@@ -185,19 +185,24 @@ export function TeamView({
     .filter((m) => m.state === 'online' && m.id !== team.me)
     .map((m) => m.name)
   const showPopOut = !standalone && !!onPopOut && canOpenSideWindow()
+  const canPaste = !local && Boolean(team?.canSend)
+
+  useEffect(() => {
+    if (!canPaste) return
+    const onPaste = (event: ClipboardEvent) => {
+      if (event.defaultPrevented) return
+      const pasted = extractClipboardFiles(event.clipboardData)
+      if (!pasted.length) return
+      event.preventDefault()
+      composerRef.current?.addFiles(pasted)
+      composerRef.current?.focus()
+    }
+    window.addEventListener('paste', onPaste)
+    return () => window.removeEventListener('paste', onPaste)
+  }, [canPaste])
 
   return (
-    <div
-      className={styles.surface}
-      onPaste={(event) => {
-        if (local || !team?.canSend) return
-        const pasted = extractClipboardFiles(event.clipboardData)
-        if (!pasted.length) return
-        event.preventDefault()
-        composerRef.current?.addFiles(pasted)
-        composerRef.current?.focus()
-      }}
-    >
+    <div className={styles.surface}>
       <header className={styles.top}>
         {standalone ? (
           <h1>Team chat</h1>

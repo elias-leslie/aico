@@ -37,16 +37,23 @@ const DOWNLOAD = 'application/octet-stream'
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 // Extensions whose magic bytes are verified by fileType(); spoofed content is refused for desktop open.
-const VERIFIED_EXT_MIME: Readonly<Record<string, string>> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.pdf': 'application/pdf',
-  '.txt': 'text/plain',
-  '.md': 'text/plain',
-  '.csv': 'text/plain',
+const VERIFIED_EXT_MIMES: Readonly<Record<string, readonly string[]>> = {
+  '.png': ['image/png'],
+  '.jpg': ['image/jpeg'],
+  '.jpeg': ['image/jpeg'],
+  '.gif': ['image/gif'],
+  '.webp': ['image/webp'],
+  '.pdf': ['application/pdf'],
+  '.txt': ['text/plain'],
+  '.md': ['text/plain'],
+  '.csv': ['text/plain'],
+  '.mp3': ['audio/mpeg'],
+  '.wav': ['audio/wav'],
+  '.ogg': ['audio/ogg'],
+  '.m4a': ['audio/mp4'],
+  '.mp4': ['video/mp4', 'audio/mp4'],
+  '.mov': ['video/quicktime'],
+  '.webm': ['video/webm', 'audio/webm'],
 }
 
 const MIME_TO_EXT: Readonly<Record<string, string>> = {
@@ -75,7 +82,7 @@ export function isLocalDesktopRequest(ctx: RequestContext): boolean {
   if (viaCloudflare(ctx.req.headers)) return false
   if (ctx.user?.role !== 'owner' || ctx.user.mode !== 'local') return false
   const peer = ctx.req.socket?.remoteAddress
-  if (peer && !LOOPBACK_IPS.has(peer)) return false
+  if (!peer || !LOOPBACK_IPS.has(peer)) return false
   if (ctx.req.headers.forwarded !== undefined) return false
   const realIp = ctx.req.headers['x-real-ip']
   if (typeof realIp === 'string' && !LOOPBACK_IPS.has(realIp.trim())) return false
@@ -110,8 +117,8 @@ export function safeDesktopFilename(file: Pick<TeamFile, 'name' | 'type'>): stri
     candidate = `${candidate || 'file'}${ext}`
   }
   if (!DESKTOP_FILE_EXTENSIONS.has(ext)) return null
-  const requiredMime = VERIFIED_EXT_MIME[ext]
-  if (requiredMime && file.type !== requiredMime) return null
+  const allowedMimes = VERIFIED_EXT_MIMES[ext]
+  if (allowedMimes && !allowedMimes.includes(file.type)) return null
   let stem = candidate.slice(0, candidate.length - ext.length).trim()
   if (!stem) stem = 'file'
   const maxStem = 200 - ext.length
@@ -179,7 +186,11 @@ async function materializeOpenedFile(
       const now = new Date()
       await utimes(target, now, now).catch(() => {})
       await utimes(fileDir, now, now).catch(() => {})
-      return realpathSync(target)
+      const realTarget = realpathSync(target)
+      const realDir = realpathSync(fileDir)
+      if (dirname(realTarget) !== realDir)
+        throw new HttpError(403, 'Refusing to open outside the attachment folder.')
+      return realTarget
     }
   }
 

@@ -54,12 +54,16 @@ function FileTile({
     return () => window.clearTimeout(timer)
   }, [openState])
 
+  const openInAppDirect = async () => {
+    await openTeamFileInApp(project, item.id)
+  }
+
   const openInApp = async () => {
     if (openState === 'opening') return
     setOpenError(null)
     setOpenState('opening')
     try {
-      await openTeamFileInApp(project, item.id)
+      await openInAppDirect()
       setOpenState('opened')
     } catch (error) {
       setOpenState('ready')
@@ -77,7 +81,7 @@ function FileTile({
     size: item.size,
     openHref: url,
     downloadHref,
-    ...(desktopDefault ? { onOpenInApp: openInApp } : {}),
+    ...(desktopDefault ? { onOpenInApp: openInAppDirect } : {}),
   }
 
   const statusText =

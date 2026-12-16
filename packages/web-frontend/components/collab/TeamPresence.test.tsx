@@ -387,20 +387,23 @@ it('pastes screenshots via clipboardData.items with generated names, inline thum
     team.maxFileBytes = 50
     await open()
 
-    // Paste unnamed screenshot anywhere inside the Team chat container.
+    // Paste unnamed screenshot when focus is on document.body (outside .surface / textarea).
     const pastedShot = new File(['png-data'], 'image.png', {
       type: 'image/png',
     })
-    fireEvent.paste(screen.getByRole('log', { name: 'Team messages' }), {
-      clipboardData: {
+    const windowPaste = new Event('paste', { bubbles: true, cancelable: true })
+    Object.defineProperty(windowPaste, 'clipboardData', {
+      value: {
         items: [
           { kind: 'file', type: 'image/png', getAsFile: () => pastedShot },
         ],
         files: [],
       },
     })
+    fireEvent(document.body, windowPaste)
     const generated = await screen.findByText(/^screenshot-\d{8}-\d{6}\.png$/)
     expect(generated).toBeVisible()
+    expect(screen.getAllByText(/^screenshot-\d{8}-\d{6}\.png$/)).toHaveLength(1)
     const thumbBtn = screen.getByRole('button', {
       name: /^Preview screenshot-\d{8}-\d{6}\.png$/,
     })
@@ -465,11 +468,17 @@ it('defaults to opening attachments in the system default app for local desktop 
   )
   expect(await screen.findByText('Opened in app')).toBeVisible()
 
-  // Secondary Preview button opens in-chat lightbox (with Open in app + Download).
+  // Secondary Preview button opens in-chat lightbox; a failed Open in app reports the error instead of "Opened in app".
+  failOpen('Desktop opener unavailable.')
   fireEvent.click(screen.getByRole('button', { name: 'Preview ui.png' }))
-  expect(
-    await screen.findByRole('button', { name: 'Open in app' }),
-  ).toBeVisible()
+  const lightboxOpen = await screen.findByRole('button', {
+    name: 'Open in app',
+  })
+  fireEvent.click(lightboxOpen)
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Desktop opener unavailable.',
+  )
+  expect(screen.queryByRole('button', { name: 'Opened in app' })).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'Close image preview' }))
 
   // Clicking non-image PDF opens in default app; error surfaces cleanly with browser fallback.

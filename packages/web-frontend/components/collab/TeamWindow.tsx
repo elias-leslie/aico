@@ -1,7 +1,7 @@
 'use client'
 
 import { useRouter, useSearchParams } from 'next/navigation'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { isPermanentRefusal } from '@/lib/api-fetch'
 import { retryAuthSession, useAuthSession } from '@/lib/hooks/use-auth-session'
 import styles from './Team.module.css'
@@ -21,6 +21,7 @@ export function TeamWindow() {
   const actor = auth.email ?? auth.role
   const visible = useVisible()
   const [selected, setSelected] = useState<string | null>(requested)
+  const prevRequested = useRef<string | null>(requested)
   const { summary, projects } = useTeamProjects(
     actor,
     auth.status === 'ready',
@@ -28,13 +29,29 @@ export function TeamWindow() {
   )
 
   useEffect(() => {
-    setSelected(requested)
+    if (requested !== prevRequested.current) {
+      prevRequested.current = requested
+      setSelected(requested)
+    }
   }, [requested])
 
-  // Auto-pick a project only when no specific ?project= was requested in the URL.
+  // Auto-pick a project once when no specific ?project= was requested, then lock it
+  // so subsequent unread changes never yank the user into a different room.
+  useEffect(() => {
+    if (requested || selected || !projects.length) return
+    const initial = projects.find((p) => p.unread > 0) ?? projects[0]
+    if (!initial) return
+    setSelected(initial.id)
+    router.replace(teamWindowHref(initial.id))
+  }, [requested, selected, projects, router])
+
+  const defaultProject =
+    !requested && !selected
+      ? (projects.find((p) => p.unread > 0) ?? projects[0])
+      : undefined
   const activeProject = selected
     ? projects.find((p) => p.id === selected)
-    : (projects.find((p) => p.unread > 0) ?? projects[0])
+    : defaultProject
 
   const unavailableRequested = Boolean(
     selected &&
