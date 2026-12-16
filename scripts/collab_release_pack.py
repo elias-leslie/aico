@@ -1,0 +1,231 @@
+"""Export one reviewed Git tree, never an installed release or working copy."""
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+from pathlib import Path
+
+# Only the portable catalog and its own manifests. In particular, do not ship
+# private projects just because the workstation has their ST commands.
+EXTENSIONS = {"browser", "github-delivery", "cloudflare", "search", "uilint"}
+ROOT_FILES = {
+    "LICENSE", "NOTICE", "package-lock.json", "package.json", "project.identity.json",
+    "tsconfig.base.json", "tsconfig.json", "ui-spec.json",
+    "native/host-steward/aico-root-watch.py", "scripts/install.sh",
+    "scripts/collab-release.py", "scripts/collab_release_pack.py", "scripts/collab-team.sh",
+    "scripts/systemd/aico-web.service", "scripts/systemd/aico-jobs.service",
+}
+PREFIXES = (
+    "packages/", "native/host-steward/aico_cli/", "native/cloudflare/", "native/st-sdk/",
+    "native/service-tools/", "native/git-outgoing/", "native/hook/",
+)
+REQUIRED = {
+    "package-lock.json", "package.json", "scripts/install.sh", "scripts/collab-release.py",
+    "native/hook/go.mod", "native/hook/install.sh", "native/hook/main.go",
+    "native/host-steward/aico_cli/bundle.py", "native/st-sdk/tools_run.py",
+    "packages/cli/scripts/aico", "packages/tether/scripts/install-release.sh",
+    "packages/tether/integrations/pi/model-guard.ts", "packages/tether/bin/tether",
+    "packages/tether/deploy/tether@.service", "scripts/systemd/aico-web.service",
+    "scripts/systemd/aico-jobs.service", "packages/web-frontend/scripts/ui-kit-assets.mjs",
+}
+EXCLUDED = {
+    "docs", "evidence", "node_modules", "dist", "out", "build", "target", "tests",
+    "testtether", "fixtures", "test-fixtures", "test-stubs", "coverage", "__pycache__",
+    "secrets", "credentials", "backups",
+}
+PRIVATE = re.compile(
+    r"(^id_(?:rsa|ed25519)|^aico-join-|^secrets?\.|^credentials?\.|^auth\.json$|"
+    r"\.(?:sqlite.*|db.*|pem|key|age|pfx|jks|p12|gpg|crt|log|zip|bundle|jsonl|mp4|env|bak)$)",
+    re.IGNORECASE,
+)
+
+
+def safe(path):
+    return (
+        not path.is_absolute()
+        and not EXCLUDED.intersection(path.parts)
+        and not any(part.startswith(".") for part in path.parts)
+        and not PRIVATE.search(path.name)
+    )
+
+
+def include(name):
+    path = Path(name)
+    if not safe(path) or re.search(r"^test_|^vitest\.|\.test\.|\.spec\.|_test\.", path.name):
+        return False
+    if name.startswith("packages/cli/data/extensions/"):
+        return name in {f"packages/cli/data/extensions/{ext}.json" for ext in EXTENSIONS}
+    if path.suffix == ".md":
+        return name == "packages/ui-kit/fonts/README.md"
+    return name in ROOT_FILES or name.startswith(PREFIXES + ("scripts/collab-adapters", "scripts/collab-toolkit"))
+
+
+def portable(name, raw):
+    """Keep source unchanged. Remove the workstation's deployment inputs."""
+    if not name.endswith(".json"):
+        return raw
+    if name == "project.identity.json":
+        data = json.loads(raw)
+        data.pop("access", None)
+    elif name == "packages/cli/data/extensions.json":
+        data = json.loads(raw)
+        data["bindings"] = [b for b in data["bindings"] if b["namespace"] in EXTENSIONS]
+    elif name == "packages/jobs/data/jobs.json":
+        data = {"jobs": []}
+    elif name == "packages/jobs/data/systemd-timers.json":
+        data = {"hosts": {}, "timers": []}
+    elif name == "packages/ops/data/backups-import.json":
+        data = {"sources": [], "external": [], "backends": []}
+    elif name == "packages/ops/data/backups.json":
+        data = json.loads(raw)
+        for key in ("sourceProjects", "displayNames", "driveClients", "appendClients", "prepare", "externalProbes"):
+            data[key] = {}
+        data.update(workstation="unconfigured", nativeSources=[], nativeDriveUuid="", bootPaths=[], workSnapshotDisposable=[])
+        data["pve"].update(address="unconfigured.invalid", alias="", appendGuest=0)
+        data["sqlite"].update(machines=[], standbyWork=[])
+        data["remoteSqlite"].update(machine="unconfigured", source="", snapshotCommand=[], timeCommand=[])
+    elif name == "packages/ops/data/ops.json":
+        data = json.loads(raw)
+        data["plug"]["plugs"] = []
+        data["power"].update(hosts={}, units=[])
+        data["away"].update(enabled=False, hosts={}, peers=[])
+    elif name == "packages/ops/data/cloudflare-guard.json":
+        data = json.loads(raw)
+        data.update(publicPages=[], fleetTcp=[], externalScopes=[])
+        data["tls"]["hosts"] = []
+        data["baseline"] = {key: type(val)() for key, val in data["baseline"].items()}
+    elif name == "packages/ops/data/context-sync.json":
+        data = json.loads(raw)
+        data.update(appRowProjects=[], peerAico="")
+    elif name == "packages/fleet/data/proxmox.json":
+        data = json.loads(raw)
+        data.update(apiUrl="https://unconfigured.invalid", node="unconfigured", machineLogins={})
+        data["reaper"].update(machine="unconfigured", guests=[])
+    elif name == "packages/ops/data/wip-mirror.json":
+        data = json.loads(raw)
+        data["pinned"] = []
+        data["standby"]["from"] = []
+    elif name == "packages/ops/data/session-copies.json":
+        data = json.loads(raw)
+        data["copiesDir"] = {"*": data["copiesDir"]["*"]}
+    elif name == "packages/ops/data/recovery.json":
+        data = json.loads(raw)
+        data.update(workstation="unconfigured", machines={})
+    elif name == "packages/web-server/data/caretaker.json":
+        data = json.loads(raw)
+        data["actions"] = [a for a in data["actions"] if a["id"] != "rerun-wip-mirror"]
+    elif name == "packages/web-server/data/service-apps.json":
+        data = json.loads(raw)
+        data["apps"] = {}
+    elif name == "packages/web-server/data/sync-cursor-hosts.json":
+        data = {}
+    elif name == "packages/web-server/data/invoice-work.json":
+        data = json.loads(raw)
+        data.update(reviewers={"entry": [], "summary": []}, internalTerms=[], launchTerms=[],
+                    launchTitle="", launchDescription="")
+        data["journal"]["privateTerms"] = []
+    elif name == "native/cloudflare/profiles.json":
+        data = json.loads(raw)
+        data.update(named=[], personal={"login": "", "file": "", "scopes": ""})
+    else:
+        return raw
+    return (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def export(commit, root, team):
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("A full reviewed Git commit is required.")
+    env = {
+        "PATH": os.environ["PATH"], "HOME": str(root.parent), "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "file", "GIT_NO_REPLACE_OBJECTS": "1",
+    }
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], env=env, stderr=subprocess.DEVNULL)
+
+    if git("cat-file", "-t", commit).strip() != b"commit":
+        raise ValueError("Expected a commit.")
+    files = {}
+    for row in git("ls-tree", "-rz", commit).split(b"\0"):
+        if not row:
+            continue
+        info, raw_name = row.split(b"\t", 1)
+        name = raw_name.decode()
+        if not include(name):
+            continue
+        mode, kind, oid = info.decode().split()
+        if kind != "blob" or mode not in ("100644", "100755"):
+            raise ValueError("Non-regular source file.")
+        files[name] = mode, oid
+    if REQUIRED.difference(files) or (team and "scripts/collab-team.sh" not in files):
+        raise ValueError("Missing portable installer, runtime or team integration.")
+    raw = git("archive", "--format=tar", commit, "--", *sorted({n.split("/")[0] for n in files}))
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        for member in archive:
+            name = member.name
+            if name not in files:
+                continue
+            mode, oid = files.pop(name)
+            stream = archive.extractfile(member)
+            if not member.isfile() or stream is None:
+                raise ValueError("Unsafe source archive member.")
+            body = stream.read()
+            if hashlib.sha1(b"blob %d\0" % len(body) + body).hexdigest() != oid:
+                raise ValueError("Git changed source bytes during export.")
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(portable(name, body))
+            dest.chmod(0o755 if mode == "100755" else 0o644)
+    if files:
+        raise ValueError("The archive omitted required files.")
+    for name in json.loads((root / "package-lock.json").read_bytes())["packages"]:
+        if name.startswith("packages/") and "/node_modules/" not in name and not (root / name / "package.json").is_file():
+            raise ValueError("Missing locked package.")
+    if team:
+        if not team.is_dir() or team.is_symlink():
+            raise ValueError("Expected the prepared team export directory.")
+        for path in team.rglob("*"):
+            relative = path.relative_to(team)
+            if path.is_symlink() or not safe(relative):
+                raise ValueError("Remove links, local data and private files from the team export.")
+            if path.is_dir():
+                continue
+            if not path.is_file():
+                raise ValueError("Unsupported team file.")
+            dest = root / "team" / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, dest)
+            dest.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+        if not (root / "team").is_dir():
+            raise ValueError("Team export is empty.")
+    scan = subprocess.run(
+        ["gitleaks", "dir", "--no-banner", "--redact=100", "--ignore-gitleaks-allow",
+         "--log-level", "error", str(root)],
+        cwd=root.parent, env=env, capture_output=True, check=False,
+    )
+    if scan.returncode:
+        raise ValueError("The release did not pass its secret scan.")
+
+
+def archive(root, target):
+    # Canonical gzip and tar headers let two exports of the same input agree.
+    with (
+        target.open("xb") as output,
+        gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w|") as dest,
+    ):
+        for path in sorted(root.rglob("*")):
+            if not path.is_file():
+                continue
+            meta = tarfile.TarInfo(path.relative_to(root).as_posix())
+            meta.size = path.stat().st_size
+            meta.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
+            with path.open("rb") as stream:
+                dest.addfile(meta, stream)
