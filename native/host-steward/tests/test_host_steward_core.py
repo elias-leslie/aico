@@ -285,7 +285,13 @@ def test_install_script_copies_the_package_data_and_units(tmp_path, monkeypatch)
     for old in (old_sysctl, old_zswap, old_usb):
         old.parent.mkdir(parents=True, exist_ok=True)
         old.write_text("old\n")
-    subprocess.run([str(here / "install-root.sh")], env=env, check=True, capture_output=True)
+    subprocess.run([str(here / "install-root.sh")], env=env, check=True, capture_output=True, umask=0o077)
+    # The owner runs aico-grants from the root-installed package.
+    package = tmp_path / "lib/host_steward"
+    for directory in (package, package / "checks", package / "data"):
+        assert directory.stat().st_mode & 0o777 == 0o755
+    assert (package / "grants_cli.py").stat().st_mode & 0o777 == 0o644
+    assert (tmp_path / "sudoers.d").stat().st_mode & 0o777 == 0o700
     assert (tmp_path / "lib/host_steward/data/checks.toml").is_file()
     assert (tmp_path / "lib/aico_status.py").is_file()
     assert (tmp_path / "bin/host-steward").resolve() == (tmp_path / "lib/host-steward").resolve()

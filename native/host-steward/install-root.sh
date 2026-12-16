@@ -123,9 +123,13 @@ fi
 
 install -d -m 0755 "$prefix" "$bin_dir" "$unit_dir" "$user_unit_dir" "$etc_dir"
 rm -rf "$prefix/host_steward"
-mkdir -p "$prefix/host_steward"
-(cd "$here/host_steward" && find . -type f \( -name '*.py' -o -name '*.toml' -o -name '*.json' \) -not -path '*/__pycache__/*' \
-  -exec install -D -m 0644 {} "$prefix/host_steward/{}" \;)
+(
+  # install -D applies the caller's umask to parent directories. The owner's CLI imports this package.
+  umask 022
+  cd "$here/host_steward"
+  find . -type f \( -name '*.py' -o -name '*.toml' -o -name '*.json' \) -not -path '*/__pycache__/*' \
+    -exec install -D -m 0644 {} "$prefix/host_steward/{}" \;
+)
 install -m 0644 "$here/aico_status.py" "$prefix/aico_status.py"
 install -m 0755 "$here/host-steward" "$prefix/host-steward"
 install -m 0755 "$here/aico-grants" "$prefix/aico-grants"
