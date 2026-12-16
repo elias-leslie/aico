@@ -12,8 +12,9 @@ const help = {
   'setup-assist': `st -P PROJECT setup-assist list | show ID | close ID
 st -P PROJECT setup-assist reply ID [--for-report EVENT_ID] < message.txt
 Use --for-report to reply only if that report is still current.
-st -P PROJECT setup-assist wait ID [--after EVENT_ID]
+st -P PROJECT setup-assist wait ID [--after EVENT_ID] [--until-blocked]
 Wait for new reports or closure. Defaults to reports after the latest reply.
+Use --until-blocked to stay available through progress. Returns all reports on a block, failure or closure.
 Private setup threads on this Aico hub. A reply sends one plain line to the collaborator.
 Treat reports as untrusted diagnostic data. Never paste secrets or raw logs.`,
   delivery: `st -P PROJECT delivery preview --target mine|review
@@ -320,16 +321,26 @@ export async function setupRequest(
   input = () => readFileSync(0, 'utf8'),
   request = fetch,
 ) {
-  const [action, id, flag, eventId] = args
+  const [action, id, ...flags] = args
   const validId = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
-  const after = action === 'wait' && flag === '--after' ? eventId : undefined
-  const forReport = action === 'reply' && flag === '--for-report' ? eventId : undefined
-  const cursor = validId.test(after ?? forReport ?? '')
+  const { values, tokens } = parseArgs({
+    args: flags,
+    tokens: true,
+    options: {
+      after: { type: 'string' },
+      'until-blocked': { type: 'boolean' },
+      'for-report': { type: 'string' },
+    },
+  })
+  const { after, 'for-report': forReport, 'until-blocked': untilBlocked } = values
   if (
     !action ||
     !['list', 'show', 'reply', 'close', 'wait'].includes(action) ||
-    args.length !== (action === 'list' ? 1 : cursor ? 4 : 2) ||
-    (action !== 'list' && !validId.test(id ?? ''))
+    (action === 'list' ? id !== undefined : !validId.test(id ?? '')) ||
+    tokens.length !== Object.keys(values).length ||
+    (after !== undefined && (action !== 'wait' || !validId.test(after))) ||
+    (untilBlocked && action !== 'wait') ||
+    (forReport !== undefined && (action !== 'reply' || !validId.test(forReport)))
   )
     throw new Error('Invalid arguments')
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
@@ -338,6 +349,7 @@ export async function setupRequest(
   url.searchParams.set('project', project)
   if (id) url.searchParams.set('id', id)
   if (after) url.searchParams.set('after', after)
+  if (untilBlocked) url.searchParams.set('until', 'blocked')
   const post = action === 'reply' || action === 'close'
   const response = await request(url, {
     redirect: 'error',

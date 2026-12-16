@@ -42,6 +42,8 @@ From **Collaborators**, open Setup Assist to view, reply or close. Use `st -P si
 
 Only the authenticated participant and hub owners can see the thread. Project access is checked on every request. Keep this hub reachable during setup.
 
+When handling support yourself, run `st -P site setup-assist wait ID --after EVENT_ID --until-blocked`. This keeps the listener connected through successful checks and returns the intervening reports when a step is blocked, a step fails or the thread closes. For example, a healthy VM report can arrive immediately before a missing tool report. The active listener receives the problem directly, avoiding an extra support session. A disconnected listener leaves automatic support available. Use `show ID` to check progress without interrupting the wait.
+
 For an existing Lima guest, prepare one **Connect.zip** with the original kit folder, the signed local update folder and the public invitation exported for that device from **Shared**. Verify the device code independently before adding it. The packer looks up the named GitHub account to pin its numeric ID. Keep the signing key local and deliver the ZIP only to the intended collaborator.
 
 ```sh

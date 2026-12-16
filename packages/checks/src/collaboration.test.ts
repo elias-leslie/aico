@@ -244,3 +244,25 @@ it('waits from a setup receipt locally and rejects missing or misplaced cursors'
     await expect(setupRequest('site', args, env, undefined, request)).rejects.toThrow()
   expect(request).toHaveBeenCalledTimes(1)
 })
+
+it('lets support wait through progress with or without a cursor', async () => {
+  const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const after = '11111111-1234-4234-8234-123456789abc'
+  const result = { id, closed: false, events: [{ state: 'passed' }, { state: 'blocked' }] }
+  const request = vi.fn(async () => Response.json(result))
+  const run = (...args: string[]) =>
+    setupRequest('site', args, { AICO_WEB_PORT: '4040' }, undefined, request)
+  const url = 'http://127.0.0.1:4040/api/setup-assist/wait?project=site&id=' + id
+  expect(await run('wait', id, '--until-blocked')).toBe(0)
+  expect(request).toHaveBeenCalledWith(new URL(url + '&until=blocked'), { redirect: 'error' })
+  expect(await run('wait', id, '--until-blocked', '--after', after)).toBe(0)
+  expect(request).toHaveBeenCalledWith(new URL(url + '&after=' + after + '&until=blocked'), {
+    redirect: 'error',
+  })
+  expect(output).toHaveBeenCalledWith(JSON.stringify(result))
+  await expect(run('show', id, '--until-blocked')).rejects.toThrow()
+  await expect(run('reply', id, '--until-blocked')).rejects.toThrow()
+  await expect(run('wait', id, '--until-blocked', '--until-blocked')).rejects.toThrow()
+  expect(request).toHaveBeenCalledTimes(2)
+})

@@ -219,9 +219,7 @@ it('wakes only for opted-in failures, deduplicates delivery and separates each r
   await send(failure())
   expect(wake).toHaveBeenCalledTimes(2)
 })
-it('hands the failure to a waiting owner once and launches support again after disconnect', async () => {
-  const { req, wake, router } = fixture()
-  const { id } = (await req(alice, start)).thread
+async function ownerWait(router: Router, id: string) {
   const server = createServer((request, response) => {
     void router.handle(request, response, new URL(request.url ?? '/', 'http://localhost'), owner)
   })
@@ -234,6 +232,47 @@ it('hands the failure to a waiting owner once and launches support again after d
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('No test port')
   const url = `http://127.0.0.1:${address.port}/api/setup-assist/wait?project=app&id=${id}`
+  return { server, url }
+}
+it('keeps the support listener through queued and live progress until a blocked or failed report', async () => {
+  const { req, wake, router } = fixture()
+  const { id } = (await req(alice, start)).thread
+  const { url } = await ownerWait(router, id)
+  const send = (report: unknown) => req(alice, { action: 'report', id, report })
+  const { thread } = await req(owner, { action: 'reply', id, detail: 'Check your VM.' })
+  const after = thread.events.at(-1).id
+  const vm = { ...failure(), step: 'vm', state: 'passed', detail: 'VM running' }
+  const sync = { ...failure(), step: 'sync', state: 'passed', detail: 'Up to date' }
+  const tools = { ...failure(), step: 'tools', state: 'blocked', detail: 'Needs permission' }
+  const progress = await fetch(url)
+  await send(vm)
+  expect(await progress.json()).toMatchObject({ events: [vm] })
+  const filtered = url + '&until=blocked&after=' + after
+  const listener = await fetch(filtered)
+  await send(sync)
+  await send(tools)
+  expect(await listener.json()).toMatchObject({ id, events: [vm, sync, tools] })
+  expect(wake).not.toHaveBeenCalled()
+  expect((await req(owner)).threads[0].wake).toBe('sent')
+  expect(await (await fetch(filtered)).json()).toMatchObject({ events: [vm, sync, tools] })
+  await req(owner, { action: 'reply', id, forReport: tools.id, detail: 'Try again.' })
+
+  const next = await fetch(url + '&until=blocked')
+  const failed = failure()
+  await send(failed)
+  expect(await next.json()).toMatchObject({ events: [failed] })
+  expect(wake).not.toHaveBeenCalled()
+
+  const closing = await fetch(url + '&until=blocked&after=' + failed.id)
+  const working = { ...vm, id: randomUUID(), state: 'working' }
+  await send(working)
+  await req(alice, { action: 'close', id })
+  expect(await closing.json()).toMatchObject({ closed: true, events: [working] })
+})
+it('hands the failure to a waiting owner once and launches support again after disconnect', async () => {
+  const { req, wake, router } = fixture()
+  const { id } = (await req(alice, start)).thread
+  const { server, url } = await ownerWait(router, id)
   const listener = await fetch(url)
   const report = { ...failure(), state: 'blocked' }
   const send = () => req(alice, { action: 'report', id, report })
@@ -258,7 +297,7 @@ it('hands the failure to a waiting owner once and launches support again after d
 
   // A command that stopped waiting must not absorb the next failure.
   const disconnected = once(server, 'request')
-  const next = await fetch(url)
+  const next = await fetch(url + '&until=blocked')
   const [, response] = await disconnected
   const closed = once(response, 'close')
   await next.body?.cancel()

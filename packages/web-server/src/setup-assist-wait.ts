@@ -23,8 +23,10 @@ export function registerSetupWait(
       const id = query.get('id') ?? ''
       const project = query.get('project') ?? ''
       const after = query.get('after')
+      const until = query.get('until')
       if (!fromThisMachine(req) || ctx.user?.role !== 'owner' || !id || !project)
         throw new HttpError(403, 'Use the local Aico owner account.')
+      if (until !== null && until !== 'blocked') throw new HttpError(422, 'Unknown wait mode.')
       function changes() {
         if (!allowed(ctx).some((p) => p.id === project)) return null
         const raw = store.setupThreads(undefined, project, id)[0]
@@ -40,9 +42,19 @@ export function registerSetupWait(
         const events = thread.events.slice(at + 1).filter((e) => e.state !== 'reply')
         return { id, closed: thread.closed, events }
       }
+      // Progress arrives one request at a time. Keep the listener available for
+      // the first problem, then include the intervening reports for context.
+      function ready(next: NonNullable<ReturnType<typeof changes>>) {
+        return (
+          next.closed ||
+          next.events.some(
+            (event) => !until || event.state === 'blocked' || event.state === 'failed',
+          )
+        )
+      }
       const first = changes()
       if (!first) throw new HttpError(404, 'Check the project, setup thread and event ID.')
-      if (first.closed || first.events.length) return first
+      if (ready(first)) return first
       const waiting = subscribers.get(id) ?? new Set<Subscriber>()
       subscribers.set(id, waiting)
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
@@ -65,7 +77,7 @@ export function registerSetupWait(
           // A subscriber must never fail an incoming collaborator report.
           next = null
         }
-        if (next && !next.closed && !next.events.length) return
+        if (next && !ready(next)) return
         release()
         try {
           res.end(JSON.stringify(next ?? { detail: 'Setup thread unavailable.' }))
