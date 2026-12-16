@@ -125,6 +125,24 @@ describe('blobIds', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+
+  it('handles ENOTDIR intermediate-file paths and cyclic symlink loops without throwing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'blob-ids-edge-'))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: dir })
+      writeFileSync(join(dir, 'regular'), 'not a directory\n')
+      symlinkSync('loop.ts', join(dir, 'loop.ts'))
+
+      const files = ['regular/child.ts', 'loop.ts', 'regular']
+      const result = blobIds(dir, files)
+      expect([...result.keys()]).toEqual(files)
+      expect(result.get('regular/child.ts')).toBe('-')
+      expect(result.get('loop.ts')).toBe('symlink:loop.ts')
+      expect(result.get('regular')).toMatch(/^[0-9a-f]{40}$/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })
 
 describe('receipt pruning and single pre-stage sourceKey', () => {

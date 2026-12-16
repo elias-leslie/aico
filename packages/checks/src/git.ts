@@ -83,13 +83,25 @@ export function blobIds(root: string, files: string[]): Map<string, string> {
   const nonRegular = new Map<string, string>()
   for (const file of files) {
     const full = join(root, file)
-    const info = lstatSync(full, { throwIfNoEntry: false })
+    let info: ReturnType<typeof lstatSync> | undefined
+    try {
+      info = lstatSync(full, { throwIfNoEntry: false })
+    } catch {
+      nonRegular.set(file, '-')
+      continue
+    }
     if (!info) {
       nonRegular.set(file, '-')
       continue
     }
     if (info.isSymbolicLink()) {
-      if (statSync(full, { throwIfNoEntry: false })?.isFile()) {
+      let targetIsFile = false
+      try {
+        targetIsFile = Boolean(statSync(full, { throwIfNoEntry: false })?.isFile())
+      } catch {
+        targetIsFile = false
+      }
+      if (targetIsFile) {
         hashable.push(file)
       } else {
         try {
