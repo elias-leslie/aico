@@ -98,7 +98,7 @@ finish() {
 }
 trap finish EXIT
 mkdir -p "$next/Contents/MacOS"
-/usr/bin/xcrun swiftc -O -framework AppKit "$source_dir/AicoMenu.swift" -o "$next/Contents/MacOS/AicoMenu"
+MACOSX_DEPLOYMENT_TARGET=13.0 /usr/bin/xcrun swiftc -parse-as-library -O -framework AppKit "$source_dir/AicoMenu.swift" -o "$next/Contents/MacOS/AicoMenu"
 /usr/bin/plutil -create xml1 "$plist"
 field() { /usr/bin/plutil -insert "$1" -string "$2" "$plist"; }
 field CFBundleIdentifier "$label"
@@ -115,6 +115,7 @@ field AicoLimaPath "$lima"
 /usr/bin/plutil -insert LSUIElement -bool true "$plist"
 /usr/bin/codesign --force --sign - "$next"
 /usr/bin/codesign --verify --strict "$next"
+"$next/Contents/MacOS/AicoMenu" --status >/dev/null || die 'Could not verify Lima status. The existing app was left alone.'
 
 /usr/bin/plutil -create xml1 "$job"
 /usr/bin/plutil -insert Label -string "$label" "$job"

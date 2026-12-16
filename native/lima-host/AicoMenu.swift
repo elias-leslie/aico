@@ -203,16 +203,22 @@ final class AicoMenu: NSObject, NSMenuDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
-guard let configuration = Guest() else {
-    FileHandle.standardError.write(Data("Aico Menu needs a valid guest and local URLs.\n".utf8))
-    exit(1)
+@main
+struct AicoMenuApp {
+    @MainActor
+    static func main() {
+        guard let configuration = Guest() else {
+            FileHandle.standardError.write(Data("Aico Menu needs a valid guest and local URLs.\n".utf8))
+            exit(1)
+        }
+        if CommandLine.arguments.dropFirst().first == "--status" {
+            let state = configuration.status()
+            print(state.rawValue)
+            exit(state == .unavailable ? 1 : 0)
+        }
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        let controller = AicoMenu(guest: configuration)
+        withExtendedLifetime(controller) { application.run() }
+    }
 }
-if CommandLine.arguments.dropFirst().first == "--status" {
-    let state = configuration.status()
-    print(state.rawValue)
-    exit(state == .unavailable ? 1 : 0)
-}
-let application = NSApplication.shared
-application.setActivationPolicy(.accessory)
-let controller = AicoMenu(guest: configuration)
-withExtendedLifetime(controller) { application.run() }
