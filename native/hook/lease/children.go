@@ -97,11 +97,12 @@ func (h *Hook) RecordAgent() {
 		doc["native_children"] = toAny(children)
 		return h.Cfg.saveDoc(doc)
 	})
+	h.dropCoord()
 }
 
 func (h *Hook) UnfinishedChildren() []string {
 	var out []string
-	children := rows(h.Cfg.loadDoc(), "native_children")
+	children := rows(h.coordDoc(), "native_children")
 	widget := h.ID.env["AICO_WIDGET_ID"]
 	if widget == "" {
 		widget = widgetFor(h.ID.Anchor)

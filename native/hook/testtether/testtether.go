@@ -24,6 +24,7 @@ type Server struct {
 	// BeforePut, when set, runs before each document write is judged (without the server's mutex), so a test
 	// can save the document "from another process" between a writer's read and its write.
 	BeforePut     func(name string)
+	Gets          map[string]int   // reads per document
 	Puts          map[string]int   // writes accepted per document
 	Conflicts     int              // writes refused as version_conflict
 	Deliveries    []map[string]any // each POST .../deliveries body, with "session" added
@@ -39,7 +40,7 @@ type Server struct {
 // Start serves on a control.sock in a short temp dir (dir is unused, kept for callers) and points TETHER_SOCKET at it.
 func Start(t *testing.T, dir string) *Server {
 	t.Helper()
-	s := &Server{docs: map[string]json.RawMessage{}, version: map[string]int{}, Puts: map[string]int{}}
+	s := &Server{docs: map[string]json.RawMessage{}, version: map[string]int{}, Gets: map[string]int{}, Puts: map[string]int{}}
 	// A unix socket path is limited to about 100 bytes, which a test's own temp dir can exceed.
 	short, err := os.MkdirTemp("/tmp", "ttether")
 	if err != nil {
@@ -120,6 +121,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(p, "/v1/coordination/docs/")
 		switch {
 		case r.Method == "GET":
+			s.Gets[name]++
 			doc := s.docs[name]
 			if doc == nil {
 				doc = json.RawMessage("{}")

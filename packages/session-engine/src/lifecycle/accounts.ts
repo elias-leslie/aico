@@ -8,7 +8,15 @@
 // - Antigravity / Gemini multiple Google accounts (`ANTIGRAVITY_DATA_DIR`, `GEMINI_CLI_HOME`)
 // - Per-project GitHub & Cloudflare accounts (`GH_CONFIG_DIR`, `CLOUDFLARE_CONFIG_DIR`, git env)
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs'
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+  unlinkSync,
+} from 'node:fs'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 
@@ -174,7 +182,9 @@ export function prepareCodexShadowHome(
   mkdirSync(overlayDir, { recursive: true, mode: 0o700 })
   const link = (target: string, dest: string) => {
     try {
-      if (lstatSync(dest)) unlinkSync(dest)
+      const st = lstatSync(dest)
+      if (st.isSymbolicLink() && readlinkSync(dest) === target) return
+      unlinkSync(dest)
     } catch {
       // absent
     }
@@ -195,6 +205,24 @@ function normalizeProvider(provider: string): string {
   return clean
 }
 
+function matchesScope(
+  account: ProviderAccount,
+  owner: string | null,
+  project: string | null,
+): boolean {
+  // Project-restricted accounts must never leak into another project or an unscoped session.
+  if (account.projects?.length) {
+    if (!project || !account.projects.includes(project)) return false
+  }
+  // Owner-scoped accounts must never leak across owners.
+  if (owner && account.ownerEmail && account.ownerEmail !== owner) return false
+  return true
+}
+
+function preferDefault(list: readonly ProviderAccount[]): ProviderAccount | null {
+  return list.find((a) => a.isDefault) ?? list[0] ?? null
+}
+
 /** Pick the best matching account for a provider + optional explicit id, owner, or project. */
 export function pickAccount(
   accounts: readonly ProviderAccount[],
@@ -209,25 +237,42 @@ export function pickAccount(
   const matching = accounts.filter((a) => normalizeProvider(a.provider) === want)
   if (!matching.length) return null
 
+  const owner = query.ownerEmail?.trim().toLowerCase() || null
+  const project = query.projectId?.trim().toLowerCase() || null
+
   if (query.accountId) {
     const exact = matching.find((a) => a.id === query.accountId?.trim().toLowerCase())
-    return exact ?? null
+    if (!exact || !matchesScope(exact, owner, project)) return null
+    return exact
   }
 
-  const owner = query.ownerEmail?.trim().toLowerCase()
-  const project = query.projectId?.trim().toLowerCase()
+  const candidates = matching.filter((a) => matchesScope(a, owner, project))
+  if (!candidates.length) return null
 
-  const candidates = owner
-    ? matching.filter((a) => !a.ownerEmail || a.ownerEmail === owner)
-    : matching
+  if (project) {
+    const byProject = candidates.filter((a) => a.projects?.includes(project))
+    if (byProject.length) {
+      if (owner) {
+        const ownedProject = byProject.filter((a) => a.ownerEmail === owner)
+        if (ownedProject.length) return preferDefault(ownedProject)
+      }
+      const sharedProject = byProject.filter((a) => !a.ownerEmail)
+      if (!owner && sharedProject.length) return preferDefault(sharedProject)
+      return preferDefault(byProject)
+    }
+  }
 
-  const byProject = project ? candidates.filter((a) => a.projects?.includes(project)) : []
-  if (byProject.length) return byProject.find((a) => a.isDefault) ?? byProject[0] ?? null
+  // Only non-project-restricted accounts remain eligible beyond this point.
+  if (owner) {
+    const ownerOwned = candidates.filter((a) => a.ownerEmail === owner)
+    if (ownerOwned.length) return preferDefault(ownerOwned)
+    return preferDefault(candidates.filter((a) => !a.ownerEmail))
+  }
 
-  const ownerOwned = owner ? candidates.filter((a) => a.ownerEmail === owner) : []
-  if (ownerOwned.length) return ownerOwned.find((a) => a.isDefault) ?? ownerOwned[0] ?? null
-
-  return candidates.find((a) => a.isDefault) ?? candidates[0] ?? null
+  // When no owner is specified, prefer shared/unscoped accounts before personal ones.
+  const unscoped = candidates.filter((a) => !a.ownerEmail)
+  if (unscoped.length) return preferDefault(unscoped)
+  return preferDefault(candidates)
 }
 
 export interface ResolveEnvOptions {

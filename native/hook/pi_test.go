@@ -149,3 +149,59 @@ func TestPiRefusesGuardedCallsOnAnyFault(t *testing.T) {
 		t.Errorf("clean allow: %+v", got[0].Call)
 	}
 }
+
+func TestPiThrottlesToolResultInboxAndDedupesIdleChecks(t *testing.T) {
+	node := tsNode()
+	if node == "" {
+		t.Skip("a Node that runs TypeScript (22.6+ with type stripping) is required for the Pi extension fixture")
+	}
+	dir := t.TempDir()
+	src, err := os.ReadFile("pi/aico-hook.ts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ext := filepath.Join(dir, "pi", "aico-hook.ts")
+	if err := os.MkdirAll(filepath.Dir(ext), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ext, src, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(dir, "calls.log")
+	stub := "#!/bin/sh\necho \"$*\" >> " + logFile + "\necho '{}'\n"
+	if err := os.WriteFile(filepath.Join(dir, "aico-hook"), []byte(stub), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(dir, "throttle.mjs")
+	script := `import adapter from "file://` + ext + `";
+const on = {};
+adapter({ on: (name, fn) => { on[name] = fn; }, sendUserMessage() {} });
+const ctx = { isIdle: () => true, sessionManager: { getSessionId: () => "sess-1", getCwd: () => process.cwd() } };
+for (let i = 0; i < 4; i++) {
+	await on.tool_result({ toolName: "read", toolCallId: "c" + i, input: {}, content: [] }, ctx);
+}
+await Promise.all([on.agent_end({}, ctx), on.agent_settled({}, ctx)]);
+`
+	if err := os.WriteFile(fixture, []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(node, fixture)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node: %v %s", err, out)
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inboxCalls := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.HasPrefix(line, "inbox turn pi") {
+			inboxCalls++
+		}
+	}
+	// 4 rapid tool_results -> 1 inbox call; back-to-back agent_end + agent_settled -> 1 inbox call; total 2.
+	if inboxCalls != 2 {
+		t.Fatalf("want 2 inbox calls (1 throttled turn + 1 deduped idle), got %d:\n%s", inboxCalls, string(raw))
+	}
+}

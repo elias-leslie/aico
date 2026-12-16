@@ -49,6 +49,7 @@ func cleanText(text string, limit int) (string, error) {
 // someone else saved first, so it must set its results on every run.
 func (h *Hook) withLedger(fn func(rows []map[string]any, d map[string]any) ([]map[string]any, bool, error)) error {
 	var ferr error
+	saved := false
 	err := h.Cfg.withCoordLock(func() error {
 		ferr = nil
 		d := h.Cfg.loadDoc()
@@ -66,8 +67,15 @@ func (h *Hook) withLedger(fn func(rows []map[string]any, d map[string]any) ([]ma
 			all[i] = r
 		}
 		d["messages"] = all
-		return h.Cfg.saveDoc(d)
+		if err := h.Cfg.saveDoc(d); err != nil {
+			return err
+		}
+		saved = true
+		return nil
 	})
+	if saved {
+		h.dropCoord()
+	}
 	if err != nil {
 		return fmt.Errorf("the coordination store did not answer (is Tether running?): %w", err)
 	}
@@ -76,7 +84,7 @@ func (h *Hook) withLedger(fn func(rows []map[string]any, d map[string]any) ([]ma
 
 // Rows is the live ledger, read without taking the lock.
 func (h *Hook) Rows() []map[string]any {
-	return h.ledger(h.Cfg.loadDoc(), time.Now().UTC())
+	return h.ledger(h.coordDoc(), time.Now().UTC())
 }
 
 func find(rows []map[string]any, id string) (map[string]any, error) {
@@ -368,7 +376,7 @@ func (h *Hook) yesForGone(id, agent string) map[string]any {
 		return nil
 	}
 	// The registry forgets an agent some time after it ends: no row means no process to answer.
-	if identity := rows(h.Cfg.loadDoc(), "identities")[agent]; identity != nil && anchorAlive(str(identity["anchor"])) {
+	if identity := rows(h.coordDoc(), "identities")[agent]; identity != nil && anchorAlive(str(identity["anchor"])) {
 		return nil
 	}
 	mine := h.lineage().SelfIDs(h.ID)
@@ -389,7 +397,7 @@ const maxListedAgents = 12
 
 // KnownTarget: to names a registered identity (its exact id or a 13+ char session prefix).
 func (h *Hook) KnownTarget(to string) bool {
-	ids := rows(h.Cfg.loadDoc(), "identities")
+	ids := rows(h.coordDoc(), "identities")
 	if _, ok := ids[to]; ok {
 		return true
 	}
@@ -408,7 +416,7 @@ func (h *Hook) KnownTarget(to string) bool {
 // (claude-code:9548c97a, cc:9548c97a, a session prefix or the whole id) when exactly one identity's session starts
 // with it, then a request id or window id, to that window's live main agent.
 func (h *Hook) ResolveTarget(to string) string {
-	ids := rows(h.Cfg.loadDoc(), "identities")
+	ids := rows(h.coordDoc(), "identities")
 	if _, ok := ids[to]; ok {
 		return to
 	}
@@ -512,7 +520,7 @@ func (h *Hook) SendTarget(to string) (string, error) {
 // LiveAgents: registered identities whose harness process is alive.
 func (h *Hook) LiveAgents() []string {
 	var out []string
-	for id, r := range rows(h.Cfg.loadDoc(), "identities") {
+	for id, r := range rows(h.coordDoc(), "identities") {
 		if anchorAlive(str(r["anchor"])) {
 			out = append(out, id)
 		}
@@ -524,7 +532,7 @@ func (h *Hook) LiveAgents() []string {
 // Inbox: requests awaiting my ack, acks awaiting my confirm, requests I sent that are still open, FYI notes to
 // me not yet shown, and noted closed acks not yet shown.
 func (h *Hook) Inbox() []map[string]any {
-	d := h.Cfg.loadDoc()
+	d := h.coordDoc()
 	lin := h.lineage()
 	mine := lin.SelfIDs(h.ID)
 	seen, _ := h.seenFor(mine) // a listing, not a shown-once surface: unread seen state lists every row

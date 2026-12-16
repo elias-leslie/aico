@@ -261,16 +261,30 @@ func dispatch(cfg *Config, tool, event string, payload map[string]any, raw []byt
 	if event == "PreToolUse" && cfg.ask != nil && cfg.ask.MatchString(name) {
 		return Out{Event: event, Deny: strings.ReplaceAll(cfg.Ask.Refusal, "{tool}", name)}
 	}
-	lease.New(cfg.Lease, payload).RecordAgent()
+	var h *lease.Hook
+	getHook := func() *lease.Hook {
+		if h == nil {
+			h = lease.New(cfg.Lease, payload)
+		}
+		return h
+	}
+	if event == "SubagentStart" || event == "SubagentStop" || name == "Agent" || name == "Task" {
+		getHook().RecordAgent()
+	}
 	switch event {
 	case "PreToolUse":
 		out := Out{Event: event}
-		h := lease.New(cfg.Lease, payload)
-		if cfg.shell.MatchString(name) {
-			h.BashPre(raw)
+		isShell := cfg.shell.MatchString(name)
+		isEdit := cfg.edit.MatchString(name)
+		if !isShell && !isEdit {
+			return out
 		}
-		if cfg.edit.MatchString(name) {
-			blocked, text := h.Edit()
+		hk := getHook()
+		if isShell {
+			hk.BashPre(raw)
+		}
+		if isEdit {
+			blocked, text := hk.Edit()
 			if blocked {
 				return Out{Event: event, Deny: text}
 			}
@@ -290,7 +304,7 @@ func dispatch(cfg *Config, tool, event string, payload map[string]any, raw []byt
 				hint = cfg.GitHubPATHint
 			}
 		}
-		if line := lease.New(cfg.Lease, payload).BashPost(); line != "" {
+		if line := getHook().BashPost(); line != "" {
 			out.Context = append(out.Context, line)
 		}
 		if hint != "" {
@@ -298,7 +312,7 @@ func dispatch(cfg *Config, tool, event string, payload map[string]any, raw []byt
 		}
 		return out
 	case "SessionStart", "SubagentStart":
-		return sessionStart(cfg, tool, event, payload)
+		return sessionStartWithHook(cfg, tool, event, payload, h)
 	}
 	return Out{Event: event}
 }

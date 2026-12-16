@@ -340,4 +340,83 @@ describe('withContextDelivery', () => {
       db.close()
     }
   })
+
+  it('skips toolUsage subprocess for blank-slate roles', async () => {
+    switched(true)
+    let toolUsageCalls = 0
+    const trackedDeps = {
+      ...deps,
+      toolUsage: async () => {
+        toolUsageCalls++
+        return DELIVERY_FIXTURE.toolUsage
+      },
+    }
+    const spec = await withContextDelivery(codex(), 'e0000003', trackedDeps)
+    expect(toolUsageCalls).toBe(0)
+    expect(spec.deliveredContext?.bytes).toBe(0)
+  })
+
+  it('applies target project overrides before catalog metadata commits and filters collaborator activity', async () => {
+    switched(true)
+    const db = openContext(contextDbPath(env.AICO_DATA_DIR))
+    db.prepare('INSERT OR IGNORE INTO project_permissions (project_id) VALUES (?)').run('beta')
+    db.prepare(
+      `INSERT OR IGNORE INTO prompts (slug, name, content, kind, is_global, context_policy, updated_at)
+       VALUES ('beta-policy', 'Beta Policy', 'Beta rules only.', 'rule', 0, '{"scope":"project","targets":["beta"]}', ?)`,
+    ).run(DELIVERY_FIXTURE.now)
+    db.close()
+
+    const seenProjects: (string | null)[] = []
+    const collabDeps = {
+      ...deps,
+      toolUsage: async (_cwd: string | undefined, project: string | null) => {
+        seenProjects.push(project)
+        return `tools for ${project}`
+      },
+      catalog: {
+        ...deps.catalog,
+        sessions: () => [
+          {
+            id: 'priv-1',
+            createdAt: Date.parse('2026-11-03T11:45:00Z'),
+            tool: 'codex',
+            name: 'Owner secret work',
+            projectId: 'beta',
+            projectRoot: '/srv/beta',
+            sessionId: 'aico-widget-priv-1',
+            coordinator: false,
+            visibility: 'private' as const,
+            ownerEmail: 'owner@example.com',
+          },
+          {
+            id: 'shared-1',
+            createdAt: Date.parse('2026-11-03T11:40:00Z'),
+            tool: 'codex',
+            name: 'Shared beta work',
+            projectId: 'beta',
+            projectRoot: '/srv/beta',
+            sessionId: 'aico-widget-shared-1',
+            coordinator: false,
+            visibility: 'shared' as const,
+          },
+        ],
+      },
+    }
+
+    // e0000001 is still on project 'alpha' in catalog, but overrides target 'beta' (switchProject).
+    const spec = await withContextDelivery(codex(), 'e0000001', collabDeps, {
+      projectId: 'beta',
+      projectRoot: '/srv/beta',
+      visibility: 'collaborator',
+      ownerEmail: 'collab@example.com',
+      allowedProjects: ['beta'],
+    })
+    expect(seenProjects).toEqual(['beta'])
+    const started = start(spec)
+    const [text] = read(spec.contextDelivery as NonNullable<TuiSpec['contextDelivery']>, started)
+    expect(text).toContain('## Beta Policy')
+    expect(text).not.toContain('## Alpha Policy')
+    expect(text).toContain('Shared beta work')
+    expect(text).not.toContain('Owner secret work')
+  })
 })

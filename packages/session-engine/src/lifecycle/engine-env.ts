@@ -33,6 +33,7 @@ import { terminalClientEnv } from './terminal-env'
 import { resolveLauncher } from './tui/context-support'
 import {
   type DeliveryDeps,
+  type DeliveryOverrides,
   withContextDelivery as deliverContext,
   deliveryDeps,
 } from './tui/delivery'
@@ -64,8 +65,9 @@ function contextDeliveryDeps(): DeliveryDeps {
 export function withContextDelivery<T extends TuiSpec | undefined>(
   spec: T,
   widgetId: string,
+  overrides?: DeliveryOverrides,
 ): Promise<T> {
-  return deliverContext(spec, widgetId, contextDeliveryDeps())
+  return deliverContext(spec, widgetId, contextDeliveryDeps(), overrides)
 }
 
 // --- pane supervisor & exit markers ----------------------------------------
@@ -161,7 +163,11 @@ export function managedEnvironment(
   widgetId: string,
   toolSlug: string,
   projectId?: string | null,
-  options?: { accountId?: string | null; ownerEmail?: string | null },
+  options?: {
+    accountId?: string | null
+    ownerEmail?: string | null
+    graphical?: Record<string, string>
+  },
 ): Record<string, string> {
   const row = getWidget(widgetId)
   const resolvedProject = projectId === undefined ? (row?.projectId ?? null) : projectId
@@ -183,7 +189,7 @@ export function managedEnvironment(
   Object.assign(environment, paneLauncherEnvironment())
   // Clipboard image paste and desktop notifications need the live desktop
   // session, even in panes of a server that started before it existed.
-  Object.assign(environment, cfg().graphicalEnv?.())
+  Object.assign(environment, options?.graphical ?? cfg().graphicalEnv?.())
   Object.assign(environment, rootLaunchEnvironment(widgetId))
   if (row?.tmuxServerId) environment.AICO_TMUX_SERVER_ID = row.tmuxServerId
   // Tether: sessions the web app created carry its session id. AICO_TMUX_SOCKET
@@ -243,10 +249,14 @@ export async function launchUnavailable(
 ): Promise<string | null> {
   const executable = tool?.command[0]
   if (!tool || !executable || getSessionEntry(widgetId)) return null
-  const base = { ...cfg().env, ...cfg().graphicalEnv?.() }
-  const environment = gateEnvironment ?? {
-    ...tmuxServerEnvironment(base, passthroughFromEnv(base)),
-    ...managedEnvironment(widgetId, tool.slug),
+  let environment = gateEnvironment
+  if (!environment) {
+    const graphical = cfg().graphicalEnv?.()
+    const base = { ...cfg().env, ...graphical }
+    environment = {
+      ...tmuxServerEnvironment(base, passthroughFromEnv(base)),
+      ...managedEnvironment(widgetId, tool.slug, undefined, { graphical }),
+    }
   }
   const commands = [executable]
   const native = tool.context?.kind === 'blank-slate' ? tool.blankSlateNative : undefined

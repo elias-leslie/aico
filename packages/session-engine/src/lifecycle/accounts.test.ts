@@ -192,4 +192,92 @@ describe('Multi-account provider profiles and Codex shadow homes', () => {
     })
     expect(projectToolingEnv(accounts, 'other-project', { home, runtimeDir })).toEqual({})
   })
+
+  it('never falls back to project-restricted or cross-owner accounts and enforces scope on explicit accountId', () => {
+    const accounts: ProviderAccount[] = [
+      {
+        id: 'claude-sys',
+        provider: 'claude',
+        label: 'SYS Claude',
+        projects: ['seeyousunday'],
+        configDir: '~/.claude-sys',
+      },
+      {
+        id: 'claude-owner',
+        provider: 'claude',
+        label: 'Owner Claude',
+        ownerEmail: 'owner@example.com',
+        configDir: '~/.claude-owner',
+        isDefault: true,
+      },
+      {
+        id: 'claude-shared',
+        provider: 'claude',
+        label: 'Shared Claude',
+        configDir: '~/.claude-shared',
+      },
+      {
+        id: 'codex-proj-only',
+        provider: 'codex',
+        label: 'Project-only Codex',
+        projects: ['seeyousunday'],
+        configDir: '~/.codex-sys',
+      },
+    ]
+
+    // Project-restricted codex account must not leak into another project or unscoped sessions.
+    expect(pickAccount(accounts, { provider: 'codex', projectId: 'aico' })).toBeNull()
+    expect(pickAccount(accounts, { provider: 'codex', projectId: null })).toBeNull()
+    expect(pickAccount(accounts, { provider: 'codex', projectId: 'seeyousunday' })?.id).toBe(
+      'codex-proj-only',
+    )
+
+    // Explicit accountId still enforces project & owner scope.
+    expect(
+      pickAccount(accounts, { provider: 'codex', accountId: 'codex-proj-only', projectId: 'aico' }),
+    ).toBeNull()
+    expect(
+      pickAccount(accounts, {
+        provider: 'claude',
+        accountId: 'claude-owner',
+        ownerEmail: 'collab@example.com',
+      }),
+    ).toBeNull()
+    expect(
+      pickAccount(accounts, {
+        provider: 'claude',
+        accountId: 'claude-owner',
+        ownerEmail: 'owner@example.com',
+      })?.id,
+    ).toBe('claude-owner')
+
+    // Collaborator falls back to shared unscoped account, never another owner's or project-restricted account.
+    expect(
+      pickAccount(accounts, {
+        provider: 'claude',
+        ownerEmail: 'collab@example.com',
+        projectId: 'aico',
+      })?.id,
+    ).toBe('claude-shared')
+
+    // When ownerEmail is omitted, shared unscoped account is preferred over owner-scoped personal account.
+    expect(pickAccount(accounts, { provider: 'claude', projectId: 'aico' })?.id).toBe(
+      'claude-shared',
+    )
+  })
+
+  it('reuses existing Codex shadow-home symlinks without unlinking when targets match', () => {
+    const baseCodex = join(root, '.codex')
+    const shadow = join(root, '.codex-sub2')
+    const overlay = join(root, 'runtime', 'aico', 'codex-shadow', 'codex-reuse')
+    mkdirSync(join(baseCodex, 'sessions'), { recursive: true })
+    mkdirSync(shadow, { recursive: true })
+    writeFileSync(join(shadow, 'auth.json'), '{"token":"secondary"}')
+
+    prepareCodexShadowHome(baseCodex, shadow, overlay)
+    const beforeIno = lstatSync(join(overlay, 'auth.json')).ino
+    prepareCodexShadowHome(baseCodex, shadow, overlay)
+    const afterIno = lstatSync(join(overlay, 'auth.json')).ino
+    expect(afterIno).toBe(beforeIno)
+  })
 })

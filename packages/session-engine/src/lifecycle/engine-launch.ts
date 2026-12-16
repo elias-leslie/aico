@@ -3,6 +3,7 @@
 
 import { execFileSync } from 'node:child_process'
 import { homedir } from 'node:os'
+import { passthroughFromEnv, tmuxServerEnvironment } from '../env'
 import type { AdmissionTicket } from './agent-admission'
 import {
   clearWidgetPendingScope,
@@ -146,7 +147,16 @@ async function ensureOwnedInternalSession(widgetId: string, size: PtySize): Prom
     rowBeforeCreate.projectRoot,
     widgetId,
   )
-  const unavailable = await launchUnavailable(widgetId, launchTool, cwd)
+  const graphical = cfg().graphicalEnv?.()
+  const paneEnv = managedEnvironment(widgetId, launchTool?.slug ?? 'shell', undefined, {
+    graphical,
+  })
+  const base = { ...cfg().env, ...graphical }
+  const gateEnvironment = {
+    ...tmuxServerEnvironment(base, passthroughFromEnv(base)),
+    ...paneEnv,
+  }
+  const unavailable = await launchUnavailable(widgetId, launchTool, cwd, gateEnvironment)
   if (unavailable) return fail(widgetId, { code: 'workload_unavailable', reason: unavailable })
   // Lifecycle ordering is deliberate: create a bare pane first, let tmux move it
   // into its dedicated cgroup, then launch the TUI through that contained shell.
@@ -176,12 +186,7 @@ async function ensureOwnedInternalSession(widgetId: string, size: PtySize): Prom
     }
   }
   try {
-    await createInternalSession(
-      widgetId,
-      size,
-      cwd,
-      managedEnvironment(widgetId, tool?.slug ?? 'shell'),
-    )
+    await createInternalSession(widgetId, size, cwd, paneEnv)
     const allocatedRow = getWidget(widgetId)
     if (!allocatedRow?.tmuxServerId || allocatedRow.tmuxAllocationState !== 'bound') {
       throw new Error('tmux server generation was not durably bound before pane promotion')
@@ -299,6 +304,7 @@ export async function respawnAndRelaunch(
   options: {
     cwd?: string
     projectId?: string | null
+    projectRoot?: string | null
     commitMetadata?: () => void
     /** Launch with the session's root prompt and resume ID (crash recovery). */
     initialLaunch?: boolean
@@ -323,11 +329,28 @@ export async function respawnAndRelaunch(
     }
     if (previous.lifecycleVersion < MANAGED_LIFECYCLE_VERSION)
       return { status: 'workload_unavailable', reason: 'lifecycle-v0 session' }
-    const launchTool = sessionSpec(tool, options.cwd ?? previous.projectRoot, widgetId)
+    const targetRoot =
+      options.projectRoot !== undefined
+        ? options.projectRoot
+        : (options.cwd ?? previous.projectRoot)
+    const launchTool = sessionSpec(tool, targetRoot, widgetId)
+    const graphical = cfg().graphicalEnv?.()
+    const replacementEnvironment = managedEnvironment(
+      widgetId,
+      tool?.slug ?? 'shell',
+      options.projectId,
+      { graphical },
+    )
+    const base = { ...cfg().env, ...graphical }
+    const gateEnvironment = {
+      ...tmuxServerEnvironment(base, passthroughFromEnv(base)),
+      ...replacementEnvironment,
+    }
     const unavailable = await launchUnavailable(
       widgetId,
       launchTool,
       options.cwd ?? cwdForWidget(widgetId),
+      gateEnvironment,
     )
     if (unavailable) return { status: 'workload_unavailable', reason: unavailable }
     const initialState = await internalSessionState(widgetId)
@@ -432,8 +455,17 @@ export async function respawnAndRelaunch(
     }
 
     // Built before the pending scope is recorded, so the delivery's file writes
-    // never sit inside the replacement's crash window.
-    const launched = await withContextDelivery(launchTool, widgetId)
+    // never sit inside the replacement's crash window. Pass target project/root
+    // overrides so switchProject delivers the destination project's context
+    // before commitMetadata() updates the catalog row.
+    const deliveryOverrides =
+      options.projectId !== undefined || options.projectRoot !== undefined
+        ? {
+            ...(options.projectId !== undefined ? { projectId: options.projectId } : {}),
+            ...(options.projectRoot !== undefined ? { projectRoot: options.projectRoot } : {}),
+          }
+        : undefined
+    const launched = await withContextDelivery(launchTool, widgetId, deliveryOverrides)
     let result: RespawnResult = { status: 'replaced' }
     try {
       if (
@@ -465,11 +497,6 @@ export async function respawnAndRelaunch(
       try {
         // The target is the persisted pane id, not the mutable active pane. The
         // replacement starts in the inert gate and cannot fork before promotion.
-        const replacementEnvironment = managedEnvironment(
-          widgetId,
-          tool?.slug ?? 'shell',
-          options.projectId,
-        )
         execFileSync(
           TMUX_BIN,
           respawnTargetArgs(
@@ -597,6 +624,7 @@ export function switchProject(
     ...fence,
     cwd,
     projectId,
+    projectRoot: root,
     commitMetadata: () => setWidgetProject(widgetId, projectId, root),
   })
 }

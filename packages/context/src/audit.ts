@@ -2,21 +2,24 @@
 // Checks prompts and active memories in context.db for:
 //   1. Uppercase instruction boosters (`MUST`, `CRITICAL`, `IMPORTANT`)
 //   2. Verification-ritual boilerplate ("double-check your work", "think step by step", ...)
-//   3. Stale command/flag/script references (e.g. `STYLE_WARN`, `trial-due.sh`)
-//   4. Duplicate prompt bodies (exact or whitespace-normalized duplicates across prompts)
-//   5. `NEVER_CUT` budget overflow across every tool configured in `data/delivery.json`
+//   3. Reasoning-scaffold / budget-anxiety boilerplate (forced scratchpads, unenforced token warnings)
+//   4. Stale command/flag/script references (e.g. `STYLE_WARN`, `trial-due.sh`)
+//   5. Duplicate prompt bodies (exact or whitespace-normalized duplicates across prompts)
+//   6. Malformed prompt/memory policy JSON, silent budget cuts, and `NEVER_CUT` budget overflows
 
 import { createHash } from 'node:crypto'
 import type { Database } from './db'
 import { DELIVERY, type DeliveryConfig, deliver } from './deliver'
-import { listPrompts, type Prompt } from './prompts'
 
 export type AuditCheckKind =
   | 'booster'
   | 'verification-ritual'
+  | 'reasoning-scaffold'
   | 'stale-ref'
   | 'duplicate-body'
   | 'never-cut-overflow'
+  | 'budget-cut'
+  | 'malformed-policy'
 
 export type AuditSeverity = 'warn' | 'error'
 
@@ -43,6 +46,8 @@ export interface NeverCutBudgetReport {
   budgetBytes: number
   neverCutBytes: number
   overBytes: number
+  cutBytes: number
+  cutSections: string[]
   sections: { id: string; kind: string; bytes: number }[]
 }
 
@@ -86,6 +91,10 @@ const ALERT_MARKER_RE = /\[!(?:IMPORTANT|CRITICAL|WARNING|NOTE|TIP|CAUTION)\]/g
 
 const VERIFICATION_RITUAL_RE =
   /\b(?:(?:always|be\s+sure\s+to|remember\s+to)\s+double[- ]check(?:\s+(?:your\s+work|everything|all\s+\w+))?|double[- ]check\s+(?:your\s+work|everything|all\s+\w+|before\s+(?:answering|responding|finishing|submitting))|re-?(?:verify|check)\s+(?:your\s+work|everything|all\s+(?:files|changes|outputs|results)|before\s+(?:answering|responding|finishing))|verify\s+(?:everything|all\s+your\s+work)\s+(?:again|twice|carefully)|check\s+your\s+work\s+(?:again|twice|carefully)|be\s+extra\s+careful|think\s+step[- ]by[- ]step)\b/gi
+
+// Anthropic Unhobbling anti-patterns: forced visible reasoning rituals and unenforced token-budget anxiety.
+const REASONING_SCAFFOLD_RE =
+  /(?:\b(?:think\s+out\s+loud|show\s+your\s+(?:full\s+)?reasoning(?:\s+step[- ]by[- ]step)?|(?:always\s+)?explain\s+your\s+reasoning\s+before\s+(?:every|each)\s+(?:action|tool\s+call|step)|before\s+(?:every|each)\s+tool\s+call,?\s+explain|context\s+is\s+about\s+[\d,]+\s+tokens)\b|<(?:thinking|scratchpad)>)/gi
 
 /** Removes fenced code blocks, inline code spans, and GitHub alert markers before prose checks. */
 function stripCodeForProse(text: string): string {
@@ -143,6 +152,22 @@ function auditText(
     })
   }
 
+  const scaffolds = new Set<string>()
+  for (const match of prose.matchAll(REASONING_SCAFFOLD_RE)) {
+    const phrase = match[0].trim().replace(/\s+/g, ' ').toLowerCase()
+    if (phrase) scaffolds.add(phrase)
+  }
+  if (scaffolds.size > 0) {
+    const matched = [...scaffolds].sort()
+    findings.push({
+      kind: 'reasoning-scaffold',
+      severity: 'warn',
+      target,
+      detail: `reasoning-scaffold / budget-anxiety boilerplate: ${matched.map((p) => `"${p}"`).join(', ')}`,
+      matches: matched,
+    })
+  }
+
   const staleHits: StaleRefRule[] = []
   for (const rule of staleRefs) {
     if (rule.pattern.test(content)) staleHits.push(rule)
@@ -156,6 +181,17 @@ function auditText(
       matches: staleHits.map((r) => r.id),
     })
   }
+}
+
+interface AuditPromptRow {
+  slug: string
+  content: string
+}
+
+function allPromptRows(db: Database): AuditPromptRow[] {
+  return db
+    .prepare('SELECT slug, content FROM prompts ORDER BY slug')
+    .all() as unknown as AuditPromptRow[]
 }
 
 interface ActiveMemoryRow {
@@ -188,9 +224,9 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
   const staleRefs = options.staleRefs ?? DEFAULT_STALE_REFS
   const findings: AuditFinding[] = []
 
-  const allPrompts = listPrompts(db)
+  const allPrompts = allPromptRows(db)
   const slugFilter = options.slugs?.length ? new Set(options.slugs) : null
-  const targetPrompts: Prompt[] = slugFilter
+  const targetPrompts: AuditPromptRow[] = slugFilter
     ? allPrompts.filter((p) => slugFilter.has(p.slug))
     : allPrompts
 
@@ -204,7 +240,7 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
   }
 
   // Duplicate prompt bodies across all prompts in context.db (filtered to groups intersecting slugFilter).
-  const byHash = new Map<string, Prompt[]>()
+  const byHash = new Map<string, AuditPromptRow[]>()
   for (const prompt of allPrompts) {
     const normalized = normalizeBody(prompt.content)
     if (!normalized) continue
@@ -217,11 +253,11 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
     .filter((group) => group.length > 1)
     .filter((group) => !slugFilter || group.some((p) => slugFilter.has(p.slug)))
     .map((group) => [...group].sort((a, b) => a.slug.localeCompare(b.slug)))
-    .sort((a, b) => (a[0] as Prompt).slug.localeCompare((b[0] as Prompt).slug))
+    .sort((a, b) => (a[0] as AuditPromptRow).slug.localeCompare((b[0] as AuditPromptRow).slug))
 
   for (const group of duplicateGroups) {
     const slugs = group.map((p) => p.slug)
-    const bytes = Buffer.byteLength((group[0] as Prompt).content)
+    const bytes = Buffer.byteLength((group[0] as AuditPromptRow).content)
     findings.push({
       kind: 'duplicate-body',
       severity: 'warn',
@@ -231,8 +267,9 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
     })
   }
 
-  // Harness-agnostic NEVER_CUT budget checks across every tool declared in delivery.json.
+  // Harness-agnostic budget, silent-cut, and malformed-policy checks across every tool declared in delivery.json.
   const budgets: NeverCutBudgetReport[] = []
+  const malformedSeen = new Set<string>()
   const tools = Object.entries(
     settings.tools as Record<string, { budgetBytes: number; hookBudgetBytes?: number }>,
   ).sort(([a], [b]) => a.localeCompare(b))
@@ -250,19 +287,37 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
 
     for (const check of checks) {
       const result = deliver(db, { tool, hook: check.hook }, settings)
+      for (const gap of result.missing) {
+        if (
+          (gap.id.startsWith('prompt:') || gap.id.startsWith('memory:')) &&
+          !malformedSeen.has(gap.id)
+        ) {
+          malformedSeen.add(gap.id)
+          findings.push({
+            kind: 'malformed-policy',
+            severity: 'warn',
+            target: gap.id,
+            detail: gap.reason,
+          })
+        }
+      }
       const neverCut = result.sections
         .filter((s) => NEVER_CUT_KINDS.has(s.kind))
         .map((s) => ({ id: s.id, kind: s.kind, bytes: s.bytes }))
       const bytes = neverCutBytesOf(neverCut)
       const overBytes = Math.max(0, bytes - check.budgetBytes)
-      // Always include hook budgets in the report; include launch budgets when they overflow.
-      if (check.budgetKind === 'hook' || overBytes > 0) {
+      const cutBytes = result.cut.reduce((sum, s) => sum + s.bytes, 0)
+      const cutSections = result.cut.map((s) => s.id)
+      // Always include hook budgets in the report; include launch budgets when they overflow or cut sections.
+      if (check.budgetKind === 'hook' || overBytes > 0 || cutBytes > 0) {
         budgets.push({
           tool,
           budgetKind: check.budgetKind,
           budgetBytes: check.budgetBytes,
           neverCutBytes: bytes,
           overBytes,
+          cutBytes,
+          cutSections,
           sections: neverCut,
         })
       }
@@ -279,6 +334,16 @@ export function auditContext(db: Database, options: AuditOptions = {}): PromptAu
           target: `budget:${tool}:${check.budgetKind}`,
           detail: `NEVER_CUT is ${bytes}B > ${label} ${check.budgetBytes}B (+${overBytes}B; ${top})`,
           matches: neverCut.map((s) => s.id),
+        })
+      }
+      if (cutSections.length > 0) {
+        const label = check.budgetKind === 'hook' ? 'hookBudgetBytes' : 'budgetBytes'
+        findings.push({
+          kind: 'budget-cut',
+          severity: 'warn',
+          target: `budget:${tool}:${check.budgetKind}`,
+          detail: `${cutSections.length} section(s) (${cutBytes}B) cut under ${label} ${check.budgetBytes}B: ${cutSections.join(', ')}`,
+          matches: cutSections,
         })
       }
     }

@@ -16,7 +16,8 @@ export function bindContextSession(
 ): void {
   db.prepare(`INSERT INTO context_observations (delivery_id, observed_at, complete, source)
     SELECT id, at, 0, ? FROM deliveries WHERE tool = ? AND session IN (?, ?) ORDER BY id DESC LIMIT 1
-    ON CONFLICT(delivery_id) DO UPDATE SET source = excluded.source, complete = 0`).run(
+    ON CONFLICT(delivery_id) DO UPDATE SET source = excluded.source, complete = 0
+    WHERE context_observations.source != excluded.source`).run(
     `${tool}:${nativeId}`,
     tool,
     session,
@@ -47,6 +48,14 @@ export interface CostDelivery {
   bytes: number
   tokens: number
   budget: number | null
+  /** Delivery byte budget enforced when this context was rendered. */
+  budgetBytes: number
+  /** True when required/NEVER_CUT sections exceeded budgetBytes. */
+  overBudget: boolean
+  /** Total bytes cut by budget fitting across all cut items in this delivery. */
+  cutBytes: number
+  /** Number of items cut by budget fitting in this delivery. */
+  cutCount: number
   missing: { id: string; reason: string }[]
   observed: boolean
   /** The session's context fill as last observed (prompt tokens of its latest model
@@ -54,11 +63,21 @@ export interface CostDelivery {
   contextTokens: number | null
   items: InventoryItem[]
 }
-interface DeliveryRow
-  extends Omit<CostDelivery, 'tokens' | 'items' | 'missing' | 'observed' | 'contextTokens'> {
+interface DeliveryRow {
+  id: number
+  at: string
+  tool: string
+  role: string | null
+  project: string | null
+  session: string | null
+  channel: string
+  bytes: number
+  budget: number
+  over: number
   missing: string
 }
 interface ItemRow {
+  delivery_id: number
   item: string
   title: string | null
   item_type: ItemType | null
@@ -80,8 +99,20 @@ const itemType = (id: string, kind: string): ItemType =>
             ? 'rule'
             : 'computed'
 
-/** Same specificity as Agent Hub: role, lane group, harness, then global. */
-export function tokenBudget(db: Database, tool: string, role: string | null): number | null {
+function loadBudgetMap(db: Database): Map<string, number> {
+  const rows = db
+    .prepare('SELECT harness, role, warn_tokens FROM context_budgets')
+    .all() as unknown as { harness: string; role: string; warn_tokens: number }[]
+  const map = new Map<string, number>()
+  for (const row of rows) map.set(`${row.harness}\0${row.role}`, row.warn_tokens)
+  return map
+}
+
+function resolveTokenBudget(
+  budgets: ReadonlyMap<string, number>,
+  tool: string,
+  role: string | null,
+): number | null {
   const harnesses = [
     tool,
     ...(tool === 'claude-code'
@@ -100,17 +131,22 @@ export function tokenBudget(db: Database, tool: string, role: string | null): nu
     !/^(subagent:|agent:|exec:)/.test(role)
   )
     roles.push('lane')
-  const rows = db
-    .prepare('SELECT harness, role, warn_tokens FROM context_budgets')
-    .all() as unknown as { harness: string; role: string; warn_tokens: number }[]
-  for (const [h, r] of [
-    ...harnesses.flatMap((h) => roles.map((r) => [h, r])),
-    ...harnesses.map((h) => [h, '*']),
-  ]) {
-    const row = rows.find((row) => row.harness === h && row.role === r)
-    if (row) return row.warn_tokens
+  for (const h of harnesses) {
+    for (const r of roles) {
+      const value = budgets.get(`${h}\0${r}`)
+      if (value !== undefined) return value
+    }
+  }
+  for (const h of harnesses) {
+    const value = budgets.get(`${h}\0*`)
+    if (value !== undefined) return value
   }
   return null
+}
+
+/** Same specificity as Agent Hub: role, lane group, harness, then global. */
+export function tokenBudget(db: Database, tool: string, role: string | null): number | null {
+  return resolveTokenBudget(loadBudgetMap(db), tool, role)
 }
 
 /** One sentence for operator telemetry/logs naming the delivery's biggest loaded items
@@ -133,48 +169,146 @@ export function budgetHint(
   return `Context is about ${estimatedTokens(delivery.bytes).toLocaleString('en-US')} tokens (budget ${budget.toLocaleString('en-US')}); biggest: ${biggest.map((i) => `${i.title.replace(/[\r\n]+/g, ' ')} (~${estimatedTokens(i.bytes).toLocaleString('en-US')})`).join(', ')}.`
 }
 
-/** Recent rows only, excluding projects this observer must never read. */
-export function recentDeliveries(db: Database, now = new Date()): CostDelivery[] {
+/** Recent rows only, excluding projects this observer must never read, with optional
+ * fail-closed project allow-list for collaborator visibility filtering. */
+export function recentDeliveries(
+  db: Database,
+  now = new Date(),
+  options?: {
+    allowedProjects?: readonly string[] | null
+    excludedProjects?: readonly string[]
+  },
+): CostDelivery[] {
   const since = new Date(now.getTime() - config.recentDays * 86400_000).toISOString()
-  const rows = db
-    .prepare(`SELECT * FROM deliveries WHERE at >= ? AND at <= ?
-    AND coalesce(project, '') NOT IN (SELECT value FROM json_each(?)) ORDER BY at DESC, id DESC`)
-    .all(
-      since,
-      now.toISOString(),
-      JSON.stringify(config.excludedProjects),
-    ) as unknown as DeliveryRow[]
-  const allItems = db.prepare(
-    'SELECT * FROM delivery_items WHERE delivery_id = ? ORDER BY position',
-  )
-  const observation = db.prepare(
-    'SELECT complete, context_tokens FROM context_observations WHERE delivery_id = ?',
-  )
-  const used = db.prepare('SELECT item FROM context_uses WHERE delivery_id = ?')
+  const excluded = [
+    ...new Set([
+      ...config.excludedProjects.map((p) => p.toLowerCase()),
+      ...(options?.excludedProjects ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean),
+    ]),
+  ]
+  const allowed =
+    options?.allowedProjects !== undefined && options?.allowedProjects !== null
+      ? [...new Set(options.allowedProjects.map((p) => p.trim().toLowerCase()).filter(Boolean))]
+      : null
+  if (allowed && allowed.length === 0) return []
+  const rows = (allowed
+    ? db
+        .prepare(
+          `SELECT id, at, tool, role, project, session, channel, bytes, budget, over, missing
+             FROM deliveries
+             WHERE at >= ? AND at <= ?
+               AND lower(coalesce(project, '')) NOT IN (SELECT value FROM json_each(?))
+               AND project IS NOT NULL
+               AND lower(project) IN (SELECT value FROM json_each(?))
+             ORDER BY at DESC, id DESC`,
+        )
+        .all(since, now.toISOString(), JSON.stringify(excluded), JSON.stringify(allowed))
+    : db
+        .prepare(
+          `SELECT id, at, tool, role, project, session, channel, bytes, budget, over, missing
+             FROM deliveries
+             WHERE at >= ? AND at <= ?
+               AND lower(coalesce(project, '')) NOT IN (SELECT value FROM json_each(?))
+             ORDER BY at DESC, id DESC`,
+        )
+        .all(since, now.toISOString(), JSON.stringify(excluded))) as unknown as DeliveryRow[]
+  if (!rows.length) return []
+
+  const idsJson = JSON.stringify(rows.map((r) => r.id))
+  const budgets = loadBudgetMap(db)
+
+  const itemsByDelivery = new Map<number, ItemRow[]>()
+  const itemRows = db
+    .prepare(
+      `SELECT delivery_id, item, title, item_type, bytes, cut, kind, content_hash
+       FROM delivery_items
+       WHERE delivery_id IN (SELECT value FROM json_each(?))
+       ORDER BY delivery_id, position`,
+    )
+    .all(idsJson) as unknown as ItemRow[]
+  for (const item of itemRows) {
+    let list = itemsByDelivery.get(item.delivery_id)
+    if (!list) {
+      list = []
+      itemsByDelivery.set(item.delivery_id, list)
+    }
+    list.push(item)
+  }
+
+  const obsByDelivery = new Map<number, { complete: number; context_tokens: number | null }>()
+  const obsRows = db
+    .prepare(
+      `SELECT delivery_id, complete, context_tokens
+       FROM context_observations
+       WHERE delivery_id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(idsJson) as unknown as {
+    delivery_id: number
+    complete: number
+    context_tokens: number | null
+  }[]
+  for (const obs of obsRows) obsByDelivery.set(obs.delivery_id, obs)
+
+  const usesByDelivery = new Map<number, Set<string>>()
+  const useRows = db
+    .prepare(
+      `SELECT delivery_id, item
+       FROM context_uses
+       WHERE delivery_id IN (SELECT value FROM json_each(?))`,
+    )
+    .all(idsJson) as unknown as { delivery_id: number; item: string }[]
+  for (const use of useRows) {
+    let set = usesByDelivery.get(use.delivery_id)
+    if (!set) {
+      set = new Set<string>()
+      usesByDelivery.set(use.delivery_id, set)
+    }
+    set.add(use.item)
+  }
+
   const result = rows.map((row): CostDelivery => {
-    const uses = new Set((used.all(row.id) as { item: string }[]).map((u) => u.item))
-    const seen = observation.get(row.id) as
-      | { complete: number; context_tokens: number | null }
-      | undefined
-    return {
-      ...row,
-      session: contextSessionId(row.session),
-      tokens: estimatedTokens(row.bytes),
-      budget: tokenBudget(db, row.tool, row.role),
-      missing: json(row.missing, []),
-      observed: seen?.complete === 1,
-      contextTokens: seen?.context_tokens ?? null,
-      items: (allItems.all(row.id) as unknown as ItemRow[]).map((i) => ({
+    const uses = usesByDelivery.get(row.id)
+    const seen = obsByDelivery.get(row.id)
+    const rawItems = itemsByDelivery.get(row.id) ?? []
+    let cutBytes = 0
+    let cutCount = 0
+    const items: InventoryItem[] = rawItems.map((i) => {
+      const cut = Boolean(i.cut)
+      if (cut) {
+        cutBytes += i.bytes
+        cutCount++
+      }
+      return {
         id: i.item,
         title: i.title ?? i.item,
         type: i.item_type ?? itemType(i.item, i.kind),
         bytes: i.bytes,
         tokens: estimatedTokens(i.bytes),
-        cut: Boolean(i.cut),
-        use: uses.has(i.item) ? 'used' : 'unknown',
+        cut,
+        use: uses?.has(i.item) ? 'used' : 'unknown',
         observedSessions: 0,
         hash: i.content_hash,
-      })),
+      }
+    })
+    return {
+      id: row.id,
+      at: row.at,
+      tool: row.tool,
+      role: row.role,
+      project: row.project,
+      session: contextSessionId(row.session),
+      channel: row.channel,
+      bytes: row.bytes,
+      tokens: estimatedTokens(row.bytes),
+      budget: resolveTokenBudget(budgets, row.tool, row.role),
+      budgetBytes: row.budget,
+      overBudget: Boolean(row.over),
+      cutBytes,
+      cutCount,
+      missing: json(row.missing, []),
+      observed: seen?.complete === 1,
+      contextTokens: seen?.context_tokens ?? null,
+      items,
     }
   })
   // Each session counts once, even if a hook delivered again. Keep role/project/tool
@@ -243,7 +377,7 @@ export function observeDelivery(
       if (item.type === 'prompt' || item.type === 'rule') return event.text.includes(item.id)
       return (
         event.kind === 'tool_call' &&
-        /read|load|skill|exec|bash/i.test(event.tool ?? '') &&
+        /read|view|load|skill|exec|bash|shell|run_command/i.test(event.tool ?? '') &&
         event.text.includes(item.id.slice(item.id.indexOf(':') + 1))
       )
     })

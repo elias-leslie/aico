@@ -232,10 +232,221 @@ func snapshot(top string) []string {
 	return lines
 }
 
+var readOnlySimpleBins = map[string]bool{
+	"ls": true, "ll": true, "pwd": true, "cat": true, "head": true, "tail": true,
+	"wc": true, "grep": true, "egrep": true, "fgrep": true, "rg": true, "ag": true, "fd": true,
+	"which": true, "type": true, "stat": true, "file": true, "id": true, "whoami": true,
+	"uname": true, "hostname": true, "date": true, "ps": true, "df": true, "du": true,
+	"free": true, "uptime": true, "env": true, "printenv": true, "echo": true, "printf": true,
+	"true": true, "false": true, "test": true, "[": true, "readlink": true, "realpath": true,
+	"basename": true, "dirname": true, "diff": true, "cmp": true, "comm": true, "uniq": true,
+	"tr": true, "cut": true, "cd": true,
+}
+
+var readOnlyGitSub = map[string]bool{
+	"status": true, "log": true, "diff": true, "show": true, "rev-parse": true,
+	"ls-files": true, "ls-tree": true, "blame": true, "shortlog": true, "describe": true,
+	"merge-base": true, "rev-list": true, "name-rev": true, "cat-file": true, "check-ignore": true,
+}
+
+// readOnlyCommand is true only for provably read-only shell commands that cannot modify repository files.
+// Fails closed: any redirection, command substitution, subshell, backgrounding, or non-allowlisted command
+// returns false so BashPre/BashPost take the full snapshot.
+func readOnlyCommand(payload map[string]any) bool {
+	in, _ := payload["tool_input"].(map[string]any)
+	c, _ := in["command"].(string)
+	if c == "" {
+		c, _ = in["cmd"].(string)
+	}
+	c = strings.TrimSpace(c)
+	if c == "" {
+		return false
+	}
+	// Reject any expansion/substitution, subshell, heredoc, newline, or unverified redirection in raw text.
+	if strings.ContainsAny(c, "`\n") || strings.Contains(c, "$(") || strings.Contains(c, "<(") || strings.Contains(c, "<<") {
+		return false
+	}
+	argv, ok := shlexSplit(c)
+	if !ok || len(argv) == 0 {
+		return false
+	}
+	// Split into simple commands separated only by |, &&, ||, or ;.
+	var segs [][]string
+	var cur []string
+	for i := 0; i < len(argv); i++ {
+		tok := argv[i]
+		// Allow harmless stderr-to-stdout or /dev/null redirections (`2>&1` splits into `2>`, `&`, `1`).
+		if tok == "2>" && i+2 < len(argv) && argv[i+1] == "&" && argv[i+2] == "1" {
+			i += 2
+			continue
+		}
+		if tok == "2>/dev/null" || (tok == "2>" && i+1 < len(argv) && argv[i+1] == "/dev/null") {
+			if tok == "2>" {
+				i++
+			}
+			continue
+		}
+		if tok == "|" || tok == "&&" || tok == "||" || tok == ";" {
+			if len(cur) == 0 {
+				return false
+			}
+			segs = append(segs, cur)
+			cur = nil
+			continue
+		}
+		if shellOp.MatchString(tok) {
+			return false
+		}
+		cur = append(cur, tok)
+	}
+	if len(cur) == 0 {
+		return false
+	}
+	segs = append(segs, cur)
+	for _, seg := range segs {
+		if !isReadOnlySegment(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReadOnlySegment(seg []string) bool {
+	for len(seg) > 0 && envAssign.MatchString(seg[0]) {
+		seg = seg[1:]
+	}
+	if len(seg) > 0 && seg[0] == "time" {
+		seg = seg[1:]
+	}
+	if len(seg) == 0 {
+		return false
+	}
+	cmd := filepath.Base(seg[0])
+	args := seg[1:]
+	if readOnlySimpleBins[cmd] {
+		return true
+	}
+	switch cmd {
+	case "sort":
+		for _, a := range args {
+			if a == "-o" || strings.HasPrefix(a, "-o") || a == "--output" || strings.HasPrefix(a, "--output=") {
+				return false
+			}
+		}
+		return true
+	case "sed":
+		for _, a := range args {
+			if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+				return false
+			}
+		}
+		return true
+	case "jq":
+		for _, a := range args {
+			if a == "-i" || a == "--in-place" {
+				return false
+			}
+		}
+		return true
+	case "find":
+		for _, a := range args {
+			switch a {
+			case "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fls", "-fprint", "-fprint0", "-fprintf":
+				return false
+			}
+		}
+		return true
+	case "git":
+		return isReadOnlyGit(args)
+	case "st", "aico":
+		return isReadOnlyAico(args)
+	}
+	return false
+}
+
+func isReadOnlyGit(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-C" || a == "-c" || a == "--git-dir" || a == "--work-tree" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if readOnlyGitSub[a] {
+			return true
+		}
+		rest := args[i+1:]
+		switch a {
+		case "branch":
+			for _, f := range rest {
+				if !strings.HasPrefix(f, "-") {
+					return false
+				}
+				switch f {
+				case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--list", "--show-current", "--no-color", "--color":
+				default:
+					return false
+				}
+			}
+			return true
+		case "tag":
+			for _, f := range rest {
+				if f != "-l" && f != "--list" {
+					return false
+				}
+			}
+			return true
+		case "remote":
+			return len(rest) == 0 || (len(rest) == 1 && (rest[0] == "-v" || rest[0] == "--verbose"))
+		case "config":
+			for _, f := range rest {
+				if f == "--get" || f == "--get-all" || f == "--list" || f == "-l" {
+					return true
+				}
+			}
+			return false
+		}
+		return false
+	}
+	return false
+}
+
+func isReadOnlyAico(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "status":
+		return true
+	case "pulse":
+		for _, f := range args[1:] {
+			if f == "--fix" || f == "--repair" || f == "--start" {
+				return false
+			}
+		}
+		return true
+	case "sessions":
+		return len(args) >= 2 && (args[1] == "inbox" || args[1] == "list" || args[1] == "ls")
+	case "lease":
+		return len(args) >= 2 && (args[1] == "--list" || args[1] == "--check")
+	case "memory":
+		return len(args) >= 2 && (args[1] == "search" || args[1] == "list" || args[1] == "get")
+	case "prompt":
+		return len(args) >= 2 && (args[1] == "list" || args[1] == "get" || args[1] == "measure" || args[1] == "revisions")
+	case "models":
+		return len(args) >= 2 && args[1] == "route"
+	case "projects":
+		return len(args) >= 2 && (args[1] == "list" || args[1] == "ls" || args[1] == "show")
+	}
+	return false
+}
+
 // BashPre records the snapshot for this tool call (pure bookkeeping: never output).
 func (h *Hook) BashPre(raw []byte) {
 	key, _, cwd := h.snapKey()
-	if cwd == "" || gateCommand(h.Payload) {
+	if cwd == "" || gateCommand(h.Payload) || readOnlyCommand(h.Payload) {
 		return
 	}
 	// A literal shell destination carries the same intent as a Write tool. Recording it before

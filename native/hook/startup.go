@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,9 +31,46 @@ func expand(p string) string {
 	return p
 }
 
+// launchedByTether: true when Tether launch delivered context to this agent process (AICO_CONTEXT_DELIVERED
+// is set and AICO_CONTEXT_PID is this hook's parent or within 3 parent hops in /proc). A child harness started
+// later inside the agent (`codex exec`, `agy -p`) inherits the env vars but not the pid proximity, so it returns false.
+func launchedByTether() bool {
+	want, err := strconv.Atoi(os.Getenv("AICO_CONTEXT_PID"))
+	if err != nil || want <= 1 || os.Getenv("AICO_CONTEXT_DELIVERED") == "" {
+		return false
+	}
+	pid := os.Getppid()
+	for hop := 0; hop < 3 && pid > 1; hop++ {
+		if pid == want {
+			return true
+		}
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			return false
+		}
+		text := string(stat)
+		end := strings.LastIndex(text, ")")
+		if end < 0 {
+			return false
+		}
+		fields := strings.Fields(text[end+1:])
+		if len(fields) < 2 {
+			return false
+		}
+		if pid, err = strconv.Atoi(fields[1]); err != nil {
+			return false
+		}
+	}
+	return false
+}
+
 // sessionStart: the identity registry (and its reset line), the startup brief, the publication
 // enforcement status and Aico's context delivery, gathered in parallel and printed in that order.
 func sessionStart(cfg *Config, tool, event string, payload map[string]any) Out {
+	return sessionStartWithHook(cfg, tool, event, payload, nil)
+}
+
+func sessionStartWithHook(cfg *Config, tool, event string, payload map[string]any, existing *lease.Hook) Out {
 	parts := make([][]string, 4)
 	var wg sync.WaitGroup
 	run := func(i int, fn func() []string) {
@@ -47,13 +85,25 @@ func sessionStart(cfg *Config, tool, event string, payload map[string]any) Out {
 			parts[i] = fn()
 		}()
 	}
+	source := str(payload["source"])
+	if source == "" {
+		source = str(payload["reason"])
+	}
+	isCompact := source == "compact"
+	isInProcessReentry := source == "compact" || source == "clear"
 	if event == "SessionStart" {
 		run(0, func() []string {
-			h := lease.New(cfg.Lease, payload)
+			h := existing
+			if h == nil {
+				h = lease.New(cfg.Lease, payload)
+			}
 			return append(h.SessionStart(), h.UnfinishedChildren()...)
 		})
-		run(1, func() []string { return startupBrief(cfg, payload) })
-		if tool != "pi" && tool != "agy" { // no command hooks of theirs to verify; SubagentStart inherits the parent session's check
+		if !isCompact { // same conversation already received the startup brief before compaction
+			run(1, func() []string { return startupBrief(cfg, payload) })
+		}
+		// No command hooks to verify for pi/agy; in-process compact/clear already verified hooks at launch.
+		if tool != "pi" && tool != "agy" && !isInProcessReentry {
 			run(2, func() []string { return publicationStatus(cfg, tool, payload) })
 		}
 	}
@@ -434,6 +484,18 @@ func deliverContext(cfg *Config, tool, event string, payload map[string]any) []s
 	session := str(payload["session_id"])
 	if event == "SubagentStart" && str(payload["agent_id"]) != "" {
 		session = str(payload["agent_id"])
+	}
+	source := str(payload["source"])
+	if source == "" {
+		source = str(payload["reason"])
+	}
+	// When Tether launch already delivered context to this process, `aico context deliver` only
+	// binds the native conversation id on fresh SessionStart/clear/resume. Skip spawning Node.js
+	// on SubagentStart, in-process compact, or when either session id is missing.
+	if launchedByTether() {
+		if event == "SubagentStart" || source == "compact" || strings.TrimSpace(os.Getenv("AICO_SESSION_ID")) == "" || session == "" {
+			return nil
+		}
 	}
 	args := append([]string{}, c.Command[1:]...)
 	args = append(args, "--tool", c.Tool[tool], "--session", session, "--format", tool, "--event", event)

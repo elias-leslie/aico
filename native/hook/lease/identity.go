@@ -231,15 +231,19 @@ func anchorAlive(anchor string) bool {
 
 const coordDoc = "_coord"
 
-func (c Config) loadDoc() map[string]any {
+func decodeDoc(raw map[string]json.RawMessage) map[string]any {
 	d := map[string]any{}
-	for k, v := range readDoc(coordDoc) {
+	for k, v := range raw {
 		var x any
 		if json.Unmarshal(v, &x) == nil {
 			d[k] = x
 		}
 	}
 	return d
+}
+
+func (c Config) loadDoc() map[string]any {
+	return decodeDoc(readDoc(coordDoc))
 }
 
 func (c Config) saveDoc(d map[string]any) error { return writeDoc(coordDoc, d) }
@@ -286,8 +290,11 @@ type Lineage struct {
 }
 
 func (c Config) lineage(id Identity) Lineage {
-	l := Lineage{AgentID: id.AgentID, Family: map[string]bool{}, Mains: map[string]bool{}}
-	l.doc = c.loadDoc()
+	return c.lineageFromDoc(id, c.loadDoc())
+}
+
+func (c Config) lineageFromDoc(id Identity, doc map[string]any) Lineage {
+	l := Lineage{AgentID: id.AgentID, Family: map[string]bool{}, Mains: map[string]bool{}, doc: doc}
 	l.Anchor = c.currentAnchor(id, l.doc)
 	if l.Anchor == "" {
 		return l
@@ -402,8 +409,15 @@ func sortedKeys(m map[string]bool) []string {
 // Codex) a new identity on a live anchor is a successor: it gets one "continuing ..." line and each peer with an
 // open exchange gets one "context reset" note. With emit the line is returned; otherwise it waits on the row.
 func (c Config) Observe(id Identity, reset, subagent, emit bool) []string {
+	lines, _ := c.observeWithDoc(id, reset, subagent, emit)
+	return lines
+}
+
+// observeWithDoc runs Observe and also returns the decoded _coord document it read or saved,
+// so a hook call can reuse that snapshot without fetching _coord again.
+func (c Config) observeWithDoc(id Identity, reset, subagent, emit bool) ([]string, map[string]any) {
 	if id.Anchor == "" {
-		return nil
+		return nil, nil
 	}
 	expected, known := familyPrefix[id.Harness]
 	ok := false
@@ -415,32 +429,34 @@ func (c Config) Observe(id Identity, reset, subagent, emit bool) []string {
 		}
 	}
 	if !ok {
-		return nil // an id inherited from another harness never joins this process's family
+		return nil, nil // an id inherited from another harness never joins this process's family
 	}
 	now := time.Now().UTC()
 	at := stamp(now)
 	// Most calls change nothing (a known identity, saved recently, no notice to hand over): one read, no write.
 	d0, err := loadDocErr(coordDoc)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	var reg map[string]any
-	if raw, ok := d0["identities"]; ok && json.Unmarshal(raw, &reg) == nil {
+	decoded0 := decodeDoc(d0)
+	if reg, ok := decoded0["identities"].(map[string]any); ok {
 		if mine, ok := reg[id.AgentID].(map[string]any); ok {
 			if a := str(mine["anchor"]); a != id.Anchor {
 				if anchorAlive(a) {
-					return nil // live on another process: never move it
+					return nil, decoded0 // live on another process: never move it
 				}
 				// Its process is gone (a resume keeps the id): the prune below drops the row and this one registers.
 			} else if !(emit && truthy(mine["notice"])) && fresh(mine["saved"], time.Duration(c.RegistrySaveSec)*time.Second, now) {
-				return nil
+				return nil, decoded0
 			}
 		}
 	}
 	var out []string
+	var latestDoc map[string]any
 	_ = c.withCoordLock(func() error {
 		out = nil
 		d := c.loadDoc()
+		latestDoc = d
 		ids := c.pruneIdentities(rows(d, "identities"), now)
 		if mine, ok := ids[id.AgentID]; ok {
 			if str(mine["anchor"]) != id.Anchor {
@@ -496,7 +512,7 @@ func (c Config) Observe(id Identity, reset, subagent, emit bool) []string {
 		}
 		return nil
 	})
-	return out
+	return out, latestDoc
 }
 
 func toAny(m map[string]map[string]any) map[string]any {

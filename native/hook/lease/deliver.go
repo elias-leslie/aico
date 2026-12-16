@@ -59,7 +59,7 @@ func (h *Hook) TargetFor(to string) *Target {
 	if to == "" || strings.Contains(to, "@") {
 		return nil
 	}
-	ids := rows(h.Cfg.loadDoc(), "identities")
+	ids := rows(h.coordDoc(), "identities")
 	agent, row := to, ids[to]
 	if row == nil && len(to) >= 13 {
 		for aid, r := range ids {
@@ -81,9 +81,18 @@ func (h *Hook) TargetFor(to string) *Target {
 		return nil
 	}
 	newest, newestAnchor := "", ""
+	sameWidget := map[string]bool{anchor: true}
 	for _, r := range ids {
 		a := str(r["anchor"])
-		if a == "" || !anchorAlive(a) || widgetFor(a) != widget || nested(a) {
+		if a == "" {
+			continue
+		}
+		ok, checked := sameWidget[a]
+		if !checked {
+			ok = widgetFor(a) == widget && !nested(a)
+			sameWidget[a] = ok
+		}
+		if !ok {
 			continue
 		}
 		if k := str(r["last"]); k > newest || (k == newest && a > newestAnchor) {
@@ -260,7 +269,7 @@ func (h *Hook) WindowOf(agent string) string {
 	if widgetID.MatchString(agent) {
 		return agent // a message waiting for a window's agent is addressed to the window
 	}
-	r := rows(h.Cfg.loadDoc(), "identities")[agent]
+	r := rows(h.coordDoc(), "identities")[agent]
 	if r == nil {
 		return ""
 	}

@@ -9,7 +9,7 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import config from '../data/delivery.json' with { type: 'json' }
-import { contextSessionId, type ItemType } from './cost'
+import { COST, contextSessionId, type ItemType } from './cost'
 import { type Database, getSetting, json, putSetting } from './db'
 
 export type DeliveryConfig = typeof config
@@ -33,6 +33,10 @@ export interface Activity {
   at: number
   tool: string
   name: string
+  /** Optional visibility boundary for collaborator/shared delivery filtering. */
+  visibility?: 'private' | 'shared'
+  /** Optional owner email for per-owner visibility scoping. */
+  ownerEmail?: string | null
 }
 
 /** A computed source: its text, or why it could not be read. */
@@ -47,6 +51,13 @@ export interface DeliverRequest {
   coordinator?: boolean
   /** The text goes out through a hook, so the tool's hook budget (if it has one) applies. */
   hook?: boolean
+  /** Audience visibility scope: 'owner' (default) sees all eligible items; 'shared' or
+   * 'collaborator' filters private/owner-only prompts, memories, excluded projects, and activities. */
+  visibility?: 'owner' | 'shared' | 'collaborator'
+  /** Optional caller email used when visibility is restricted. */
+  ownerEmail?: string | null
+  /** Optional project allow-list (fail-closed): projects outside the list drop to global context only. */
+  allowedProjects?: readonly string[] | null
   /** The tool-usage manifest body (without the <tool-usage> wrapper); omitted: none asked for. */
   toolUsage?: Source<string>
   /** The project's other sessions; omitted: none asked for. */
@@ -115,9 +126,15 @@ interface Consumer {
   tool: string
   project: string | null
   role: string | null
+  /** Both the requested role/work-role id and the resolved roles.name (prevents drops when they differ). */
+  roleNames: string[]
+  roleSlugs: Set<string>
   tags: Set<string>
   /** The role starts sessions with no added context (roles.context = blank-slate). */
   blank: boolean
+  /** True when serving a shared or collaborator session (private/owner-only items are filtered out). */
+  restricted: boolean
+  ownerEmail: string | null
 }
 
 /** json(), or the fallback when the text is not JSON. */
@@ -157,16 +174,43 @@ function consumerOf(
     ? (roleRows.find((r) => r.name === role) ??
       roleRows.find((r) => lower(safeJson(r.work_roles, [])).includes(roleLower as string)))
     : undefined
+  const roleNames: string[] = []
+  if (role) roleNames.push(role)
+  if (row?.name && !roleNames.includes(row.name)) roleNames.push(row.name)
+  const roleSlugs = new Set(roleNames.map(slugOf))
   if (role) {
     const works = row ? lower(safeJson(row.work_roles, [])) : [roleLower as string]
     for (const work of works) if (known.has(work)) tags.add(`work-role:${work}`)
   }
   if (!tags.size) tags.add('work-role:unknown')
   if (request.coordinator) tags.add('aico-coordinator')
+  const restricted = request.visibility === 'shared' || request.visibility === 'collaborator'
+  const ownerEmail = request.ownerEmail?.trim().toLowerCase() || null
   // Only a registered project gets project scope: Aico's project registry, or a
   // project row imported from Agent Hub (project_permissions). A folder name or a
   // stale id gets the global context alone.
   let project = request.project?.trim() || null
+  if (project && request.allowedProjects !== undefined && request.allowedProjects !== null) {
+    const allowed = new Set(request.allowedProjects.map((p) => p.trim().toLowerCase()))
+    if (!allowed.has(project.toLowerCase())) {
+      missing.push({
+        id: 'project',
+        reason: `${project} is outside the allowed project scope; global context only`,
+      })
+      project = null
+    }
+  }
+  if (
+    project &&
+    restricted &&
+    COST.excludedProjects.some((p) => p.toLowerCase() === project?.toLowerCase())
+  ) {
+    missing.push({
+      id: 'project',
+      reason: `${project} is private; global context only`,
+    })
+    project = null
+  }
   if (
     project &&
     !db.prepare('SELECT 1 FROM project_permissions WHERE project_id = ? LIMIT 1').get(project) &&
@@ -178,7 +222,17 @@ function consumerOf(
     })
     project = null
   }
-  return { tool, project, role, tags, blank: row?.context === 'blank-slate' }
+  return {
+    tool,
+    project,
+    role,
+    roleNames,
+    roleSlugs,
+    tags,
+    blank: row?.context === 'blank-slate',
+    restricted,
+    ownerEmail,
+  }
 }
 
 /** Agent Hub's identifier form: case, CamelCase, spaces and hyphens become snake case. */
@@ -199,12 +253,44 @@ const surfaceOf = (name: string, settings: DeliveryConfig): string => {
 /** An agent slug in Agent Hub's canonical hyphen style. */
 const slugOf = (name: string): string => identifier(name).replace(/_/g, '-')
 
+const PRIVATE_VISIBILITIES = new Set(['private', 'owner', 'owner-only', 'personal'])
+const PRIVATE_TAGS = new Set([
+  'private',
+  'owner',
+  'owner-only',
+  'personal',
+  'visibility:private',
+  'visibility:owner',
+])
+
+function isPrivateRecord(
+  meta: Record<string, unknown> | undefined,
+  who: Consumer,
+  tags: readonly string[] = [],
+): boolean {
+  if (!who.restricted) return false
+  if (tags.some((t) => PRIVATE_TAGS.has(t))) return true
+  if (!meta) return false
+  if (meta.private === true || meta.owner_only === true || meta.ownerOnly === true) return true
+  const vis = typeof meta.visibility === 'string' ? meta.visibility.trim().toLowerCase() : ''
+  if (PRIVATE_VISIBILITIES.has(vis)) return true
+  const owner =
+    typeof meta.owner_email === 'string'
+      ? meta.owner_email.trim().toLowerCase()
+      : typeof meta.ownerEmail === 'string'
+        ? meta.ownerEmail.trim().toLowerCase()
+        : ''
+  if (owner && owner !== who.ownerEmail) return true
+  return false
+}
+
 /** Agent Hub's applicability check: surfaces (tools), profiles, agent slugs, audience tags. */
 function applies(
   applicability: Record<string, unknown>,
   who: Consumer,
   settings: DeliveryConfig,
 ): boolean {
+  if (isPrivateRecord(applicability, who)) return false
   const surfaces = (key: string) =>
     lower(applicability[key]).map((name) => surfaceOf(name, settings))
   const tools = surfaces('consumer_surfaces')
@@ -213,10 +299,15 @@ function applies(
   const profiles = lower(applicability.consumer_profiles)
   if (profiles.length && !profiles.includes(settings.profile)) return false
   if (lower(applicability.exclude_consumer_profiles).includes(settings.profile)) return false
-  const slug = who.role ? slugOf(who.role) : null
   const slugs = lower(applicability.agent_slugs).map(slugOf)
-  if (slugs.length && !(slug && slugs.includes(slug))) return false
-  if (slug && lower(applicability.exclude_agent_slugs).map(slugOf).includes(slug)) return false
+  if (slugs.length && !slugs.some((slug) => who.roleSlugs.has(slug))) return false
+  if (
+    who.roleSlugs.size &&
+    lower(applicability.exclude_agent_slugs)
+      .map(slugOf)
+      .some((slug) => who.roleSlugs.has(slug))
+  )
+    return false
   const audience = lower(applicability.audience_tags)
   if (audience.length && !audience.some((tag) => who.tags.has(tag))) return false
   return !lower(applicability.exclude_audience_tags).some((tag) => who.tags.has(tag))
@@ -252,6 +343,12 @@ interface Policy {
   phases?: string[]
   applicability?: Record<string, unknown>
   format?: string
+  visibility?: string
+  private?: boolean
+  owner_only?: boolean
+  ownerOnly?: boolean
+  owner_email?: string
+  ownerEmail?: string
 }
 
 function promptSections(
@@ -267,11 +364,15 @@ function promptSections(
     .all() as unknown as PromptRow[]
   const sections: Built[] = []
   const linked = new Set(
-    (
-      db.prepare('SELECT prompt_id FROM role_prompts WHERE role = ?').all(who.role ?? '') as {
-        prompt_id: number
-      }[]
-    ).map((p) => p.prompt_id),
+    who.roleNames.length
+      ? (
+          db
+            .prepare(
+              'SELECT prompt_id FROM role_prompts WHERE role IN (SELECT value FROM json_each(?))',
+            )
+            .all(JSON.stringify(who.roleNames)) as { prompt_id: number }[]
+        ).map((p) => p.prompt_id)
+      : [],
   )
   for (const row of rows) {
     let policy: Policy
@@ -284,6 +385,7 @@ function promptSections(
       })
       continue
     }
+    if (isPrivateRecord(policy as Record<string, unknown>, who)) continue
     const targets = policy.targets ?? []
     const scoped = linked.has(row.id)
       ? 'role'
@@ -291,7 +393,7 @@ function promptSections(
         ? 'instruction'
         : policy.scope === 'project' && who.project && targets.includes(who.project)
           ? 'project'
-          : policy.scope === 'agent' && who.role && targets.includes(who.role)
+          : policy.scope === 'agent' && who.roleNames.some((name) => targets.includes(name))
             ? 'role'
             : null
     if (!scoped) continue
@@ -343,6 +445,7 @@ interface MemoryRow {
   scope_id: string
   tier: 'guardrail' | 'mandate'
   content: string
+  tags: string
   triggers: string
   applicability: string
 }
@@ -359,18 +462,21 @@ function memorySections(
 ): Built[] {
   const rows = db
     .prepare(
-      `SELECT id, summary, scope, scope_id, tier, content, triggers, applicability FROM memories
+      `SELECT id, summary, scope, scope_id, tier, content, tags, triggers, applicability FROM memories
        WHERE tier IN ('guardrail', 'mandate')
-         AND (scope = 'global' OR (scope = 'project' AND scope_id = ?) OR (scope = 'agent' AND scope_id = ?))
+         AND (scope = 'global' OR (scope = 'project' AND scope_id = ?) OR (scope = 'agent' AND scope_id IN (SELECT value FROM json_each(?))))
        ORDER BY created_at DESC, id`,
     )
-    .all(who.project ?? '', who.role ?? '') as unknown as MemoryRow[]
+    .all(who.project ?? '', JSON.stringify(who.roleNames)) as unknown as MemoryRow[]
   const chosen = rows
     .filter((row) => {
       try {
         const triggers = json<unknown>(row.triggers, [])
         if (!Array.isArray(triggers)) throw new Error('triggers are not a list')
-        return !triggers.length && applies(objectColumn(row.applicability, {}), who, settings)
+        const applicability = objectColumn<Record<string, unknown>>(row.applicability, {})
+        const tags = lower(safeJson(row.tags, []))
+        if (isPrivateRecord(applicability, who, tags)) return false
+        return !triggers.length && applies(applicability, who, settings)
       } catch (error) {
         missing.push({
           id: `memory:${row.id}`,
@@ -415,10 +521,22 @@ function memorySections(
 /** Coarse UTC date (YYYY-MM-DD) so Recent Activity stays cache-stable across same-day launches. */
 const coarseDate = (at: number) => new Date(at).toISOString().slice(0, 10)
 
-function activitySection(activity: Activity[], now: Date, settings: DeliveryConfig): Built | null {
+function activitySection(
+  activity: Activity[],
+  now: Date,
+  settings: DeliveryConfig,
+  who: Consumer,
+): Built | null {
   const oldest = now.getTime() - settings.activity.maxAgeDays * 86_400_000
   const lines = activity
-    .filter((entry) => entry.name.trim() && entry.at >= oldest)
+    .filter((entry) => {
+      if (!entry.name.trim() || entry.at < oldest) return false
+      if (!who.restricted) return true
+      if (entry.visibility === 'private') return false
+      const owner = entry.ownerEmail?.trim().toLowerCase()
+      if (owner && owner !== who.ownerEmail) return false
+      return true
+    })
     .sort((a, b) => b.at - a.at)
     .slice(0, settings.activity.maxLines)
     .map((entry) => `- [${coarseDate(entry.at)}] ${entry.tool}: ${entry.name.trim()}`)
@@ -462,29 +580,38 @@ const total = (sections: Built[]) =>
  * the overshoot needed, and a small section that fits is not worth losing. */
 function fit(sections: Built[], budget: number, settings: DeliveryConfig) {
   const order = settings.cutOrder as Kind[]
-  let kept = [...sections]
-  let cut: Built[] = []
+  const orderIndex = new Map(order.map((kind, idx) => [kind, idx]))
+  const renderIndex = new Map(sections.map((section, idx) => [section, idx]))
+  const kept = [...sections]
+  let keptTotal = total(kept)
+  const cut: Built[] = []
   for (const kind of order) {
     if (NEVER_CUT.includes(kind)) continue
-    for (let index = kept.length - 1; index >= 0 && total(kept) > budget; index--) {
+    for (let index = kept.length - 1; index >= 0 && keptTotal > budget; index--) {
       const section = kept[index] as Built
-      if (section.required) continue
-      if (section.kind !== kind) continue
+      if (section.required || section.kind !== kind) continue
       kept.splice(index, 1)
+      keptTotal = total(kept)
       cut.push(section)
     }
   }
-  const priority = (section: Built) => order.length - order.indexOf(section.kind)
+  const priority = (section: Built) => order.length - (orderIndex.get(section.kind) ?? -1)
   const back = [...cut].sort(
-    (a, b) => priority(b) - priority(a) || sections.indexOf(a) - sections.indexOf(b),
+    (a, b) => priority(b) - priority(a) || (renderIndex.get(a) ?? 0) - (renderIndex.get(b) ?? 0),
   )
+  const restored = new Set<Built>()
   for (const section of back) {
-    const candidate = [...kept, section].sort((a, b) => sections.indexOf(a) - sections.indexOf(b))
-    if (total(candidate) > budget) continue
-    kept = candidate
-    cut = cut.filter((entry) => entry !== section)
+    const added = kept.length > 0 ? section.bytes + SEPARATOR.length : section.bytes
+    if (keptTotal + added > budget) continue
+    kept.push(section)
+    keptTotal += added
+    restored.add(section)
   }
-  return { kept, cut, over: total(kept) > budget }
+  if (restored.size > 0) {
+    kept.sort((a, b) => (renderIndex.get(a) ?? 0) - (renderIndex.get(b) ?? 0))
+  }
+  const remainingCut = restored.size > 0 ? cut.filter((entry) => !restored.has(entry)) : cut
+  return { kept, cut: remainingCut, over: keptTotal > budget }
 }
 
 const publicSection = ({ body: _body, ...section }: Built): Section => section
@@ -521,7 +648,7 @@ function selected(
   if (who.blank) return sections.filter((s) => s.required)
   if (failed(request.activity)) missing.push({ id: 'activity', reason: request.activity.error })
   else if (request.activity && who.project) {
-    const section = activitySection(request.activity, request.now ?? new Date(), settings)
+    const section = activitySection(request.activity, request.now ?? new Date(), settings, who)
     if (section) sections.push(section)
   }
   if (failed(request.toolUsage)) missing.push({ id: 'tool-usage', reason: request.toolUsage.error })
@@ -563,8 +690,7 @@ export function deliver(
     hash: createHash('sha256').update(text).digest('hex'),
     bytes: bytesOf(text),
     budget,
-    over:
-      over && kept.reduce((sum, s) => sum + s.bytes + SEPARATOR.length, -SEPARATOR.length) > budget,
+    over,
     sections: kept.map(publicSection),
     cut: cut.map(publicSection),
     missing,
@@ -582,48 +708,58 @@ export function recordDelivery(
   settings: DeliveryConfig = DELIVERY,
 ): number {
   const oldest = new Date(at.getTime() - settings.keepDays * 86_400_000).toISOString()
-  db.prepare('DELETE FROM deliveries WHERE at < ?').run(oldest)
-  const row = db
-    .prepare(
-      `INSERT INTO deliveries (at, tool, project, session, role, channel, hash, bytes, budget, over, missing)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+  db.exec('SAVEPOINT record_delivery')
+  try {
+    db.prepare('DELETE FROM deliveries WHERE at < ?').run(oldest)
+    const row = db
+      .prepare(
+        `INSERT INTO deliveries (at, tool, project, session, role, channel, hash, bytes, budget, over, missing)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+      )
+      .get(
+        at.toISOString(),
+        delivery.tool,
+        delivery.project,
+        contextSessionId(delivery.session),
+        delivery.role,
+        channel,
+        delivery.hash,
+        delivery.bytes,
+        delivery.budget,
+        delivery.over ? 1 : 0,
+        JSON.stringify(delivery.missing),
+      ) as { id: number }
+    const insert = db.prepare(
+      'INSERT INTO delivery_items (delivery_id, position, section, kind, item, bytes, cut, title, item_type, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     )
-    .get(
-      at.toISOString(),
-      delivery.tool,
-      delivery.project,
-      contextSessionId(delivery.session),
-      delivery.role,
-      channel,
-      delivery.hash,
-      delivery.bytes,
-      delivery.budget,
-      delivery.over ? 1 : 0,
-      JSON.stringify(delivery.missing),
-    ) as { id: number }
-  const insert = db.prepare(
-    'INSERT INTO delivery_items (delivery_id, position, section, kind, item, bytes, cut, title, item_type, content_hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-  )
-  let position = 0
-  for (const [sections, cut] of [
-    [delivery.sections, 0],
-    [delivery.cut, 1],
-  ] as const)
-    for (const section of sections)
-      for (const item of section.items)
-        insert.run(
-          row.id,
-          position++,
-          section.id,
-          section.kind,
-          item.id,
-          item.bytes,
-          cut,
-          item.title ?? section.title,
-          item.type ?? null,
-          item.hash ?? null,
-        )
-  return row.id
+    let position = 0
+    for (const [sections, cut] of [
+      [delivery.sections, 0],
+      [delivery.cut, 1],
+    ] as const)
+      for (const section of sections)
+        for (const item of section.items)
+          insert.run(
+            row.id,
+            position++,
+            section.id,
+            section.kind,
+            item.id,
+            item.bytes,
+            cut,
+            item.title ?? section.title,
+            item.type ?? null,
+            item.hash ?? null,
+          )
+    db.exec('RELEASE SAVEPOINT record_delivery')
+    return row.id
+  } catch (error) {
+    try {
+      db.exec('ROLLBACK TO SAVEPOINT record_delivery')
+      db.exec('RELEASE SAVEPOINT record_delivery')
+    } catch {}
+    throw error
+  }
 }
 
 // --- the per-tool switch --------------------------------------------------------

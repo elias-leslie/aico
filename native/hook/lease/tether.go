@@ -97,32 +97,43 @@ func (h *Hook) tetherSock() string {
 
 // tetherSessions are Tether's running session descriptors by id (GET /v1/sessions, 0.5 s).
 func (h *Hook) tetherSessions() map[string]map[string]any {
+	out, _ := h.tetherSessionsErr()
+	return out
+}
+
+func (h *Hook) tetherSessionsErr() (map[string]map[string]any, error) {
 	out := map[string]map[string]any{}
 	sock := h.tetherSock()
 	fi, err := os.Lstat(sock)
 	if err != nil || fi.Mode()&os.ModeSocket == 0 {
-		return out
+		return out, fmt.Errorf("%w: no tether socket", ErrNoStore)
 	}
 	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Getuid() {
-		return out
-	}
-	client := http.Client{Timeout: 500 * time.Millisecond, Transport: &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
-		}}}
-	resp, err := client.Get("http://tether/v1/sessions")
-	if err != nil {
-		return out
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return out
+		return out, fmt.Errorf("%w: tether socket owner mismatch", ErrNoStore)
 	}
 	var data struct {
 		Items []map[string]any `json:"items"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data) != nil {
-		return out
+	if sock == tetherSocket() {
+		if _, err := tetherCall("GET", "/v1/sessions", nil, &data); err != nil {
+			return out, err
+		}
+	} else {
+		client := http.Client{Timeout: 500 * time.Millisecond, Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+			}}}
+		resp, err := client.Get("http://tether/v1/sessions")
+		if err != nil {
+			return out, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			return out, fmt.Errorf("%w: /v1/sessions answered %d", ErrNoStore, resp.StatusCode)
+		}
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&data); err != nil {
+			return out, err
+		}
 	}
 	for _, d := range data.Items {
 		if id := str(d["id"]); id != "" {
@@ -131,5 +142,5 @@ func (h *Hook) tetherSessions() map[string]map[string]any {
 			}
 		}
 	}
-	return out
+	return out, nil
 }

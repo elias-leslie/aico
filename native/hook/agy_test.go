@@ -135,3 +135,41 @@ func TestAgyWithoutAFolderWorksInItsScratch(t *testing.T) {
 		t.Fatalf("refused: %s", got)
 	}
 }
+
+func TestAgyStartDeduplicatesDeliveredContextAcrossReentry(t *testing.T) {
+	root := sandbox(t)
+	dataDir := t.TempDir()
+	runDir := t.TempDir()
+	delivDir := filepath.Join(dataDir, "deliveries", "w-agy-dedup")
+	if err := os.MkdirAll(delivDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(delivDir, "AGENTS.md"), []byte("# Delivered Rules v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AICO_DATA_DIR", dataDir)
+	t.Setenv("AICO_WIDGET_ID", "w-agy-dedup")
+	t.Setenv("AICO_CONTEXT_DELIVERED", "hash-v1")
+	t.Setenv("AICO_CONTEXT_PID", strconv.Itoa(os.Getppid()))
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	in := map[string]any{"conversationId": "conv-dedup-1", "workspacePaths": []any{root}}
+	first := agyStart(in)
+	if !strings.Contains(first, "# Delivered Rules v1") {
+		t.Fatalf("first agyStart missing delivered context: %q", first)
+	}
+	// Re-entry with same conversationId and delivery hash must not re-inject AGENTS.md.
+	second := agyStart(in)
+	if strings.Contains(second, "# Delivered Rules v1") {
+		t.Fatalf("second agyStart re-injected duplicate AGENTS.md: %q", second)
+	}
+	// Updated delivery hash (e.g. after switchProject) delivers the new AGENTS.md.
+	if err := os.WriteFile(filepath.Join(delivDir, "AGENTS.md"), []byte("# Delivered Rules v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AICO_CONTEXT_DELIVERED", "hash-v2")
+	third := agyStart(in)
+	if !strings.Contains(third, "# Delivered Rules v2") {
+		t.Fatalf("updated hash agyStart did not deliver v2 context: %q", third)
+	}
+}

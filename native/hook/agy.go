@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"strconv"
 	"strings"
 
 	"aico/hook/lease"
@@ -89,6 +88,12 @@ func agyInject(text string) string {
 func agyPayload(event string, in map[string]any) map[string]any {
 	out := map[string]any{"hook_event_name": event, "session_id": str(in["conversationId"]), "cwd": agyCwd(in),
 		"transcript_path": str(in["transcriptPath"])}
+	if src := str(in["source"]); src != "" {
+		out["source"] = src
+	}
+	if reason := str(in["reason"]); reason != "" {
+		out["reason"] = reason
+	}
 	call, _ := in["toolCall"].(map[string]any)
 	if call == nil {
 		return out
@@ -158,30 +163,38 @@ func agyDispatch(event string, in map[string]any) {
 
 // agyLaunched: this agy is the one Tether started for a session, not an `agy -p` a session or job runs. It's the
 // same check as the launch's context marker: AICO_CONTEXT_PID is this hook's parent or one of its few parents.
-func agyLaunched() bool {
-	want, err := strconv.Atoi(os.Getenv("AICO_CONTEXT_PID"))
-	if err != nil || want <= 1 || os.Getenv("AICO_CONTEXT_DELIVERED") == "" {
+func agyLaunched() bool { return launchedByTether() }
+
+func agyDeliveredMarkerPath(convID string) string {
+	base := os.Getenv("XDG_RUNTIME_DIR")
+	if base == "" {
+		base = os.TempDir()
+	}
+	safe := strings.Map(func(r rune) rune {
+		if r == '-' || r == '_' || r == '.' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return r
+		}
+		return '_'
+	}, convID)
+	return filepath.Join(base, "aico-agy-delivered", safe)
+}
+
+func agyDeliveryAlreadySent(convID, hash string) bool {
+	if convID == "" || hash == "" {
 		return false
 	}
-	pid := os.Getppid()
-	for hop := 0; hop < 3 && pid > 1; hop++ {
-		if pid == want {
-			return true
-		}
-		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		if err != nil {
-			return false
-		}
-		text := string(stat)
-		fields := strings.Fields(text[strings.LastIndex(text, ")")+1:])
-		if len(fields) < 2 {
-			return false
-		}
-		if pid, err = strconv.Atoi(fields[1]); err != nil {
-			return false
-		}
+	raw, err := os.ReadFile(agyDeliveredMarkerPath(convID))
+	return err == nil && strings.TrimSpace(string(raw)) == hash
+}
+
+func agyMarkDelivered(convID, hash string) {
+	if convID == "" || hash == "" {
+		return
 	}
-	return false
+	path := agyDeliveredMarkerPath(convID)
+	if os.MkdirAll(filepath.Dir(path), 0o700) == nil {
+		_ = os.WriteFile(path, []byte(hash+"\n"), 0o600)
+	}
 }
 
 // agyDelivered is the context the launch wrote for this session (delivery.ts, kind hook).
@@ -204,10 +217,29 @@ func agyDelivered() string {
 	return strings.TrimSpace(string(body))
 }
 
-// agyStart registers the agent (so st sessions send reaches it) and hands over its instructions.
+// agyStart registers the agent (so st sessions send reaches it) and hands over its instructions once per
+// (conversationId, AICO_CONTEXT_DELIVERED) so re-entry/compact does not re-inject ~25KB AGENTS.md.
 func agyStart(in map[string]any) string {
-	parts := []string{agyDelivered()}
+	convID := str(in["conversationId"])
+	hash := os.Getenv("AICO_CONTEXT_DELIVERED")
+	source := str(in["source"])
+	if source == "" {
+		source = str(in["reason"])
+	}
+	alreadySent := source == "compact" || agyDeliveryAlreadySent(convID, hash)
+	var parts []string
+	if !alreadySent {
+		if body := agyDelivered(); body != "" {
+			parts = append(parts, body)
+			agyMarkDelivered(convID, hash)
+		}
+	}
 	payload := agyPayload("SessionStart", in)
+	if alreadySent && str(payload["source"]) == "" && str(payload["reason"]) == "" {
+		// Re-entry on the same conversation with unchanged delivery hash: keep identity observed
+		// without re-running startupBrief or duplicating context.
+		payload["source"] = "compact"
+	}
 	raw, _ := json.Marshal(payload)
 	if out := handle("agy", "SessionStart", payload, raw); len(out.Context) > 0 {
 		parts = append(parts, out.Context...)

@@ -1,7 +1,6 @@
 // What the adapters' context checks share: which launcher the managed pane PATH
 // resolves a command to.
 
-import { execFile } from 'node:child_process'
 import { accessSync, constants, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
@@ -53,29 +52,20 @@ function probeLauncher(
   name: string,
   env: NodeJS.ProcessEnv,
   cwd: string | undefined,
-): Promise<string | null> {
-  return new Promise((done) => {
-    execFile(
-      '/bin/sh',
-      ['-c', 'command -v -- "$1"', 'aico-resolve-launcher', name],
-      { env, cwd, timeout: 5000 },
-      (err, stdout) => {
-        if (err) return done(null)
-        const found = stdout.trim()
-        if (found.includes('/')) {
-          const path = resolve(cwd ?? process.cwd(), found)
-          return done(isExecutable(path) ? path : null)
-        }
-        // `env` launches an executable, even when the probe shell has a builtin
-        // with the same name (for example printf). Find that external command.
-        for (const dir of (env.PATH ?? '').split(':')) {
-          const path = resolve(cwd ?? process.cwd(), dir, name)
-          if (isExecutable(path)) return done(path)
-        }
-        done(null)
-      },
-    )
-  })
+): string | null {
+  if (!name) return null
+  const baseCwd = cwd ?? process.cwd()
+  if (name.includes('/')) {
+    const path = resolve(baseCwd, name)
+    return isExecutable(path) ? path : null
+  }
+  const pathEnv = env.PATH
+  if (!pathEnv) return null
+  for (const dir of pathEnv.split(':')) {
+    const path = resolve(baseCwd, dir, name)
+    if (isExecutable(path)) return path
+  }
+  return null
 }
 
 /** Resolve `name` with the exact PATH inherited by the no-profile/no-RC pane.
@@ -93,7 +83,7 @@ export async function resolveLauncher(
   const base = options.env ?? process.env
   const pathValue = spec.deliveredContext?.env.PATH ?? effectiveTuiPath(spec, base)
   const env = { ...base, ...spec.env, ...spec.deliveredContext?.env, PATH: pathValue }
-  const first = await probeLauncher(name, env, options.cwd)
+  const first = probeLauncher(name, env, options.cwd)
   if (!first) return null
   const shimDir = credShimDir(env)
   const trim = (dir: string): string => dir.replace(/\/+$/, '')

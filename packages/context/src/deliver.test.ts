@@ -605,4 +605,128 @@ describe('delivery edge cases', () => {
     expect(blank.sections.map((section) => section.id)).toEqual(['file:brief'])
     expect(blank.text).toBe('Run checks only.')
   })
+
+  it('delivers role-linked prompts, agent prompts, and agent memories when role is passed as a work-role id', () => {
+    const db = fixtureDb()
+    db.prepare(
+      `INSERT INTO roles (name, label, work_roles, context, position, updated_at)
+       VALUES ('coder', 'Coder', '["bugfix"]', 'full', 99, ?)`,
+    ).run(DELIVERY_FIXTURE.now)
+    const linked = db
+      .prepare(
+        `INSERT INTO prompts (slug, name, content, kind, is_global, context_policy, updated_at)
+         VALUES ('coder-linked', 'Coder Linked', 'Linked rule.', 'rule', 0, '{}', ?) RETURNING id`,
+      )
+      .get(DELIVERY_FIXTURE.now) as { id: number }
+    db.prepare('INSERT INTO role_prompts (role, prompt_id, position) VALUES (?, ?, 0)').run(
+      'coder',
+      linked.id,
+    )
+    db.prepare(
+      `INSERT INTO prompts (slug, name, content, kind, is_global, context_policy, updated_at)
+       VALUES ('coder-agent', 'Coder Agent', 'Agent target rule.', 'rule', 0, '{"scope":"agent","targets":["coder"]}', ?),
+              ('coder-slug', 'Coder Slug', 'Slug rule.', 'rule', 1, '{"scope":"global","applicability":{"agent_slugs":["coder"]}}', ?)`,
+    ).run(DELIVERY_FIXTURE.now, DELIVERY_FIXTURE.now)
+    db.prepare(
+      `INSERT INTO memories (id, scope, scope_id, tier, summary, content, triggers, applicability, created_at, updated_at)
+       VALUES ('c0de1234-0000-0000-0000-000000000000', 'agent', 'coder', 'mandate', 'Coder mem', 'Use narrow diffs.', '[]', '{}', ?, ?)`,
+    ).run(DELIVERY_FIXTURE.now, DELIVERY_FIXTURE.now)
+
+    const d = deliver(db, { tool: 'codex', project: 'alpha', role: 'bugfix' })
+    expect(d.sections.map((s) => s.id)).toEqual(
+      expect.arrayContaining(['prompt:coder-linked', 'prompt:coder-agent', 'prompt:coder-slug']),
+    )
+    expect(d.text).toContain('Use narrow diffs.')
+  })
+
+  it('filters private prompts, memories, excluded projects, and activities for collaborator/shared visibility', () => {
+    const db = fixtureDb()
+    db.prepare(
+      `INSERT INTO prompts (slug, name, content, kind, is_global, context_policy, updated_at)
+       VALUES ('owner-secret', 'Owner Secret', 'Private notes.', 'rule', 1, '{"scope":"global","visibility":"private"}', ?),
+              ('owner-email-only', 'Owner Email Only', 'Email scoped.', 'rule', 1, '{"scope":"global","owner_email":"owner@example.com"}', ?),
+              ('app-private', 'App Private', 'App private.', 'rule', 1, '{"scope":"global","applicability":{"visibility":"owner-only"}}', ?),
+              ('shared-guide', 'Shared Guide', 'Shared guidance.', 'rule', 1, '{"scope":"global","visibility":"shared"}', ?)`,
+    ).run(DELIVERY_FIXTURE.now, DELIVERY_FIXTURE.now, DELIVERY_FIXTURE.now, DELIVERY_FIXTURE.now)
+    db.prepare(
+      `INSERT INTO memories (id, scope, scope_id, tier, summary, content, tags, triggers, applicability, created_at, updated_at)
+       VALUES ('p1111111-0000-0000-0000-000000000000', 'global', '', 'mandate', 'Tagged private', 'Owner secret memory.', '["owner-only"]', '[]', '{}', ?, ?),
+              ('p2222222-0000-0000-0000-000000000000', 'global', '', 'mandate', 'App private', 'Owner app memory.', '[]', '[]', '{"visibility":"private"}', ?, ?),
+              ('s3333333-0000-0000-0000-000000000000', 'global', '', 'mandate', 'Shared mem', 'Shared team memory.', '["team"]', '[]', '{}', ?, ?)`,
+    ).run(
+      DELIVERY_FIXTURE.now,
+      DELIVERY_FIXTURE.now,
+      DELIVERY_FIXTURE.now,
+      DELIVERY_FIXTURE.now,
+      DELIVERY_FIXTURE.now,
+      DELIVERY_FIXTURE.now,
+    )
+
+    const activity = [
+      {
+        at: Date.parse(DELIVERY_FIXTURE.now),
+        tool: 'codex',
+        name: 'Private owner session',
+        visibility: 'private' as const,
+      },
+      {
+        at: Date.parse(DELIVERY_FIXTURE.now),
+        tool: 'codex',
+        name: 'Other owner session',
+        ownerEmail: 'owner@example.com',
+      },
+      {
+        at: Date.parse(DELIVERY_FIXTURE.now),
+        tool: 'codex',
+        name: 'Shared session',
+        visibility: 'shared' as const,
+      },
+    ]
+
+    const ownerView = deliver(db, {
+      tool: 'codex',
+      project: 'alpha',
+      activity,
+      now: new Date(DELIVERY_FIXTURE.now),
+    })
+    expect(ownerView.text).toContain('Private notes.')
+    expect(ownerView.text).toContain('Owner secret memory.')
+    expect(ownerView.text).toContain('Private owner session')
+
+    const collabView = deliver(db, {
+      tool: 'codex',
+      project: 'alpha',
+      visibility: 'collaborator',
+      ownerEmail: 'collab@example.com',
+      activity,
+      now: new Date(DELIVERY_FIXTURE.now),
+    })
+    expect(collabView.text).not.toContain('Private notes.')
+    expect(collabView.text).not.toContain('Email scoped.')
+    expect(collabView.text).not.toContain('App private.')
+    expect(collabView.text).not.toContain('Owner secret memory.')
+    expect(collabView.text).not.toContain('Owner app memory.')
+    expect(collabView.text).not.toContain('Private owner session')
+    expect(collabView.text).not.toContain('Other owner session')
+    expect(collabView.text).toContain('Shared guidance.')
+    expect(collabView.text).toContain('Shared team memory.')
+    expect(collabView.text).toContain('Shared session')
+
+    // Fail-closed allowedProjects boundary
+    const blocked = deliver(db, {
+      tool: 'codex',
+      project: 'alpha',
+      visibility: 'collaborator',
+      allowedProjects: ['beta'],
+    })
+    expect(blocked.project).toBeNull()
+    expect(blocked.sections.map((s) => s.id)).not.toContain('prompt:alpha-policy')
+    expect(blocked.missing).toContainEqual(
+      expect.objectContaining({
+        id: 'project',
+        reason: expect.stringContaining('outside the allowed project scope'),
+      }),
+    )
+    expect(deliver(db, { tool: 'codex', project: 'alpha', allowedProjects: [] }).project).toBeNull()
+  })
 })

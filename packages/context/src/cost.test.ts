@@ -3,11 +3,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  bindContextSession,
   budgetHint,
   COST,
   estimatedTokens,
   observeDelivery,
   recentDeliveries,
+  recordContextFill,
   tokenBudget,
   unusedItems,
 } from './cost'
@@ -387,5 +389,127 @@ describe('context inventory and use', () => {
     editRole(db, r.name, { ...r, prompts: [p.id] }, '2026-11-04T12:01:00Z')
     expect(deliver(db, { tool: 'codex', role: 'builder' }).text).toContain('Local text')
     expect(() => editRole(db, r.name, { ...r, prompts: [999] }, now.toISOString())).toThrow()
+  })
+
+  it('preserves completed observations when re-bound to the same native session id', () => {
+    const db = seeded()
+    const d = add(db, 'reentry-1')
+    observeDelivery(db, d, [], true, 'codex:native-1', now)
+    recordContextFill(db, d.id, 4200)
+    // Re-binding the exact same native id (e.g. compact/re-entry) must not wipe complete=1.
+    bindContextSession(db, 'codex', 'reentry-1', 'native-1')
+    expect(recentDeliveries(db, now)[0]).toMatchObject({
+      observed: true,
+      contextTokens: 4200,
+    })
+    // Re-binding to a genuinely new native id resets observation so the new thread is observed.
+    bindContextSession(db, 'codex', 'reentry-1', 'native-2')
+    expect(recentDeliveries(db, now)[0]?.observed).toBe(false)
+  })
+
+  it('recognizes agy and codex load tools in observeDelivery and exposes drop telemetry', () => {
+    const db = seeded()
+    const d = deliver(
+      db,
+      {
+        tool: 'agy',
+        role: 'builder',
+        project: 'sample',
+        session: 'agy-1',
+        sources: [
+          {
+            id: 'skill:/skills/review/SKILL.md',
+            title: 'Review skill',
+            type: 'skill',
+            text: 'Skill body.',
+            required: true,
+          },
+          {
+            id: 'file:/sample/AGENTS.md',
+            title: 'Agents doc',
+            type: 'file',
+            text: 'Agents rules.',
+            required: true,
+          },
+          { id: 'file:cut-optional', title: 'Cut block', type: 'file', text: 'z'.repeat(600) },
+        ],
+      },
+      { ...DELIVERY, tools: { ...DELIVERY.tools, agy: { budgetBytes: 400 } } },
+    )
+    recordDelivery(db, d, 'launch', now)
+    const listed = recentDeliveries(db, now)[0]
+    expect(listed).toBeDefined()
+    if (!listed) throw new Error('expected delivery')
+    expect(listed.budgetBytes).toBe(400)
+    expect(listed.cutCount).toBeGreaterThanOrEqual(1)
+    expect(listed.cutBytes).toBeGreaterThanOrEqual(600)
+
+    observeDelivery(
+      db,
+      listed,
+      [
+        {
+          role: 'assistant',
+          kind: 'tool_call',
+          tool: 'view_file',
+          text: '/skills/review/SKILL.md',
+          at: now.getTime(),
+        },
+        {
+          role: 'assistant',
+          kind: 'tool_call',
+          tool: 'run_command',
+          text: 'cat /sample/AGENTS.md',
+          at: now.getTime(),
+        },
+      ],
+      true,
+      'agy:conv-1',
+      now,
+    )
+    const after = recentDeliveries(db, now)[0]
+    expect(after?.items.find((i) => i.type === 'skill')?.use).toBe('used')
+    expect(after?.items.find((i) => i.id === 'file:/sample/AGENTS.md')?.use).toBe('used')
+  })
+
+  it('supports fail-closed allowedProjects scoping and runs O(1) SQL queries in recentDeliveries', () => {
+    const db = seeded()
+    db.prepare('INSERT INTO project_permissions (project_id) VALUES (?)').run('beta')
+    for (let i = 0; i < 20; i++) add(db, `s-${i}`)
+    const beta = deliver(db, { tool: 'codex', role: 'builder', project: 'beta', session: 'b-1' })
+    const unscoped = deliver(db, { tool: 'codex', role: 'builder', project: null, session: 'u-1' })
+    recordDelivery(db, beta, 'launch', now)
+    recordDelivery(db, unscoped, 'launch', now)
+
+    expect(recentDeliveries(db, now, { allowedProjects: ['beta'] }).map((d) => d.project)).toEqual([
+      'beta',
+    ])
+    expect(recentDeliveries(db, now, { allowedProjects: [] })).toEqual([])
+
+    let queries = 0
+    const origPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      const stmt = origPrepare(sql)
+      const origAll = stmt.all
+      const origGet = stmt.get
+      const origRun = stmt.run
+      stmt.all = ((...args: unknown[]) => {
+        queries++
+        return Reflect.apply(origAll, stmt, args)
+      }) as typeof stmt.all
+      stmt.get = ((...args: unknown[]) => {
+        queries++
+        return Reflect.apply(origGet, stmt, args)
+      }) as typeof stmt.get
+      stmt.run = ((...args: unknown[]) => {
+        queries++
+        return Reflect.apply(origRun, stmt, args)
+      }) as typeof stmt.run
+      return stmt
+    }) as typeof db.prepare
+
+    const all = recentDeliveries(db, now)
+    expect(all).toHaveLength(22)
+    expect(queries).toBeLessThanOrEqual(5)
   })
 })

@@ -36,7 +36,7 @@ func urgent(text string) bool {
 
 // Pending is every inbox item for this agent: requests to me, acks of my requests, FYI notes, closed bare acks.
 func (h *Hook) Pending() []Item {
-	d := h.Cfg.loadDoc()
+	d := h.coordDoc()
 	mine := h.lineage().SelfIDs(h.ID)
 	var items []Item
 	for _, r := range h.ledger(d, time.Now().UTC()) {
@@ -205,6 +205,8 @@ func (h *Hook) throttled(event string) bool {
 // InboxHook is one inbox hook call. mode is "turn" (UserPromptSubmit, PostToolUse) or "stop"; provider the
 // harness (claude_code, codex, pi). It returns the text to show as context, or a Stop block reason.
 func (h *Hook) InboxHook(mode, provider string) (context, block string) {
+	h.beginCoordCache()
+	defer h.endCoordCache()
 	h.RecordAgent()
 	event := str(h.Payload["hook_event_name"])
 	worker := str(h.Payload["agent_id"])
@@ -230,7 +232,7 @@ func (h *Hook) InboxHook(mode, provider string) (context, block string) {
 	if subagent != "" || event == "SessionStart" || event == "SubagentStart" {
 		return extra(), ""
 	}
-	h.Cfg.Observe(h.ID, false, false, false) // registered every turn: an agent that only reads must stay addressable
+	h.observe(false, false, false) // registered every turn: an agent that only reads must stay addressable
 	h.AdoptWindowMessages()
 	agent := h.ID.AgentID
 	var rd *ride

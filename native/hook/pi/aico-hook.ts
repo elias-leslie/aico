@@ -21,6 +21,8 @@ import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const TIMEOUT_MS = 10_000;
+const TURN_INBOX_THROTTLE_MS = 15_000;
+const IDLE_INBOX_DEDUP_MS = 1_500;
 const CONNECTOR = /^mcp__.*(?:github|git).*/;
 
 type Answer = { deny?: string; context?: string; fault?: string };
@@ -74,6 +76,8 @@ export default function (pi: ExtensionAPI) {
 	let notice: string | undefined;
 	let inboxTimer: NodeJS.Timeout | undefined;
 	let inboxBusy = false;
+	let lastTurnInboxAt = 0;
+	let lastIdleInboxAt = 0;
 	let generation = 0;
 	const pending = new Map<string, string[]>();
 
@@ -83,8 +87,10 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const checkInbox = async (ctx: ExtensionContext, gen: number) => {
-		if (inboxBusy || !ctx.isIdle() || gen !== generation) return;
+		const now = Date.now();
+		if (inboxBusy || !ctx.isIdle() || gen !== generation || now - lastIdleInboxAt < IDLE_INBOX_DEDUP_MS) return;
 		inboxBusy = true;
+		lastIdleInboxAt = now;
 		try {
 			const { context } = await run(["inbox", "turn", "pi"], { ...base(ctx), hook_event_name: "PiIdle" });
 			if (context && gen === generation) pi.sendUserMessage(context, { deliverAs: "followUp" });
@@ -98,6 +104,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", async (event, ctx) => {
 		if (inboxTimer) clearInterval(inboxTimer);
 		generation += 1;
+		lastTurnInboxAt = 0;
+		lastIdleInboxAt = 0;
 		process.env.PI_SESSION_ID = ctx.sessionManager.getSessionId();
 		const answer = await run(["pi"], { ...base(ctx), hook_event_name: "SessionStart", source: event.reason === "new" ? "clear" : event.reason });
 		notice = answer.context ?? (answer.fault ? `${answer.fault}: session start (leases, startup brief) did not run.` : undefined);
@@ -136,19 +144,24 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("tool_result", async (event, ctx) => {
-		if (event.toolName === "bash") {
-			const answer = await run(["pi"], {
-				...base(ctx),
-				hook_event_name: "PostToolUse",
-				tool_name: "Bash",
-				tool_use_id: event.toolCallId,
-				tool_input: event.input,
-				tool_response: event.content,
-			});
-			later(event.toolCallId, answer.context);
-		}
-		const inbox = await run(["inbox", "turn", "pi"], { ...base(ctx), hook_event_name: "PostToolUse" });
-		later(event.toolCallId, inbox.context);
+		const now = Date.now();
+		const checkTurnInbox = now - lastTurnInboxAt >= TURN_INBOX_THROTTLE_MS;
+		if (checkTurnInbox) lastTurnInboxAt = now;
+		const bashPromise =
+			event.toolName === "bash"
+				? run(["pi"], {
+						...base(ctx),
+						hook_event_name: "PostToolUse",
+						tool_name: "Bash",
+						tool_use_id: event.toolCallId,
+						tool_input: event.input,
+						tool_response: event.content,
+					})
+				: null;
+		const inboxPromise = checkTurnInbox ? run(["inbox", "turn", "pi"], { ...base(ctx), hook_event_name: "PostToolUse" }) : null;
+		const [bashAnswer, inboxAnswer] = await Promise.all([bashPromise, inboxPromise]);
+		if (bashAnswer) later(event.toolCallId, bashAnswer.context);
+		if (inboxAnswer) later(event.toolCallId, inboxAnswer.context);
 		const lines = pending.get(event.toolCallId);
 		pending.delete(event.toolCallId);
 		if (lines?.length) return { content: [...event.content, ...lines.map((text) => ({ type: "text" as const, text }))] };

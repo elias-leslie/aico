@@ -77,7 +77,7 @@ func (h *Hook) disruption(target string, requests []string, run func([]string) (
 			pending = append(pending, str(r["to"]))
 		}
 	}
-	sessions := h.tetherSessions()
+	sessions, sessionsErr := h.tetherSessionsErr()
 	for _, id := range sortedKeysOfSessions(sessions) {
 		s := sessions[id]
 		if str(s["status"]) != "running" {
@@ -158,10 +158,7 @@ func (h *Hook) disruption(target string, requests []string, run func([]string) (
 		unknown = append(unknown, "Tether coordination unavailable")
 	}
 	// Session inventory is advisory: no unreadable inventory is represented as zero live agents.
-	var inventory struct {
-		Items []map[string]any `json:"items"`
-	}
-	if _, err := tetherCall("GET", "/v1/sessions", nil, &inventory); err != nil {
+	if sessionsErr != nil {
 		unknown = append(unknown, "Tether sessions unavailable")
 	}
 	for aid, row := range rows(h.lineage().doc, "identities") {

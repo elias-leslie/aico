@@ -229,14 +229,47 @@ export function reportContext(widgetId: string, tool: TuiSpec): void {
   void probeContext(widgetId, tool)
 }
 
-/** Re-probe every running session's context hook, one at a time, so a daemon
- * restart reports the same badge computed on live launch. */
+function hostProbeKey(tool: TuiSpec): string | null {
+  if (!tool.context || tool.context.kind === 'blank-slate' || tool.deliveredContext) return null
+  const envEntries = Object.entries(tool.env ?? {}).sort(([a], [b]) => a.localeCompare(b))
+  return JSON.stringify([tool.slug, tool.context.kind, tool.command[0] ?? '', envEntries])
+}
+
+/** Re-probe every running session's context hook, deduplicating identical host-level
+ * hook checks (such as Codex's app-server probe) across sessions during daemon restart. */
 export async function probeRunningContexts(): Promise<void> {
+  const hostProbes = new Map<string, Promise<ContextStatus>>()
   for (const row of listWidgets()) {
     if (isQuitting()) return
     if (cachedSessionStatus(row) !== 'running') continue
     const tool = withLastDelivery(sessionSpec(getTui(row.tool), row.projectRoot, row.id), row.id)
-    if (tool) await probeContext(row.id, tool)
+    if (!tool) continue
+    const key = hostProbeKey(tool)
+    if (!key) {
+      await probeContext(row.id, tool)
+      continue
+    }
+    let pending = hostProbes.get(key)
+    if (!pending) {
+      const baseTool: TuiSpec = tool.chosenInstructions
+        ? { ...tool, chosenInstructions: undefined }
+        : tool
+      pending = ensureContext(baseTool).catch((error) => ({
+        state: 'missing' as const,
+        detail: `post-launch context verification failed: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      }))
+      hostProbes.set(key, pending)
+    }
+    const base = await pending
+    const status: ContextStatus = tool.chosenInstructions
+      ? {
+          state: base.state,
+          detail: `${base.detail}. Chosen instructions: ${tool.chosenInstructions.label}.`,
+        }
+      : base
+    publishContextStatus(row.id, tool, status)
   }
 }
 

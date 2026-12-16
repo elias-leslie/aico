@@ -10,10 +10,12 @@ import (
 
 // Hook carries one hook call: the payload, who it acts for, and the policy.
 type Hook struct {
-	Cfg     Config
-	Payload map[string]any
-	ID      Identity
-	lin     *Lineage
+	Cfg        Config
+	Payload    map[string]any
+	ID         Identity
+	lin        *Lineage
+	coord      map[string]any
+	cacheDepth int
 	// Extra is text the inbox hook adds to what it shows on a turn event (the memory notice), set by the caller.
 	Extra func(event string) string
 }
@@ -22,15 +24,62 @@ func New(cfg Config, payload map[string]any) *Hook {
 	return &Hook{Cfg: cfg.withDefaults(), Payload: payload, ID: Resolve(payload)}
 }
 
+// beginCoordCache enables per-call _coord snapshot reuse until the matching endCoordCache returns.
+// Writes and CAS transactions bypass or clear the cache so callers never see stale state across operations.
+func (h *Hook) beginCoordCache() {
+	if h.cacheDepth == 0 {
+		h.coord = nil
+		h.lin = nil
+	}
+	h.cacheDepth++
+}
+
+func (h *Hook) endCoordCache() {
+	if h.cacheDepth > 0 {
+		h.cacheDepth--
+	}
+	if h.cacheDepth == 0 {
+		h.coord = nil
+		h.lin = nil
+	}
+}
+
+// coordDoc returns the cached _coord snapshot when inside a read-cache scope, else a fresh read.
+func (h *Hook) coordDoc() map[string]any {
+	if h.cacheDepth == 0 || inTxn(coordDoc) {
+		return h.Cfg.loadDoc()
+	}
+	if h.coord == nil {
+		h.coord = h.Cfg.loadDoc()
+	}
+	return h.coord
+}
+
+func (h *Hook) dropCoord() {
+	h.coord = nil
+	h.lin = nil
+}
+
+func (h *Hook) observe(reset, subagent, emit bool) []string {
+	lines, doc := h.Cfg.observeWithDoc(h.ID, reset, subagent, emit)
+	if h.cacheDepth > 0 {
+		h.coord = doc
+	} else {
+		h.coord = nil
+	}
+	h.lin = nil
+	return lines
+}
+
 func (h *Hook) lineage() Lineage {
 	if h.lin == nil {
-		l := h.Cfg.lineage(h.ID)
+		l := h.Cfg.lineageFromDoc(h.ID, h.coordDoc())
 		h.lin = &l
 	}
 	return *h.lin
 }
 
-func (h *Hook) relineage() { h.lin = nil }
+func (h *Hook) relineage() { h.dropCoord() }
 
 // ---------------------------------------------------------------- edits
 
@@ -86,7 +135,9 @@ func EditPaths(payload map[string]any) []string {
 // Edit is the PreToolUse edit hook: ("block", line) under a live op, else WARNING lines for foreign leases.
 // Every named path is leased to this agent and joins its writer set (advisory: the edit goes ahead).
 func (h *Hook) Edit() (blocked bool, text string) {
-	h.Cfg.Observe(h.ID, false, false, false)
+	h.beginCoordCache()
+	defer h.endCoordCache()
+	h.observe(false, false, false)
 	paths := EditPaths(h.Payload)
 	for _, p := range paths { // a blocked edit never happens: nothing is claimed before this pass
 		target := expandHome(p)
@@ -276,8 +327,9 @@ func (h *Hook) holderLine(project string, l Lease, root string) string {
 
 // Notices are the actionable coordination lines shown with a BLOCKED edit (coord.notices).
 func (h *Hook) Notices() []string {
-	out := h.Cfg.Observe(h.ID, false, false, true)
-	h.relineage()
+	h.beginCoordCache()
+	defer h.endCoordCache()
+	out := h.observe(false, false, true)
 	lin := h.lineage()
 	mine := lin.SelfIDs(h.ID)
 	addressed := func(to string) bool { return h.addresses(to, mine, lin.doc) }
@@ -334,6 +386,7 @@ func (h *Hook) Notices() []string {
 		}
 		return nil
 	})
+	h.dropCoord()
 	return append(out, lines...)
 }
 
@@ -399,6 +452,9 @@ func (h *Hook) popNotes(isMe func(string) bool) []string {
 		d["notes"] = kept
 		return h.Cfg.saveDoc(d)
 	})
+	if len(out) > 0 {
+		h.dropCoord()
+	}
 	return out
 }
 
@@ -407,14 +463,17 @@ func (h *Hook) popNotes(isMe func(string) bool) []string {
 // SessionStart registers the identity on its anchor; one line when a reset left work open (coord.session_start
 // without the startup brief, which the caller adds).
 func (h *Hook) SessionStart() []string {
+	h.beginCoordCache()
+	defer h.endCoordCache()
 	source := str(h.Payload["source"])
 	if source == "" {
 		source = str(h.Payload["reason"])
 	}
 	subagent := truthy(h.Payload["agent_id"]) || source == "resume" || source == "compact"
-	lines := h.Cfg.Observe(h.ID, true, subagent, true)
+	lines := h.observe(true, subagent, true)
 	if !truthy(h.Payload["agent_id"]) {
 		h.Cfg.MarkMain(h.ID)
+		h.dropCoord()
 		widget := h.ID.env["AICO_WIDGET_ID"]
 		if widget == "" {
 			widget = widgetFor(h.ID.Anchor)

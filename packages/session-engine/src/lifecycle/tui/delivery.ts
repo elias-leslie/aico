@@ -22,6 +22,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import {
   type Activity,
+  budgetHint,
   contextDbPath,
   type Database,
   deliver,
@@ -106,6 +107,18 @@ export interface DeliverySession {
   projectRoot: string | null
   sessionId: string
   coordinator: boolean
+  visibility?: 'private' | 'shared'
+  ownerEmail?: string | null
+}
+
+/** Optional overrides for in-flight transitions (e.g. switchProject before metadata commits)
+ * or collaborator visibility scoping. */
+export interface DeliveryOverrides {
+  projectId?: string | null
+  projectRoot?: string | null
+  visibility?: 'owner' | 'shared' | 'collaborator'
+  ownerEmail?: string | null
+  allowedProjects?: readonly string[] | null
 }
 
 /** What a delivery reads of the session catalog, passed in by the engine (the
@@ -146,12 +159,29 @@ function projectActivity(
   catalog: DeliveryCatalog,
   widgetId: string,
   project: string | null,
+  visibility?: 'owner' | 'shared' | 'collaborator',
+  ownerEmail?: string | null,
 ): Activity[] {
   if (!project) return []
+  const restricted = visibility === 'shared' || visibility === 'collaborator'
+  const caller = ownerEmail?.trim().toLowerCase() || null
   return catalog
     .sessions()
-    .filter((row) => row.id !== widgetId && row.projectId === project && row.name)
-    .map((row) => ({ at: row.createdAt, tool: row.tool, name: row.name as string }))
+    .filter((row) => {
+      if (row.id === widgetId || row.projectId !== project || !row.name) return false
+      if (!restricted) return true
+      if (row.visibility === 'private') return false
+      const rowOwner = row.ownerEmail?.trim().toLowerCase() || null
+      if (rowOwner && rowOwner !== caller) return false
+      return true
+    })
+    .map((row) => ({
+      at: row.createdAt,
+      tool: row.tool,
+      name: row.name as string,
+      ...(row.visibility ? { visibility: row.visibility } : {}),
+      ...(row.ownerEmail ? { ownerEmail: row.ownerEmail } : {}),
+    }))
 }
 
 /** The spec to launch with this launch's context delivery, when Aico delivers to
@@ -185,23 +215,24 @@ export async function withContextDelivery<T extends TuiSpec | undefined>(
   given: T,
   widgetId: string,
   deps: DeliveryDeps,
+  overrides?: DeliveryOverrides,
 ): Promise<T> {
+  const targetRoot =
+    overrides?.projectRoot !== undefined
+      ? overrides.projectRoot
+      : deps.catalog.widget(widgetId)?.projectRoot
   const spec =
     given?.contextDelivery && given.command.length
-      ? hookOrAsk(
-          given as TuiSpec,
-          given.contextDelivery,
-          deps.catalog.widget(widgetId)?.projectRoot,
-          deps.env,
-        )
+      ? hookOrAsk(given as TuiSpec, given.contextDelivery, targetRoot, deps.env)
       : given
-  return deliverInto(spec as T, widgetId, deps)
+  return deliverInto(spec as T, widgetId, deps, overrides)
 }
 
 async function deliverInto<T extends TuiSpec | undefined>(
   spec: T,
   widgetId: string,
   deps: DeliveryDeps,
+  overrides?: DeliveryOverrides,
 ): Promise<T> {
   const how = spec?.contextDelivery
   // A Blank Slate workspace launches with nothing added; a session entry runs in
@@ -219,33 +250,62 @@ async function deliverInto<T extends TuiSpec | undefined>(
       return spec
     }
     const now = deps.now()
+    const projectId = overrides?.projectId !== undefined ? overrides.projectId : row.projectId
+    const projectRoot =
+      overrides?.projectRoot !== undefined ? overrides.projectRoot : row.projectRoot
+    const role = deps.catalog.workRole(widgetId)
+    const visibility = overrides?.visibility
+    const ownerEmail = overrides?.ownerEmail ?? row.ownerEmail ?? null
+    const allowedProjects = overrides?.allowedProjects
     const chosen =
       how.kind === 'config' && how.key === spec.instructions?.key && spec.chosenInstructions
         ? readFileSync(spec.chosenInstructions.file, 'utf8')
         : null
+    const chosenSources =
+      chosen && spec.chosenInstructions
+        ? [
+            {
+              id: `file:${spec.chosenInstructions.file}`,
+              title: 'Session instructions',
+              type: 'file' as const,
+              text: chosen,
+              required: true,
+            },
+          ]
+        : undefined
+    // Detect Blank Slate roles before spawning the `st tools manifest` subprocess:
+    // deliver() discards tool-usage and activity for blank-slate roles anyway.
+    let blankRole = false
+    if (role) {
+      const probe = deliver(db, {
+        tool: spec.slug,
+        project: null,
+        role,
+        coordinator: row.coordinator,
+        sources: [{ id: 'probe:blank', title: 'probe', type: 'file', text: 'x' }],
+      })
+      blankRole =
+        !probe.sections.some((s) => s.id === 'probe:blank') &&
+        !probe.cut.some((s) => s.id === 'probe:blank')
+    }
     const delivery = deliver(db, {
       tool: spec.slug,
-      project: row.projectId,
+      project: projectId,
       session: row.sessionId,
-      role: deps.catalog.workRole(widgetId),
+      role,
       coordinator: row.coordinator,
-      toolUsage: await deps.toolUsage(row.projectRoot ?? undefined, row.projectId),
-      activity: projectActivity(deps.catalog, widgetId, row.projectId),
+      ...(visibility ? { visibility } : {}),
+      ...(ownerEmail ? { ownerEmail } : {}),
+      ...(allowedProjects !== undefined ? { allowedProjects } : {}),
+      ...(blankRole
+        ? {}
+        : {
+            toolUsage: await deps.toolUsage(projectRoot ?? undefined, projectId),
+            activity: projectActivity(deps.catalog, widgetId, projectId, visibility, ownerEmail),
+          }),
       ...(deps.registered ? { registered: deps.registered } : {}),
       now,
-      ...(chosen && spec.chosenInstructions
-        ? {
-            sources: [
-              {
-                id: `file:${spec.chosenInstructions.file}`,
-                title: 'Session instructions',
-                type: 'file' as const,
-                text: chosen,
-                required: true,
-              },
-            ],
-          }
-        : {}),
+      ...(chosenSources ? { sources: chosenSources } : {}),
     })
     // Codex takes one developer_instructions: the chosen instructions join the
     // delivery in it, after the context.
@@ -262,6 +322,20 @@ async function deliverInto<T extends TuiSpec | undefined>(
     recordDelivery(db, delivery, 'launch', now)
     for (const gap of delivery.missing)
       console.error(`[tether:delivery] ${widgetId}: no ${gap.id}: ${gap.reason}`)
+    if (delivery.cut.length > 0) {
+      const cutBytes = delivery.cut.reduce((sum, s) => sum + s.bytes, 0)
+      console.error(
+        `[tether:delivery] ${widgetId}: cut ${delivery.cut.length} section(s) (${cutBytes}B) under ${delivery.budget}B budget: ${delivery.cut.map((s) => s.id).join(', ')}`,
+      )
+    }
+    if (delivery.over) {
+      console.error(
+        `[tether:delivery] ${widgetId}: over budget (${delivery.bytes}B > ${delivery.budget}B)`,
+      )
+    }
+    // Operator-only telemetry (never injected into agent prompt).
+    const hint = budgetHint(db, delivery)
+    if (hint) console.warn(`[tether:delivery] ${widgetId}: ${hint}`)
     return { ...spec, deliveredContext: delivered }
   } catch (error) {
     console.error(

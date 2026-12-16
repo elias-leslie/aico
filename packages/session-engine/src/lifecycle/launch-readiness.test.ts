@@ -19,8 +19,8 @@ import { setLifecycleInstance } from './ownership'
 import { blankSlateBase } from './tui/blank-slate'
 import { bindToolSource, getTui } from './tui/registry'
 
-// Only the read-only command lookup may run. A regression must never allocate
-// a real tmux server or invoke systemd, even with a valid durability verdict.
+// Pure-Node PATH lookup needs zero subprocesses. A regression must never spawn
+// /bin/sh, allocate a tmux server, or invoke systemd.
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
   const unexpected = () => {
@@ -28,13 +28,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   }
   return {
     ...actual,
-    execFile: Object.assign(
-      vi.fn((file: string, ...args: unknown[]) => {
-        if (file !== '/bin/sh') return unexpected()
-        return Reflect.apply(actual.execFile, undefined, [file, ...args])
-      }),
-      { [promisify.custom]: unexpected },
-    ),
+    execFile: Object.assign(vi.fn(unexpected), { [promisify.custom]: unexpected }),
     execFileSync: unexpected,
     spawnSync: unexpected,
   }

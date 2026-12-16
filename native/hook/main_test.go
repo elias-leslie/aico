@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -553,5 +554,96 @@ func TestOwnerQuestionToolsAreRefusedWithTheTetherAskForm(t *testing.T) {
 		if deny, _ := verdict(t, runMain(t, "claude", call)); deny != "" {
 			t.Errorf("%s: want it allowed, got deny %q", call, deny)
 		}
+	}
+}
+
+// Under Tether launch delivery, in-process re-entry (compact/clear) and SubagentStart skip redundant
+// Node.js context delivery, startup brief, and codex app-server spawns while fresh startup keeps them all.
+func TestSessionStartSkipsRedundantReentryWork(t *testing.T) {
+	repo := sandbox(t)
+	cfg, err := loadConfig("data")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverLog := filepath.Join(repo, "deliver.log")
+	briefLog := filepath.Join(repo, "brief.log")
+	codexLog := filepath.Join(repo, "codex.log")
+
+	deliverStub := filepath.Join(repo, "deliver.sh")
+	briefStub := filepath.Join(repo, "brief.sh")
+	binDir := filepath.Join(repo, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(deliverStub, []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\n", deliverLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(briefStub, []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\n", briefLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexit 1\n", codexLog)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "gitleaks"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prePush := filepath.Join(repo, "pre-push")
+	if err := os.WriteFile(prePush, []byte(cfg.Publication.PrePushMarker), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Context.Command = []string{deliverStub}
+	cfg.StartupBrief.Command = []string{briefStub, "pulse", "--start"}
+	cfg.Publication.PrePushHook = prePush
+	t.Setenv("PATH", binDir+":/usr/bin:/bin")
+	t.Setenv("AICO_CONTEXT_DELIVERED", "deadbeef")
+	t.Setenv("AICO_CONTEXT_PID", strconv.Itoa(os.Getppid()))
+	t.Setenv("AICO_SESSION_ID", "aico-widget-01234567")
+
+	countLines := func(p string) int {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return 0
+		}
+		s := strings.TrimSpace(string(b))
+		if s == "" {
+			return 0
+		}
+		return len(strings.Split(s, "\n"))
+	}
+
+	// 1. SubagentStart under Tether delivery must skip deliverContext entirely.
+	sessionStart(cfg, "claude", "SubagentStart", map[string]any{
+		"hook_event_name": "SubagentStart", "session_id": "s-1", "agent_id": "sub-1", "cwd": repo,
+	})
+	if n := countLines(deliverLog); n != 0 {
+		t.Fatalf("SubagentStart under Tether spawned deliverContext %d times; want 0", n)
+	}
+
+	// 2. SessionStart(compact) must skip deliverContext, startupBrief, and publicationStatus (codex app-server).
+	sessionStart(cfg, "codex", "SessionStart", map[string]any{
+		"hook_event_name": "SessionStart", "source": "compact", "session_id": "s-1", "cwd": repo,
+	})
+	if countLines(deliverLog) != 0 || countLines(briefLog) != 0 || countLines(codexLog) != 0 {
+		t.Fatalf("compact spawned deliver=%d brief=%d codex=%d; want all 0",
+			countLines(deliverLog), countLines(briefLog), countLines(codexLog))
+	}
+
+	// 3. SessionStart(clear) skips publicationStatus (codex app-server), keeps startupBrief + deliverContext bind.
+	sessionStart(cfg, "codex", "SessionStart", map[string]any{
+		"hook_event_name": "SessionStart", "source": "clear", "session_id": "s-2", "cwd": repo,
+	})
+	if countLines(codexLog) != 0 {
+		t.Fatalf("clear spawned codex %d times; want 0", countLines(codexLog))
+	}
+	if countLines(briefLog) != 1 || countLines(deliverLog) != 1 {
+		t.Fatalf("clear spawned brief=%d deliver=%d; want 1, 1", countLines(briefLog), countLines(deliverLog))
+	}
+
+	// 4. Fresh SessionStart(startup) still verifies publicationStatus (codex app-server).
+	sessionStart(cfg, "codex", "SessionStart", map[string]any{
+		"hook_event_name": "SessionStart", "source": "startup", "session_id": "s-3", "cwd": repo,
+	})
+	if countLines(codexLog) != 1 {
+		t.Fatalf("fresh codex startup spawned codex %d times; want 1", countLines(codexLog))
 	}
 }

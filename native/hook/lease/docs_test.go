@@ -238,3 +238,60 @@ func TestImportLegacyMergesRows(t *testing.T) {
 		t.Fatalf("merged ledger: %v %v", msgs, idents)
 	}
 }
+
+// Steady-state InboxHook("turn") reuses one _coord snapshot across observe, adoption, ride-along, lineage and pending.
+func TestInboxHookReusesSingleCoordRead(t *testing.T) {
+	sandbox(t)
+	h := agent(sidA, "UserPromptSubmit")
+	h.ID.Anchor = "1:" + mustStart(t, 1)
+	h.ID.Harness = "claude_code"
+	t.Setenv("AICO_WIDGET_ID", "01234567")
+	// Warmup registers identity.
+	h.InboxHook("turn", "claude_code")
+	before := fake.Gets["_coord"]
+	h.InboxHook("turn", "claude_code")
+	if delta := fake.Gets["_coord"] - before; delta != 1 {
+		t.Fatalf("steady-state InboxHook read _coord %d times; want 1", delta)
+	}
+}
+
+// Provably read-only shell commands skip BashPre snapshots; any redirect, expansion, or mutating command keeps them.
+func TestReadOnlyCommandClassification(t *testing.T) {
+	for _, cmd := range []string{
+		"git status",
+		"git log -n 5 --oneline | head -n 3",
+		"rg TODO native/hook 2>&1",
+		"ls -la",
+		"cat README.md | wc -l",
+		"sed -n '1,10p' main.go",
+		"find . -name '*.go'",
+		"git branch --show-current",
+		"aico pulse",
+		"st sessions inbox",
+		"st lease --list",
+	} {
+		if !readOnlyCommand(map[string]any{"tool_input": map[string]any{"command": cmd}}) {
+			t.Errorf("expected read-only: %q", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"echo hi > out.txt",
+		"sed -i 's/a/b/' main.go",
+		"sort -o out.txt in.txt",
+		"find . -delete",
+		"find . -exec rm {} +",
+		"git checkout main",
+		"git branch feature",
+		"git add .",
+		"python3 -c 'open(\"x\",\"w\")'",
+		"ls $(touch x)",
+		"ls `touch x`",
+		"cat a.txt && touch b.txt",
+		"st lease native/hook/**",
+		"aico pulse --start",
+	} {
+		if readOnlyCommand(map[string]any{"tool_input": map[string]any{"command": cmd}}) {
+			t.Errorf("must NOT treat as read-only: %q", cmd)
+		}
+	}
+}

@@ -254,4 +254,71 @@ describe('auditContext', () => {
       db.close()
     }
   })
+
+  it('flags budget-cut drops, malformed policy JSON, and reasoning-scaffold boilerplate', () => {
+    const db = openContext(':memory:')
+    try {
+      putPrompt(
+        db,
+        makePrompt(
+          1,
+          'scaffolded',
+          [
+            'Think out loud in a <scratchpad> block and before every tool call, explain why.',
+            'Context is about 12,000 tokens (budget 8,000).',
+            'Code example ignored: `<thinking>`',
+          ].join('\n'),
+          { isGlobal: true, contextPolicy: { scope: 'global', activation: 'always' } },
+        ),
+        'seed',
+      )
+      putPrompt(
+        db,
+        makePrompt(2, 'big-optional', 'Optional global guidance. '.repeat(120), {
+          isGlobal: true,
+          kind: 'standard',
+          contextPolicy: { scope: 'global', activation: 'always' },
+        }),
+        'seed',
+      )
+      db.prepare(
+        `INSERT INTO prompts (slug, name, content, kind, is_global, context_policy, updated_at)
+         VALUES ('bad-policy', 'Bad Policy', 'Clean text.', 'standard', 1, '{not-json', ?)`,
+      ).run(NOW)
+
+      const customSettings: DeliveryConfig = {
+        ...DELIVERY,
+        tools: {
+          ...DELIVERY.tools,
+          'claude-code': { budgetBytes: 32768, hookBudgetBytes: 1200 },
+        },
+      }
+      const report = auditContext(db, { settings: customSettings })
+      const scaffolds = report.findings.filter((f) => f.kind === 'reasoning-scaffold')
+      expect(scaffolds).toHaveLength(1)
+      expect(scaffolds[0]?.matches).toEqual(
+        expect.arrayContaining([
+          '<scratchpad>',
+          'before every tool call, explain',
+          'context is about 12,000 tokens',
+          'think out loud',
+        ]),
+      )
+      expect(scaffolds[0]?.matches).not.toContain('<thinking>')
+
+      const malformed = report.findings.filter((f) => f.kind === 'malformed-policy')
+      expect(malformed).toHaveLength(1)
+      expect(malformed[0]?.target).toBe('prompt:bad-policy')
+
+      const cuts = report.findings.filter((f) => f.kind === 'budget-cut')
+      expect(cuts.some((f) => f.target === 'budget:claude-code:hook')).toBe(true)
+      const hookBudget = report.budgets.find(
+        (b) => b.tool === 'claude-code' && b.budgetKind === 'hook',
+      )
+      expect(hookBudget?.cutSections).toContain('prompt:big-optional')
+      expect(hookBudget?.cutBytes).toBeGreaterThan(0)
+    } finally {
+      db.close()
+    }
+  })
 })

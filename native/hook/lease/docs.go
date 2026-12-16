@@ -54,7 +54,18 @@ var (
 	docTx    = map[string]*txn{} // name -> the change this process has in progress
 	deadline time.Time           // the hook call's budget runs out (zero: no budget)
 	downErr  error               // the first call that got no answer; later calls fail at once
+
+	httpMu   sync.Mutex
+	httpSock string
+	httpCli  *http.Client
 )
+
+func inTxn(name string) bool {
+	docMu.Lock()
+	_, ok := docTx[name]
+	docMu.Unlock()
+	return ok
+}
 
 // SetBudget starts a hook call: its store calls share one time budget from start (0: none, the CLI verbs), and a
 // store that did not answer an earlier call is tried again.
@@ -94,11 +105,20 @@ func tetherSocket() string {
 
 func tetherHTTP() *http.Client {
 	sock := tetherSocket()
-	return &http.Client{Transport: &http.Transport{
-		DisableKeepAlives: true,
+	httpMu.Lock()
+	defer httpMu.Unlock()
+	if httpCli != nil && httpSock == sock {
+		return httpCli
+	}
+	httpSock = sock
+	httpCli = &http.Client{Transport: &http.Transport{
+		MaxIdleConns:        4,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     30 * time.Second,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", sock)
 		}}}
+	return httpCli
 }
 
 // tetherCall sends one JSON request; out (if any) takes the JSON answer. A status over 299 is an error that
