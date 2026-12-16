@@ -12,10 +12,11 @@ import {
   labIdentity,
   labPayload,
   loginMachine,
+  loginName,
   loginPage,
   loginPolicy,
 } from './logins'
-import { LoginClient } from './logins-client'
+import { LoginClient, loginPeers } from './logins-client'
 import { readUsersConfigSummary, type UsersConfigEntry } from './logins-scope'
 import { privateFile } from './secret-files'
 
@@ -55,6 +56,9 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
                                       fix notes, the kind (owner, not a site login), the login page, the site name
                                       or the programs lab run may hand it to; the login page is
                                       checked for a password field. Logged; prints what show prints
+  add NAME [--kind KIND]              save a new local login from a trusted issuer's stdout or hidden input.
+                                      API key (default), password or tool login. No replacement, sharing
+                                      or agent read access. Do not put values in commands or chat.
   set NAME [--kind KIND] [--notes TEXT] owner, hidden prompt; a tool's own grant, piped stdin. KIND: ${SETTABLE_KINDS}
   set NAME --account --username USER --login-url URL [--notes TEXT]
                                       account login (username, password, login page); the
@@ -78,13 +82,12 @@ Logins live in Aico's private secrets folder. Values enter through hidden input 
       counts as SCRIPT
 Who does what:
   Owner: saves usernames and passwords, removes logins, owns API, backup and tool keys.
-  Agents: fix everything else on a saved site login themselves, logged in its activity.
+  Personal agents can add a new local login from an authorized issuer and fix saved site settings.
   Coordinators and hunter coordinators: also give hunters test logins (assign), no owner step.
   Hunters (restricted roles): use test logins for their sites; a missing one is asked of their
   coordinator, never the owner. The owner's real accounts stay closed to them unless the owner
   marked that login hunters OK on the Logins page.
-Ask the owner (one tether ask create) only for a wrong or missing username or password, or a key
-that doesn't exist yet.`
+Ask the owner for missing authorization or a sign-in step. Never ask for a value in chat.`
 
 /** One command's lines of the usage above, so `aico logins edit --help` answers about edit. */
 function commandUsage(command: string): string {
@@ -308,6 +311,7 @@ export interface LoginsIo {
   coordinates(session: string, env: NodeJS.ProcessEnv): boolean
   /** Optional lookup for the session's trusted project id from Tether when env lacked it. */
   sessionProject?(session: string, env: NodeJS.ProcessEnv): string | undefined
+  localSession?(session: string, env: NodeJS.ProcessEnv): boolean
 }
 function tetherSessionRecord(
   session: string,
@@ -318,12 +322,17 @@ function tetherSessionRecord(
   ownerEmail?: unknown
   collaborator?: unknown
   userEmail?: unknown
+  id?: unknown
+  host?: unknown
+  status?: unknown
+  workRole?: unknown
 } | null {
   const answer = spawnSync('tether', ['--json', 'sessions', 'get', session], {
     env,
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'ignore'],
   })
+  if (answer.status !== 0) return null
   try {
     const parsed = JSON.parse(answer.stdout) as {
       coordinator?: unknown
@@ -428,6 +437,16 @@ function defaultIo(env: NodeJS.ProcessEnv): LoginsIo {
     probe: probeLoginPage,
     coordinates: tetherCoordinates,
     sessionProject: tetherSessionProject,
+    localSession: (id, environment) => {
+      const session = tetherSessionRecord(id, environment)
+      return (
+        session?.id === id &&
+        session.host == null &&
+        session.status === 'running' &&
+        session.collaborator !== true &&
+        !loginPolicy.restrictedRoles.includes(String(session.workRole))
+      )
+    },
     outputSafe: () => {
       if (process.stdout.isTTY) return false
       const stat = fstatSync(1)
@@ -569,6 +588,35 @@ async function editLogin({ rest, io, store, output, probe }: LoginRun): Promise<
 async function showLogin({ rest, io, store, output }: LoginRun): Promise<number> {
   if (rest.length !== 1) throw new LoginError('show needs a name')
   output(await store.details(rest[0], io.caller))
+  return 0
+}
+
+// Keep the value entirely off Fleet RPC, even if a different peer normally handles writes.
+async function addLogin({ rest, env, io, store, output }: LoginRun): Promise<number> {
+  const name = loginName(rest[0])
+  const kind = one(flags(rest.slice(1), ['--kind']), '--kind') ?? 'API key'
+  if (kind !== 'API key' && kind !== 'password' && kind !== 'tool login')
+    throw new LoginError('Use API key, password or tool login for a new local login')
+  const authority = loginPeers(env)
+  const { caller } = io
+  if (
+    !authority.full ||
+    authority.hosted ||
+    caller.collaborator ||
+    (!caller.owner &&
+      (!caller.personalOwnerAgent ||
+        !caller.session ||
+        loginPolicy.restrictedRoles.includes(caller.role) ||
+        !io.localSession?.(caller.session, env)))
+  )
+    throw new LoginError('Add a login on your personal Aico hub from a local owner session.')
+  const value = Buffer.from(await io.input())
+  try {
+    store.local.deposit(name, value, kind, caller)
+  } finally {
+    value.fill(0)
+  }
+  output({ name, kind, localOnly: true, saved: true })
   return 0
 }
 
@@ -820,6 +868,7 @@ const COMMANDS = new Map<string, (run: LoginRun) => Promise<number>>([
   ['allow', allowLogin],
   ['edit', editLogin],
   ['show', showLogin],
+  ['add', addLogin],
   ['set', saveLogin],
   ['rotate', saveLogin],
   ['get', getLogin],

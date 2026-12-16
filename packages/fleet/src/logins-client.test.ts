@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
 import { LoginStore, loginMachine } from './logins'
+import { runLogins } from './logins-cli'
 import { LoginClient, loginPeerRpc, loginRpc } from './logins-client'
 import { pushLoginGrants } from './logins-delivery'
 import { writePrivate } from './secret-files'
@@ -325,4 +326,76 @@ it('refuses loginPeerRpc from collaborator peers and never broadcasts login snap
   ) as { ok: boolean; error?: string }
   expect(deniedSync.ok).toBe(false)
   expect(deniedSync.error).toContain('Collaborator peers')
+})
+
+it('lets the owner’s local agent save a login without a read grant or Fleet transfer', async () => {
+  const env = environment(false)
+  const caller = {
+    role: 'agent',
+    machine: loginMachine(),
+    session: 'local',
+    personalOwnerAgent: true,
+  }
+  const value = 'fixture-for-one-time-delivery'
+  const input = vi.fn(async () => value)
+  const log: string[] = []
+  const write = (s: string) => {
+    log.push(s)
+  }
+  const execute = vi.fn(async () => 0)
+  const io = {
+    caller,
+    localSession: () => true,
+    out: write,
+    err: write,
+    input,
+    execute,
+    outputSafe: () => true,
+  }
+  expect(await runLogins(['add', 'records'], env, io)).toBe(0)
+  expect(JSON.parse(log[0])).toEqual({
+    name: 'records',
+    kind: 'API key',
+    saved: true,
+    localOnly: true,
+  })
+  expect(await runLogins(['add', 'records', '--kind', 'password'], env, io)).toBe(1)
+  expect(await runLogins(['get', 'records'], env, io)).toBe(1)
+  expect(await runLogins(['run', '--with', 'records=TOKEN', '--', 'command'], env, io)).toBe(1)
+  expect(execute).not.toHaveBeenCalled()
+  expect(new LoginStore(env).value('records', owner).toString()).toBe(value)
+  expect(log.join('')).not.toContain(value)
+  expect(mocks.exec).not.toHaveBeenCalled()
+})
+
+it('refuses agent writes from workers, unresolved or restricted sessions and unsafe options before accepting input', async () => {
+  const env = environment(false)
+  const caller = {
+    role: 'agent',
+    machine: loginMachine(),
+    session: 'local',
+    personalOwnerAgent: true,
+  }
+  const input = vi.fn(async () => 'unused')
+  const io = { caller, localSession: () => true, input, out: vi.fn(), err: vi.fn() }
+  const args = ['add', 'records']
+  expect(await runLogins(args, environment(true), io)).toBe(1)
+  expect(await runLogins(args, env, { ...io, localSession: () => false })).toBe(1)
+  for (const changes of [
+    { role: 'hunting' },
+    { collaborator: true },
+    { session: '' },
+    { personalOwnerAgent: false },
+  ])
+    expect(await runLogins(args, env, { ...io, caller: { ...caller, ...changes } })).toBe(1)
+  for (const opts of [
+    ['secret-argument'],
+    ['--role', 'agent'],
+    ['--kind', 'backup key'],
+    ['--replace'],
+  ])
+    expect(await runLogins([...args, ...opts], env, io)).toBe(1)
+  expect(io.err.mock.calls.flat().join('')).not.toContain('secret-argument')
+  expect(input).not.toHaveBeenCalled()
+  expect(mocks.exec).not.toHaveBeenCalled()
 })
