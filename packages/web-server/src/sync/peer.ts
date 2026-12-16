@@ -7,7 +7,8 @@ import type { BlobVariant } from '@aico/notes/blobs'
 import cursorHosts from '../../data/sync-cursor-hosts.json' with { type: 'json' }
 import type { ChangePage, Hello, PeerTransport } from './engine'
 
-// Only for sync cursors. Never use a database name to select grants or a socket.
+// Aico host names for sync cursors and already authenticated team peers.
+// Never use a database name to select Fleet grants or a socket.
 const storedHosts = new Map(Object.entries(cursorHosts))
 const aliases = new Set(storedHosts.values())
 

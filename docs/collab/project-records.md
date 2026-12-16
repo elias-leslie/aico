@@ -47,7 +47,9 @@ A collaborator using the web app must also sign in through Cloudflare Access, be
 
 On a single hub, **Team** appears for projects where the owner and at least one named collaborator share access. A local collaborator needs project access plus both view and review permissions for Changes. The chat stays on that hub.
 
-Adding a project to the records configuration gives it a separate room. This room uses the project members and trusted device aliases above. Earlier local conversations stay separate. Readers can follow along and set a status. Editors can send messages, choose who to notify and attach up to eight files. A notification draws attention to the message. Everyone in the project room can still read it. A mention of the hub owner also creates a quiet inbox entry, subject to Settings > Notifications.
+Adding a project to the records configuration gives it a separate room. This room uses the project members and trusted device aliases above. Original participants with current access can still open their earlier local messages and files in read-only history. They stay on the original hub. If the audience changes while composing a message, Aico stops the send so the writer can check the recipients.
+
+Readers can follow along and set a status. Editors can send messages, choose who to notify and attach up to eight files. A notification draws attention to the message. Everyone in the project room can still read it. A mention of the hub owner also creates a quiet inbox entry, subject to Settings > Notifications.
 
 **Send** publishes the message text, author, chosen recipients, date and random file IDs as signed records to the private repository. Offline messages wait on the sending hub. File contents and names stay on that hub. To let remote teammates open files, set the sending device's optional `hubUrl` to its trusted HTTPS origin on the receiving hubs. Use only an origin, without a path or trailing slash. Omit it if there is no trusted address. Opening an attachment still requires a current login and access to the room on the sending hub. A file never becomes readable through chat until its uploader sends it.
 

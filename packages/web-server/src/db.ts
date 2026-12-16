@@ -453,6 +453,11 @@ CREATE TABLE IF NOT EXISTS team_messages (
   scope TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, at INTEGER NOT NULL,
   version TEXT, data TEXT NOT NULL, PRIMARY KEY (scope,id)
 );
+CREATE INDEX IF NOT EXISTS team_messages_page ON team_messages(scope,at,id);
+CREATE TABLE IF NOT EXISTS team_local_audience (
+  scope TEXT NOT NULL, viewer TEXT NOT NULL, message TEXT NOT NULL,
+  PRIMARY KEY(scope,viewer,message)
+);
 CREATE TABLE IF NOT EXISTS team_reads (
   scope TEXT NOT NULL, reader TEXT NOT NULL, message TEXT NOT NULL,
   PRIMARY KEY (scope,reader,message)
@@ -495,6 +500,12 @@ CREATE TABLE IF NOT EXISTS project_settings (
   updated_at    TEXT NOT NULL
 );
 `
+
+// Signed messages belong to their approved repository audience. Local ones
+// additionally require the exact account that could read them when sent.
+const teamVisibility = `(m.version IS NOT NULL OR EXISTS (
+  SELECT 1 FROM team_local_audience AS a WHERE a.scope=m.scope AND a.viewer=? AND a.message=m.id
+))`
 
 export interface TeamMessage {
   id: string
@@ -2460,19 +2471,34 @@ export class WebStore {
       .all(scope) as { version: string; document: string }[]
   }
 
-  addTeamMessage(scope: string, row: TeamMessage) {
-    return !!this.db
-      .prepare(
-        'INSERT OR IGNORE INTO team_messages(scope,id,author,at,version,data) VALUES (?,?,?,?,?,?)',
-      )
-      .run(scope, row.id, row.author, row.at, row.version, row.data).changes
+  addTeamMessage(scope: string, row: TeamMessage, audience: string[]) {
+    return this.transaction(() => {
+      const saved = this.db
+        .prepare(
+          'INSERT OR IGNORE INTO team_messages(scope,id,author,at,version,data) VALUES (?,?,?,?,?,?)',
+        )
+        .run(scope, row.id, row.author, row.at, row.version, row.data).changes
+      if (saved && audience.length) {
+        const add = this.db.prepare(
+          'INSERT INTO team_local_audience(scope,viewer,message) VALUES (?,?,?)',
+        )
+        for (const viewer of audience) add.run(scope, viewer, row.id)
+      }
+      return !!saved
+    })
   }
 
-  teamHasFile(scope: string, id: string) {
+  teamHasHistory(scope: string, viewer: string) {
+    return !!this.db
+      .prepare('SELECT 1 FROM team_local_audience WHERE scope=? AND viewer=? LIMIT 1')
+      .get(scope, viewer)
+  }
+
+  teamHasFile(scope: string, id: string, viewer: string) {
     return !!this.db
       .prepare(`SELECT 1 FROM team_messages AS m,json_each(m.data,'$.local') AS f
-      WHERE m.scope=? AND json_extract(f.value,'$.id')=? LIMIT 1`)
-      .get(scope, id)
+      WHERE m.scope=? AND json_extract(f.value,'$.id')=? AND ${teamVisibility} LIMIT 1`)
+      .get(scope, id, viewer)
   }
 
   teamMessage(scope: string, id: string) {
@@ -2481,38 +2507,42 @@ export class WebStore {
       .get(scope, id)
   }
 
-  teamUnread(scope: string, reader: string) {
+  teamUnread(scope: string, reader: string, viewer: string) {
     const row = this.db
-      .prepare(`SELECT m.id, json_extract(m.data,'$.notify') AS recipients, count(*) OVER() AS unread
-      FROM team_messages AS m WHERE m.scope=? AND m.author!=? AND NOT EXISTS (
+      .prepare(`SELECT m.id, count(*) OVER() AS unread,
+      max(EXISTS(SELECT 1 FROM json_each(m.data,'$.notify') AS n WHERE n.value=?)) OVER() AS notified
+      FROM team_messages AS m WHERE m.scope=? AND m.author!=? AND ${teamVisibility} AND NOT EXISTS (
         SELECT 1 FROM team_reads AS r WHERE r.scope=m.scope AND r.message=m.id AND r.reader=?
       ) ORDER BY m.rowid DESC LIMIT 1`)
-      .get(scope, reader, reader)
+      .get(reader, scope, reader, viewer, reader)
     return {
       unread: Number(row?.unread ?? 0),
       latestId: row ? String(row.id) : null,
-      notified: row ? (JSON.parse(String(row.recipients)) as string[]).includes(reader) : false,
+      notified: !!row?.notified,
     }
   }
 
-  teamMessages(scope: string, reader: string) {
+  teamMessages(scope: string, reader: string, viewer: string, limit: number, before?: string) {
     return this.db
       .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state,
       m.author!=? AND r.message IS NULL AS unread FROM team_messages AS m
       LEFT JOIN team_reads AS r ON m.scope=r.scope AND m.id=r.message AND r.reader=?
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
-      WHERE m.scope=? ORDER BY m.rowid`)
-      .all(reader, reader, scope) as unknown as (TeamMessage & {
+      WHERE m.scope=? AND ${teamVisibility}
+      ${before ? 'AND (m.at,m.id)<(SELECT at,id FROM team_messages WHERE scope=? AND id=?)' : ''}
+      ORDER BY m.at DESC,m.id DESC LIMIT ?`)
+      .all(reader, reader, scope, viewer, ...(before ? [scope, before] : []), limit)
+      .reverse() as unknown as (TeamMessage & {
       unread: number
       state: ProjectRecordRow['state'] | 'local'
     })[]
   }
 
-  readTeamMessages(scope: string, reader: string, ids: string[]) {
+  readTeamMessages(scope: string, reader: string, viewer: string, ids: string[]) {
     this.transaction(() => {
       const mark = this.db.prepare(`INSERT OR IGNORE INTO team_reads(scope,reader,message)
-        SELECT scope,?,id FROM team_messages WHERE scope=? AND id=? AND author!=?`)
-      for (const id of ids) mark.run(reader, scope, id, reader)
+        SELECT scope,?,id FROM team_messages AS m WHERE scope=? AND id=? AND author!=? AND ${teamVisibility}`)
+      for (const id of ids) mark.run(reader, scope, id, reader, viewer)
     })
   }
 

@@ -31,7 +31,7 @@ import {
   type SyncRowFilter,
 } from './engine'
 import { type LoopSyncPeer, SyncLoop } from './loop'
-import { unixPeer } from './peer'
+import { cursorHost, unixPeer } from './peer'
 import { createSyncServer, listenUnix } from './server'
 
 export interface Sync {
@@ -336,7 +336,12 @@ export function startSync(options: {
     requireAuthenticatedPeer: true,
     team:
       options.team &&
-      ((name, id, repo) => options.team?.(name, teamPins().get(name) ?? '', id, repo)),
+      ((name, id, repo) => {
+        const pin = teamPins().get(name)
+        // The Fleet name owns the grants and key. Only the records lookup
+        // uses the corresponding Aico host name.
+        return options.team?.(cursorHost(name), pin ?? '', id, repo)
+      }),
     allowedDatabases: (peer) => {
       const { policies } = readLiveSyncPolicies(config, process.env)
       return allowedDatabasesForPeer(peer, policies, config.hostName)
@@ -369,7 +374,7 @@ export function startSync(options: {
           return []
         return [
           {
-            name: peer.name,
+            name: cursorHost(peer.name),
             pin,
             read: () =>
               unixPeer(peer.socket, { idleMs: config.sync.idleMs, fleetPeer: peer.name }).team(

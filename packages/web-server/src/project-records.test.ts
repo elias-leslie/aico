@@ -118,7 +118,7 @@ function fixture() {
       identity: { key: keys[hostName].privateKey, publicKey: devices[hostName].publicKey },
       now: () => clock,
     })
-    async function chat() {
+    async function chat(pageSize?: number) {
       const sessions: Partial<SessionDescriptor>[] = []
       const peers: { name: string; pin: string; read: () => Promise<unknown> }[] = []
       const receive = vi.fn<(notice: unknown, via: 'local') => unknown>()
@@ -127,6 +127,7 @@ function fixture() {
         hostName,
         dataDir,
         maxBytes: 4096,
+        pageSize,
         records: controls,
         users: () => users,
         registry: { get: (id) => (id === project.id ? project : null), list: () => [project] },
@@ -153,6 +154,12 @@ function fixture() {
         path = '/projects/app/team',
       ) {
         caller = user
+        if (input && typeof input === 'object' && status !== 403) {
+          const { roomId } = await request(undefined, user)
+          if (input instanceof FormData) {
+            if (!path.includes('?')) path += '?roomId=' + roomId
+          } else input = { roomId, ...input }
+        }
         const response = await fetch(
           base + path,
           input
@@ -711,7 +718,15 @@ it('keeps a local project room private, marks reads per person and expires each 
   expect(parseNotice(notification)).toMatchObject({ source: 'project-chat', push: 'tray' })
   expect(JSON.stringify(notification)).not.toContain(send.text)
   expect((await unread()).projects).toEqual([
-    { id: 'app', name: 'App', online: 0, unread: 1, latestId: send.id, notified: true },
+    {
+      id: 'app',
+      roomId: expect.any(String),
+      name: 'App',
+      online: 0,
+      unread: 1,
+      latestId: send.id,
+      notified: true,
+    },
   ])
   expect((await request({ action: 'read', ids: [send.id] })).unread).toBe(0)
   expect((await unread(reader)).projects[0]).toMatchObject({ unread: 1, notified: false })
@@ -790,7 +805,7 @@ it('delivers signed messages and mentions across offline hubs and keeps the actu
   await beta.request({ action: 'send', text: 'Checked', id: randomUUID(), notify: ['ali'] })
   await b.call(sync)
   await a.call(sync)
-  expect((await alpha.request(undefined, editor)).messages[1]).toMatchObject({
+  expect((await alpha.request(undefined, editor)).messages[0]).toMatchObject({
     text: 'Checked',
     notified: true,
   })
@@ -893,4 +908,86 @@ it('reads local status and unread counts without initiating a remote exchange', 
   } finally {
     a.controls.stop()
   }
+})
+
+it('guards drafts against changed recipients and keeps earlier local messages and files with their original readers', async () => {
+  const { hub, users } = fixture()
+  const a = hub('alpha')
+  const { request, local } = await a.chat()
+  local()
+  const roster = (members: RequestUser[]) =>
+    users.replace({ users: members.map((u) => ({ ...u, email: u.email! })) })
+  roster([owner, editor])
+  const { roomId } = await request()
+  const path = '/projects/app/team'
+  const form = new FormData()
+  form.append('file', new Blob(['early text'], { type: 'text/plain' }), 'early.txt')
+  const file = await request(form, owner, 200, path + '/files')
+  const send = {
+    action: 'send',
+    id: randomUUID(),
+    text: 'Before enrollment',
+    roomId,
+    attachments: [file.id],
+  }
+  await request(send)
+  await request({ action: 'heartbeat', active: true, focus: 'Early draft', roomId })
+  roster([owner, editor, reader])
+  await request({ ...send, id: randomUUID() }, owner, 409)
+  await request(form, owner, 409, path + '/files?roomId=' + roomId)
+  await request({ action: 'heartbeat', active: true, focus: 'New', roomId }, owner, 409)
+  const newReader = await request(undefined, reader)
+  expect(newReader.messages).toEqual([])
+  expect(newReader.members[0].focus).toBeNull()
+  await request(undefined, reader, 403, path + '/files/' + file.id)
+  a.configure()
+  const current = await request()
+  expect(current).toMatchObject({ messages: [], localHistory: true })
+  await request({ ...send, id: randomUUID() }, owner, 409)
+  await request({ action: 'read', roomId, ids: [send.id] }, owner, 409)
+  await request(undefined, owner, 409, path + '/history?local=1&roomId=' + roomId)
+  const history = async (user: RequestUser) =>
+    request(
+      undefined,
+      user,
+      200,
+      path + '/history?local=1&roomId=' + (await request(undefined, user)).roomId,
+    )
+  expect((await history(editor)).messages).toMatchObject([
+    { text: send.text, attachments: [file], unread: false, notified: false },
+  ])
+  expect((await request(undefined, reader)).localHistory).toBe(false)
+  expect((await history(reader)).messages).toEqual([])
+  await request(undefined, reader, 403, path + '/files/' + file.id)
+  expect(await request(undefined, editor, 200, path + '/files/' + file.id)).toBe('early text')
+  expect(a.store.projectRecords('app:1234')).toEqual([])
+})
+
+it('pages by date and ID, tracks new arrivals separately, and reuses unchanged chat on heartbeat', async () => {
+  const { hub } = fixture()
+  const { request, local, unread } = await hub('alpha').chat(2)
+  local()
+  const ids = [randomUUID(), randomUUID(), randomUUID()].sort()
+  for (const id of [ids[1], ids[2], ids[0]]) {
+    await request(
+      { action: 'send', text: id.slice(0, 8), id, notify: id === ids[1] ? ['owner'] : [] },
+      editor,
+    )
+  }
+  const view = await request()
+  expect(view).toMatchObject({ older: true, unread: 3, messages: [{ id: ids[1] }, { id: ids[2] }] })
+  const summary = (await unread()).projects[0]
+  expect(summary).toMatchObject({ latestId: ids[0], notified: true, unread: 3 })
+  const pulse = { action: 'heartbeat', active: true, knownRevision: view.revision }
+  expect(await request(pulse)).toMatchObject({ unchanged: true, messages: [] })
+  const history = await request(
+    undefined,
+    owner,
+    200,
+    '/projects/app/team/history?before=' + ids[1] + '&roomId=' + view.roomId,
+  )
+  expect(history).toMatchObject({ older: false, messages: [{ id: ids[0] }] })
+  await request({ action: 'read', ids: [ids[1]] })
+  expect(await request(pulse)).toMatchObject({ unchanged: false, unread: 2 })
+  expect((await unread()).projects[0].notified).toBe(false)
 })

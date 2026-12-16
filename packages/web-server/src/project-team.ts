@@ -49,9 +49,13 @@ interface Deps {
   now?: () => number
   heartbeatMs?: number
   refreshMs?: number
+  pageSize?: number
 }
 interface Room {
   id: string
+  roomId: string
+  audienceId: string
+  viewer: string
   scope: string
   config?: RecordProject
   me: string
@@ -61,6 +65,7 @@ interface Room {
   emails: Map<string, string>
 }
 interface Pulse {
+  audienceId: string
   active: boolean
   at: number
   focus: string | null
@@ -77,6 +82,15 @@ interface Stored {
 
 const denied = () => new HttpError(403, 'You don’t have access to this project chat.')
 const access = { collaborator: true }
+const localScope = (id: string) => ':hub:' + id
+const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex')
+function confirmAudience(team: Room, roomId: unknown) {
+  if (team.roomId !== roomId)
+    throw new HttpError(
+      409,
+      'This project team changed. Check the current audience before sending.',
+    )
+}
 const localId = (project: string, email: string) =>
   createHash('sha256')
     .update(project + '\0' + email)
@@ -102,6 +116,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const now = deps.now ?? Date.now
   const heartbeatMs = deps.heartbeatMs ?? 5000
   const refreshMs = deps.refreshMs ?? 30000
+  const pageSize = deps.pageSize ?? 50
   const live = new Map<string, Map<string, Pulse>>()
   const refresh = new Map<string, number>()
   const peerReads = new Set<string>()
@@ -158,11 +173,26 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       throw denied()
     const me = account?.author ?? (collaborator ? emails.get(user.email!.toLowerCase()) : owner)
     if (!me || !names.has(me) || (!config && names.size < 2)) throw denied()
+    const email = user?.email?.toLowerCase()
+    const viewer =
+      email && (!collaborator || (canViewChanges(user) && canReviewChanges(user)))
+        ? localId(id, email)
+        : ''
+    const scope = config?.scope ?? localScope(id)
+    const devices =
+      config &&
+      [...config.devices]
+        .filter(([, d]) => active(d, now()))
+        .map(([name, d]) => [name, d.id, d.role, [...d.authors].sort(), d.hubUrl])
+        .sort()
+    const audienceId = digest([scope, owner, config?.repoUrl, devices, [...emails].sort()])
+    const roomId = digest([audienceId, me, viewer])
     return {
       id,
-      // Signed scopes start with a valid project ID. No local room can
-      // overlap them, even for a project named "hub" or a numeric ID.
-      scope: config?.scope ?? ':hub:' + id,
+      roomId,
+      audienceId,
+      viewer,
+      scope,
       config,
       me,
       canSend: account?.canEdit ?? true,
@@ -178,15 +208,25 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     access,
     authorize(ctx) {
       const team = room(ctx.params.id, ctx.user)
-      if (ctx.req.method === 'POST' && !team.canSend) throw denied()
-      if (ctx.req.method === 'GET' && !store.teamHasFile(team.scope, ctx.params.fileId))
+      if (ctx.req.method === 'POST') {
+        if (!team.canSend) throw denied()
+        confirmAudience(team, ctx.query.get('roomId'))
+      }
+      if (
+        ctx.req.method === 'GET' &&
+        !store.teamHasFile(team.scope, ctx.params.fileId, team.viewer) &&
+        !(team.config && store.teamHasFile(localScope(team.id), ctx.params.fileId, team.viewer))
+      )
         throw denied()
       return team.scope + ':' + team.me
     },
   })
 
   function insert(team: Room, row: Omit<TeamMessage, 'data'>, data: Stored) {
-    const saved = store.addTeamMessage(team.scope, { ...row, data: JSON.stringify(data) })
+    const audience = team.config
+      ? []
+      : [...team.emails.keys()].map((email) => localId(team.id, email))
+    const saved = store.addTeamMessage(team.scope, { ...row, data: JSON.stringify(data) }, audience)
     if (!saved || row.author === team.owner || !data.notify.includes(team.owner)) return
     // A single quiet tray entry per explicitly addressed owner. Settings
     // still controls delivery. Never include message text or filenames.
@@ -256,6 +296,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     for (const [id, pulse] of views) {
       const signer = pulse.peer && team.config?.devices.get(pulse.peer)
       if (
+        pulse.audienceId !== team.audienceId ||
         now() - pulse.at >= heartbeatMs * 6 ||
         !team.names.has(pulse.author) ||
         (pulse.peer &&
@@ -278,17 +319,24 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return found
   }
 
-  function refreshRoom(team: Room) {
+  function refreshRoom(team: Room, exchange: boolean) {
     const cfg = team.config
     if (!cfg) return
-    if (now() - (refresh.get(team.scope) ?? -Infinity) >= refreshMs) {
+    if (exchange && now() - (refresh.get(team.scope) ?? -Infinity) >= refreshMs) {
       refresh.set(team.scope, now())
       records.refreshChat(team.id)
     }
     for (const { name, pin, read } of deps.teamPeers(team.id, cfg.repoId)) {
       const device = cfg.devices.get(name)
       const key = team.scope + ':' + name
-      if (!active(device, now()) || device.id !== pin || peerReads.has(key)) continue
+      if (
+        !active(device, now()) ||
+        device.id !== pin ||
+        peerReads.has(key) ||
+        now() - (refresh.get(key) ?? -Infinity) < heartbeatMs
+      )
+        continue
+      refresh.set(key, now())
       peerReads.add(key)
       void read()
         .then((raw) => {
@@ -296,7 +344,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           const current = room(team.id)
           const grant = current.config?.devices.get(name)
           if (
-            current.scope !== team.scope ||
+            current.audienceId !== team.audienceId ||
             !active(grant, now()) ||
             grant.id !== pin ||
             !Array.isArray(packet.members)
@@ -313,6 +361,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             )
               continue
             views.set('peer:' + name + ':' + author, {
+              audienceId: current.audienceId,
               author,
               active,
               at: now(),
@@ -321,6 +370,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             })
           }
           if (
+            exchange &&
             typeof packet.tip === 'string' &&
             /^[a-f0-9]{40}$/.test(packet.tip) &&
             packet.tip !== announcedTips.get(key) &&
@@ -351,6 +401,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   function send(team: Room, user: RequestUser | undefined, body: Record<string, unknown>) {
     if (!team.canSend) throw denied()
+    confirmAudience(team, body.roomId)
     const id = requiredString(body, 'id', { pattern: recordId })
     const text = requiredString(body, 'text', { max: 4000 }).trim()
     plainText(text)
@@ -403,7 +454,31 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
-  async function snapshot(ctx: RequestContext) {
+  function page(team: Room, before?: string, local = false) {
+    const scope = local ? localScope(team.id) : team.scope
+    const rows = store.teamMessages(scope, team.me, team.viewer, pageSize + 1, before)
+    const older = rows.length > pageSize
+    if (older) rows.shift()
+    const messages = rows.map((row) => {
+      const item = message(team, row)
+      if (!local) return item
+      const member =
+        row.author === 'owner'
+          ? team.owner
+          : [...team.emails].find(([email]) => localId(team.id, email) === row.author)?.[1]
+      return {
+        ...item,
+        author: member ?? row.author,
+        name: member ? team.names.get(member) : 'Former member',
+        unread: false,
+        notified: false,
+        mentions: [],
+      }
+    })
+    return { messages, older }
+  }
+
+  async function snapshot(ctx: RequestContext, knownRevision?: unknown) {
     const {
       user,
       params: { id },
@@ -446,15 +521,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         sessions: visible,
       }
     })
-    const messages = store.teamMessages(team.scope, team.me).map((row) => message(team, row))
+    const { messages, older } = page(team)
+    const revision = digest([team.roomId, messages])
+    const unchanged = revision === knownRevision
     return {
       enabled: true,
+      roomId: team.roomId,
+      revision,
+      unchanged,
+      older,
+      localHistory: !!team.config && store.teamHasHistory(localScope(id), team.viewer),
       me: team.me,
       canSend: team.canSend,
       remote: !!team.config,
       members,
-      messages,
-      unread: messages.filter((m) => m.unread).length,
+      messages: unchanged ? [] : messages,
+      unread: store.teamUnread(team.scope, team.me, team.viewer).unread,
       heartbeatMs,
     }
   }
@@ -462,12 +544,26 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const path = '/api/projects/:id/team'
   router.on('GET', path, snapshot, access)
   router.on(
+    'GET',
+    path + '/history',
+    (ctx) => {
+      const team = room(ctx.params.id, ctx.user)
+      confirmAudience(team, ctx.query.get('roomId'))
+      const local = ctx.query.get('local') === '1'
+      if (local && !team.config) throw denied()
+      return page(team, ctx.query.get('before') ?? undefined, local)
+    },
+    access,
+  )
+  router.on(
     'POST',
     path,
     async (ctx) => {
       const body = objectBody(await ctx.body())
       const team = room(ctx.params.id, ctx.user)
       const { action } = body
+      if (action === 'read' || (action === 'heartbeat' && body.focus !== undefined))
+        confirmAudience(team, body.roomId)
       if (action === 'heartbeat' || action === 'leave') {
         const views = pulses(team)
         const view =
@@ -478,17 +574,19 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             throw new HttpError(422, 'Choose your availability.')
           const focus = optionalString(body, 'focus', { max: 160 })
           views.set(view, {
+            audienceId: team.audienceId,
             at: now(),
             author: team.me,
             active: body.active,
             focus: focus === undefined ? (views.get(view)?.focus ?? null) : focusText(focus),
           })
-          refreshRoom(team)
+          refreshRoom(team, true)
         }
       } else if (action === 'send') send(team, ctx.user, body)
-      else if (action === 'read') store.readTeamMessages(team.scope, team.me, stringList(body.ids))
+      else if (action === 'read')
+        store.readTeamMessages(team.scope, team.me, team.viewer, stringList(body.ids))
       else throw new HttpError(422, 'Unknown team action.')
-      return snapshot(ctx)
+      return snapshot(ctx, action === 'heartbeat' ? body.knownRevision : undefined)
     },
     access,
   )
@@ -513,15 +611,17 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             return []
           }
           deliver(team)
+          refreshRoom(team, false)
           const online = [...latest(team).values()].filter(
             (pulse) => pulse.active && pulse.author !== team.me,
           ).length
           return [
             {
               id: team.id,
+              roomId: team.roomId,
               name: project.name,
               online,
-              ...store.teamUnread(team.scope, team.me),
+              ...store.teamUnread(team.scope, team.me, team.viewer),
             },
           ]
         }),
