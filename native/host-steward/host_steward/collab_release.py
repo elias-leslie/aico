@@ -17,8 +17,9 @@ from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_der_public_key
 
+from host_steward.github_app import installation_token
 from host_steward.github_release import COMMIT, REPO, valid_id
-from host_steward.one_shot import Refused, credential, digest, unique_fields
+from host_steward.one_shot import Refused, credential, digest, private_record, unique_fields
 
 KIND = "collab-release"
 POLICY = "collab_release"
@@ -85,8 +86,8 @@ def staged(policy: dict, sequence: int, uid: int) -> tuple[dict, dict[str, bytes
 class Client:
     """Only the second, freshly verified snapshot is used for the uploads."""
 
-    def __init__(self, cfg: dict, token: str, files: dict[str, bytes]):
-        self.api, self.policy = cfg["github"], cfg[POLICY]
+    def __init__(self, api: dict, policy: dict, token: str, files: dict[str, bytes]):
+        self.api, self.policy = api, policy
         self.token, self.files = token, files
         self.base = f"/repos/{self.policy['repository']}"
 
@@ -106,11 +107,32 @@ class Client:
         finally:
             conn.close()
 
-    def channel(self) -> tuple[int, str]:
+    def channel(self, *, initial_draft: tuple[int, str] | None = None) -> tuple[int, str] | None:
         repo = self.request("")
-        if (repo["id"] != self.policy["repository_id"] or repo["full_name"] != self.policy["repository"]
+        if (not valid_id(repo["id"]) or repo["id"] != self.policy["repository_id"]
+                or repo["full_name"] != self.policy["repository"]
                 or repo["private"] is not True or repo["fork"] is not False or repo["archived"] is not False):
             raise Refused(FAILED)
+        if self.policy.get("allow_initial") is True:
+            # Two results suffice to disprove an empty channel or a sole draft.
+            # Never infer emptiness from a missing or inaccessible latest release.
+            releases = self.request("/releases?per_page=2")
+            if not isinstance(releases, list):
+                raise Refused(FAILED)
+            if initial_draft is not None:
+                rid, tag = initial_draft
+                if (len(releases) != 1 or not valid_id(releases[0]["id"]) or releases[0]["id"] != rid
+                        or releases[0]["tag_name"] != tag or releases[0]["draft"] is not True
+                        or releases[0]["prerelease"] is not False):
+                    raise Refused(UNCONFIRMED)
+                tags = self.request("/tags?per_page=2")
+                if not isinstance(tags, list) or (tags and (len(tags) != 1 or tags[0]["name"] != tag)):
+                    raise Refused(UNCONFIRMED)
+                return None
+            if not releases:
+                if self.request("/tags?per_page=2") != []:
+                    raise Refused(FAILED)
+                return None
         latest = self.request("/releases/latest")
         if (latest["draft"] is not False or latest["prerelease"] is not False or not valid_id(latest["id"])
                 or not re.fullmatch(r"collab-[1-9][0-9]*", latest["tag_name"])):
@@ -134,7 +156,7 @@ class Client:
 class Release:
     repository: str
     repository_id: int
-    previous: tuple[int, str]
+    previous: tuple[int, str] | None
     tag: str
     commit: str
     archive: str
@@ -149,8 +171,9 @@ class Release:
     @property
     def review(self) -> str:
         contents = "Aico and team tools" if self.team else "Aico only"
-        return (f"Publish {self.tag} as the latest private release of {self.repository}, "
-                f"replacing {self.previous[1]}. Collaborators with automatic updates can install it.\n"
+        action = (f"the latest private release of {self.repository}, replacing {self.previous[1]}"
+                  if self.previous else f"the first private release of {self.repository}")
+        return (f"Publish {self.tag} as {action}. Collaborators with automatic updates can install it.\n"
                 f"{contents} · {self.size} bytes\nCommit {self.commit}\nSHA-256 {self.archive}")
 
     def binding(self, agent: str) -> str:
@@ -167,35 +190,66 @@ class Release:
         for name, data in client.files.items():
             client.request(f"{path}/assets?name={name}", "POST", data)
         client.verify_release(client.request(path), rid, self.tag, draft=True)
-        if client.channel() != self.previous:
+        if client.channel(initial_draft=(rid, self.tag) if self.previous is None else None) != self.previous:
             raise Refused(UNCONFIRMED)
         client.request(path, "PATCH", {"draft": False, "make_latest": "true"})
         client.verify_release(client.request("/releases/latest"), rid, self.tag, draft=False)
 
 
+def channel_policy(default: dict, msg: dict) -> dict:
+    if "channel" not in msg:
+        return {key: value for key, value in default.items() if key != "channels"}
+    name = msg["channel"]
+    channels = default.get("channels")
+    if not isinstance(name, str) or not name or not isinstance(channels, dict):
+        raise Refused(FAILED)
+    row = channels.get(name)
+    if not isinstance(row, dict):
+        raise Refused(FAILED)
+    # Never inherit an identity, credential, signing key, staging path or initial release permission.
+    policy = {key: default.get(key) for key in ("upload_host", "max_archive_bytes")}
+    policy.update(row)
+    for key in ("repository", "credential", "stage_dir", "public_key", "upload_host"):
+        value = policy.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise Refused(FAILED)
+    if (not valid_id(policy.get("max_archive_bytes")) or not Path(policy["stage_dir"]).is_absolute()
+            or Path(policy["credential"]).name != policy["credential"] or policy["credential"] == ".."):
+        raise Refused(FAILED)
+    return policy
+
+
 def prepare(cfg: dict, msg: dict) -> tuple[Release, Client]:
-    if set(msg) != {"op", "sequence"} or msg["op"] != KIND or not valid_id(msg["sequence"]):
+    if (set(msg) - {"channel"} != {"op", "sequence"} or msg["op"] != KIND or not valid_id(msg["sequence"])):
         raise Refused("Expected a positive release sequence number.")
-    policy = cfg[POLICY]
-    if not REPO.fullmatch(policy["repository"]) or not valid_id(policy["repository_id"]):
+    policy = channel_policy(cfg[POLICY], msg)
+    if not REPO.fullmatch(policy["repository"]) or not valid_id(policy.get("repository_id")):
         raise Refused(FAILED)
     try:
         data, files = staged(policy, msg["sequence"], pwd.getpwnam(cfg["owner"]).pw_uid)
     except (OSError, KeyError, TypeError, ValueError, AttributeError, InvalidSignature, UnsupportedAlgorithm):
         raise Refused(INVALID) from None
+    use_app = "app_name" in policy
     try:
-        saved = credential(Path(cfg["token_dir"]) / policy["credential"])
-        if (saved["repository_id"] != policy["repository_id"] or not re.fullmatch(r"\S+", saved["token"])):
+        path = Path(cfg["token_dir"]) / policy["credential"]
+        saved = private_record(path) if use_app else credential(path)
+        if (not valid_id(saved["repository_id"]) or saved["repository_id"] != policy["repository_id"]
+                or (not use_app and not re.fullmatch(r"\S+", saved["token"]))):
             raise ValueError
     except (KeyError, OSError, ValueError):
+        if use_app:
+            raise Refused("Register the private GitHub App for this update channel first.") from None
         raise Refused("Missing or invalid dedicated collaborator release credential.") from None
-    client = Client(cfg, saved["token"], files)
+    # Bind approval to the installation key. Approval revalidation mints a new short-lived token.
+    token = installation_token(cfg["github"], policy, saved) if use_app else saved["token"]
+    client = Client(cfg["github"], policy, token, files)
     previous = client.channel()
     tag = f"collab-{msg['sequence']}"
-    if msg["sequence"] <= int(previous[1].removeprefix("collab-")):
+    if previous is not None and msg["sequence"] <= int(previous[1].removeprefix("collab-")):
         raise Refused("Choose a higher sequence than the latest stable release.")
     refs = client.request(f"/git/matching-refs/tags/{tag}")
-    if not isinstance(refs, list) or any(r["ref"] == f"refs/tags/{tag}" for r in refs):
+    if (not isinstance(refs, list) or (previous is None and refs)
+            or any(r["ref"] == f"refs/tags/{tag}" for r in refs)):
         raise Refused("That release tag is already in use.")
     proof = digest({"policy": policy, "credential": saved, "manifest": hashlib.sha256(files[MANIFEST]).hexdigest()})
     return Release(policy["repository"], policy["repository_id"], previous, tag, data["commit"],

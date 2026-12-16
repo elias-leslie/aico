@@ -96,3 +96,12 @@ stage_dir = "/home/kasadis/.local/state/aico/collab-publish"
 upload_host = "uploads.github.com"
 max_archive_bytes = 67108864
 apply_minutes = 2
+
+[collab_release.channels.seeyousunday]
+app_name = "SeeYouSunday Aico Updates"
+repository = "SeeYouSundayOrg/aico-releases"
+repository_id = 1499885181
+credential = "collab-release-seeyousunday.json"
+public_key = "MCowBQYDK2VwAyEAe8qsbpl4ITPrKwIem3UZn4EzpsS8c0p3GubgdywHARA="
+stage_dir = "/home/kasadis/.local/state/aico/collab-publish/seeyousunday"
+allow_initial = true

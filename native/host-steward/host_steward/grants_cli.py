@@ -49,6 +49,9 @@ def main(argv=None) -> int:
     release.add_argument("run_id", nargs="?")
     collab = sub.add_parser("collab-release", help="publish one staged, signed collaborator release")
     collab.add_argument("sequence", type=int, help="release number staged in the configured publish folder")
+    collab.add_argument("--channel", help="select a named private channel from the signed policy")
+    setup = sub.add_parser("setup-collab-release", help="register a private GitHub App for a named release channel")
+    setup.add_argument("channel")
     worker = sub.add_parser("worker-release", help="review a staged production version on this Aico hub")
     worker.add_argument("project")
     worker.add_argument("action", choices=["production", "rollback"])
@@ -73,6 +76,10 @@ def main(argv=None) -> int:
     run.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     try:
+        if args.op == "setup-collab-release":
+            from host_steward.github_app_setup import provision
+            provision(config(), args.channel)
+            return 0
         if args.op in ("list", "status"):
             out = call({"op": "list"})
             if not args.json:
@@ -81,6 +88,8 @@ def main(argv=None) -> int:
         elif args.op in ("worker-release", "collab-release"):
             if args.op == "collab-release":
                 msg = {"op": collab_release.KIND, "sequence": args.sequence}
+                if args.channel is not None:
+                    msg["channel"] = args.channel
             else:
                 msg = {"op": worker_release.KIND, "project": args.project, "action": args.action, "value": args.value}
             out = call(msg, pending=lambda row: print(json.dumps(row), file=sys.stderr, flush=True))

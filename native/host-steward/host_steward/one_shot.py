@@ -61,7 +61,7 @@ def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def credential(path: Path) -> dict:
+def private_record(path: Path) -> dict:
     # A fixed file under the service's private credential directory. Never a
     # caller-selected path, normal login, child environment or generic grant.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -70,7 +70,14 @@ def credential(path: Path) -> dict:
         if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077 or st.st_nlink != 1:
             raise Refused("Expected a private root-owned credential.")
         data = json.load(handle, object_pairs_hook=unique_fields)
-    if not isinstance(data, dict) or not isinstance(data.get("token"), str) or not data["token"].strip():
+    if not isinstance(data, dict):
+        raise Refused("Missing provider credential.")
+    return data
+
+
+def credential(path: Path) -> dict:
+    data = private_record(path)
+    if not isinstance(data.get("token"), str) or not data["token"].strip():
         raise Refused("Missing provider credential.")
     return data
 
