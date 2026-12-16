@@ -40,6 +40,7 @@ describe('manifest route', () => {
       name: 'Aico',
       display: 'standalone',
       start_url: '/',
+      launch_handler: { client_mode: 'focus-existing' },
     })
     expect(body.shortcuts).toEqual([
       { name: 'Log time', url: '/billing/log' },

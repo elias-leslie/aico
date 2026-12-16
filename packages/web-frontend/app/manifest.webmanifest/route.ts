@@ -19,6 +19,7 @@ const MANIFEST: MetadataRoute.Manifest = {
   start_url: '/',
   scope: '/',
   display: 'standalone',
+  launch_handler: { client_mode: 'focus-existing' },
   background_color: LANTERN_RIM,
   theme_color: LANTERN_RIM,
   shortcuts: [
