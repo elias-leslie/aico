@@ -32,7 +32,8 @@ def manifest(policy: dict, origin: str) -> dict:
         "url": f"{GITHUB}/{policy['repository']}",
         "redirect_url": origin + "/callback",
         "public": False,
-        "hook_attributes": {"active": False},
+        # GitHub requires a webhook URL whenever hook_attributes is present,
+        # even when active is false. This app receives no webhook events.
         "default_permissions": {"contents": "write"},
         "default_events": [],
     }

@@ -30,7 +30,7 @@ def test_manifest_requests_only_a_private_contents_writer():
     fields = setup.manifest(POLICY, ORIGIN)
     assert fields["name"] == POLICY["app_name"]
     assert fields["public"] is False
-    assert fields["hook_attributes"]["active"] is False
+    assert "hook_attributes" not in fields
     assert fields["redirect_url"] == f"{ORIGIN}/callback"
     assert fields["default_permissions"] == {"contents": "write"}
     assert not fields.get("default_events")
