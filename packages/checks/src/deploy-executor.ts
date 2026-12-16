@@ -256,7 +256,13 @@ async function reviewBuild(policy: Policy, revision: string, version: string) {
 
 async function execute() {
   const policy: Policy = JSON.parse(readFileSync('policy.json', 'utf8'))
-  const inputs: Record<string, string> = JSON.parse(env.DEPLOY_INPUTS ?? '')
+  // GitHub drops optional empty strings. Keep the receipt identical to the
+  // dispatch request without relaxing the client's comparison of any field.
+  const inputs: Record<string, string> = {
+    revision: '',
+    version: '',
+    ...JSON.parse(env.DEPLOY_INPUTS ?? ''),
+  }
   const { action, target, revision, version } = inputs
   const { GITHUB_RUN_ID: run, GITHUB_ACTOR: login, GITHUB_REPOSITORY: repo } = env
   requireProof(

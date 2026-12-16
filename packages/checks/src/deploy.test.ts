@@ -555,6 +555,24 @@ it('runs the isolated executor against provider fixtures, requires review and re
   expect(() => run({ REVIEWER: 'another' })).toThrow()
   expect(() => run({ GITHUB_RUN_ATTEMPT: '2' })).toThrow()
   expect(() => run({ PREVIEW_ONLY: 'true' })).toThrow()
+  // GitHub omits empty optional dispatch inputs from toJSON(inputs).
+  run({
+    DEPLOY_ENVIRONMENT: 'inspect-production',
+    DEPLOY_INPUTS: JSON.stringify({
+      ...inputs,
+      action: 'inspect',
+      revision: undefined,
+      version: undefined,
+    }),
+  })
+  const receipt = join(root, 'evidence.json')
+  expect(JSON.parse(readFileSync(receipt, 'utf8'))).toMatchObject({
+    action: 'inspect',
+    revision: '',
+    version: '',
+    active: current,
+  })
+  rmSync(receipt)
   expect(() => readFileSync(join(root, 'switch.json'))).toThrow()
   run({})
   expect(JSON.parse(readFileSync(join(root, 'switch.json'), 'utf8'))).toEqual({
