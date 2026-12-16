@@ -110,12 +110,16 @@ export function AicoReleasePanel({
   const badge = releaseStateBadge(release)
   const installedText = formatInstalledVersion(release)
   const availableText = formatAvailableVersion(release)
+  const hasNewerAvailable =
+    availableText !== null &&
+    availableText !== release.installed &&
+    (!release.availableCommit ||
+      release.availableCommit !== release.installedCommit)
   const showAvailable =
     availableText !== null &&
-    (release.state === 'Ready to update' ||
-      release.state === 'Deferred' ||
-      release.state === 'Pinned' ||
-      availableText !== release.installed)
+    (hasNewerAvailable ||
+      release.state === 'Ready to update' ||
+      release.state === 'Deferred')
   const opRunning = release.activeOp?.status === 'running' || aico.reconnecting
   const controlsDisabled = opRunning || aico.modeBusy || aico.opBusy
   const isPinned = release.mode === 'pinned' || release.state === 'Pinned'
@@ -125,7 +129,7 @@ export function AicoReleasePanel({
     release.enabled &&
     (release.state === 'Ready to update' ||
       release.state === 'Deferred' ||
-      Boolean(availableText))
+      (isPinned && hasNewerAvailable))
   const updateBlockedByBusy = release.busySessions > 0
   const updateDisabled = controlsDisabled || isPinned || updateBlockedByBusy
   const showRollbackButton = release.canRollback && !isPinned

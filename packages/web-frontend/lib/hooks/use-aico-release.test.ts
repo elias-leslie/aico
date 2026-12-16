@@ -314,4 +314,112 @@ describe('useAicoRelease and useLinkedReleases', () => {
       /Independent collaborator/,
     )
   })
+
+  it('ignores a stale in-flight peer refresh resolving after triggerPeerUpdate starts an op', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let peerGets = 0
+    let resolveStaleGet!: (res: Response) => void
+    const staleGetPromise = new Promise<Response>((resolve) => {
+      resolveStaleGet = resolve
+    })
+    const initial: LinkedPeersResponse = {
+      local: {
+        name: 'davion-sidarli',
+        commit: 'aaaaaabbbbbbccccccddddddeeeeeeffffff0000',
+        sequence: 3,
+        teamVersion: 2,
+        mode: 'disabled',
+      },
+      peers: [
+        {
+          name: 'aico',
+          hostname: 'aico',
+          kind: 'standby',
+          online: true,
+          hostState: 'connected',
+          managedByOwner: true,
+          canRemoteUpdate: true,
+          drift: 'behind',
+          installedCommit: '1111222233334444555566667777888899990000',
+          installedSequence: 2,
+          teamVersion: 1,
+          mode: 'auto',
+          pinReason: null,
+          available: '3-aaaaaabbbbbb',
+          observedAt: '2026-12-16T12:00:00Z',
+          detail: '',
+          activeOp: null,
+        },
+      ],
+    }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/releases/peers') {
+          peerGets += 1
+          if (peerGets === 1) return Response.json(initial)
+          if (peerGets === 2) return staleGetPromise
+          return Response.json({
+            ...initial,
+            peers: [
+              {
+                ...initial.peers[0]!,
+                drift: 'current',
+                installedCommit: 'aaaaaabbbbbbccccccddddddeeeeeeffffff0000',
+                installedSequence: 3,
+                activeOp: {
+                  id: 'rem-race',
+                  startedAt: '2026-12-16T12:05:00Z',
+                  status: 'done',
+                  detail: 'Updated.',
+                },
+              },
+            ],
+          })
+        }
+        if (
+          url === '/api/collab/releases/peers/aico/update' &&
+          init?.method === 'POST'
+        ) {
+          return Response.json(
+            {
+              id: 'rem-race',
+              host: 'aico',
+              status: 'running',
+              detail: 'Updating standby…',
+            },
+            { status: 202 },
+          )
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const { result } = renderHook(() => useLinkedReleases(true))
+    await waitFor(() => expect(result.current.peers).toHaveLength(1))
+
+    // Start an in-flight GET refresh, then trigger a remote update before it resolves.
+    const inFlightRefresh = result.current.refresh()
+    await act(async () => {
+      const ok = await result.current.triggerPeerUpdate('aico')
+      expect(ok).toBe(true)
+    })
+    expect(result.current.peers[0]?.activeOp?.status).toBe('running')
+
+    // Now the stale earlier GET (with activeOp: null) arrives — it must be ignored!
+    await act(async () => {
+      resolveStaleGet(Response.json(initial))
+      await inFlightRefresh
+    })
+    expect(result.current.peers[0]?.activeOp?.status).toBe('running')
+
+    // Polling continues and picks up the finished update on the next tick.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
+    })
+    expect(result.current.peers[0]?.drift).toBe('current')
+    expect(result.current.peers[0]?.activeOp?.status).toBe('done')
+  })
 })

@@ -524,4 +524,62 @@ describe('AicoReleasePanel', () => {
     expect(offRow).toHaveTextContent('Off')
     expect(offRow).not.toHaveTextContent(/failed|late/i)
   })
+
+  it('hides Available and Update now when state is Current or Pinned and available equals installed', async () => {
+    const sha = 'abcd1234ef567890abcd1234ef567890abcd1234'
+    let release = makeGuestRelease({
+      state: 'Current',
+      mode: 'manual',
+      installed: '3-abcd1234ef56',
+      installedCommit: sha,
+      installedSequence: 3,
+      available: '3-abcd1234ef56',
+      availableCommit: sha,
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input) === '/api/collab/release') {
+          return Response.json(release)
+        }
+        return Response.json({}, { status: 404 })
+      }),
+    )
+
+    const { rerender } = render(<AicoReleasePanel open refreshSignal={0} />)
+    expect(await screen.findByTestId('aico-release-state')).toHaveTextContent(
+      'Current',
+    )
+    expect(screen.getByTestId('aico-release-version')).toHaveTextContent(
+      'Installed abcd1234 · release #3',
+    )
+    expect(screen.getByTestId('aico-release-version')).not.toHaveTextContent(
+      /Available/,
+    )
+    expect(screen.queryByTestId('aico-release-update')).toBeNull()
+
+    // Also omit "→ Available" and Update now when pinned on the already-current release.
+    release = makeGuestRelease({
+      state: 'Pinned',
+      mode: 'pinned',
+      installed: '3-abcd1234ef56',
+      installedCommit: sha,
+      installedSequence: 3,
+      available: '3-abcd1234ef56',
+      availableCommit: sha,
+      pinnedVersion: '3-abcd1234ef56',
+      pinReason: 'Demo freeze',
+    })
+    rerender(<AicoReleasePanel open refreshSignal={1} />)
+    await waitFor(() =>
+      expect(screen.getByTestId('aico-release-state')).toHaveTextContent(
+        'Pinned',
+      ),
+    )
+    expect(screen.getByTestId('aico-release-version')).not.toHaveTextContent(
+      /Available/,
+    )
+    expect(screen.queryByTestId('aico-release-update')).toBeNull()
+  })
 })

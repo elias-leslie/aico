@@ -537,6 +537,7 @@ export function useLinkedReleases(enabled = true): UseLinkedReleasesResult {
     setPeersState({ busyHost: host, peerErrors: nextErrors })
     try {
       const res = await triggerOwnerPeerUpdate(host)
+      peersVersion += 1
       const nowIso = new Date().toISOString()
       setPeersState({
         busyHost: null,
