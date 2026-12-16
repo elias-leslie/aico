@@ -4,7 +4,7 @@ import { homedir, hostname, loadavg, uptime } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { aicoDataDir } from '@aico/shared/data-dir'
+import { aicoDataDir, localBackendPort } from '@aico/shared/data-dir'
 import { nearest } from '@aico/shared/suggest'
 import { readQuery } from '@aico/store'
 import { registryProjects } from '@aico/tasks'
@@ -139,8 +139,9 @@ const json = (value: unknown) =>
 export function apiBase(root: string, env: NodeJS.ProcessEnv): string {
   if (env.AICO_API_BASE) return env.AICO_API_BASE.replace(/\/$/, '')
   if (env.AICO_WEB_URL) return `${env.AICO_WEB_URL.replace(/\/$/, '')}/api`
-  const identity = JSON.parse(readFileSync(join(root, 'project.identity.json'), 'utf8'))
-  return `http://127.0.0.1:${env.AICO_WEB_PORT || identity.runtime.backend_port}/api`
+  const port = localBackendPort(env, join(root, 'project.identity.json'))
+  if (!port) throw new Error('Check the local Aico identity and backend port.')
+  return `http://127.0.0.1:${port}/api`
 }
 /** Guests can run a signed release or an earlier install from collab-join.sh.
  * A personal hub can have collaborators in users.json without being a guest. */

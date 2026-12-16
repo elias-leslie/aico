@@ -96,3 +96,35 @@ it('selects a linked preview checkout and refuses another project', () => {
   expect(selectedCheckout(root, preview)).toBe(preview)
   expect(() => selectedCheckout(root, join(home, 'another'))).toThrow()
 })
+
+it('reports an offline sync as incomplete and keeps record bodies and older versions out of lists', async () => {
+  const out = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const head = {
+    version: 'ver',
+    author: 'n',
+    at: 1,
+    state: 'saved',
+    data: { title: 'Pilot', body: 'long body' },
+  }
+  const item = { kind: 'note', id: 'a', heads: [head], history: [{ ...head, version: 'old' }] }
+  const file = join(home, 'identity.json')
+  writeFileSync(file, JSON.stringify({ runtime: { backend_port: 4400 } }))
+  const env = { AICO_IDENTITY_FILE: file }
+  const req = vi.fn(async () =>
+    Response.json({ enabled: true, state: 'off', pending: 1, records: [item] }),
+  )
+  expect(await recordRequest('site', 'sync', env, undefined, req)).toBe(1)
+  expect(req).toHaveBeenCalledWith(
+    'http://127.0.0.1:4400/api/projects/site/records',
+    expect.anything(),
+  )
+  const result = out.mock.calls[0][0]
+  expect(result).toContain('Pilot')
+  expect(result).not.toContain('long body')
+  expect(result).not.toContain('old')
+  expect(await recordRequest('site', 'list', env, undefined, req, { id: 'a' })).toBe(0)
+  expect(out.mock.calls[1][0]).toContain('long body')
+  expect(out.mock.calls[1][0]).not.toContain('old')
+  expect(await recordRequest('site', 'list', env, undefined, req, { history: true })).toBe(0)
+  expect(out.mock.calls[2][0]).toContain('old')
+})

@@ -14,7 +14,7 @@ import { openTasksDb } from '@aico/tasks'
 import { afterEach, describe, expect, it } from 'vitest'
 import config from '../data/cli.json' with { type: 'json' }
 import { catalog, extensionEnvironment, parseBinding, passiveHelp } from './extensions'
-import { main, monitorSummary, NATIVE } from './main'
+import { apiBase, main, monitorSummary, NATIVE } from './main'
 
 const root = resolve('.')
 const scratch: string[] = []
@@ -1318,4 +1318,15 @@ describe('the launcher', () => {
     )
     expect([...NATIVE].filter((verb) => !routed.has(verb))).toEqual([])
   })
+})
+
+it('uses the local guest identity for private operations and respects explicit overrides', () => {
+  const home = temp()
+  mkdirSync(join(home, '.config/aico'), { recursive: true })
+  writeFileSync(
+    join(home, '.config/aico/identity.json'),
+    JSON.stringify({ runtime: { backend_port: 4231 } }),
+  )
+  expect(apiBase(root, { HOME: home })).toBe('http://127.0.0.1:4231/api')
+  expect(apiBase(root, { HOME: home, AICO_WEB_PORT: '4444' })).toBe('http://127.0.0.1:4444/api')
 })

@@ -14,7 +14,7 @@ st -P PROJECT delivery status|history [--target mine|review|production]
 st -P PROJECT delivery production --revision FULL_SHA
 st -P PROJECT delivery rollback --target mine|review|production --version VERSION
 Use the selected project's checked worktree. Production changes require owner approval.`,
-  records: `st -P PROJECT records list|sync
+  records: `st -P PROJECT records list|sync [--kind KIND] [--id ID] [--full | --history]
 st -P PROJECT records save|remove|share < record.json
 Save a new item with {"kind":"decision","data":{"title":"Pilot","body":"Start with volunteers."}}
 Include id and parents (all current version hashes) for edits and removals.
@@ -82,12 +82,47 @@ export function productionIntent(args: string[]) {
   throw new Error('Invalid production request')
 }
 
+type RecordView = { kind?: string; id?: string; full?: boolean; history?: boolean }
+interface Item {
+  kind: string
+  id: string
+  heads: {
+    version: string
+    author: string
+    at: number
+    state: string
+    data: { title?: string } | null
+  }[]
+}
+function recordView(items: Item[], view: RecordView) {
+  return items
+    .filter(({ kind, id }) => (!view.kind || view.kind === kind) && (!view.id || view.id === id))
+    .map((item) => {
+      if (view.history) return item
+      const { kind, id, heads } = item
+      if (view.full || view.id) return { kind, id, heads }
+      return {
+        kind,
+        id,
+        heads: heads.map(({ version, author, at, state, data }) => ({
+          version,
+          author,
+          at,
+          state,
+          title: data?.title,
+          removed: data === null || undefined,
+        })),
+      }
+    })
+}
+
 export async function recordRequest(
   project: string,
   action: string,
   env: NodeJS.ProcessEnv,
   input = () => readFileSync(0, 'utf8'),
   request = fetch,
+  view: RecordView = {},
 ) {
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
   if (!origin || !/^[a-z0-9][a-z0-9._-]*$/.test(project)) throw new Error('Invalid project')
@@ -114,8 +149,17 @@ export async function recordRequest(
     return 1
   }
   if (!('state' in value) || !('enabled' in value)) throw new Error('Missing record status')
-  console.log(JSON.stringify(value))
-  return value.state === 'blocked' || (action === 'sync' && !value.enabled) ? 1 : 0
+  if (!('records' in value) || !Array.isArray(value.records)) throw new Error('Missing records')
+  const records = recordView(value.records, view)
+  console.log(JSON.stringify({ ...value, records }))
+  if (
+    action === 'sync' &&
+    (!value.enabled ||
+      (value.state !== 'published' && value.state !== 'applied') ||
+      ('pending' in value && value.pending !== 0))
+  )
+    return 1
+  return value.state === 'blocked' || (view.id && !records.length) ? 1 : 0
 }
 
 export async function collaborationCli(
@@ -135,7 +179,20 @@ export async function collaborationCli(
   }
   if (verb === 'records') {
     try {
-      if (args.length === 1) return await recordRequest(selected.id, args[0], env)
+      const [action, ...options] = args
+      if (action === 'list' || action === 'sync') {
+        const { values } = parseArgs({
+          args: options,
+          options: {
+            kind: { type: 'string' },
+            id: { type: 'string' },
+            full: { type: 'boolean' },
+            history: { type: 'boolean' },
+          },
+        })
+        return await recordRequest(selected.id, action, env, undefined, fetch, values)
+      }
+      if (!options.length) return await recordRequest(selected.id, action, env)
     } catch {
       console.error('Check the local Aico service and the project record JSON.')
     }
