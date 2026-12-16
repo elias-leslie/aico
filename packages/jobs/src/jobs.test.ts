@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { StatusRow } from '@aico/status'
 import { openDatabase } from '@aico/store'
+import { build } from 'esbuild'
 import { describe, expect, it, vi } from 'vitest'
 import { answerResult, commandJob, postJob, selfArgv, startBootClean } from './act'
 import {
@@ -24,6 +26,34 @@ import { jobRow, Runner } from './runner'
 const A = { holder: 'a:1', machine: 'a' }
 const B = { holder: 'b:2', machine: 'b' }
 const TTL = 60_000
+
+it('starts the jobs program through the signed release’s current directory link', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'jobs-release-'))
+  try {
+    const release = join(root, 'release')
+    const current = join(root, 'current')
+    const entry = 'aico-jobs.mjs'
+    await build({
+      entryPoints: [join(import.meta.dirname, 'main.ts')],
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      bundle: true,
+      outfile: join(release, entry),
+      logLevel: 'silent',
+    })
+    symlinkSync(release, current, 'dir')
+    for (const flags of [[], ['--preserve-symlinks-main']]) {
+      const output = execFileSync(process.execPath, [...flags, join(current, entry), '--help'], {
+        encoding: 'utf8',
+        env: { HOME: root },
+      })
+      expect(output).toContain('Usage: aico jobs')
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 describe('the lease', () => {
   it('migrates an existing jobs database without inventing execution identities', () => {

@@ -1,7 +1,7 @@
 // aico-jobs: the scheduler service and its CLI (`aico jobs ...`).
 
-import { readFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { peerDir } from '@aico/fleet/hosts'
 import { aicoDataDir } from '@aico/shared/data-dir'
@@ -242,7 +242,13 @@ export async function main(argv: string[], env = process.env): Promise<number> {
   return new Promise<number>(() => {})
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// The guest service starts through collab/current. Node normally resolves the
+// symlink in import.meta.url but leaves the launch path in argv.
+if (
+  process.argv[1] &&
+  existsSync(process.argv[1]) &&
+  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+) {
   main(process.argv.slice(2)).then(
     (code) => process.exit(code),
     (error) => {
