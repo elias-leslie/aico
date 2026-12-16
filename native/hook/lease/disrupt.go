@@ -47,6 +47,9 @@ func (h *Hook) disruption(target string, requests []string, run func([]string) (
 	}
 	mine := h.lineage().SelfIDs(h.ID)
 	for _, r := range h.Rows() {
+		if truthy(r["host"]) {
+			continue // peer messages never release a local hold
+		}
 		if (len(wanted) > 0 && !wanted[str(r["id"])]) || (len(wanted) == 0 && !mine[str(r["from"])]) {
 			continue
 		}

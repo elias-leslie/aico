@@ -9,8 +9,17 @@ import {
 import { dirname, join } from 'node:path'
 import type { Duplex } from 'node:stream'
 import { connect, createServer, type Server, type TLSSocket } from 'node:tls'
+import { HttpError, sendJson } from '@aico/shared/http'
 import type { StatusRow } from '@aico/status'
 import { Connection, type OpenChannel } from './connection'
+import {
+  COORDINATION_ACCESS,
+  COORDINATION_PATH,
+  type CoordinationHandler,
+  checkProject,
+  receiveCoordination,
+  sendCoordination,
+} from './coordination'
 import { serveExec } from './exec'
 import { hostForwards, hostsFilePath, loadHosts } from './hosts'
 import { type Identity, loadIdentity, validName } from './identity'
@@ -27,6 +36,7 @@ export { effectivePeerRole, FLEET_PEER_HEADER }
 
 export interface FleetOptions {
   settings: FleetSettings
+  coordination?: CoordinationHandler
   env?: NodeJS.ProcessEnv
   identity?: Identity
   pins?: () => Pin[]
@@ -181,7 +191,7 @@ export class Fleet {
         maxChannels: this.options.settings.maxChannels,
         bufferBytes: this.options.settings.bufferBytes,
         log: this.log,
-        open: (stream, request, peer) => this.openLocal(stream, request, peer),
+        open: (stream, request, peer) => this.openLocal(stream, request, peer, socket),
         ready: (connection) => {
           if (!this.options.settings.peers.some((peer) => peer.name === connection.peer)) {
             socket.destroy(new Error('Peer has no configured endpoint'))
@@ -389,7 +399,7 @@ export class Fleet {
     socket.on('data', hello)
   }
 
-  private openLocal(channel: Duplex, request: OpenChannel, peer: string): void {
+  private openLocal(channel: Duplex, request: OpenChannel, peer: string, socket: TLSSocket): void {
     const s = this.options.settings
     const pin = this.pins().find((entry) => entry.name === peer)
     const role = effectivePeerRole(pin, s)
@@ -445,7 +455,7 @@ export class Fleet {
       return
     }
     if (request.target === 'sync') {
-      this.forwardSync(channel, peer, path)
+      this.forwardSync(channel, peer, path, socket)
       return
     }
     const forward = () => {
@@ -479,12 +489,51 @@ export class Fleet {
     } else forward()
   }
 
+  private async authorizeCoordination(peer: string, body: unknown, source?: TLSSocket) {
+    const settings = this.options.settings
+    const link = this.connections.get(peer)
+    if (this.stopping || !link || (source && source !== link.socket))
+      throw new HttpError(503, 'coordination_unavailable')
+    // A long-lived link can outlive a revoked pin or a project grant.
+    try {
+      this.pinCache?.refresh()
+    } catch {
+      throw new HttpError(403, 'coordination_forbidden')
+    }
+    link.recheck()
+    const role = effectivePeerRole(
+      this.pins().find((pin) => pin.name === peer),
+      settings,
+    )
+    if (!role || link.socket.destroyed) throw new HttpError(403, 'coordination_forbidden')
+    await checkProject(settings, this.options.env ?? process.env, peer, role, body, !!source)
+    if (link.socket.destroyed || this.connections.get(peer) !== link)
+      throw new HttpError(503, 'coordination_unavailable')
+  }
+
+  async coordinate(peer: string, body: unknown): Promise<unknown> {
+    await this.authorizeCoordination(peer, body)
+    return sendCoordination(this.options.settings, peer, body)
+  }
+
   /**
    * Proxy HTTP/1.1 sync requests from `channel` to the local sync Unix socket, stripping any
    * peer-supplied `x-aico-fleet-peer` header and binding the TLS-authenticated `peer` name.
    */
-  private forwardSync(channel: Duplex, peer: string, syncSocket: string): void {
+  private forwardSync(channel: Duplex, peer: string, syncSocket: string, socket: TLSSocket): void {
     const proxy = createHttpServer((req, res) => {
+      if (req.url === COORDINATION_PATH) {
+        void receiveCoordination(req, res, async (body) => {
+          if (!this.options.coordination) throw new HttpError(404, 'coordination_unsupported')
+          await this.authorizeCoordination(peer, body, socket)
+          return this.options.coordination(peer, body)
+        })
+        return
+      }
+      // Only this host calls the visibility check on its own sync socket.
+      const path = URL.parse(req.url ?? '/', 'http://fleet.invalid')?.pathname
+      if (!path || path === COORDINATION_ACCESS || path === COORDINATION_PATH)
+        return sendJson(res, 403, { error: 'coordination_forbidden' })
       const headers: Record<string, string | string[] | undefined> = {}
       for (const [key, value] of Object.entries(req.headers)) {
         if (key.toLowerCase() === FLEET_PEER_HEADER) continue

@@ -868,7 +868,8 @@ the `waits` table, apart from wakes, and survive Tether restarts.
   transaction, so it fires once across restarts.
 - **Never silent.** A wait past its deadline (default `waitDefaultMinutes`, at most `waitMaxMinutes`) fires `timeout`
   with the last state Tether saw. Only a cancel is quiet, and the CLI confirms it.
-- **Delivery.** The line goes on the waiter's delivery queue as an event row (source `wait:<id>`), pasted under the
+- **Reply waits** use `wait:reply:<id>`. Only native receivers or natural hooks can take these events. The inbox preserves the reply. A kept wait can relaunch with an inbox hint, without inserting the other agent’s text.
+- **Other waits.** The line goes on the waiter's delivery queue as an event row (source `wait:<id>`), pasted under the
   [wake](#wakes) gates, events first, under 1800 bytes. It names the session (title cleaned as in lane reports, at most
   60 characters), the outcome, the waiter's own note and the command that shows it; of the session's reply text, only
   its last message on a local `finished` or `idle` (cleaned to one line, at most `laneClosingMaxChars`, last on the line):
@@ -913,7 +914,7 @@ watch, an event), on a nudge, at every 60 s look and at start. A ref the owner d
 | Kind | `ref` | `until` | Read from | Fires |
 |---|---|---|---|---|
 | `job` | a SummitFlow service job id, or a unique prefix of 8+ hex (kept whole) | `done` | `~/.summitflow/services/jobs/<id>.json` (`SUMMITFLOW_SERVICE_STATE_ROOT`, or `TETHER_WAIT_JOBS_DIR`); while the file says `queued`/`running`, `st --no-compact service result <id>` at most once a minute (at once on a nudge) as an idle-weight transient unit, never while host admission is red, so a killed runner reads `interrupted` | `succeeded`, `failed` (with its exit code), `interrupted`; a job file that goes is `gone` |
-| `reply` | a coordination request id you sent (`st sessions send`) | `acked` (answered with an intent, also when closed), `closed` | the coordination ledger `~/.summitflow/leases/_coord.json` (`TETHER_WAIT_LEDGER`): its id, state, intent, recipient and withdrawn only, never its text | closed or withdrawn without an answer is `gone` for `acked` |
+| `reply` | a coordination request id you sent (`st sessions send`) | `acked` (answered with an intent, also when closed), `closed` | the local `_coord` document: its id, state, intent, recipient and withdrawn only, never its text | closed or withdrawn without an answer is `gone` for `acked` |
 | `ask` | an owner ask id | `answered` | Tether's asks | `withdrawn` is `gone` |
 | `idle` | `local` | `idle` | Tether's current local agents | All idle, with no background shells. Working, blocked and unknown agents keep the wait open. |
 | `host` | a remote host this hub federates | `connected` | the hub's peer state (`peer.state`) | |
@@ -950,11 +951,9 @@ Lines name the thing by typed values only and end with the command that shows it
 
 ## Deliveries
 
-Other owners queue a line on a session's delivery queue instead of typing into its pane: SummitFlow's coordination
-inbox sends `[Message] 1 request from cc:1c7a9f` here, and the agent's turn hook shows the content. The line rides the
-same queue as lane reports and waits (wakes, kind `event`): pasted once the agent is idle, nobody has typed for
-`quietSeconds` and the input line is empty; a native puller takes it as a notice.
-Each line goes out once, whichever way.
+A native puller takes queued lines as notices. Ordinary event lines may also be pasted when the session is idle, nobody has typed for `quietSeconds` and the input line is empty.
+
+**Coordination is inbox-only.** A `coord:` notice never enters terminal input, even alongside a scheduled wake or an owner response. An attached native receiver can take the notice. Other agents see requests through their next supported hook or `st sessions inbox`. A saved request does not imply that an idle agent woke or that anyone read it.
 
 - **The line** is one line of at most `noteMaxChars` characters, with no control, format or separator characters, and
   it may not start with `/` or `!` (a pasted slash command or shell escape). Tether does not rewrite it.
@@ -980,7 +979,7 @@ Each line goes out once, whichever way.
   worst it is shown again. `?ride=1` (API 24) still takes them in one step.
   The clients: SummitFlow's `coord-inbox` hook takes them at a Claude Code or Codex prompt (a background task or agent
   reporting back counts as one) and at the main agent's next tool result, never a subagent's (its hook payload carries an
-  `agent_id`); Pi's extension takes them at its next tool result. Antigravity has no such hook: its lines paste when it is idle.
+  `agent_id`); Pi's extension takes them at its next tool result. Antigravity reads coordination mail at its pre-invocation hook.
 - **`from`** *(24)* is optional: up to 8 session ids (8 hex) that sent what the line carries. *(25)* On a wake
   line each counts as a send to this session (as `inject` with `from` does), so a lane's went-idle repeat backoff
   starts over and a wait's default `since` moves to it; on a ride-along line `from` records nothing. For a
@@ -1098,6 +1097,9 @@ The one store for agent coordination, kept in `tether.db` (table `coord_docs`, c
 - `GET /v1/coordination/docs` lists `{items: [{name, version, updatedAt}]}`.
 - `GET /v1/coordination/docs/:name` returns `{name, version, doc, updatedAt}`; an unwritten document reads as `{}` at version 0.
 - `PUT /v1/coordination/docs/:name` with `{doc, version}` replaces the document (at most 2 MB) when it is still at `version`, the one the writer read (0 for an unwritten document), and returns `{name, version}` with the new version. Otherwise `409 version_conflict` with `{version}`, the current one.
+
+- `POST /v1/coordination/relay` with `{from, id, action}` sends a locally recorded message, acknowledgement or close to a paired host. Tether checks the running sender and derives the content and destination from the ledger. The receiving host checks the authenticated peer, project and running destination. Replies must match the original endpoints. No remote document reads, terminal input or local permissions are granted by this exchange.
+- `st sessions send WINDOW "text"` resolves a known remote window. Use `WINDOW@machine` for a return address. Upload attachments to the target session and reference the returned path. Retry the same command after an uncertain result. The remote inbox deduplicates by request ID. A successful save appears as `open/remote-inbox` until answered. Use `st sessions ack ID yes "note"` to reply and `st sessions confirm ID` to close.
 
 A writer reads, changes the document and writes it back with the version it read (compare-and-set); on `version_conflict` it reads again and redoes its change, a few times at most. Nothing is held between the read and the write, so a writer that gives up or dies leaves nothing behind, and no update is lost. A reader that gets no answer must not treat the document as empty: aico-hook skips the coordination part of that call (leases are advisory, the edit goes ahead with a warning), and SummitFlow's safety checks (`st commit`'s sweep check, the coordination guard) refuse with "coordination store unavailable".
 

@@ -1,6 +1,8 @@
 // A broken fleet link must leave the local session service available.
 import { hostname } from 'node:os'
+import { HttpError } from '@aico/shared/http'
 import type { StatusRow } from '@aico/status'
+import type { CoordinationHandler } from './coordination'
 import { Fleet } from './fleet'
 import { machineName } from './identity'
 import { guestPower, peerStatusRow } from './power'
@@ -18,7 +20,13 @@ export class FleetService {
     private readonly env: NodeJS.ProcessEnv,
     private readonly controlSocket: string,
     private readonly log = (text: string) => console.error(`[fleet] ${text}`),
+    private readonly coordination?: CoordinationHandler,
   ) {}
+
+  async coordinate(peer: string, body: unknown): Promise<unknown> {
+    if (this.stopped || !this.fleet) throw new HttpError(503, 'coordination_unavailable')
+    return this.fleet.coordinate(peer, body)
+  }
 
   start(): Promise<void> {
     this.working = this.attempt().finally(() => {
@@ -32,6 +40,7 @@ export class FleetService {
       if (!this.settings || this.stopped) return
       this.fleet = new Fleet({
         settings: this.settings,
+        coordination: this.coordination,
         env: this.env,
         failed: (error) => this.fault(error),
       })

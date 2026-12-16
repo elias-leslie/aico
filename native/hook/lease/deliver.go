@@ -72,16 +72,21 @@ func (h *Hook) TargetFor(to string) *Target {
 	if row == nil {
 		return nil
 	}
-	anchor := str(row["anchor"])
-	if anchor == "" || !anchorAlive(anchor) || nested(anchor) {
+	t := windowTarget(ids, widgetFor(str(row["anchor"])))
+	if t == nil || !t.Family[agent] {
 		return nil
 	}
-	widget := widgetFor(anchor)
+	return t
+}
+
+// Resolve and wake the same thread. Child activity can be newer than the
+// main thread's prompt, but it neither owns the window nor shares its inbox.
+func windowTarget(ids map[string]map[string]any, widget string) *Target {
 	if !widgetID.MatchString(widget) {
 		return nil
 	}
 	newest, newestAnchor := "", ""
-	sameWidget := map[string]bool{anchor: true}
+	sameWidget := map[string]bool{}
 	for _, r := range ids {
 		a := str(r["anchor"])
 		if a == "" {
@@ -99,36 +104,33 @@ func (h *Hook) TargetFor(to string) *Target {
 			newest, newestAnchor = k, a
 		}
 	}
-	if newestAnchor != anchor {
-		return nil // the window's newest agent runs in another process
+	if newestAnchor == "" {
+		return nil
 	}
 	family := map[string]bool{}
 	mains := map[string]bool{}
-	var sessions []string
 	for aid, r := range ids {
-		if str(r["anchor"]) == anchor {
+		if str(r["anchor"]) == newestAnchor {
 			family[aid] = true
 			if truthy(r["main"]) {
 				mains[aid] = true
-			}
-			if s := str(r["session"]); s != "" {
-				sessions = append(sessions, s)
 			}
 		}
 	}
 	if len(mains) == 0 {
 		mains = family
 	}
-	if !mains[agent] {
-		return nil // a child thread keeps its own inbox
-	}
-	current, last := agent, ""
+	var sessions []string
+	current, last := "", ""
 	for aid := range mains {
-		if l := str(ids[aid]["last"]); l >= last {
+		if s := str(ids[aid]["session"]); s != "" {
+			sessions = append(sessions, s)
+		}
+		if l := str(ids[aid]["last"]); l > last || (l == last && aid > current) {
 			current, last = aid, l
 		}
 	}
-	return &Target{Widget: widget, AgentID: current, Family: family, Sessions: sessions}
+	return &Target{Widget: widget, AgentID: current, Family: mains, Sessions: sessions}
 }
 
 func (t *Target) addressed(to string) bool {
@@ -149,11 +151,11 @@ func (t *Target) addressed(to string) bool {
 // waiting: open requests to the recipient and acks of its requests it has not been shown; rides: FYI notes to
 // it and bare acks that closed its requests it has not been shown (ride-along only).
 func (h *Hook) waiting(t *Target, replyWaited map[string]bool) (requests, acks, fyis, closed []map[string]any) {
-	seen := loadSeen(t.AgentID)
+	seen, _ := h.seenFor(t.Family)
 	for _, r := range h.Rows() {
 		id, to, from, state := str(r["id"]), str(r["to"]), str(r["from"]), str(r["state"])
 		switch {
-		case state == "open" && t.addressed(to) && !t.Family[from]:
+		case state == "open" && t.addressed(to) && !t.Family[from] && !seen.has(id+":req"):
 			requests = append(requests, r)
 		case state == "acked" && t.Family[from] && !seen.has(id+":ack:"+pyStr(r["acked_at"])):
 			waited := false
@@ -279,15 +281,104 @@ func (h *Hook) WindowOf(agent string) string {
 	return ""
 }
 
+// sessionBinding is for explicit sessions CLI calls. A shell tool may lack
+// its harness's session ID or even a hook registration (the Aico agent).
+// Only an active local agent window can supply a fallback identity.
+func (h *Hook) sessionBinding() (widget, agent string) {
+	id := h.ID
+	widget = strings.TrimPrefix(id.env["AICO_WIDGET_ID"], "aico-widget-")
+	if id.Anchor != "" {
+		actual := widgetFor(id.Anchor)
+		if actual == "" || (widget != "" && widget != actual) || nested(id.Anchor) {
+			return "", ""
+		}
+		widget = actual
+	}
+	if !widgetID.MatchString(widget) || truthy(h.Payload["agent_id"]) {
+		return "", ""
+	}
+	// A built-in chat checks between model turns. Keep that check on this
+	// host rather than enumerating every connected machine's sessions.
+	if id.Anchor == "" && id.Slug == "pid" && id.env["AICO_AGENT_SLUG"] == "aico-agent" {
+		if open, err := localChat(widget); err != nil {
+			return "", ""
+		} else if open {
+			return widget, widget
+		}
+	}
+	item, err := findSession(widget)
+	tool := str(item["tool"])
+	if err != nil || item["localChat"] == true || str(item["id"]) != widget || truthy(item["host"]) || str(item["status"]) != "running" ||
+		item["available"] == false || tool == "" || tool == "shell" {
+		return "", ""
+	}
+	if slug := id.env["AICO_AGENT_SLUG"]; slug != "" && slug != tool {
+		return "", ""
+	}
+	if project := id.env["AICO_PROJECT_ID"]; project != "" && project != str(item["projectId"]) {
+		return "", ""
+	}
+	ids := rows(h.coordDoc(), "identities")
+	if target := windowTarget(ids, widget); target != nil {
+		if target.Family[id.AgentID] {
+			return widget, id.AgentID
+		}
+		// A harness without its native id in command environments can
+		// still prove ownership by its own registered process. A different
+		// thread with a native identity must keep its separate inbox.
+		if id.Anchor != "" && id.Anchor == str(ids[target.AgentID]["anchor"]) &&
+			(id.Provider == "unknown" || strings.HasPrefix(id.SessionID, rootHandlePrefix)) {
+			return widget, target.AgentID
+		}
+		return "", ""
+	}
+	if ids[id.AgentID] != nil {
+		return "", "" // stale identity or registered in a different window
+	}
+	return widget, widget
+}
+
+// LocalWidget returns the verified local agent window, or "" if unbound.
+func (h *Hook) LocalWidget() string {
+	widget, _ := h.sessionBinding()
+	return widget
+}
+
+// BindSession gives commands on hookless tools a stable mailbox across
+// shell invocations. Leave leases and native child identities untouched.
+func (h *Hook) BindSession() {
+	widget, agent := h.sessionBinding()
+	if widget == "" {
+		return
+	}
+	if agent != h.ID.AgentID {
+		h.ID.AgentID, h.ID.SessionID = agent, widget
+		if agent != widget {
+			h.ID.SessionID = str(rows(h.coordDoc(), "identities")[agent]["session"])
+		}
+		h.dropCoord()
+	}
+	if agent != widget {
+		h.AdoptWindowMessages()
+	}
+}
+
+func (h *Hook) deliveryTarget(to string) *Target {
+	if widgetID.MatchString(to) {
+		if open, _ := localChat(to); open {
+			return nil // read on its next model turn, without a terminal delivery
+		}
+		return &Target{Widget: to, AgentID: to, Family: map[string]bool{to: true}}
+	}
+	return h.TargetFor(to)
+}
+
 // Wake queues the recipient's line. sender is the agent whose command queues it (its window is the line's
 // `from`); reply marks an ack. It returns the line queued, "" when the recipient has no window it is the agent
 // of or nothing waits; an error means Tether did not take it (the ledger row is written either way). A window with no
 // agent yet gets the line too: it is what starts an agent that registers only on its first prompt.
 func (h *Hook) Wake(to, sender string, reply bool) (string, error) {
-	t := h.TargetFor(to)
-	if t == nil && widgetID.MatchString(to) {
-		t = &Target{Widget: to, AgentID: to, Family: map[string]bool{to: true}}
-	}
+	t := h.deliveryTarget(to)
 	if t == nil {
 		return "", nil
 	}
@@ -362,15 +453,15 @@ func wasQueued(agent string) bool { _, ok := readDoc(queuedDoc)[agent]; return o
 
 // WithdrawStale takes back agent's undelivered line once its inbox has nothing waiting.
 func (h *Hook) WithdrawStale(agent string) bool {
-	t := h.TargetFor(agent)
-	if t == nil || !wasQueued(t.AgentID) {
+	t := h.deliveryTarget(agent)
+	if t == nil || (t.AgentID != t.Widget && !wasQueued(t.AgentID)) {
 		return false
 	}
 	if _, _, waiting := h.Compose(t, replyWaited(t.Widget)); waiting {
 		return false
 	}
 	_, err := tetherCall("DELETE", "/v1/sessions/"+url.PathEscape(t.Widget)+"/deliveries?source="+url.QueryEscape(sourcePre+t.AgentID), nil, nil)
-	if err == nil {
+	if err == nil && t.AgentID != t.Widget {
 		_ = markQueued(t.AgentID, false)
 	}
 	return err == nil

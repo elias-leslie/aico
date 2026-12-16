@@ -17,10 +17,12 @@ import (
 )
 
 type Server struct {
-	mu       sync.Mutex
-	docs     map[string]json.RawMessage
-	version  map[string]int
-	Sessions []map[string]any
+	mu        sync.Mutex
+	docs      map[string]json.RawMessage
+	version   map[string]int
+	Sessions  []map[string]any
+	OpenChats map[string]bool
+	Relay     func(map[string]any) (int, any)
 	// BeforePut, when set, runs before each document write is judged (without the server's mutex), so a test
 	// can save the document "from another process" between a writer's read and its write.
 	BeforePut     func(name string)
@@ -93,11 +95,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch {
+	case r.Method == "POST" && p == "/v1/coordination/relay" && s.Relay != nil:
+		var request map[string]any
+		_ = json.Unmarshal(body, &request)
+		status, result := s.Relay(request)
+		reply(w, status, result)
 	case r.Method == "PUT" && p == "/v1/history/owner":
 		var owner map[string]any
 		_ = json.Unmarshal(body, &owner)
 		s.HistoryOwners = append(s.HistoryOwners, owner)
 		reply(w, 200, map[string]any{"kept": true})
+	case r.Method == "GET" && strings.HasPrefix(p, "/v1/history/aico-agent/"):
+		id := strings.TrimPrefix(p, "/v1/history/aico-agent/")
+		if s.OpenChats[id] {
+			reply(w, 200, map[string]any{"id": id})
+		} else {
+			reply(w, 404, map[string]any{"error": "unknown_session"})
+		}
 	case r.Method == "GET" && strings.HasPrefix(p, "/v1/sessions/") && strings.HasSuffix(p, "/comes-back"):
 		id := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/sessions/"), "/comes-back")
 		reply(w, 200, map[string]any{"comesBack": s.ComesBack[id], "coordinatorId": s.ComesBackCoordinator, "parentId": s.ComesBackParent})

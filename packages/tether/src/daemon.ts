@@ -71,6 +71,7 @@ import { registryProjects } from '@aico/tasks/registry'
 import { type AskDelivery, AskStore, aicoOrigin, handOffAsks, type NeedsYouFeed } from './asks'
 import { AICO_WEB_DEFAULT_URL, resolveShowConfig, resolveWaitingConfig } from './config'
 import { CoordinationDocs } from './coordination/docs'
+import { SessionMail } from './coordination/mail'
 import { tetherHubPorts } from './hub/ports'
 import { LaneReporter, LaneReportStore, laneView } from './lane-reports'
 import {
@@ -200,6 +201,7 @@ function createContext(
   const coordDocs = new CoordinationDocs(store.db, Date.now)
   return {
     coordDocs,
+    sessionMail: undefined as SessionMail | undefined,
     show,
     paths,
     store,
@@ -342,12 +344,14 @@ function askDelivery(wakes: WakeService): AskDelivery {
 /** The machine has one fleet link, held by the default instance. A test instance (tether@dev) reading
  * the same fleet.json fights it for the link's sockets and writes failed link rows; it runs a link
  * only when given its own AICO_FLEET_CONFIG. */
-function createFleet(paths: TetherPaths, env: NodeJS.ProcessEnv): FleetService {
+function createFleet(paths: TetherPaths, env: NodeJS.ProcessEnv, mail: SessionMail): FleetService {
   return new FleetService(
     paths.instance === 'default' || env.AICO_FLEET_CONFIG
       ? env
       : { ...env, AICO_FLEET_CONFIG: join(paths.runtimeDir, 'no-fleet-link.json') },
     paths.socket,
+    undefined,
+    (peer, body) => mail.receive(peer, body),
   )
 }
 
@@ -751,8 +755,8 @@ function startWaits(
           wakes.store.addEvent({ sessionId: waiter, source, note: line, now: Date.now() })
         },
         withdraw: (waiter, source) => wakes.withdrawEvents(waiter, source),
-        relaunch: (ended, line) => {
-          wakes.store.addKept({ ended, note: line, now: Date.now() })
+        relaunch: (ended, line, source) => {
+          wakes.store.addKept({ ended, note: line, now: Date.now(), source })
         },
         changed: (waiter) => wakes.changed(waiter && getWidget(waiter) ? waiter : null),
         log: (message) => console.log(`[tether:waits] ${message}`),
@@ -971,7 +975,36 @@ export async function startDaemon(
   context.wakes = wakes
   bindWakeStore(wakes.store)
   context.asks = askDelivery(wakes)
-  const fleet = createFleet(paths, env)
+  const mail: SessionMail = new SessionMail({
+    docs: context.coordDocs,
+    async projectOf(id) {
+      const row = getWidget(id)
+      if (!row?.projectId || !isDeliveryTool(row.tool)) return
+      const status = await verifySessionStatus(row)
+      const current = getWidget(id)
+      if (
+        status !== 'running' ||
+        !current ||
+        generationOf(row) !== generationOf(current) ||
+        current.projectId !== row.projectId ||
+        (agentExitOf(current)?.state ?? 'started') !== 'started'
+      )
+        return
+      return current.projectId
+    },
+    exchange: (host, body) => fleet.coordinate(host, body),
+    notify(id, request, reply) {
+      if (wakes.scheduler.pulling(id))
+        wakes.queueEvent(
+          id,
+          'coord:mail.' + request,
+          '[Message] New ' + (reply ? 'reply' : 'request') + ' · st sessions inbox',
+        )
+    },
+    withdraw: (id, request) => wakes.withdrawEvents(id, 'coord:mail.' + request),
+  })
+  context.sessionMail = mail
+  const fleet = createFleet(paths, env, mail)
   const askStore = new AskStore(store.db)
   const hosts = createHub(context, env, fleet, askStore)
   if (hosts) context.hub = hosts

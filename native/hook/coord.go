@@ -320,6 +320,9 @@ func sessionsMain(h *lease.Hook, args []string) int {
 		return fail("usage: sessions send TO TEXT [--fyi] [--source-key K] | ack ID yes|no|eta:MIN [NOTE] | confirm ID [--withdraw] | inbox")
 	}
 	verb, rest := args[0], args[1:]
+	if verb == "send" || verb == "inbox" || verb == "ack" || verb == "confirm" {
+		h.BindSession()
+	}
 	var pos []string
 	flags := map[string]string{}
 	for i := 0; i < len(rest); i++ {
@@ -360,8 +363,14 @@ func sessionsMain(h *lease.Hook, args []string) int {
 			return fail("usage: sessions confirm ID [--withdraw]")
 		}
 		withdraw := flags["--withdraw"] != ""
-		if _, err := h.Confirm(pos[0], withdraw); err != nil {
+		row, err := h.Confirm(pos[0], withdraw)
+		if err != nil {
 			return fail("%v", err)
+		}
+		if s(row["host"]) != "" {
+			if err := h.Relay(row, "close"); err != nil {
+				return fail("%v", err)
+			}
 		}
 		if withdraw {
 			fmt.Println("withdrew " + pos[0])
@@ -370,6 +379,19 @@ func sessionsMain(h *lease.Hook, args []string) int {
 			fmt.Println("closed " + pos[0])
 		}
 	case "inbox":
+		if len(pos) == 1 && pos[0] == "--pending" {
+			ids := h.PendingIDs()
+			if err := lease.Unavailable(); err != nil {
+				return fail("%v", err)
+			}
+			for _, id := range ids {
+				fmt.Println(id)
+			}
+			return 0
+		}
+		if len(pos) != 0 {
+			return fail("usage: sessions inbox [--pending]")
+		}
 		return inboxList(h)
 	default:
 		return fail("unknown sessions verb %q", verb)
@@ -390,7 +412,7 @@ func requestTarget(h *lease.Hook, id string) string {
 
 func send(h *lease.Hook, pos []string, flags map[string]string) int {
 	if len(pos) == 1 && (pos[0] == "--help" || pos[0] == "-h") {
-		fmt.Println("Usage: sessions send TO TEXT [--fyi] [--source-key K]\nTO: a request id (st aico roots), a session or window id, or an agent id (cc:222222)")
+		fmt.Println("Usage: sessions send TO TEXT [--fyi] [--source-key K]\nTO: a request id (st aico roots), a window id, window@machine, or a local session or agent id (cc:222222)\nFor remote files, upload to the recipient session first and send its returned path.")
 		return 0
 	}
 	if len(pos) != 2 {
@@ -399,22 +421,35 @@ func send(h *lease.Hook, pos []string, flags map[string]string) int {
 	if d := flags["--delivery"]; d != "" && d != "handshake" {
 		return fail("aico sends handshakes only; fleet roots and native threads go through st sessions send --delivery %s", d)
 	}
-	to, err := h.SendTarget(pos[0])
-	if err != nil {
-		return fail("%v", err)
-	}
 	text := pos[1]
 	fyi := flags["--fyi"] != ""
 	project := ""
 	if p, err := lease.CLIProject(); err == nil {
 		project = p.ID
 	}
-	row, duplicate, err := h.Send(lease.SendOpts{To: to, Text: text, Project: project, SourceKey: flags["--source-key"], FYI: fyi})
+	options, err := h.Route(lease.SendOpts{To: pos[0], Text: text, Project: project, SourceKey: flags["--source-key"], FYI: fyi})
+	if err != nil {
+		return fail("%v", err)
+	}
+	to := options.To
+	row, duplicate, err := h.Send(options)
 	if err != nil {
 		return fail("%v", err)
 	}
 	id, from, state := s(row["id"]), s(row["from"]), s(row["state"])
+	if options.Host != "" && (state == "open" || state == "fyi") && (!duplicate || row["relay_pending"] == true) {
+		if err := h.Relay(row, "send"); err != nil {
+			return fail("%v", err)
+		}
+		fmt.Printf("sent %s -> %s (saved in remote inbox; agent receipt not yet confirmed)\n", id, to)
+		return 0
+	}
 	if duplicate {
+		if options.Host == "" {
+			if _, err := h.QueueRequest(row, true); err != nil {
+				return fail("request %s saved; notification failed: %v", id, err)
+			}
+		}
 		why := "same open text"
 		if k := flags["--source-key"]; k != "" && s(row["source_key"]) == k {
 			why = "same source key"
@@ -424,11 +459,11 @@ func send(h *lease.Hook, pos []string, flags map[string]string) int {
 	}
 	h.CopyCoordinators(to, lease.CopyLine(from, to, text))
 	waited := "for the answer: st aico wait reply " + id + " --block (in a background shell)"
-	switch queued, werr := h.Wake(to, from, false); {
+	switch queued, werr := h.QueueRequest(row, false); {
 	case fyi:
 		fmt.Printf("sent FYI %s -> %s (no wake; shown on its next turn; no ack needed)\n", id, to)
 	case queued != "":
-		fmt.Printf("sent %s -> %s (a [Message] line wakes it when idle); %s\n", id, to, waited)
+		fmt.Printf("sent %s -> %s (inbox saved; native notification queued, otherwise read on next turn); %s\n", id, to, waited)
 	default:
 		fmt.Printf("sent %s -> %s (shown on its next turn); %s\n", id, to, waited)
 		if werr != nil {
@@ -450,6 +485,13 @@ func ack(h *lease.Hook, pos []string) int {
 	if err != nil {
 		return fail("%v", err)
 	}
+	if s(row["host"]) != "" {
+		if err := h.Relay(row, "ack"); err != nil {
+			return fail("%v", err)
+		}
+		fmt.Printf("acked %s %s (saved on sender's host)\n", id, intent)
+		return 0
+	}
 	fmt.Printf("acked %s %s\n", s(row["id"]), intent)
 	lease.Nudge("reply", id)
 	h.CopyCoordinators(s(row["from"]), lease.CopyLine(h.ID.AgentID, s(row["from"]), "acked "+id+" "+intent+" "+note))
@@ -463,7 +505,7 @@ func ack(h *lease.Hook, pos []string) int {
 		}
 		fmt.Printf("closed %s: no confirm needed%s\n", id, suffix)
 	} else if queued != "" {
-		fmt.Printf("Tether delivers a [Message] line about the ack to %s\n", from)
+		fmt.Printf("Reply saved in the inbox for %s\n", from)
 	}
 	return 0
 }
@@ -474,14 +516,18 @@ func s(v any) string { str, _ := v.(string); return str }
 // requests of mine, peer reset notes), as SummitFlow's inbox printed them.
 func inboxList(h *lease.Hook) int {
 	mine := h.SelfIDs()
-	rows := h.Inbox()
+	rows := h.ReadInbox()
 	if err := lease.Unavailable(); err != nil {
 		return fail("%v; requests are unknown, not none (is Tether running?)", err)
 	}
 	for _, r := range rows {
 		state := s(r["state"])
-		if state == "open" && mine[s(r["from"])] {
-			if h.Surfaced(r) {
+		if r["relay_pending"] == true {
+			state += "/delivery-unconfirmed"
+		} else if state == "open" && mine[s(r["from"])] {
+			if s(r["host"]) != "" {
+				state += "/remote-inbox"
+			} else if h.Surfaced(r) {
 				state += "/seen"
 			} else {
 				state += "/unseen"

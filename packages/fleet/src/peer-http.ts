@@ -3,6 +3,7 @@
 // own small copy rather than importing the apps' client library (bundle.test.ts).
 
 import { type IncomingMessage, request, type ServerResponse } from 'node:http'
+import { FLEET_PEER_HEADER } from './trust'
 
 /** Peer hops ask the destination itself; they never ask it to federate again. */
 export const PEER_LOCAL_HEADER = 'tether-peer-local'
@@ -23,6 +24,7 @@ export function peerRequest(
   path: string,
   body: unknown,
   timeoutMs: number,
+  options: { fleetPeer?: string; maxResponseBytes?: number } = {},
 ): Promise<PeerAnswer> {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body)
@@ -34,6 +36,7 @@ export function peerRequest(
         timeout: timeoutMs,
         headers: {
           [PEER_LOCAL_HEADER]: '1',
+          ...(options.fleetPeer ? { [FLEET_PEER_HEADER]: options.fleetPeer } : {}),
           ...(payload
             ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) }
             : {}),
@@ -41,7 +44,15 @@ export function peerRequest(
       },
       (res) => {
         const parts: Buffer[] = []
-        res.on('data', (chunk: Buffer) => parts.push(chunk))
+        let size = 0
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length
+          if (options.maxResponseBytes && size > options.maxResponseBytes) {
+            res.destroy(new Error('Peer answer too large'))
+            return
+          }
+          parts.push(chunk)
+        })
         res.on('error', (error) => reject(new PeerUnavailable(error.message)))
         res.on('end', () => {
           const text = Buffer.concat(parts).toString('utf8')

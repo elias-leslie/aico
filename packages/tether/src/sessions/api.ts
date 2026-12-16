@@ -3,6 +3,8 @@
 // `PUT /v1/history/aico-agent/:run`: the Aico agent pushes a run's totals and
 // turns at its start and end (it keeps no transcript Tether reads).
 
+import { isPeerRequest } from '@aico/fleet/peer-http'
+import { FLEET_PEER_HEADER } from '@aico/fleet/trust'
 import {
   type Handler,
   HttpError,
@@ -156,6 +158,18 @@ export function registerHistoryRoutes(router: Router, history: History): void {
     .add('PUT', '/v1/history/aico-agent/:run', async (req, res, params) => {
       const run = parsePushedRun(params.run ?? '', await readJsonObject(req))
       sendJson(res, 200, { kept: history.record(run) })
+    })
+    .add('GET', '/v1/history/aico-agent/:run', (req, res, params) => {
+      // Owner-only chats are local. Never advertise them as fleet windows.
+      const id = params.run ?? ''
+      if (
+        isPeerRequest(req) ||
+        req.headers[FLEET_PEER_HEADER] !== undefined ||
+        !/^[a-f0-9]{8}$/.test(id) ||
+        !history.openChat(id)
+      )
+        throw new HttpError(404, 'unknown_session')
+      sendJson(res, 200, { id })
     })
     .add('GET', '/v1/history/search', search(false))
     .add('GET', '/v1/history/search/messages', search(true))

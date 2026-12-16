@@ -129,19 +129,24 @@ describe('native pullers', () => {
     expect(pasted).toEqual([])
   })
 
-  it('holds the paste while a puller is between polls, then pastes after the grace', async () => {
+  it('after puller grace only ordinary deliveries fall back to paste', async () => {
     scheduler.start()
     // A poll that does not wait holds nothing.
     expect(await scheduler.pull(SESSION, 0)).toBeNull()
     expect(scheduler.pulling(SESSION)).toBe(false)
     expect(await scheduler.pull(SESSION, 1)).toBeNull()
-    wakes.addEvent({ sessionId: SESSION, source: 'coord:x', note: 'one', now: 1 })
+    wakes.addEvent({ sessionId: SESSION, source: 'coord:x', note: 'inbox', now: 1 })
+    wakes.addEvent({ sessionId: SESSION, source: 'other:x', note: 'one', now: 1 })
     await scheduler.tick()
     expect(pasted).toEqual([])
     expect(scheduler.heldReason(SESSION)).toMatch(/between polls/)
     clock.now += PULLER_GRACE_MS + 1
     await scheduler.tick()
     expect(pasted).toEqual(['one'])
+    const next = scheduler.pull(SESSION, 5_000)
+    clock.now += DEFAULT_WAKE_POLICY.quietSeconds * 1000
+    await scheduler.tick()
+    expect(await next).toBe('inbox')
   })
 
   it('keeps the rows when the puller left before taking them', async () => {
@@ -165,7 +170,7 @@ describe('native pullers', () => {
       ops({ deliver: () => new Promise<boolean>((resolve) => (release = resolve)) }),
     )
     scheduler.start()
-    const wake = wakes.addEvent({ sessionId: SESSION, source: 'coord:x', note: 'one', now: 1 })
+    const wake = wakes.addEvent({ sessionId: SESSION, source: 'other:x', note: 'one', now: 1 })
     const pass = scheduler.tick()
     for (let i = 0; i < 20 && !scheduler.inFlight(wake.id); i += 1)
       await new Promise((resolve) => setImmediate(resolve))
@@ -183,11 +188,11 @@ describe('native pullers', () => {
       ops({ deliver: () => new Promise<boolean>((resolve) => (release = resolve)) }),
     )
     scheduler.start()
-    const wake = wakes.addEvent({ sessionId: SESSION, source: 'coord:x', note: 'one', now: 1 })
+    const wake = wakes.addEvent({ sessionId: SESSION, source: 'other:x', note: 'one', now: 1 })
     const pass = scheduler.tick()
     for (let i = 0; i < 20 && !scheduler.inFlight(wake.id); i += 1)
       await new Promise((resolve) => setImmediate(resolve))
-    expect(scheduler.withdraw(SESSION, 'coord:x')).toEqual({ withdrawn: [], sending: true })
+    expect(scheduler.withdraw(SESSION, 'other:x')).toEqual({ withdrawn: [], sending: true })
     release(false)
     await pass
     expect(wakes.forSession(SESSION)).toEqual([])
@@ -233,16 +238,18 @@ describe('delivery classes', () => {
 
   it('a ride-along line joins the next wake paste, after the wake line', async () => {
     scheduler.start()
-    ride('coord:x', 'ride')
+    ride('other:x', 'ride')
+    ride('coord:x', 'inbox')
     wakes.addEvent({ sessionId: SESSION, source: 'lane:a:blocked', note: 'blocked', now: 2 })
     await scheduler.tick()
     expect(pasted).toEqual(['blocked / ride'])
+    expect(scheduler.takeRide(SESSION)).toBe('inbox')
     expect(wakes.forSession(SESSION)).toEqual([])
   })
 
   it('a wake line is never delayed by queued ride-along lines', async () => {
     scheduler.start()
-    ride('coord:x', 'ride')
+    ride('other:x', 'ride')
     await scheduler.tick()
     expect(pasted).toEqual([])
     const wake = wakes.addEvent({ sessionId: SESSION, source: 'wait:y', note: 'ready', now: 3 })
@@ -285,13 +292,13 @@ describe('delivery classes', () => {
         deliver: async () => {
           n += 1
           // A ride-along line of the same source comes in while the paste is out.
-          if (n === 1) ride('coord:x', 'newer')
+          if (n === 1) ride('other:x', 'newer')
           return n > 1
         },
       }),
     )
     failing.start()
-    wakes.addEvent({ sessionId: SESSION, source: 'coord:x', note: 'wake', now: 1 })
+    wakes.addEvent({ sessionId: SESSION, source: 'other:x', note: 'wake', now: 1 })
     await failing.tick()
     expect(wakes.forSession(SESSION)).toMatchObject([{ note: 'newer', ride: false }])
     clock.now += 60_000
@@ -334,6 +341,14 @@ describe('delivery classes', () => {
     await scheduler.tick()
     expect(await pulled).toBeNull()
     expect(wakes.forSession(SESSION)).toHaveLength(1)
+  })
+
+  it('keeps a promoted inbox notification when a hook confirms an older peek', () => {
+    ride('coord:x', 'same')
+    const peeked = scheduler.peekRide(SESSION)
+    wakes.addEvent({ sessionId: SESSION, source: 'coord:x', note: 'same', now: 2 })
+    expect(scheduler.confirmRide(SESSION, peeked?.token ?? '')).toBe(0)
+    expect(wakes.forSession(SESSION)).toMatchObject([{ note: 'same', ride: false }])
   })
 })
 
@@ -386,7 +401,7 @@ describe('delivery routes', () => {
     return { status: response.status, body: (await response.json()) as Record<string, unknown> }
   }
 
-  it('queues a line, coalesces by source and reports what became of it', async () => {
+  it('coalesces inbox notices and reports delivery only after a native pull', async () => {
     const queued = await call('POST', `/v1/sessions/${SESSION}/deliveries`, {
       source: 'coord:cc:1c7a9f',
       line: '[Message] 1 request from cc:1c7a9f',
@@ -404,9 +419,13 @@ describe('delivery routes', () => {
     ])
     scheduler.start()
     await scheduler.tick()
-    expect(pasted).toEqual(['[Message] 2 requests from cc:1c7a9f'])
+    expect(pasted).toEqual([])
+    expect((await call('GET', `/v1/deliveries/${queued.body.id}`)).body.state).toBe('queued')
+    expect((await call('GET', `/v1/sessions/${SESSION}/due?wait=5`)).body).toEqual({
+      text: '[Message] 2 requests from cc:1c7a9f',
+    })
     const got = await call('GET', `/v1/deliveries/${queued.body.id}`)
-    expect(got.body).toMatchObject({ state: 'delivered', via: 'paste', deliveredAt: 100_000 })
+    expect(got.body).toMatchObject({ state: 'delivered', via: 'native', deliveredAt: 100_000 })
   })
 
   it('says dropped when the row went without a delivery', async () => {
@@ -424,7 +443,7 @@ describe('delivery routes', () => {
       line: '[Message] 1 request from cc:1c7a9f',
     })
     await call('POST', `/v1/sessions/${SESSION}/deliveries`, {
-      source: 'coord:other',
+      source: 'other:x',
       line: 'keep',
     })
     const gone = await call(

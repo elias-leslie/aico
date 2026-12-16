@@ -50,6 +50,7 @@ export interface SyncServerDeps {
    */
   requireAuthenticatedPeer?: boolean
   team?: (peer: string, id: string, repo: number) => unknown
+  coordinationAccess?: (peer: string, project: string, target?: string) => Promise<boolean>
 }
 
 const VARIANTS: Record<string, BlobVariant> = { thumb: 'thumb', preview: 'preview' }
@@ -59,14 +60,14 @@ export function createSyncServer(deps: SyncServerDeps): Server {
   const requireAuth =
     deps.requireAuthenticatedPeer ?? Boolean(deps.allowedDatabases || deps.rowFilter)
 
-  const authenticatedPeer = (ctx: RequestContext): string => {
+  const authenticatedPeer = (ctx: RequestContext, required = requireAuth): string => {
     const rawHeader = ctx.req.headers[FLEET_PEER_HEADER]
     if (Array.isArray(rawHeader)) {
       throw new HttpError(403, 'Multiple authenticated fleet peer headers are not allowed')
     }
     const authPeer = typeof rawHeader === 'string' ? rawHeader.trim() : ''
     const queryPeer = ctx.query.get('peer')?.trim() ?? ''
-    if (requireAuth && !authPeer) {
+    if (required && !authPeer) {
       throw new HttpError(403, 'Authenticated fleet peer identity is required')
     }
     if (authPeer && queryPeer && queryPeer.toLowerCase() !== authPeer.toLowerCase()) {
@@ -118,6 +119,23 @@ export function createSyncServer(deps: SyncServerDeps): Server {
       if (error instanceof SyncForbiddenError) throw new HttpError(403, error.message)
       throw error
     }
+  })
+  router.on('GET', '/sync/coordination-access', async (ctx) => {
+    const peer = authenticatedPeer(ctx, true)
+    const projects = ctx.query.getAll('project')
+    const targets = ctx.query.getAll('target')
+    const project = projects[0]
+    const target = targets[0]
+    if (
+      projects.length !== 1 ||
+      !project ||
+      !/^[a-z0-9][a-z0-9._-]{0,79}$/.test(project) ||
+      targets.length > 1 ||
+      (target !== undefined && !/^[a-f0-9]{8}$/.test(target)) ||
+      !(await deps.coordinationAccess?.(peer, project, target))
+    )
+      throw new HttpError(403, 'Coordination unavailable.')
+    return { allowed: true }
   })
   if (deps.team)
     router.on('GET', '/sync/team/:id', (ctx) => {

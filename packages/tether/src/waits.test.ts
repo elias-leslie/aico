@@ -223,6 +223,90 @@ describe('handled session delivery', () => {
     return { ...h, queue, scheduler, sent, end, resume }
   }
 
+  const reply = { kind: 'reply', ref: 'abc123', until: 'acked' } as const
+  const pending = { state: 'open', detail: null, title: 'bbbb0001@peer' }
+  const answer = { ...pending, state: 'acked', detail: 'yes', note: 'A private reply' }
+
+  it('keeps a reply off the keyboard alongside another wait and offers it at the next turn', async () => {
+    const h = deliveryHarness()
+    h.pulls.set('reply:abc123', pending)
+    h.pulls.set('host:peer', { state: 'offline', detail: null, title: null })
+    const { wait } = await h.arm(reply)
+    await h.arm({ kind: 'host', ref: 'peer', until: 'connected' })
+    h.pull('reply', reply.ref, answer)
+    h.pull('host', 'peer', { state: 'connected', detail: null, title: null })
+    await h.resume()
+    expect(h.sent).toEqual([{ to: WAITER, text: expect.stringContaining('host peer connected') }])
+    expect(h.sent[0]?.text).not.toContain(answer.note)
+    expect(h.queue.forSession(WAITER)).toMatchObject([{ source: `wait:reply:${wait.id}` }])
+    const next = h.scheduler.peekRide(WAITER)
+    expect(next?.text).toContain(answer.note)
+    expect(next?.text).toContain('st sessions inbox')
+    expect(h.scheduler.confirmRide(WAITER, next?.token ?? '')).toBe(1)
+    expect(h.scheduler.takeRide(WAITER)).toBeNull()
+  })
+
+  it('delivers a queued reply from an older daemon only to a native puller', async () => {
+    const h = deliveryHarness()
+    h.pulls.set('reply:abc123', answer)
+    const { wait } = await h.arm(reply)
+    h.store.db
+      .prepare('UPDATE wakes SET source = ? WHERE session_id = ?')
+      .run(`wait:${wait.id}`, WAITER)
+    h.scheduler.start()
+    try {
+      await h.resume()
+      expect(h.sent).toEqual([])
+      const pulled = h.scheduler.pull(WAITER, 5_000)
+      await h.scheduler.tick()
+      expect(await pulled).toBe(wait.line)
+      expect(h.queue.forSession(WAITER)).toEqual([])
+    } finally {
+      h.scheduler.stop()
+    }
+  })
+
+  it('keeps cancelled reply waits quiet and returns blocking replies directly', async () => {
+    const h = deliveryHarness()
+    h.pulls.set('reply:abc123', pending)
+    const { wait } = await h.arm(reply)
+    expect(h.waits.cancel(wait.id).cancelled).toBe(true)
+    const client = await h.arm({ ...reply, waiter: null, by: WAITER })
+    const result = h.waits.waitFor(client.wait.id, 5_000)
+    h.pull('reply', reply.ref, answer)
+    expect((await result)?.line).toContain(answer.note)
+    await h.resume()
+    expect(h.sent).toEqual([])
+    expect(h.queue.list()).toEqual([])
+  })
+
+  it('keeps agent text out of a kept reply wait’s relaunch prompt', async () => {
+    const relaunch = vi.fn()
+    const h = harness({ relaunch })
+    h.pulls.set('reply:abc123', pending)
+    const { wait } = await h.arm(reply)
+    const ended: EndedSession = {
+      id: WAITER,
+      tool: 'claude-code',
+      projectId: null,
+      projectRoot: '/tmp',
+      name: null,
+      origin: 'aico',
+      coordinator: true,
+      coordinatorId: null,
+      resumeId: null,
+    }
+    h.waits.keep(WAITER, ended)
+    removeWidget(WAITER)
+    h.pull('reply', reply.ref, answer)
+    expect(relaunch).toHaveBeenCalledWith(
+      ended,
+      '[Ready] request abc123 updated · st sessions inbox',
+      `wait:reply:${wait.id}`,
+    )
+    expect(h.waits.store.get(wait.id)?.line).toContain(answer.note)
+  })
+
   it('withdraws a late Ready when its receiver handled and ended the session', async () => {
     const h = deliveryHarness()
     const { wait } = await h.arm({ until: 'idle' })
@@ -240,7 +324,7 @@ describe('handled session delivery', () => {
     expect(h.waits.store.get(wait.id)?.state).toBe('fired')
   })
 
-  it("cancels only the ender's armed waits and delivers new Ready, Ask and coordination lines", async () => {
+  it("cancels only the ender's waits and leaves new coordination for a native turn", async () => {
     const h = deliveryHarness()
     const own = await h.arm({ until: 'ended' })
     const watcher = await h.arm({ waiter: OTHER, until: 'ended' })
@@ -277,9 +361,8 @@ describe('handled session delivery', () => {
       },
     ])
     expect(h.sent.find((line) => line.to === WAITER)?.text).toContain('Owner answered a new ask')
-    expect(h.sent.find((line) => line.to === WAITER)?.text).toContain(
-      '[Message] New coordination request',
-    )
+    expect(h.sent.find((line) => line.to === WAITER)?.text).not.toContain('[Message]')
+    expect(h.queue.forSession(WAITER)).toMatchObject([{ source: 'coord:synthetic' }])
     expect(h.sent.find((line) => line.to === OTHER)?.text).toContain('ended')
     expect(h.waits.store.get(watcher.wait.id)?.state).toBe('fired')
     expect(h.waits.store.get(fresh.wait.id)?.state).toBe('fired')

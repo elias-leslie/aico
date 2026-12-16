@@ -2,8 +2,8 @@
 // a session's delivery queue, the same gated queue Tether's own event lines
 // ride (wakes, kind `event`): pasted once the agent is idle, nobody has typed
 // for a moment and the input line is empty; a native puller (Claude's asyncRewake hook, Pi's extension) takes it
-// as a notice while attached. SummitFlow's coordination inbox queues its
-// `[Message] …` lines here instead of typing into panes itself.
+// as a notice while attached. Coordination notices (coord:) can only go
+// to a native receiver. The request itself stays in the session inbox.
 //
 // `GET /v1/sessions/:id/due?wait=N` is the native puller's long poll: it
 // answers with the session's next delivery as text, at most once.

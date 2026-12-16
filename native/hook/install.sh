@@ -20,7 +20,11 @@ export PATH=/usr/bin:/bin:$PATH GOTOOLCHAIN=local
 dest=$base/releases/$rel
 if [ ! -x "$dest/aico-hook" ] || [ "${rel%-dirty}" != "$rel" ]; then
   rm -rf "$dest.tmp" && install -d "$dest.tmp/data" "$dest.tmp/pi"
-  (cd "$here" && "${AICO_HOOK_GO:-go}" build -trimpath -o "$dest.tmp/aico-hook" .)
+  if [[ ${1:-} == --binary-only && ${2:-} == --prebuilt ]]; then
+    install -m 0755 "${3:?missing prebuilt aico-hook}" "$dest.tmp/aico-hook"
+  else
+    (cd "$here" && "${AICO_HOOK_GO:-go}" build -trimpath -o "$dest.tmp/aico-hook" .)
+  fi
   install -m 0644 "$here"/data/*.json "$dest.tmp/data/"
   install -m 0644 "$here/pi/aico-hook.ts" "$dest.tmp/pi/"
   rm -rf "$dest" && mv -T "$dest.tmp" "$dest"

@@ -5,8 +5,10 @@
 // that turn to the next model; a model swap stops the run. A run can be resumed, or
 // branched at a turn, from agent.db, and Pi's compaction keeps a long one in the window.
 
+import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
+import { promisify } from 'node:util'
 import type { Database } from '@aico/store'
 import {
   Agent,
@@ -397,6 +399,9 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
         settings,
       )
 
+    // Only host chats with a shell can read and answer a handshake. A peek never
+    // consumes the mail. Keep the hint out of history and repeat it on fallback.
+    const hinted = new Set<string>()
     const agent: Agent = new Agent({
       initialState: {
         systemPrompt: team?.text ?? joinParts(parts),
@@ -414,6 +419,40 @@ export async function runAgent(options: RunOptions): Promise<RunResult> {
       sessionId: runId,
       convertToLlm,
       streamFn,
+      transformContext: async (messages, signal) => {
+        const { sessionId } = options
+        if (!sessionId || rules.contain || !rules.guardHook || !rules.tools.includes('bash'))
+          return messages
+        try {
+          const { stdout } = await promisify(execFile)(
+            rules.guardHook,
+            ['sessions', 'inbox', '--pending'],
+            {
+              cwd,
+              signal,
+              env: {
+                ...process.env,
+                AICO_WIDGET_ID: sessionId,
+                AICO_AGENT_SLUG: harness.launch_tool,
+              },
+            },
+          )
+          const pending = stdout.split('\n').filter((id) => /^[a-f0-9]+$/.test(id))
+          if (!pending.some((id) => !hinted.has(`${inUse}/${id}`))) return messages
+          for (const id of pending) hinted.add(`${inUse}/${id}`)
+          return [
+            ...messages,
+            {
+              role: 'system',
+              content: 'New session mail. Run st sessions inbox.',
+              timestamp: Date.now(),
+            },
+          ]
+        } catch {
+          if (!signal?.aborted) log('Session inbox unavailable.')
+          return messages
+        }
+      },
       // Pi compacts before the next response when the context is over the threshold.
       prepareNextTurnWithContext: async (turn) => {
         if (!overThreshold() || !(await compactNow('threshold'))) return undefined

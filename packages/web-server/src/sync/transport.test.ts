@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } f
 import { createServer as createHttpServer, request, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { PEER_LOCAL_HEADER } from '@aico/fleet/peer-http'
 import { FLEET_PEER_HEADER } from '@aico/fleet/trust'
 import { blobPath, hasBlob, putOriginal, putVariant, readBlob, sha256 } from '@aico/notes/blobs'
 import { NOTIFY_SCHEMA_VERSION, NotifyStore } from '@aico/notify'
@@ -28,6 +29,7 @@ import { createSyncServer, listenUnix } from './server'
 import {
   allowedDatabasesForPeer,
   buildSyncPeerPolicies,
+  coordinationAccess,
   discoverSyncPeers,
   resolvePeerRowFilter,
 } from './start'
@@ -239,6 +241,133 @@ describe('the sync listener', () => {
     const file = join(root, 'plain')
     writeFileSync(file, 'not a socket')
     await expect(listenUnix(make(), file)).rejects.toThrow(/non-socket/)
+  })
+
+  it('requires a current paired collaborator and shared web project for coordination', async () => {
+    const a = await door('alpha', () => null)
+    const peer = 'collab-mac'
+    const hosted = 'collab-guest'
+    const email = 'collaborator@example.org'
+    const permissions = {
+      projects: ['shared'],
+      hosts: [a.host.name, hosted],
+      linkPeerHub: true,
+      interactiveTerminals: false,
+      managePreviews: false,
+      yourSessionsByProject: {} as Record<string, 'watch'>,
+    }
+    const usersConfig = {
+      dedicatedHosts: {} as Record<string, string>,
+      users: [
+        { email: 'owner@example.org', name: 'Owner', role: 'owner' as const },
+        { email, name: 'Partner', role: 'collaborator' as const, permissions },
+      ],
+    }
+    a.host.web.createCollabInvite({
+      id: 'mac-invite',
+      email,
+      name: 'Partner',
+      role: 'collaborator',
+      permissionsJson: JSON.stringify(permissions),
+      deviceSlug: 'mac',
+      domainMode: 'host',
+      expiresAt: '2027-01-01T00:00:00.000Z',
+    })
+    const socket = join(root, 'access.sock')
+    const tetherSocket = join(root, 'tether.sock')
+    const target = '1234abcd'
+    const session = {
+      id: target,
+      projectId: 'shared',
+      status: 'running',
+      host: '',
+      available: true,
+    }
+    const tether = createHttpServer((req, res) => {
+      if (req.headers[PEER_LOCAL_HEADER] !== '1' || req.url !== '/v1/sessions/' + target)
+        res.statusCode = 404
+      res.end(JSON.stringify(session))
+    })
+    await listenUnix(tether, tetherSocket)
+    let web = true
+    const server = createSyncServer({
+      hostName: a.host.name,
+      handles: [a.host.handles.web],
+      blobsDir: a.blobs,
+      now: a.host.clock.now,
+      nudged: () => {},
+      requireAuthenticatedPeer: false,
+      coordinationAccess: (name, project, widget) =>
+        coordinationAccess(
+          {
+            peerName: name,
+            localHostName: a.host.name,
+            peerPolicy: {
+              name,
+              role: name === peer ? 'collaborator' : name === hosted ? 'worker' : 'full',
+              databases: web ? ['web'] : [],
+            },
+            store: a.host.web,
+            usersConfig,
+            tetherSocket,
+            idleMs: 2_000,
+          },
+          project,
+          widget,
+        ),
+    })
+    await listenUnix(server, socket)
+    const path = '/sync/coordination-access?project='
+    const check = (project = 'shared', who = peer) =>
+      get(socket, path + project, 'GET', { [FLEET_PEER_HEADER]: who })
+    try {
+      expect((await check()).status).toBe(403)
+      a.host.web.updateCollabInvite('mac-invite', { enrolled_device: 'mac', status: 'paired' })
+      expect((await get(socket, path + 'shared&peer=' + peer)).status).toBe(403)
+      expect((await check('shared&peer=other')).status).toBe(403)
+      expect((await check('shared', 'personal')).status).toBe(403)
+      expect((await check('other')).status).toBe(403)
+      expect((await check('shared&project=other')).status).toBe(403)
+      expect((await check('shared%20')).status).toBe(403)
+      const allowed = await check()
+      expect(allowed.status).toBe(200)
+      expect(JSON.parse(allowed.body)).toEqual({ allowed: true })
+      const incoming = 'shared&target=' + target
+      expect((await check('shared&target=')).status).toBe(403)
+      expect((await check(incoming)).status).toBe(403)
+      permissions.yourSessionsByProject.shared = 'watch'
+      expect((await check(incoming)).status).toBe(200)
+      expect((await check(incoming, hosted)).status).toBe(403)
+      usersConfig.dedicatedHosts[hosted] = email
+      expect((await check(incoming, hosted)).status).toBe(200)
+      expect((await check('shared&target=abcddcba', hosted)).status).toBe(403)
+      session.projectId = 'private'
+      expect((await check(incoming, hosted)).status).toBe(403)
+      session.projectId = 'shared'
+      session.host = 'another'
+      expect((await check(incoming)).status).toBe(403)
+      session.host = ''
+      permissions.yourSessionsByProject = {}
+      expect((await check(incoming, hosted)).status).toBe(403)
+      a.host.web.setSessionOwner(target, email, 'Partner')
+      expect((await check(incoming, hosted)).status).toBe(200)
+      permissions.hosts = [hosted]
+      expect((await check(incoming, hosted)).status).toBe(403)
+      permissions.hosts.push(a.host.name)
+      web = false
+      expect((await check()).status).toBe(403)
+      web = true
+      permissions.projects = ['other']
+      expect((await check()).status).toBe(403)
+      expect((await check('other')).status).toBe(200)
+      permissions.linkPeerHub = false
+      expect((await check('other')).status).toBe(403)
+    } finally {
+      tether.close()
+      tether.closeAllConnections()
+      server.close()
+      server.closeAllConnections()
+    }
   })
 })
 

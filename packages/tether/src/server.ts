@@ -43,6 +43,7 @@ import {
 import { type AskDelivery, type NeedsYouFeed, registerAskRoutes } from './asks'
 import { API_VERSION, resolveShowConfig, type ShowConfig } from './config'
 import { CoordinationDocs, registerCoordinationRoutes } from './coordination/docs'
+import { registerSessionMail, type SessionMail } from './coordination/mail'
 import { registerFileRoutes } from './files/api'
 import { registerHostAdminRoutes } from './hub/host-routes'
 import { tetherHubPorts } from './hub/ports'
@@ -78,6 +79,7 @@ export interface ServerContext {
   show?: ShowConfig
   /** The coordination documents (leases, ledger); absent: this server makes its own over the store. */
   coordDocs?: CoordinationDocs
+  sessionMail?: SessionMail
   /** How an owner's answer reaches the asking session; absent: asks are pull-only. */
   asks?: AskDelivery
   /** The owner's waiting notices; Aico web reports what the owner has seen. */
@@ -518,6 +520,7 @@ function buildRouter(context: ServerContext): Router {
     router,
     context.coordDocs ?? new CoordinationDocs(context.store.db, context.now),
   )
+  if (context.sessionMail) registerSessionMail(router, context.sessionMail)
   if (context.waiting) registerSeenRoute(router, context.waiting, context.now)
   registerFileRoutes(router, (id) => {
     const row = getWidget(id)

@@ -6,8 +6,9 @@
 // the condition holds (`until`), when the thing it waits on is gone (`gone`),
 // or at the deadline (`timeout`, never silent). Only `cancel` ends a wait
 // quietly. Firing queues one event line on the waiter's delivery queue
-// (wakes, kind `event`, source `wait:<id>`), pasted once the agent is idle
-// and nobody is typing. A `--block` client has no waiter: it long-polls
+// (source `wait:<id>`) for when the agent is idle and nobody is typing. Replies
+// (`wait:reply:<id>`) only go to native hooks, never the terminal.
+// A `--block` client has no waiter: it long-polls
 // `GET /v1/waits/:id?wait=55`, which keeps answering with the line after it
 // fired. A wait kept past End (keepWakes) that becomes ready queues a kept
 // check-in, which relaunches the conversation like a kept wake.
@@ -50,7 +51,7 @@ import {
   pullVerdict,
   pullWaitingOn,
 } from './wait-kinds'
-import type { EndedSession, WakePolicy } from './wakes'
+import { type EndedSession, REPLY_WAIT_SOURCE, type WakePolicy } from './wakes'
 
 const WAIT_KINDS = ['session', ...PULL_KINDS] as const
 export type WaitKind = (typeof WAIT_KINDS)[number]
@@ -701,7 +702,7 @@ export interface WaitOperations {
   withdraw(waiter: string, source: string): { withdrawn: number; sending: boolean }
   /** A kept wait is ready: queue a kept check-in that relaunches the ended
    * session's conversation. Runs inside the firing transaction. */
-  relaunch(ended: EndedSession, line: string): void
+  relaunch(ended: EndedSession, line: string, source?: string): void
   /** The waiter's waits changed (its descriptor's `waitingOn`, its queue). */
   changed(waiter: string | null): void
   log(message: string): void
@@ -1212,11 +1213,19 @@ export class WaitService {
         return false
       // A kept wait relaunches (also while its End is still deleting the
       // waiter, whose queue goes with it); a timeout or gone is only recorded.
+      const replySource = wait.kind === 'reply' ? REPLY_WAIT_SOURCE + wait.id : undefined
       if (quiet) {
         // The waiter has this line already.
       } else if (wait.kept && wait.endedSession) {
-        if (outcome === 'until') this.ops.relaunch(wait.endedSession, line)
-      } else if (wait.waiter) this.ops.deliver(wait.waiter, `wait:${wait.id}`, line)
+        if (outcome === 'until') {
+          // A relaunch starts with a prompt. Keep the other agent's words in
+          // the inbox and wait history, not in that prompt.
+          const prompt = replySource
+            ? `[Ready] request ${wait.ref} updated · st sessions inbox`
+            : line
+          this.ops.relaunch(wait.endedSession, prompt, replySource)
+        }
+      } else if (wait.waiter) this.ops.deliver(wait.waiter, replySource ?? `wait:${wait.id}`, line)
       return true
     })
     if (!fired) return

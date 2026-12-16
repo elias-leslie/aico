@@ -30,7 +30,7 @@ func sandbox(t *testing.T) (repo string) {
 	t.Setenv("ST_COORD_ANCHOR", "")
 	t.Setenv("ST_COORD_HARNESS", "")
 	t.Setenv("ST_COORD_SENSITIVE", "")
-	for _, k := range append([]string{"ST_SESSION_ID", "TMUX", "TMUX_PANE"}, identityEnv...) {
+	for _, k := range append([]string{"ST_SESSION_ID", "TMUX", "TMUX_PANE", "AICO_WIDGET_ID", "AICO_PROJECT_ID", "AICO_AGENT_SLUG"}, identityEnv...) {
 		t.Setenv(k, "")
 	}
 	repo = filepath.Join(tmp, "demo")
@@ -484,11 +484,11 @@ func TestSendTargetRefusesWhatNoAgentAnswersTo(t *testing.T) {
 		t.Errorf("a plain shell has no one to read a message: %v", err)
 	}
 	fake.Sessions = append(fake.Sessions, map[string]any{"id": "ef567890", "rootRequestId": "over-there", "host": "agent-work"})
-	if _, err := a.SendTarget("over-there"); err == nil || !strings.Contains(err.Error(), "runs on agent-work") || !strings.Contains(err.Error(), "st aico root send over-there") {
-		t.Errorf("a session on another computer says how to reach it: %v", err)
+	if _, err := a.SendTarget("over-there"); err == nil || !strings.Contains(err.Error(), "runs on agent-work") || strings.Contains(err.Error(), "root send") {
+		t.Errorf("a remote widget cannot use the local ledger or be assumed to be a root: %v", err)
 	}
-	if got, err := a.SendTarget("cc:333333@davion-gem"); err != nil || got != "cc:333333@davion-gem" {
-		t.Errorf("a remote name is its host's to judge: %q %v", got, err)
+	if got, err := a.SendTarget("cc:333333@davion-gem"); err == nil || got != "" {
+		t.Errorf("a remote name must not silently create an undeliverable local row: %q %v", got, err)
 	}
 }
 

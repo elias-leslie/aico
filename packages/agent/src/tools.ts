@@ -17,6 +17,7 @@ import {
   createReadTool,
   createWriteTool,
 } from '@earendil-works/pi-coding-agent'
+import harnessData from '../data/harness.json' with { type: 'json' }
 
 /** How a contained role's tools run (data/harness.json contain_*). */
 export interface Contain {
@@ -151,7 +152,14 @@ function toolFor(
   if (!factory) throw new Error(`no tool '${name}'`)
   if (!contain && name === 'bash' && sessionId)
     return createBashTool(cwd, {
-      spawnHook: (context) => ({ ...context, env: { ...context.env, AICO_WIDGET_ID: sessionId } }),
+      spawnHook: (context) => ({
+        ...context,
+        env: {
+          ...context.env,
+          AICO_WIDGET_ID: sessionId,
+          AICO_AGENT_SLUG: harnessData.launch_tool,
+        },
+      }),
     }) as AgentTool
   if (!contain) return factory(cwd)
   const check = contained(cwd)

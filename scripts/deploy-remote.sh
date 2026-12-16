@@ -122,7 +122,12 @@ if [[ -n $COLLAB_BUILD ]]; then
   [[ -z $extra ]] || fail "unexpected files in the build, use a fresh portable clone"
   [[ -f $COLLAB_BUILD/team/toolkit/manifest.json && -f $COLLAB_BUILD/packages/web-frontend/out/index.html &&
      -f $COLLAB_BUILD/packages/web-server/dist/aico-web.mjs ]] || fail "missing guest toolkit or build"
-  # Keep the isolated build HOME and generated unit links off the shared guest.
+  # The sessions CLI runs in the hook, outside the web release. Select only
+  # the matching binary from the portable build, never the build HOME.
+  hook_id=$(git -C "$COLLAB_BUILD" rev-parse HEAD)
+  hook_binary="$(realpath "$COLLAB_BUILD")/.home/.local/lib/aico/hook/releases/$hook_id/aico-hook"
+  [[ -f $hook_binary && -x $hook_binary && $(realpath "$hook_binary") == "$hook_binary" ]] ||
+    fail "missing or mismatched portable aico-hook"
   FILTERS+=(--exclude=/.home/ --exclude=/units/ --exclude=.tsbuild/)
   release=$(realpath "$COLLAB_BUILD")
 fi
@@ -163,6 +168,14 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 echo "==> Installing $SHA on $HOST"
+if [[ -n $COLLAB_BUILD ]]; then
+  hook_stage="$remote_releases/.$SHA.hook"
+  digest=$(sha256sum "$hook_binary" | cut -d' ' -f1)
+  rsync -a --checksum -e "$rsync_shell" "$hook_binary" "$HOST:$hook_stage"
+  peer "cd '$target' && echo '$digest  $hook_stage' | sha256sum -c - &&
+    AICO_HOOK_REL='$hook_id' bash native/hook/install.sh --binary-only --prebuilt '$hook_stage' &&
+    rm -f -- '$hook_stage'"
+fi
 peer "cd '$target' && AICO_INSTALL_SOURCE_SHA='$SHA' bash scripts/install.sh ${install_flags[*]}"
 peer 'for i in $(seq 1 30); do curl -fsS -o /dev/null http://127.0.0.1:3002/health && exit 0; sleep 1; done; exit 1' ||
   fail "Aico on $HOST did not answer its health check within 30 s"

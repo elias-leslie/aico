@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
 import { fingerprint } from '@aico/fleet/identity'
+import { peerRequest } from '@aico/fleet/peer-http'
 import { type FleetSettings, lanAddress, readSettings } from '@aico/fleet/settings'
 import { type FleetRole, readPins } from '@aico/fleet/trust'
 import type { NotesStore } from '@aico/notes/db'
@@ -14,6 +15,8 @@ import type { Router } from '../http'
 import { normalizeSlug } from '../previews'
 import {
   canAccessHost,
+  canAccessProject,
+  canViewSession,
   isReservedForAnother,
   loadUsersConfig,
   type RequestUser,
@@ -84,30 +87,18 @@ export function buildSyncPeerPolicies(input: {
   return resolved
 }
 
-/**
- * Resolve row-level filtering for a sync peer on `set`.
- * - Mutually trusted personal LAN `'full'` owner hubs return `undefined` (full `web.db` sync).
- * - Collaborator/WAN/peerHub peers receive a strict `SyncRowFilter` on `web` that excludes
- *   billing tables (`time_entries`, `project_expenses`, `invoices`), strips `billing_*` columns
- *   from `project_settings`, and restricts rows strictly to projects granted to that collaborator.
- */
-export function resolvePeerRowFilter(input: {
+interface PeerAccess {
   peerName: string
-  set: SyncDatabase
   localHostName: string
   peerPolicy: PeerSyncPolicy | null | undefined
   store: Pick<WebStore, 'listCollabInvites'>
   usersConfig: UsersConfig | null
-}): SyncRowFilter | undefined {
-  if (input.set !== 'web') return undefined
-  const key = input.peerName.trim().toLowerCase()
-  if (!key) return createCollaboratorWebFilter({ allowedProjects: [] })
-  if (!input.peerPolicy) return createCollaboratorWebFilter({ allowedProjects: [] })
-  if (!isCollabSyncPeer(input.peerPolicy, input.localHostName)) return undefined
+}
 
-  const deny = () => createCollaboratorWebFilter({ allowedProjects: [] })
+function pairedUsers(input: PeerAccess): RequestUser[] {
+  const key = input.peerName.trim().toLowerCase()
   const policy = input.peerPolicy
-  if (policy.name.trim().toLowerCase() !== key || policy.role !== 'collaborator') return deny()
+  if (!key || policy?.role !== 'collaborator' || policy.name.trim().toLowerCase() !== key) return []
   const matching = input.store
     .listCollabInvites()
     .filter(
@@ -122,25 +113,101 @@ export function resolvePeerRowFilter(input: {
     : policy.peerHub && input.localHostName.startsWith('collab-') && key.startsWith('collab-')
       ? policy.syncUsers
       : undefined
-  if (!emails?.length || paired.length > 1) return deny()
+  if (!emails?.length || paired.length > 1) return []
   const directory = new UserDirectory(input.usersConfig)
   const users: RequestUser[] = []
   for (const email of emails) {
     const identity = directory.resolve({ viaCloudflare: true, email })
-    if (!identity.ok || identity.user.role !== 'collaborator') return deny()
+    if (!identity.ok || identity.user.role !== 'collaborator') return []
     const user = identity.user
-    if (paired.length && !user.permissions.linkPeerHub) return deny()
-    if (!canAccessHost(user, input.localHostName) || isReservedForAnother(user, key)) return deny()
+    if (paired.length && !user.permissions.linkPeerHub) return []
+    if (!canAccessHost(user, input.localHostName) || isReservedForAnother(user, key)) return []
     users.push(user)
   }
+  return users
+}
+
+/**
+ * Resolve row-level filtering for a sync peer on `set`.
+ * - Mutually trusted personal LAN `'full'` owner hubs return `undefined` (full `web.db` sync).
+ * - Collaborator/WAN/peerHub peers receive a strict `SyncRowFilter` on `web` that excludes
+ *   billing tables (`time_entries`, `project_expenses`, `invoices`), strips `billing_*` columns
+ *   from `project_settings`, and restricts rows strictly to projects granted to that collaborator.
+ */
+export function resolvePeerRowFilter(
+  input: PeerAccess & { set: SyncDatabase },
+): SyncRowFilter | undefined {
+  if (input.set !== 'web') return undefined
+  const key = input.peerName.trim().toLowerCase()
+  if (key && input.peerPolicy && !isCollabSyncPeer(input.peerPolicy, input.localHostName))
+    return undefined
+  const users = pairedUsers(input)
   const [first] = users
-  if (!first) return deny()
+  if (!first) return createCollaboratorWebFilter({ allowedProjects: [] })
   return createCollaboratorWebFilter({
     allowedProjects: first.permissions.projects,
     collaboratorEmail: users.length === 1 ? first.email : null,
     peerHost: key,
     users,
   })
+}
+
+/** Mail grants no terminal access. Check visibility only for a peer initiating contact. */
+export async function coordinationAccess(
+  input: PeerAccess & {
+    store: Pick<WebStore, 'listCollabInvites' | 'sessionOwner'>
+    tetherSocket: string
+    idleMs: number
+  },
+  project: string,
+  target?: string,
+): Promise<boolean> {
+  const { peerName: peer, peerPolicy: policy, localHostName, usersConfig } = input
+  if (
+    !policy ||
+    policy.name !== peer ||
+    !resolvePeerDatabases(policy, { localHostName }).includes('web')
+  )
+    return false
+  let users: RequestUser[]
+  if (policy.role === 'worker' && peer.startsWith('collab-')) {
+    // A hosted guest is dedicated to one user. This gives it no additional sync grants.
+    const email = usersConfig?.dedicatedHosts?.[peer]
+    if (!email || !target) return false
+    const identity = new UserDirectory(usersConfig).resolve({ viaCloudflare: true, email })
+    if (
+      !identity.ok ||
+      identity.user.role !== 'collaborator' ||
+      !canAccessHost(identity.user, peer)
+    )
+      return false
+    users = [identity.user]
+  } else {
+    users = pairedUsers(input)
+  }
+  if (!users.length || !users.every((user) => canAccessProject(user, project))) return false
+  if (!target) return true
+  if (!users.every((user) => canAccessHost(user, localHostName))) return false
+  // The local-only hop keeps the lookup on this host, even on a routing hub.
+  const answer = await peerRequest(
+    input.tetherSocket,
+    'GET',
+    '/v1/sessions/' + encodeURIComponent(target),
+    undefined,
+    input.idleMs,
+  ).catch(() => null)
+  if (answer?.status !== 200 || !answer.body || typeof answer.body !== 'object') return false
+  const session = answer.body as Record<string, unknown>
+  if (
+    session.id !== target ||
+    session.host ||
+    session.projectId !== project ||
+    session.status !== 'running' ||
+    session.available !== true
+  )
+    return false
+  const owner = input.store.sessionOwner(target)?.email
+  return users.every((user) => canViewSession(user, project, owner))
 }
 
 /**
@@ -334,6 +401,22 @@ export function startSync(options: {
     now: Date.now,
     nudged: () => loop.nudged(),
     requireAuthenticatedPeer: true,
+    coordinationAccess: (peer, project, target) => {
+      const { peerPolicies, usersConfig } = readLiveSyncPolicies(config)
+      return coordinationAccess(
+        {
+          peerName: peer,
+          peerPolicy: peerPolicies.get(peer),
+          localHostName: config.hostName,
+          store,
+          usersConfig,
+          tetherSocket: config.tetherSocket,
+          idleMs: config.sync.idleMs,
+        },
+        project,
+        target,
+      )
+    },
     team:
       options.team &&
       ((name, id, repo) => {

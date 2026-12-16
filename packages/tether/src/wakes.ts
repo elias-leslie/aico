@@ -235,17 +235,27 @@ function isWakeClass(wake: Pick<Wake, 'kind' | 'ride'>): boolean {
   return wake.kind !== 'event' || !wake.ride
 }
 
+/** Keep reply waits distinct from job, host and session waits even after
+ * the wait history is pruned. Only Tether writes wait: sources. */
+export const REPLY_WAIT_SOURCE = 'wait:reply:'
+
+/** Neither a local/remote inbox notice nor a reply to a wait is terminal input. */
+function nativeOnly(wake: Pick<Wake, 'source'>): boolean {
+  return Boolean(wake.source?.startsWith('coord:') || wake.source?.startsWith(REPLY_WAIT_SOURCE))
+}
+
 /** The line that carries an owner's answer to an ask (`ask:<id>`, not the
  * launcher's `ask:<id>:filed` or a hand-off). */
 const ANSWER_SOURCE = /^ask:[0-9a-f]{12}$/
 
 /** Whether the session's next natural turn (a prompt, a tool result) may take
- * this row: every ride-along line, and an owner's answer to an ask. An answer
+ * this row: a ride-along line, a reply wait or an owner's answer. An answer
  * is also a wake (it pastes once the agent can take a line: idle, or Claude
  * Code with its own turn over and only background agents running), but a
  * session whose agent stays busy must still get it with its next turn, never
  * wait for an idle that may not come. */
 function ridesAlong(wake: Pick<Wake, 'kind' | 'ride' | 'source'>): boolean {
+  if (wake.source?.startsWith(REPLY_WAIT_SOURCE)) return true
   return wake.kind === 'event' && (wake.ride || ANSWER_SOURCE.test(wake.source ?? ''))
 }
 
@@ -330,6 +340,18 @@ export class WakeStore {
     private readonly db: Db,
     private readonly random: () => string = () => randomBytes(6).toString('hex'),
   ) {}
+
+  /** Older daemons labelled every wait alike. Mark pending replies before
+   * the first delivery pass, using the wait kind rather than its text. */
+  markReplyWaits(): void {
+    this.db
+      .prepare(
+        `UPDATE wakes SET source = ? || substr(source, 6)
+         WHERE kind = 'event' AND source GLOB 'wait:*'
+           AND EXISTS (SELECT 1 FROM waits WHERE id = substr(wakes.source, 6) AND kind = 'reply')`,
+      )
+      .run(REPLY_WAIT_SOURCE)
+  }
 
   /** Every row, check-ins and events: what the scheduler delivers. */
   list(): Wake[] {
@@ -445,14 +467,14 @@ export class WakeStore {
 
   /** A kept check-in due now for an ended session (a kept wait that became
    * ready): the scheduler relaunches its conversation with the note. */
-  addKept(input: { ended: EndedSession; note: string; now: number }): Wake {
+  addKept(input: { ended: EndedSession; note: string; now: number; source?: string }): Wake {
     const id = this.random()
     this.db
       .prepare(
-        `INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by, kept, ended_session)
-         VALUES (?, NULL, ?, ?, ?, 'agent', 1, ?)`,
+        `INSERT INTO wakes (id, session_id, due_at, note, created_at, created_by, kept, ended_session, source)
+         VALUES (?, NULL, ?, ?, ?, 'agent', 1, ?, ?)`,
       )
-      .run(id, input.now, input.note, input.now, JSON.stringify(input.ended))
+      .run(id, input.now, input.note, input.now, JSON.stringify(input.ended), input.source ?? null)
     return this.get(id) as Wake
   }
 
@@ -881,6 +903,7 @@ export class WakeScheduler {
   ) {}
 
   start(): void {
+    this.store.markReplyWaits()
     this.stopped = false
     this.nudge()
   }
@@ -1004,10 +1027,7 @@ export class WakeScheduler {
     })
   }
 
-  /** The session's due ride-along lines, taken now for its next natural turn
-   * (a prompt hook, a tool result): one text under the paste budget, or null
-   * with none. The wake-class rows are not touched: they go by the gated
-   * paste or the puller. */
+  /** Take due ride-along lines, reply waits and owner answers for a natural turn. */
   takeRide(sessionId: string): string | null {
     const now = this.ops.now()
     const rows = this.store
@@ -1089,27 +1109,28 @@ export class WakeScheduler {
     return this.running
   }
 
+  /** An inbox notice can wake only an attached native puller. Otherwise
+   * the turn hook reads the inbox directly and withdraws stale notices. */
+  private canWake(wake: Wake): boolean {
+    return (
+      isWakeClass(wake) &&
+      (!nativeOnly(wake) || wake.sessionId === null || this.pullers.has(wake.sessionId))
+    )
+  }
+
   private arm(): void {
     if (this.stopped) return
     if (this.timer) clearTimeout(this.timer)
     this.timer = null
     const now = this.ops.now()
     const wakes = this.store.list()
-    // Ride-along lines wait for a wake or a natural turn: they are no reason
-    // to look again every few seconds.
-    const wakeSessions = new Set(
-      wakes.filter((wake) => wake.dueAt <= now && isWakeClass(wake)).map((wake) => wake.sessionId),
+    const waiting = wakes.some(
+      (wake) => wake.dueAt <= now && !this.stalled(wake) && this.canWake(wake),
     )
-    const waiting = wakes.filter(
-      (wake) =>
-        wake.dueAt <= now &&
-        !this.stalled(wake) &&
-        (isWakeClass(wake) || wake.sessionId === null || wakeSessions.has(wake.sessionId)),
-    )
-    if (waiting.length && !this.recheck) {
+    if (waiting && !this.recheck) {
       this.recheck = setInterval(() => void this.tick(), WAKE_RECHECK_MS)
       this.recheck.unref()
-    } else if (!waiting.length && this.recheck) {
+    } else if (!waiting && this.recheck) {
       clearInterval(this.recheck)
       this.recheck = null
     }
@@ -1154,8 +1175,11 @@ export class WakeScheduler {
     }
     // Ride-along lines never wake a session on their own: they stay queued for
     // the next wake paste or the session's next natural turn (`takeRide`).
-    if (!wakes.some(isWakeClass)) {
-      this.held.set(sessionId, RIDE_ONLY)
+    if (!wakes.some((wake) => this.canWake(wake))) {
+      this.held.set(
+        sessionId,
+        wakes.some(isWakeClass) ? 'inbox notice awaits a native pull or inbox read' : RIDE_ONLY,
+      )
       return
     }
     const native = this.pulling(sessionId)
@@ -1164,14 +1188,17 @@ export class WakeScheduler {
       this.hold(sessionId, reason)
       return
     }
-    // Re-read: a wake cancelled meanwhile must not go out.
-    const due = this.store.forSession(sessionId).filter((wake) => wake.dueAt <= this.ops.now())
-    if (!due.some(isWakeClass)) return
     const puller = native ? this.pullers.get(sessionId) : undefined
     if (native && !puller) {
       this.hold(sessionId, 'its native puller is between polls')
       return
     }
+    // Re-read after the asynchronous gates. Even a notice that just arrived
+    // must stay out of a paste alongside an unrelated wake.
+    const due = this.store
+      .forSession(sessionId)
+      .filter((wake) => wake.dueAt <= this.ops.now() && (puller || !nativeOnly(wake)))
+    if (!due.some(isWakeClass)) return
     const { text: message, taken: current } = composeDelivery(
       due,
       this.ops.now(),

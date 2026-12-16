@@ -341,6 +341,51 @@ describe('wake scheduler', () => {
     expect(log.delivered).toHaveLength(1)
   })
 
+  it('leaves inbox notices for a native pull without polling or inspecting the composer', async () => {
+    const inputEmpty = vi.fn(async () => false)
+    const { wakes, log, scheduler } = harness({ inputEmpty })
+    wakes.addEvent({ sessionId: SESSION, source: 'coord:cc:one', note: 'local', now: 1 })
+    wakes.addEvent({ sessionId: SESSION, source: 'coord:mail.123456', note: 'remote', now: 2 })
+    vi.useFakeTimers()
+    try {
+      scheduler.start()
+      await scheduler.tick()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(inputEmpty).not.toHaveBeenCalled()
+      expect(log.delivered).toEqual([])
+      expect(scheduler.heldReason(SESSION)).toMatch(/native pull/)
+      // The prompt hook already reads the requests from the ledger.
+      expect(scheduler.peekRide(SESSION)).toBeNull()
+      expect(scheduler.withdraw(SESSION, 'coord:cc:one').withdrawn).toHaveLength(1)
+      const pulled = scheduler.pull(SESSION, 5_000)
+      await scheduler.tick()
+      expect(await pulled).toBe('remote')
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      scheduler.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps local and remote inbox notices out of a scheduled check-in and owner answer', async () => {
+    const { wakes, log, state, scheduler, add } = harness()
+    state.empty = false
+    wakes.addEvent({ sessionId: SESSION, source: 'coord:cc:one', note: 'local', now: 1 })
+    wakes.addEvent({ sessionId: SESSION, source: 'ask:991a6593792d', note: 'answer', now: 2 })
+    add(9_000, 'check in')
+    await scheduler.tick()
+    expect(log.delivered).toEqual([])
+    state.empty = true
+    const pass = scheduler.tick()
+    // This notice arrives after the delivery pass started, while it checks the gates.
+    wakes.addEvent({ sessionId: SESSION, source: 'coord:mail.123456', note: 'remote', now: 3 })
+    await pass
+    expect(log.delivered).toEqual([
+      expect.stringMatching(/^answer \/ \[Scheduled check-in[^\]]*\] check in$/),
+    ])
+    expect(wakes.list().map((wake) => wake.note)).toEqual(['local', 'remote'])
+  })
+
   it('event lines go first, and nothing else is pasted within the quiet window after a delivery', async () => {
     const { wakes, clock, log, scheduler, add } = harness()
     add(9_000, 'check the lanes')
@@ -658,6 +703,22 @@ describe('wake scheduler', () => {
     await scheduler.tick()
     expect(log.delivered).toHaveLength(1)
     expect(wakes.get(wake.id)).toBeUndefined()
+  })
+
+  it('keeps reply waits native when a conversation resumed before the reply', async () => {
+    const { wakes, log, scheduler } = harness({ conversationHolder: async () => SESSION })
+    wakes.addKept({
+      ended: { ...ENDED, id: '0a1b2c3e' },
+      source: 'wait:reply:123456789abc',
+      note: 'reply ready',
+      now: 9_000,
+    })
+    await scheduler.tick()
+    await scheduler.tick()
+    expect(log.delivered).toEqual([])
+    expect(log.relaunched).toEqual([])
+    expect(scheduler.takeRide(SESSION)).toContain('reply ready')
+    expect(wakes.list()).toEqual([])
   })
 
   it('waits, never relaunches, when it cannot tell who holds the conversation', async () => {

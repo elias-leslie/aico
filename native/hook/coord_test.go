@@ -110,13 +110,19 @@ func TestLeaseVerbsAndHandshakeFromTheCommandLine(t *testing.T) {
 		t.Fatalf("send: %d %q", code, out)
 	}
 	id := strings.Fields(out)[1]
+	if code, pending, _ := run(sessB, "sessions", "inbox", "--pending"); code != 0 || pending != id+"\n" {
+		t.Errorf("pending ids: %d %q", code, pending)
+	}
 	if _, again, _ := run(sessA, "sessions", "send", "cc:222222", "other", "--source-key", "k1"); !strings.HasPrefix(again, "existing "+id) {
 		t.Errorf("duplicate send: %q", again)
 	}
 	if _, inbox, _ := run(sessB, "sessions", "inbox"); !strings.HasPrefix(inbox, id+" open cc:111111->cc:222222 - | please look") {
 		t.Errorf("recipient inbox: %q", inbox)
 	}
-	if _, inbox, _ := run(sessA, "sessions", "inbox"); !strings.HasPrefix(inbox, id+" open/unseen ") {
+	if code, pending, _ := run(sessB, "sessions", "inbox", "--pending"); code != 0 || pending != "" {
+		t.Errorf("read request is no longer pending: %d %q", code, pending)
+	}
+	if _, inbox, _ := run(sessA, "sessions", "inbox"); !strings.HasPrefix(inbox, id+" open/seen ") {
 		t.Errorf("sender inbox: %q", inbox)
 	}
 	if code, _, errOut := run(sessB, "sessions", "ack", id, "no"); code != 2 || !strings.Contains(errOut, "needs a short reason") {

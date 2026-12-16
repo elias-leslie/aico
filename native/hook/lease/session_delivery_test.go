@@ -1,0 +1,253 @@
+package lease
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestWidgetSendPicksMainThreadAfterChildActivity(t *testing.T) {
+	sandbox(t)
+	sender, main, child := agent(sidA, ""), agent(sidB, "UserPromptSubmit"), agent(sidC, "")
+	const widget = "abcd1234"
+	fake.Sessions = []map[string]any{{"id": widget, "tool": "codex", "status": "running", "rootRequestId": "example-root"}}
+	startWindow(t, main, widget)
+	main.Cfg.MarkMain(main.ID)
+	child.ID.Anchor = main.ID.Anchor
+	child.Cfg.Observe(child.ID, false, true, false)
+	for _, name := range []string{widget, "example-root"} {
+		if to, err := sender.SendTarget(name); err != nil || to != main.ID.AgentID {
+			t.Fatalf("%s selected %q, want main thread: %v", name, to, err)
+		}
+	}
+	if sender.TargetFor(child.ID.AgentID) != nil {
+		t.Fatal("a child must not use the main thread's wake")
+	}
+	if _, _, err := sender.Send(SendOpts{To: child.ID.AgentID, Text: "for the child"}); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := sender.Wake(main.ID.AgentID, sender.ID.AgentID, false); err != nil || line != "" {
+		t.Fatalf("woke the main thread for a child-only request: %q %v", line, err)
+	}
+	row, _, err := sender.Send(SendOpts{To: widget, Text: "for the main thread"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line, err := sender.Wake(widget, sender.ID.AgentID, false); err != nil || line == "" {
+		t.Fatalf("failed to queue the notification: %q %v", line, err)
+	}
+	child.BindSession()
+	if child.LocalWidget() != "" || len(child.Inbox()) != 1 {
+		t.Fatal("child claimed a window message")
+	}
+	main.BindSession()
+	if main.LocalWidget() != widget || len(main.Inbox()) != 1 {
+		t.Fatalf("main thread did not adopt the waiting widget message: %v", main.Inbox())
+	}
+	if text, _ := main.InboxHook("turn", "claude_code"); !strings.Contains(text, "for the main thread") || strings.Contains(text, "for the child") {
+		t.Fatalf("wrong inbox shown to the main thread: %s", text)
+	}
+	if line, err := sender.Wake(main.ID.AgentID, sender.ID.AgentID, false); err != nil || line != "" {
+		t.Fatalf("already shown, but queued another wake: %q %v", line, err)
+	}
+	if _, err := main.Ack(str(row["id"]), "yes", "replied"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSendTargetPrefersExactLiveWindowOverSessionPrefix(t *testing.T) {
+	sandbox(t)
+	sender, main, other := agent(sidA, ""), agent(sidB, ""), agent(sidC, "")
+	widget := sidC[:8]
+	register(t, other)
+	startWindow(t, main, widget)
+	session := map[string]any{"id": widget, "status": "running", "tool": "codex"}
+	fake.Sessions = []map[string]any{session}
+	if to, err := sender.SendTarget(widget); err != nil || to != main.ID.AgentID {
+		t.Fatalf("window was mistaken for another agent: %q %v", to, err)
+	}
+	session["available"] = false
+	if _, err := sender.SendTarget(widget); err == nil {
+		t.Fatal("a stale registration must not override an unavailable window")
+	}
+}
+
+func TestAgentWithoutHookCanReadAndReplyUsingItsLiveWidget(t *testing.T) {
+	sandbox(t)
+	const widget = "abcd1234"
+	fake.Sessions = []map[string]any{{"id": widget, "tool": "aico-agent", "status": "running"}}
+	t.Setenv("AICO_WIDGET_ID", widget)
+	t.Setenv("AICO_AGENT_SLUG", "aico-agent")
+	sender := agent(sidA, "")
+	row, _, err := sender.Send(SendOpts{To: widget, Text: "can you see this?"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := func() *Hook {
+		h := New(testConfig(), nil)
+		h.BindSession()
+		return h
+	}
+	inbox := local().Inbox()
+	if len(inbox) != 1 || inbox[0]["id"] != row["id"] || sender.Surfaced(row) {
+		t.Fatalf("widget-only inbox: %+v", inbox)
+	}
+	if len(local().ReadInbox()) != 1 || !sender.Surfaced(row) {
+		t.Fatal("an explicit widget read did not surface the request")
+	}
+	acked, err := local().Ack(str(row["id"]), "yes", "received")
+	if err != nil || acked["acked_by"] != widget {
+		t.Fatalf("ack: %v %v", acked, err)
+	}
+	reply, _, err := local().Send(SendOpts{To: sender.ID.AgentID, Text: "next step"})
+	if err != nil || reply["from"] != widget || reply["from_window"] != widget {
+		t.Fatalf("reply: %v %v", reply, err)
+	}
+	if _, err := sender.Ack(str(reply["id"]), "yes", "ready"); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := sender.Wake(widget, sender.ID.AgentID, true); err != nil || !strings.Contains(line, "Ack") {
+		t.Fatalf("return notification: %q %v", line, err)
+	}
+	if ids := local().PendingIDs(); len(ids) != 1 || ids[0] != reply["id"] {
+		t.Fatalf("missing pending reply id: %v", ids)
+	}
+	if len(local().ReadInbox()) != 1 || len(local().PendingIDs()) != 0 {
+		t.Fatal("expected to read an ack")
+	}
+	if line, err := sender.Wake(widget, sender.ID.AgentID, true); err != nil || line != "" {
+		t.Fatalf("reading the ack must suppress another notification: %q %v", line, err)
+	}
+	if _, err := local().Confirm(str(reply["id"]), false); err != nil {
+		t.Fatalf("widget could not confirm reply: %v", err)
+	}
+}
+
+func TestExplicitReadOnlyConsumesMyDisplayedNotifications(t *testing.T) {
+	sandbox(t)
+	sender, recipient, other := agent(sidA, ""), agent(sidB, ""), agent(sidC, "")
+	req, _, err := sender.Send(SendOpts{To: recipient.ID.AgentID, Text: "please review"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []*Hook{recipient, other} {
+		if _, _, err := sender.Send(SendOpts{To: target.ID.AgentID, Text: "context", FYI: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(sender.PendingIDs()) != 0 || len(sender.ReadInbox()) != 1 || sender.Surfaced(req) || len(seenKeys(sender.ID.AgentID)) != 0 {
+		t.Fatal("a sender cannot read a request on behalf of its recipient")
+	}
+	if ids := recipient.PendingIDs(); len(ids) != 2 || ids[0] != req["id"] {
+		t.Fatalf("wrong pending IDs: %v", ids)
+	}
+	if len(recipient.Inbox()) != 2 || len(recipient.PendingIDs()) != 2 || len(recipient.ReadInbox()) != 2 {
+		t.Fatal("a peek must leave the request and the FYI unread")
+	}
+	if rows := recipient.ReadInbox(); len(rows) != 1 || rows[0]["id"] != req["id"] || !sender.Surfaced(req) || len(recipient.PendingIDs()) != 0 {
+		t.Fatal("the FYI should have been consumed, with the open request still listed as seen")
+	}
+	if len(other.Inbox()) != 1 || len(seenKeys(other.ID.AgentID)) != 0 {
+		t.Fatal("an explicit read cannot consume another recipient's notifications")
+	}
+}
+
+func TestSessionBindingRequiresLocalRunningAgent(t *testing.T) {
+	sandbox(t)
+	const widget = "abcd1234"
+	t.Setenv("AICO_WIDGET_ID", widget)
+	for _, descriptor := range []map[string]any{
+		{"id": widget, "status": "running", "tool": "shell"},
+		{"id": widget, "status": "running", "tool": "aico-agent", "host": "other"},
+		{"id": widget, "status": "running", "tool": "aico-agent", "available": false},
+		{"id": widget, "status": "ended", "tool": "aico-agent"},
+		{"id": "1234abcd", "status": "running", "tool": "aico-agent"},
+	} {
+		fake.Sessions = []map[string]any{descriptor}
+		h := New(testConfig(), nil)
+		h.BindSession()
+		if h.ID.AgentID == widget || h.LocalWidget() != "" {
+			t.Fatalf("claimed unavailable session %+v", descriptor)
+		}
+	}
+	fake.Sessions = []map[string]any{{"id": widget, "status": "running", "tool": "codex"}}
+	t.Setenv("AICO_PROJECT_ID", "other")
+	if New(testConfig(), nil).LocalWidget() != "" {
+		t.Fatal("a different project's widget was treated as the sender")
+	}
+	t.Setenv("AICO_PROJECT_ID", "")
+	h := New(testConfig(), nil)
+	h.ID.Anchor = "1:2"
+	h.BindSession()
+	if h.ID.AgentID == widget || h.LocalWidget() != "" {
+		t.Fatal("a stale harness claimed a live widget")
+	}
+}
+
+func TestRemoteSendAndCloseRetriesBelongToOriginalSender(t *testing.T) {
+	sandbox(t)
+	const widget = "abcd1234"
+	fake.Sessions = []map[string]any{{"id": widget, "tool": "codex", "status": "running", "projectId": "demo"}}
+	sender, other := agent(sidA, ""), agent(sidB, "")
+	startWindow(t, sender, widget)
+	o := SendOpts{To: "1234abcd@peer", Host: "peer", FromWindow: widget, ToWindow: "1234abcd", Project: "demo", Text: "check the test"}
+	if _, _, err := other.Send(o); err == nil {
+		t.Fatal("accepted a different sender's window")
+	}
+	wrong := o
+	wrong.To = "1234abcd@other"
+	if _, _, err := sender.Send(wrong); err == nil {
+		t.Fatal("accepted a mismatched remote address")
+	}
+	row, dupe, err := sender.Send(o)
+	if err != nil || dupe {
+		t.Fatalf("send: %v %t", err, dupe)
+	}
+	id := str(row["id"])
+	if r, dupe, err := sender.Send(o); err != nil || !dupe || str(r["id"]) != id {
+		t.Fatalf("send retry: %v %t %v", err, dupe, r)
+	}
+	entries := ledgerRows(t)
+	if len(entries) != 1 || entries[0]["from_window"] != widget || entries[0]["host"] != o.Host ||
+		entries[0]["to_window"] != o.ToWindow ||
+		entries[0]["outgoing"] != true || entries[0]["relay_pending"] != true {
+		t.Fatalf("remote routing data did not persist: %v", entries)
+	}
+	for range 2 {
+		if r, err := sender.Confirm(id, true); err != nil || r["withdrawn"] != true || r["state"] != "closed" {
+			t.Fatalf("withdraw: %v %v", err, r)
+		}
+	}
+	if _, err := sender.Confirm(id, false); err == nil {
+		t.Fatal("a withdrawal cannot be retried as a confirmation")
+	}
+	if _, err := other.Confirm(id, true); err == nil {
+		t.Fatal("another agent claimed a remote withdrawal")
+	}
+}
+
+func TestRemoteAcknowledgementNeverAuthorizesLocalChanges(t *testing.T) {
+	sandbox(t)
+	a, b := agent(sidA, ""), agent(sidB, "")
+	req, _, err := a.Send(SendOpts{To: b.ID.AgentID, Text: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := str(req["id"])
+	if _, err := b.Ack(id, "yes", "received"); err != nil {
+		t.Fatal(err)
+	}
+	rows := ledgerRows(t)
+	rows[0]["host"] = "peer"
+	rows[0]["from_window"] = "abcd1234"
+	fake.Put(coordDoc, map[string]any{"messages": rows})
+	if a.AckAuthorizes(id, Lease{AgentID: b.ID.AgentID}, "demo") || a.yesForGone(id, "cc:gone") != nil {
+		t.Fatal("remote yes authorized local leases or writer handover")
+	}
+	if b.mayCloseFor(rows[0]) {
+		t.Fatal("a guest sender's window disappeared from local inventory and its exchange was taken over")
+	}
+	preflight := a.disruption("demo", []string{id}, func([]string) (string, error) { return "", nil })
+	if len(preflight["handshakes"].([]map[string]any)) != 0 {
+		t.Fatal("a remote reply counted as a local handover")
+	}
+}

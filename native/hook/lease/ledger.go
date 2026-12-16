@@ -112,6 +112,7 @@ func copyRow(r map[string]any) map[string]any {
 // SendOpts is one request. Project is the sender's project (may be empty).
 type SendOpts struct {
 	To, Text, Project, SourceKey string
+	Host, FromWindow, ToWindow   string
 	FYI                          bool
 }
 
@@ -124,6 +125,18 @@ func (h *Hook) Send(o SendOpts) (row map[string]any, duplicate bool, err error) 
 	}
 	now := time.Now().UTC()
 	window := h.WindowOf(h.ID.AgentID)
+	if o.Host != "" {
+		if err := validateRemoteText(o.Text); err != nil {
+			return nil, false, err
+		}
+		if !widgetID.MatchString(o.ToWindow) || o.To != o.ToWindow+"@"+o.Host ||
+			!widgetID.MatchString(o.FromWindow) || o.FromWindow != h.LocalWidget() {
+			return nil, false, fmt.Errorf("not sent: remote coordination requires a verified local sender and a remote widget")
+		}
+		window = o.FromWindow
+	} else if strings.Contains(o.To, "@") {
+		return nil, false, fmt.Errorf("not sent: a remote recipient requires a peer route")
+	}
 	err = h.withLedger(func(rows []map[string]any, d map[string]any) ([]map[string]any, bool, error) {
 		row, duplicate = nil, false
 		for _, r := range rows {
@@ -147,6 +160,10 @@ func (h *Hook) Send(o SendOpts) (row map[string]any, duplicate bool, err error) 
 			"project": nilIfEmpty(o.Project), "source_key": nilIfEmpty(o.SourceKey), "text": body,
 			"created": stamp(now), "state": state, "intent": nil, "eta_min": nil, "note": nil, "acked_at": nil,
 			"closed_at": nil, "surfaced_at": nil, "ack_seen": false}
+		if o.Host != "" {
+			row["host"], row["to_window"] = o.Host, o.ToWindow
+			row["outgoing"], row["relay_pending"] = true, true
+		}
 		return append(rows, row), true, nil
 	})
 	return row, duplicate, err
@@ -220,6 +237,12 @@ func (h *Hook) Ack(id, intent, note string) (map[string]any, error) {
 		case "fyi":
 			return rows, false, fmt.Errorf("%s is an FYI note: nothing to answer", id)
 		}
+		if truthy(r["host"]) {
+			if err := validateRemoteText(note); err != nil {
+				return rows, false, err
+			}
+			r["relay_pending"] = true
+		}
 		r["state"], r["acked_at"], r["acked_by"], r["ack_seen"] = "acked", stamp(time.Now()), h.ID.AgentID, false
 		r["intent"], r["eta_min"], r["note"] = intent, nil, nil
 		if eta != nil {
@@ -288,6 +311,9 @@ var agentWindow = func(h *Hook, agent string) string { return h.WindowOf(agent) 
 // brings its conversation back in a new session), or when they launched it.
 // A request from outside an Aico session names no window, so only its sender closes it.
 func (h *Hook) mayCloseFor(r map[string]any) bool {
+	if truthy(r["host"]) {
+		return false // only the local sender can close an exchange with a peer
+	}
 	window := str(r["from_window"])
 	if window == "" {
 		return false
@@ -326,7 +352,8 @@ func (h *Hook) Confirm(id string, withdraw bool) (map[string]any, error) {
 			return rows, false, fmt.Errorf("request %s was sent by %s, and only its sender, whoever launched it, or anyone once its session has ended can close it (you are %s); it clears itself within 24 hours", id, str(r["from"]), h.ID.AgentID)
 		}
 		state := str(r["state"])
-		if state == "closed" && truthy(r["auto_closed"]) && !withdraw {
+		if state == "closed" && ((truthy(r["auto_closed"]) && !withdraw) ||
+			(truthy(r["host"]) && mine[str(r["from"])] && truthy(r["withdrawn"]) == withdraw)) {
 			out = copyRow(r)
 			return rows, false, nil
 		}
@@ -342,6 +369,9 @@ func (h *Hook) Confirm(id string, withdraw bool) (map[string]any, error) {
 			return rows, false, fmt.Errorf("request %s has no ack to confirm (state=%s); to drop it: st sessions confirm %s --withdraw", id, state, id)
 		}
 		r["state"], r["closed_at"], r["ack_seen"] = "closed", stamp(time.Now()), true
+		if truthy(r["host"]) {
+			r["relay_pending"] = true
+		}
 		out = copyRow(r)
 		return rows, true, nil
 	})
@@ -358,7 +388,7 @@ func (h *Hook) AckAuthorizes(id string, holder Lease, project string) bool {
 func (h *Hook) yesFrom(id, agent string) map[string]any {
 	mine := h.lineage().SelfIDs(h.ID)
 	for _, r := range h.Rows() {
-		if str(r["id"]) != id || !mine[str(r["from"])] || str(r["intent"]) != "yes" {
+		if truthy(r["host"]) || str(r["id"]) != id || !mine[str(r["from"])] || str(r["intent"]) != "yes" {
 			continue
 		}
 		if t, ok := parseStamp(str(r["acked_at"])); ok && str(r["acked_by"]) == agent && time.Since(t) <= ackValid {
@@ -381,7 +411,7 @@ func (h *Hook) yesForGone(id, agent string) map[string]any {
 	}
 	mine := h.lineage().SelfIDs(h.ID)
 	for _, r := range h.Rows() {
-		if str(r["id"]) != id || !mine[str(r["from"])] || str(r["intent"]) != "yes" {
+		if truthy(r["host"]) || str(r["id"]) != id || !mine[str(r["from"])] || str(r["intent"]) != "yes" {
 			continue
 		}
 		if t, ok := parseStamp(str(r["acked_at"])); ok && time.Since(t) <= ackValid {
@@ -412,10 +442,17 @@ func (h *Hook) KnownTarget(to string) bool {
 	return false
 }
 
-// ResolveTarget maps the forms listings and st aico print to the registered agent id: the session forms
-// (claude-code:9548c97a, cc:9548c97a, a session prefix or the whole id) when exactly one identity's session starts
-// with it, then a request id or window id, to that window's live main agent.
+// ResolveTarget keeps unrecognized addresses as typed.
 func (h *Hook) ResolveTarget(to string) string {
+	if resolved, err := h.SendTarget(to); err == nil {
+		return resolved
+	}
+	return to
+}
+
+// resolveIdentity accepts the session forms printed in agent listings
+// (claude-code:9548c97a, cc:9548c97a, a session prefix or the whole id).
+func (h *Hook) resolveIdentity(to string) string {
 	ids := rows(h.coordDoc(), "identities")
 	if _, ok := ids[to]; ok {
 		return to
@@ -434,19 +471,23 @@ func (h *Hook) ResolveTarget(to string) string {
 			return found
 		}
 	}
-	if widget, host, err := sessionWindow(to); err == nil && widget != "" && host == "" {
-		if agent := windowAgent(ids, widget); agent != "" {
-			return agent
-		}
-	}
 	return to
 }
 
-// sessionWindow: the Aico window of a running session named by its window id or its request id, and its host when
-// it runs on another computer; "" when no session has that name.
-func sessionWindow(name string) (widget, host string, err error) {
-	item, err := findSession(name)
-	return str(item["id"]), str(item["host"]), err
+// A built-in web chat has no terminal or fleet identity. Tether only reports
+// whether this exact local chat is open, never its title, history or project.
+func localChat(id string) (bool, error) {
+	if !widgetID.MatchString(id) {
+		return false, nil
+	}
+	var chat struct {
+		ID string `json:"id"`
+	}
+	status, err := tetherCall("GET", "/v1/history/aico-agent/"+id, nil, &chat)
+	if status == http.StatusNotFound {
+		return false, nil
+	}
+	return err == nil && chat.ID == id, err
 }
 
 // findSession: the running session named by its window id or its request id, nil when none.
@@ -462,50 +503,67 @@ func findSession(name string) (map[string]any, error) {
 			return item, nil
 		}
 	}
+	if chat, err := localChat(name); err != nil {
+		return nil, err
+	} else if chat {
+		return map[string]any{"id": name, "tool": "aico-agent", "status": "running", "localChat": true}, nil
+	}
 	return nil, nil
 }
 
 // windowAgent: the newest live main-thread identity running in that window, or "".
 func windowAgent(ids map[string]map[string]any, widget string) string {
-	agent, newest := "", ""
-	for id, r := range ids {
-		anchor := str(r["anchor"])
-		if anchor == "" || nested(anchor) || widgetFor(anchor) != widget {
-			continue
-		}
-		if k := str(r["last"]); agent == "" || k > newest || (k == newest && id > agent) {
-			agent, newest = id, k
-		}
+	if target := windowTarget(ids, widget); target != nil {
+		return target.AgentID
 	}
-	return agent
+	return ""
 }
 
 // SendTarget resolves a send's target or says why no message should be written: a row addressed to a name no agent
-// answers to is never seen, while the sender would believe it was delivered. A remote name (id@host) is its host's
-// to judge. A local agent session whose agent hasn't registered yet resolves to its window: the message waits there
+// answers to is never seen, while the sender would believe it was delivered. Remote sends must use the peer route.
+// A local agent session whose agent hasn't registered yet resolves to its window: the message waits there
 // for that agent (Antigravity registers only on its first prompt, so sending again would never help). An unreachable
 // store is the caller's error, not an unknown name.
 func (h *Hook) SendTarget(to string) (string, error) {
+	var session map[string]any
+	if !h.KnownTarget(to) && !strings.Contains(to, "@") {
+		var err error
+		session, err = findSession(to)
+		if err != nil {
+			return "", err
+		}
+	}
+	return h.localTarget(to, session)
+}
+
+func (h *Hook) localTarget(to string, session map[string]any) (string, error) {
 	if _, err := loadDocErr(coordDoc); err != nil {
 		return "", err
 	}
-	resolved := h.ResolveTarget(to)
-	if strings.Contains(resolved, "@") || h.KnownTarget(resolved) {
-		return resolved, nil
-	}
-	session, err := findSession(to)
-	if err != nil {
-		return "", err
+	if strings.Contains(to, "@") {
+		return "", fmt.Errorf("not sent: %s needs a remote session route", to)
 	}
 	widget, host := str(session["id"]), str(session["host"])
 	if host != "" {
-		return "", fmt.Errorf("not sent: %s runs on %s, and its agent isn't known here. Use st aico root send %s", to, host, to)
+		return "", fmt.Errorf("not sent: %s runs on %s and cannot use this host's local inbox", to, host)
 	}
 	if widget != "" {
-		if tool := str(session["tool"]); tool == "" || tool == "shell" {
-			return "", fmt.Errorf("not sent: %s (window %s) is a shell with no agent in it", to, widget)
+		if status := str(session["status"]); (status != "" && status != "running") || session["available"] == false {
+			return "", fmt.Errorf("not sent: %s (window %s) is unavailable", to, widget)
+		}
+		tool := str(session["tool"])
+		if tool != "shell" {
+			if agent := windowAgent(rows(h.coordDoc(), "identities"), widget); agent != "" {
+				return agent, nil
+			}
+		}
+		if tool == "" || tool == "shell" || !widgetID.MatchString(widget) {
+			return "", fmt.Errorf("not sent: %s (window %s) has no agent in it", to, widget)
 		}
 		return widget, nil
+	}
+	if resolved := h.resolveIdentity(to); h.KnownTarget(resolved) {
+		return resolved, nil
 	}
 	live, more := h.LiveAgents(), ""
 	if len(live) == 0 {
@@ -532,25 +590,69 @@ func (h *Hook) LiveAgents() []string {
 // Inbox: requests awaiting my ack, acks awaiting my confirm, requests I sent that are still open, FYI notes to
 // me not yet shown, and noted closed acks not yet shown.
 func (h *Hook) Inbox() []map[string]any {
+	rows, _ := h.inbox()
+	return rows
+}
+
+// PendingIDs is a content-free, non-consuming probe for agent prompts.
+func (h *Hook) PendingIDs() []string {
+	_, keys := h.inbox()
+	for i, key := range keys {
+		keys[i], _, _ = strings.Cut(key, ":")
+	}
+	return keys
+}
+
+// ReadInbox records only rows shown by an explicit inbox command. A peek,
+// a caller's own outgoing request and another agent's mail stay unread.
+func (h *Hook) ReadInbox() []map[string]any {
+	rows, keys := h.inbox()
+	if len(keys) > 0 && Unavailable() == nil && markSeen(h.ID.AgentID, keys) == nil {
+		h.WithdrawStale(h.ID.AgentID)
+	}
+	return rows
+}
+
+func (h *Hook) inbox() (out []map[string]any, unseen []string) {
 	d := h.coordDoc()
 	lin := h.lineage()
 	mine := lin.SelfIDs(h.ID)
 	seen, _ := h.seenFor(mine) // a listing, not a shown-once surface: unread seen state lists every row
-	var out []map[string]any
 	for _, r := range h.ledger(d, time.Now().UTC()) {
 		to, from, state := str(r["to"]), str(r["from"]), str(r["state"])
 		addressed := h.addresses(to, mine, d)
-		switch {
-		case state == "open" && addressed,
-			state == "fyi" && addressed && !seen.has(str(r["id"])+":fyi"),
-			state == "acked" && mine[from],
-			state == "open" && mine[from],
-			state == "closed" && truthy(r["auto_closed"]) && truthy(r["note"]) && mine[from] &&
-				!seen.has(str(r["id"])+":ack:"+pyStr(r["acked_at"])):
+		id := str(r["id"])
+		key := ""
+		// Keep an unconfirmed remote action with whoever can retry it.
+		// It isn't new mail and must not generate another prompt.
+		if truthy(r["host"]) && truthy(r["relay_pending"]) &&
+			((r["outgoing"] == true && mine[from]) ||
+				(r["outgoing"] == false && state != "closed" && addressed && mine[str(r["acked_by"])])) {
 			out = append(out, r)
+			continue
+		}
+		switch {
+		case state == "open" && addressed && !mine[from]:
+			key = id + ":req"
+		case state == "open" && mine[from]:
+			// The sender tracks its request, but cannot mark it seen.
+		case state == "fyi" && addressed:
+			key = id + ":fyi"
+		case state == "acked" && mine[from],
+			state == "closed" && truthy(r["auto_closed"]) && truthy(r["note"]) && mine[from]:
+			key = id + ":ack:" + pyStr(r["acked_at"])
+		default:
+			continue
+		}
+		if (state == "fyi" || state == "closed") && seen.has(key) {
+			continue
+		}
+		out = append(out, r)
+		if key != "" && !seen.has(key) {
+			unseen = append(unseen, key)
 		}
 	}
-	return out
+	return out, unseen
 }
 
 // ClosedAcks: my requests a yes closed with no third step.
@@ -565,7 +667,7 @@ func (h *Hook) ClosedAcks() []map[string]any {
 	return out
 }
 
-// Surfaced: the recipient's own hook has shown it this request.
+// Surfaced: the recipient has seen the request in a hook or an explicit read.
 func (h *Hook) Surfaced(r map[string]any) bool {
 	return loadSeen(str(r["to"])).has(str(r["id"]) + ":req")
 }

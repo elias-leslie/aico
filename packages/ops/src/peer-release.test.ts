@@ -160,6 +160,15 @@ exec "$@"
     'Portable Aico from ' + sha,
   )
   writeFileSync(join(dir, '.accepted'), sha)
+  expect(send(true, 'example-peer', args).stderr).toContain('portable aico-hook')
+  const hook = join(
+    guest,
+    '.home/.local/lib/aico/hook/releases',
+    git('rev-parse', 'HEAD').toString().trim(),
+    'aico-hook',
+  )
+  mkdirSync(join(hook, '..'), { recursive: true })
+  writeFileSync(hook, 'portable tool', { mode: 0o755 })
   expect(send(true, 'example-peer', args).status).toBe(0)
   writeFileSync(join(guest, 'personal.txt'), 'private')
   expect(send(true, 'example-peer', args).status).not.toBe(0)

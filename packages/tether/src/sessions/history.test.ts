@@ -10,6 +10,7 @@ import {
 import { createServer, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { peerRequest } from '@aico/fleet/peer-http'
 import { Store } from '@aico/session-engine/store'
 import { HttpError, Router, sendError } from '@aico/shared/http'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
@@ -830,6 +831,20 @@ describe('routes and command', () => {
     expect((await put({ ...pushed(now, []), outcome: 'done' })).status).toBe(400)
     expect((await put({ ...pushed(now, []), extra: 1 })).status).toBe(400)
     expect((await put(pushed(now, []), 'x')).status).toBe(400)
+
+    // Only a local open chat, never a CLI run or a prefix match, has an inbox.
+    const chatId = id.slice(0, 8)
+    const path = `/v1/history/aico-agent/${chatId}`
+    const lookup = () => callSocket(socket, 'GET', path)
+    expect((await lookup()).status).toBe(404)
+    await put(pushed(null, []), chatId)
+    expect((await lookup()).status).toBe(404)
+    const chat = { title: 'Private', state: 'idle', updatedAt: now }
+    await put({ ...pushed(now, []), chat }, chatId)
+    expect((await lookup()).body).toEqual({ id: chatId })
+    expect((await peerRequest(socket, 'GET', path, undefined, 1000)).status).toBe(404)
+    await put({ ...pushed(now, []), chat: { ...chat, state: 'ended' } }, chatId)
+    expect((await lookup()).status).toBe(404)
   })
 
   it('drops the envelope a harness wraps its notices in', () => {

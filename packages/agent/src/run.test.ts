@@ -197,6 +197,60 @@ it('delivers the Needs you filing instruction to chat runs without adding it to 
   expect(prompts[0]).toContain('Needs you')
   expect(prompts[1]).not.toContain('tether ask create')
 })
+
+it('notices new chat requests between tools without copying mail into the prompt or transcript', async () => {
+  const { first, cwd, db, run, rules } = setup()
+  const hook = join(cwd, 'hook')
+  writeFileSync(
+    hook,
+    `#!/bin/sh
+echo "$AICO_WIDGET_ID $*" >> checks
+cat pending
+`,
+    { mode: 0o755 },
+  )
+  const chat = { sessionId: '0123abcd', rules: { ...rules, guardHook: hook } }
+  const received: string[] = []
+  first.setResponses(
+    Array.from({ length: 3 }, (_, index) => (context: TranscriptContext) => {
+      received.push(texts(context))
+      if (index === 0) writeFileSync(join(cwd, 'pending'), 'abcdef\n')
+      return index < 2
+        ? fauxAssistantMessage(fauxToolCall('read', { path: 'hook' }))
+        : fauxAssistantMessage('Ready')
+    }),
+  )
+  const result = await run('Work', chat)
+  expect(result.outcome.kind).toBe('done')
+  expect(received[0]).not.toContain('st sessions inbox')
+  expect(received[1]).toContain('st sessions inbox')
+  expect(received[1]).not.toContain('abcdef')
+  expect(received[2]).not.toContain('st sessions inbox')
+  expect(JSON.stringify(Transcript.open(db, result.runId).entries)).not.toContain(
+    'st sessions inbox',
+  )
+  first.setResponses([
+    (context: TranscriptContext) => {
+      received.push(texts(context))
+      return fauxAssistantMessage('Ready')
+    },
+    fauxAssistantMessage('Done'),
+    fauxAssistantMessage('Done'),
+    fauxAssistantMessage('Done'),
+  ])
+  await run('Continue', { ...chat, resume: findRun(db, result.runId) })
+  expect(received[3]).toContain('st sessions inbox')
+  await run('CLI', { rules: chat.rules })
+  await run('Read only', { ...chat, rules: { ...chat.rules, tools: ['read'] } })
+  await run('Contained', {
+    ...chat,
+    rules: { ...chat.rules, contain: { command: [], hide: [], unsetEnv: [] } },
+  })
+  expect(readFileSync(join(cwd, 'checks'), 'utf8')).toBe(
+    '0123abcd sessions inbox --pending\n'.repeat(4),
+  )
+})
+
 const refused = (code: string) =>
   fauxAssistantMessage('', { stopReason: 'error', errorMessage: `${code}: blocked` })
 

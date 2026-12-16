@@ -768,6 +768,19 @@ export class History {
     return true
   }
 
+  /** A built-in chat has no terminal widget. Only an open chat can receive local mail. */
+  openChat(id: string): boolean {
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM transcripts WHERE id = ? AND ignored = 0
+           AND json_extract(reader_state, '$.chat.state') != 'ended'
+           AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?)`,
+        )
+        .get(`${PUSHED_TOOL}:${id}`, id),
+    )
+  }
+
   /** A pushed run's start and end, by the agent's own run id (its live state). */
   readonly agentRun = (
     runId: string,

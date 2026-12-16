@@ -1,15 +1,18 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer as createHttpServer, request as httpRequest } from 'node:http'
 import { createConnection, createServer, type Server, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { HttpError } from '@aico/shared/http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { CoordinationHandler } from './coordination'
 import { requestExec } from './exec'
 import { FLEET_PEER_HEADER, Fleet } from './fleet'
 import { loadIdentity } from './identity'
 import { LoginStore, labIdentity, loginMachine } from './logins'
 import { pushLoginGrants } from './logins-delivery'
 import { requestLoginWire } from './logins-wire'
+import { peerRequest } from './peer-http'
 import type { FleetSettings } from './settings'
 import { lanAddress } from './settings'
 import type { Pin } from './trust'
@@ -30,6 +33,7 @@ async function pair(
   },
   forwards?: (peer: string) => number[],
   workerName = 'peer-a',
+  coordination?: CoordinationHandler,
 ) {
   const root = mkdtempSync(join(tmpdir(), 'fleet-'))
   cleanup.push(() => rmSync(root, { recursive: true }))
@@ -68,6 +72,7 @@ async function pair(
   const makeA = () =>
     new Fleet({
       settings: sa,
+      coordination,
       env: { HOME: join(root, 'home-a'), AICO_FLEET_CONFIG: join(root, 'no-config') },
       identity: a,
       pins: () => pins,
@@ -79,6 +84,7 @@ async function pair(
   const makeB = () =>
     new Fleet({
       settings: sb,
+      coordination,
       env: { HOME: join(root, 'home-b'), AICO_FLEET_CONFIG: join(root, 'no-config') },
       identity: b,
       pins: () => pins,
@@ -345,6 +351,195 @@ async function authenticatedClient(
     })
   })
 }
+
+describe('session coordination over the authenticated sync channel', () => {
+  const message = {
+    project: 'demo',
+    action: 'send',
+    from: '12345678',
+    to: 'abcdef12',
+    id: '123abc',
+    text: 'test',
+  }
+  const denied = { status: 403, code: 'coordination_forbidden' }
+
+  async function access(settings: FleetSettings) {
+    const check = vi.fn((_peer: unknown, _url: string | undefined) => true)
+    const server = createHttpServer((req, res) => {
+      const allowed = check(req.headers[FLEET_PEER_HEADER], req.url)
+      res.end(JSON.stringify({ allowed }))
+    })
+    cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+    await new Promise<void>((resolve) => server.listen(settings.syncSocket, resolve))
+    return check
+  }
+
+  it('binds both directions to the authenticated peer, with explicit offline and rejected responses', async () => {
+    const receive = vi.fn(async (peer: string, _body: unknown) => ({ peer }))
+    const p = await pair(undefined, undefined, undefined, receive)
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject({ status: 503 })
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    expect(await p.fa.coordinate(p.b.name, message)).toEqual({ peer: p.a.name })
+    const ack = { ...message, action: 'ack', to: message.from, from: message.to }
+    expect(await p.fb.coordinate(p.a.name, ack)).toEqual({ peer: p.b.name })
+    const sync = join(p.sa.peerRoot, p.b.name, 'sync.sock')
+    const spoof = await peerRequest(sync, 'POST', '/sync/coordination', message, p.sa.deadMs, {
+      fleetPeer: 'fake',
+    })
+    expect(spoof.body).toEqual({ result: { peer: p.a.name } })
+    expect(receive).toHaveBeenCalledTimes(3)
+    for (const body of [
+      { ...message, from: 'other' },
+      { ...message, action: 'exec' },
+      { ...message, project: '' },
+    ]) {
+      expect(
+        (await peerRequest(sync, 'POST', '/sync/coordination', body, p.sa.deadMs)).status,
+      ).toBe(400)
+    }
+    expect(
+      (await peerRequest(sync, 'GET', '/sync/coordination', undefined, p.sa.deadMs)).status,
+    ).toBe(405)
+    expect(receive).toHaveBeenCalledTimes(3)
+    receive.mockRejectedValueOnce(new HttpError(404, 'unknown_widget'))
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject({
+      status: 404,
+      code: 'unknown_widget',
+    })
+    receive.mockRejectedValueOnce(new Error('private details'))
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject({
+      status: 503,
+      message: 'coordination_unavailable',
+    })
+    p.setPins([])
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject(denied)
+    expect(receive).toHaveBeenCalledTimes(5)
+  })
+
+  it('reports a lost response as unavailable without repeating the request', async () => {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const receive = vi.fn(async () => {
+      await held
+      return { accepted: true }
+    })
+    const p = await pair(undefined, undefined, undefined, receive)
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    const failed = expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject({
+      status: 503,
+      code: 'coordination_unavailable',
+    })
+    try {
+      await vi.waitFor(() => expect(receive).toHaveBeenCalledOnce())
+      await p.fb.close()
+      await failed
+      expect(receive).toHaveBeenCalledOnce()
+    } finally {
+      release()
+    }
+  })
+
+  it('fails closed on a peer with no session handler', async () => {
+    const p = await pair()
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject({
+      status: 404,
+      code: 'coordination_unsupported',
+    })
+  })
+
+  it('checks the live hosted guest grant both ways and checks visibility on a new guest request', async () => {
+    const receive = vi.fn(async () => ({ accepted: true }))
+    const p = await pair(undefined, undefined, 'collab-guest', receive)
+    p.setPins([
+      { name: p.a.name, publicKey: p.a.publicKey, role: 'worker' },
+      { name: p.b.name, publicKey: p.b.publicKey, role: 'full' },
+    ])
+    const dir = join(p.root, 'home-b', '.config', 'aico')
+    mkdirSync(dir, { recursive: true })
+    const grant = (projects: string[]) =>
+      writeFileSync(
+        join(dir, 'users.json'),
+        JSON.stringify({
+          dedicatedHosts: { [p.a.name]: 'user@example.test' },
+          users: [
+            {
+              email: 'user@example.test',
+              role: 'collaborator',
+              permissions: { hosts: [p.a.name], projects },
+            },
+          ],
+        }),
+      )
+    const check = await access(p.sb)
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    await expect(p.fb.coordinate(p.a.name, message)).rejects.toMatchObject(denied)
+    grant(['demo'])
+    await p.fb.coordinate(p.a.name, message)
+    await p.fa.coordinate(p.b.name, { ...message, action: 'ack' })
+    expect(check).not.toHaveBeenCalled()
+    check.mockReturnValueOnce(false)
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject(denied)
+    expect(check).toHaveBeenCalledWith(
+      p.a.name,
+      '/sync/coordination-access?project=demo&target=abcdef12',
+    )
+    await p.fa.coordinate(p.b.name, message)
+    grant([])
+    await expect(p.fa.coordinate(p.b.name, { ...message, action: 'ack' })).rejects.toMatchObject(
+      denied,
+    )
+    await expect(p.fb.coordinate(p.a.name, message)).rejects.toMatchObject(denied)
+    expect(receive).toHaveBeenCalledTimes(3)
+  })
+
+  it('checks both independent hubs and keeps their access endpoints local', async () => {
+    const receive = vi.fn(async () => ({ accepted: true }))
+    const p = await pair(undefined, undefined, undefined, receive)
+    for (const settings of [p.sa, p.sb]) {
+      settings.peers = settings.peers.map((entry) => ({ ...entry, peerHub: true }))
+    }
+    const a = await access(p.sa)
+    const b = await access(p.sb)
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    const sync = join(p.sa.peerRoot, p.b.name, 'sync.sock')
+    for (const path of [
+      '/sync/coordination-access?project=demo',
+      '/sync/./coordination-access',
+      '/sync/coordination?other',
+    ]) {
+      expect((await peerRequest(sync, 'GET', path, undefined, p.sa.deadMs)).status).toBe(403)
+    }
+    expect(b).not.toHaveBeenCalled()
+    await p.fa.coordinate(p.b.name, message)
+    expect(a).toHaveBeenCalledWith(p.b.name, '/sync/coordination-access?project=demo')
+    expect(b).toHaveBeenCalledWith(
+      p.a.name,
+      '/sync/coordination-access?project=demo&target=abcdef12',
+    )
+    a.mockReturnValueOnce(false)
+    await expect(p.fa.coordinate(p.b.name, message)).rejects.toMatchObject(denied)
+    expect(b).toHaveBeenCalledTimes(1)
+    b.mockReturnValueOnce(false)
+    await expect(p.fa.coordinate(p.b.name, { ...message, action: 'close' })).rejects.toMatchObject(
+      denied,
+    )
+    expect(b).toHaveBeenLastCalledWith(p.a.name, '/sync/coordination-access?project=demo')
+    expect(receive).toHaveBeenCalledOnce()
+  })
+})
 
 it('keeps owner jobs and lent ports private from a hosted collaborator while retaining owner management', async () => {
   const lent = vi.fn(() => [])
