@@ -1,16 +1,21 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { publicKeyOf } from '@aico/fleet/identity'
+import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
+import { parseNotice } from '@aico/notify'
+import type { SessionDescriptor } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { CollabStateSync } from './collab-state-sync'
 import { changeReviewVersion, WebStore } from './db'
 import { Router } from './http'
 import { registerProjectRecords } from './project-records'
+import { registerProjectTeam } from './project-team'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
 function account(name: string, role: RequestUser['role'], projects = ['app']): RequestUser {
@@ -98,7 +103,8 @@ function fixture() {
     const store = new WebStore(join(dataDir, 'web.db'), { hostName })
     opened.add(store)
     const router = new Router()
-    const project = { archived: false }
+    const project = { id: 'app', name: 'App', archived: false }
+    let clock = hostName === 'alpha' ? 200000 : 1000
     const controls = registerProjectRecords(router, {
       dataDir,
       hostName,
@@ -110,8 +116,68 @@ function fixture() {
       fetchFn,
       secrets,
       identity: { key: keys[hostName].privateKey, publicKey: devices[hostName].publicKey },
-      now: () => (hostName === 'alpha' ? 200000 : 1000),
+      now: () => clock,
     })
+    async function chat() {
+      const sessions: Partial<SessionDescriptor>[] = []
+      const peers: { name: string; pin: string; read: () => Promise<unknown> }[] = []
+      const receive = vi.fn<(notice: unknown, via: 'local') => unknown>()
+      const team = registerProjectTeam(router, {
+        store,
+        hostName,
+        dataDir,
+        maxBytes: 4096,
+        records: controls,
+        users: () => users,
+        registry: { get: (id) => (id === project.id ? project : null), list: () => [project] },
+        now: () => clock,
+        publicHost: 'example.test',
+        notifier: { receive },
+        teamPeers: () => peers,
+        tether: { listSessions: async () => sessions as SessionDescriptor[] },
+      })
+      let caller = owner
+      const server = createServer((req, res) => {
+        void router.handle(req, res, new URL(req.url ?? '/', 'http://localhost'), caller)
+      })
+      await once(server.listen(0, '127.0.0.1'), 'listening')
+      onTestFinished(async () => {
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      })
+      const base = 'http://127.0.0.1:' + (server.address() as AddressInfo).port + '/api'
+      async function request(
+        input?: unknown,
+        user = owner,
+        status = 200,
+        path = '/projects/app/team',
+      ) {
+        caller = user
+        const response = await fetch(
+          base + path,
+          input
+            ? { method: 'POST', body: input instanceof FormData ? input : JSON.stringify(input) }
+            : {},
+        )
+        const content = await response.text()
+        expect(response.status, content).toBe(status)
+        return response.headers.get('content-type')?.includes('application/json')
+          ? JSON.parse(content)
+          : content
+      }
+      return {
+        request,
+        sessions,
+        receive,
+        peers,
+        team,
+        advance: (ms: number) => {
+          clock += ms
+        },
+        local: () => writeFileSync(path, JSON.stringify({ projects: {} })),
+        unread: (user = owner) => request(undefined, user, 200, '/team/unread'),
+      }
+    }
     async function call(input?: unknown, user = owner, project = 'app', status = 200) {
       const req = Readable.from(
         input ? [Buffer.from(JSON.stringify(input))] : [],
@@ -134,6 +200,7 @@ function fixture() {
       store,
       configure,
       controls,
+      chat,
       project,
       close: () => {
         controls.stop()
@@ -142,7 +209,7 @@ function fixture() {
       },
     }
   }
-  return { root, repo, devices, hub, fetchFn, secrets }
+  return { root, repo, devices, hub, fetchFn, secrets, users }
 }
 
 it('publishes through a private outbox after restart, keeps both offline versions across clock skew and resolves by ancestry', async () => {
@@ -556,4 +623,274 @@ it('rejects a replay with noncanonical signature encoding and valid records boun
     state: 'blocked',
     records: [{ heads: [{ author: 'alex' }] }],
   })
+})
+
+it('keeps a local project room private, marks reads per person and expires each browser independently', async () => {
+  const { users, hub } = fixture()
+  const a = hub('alpha')
+  const { request, local, unread, receive, advance, sessions } = await a.chat()
+  local()
+  const reduced = {
+    ...stranger,
+    permissions: resolvePermissions('collaborator', { projects: ['app'], viewChanges: true }),
+  }
+  users.replace({
+    users: [owner, editor, reader, reduced, outsider].map((u) => ({ ...u, email: u.email! })),
+  })
+  expect(await unread(outsider)).toEqual({ projects: [] })
+  expect(await unread(reduced)).toEqual({ projects: [] })
+  await request(undefined, reduced, 403)
+  await request(undefined, outsider, 403)
+  const viewId = randomUUID()
+  const pulse = { action: 'heartbeat', active: true, viewId, focus: 'Testing the layout' }
+  const first = await request(pulse, editor)
+  expect(first.remote).toBe(false)
+  expect(first.members.map((m: { name: string }) => m.name)).toEqual(['owner', 'editor', 'reader'])
+  const editorId = first.me
+  const member = async () =>
+    (await request()).members.find((m: { id: string }) => m.id === editorId)
+  expect(await member()).toMatchObject({ state: 'online', focus: pulse.focus })
+  expect((await unread()).projects[0]).toMatchObject({ online: 1, unread: 0, latestId: null })
+  await request({ ...pulse, viewId: randomUUID(), active: false, focus: '' }, editor)
+  expect((await member()).state).toBe('online')
+  await request({ action: 'leave', viewId }, editor)
+  expect(await member()).toMatchObject({ state: 'away', focus: null })
+  await request(pulse, editor)
+  advance(15000)
+  expect((await member()).state).toBe('away')
+  advance(15000)
+  expect(await member()).toMatchObject({ state: 'offline', focus: null, lastSeen: null })
+  const session = {
+    id: 's',
+    name: 'Visible',
+    projectId: 'app',
+    host: 'alpha',
+    state: 'working',
+    status: 'running',
+    doing: 'private',
+  }
+  sessions.push(
+    session as SessionDescriptor,
+    { ...session, id: 'o', host: 'other' } as SessionDescriptor,
+    { ...session, id: 'h', projectId: 'hidden' } as SessionDescriptor,
+    { ...session, id: 'p', peer: 'remote' } as unknown as SessionDescriptor,
+  )
+  for (const sid of ['s', 'o', 'h', 'p']) a.store.setSessionOwner(sid, owner.email!, owner.name)
+  const as = (yourSessions: 'watch' | 'hidden') => ({
+    ...editor,
+    permissions: resolvePermissions('collaborator', {
+      ...editor.permissions,
+      hosts: ['alpha'],
+      yourSessions,
+    }),
+  })
+  expect(JSON.stringify(await request(undefined, as('hidden')))).not.toContain('Visible')
+  const visible = await request(undefined, as('watch'))
+  expect(visible.members[0].sessions).toEqual([{ id: 's', name: 'Visible', state: 'working' }])
+  expect(JSON.stringify(visible)).not.toMatch(/private|@example/)
+  const send = {
+    action: 'send',
+    id: randomUUID(),
+    text: 'Ready to review',
+    notify: ['owner'],
+    author: 'owner',
+  }
+  await request({ ...send, text: '  ' }, editor, 422)
+  await request({ ...send, notify: ['unknown'] }, editor, 422)
+  await request({ ...send, text: '<script>no</script>' }, editor, 422)
+  await request({ ...send, text: 'https://example.org/?login=private' }, editor, 422)
+  expect((await request(send, editor)).messages[0]).toMatchObject({
+    author: editorId,
+    state: 'local',
+    unread: false,
+  })
+  await request(send, editor)
+  await request({ ...send, text: 'Changed' }, editor, 409)
+  expect(receive).toHaveBeenCalledTimes(1)
+  const notification = receive.mock.calls[0][0]
+  expect(parseNotice(notification)).toMatchObject({ source: 'project-chat', push: 'tray' })
+  expect(JSON.stringify(notification)).not.toContain(send.text)
+  expect((await unread()).projects).toEqual([
+    { id: 'app', name: 'App', online: 0, unread: 1, latestId: send.id, notified: true },
+  ])
+  expect((await request({ action: 'read', ids: [send.id] })).unread).toBe(0)
+  expect((await unread(reader)).projects[0]).toMatchObject({ unread: 1, notified: false })
+  expect(a.store.listTimeActivity({ projectId: 'app' })).toEqual([])
+  expect(a.store.listTimeEntries()).toEqual([])
+  users.replace({ users: [owner, reader].map((u) => ({ ...u, email: u.email! })) })
+  await request(undefined, editor, 403)
+  expect((await request()).messages[0].name).toBe('Former member')
+  a.configure()
+  expect((await request()).messages).toEqual([])
+  a.project.archived = true
+  expect(await unread()).toEqual({ projects: [] })
+})
+
+it('delivers signed messages and mentions across offline hubs and keeps the actual uploads on their authorized origin', async () => {
+  const { hub, devices, repo } = fixture()
+  const a = hub('alpha'),
+    b = hub('beta')
+  const alpha = await a.chat(),
+    beta = await b.chat()
+  const path = '/projects/app/team/files'
+  const form = new FormData()
+  form.append('file', new Blob(['file contents'], { type: 'text/plain' }), 'local-name.txt')
+  const file = await alpha.request(form, editor, 200, path)
+  const download = path + '/' + file.id
+  await alpha.request(undefined, owner, 403, download)
+  const send = {
+    action: 'send',
+    id: randomUUID(),
+    text: 'Could you check?',
+    attachments: [file.id],
+    notify: ['beck'],
+  }
+  await alpha.request(send, owner, 422)
+  await alpha.request(send, reader, 403)
+  await alpha.request(send, stranger, 403)
+  expect((await alpha.request(undefined, reader)).canSend).toBe(false)
+  const first = await alpha.request(send, editor)
+  expect(first.messages).toMatchObject([{ state: 'saved', attachments: [file], author: 'ali' }])
+  expect(await alpha.request(undefined, reader, 200, download)).toBe('file contents')
+  await alpha.request(undefined, stranger, 403, download)
+  await alpha.request(send, editor)
+  await a.call(save('message', { text: 'bypass', files: [], notify: [] }), editor, 'app', 403)
+  expect((await a.call()).records).toEqual([])
+  renameSync(repo, repo + '.offline')
+  expect((await a.call(sync)).state).toBe('off')
+  renameSync(repo + '.offline', repo)
+  await a.call(sync)
+  expect((await alpha.request()).messages).toMatchObject([{ state: 'published' }])
+  const records = git(repo, 'ls-tree', '--name-only', ref).split('\n')
+  expect(records).toHaveLength(1)
+  const envelope = git(repo, 'show', ref + ':' + records[0])
+  expect(envelope).toContain(file.id)
+  expect(envelope).not.toMatch(/local-name|file contents|example.com|project-chat/)
+  expect((await b.call(sync)).records).toEqual([])
+  const incoming = (await beta.request()).messages
+  expect(incoming).toMatchObject([
+    {
+      author: 'ali',
+      state: 'applied',
+      text: send.text,
+      remoteFiles: { count: 1, urls: [] },
+      attachments: [],
+      notified: true,
+      unread: true,
+    },
+  ])
+  expect(beta.receive).toHaveBeenCalledTimes(1)
+  await beta.request(undefined, owner, 403, download)
+  b.configure({
+    devices: { ...devices, alpha: { ...devices.alpha, hubUrl: 'https://alpha.example.org' } },
+  })
+  expect((await beta.request()).messages[0].remoteFiles.urls).toEqual([
+    'https://alpha.example.org/api' + download,
+  ])
+  await beta.request({ action: 'send', text: 'Checked', id: randomUUID(), notify: ['ali'] })
+  await b.call(sync)
+  await a.call(sync)
+  expect((await alpha.request(undefined, editor)).messages[1]).toMatchObject({
+    text: 'Checked',
+    notified: true,
+  })
+  expect(alpha.receive).not.toHaveBeenCalled()
+  a.configure({ members: {} })
+  await alpha.request(undefined, editor, 403, download)
+  expect((await alpha.request()).members.map((m: { id: string }) => m.id)).not.toContain('ali')
+  b.configure({
+    devices: { ...devices, alpha: { ...devices.alpha, hubUrl: 'http://alpha.example.org' } },
+  })
+  await beta.request(undefined, owner, 403)
+})
+
+it('shares only an ephemeral, named focus with a matching pinned device and project', async () => {
+  const { hub, devices } = fixture()
+  const a = hub('alpha'),
+    b = hub('beta')
+  const alpha = await a.chat(),
+    beta = await b.chat()
+  const pin = fingerprint(devices.beta.publicKey)
+  const pull = () => alpha.team.presence('beta', pin, 'app', 1234)
+  await alpha.request({ action: 'heartbeat', active: true, focus: 'Reviewing forms' }, editor)
+  expect(pull()).toEqual({
+    members: [{ author: 'ali', active: true, focus: 'Reviewing forms' }],
+    tip: null,
+  })
+  expect(() => alpha.team.presence('beta', 'wrong', 'app', 1234)).toThrow()
+  expect(() => alpha.team.presence('beta', pin, 'app', 55)).toThrow()
+  beta.peers.push({
+    name: 'alpha',
+    pin: fingerprint(devices.alpha.publicKey),
+    read: async () => ({
+      ...pull(),
+      members: [...pull().members, { author: 'beck', active: true }],
+    }),
+  })
+  const snapshot = await beta.request({ action: 'heartbeat', active: false }, reader)
+  expect(snapshot.members.find((m: { id: string }) => m.id === 'ali')).toMatchObject({
+    state: 'online',
+    focus: 'Reviewing forms',
+  })
+  expect(snapshot.members[0]).toMatchObject({ id: 'beck', state: 'offline' })
+  expect(
+    beta.team.presence('alpha', fingerprint(devices.alpha.publicKey), 'app', 1234).members,
+  ).toEqual([])
+  a.configure({ devices: { ...devices, beta: { ...devices.beta, expiresAt: 1000 } } })
+  expect(pull).toThrow()
+  beta.advance(30000)
+  expect((await beta.unread()).projects[0].online).toBe(0)
+})
+
+it('allows code discussion and source lines without accepting arbitrary anchors or malformed metadata', async () => {
+  const { hub, fetchFn } = fixture()
+  const a = hub('alpha')
+  const value = {
+    title: 'Parser',
+    body: 'Run parse<T> with pnpm@12.13.0',
+    url: 'https://example.org/team/code.ts#L9-L17',
+  }
+  await a.call(save('reference', value))
+  await a.call(
+    save('reference', { ...value, url: 'https://example.org/#login' }),
+    owner,
+    'app',
+    422,
+  )
+  a.configure({ repoUrl: github })
+  fetchFn.mockResolvedValueOnce(new Response('truncated'))
+  expect(await a.call(sync)).toMatchObject({ state: 'blocked', pending: 1 })
+})
+
+it('retains accepted history but never trusts an unseen record on the signer’s own time alone', async () => {
+  const { hub, devices } = fixture()
+  const a = hub('alpha')
+  const b = hub('beta')
+  await b.call(decision)
+  await b.call(sync)
+  expect((await a.call(sync)).records).toHaveLength(1)
+  await b.call(save('handoff', { title: 'Handoff', body: 'Ready' }))
+  await b.call(sync)
+  a.configure({ devices: { ...devices, beta: { ...devices.beta, expiresAt: 100000 } } })
+  const result = await a.call(sync)
+  expect(result.state).toBe('blocked')
+  expect(result.records).toHaveLength(1)
+  expect(result.records[0].kind).toBe('decision')
+})
+
+it('reads local status and unread counts without initiating a remote exchange', async () => {
+  const { hub, fetchFn } = fixture()
+  const a = hub('alpha')
+  const chat = await a.chat()
+  chat.local()
+  a.controls.start()
+  try {
+    a.configure({ repoUrl: github })
+    expect((await a.call()).enabled).toBe(true)
+    expect((await chat.unread()).projects).toHaveLength(1)
+    expect((await chat.request()).messages).toHaveLength(0)
+    expect(fetchFn).not.toHaveBeenCalled()
+  } finally {
+    a.controls.stop()
+  }
 })

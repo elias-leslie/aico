@@ -21,13 +21,14 @@ const kinds = [
   'comment',
   'delivery',
   'incident',
+  'message',
   'standard',
   'work',
 ] as const
 export type RecordKind = (typeof kinds)[number]
 export const MAX_DOCUMENT = 256 * 1024
 const versionPattern = /^[0-9a-f]{64}$/
-const recordId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+export const recordId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
 const invalid = () => new HttpError(422, 'Check the fields and version of this project record.')
 
 export function recordKind(value: unknown): RecordKind {
@@ -36,23 +37,24 @@ export function recordKind(value: unknown): RecordKind {
   return kind
 }
 
-function plainText(text: string) {
+export function plainText(text: string) {
   // A commit reference or document hash is not a token.
   const prose = text.replace(/\b(?:[a-f0-9]{40}|[a-f0-9]{64})\b/gi, 'revision')
   if (
     maskKnownSecrets(text) !== text ||
     maskSecrets(prose) !== prose ||
     /<\/?[a-z][^>]*>|<!doctype|\p{Cc}(?<![\n\r\t])|\b(?:data|file|javascript):(?:\/|[a-z])|\b(?:secret|authorization|cookie)\s*[:=]/iu.test(
-      text,
+      text.replace(/<[A-Z]>/g, ''),
     ) ||
     /(?:^|[\s('"=])(?:~\/|\/(?:etc|srv|home|Users|var|private|root|tmp|mnt|opt)\/|[A-Za-z]:\\)|(?:^|[\s/])\.env(?:\b|$)|\S+@\S+\.\S+/im.test(
-      text,
+      text.replace(/\b[\w-]+@\d+\.\d+\.\d+(?=$|[\s,;:!?)\]}])/g, 'version'),
     )
   )
     throw new HttpError(
       422,
       'Remove private details, credentials, local paths and markup before sharing.',
     )
+  for (const match of text.matchAll(/https?:\/\/[^\s<>"']+/gi)) safeLink(match[0])
 }
 
 function safeLink(text: string) {
@@ -63,21 +65,20 @@ function safeLink(text: string) {
     link.username ||
     link.password ||
     link.search ||
-    link.hash ||
+    (link.hash && !/^#L\d+(?:-L\d+)?$/.test(link.hash)) ||
     !link.hostname.includes('.') ||
     /\.(local|localhost|internal|lan)$/i.test(link.hostname) ||
     (isIP(link.hostname) && !isGlobalIp(link.hostname))
   )
     throw new HttpError(
       422,
-      'Use an HTTPS team link without credentials, query parameters or fragments.',
+      'Use an HTTPS team link without credentials or query parameters. Only line number fragments are allowed.',
     )
 }
 
 function checkStrings(data: unknown) {
   if (typeof data === 'string') {
     plainText(data)
-    for (const match of data.matchAll(/https?:\/\/[^\s<>"']+/gi)) safeLink(match[0])
   } else if (data && typeof data === 'object')
     for (const value of Object.values(data)) checkStrings(value)
 }
@@ -144,7 +145,22 @@ export function recordData(kind: RecordKind, value: unknown) {
   const input = objectBody(value)
   const extra = metadata(input)
   let output: Record<string, unknown>
-  if (kind === 'workflow') {
+  if (kind === 'message') {
+    const text = requiredString(input, 'text', { max: 4000 }).trim()
+    const { files, notify } = input
+    if (
+      !Array.isArray(files) ||
+      files.length > 8 ||
+      (!files.length && !text) ||
+      !files.every((id) => typeof id === 'string' && recordId.test(id)) ||
+      new Set(files).size !== files.length ||
+      !Array.isArray(notify) ||
+      !notify.every((id) => typeof id === 'string' && /^[a-z0-9][a-z0-9_-]{0,62}$/.test(id)) ||
+      new Set(notify).size !== notify.length
+    )
+      throw invalid()
+    output = { text, files, notify }
+  } else if (kind === 'workflow') {
     output = { ...parseContent(input) }
     // The workflow editor preserves whitespace while typing. The private editor
     // trims these fields on save too. Do not retain hidden editor-only fields.
@@ -277,7 +293,11 @@ export function verifyRecord(cfg: RecordProject, document: string, version: stri
 // A signature authenticates a claim, never a grant. Reviewers can update
 // only their own assessment of the exact same revision.
 export function checkParents(change: Change, versions: Map<string, Change>) {
-  if (!change.parents.length && change.data === null) throw invalid()
+  if (
+    (change.kind === 'message' && change.parents.length) ||
+    (!change.parents.length && change.data === null)
+  )
+    throw invalid()
   for (const version of change.parents) {
     const prior = versions.get(version)
     if (!prior || prior.kind !== change.kind || prior.id !== change.id) throw invalid()

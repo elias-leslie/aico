@@ -80,6 +80,7 @@ import {
 import { projectMilestones, registerMilestones } from './project-milestones'
 import { registerProjectRecords } from './project-records'
 import { registerProjectSetupRoutes } from './project-setup'
+import { registerProjectTeam } from './project-team'
 import { registerProjectWorkflows } from './project-workflows'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { registerProviderUpdateRoutes } from './provider-updates'
@@ -332,6 +333,7 @@ function serve(): void {
   })
   const standby = primaryUrl(process.env, 0) !== null
   const sync = startSync({
+    team: (...args) => team.presence(...args),
     config,
     store,
     notes,
@@ -461,6 +463,19 @@ function serve(): void {
     users: () => users,
     registry,
     store,
+  })
+  const team = registerProjectTeam(api, {
+    records: projectRecords,
+    registry,
+    store,
+    tether,
+    users: () => users,
+    dataDir: config.dataDir,
+    maxBytes: config.uploads.maxBytes,
+    hostName: config.hostName,
+    publicHost: config.publicHost,
+    notifier: notify.notifier,
+    teamPeers: sync.teamPeers,
   })
   const collabStateSync = new CollabStateSync({
     reservedRepo: projectRecords.reservedRepo,

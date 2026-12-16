@@ -108,6 +108,7 @@ export interface SyncRowFilterContext {
 export interface SyncRowFilter {
   /** Changing a grant invalidates only this peer's filtered cursor. */
   scope?: string
+  allowProject?(id: string): boolean
   allowTable(table: string): boolean
   filterRow(table: string, row: SyncRow, context: SyncRowFilterContext): SyncRow | null
 }
@@ -264,6 +265,7 @@ export function createCollaboratorWebFilter(options: {
       users.map((user) => [user.permissions, [...(user.excludedHosts ?? [])].sort()]),
     ]),
     allowTable,
+    allowProject: isProjectAllowed,
     filterRow(table, row, context) {
       if (!allowTable(table)) return null
       // A peer can supply an existing key with a new project/host. Never

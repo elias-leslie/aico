@@ -447,6 +447,17 @@ CREATE TABLE IF NOT EXISTS project_records (
   PRIMARY KEY (scope, version)
 );
 
+-- Chat and per-reader acknowledgments stay local. Only the signed team text
+-- and opaque file IDs in project_records travel through the records channel.
+CREATE TABLE IF NOT EXISTS team_messages (
+  scope TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, at INTEGER NOT NULL,
+  version TEXT, data TEXT NOT NULL, PRIMARY KEY (scope,id)
+);
+CREATE TABLE IF NOT EXISTS team_reads (
+  scope TEXT NOT NULL, reader TEXT NOT NULL, message TEXT NOT NULL,
+  PRIMARY KEY (scope,reader,message)
+);
+
 -- A project tab: the sessions of one project (or one ad hoc shell) shown together.
 CREATE TABLE IF NOT EXISTS panes (
   id          TEXT PRIMARY KEY,
@@ -484,6 +495,14 @@ CREATE TABLE IF NOT EXISTS project_settings (
   updated_at    TEXT NOT NULL
 );
 `
+
+export interface TeamMessage {
+  id: string
+  author: string
+  at: number
+  data: string
+  version: string | null
+}
 
 export interface ProjectRecordRow {
   version: string
@@ -2429,6 +2448,71 @@ export class WebStore {
         ON CONFLICT(scope,version) DO UPDATE SET state='published' WHERE state='saved'`)
       for (const row of incoming) accept.run(scope, row.version, row.document)
       this.setMeta('project-records:' + scope, JSON.stringify(checkpoint))
+    })
+  }
+
+  newTeamMessages(scope: string) {
+    return this.db
+      .prepare(`SELECT version,document FROM project_records AS r
+      WHERE r.scope=? AND json_extract(document,'$.change.kind')='message' AND NOT EXISTS (
+        SELECT 1 FROM team_messages AS m WHERE m.scope=r.scope AND m.id=r.version
+      ) ORDER BY r.rowid`)
+      .all(scope) as { version: string; document: string }[]
+  }
+
+  addTeamMessage(scope: string, row: TeamMessage) {
+    return !!this.db
+      .prepare(
+        'INSERT OR IGNORE INTO team_messages(scope,id,author,at,version,data) VALUES (?,?,?,?,?,?)',
+      )
+      .run(scope, row.id, row.author, row.at, row.version, row.data).changes
+  }
+
+  teamHasFile(scope: string, id: string) {
+    return !!this.db
+      .prepare(`SELECT 1 FROM team_messages AS m,json_each(m.data,'$.local') AS f
+      WHERE m.scope=? AND json_extract(f.value,'$.id')=? LIMIT 1`)
+      .get(scope, id)
+  }
+
+  teamMessage(scope: string, id: string) {
+    return this.db
+      .prepare('SELECT author,data FROM team_messages WHERE scope=? AND id=?')
+      .get(scope, id)
+  }
+
+  teamUnread(scope: string, reader: string) {
+    const row = this.db
+      .prepare(`SELECT m.id, json_extract(m.data,'$.notify') AS recipients, count(*) OVER() AS unread
+      FROM team_messages AS m WHERE m.scope=? AND m.author!=? AND NOT EXISTS (
+        SELECT 1 FROM team_reads AS r WHERE r.scope=m.scope AND r.message=m.id AND r.reader=?
+      ) ORDER BY m.rowid DESC LIMIT 1`)
+      .get(scope, reader, reader)
+    return {
+      unread: Number(row?.unread ?? 0),
+      latestId: row ? String(row.id) : null,
+      notified: row ? (JSON.parse(String(row.recipients)) as string[]).includes(reader) : false,
+    }
+  }
+
+  teamMessages(scope: string, reader: string) {
+    return this.db
+      .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state,
+      m.author!=? AND r.message IS NULL AS unread FROM team_messages AS m
+      LEFT JOIN team_reads AS r ON m.scope=r.scope AND m.id=r.message AND r.reader=?
+      LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
+      WHERE m.scope=? ORDER BY m.rowid`)
+      .all(reader, reader, scope) as unknown as (TeamMessage & {
+      unread: number
+      state: ProjectRecordRow['state'] | 'local'
+    })[]
+  }
+
+  readTeamMessages(scope: string, reader: string, ids: string[]) {
+    this.transaction(() => {
+      const mark = this.db.prepare(`INSERT OR IGNORE INTO team_reads(scope,reader,message)
+        SELECT scope,?,id FROM team_messages WHERE scope=? AND id=? AND author!=?`)
+      for (const id of ids) mark.run(reader, scope, id, reader)
     })
   }
 

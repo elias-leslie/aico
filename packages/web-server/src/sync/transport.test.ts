@@ -936,10 +936,20 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       nudged: () => {},
       allowedDatabases: (peer) => (peer === issuer.name ? ['web'] : []),
       rowFilter: (peer) => filter(aliases, peer),
+      team: (peer, id, repo) => ({ peer, id, repo, members: [] }),
     })
     await listenUnix(server, socket)
     const forward = await fleetAuthProxy(socket, issuer.name, proxy)
     try {
+      const team = unixPeer(proxy, { idleMs: 2000, fleetPeer: guest.name })
+      expect((await get(socket, '/sync/team/shared?repo=12&peer=' + issuer.name)).status).toBe(403)
+      expect((await get(proxy, '/sync/team/other?repo=12')).status).toBe(403)
+      expect(await team.team('shared', 12)).toEqual({
+        peer: issuer.name,
+        id: 'shared',
+        repo: 12,
+        members: [],
+      })
       const review = (projectId: string, changeKey: string) =>
         guest.web.setChangeReview({
           projectId,

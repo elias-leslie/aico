@@ -20,6 +20,7 @@ Open a project's **Shared records** view to create a team item or copy a workflo
       "devices": {
         "alex-desktop": {
           "publicKey": "PUBLIC_KEY_FROM_ALEX",
+          "hubUrl": "https://alex.example.org",
           "role": "editor",
           "authors": ["alex", "sam"]
         },
@@ -42,6 +43,16 @@ This example is for Alex's server. On Sam's server, change `owner` to `sam` and 
 
 A collaborator using the web app must also sign in through Cloudflare Access, be listed in the local Aico users directory and hold the project grant. Changes permissions govern reading and authoring review records. A local owner or CLI uses that server's owner alias. Anyone who administers the host can access its local data. Use a separate guest for a different trust boundary.
 
+## Team chat and presence
+
+On a single hub, **Team** appears for projects where the owner and at least one named collaborator share access. A local collaborator needs project access plus both view and review permissions for Changes. The chat stays on that hub.
+
+Adding a project to the records configuration gives it a separate room. This room uses the project members and trusted device aliases above. Earlier local conversations stay separate. Readers can follow along and set a status. Editors can send messages, choose who to notify and attach up to eight files. A notification draws attention to the message. Everyone in the project room can still read it. A mention of the hub owner also creates a quiet inbox entry, subject to Settings > Notifications.
+
+**Send** publishes the message text, author, chosen recipients, date and random file IDs as signed records to the private repository. Offline messages wait on the sending hub. File contents and names stay on that hub. To let remote teammates open files, set the sending device's optional `hubUrl` to its trusted HTTPS origin on the receiving hubs. Use only an origin, without a path or trailing slash. Omit it if there is no trusted address. Opening an attachment still requires a current login and access to the room on the sending hub. A file never becomes readable through chat until its uploader sends it.
+
+Presence updates about every five seconds in the active room. A closed or disconnected browser drops out after 30 seconds at most on its hub. A paired Aico peer can see the active aliases and short statuses for the same project and repository only when its current Fleet key matches the device entry and both sides allow web sync for the project. These updates stay in memory. Without a live peer connection, Git still delivers messages. Session names appear on the local hub only for running work with a recorded owner and only where the viewer already has host, project and session access. Presence and chat never create agent tasks or billable time.
+
 ## Check a sync
 
 ```sh
@@ -59,7 +70,7 @@ st -P site records sync
 ```
 
 - **Saved locally** means the signed version is in the local database and queued. Keep that machine's data until publication. **Published** means Git accepted the version. **Applied** means the receiving server committed its copy locally.
-- **Off** leaves changes queued. The server tries on startup, on opening the project records, when records change and while unpublished changes remain. Use **Sync** or `records sync` for an immediate exchange. A powered-off peer is fine.
+- **Off** leaves changes queued. The server tries on startup, when records change, and every two minutes for enrolled projects. An active chat checks more frequently. Use **Sync** or `records sync` for an immediate exchange. A powered-off peer is fine.
 - **Conflict** preserves both histories. Compare the versions, choose a starting point, combine the edits and save. A deletion is a version too. Device clocks display dates and check expiry. They never choose a winner.
 - **Blocked** means the project settings, repository, grants, signatures or history need attention. Check the device pins, login, project grants and private repository ID. Keep the local database. Recover the verified history with the administrator before resuming. Never force-push a replacement or discard an unpublished outbox.
 
@@ -77,4 +88,4 @@ Remove the member and remove their alias from the relevant device grants on all 
 
 ## Isolated verification
 
-From the Aico checkout, run `st check vitest -- packages/web-server/src/project-records.test.ts packages/web-server/src/collab-state-sync.test.ts`. These tests use disposable local Git repositories, synthetic identities, local SQLite databases and mocked GitHub checks. They cover two-way offline edits, restart, a lost acknowledgment, conflicting clocks, tombstones, permissions, rewrites, forged records and billing isolation. They do not test a live GitHub login or deploy any changes.
+From the Aico checkout, run `st check vitest -- packages/web-server/src/project-records.test.ts packages/web-server/src/collab-state-sync.test.ts packages/web-server/src/team-files.test.ts packages/web-server/src/sync/transport.test.ts`. These tests use disposable local Git repositories, synthetic identities, local SQLite databases and mocked GitHub checks. They cover offline edits, restart, a lost acknowledgment, conflicting clocks, tombstones, permissions, rewrites, forged records, private attachments, hidden sessions, chat notifications and billing isolation. They do not test a live GitHub login or deploy any changes.

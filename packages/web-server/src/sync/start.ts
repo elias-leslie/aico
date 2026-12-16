@@ -3,6 +3,7 @@
 
 import { readFileSync } from 'node:fs'
 import type { Server } from 'node:http'
+import { fingerprint } from '@aico/fleet/identity'
 import { type FleetSettings, lanAddress, readSettings } from '@aico/fleet/settings'
 import { type FleetRole, readPins } from '@aico/fleet/trust'
 import type { NotesStore } from '@aico/notes/db'
@@ -35,6 +36,7 @@ import { createSyncServer, listenUnix } from './server'
 
 export interface Sync {
   loop: SyncLoop
+  teamPeers(id: string, repo: number): { name: string; pin: string; read: () => Promise<unknown> }[]
   stop(): void
 }
 
@@ -261,44 +263,58 @@ export function startSync(options: {
   /** This Aico stands in for a primary (AICO_PRIMARY_HOST). */
   standby?: boolean
   log?: (message: string) => void
+  team?: (name: string, pin: string, id: string, repo: number) => unknown
 }): Sync {
   const { config, store, notes, blobsDir, notify, standby } = options
   const log = options.log ?? ((message) => console.log(`[aico-web] sync ${message}`))
+  const peers = (): LoopSyncPeer[] => {
+    try {
+      const { hostsText, policies, peerPolicies, usersConfig } = readLiveSyncPolicies(
+        config,
+        process.env,
+      )
+      if (policies.size === 0) return []
+      return discoverSyncPeers(hostsText, peerPolicies, config.sync.socket)
+        .filter((peer) => policies.has(peer.name.toLowerCase()))
+        .map((peer) => {
+          const key = peer.name.toLowerCase()
+          const peerPolicy = peerPolicies.get(key)
+          return {
+            ...peer,
+            databases: policies.get(key) ?? ['web'],
+            rowFilter: (set) =>
+              resolvePeerRowFilter({
+                peerName: peer.name,
+                set,
+                localHostName: config.hostName,
+                peerPolicy,
+                store,
+                usersConfig,
+              }),
+          }
+        })
+    } catch {
+      return []
+    }
+  }
+  function teamPins() {
+    const pins = new Map<string, string>()
+    try {
+      const settings = readSettings(process.env, config.tetherSocket)
+      if (settings)
+        for (const pin of readPins(settings.allowlist))
+          pins.set(pin.name, fingerprint(pin.publicKey))
+    } catch {
+      return new Map<string, string>()
+    }
+    return pins
+  }
   const loop = new SyncLoop({
     notes: notes.syncHandle(),
     web: store.syncHandle(),
     ...(notify ? { notify } : {}),
     blobsDir,
-    peers: (): LoopSyncPeer[] => {
-      try {
-        const { hostsText, policies, peerPolicies, usersConfig } = readLiveSyncPolicies(
-          config,
-          process.env,
-        )
-        if (policies.size === 0) return []
-        return discoverSyncPeers(hostsText, peerPolicies, config.sync.socket)
-          .filter((peer) => policies.has(peer.name.toLowerCase()))
-          .map((peer) => {
-            const key = peer.name.toLowerCase()
-            const peerPolicy = peerPolicies.get(key)
-            return {
-              ...peer,
-              databases: policies.get(key) ?? ['web'],
-              rowFilter: (set) =>
-                resolvePeerRowFilter({
-                  peerName: peer.name,
-                  set,
-                  localHostName: config.hostName,
-                  peerPolicy,
-                  store,
-                  usersConfig,
-                }),
-            }
-          })
-      } catch {
-        return []
-      }
-    },
+    peers,
     connect: (peer) => unixPeer(peer.socket, { idleMs: config.sync.idleMs, fleetPeer: peer.name }),
     now: Date.now,
     buildId: config.buildId,
@@ -318,6 +334,9 @@ export function startSync(options: {
     now: Date.now,
     nudged: () => loop.nudged(),
     requireAuthenticatedPeer: true,
+    team:
+      options.team &&
+      ((name, id, repo) => options.team?.(name, teamPins().get(name) ?? '', id, repo)),
     allowedDatabases: (peer) => {
       const { policies } = readLiveSyncPolicies(config, process.env)
       return allowedDatabasesForPeer(peer, policies, config.hostName)
@@ -341,6 +360,26 @@ export function startSync(options: {
   loop.start()
   return {
     loop,
+    teamPeers(id, repo) {
+      const pins = teamPins()
+      return peers().flatMap((peer) => {
+        const filter = peer.rowFilter?.('web')
+        const pin = pins.get(peer.name)
+        if (!pin || !peer.databases?.includes('web') || (filter && !filter.allowProject?.(id)))
+          return []
+        return [
+          {
+            name: peer.name,
+            pin,
+            read: () =>
+              unixPeer(peer.socket, { idleMs: config.sync.idleMs, fleetPeer: peer.name }).team(
+                id,
+                repo,
+              ),
+          },
+        ]
+      })
+    },
     stop() {
       loop.stop()
       server.close()

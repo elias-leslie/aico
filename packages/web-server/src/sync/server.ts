@@ -49,6 +49,7 @@ export interface SyncServerDeps {
    * `allowedDatabases` or `rowFilter` is configured.
    */
   requireAuthenticatedPeer?: boolean
+  team?: (peer: string, id: string, repo: number) => unknown
 }
 
 const VARIANTS: Record<string, BlobVariant> = { thumb: 'thumb', preview: 'preview' }
@@ -118,6 +119,19 @@ export function createSyncServer(deps: SyncServerDeps): Server {
       throw error
     }
   })
+  if (deps.team)
+    router.on('GET', '/sync/team/:id', (ctx) => {
+      const peer = authenticatedPeer(ctx)
+      const { id } = ctx.params
+      const filter = deps.rowFilter?.(peer, 'web')
+      if (
+        !ctx.req.headers[FLEET_PEER_HEADER] ||
+        !deps.allowedDatabases?.(peer).includes('web') ||
+        (filter && !filter.allowProject?.(id))
+      )
+        throw new HttpError(403, 'Project presence unavailable.')
+      return deps.team?.(peer, id, Number(ctx.query.get('repo')))
+    })
   router.on('GET', '/sync/blob/:hash', async (ctx) => {
     const peer = authenticatedPeer(ctx)
     if (deps.allowedDatabases) {

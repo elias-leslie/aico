@@ -20,6 +20,7 @@ interface Device extends Grant {
   id: string
   key: KeyObject
   authors: string[]
+  hubUrl?: string
 }
 export interface RecordProject {
   id: string
@@ -95,8 +96,15 @@ function projectConfig(id: string, input: unknown, local: boolean): RecordProjec
       !authors.every((a) => typeof a === 'string' && alias.test(a))
     )
       throw invalid()
+    const hubUrl = entry.hubUrl
+    if (hubUrl !== undefined) {
+      if (typeof hubUrl !== 'string') throw invalid()
+      const url = new URL(hubUrl)
+      if (url.protocol !== 'https:' || url.origin !== hubUrl || url.username || url.password)
+        throw invalid()
+    }
     keys.add(encoded)
-    devices.set(device, { ...grant(entry), id: fingerprint(encoded), key, authors })
+    devices.set(device, { ...grant(entry), id: fingerprint(encoded), key, authors, hubUrl })
   }
   const owner = requiredString(data, 'owner', { pattern: alias })
   const authors = new Set([owner])

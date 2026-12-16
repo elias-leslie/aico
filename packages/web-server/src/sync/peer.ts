@@ -28,7 +28,7 @@ class PeerError extends Error {}
 export function unixPeer(
   socketPath: string,
   options: { idleMs: number; fleetPeer?: string },
-): Peer {
+): Peer & { team(id: string, repo: number): Promise<unknown> } {
   const call = (method: string, path: string): Promise<{ status: number; body: Buffer }> =>
     new Promise((resolve, reject) => {
       const req = request({ socketPath, method, path, timeout: options.idleMs }, (res) => {
@@ -49,6 +49,7 @@ export function unixPeer(
   // Fleet binds the authenticated machine on every request. Aico's database
   // name is a row origin and cursor key, never a transport identity.
   return {
+    team: (id, repo) => json('GET', '/sync/team/' + encodeURIComponent(id) + '?repo=' + repo),
     async hello(host) {
       const hello = await json<Hello>('GET', '/sync/hello')
       // Keep both sides of a configured binding intact before reading a peer: cursor.

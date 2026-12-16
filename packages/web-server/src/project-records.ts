@@ -145,16 +145,17 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   const faults = new Map<string, { state: 'off' | 'blocked'; detail: string }>()
   const running = new Map<string, Promise<void>>()
   const requested = new Set<string>()
+  let onChat: ((project: string) => void) | undefined
   let started = false
   let generation = 0
   let timer: ReturnType<typeof setInterval> | undefined
 
-  function project(id: string) {
+  function project(id: string, snapshot?: ReadonlyMap<string, RecordProject>) {
     const entry = registry.get(id)
     if (!entry || entry.archived || entry.retired_at != null)
       throw new HttpError(404, 'Project unavailable.')
     try {
-      const cfg = projects().get(id)
+      const cfg = (snapshot ?? projects()).get(id)
       if (!cfg) return
       const device = cfg.devices.get(hostName)
       identity ??= recordIdentity(deps.dataDir, hostName)
@@ -169,9 +170,13 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     }
   }
 
-  function actor(id: string, user?: RequestUser): Actor | undefined {
+  function actor(
+    id: string,
+    user?: RequestUser,
+    snapshot?: ReadonlyMap<string, RecordProject>,
+  ): Actor | undefined {
     if (!canAccessProject(user, id)) throw denied()
-    const cfg = project(id)
+    const cfg = project(id, snapshot)
     if (!cfg) return
     const member = memberFor(cfg, user, users(), now())
     if (!member) throw denied()
@@ -207,9 +212,10 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         detail: blocked ? unavailable().message : 'Project sharing is off.',
       }
     const { scope } = current.project
-    const rows = store
-      .projectRecords(scope)
-      .filter((row) => canViewChanges(user) || decodeChange(row.document).kind !== 'review')
+    const rows = store.projectRecords(scope).filter((row) => {
+      const { kind } = decodeChange(row.document)
+      return kind !== 'message' && (kind !== 'review' || canViewChanges(user))
+    })
     const records = [...summarize(rows).items.values()]
     const pending = rows.filter((row) => row.state === 'saved').length
     const lastSyncAt = store.projectCheckpoint(scope)?.at ?? null
@@ -284,7 +290,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       const issue =
         error instanceof RecordsBlocked
           ? error.message
-          : error instanceof HttpError
+          : error instanceof HttpError || error instanceof SyntaxError
             ? 'An incoming record did not pass the project checks.'
             : null
       faults.set(
@@ -293,6 +299,8 @@ export function registerProjectRecords(router: Router, deps: Deps) {
           ? { state: 'blocked', detail: issue }
           : { state: 'off', detail: 'Offline. Saved changes stay here.' },
       )
+    } finally {
+      if (cfg) onChat?.(id)
     }
   }
 
@@ -386,16 +394,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
 
   const route = '/api/projects/:id/records'
   const access = { collaborator: true }
-  router.on(
-    'GET',
-    route,
-    ({ params: { id }, user }) => {
-      const response = status(id, user)
-      if (started && response.enabled) void sync(id)
-      return response
-    },
-    access,
-  )
+  router.on('GET', route, ({ params: { id }, user }) => status(id, user), access)
   router.on(
     'POST',
     route,
@@ -412,7 +411,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
         if (error instanceof RecordsBlocked) throw new HttpError(409, error.message)
         throw error
       }
-      if (!who) throw denied()
+      if (!who || body.kind === 'message') throw denied()
       if (body.action === 'sync') await sync(id)
       else if (body.action === 'save' || body.action === 'remove' || body.action === 'share')
         save(who, body)
@@ -422,16 +421,33 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     access,
   )
 
-  function dispatch(pendingOnly: boolean) {
+  function dispatch() {
     try {
-      for (const cfg of projects().values())
-        if (!pendingOnly || store.projectRecords(cfg.scope).some((r) => r.state === 'saved'))
-          void sync(cfg.id)
+      // Receive incoming messages and team edits even on read-only hubs.
+      for (const cfg of projects().values()) void sync(cfg.id)
     } catch {
       /* Invalid local configuration is reported in the project view. */
     }
   }
   return {
+    actor,
+    // Only for a single synchronous directory listing. Keep mutations and
+    // asynchronous operations on the current project and user grants.
+    directory() {
+      const snapshot = projects()
+      return (id: string, user?: RequestUser) => actor(id, user, snapshot)
+    },
+    refreshChat(id: string) {
+      if (started) void sync(id)
+    },
+    onChat(callback: (id: string) => void) {
+      onChat = callback
+    },
+    sendChat(id: string, user: RequestUser | undefined, message: string, data: unknown) {
+      const current = actor(id, user)
+      if (!current) throw denied()
+      save(current, { action: 'save', kind: 'message', id: message, data })
+    },
     reservedRepo(url: string) {
       try {
         return [...projects().values()].some((cfg) => repoKey(cfg.repoUrl) === repoKey(url))
@@ -442,8 +458,8 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     start() {
       if (started) return
       started = true
-      dispatch(false)
-      timer = setInterval(() => dispatch(true), DEFAULT_SYNC_INTERVAL_SECONDS * 1000)
+      dispatch()
+      timer = setInterval(dispatch, DEFAULT_SYNC_INTERVAL_SECONDS * 1000)
       timer.unref()
     },
     stop() {
