@@ -21,6 +21,8 @@ const codex = '.codex/hooks.json'
 const agy = '.gemini/config/hooks.json'
 const extensions = '.pi/agent/extensions/'
 const hook = '.local/bin/aico-hook'
+const push = '.config/git/hooks/pre-push'
+const outgoing = 'native/git-outgoing'
 const read = (file) => readFileSync(file, 'utf8')
 const put = (file, body, mode = 0o600) => {
   mkdirSync(dirname(file), { recursive: true })
@@ -53,6 +55,9 @@ function guest(staged = false) {
   put(join(native, 'pi/aico-hook.ts'), 'Pi hook')
   put(join(native, 'data/hook.json'), '{}')
   put(join(native, 'data/guard.json'), '{}')
+  put(join(root, outgoing, 'publication-pre-push'), '#!/bin/bash\necho "verified $1"\n', 0o755)
+  for (const list of ['allowlist', 'denylist'])
+    put(join(root, outgoing, 'secretguard', list + '.txt'), list)
   // Render from the binary so the installer cannot silently drift from agy.go.
   const events = ['SessionStart', 'PreInvocation', 'PreToolUse', 'PostToolUse']
   const profile = Object.fromEntries(
@@ -99,6 +104,8 @@ it('preflights the staged binary before the release switches, without configurin
   expect(run('--check').code).toBe(0)
   expect(existsSync(path('.gemini'))).toBe(false)
   expect(existsSync(path('.local'))).toBe(false)
+  expect(existsSync(path('.config/git'))).toBe(false)
+  expect(existsSync(path('.gitconfig'))).toBe(false)
   expect(run('--apply').code).toBe(1)
   expect(existsSync(path(claude))).toBe(false)
   mkdirSync(path('.local/bin'), { recursive: true })
@@ -108,6 +115,43 @@ it('preflights the staged binary before the release switches, without configurin
   symlinkSync(root, path('.local/lib/aico/ops'), 'dir')
   expect(run('--apply').code).toBe(0)
   expect(realpathSync(path(`${extensions}aico-hook.ts`))).toBe(join(native, 'pi/aico-hook.ts'))
+})
+
+it('activates the signed outgoing verifier and policy once, preserving existing Git settings', () => {
+  const { run, root, path } = guest()
+  const identity = '[user]\n\tname = Guest\n'
+  put(path('.gitconfig'), identity)
+  expect(run('--check').code).toBe(0)
+  expect(read(path('.gitconfig'))).toBe(identity)
+  expect(existsSync(path(push))).toBe(false)
+  const applied = run('--apply')
+  expect(applied.code, applied.text).toBe(0)
+  const config = read(path('.gitconfig'))
+  expect(config).toContain(identity)
+  expect(config).toContain('hooksPath')
+  expect(read(path(push))).toContain('git-outgoing/publication-pre-push')
+  expect(realpathSync(path('.config/git/secretguard'))).toBe(join(root, outgoing, 'secretguard'))
+  const result = spawnSync(path(push), ['origin'], { env: { HOME: path('') }, encoding: 'utf8' })
+  expect(result.stdout).toBe('verified origin\n')
+  expect(run('--apply').code).toBe(0)
+  expect(run('--status').code).toBe(0)
+  expect(read(path('.gitconfig'))).toBe(config)
+})
+
+it.each([
+  ['.gitconfig', '[core]\n\thooksPath = /another/hooks\n'],
+  [push, 'personal push hook'],
+  ['.config/git/hooks/pre-commit', 'inactive local hook'],
+])('leaves pre-existing %s alone without changing which Git hooks run', (name, body) => {
+  const { run, path } = guest()
+  put(path(name), body)
+  const result = run('--apply')
+  expect(result.code, result.text).toBe(0)
+  expect(result.text).toContain('Git hooks preserved')
+  expect(read(path(name))).toBe(body)
+  expect(existsSync(path('.gitconfig'))).toBe(name === '.gitconfig')
+  expect(existsSync(path(push))).toBe(name === push)
+  expect(existsSync(path('.config/git/secretguard'))).toBe(false)
 })
 
 it('sets up the four native integrations and ST even before optional CLIs are installed', () => {
@@ -209,6 +253,8 @@ it('uses native Codex review only on the Aico-only hooks file, never on prefligh
   expect(existsSync(path('trust-log'))).toBe(false)
   expect(run('--apply').code).toBe(0)
   expect(read(path('trust-log'))).toContain('codex-trust --cwd')
+  expect(run('--status').text).toContain('codex Aico hooks trusted')
+  expect(read(path('trust-log')).trim().split('\n').at(-1)).toContain('codex-trust --check')
   put(path('.codex/config.toml'), '[hooks.state]\n')
   expect(run('--apply').code).toBe(0)
   expect(read(path('trust-log'))).toContain('codex-trust --check')

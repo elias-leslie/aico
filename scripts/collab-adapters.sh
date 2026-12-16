@@ -28,6 +28,8 @@ path = os.pathsep.join(map(str, [home / ".claude/bin", home / ".codex/bin", home
                                 bin_dir, os.environ.get("PATH", os.defpath)]))
 changes = {}
 native = '"$HOME"/.local/bin/aico-hook '
+push = home / ".config/git/hooks/pre-push"
+push_adapter = b'#!/usr/bin/env bash\nexec bash "$HOME/.local/lib/aico/ops/native/git-outgoing/publication-pre-push" "$@"\n'
 
 
 def require(ok, message):
@@ -133,7 +135,44 @@ def write_changes():
             require(read(dest) == old, f"{dest.relative_to(home)} changed during setup")
             if old is not None:
                 file.chmod(dest.stat().st_mode & 0o777)
+            elif dest == push:
+                file.chmod(0o700)
             file.replace(dest)
+
+
+def git_config(*args):
+    # Do not inherit a checkout's local hook path or a build's Git environment.
+    return subprocess.run(["git", "config", *args], cwd="/", capture_output=True,
+                          env={"HOME": str(home), "PATH": os.defpath})
+
+
+def prepare_git():
+    # The verifier chains the repository's own pre-push hook. Never displace a
+    # custom hook directory or activate other scripts left in the default one.
+    source = Path("native/git-outgoing")
+    for file in ("publication-pre-push", "secretguard/allowlist.txt", "secretguard/denylist.txt"):
+        require((root / source / file).is_file(), "missing Git verifier or policy")
+    destination(push.relative_to(home))
+    configured = git_config("--path", "--get", "core.hooksPath")
+    require(configured.returncode in (0, 1), "could not check Git hooks")
+    active = configured.returncode == 0
+    if ((active and configured.stdout != os.fsencode(push.parent) + b"\n")
+            or (not active and push.parent.exists() and any(p != push for p in push.parent.iterdir()))
+            or push.is_symlink() or read(push) not in (None, push_adapter)
+            or (not active and any(p.is_symlink() for p in (home / ".gitconfig", home / ".config/git/config")))):
+        print("Git hooks preserved. Aico could not install its pre-push verifier.")
+        return False
+    policy = home / ".config/git/secretguard"
+    if policy.is_dir() and not policy.is_symlink():
+        require(all((policy / name).is_file() for name in ("denylist.txt", "allowlist.txt")),
+                "incomplete local Git policy")
+    else:
+        link(".config/git/secretguard", ops / source / "secretguard")
+    if not push.exists():
+        changes[push] = (None, push_adapter)
+    else:
+        require(os.access(push, os.X_OK), "Git pre-push verifier is not executable")
+    return not active
 
 
 # Portable entries from claude-config/settings.json and codex-config/hooks.json.
@@ -250,10 +289,10 @@ def codex_trust():
     # The native helper trusts *every* handler from hooks.json. Never use its
     # write mode on a mixed profile, or redirect it through inherited CODEX_HOME.
     config = home / ".codex/config.toml"
-    if mode == "--apply" and command("codex") and not config.is_symlink():
+    if mode in ("--apply", "--status") and command("codex") and not config.is_symlink():
         # Existing trust slots may be disabled or reserved for other commands.
         # Check those without pruning or rewriting them.
-        args = ["--check"] if config.exists() else []
+        args = ["--check"] if mode == "--status" or config.exists() else []
         file = destination(".codex/hooks.json")
         if json.loads(read(file) or b"{}", object_pairs_hook=unique) == hooks("codex"):
             result = subprocess.run([binary, "codex-trust", *args, "--cwd", home], cwd=home,
@@ -268,21 +307,25 @@ def codex_trust():
 for cli in ("claude", "codex", "pi", "agy", "tether", "gitleaks"):
     print(cli, "CLI found" if command(cli) else "CLI missing")
 print("aico-agent uses the native guard directly")
-if not (home / ".config/git/hooks/pre-push").is_file():
-    print("Git pre-push verifier missing")
 if not (root / "native/host-steward/aico-due.py").is_file():
     print("Claude async wake helper missing (Tether can still deliver messages)")
 try:
     prepare()
+    activate_git = prepare_git()
     if mode == "--apply":
         write_changes()
+        if activate_git:
+            require(git_config("--global", "--add", "core.hooksPath", str(push.parent)).returncode == 0,
+                    "could not activate the Git pre-push verifier")
+    elif activate_git:
+        print("Git pre-push verifier needs activation")
     for dest in changes:
         print({"--check": "would configure", "--apply": "configured", "--status": "missing or outdated"}[mode],
               dest.relative_to(home))
     if not changes or mode == "--apply":
         print("ST, aico-hook and agent hook files configured")
     codex_trust()
-    if mode == "--status" and changes:
+    if mode == "--status" and (changes or activate_git):
         sys.exit(1)
 except ValueError as exc:
     sys.exit(f"collab-adapters: {exc}")
