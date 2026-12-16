@@ -293,3 +293,74 @@ it.each(['initial', 'final'])(
     expect(git('ls-tree', '--name-only', PROJECT_RECORD_BRANCH).split('\n')).toHaveLength(4)
   },
 )
+
+it('uses only the selected GitHub CLI account for the pinned repository and never falls back to stored logins', async () => {
+  const { hub, project, root, marker } = fixture()
+  project.repoUrl = url
+  delete project.patLoginName
+  project.githubCli = { login: 'sam', id: 456 }
+  const a = hub('one')
+  const readSecret = vi.spyOn(a.options.secrets, 'readSecret')
+  vi.stubEnv('GH_TOKEN', 'temporary-test')
+  vi.stubEnv('GITHUB_TOKEN', 'temporary-test')
+  vi.stubEnv('GH_CONFIG_DIR', 'other-profile')
+  writeFileSync(
+    join(root, 'gh'),
+    `#!/bin/bash
+set -eu
+[[ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${GH_CONFIG_DIR:-}" ]]
+case "$*" in
+  'api --hostname github.com user') cat "$HOME/account" ;;
+  'api --hostname github.com repos/team/records') cat "$HOME/repository" ;;
+  'auth git-credential get')
+    [[ "$(cat)" == $'protocol=https\\nhost=github.com\\npath=team/records.git\\nusername=sam' ]]
+    echo used >> "$HOME/helper-used"
+    printf 'username=sam\\npassword=%s\\n\\n' '${marker}' ;;
+  *) exit 1 ;;
+esac
+`,
+    { mode: 0o700 },
+  )
+  const account = join(root, 'account')
+  const remote = join(root, 'repository')
+  writeFileSync(account, JSON.stringify({ login: 'other', id: 999 }))
+  await expect(a.sync()).rejects.toThrow(/active GitHub account/)
+  writeFileSync(account, JSON.stringify(project.githubCli))
+  const repo = { full_name: 'team/records', fork: false, private: true, id: 1234 }
+  for (const changed of [
+    { private: false },
+    { fork: true },
+    { id: 789 },
+    { full_name: 'other/repo' },
+  ]) {
+    writeFileSync(remote, JSON.stringify({ ...repo, ...changed }))
+    await expect(a.sync()).rejects.toThrow(/private repository/)
+  }
+  expect(existsSync(join(root, 'helper-used'))).toBe(false)
+  writeFileSync(remote, JSON.stringify(repo))
+  const digest = (s: string) => createHash('sha256').update(s).digest('hex')
+  writeFileSync(
+    join(root, 'probe'),
+    `#!/bin/bash
+set -euo pipefail
+helper=$(git config --get-urlmatch credential.helper '${url}')
+check() {
+  local answer
+  answer=$(printf 'protocol=https\\nhost=github.com\\npath=%s\\nusername=%s\\n\\n' "$1" "$2" | sh -c "\${helper:1} get" | sha256sum)
+  [[ "\${answer%% *}" == "$3" ]]
+}
+check team/records.git/extra sam '${digest('quit=true\n\n')}'
+check team/records.git other '${digest('quit=true\n\n')}'
+check team/records.git sam '${digest('username=sam\npassword=' + marker + '\n\n')}'
+`,
+    { mode: 0o700 },
+  )
+  a.save()
+  await a.sync()
+  expect(a.store.projectRecords(project.scope)[0].state).toBe('published')
+  expect(readFileSync(join(root, 'helper-used'), 'utf8')).toBe('used\n')
+  expect(readSecret).not.toHaveBeenCalled()
+  const dir = join(a.options.dataDir, 'project-record-repos', 'app-1234')
+  expect(existsSync(join(dir, 'aico-records.auth'))).toBe(false)
+  expect(readFileSync(join(dir, 'config'), 'utf8')).not.toContain(marker)
+})

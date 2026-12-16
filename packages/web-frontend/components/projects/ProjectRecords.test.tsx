@@ -603,3 +603,70 @@ it('keeps other reviewers read-only and ties a withdrawal to the original revisi
     }),
   )
 })
+
+it('opens device pairing for the local owner only and keeps GitHub CLI sign-in an explicit choice', async () => {
+  const off = {
+    enabled: false,
+    canEdit: false,
+    state: 'off' as const,
+    records: [],
+  }
+  show(off, false)
+  await screen.findByRole('button', { name: 'Refresh' })
+  expect(
+    screen.queryByRole('button', { name: 'Connect shared records' }),
+  ).toBeNull()
+  cleanup()
+  const { sources } = show(off)
+  sources['records/pairing'] = {
+    device: { name: 'workstation', publicKey: 'public' },
+    code: 'ABCD-1234-0000',
+    login: 'atlas-records',
+    editors: [],
+  }
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Connect shared records' }),
+  )
+  const download = await screen.findByRole('link', {
+    name: 'Download device file',
+  })
+  expect(download).toHaveAttribute('download', 'workstation-device.json')
+  expect(decodeURIComponent(download.getAttribute('href')!)).not.toContain(
+    'ABCD-1234-0000',
+  )
+  expect(screen.getByText(/workstation · ABCD-1234-0000/)).toBeVisible()
+  expect(screen.getByLabelText('Local GitHub login name')).toHaveValue(
+    'atlas-records',
+  )
+  const checkbox = screen.getByRole('checkbox', {
+    name: 'Use my GitHub CLI sign-in',
+  })
+  expect(checkbox).not.toBeChecked()
+  fireEvent.click(checkbox)
+  expect(screen.queryByLabelText('Local GitHub login name')).toBeNull()
+  expect(screen.getByText(/Switching accounts pauses sync/)).toBeVisible()
+  click('Start a new shared project')
+  expect(screen.getByLabelText('Empty private GitHub repository')).toBeVisible()
+  click('Close')
+  expect(
+    screen.getByRole('button', { name: 'Connect shared records' }),
+  ).toBeVisible()
+})
+
+it('requires the owner to choose a project editor before adding a device', async () => {
+  const { sources } = show()
+  sources['records/pairing'] = {
+    device: { name: 'workstation', publicKey: 'public' },
+    code: 'ABCD',
+    login: 'atlas-records',
+    editors: [{ email: 'alex@example.org', name: 'Alex', author: 'alex' }],
+  }
+  fireEvent.click(
+    await screen.findByRole('button', { name: 'Pair another device' }),
+  )
+  const add = await screen.findByRole('button', { name: 'Add editor device' })
+  expect(add).toBeDisabled()
+  change('Device owner', 'alex@example.org')
+  expect(screen.getByText('alex')).toBeVisible()
+  expect(add).toBeEnabled()
+})

@@ -146,3 +146,54 @@ export function projectRecords(
       : 'Couldn’t load shared records.',
   )
 }
+
+interface PairingInfo {
+  device: { name: string; publicKey: string }
+  code: string
+  login: string
+  editors: Array<{ email: string; author: string; name: string }>
+}
+type PairingLogin = { login: string } | { githubCli: true }
+export type PairingAction =
+  | (PairingLogin & {
+      action: 'start'
+      author: string
+      repoUrl: string
+      hubUrl: string
+    })
+  | (PairingLogin & { action: 'enroll'; file: string; code: string })
+  | {
+      action: 'invite'
+      file: string
+      code: string
+      author: string
+      email: string
+    }
+
+interface RecordsInvitation {
+  file: object
+  code: string
+}
+
+const pairingPath = (project: string) =>
+  `/api/projects/${encodeURIComponent(project)}/records/pairing`
+
+export function pairingInfo(project: string) {
+  return apiFetch<PairingInfo>(
+    pairingPath(project),
+    { cache: 'no-store' },
+    'Couldn’t load this device.',
+  )
+}
+
+export function pairRecords(project: string, action: PairingAction) {
+  return apiFetch<RecordsInvitation | RecordsSnapshot>(
+    pairingPath(project),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(action),
+    },
+    'Couldn’t connect this device.',
+  )
+}

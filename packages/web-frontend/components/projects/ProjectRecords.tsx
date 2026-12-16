@@ -42,6 +42,7 @@ import css from './ProjectRecords.module.css'
 import shared from './ProjectsPage.module.css'
 import workflow from './ProjectWorkflows.module.css'
 import { RecordContent, RecordEditor, statusLabel } from './RecordContent'
+import { RecordPairing } from './RecordPairing'
 import { ShareRecord } from './ShareRecord'
 
 const icons = {
@@ -431,6 +432,18 @@ export default function ProjectRecords({
         <p role="alert">Couldn’t refresh shared records. {retry}</p>
       )}
       {!editor && failure}
+      {owner && !panel && (writable || (!enabled && state === 'off')) && (
+        <RecordPairing
+          key={String(enabled)}
+          project={project}
+          enabled={enabled}
+          connected={async (result) => {
+            await client.cancelQueries({ queryKey })
+            client.setQueryData(queryKey, result)
+            top.current?.focus({ preventScroll: true })
+          }}
+        />
+      )}
       {enabled && !panel && (
         <>
           <div className={css.row}>

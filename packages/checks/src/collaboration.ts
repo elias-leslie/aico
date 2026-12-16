@@ -19,6 +19,11 @@ st -P PROJECT delivery rollback --target mine|review|production --version VERSIO
 Use the selected project's checked worktree. Production changes require owner approval.`,
   records: `st -P PROJECT records list|sync [--kind KIND] [--id ID] [--full | --history]
 st -P PROJECT records save|remove|share < record.json
+st -P PROJECT records device > device.json
+st -P PROJECT records enroll FILE --code INVITE-CODE [--github-cli | --login LOGIN]
+Use the public invitation from Shared and the code confirmed separately with the project owner.
+Use --github-cli for this device's existing GitHub sign-in, or save a fine-grained token
+in local Aico Logins as PROJECT-records or the login name supplied to --login.
 Save a new item with {"kind":"decision","data":{"title":"Pilot","body":"Start with volunteers."}}
 Include id and parents (all current version hashes) for edits and removals.
 Share an existing workflow, milestone or review with kind, id and version.
@@ -126,18 +131,29 @@ export async function recordRequest(
   input = () => readFileSync(0, 'utf8'),
   request = fetch,
   view: RecordView = {},
+  pairing?: { code: string; login?: string; githubCli?: boolean },
 ) {
   const origin = webUrl({ ...env, AICO_WEB_URL: undefined })
   if (!origin || !/^[a-z0-9][a-z0-9._-]*$/.test(project)) throw new Error('Invalid project')
   let body: string | undefined
-  if (['save', 'remove', 'share'].includes(action)) {
+  if (action === 'enroll') {
+    if (!pairing) throw new Error('Missing invitation code')
+    body = JSON.stringify({
+      action,
+      file: input(),
+      code: pairing.code,
+      login: pairing.login,
+      githubCli: pairing.githubCli,
+    })
+  } else if (['save', 'remove', 'share'].includes(action)) {
     const data = JSON.parse(input())
     if (!data || typeof data !== 'object' || Array.isArray(data) || 'action' in data)
       throw new Error('Expected record fields without action')
     body = JSON.stringify({ action, ...data })
   } else if (action === 'sync') body = JSON.stringify({ action })
-  else if (action !== 'list') throw new Error('Invalid action')
-  const response = await request(`${origin}/api/projects/${project}/records`, {
+  else if (action !== 'list' && action !== 'device') throw new Error('Invalid action')
+  const path = action === 'enroll' || action === 'device' ? '/records/pairing' : '/records'
+  const response = await request(`${origin}/api/projects/${project}${path}`, {
     redirect: 'error',
     ...(body && { method: 'POST', body, headers: { 'content-type': 'application/json' } }),
   })
@@ -151,12 +167,22 @@ export async function recordRequest(
     )
     return 1
   }
+  if (action === 'device') {
+    const { device, code } = value as {
+      device?: { name?: string; publicKey?: string }
+      code?: string
+    }
+    if (!device?.name || !device.publicKey || !code) throw new Error('Missing device identity')
+    console.log(JSON.stringify({ name: device.name, publicKey: device.publicKey }))
+    console.error(`Confirm this device code separately with the project owner: ${code}`)
+    return 0
+  }
   if (!('state' in value) || !('enabled' in value)) throw new Error('Missing record status')
   if (!('records' in value) || !Array.isArray(value.records)) throw new Error('Missing records')
   const records = recordView(value.records, view)
   console.log(JSON.stringify({ ...value, records }))
   if (
-    action === 'sync' &&
+    (action === 'sync' || action === 'enroll') &&
     (!value.enabled ||
       (value.state !== 'published' && value.state !== 'applied') ||
       ('pending' in value && value.pending !== 0))
@@ -196,6 +222,32 @@ export async function collaborationCli(
   if (verb === 'records') {
     try {
       const [action, ...options] = args
+      if (action === 'enroll') {
+        const { values, positionals } = parseArgs({
+          args: options,
+          allowPositionals: true,
+          options: {
+            code: { type: 'string' },
+            login: { type: 'string' },
+            'github-cli': { type: 'boolean' },
+          },
+        })
+        if (
+          !values.code ||
+          positionals.length !== 1 ||
+          (values.login !== undefined && values['github-cli'])
+        )
+          throw new Error('Check the invitation file and code.')
+        return await recordRequest(
+          selected.id,
+          action,
+          env,
+          () => readFileSync(positionals[0], 'utf8'),
+          fetch,
+          {},
+          { code: values.code, login: values.login, githubCli: values['github-cli'] },
+        )
+      }
       if (action === 'list' || action === 'sync') {
         const { values } = parseArgs({
           args: options,
@@ -210,7 +262,11 @@ export async function collaborationCli(
       }
       if (!options.length) return await recordRequest(selected.id, action, env)
     } catch {
-      console.error('Check the local Aico service and the project record JSON.')
+      console.error(
+        args[0] === 'enroll'
+          ? 'Check the invitation file, code and local Aico service.'
+          : 'Check the local Aico service and the project record JSON.',
+      )
     }
     console.error(help.records)
     return 2

@@ -4,10 +4,29 @@ Open a project's **Shared records** view to create a team item or copy a workflo
 
 ## Connect a project
 
-1. Register the same project ID on each participating Aico server. Keep each checkout on its own machine. Run `tether fleet identity full` locally and compare each machine's public key with its administrator over a trusted channel. The command displays the public identity. Keep private keys on their original machines.
-2. Use a dedicated, empty, private GitHub repository for this project and this audience. Give only the intended team access. Everyone with repository access can read the full history. Keep code, installers, release manifests and the legacy `collab-state-sync.json` exporter separate. Use the repository's numeric ID and full name from `gh api repos/TEAM/REPOSITORY --jq '{id,full_name,private,fork}'`. Use an original repository with `private` true and `fork` false.
-3. Use a separate fine-grained token scoped to that repository on each device. The owner can save it on the Logins page. For approved automated issuance on a personal hub, the local agent can pipe the new token directly from the issuer into `st logins add site-records`. Only Aico and the owner need access. Keep it local. Grant metadata read and Contents read/write for writers, Contents read for readers. Use the login name in the configuration below. Keep the token out of the URL, Git configuration and project records.
-4. Save the following example with local values in `~/.config/aico/project-records.json` on each server. A custom `XDG_CONFIG_HOME` or `AICO_PROJECT_RECORDS_CONFIG` overrides the default path. Use a regular file owned by the web service user, mode 0600. Replace the two public-key placeholders and the sample repository ID. Device keys are machine names as configured on each Aico server. The signed document carries a public-key fingerprint and a short author alias. Emails and machine names stay in local configuration.
+Register the same project ID on each Aico server. Keep a separate checkout on each machine. Use a dedicated, empty, private GitHub repository for this project and this audience. Everyone with access can read the full history. Keep code, installers, releases and the legacy state exporter separate.
+
+1. On the first hub, open **Projects → Shared → Connect shared records → Start a new shared project**. Enter the private GitHub repository URL and your author name. Add the HTTPS address teammates use for Aico if you want them to open attachments. Aico checks the repository identity and pins its numeric ID.
+2. On the new device, open **Shared → Connect shared records → Download device file**. Give the public file to the project owner and confirm the device code separately, for example by phone. The web app uses the configured Aico name, even when the operating system uses another hostname.
+3. On the first hub, choose **Pair another device**. Choose an existing project collaborator or your own second device. Choose the file, enter the confirmed device code and select **Add editor device**. New editors can write records and Team messages under their assigned author name. Download the invitation, send it to that device and confirm the invitation code separately.
+4. On the new device, select the invitation file and enter its code. Choose the login on this device and select **Connect and sync**. Aico checks the public keys, author, private repository and existing signed history before saving. It leaves other projects alone.
+
+Each machine can use **Use my GitHub CLI sign-in** if its own account already has repository access. Aico pins the local GitHub login and account ID. Switching accounts pauses sync. GitHub CLI credentials stay in GitHub CLI. Alternatively, save a separate fine-grained token on each machine in **Logins**, named after the project with a `-records` suffix. Grant Metadata read and Contents read and write on just the records repository. Readers only need Contents read. Keep token values out of invitations, Git configuration and messages.
+
+The command line can export a device file and accept an invitation. The code for the device prints separately. Replace the example invitation code with the one you confirmed.
+
+```sh
+st -P site records device > device.json
+st -P site records enroll project-records.json --code 1234-5678-9ABC-DEF0 --github-cli
+```
+
+Use `--login site-records` instead of `--github-cli` to select an existing local login. A guest that already installed the matching invitation without saving a token can finish with the same `--github-cli` command. Re-enrollment cannot replace a saved login or change existing permissions.
+
+## Configuration reference
+
+Aico stores the settings in `~/.config/aico/project-records.json`. A custom `XDG_CONFIG_HOME` or `AICO_PROJECT_RECORDS_CONFIG` overrides the default path. The file belongs to the web service user, mode 0600. Device names and member emails stay out of signed project records. Invitations contain device names, public keys, author permissions, the repository and any configured attachment origins. Keep these files within the project.
+
+This example uses a dedicated local login.
 
 ```json
 {

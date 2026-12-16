@@ -27,6 +27,7 @@ import {
   verifyRecord,
 } from './project-record-format'
 import { type RecordGitOptions, RecordsBlocked, syncProjectRecords } from './project-record-git'
+import { pairingInfo, pairRecords } from './project-record-pairing'
 import { selectedWorkflow } from './project-workflows'
 import { HttpError } from './tether'
 import {
@@ -250,7 +251,8 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       !current ||
       current.project.scope !== project.scope ||
       current.project.repoUrl !== project.repoUrl ||
-      current.project.patLoginName !== project.patLoginName
+      current.project.patLoginName !== project.patLoginName ||
+      !isDeepStrictEqual(current.project.githubCli, project.githubCli)
     )
       throw unavailable()
     for (const { document, version } of rows) {
@@ -394,6 +396,50 @@ export function registerProjectRecords(router: Router, deps: Deps) {
 
   const route = '/api/projects/:id/records'
   const access = { collaborator: true }
+  const pairing = route + '/pairing'
+  function context(id: string, user?: RequestUser) {
+    if (user?.role !== 'owner') throw denied()
+    try {
+      const current = project(id)
+      identity ??= recordIdentity(deps.dataDir, hostName)
+      return {
+        id,
+        current,
+        path,
+        git,
+        name: hostName,
+        publicKey: identity.publicKey,
+        users: users(),
+      }
+    } catch (error) {
+      if (error instanceof HttpError) throw error
+      throw new HttpError(409, 'Check the Aico device identity and project records settings.')
+    }
+  }
+  router.on('GET', pairing, ({ params, user }) => pairingInfo(context(params.id, user)), {
+    ownerOnly: true,
+  })
+  const pairingProjects = new Set<string>()
+  router.on(
+    'POST',
+    pairing,
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const { id } = ctx.params
+      const info = context(id, ctx.user)
+      if (pairingProjects.has(id)) throw new HttpError(409, 'Pairing is already in progress.')
+      pairingProjects.add(id)
+      try {
+        const invite = await pairRecords(info, body, () => !!project(id) === !!info.current)
+        if (invite) return invite
+        await sync(id)
+        return status(id, ctx.user)
+      } finally {
+        pairingProjects.delete(id)
+      }
+    },
+    { ownerOnly: true },
+  )
   router.on('GET', route, ({ params: { id }, user }) => status(id, user), access)
   router.on(
     'POST',

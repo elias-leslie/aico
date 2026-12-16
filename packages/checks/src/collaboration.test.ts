@@ -152,3 +152,35 @@ it('sends setup replies from stdin to the project thread on this hub and prints 
   ).rejects.toThrow()
   expect(request).toHaveBeenCalledTimes(1)
 })
+
+it('sends files to local Aico for enrollment without choosing a login from the file', async () => {
+  const print = vi.spyOn(console, 'log').mockImplementation(() => {})
+  const message = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(
+      Response.json({
+        device: { name: 'workstation', publicKey: 'public' },
+        code: 'ABCD',
+        editors: [{ email: 'private' }],
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({ enabled: true, state: 'applied', records: [] }))
+  const env = { AICO_WEB_PORT: '4040', AICO_WEB_URL: 'https://elsewhere.invalid' }
+  expect(await recordRequest('site', 'device', env, undefined, request)).toBe(0)
+  expect(print.mock.calls).toEqual([[JSON.stringify({ name: 'workstation', publicKey: 'public' })]])
+  expect(message.mock.calls[0][0]).toContain('ABCD')
+  const file = JSON.stringify({ projects: { site: {} } })
+  expect(
+    await recordRequest('site', 'enroll', env, () => file, request, {}, { code: 'ABCD' }),
+  ).toBe(0)
+  expect(request).toHaveBeenLastCalledWith(
+    'http://127.0.0.1:4040/api/projects/site/records/pairing',
+    {
+      body: JSON.stringify({ action: 'enroll', file, code: 'ABCD' }),
+      headers: { 'content-type': 'application/json' },
+      method: 'POST',
+      redirect: 'error',
+    },
+  )
+})

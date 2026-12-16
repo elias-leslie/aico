@@ -1,6 +1,6 @@
 // A separate object database per project/repository. No checkout, working tree,
 // project files, merge drivers or rebase. The local journal is the outbox.
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -41,17 +41,90 @@ export interface RecordGitOptions {
   allowLocalRepo?: boolean
 }
 
-async function credential(project: RecordProject, options: RecordGitOptions) {
-  if (options.allowLocalRepo && project.repoUrl.startsWith('/')) return null
-  let token: string | null
+type GitHubAccount = NonNullable<RecordProject['githubCli']>
+type Login = string | GitHubAccount | null
+
+// Only use this hub's saved GitHub CLI account. Never inherit an agent's temporary
+// GH_TOKEN, a release profile, debug logging, or a caller-selected endpoint.
+function ghEnvironment() {
+  const { HOME, PATH, XDG_CONFIG_HOME, XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS } = process.env
+  return {
+    HOME,
+    PATH,
+    XDG_CONFIG_HOME,
+    XDG_RUNTIME_DIR,
+    DBUS_SESSION_BUS_ADDRESS,
+    GH_PROMPT_DISABLED: '1',
+    GH_NO_UPDATE_NOTIFIER: '1',
+  }
+}
+
+const githubUnavailable = () =>
+  new RecordsAccessError(
+    'Check GitHub CLI sign-in on this device and access to the private records repository.',
+  )
+function githubMetadata(path: string) {
+  return new Promise<Record<string, unknown>>((resolve, reject) => {
+    execFile(
+      'gh',
+      ['api', '--hostname', 'github.com', path],
+      { env: ghEnvironment(), timeout: 15000 },
+      (error, stdout) => {
+        if (error) return reject(error.killed ? offline() : githubUnavailable())
+        try {
+          resolve(JSON.parse(stdout))
+        } catch {
+          reject(githubUnavailable())
+        }
+      },
+    )
+  })
+}
+
+export async function githubAccount(): Promise<GitHubAccount> {
+  const { login, id } = await githubMetadata('user')
+  if (
+    typeof login !== 'string' ||
+    !/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/.test(login) ||
+    typeof id !== 'number' ||
+    !Number.isSafeInteger(id) ||
+    id < 1
+  )
+    throw githubUnavailable()
+  return { login, id }
+}
+
+async function repository(
+  project: Pick<RecordProject, 'repoUrl' | 'patLoginName' | 'githubCli'>,
+  options: RecordGitOptions,
+) {
   try {
     if (validateStateRepoUrl(project.repoUrl) !== project.repoUrl) throw configuration()
+  } catch {
+    throw configuration()
+  }
+  const name = repoKey(project.repoUrl).slice('https://github.com/'.length)
+  if (project.githubCli) {
+    const account = await githubAccount()
+    if (
+      project.patLoginName ||
+      account.id !== project.githubCli.id ||
+      account.login !== project.githubCli.login
+    )
+      throw new RecordsAccessError(
+        'The active GitHub account changed. Switch back to the account used for pairing.',
+      )
+    const repo = await githubMetadata('repos/' + name)
+    return { token: account, id: checkedId(repo, name) }
+  }
+  let token: string | null
+  try {
+    if (!project.patLoginName) throw configuration()
     token = options.secrets.readSecret(project.patLoginName)
   } catch {
     throw configuration()
   }
   if (!token || /[^\x21-\x7e]/.test(token)) throw access()
-  const name = repoKey(project.repoUrl).slice('https://github.com/'.length)
   let result: Response
   try {
     result = await (options.fetchFn ?? fetch)('https://api.github.com/repos/' + name, {
@@ -67,13 +140,35 @@ async function credential(project: RecordProject, options: RecordGitOptions) {
     throw access()
   }
   const repo = (await result.json().catch(() => null)) as Record<string, unknown> | null
+  return { token, id: checkedId(repo, name) }
+}
+
+function checkedId(repo: Record<string, unknown> | null, name: string) {
   if (
     repo?.private !== true ||
     repo.fork !== false ||
-    repo.id !== project.repoId ||
+    typeof repo.id !== 'number' ||
+    !Number.isSafeInteger(repo.id) ||
+    repo.id < 1 ||
     typeof repo.full_name !== 'string' ||
     repo.full_name.toLowerCase() !== name
   )
+    throw new RecordsAccessError('The private repository, owner or repository ID does not match.')
+  return repo.id
+}
+
+export async function newRepositoryId(
+  repoUrl: string,
+  auth: Pick<RecordProject, 'patLoginName' | 'githubCli'>,
+  options: RecordGitOptions,
+) {
+  return (await repository({ repoUrl, ...auth }, options)).id
+}
+
+async function credential(project: RecordProject, options: RecordGitOptions) {
+  if (options.allowLocalRepo && project.repoUrl.startsWith('/')) return null
+  const { id, token } = await repository(project, options)
+  if (id !== project.repoId)
     throw new RecordsAccessError('The private repository, owner or repository ID does not match.')
   return token
 }
@@ -90,10 +185,12 @@ if (process.argv[1] === "get") {
 async function withCredentials(
   dir: string,
   url: string,
-  login: () => string | null,
+  login: () => Login,
   exchange: (git: Git) => Promise<void>,
 ) {
-  if (!login()) return exchange(gitRunner(dir, url))
+  const account = login()
+  if (!account) return exchange(gitRunner(dir, url))
+  const username = typeof account === 'string' ? 'x-access-token' : account.login
   const path = new URL(url).pathname.slice(1)
   const temp = mkdtempSync(join(tmpdir(), 'aico-record-'))
   const socketPath = join(temp, 'auth')
@@ -116,11 +213,24 @@ async function withCredentials(
         matches('protocol', 'https') &&
         matches('host', 'github.com') &&
         matches('path', path) &&
-        (!lines.some((line) => line.startsWith('username=')) ||
-          matches('username', 'x-access-token'))
-      )
-        socket.end('username=x-access-token\npassword=' + token + '\n\n')
-      else socket.end('quit=true\n\n')
+        (!lines.some((line) => line.startsWith('username=')) || matches('username', username))
+      ) {
+        if (typeof token === 'string')
+          return socket.end('username=x-access-token\npassword=' + token + '\n\n')
+        // Stream GitHub CLI's answer directly to the requesting Git helper.
+        // Never persist, log or forward a credential to another path or operation.
+        const child = spawn('gh', ['auth', 'git-credential', 'get'], {
+          env: ghEnvironment(),
+          stdio: ['pipe', 'pipe', 'ignore'],
+          timeout: 15000,
+        })
+        child.on('error', () => socket.destroy())
+        child.stdin.on('error', () => socket.destroy())
+        child.stdout.pipe(socket)
+        child.stdin.end(
+          'protocol=https\nhost=github.com\npath=' + path + '\nusername=' + username + '\n\n',
+        )
+      } else socket.end('quit=true\n\n')
     })
   })
   const include = 'aico-records.auth'
@@ -149,7 +259,7 @@ async function withCredentials(
         'interactive = false',
         '[credential "' + url + '"]',
         'useHttpPath = true',
-        'username = x-access-token',
+        'username = ' + username,
         'helper = ' + JSON.stringify(helper),
         '',
       ].join('\n'),
@@ -386,6 +496,7 @@ export async function syncProjectRecords(
   project: RecordProject,
   options: RecordGitOptions,
   authorize: Authorize,
+  preflight?: 'start' | 'enroll' | 'login',
 ) {
   let token = await credential(project, options)
   const dir = join(options.dataDir, 'project-record-repos', project.id + '-' + project.repoId)
@@ -410,9 +521,21 @@ export async function syncProjectRecords(
         throw blocked()
       let tip = refs.slice(0, 40) || null
       const { store } = options
+      if (preflight) {
+        if (preflight === 'start' && tip)
+          throw new RecordsBlocked('Use an empty private repository or join with an invitation.')
+        if (
+          preflight !== 'login' &&
+          (store.projectCheckpoint(project.scope) || store.projectRecords(project.scope).length)
+        )
+          throw new RecordsBlocked(
+            'This device already has a records history here. Restore its original configuration.',
+          )
+      }
       // The checkpoint and incoming rows were committed together. Probe just
       // the outbox before loading any documents or transferring objects.
       if (
+        !preflight &&
         store.projectCheckpoint(project.scope)?.tip === tip &&
         !store
           .syncHandle()
@@ -435,6 +558,8 @@ export async function syncProjectRecords(
         if (!hash.test(tip)) throw blocked()
       }
       const { incoming, pending, observed } = await readTip(local, project, tip, options)
+      // Before enrolling, verify the entire history without importing or publishing anything.
+      if (preflight) return
       authorize(incoming, true)
       store.acceptProjectRecords(project.scope, incoming, { tip, at: options.now() })
       if (!pending.length) return

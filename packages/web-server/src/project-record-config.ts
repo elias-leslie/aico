@@ -27,7 +27,8 @@ export interface RecordProject {
   repoUrl: string
   repoId: number
   scope: string
-  patLoginName: string
+  patLoginName?: string
+  githubCli?: { login: string; id: number }
   owner: string
   devices: Map<string, Device>
   members: Map<string, Member>
@@ -69,7 +70,7 @@ function grant({ role, expiresAt }: Record<string, unknown>): Grant {
   return { role, expiresAt }
 }
 
-function projectConfig(id: string, input: unknown, local: boolean): RecordProject {
+export function projectConfig(id: string, input: unknown, local: boolean): RecordProject {
   const data = objectBody(input)
   if (!/^[a-z0-9][a-z0-9._-]{0,79}$/.test(id)) throw invalid()
   const repoUrl = validateStateRepoUrl(requiredString(data, 'repoUrl'), { allowLocalRepo: local })
@@ -116,6 +117,15 @@ function projectConfig(id: string, input: unknown, local: boolean): RecordProjec
     authors.add(author)
     members.set(email, { ...grant(entry), author })
   }
+  const github = data.githubCli === undefined ? undefined : objectBody(data.githubCli)
+  if (
+    github &&
+    (data.patLoginName !== undefined ||
+      typeof github.id !== 'number' ||
+      !Number.isSafeInteger(github.id) ||
+      github.id < 1)
+  )
+    throw invalid()
   return {
     id,
     repoId,
@@ -124,16 +134,36 @@ function projectConfig(id: string, input: unknown, local: boolean): RecordProjec
     owner,
     devices,
     members,
-    patLoginName: requiredString(data, 'patLoginName', { pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/i }),
+    ...(github
+      ? {
+          githubCli: {
+            login: requiredString(github, 'login', { pattern: /^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/ }),
+            id: Number(github.id),
+          },
+        }
+      : {
+          patLoginName: requiredString(data, 'patLoginName', {
+            pattern: /^[a-z0-9][a-z0-9._-]{0,79}$/i,
+          }),
+        }),
   }
 }
 
 export function recordProjects(path: string, local = false) {
-  const projects = new Map<string, RecordProject>()
-  if (!existsSync(path)) return projects
-  const info = lstatSync(path)
+  const raw = configContents(path)
+  return parseRecordProjects(raw === undefined ? { projects: {} } : JSON.parse(raw), local)
+}
+
+export function configContents(path: string) {
+  const info = lstatSync(path, { throwIfNoEntry: false })
+  if (!info) return
   if (!info.isFile() || info.uid !== process.getuid?.() || info.mode & 0o022) throw invalid()
-  const root = objectBody(JSON.parse(readFileSync(path, 'utf8')))
+  return readFileSync(path, 'utf8')
+}
+
+export function parseRecordProjects(input: unknown, local = false) {
+  const projects = new Map<string, RecordProject>()
+  const root = objectBody(input)
   if (!root.projects) throw invalid()
   const names = new Set<string>()
   const ids = new Set<number>()

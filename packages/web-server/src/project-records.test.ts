@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -190,7 +190,13 @@ function fixture() {
         unread: (user = owner) => request(undefined, user, 200, '/team/unread'),
       }
     }
-    async function call(input?: unknown, user = owner, project = 'app', status = 200) {
+    async function call(
+      input?: unknown,
+      user = owner,
+      project = 'app',
+      status = 200,
+      endpoint = '/records',
+    ) {
       const req = Readable.from(
         input ? [Buffer.from(JSON.stringify(input))] : [],
       ) as IncomingMessage
@@ -202,13 +208,16 @@ function fixture() {
           payload = body
         },
       } as unknown as ServerResponse
-      const url = new URL('https://example.test/api/projects/' + project + '/records')
+      const url = new URL('https://example.test/api/projects/' + project + endpoint)
       expect(await router.handle(req, res, url, user)).toBe(true)
       expect(res.statusCode, payload).toBe(status)
       return JSON.parse(payload)
     }
     return {
       call,
+      pairing: (input?: unknown, user = owner, status = 200) =>
+        call(input, user, 'app', status, '/records/pairing'),
+      path,
       store,
       configure,
       controls,
@@ -1076,4 +1085,206 @@ it('enables desktop attachment open only for local owner sessions and enforces m
   desktopAvailable = false
   expect((await request(undefined, localOwner)).desktopOpen).toBe(false)
   expect(launch).toHaveBeenCalledTimes(1)
+})
+
+it('pairs editor devices from public files and synchronizes records and Team in both directions', async () => {
+  const { hub, devices } = fixture()
+  const a = hub('alpha')
+  const b = hub('beta')
+  a.configure({ devices: { alpha: devices.alpha } })
+  const unrelated = {
+    repoId: 777,
+    repoUrl: github,
+    owner: 'beck',
+    members: {},
+    devices: { beta: devices.beta },
+    patLoginName: 'other-login',
+  }
+  writeFileSync(b.path, JSON.stringify({ projects: { other: unrelated } }))
+  await a.pairing(undefined, editor, 403)
+  await b.pairing({ action: 'enroll' }, stranger, 403)
+  const info = await a.pairing()
+  expect(info.editors.map((item: { email: string }) => item.email)).toEqual([
+    '',
+    editor.email,
+    stranger.email,
+  ])
+  const { device, code } = await b.pairing()
+  expect(device).toEqual({ name: 'beta', publicKey: devices.beta.publicKey })
+  // An existing Mac kit includes the human confirmation code in its aico-peer file.
+  // It must still be supplied independently and cannot choose a different alias.
+  const file =
+    'aico-peer:' +
+    Buffer.from(JSON.stringify({ ...device, role: 'full', code, dial: true })).toString('base64url')
+  const invite = { action: 'invite', email: editor.email, author: 'ali', file, code }
+  const before = readFileSync(a.path, 'utf8')
+  await a.pairing({ ...invite, code: 'NO' }, owner, 422)
+  await a.pairing({ ...invite, author: 'alex' }, owner, 403)
+  await a.pairing({ ...invite, email: reader.email }, owner, 403)
+  await a.pairing({ ...invite, email: outsider.email }, owner, 403)
+  await a.pairing({ ...invite, email: stranger.email, author: 'alex' }, owner, 409)
+  expect(readFileSync(a.path, 'utf8')).toBe(before)
+  const invitation = await a.pairing(invite)
+  expect(await a.pairing(invite)).toEqual(invitation)
+  expect(JSON.stringify(invitation)).not.toMatch(/@|app-pat|fixture-login|dial/)
+  expect(invitation.file.projects.app).toMatchObject({
+    members: {},
+    owner: 'ali',
+    patLoginName: 'app-records',
+    devices: { beta: { role: 'editor', authors: ['ali'] } },
+  })
+  const enrollment = {
+    action: 'enroll',
+    file: JSON.stringify(invitation.file),
+    code: invitation.code,
+    login: 'local-app',
+  }
+  const beforeJoin = readFileSync(b.path, 'utf8')
+  await b.pairing({ ...enrollment, code: 'NO' }, owner, 422)
+  await b.pairing({ ...enrollment, file: enrollment.file.replace('alex', 'eve') }, owner, 422)
+  await b.pairing(
+    { ...enrollment, file: enrollment.file.replace('app-records', 'some-other-login') },
+    owner,
+    422,
+  )
+  expect(readFileSync(b.path, 'utf8')).toBe(beforeJoin)
+  await a.call(decision)
+  await a.call(sync)
+  expect(await b.pairing(enrollment)).toMatchObject({
+    enabled: true,
+    canEdit: true,
+    author: 'ali',
+    state: 'applied',
+    records: [{ heads: [{ author: 'alex' }] }],
+  })
+  expect(statSync(b.path).mode & 0o777).toBe(0o600)
+  expect(JSON.parse(readFileSync(b.path, 'utf8')).projects).toEqual({
+    other: unrelated,
+    app: { ...invitation.file.projects.app, patLoginName: 'local-app' },
+  })
+  await b.pairing(enrollment, owner, 409)
+  await b.call(save('decision', { title: 'Ready', body: 'Connected from this device.' }))
+  await b.call(sync)
+  expect(
+    (await a.call(sync)).records.map(
+      (item: { heads: { author: string }[] }) => item.heads[0].author,
+    ),
+  ).toContain('ali')
+  const alpha = await a.chat(),
+    beta = await b.chat()
+  await alpha.request({ action: 'send', id: randomUUID(), text: 'Welcome' })
+  await a.call(sync)
+  await b.call(sync)
+  expect((await beta.request()).messages).toMatchObject([{ author: 'alex', text: 'Welcome' }])
+  await beta.request({ action: 'send', id: randomUUID(), text: 'Connected' })
+  await b.call(sync)
+  await a.call(sync)
+  expect((await alpha.request()).messages).toContainEqual(
+    expect.objectContaining({ author: 'ali', text: 'Connected' }),
+  )
+})
+
+it('keeps project records disconnected if the private repository, login, signer or previous settings cannot be verified', async () => {
+  const { hub, devices, fetchFn, secrets } = fixture()
+  const a = hub('alpha'),
+    b = hub('beta')
+  a.configure({ devices: { alpha: devices.alpha }, repoUrl: github })
+  writeFileSync(b.path, '{"projects":{}}')
+  const { device, code } = await b.pairing()
+  const invitation = await a.pairing({
+    action: 'invite',
+    email: stranger.email,
+    author: 'beck',
+    file: JSON.stringify(device),
+    code,
+  })
+  expect(JSON.parse(readFileSync(a.path, 'utf8')).projects.app.members[stranger.email!]).toEqual({
+    role: 'editor',
+    author: 'beck',
+  })
+  expect(invitation.file.projects.app.devices.alpha.authors).toContain('beck')
+  const enrollment = {
+    action: 'enroll',
+    file: JSON.stringify(invitation.file),
+    code: invitation.code,
+  }
+  secrets.hasSecret = () => false
+  await b.pairing(enrollment, owner, 409)
+  expect(fetchFn).not.toHaveBeenCalled()
+  secrets.hasSecret = () => true
+  for (const bad of [
+    { id: 777 },
+    { private: false },
+    { fork: true },
+    { full_name: 'other/site' },
+  ]) {
+    fetchFn.mockResolvedValueOnce(
+      Response.json({ id: 1234, private: true, fork: false, full_name: 'team/records', ...bad }),
+    )
+    await b.pairing(enrollment, owner, 409)
+  }
+  expect(readFileSync(b.path, 'utf8')).toBe('{"projects":{}}')
+  expect(await b.call()).toMatchObject({ enabled: false })
+})
+
+it('can finish an exact preinstalled invitation with an explicit local GitHub CLI account and no stored login', async () => {
+  const { root, hub, devices, secrets } = fixture()
+  const a = hub('alpha'),
+    b = hub('beta')
+  a.configure({ devices: { alpha: devices.alpha } })
+  const { device, code } = await b.pairing()
+  const invitation = await a.pairing({
+    action: 'invite',
+    email: editor.email,
+    author: 'ali',
+    file: JSON.stringify(device),
+    code,
+  })
+  const enrollment = {
+    action: 'enroll',
+    githubCli: true,
+    file: JSON.stringify(invitation.file),
+    code: invitation.code,
+  }
+  const unrelated = {
+    repoId: 777,
+    repoUrl: github,
+    owner: 'beck',
+    members: {},
+    devices: { beta: devices.beta },
+    patLoginName: 'other-login',
+  }
+  const current = { projects: { ...invitation.file.projects, other: unrelated } }
+  writeFileSync(b.path, JSON.stringify(current))
+  await b.pairing(enrollment, owner, 409)
+  expect(JSON.parse(readFileSync(b.path, 'utf8'))).toEqual(current)
+  secrets.hasSecret = () => false
+  const changed = structuredClone(current)
+  changed.projects.app.devices.alpha.authors.push('extra')
+  writeFileSync(b.path, JSON.stringify(changed))
+  await b.pairing(enrollment, owner, 409)
+  expect(JSON.parse(readFileSync(b.path, 'utf8'))).toEqual(changed)
+  writeFileSync(b.path, JSON.stringify(current))
+  await b.call(decision)
+  writeFileSync(
+    join(root, 'gh'),
+    '#!/bin/sh\n[ "$*" = "api --hostname github.com user" ] && echo \'{"id":123,"login":"sam"}\'\n',
+    { mode: 0o700 },
+  )
+  vi.stubEnv('PATH', root + ':' + process.env.PATH)
+  onTestFinished(() => {
+    vi.unstubAllEnvs()
+  })
+  expect(await b.pairing(enrollment)).toMatchObject({
+    enabled: true,
+    state: 'published',
+    pending: 0,
+    author: 'ali',
+  })
+  const after = JSON.parse(readFileSync(b.path, 'utf8')).projects
+  expect(after.other).toEqual(unrelated)
+  expect(after.app.githubCli).toEqual({ login: 'sam', id: 123 })
+  expect(after.app.patLoginName).toBeUndefined()
+  expect(after.app.devices).toEqual(current.projects.app.devices)
+  await b.pairing(enrollment, owner, 409)
 })
