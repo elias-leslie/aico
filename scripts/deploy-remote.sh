@@ -10,6 +10,7 @@
 #   scripts/deploy-remote.sh <ssh-host> --dry-run       show what would be copied; change nothing
 #   scripts/deploy-remote.sh <fleet-host> --fleet-socket /path/to/<fleet-host>/exec.sock
 #      Use a connected Fleet exec channel instead of SSH. Keep Tether running for the transfer.
+#      For a collaborator add --collab-build PATH to the clean, built clone of the filtered Aico.bundle.
 #
 # <ssh-host> is an alias from ~/.ssh/config that logs in as the peer's Aico user without a prompt.
 # The release must already be built on the workstation (`st service rebuild aico`). A release whose
@@ -29,9 +30,15 @@ HOST=""
 SHA=""
 DRY_RUN=0
 FLEET_SOCKET=""
+COLLAB_BUILD=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --collab-build)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "deploy-remote: --collab-build needs a built snapshot" >&2; exit 2; }
+      COLLAB_BUILD="$2"
+      shift
+      ;;
     --fleet-socket)
       [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "deploy-remote: --fleet-socket needs an exec socket" >&2; exit 2; }
       FLEET_SOCKET="$2"
@@ -96,6 +103,28 @@ if [ -n "$FLEET_SOCKET" ]; then
   FILTERS+=(--exclude=.git/ --exclude=.env --exclude='.env.*' --exclude=.npmrc --exclude=.netrc
     --exclude=.ssh/ --exclude=.config/ --exclude='*.pem' --exclude='*.key' --exclude='*.age'
     --exclude='*.db' --exclude='*.sqlite*' --exclude='aico-join-*.json' --exclude='*.log' --exclude='*.tmp')
+fi
+# A collaborator gets the portable build of the same accepted source. The
+# full owner release includes private operational defaults and documentation.
+if [[ -n $FLEET_SOCKET && $HOST == collab-* && -z $COLLAB_BUILD ]]; then
+  fail "use --collab-build with the filtered guest build for a collaborator"
+fi
+if [[ -n $COLLAB_BUILD ]]; then
+  [[ -n $FLEET_SOCKET && -d $COLLAB_BUILD/.git ]] || fail "expected a fresh Fleet snapshot clone"
+  [[ $(cat "$RELEASES/.accepted") == "$SHA" ]] || fail "only the accepted build can go to a collaborator"
+  [[ $(git -C "$COLLAB_BUILD" log -1 --format=%s) == "Portable Aico from $SHA" &&
+     $(git -C "$COLLAB_BUILD" rev-list --count --all) == 1 ]] || fail "snapshot does not match the requested release"
+  git -C "$COLLAB_BUILD" diff --quiet HEAD -- || fail "the portable sources changed"
+  extra=$(git -C "$COLLAB_BUILD" ls-files --others --directory --exclude='.home/' --exclude='node_modules/' \
+    --exclude='packages/*/dist/' --exclude='packages/*/.tsbuild/' --exclude='packages/web-frontend/.next/' \
+    --exclude='packages/web-frontend/next-env.d.ts' --exclude='packages/web-frontend/out/' \
+    --exclude='__pycache__/' --exclude='units/')
+  [[ -z $extra ]] || fail "unexpected files in the build, use a fresh portable clone"
+  [[ -f $COLLAB_BUILD/team/toolkit/manifest.json && -f $COLLAB_BUILD/packages/web-frontend/out/index.html &&
+     -f $COLLAB_BUILD/packages/web-server/dist/aico-web.mjs ]] || fail "missing guest toolkit or build"
+  # Keep the isolated build HOME and generated unit links off the shared guest.
+  FILTERS+=(--exclude=/.home/ --exclude=/units/ --exclude=.tsbuild/)
+  release=$(realpath "$COLLAB_BUILD")
 fi
 remote_home="$(peer 'printf %s "$HOME"')"
 [[ "$remote_home" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail "invalid remote home directory"

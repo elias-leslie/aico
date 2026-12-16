@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
@@ -100,10 +100,19 @@ exec "$@"
     { mode: 0o755 },
   )
   const deploy = new URL('../../../scripts/deploy-remote.sh', import.meta.url).pathname
-  const send = (dry: boolean, host = 'example-peer') =>
+  const send = (dry: boolean, host = 'example-peer', extra: string[] = []) =>
     spawnSync(
       'bash',
-      [deploy, host, '--sha', sha, '--fleet-socket', socket, ...(dry ? ['--dry-run'] : [])],
+      [
+        deploy,
+        host,
+        '--sha',
+        sha,
+        '--fleet-socket',
+        socket,
+        ...extra,
+        ...(dry ? ['--dry-run'] : []),
+      ],
       {
         encoding: 'utf8',
         env: {
@@ -120,6 +129,43 @@ exec "$@"
   const dry = send(true)
   expect(dry.status, dry.stderr).toBe(0)
   expect(readdirSync(releases)).toEqual([])
+  const guest = join(dir, 'guest')
+  const args = ['--collab-build', guest]
+  expect(send(true, 'example-peer', args).status).not.toBe(0)
+  mkdirSync(guest)
+  const git = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd: guest,
+      env: { HOME: dir, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1' },
+      stdio: 'pipe',
+    })
+  git('init', '-q', '--template=')
+  for (const name of [
+    'scripts/install.sh',
+    'team/toolkit/manifest.json',
+    'packages/web-server/dist/aico-web.mjs',
+    'packages/web-frontend/out/index.html',
+  ]) {
+    mkdirSync(join(guest, name, '..'), { recursive: true })
+    writeFileSync(join(guest, name), 'fixture')
+  }
+  git('add', '.')
+  git(
+    '-c',
+    'user.name=Fixture',
+    '-c',
+    'user.email=test@example.org',
+    'commit',
+    '-qm',
+    'Portable Aico from ' + sha,
+  )
+  writeFileSync(join(dir, '.accepted'), sha)
+  expect(send(true, 'example-peer', args).status).toBe(0)
+  writeFileSync(join(guest, 'personal.txt'), 'private')
+  expect(send(true, 'example-peer', args).status).not.toBe(0)
+  rmSync(join(guest, 'personal.txt'))
+  writeFileSync(join(guest, 'scripts/install.sh'), 'changed')
+  expect(send(true, 'example-peer', args).status).not.toBe(0)
   const result = send(false)
   expect(result.status, result.stderr).toBe(42)
   expect(result.stdout).toContain('Copy checked')
