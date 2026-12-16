@@ -30,7 +30,7 @@ Only step names, states and brief descriptions belong in the thread. Keep accoun
 
 From **Collaborators**, open Setup Assist to view, reply or close. Use `st -P site setup-assist list`, `show ID`, `reply ID` (one line on standard input) or `close ID` locally. Only the authenticated participant and hub owners can see the thread. Project access is checked on every request. Keep this hub reachable during setup.
 
-To provide an installer and automated help, add `setup-assist.json` beside the hub's users configuration. Use an owner-controlled file with mode 0600. Each project maps authorized sign-in addresses to their individual kits. Set `supportProject` to the local project that maintains the installer. For manual replies leave it out. Omit `kit` for an existing installation.
+To provide an installer and automated help, add `setup-assist.json` beside the hub's users configuration. Use an owner-controlled file with mode 0600. Each project maps authorized sign-in addresses to their individual kits. Set `supportProject` to the owner-only local project that maintains the installer. Keep it private even after setup, since agent sessions can show diagnostic details. For manual replies leave it out. Omit `kit` for an existing installation.
 
 ```json
 {

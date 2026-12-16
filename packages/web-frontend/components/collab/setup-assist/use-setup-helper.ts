@@ -1,11 +1,14 @@
 'use client'
 
+import { useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
-import { ApiError } from '@/lib/api-fetch'
+import { ApiError, isPermanentRefusal } from '@/lib/api-fetch'
 import {
+  fetchSetupAssist,
   loopbackOrigin,
-  readHelperReport,
+  readHelperMessage,
   type SetupAction,
+  type SetupOverview,
   type SetupThread,
 } from './protocol'
 
@@ -13,8 +16,11 @@ type Phase = 'idle' | 'waiting' | 'connected' | 'disconnected' | 'ended'
 
 type Connection = {
   popup: Window
+  abort: AbortController
   pending: boolean
   thread: SetupThread | null
+  confirmed: boolean
+  refused: 'outdated' | 'thread-mismatch' | null
 }
 
 function sendUpdate(
@@ -51,23 +57,31 @@ function sendUpdate(
   )
 }
 
-function useLoopbackOrigin() {
-  const [origin, setOrigin] = useState<string | null>(null)
+function useLocationHash() {
+  const [hash, setHash] = useState('')
   useEffect(() => {
-    const read = () => setOrigin(loopbackOrigin(window.location.hash))
+    const read = () => setHash(window.location.hash)
     read()
     window.addEventListener('hashchange', read)
     return () => window.removeEventListener('hashchange', read)
   }, [])
-  return origin
+  return hash
+}
+
+function detach(active: Connection | null) {
+  active?.abort.abort()
+  active?.popup.close()
 }
 
 export function useSetupHelper(
   project: string,
-  threads: SetupThread[] | undefined,
+  viewer: string,
+  port: string | null,
   save: (action: SetupAction) => Promise<SetupThread>,
 ) {
-  const origin = useLoopbackOrigin()
+  const client = useQueryClient()
+  const hash = useLocationHash()
+  const origin = loopbackOrigin(port === null ? hash : `#port=${port}`)
   const [phase, setPhase] = useState<Phase>('idle')
   const [problem, setProblem] = useState('')
   const connection = useRef<Connection | null>(null)
@@ -76,49 +90,115 @@ export function useSetupHelper(
     setPhase('idle')
     setProblem('')
     if (!origin || !project) return
+    const scope = ['setup-assist', project]
+    const current = (active: Connection) => {
+      const params = new URLSearchParams(window.location.search)
+      const query = client.getQueryState<SetupOverview>(scope)
+      return (
+        connection.current === active &&
+        params.get('project') === project &&
+        params.get('port') === port &&
+        window.location.hash === hash &&
+        query?.data?.viewer === viewer &&
+        !isPermanentRefusal(query.error)
+      )
+    }
+    const refuse = (active: Connection) => {
+      active.refused = 'thread-mismatch'
+      active.popup.postMessage(
+        { type: 'aico-setup-refused', project, reason: 'thread-mismatch' },
+        origin,
+      )
+      setPhase('disconnected')
+      setProblem(
+        'This helper belongs to a different setup session. Start a new helper session to continue.',
+      )
+    }
     const onMessage = async (event: MessageEvent) => {
       const active = connection.current
       if (
         !active ||
+        !current(active) ||
         event.origin !== origin ||
-        event.source !== active.popup ||
-        active.thread?.closed
+        event.source !== active.popup
       )
         return
-      const report = readHelperReport(event.data, project)
-      if (report === undefined || active.pending) return
+      const message = readHelperMessage(event.data, project)
+      if (!message || active.pending) return
+      if (active.refused === 'thread-mismatch') {
+        refuse(active)
+        return
+      }
+      if (active.refused === 'outdated') return
+      if (message === 'outdated') {
+        active.refused = 'outdated'
+        setPhase('disconnected')
+        setProblem('Download the latest Mac setup kit to connect this helper.')
+        return
+      }
+      const { report, threadId } = message
+      if (
+        active.thread &&
+        threadId !== active.thread.id &&
+        (active.confirmed || threadId !== null)
+      ) {
+        refuse(active)
+        return
+      }
       active.pending = true
       const firstUpdate = active.thread === null
       try {
-        active.thread ??= await save({ action: 'start', project })
-        if (connection.current !== active) return
-        if (!active.thread.mine || active.thread.project !== project) {
-          active.thread = null
-          throw new Error('Couldn’t find your setup session for this project.')
+        const id = active.thread?.id ?? threadId
+        let thread: SetupThread | null
+        if (!id) {
+          thread = await save({ action: 'start', project })
+        } else {
+          // Recheck authorization before replying to a pulse, including after a close.
+          // A busy helper can miss an update and will ask again until it saves closure.
+          const live = await fetchSetupAssist(project, active.abort.signal, id)
+          if (!current(active)) return
+          if (live.viewer !== viewer) {
+            refuse(active)
+            void client.resetQueries({ queryKey: scope, exact: true })
+            return
+          }
+          thread = live.threads.find((entry) => entry.id === id) ?? null
         }
-        if (report && !active.thread.closed) {
+        if (!current(active)) return
+        if (!thread?.mine || thread.project !== project) {
+          refuse(active)
+          return
+        }
+        active.thread = thread
+        active.confirmed ||= threadId !== null
+        let ack: string | null = null
+        if (report && !thread.closed) {
           const updated = await save({
             action: 'report',
-            id: active.thread.id,
+            id: thread.id,
             report,
           })
-          if (connection.current !== active || active.thread.closed) return
+          if (!current(active)) return
           active.thread = updated
+          if (!active.thread.closed) ack = report.id
         }
-        sendUpdate(
-          active.popup,
-          origin,
-          project,
-          active.thread,
-          !active.thread.closed ? (report?.id ?? null) : null,
-        )
+        sendUpdate(active.popup, origin, project, active.thread, ack)
         setPhase(active.thread.closed ? 'ended' : 'connected')
-        if (firstUpdate || report) setProblem('')
+        if (firstUpdate || report || active.thread.closed) setProblem('')
       } catch (error) {
-        if (connection.current === active && !active.thread?.closed) {
+        if (current(active)) {
+          if (
+            error instanceof ApiError &&
+            (error.status === 401 || error.status === 403)
+          ) {
+            refuse(active)
+            void client.resetQueries({ queryKey: scope, exact: true })
+            return
+          }
           if (
             report &&
             active.thread &&
+            !active.thread.closed &&
             error instanceof ApiError &&
             error.status === 422
           ) {
@@ -145,48 +225,31 @@ export function useSetupHelper(
     const checkClosed = window.setInterval(() => {
       const active = connection.current
       if (!active?.popup.closed) return
+      active.abort.abort()
       connection.current = null
       if (!active.thread?.closed) setPhase('disconnected')
     }, 1000)
     return () => {
       window.removeEventListener('message', onMessage)
       window.clearInterval(checkClosed)
-      connection.current?.popup.close()
+      detach(connection.current)
       connection.current = null
     }
-  }, [origin, project, save])
-
-  useEffect(() => {
-    const active = connection.current
-    if (!active?.thread || active.thread.closed || !origin || !project) return
-    const latest = threads?.find(
-      (thread) =>
-        thread.mine &&
-        thread.project === project &&
-        thread.id === active.thread?.id,
-    )
-    if (
-      !latest ||
-      latest === active.thread ||
-      latest.updatedAt < active.thread.updatedAt
-    )
-      return
-    active.thread = latest
-    sendUpdate(active.popup, origin, project, latest, null)
-    if (latest.closed) {
-      setPhase('ended')
-      setProblem('')
-    }
-  }, [origin, project, threads])
+  }, [client, hash, origin, port, project, save, viewer])
 
   const open = () => {
     if (!origin || !project) return
     const active = connection.current
-    if (active?.thread && !active.thread.closed && !active.popup.closed) {
+    if (
+      active?.thread &&
+      !active.refused &&
+      !active.thread.closed &&
+      !active.popup.closed
+    ) {
       active.popup.focus()
       return
     }
-    active?.popup.close()
+    detach(active)
     connection.current = null
     const popup = window.open(
       `${origin}/`,
@@ -198,7 +261,14 @@ export function useSetupHelper(
       setProblem('Allow pop-ups for Aico, then connect again.')
       return
     }
-    connection.current = { popup, pending: false, thread: null }
+    connection.current = {
+      popup,
+      abort: new AbortController(),
+      pending: false,
+      thread: null,
+      confirmed: false,
+      refused: null,
+    }
     setPhase('waiting')
     setProblem('')
   }

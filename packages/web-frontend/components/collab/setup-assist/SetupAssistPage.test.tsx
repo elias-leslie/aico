@@ -12,6 +12,7 @@ import type { SetupAction, SetupOverview, SetupThread } from './protocol'
 import { SetupAssistPage } from './SetupAssistPage'
 
 const project = 'seeyousunday'
+const viewer = 'setup-viewer'
 const origin = 'http://127.0.0.1:43127'
 const timestamp = 1797444000000
 const thread: SetupThread = {
@@ -46,23 +47,37 @@ function show(
 ) {
   const fetch = vi.fn(async (_input: string, init?: RequestInit) => {
     if (init?.method !== 'POST') return Response.json(data)
-    const action = JSON.parse(String(init.body)) as SetupAction
+    const { viewer: expected, ...action } = JSON.parse(
+      String(init.body),
+    ) as SetupAction & { viewer: string }
+    if (expected !== data.viewer)
+      return Response.json(
+        { detail: 'The signed-in account changed.' },
+        { status: 403 },
+      )
     const result = onAction(action)
-    return result instanceof Response
-      ? result
-      : Response.json({ thread: result })
+    if (result instanceof Response) return result
+    data.threads = [
+      result,
+      ...data.threads.filter((entry) => entry.id !== result.id),
+    ]
+    return Response.json({ thread: result })
   })
   vi.stubGlobal('fetch', fetch)
   const client = new QueryClient()
   render(
     <QueryClientProvider client={client}>
-      <SetupAssistPage project={selected} invite="" />
+      <SetupAssistPage
+        project={selected}
+        invite=""
+        port={new URLSearchParams(window.location.search).get('port')}
+      />
     </QueryClientProvider>,
   )
   const posts = () =>
     fetch.mock.calls.flatMap(([_input, init]) =>
       init?.method === 'POST'
-        ? [JSON.parse(String(init.body)) as SetupAction]
+        ? [JSON.parse(String(init.body)) as SetupAction & { viewer: string }]
         : [],
     )
   return { client, posts }
@@ -80,11 +95,22 @@ function helperMessage(
     from = origin,
     forProject = project,
     body = null,
-  }: { from?: string; forProject?: string; body?: unknown } = {},
+    threadId = body === null ? null : thread.id,
+  }: {
+    from?: string
+    forProject?: string
+    body?: unknown
+    threadId?: string | null
+  } = {},
 ) {
   const message = new MessageEvent('message', {
     origin: from,
-    data: { type: 'aico-setup-report', project: forProject, report: body },
+    data: {
+      type: 'aico-setup-report',
+      project: forProject,
+      threadId,
+      report: body,
+    },
   })
   Object.defineProperty(message, 'source', { value: source })
   window.dispatchEvent(message)
@@ -102,7 +128,7 @@ describe('Setup assistance', () => {
     window.history.replaceState(
       null,
       '',
-      `/setup-assist?project=${project}#port=43127`,
+      `/setup-assist?project=${project}&port=43127`,
     )
     const postMessage = vi.fn()
     const popup = {
@@ -119,6 +145,7 @@ describe('Setup assistance', () => {
       updatedAt: timestamp + 1,
     }
     const data: SetupOverview = {
+      viewer,
       owner: false,
       projects: [projectData],
       threads: [],
@@ -154,7 +181,7 @@ describe('Setup assistance', () => {
 
     helperMessage(popup)
     expect(await screen.findByText(/Connected. This page/)).toBeVisible()
-    expect(posts()).toEqual([{ action: 'start', project }])
+    expect(posts()).toEqual([{ action: 'start', project, viewer }])
     expect(postMessage).toHaveBeenLastCalledWith(
       {
         type: 'aico-setup-update',
@@ -177,8 +204,8 @@ describe('Setup assistance', () => {
     helperMessage(popup, { body: report })
     expect(await screen.findByText(report.detail)).toBeVisible()
     expect(posts().slice(1)).toEqual([
-      { action: 'report', id: thread.id, report },
-      { action: 'report', id: thread.id, report },
+      { action: 'report', id: thread.id, report, viewer },
+      { action: 'report', id: thread.id, report, viewer },
     ])
     expect(postMessage).toHaveBeenCalledWith(
       expect.objectContaining({ ack: report.id }),
@@ -211,14 +238,17 @@ describe('Setup assistance', () => {
       await client.invalidateQueries({ queryKey: ['setup-assist', project] })
     })
     expect(await screen.findByText(supportReply.detail)).toBeVisible()
-    expect(postMessage).toHaveBeenLastCalledWith(
-      {
-        type: 'aico-setup-update',
-        project,
-        ack: null,
-        thread: { id: thread.id, closed: false, events: [supportReply] },
-      },
-      origin,
+    helperMessage(popup, { threadId: thread.id })
+    await waitFor(() =>
+      expect(postMessage).toHaveBeenLastCalledWith(
+        {
+          type: 'aico-setup-update',
+          project,
+          ack: null,
+          thread: { id: thread.id, closed: false, events: [supportReply] },
+        },
+        origin,
+      ),
     )
 
     await act(async () => {
@@ -227,11 +257,21 @@ describe('Setup assistance', () => {
       ]
       await client.invalidateQueries({ queryKey: ['setup-assist', project] })
     })
+    helperMessage(popup, { body: report })
     expect(await screen.findByText('Setup session closed.')).toBeVisible()
     postMessage.mockClear()
-    helperMessage(popup)
-    helperMessage(popup, { body: report })
-    expect(postMessage).not.toHaveBeenCalled()
+    helperMessage(popup, { threadId: thread.id })
+    await waitFor(() =>
+      expect(postMessage).toHaveBeenCalledWith(
+        {
+          type: 'aico-setup-update',
+          project,
+          ack: null,
+          thread: { id: thread.id, closed: true, events: [] },
+        },
+        origin,
+      ),
+    )
     expect(posts()).toHaveLength(4)
   })
 
@@ -244,6 +284,7 @@ describe('Setup assistance', () => {
     const open = vi.spyOn(window, 'open')
     const { posts } = show(
       {
+        viewer,
         owner: false,
         projects: [
           {
@@ -292,20 +333,164 @@ describe('Setup assistance', () => {
     expect(await screen.findByText('Update shared.')).toBeVisible()
     expect(await screen.findByText(report.detail)).toBeVisible()
     expect(posts()).toEqual([
-      { action: 'start', project },
+      { action: 'start', project, viewer },
       {
         action: 'report',
         id: thread.id,
         report: { ...report, id: expect.any(String) },
+        viewer,
       },
     ])
     expect(open).not.toHaveBeenCalled()
   })
 
+  it('resumes an exact thread and drops its history and popup when the account changes', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      `/setup-assist?project=${project}&port=43127`,
+    )
+    const original = { postMessage: vi.fn(), close: vi.fn(), closed: false }
+    const replacement = { postMessage: vi.fn(), close: vi.fn(), closed: false }
+    vi.spyOn(window, 'open')
+      .mockReturnValueOnce(original as unknown as Window)
+      .mockReturnValueOnce(replacement as unknown as Window)
+    const data: SetupOverview = {
+      viewer,
+      owner: false,
+      projects: [projectData],
+      threads: [{ ...thread, events: [supportReply] }],
+    }
+    const { posts } = show(data)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+    helperMessage(original as unknown as Window, { threadId: thread.id })
+    expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+    expect(original.postMessage).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        thread: expect.objectContaining({ events: [supportReply] }),
+      }),
+      origin,
+    )
+    expect(posts()).toEqual([])
+
+    data.viewer = 'another-viewer'
+    data.threads = []
+    original.postMessage.mockClear()
+    helperMessage(original as unknown as Window, { threadId: thread.id })
+    await waitFor(() => expect(original.close).toHaveBeenCalledOnce())
+    expect(screen.queryByText(supportReply.detail)).not.toBeInTheDocument()
+    expect(original.postMessage).toHaveBeenCalledExactlyOnceWith(
+      {
+        type: 'aico-setup-refused',
+        project,
+        reason: 'thread-mismatch',
+      },
+      origin,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+    helperMessage(replacement as unknown as Window, {
+      threadId: thread.id,
+      body: report,
+    })
+    await waitFor(() =>
+      expect(replacement.postMessage).toHaveBeenCalledExactlyOnceWith(
+        {
+          type: 'aico-setup-refused',
+          project,
+          reason: 'thread-mismatch',
+        },
+        origin,
+      ),
+    )
+    expect(posts()).toEqual([])
+  })
+
+  it('disconnects a popup when the legacy port fragment changes', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      `/setup-assist?project=${project}#port=43127`,
+    )
+    const original = { postMessage: vi.fn(), close: vi.fn(), closed: false }
+    const replacement = { postMessage: vi.fn(), close: vi.fn(), closed: false }
+    const open = vi
+      .spyOn(window, 'open')
+      .mockReturnValueOnce(original as unknown as Window)
+      .mockReturnValueOnce(replacement as unknown as Window)
+    const data: SetupOverview = {
+      viewer,
+      owner: false,
+      projects: [projectData],
+      threads: [thread],
+    }
+    const { posts } = show(data)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+    helperMessage(original as unknown as Window, { threadId: thread.id })
+    expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+    original.postMessage.mockClear()
+
+    await act(async () => {
+      window.history.replaceState(
+        null,
+        '',
+        `/setup-assist?project=${project}#port=43128`,
+      )
+      helperMessage(original as unknown as Window, { body: report })
+      window.dispatchEvent(new HashChangeEvent('hashchange'))
+    })
+    expect(original.close).toHaveBeenCalledOnce()
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+    expect(open.mock.calls[1]?.[0]).toBe('http://127.0.0.1:43128/')
+    helperMessage(original as unknown as Window, {
+      from: 'http://127.0.0.1:43128',
+      body: report,
+    })
+    expect(original.postMessage).not.toHaveBeenCalled()
+    expect(replacement.postMessage).not.toHaveBeenCalled()
+    expect(posts()).toEqual([])
+  })
+
+  it('keeps a blocked step visible when an independent check passes', async () => {
+    const other: SetupThread = {
+      ...thread,
+      mine: false,
+      events: [
+        {
+          ...report,
+          id: 'earlier',
+          state: 'working',
+          at: timestamp,
+          detail: 'Checking Lima.',
+        },
+        { ...report, at: timestamp + 1 },
+        {
+          ...report,
+          id: 'latest',
+          step: 'mac',
+          state: 'passed',
+          at: timestamp + 2,
+          detail: 'Ready.',
+        },
+      ],
+    }
+    show(
+      { viewer, owner: true, projects: [projectData], threads: [other] },
+      () => other,
+      project,
+    )
+    expect(await screen.findByText(report.detail)).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent('Blocked')
+    expect(screen.getByText('Checking Lima.')).not.toBeVisible()
+    expect(screen.queryByText('Set up this Mac')).not.toBeInTheDocument()
+  })
+
   it('lets the owner reply to and close a collaborator’s session', async () => {
     const other = { ...thread, mine: false, wake: 'failed' as const }
     const { posts } = show(
-      { owner: true, projects: [projectData], threads: [other] },
+      { viewer, owner: true, projects: [projectData], threads: [other] },
       (action) => ({
         ...other,
         events: [supportReply],
@@ -337,8 +522,8 @@ describe('Setup assistance', () => {
       screen.queryByRole('button', { name: 'Send reply' }),
     ).not.toBeInTheDocument()
     expect(posts()).toEqual([
-      { action: 'reply', id: thread.id, detail: supportReply.detail },
-      { action: 'close', id: thread.id },
+      { action: 'reply', id: thread.id, detail: supportReply.detail, viewer },
+      { action: 'close', id: thread.id, viewer },
     ])
   })
 })

@@ -57,6 +57,7 @@ export type SetupProject = {
 }
 
 export type SetupOverview = {
+  viewer: string
   owner: boolean
   projects: SetupProject[]
   threads: SetupThread[]
@@ -71,10 +72,15 @@ export function setupAssistHref(project = '', invite = '') {
   return params.size ? `/setup-assist?${params}` : '/setup-assist'
 }
 
-export function fetchSetupAssist(project: string, signal: AbortSignal) {
-  const url = project
-    ? `${endpoint}?${new URLSearchParams({ project })}`
-    : endpoint
+export function fetchSetupAssist(
+  project: string,
+  signal: AbortSignal,
+  id?: string,
+) {
+  const params = new URLSearchParams()
+  if (project) params.set('project', project)
+  if (id) params.set('id', id)
+  const url = params.size ? `${endpoint}?${params}` : endpoint
   return apiFetch<SetupOverview>(
     url,
     { signal, cache: 'no-store' },
@@ -88,13 +94,13 @@ export type SetupAction =
   | { action: 'reply'; id: string; detail: string }
   | { action: 'close' | 'retry'; id: string }
 
-export async function changeSetupThread(action: SetupAction) {
+export async function changeSetupThread(action: SetupAction, viewer: string) {
   const result = await apiFetch<{ thread: SetupThread }>(
     endpoint,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(action),
+      body: JSON.stringify({ ...action, viewer }),
     },
     'Couldn’t save the setup update.',
   )
@@ -122,20 +128,24 @@ function isStepState(value: unknown): value is StepState {
 
 const reportId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/
 
-/** Return undefined for malformed messages and null for a connection or update check. */
-export function readHelperReport(
-  data: unknown,
-  project: string,
-): Report | null | undefined {
+/** A fresh helper sends a null thread ID until it has saved the first update. */
+export function readHelperMessage(data: unknown, project: string) {
   if (
     !record(data) ||
     data.type !== 'aico-setup-report' ||
     data.project !== project
   )
     return
+  const threadId = data.threadId
+  if (threadId === undefined) return 'outdated'
+  if (
+    threadId !== null &&
+    (typeof threadId !== 'string' || !reportId.test(threadId))
+  )
+    return
   const report = data.report
-  if (report === null) return null
-  if (!record(report)) return
+  if (report === null) return { threadId, report }
+  if (threadId === null || !record(report)) return
   const { id, step, state, detail } = report
   if (
     typeof id !== 'string' ||
@@ -146,5 +156,5 @@ export function readHelperReport(
       (typeof detail !== 'string' || detail.length > REPORT_DETAIL_LIMIT))
   )
     return
-  return { id, step, state, detail }
+  return { threadId, report: { id, step, state, detail } }
 }

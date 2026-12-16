@@ -154,10 +154,22 @@ function ThreadPanel({
   const [reply, setReply] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const latest = thread.events.findLast((event) => event.step !== 'support')
+  const current = new Map(thread.events.map((event) => [event.step, event]))
+  const visible = thread.events.filter(
+    (event) => current.get(event.step) === event,
+  )
+  const earlier = thread.events.filter(
+    (event) => current.get(event.step) !== event,
+  )
+  const latest =
+    visible.findLast(
+      (event) => event.state === 'failed' || event.state === 'blocked',
+    ) ??
+    visible.findLast((event) => event.state === 'working') ??
+    visible.findLast((event) => event.step !== 'support')
   const status = thread.closed
     ? 'Closed'
-    : latest
+    : latest && latest.step !== 'support'
       ? setupStates[latest.state]
       : 'Open'
 
@@ -198,7 +210,7 @@ function ThreadPanel({
       </header>
       {thread.events.length > 0 && (
         <ol className={styles.timeline} aria-label="Setup updates">
-          {thread.events.map((event) => (
+          {visible.map((event) => (
             <li key={event.id}>
               <div>
                 <strong>{eventTitle(event)}</strong>
@@ -210,6 +222,20 @@ function ThreadPanel({
             </li>
           ))}
         </ol>
+      )}
+      {earlier.length > 0 && (
+        <details className={styles.manual}>
+          <summary>Earlier updates ({earlier.length})</summary>
+          <ol className={styles.timeline}>
+            {earlier.map((event) => (
+              <li key={event.id}>
+                <strong>{eventTitle(event)}</strong>
+                {event.step !== 'support' && ` · ${setupStates[event.state]}`}
+                {event.detail && <p>{event.detail}</p>}
+              </li>
+            ))}
+          </ol>
+        </details>
       )}
       {!thread.closed && thread.wake === 'failed' && (
         <Notice
@@ -284,16 +310,18 @@ function ThreadPanel({
 
 function MacSetup({
   project,
+  viewer,
+  port,
   invite,
   save,
-  threads,
 }: {
   project: SetupProject
+  viewer: string
+  port: string | null
   invite: string
   save: (action: SetupAction) => Promise<SetupThread>
-  threads: SetupThread[]
 }) {
-  const helper = useSetupHelper(project.id, threads, save)
+  const helper = useSetupHelper(project.id, viewer, port, save)
   return (
     <section className={styles.card} aria-labelledby="mac-setup-title">
       <h2 id="mac-setup-title">Set up this Mac</h2>
@@ -367,9 +395,11 @@ function MacSetup({
 export function SetupAssistPage({
   project,
   invite,
+  port = null,
 }: {
   project: string
   invite: string
+  port?: string | null
 }) {
   const client = useQueryClient()
   const overview = useQuery({
@@ -377,19 +407,30 @@ export function SetupAssistPage({
     queryFn: ({ signal }) => fetchSetupAssist(project, signal),
     staleTime: 0,
     gcTime: 0,
-    refetchInterval: 3000,
-    refetchIntervalInBackground: true,
+    refetchInterval: ({ state }) =>
+      !isPermanentRefusal(state.error) &&
+      (state.data?.owner ||
+        state.data?.threads.some((thread) => !thread.closed))
+        ? 3000
+        : false,
+    refetchOnWindowFocus: ({ state }) => !isPermanentRefusal(state.error),
     retry: false,
   })
+  const viewer = overview.data?.viewer
   const save = useCallback(
     async (action: SetupAction) => {
-      const thread = await changeSetupThread(action)
+      if (!viewer) throw new Error('Sign in again to continue setup.')
+      const thread = await changeSetupThread(action, viewer)
       const queryKey = ['setup-assist', project]
+      if (client.getQueryData<SetupOverview>(queryKey)?.viewer !== viewer)
+        throw new Error(
+          'The signed-in account changed. Connect again to continue setup.',
+        )
       await client.cancelQueries({ queryKey, exact: true })
       return (
         client
           .setQueryData<SetupOverview>(queryKey, (current) => {
-            if (!current) return current
+            if (current?.viewer !== viewer) return current
             const previous = current.threads.find(
               (entry) => entry.id === thread.id,
             )
@@ -406,7 +447,7 @@ export function SetupAssistPage({
           ?.threads.find((entry) => entry.id === thread.id) ?? thread
       )
     },
-    [client, project],
+    [client, project, viewer],
   )
 
   const data = isPermanentRefusal(overview.error) ? undefined : overview.data
@@ -486,12 +527,14 @@ export function SetupAssistPage({
                   </button>
                 </form>
               )}
-            {selected && (
+            {selected && (!owner || selected.kit || port) && (
               <MacSetup
+                key={data.viewer}
                 project={selected}
+                viewer={data.viewer}
+                port={port}
                 invite={invite}
                 save={save}
-                threads={data.threads}
               />
             )}
             <section
@@ -504,7 +547,7 @@ export function SetupAssistPage({
               {data.threads.length ? (
                 data.threads.map((thread) => (
                   <ThreadPanel
-                    key={thread.id}
+                    key={`${data.viewer}:${thread.id}`}
                     thread={thread}
                     projectName={
                       data.projects.find((entry) => entry.id === thread.project)

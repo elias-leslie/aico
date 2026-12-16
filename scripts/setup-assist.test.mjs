@@ -1,8 +1,8 @@
 // st check vitest -- --config scripts/vitest.config.mjs scripts/setup-assist.test.mjs
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { lstatSync, mkdtempSync, rmSync } from 'node:fs'
+import { lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -20,6 +20,8 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'setup-assist-test-'))
   const state = join(dir, 'state')
   const env = { ...process.env, AICO_SETUP_ASSIST_DIR: state }
+  delete env.AICO_SETUP_ASSIST_HUB
+  delete env.AICO_SETUP_ASSIST_PROJECT
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
   const cli = (...args) =>
     execFileSync(process.execPath, [script, ...args], { env, encoding: 'utf8' })
@@ -38,6 +40,12 @@ function fixture() {
   }
   return {
     cli,
+    pinned(selected, ...args) {
+      return execFileSync(process.execPath, [script, ...args], {
+        env: { ...env, AICO_SETUP_ASSIST_HUB: hub, AICO_SETUP_ASSIST_PROJECT: selected },
+        encoding: 'utf8',
+      })
+    },
     launch,
     state,
     rejected(...args) {
@@ -45,15 +53,25 @@ function fixture() {
       expect(result.status).toBe(1)
       return result.stderr
     },
-    async start(selected = project, site = hub) {
-      const child = launch('start', '--hub', site, '--project', selected, '--print-url')
+    async start(selected = project, site = hub, fresh = false) {
+      const child = launch(
+        'start',
+        '--hub',
+        site,
+        '--project',
+        selected,
+        '--print-url',
+        ...(fresh ? ['--new-session'] : []),
+      )
       expect((await child.lines.next()).value).toContain('click Connect')
       const address = new URL((await child.lines.next()).value)
       expect(address.origin).toBe(site)
       expect(address.pathname).toBe('/setup-assist')
       expect(address.searchParams.get('project')).toBe(selected)
-      expect(address.hash).toMatch(/^#port=\d+$/)
-      const local = new URL(`http://127.0.0.1:${address.hash.slice('#port='.length)}`)
+      const port = address.searchParams.get('port')
+      expect(port).toMatch(/^\d+$/)
+      expect(address.hash).toBe('')
+      const local = new URL(`http://127.0.0.1:${port}`)
       return { ...child, local, address }
     },
   }
@@ -61,9 +79,11 @@ function fixture() {
 
 function simulateBrowser(source, local, opener = {}) {
   const outbound = []
+  const firstPulse = Promise.withResolvers()
   const parent = Object.assign(opener, {
     postMessage(message, destination) {
       outbound.push({ message, destination })
+      firstPulse.resolve()
     },
   })
   const status = { textContent: '' }
@@ -97,6 +117,7 @@ function simulateBrowser(source, local, opener = {}) {
   })
   return {
     outbound,
+    ready: firstPulse.promise,
     localFetch,
     status,
     clear,
@@ -158,9 +179,10 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   const html = await response.text()
   expect(html).not.toContain(first.detail)
   const browser = simulateBrowser(pageScript(html), local)
+  await browser.ready
   expect(browser.outbound).toEqual([
     {
-      message: { type: 'aico-setup-report', project, report: null },
+      message: { type: 'aico-setup-report', project, threadId: null, report: null },
       destination: hub,
     },
   ])
@@ -168,7 +190,7 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   await browser.update(thread, { event: { origin: 'https://untrusted.example.test' } })
   await browser.update(thread, { event: { source: {} } })
   await browser.update(thread, { data: { project: 'other' } })
-  expect(browser.localFetch).not.toHaveBeenCalled()
+  expect(browser.localFetch).toHaveBeenCalledTimes(1)
   await browser.tick()
   expect(browser.outbound.at(-1).message.report).toBeNull()
 
@@ -176,7 +198,7 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
   expect(browser.status.textContent).toBe('Connected to Aico Setup Assist.')
   await browser.tick()
   expect(browser.outbound.at(-1)).toEqual({
-    message: { type: 'aico-setup-report', project, report: first },
+    message: { type: 'aico-setup-report', project, threadId: thread.id, report: first },
     destination: hub,
   })
   await browser.update(thread, { data: { rejected: second.id } })
@@ -225,14 +247,16 @@ it('checks the opener, retries unacknowledged reports and recovers explicit reje
 })
 
 it('rejects raw details and keeps the offline queue across stops without leaking it to another project or hub', async () => {
-  const { cli, start, rejected } = fixture()
+  const { cli, start, rejected, pinned } = fixture()
   expect(rejected('start', '--hub', 'http://aico.example.test', '--project', project)).toContain(
     'HTTPS origin',
   )
   const first = await start()
   const html = await (await fetch(first.local)).text()
   const originalThread = { id: randomUUID(), closed: false, events: [] }
-  await simulateBrowser(pageScript(html), first.local).update(originalThread)
+  const browser = simulateBrowser(pageScript(html), first.local)
+  await browser.ready
+  await browser.update(originalThread)
   expect(rejected('report', 'unsupported', 'failed')).toContain('supported step')
   expect(rejected('report', 'kit', 'failed', 'line one\nline two')).toContain('single line')
   expect(rejected('report', 'kit', 'failed', `password${'='}test-secret`)).toContain(
@@ -252,27 +276,108 @@ it('rejects raw details and keeps the offline queue across stops without leaking
     [project, 'https://other.example.test'],
     [project, hub],
   ]) {
-    const { exited, local } = await start(selected, site)
+    const { exited } = await start(selected, site)
     const same = site === hub && selected === project
     expect(JSON.parse(cli('status'))).toMatchObject({
       project: selected,
       hub: site,
-      pending: same ? 1 : 0,
-      thread: same ? { id: originalThread.id } : null,
+      pending: same ? 2 : 0,
+      thread: null,
     })
-    if (same) {
-      const newThread = { ...originalThread, id: randomUUID() }
-      const page = await (await fetch(local)).text()
-      await simulateBrowser(pageScript(page), local).update(newThread)
-      expect(JSON.parse(cli('status')).thread).toEqual({
-        id: newThread.id,
-        closed: false,
-        replies: [],
-      })
+    if (selected === 'other') {
+      pinned(project, 'report', 'agent', 'working')
+      expect(JSON.parse(cli('status')).pending).toBe(0)
+      expect(JSON.parse(pinned(project, 'status')).pending).toBe(2)
     }
     cli('stop')
     await exited
   }
+})
+
+it('keeps offline reports and private replies bound through account switches and closure', async () => {
+  const { cli, start, state } = fixture()
+  const first = await start()
+  const queued = JSON.parse(cli('report', 'kit', 'working', 'Original setup progress.')).report
+  const original = {
+    id: randomUUID(),
+    closed: false,
+    events: [
+      {
+        id: randomUUID(),
+        step: 'support',
+        state: 'reply',
+        detail: 'Private first-account reply.',
+        at: 1,
+      },
+    ],
+  }
+  const connect = async (run) => {
+    const page = await (await fetch(run.local)).text()
+    const relay = simulateBrowser(pageScript(page), run.local)
+    await relay.ready
+    return relay
+  }
+  const originalBrowser = await connect(first)
+  expect(originalBrowser.outbound.at(-1).message).toMatchObject({ threadId: null, report: null })
+  await originalBrowser.update(original)
+  expect(JSON.parse(cli('status')).thread.replies[0].detail).toBe(original.events[0].detail)
+  cli('stop')
+  await first.exited
+  expect(JSON.parse(cli('status')).thread).toBeNull()
+  cli('report', 'lima', 'working')
+
+  const resumed = await start()
+  const switched = await connect(resumed)
+  expect(switched.outbound.at(-1).message).toMatchObject({ threadId: original.id, report: null })
+  expect(JSON.parse(cli('status')).thread).toBeNull()
+  const other = { id: randomUUID(), closed: false, events: [] }
+  await switched.update(other)
+  expect(switched.status.textContent).toContain('--new-session')
+  expect(JSON.parse(cli('status'))).toMatchObject({
+    thread: null,
+    pending: 2,
+    problem: expect.stringContaining('--new-session'),
+  })
+  await switched.tick()
+  expect(switched.outbound).toHaveLength(1)
+
+  const refused = await connect(resumed)
+  await refused.update(null, { data: { type: 'aico-setup-refused', reason: 'thread-mismatch' } })
+  expect(refused.status.textContent).toContain('--new-session')
+  expect(JSON.parse(cli('wait'))).toMatchObject({
+    problem: expect.stringContaining('--new-session'),
+  })
+
+  const closed = await connect(resumed)
+  expect(closed.outbound.at(-1).message).toMatchObject({ threadId: original.id, report: null })
+  const busyPulse = closed.tick()
+  await closed.update({ ...original, closed: true })
+  await busyPulse
+  expect(closed.outbound).toHaveLength(2)
+  await closed.update({ ...original, closed: true })
+  await closed.tick()
+  expect(closed.outbound).toHaveLength(2)
+  expect(JSON.parse(cli('status'))).toMatchObject({
+    pending: 2,
+    thread: { id: original.id, closed: true },
+  })
+  cli('stop')
+  await resumed.exited
+
+  const fresh = await start(project, hub, true)
+  const freshBrowser = await connect(fresh)
+  expect(freshBrowser.outbound.at(-1).message).toMatchObject({ threadId: null, report: null })
+  await freshBrowser.update(other)
+  expect(JSON.parse(cli('status'))).toMatchObject({
+    pending: 0,
+    thread: { id: other.id, replies: [] },
+  })
+  const originalScope = createHash('sha256').update(JSON.stringify({ hub, project })).digest('hex')
+  const preserved = readdirSync(join(state, originalScope, 'queue'))
+  expect(preserved).toHaveLength(2)
+  expect(preserved.some((file) => file.includes(queued.id))).toBe(true)
+  cli('stop')
+  await fresh.exited
 })
 
 it('offers a project-pinned MCP tool surface over stdio', async () => {
@@ -312,6 +417,18 @@ it('offers a project-pinned MCP tool surface over stdio', async () => {
   await node.exited
   const wait = await rpc('tools/call', { name: 'setup_wait' })
   expect(JSON.parse(wait.result.content[0].text)).toEqual({ running: false })
+  const fresh = await start(project, hub, true)
+  const stale = await rpc('tools/call', {
+    name: 'setup_report',
+    arguments: { step: 'agent', state: 'passed' },
+  })
+  expect(stale.result).toMatchObject({
+    isError: true,
+    content: [{ text: expect.stringContaining('Restart this MCP connection') }],
+  })
+  expect(JSON.parse(cli('status')).pending).toBe(0)
+  cli('stop')
+  await fresh.exited
   mcp.processHandle.stdin.end()
   await mcp.exited
 })

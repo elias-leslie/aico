@@ -12,6 +12,7 @@ function SetupAssistContent() {
       key={project}
       project={project}
       invite={params.get('invite') ?? ''}
+      port={params.get('port')}
     />
   )
 }

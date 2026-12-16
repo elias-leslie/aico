@@ -469,7 +469,7 @@ function serve(): void {
     registry,
     store,
     config: join(dirname(config.usersFile), 'setup-assist.json'),
-    wake: (...args) => wakeSetupSupport(tether, ...args),
+    wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })
   const team = registerProjectTeam(api, {
     records: projectRecords,

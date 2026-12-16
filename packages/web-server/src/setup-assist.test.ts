@@ -7,7 +7,7 @@ import { Readable } from 'node:stream'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebStore } from './db'
 import { Router } from './http'
-import { registerSetupAssist } from './setup-assist'
+import { registerSetupAssist, wakeSetupSupport } from './setup-assist'
 import { type RequestUser, resolvePermissions } from './users'
 
 function user(
@@ -99,6 +99,9 @@ it('keeps the conversation private, resumes after reboot, and applies current pr
   } = await req(alice, start)
   expect((await boot()(alice, start)).thread.id).toBe(id)
   expect((await req(bob)).threads).toEqual([])
+  const { viewer } = await req(alice)
+  await req(bob, { ...start, viewer }, 403)
+  await req(owner, { action: 'reply', id, viewer, detail: 'stale' }, 403)
   expect((await req(owner)).threads[0]).toMatchObject({ id, mine: false })
   expect(JSON.stringify(await req(owner))).not.toContain('alice@example')
   await req(bob, { action: 'report', id, report: failure() }, 403)
@@ -146,8 +149,10 @@ it('preserves failed notifications for an idempotent retry, with no raw logs', a
   await send({ ...failure(), detail: 'password=example-for-test' }, 422)
   await send({ ...failure(), detail: 'line one\nline two' }, 422)
   await send({ ...failure(), detail: 'x'.repeat(501) }, 422)
-  expect((await send(failure())).thread.wake).toBe('failed')
-  expect((await req(alice, { action: 'retry', id })).thread.wake).toBe('sent')
+  expect((await send(failure())).thread.wake).toBe('pending')
+  expect((await req(alice)).threads[0].wake).toBe('failed')
+  expect((await req(alice, { action: 'retry', id })).thread.wake).toBe('pending')
+  expect((await req(alice)).threads[0].wake).toBe('sent')
   expect(wake.mock.calls[0]).toEqual(wake.mock.calls[1])
 })
 it('serves only the signed-in recipient’s pinned kit, checks changes and revocation on read', async () => {
@@ -161,4 +166,40 @@ it('serves only the signed-in recipient’s pinned kit, checks changes and revoc
   await req(alice, undefined, 409, suffix)
   writeFileSync(config, '{}')
   await req(alice, undefined, 403, suffix)
+})
+
+it('keeps support agents in owner-only projects and verifies a running launch before claiming delivery', async () => {
+  const roots: string[] = []
+  let status = 'pending'
+  const tether = {
+    projects: async () => [{ id: 'aico', root: '/app' }],
+    request: async (_method: string, path: string, body?: { requestId: string }) => {
+      if (path === '/v1/tools') return { body: { defaultSlug: 'test' } }
+      if (body) roots.push(body.requestId)
+      return { body: { hostIdentity: 'example', status } }
+    },
+  } as unknown as Parameters<typeof wakeSetupSupport>[0]
+  const id = randomUUID(),
+    event = randomUUID()
+  const launch = (projects: string[]) =>
+    wakeSetupSupport(
+      tether,
+      {
+        list: () => [
+          { ...alice, email: 'test@example.com', permissions: { ...alice.permissions, projects } },
+        ],
+      },
+      'app',
+      'aico',
+      id,
+      event,
+    )
+  await expect(launch(['Aico'])).rejects.toThrow('owner-only')
+  expect(roots).toEqual([])
+  await expect(launch(['app'])).rejects.toThrow('could not start')
+  status = 'uncertain'
+  await expect(launch(['app'])).rejects.toThrow('could not start')
+  status = 'running'
+  await launch(['app'])
+  expect(new Set(roots).size).toBe(1)
 })

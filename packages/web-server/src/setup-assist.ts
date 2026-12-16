@@ -1,12 +1,13 @@
 // Setup Assist runs on the original hub before a collaborator has a working VM.
 // The signed-in browser is the transport. There is no remote shell or login export.
 import { createHash, randomUUID } from 'node:crypto'
-import { lstatSync, readFileSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { constants, lstatSync, readFileSync } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { basename, isAbsolute } from 'node:path'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { TetherClient } from '@aico/tether-client'
 import type { WebStore } from './db'
+import { API_CSP } from './guard'
 import {
   objectBody,
   optionalString,
@@ -16,7 +17,7 @@ import {
   requiredString,
 } from './http'
 import { HttpError, listTools } from './tether'
-import { canAccessProject } from './users'
+import { canAccessProject, type UserDirectory } from './users'
 
 type Event = { id: string; step: string; state: string; detail: string; at: number }
 interface Thread {
@@ -117,7 +118,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
   }
   const inflight = new Set<string>()
   async function dispatch(t: Thread, support: string) {
-    if (!t.request || inflight.has(t.request ?? '')) return
+    if (!t.request || inflight.has(t.request)) return
     inflight.add(t.request)
     try {
       let wake: Thread['wake'] = 'sent'
@@ -169,7 +170,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
             participant,
           ),
         )
-      return { owner, projects, threads }
+      return { owner, viewer: participant, projects, threads }
     },
     { collaborator: true },
   )
@@ -184,8 +185,16 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       if (!kit || !allowed(ctx).some((p) => p.id === project)) throw denial()
       let bytes: Buffer
       try {
-        if (!lstatSync(kit.file).isFile()) throw denial()
-        bytes = await readFile(kit.file)
+        const file = await open(
+          kit.file,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        )
+        try {
+          if (!(await file.stat()).isFile()) throw denial()
+          bytes = await file.readFile()
+        } finally {
+          await file.close()
+        }
         if (createHash('sha256').update(bytes).digest('hex') !== kit.sha256) throw denial()
       } catch {
         throw new HttpError(409, 'The installer has changed. Ask the owner to check the download.')
@@ -193,6 +202,9 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       ctx.res.statusCode = 200
       ctx.res.setHeader('Cache-Control', 'private, no-store')
       ctx.res.setHeader('Content-Type', 'application/zip')
+      ctx.res.setHeader('Content-Length', bytes.byteLength)
+      ctx.res.setHeader('Content-Security-Policy', API_CSP)
+      ctx.res.setHeader('Cross-Origin-Resource-Policy', 'same-origin')
       ctx.res.setHeader('Content-Disposition', 'attachment; filename="' + basename(kit.file) + '"')
       ctx.res.end(bytes)
       return RAW
@@ -206,6 +218,7 @@ export function registerSetupAssist(router: Router, deps: Deps) {
     async (ctx) => {
       const body = objectBody(await ctx.body())
       const { owner, participant, name } = viewer(ctx)
+      if (body.viewer !== undefined && body.viewer !== participant) throw denial()
       const action = requiredString(body, 'action')
       const projects = allowed(ctx)
       const now = Date.now()
@@ -296,7 +309,10 @@ export function registerSetupAssist(router: Router, deps: Deps) {
       t.updatedAt = now
       if (launch) t.wake = 'pending'
       store.saveSetupThread(t)
-      if (launch && support) await dispatch(t, support)
+      if (launch && support)
+        void dispatch(t, support).catch(() =>
+          console.error('[setup-assist] Could not save the support launch result.'),
+        )
       return { thread: visible(read(t.id), participant) }
     },
     { collaborator: true },
@@ -305,12 +321,23 @@ export function registerSetupAssist(router: Router, deps: Deps) {
 
 export async function wakeSetupSupport(
   tether: TetherClient,
+  users: Pick<UserDirectory, 'list'>,
   project: string,
   support: string,
   id: string,
   event: string,
 ) {
   const [projects, tools] = await Promise.all([tether.projects(), listTools(tether)])
+  // Diagnostics can appear in the agent's terminal. Even watch-only project
+  // access would disclose the participant's private thread.
+  if (
+    users.list().some((user) => {
+      if (user.role === 'owner') return false
+      const grants = user.permissions?.projects
+      return grants === 'all' || grants?.some((id) => id.toLowerCase() === support)
+    })
+  )
+    throw new Error('Choose an owner-only project for the support agent')
   const target = projects.find((p) => p.id === support)
   if (!target?.root || !tools.defaultSlug) throw new Error('Setup support is unavailable')
   // No collaborator-provided text, command, path, tool or project enters this prompt.
@@ -340,7 +367,8 @@ export async function wakeSetupSupport(
       role: 'setup-assist',
       workRole: 'operations',
     },
+    { timeoutMs: 60_000 },
   )
-  if (!body?.hostIdentity || body.status === 'ended')
+  if (!body?.hostIdentity || body.status !== 'running')
     throw new Error('Setup support could not start')
 }

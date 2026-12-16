@@ -182,6 +182,10 @@ export async function collaborationCli(
   }
   if (verb === 'setup-assist') {
     try {
+      if (args[0] === 'reply' && process.stdin.isTTY) {
+        console.error('Pipe one line of guidance into the reply command.')
+        return 2
+      }
       return await setupRequest(selected.id, args, env)
     } catch {
       console.error('Check local Aico and the setup thread ID.')
@@ -279,7 +283,12 @@ export async function setupRequest(
         action,
         id,
         project,
-        detail: action === 'reply' ? input().trim() : undefined,
+        detail:
+          action === 'reply'
+            ? input()
+                .trim()
+                .replace(/[\r\n\t]+/g, ' ')
+            : undefined,
       }),
     }),
   })

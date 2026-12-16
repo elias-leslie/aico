@@ -1,4 +1,5 @@
 .shell {
+  --line-2: var(--term-border);
   min-height: var(--terminal-viewport-height, 100dvh);
   height: var(--terminal-viewport-height, 100dvh);
   overflow-y: auto;
@@ -49,9 +50,9 @@
   gap: 12px;
   min-width: 0;
   padding: clamp(14px, 3vw, 22px);
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--term-border);
   border-radius: 12px;
-  background: var(--wash);
+  background: var(--paper);
 }
 
 .card h2,
@@ -93,7 +94,7 @@
 
 .manual {
   padding-top: 10px;
-  border-top: 1px solid var(--line-2);
+  border-top: 1px solid var(--term-border);
 }
 
 .manual summary,
@@ -133,7 +134,7 @@
   min-height: 36px;
   width: 100%;
   padding: 7px 9px;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--frame-edge);
   border-radius: 6px;
   background: var(--ink);
   color: var(--bone);
@@ -170,7 +171,7 @@
 .status {
   flex: none;
   padding: 3px 8px;
-  border: 1px solid var(--line-2);
+  border: 1px solid var(--term-border);
   border-radius: 999px;
   color: var(--mist);
 }
@@ -189,7 +190,7 @@
 
 .timeline li {
   padding-top: 8px;
-  border-top: 1px solid var(--line-2);
+  border-top: 1px solid var(--term-border);
   font-size: 13px;
 }
 

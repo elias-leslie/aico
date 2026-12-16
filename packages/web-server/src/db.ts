@@ -469,6 +469,8 @@ CREATE TABLE IF NOT EXISTS setup_threads (
   updated_at INTEGER NOT NULL, data TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS setup_participant ON setup_threads(participant,project,updated_at);
+
 -- A project tab: the sessions of one project (or one ad hoc shell) shown together.
 CREATE TABLE IF NOT EXISTS panes (
   id          TEXT PRIMARY KEY,
@@ -952,18 +954,21 @@ export class WebStore {
   }
 
   setupThreads(participant?: string, project?: string, id?: string): string[] {
+    const conditions: string[] = []
+    const values: string[] = []
+    for (const [key, value] of [
+      ['participant', participant],
+      ['project', project],
+      ['id', id],
+    ] as const) {
+      if (value === undefined) continue
+      conditions.push(key + '=?')
+      values.push(value)
+    }
+    const where = conditions.length ? ' WHERE ' + conditions.join(' AND ') : ''
     return this.db
-      .prepare(
-        'SELECT data FROM setup_threads WHERE (? IS NULL OR participant=?) AND (? IS NULL OR project=?) AND (? IS NULL OR id=?) ORDER BY updated_at DESC',
-      )
-      .all(
-        participant ?? null,
-        participant ?? null,
-        project ?? null,
-        project ?? null,
-        id ?? null,
-        id ?? null,
-      )
+      .prepare('SELECT data FROM setup_threads' + where + ' ORDER BY updated_at DESC')
+      .all(...values)
       .map((row) => String(row.data))
   }
 
