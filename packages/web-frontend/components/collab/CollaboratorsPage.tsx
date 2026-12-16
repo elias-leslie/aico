@@ -1,6 +1,14 @@
 'use client'
 
-import { Check, Copy, Plus, RefreshCw, Shield, ShieldCheck } from 'lucide-react'
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Plus,
+  RefreshCw,
+  Shield,
+  ShieldCheck,
+} from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   compactPeerDriftChip,
@@ -72,6 +80,38 @@ function inviteChip(status: CollabInvite['status']): {
 function toKitChip(tone: ReleaseChipTone): Chip {
   if (tone === 'unknown') return 'off'
   return tone
+}
+
+// A hostname can be proposed before provisioning or supplied by a guest.
+// Only link the exact browser host provisioned on this hub’s managed domain.
+function guestBrowserHost(
+  invite: CollabInvite,
+  { cloudflare, hub }: CollabOverview,
+): string | null {
+  const { deviceSlug, peerHostname } = invite
+  const { domain } = cloudflare
+  if (
+    !invite.permissions.linkPeerHub ||
+    !['setup', 'enrolled', 'paired'].includes(invite.status) ||
+    invite.domainMode !== 'host' ||
+    invite.customDomain ||
+    invite.tunnelProvisioned !== true ||
+    typeof invite.accessAud !== 'string' ||
+    !invite.accessAud.trim() ||
+    cloudflare.configured !== true ||
+    !domain ||
+    domain !== hub.domain ||
+    !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain) ||
+    !deviceSlug ||
+    !/^[a-z0-9](?:[a-z0-9-]{0,26}[a-z0-9])?$/.test(deviceSlug) ||
+    deviceSlug !== invite.enrolledDevice ||
+    peerHostname !== `collab-${deviceSlug}.${domain}` ||
+    peerHostname.length > 253 ||
+    peerHostname === hub.publicHost
+  ) {
+    return null
+  }
+  return peerHostname
 }
 
 function findPeerForInvite(
@@ -281,8 +321,9 @@ export function CollaboratorsPage() {
       <div className={styles.directionNote}>
         <Shield size={15} className={styles.directionIcon} aria-hidden="true" />
         <span>
-          <strong>Controls what collaborators see on this hub.</strong> What you
-          see on a collaborator’s hub is configured on theirs.{' '}
+          <strong>Controls what collaborators see on this hub.</strong> Pairing
+          and syncing records or Team messages don’t give you remote control of
+          their computer. They manage session access in their own Aico.{' '}
           <HelpTip label="What is a hub?">
             A hub is an Aico workspace with its own access rules.
           </HelpTip>
@@ -424,9 +465,13 @@ export function CollaboratorsPage() {
                     ? findPeerForInvite(inv, linked.peers)
                     : undefined
                 const driftChip = peer ? compactPeerDriftChip(peer) : null
-                const baseMeta = inv.peerHostname
-                  ? `${inv.peerHostname} · ${inv.domainMode === 'custom' ? 'custom domain' : 'managed domain'}`
-                  : 'browser access'
+                const guestHost =
+                  checking || loadError ? null : guestBrowserHost(inv, data)
+                const baseMeta = guestHost
+                  ? `${guestHost} · separate sign-in`
+                  : inv.permissions.linkPeerHub && inv.status !== 'revoked'
+                    ? 'No verified guest link'
+                    : 'Browser access'
                 return (
                   <Row
                     key={inv.id}
@@ -455,6 +500,12 @@ export function CollaboratorsPage() {
                         : state.label
                     }
                   >
+                    {guestHost && (
+                      <Quiet>
+                        Sign in through Cloudflare Access. The guest owner
+                        decides which sessions you can see or run.
+                      </Quiet>
+                    )}
                     <Quiet>
                       {inv.expired ? 'Expired setup link' : 'Setup link'} ·{' '}
                       <code>{inv.inviteUrl}</code>
@@ -466,6 +517,17 @@ export function CollaboratorsPage() {
                       </Quiet>
                     )}
                     <Actions>
+                      {guestHost && (
+                        <a
+                          href={`https://${guestHost}/`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="lantern-btn small"
+                        >
+                          <ExternalLink size={14} aria-hidden="true" />
+                          Open guest Aico
+                        </a>
+                      )}
                       <button
                         type="button"
                         className="lantern-btn small"

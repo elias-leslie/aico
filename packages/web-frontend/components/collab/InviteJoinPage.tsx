@@ -274,7 +274,8 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
       {invite.status === 'paired' ? (
         <Notice>
           Your peer hub (<code>collab-{invite.enrolledDevice}</code>) is paired
-          with {hub.name}.
+          with {hub.name}. Pairing doesn’t give the other hub remote control.
+          You manage session access in your own Aico.
         </Notice>
       ) : invite.status === 'enrolled' ? (
         <Notice>
@@ -290,9 +291,10 @@ export function InviteJoinPage({ inviteId }: { inviteId: string }) {
           <details className={kit.group}>
             <summary>Connect my computer</summary>
             <Quiet>
-              Optional. A separate Linux environment can run your own sessions
-              and previews. For a new Mac VM, start in an Aico checkout on the
-              Mac. The setup script copies the files into Ubuntu.
+              Optional. Run your own sessions and previews in Linux. Syncing
+              records and Team messages keeps session access separate. For a new
+              Mac VM, start in an Aico checkout on the Mac. The setup script
+              copies the files into Ubuntu.
             </Quiet>
             <Form onSubmit={(e) => void handleGenerate(e)}>
               <label>

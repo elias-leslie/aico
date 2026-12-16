@@ -130,6 +130,65 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('Elias')).toBeVisible()
   })
+
+  it('opens only the provisioned guest sign-in and hides it after a failed refresh', async () => {
+    const invite = { ...overviewMock.invites[0], status: 'setup' }
+    let available = true
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+      available && String(input) === '/api/collab'
+        ? Response.json({ ...overviewMock, invites: [invite] })
+        : new Response('', { status: 503 }),
+    )
+    render(<CollaboratorsPage />)
+    fireEvent.click(await screen.findByText(/separate sign-in/))
+    expect(screen.getByText(/don’t give you remote control/)).toBeVisible()
+    expect(
+      screen.getByText(/Sign in through Cloudflare Access/),
+    ).toHaveTextContent(
+      'The guest owner decides which sessions you can see or run.',
+    )
+    const link = screen.getByRole('link', { name: 'Open guest Aico' })
+    expect(link).toHaveAttribute(
+      'href',
+      'https://collab-nate-mbp.summitflow.dev/',
+    )
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer')
+    available = false
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText(/Couldn’t load collaborators/)).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'Open guest Aico' })).toBeNull()
+  })
+
+  it.each([
+    { tunnelProvisioned: false },
+    { accessAud: null },
+    { domainMode: 'custom' },
+    { enrolledDevice: 'other' },
+    { peerHostname: 'collab-nate-mbp.summitflow.dev@other.example' },
+    { peerHostname: 'javascript:alert(1)' },
+    { status: 'revoked' },
+  ])('never links an unverified guest address with %j', async (change) => {
+    const invite = { ...overviewMock.invites[0], status: 'paired', ...change }
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL) =>
+      String(input) === '/api/collab'
+        ? Response.json({ ...overviewMock, invites: [invite] })
+        : new Response('', { status: 404 }),
+    )
+    render(<CollaboratorsPage />)
+    fireEvent.click(await screen.findByText(/^Nate Freeman \(/))
+    expect(screen.getByText(/Setup link ·/)).toBeVisible()
+    expect(screen.queryByRole('link', { name: 'Open guest Aico' })).toBeNull()
+    if (invite.status === 'paired') {
+      expect(screen.getByText('No verified guest link')).toBeVisible()
+    }
+    if (change.peerHostname) {
+      expect(
+        screen.queryByText(change.peerHostname, { exact: false }),
+      ).toBeNull()
+    }
+  })
+
   it('renders pending peer approvals, approves a peer, and opens the invite form', async () => {
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -626,6 +685,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
 
     expect(screen.getByText(/No sessions shared with you yet/)).toBeVisible()
     fireEvent.click(screen.getByText('Connect my computer'))
+    expect(screen.getByText(/keeps session access separate/)).toBeVisible()
     // Changing dropdown locally to 'host' must NOT show Download button until saved!
     expect(
       screen.queryByRole('link', { name: /Download join bundle/i }),
