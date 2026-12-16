@@ -11,6 +11,7 @@ import { useTerminalSessions } from '@/lib/hooks/use-terminal-sessions'
 import { renameTarget } from '@/lib/utils/slot'
 import { visibleWorkbenchTabs, workbenchTip } from '@/lib/workbench'
 import { CaptureSheet } from '../capture/CaptureSheet'
+import { TeamButton } from '../collab/TeamPresence'
 import { useFrame } from '../frame/FrameContext'
 import { SideEdgeButton, sideIsAway } from '../frame/SideEdgeButton'
 import { ModeToggle } from '../ModeToggle'
@@ -197,6 +198,7 @@ export const UnifiedTerminalHeaderContent = memo(
               </span>
             )}
 
+            {compact && <TeamButton compact />}
             {onResumeImages && (
               <button
                 type="button"

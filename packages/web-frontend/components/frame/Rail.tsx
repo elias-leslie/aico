@@ -4,6 +4,7 @@ import { Folder, Plus } from 'lucide-react'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { NeedsYouLauncher } from '../asks/NeedsYou'
+import { TeamButton } from '../collab/TeamPresence'
 import { LogTimeButton } from '../projects/LogTime'
 import { GlobalSearch } from './GlobalSearch'
 import { GlancePopover } from './glance/GlancePopover'
@@ -58,6 +59,7 @@ export function Rail({
         </button>
       )}
       <GlobalSearch slots={slots} onSelect={onSelect} rail />
+      <TeamButton compact />
       <LogTimeButton compact />
       <Divider />
       {!auth.isCollaborator && (

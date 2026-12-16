@@ -19,6 +19,7 @@ import {
 } from '@/lib/workbench'
 import { openDockedWorkbench } from '@/lib/workbench-dock'
 import { SessionAsk } from './asks/SessionAsk'
+import { TeamPresence } from './collab/TeamPresence'
 import { useFrame } from './frame/FrameContext'
 import { LeftSide } from './frame/LeftSide'
 import { Panel } from './frame/Panel'
@@ -35,7 +36,25 @@ export type { TerminalContentProps }
  * file upload, active session ask, and phone native typing bar.
  */
 export function TerminalContent(props: TerminalContentProps) {
-  return <TerminalContentBody {...props} />
+  const router = useRouter()
+  const frame = useFrame()
+  if (!frame) return <TerminalContentBody {...props} />
+  const shown = getShownSession(props.activeSessions, props.activeSessionId)
+  return (
+    <TeamPresence
+      sessionProject={shown?.projectId ?? null}
+      onSession={(id) => {
+        const target = props.activeSessions.find(
+          (item) => item.sessionId === id,
+        )
+        if (!frame.docked) frame.setSheetOpen(false)
+        if (target && !frame.page) props.onSwitchSession(target)
+        else router.push(`/?session=${encodeURIComponent(id)}`)
+      }}
+    >
+      <TerminalContentBody {...props} />
+    </TeamPresence>
+  )
 }
 
 function TerminalContentBody({

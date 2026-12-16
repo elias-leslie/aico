@@ -22,6 +22,7 @@ import {
   WIDEN_PX,
   WIDEN_SHARE,
 } from '@/lib/frame/tiers'
+import { TeamButton } from '../collab/TeamPresence'
 import { LogTimeButton } from '../projects/LogTime'
 import styles from './Frame.module.css'
 import { type Frame, useFrame } from './FrameContext'
@@ -180,6 +181,7 @@ function DockedSide({
             <NewSessionButton onClick={onNewSession} />
           )}
           <span className={styles.spacer} />
+          {tier !== 'rail' && <TeamButton />}
           {tier !== 'rail' && frame.pathname !== '/billing/log' && (
             <LogTimeButton />
           )}
@@ -389,6 +391,7 @@ function SheetSide({
           />
         )}
         <span className={styles.spacer} />
+        {frame.sheetOpen && <TeamButton compact />}
         {frame.sheetOpen && frame.pathname !== '/billing/log' && (
           <LogTimeButton />
         )}

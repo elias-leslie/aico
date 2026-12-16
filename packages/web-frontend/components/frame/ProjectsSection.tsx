@@ -20,6 +20,7 @@ import { plural } from '@/lib/status'
 import { canOpenSideWindow } from '@/lib/utils/device'
 import type { PaneSlot, TerminalSlot } from '@/lib/utils/slot'
 import { waitingSessionPanelIds } from '../asks/NeedsYou'
+import { TeamActivity, TeamButton } from '../collab/TeamPresence'
 import { KeptCheckIns } from '../KeptCheckIns'
 import { useFrame } from './FrameContext'
 import styles from './ProjectsSection.module.css'
@@ -216,6 +217,7 @@ function ProjectBlock({
             </span>
           </button>
         </h3>
+        {hasProject && <TeamButton project={group.id} />}
         {hasProject && (
           <RowActionButton
             label={`Actions for ${group.name}`}
@@ -226,6 +228,7 @@ function ProjectBlock({
       </div>
       {open && (
         <div className={styles.rows}>
+          <TeamActivity project={group.id} />
           {group.teams.map((team) => (
             <SessionRow key={team.item.id} row={team} ctx={ctx} />
           ))}
@@ -261,6 +264,7 @@ function QuietRow({ project, now }: { project: QuietProject; now: number }) {
             : 'no activity yet'}
         </span>
       </span>
+      <TeamButton project={project.id} />
       {startSession && (
         <button
           type="button"
