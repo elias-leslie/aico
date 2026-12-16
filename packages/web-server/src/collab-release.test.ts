@@ -405,6 +405,28 @@ it('enforces owner-managed allowlist for peer release listing and detached remot
   expect(calls[0]).toContain('--service-type=exec')
   expect(calls[0]).toContain('aico-gem')
   expect(calls[0]).toContain('aico')
+
+  // A completed deploy and a version report arrive on different channels.
+  const opPath = join(home, '.local/state/aico/collab-release/peer-ops/aico.json')
+  const running = JSON.parse(readFileSync(opPath, 'utf8'))
+  const finished = Date.now() + 1000
+  writeFileSync(
+    opPath,
+    JSON.stringify({ ...running, status: 'done', finishedAt: new Date(finished).toISOString() }),
+  )
+  const standby = () =>
+    listLinkedPeerReleases(localStatus, opts).peers.find((p) => p.name === 'aico')
+  expect(standby()).toMatchObject({
+    drift: 'checking',
+    canRemoteUpdate: false,
+    activeOp: { status: 'done', finishedAt: new Date(finished).toISOString() },
+  })
+  // A fresh mismatch is real. Never infer success from an exit code alone.
+  const sample = opts.syncPeers[0]!
+  sample.releaseObservedAt = finished + 1
+  expect(standby()).toMatchObject({ drift: 'behind', canRemoteUpdate: true })
+  sample.release!.commit = localSha
+  expect(standby()).toMatchObject({ drift: 'current', installedCommit: localSha })
 })
 
 it('reloads user systemd when setAicoReleaseMode migrates a legacy update unit to timer', () => {

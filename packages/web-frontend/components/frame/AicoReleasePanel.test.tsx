@@ -525,6 +525,35 @@ describe('AicoReleasePanel', () => {
     expect(offRow).not.toHaveTextContent(/failed|late/i)
   })
 
+  it('does not show the pre-update version or offer a second update while awaiting a fresh report', async () => {
+    const linked = makeLinkedPeers()
+    const standby = linked.peers[0]!
+    standby.drift = 'checking'
+    standby.canRemoteUpdate = false
+    standby.detail = 'Waiting for the next version report.'
+    standby.activeOp = {
+      id: 'rem-1',
+      startedAt: '2026-12-16T12:01:00Z',
+      status: 'done',
+      finishedAt: '2026-12-16T12:01:17Z',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) =>
+        Response.json(
+          String(input) === '/api/collab/releases/peers'
+            ? linked
+            : makeGuestRelease(),
+        ),
+      ),
+    )
+    render(<AicoReleasePanel open />)
+    const row = await screen.findByTestId('linked-peer-aico')
+    expect(row).toHaveTextContent('Checking version')
+    expect(row).not.toHaveTextContent(/Behind|11112222/)
+    expect(within(row).queryByRole('button', { name: 'Update' })).toBeNull()
+  })
+
   it('hides Available and Update now when state is Current or Pinned and available equals installed', async () => {
     const sha = 'abcd1234ef567890abcd1234ef567890abcd1234'
     let release = makeGuestRelease({

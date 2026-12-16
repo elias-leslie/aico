@@ -33,6 +33,7 @@ export type AicoReleaseState =
 export type AicoInstallKind = 'workstation' | 'collab-guest' | 'standby'
 export type PeerDriftState =
   | 'current'
+  | 'checking'
   | 'behind'
   | 'ahead'
   | 'pinned'
@@ -100,6 +101,7 @@ export interface PeerReleaseSnapshot {
 export interface LinkedPeerOp {
   id: string
   startedAt: string
+  finishedAt?: string
   status: 'running' | 'done' | 'failed'
   detail?: string
 }
@@ -707,10 +709,12 @@ function readPeerOp(home: string, host: string): LinkedPeerOp | null {
     if (!id || !startedAt || (status !== 'running' && status !== 'done' && status !== 'failed')) {
       return null
     }
+    const finished = Date.parse(text(parsed.finishedAt) ?? '')
     const detail = typeof parsed.detail === 'string' ? sanitizeDetail(parsed.detail) : undefined
     return {
       id: id.slice(0, 64),
       startedAt,
+      ...(Number.isFinite(finished) ? { finishedAt: new Date(finished).toISOString() } : {}),
       status,
       ...(detail ? { detail } : {}),
     }
@@ -1434,7 +1438,24 @@ function resolveLinkedPeers(
     }
 
     const activeOp = managedByOwner ? readPeerOp(home, name) : null
-    const canRemoteUpdate = managedByOwner && online && !isPinned && activeOp?.status !== 'running'
+    // The detached installer can finish before the next sync hello. A sample
+    // taken before it finished cannot tell us whether the peer is still behind.
+    if (
+      drift === 'behind' &&
+      activeOp?.status === 'done' &&
+      activeOp.finishedAt &&
+      observedMs !== null &&
+      observedMs < Date.parse(activeOp.finishedAt)
+    ) {
+      drift = 'checking'
+      detail = 'Waiting for the next version report.'
+    }
+    const canRemoteUpdate =
+      managedByOwner &&
+      online &&
+      !isPinned &&
+      activeOp?.status !== 'running' &&
+      drift !== 'checking'
 
     results.push({
       view: {

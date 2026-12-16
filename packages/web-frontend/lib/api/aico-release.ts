@@ -16,6 +16,7 @@ export type AicoReleaseState =
 export type AicoInstallKind = 'workstation' | 'collab-guest' | 'standby'
 export type PeerDriftState =
   | 'current'
+  | 'checking'
   | 'behind'
   | 'ahead'
   | 'pinned'
@@ -113,6 +114,7 @@ export interface LinkedPeerRelease {
   activeOp: {
     id: string
     startedAt: string
+    finishedAt?: string
     status: 'running' | 'done' | 'failed'
     detail?: string
   } | null
@@ -295,6 +297,7 @@ export function peerVersionText(
     'installedCommit' | 'installedSequence' | 'drift' | 'online' | 'hostState'
   >,
 ): string {
+  if (peer.drift === 'checking') return 'Waiting for the next version report.'
   const commit = shortCommit(peer.installedCommit)
   if (commit) {
     return peer.installedSequence !== null
@@ -337,6 +340,14 @@ export function peerDriftBadge(peer: LinkedPeerRelease): PeerDriftBadge {
   }
 
   switch (peer.drift) {
+    case 'checking':
+      return {
+        label: 'Checking version',
+        compactLabel: 'Checking Aico version',
+        tone: 'running',
+        title: peer.detail,
+        drift: 'checking',
+      }
     case 'current':
       return {
         label: 'Current',

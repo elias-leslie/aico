@@ -15,7 +15,7 @@ import {
 } from '@/lib/api/aico-release'
 import { ApiError } from '@/lib/api-fetch'
 
-/** Active-operation polling interval (strictly used ONLY while an op is running). */
+/** Poll while updating or waiting for the first version report after an update. */
 export const ACTIVE_OP_POLL_MS = 2_500
 const RETRY_COOLDOWN_MS = 30_000
 
@@ -406,7 +406,7 @@ function stopPeersPoll(): void {
 
 function syncPeersPoll(): void {
   const anyRunning = peersState.peers.some(
-    (peer) => peer.activeOp?.status === 'running',
+    (peer) => peer.activeOp?.status === 'running' || peer.drift === 'checking',
   )
   const needsPoll =
     peersEnabledCount > 0 && !peersState.unavailable && anyRunning
@@ -507,7 +507,7 @@ export interface UseLinkedReleasesResult {
 
 /**
  * Read-only cached status of linked Aico installs + owner-only remote update trigger.
- * Polls every 2.5s strictly while any peer update op is running and degrades cleanly on 403/404.
+ * Polls through the post-update version report and degrades cleanly on 403/404.
  */
 export function useLinkedReleases(enabled = true): UseLinkedReleasesResult {
   const snap = useSyncExternalStore(

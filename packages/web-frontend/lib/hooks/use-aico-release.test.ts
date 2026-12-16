@@ -236,7 +236,26 @@ describe('useAicoRelease and useLinkedReleases', () => {
         const url = String(input)
         if (url === '/api/collab/releases/peers') {
           peerPolls += 1
-          if (peerPolls >= 2) {
+          if (peerPolls === 2) {
+            return Response.json({
+              ...initial,
+              peers: [
+                {
+                  ...initial.peers[0]!,
+                  drift: 'checking',
+                  canRemoteUpdate: false,
+                  activeOp: {
+                    id: 'rem-1',
+                    startedAt: '2026-12-16T12:05:00Z',
+                    status: 'done',
+                    finishedAt: '2026-12-16T12:05:17Z',
+                  },
+                },
+                initial.peers[1]!,
+              ],
+            })
+          }
+          if (peerPolls >= 3) {
             return Response.json({
               ...initial,
               peers: [
@@ -294,6 +313,11 @@ describe('useAicoRelease and useLinkedReleases', () => {
     })
     expect(result.current.peers[0]?.activeOp?.status).toBe('running')
 
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
+    })
+    expect(result.current.peers[0]?.activeOp?.status).toBe('done')
+    expect(result.current.peers[0]?.drift).toBe('checking')
     await act(async () => {
       await vi.advanceTimersByTimeAsync(ACTIVE_OP_POLL_MS)
     })
