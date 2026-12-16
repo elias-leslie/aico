@@ -517,7 +517,7 @@ def step(
                 note, by = opts.agent_sudo(
                     files + gone, now, float(prev) if isinstance(prev, int | float) else now - 1800
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - attribution failure must not mask the alert
                 note, by = "", []
             if note:
                 notes[0] = note

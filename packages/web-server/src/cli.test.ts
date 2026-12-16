@@ -4,7 +4,14 @@ import { join } from 'node:path'
 import { TetherClient } from '@aico/tether-client'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createBroker } from './broker'
-import { type CliIo, EXIT_UNAVAILABLE, pyJson, runCommand, tetherAttachArgv } from './cli'
+import {
+  CLI_COMMANDS,
+  type CliIo,
+  EXIT_UNAVAILABLE,
+  pyJson,
+  runCommand,
+  tetherAttachArgv,
+} from './cli'
 import { WebStore } from './db'
 import { createLifecycle, type Lifecycle } from './lifecycle'
 import { FakeTether } from './testing'
@@ -271,5 +278,14 @@ describe('tclaude and tcodex', () => {
     const listed = fakeIo()
     await run(listed, 'tcodex', '-l')
     expect(listed.stdout).toMatch(/^aico\tcodex\t/)
+  })
+})
+
+describe('lightweight CLI bundle isolation', () => {
+  it('keeps caretaker out of the lightweight web-cli command list', () => {
+    expect(CLI_COMMANDS).not.toContain('caretaker')
+    expect(CLI_COMMANDS).toContain('memory')
+    expect(CLI_COMMANDS).toContain('prompt')
+    expect(CLI_COMMANDS).toContain('context')
   })
 })

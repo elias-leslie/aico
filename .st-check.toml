@@ -919,6 +919,7 @@ id = "contracts-host-steward"
 kind = "check"
 coverage = "focused"
 required = false
+covered_by = "python-host-tests"
 quick = true
 quick_paths = ["native/host-steward/**", "contracts/**"]
 argv = ["native/host-steward/.venv/bin/pytest", "-q", "native/host-steward/tests/test_aico_status.py", "native/host-steward/tests/test_host_steward_core.py", "native/host-steward/tests/test_pve_sender.py", "native/host-steward/tests/test_view_mutation_contract.py"]

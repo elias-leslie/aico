@@ -199,6 +199,111 @@ describe('stage selection', () => {
       expect(steps.find((item) => item.id === 'biome')?.step?.argv).not.toContain('.')
     }
   })
+
+  it('coalesces quick-lane tsc and depcruise per-package fan-out without affecting single-package or full runs', () => {
+    const pkgStages = ['a', 'b', 'c', 'd', 'e']
+      .map((name) =>
+        [
+          `[[native.stages]]`,
+          `id = "tsc-${name}"`,
+          `kind = "check"`,
+          `coverage = "focused"`,
+          `required = false`,
+          `covered_by = "tsc"`,
+          `quick = true`,
+          `quick_paths = ["packages/${name}/**", "packages/shared/**"]`,
+          `argv = ["node_modules/.bin/tsc", "-b", "packages/${name}"]`,
+          ``,
+          `[[native.stages]]`,
+          `id = "depcruise-${name}"`,
+          `kind = "check"`,
+          `coverage = "focused"`,
+          `required = false`,
+          `covered_by = "depcruise"`,
+          `quick = true`,
+          `quick_paths = ["packages/${name}/**", "packages/shared/**"]`,
+          `argv = ["node_modules/.bin/depcruise", "packages/${name}", "--config", ".dependency-cruiser.cjs", "--ignore-known"]`,
+        ].join('\n'),
+      )
+      .join('\n\n')
+    const root = repo(
+      [
+        `[[native.stages]]`,
+        `id = "collab-install"`,
+        `kind = "check"`,
+        `coverage = "full"`,
+        `quick = true`,
+        `quick_paths = ["scripts/**"]`,
+        `argv = ["node", "-e", "0"]`,
+        ``,
+        `[[native.stages]]`,
+        `id = "tsc"`,
+        `kind = "check"`,
+        `coverage = "full"`,
+        `argv = ["node_modules/.bin/tsc", "-b"]`,
+        ``,
+        `[[native.stages]]`,
+        `id = "depcruise"`,
+        `kind = "check"`,
+        `coverage = "full"`,
+        `argv = ["node_modules/.bin/depcruise", "packages", "--config", ".dependency-cruiser.cjs", "--ignore-known"]`,
+        ``,
+        pkgStages,
+      ].join('\n'),
+    )
+    const cfg = config(root)
+
+    // Single package: stays uncoalesced.
+    const one = plan(cfg, 'quick', ['packages/a/src/x.ts'], () => []).filter((p) => p.step)
+    expect(one.map((p) => p.id)).toEqual(['tsc-a', 'depcruise-a'])
+
+    // Two packages: coalesced into multi-dir tsc -b and multi-dir depcruise; collab-install preserved.
+    const two = plan(
+      cfg,
+      'quick',
+      ['packages/a/src/x.ts', 'packages/b/src/y.ts', 'scripts/collab-join.sh'],
+      () => [],
+    ).filter((p) => p.step)
+    expect(two.map((p) => p.id)).toEqual(['collab-install', 'tsc-quick', 'depcruise-quick'])
+    expect(two.find((p) => p.id === 'tsc-quick')?.step?.argv).toEqual([
+      'node_modules/.bin/tsc',
+      '-b',
+      'packages/a',
+      'packages/b',
+    ])
+    expect(two.find((p) => p.id === 'depcruise-quick')?.step?.argv).toEqual([
+      'node_modules/.bin/depcruise',
+      'packages/a',
+      'packages/b',
+      '--config',
+      '.dependency-cruiser.cjs',
+      '--ignore-known',
+    ])
+
+    // >=5 packages (shared change): depcruise switches to covering whole-packages target; tsc passes all 5 dirs.
+    const five = plan(cfg, 'quick', ['packages/shared/src/z.ts'], () => []).filter((p) => p.step)
+    expect(five.map((p) => p.id)).toEqual(['tsc-quick', 'depcruise-quick'])
+    expect(five.find((p) => p.id === 'tsc-quick')?.step?.argv).toEqual([
+      'node_modules/.bin/tsc',
+      '-b',
+      'packages/a',
+      'packages/b',
+      'packages/c',
+      'packages/d',
+      'packages/e',
+    ])
+    expect(five.find((p) => p.id === 'depcruise-quick')?.step?.argv).toEqual([
+      'node_modules/.bin/depcruise',
+      'packages',
+      '--config',
+      '.dependency-cruiser.cjs',
+      '--ignore-known',
+    ])
+
+    // Full gate stays unchanged (only uncovered stages).
+    const full = plan(cfg, 'full', null, () => []).map((p) => p.id)
+    expect(full).toEqual(['collab-install', 'tsc', 'depcruise'])
+  })
 })
 
 describe('focused pytest', () => {

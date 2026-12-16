@@ -1,37 +1,6 @@
 [
   {
     "type": "cycle",
-    "from": "packages/web-frontend/components/ModeToggle.tsx",
-    "to": "packages/web-frontend/components/ModeTogglePopover.tsx",
-    "unresolvedTo": "./ModeTogglePopover",
-    "dependencyTypes": [
-      "local",
-      "import"
-    ],
-    "rule": {
-      "severity": "error",
-      "name": "no-cycles"
-    },
-    "cycle": [
-      {
-        "name": "packages/web-frontend/components/ModeTogglePopover.tsx",
-        "dependencyTypes": [
-          "local",
-          "import"
-        ]
-      },
-      {
-        "name": "packages/web-frontend/components/ModeToggle.tsx",
-        "dependencyTypes": [
-          "local",
-          "type-only",
-          "import"
-        ]
-      }
-    ]
-  },
-  {
-    "type": "cycle",
     "from": "packages/web-frontend/components/Terminal.tsx",
     "to": "packages/web-frontend/lib/hooks/use-terminal-websocket.ts",
     "unresolvedTo": "../lib/hooks/use-terminal-websocket",
@@ -157,7 +126,7 @@
     ],
     "rule": {
       "severity": "error",
-      "name": "package-imports-allowlist"
+      "name": "package-imports-allowlist:fleet"
     }
   },
   {
@@ -171,7 +140,7 @@
     ],
     "rule": {
       "severity": "error",
-      "name": "package-imports-allowlist"
+      "name": "package-imports-allowlist:web-frontend"
     }
   }
 ]

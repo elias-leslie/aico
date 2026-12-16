@@ -3,7 +3,7 @@
 // directory selects everything under it).
 
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, lstatSync, readlinkSync, statSync } from 'node:fs'
 import { isAbsolute, join, relative, resolve } from 'node:path'
 
 export class GitError extends Error {}
@@ -79,24 +79,53 @@ export function repoPaths(root: string, cwd: string, paths: string[]): string[] 
 export function blobIds(root: string, files: string[]): Map<string, string> {
   const ids = new Map<string, string>()
   if (!files.length) return ids
-  const out = spawnSync('git', ['hash-object', '--no-filters', '--stdin-paths'], {
-    cwd: root,
-    input: files.join('\n'),
-    encoding: 'utf8',
-  })
-  const hashes = out.status === 0 ? out.stdout.split('\n') : []
-  // hash-object stops at the first missing path; hash one by one when that happened.
-  if (hashes.filter(Boolean).length === files.length) {
-    for (const [index, file] of files.entries()) ids.set(file, hashes[index])
-    return ids
-  }
+  const hashable: string[] = []
+  const nonRegular = new Map<string, string>()
   for (const file of files) {
-    const one = spawnSync('git', ['hash-object', '--no-filters', '--', file], {
-      cwd: root,
-      encoding: 'utf8',
-    })
-    ids.set(file, one.status === 0 ? one.stdout.trim() : '-')
+    const full = join(root, file)
+    const info = lstatSync(full, { throwIfNoEntry: false })
+    if (!info) {
+      nonRegular.set(file, '-')
+      continue
+    }
+    if (info.isSymbolicLink()) {
+      if (statSync(full, { throwIfNoEntry: false })?.isFile()) {
+        hashable.push(file)
+      } else {
+        try {
+          nonRegular.set(file, `symlink:${readlinkSync(full)}`)
+        } catch {
+          nonRegular.set(file, '-')
+        }
+      }
+      continue
+    }
+    if (info.isFile()) hashable.push(file)
+    else nonRegular.set(file, '-')
   }
+  const hashed = new Map<string, string>()
+  if (hashable.length) {
+    const out = spawnSync('git', ['hash-object', '--no-filters', '--stdin-paths'], {
+      cwd: root,
+      input: hashable.join('\n'),
+      encoding: 'utf8',
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    const hashes = out.status === 0 ? out.stdout.trimEnd().split('\n').filter(Boolean) : []
+    // Only fall back to per-file hashing when a file disappeared or errored mid-batch.
+    if (hashes.length === hashable.length) {
+      for (const [index, file] of hashable.entries()) hashed.set(file, hashes[index])
+    } else {
+      for (const file of hashable) {
+        const one = spawnSync('git', ['hash-object', '--no-filters', '--', file], {
+          cwd: root,
+          encoding: 'utf8',
+        })
+        hashed.set(file, one.status === 0 ? one.stdout.trim() : '-')
+      }
+    }
+  }
+  for (const file of files) ids.set(file, hashed.get(file) ?? nonRegular.get(file) ?? '-')
   return ids
 }
 

@@ -2,17 +2,24 @@
   "$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json",
   "entry": [
     "packages/checks/src/guards.ts",
+    "packages/web-server/src/caretaker-main.ts",
     "scripts/live/coordinator-context.mjs",
     "scripts/perf-bench.cjs",
+    "scripts/snapshot-state.mjs",
     "vitest.load-proof.ts",
     "packages/checks/src/vitest-tmp.ts",
     "packages/web-frontend/public/sw.js",
     "packages/web-frontend/test-stubs/*",
+    "packages/tether/integrations/pi/aico-due.ts",
+    "native/hook/pi/aico-hook.ts",
+    "native/tray/shell-extension/nightshift-tray@summitflow.dev/extension.js",
     "native/lima-host/server.mjs"
   ],
   "ignorePatterns": [
+    "docs/mockups/**",
     "docs/plans/**/*.html",
     "evidence/**",
+    "native/tray/shell-extension/**/*.css",
     "packages/web-frontend/public/vendor/**"
   ],
   "ignoreDependencies": ["node:sqlite"],

@@ -141,7 +141,8 @@ aico_video() {
 
 case "${1:-}" in
   grants | elevate) shift; exec /usr/local/lib/host-steward/aico-grants "$@" ;;
-  memory | prompt | models | context | usage | logins | app | status | phones | machines | caretaker) exec_aico_web "$@" ;;
+  memory | prompt | models | context | usage | logins | app | status | phones | machines) exec_aico_web "$@" ;;
+  caretaker) shift; exec_aico_caretaker "$@" ;;
   check | commit | publish | nightly | delivery | records | setup-assist) aico_checks "$@" ;;
   deploy | logs | snapshots | vm | plug | away | power | backups | wip | context-sync | shift) aico_ops "$@" ;;
   web) shift; aico_webtools "$@" ;;

@@ -29,7 +29,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-function fixture() {
+function fixture(omitBundle = '') {
   const dir = mkdtempSync(join(tmpdir(), 'release-'))
   roots.push(dir)
   const home = join(dir, 'guest')
@@ -109,7 +109,9 @@ touch "$HOME/.local/lib/tether/dist/tether.mjs" packages/web-frontend/out/index.
 for name in cli jobs ops web-server; do
   mkdir -p "packages/$name/dist"
   touch "packages/$name/dist/aico-\${name%-server}.mjs"
-done`,
+done
+touch packages/web-server/dist/aico-web-cli.mjs packages/web-server/dist/aico-caretaker.mjs
+${omitBundle ? `rm -f "packages/web-server/dist/${omitBundle}"` : ''}`,
   )
   src(
     'native/hook/install.sh',
@@ -361,4 +363,14 @@ it('restores the original install on first failure and recovers interrupted acti
   expect(run('update').detail).toContain('Recovered')
   expect(existsSync(pending)).toBe(false)
   expect(run('update')).toMatchObject({ state: 'Offline', installed })
+})
+
+it('refuses a portable build missing aico-web-cli.mjs or aico-caretaker.mjs', () => {
+  for (const missing of ['aico-web-cli.mjs', 'aico-caretaker.mjs']) {
+    const { pack, enable } = fixture(missing)
+    pack(1)
+    const result = enable()
+    expect(result.state).toBe('Fault')
+    expect(result.detail).toContain(`packages/web-server/dist/${missing}`)
+  }
 })

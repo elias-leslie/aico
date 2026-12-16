@@ -918,6 +918,103 @@ function legacyTools(config: Config, lane: Lane): string[] {
 }
 
 /**
+ * Coalesces quick-lane per-package `tsc -b <dir>` and `depcruise <dir> ...` stages into one
+ * multi-target invocation per tool, avoiding N cold startups and parallel `.tsbuildinfo` races
+ * when a lower-layer package changes.
+ */
+function coalesceQuickStages(config: Config, planned: Planned[]): Planned[] {
+  const groups = new Map<
+    string,
+    { kind: 'tsc' | 'depcruise'; coveredBy: string; indices: number[] }
+  >()
+  for (const [index, item] of planned.entries()) {
+    const step = item.step
+    const decl = step?.decl
+    if (!step || !decl || step.env !== 'stage' || decl.inputs.length || decl.evidence) continue
+    const tool = posix.basename(step.argv[0] ?? '')
+    if (
+      decl.coveredBy === 'tsc' &&
+      tool === 'tsc' &&
+      step.argv.length === 3 &&
+      step.argv[1] === '-b' &&
+      !step.argv[2].startsWith('-')
+    ) {
+      const key = JSON.stringify(['tsc', step.cwd, step.argv[0]])
+      const group = groups.get(key) ?? { kind: 'tsc', coveredBy: 'tsc', indices: [] }
+      group.indices.push(index)
+      groups.set(key, group)
+    } else if (
+      decl.coveredBy === 'depcruise' &&
+      tool === 'depcruise' &&
+      step.argv.length >= 2 &&
+      !step.argv[1].startsWith('-')
+    ) {
+      const flags = step.argv.slice(2)
+      const key = JSON.stringify(['depcruise', step.cwd, step.argv[0], flags])
+      const group = groups.get(key) ?? { kind: 'depcruise', coveredBy: 'depcruise', indices: [] }
+      group.indices.push(index)
+      groups.set(key, group)
+    }
+  }
+
+  const drop = new Set<number>()
+  const replace = new Map<number, Planned>()
+  const seenKind = new Map<string, number>()
+
+  for (const group of groups.values()) {
+    if (group.indices.length < 2) continue
+    const steps = group.indices.map((i) => planned[i].step as Step)
+    const first = steps[0]
+    const n = (seenKind.get(group.kind) ?? 0) + 1
+    seenKind.set(group.kind, n)
+    const id = n === 1 ? `${group.kind}-quick` : `${group.kind}-quick-${n}`
+    let argv: string[]
+    if (group.kind === 'tsc') {
+      const dirs = [...new Set(steps.map((s) => s.argv[2]))]
+      argv = [first.argv[0], '-b', ...dirs]
+    } else {
+      const flags = first.argv.slice(2)
+      const dirs = [...new Set(steps.map((s) => s.argv[1]))]
+      const cover = config.stages.find(
+        (s) =>
+          s.id === group.coveredBy &&
+          s.cwd === first.cwd &&
+          s.argv[0] === first.argv[0] &&
+          s.argv.length >= 2 &&
+          !s.argv[1].startsWith('-') &&
+          JSON.stringify(s.argv.slice(2)) === JSON.stringify(flags),
+      )
+      argv =
+        dirs.length >= 5 && cover
+          ? [first.argv[0], cover.argv[1], ...flags]
+          : [first.argv[0], ...dirs, ...flags]
+    }
+    const merged: Planned = {
+      id,
+      step: {
+        id,
+        argv,
+        cwd: first.cwd,
+        env: 'stage',
+        timeoutS: Math.max(...steps.map((s) => s.timeoutS)),
+        required: steps.some((s) => s.required),
+        ...(first.scope ? { scope: first.scope } : {}),
+      },
+    }
+    replace.set(group.indices[0], merged)
+    for (const i of group.indices.slice(1)) drop.add(i)
+  }
+
+  if (!replace.size) return planned
+  const out: Planned[] = []
+  for (const [index, item] of planned.entries()) {
+    if (drop.has(index)) continue
+    out.push(replace.get(index) ?? item)
+  }
+  return out
+}
+
+/**
  * The steps of one run. `changed` is the changed-file scope (null for the whole tree). The quick lane
  * runs stages that opted in (`quick = true`, narrowed by `quick_paths`) and the legacy tools on the
  * changed files; the full gate runs every applicable stage except views of another (`covered_by`).
@@ -966,5 +1063,5 @@ export function plan(
       )
     } else if (!decl.coveredBy) out.push(native())
   }
-  return out
+  return lane === 'quick' ? coalesceQuickStages(config, out) : out
 }

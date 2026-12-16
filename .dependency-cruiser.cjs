@@ -14,7 +14,7 @@ for (const pkg of packages) {
   const targets = packages.filter((other) => other.dir !== pkg.dir && !pkg.imports.includes(other.name))
   if (targets.length === 0) continue
   importRules.push({
-    name: 'package-imports-allowlist',
+    name: `package-imports-allowlist:${pkg.dir}`,
     severity: 'error',
     comment: `${pkg.name} (layer ${pkg.layer}) imports only ${pkg.imports.join(', ') || 'no other package'} (package.json aico.imports, cutlist 1.1 "may import")`,
     from: { path: inside([pkg]) },

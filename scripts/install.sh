@@ -194,6 +194,7 @@ if [ "$PREBUILT" = 1 ]; then
     for artifact in packages/cli/dist/aico-cli.mjs packages/ops/dist/aico-ops.mjs \
       packages/jobs/dist/aico-jobs.mjs \
       packages/tether/dist/tether.mjs packages/web-server/dist/aico-web.mjs \
+      packages/web-server/dist/aico-web-cli.mjs packages/web-server/dist/aico-caretaker.mjs \
       packages/web-frontend/out/index.html; do
       [ "$KEEP_TETHER" = 1 ] && [ "$artifact" = packages/tether/dist/tether.mjs ] && continue
       [ -r "$artifact" ] || fail "prebuilt artifact is missing: $artifact"

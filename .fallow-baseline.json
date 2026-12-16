@@ -10,28 +10,10 @@
     "node_modules": "present"
   },
   "identity": "dc1",
-  "unused_files": [
-    "unused-file:docs/mockups/chat/chat.css",
-    "unused-file:docs/mockups/chat/chat.js",
-    "unused-file:docs/mockups/chat/data.js",
-    "unused-file:docs/mockups/status/mockup.css",
-    "unused-file:docs/mockups/status/rows.js",
-    "unused-file:docs/mockups/status/status.js",
-    "unused-file:native/hook/pi/aico-hook.ts",
-    "unused-file:native/tray/shell-extension/nightshift-tray@summitflow.dev/extension.js",
-    "unused-file:native/tray/shell-extension/nightshift-tray@summitflow.dev/logic.js",
-    "unused-file:native/tray/shell-extension/nightshift-tray@summitflow.dev/stylesheet.css",
-    "unused-file:packages/tether/integrations/pi/aico-due.ts",
-    "unused-file:scripts/snapshot-state.mjs"
-  ],
+  "unused_files": [],
   "unused_exports": [
     "unused-export:packages/web-frontend/lib/generated/project-branding.generated.ts:PRODUCT_ID",
-    "unused-export:packages/web-frontend/lib/generated/project-branding.generated.ts:PRODUCT_PUBLIC_HOST",
-    "unused-export:scripts/packages.cjs:ROOT_FILES",
-    "unused-export:scripts/packages.cjs:cone",
-    "unused-export:scripts/packages.cjs:contractReaders",
-    "unused-export:scripts/packages.cjs:sameLayerImports",
-    "unused-export:scripts/packages.cjs:walk"
+    "unused-export:packages/web-frontend/lib/generated/project-branding.generated.ts:PRODUCT_PUBLIC_HOST"
   ],
   "unused_types": [
     "unused-type:packages/web-frontend/lib/hooks/use-file-upload.ts:UploadError"
@@ -49,7 +31,6 @@
     "unused-class-member:packages/agent/src/providers.ts:PiAuthStore:list",
     "unused-class-member:packages/context/src/models.ts:Catalog:all",
     "unused-class-member:packages/jobs/src/leases.ts:JobStore:all",
-    "unused-class-member:packages/notify/src/store.ts:NotifyStore:rowAskIds",
     "unused-class-member:packages/tether-client/src/client/client.ts:TetherClient:resizeClaim",
     "unused-class-member:packages/tether-client/src/client/client.ts:TetherClient:resizeHolder",
     "unused-class-member:packages/tether-client/src/client/client.ts:TetherClient:tools",
@@ -83,10 +64,7 @@
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:cancelWake",
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:end",
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:getSession",
-    "unused-class-member:packages/web-server/src/testing.ts:FakeTether:history",
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:historyEvents",
-    "unused-class-member:packages/web-server/src/testing.ts:FakeTether:historySearch",
-    "unused-class-member:packages/web-server/src/testing.ts:FakeTether:historySession",
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:hosts",
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:loadTui",
     "unused-class-member:packages/web-server/src/testing.ts:FakeTether:markSeen",

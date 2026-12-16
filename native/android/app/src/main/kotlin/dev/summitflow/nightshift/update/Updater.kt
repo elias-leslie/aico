@@ -396,7 +396,7 @@ class UpdateInstallReceiver : BroadcastReceiver() {
     }
 
     /** The typed getParcelableExtra is API 33; minSdk is 31. */
-    @Suppress("DEPRECATION")
+    @Suppress("DEPRECATION") // typed getParcelableExtra needs API 33; minSdk is 31
     private fun confirmIntent(intent: Intent): Intent? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
         else intent.getParcelableExtra(Intent.EXTRA_INTENT)

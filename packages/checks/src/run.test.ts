@@ -1,8 +1,27 @@
-import { mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { failureLines, pruneDetails, resultLine } from './run'
+import { blobIds } from './git'
+import { loadConfig, plan } from './plan'
+import {
+  failureLines,
+  pruneDetails,
+  pruneReceipts,
+  receiptStore,
+  resultLine,
+  runSteps,
+} from './run'
 
 describe('a failed check says what failed', () => {
   it('names the failed tests before errors that passing tests logged', () => {
@@ -70,4 +89,123 @@ it('old details files go, recent ones and anything else stay', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+describe('blobIds', () => {
+  it('hashes regular files and file symlinks in order while handling missing files, directories and dangling symlinks', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'blob-ids-'))
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: dir })
+      writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n')
+      writeFileSync(join(dir, 'b.ts'), 'export const b = 2\n')
+      symlinkSync('a.ts', join(dir, 'link-ok.ts'))
+      symlinkSync('nowhere-1.ts', join(dir, 'link-dangling.ts'))
+      mkdirSync(join(dir, 'subdir'))
+
+      const files = ['missing.ts', 'a.ts', 'link-ok.ts', 'link-dangling.ts', 'subdir', 'b.ts']
+      const first = blobIds(dir, files)
+      expect([...first.keys()]).toEqual(files)
+      expect(first.get('missing.ts')).toBe('-')
+      expect(first.get('subdir')).toBe('-')
+      expect(first.get('a.ts')).toMatch(/^[0-9a-f]{40}$/)
+      expect(first.get('link-ok.ts')).toBe(first.get('a.ts'))
+      expect(first.get('b.ts')).toMatch(/^[0-9a-f]{40}$/)
+      expect(first.get('b.ts')).not.toBe(first.get('a.ts'))
+      expect(first.get('link-dangling.ts')).toBe('symlink:nowhere-1.ts')
+
+      // Retargeting a dangling symlink changes its id; deleting it returns "-".
+      unlinkSync(join(dir, 'link-dangling.ts'))
+      symlinkSync('nowhere-2.ts', join(dir, 'link-dangling.ts'))
+      expect(blobIds(dir, ['link-dangling.ts']).get('link-dangling.ts')).toBe(
+        'symlink:nowhere-2.ts',
+      )
+      unlinkSync(join(dir, 'link-dangling.ts'))
+      expect(blobIds(dir, ['link-dangling.ts']).get('link-dangling.ts')).toBe('-')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('receipt pruning and single pre-stage sourceKey', () => {
+  it('prunes >14d quick receipts, old stage markers and stale tmp files while preserving publish, accept and nightly receipts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'receipts-'))
+    try {
+      const receipts = join(dir, 'receipts')
+      const stages = join(dir, 'stages')
+      mkdirSync(receipts, { recursive: true })
+      mkdirSync(stages, { recursive: true })
+      const keep = [
+        'publish-abc123.json',
+        'nightly-last.json',
+        'accept-deadbeef.json',
+        'accept-fixtures-v1-deadbeef.json',
+        'commit-session-abc123.json',
+        'quick-recent.json',
+      ]
+      const drop = ['quick-old.json', 'quick-crashed.json.999.tmp']
+      for (const name of [...keep, ...drop]) writeFileSync(join(receipts, name), '{}')
+      writeFileSync(join(stages, 'go-hook-old.json'), '{}')
+      writeFileSync(join(stages, 'go-hook-recent.json'), '{}')
+      writeFileSync(join(stages, 'go-hook-crashed.json.999.tmp'), '{}')
+
+      const twentyDaysAgo = new Date(Date.now() - 20 * 24 * 3600 * 1000)
+      const twoDaysAgo = new Date(Date.now() - 2 * 24 * 3600 * 1000)
+      for (const name of [
+        'publish-abc123.json',
+        'nightly-last.json',
+        'accept-deadbeef.json',
+        'accept-fixtures-v1-deadbeef.json',
+        'commit-session-abc123.json',
+        'quick-old.json',
+      ])
+        utimesSync(join(receipts, name), twentyDaysAgo, twentyDaysAgo)
+      utimesSync(join(receipts, 'quick-crashed.json.999.tmp'), twoDaysAgo, twoDaysAgo)
+      utimesSync(join(stages, 'go-hook-old.json'), twentyDaysAgo, twentyDaysAgo)
+      utimesSync(join(stages, 'go-hook-crashed.json.999.tmp'), twoDaysAgo, twoDaysAgo)
+
+      pruneReceipts(dir)
+      expect(readdirSync(receipts).sort()).toEqual([...keep].sort())
+      expect(readdirSync(stages).sort()).toEqual(['go-hook-recent.json'])
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('writes receipts atomically with PID-scoped temp files and reuses inputs-bound stage markers cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'stage-reuse-'))
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir })
+      execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: dir })
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir })
+      mkdirSync(join(dir, 'src'), { recursive: true })
+      writeFileSync(join(dir, 'src/a.ts'), 'export const a = 1\n')
+      writeFileSync(
+        join(dir, '.st-check.toml'),
+        `[native]\nlegacy_tools = []\n[native.tools]\nnode = ${JSON.stringify(process.execPath)}\n\n[[native.stages]]\nid = "native-check"\nkind = "check"\ncoverage = "full"\ninputs = ["src"]\nargv = ["node", "-e", "0"]\n`,
+      )
+      writeFileSync(join(dir, '.gitignore'), '.dev-tools/\n')
+      execFileSync('git', ['add', '-A'], { cwd: dir })
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir })
+
+      const store = receiptStore(dir)
+      store.put('publish-test', { ok: true })
+      expect(store.get<{ ok: boolean }>('publish-test')).toEqual({ ok: true })
+      expect(
+        readdirSync(join(dir, '.git', 'aico-checks', 'receipts')).filter((f) => f.endsWith('.tmp')),
+      ).toEqual([])
+
+      const cfg = loadConfig(dir)
+      if ('unsupported' in cfg) throw new Error(cfg.unsupported)
+      const planned = plan(cfg, 'full', null, () => [])
+      const first = await runSteps(cfg, 'full', planned)
+      expect(first[0]?.state).toBe('pass')
+      expect(first[0]?.reused).toBeUndefined()
+      const second = await runSteps(cfg, 'full', planned)
+      expect(second[0]?.state).toBe('pass')
+      expect(second[0]?.reused).toBe(true)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
 })

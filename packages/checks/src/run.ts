@@ -18,6 +18,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, setPriority, tmpdir } from 'node:os'
@@ -172,6 +173,9 @@ export function failureLines(output: string, shown: string): string[] {
 
 /** Each failed or passed stage leaves a file here; nothing reads one after its run's week is out. */
 const DETAILS_KEPT_MS = 7 * 24 * 3600 * 1000
+/** Ephemeral quick receipts and stage pass markers older than this are pruned; publication/accept proofs stay. */
+const EPHEMERAL_RECEIPTS_KEPT_MS = 14 * 24 * 3600 * 1000
+const STALE_TMP_MS = 24 * 3600 * 1000
 
 export function pruneDetails(dir: string, now = Date.now()): void {
   let names: string[]
@@ -189,6 +193,42 @@ export function pruneDetails(dir: string, now = Date.now()): void {
       // another run's prune got there first
     }
   }
+}
+
+/**
+ * Prunes stale ephemeral `quick-*` receipts, old `stages/*` pass markers, and crashed `.tmp` files
+ * under `.git/aico-checks`. Publication (`publish-*`), `nightly-last`, `commit-session-*`, and
+ * `accept-*` proofs are strictly preserved.
+ */
+export function pruneReceipts(checksDir: string, now = Date.now()): void {
+  const sweep = (dir: string, match: (name: string) => number | null) => {
+    let names: string[]
+    try {
+      names = readdirSync(dir)
+    } catch {
+      return
+    }
+    for (const name of names) {
+      const ttl = match(name)
+      if (ttl === null) continue
+      const file = join(dir, name)
+      try {
+        if (now - statSync(file).mtimeMs > ttl) rmSync(file, { force: true })
+      } catch {
+        // another run's prune got there first
+      }
+    }
+  }
+  sweep(join(checksDir, 'receipts'), (name) => {
+    if (name.endsWith('.tmp')) return STALE_TMP_MS
+    if (name.startsWith('quick-') && name.endsWith('.json')) return EPHEMERAL_RECEIPTS_KEPT_MS
+    return null
+  })
+  sweep(join(checksDir, 'stages'), (name) => {
+    if (name.endsWith('.tmp')) return STALE_TMP_MS
+    if (name.endsWith('.json')) return EPHEMERAL_RECEIPTS_KEPT_MS
+    return null
+  })
 }
 
 const pyRegExp = (pattern: string) => new RegExp(pattern.replace(/\(\?P</g, '(?<'), 'gm')
@@ -263,12 +303,12 @@ export function judge(
 }
 
 /** The reuse key of a stage with inputs: its declaration plus the content of its inputs. */
-function inputsKey(config: Config, step: Step): string | null {
+function inputsKey(config: Config, step: Step, inputsHash?: string): string | null {
   const decl = step.decl
   if (!decl?.inputs.length) return null
   const { root } = config
   const hash = createHash('sha256').update(JSON.stringify([decl, step.argv]))
-  hash.update(sourceKey(root, decl.inputs))
+  hash.update(inputsHash ?? sourceKey(root, decl.inputs))
   return hash.digest('hex').slice(0, 32)
 }
 
@@ -393,7 +433,9 @@ export async function runSteps(
   // Git ignores the folder in any repo, one with no .gitignore too.
   const ignore = join(details, '.gitignore')
   if (!existsSync(ignore)) writeFileSync(ignore, '*\n')
-  const passes = join(commonDir(root), 'aico-checks', 'stages')
+  const checksDir = join(commonDir(root), 'aico-checks')
+  pruneReceipts(checksDir)
+  const passes = join(checksDir, 'stages')
   const reuse = options.reuse !== false && lane === 'full'
 
   const one = async (step: Step): Promise<StepResult> => {
@@ -402,9 +444,13 @@ export async function runSteps(
     const inputPaths = step.decl?.inputs
     const boundPaths = inputPaths?.length ? [...new Set(inputPaths)] : undefined
     const inputs = boundPaths ? { paths: boundPaths, key: sourceKey(root, boundPaths) } : undefined
-    const key = reuse ? inputsKey(config, step) : null
+    const key = reuse ? inputsKey(config, step, inputs?.key) : null
     const marker = key && join(passes, `${step.id}-${key}.json`)
-    if (marker && existsSync(marker))
+    if (marker && existsSync(marker)) {
+      try {
+        const now = new Date()
+        utimesSync(marker, now, now)
+      } catch {}
       return {
         id: step.id,
         state: 'pass',
@@ -414,6 +460,7 @@ export async function runSteps(
         inputs,
         hint: 'inputs unchanged since its last pass',
       }
+    }
     const scratch = mkdtempSync(join(work, `${step.id}-`))
     let argv =
       step.env === 'stage' ? [executable(config, step.argv[0]), ...step.argv.slice(1)] : step.argv
@@ -568,16 +615,23 @@ export function receiptStore(root: string) {
   return {
     get<T>(key: string): T | null {
       try {
-        return JSON.parse(readFileSync(path(key), 'utf8')) as T
+        const file = path(key)
+        const value = JSON.parse(readFileSync(file, 'utf8')) as T
+        try {
+          const now = new Date()
+          utimesSync(file, now, now)
+        } catch {}
+        return value
       } catch {
         return null
       }
     },
     put(key: string, value: unknown): void {
       mkdirSync(dir, { recursive: true })
-      writeFileSync(`${path(key)}.tmp`, JSON.stringify(value, null, 1))
+      const tmp = `${path(key)}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify(value, null, 1))
       // rename is atomic: a reader never sees half a receipt.
-      renameSync(`${path(key)}.tmp`, path(key))
+      renameSync(tmp, path(key))
     },
   }
 }

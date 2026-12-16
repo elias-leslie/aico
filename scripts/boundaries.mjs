@@ -8,14 +8,11 @@
 //   * every file in contracts/ is read by a test
 //   * the generated check stages and Biome overrides are current
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { stale } from './check-stages.mjs'
+import { cone, contractReaders, loadPackages, sameLayerImports, walk } from './packages.cjs'
 
-const { loadPackages, sameLayerImports, cone, contractReaders, walk } = createRequire(
-  import.meta.url,
-)('./packages.cjs')
 const root = fileURLToPath(new URL('..', import.meta.url))
 const packages = loadPackages(root)
 const problems = []
@@ -113,7 +110,8 @@ if (tether) {
 }
 
 // Only what reads contracts/ today: each fixture needs a reading test.
-const { fixtures, readers } = contractReaders(root)
+const contracts = contractReaders(root)
+const { fixtures, readers } = contracts
 for (const fixture of fixtures) {
   const tests = readers
     .filter((row) => row.file === fixture)
@@ -122,7 +120,7 @@ for (const fixture of fixtures) {
   if (tests.length === 0) fail(`${fixture}: no test reads it`)
 }
 
-for (const file of stale())
+for (const file of stale(packages, contracts))
   fail(`${file}: generated from package data and out of date, run npm run check-stages`)
 
 if (problems.length) {

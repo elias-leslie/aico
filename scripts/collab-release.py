@@ -346,6 +346,7 @@ def build(root, release, *, guest=False):
                          "Environment=ST_BROWSER_LOCAL_CHROME=/snap/bin/chromium\n")
         (root / "units" / unit).write_text(rendered)
     for target in (*LINKS.values(), "packages/cli/dist/aico-cli.mjs", "packages/web-server/dist/aico-web.mjs",
+                   "packages/web-server/dist/aico-web-cli.mjs", "packages/web-server/dist/aico-caretaker.mjs",
                    "packages/web-frontend/out/index.html", "packages/jobs/dist/aico-jobs.mjs",
                    "packages/ops/dist/aico-ops.mjs", ".home/.local/lib/tether/dist/tether.mjs"):
         require((root / target).exists(), f"Build missing {target}.")

@@ -205,7 +205,7 @@ impl Device<'_> {
     /// `uv`, else none (a silent probe when `up` is false too). `hmac_salt`: also the hmac-secret output for that salt
     /// (libfido2 does the key agreement and decrypts it; with user verification the key uses its UV secret, as for
     /// the browser's PRF with userVerification required).
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)] // mirrors libfido2 getAssertion parameters directly
     pub fn assert(&self, rp: &str, cdh: &[u8; 32], creds: &[Vec<u8>], pin: Option<&str>, uv: bool, up: bool,
                   hmac_salt: Option<&[u8; 32]>) -> Result<Assertion, Error> {
         let f = self.f;
