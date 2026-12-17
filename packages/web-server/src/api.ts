@@ -8,6 +8,7 @@ import { compatibleVersion, type TetherClient } from '@aico/tether-client'
 import { type Asks, registerAskRoutes } from './asks'
 import { type CaptureDeps, registerCaptureRoutes } from './captures'
 import { chatSession, registerChatRoutes } from './chat'
+import { chatAccess, chatDescriptors } from './chat-sharing'
 import { registerCheckInRoutes } from './check-ins'
 import type { UploadConfig } from './config'
 import type { WebStore } from './db'
@@ -703,7 +704,14 @@ export function buildApi(deps: ApiDeps): Router {
           .filter((session) => canSeeSession(ctx.user, session))
           .map((session) => sessionForViewer(ctx.user, session)),
       ] as unknown[]
-      if (deps.chats && !isCollaborator(ctx.user)) {
+      if (deps.chats && isCollaborator(ctx.user)) {
+        const allowed = await chatAccess(deps.sessionControl, tether, ctx.user)
+        if (allowed)
+          for (const chat of deps.chats.listOpen()) {
+            const share = allowed(chat)
+            if (share) items.push(chatSession(chat, [], seen.get(chat.id), share.project_id))
+          }
+      } else if (deps.chats) {
         // Only open chats are listed; each summary is built once, with the asks read once.
         const open = deps.chats.listOpen()
         if (open.length > 0) {
@@ -723,8 +731,15 @@ export function buildApi(deps: ApiDeps): Router {
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
       if (deps.chats?.has(ctx.params.sessionId)) {
-        if (isCollaborator(ctx.user))
-          throw new HttpError(403, 'Only the hub owner may access chats')
+        if (isCollaborator(ctx.user)) {
+          const id = ctx.params.sessionId
+          const allowed = await chatAccess(deps.sessionControl, tether, ctx.user, id)
+          if (!allowed) throw new HttpError(403, 'This chat is not shared with you.')
+          const chat = deps.chats.summary(id)
+          const share = allowed(chat)
+          if (!share) throw new HttpError(403, 'This chat is not shared with you.')
+          return chatSession(chat, [], seen.get(chat.id), share.project_id)
+        }
         return chatSession(
           deps.chats.summary(ctx.params.sessionId),
           await deps.asks.list(),
@@ -818,6 +833,7 @@ export function buildApi(deps: ApiDeps): Router {
         if (isCollaborator(ctx.user))
           throw new HttpError(403, 'Only the hub owner may access chats')
         await deps.chats.stop(id, true)
+        deps.sessionControl?.end(id)
         for (const ask of await deps.asks.list())
           if (ask.session === id && ask.state === 'open') await deps.asks.act(ask.id, 'withdraw')
         return result()
@@ -1050,7 +1066,19 @@ export function buildApi(deps: ApiDeps): Router {
   registerCheckInRoutes(router, life, tether)
   registerRecoveryRoutes(router, life, tether)
   registerHistoryRoutes(router, tether, deps.chats)
-  if (deps.chats) registerChatRoutes(router, deps.chats, deps.asks, tether, deps.captures)
+  const chats = deps.chats
+  if (chats) {
+    deps.sessionControl?.registerChats(() => chatDescriptors(chats, tether))
+    registerChatRoutes(
+      router,
+      chats,
+      deps.asks,
+      tether,
+      deps.captures,
+      undefined,
+      deps.sessionControl,
+    )
+  }
 
   // -- Auth, health -------------------------------------------------------------
 

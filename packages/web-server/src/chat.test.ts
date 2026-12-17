@@ -19,9 +19,11 @@ import { chatStarter } from './chat'
 import { readChatAttachments } from './chat-attachments'
 import { WebStore } from './db'
 import { createWebServer } from './server'
+import { SessionControl } from './session-control'
 import { Shows } from './shows'
 import { TerminalHub } from './terminal'
 import { FakeTether } from './testing'
+import { UserDirectory } from './users'
 
 const first = fauxProvider({ provider: 'openai', api: 'faux-chat', models: [{ id: 'first' }] })
 const models = createModels()
@@ -39,6 +41,8 @@ const rules: RoleRules = {
 let folder: string
 let base: string
 let chats: ChatSessions
+let sessionControl: SessionControl
+let email: string
 let tether: FakeTether
 let store: WebStore
 let server: ReturnType<typeof createWebServer>
@@ -158,7 +162,29 @@ beforeEach(async () => {
       return null
     },
   } as unknown as Asks
+  email = 'owner@example.com'
+  sessionControl = new SessionControl({ localHostName: 'workstation' })
+  const users = new UserDirectory({
+    users: [
+      { email, role: 'owner', name: 'Owner' },
+      ...['guest', 'watcher'].map((name) => ({
+        email: `${name}@example.com`,
+        name,
+        role: 'collaborator' as const,
+        permissions: {
+          projects: ['example'],
+          hosts: ['workstation'],
+          interactiveTerminals: false,
+          managePreviews: false,
+          linkPeerHub: false,
+          yourSessions: 'watch' as const,
+        },
+      })),
+    ],
+  })
   const api = buildApi({
+    sessionControl,
+    localHostName: 'workstation',
     tether: tether.client,
     store,
     chats,
@@ -167,15 +193,26 @@ beforeEach(async () => {
     uploads: { dir: folder, remoteDir: folder, maxBytes: 1024, maxAgeMs: 1000 },
     shows: new Shows({ tether: tether.client }),
   })
+  sessionControl.register(api, { users, store, tether: tether.client, disconnect: () => {} })
   server = createWebServer(
     { allowedHostnames: ['127.0.0.1'], allowedOrigins: [] },
     api,
     new TerminalHub({ tether: tether.client, historyLines: 10, touched: () => {} }),
+    undefined,
+    {
+      verify: async () => ({
+        ok: true,
+        identity: { viaCloudflare: true, email },
+        expiresAt: Date.now() + 600_000,
+      }),
+    } as never,
+    users,
   )
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
 })
 afterEach(async () => {
+  sessionControl.stop()
   await chats.shutdown()
   server.closeAllConnections()
   await new Promise((resolve) => server.close(resolve))
@@ -196,6 +233,95 @@ const start = async () => {
   return res.body.id as string
 }
 describe('Aico chat routes', () => {
+  it('shares only the chosen live chat, protects owner controls and draft, and cuts off a live stream on revoke', async () => {
+    tether.projectList = [{ id: 'example', name: 'Example', root: folder }]
+    const id = await start()
+    const other = await start()
+    const path = `/api/chat/${id}`
+    const grantPath = '/api/collab/users/guest@example.com/session-control'
+    const generation = `chat:${chats.summary(id).startedAt}`
+    const share = (grant: boolean) => call('POST', grantPath, { id, generation, grant })
+    const guest = 'guest@example.com'
+    const owner = email
+    const prompt = { message: 'Guest message' }
+    const draft = 'Private draft text'
+    const file = await attachment()
+    chats.draft(id, draft, [file])
+    questions = [question(id)]
+    expect((await call('GET', `/api/sessions/${id}/session-control`)).body).toMatchObject({
+      generation,
+      collaborators: expect.arrayContaining([
+        { email: guest, name: 'guest', granted: false, expiresAt: null },
+      ]),
+    })
+    email = guest
+    expect((await call('GET', '/api/sessions')).body.items).toEqual([])
+    expect((await call('GET', path)).status).toBe(403)
+    expect((await call('POST', `${path}/send`, prompt)).status).toBe(403)
+    expect((await share(true)).status).toBe(403)
+    email = owner
+    expect(
+      (await call('POST', grantPath, { id, generation: 'chat:old', grant: true })).status,
+    ).toBe(409)
+    expect((await share(true)).status).toBe(200)
+    email = 'watcher@example.com'
+    expect((await call('GET', path)).status).toBe(403)
+    email = guest
+    expect((await call('GET', '/api/sessions')).body.items).toMatchObject([
+      {
+        id,
+        project_id: 'example',
+        generation,
+        temporary_join: true,
+        can_rename: false,
+        can_end: false,
+        asks: [],
+      },
+    ])
+    expect((await call('GET', `/api/sessions/${id}`)).body).toMatchObject({
+      id,
+      temporary_join: true,
+    })
+    expect((await call('GET', `/api/chat/${other}`)).status).toBe(403)
+    expect((await call('GET', path)).body).toMatchObject({
+      temporary_join: true,
+      draft: '',
+      draftAttachments: [],
+      questions: [],
+      tools: [],
+      cwd: '',
+    })
+    expect((await call('PUT', `${path}/draft`, { draft: 'no' })).status).toBe(403)
+    for (const action of ['stop', 'resume', 'branch', 'answer'])
+      expect((await call('POST', `${path}/${action}`, prompt)).status).toBe(403)
+    for (const field of [{ model: 'other' }, { attachments: [file] }, { effort: 'low' }])
+      expect((await call('POST', `${path}/send`, { ...prompt, ...field })).status).toBe(403)
+    expect((await call('DELETE', `/api/sessions/${id}`)).status).toBe(403)
+    const stream = await fetch(`${base}${path}/stream`)
+    expect(stream.status).toBe(200)
+    first.setResponses([fauxAssistantMessage('Reply to guest')])
+    expect((await call('POST', `${path}/send`, prompt)).body).toMatchObject({
+      temporary_join: true,
+      draft: '',
+      draftAttachments: [],
+      questions: [],
+    })
+    await chats.settled(id)
+    expect(chats.get(id)).toMatchObject({ draft, draftAttachments: [file] })
+    expect(chats.summary(id).last).toBe('Reply to guest')
+    email = owner
+    expect((await share(false)).status).toBe(200)
+    const events = await stream.text()
+    expect(events).toContain('Reply to guest')
+    expect(events).toContain('event: revoked')
+    expect(events).not.toContain(draft)
+    expect(events).not.toContain(file)
+    expect(events).not.toContain(questions[0].question)
+    email = guest
+    expect((await call('GET', path)).status).toBe(403)
+    expect((await call('POST', `${path}/send`, prompt)).status).toBe(403)
+    expect((await call('GET', '/api/sessions')).body.items).toEqual([])
+  })
   it('reads a retained image by chat, message and block without embedding it in chat JSON', async () => {
     const id = await start()
     const bytes = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')

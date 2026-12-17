@@ -4,9 +4,18 @@ import type { TetherClient } from '@aico/tether-client'
 import type { Ask, Asks } from './asks'
 import type { CaptureDeps } from './captures'
 import { chatAttachmentIds } from './chat-attachments'
+import { chatAccess, chatGeneration, sharedChatView } from './chat-sharing'
 import { sniffMedia } from './design-render'
 import { API_CSP } from './guard'
-import { objectBody, optionalString, RAW, type Router, requiredString } from './http'
+import {
+  objectBody,
+  optionalString,
+  RAW,
+  type RequestContext,
+  type Router,
+  requiredString,
+} from './http'
+import type { SessionControl } from './session-control'
 import { HttpError } from './tether'
 
 const MAX_CHAT_STREAMS = 24
@@ -30,18 +39,26 @@ export function chatStarter(chat: { startedBy: string | null } | undefined): str
 function chatQuestions(asks: readonly Ask[], id: string) {
   return asks.filter((ask) => !ask.host && ask.session === id && ask.state === 'open')
 }
-export function chatSession(chat: ReturnType<ChatSessions['summary']>, asks: Ask[], seenAt = 0) {
-  const questions = chat.state === 'ended' ? [] : chatQuestions(asks, chat.id)
+export function chatSession(
+  chat: ReturnType<ChatSessions['summary']>,
+  asks: Ask[],
+  seenAt = 0,
+  sharedProject?: string | null,
+) {
+  const shared = sharedProject !== undefined
+  const questions = shared || chat.state === 'ended' ? [] : chatQuestions(asks, chat.id)
   const ended = chat.state === 'ended'
   return {
     id: chat.id,
+    generation: chatGeneration(chat),
+    ...(shared && { temporary_join: true }),
     seen_at: seenAt,
 
     name: chat.title,
     task: chat.title,
     user_id: null,
-    project_id: null,
-    working_dir: chat.cwd,
+    project_id: sharedProject ?? null,
+    working_dir: shared ? null : chat.cwd,
     mode: 'aico-chat',
     backend: 'aico-agent',
     display_order: 0,
@@ -54,9 +71,9 @@ export function chatSession(chat: ReturnType<ChatSessions['summary']>, asks: Ask
     activity_previous: 'idle',
     source: 'aico-chat',
     origin: 'aico',
-    can_rename: true,
+    can_rename: !shared,
     can_respawn: false,
-    can_end: !ended,
+    can_end: !ended && !shared,
     is_external: false,
     asks: questions.map((ask) => ({
       id: ask.id,
@@ -64,7 +81,11 @@ export function chatSession(chat: ReturnType<ChatSessions['summary']>, asks: Ask
       blocking: true,
       created_at: ask.createdAt,
     })),
-    chat: { ...chat, state: questions.length ? 'needs-you' : chat.state },
+    chat: {
+      ...chat,
+      ...(shared && { cwd: '', startedBy: null, testing: false }),
+      state: questions.length ? 'needs-you' : chat.state,
+    },
   }
 }
 export function registerChatRoutes(
@@ -74,6 +95,7 @@ export function registerChatRoutes(
   tether: TetherClient,
   captures?: CaptureDeps,
   onActivity?: (event: { cwd: string; userEmail: string | null; sessionId: string }) => void,
+  control?: SessionControl,
 ) {
   let streams = 0
   const handle = async <T>(work: () => T | Promise<T>): Promise<T> => {
@@ -84,8 +106,15 @@ export function registerChatRoutes(
       throw error
     }
   }
-  const view = async (id: string) => {
-    const chat = chats.get(id)
+  const participant = async (ctx: RequestContext) => {
+    if (!ctx.user?.multiUser || ctx.user.role === 'owner') return null
+    const id = ctx.params.id
+    const allowed = await chatAccess(control, tether, ctx.user, id)
+    if (!allowed) throw new HttpError(403, 'This chat is not shared with you.')
+    return allowed
+  }
+  const withQuestions = (chat: ReturnType<ChatSessions['get']>) => {
+    const { id } = chat
     const snapshot = asks.snapshot()
     const questions = chatQuestions(snapshot.asks, id)
     return {
@@ -146,11 +175,21 @@ export function registerChatRoutes(
       return started
     }),
   )
-  router.on('GET', '/api/chat/:id', (ctx) =>
-    handle(() => {
-      void asks.list().catch(() => {})
-      return view(ctx.params.id)
-    }),
+  router.on(
+    'GET',
+    '/api/chat/:id',
+    (ctx) =>
+      handle(async () => {
+        const allowed = await participant(ctx)
+        if (allowed) {
+          const chat = chats.get(ctx.params.id)
+          if (!allowed(chat)) throw new HttpError(403, 'This chat is not shared with you.')
+          return sharedChatView(chat)
+        }
+        void asks.list().catch(() => {})
+        return withQuestions(chats.get(ctx.params.id))
+      }),
+    { collaborator: true },
   )
   router.on('GET', '/api/chat/:id/images/:seq/:index', (ctx) =>
     handle(() => {
@@ -172,30 +211,41 @@ export function registerChatRoutes(
       return RAW
     }),
   )
-  router.on('POST', '/api/chat/:id/send', async (ctx) =>
-    handle(async () => {
-      const body = objectBody(await ctx.body())
-      const { model, effort } = preferences(body)
-      chats.send(
-        ctx.params.id,
-        message(body),
-        model,
-        effort,
-        chatAttachmentIds(body.attachments, captures),
-      )
-      const result = await view(ctx.params.id)
-      onActivity?.({
-        cwd: result.cwd,
-        userEmail: ctx.user?.email ?? null,
-        sessionId: ctx.params.id,
-      })
-      chatActivityHooks.get(chats)?.({
-        cwd: result.cwd,
-        userEmail: ctx.user?.email ?? null,
-        sessionId: ctx.params.id,
-      })
-      return result
-    }),
+  router.on(
+    'POST',
+    '/api/chat/:id/send',
+    async (ctx) =>
+      handle(async () => {
+        const body = objectBody(await ctx.body())
+        const allowed = await participant(ctx)
+        if (allowed) {
+          if (Object.keys(body).some((key) => key !== 'message'))
+            throw new HttpError(403, 'You can send text only in a shared chat.')
+          if (!allowed(chats.summary(ctx.params.id)))
+            throw new HttpError(403, 'This chat is not shared with you.')
+        }
+        const { model, effort } = preferences(body)
+        const sent = chats.send(
+          ctx.params.id,
+          message(body),
+          model,
+          effort,
+          chatAttachmentIds(body.attachments, captures),
+          !allowed,
+        )
+        onActivity?.({
+          cwd: sent.cwd,
+          userEmail: ctx.user?.email ?? null,
+          sessionId: ctx.params.id,
+        })
+        chatActivityHooks.get(chats)?.({
+          cwd: sent.cwd,
+          userEmail: ctx.user?.email ?? null,
+          sessionId: ctx.params.id,
+        })
+        return allowed ? sharedChatView(sent) : withQuestions(sent)
+      }),
+    { collaborator: true },
   )
   router.on('POST', '/api/chat/:id/stop', (ctx) => handle(() => chats.stop(ctx.params.id)))
   router.on('POST', '/api/chat/:id/resume', async (ctx) =>
@@ -234,7 +284,9 @@ export function registerChatRoutes(
   router.on('POST', '/api/chat/:id/answer', async (ctx) =>
     handle(async () => {
       const body = objectBody(await ctx.body())
-      const question = (await view(ctx.params.id)).questions.find((ask) => ask.id === body.ask)
+      const question = withQuestions(chats.get(ctx.params.id)).questions.find(
+        (ask) => ask.id === body.ask,
+      )
       if (!question) throw new HttpError(409, 'That question is no longer waiting for an answer.')
       let full: string
       let reply: { option: number } | { text: string; note?: string }
@@ -264,56 +316,63 @@ export function registerChatRoutes(
       )
       await asks.act(question.id, 'done')
       chats.changed(ctx.params.id)
-      return view(ctx.params.id)
+      return withQuestions(chats.get(ctx.params.id))
     }),
   )
-  router.on('GET', '/api/chat/:id/stream', (ctx) =>
-    handle(async () => {
-      if (streams >= MAX_CHAT_STREAMS) throw new HttpError(429, 'Too many chat streams are open.')
-      await view(ctx.params.id)
-      void asks.list().catch(() => {})
-      const { res } = ctx
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-store, no-transform',
-        'Content-Security-Policy': API_CSP,
-        'X-Accel-Buffering': 'no',
-      })
-      res.write(': open\n\n')
-      streams++
-      let writing = false
-      let pending = false
-      const send = async () => {
-        if (writing) {
-          pending = true
-          return
+  router.on(
+    'GET',
+    '/api/chat/:id/stream',
+    (ctx) =>
+      handle(async () => {
+        const allowed = await participant(ctx)
+        if (streams >= MAX_CHAT_STREAMS) throw new HttpError(429, 'Too many chat streams are open.')
+        if (!allowed) {
+          chats.summary(ctx.params.id)
+          void asks.list().catch(() => {})
+        } else if (!allowed(chats.summary(ctx.params.id))) {
+          throw new HttpError(403, 'This chat is not shared with you.')
         }
-        writing = true
-        try {
-          do {
-            pending = false
-            const data = await view(ctx.params.id)
-            if (!res.destroyed && !res.writableEnded) res.write(`data: ${JSON.stringify(data)}\n\n`)
-          } while (pending && !res.destroyed)
-        } catch {
-          if (!res.destroyed) res.end()
-        } finally {
-          writing = false
+        const { res } = ctx
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-store, no-transform',
+          'Content-Security-Policy': API_CSP,
+          'X-Accel-Buffering': 'no',
+        })
+        res.write(': open\n\n')
+        streams++
+        const revoke = () => {
+          if (!res.destroyed && !res.writableEnded) res.end('event: revoked\ndata: {}\n\n')
         }
-      }
-      const unsubscribe = chats.subscribe(ctx.params.id, () => {
-        void send()
-      })
-      const heartbeat = setInterval(() => {
-        if (!res.destroyed) res.write(': keep-alive\n\n')
-      }, 15_000)
-      res.once('close', () => {
-        streams--
-        clearInterval(heartbeat)
-        unsubscribe()
-      })
-      void send()
-      return RAW
-    }),
+        const unsubscribeGrant =
+          allowed &&
+          control?.onChange((email, id) => {
+            if (id === ctx.params.id && email === ctx.user?.email?.toLowerCase()) revoke()
+          })
+        const send = () => {
+          if (res.destroyed || res.writableEnded) return
+          try {
+            const chat = chats.get(ctx.params.id)
+            if (allowed && !allowed(chat)) return revoke()
+            const data = allowed ? sharedChatView(chat) : withQuestions(chat)
+            res.write(`data: ${JSON.stringify(data)}\n\n`)
+          } catch {
+            if (!res.destroyed) res.end()
+          }
+        }
+        const unsubscribe = chats.subscribe(ctx.params.id, send)
+        const heartbeat = setInterval(() => {
+          if (!res.destroyed && !res.writableEnded) res.write(': keep-alive\n\n')
+        }, 15_000)
+        res.once('close', () => {
+          streams--
+          clearInterval(heartbeat)
+          unsubscribe()
+          unsubscribeGrant?.()
+        })
+        send()
+        return RAW
+      }),
+    { collaborator: true },
   )
 }

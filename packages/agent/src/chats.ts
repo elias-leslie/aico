@@ -370,6 +370,7 @@ export class ChatSessions {
     model?: string,
     effort?: string | null,
     attachments: string[] = [],
+    consumesDraft = true,
   ) {
     const row = this.row(id)
     if (row.state === 'ended')
@@ -386,11 +387,11 @@ export class ChatSessions {
       queued.push(attachments.length ? { text: message, attachments } : message)
       this.db
         .prepare(
-          "UPDATE chats SET queued = ?, draft = '', draft_attachments = '[]' WHERE run_id = ?",
+          "UPDATE chats SET queued = ?, draft = CASE WHEN ? THEN '' ELSE draft END, draft_attachments = CASE WHEN ? THEN '[]' ELSE draft_attachments END WHERE run_id = ?",
         )
-        .run(JSON.stringify(queued), id)
+        .run(JSON.stringify(queued), Number(consumesDraft), Number(consumesDraft), id)
       this.changed(id)
-    } else this.launch(id, message, rules, Boolean(model), effort, attachments)
+    } else this.launch(id, message, rules, Boolean(model), effort, attachments, consumesDraft)
     return this.get(id)
   }
   resume(id: string, selectedModel?: string, selectedEffort?: string | null) {
@@ -473,11 +474,8 @@ export class ChatSessions {
         undefined,
         undefined,
         attachments,
+        consumesDraft,
       )
-      if (!consumesDraft) {
-        this.draft(id, row.draft, parse<string[]>(row.draft_attachments, []))
-        this.changed(id)
-      }
     } catch (error) {
       this.db.prepare('DELETE FROM chat_answers WHERE ask_id = ?').run(askId)
       throw error
@@ -537,6 +535,7 @@ export class ChatSessions {
     keepHead: boolean,
     effort?: string | null,
     attachments: string[] = [],
+    consumesDraft = task !== null,
   ) {
     if (this.active.has(id)) throw new ChatError(409, 'This chat is already working.')
     const controller = new AbortController()
@@ -545,7 +544,7 @@ export class ChatSessions {
       .prepare(
         "UPDATE chats SET state = 'working', updated_at = ?, draft = CASE WHEN ? THEN '' ELSE draft END, draft_attachments = CASE WHEN ? THEN '[]' ELSE draft_attachments END, effort = ? WHERE run_id = ?",
       )
-      .run(Date.now(), task !== null ? 1 : 0, task !== null ? 1 : 0, configuredEffort ?? null, id)
+      .run(Date.now(), Number(consumesDraft), Number(consumesDraft), configuredEffort ?? null, id)
     const done = Promise.resolve().then(async () => {
       let prepared = false
       try {
@@ -605,7 +604,9 @@ export class ChatSessions {
         this.db
           .prepare('UPDATE chats SET queued = ? WHERE run_id = ?')
           .run(JSON.stringify(queued), id)
-        this.send(id, promptText(next), undefined, undefined, promptFiles(next))
+        // The sender consumed their draft when they queued the message. A new
+        // draft may already belong to the owner composing the following turn.
+        this.send(id, promptText(next), undefined, undefined, promptFiles(next), false)
       }
     })
     this.active.set(id, { controller, done })
