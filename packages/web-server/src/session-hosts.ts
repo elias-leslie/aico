@@ -1,4 +1,5 @@
 import type { TetherClient } from '@aico/tether-client'
+import { sessionLatencyScaleMs } from './config'
 import type { WebStore } from './db'
 import { objectBody, type RequestContext, type Router } from './http'
 import { tetherCall } from './lifecycle'
@@ -33,6 +34,7 @@ async function rankMachines(
   local: string | null,
   permitted: (host: string, project: string) => boolean,
 ) {
+  const scaleMs = sessionLatencyScaleMs()
   const readings = await Promise.all(
     candidates.map(async (host) => {
       const query = new URLSearchParams({ placement: '1' })
@@ -40,19 +42,19 @@ async function rankMachines(
       const start = performance.now()
       try {
         const { body } = await tether.request<PlacementReading>('GET', `/v1/projects?${query}`)
-        const ms = Math.max(1, Math.round(performance.now() - start))
+        const ms = performance.now() - start
         const { capacity } = body
         if (capacity === 'busy') return null
         const projects = body.projects
           .map(({ id }) => id)
           .filter((id) => typeof id === 'string' && id && permitted(host, id))
         if (!projects.length) return null
-        // Balance available cores and bytes by their geometric mean, per
-        // millisecond of response time. Only compare positive observations.
+        // Discount the geometric mean of spare CPU and RAM gradually, so
+        // a near-zero loopback time cannot overwhelm a large capacity gap.
         let score = 0
         if (capacity && Number.isFinite(capacity.cpu) && Number.isFinite(capacity.memory)) {
           if (capacity.cpu <= 0 || capacity.memory <= 0) return null
-          score = Math.sqrt(capacity.cpu * capacity.memory) / ms
+          score = Math.sqrt(capacity.cpu * capacity.memory) / (1 + ms / scaleMs)
         }
         return { host, projects, score }
       } catch {

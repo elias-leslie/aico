@@ -128,6 +128,7 @@ function selectedCopy(
   return copy
 }
 
+type ChatChange = 'saved' | 'published' | 'received' | 'unchanged' | 'failed'
 interface Actor {
   project: RecordProject
   author: string
@@ -146,7 +147,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   const faults = new Map<string, { state: 'off' | 'blocked'; detail: string }>()
   const running = new Map<string, Promise<void>>()
   const requested = new Set<string>()
-  let onChat: ((project: string, changed: boolean) => void) | undefined
+  let onChat: ((project: string, change: ChatChange) => void) | undefined
   let started = false
   let generation = 0
   let timer: ReturnType<typeof setInterval> | undefined
@@ -277,19 +278,23 @@ export function registerProjectRecords(router: Router, deps: Deps) {
 
   async function exchange(id: string) {
     let cfg: RecordProject | undefined
-    let changedTip = false
+    let change: ChatChange = 'failed'
     try {
       cfg = project(id)
       if (!cfg) return
       const snapshot = cfg
       const previous = store.projectCheckpoint(cfg.scope)?.tip
       const run = generation
-      await syncProjectRecords(cfg, git, (rows, receiving) => {
+      const published = await syncProjectRecords(cfg, git, (rows, receiving) => {
         if (run !== generation) throw unavailable()
         authorize(snapshot, rows, receiving)
       })
       faults.delete(cfg.scope)
-      changedTip = previous !== store.projectCheckpoint(cfg.scope)?.tip
+      change = published
+        ? 'published'
+        : previous !== store.projectCheckpoint(cfg.scope)?.tip
+          ? 'received'
+          : 'unchanged'
     } catch (error) {
       if (!cfg) return
       const issue =
@@ -305,7 +310,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
           : { state: 'off', detail: 'Offline. Saved changes stay here.' },
       )
     } finally {
-      if (cfg) onChat?.(id, changedTip)
+      if (cfg) onChat?.(id, change)
     }
   }
 
@@ -400,7 +405,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     } else {
       store.appendProjectRecord(cfg.scope, prepare)
     }
-    onChat?.(cfg.id, false)
+    onChat?.(cfg.id, 'saved')
     if (started) void sync(cfg.id, true)
   }
 
@@ -496,7 +501,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     refreshChat(id: string, dirty = false) {
       if (started) void sync(id, dirty)
     },
-    onChat(callback: (id: string, changed: boolean) => void) {
+    onChat(callback: (id: string, change: ChatChange) => void) {
       onChat = callback
     },
     sendChat(id: string, user: RequestUser | undefined, message: string, data: unknown) {

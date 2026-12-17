@@ -347,6 +347,35 @@ it('uploads two files at once, collects an in-flight success and retries only mi
   expect(names).toEqual(['one', 'two', 'one', 'three'])
 })
 
+it('shares pasted Drive links without forwarding account, query, or private access details', async () => {
+  const { type, enter, send } = setup()
+  const doc = 'https://docs.google.com/document/u/0/d/1project/edit'
+  for (const url of [
+    `${doc}?resourcekey=private`,
+    `${doc}?%72esourcekey=private`,
+    `${doc}?token=private`,
+    `${doc}?usp=sharing#resourcekey=private`,
+    doc.replace('docs.', 'user:pass@docs.'),
+    doc.replace('1project', `%67hp_${'x'.repeat(35)}`),
+  ]) {
+    type(`Review ${url}`)
+    enter()
+    expect(send).not.toHaveBeenCalled()
+    expect(screen.getByRole('alert')).toHaveTextContent(/Drive/)
+  }
+  type(
+    `Review ${doc}?usp=sharing and https://drive.google.com/drive/mobile/folders/1team?usp=drive_link.`,
+  )
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Review https://docs.google.com/document/d/%31project/edit and https://drive.google.com/drive/folders/%31team.',
+      }),
+    ),
+  )
+})
+
 it('directs oversized files to Drive before reading or sending them', () => {
   const { send } = setup({ current: { ...team, maxFileBytes: 1 } })
   const file = new File(['xx'], 'design.pdf')

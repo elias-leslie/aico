@@ -20,6 +20,7 @@ type Options = {
   changed: (id: string) => void
   connected: (id: string) => void
   now: () => number
+  presenceMs?: number
   file?: string
   connect?: (url: string, proof: string) => WebSocket
 }
@@ -89,6 +90,10 @@ export class TeamRelay {
   private readonly accepted = new Map<string, { seq: number; at: number }>()
   private timer?: ReturnType<typeof setInterval>
   constructor(private readonly options: Options) {}
+
+  get presenceMs() {
+    return this.options.presenceMs ?? 3 * TICK_MS
+  }
 
   private current(id: string) {
     try {
@@ -181,6 +186,7 @@ export class TeamRelay {
     const socket = (this.options.connect ?? connect)('wss://' + host + '/v1/' + room, proof)
     let seq = 0
     let last = ''
+    let lastSent = -Infinity
     const live = () => this.links.get(id)?.socket === socket
     const authorized = () => {
       const current = live() && this.current(id)
@@ -200,9 +206,12 @@ export class TeamRelay {
         const data = authorized()
         if (!data) return socket.terminate()
         const { tip, members } = data
-        const state = JSON.stringify([tip, members])
-        if (last === state && !(repeat && members.length)) return
+        const state = JSON.stringify(members)
         const time = this.options.now()
+        // Polling an unchanged roster only renews occupied rooms. A pulled
+        // Git tip alone must not be echoed by every receiving machine.
+        if (repeat && last === state && (!members.length || time - lastSent < this.presenceMs))
+          return
         const signature = sign(
           null,
           bytes(['aico.pulse.v1', host, room, device, time, nonce, ++seq, tip, members]),
@@ -212,6 +221,7 @@ export class TeamRelay {
         if (Buffer.byteLength(frame) > 8192 || socket.bufferedAmount > 8192) return
         socket.send(frame)
         last = state
+        lastSent = time
       },
     }
     this.links.set(id, link)
@@ -285,6 +295,8 @@ export class TeamRelay {
           return
         this.accepted.set(replay, { seq: frame.seq, at: frame.at })
         this.options.incoming(id, peer[0], frame.tip, frame.members)
+        // Welcome a newly connected peer immediately, even between renewals.
+        if (frame.seq === 1 && current.members.length) link.send(false)
       } catch {
         /* A malformed hint must not affect sync or local availability. */
       }

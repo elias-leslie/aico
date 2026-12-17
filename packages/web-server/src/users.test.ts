@@ -1088,22 +1088,6 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       { host: 'workstation', projects: ['aico'], measured: true },
     ])
     expect(tether.callsOf('request')).toHaveLength(2)
-    // Both reads begin together. A remote with more resources can still lose
-    // to loopback when its response is slow.
-    const timer = vi
-      .spyOn(performance, 'now')
-      .mockReturnValueOnce(0)
-      .mockReturnValueOnce(0)
-      .mockReturnValueOnce(1)
-      .mockReturnValueOnce(200)
-    try {
-      expect((await httpRequest(port, 'GET', get, owner)).json).toMatchObject({
-        bestAvailable: true,
-        ranked: [{ host: 'workstation' }, { host: mac }],
-      })
-    } finally {
-      timer.mockRestore()
-    }
     await httpRequest(port, 'PUT', path, owner, { order: [vm], bestAvailable: true })
     tether.hostRows.shift()
     expect((await httpRequest(port, 'GET', get, owner)).json).toMatchObject({
@@ -1111,8 +1095,49 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       orderUnavailable: true,
       ranked: [],
     })
-    expect(tether.callsOf('request')).toHaveLength(4)
+    expect(tether.callsOf('request')).toHaveLength(2)
   })
+
+  it.each([
+    // local CPU, GiB, remote CPU, GiB, remote RTT, optional scale, winner
+    [0.5, 2, 8, 16, 50, undefined, 'remote'],
+    [4, 8, 8, 16, 200, undefined, 'workstation'],
+    [4, 8, 4, 8, 50, undefined, 'workstation'],
+    [1, 1, 64, 128, 200, '1', 'workstation'],
+    [0.5, 2, 8, 16, 50, '0', 'remote'],
+  ] as const)(
+    'balances %s CPUs and %s GiB locally against %s CPUs and %s GiB at %s ms with scale %s',
+    async (cpu, gib, remoteCpu, remoteGib, ms, scale, winner) => {
+      tether.hostname = 'workstation'
+      tether.hostRows = [{ name: 'remote', state: 'connected', sessions: 0, ssh: 'remote' }]
+      const reading = (cpu: number, gib: number) => ({
+        status: 200,
+        body: { projects: [{ id: 'aico' }], capacity: { cpu, memory: gib * 1024 ** 3 } },
+      })
+      const read = 'GET /v1/projects?placement=1'
+      tether.hostAnswers.set(read, reading(cpu, gib))
+      tether.hostAnswers.set(`${read}&host=remote`, reading(remoteCpu, remoteGib))
+      const owner = edgeHeaders(jwt({ email: 'owner@gmail.com' }))
+      vi.stubEnv('AICO_SESSION_LATENCY_SCALE_MS', scale)
+      // Both reads start together, then the local socket answers in 1 ms.
+      const timer = vi
+        .spyOn(performance, 'now')
+        .mockReturnValueOnce(0)
+        .mockReturnValueOnce(0)
+        .mockReturnValueOnce(1)
+        .mockReturnValueOnce(ms)
+      try {
+        const answer = await httpRequest(port, 'PUT', '/api/session-hosts', owner, {
+          bestAvailable: true,
+          order: ['workstation', 'remote'],
+        })
+        expect(answer.json.ranked).toMatchObject([{ host: winner }, { measured: true }])
+      } finally {
+        timer.mockRestore()
+        vi.unstubAllEnvs()
+      }
+    },
+  )
 
   it('uses the physical owner machine across hubs and isolates each account’s order', async () => {
     const put = '/api/session-hosts'

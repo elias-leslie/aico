@@ -22,7 +22,7 @@ import {
 import { ApiError } from '@/lib/api-fetch'
 import styles from './TeamComposer.module.css'
 import { TeamDrive } from './TeamDrive'
-import { driveText } from './TeamDriveLinks'
+import { driveText, hasPrivateDriveLink } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
 import {
   extractClipboardFiles,
@@ -226,6 +226,7 @@ export function TeamComposer({
   const maxTextLength = Math.max(0, MAX_MESSAGE_LENGTH - prefix.length)
   const text = draft.text.trim()
   const wire = driveText(prefix + text, 'wire')
+  const privateLink = hasPrivateDriveLink(wire)
   const textTooLong = wire.length > MAX_MESSAGE_LENGTH
   const uploaded = draft.files.filter((entry) => entry.uploaded).length
   const locked = draft.sending || !team.canSend
@@ -336,7 +337,10 @@ export function TeamComposer({
   )
 
   const ready =
-    !locked && !textTooLong && (text.length > 0 || draft.files.length > 0)
+    !locked &&
+    !privateLink &&
+    !textTooLong &&
+    (text.length > 0 || draft.files.length > 0)
   const submit = async () => {
     if (!ready || submitting.current) return
     submitting.current = true
@@ -555,10 +559,12 @@ export function TeamComposer({
             </div>
           </div>
         )}
-        {(draft.error || textTooLong) && (
+        {(draft.error || privateLink || textTooLong) && (
           <p className={styles.error} role="alert">
             {draft.error ??
-              `Shorten your message by ${(wire.length - MAX_MESSAGE_LENGTH).toLocaleString()} characters.`}
+              (privateLink
+                ? 'Share the item directly in Drive and remove private parameters from the link.'
+                : `Shorten your message by ${(wire.length - MAX_MESSAGE_LENGTH).toLocaleString()} characters.`)}
           </p>
         )}
         <div className={styles.editor}>

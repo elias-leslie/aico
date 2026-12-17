@@ -274,6 +274,7 @@ const DEFAULT_PROJECTS_POLL_SECONDS = 30
 const DEFAULT_PROJECTS_BUSY_SECONDS = 10 * 60
 const DEFAULT_PROJECTS_ACTIVITY_SECONDS = 30
 const DEFAULT_PROJECTS_PVE_TIMEOUT_SECONDS = 15
+const DEFAULT_SESSION_LATENCY_SCALE_MS = 50
 // A row that flaps pushes at most this often for the same change (notify's per-key cooldown).
 const DEFAULT_STATUS_ALERT_COOLDOWN_SECONDS = 6 * 60 * 60
 /**
@@ -339,6 +340,11 @@ function parsePort(value: unknown): number | null {
 function positiveInt(value: string | undefined, fallback: number): number {
   const parsed = value?.trim() ? Number(value.trim()) : Number.NaN
   return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
+}
+
+/** At this round-trip time, Best available gives spare resources half their weight. */
+export function sessionLatencyScaleMs(env: NodeJS.ProcessEnv = process.env): number {
+  return positiveInt(env.AICO_SESSION_LATENCY_SCALE_MS, DEFAULT_SESSION_LATENCY_SCALE_MS)
 }
 
 /** pydantic's spelling of a boolean setting. */

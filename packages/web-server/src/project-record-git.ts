@@ -511,6 +511,7 @@ export async function syncProjectRecords(
     )
       throw configuration()
   }
+  let published = false
   await withCredentials(
     dir,
     project.repoUrl,
@@ -584,6 +585,7 @@ export async function syncProjectRecords(
           next + ':' + branch,
         ])
         store.acceptProjectRecords(project.scope, publish, { tip: next, at: options.now() })
+        published = true
         break
       }
       if (publish.length !== pending.length)
@@ -592,4 +594,5 @@ export async function syncProjectRecords(
         )
     },
   )
+  return published
 }

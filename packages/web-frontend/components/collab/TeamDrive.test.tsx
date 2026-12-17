@@ -155,6 +155,55 @@ it('reuses room links, finds earlier links on demand and opens them with the vie
   expect(request).toHaveBeenCalledTimes(2)
 })
 
+it('keeps earlier pages and links that move off the live window while the library is open', async () => {
+  const { request, show } = setup()
+  request
+    .mockResolvedValueOnce(Response.json({ folderId: null }))
+    .mockResolvedValueOnce(
+      Response.json({
+        older: true,
+        messages: [{ ...message, id: 'before', text: `Art — ${folder}` }],
+      }),
+    )
+    .mockResolvedValueOnce(Response.json({ older: false, messages: [] }))
+  const second = { ...message, id: 'second', text: 'Notes' }
+  const view = render(
+    show(
+      <TeamDrive
+        project="app"
+        team={{ ...team, messages: [message, second] }}
+      />,
+    ),
+  )
+  open()
+  await screen.findByText('Open your Drive')
+  fireEvent.click(screen.getByText('Check earlier messages'))
+  await screen.findByRole('link', { name: /Art/ })
+  view.rerender(
+    show(
+      <TeamDrive
+        project="app"
+        team={{
+          ...team,
+          messages: [
+            second,
+            { ...message, id: 'third', text: `Data — ${folder}2` },
+          ],
+        }}
+      />,
+    ),
+  )
+  for (const name of [/Design/, /Art/, /Data/])
+    expect(screen.getByRole('link', { name })).toBeVisible()
+  fireEvent.click(screen.getByText('Check earlier messages'))
+  await waitFor(() =>
+    expect(request.mock.calls[2][0]).toBe(
+      '/api/projects/app/team/history?roomId=room%2Fone&before=before',
+    ),
+  )
+  expect(request).toHaveBeenCalledTimes(3)
+})
+
 it('clears prior folder, links and input on audience change and cancels closed folder requests', async () => {
   const { request, show } = setup()
   request
@@ -230,6 +279,16 @@ it('normalizes Drive account selectors without forwarding sharing or sheet param
   expect(driveLink(folder.replace('/folders/', '/u/1/folders/'))?.href).toBe(
     folder,
   )
+  expect(driveLink(folder.replace('/folders/', '/mobile/folders/'))?.href).toBe(
+    folder,
+  )
+  expect(
+    driveLink(folder.replace('/folders/', '/u/0/mobile/folders/'))?.href,
+  ).toBe(folder)
+  expect(driveLink(doc.replace('/d/', '/mobile/d/'))).toBeNull()
+  expect(
+    driveText(`Review ${doc.replace('/d/', '/u/0/d/')}?usp=sharing.`, 'wire'),
+  ).toBe(`Review ${wire}.`)
   const file = `https://drive.google.com/file/d/${id}/view`
   expect(driveLink(`${file}?usp=sharing`)?.href).toBe(file)
   expect(driveText(`See ${wire}`, 'href')).toBe(`See ${doc}`)

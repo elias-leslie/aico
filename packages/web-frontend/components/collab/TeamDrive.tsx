@@ -3,7 +3,7 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { ArrowUpRight, FolderOpen, X } from 'lucide-react'
-import { useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { type Team, teamHistory } from '@/lib/api/project-team'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import styles from './TeamDrive.module.css'
@@ -16,6 +16,27 @@ interface Props {
   add?: (text: string) => void
   focusComposer?: () => void
   disabled?: boolean
+}
+
+function messageLinks(messages: Team['messages']) {
+  return messages
+    .slice()
+    .reverse()
+    .flatMap((message) =>
+      driveLinks(message.text).map((link) => ({
+        ...link,
+        author: message.name,
+      })),
+    )
+}
+
+function uniqueLinks(links: ReturnType<typeof messageLinks>) {
+  const seen = new Set<string>()
+  return links.filter(({ id }) => {
+    if (seen.has(id)) return false
+    seen.add(id)
+    return true
+  })
 }
 
 function Library({ project, team, add }: Props) {
@@ -40,10 +61,17 @@ function Library({ project, team, add }: Props) {
     retry: false,
     gcTime: 0,
   })
-  const first = team.messages[0]?.id
+  // Keep links that slide off the live window while the library is open.
+  // The component and its history are both scoped to this room and project.
+  const [live, setLive] = useState<ReturnType<typeof messageLinks>>([])
+  useEffect(() => {
+    const incoming = messageLinks(team.messages)
+    if (incoming.length)
+      setLive((previous) => uniqueLinks([...incoming, ...previous]))
+  }, [team.messages])
   const history = useInfiniteQuery({
-    queryKey: ['team-drive-history', project, roomId, first],
-    initialPageParam: first,
+    queryKey: ['team-drive-history', project, roomId],
+    initialPageParam: team.messages[0]?.id,
     queryFn: ({ pageParam }) => teamHistory(project, roomId, false, pageParam),
     getNextPageParam: (page) => (page.older ? page.messages[0]?.id : undefined),
     enabled: false,
@@ -61,22 +89,11 @@ function Library({ project, team, add }: Props) {
         project.
       </p>
     )
-  const seen = new Set<string>()
-  const recent = [
-    team.messages,
-    ...(history.data?.pages.map((page) => page.messages) ?? []),
-  ].flatMap((messages) =>
-    messages
-      .slice()
-      .reverse()
-      .flatMap((message) =>
-        driveLinks(message.text).flatMap((link) => {
-          if (seen.has(link.id)) return []
-          seen.add(link.id)
-          return [{ ...link, author: message.name }]
-        }),
-      ),
-  )
+  const recent = uniqueLinks([
+    ...live,
+    ...(history.data?.pages.flatMap((page) => messageLinks(page.messages)) ??
+      []),
+  ])
 
   const link = driveLink(raw)
   const invalid = !!raw.trim() && !link

@@ -20,7 +20,16 @@ export async function sessionCapacity() {
     if (!verdict?.admit) {
       const limits = admissionLimitsFromEnv()
       if (memory < limits.minAvailableBytes) return 'busy'
-      const psi = parseMemoryPressure(await readFile('/proc/pressure/memory', 'utf8'))
+      // Some guests have no PSI interface. Its absence doesn't invalidate
+      // independent readings, but malformed or inaccessible data still does.
+      const pressure = await readFile('/proc/pressure/memory', 'utf8').catch(
+        (error: NodeJS.ErrnoException) => {
+          if (!verdict && error.code === 'ENOENT') return null
+          throw error
+        },
+      )
+      if (pressure === null) return { cpu, memory }
+      const psi = parseMemoryPressure(pressure)
       if (
         psi.fullAvg10 >= limits.maxFullAvg10 ||
         psi.fullAvg60 >= limits.maxFullAvg60 ||

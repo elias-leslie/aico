@@ -64,7 +64,9 @@ interface Deps {
   pageSize?: number
   launch?: typeof launchDocument
   canOpenDesktop?: () => boolean
-  relay?: Partial<Pick<ConstructorParameters<typeof TeamRelay>[0], 'file' | 'connect'>>
+  relay?: Partial<
+    Pick<ConstructorParameters<typeof TeamRelay>[0], 'file' | 'connect' | 'presenceMs'>
+  >
   identity?: ReturnType<typeof recordIdentity>['key']
 }
 interface Room {
@@ -86,6 +88,7 @@ interface Pulse {
   at: number
   focus: string | null
   author: string
+  viaRelay?: boolean
   peer?: string
 }
 interface Stored {
@@ -331,14 +334,13 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     loaded.add(team.scope)
   }
 
-  records.onChat((id, changed) => {
+  records.onChat((id, change) => {
     try {
       const team = room(id)
-      deliver(team, true)
-      if (changed) {
-        events.notify(team.scope)
-        relay.publish(id)
-      }
+      if (change === 'failed') announcedTips.delete(team.scope)
+      if (change !== 'unchanged') deliver(team, true)
+      if (change === 'published' || change === 'received') events.notify(team.scope)
+      if (change === 'published') relay.publish(id)
     } catch {
       /* Revoked rooms cannot receive messages. */
     }
@@ -351,7 +353,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const signer = pulse.peer && team.config?.devices.get(pulse.peer)
       if (
         pulse.audienceId !== team.audienceId ||
-        now() - pulse.at >= heartbeatMs * 6 ||
+        now() - pulse.at >= (pulse.viaRelay ? relay.presenceMs * 2 : heartbeatMs * 6) ||
         !team.names.has(pulse.author) ||
         (pulse.peer &&
           (!signer || !active(signer, now()) || !signer.authors.includes(pulse.author)))
@@ -366,22 +368,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     for (const pulse of pulses(team).values()) {
       if (localOnly && pulse.peer) continue
       const prior = found.get(pulse.author)
-      const active = pulse.active && now() - pulse.at < heartbeatMs * 3
+      const active = pulse.active && (pulse.viaRelay || now() - pulse.at < heartbeatMs * 3)
       if (!prior || (active && !prior.active) || (active === prior.active && prior.at < pulse.at))
         found.set(pulse.author, { ...pulse, active })
     }
     return found
   }
 
-  function hint(team: Room, key: string, tip: unknown) {
+  function hint(team: Room, tip: unknown) {
     if (
       typeof tip !== 'string' ||
       !/^[a-f0-9]{40}$/.test(tip) ||
-      tip === announcedTips.get(key) ||
+      tip === announcedTips.get(team.scope) ||
       tip === store.projectCheckpoint(team.scope)?.tip
     )
       return
-    announcedTips.set(key, tip)
+    announcedTips.set(team.scope, tip)
     records.refreshChat(team.id, true)
   }
 
@@ -422,6 +424,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       for (const [key] of previous) views.delete(key)
       for (const [author, active] of members) {
         views.set(prefix + author, {
+          viaRelay: true,
           audienceId: team.audienceId,
           peer,
           author,
@@ -435,14 +438,16 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         previous.some(([key, m]) => views.get(key)?.active !== m.active)
       )
         events.notify(team.scope)
-      hint(team, team.scope + ':' + peer, tip)
+      hint(team, tip)
     },
   })
 
   function refreshRoom(team: Room, exchange: boolean) {
     const cfg = team.config
     if (!cfg) return
-    if (exchange && now() - (refresh.get(team.scope) ?? -Infinity) >= refreshMs) {
+    const connected = relay.state(team.id, team.scope) === 'connected'
+    // The regular records loop still checks Git even if a hint is lost.
+    if (!connected && exchange && now() - (refresh.get(team.scope) ?? -Infinity) >= refreshMs) {
       refresh.set(team.scope, now())
       records.refreshChat(team.id)
     }
@@ -490,7 +495,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
               focus: typeof focus === 'string' ? focusText(focus) : null,
             })
           }
-          if (exchange) hint(current, key, packet.tip)
+          if (exchange) hint(current, packet.tip)
         })
         .catch(() => {})
         .finally(() => peerReads.delete(key))
