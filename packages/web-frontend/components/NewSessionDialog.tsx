@@ -30,6 +30,7 @@ import {
 } from '@/lib/hooks/use-project-setup'
 import { useModelCatalog } from '@/lib/hooks/use-provider-updates'
 import {
+  bestMachine,
   machineStatus,
   preferredMachine,
   useSessionMachines,
@@ -174,15 +175,26 @@ export function NewSessionDialog({
     hosts,
     localName,
     order,
+    bestAvailable,
     machines,
     isLoading: hostsLoading,
     isError: hostsError,
     refetch: retryHosts,
   } = roster
   const localAllowed = !!localName
+  const recommendation =
+    bestAvailable && usableRoster && !roster.orderUnavailable
+      ? bestMachine(
+          roster.ranked,
+          pickedProjectId ?? defaultProjectId,
+          lastProjectId,
+        )
+      : undefined
   const automatic = roster.orderUnavailable
     ? null
-    : preferredMachine(order, hosts, localName)
+    : bestAvailable
+      ? (recommendation?.host ?? null)
+      : preferredMachine(order, hosts, localName)
   const selectedName = pickedHost ?? automatic
   const selectedHost = hosts.find(
     (candidate) => candidate.name === selectedName,
@@ -277,6 +289,10 @@ export function NewSessionDialog({
   const { isLoading, isError, refetch } = list
   const preparedProject = host ? null : newProject
   const projects = useMemo(() => {
+    if (roster.work)
+      return list.projects.filter((p) =>
+        roster.work?.some((g) => g.host === launchHost && g.project === p.id),
+      )
     if (
       !preparedProject ||
       list.projects.some((p) => p.id === preparedProject.id)
@@ -286,7 +302,7 @@ export function NewSessionDialog({
       { ...preparedProject, enabled: true, mode: SHELL_MODE, display_order: 0 },
       ...list.projects,
     ]
-  }, [list.projects, preparedProject])
+  }, [list.projects, preparedProject, roster.work, launchHost])
 
   const normalizedQuery = query.trim().toLowerCase()
   const visibleProjects = useMemo(
@@ -655,10 +671,12 @@ export function NewSessionDialog({
                   <h3 className="lantern-sec ml-[18px]">Runs on</h3>
                   {usableRoster &&
                     (machines.length > 1 ||
+                      bestAvailable ||
                       order.length > 0 ||
                       roster.orderUnavailable) && (
                       <SessionHostOrder
                         roster={roster}
+                        projectId={projectId}
                         disabled={creating || starting}
                         onSaved={() => pickMachine(null)}
                       />
@@ -752,7 +770,7 @@ export function NewSessionDialog({
                     No session hosts are available for your account. Ask the
                     project owner to check your access.
                   </Note>
-                ) : order.length || roster.orderUnavailable ? (
+                ) : bestAvailable || order.length || roster.orderUnavailable ? (
                   <p
                     role="status"
                     className="mx-[18px] mt-2 text-xs text-(--mist) wrap-anywhere"
@@ -766,9 +784,19 @@ export function NewSessionDialog({
                           disabled={creating || starting}
                           onClick={() => pickMachine(null)}
                         >
-                          Use preferred order
+                          {bestAvailable
+                            ? 'Use best available'
+                            : 'Use preferred order'}
                         </button>
                       </>
+                    ) : bestAvailable && !roster.orderUnavailable ? (
+                      !recommendation ? (
+                        'No online match for this project. Pick a machine for this session.'
+                      ) : recommendation.measured ? (
+                        `Best available · ${targetHostname}`
+                      ) : (
+                        `No resource readings. Using ${targetHostname}.`
+                      )
                     ) : !automatic ? (
                       'No preferred machine is available. Pick a machine for this session.'
                     ) : automatic !== order[0] ? (
@@ -812,6 +840,7 @@ export function NewSessionDialog({
                         hostname={targetHostname}
                         checkAvailability={hostConnected}
                         onPick={(slug) => {
+                          if (bestAvailable) keepDestination()
                           setPickedToolSlug(slug)
                           setAllModels(false)
                           setPickedModelId(null)
@@ -872,7 +901,10 @@ export function NewSessionDialog({
                                 }
                               : undefined
                           }
-                          onClick={() => setPickedModelId(null)}
+                          onClick={() => {
+                            if (bestAvailable) keepDestination()
+                            setPickedModelId(null)
+                          }}
                         >
                           Agent default
                         </button>
@@ -899,7 +931,10 @@ export function NewSessionDialog({
                                       }
                                     : undefined
                                 }
-                                onClick={() => setPickedModelId(m.id)}
+                                onClick={() => {
+                                  if (bestAvailable) keepDestination()
+                                  setPickedModelId(m.id)
+                                }}
                               >
                                 <span>{m.name}</span>
                                 {m.isNew && (

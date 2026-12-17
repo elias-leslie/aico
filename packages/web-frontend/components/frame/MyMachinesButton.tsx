@@ -15,7 +15,9 @@ export function MyMachinesButton({ rail = false }: { rail?: boolean }) {
   const trigger = useRef<HTMLButtonElement>(null)
   if (
     auth.status !== 'ready' ||
-    (auth.isCollaborator && !auth.permissions?.interactiveTerminals)
+    (auth.isCollaborator &&
+      !auth.permissions?.interactiveTerminals &&
+      !auth.workProjects?.length)
   )
     return null
 

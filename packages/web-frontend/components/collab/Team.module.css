@@ -209,6 +209,11 @@
 .people .avatar [data-state="offline"] {
   background: var(--mist);
 }
+.people .syncStatus {
+  color: var(--mist);
+  line-height: 1.5;
+  margin-block: 8px;
+}
 .people p,
 .thread p {
   margin: 2px 0;

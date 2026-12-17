@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { useState } from 'react'
 import {
+  bestMachine,
   machineStatus,
   preferredMachine,
   type useSessionMachines,
@@ -21,11 +22,13 @@ import { SheetTitleBar } from './SheetChrome'
 
 export function SessionHostOrder({
   roster,
+  projectId,
   disabled,
   onClose,
   onSaved,
 }: {
   roster: ReturnType<typeof useSessionMachines>
+  projectId?: string | null
   disabled?: boolean
   onClose?: () => void
   onSaved?: () => void
@@ -41,15 +44,23 @@ export function SessionHostOrder({
     refetch,
   } = roster
   const [draft, setDraft] = useState<string[] | null>(null)
+  const [auto, setAuto] = useState<boolean | null>(null)
   const [editing, setEditing] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const names = draft ?? order
+  const best = auto ?? roster.bestAvailable
+  const changed = !!draft || best !== roster.bestAvailable
   const unavailable = !draft && roster.orderUnavailable
-  const preview = unavailable ? null : preferredMachine(names, hosts, localName)
+  const preview = unavailable
+    ? null
+    : best
+      ? bestMachine(roster.ranked, projectId)?.host
+      : preferredMachine(names, hosts, localName)
   const destination = machines.find((m) => m.name === preview)
   const close = () => {
     setDraft(null)
+    setAuto(null)
     setEditing(false)
     setError('')
     onClose?.()
@@ -65,7 +76,7 @@ export function SessionHostOrder({
     setSaving(true)
     setError('')
     try {
-      await saveOrder(names)
+      await saveOrder(names, best)
       onSaved?.()
       close()
     } catch (err) {
@@ -180,9 +191,22 @@ export function SessionHostOrder({
           <SheetTitleBar title={onClose ? 'My machines' : 'Preferred order'} />
           <div className="min-h-0 overflow-y-auto px-[18px] pb-3">
             <Dialog.Description className="text-sm text-(--mist)">
-              Aico selects the first available machine for your new sessions. A
-              VM only wakes when you start a session.
+              {best
+                ? 'Aico compares response time, available CPU and memory for new sessions. Your order breaks ties and covers missing readings.'
+                : 'Aico selects the first available machine for your new sessions. A VM only wakes when you start a session.'}
             </Dialog.Description>
+            {usableRoster && (
+              <label className="mt-3 flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-(--lantern)"
+                  checked={best}
+                  disabled={saving || unavailable}
+                  onChange={(event) => setAuto(event.target.checked)}
+                />
+                Best available
+              </label>
+            )}
             <div className="my-3 flex items-center gap-3 rounded-lg border border-(--paper-veil) bg-(--paper) p-2.5">
               <Monitor
                 size={20}
@@ -191,17 +215,23 @@ export function SessionHostOrder({
               />
               <div className="min-w-0 flex-1" role="status">
                 <p className="text-xs text-(--mist)">
-                  {draft ? 'After saving' : 'Next session'}
+                  {changed
+                    ? 'After saving'
+                    : best
+                      ? 'Current match'
+                      : 'Next session'}
                 </p>
                 <p className="text-sm font-medium wrap-anywhere">
                   {isError
                     ? 'Couldn’t load machines'
                     : !usableRoster
                       ? 'Checking machines…'
-                      : (destination?.label ??
-                        (machines.length
-                          ? 'Choose a machine at launch'
-                          : 'No machines available'))}
+                      : best && changed
+                        ? 'Compare online machines at launch'
+                        : (destination?.label ??
+                          (machines.length
+                            ? 'Choose a machine at launch'
+                            : 'No machines available'))}
                 </p>
               </div>
               <button
@@ -216,6 +246,13 @@ export function SessionHostOrder({
             {usableRoster && (
               <>
                 <h3 className="lantern-sec mt-4">Preferred order</h3>
+                {best && !unavailable && (
+                  <p className="mt-1 text-sm text-(--mist)">
+                    {names.length
+                      ? 'Only online machines in this list are compared.'
+                      : 'All your online machines are compared. Add machines to limit the choice.'}
+                  </p>
+                )}
                 {unavailable ? (
                   <p className="mt-1 text-sm text-(--mist)">
                     Your preferred machines are no longer available. Add another
@@ -231,12 +268,12 @@ export function SessionHostOrder({
                   </p>
                 ) : names.length ? (
                   <ol aria-label="Preferred machines">{names.map(row)}</ol>
-                ) : (
+                ) : !best ? (
                   <p className="mt-1 text-sm text-(--mist)">
                     No preferences. Aico selects this server if allowed, or your
                     only linked machine.
                   </p>
-                )}
+                ) : null}
                 {!!others.length && (
                   <>
                     <h3 className="lantern-sec mt-4">Other machines</h3>
@@ -256,13 +293,13 @@ export function SessionHostOrder({
           )}
           <div className="flex justify-end gap-2 p-[18px]">
             <Dialog.Close className="lantern-btn" disabled={saving}>
-              {draft ? 'Cancel' : 'Done'}
+              {changed ? 'Cancel' : 'Done'}
             </Dialog.Close>
             <button
               type="button"
               className="lantern-btn primary"
               onClick={() => void save()}
-              disabled={!draft || !usableRoster || saving}
+              disabled={!changed || !usableRoster || saving}
             >
               {saving ? 'Saving…' : 'Save order'}
             </button>

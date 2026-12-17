@@ -56,6 +56,7 @@ import {
   registerLocalProject,
   withActiveProject,
 } from './projects'
+import { sessionCapacity } from './session-capacity'
 import { registerHistoryRoutes } from './sessions/api'
 import type { History } from './sessions/history'
 import { registerShowRoute } from './show'
@@ -327,6 +328,13 @@ function buildRouter(context: ServerContext): Router {
       const host = query.get('host')
       if (host) return requireHub(context).query(res, host, withoutHost('/v1/projects', query))
       const list = await projects.list({ refresh: query.get('refresh') === '1' })
+      if (query.get('placement') === '1') {
+        sendJson(res, 200, {
+          projects: list.projects.map(({ id }) => ({ id })),
+          capacity: await sessionCapacity(),
+        })
+        return
+      }
       learnProjects(context, list.projects)
       sendJson(res, 200, withActiveProject(list, context.activeProjectFile ?? null))
     })

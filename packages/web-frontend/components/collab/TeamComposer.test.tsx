@@ -6,7 +6,7 @@ import {
   within,
 } from '@testing-library/react'
 import { useState } from 'react'
-import { expect, it, vi } from 'vitest'
+import { expect, it, onTestFinished, vi } from 'vitest'
 import type {
   Team,
   TeamAction,
@@ -297,4 +297,66 @@ it('puts the topic before the quote, reserves space for both, and retries the sa
   enter()
   await waitFor(() => expect(input).toHaveValue(''))
   expect(send.mock.calls[1][0]).toEqual(send.mock.calls[0][0])
+})
+
+it('uploads two files at once, collects an in-flight success and retries only missing files in draft order', async () => {
+  const first = Promise.withResolvers<Response>()
+  const second = Promise.withResolvers<Response>()
+  const uploaded = (id: string) =>
+    Response.json({ id, size: 1, name: id, type: 'text/plain' })
+  const request = vi
+    .fn<typeof fetch>()
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise)
+    .mockResolvedValueOnce(uploaded('one'))
+    .mockResolvedValueOnce(uploaded('three'))
+  vi.stubGlobal('fetch', request)
+  onTestFinished(() => {
+    vi.unstubAllGlobals()
+  })
+  const { send, enter } = setup()
+  const files = ['one', 'two', 'three'].map((name) => new File(['x'], name))
+  fireEvent.change(screen.getByLabelText('Choose files'), { target: { files } })
+  enter()
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(screen.getByText('Uploading 0 of 3 files…')).toBeVisible()
+  first.resolve(
+    Response.json({ detail: 'Upload interrupted.' }, { status: 503 }),
+  )
+  await first.promise
+  expect(screen.getByLabelText('Sending message')).toBeDisabled()
+  second.resolve(uploaded('two'))
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'Upload interrupted.',
+  )
+  expect(request).toHaveBeenCalledTimes(2)
+  expect(send).not.toHaveBeenCalled()
+  expect(screen.getByText('On this hub')).toBeVisible()
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attachments: ['one', 'two', 'three'],
+      }),
+    ),
+  )
+  const names = request.mock.calls.map(([, init]) => {
+    const file = init?.body instanceof FormData && init.body.get('file')
+    return file instanceof File ? file.name : null
+  })
+  expect(names).toEqual(['one', 'two', 'one', 'three'])
+})
+
+it('directs oversized files to Drive before reading or sending them', () => {
+  const { send } = setup({ current: { ...team, maxFileBytes: 1 } })
+  const file = new File(['xx'], 'design.pdf')
+  fireEvent.change(screen.getByLabelText('Choose files'), {
+    target: { files: [file] },
+  })
+  expect(screen.getByRole('alert')).toHaveTextContent(
+    'Use Drive for larger files.',
+  )
+  expect(screen.queryByText('design.pdf')).toBeNull()
+  expect(screen.getByLabelText('Send message')).toBeDisabled()
+  expect(send).not.toHaveBeenCalled()
 })

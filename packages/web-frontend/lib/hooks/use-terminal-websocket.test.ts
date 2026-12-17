@@ -108,7 +108,36 @@ describe('useTerminalWebSocket network changes', () => {
     expect(result.current.status).toBe('connected')
   })
 
-  it('stops showing Live when the device goes offline and tries a fresh socket at once', () => {
+  it('keeps a local handshake and terminal input intact across internet loss and recovery', () => {
+    vi.stubGlobal('location', new URL('http://127.0.0.1:3002'))
+    const { result } = renderHook(() =>
+      useTerminalWebSocket({ sessionId: 's1', sendInitialResize: false }),
+    )
+    act(() => result.current.connect())
+    act(() => {
+      window.dispatchEvent(new Event('offline'))
+    })
+    expect(sockets).toHaveLength(1)
+    act(() => sockets[0].emitOpen())
+    const send = vi.spyOn(sockets[0], 'send')
+    for (const event of ['online', 'offline']) {
+      act(() => {
+        window.dispatchEvent(new Event(event))
+        result.current.sendInput('x')
+      })
+      expect(result.current.status).toBe('connected')
+    }
+    expect(send).toHaveBeenCalledTimes(2)
+    expect(sockets).toHaveLength(1)
+    act(() => {
+      sockets[0].onerror?.(new Event('error'))
+      window.dispatchEvent(new Event('online'))
+    })
+    expect(sockets).toHaveLength(2)
+  })
+
+  it('replaces a remote socket immediately when the device goes offline', () => {
+    vi.stubGlobal('location', new URL('https://aico.example.org'))
     const { result } = renderHook(() =>
       useTerminalWebSocket({ sessionId: 's1', sendInitialResize: false }),
     )
@@ -122,12 +151,12 @@ describe('useTerminalWebSocket network changes', () => {
     expect(result.current.status).toBe('connecting')
     expect(sockets[0]?.readyState).toBe(MockWebSocket.CLOSED)
     expect(sockets).toHaveLength(2)
-    // The server is still reachable (e.g. on this machine): it connects.
     act(() => sockets[1]?.emitOpen())
     expect(result.current.status).toBe('connected')
   })
 
   it('keeps retrying after offline while the network is really gone, and retries at once when it is back', () => {
+    vi.stubGlobal('location', new URL('https://aico.example.org'))
     vi.useFakeTimers()
     try {
       const { result } = renderHook(() =>

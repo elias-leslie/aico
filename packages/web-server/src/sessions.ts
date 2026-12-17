@@ -70,6 +70,8 @@ export interface WebSession {
   can_end: boolean
   /** Show this shared run independently of the owner’s chosen pane mode. */
   temporary_join?: boolean
+  /** Launched under a machine grant. Attribution alone grants no access. */
+  machine_scoped?: boolean
   /** The remote host the session runs on; null on this computer. */
   host: string | null
   /** Set while that host cannot be reached: the session is shown as last seen. */
@@ -259,6 +261,7 @@ export function fromTether(
         : null,
     model_switch: modelSwitchOf((descriptor as { modelSwitch?: unknown }).modelSwitch),
     ...(owner ? { owner_email: owner.email, owner_name: owner.name } : {}),
+    ...(owner?.machineScoped && { machine_scoped: true }),
   }
 }
 

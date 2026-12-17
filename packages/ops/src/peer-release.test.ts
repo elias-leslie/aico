@@ -449,7 +449,7 @@ it('schedules peer-release-collab-kasadis-gem in jobs.json and strips jobs.json 
   expect(JSON.parse(stripped)).toEqual({ jobs: [] })
 })
 
-it('rebuilds and replaces an incomplete cached collab build missing CLI bundles or portable hook', () => {
+function autoGuest() {
   const dir = mkdtempSync(join(tmpdir(), 'peer-cache-'))
   dirs.push(dir)
   const sha = 'f'.repeat(40)
@@ -459,7 +459,6 @@ it('rebuilds and replaces an incomplete cached collab build missing CLI bundles 
   const workDir = join(dir, 'scripts')
   const log = join(dir, 'log')
   const socket = join(dir, 'collab-kasadis-gem/exec.sock')
-  const cached = join(releases, '.collab-builds', sha)
   mkdirSync(bin, { recursive: true })
   mkdirSync(releases, { recursive: true })
   mkdirSync(peerHome, { recursive: true })
@@ -470,35 +469,37 @@ it('rebuilds and replaces an incomplete cached collab build missing CLI bundles 
   writeFileSync(join(workDir, 'deploy-remote.sh'), `#!/bin/sh\necho "deploy:$*" >> "${log}"\n`, {
     mode: 0o755,
   })
-  // Incomplete cached dir: has aico-web.mjs, index.html, manifest.json, but MISSING aico-web-cli.mjs, aico-caretaker.mjs, and hook!
+  // Exercise the real Team selector with a synthetic approved project and toolkit.
+  const config = join(dir, '.config/aico')
+  mkdirSync(config, { recursive: true })
   for (const rel of [
-    'packages/web-server/dist/aico-web.mjs',
-    'packages/web-frontend/out/index.html',
-    'team/toolkit/manifest.json',
+    'scripts/collab-team.sh',
+    'scripts/collab_release_pack.py',
+    'packages/shared/data/secret-shapes.json',
   ]) {
-    mkdirSync(join(cached, rel, '..'), { recursive: true })
-    writeFileSync(join(cached, rel), 'stale')
+    mkdirSync(join(dir, rel, '..'), { recursive: true })
+    writeFileSync(join(dir, rel), readFileSync(new URL(`../../../${rel}`, import.meta.url)))
   }
-  mkdirSync(join(cached, '.git'), { recursive: true })
-
-  // Stub collab-team.sh and collab-bundle.py to produce a complete fresh snapshot bundle.
+  mkdirSync(join(dir, 'packages/web-server/scripts'), { recursive: true })
   writeFileSync(
-    join(workDir, 'collab-team.sh'),
-    '#!/bin/sh\nmkdir -p "$2/toolkit"\necho "{}" > "$2/toolkit/manifest.json"\n',
-    {
-      mode: 0o755,
-    },
+    join(dir, 'packages/web-server/scripts/aico'),
+    '#!/bin/sh\nif [ "$3" = export ]; then printf \'{"project":"%s"}\\n\' "$5"; fi\n',
+    { mode: 0o755 },
+  )
+  writeFileSync(
+    join(workDir, 'collab-toolkit.py'),
+    'import pathlib,sys\np=pathlib.Path(sys.argv[-1]); p.mkdir(); (p/"manifest.json").write_text("{}")\n',
   )
   writeFileSync(
     join(workDir, 'collab-bundle.py'),
     `#!/usr/bin/env python3
-import os, subprocess, sys, tempfile
+import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 out = Path(sys.argv[sys.argv.index("--out") + 1])
 with tempfile.TemporaryDirectory() as tmp:
     src = Path(tmp) / "src"
+    shutil.copytree(sys.argv[sys.argv.index("--team") + 1], src / "team")
     for rel, body in [
-        ("team/toolkit/manifest.json", "{}"),
         ("scripts/install.sh", """#!/bin/sh
 mkdir -p packages/web-server/dist packages/web-frontend/out
 touch packages/web-server/dist/aico-web.mjs packages/web-server/dist/aico-web-cli.mjs packages/web-server/dist/aico-caretaker.mjs packages/web-frontend/out/index.html
@@ -537,28 +538,45 @@ esac
     { mode: 0o755 },
   )
 
-  const res = spawnSync(
-    'bash',
-    [
-      join(workDir, 'peer-release.sh'),
-      '--collab-build',
-      'collab-kasadis-gem',
-      '--fleet-socket',
-      socket,
-    ],
-    {
-      encoding: 'utf8',
-      env: {
-        ...process.env,
-        PATH: `${bin}:${process.env.PATH}`,
-        AICO_RELEASES_DIR: releases,
-        AICO_REPO_ROOT: dir,
-        TETHER_BIN: join(bin, 'tether'),
+  const run = (project: string) =>
+    spawnSync(
+      'bash',
+      [
+        join(workDir, 'peer-release.sh'),
+        '--collab-build',
+        'collab-kasadis-gem',
+        '--fleet-socket',
+        socket,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          HOME: dir,
+          PATH: `${bin}:/usr/bin:/bin`,
+          AICO_RELEASES_DIR: releases,
+          AICO_REPO_ROOT: dir,
+          AICO_COLLAB_TEAM_PROJECT: project,
+          TETHER_BIN: join(bin, 'tether'),
+        },
       },
-    },
-  )
-  expect(res.status, res.stderr).toBe(0)
-  // Incomplete cache was replaced cleanly with complete build containing both CLI bundles and portable hook!
+    )
+  const build = (project: string) => {
+    const res = run(project)
+    expect(res.status, res.stderr).toBe(0)
+    const cache = readFileSync(log, 'utf8').trim().split('--collab-build ').at(-1)
+    if (!cache) throw new Error('Missing guest build in deployment call')
+    return cache
+  }
+  return { build, run, config, log }
+}
+
+it('rebuilds and replaces an incomplete cached collab build missing CLI bundles or portable hook', () => {
+  const { build, log } = autoGuest()
+  const cached = build('site')
+  rmSync(join(cached, 'packages/web-server/dist/aico-web-cli.mjs'))
+  rmSync(join(cached, 'packages/web-server/dist/aico-caretaker.mjs'))
+  rmSync(join(cached, '.home/.local/lib/aico/hook/releases'), { recursive: true })
+  expect(build('site')).toBe(cached)
   expect(existsSync(join(cached, 'packages/web-server/dist/aico-web-cli.mjs'))).toBe(true)
   expect(existsSync(join(cached, 'packages/web-server/dist/aico-caretaker.mjs'))).toBe(true)
   const hookId = execFileSync('git', ['-C', cached, 'rev-parse', 'HEAD'], {
@@ -568,4 +586,43 @@ esac
     true,
   )
   expect(readFileSync(log, 'utf8')).toContain(`--collab-build ${cached}`)
+})
+
+it('separates cached guest builds by project and only its configured Team settings', () => {
+  const { build, config, log, run } = autoGuest()
+  expect(build('site')).not.toBe(build('other'))
+  const save = (name: string, projects: object) =>
+    writeFileSync(join(config, name), JSON.stringify({ projects }), { mode: 0o600 })
+  const preset = (cache: string, name: string) =>
+    JSON.parse(readFileSync(join(cache, 'team', name), 'utf8'))
+  const folder = { folderId: '1project-A' }
+  const relay = { origin: 'https://relay.example.org', repoId: 123 }
+  const sites = [{ name: 'Preview', origin: 'https://preview.example.org' }]
+  save('team-drive.json', { site: folder, other: { folderId: '1project-B' } })
+  save('team-relay.json', { site: relay })
+  save('team-review-sites.json', { site: sites })
+  const first = build('site')
+  expect(preset(first, 'team-drive.json')).toEqual({ projects: { site: folder } })
+  expect(preset(first, 'team-relay.json')).toEqual({ projects: { site: relay } })
+  expect(preset(first, 'review-sites.json')).toEqual({ projects: { site: sites } })
+  const other = build('other')
+  expect(other).not.toBe(first)
+  expect(preset(other, 'context.json').project).toBe('other')
+  expect(preset(other, 'team-drive.json')).toEqual({
+    projects: { other: { folderId: '1project-B' } },
+  })
+  for (const name of ['team-relay.json', 'review-sites.json'])
+    expect(existsSync(join(other, 'team', name))).toBe(false)
+  save('team-drive.json', { site: folder })
+  expect(build('site')).toBe(first)
+  save('team-drive.json', {})
+  const withoutDrive = build('site')
+  expect(withoutDrive).not.toBe(first)
+  expect(existsSync(join(withoutDrive, 'team/team-drive.json'))).toBe(false)
+  const before = readFileSync(log, 'utf8')
+  save('team-relay.json', { site: { ...relay, extra: 'fixture-private' } })
+  const bad = run('site')
+  expect(bad.status).not.toBe(0)
+  expect(bad.stderr + bad.stdout).not.toContain('fixture-private')
+  expect(readFileSync(log, 'utf8')).toBe(before)
 })

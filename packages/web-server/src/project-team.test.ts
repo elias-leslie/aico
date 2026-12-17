@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { fingerprint, publicKeyOf } from '@aico/fleet/identity'
 import type { SessionDescriptor } from '@aico/tether-client'
 import { expect, it, onTestFinished, vi } from 'vitest'
+import { WebSocket, WebSocketServer } from 'ws'
 import { WebStore } from './db'
 import { Router } from './http'
 import { signedRecord } from './project-record-format'
@@ -75,6 +76,7 @@ function fixture() {
     hostName: 'alpha' | 'beta',
     options: {
       users?: UserDirectory
+      relayPort?: number
       project?: { id: string; name: string; archived?: boolean; retired_at?: number | null }
     } = {},
   ) {
@@ -111,7 +113,28 @@ function fixture() {
       now: () => clock,
     })
     const receive = vi.fn<(notice: unknown, via: 'local') => unknown>()
-    registerProjectTeam(router, {
+    const file = join(root, 'relay.json')
+    if (options.relayPort)
+      writeFileSync(
+        file,
+        JSON.stringify({
+          projects: {
+            app: { repoId: 1234, origin: 'https://relay.example.org' },
+            broken: { repoId: 5678, origin: 'invalid' },
+            missing: null,
+          },
+        }),
+        { mode: 0o600 },
+      )
+    const team = registerProjectTeam(router, {
+      identity: keys[hostName].privateKey,
+      relay: {
+        file,
+        connect: (_, proof) =>
+          new WebSocket('ws://127.0.0.1:' + options.relayPort, {
+            headers: { 'X-Aico-Proof': proof },
+          }),
+      },
       store,
       hostName,
       dataDir,
@@ -131,6 +154,8 @@ function fixture() {
     })
     await once(server.listen(0, '127.0.0.1'), 'listening')
     onTestFinished(async () => {
+      team.stop()
+      records.stop()
       server.closeAllConnections()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     })
@@ -188,6 +213,14 @@ function fixture() {
 
     return {
       base,
+      start: () => {
+        records.start()
+        team.start()
+      },
+      stop: () => {
+        team.stop()
+        records.stop()
+      },
       store,
       users,
       project,
@@ -209,6 +242,93 @@ function fixture() {
 
   return { hub, devices, keys, fetchFn }
 }
+
+it('keeps local solo messages private after another account joins and the audience changes', async () => {
+  const alpha = await fixture().hub('alpha', { users: new UserDirectory(null) })
+  alpha.local()
+  const me = { ...localOwner, email: null, multiUser: false }
+  const solo = await alpha.request(undefined, me)
+  expect(solo.members).toHaveLength(1)
+  expect(solo.relay).toBeUndefined()
+  await alpha.request({ action: 'send', text: 'Private draft', id: randomUUID() }, me)
+  expect((await alpha.read('', me)).messages[0].text).toBe('Private draft')
+  alpha.users.replace({ users: [owner, editor].map((u) => ({ ...u, email: u.email! })) })
+  expect((await alpha.read('', editor)).messages).toEqual([])
+  expect((await alpha.read('', owner)).messages).toEqual([])
+  expect((await alpha.read('', localOwner)).messages).toMatchObject([{ text: 'Private draft' }])
+  await alpha.request({ action: 'send', text: 'Shared', id: randomUUID() }, editor)
+  expect((await alpha.read('', localOwner)).messages).toHaveLength(2)
+  expect((await alpha.read('', owner)).messages).toMatchObject([{ text: 'Shared' }])
+  await alpha.request(undefined, editor, 409, '/projects/app/team/events?roomId=' + solo.roomId)
+})
+
+it('pushes view invalidations, without message bytes, only while the original audience is authorized', async () => {
+  const alpha = await fixture().hub('alpha')
+  const { roomId } = await alpha.request(undefined, editor)
+  const res = await fetch(alpha.base + '/projects/app/team/events?roomId=' + roomId, {
+    signal: AbortSignal.timeout(5000),
+  })
+  expect(res.headers.get('content-type')).toContain('text/event-stream')
+  const stream = res.body!.getReader()
+  expect(new TextDecoder().decode((await stream.read()).value)).toBe('data: ready\n\n')
+  await alpha.request({ action: 'send', id: randomUUID(), text: 'Private content' })
+  expect(new TextDecoder().decode((await stream.read()).value)).toBe('data: changed\n\n')
+  alpha.users.replace({ users: [{ ...owner, email: owner.email! }] })
+  await alpha.request({ action: 'send', id: randomUUID(), text: 'After revocation' })
+  expect((await stream.read()).done).toBe(true)
+})
+
+it('reconciles signed Git across two hubs on a hint without trusting the relay with content or authority', async () => {
+  const relay = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await once(relay, 'listening')
+  onTestFinished(() => {
+    for (const ws of relay.clients) ws.terminate()
+    relay.close()
+  })
+  const frames: string[] = []
+  relay.on('connection', (ws, req) => {
+    expect(req.headers['x-aico-proof']).toBeTruthy()
+    ws.on('message', (data) => {
+      frames.push(data.toString())
+      for (const other of relay.clients) if (ws !== other) other.send(data.toString())
+    })
+  })
+  const { hub } = fixture()
+  const opts = { relayPort: (relay.address() as AddressInfo).port }
+  const alpha = await hub('alpha', opts)
+  const beta = await hub('beta', opts)
+  alpha.start()
+  beta.start()
+  await vi.waitFor(() => expect(relay.clients.size).toBe(2))
+  await alpha.request({ action: 'heartbeat', active: true, focus: 'Private project focus' }, editor)
+  await vi.waitFor(async () =>
+    expect((await beta.request()).members).toContainEqual(
+      expect.objectContaining({ id: 'ali', state: 'online', focus: null }),
+    ),
+  )
+  await alpha.request({ action: 'send', id: randomUUID(), text: 'A signed message' })
+  await vi.waitFor(
+    async () => expect((await beta.read()).messages[0]?.text).toBe('A signed message'),
+    { timeout: 5000 },
+  )
+  expect(frames.join('')).not.toMatch(/signed message|Private project focus|example.com/)
+  const last = frames.find((x) => JSON.parse(x).tip)
+  expect(last).toBeTruthy()
+  for (const ws of relay.clients) {
+    ws.send(last!)
+    ws.send(JSON.stringify({ ...JSON.parse(last!), tip: 'a'.repeat(40), seq: 123 }))
+  }
+  await beta.request({ action: 'send', id: randomUUID(), text: 'Reply from second hub' })
+  await vi.waitFor(async () => expect((await alpha.read()).messages).toHaveLength(2), {
+    timeout: 5000,
+  })
+  expect((await beta.read()).messages).toHaveLength(2)
+  for (const ws of relay.clients) ws.terminate()
+  await vi.waitFor(async () => expect((await alpha.request()).relay).toBe('fallback'))
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  expect(frames.length).toBeLessThan(12)
+})
 
 it('reads the current synced room on either authorized hub with stable IDs, file names without private URLs, and no mark-read side effects', async () => {
   const { hub, devices, fetchFn } = fixture()
@@ -539,11 +659,13 @@ it('enforces local room audience, authorization, filename sanitization, and neve
   ])
   expect(JSON.stringify(sanitized)).not.toContain('/etc/passwd')
 
-  // Unauthorized collaborators and non-team projects are refused without Setup Assist fallback.
+  // Unauthorized collaborators are refused without Setup Assist fallback.
   await alpha.read('', stranger, 403)
   await alpha.read('', outsider, 403)
   alpha.users.replace({ users: [{ ...owner, email: owner.email! }] })
-  await alpha.read('', localOwner, 403)
+  const alone = await alpha.read('', localOwner)
+  expect(alone.messages.some((m: { id: string }) => m.id === earlyId)).toBe(true)
+  await alpha.read('', editor, 403)
   expect(alpha.store.setupThreads(undefined, 'app')).toHaveLength(1)
 
   // Archived or retired projects are refused.

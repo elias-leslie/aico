@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { build } from 'esbuild'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   collaborationCli,
@@ -130,6 +131,38 @@ it('reports an offline sync as incomplete and keeps record bodies and older vers
   expect(out.mock.calls[1][0]).not.toContain('old')
   expect(await recordRequest('site', 'list', env, undefined, req, { history: true })).toBe(0)
   expect(out.mock.calls[2][0]).toContain('old')
+})
+
+it('drains a long Setup Assist thread into a slow pipe before exiting', async () => {
+  const { openTasksDb, Registry } = await import('@aico/tasks')
+  const tasksDb = join(home, 'tasks.db')
+  const db = openTasksDb(tasksDb)
+  new Registry(db).register({ id: 'site', root: join(home, 'site') })
+  db.close()
+  const id = '12345678-1234-4234-8234-123456789abc'
+  const cli = join(home, 'checks.mjs')
+  // Hold stdout for one event loop turn so the test doesn't depend on OS pipe capacity.
+  await build({
+    entryPoints: [join(import.meta.dirname, 'main.ts')],
+    platform: 'node',
+    format: 'esm',
+    bundle: true,
+    outfile: cli,
+    banner: {
+      js: `globalThis.fetch = async () => {
+        process.stdout.cork()
+        setImmediate(() => process.stdout.uncork())
+        const events = Array.from({length: 200}, (_, i) => ({i, detail: 'x'.repeat(512)}))
+        return Response.json({owner: true, threads: [{id: '${id}', events}]})
+      }`,
+    },
+  })
+  const result = execFileSync(process.execPath, [cli, 'setup-assist', 'show', id], {
+    env: { HOME: home, AICO_TASKS_DB: tasksDb, AICO_PROJECT_ID: 'site', AICO_WEB_PORT: '4040' },
+    encoding: 'utf8',
+    stdio: 'pipe',
+  })
+  expect(JSON.parse(result).events.at(-1)).toEqual({ i: 199, detail: 'x'.repeat(512) })
 })
 
 it('sends setup replies from stdin to the project thread on this hub and prints only a receipt', async () => {

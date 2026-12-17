@@ -29,6 +29,8 @@ import {
   SentAt,
   TeamAvatar,
 } from './TeamConversation'
+import { TeamDrive } from './TeamDrive'
+import { driveLinks, driveText } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
 import { splitTopic } from './TeamTopics'
 import { formatFileSize, isPreviewableImageType } from './team-clipboard'
@@ -389,7 +391,10 @@ export function TeamMessages({
       .slice()
       .reverse()
       .flatMap((page) => page.messages) ?? []
-  const messages = local ? older : [...older, ...recent]
+  const messages = (local ? older : [...older, ...recent]).map((message) => {
+    const text = driveText(message.text, 'href')
+    return text === message.text ? message : { ...message, text }
+  })
   useEffect(() => {
     if (!local && pages.data && team.messages.length) {
       setScrollback((previous) => {
@@ -411,7 +416,11 @@ export function TeamMessages({
         if (sender && sender !== m.author) return false
         if (
           category === 'files' &&
-          !(m.attachments.length || m.remoteFiles?.count)
+          !(
+            m.attachments.length ||
+            m.remoteFiles?.count ||
+            driveLinks(m.text).length
+          )
         )
           return false
         if (category === 'mentions' && !m.notified) return false
@@ -564,6 +573,9 @@ export function TeamMessages({
             >
               Files
             </button>
+            {!local && !team.canSend && (
+              <TeamDrive project={project} team={all} />
+            )}
             {!local && (
               <button
                 type="button"
@@ -712,6 +724,9 @@ export function TeamMessages({
                       {message.notified && <b>Mentioned you</b>}
                     </header>
                     {text && <MessageText text={text} />}
+                    {driveLinks(text).length > 0 && (
+                      <small>Drive access required</small>
+                    )}
                     {mine && message.mentions?.length > 0 && (
                       <small>
                         Notified{' '}
@@ -720,6 +735,9 @@ export function TeamMessages({
                           .map((m) => m.name)
                           .join(', ')}
                       </small>
+                    )}
+                    {team.remote && message.attachments.length > 0 && (
+                      <small>Files on this hub only</small>
                     )}
                     {message.attachments.map((item) => (
                       <FileTile

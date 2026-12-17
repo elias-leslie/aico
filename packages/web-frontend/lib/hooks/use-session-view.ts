@@ -257,7 +257,7 @@ export function useSessionView({
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const queryClient = useQueryClient()
-  const { status, isCollaborator, permissions } = useAuthSession()
+  const { status, isCollaborator, permissions, workProjects } = useAuthSession()
   const isMobile = useMediaQuery(
     '(max-width: 767px), (hover: none) and (pointer: coarse)',
   )
@@ -422,7 +422,12 @@ export function useSessionView({
       return
     }
     if (isCollaborator || !projectPath) {
-      if (project && (!isCollaborator || permissions?.interactiveTerminals)) {
+      if (
+        project &&
+        (!isCollaborator ||
+          permissions?.interactiveTerminals ||
+          workProjects?.includes(project.id))
+      ) {
         // TerminalTabs subscribes later in this same mount.
         queueMicrotask(() => requestNewSession(projectId))
       }
@@ -452,6 +457,7 @@ export function useSessionView({
     panes,
     panesFailed,
     permissions?.interactiveTerminals,
+    workProjects,
     projectId,
     projectPath,
     projects,
@@ -499,7 +505,7 @@ export function useSessionView({
           return
         }
         openNewSession(target.id)
-        if (targetMode !== 'shell') {
+        if (targetMode !== 'shell' && !target.temporary_join) {
           await delay(TMUX_INIT_DELAY_MS)
           await startAgent(target.id)
         }

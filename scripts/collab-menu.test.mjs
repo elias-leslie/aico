@@ -11,6 +11,45 @@ const languageFlags = swift6 ? ['-swift-version', '6'] : []
 const read = (name) => readFileSync(new URL(`../native/lima-host/${name}`, import.meta.url), 'utf8')
 const source = read('AicoMenu.swift')
 
+it('opens local Aico first in SwiftBar and keeps VM controls accessible while stopped', () => {
+  const home = mkdtempSync(join(tmpdir(), 'aico swiftbar-'))
+  try {
+    const tokenFile = join(home, 'fixture')
+    writeFileSync(tokenFile, '')
+    writeFileSync(join(home, 'curl'), '#!/bin/bash\nprintf "%s" "$GUESTS"\n', { mode: 0o700 })
+    const menu = (status, port = '') =>
+      execFileSync('bash', [join(import.meta.dirname, '../native/lima-host/aico-vm.5s.sh')], {
+        encoding: 'utf8',
+        env: {
+          HOME: home,
+          PATH: `${home}:${process.env.PATH}`,
+          AICO_LIMA_HOST_TOKEN_FILE: tokenFile,
+          AICO_HUB_URL: 'https://hub.example.org',
+          AICO_WEB_PORT: port,
+          GUESTS: status ? JSON.stringify({ guests: [{ name: 'collab-test', status }] }) : '',
+        },
+      })
+    const running = menu('running')
+    expect(running.split('\n').find((line) => line.includes('href='))).toContain(
+      'href=http://localhost:3002',
+    )
+    expect(running).toContain('Remote Aico | href=https://hub.example.org')
+    const stopped = menu('stopped')
+    expect(stopped).toContain('Start VM')
+    expect(stopped).toContain('param2=--vm param3=collab-test param4=start')
+    expect(running).toContain('param2=--vm param3=collab-test param4=stop')
+    expect(running).not.toContain('Authorization')
+    expect(stopped).not.toContain('href=http://localhost:3002')
+    const unavailable = menu(null, '3012')
+    expect(unavailable).toContain('VM dashboard unavailable')
+    expect(unavailable).toContain('href=http://localhost:3012')
+    expect(unavailable).not.toContain('Aico Off')
+    expect(menu('running', '3002@remote.example.org')).toContain('href=http://localhost:3002\n')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 it.runIf(hasSwift && process.platform === 'darwin')(
   'type-checks the AppKit menu in the installer’s Swift entry mode',
   () => {

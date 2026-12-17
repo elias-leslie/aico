@@ -1533,6 +1533,271 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
   }
   const put = (value: unknown) => ({ method: 'PUT', body: JSON.stringify(value) })
 
+  const workPane = {
+    pane_type: 'project',
+    pane_name: 'Agent',
+    agent_tool_slug: 'claude',
+    host: machineGrant.host,
+    project_id: machineGrant.project,
+    first_message: 'Check the docs',
+  }
+  const startWork = (changes = {}) => ({
+    method: 'POST',
+    body: JSON.stringify({ ...workPane, ...changes }),
+  })
+  const workChoice = async (
+    hub: Awaited<ReturnType<typeof scopedHub>>,
+    host = machineGrant.host,
+    email = machineGrant.email,
+  ) => {
+    const options = (await (await hub.call(machinePath)).json()) as {
+      choices: { host: string; email: string; project: string; choiceId: string }[]
+    }
+    const choice = options.choices.find(
+      (c) => c.host === host && c.email === email && c.project === machineGrant.project,
+    )
+    if (!choice?.choiceId) throw new Error('Expected a verified VM for this collaborator')
+    return { ...machineGrant, host, email, scope: 'work', choiceId: choice.choiceId }
+  }
+
+  it.each([
+    ['alice@example.com', 'bob@example.com', 'collab-gem', 15],
+    ['bob@example.com', 'alice@example.com', 'collab-away', null],
+  ] as const)(
+    'lets %s grant %s scoped work on %s under the recipient’s own identity',
+    async (owner, email, host, minutes) => {
+      let now = Date.now()
+      const hub = await scopedHub(() => now)
+      const { call, close, connect, users, tether, signIn, store, typed } = hub
+      const project = machineGrant.project
+      const remote = host !== machineGrant.host
+      try {
+        const guest = users.list().find((u) => u.email === machineGrant.email)
+        if (!guest?.permissions) throw new Error('Missing guest')
+        users.replace({
+          users: [
+            { email: owner, name: 'Owner', role: 'owner' },
+            {
+              ...guest,
+              email,
+              permissions: { ...guest.permissions, projects: 'all', hosts: 'all' },
+            },
+          ],
+        })
+        tether.hostname = machineGrant.host
+        const otherHost = 'collab-away'
+        const peer = {
+          name: otherHost,
+          hostname: otherHost,
+          state: 'connected',
+          ssh: otherHost,
+          sessions: 0,
+          machineFingerprint: 'b'.repeat(64),
+        }
+        tether.hostRows = [peer]
+        tether.hostProjects[otherHost] = tether.projectList
+        store.setSessionOwner('aaaa1111', owner, 'Owner')
+        if (remote) tether.add({ id: 'aaaa1111', projectId: project, host })
+        signIn(owner)
+        const work = { ...(await workChoice(hub, host, email)), minutes }
+        expect((await call(machinePath, put(work))).status).toBe(200)
+        const [grant] = store.machineShares()
+        expect(grant).toMatchObject({ scope: 'work', grantor: owner, email, host, project })
+        signIn(email)
+        expect(await (await call('/api/auth/session')).json()).toMatchObject({
+          email,
+          permissions: { interactiveTerminals: false },
+          workProjects: [project],
+        })
+        expect(await (await call('/api/session-hosts?placement=1')).json()).toMatchObject({
+          hostname: remote ? null : host,
+          items: remote ? [{ name: host }] : [],
+          work: [{ host, project, expiresAt: grant.expiresAt }],
+        })
+        const placementPath = `/v1/projects?placement=1${remote ? `&host=${host}` : ''}`
+        tether.hostAnswers.set(`GET ${placementPath}`, {
+          status: 200,
+          body: {
+            projects: [{ id: project }, { id: 'other' }],
+            capacity: { cpu: 2, memory: 1024 ** 3 },
+          },
+        })
+        const compare = await call('/api/session-hosts', put({ order: [], bestAvailable: true }))
+        expect(await compare.json()).toMatchObject({
+          ranked: [{ host, projects: [project], measured: true }],
+        })
+        expect(
+          tether.callsOf('request').filter(([, path]) => String(path).includes('placement=1')),
+        ).toEqual([['GET', placementPath, undefined]])
+        for (const changes of [
+          { host: remote ? machineGrant.host : otherHost },
+          { host: undefined },
+          { host, project_id: 'private-proj' },
+          { host, pane_type: 'adhoc', project_id: undefined },
+          { host, resume_id: '12345678' },
+          { host, continue_from: 'aaaa1111' },
+          { host, working_dir: '/other' },
+        ])
+          expect((await call('/api/panes', startWork(changes))).status).toBe(403)
+
+        const response = await call(
+          '/api/panes',
+          startWork({ host, ownerEmail: owner, visibility: 'owner', allowedProjects: null }),
+        )
+        expect(response.status).toBe(200)
+        const { sessions } = (await response.json()) as { sessions: { id: string; mode: string }[] }
+        expect(sessions).toHaveLength(2)
+        const creates = tether
+          .callsOf('request')
+          .filter(([method, path]) => method === 'POST' && path === '/v1/sessions')
+          .map(([, , body]) => body)
+        expect(creates).toHaveLength(2)
+        for (const input of creates) {
+          expect(input).toMatchObject({
+            ownerEmail: email,
+            visibility: 'collaborator',
+            allowedProjects: [project],
+            projectId: project,
+            ...(remote && { host }),
+          })
+          expect(input).not.toHaveProperty('accountId')
+        }
+        expect(creates[1]).toMatchObject({ initialPrompt: workPane.first_message })
+        const agent = sessions.find((s) => s.mode === 'claude')
+        if (!agent) throw new Error('Missing new agent')
+        expect(agent).toMatchObject({
+          owner_email: email,
+          temporary_join: true,
+          can_end: false,
+          asks: [],
+        })
+        expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
+        const shared = connect()
+        expect(await nextControl(shared)).toMatchObject({ access_mode: 'watch', can_join: true })
+        const ws = connect(agent.id)
+        expect(await nextControl(ws)).toMatchObject({
+          access_mode: 'interactive',
+          can_join: true,
+          session_owner: { email },
+        })
+        const input = nextControl(ws, 'pong')
+        ws.send('next task')
+        ws.send(JSON.stringify({ __ctrl: true, probe: true }))
+        await input
+        expect(typed).toEqual(['next task'])
+        const disconnected = [once(ws, 'close'), once(shared, 'close')]
+        signIn(owner)
+        if (minutes) {
+          now += minutes * 60_000
+          await call(machinePath)
+        } else {
+          expect((await call(machinePath, put({ revoke: grant.id }))).status).toBe(200)
+        }
+        for (const closed of disconnected) expect((await closed)[0]).toBe(4003)
+        expect(tether.sessions.has(agent.id)).toBe(true)
+        signIn(email)
+        expect((await call('/api/panes', startWork({ host }))).status).toBe(403)
+        expect((await call('/api/session-hosts')).status).toBe(403)
+        expect((await call('/api/sessions/' + agent.id)).status).toBe(403)
+        expect((await once(connect(agent.id), 'close'))[0]).toBe(4003)
+        expect(await (await call('/api/panes')).json()).toMatchObject({
+          workAccess: { email, projects: [] },
+        })
+      } finally {
+        await close()
+      }
+    },
+  )
+
+  it('shares one roster read across simultaneous launches but rejects stale results', async () => {
+    const hub = await scopedHub()
+    const { tether, signIn, call, close, sessionControl, users, store } = hub
+    const { email, host, project } = machineGrant
+    try {
+      tether.hostname = host
+      signIn('owner@example.com')
+      expect((await call(machinePath, put(await workChoice(hub)))).status).toBe(200)
+      const guest = users.resolve({ viaCloudflare: true, email })
+      if (!guest.ok) throw new Error('Expected a guest account')
+      const launch = () => sessionControl.authorizeLaunch(guest.user, project, host)()
+      const roster = vi.mocked(tether.hostRoster).mockClear()
+      await Promise.all([launch(), launch(), sessionControl.refreshMachines()])
+      expect(roster).toHaveBeenCalledTimes(1)
+
+      const stale = launch()
+      sessionControl.machineState(host, 'disconnected')
+      await expect(stale).rejects.toThrow('Sharing changed')
+      expect(sessionControl.work(guest.user)).toEqual([])
+      sessionControl.machineState(host, 'connected')
+      await sessionControl.refreshMachines()
+      expect(roster).toHaveBeenCalledTimes(3)
+
+      const pending = launch()
+      sessionControl.machineState(host, 'identity_changed')
+      await expect(pending).rejects.toThrow('Sharing changed')
+      expect(store.machineShares()).toEqual([])
+    } finally {
+      await close()
+    }
+  })
+
+  it('checks the approved VM and the work grant again between shell and agent launch', async () => {
+    const hub = await scopedHub()
+    const { tether, signIn, call, close, sessionControl } = hub
+    try {
+      tether.hostname = machineGrant.host
+      signIn('owner@example.com')
+      const work = await workChoice(hub)
+      expect((await call(machinePath, put({ ...work, scope: 'other' }))).status).toBe(422)
+      expect((await call(machinePath, put({ ...work, choiceId: 'stale' }))).status).toBe(409)
+      expect((await call(machinePath, put(work))).status).toBe(200)
+      const request = tether.request.bind(tether)
+      vi.spyOn(tether, 'request').mockImplementation(async (method, path, body) => {
+        const result = await request(method, path, body)
+        if (method === 'POST' && path === '/v1/sessions')
+          sessionControl.machineState(machineGrant.host, 'identity_changed')
+        return result
+      })
+      signIn(machineGrant.email)
+      expect((await call('/api/panes', startWork())).status).toBe(403)
+      expect(tether.callsOf('request').filter(([method]) => method === 'POST')).toHaveLength(1)
+      expect(tether.sessions.size).toBe(3)
+    } finally {
+      await close()
+    }
+  })
+
+  it('downgrades to Join immediately, preserving the owner’s shared terminal only', async () => {
+    const hub = await scopedHub()
+    const { tether, call, close, connect, signIn, store } = hub
+    try {
+      tether.hostname = machineGrant.host
+      const owner = 'owner@example.com'
+      store.setSessionOwner('aaaa1111', owner, 'Owner')
+      signIn(owner)
+      const work = await workChoice(hub)
+      expect((await call(machinePath, put(work))).status).toBe(200)
+      signIn(machineGrant.email)
+      const created = await call('/api/panes', startWork())
+      const { sessions } = (await created.json()) as { sessions: { id: string }[] }
+      const joined = connect()
+      expect(await nextControl(joined)).toMatchObject({ can_join: true })
+      const ws = connect(sessions[0].id)
+      expect(await nextControl(ws)).toMatchObject({ access_mode: 'interactive' })
+      const closed = once(ws, 'close')
+      signIn(owner)
+      expect((await call(machinePath, put({ ...work, scope: 'join' }))).status).toBe(200)
+      expect((await closed)[0]).toBe(4003)
+      expect(joined.readyState).toBe(WebSocket.OPEN)
+      signIn(machineGrant.email)
+      expect((await call('/api/panes', startWork())).status).toBe(403)
+      expect((await call('/api/sessions/' + sessions[0].id)).status).toBe(403)
+      expect((await call('/api/sessions/aaaa1111')).status).toBe(200)
+    } finally {
+      await close()
+    }
+  })
+
   it('keeps machine grants local to their owning hub on the standby', async () => {
     const { signIn, call, close, store } = await scopedHub(Date.now, true)
     try {

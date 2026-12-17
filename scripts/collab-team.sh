@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 die() { printf 'Collab team: %s\n' "$1" >&2; exit 1; }
-usage='Use --pack DIR --root ROOT --project ID [--review-sites FILE], or --check|--preflight|--apply|--rollback DIR --root ROOT'
+usage='Use --pack DIR --root ROOT --project ID [--review-sites FILE] [--team-drive FILE] [--team-relay FILE], or --check|--preflight|--apply|--rollback DIR --root ROOT'
 [[ ${3:-} == --root && -n ${2:-} && -d ${4:-} ]] || die "$usage"
 root=$(realpath -- "$4")
 [[ ! -L $2 ]] || die "Expected a team directory, not a link."
@@ -15,7 +15,7 @@ adapters="$root/scripts/collab-adapters.sh"
 export PATH="$HOME/.local/bin:/snap/bin:$PATH"
 
 if [[ $1 == --pack ]]; then
-  [[ ( $# == 6 || ( $# == 8 && $7 == --review-sites && -n $8 ) ) && ${5:-} == --project && -n ${6:-} ]] || die "$usage"
+  [[ ${5:-} == --project && -n ${6:-} ]] || die "$usage"
   [[ ! -e $team ]] || die "Choose a new export directory."
   dest=$team
   mkdir -p -- "$(dirname "$dest")"
@@ -25,11 +25,16 @@ if [[ $1 == --pack ]]; then
   # A parent default ACL can grant group access despite the private umask.
   chmod 600 "$team/context.json"
   "$context" prompt team check --project "$6" --file "$team/context.json"
-  if [[ $# == 8 ]]; then
-    python3 "$root/scripts/collab_release_pack.py" --source "$8" --context "$team/context.json" \
-      --out "$team/review-sites.json"
-    chmod 600 "$team/review-sites.json"
-  fi
+  shift 6
+  while (( $# )); do
+    [[ $1 =~ ^--(review-sites|team-drive|team-relay)$ && -n ${2:-} ]] || die "$usage"
+    preset="$team/${1#--}.json"
+    [[ ! -e $preset ]] || die "Specify each Team setting once."
+    python3 "$root/scripts/collab_release_pack.py" --source "$2" --context "$team/context.json" \
+      --kind "${1#--}" --out "$preset"
+    chmod 600 "$preset"
+    shift 2
+  done
   python3 "$tools" pack --out "$team/toolkit"
   mv -T -- "$team" "$dest"
   trap - EXIT

@@ -68,14 +68,22 @@ export interface HostRoster {
   items: HostChoice[]
   order?: string[]
   orderUnavailable?: boolean
+  bestAvailable?: boolean
+  ranked?: { host: string; projects: string[]; measured: boolean }[]
   unlinked?: string[]
+  /** Restricted to these live machine grants when present. */
+  work?: { host: string; project: string; expiresAt: number | null }[]
 }
 
 /** The launch picker uses an account-specific roster, separate from host administration. */
 export function useHosts(enabled = true, watch = false, account?: string) {
   const client = useQueryClient()
   const scoped = account !== undefined
-  const queryKey = scoped ? ['session-hosts', account] : ['hosts']
+  // The dialogs can stay mounted while closed. Reattach on every open so
+  // isFetchedAfterMount waits for a new roster before offering cached choices.
+  const queryKey = scoped
+    ? ['session-hosts', enabled ? account : null]
+    : ['hosts']
   const query = useQuery({
     queryKey,
     queryFn: ({ signal }) =>
@@ -98,14 +106,20 @@ export function useHosts(enabled = true, watch = false, account?: string) {
     hosts: query.data?.items ?? [],
     order: query.data?.order ?? [],
     orderUnavailable: query.data?.orderUnavailable === true,
+    bestAvailable: query.data?.bestAvailable === true,
+    ranked: query.data?.ranked ?? [],
     unlinked: query.data?.unlinked ?? [],
-    saveOrder: async (order: string[]) => {
+    work: query.data?.work,
+    saveOrder: async (order: string[], bestAvailable = false) => {
       const updated = await apiFetch<HostRoster>(
         '/api/session-hosts',
         {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ order }),
+          body: JSON.stringify({
+            order,
+            ...(bestAvailable && { bestAvailable }),
+          }),
         },
         'Couldn’t save the preferred order',
       )

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -9,7 +10,10 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Attention } from '@/lib/attention'
 import { resetPinnedSessionsForTest } from '@/lib/frame/pinned-sessions'
-import { resetAuthSessionForTest } from '@/lib/hooks/use-auth-session'
+import {
+  resetAuthSessionForTest,
+  updateWorkAccess,
+} from '@/lib/hooks/use-auth-session'
 import type { ProjectSummary } from '@/lib/projects'
 import type { AdHocSlot } from '@/lib/utils/slot'
 import { SLOT_BASE } from '@/test-stubs/session-fixtures'
@@ -349,6 +353,44 @@ describe('ProjectsSection', () => {
       }),
     )
     expect(hooks.openFrame).toHaveBeenCalledWith('/projects?id=docs&settings=1')
+  })
+
+  it('updates the signed-in collaborator’s project launch actions as work access changes', async () => {
+    const email = 'partner@example.test'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          enabled: true,
+          role: 'collaborator',
+          email,
+          workProjects: ['docs'],
+          permissions: { interactiveTerminals: false },
+        }),
+      ),
+    )
+    setAttention({ a: state('working') })
+    render(
+      <ProjectsSection
+        slots={[slot('a', 'Tray fix', 'aico')]}
+        onSelect={vi.fn()}
+      />,
+    )
+    await screen.findByRole('button', { name: 'My machines' })
+    fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
+    const launch = () =>
+      screen.queryByRole('button', { name: 'New session in Docs' })
+    expect(launch()).toBeVisible()
+    act(() => updateWorkAccess('other@example.test', []))
+    expect(launch()).toBeVisible()
+    act(() => updateWorkAccess(email, ['aico']))
+    expect(launch()).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Aico' }))
+    expect(
+      screen.getByRole('menuitem', { name: 'New session here' }),
+    ).toBeVisible()
+    act(() => updateWorkAccess(email, []))
+    expect(screen.queryByRole('button', { name: 'My machines' })).toBeNull()
   })
 
   it('hides project settings and session creation for a view-only collaborator', async () => {

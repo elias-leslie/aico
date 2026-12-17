@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -23,6 +24,11 @@ beforeEach(() => {
   team = join(root, 'team')
   trace = join(root, 'trace')
   mkdirSync(join(root, 'packages/web-server/scripts'), { recursive: true })
+  mkdirSync(join(root, 'packages/shared/data'), { recursive: true })
+  copyFileSync(
+    fileURLToPath(new URL('../packages/shared/data/secret-shapes.json', import.meta.url)),
+    join(root, 'packages/shared/data/secret-shapes.json'),
+  )
   mkdirSync(join(root, 'scripts'))
   copyFileSync(
     fileURLToPath(new URL('./collab_release_pack.py', import.meta.url)),
@@ -91,9 +97,14 @@ function steps() {
 }
 
 it('packs without reading a personal profile and preflights without changing the guest', () => {
+  const config = join(root, '.config/aico')
+  mkdirSync(config, { recursive: true })
+  for (const name of ['team-drive.json', 'team-relay.json'])
+    writeFileSync(join(config, name), 'leave this alone', { mode: 0o600 })
   const packed = run('--pack')
   expect(packed.status, packed.stderr).toBe(0)
-  expect(existsSync(join(team, 'review-sites.json'))).toBe(false)
+  for (const name of ['review-sites.json', 'team-drive.json', 'team-relay.json'])
+    expect(existsSync(join(team, name))).toBe(false)
   expect(run('--pack').status).not.toBe(0)
   expect(run('--check').status).toBe(0)
   expect(steps()).toEqual([
@@ -108,7 +119,7 @@ it('packs without reading a personal profile and preflights without changing the
   expect(steps().slice(-4)).toEqual(['adapters --apply', 'status', 'apply', 'tools apply'])
 })
 
-it('exports only the selected project from an explicitly supplied preview settings file', () => {
+it('packs only the selected project from each explicitly supplied Team settings file', () => {
   const file = join(root, 'review sites.json')
   const sites = [
     { name: 'Shared preview', origin: 'https://preview.example.org', branch: 'review/landing' },
@@ -120,16 +131,60 @@ it('exports only the selected project from an explicitly supplied preview settin
     JSON.stringify({ projects: { site: sites, other: [{ private: 'irrelevant' }] } }),
     { mode: 0o600 },
   )
+  const drive = join(root, 'drive settings.json')
+  const relay = join(root, 'relay settings.json')
+  const folder = { folderId: '1folder-A' }
+  const endpoint = { origin: 'https://relay.example.org', repoId: 128 }
+  for (const [path, site] of [
+    [drive, folder],
+    [relay, endpoint],
+  ])
+    writeFileSync(path, JSON.stringify({ projects: { site, other: { private: 'irrelevant' } } }), {
+      mode: 0o600,
+    })
   // Inherited filesystem permissions can override the packer's umask.
   const acl = spawnSync('setfacl', ['-m', 'd:g::rwx,d:m::rwx', root])
   if (!acl.error) expect(acl.status).toBe(0)
-  const result = run('--pack', {}, ['--review-sites', file])
+  const result = run('--pack', {}, [
+    '--team-relay',
+    relay,
+    '--review-sites',
+    file,
+    '--team-drive',
+    drive,
+  ])
   expect(result.status, result.stderr).toBe(0)
-  for (const name of ['context.json', 'review-sites.json'])
+  for (const name of ['context.json', 'review-sites.json', 'team-drive.json', 'team-relay.json'])
     expect(statSync(join(team, name)).mode & 0o777).toBe(0o600)
   expect(JSON.parse(readFileSync(join(team, 'review-sites.json'), 'utf8'))).toEqual({
     projects: { site: sites },
   })
+  expect(JSON.parse(readFileSync(join(team, 'team-drive.json'), 'utf8'))).toEqual({
+    projects: { site: folder },
+  })
+  expect(JSON.parse(readFileSync(join(team, 'team-relay.json'), 'utf8'))).toEqual({
+    projects: { site: endpoint },
+  })
+})
+
+it('rejects ambiguous or unsafe inputs without publishing a partial Team export', () => {
+  const drive = join(root, 'drive.json')
+  const relay = join(root, 'relay.json')
+  writeFileSync(drive, JSON.stringify({ projects: { site: { folderId: '1folder-A' } } }), {
+    mode: 0o600,
+  })
+  writeFileSync(relay, JSON.stringify({ projects: { other: { repoId: 23 } } }), { mode: 0o600 })
+  symlinkSync(drive, `${drive}.link`)
+  for (const args of [
+    ['--team-drive', drive, '--team-relay', relay],
+    ['--team-drive', drive, '--team-drive', drive],
+    ['--team-drive', `${drive}.link`],
+    ['--team-drive'],
+    ['--unknown', drive],
+  ]) {
+    expect(run('--pack', {}, args).status).not.toBe(0)
+    expect(existsSync(team)).toBe(false)
+  }
 })
 
 it('restores only a changed team transaction if toolkit activation fails', () => {

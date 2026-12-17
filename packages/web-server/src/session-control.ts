@@ -39,10 +39,12 @@ export class SessionControl {
   private readonly revisions = new Map<string, number>()
 
   private machines?: MachineSharing
+  private terminalStore?: WebStore
 
   constructor(private readonly boundary: InteractiveHostBoundary) {}
 
   registerMachines(router: Router, options: SharingOptions) {
+    this.terminalStore = options.store
     this.machines = new MachineSharing(
       options,
       this.boundary.localHostName,
@@ -51,12 +53,40 @@ export class SessionControl {
     this.machines.register(router)
   }
 
+  terminalOwner(id: string) {
+    return this.terminalStore?.sessionOwner(id, true)
+  }
+
   machineState(host: string, state: unknown) {
     this.machines?.machineState(host, state)
   }
 
   refreshMachines() {
     return this.machines?.reconcile()
+  }
+
+  // Only expose the recipient's destinations, never the grant or machine key.
+  work(user: RequestUser | undefined) {
+    if (!user?.multiUser || user.role !== 'collaborator' || user.permissions.interactiveTerminals)
+      return []
+    return (this.machines?.work(user) ?? []).map(({ host, project, expiresAt }) => ({
+      host,
+      project,
+      expiresAt,
+    }))
+  }
+
+  // Bind every create in a pane to the same grant, including the agent after
+  // its shell. Recheck after slow lookups and just before dispatch to Tether.
+  authorizeLaunch(user: RequestUser, project: string, host: string) {
+    const machines = this.machines
+    const grant = machines?.work(user).find((g) => g.host === host && g.project === project)
+    if (!machines || !grant)
+      throw new HttpError(403, 'This project and machine are not shared for new sessions.')
+    return async () => {
+      if (!(await machines.refresh()) || !machines.work(user).includes(grant))
+        throw new HttpError(403, 'Sharing changed. Check which machines are available.')
+    }
   }
 
   stop() {
@@ -156,7 +186,7 @@ export class SessionControl {
         throw new HttpError(404, 'Choose a current collaborator')
       if (!sessions) return null
       const rows = new Map<string, Share>()
-      const owners = store.sessionOwners()
+      const owners = store.sessionOwners(true)
       const linked = new Set(store.listLinks().map((link) => link.session_id))
       for (const session of sessions) {
         const { id, generation, projectId: project } = session

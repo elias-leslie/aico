@@ -5,6 +5,7 @@
     "packages/web-server/src/caretaker-main.ts",
     "scripts/live/coordinator-context.mjs",
     "scripts/perf-bench.cjs",
+    "scripts/team-relay/config.mjs",
     "scripts/setup-assist-connect.mjs",
     "scripts/setup-assist-guest.mjs",
     "scripts/setup-assist-pack.mjs",

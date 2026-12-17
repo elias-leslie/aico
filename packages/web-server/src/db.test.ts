@@ -46,16 +46,32 @@ describe('WebStore', () => {
       hostname: 'guest-vm',
       machineFingerprint: 'a'.repeat(64),
       project: 'shared',
+      scope: 'join' as const,
       grantedAt: 1000,
       expiresAt: 2000,
     }
-    const standing = { ...timed, id: 'standing', project: 'other', expiresAt: null }
+    const standing = {
+      ...timed,
+      id: 'standing',
+      project: 'other',
+      expiresAt: null,
+      scope: 'work' as const,
+    }
     let hub = new WebStore(path)
     try {
       hub.setMachineShare(timed)
       hub.setMachineShare(standing)
+      hub.setSessionOwner('s1', timed.email, 'Partner', true)
       hub.close()
       hub = new WebStore(path)
+      expect(hub.sessionOwner('s1')).toBeNull()
+      expect(hub.sessionOwners().has('s1')).toBe(false)
+      expect(hub.sessionOwner('s1', true)).toEqual({
+        email: timed.email,
+        name: 'Partner',
+        machineScoped: true,
+      })
+      expect(hub.sessionOwners(true).get('s1')).toEqual(hub.sessionOwner('s1', true))
       expect(hub.machineShares()).toEqual(expect.arrayContaining([timed, standing]))
       hub.deleteMachineShare(standing.id)
       const renewed = { ...timed, id: 'renewed', expiresAt: 3000 }
@@ -65,6 +81,24 @@ describe('WebStore', () => {
       expect(changesSince(hub.syncHandle(), 0, 100).rows).toEqual([])
     } finally {
       hub.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps pre-upgrade machine shares Join-only', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-machine-upgrade-'))
+    const path = join(dir, 'web.db')
+    const hub = new WebStore(path)
+    hub.close()
+    const old = openPrivateDb(path)
+    old.exec(`ALTER TABLE machine_shares DROP COLUMN scope;
+      INSERT INTO machine_shares VALUES ('old','owner','guest','vm','vm','key','project',NULL,1000)`)
+    old.close()
+    const upgraded = new WebStore(path)
+    try {
+      expect(upgraded.machineShares()).toMatchObject([{ id: 'old', scope: 'join' }])
+    } finally {
+      upgraded.close()
       rmSync(dir, { recursive: true, force: true })
     }
   })

@@ -10,6 +10,10 @@ import type { SessionMachine } from '@/lib/hooks/use-session-machines'
 import kit from './settings/kit.module.css'
 
 const endpoint = '/api/collab/machine-sharing'
+const access = new Map([
+  ['join', 'Join my sessions'],
+  ['work', 'Join and start sessions'],
+])
 const durations = new Map([
   ['15', '15 minutes'],
   ['60', '1 hour'],
@@ -20,13 +24,29 @@ const durations = new Map([
 ])
 
 type Scope = { host: string; project: string; email: string }
-type Grant = Scope & { id: string; hostname: string; expiresAt: number | null }
+type Grant = Scope & {
+  id: string
+  hostname: string
+  expiresAt: number | null
+  scope: 'join' | 'work'
+}
 type Sharing = {
   standby?: boolean
-  choices: (Scope & { hostname: string; name: string })[]
+  choices: (Scope & {
+    hostname: string
+    name: string
+    choiceId?: string
+    alreadyLaunches?: boolean
+  })[]
   grants: Grant[]
 }
-type Change = (Scope & { minutes: number | null }) | { revoke: string }
+type Change =
+  | (Scope & {
+      minutes: number | null
+      scope?: 'work' | 'join'
+      choiceId?: string
+    })
+  | { revoke: string }
 
 function pick(options: Map<string, string>, value?: string) {
   if (value) return options.has(value) ? value : ''
@@ -52,6 +72,10 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
   const [expanded, setExpanded] = useState(false)
   const panel = useId()
   const [picked, setPicked] = useState<Partial<Scope>>({})
+  const [pickedAccess, setPickedAccess] = useState<{
+    id: string
+    scope: 'join' | 'work'
+  }>()
   const [duration, setDuration] = useState('60')
   const now = useClock()
   const sharing = useQuery({
@@ -78,6 +102,7 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
     async onSuccess(next) {
       await client.cancelQueries({ queryKey: key })
       client.setQueryData(key, next)
+      setPickedAccess(undefined)
     },
     onError: () => void sharing.refetch(),
   })
@@ -103,10 +128,19 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
       .map((c) => [c.email, c.name ? c.name + ' · ' + c.email : c.email]),
   )
   const email = pick(people, picked.email)
+  const choice = choices.find(
+    (c) => c.host === host && c.project === project && c.email === email,
+  )
+  const choiceId = choice?.choiceId
   const previous = grants.find(
     (g) => g.host === host && g.project === project && g.email === email,
   )
   const minutes = duration === 'standing' ? null : Number(duration)
+  const scope =
+    pickedAccess && pickedAccess.id === choiceId
+      ? pickedAccess.scope
+      : (previous?.scope ?? 'join')
+  const sameScope = (previous?.scope ?? 'join') === scope
   const busy = change.isPending || sharing.isFetching
   function field(
     label: string,
@@ -122,7 +156,10 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
           disabled={busy || !options.size}
           onChange={(event) => {
             change.reset()
-            if (options !== durations) setDuration('60')
+            if (options !== durations && options !== access) {
+              setDuration('60')
+              setPickedAccess(undefined)
+            }
             set(event.target.value)
           }}
         >
@@ -176,6 +213,11 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
               <p className="text-xs text-(--mist)">
                 {g.project} · {g.hostname || g.host}
               </p>
+              <p className="text-xs text-(--mist)">
+                {g.scope === 'work'
+                  ? 'Can join and start sessions'
+                  : 'Can join your sessions'}
+              </p>
               <p className="text-xs text-(--lantern)">{expires(g.expiresAt)}</p>
             </div>
             <button
@@ -215,6 +257,14 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
               {field('Collaborator', people, email, (value) =>
                 setPicked({ host, project, email: value }),
               )}
+              {choiceId &&
+                !choice.alreadyLaunches &&
+                field('Access', access, scope, (value) =>
+                  setPickedAccess({
+                    id: choiceId,
+                    scope: value === 'work' ? 'work' : 'join',
+                  }),
+                )}
               {field('Duration', durations, duration, setDuration)}
               <p className="wrap-anywhere text-[13px]">
                 {email ? (
@@ -226,6 +276,19 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
                   'Share control of your current and future project sessions on one VM.'
                 )}
               </p>
+              {scope === 'work' && (
+                <p className="text-[13px]">
+                  They can also start agents and shells for this project and
+                  send tasks under their own Aico name. Provider sign-in stays
+                  manual.
+                </p>
+              )}
+              {choice?.alreadyLaunches && (
+                <p className="text-[13px]">
+                  They already have permission to start sessions. Stopping
+                  sharing here won’t remove that permission.
+                </p>
+              )}
               <p className="text-[13px] text-(--mist)">
                 They can run commands as the VM user and use that account’s
                 files and sign-ins, even outside the project.
@@ -236,11 +299,25 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
                 disabled={
                   busy ||
                   !email ||
-                  (previous?.expiresAt === null && minutes === null)
+                  (sameScope &&
+                    previous?.expiresAt === null &&
+                    minutes === null)
                 }
-                onClick={() => change.mutate({ host, project, email, minutes })}
+                onClick={() =>
+                  change.mutate({
+                    host,
+                    project,
+                    email,
+                    minutes,
+                    ...(choiceId && { choiceId, scope }),
+                  })
+                }
               >
-                {previous ? 'Update duration' : 'Share sessions'}
+                {previous
+                  ? sameScope
+                    ? 'Update duration'
+                    : 'Update access'
+                  : 'Share sessions'}
               </button>
             </div>
           ) : (

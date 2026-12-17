@@ -474,11 +474,16 @@ CREATE TABLE IF NOT EXISTS team_reads (
   PRIMARY KEY (scope,reader,message)
 );
 
--- Terminal sharing is authorized by this hub only. Never replicate grants to another hub.
+-- Sharing is authorized by this hub only. Never replicate grants to another hub.
 CREATE TABLE IF NOT EXISTS machine_shares (
   id TEXT PRIMARY KEY, grantor TEXT NOT NULL, email TEXT NOT NULL,
   host TEXT NOT NULL, hostname TEXT NOT NULL, machine_fingerprint TEXT NOT NULL, project TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'join' CHECK (scope IN ('join','work')),
   expires_at INTEGER, granted_at INTEGER NOT NULL, UNIQUE(grantor,email,host,project)
+);
+-- The creator's identity must not confer permanent ownership or travel to a standby.
+CREATE TABLE IF NOT EXISTS machine_session_owners (
+  session_id TEXT PRIMARY KEY, owner_email TEXT NOT NULL, owner_name TEXT NOT NULL
 );
 
 -- Local support conversations are never replicated into project records or Team.
@@ -529,8 +534,11 @@ CREATE TABLE IF NOT EXISTS project_settings (
 
 // Signed messages belong to their approved repository audience. Local ones
 // additionally require the exact account that could read them when sent.
+export type TeamViewer = string | readonly [string, string]
+const viewers = (viewer: TeamViewer) => (typeof viewer === 'string' ? [viewer, viewer] : viewer)
+
 const teamVisibility = `(m.version IS NOT NULL OR EXISTS (
-  SELECT 1 FROM team_local_audience AS a WHERE a.scope=m.scope AND a.viewer=? AND a.message=m.id
+  SELECT 1 FROM team_local_audience AS a WHERE a.scope=m.scope AND a.viewer IN (?,?) AND a.message=m.id
 ))`
 
 export interface TeamMessage {
@@ -601,6 +609,20 @@ export interface ProjectSettings {
 export interface SessionOwner {
   email: string
   name: string
+  machineScoped?: boolean
+}
+
+const SESSION_OWNERS = `SELECT session_id, owner_email, owner_name, 0 AS scoped
+  FROM session_owners WHERE deleted = 0`
+const TERMINAL_OWNERS = `${SESSION_OWNERS} UNION ALL
+  SELECT session_id, owner_email, owner_name, 1 AS scoped FROM machine_session_owners`
+
+function sessionOwnerRow(row: Row): SessionOwner {
+  return {
+    email: String(row.owner_email),
+    name: String(row.owner_name),
+    ...(row.scoped === 1 && { machineScoped: true }),
+  }
 }
 
 export interface MachineShare {
@@ -611,6 +633,7 @@ export interface MachineShare {
   hostname: string
   machineFingerprint: string
   project: string
+  scope: 'join' | 'work'
   expiresAt: number | null
   grantedAt: number
 }
@@ -961,6 +984,15 @@ export class WebStore {
         if (this.meta('db_id') === null) this.setMeta('db_id', randomUUID())
         if (this.meta('seq') === null) this.setMeta('seq', '0')
         this.setMeta('host_name', this.hostName)
+        // Local grants are outside the replicated schema. Keep existing grants Join-only.
+        if (
+          !this.db
+            .prepare("SELECT 1 FROM pragma_table_info('machine_shares') WHERE name = 'scope'")
+            .get()
+        )
+          this.db.exec(
+            "ALTER TABLE machine_shares ADD COLUMN scope TEXT NOT NULL DEFAULT 'join' CHECK (scope IN ('join','work'))",
+          )
         // A new file starts at version 1 (SCHEMA above) and climbs like an old one.
         for (let from = Number(version ?? 1); from < SCHEMA_VERSION; from += 1) {
           if (from === 7) this.migrateProjectBilling()
@@ -1498,12 +1530,19 @@ export class WebStore {
     return new Map(rows.map((row) => [String(row.session_id), Number(row.seen_at)]))
   }
 
-  /** Record which user started a session (synced across peer hubs). */
-  setSessionOwner(sessionId: string, email: string, name: string): void {
+  /** Work-grant launches and their permissions stay on the granting hub. */
+  setSessionOwner(sessionId: string, email: string, name: string, machineScoped = false): void {
     const normalized = email.trim().toLowerCase()
     const label = name.trim() || normalized
     if (!normalized) return
+    if (machineScoped) {
+      this.db
+        .prepare('INSERT OR REPLACE INTO machine_session_owners VALUES (?, ?, ?)')
+        .run(sessionId, normalized, label)
+      return
+    }
     this.transaction(() => {
+      this.db.prepare('DELETE FROM machine_session_owners WHERE session_id = ?').run(sessionId)
       const existing = this.db
         .prepare('SELECT session_id FROM session_owners WHERE session_id = ?')
         .get(sessionId)
@@ -1523,25 +1562,21 @@ export class WebStore {
     })
   }
 
-  sessionOwner(sessionId: string): SessionOwner | null {
+  /** Only terminal paths that enforce the machine grant should include scoped creators. */
+  sessionOwner(sessionId: string, includeMachineScoped = false): SessionOwner | null {
     const row = this.db
       .prepare(
-        'SELECT owner_email, owner_name FROM session_owners WHERE session_id = ? AND deleted = 0',
+        `SELECT * FROM (${includeMachineScoped ? TERMINAL_OWNERS : SESSION_OWNERS}) WHERE session_id = ? ORDER BY scoped DESC LIMIT 1`,
       )
       .get(sessionId) as Row | undefined
-    return row ? { email: String(row.owner_email), name: String(row.owner_name) } : null
+    return row ? sessionOwnerRow(row) : null
   }
 
-  sessionOwners(): Map<string, SessionOwner> {
+  sessionOwners(includeMachineScoped = false): Map<string, SessionOwner> {
     const rows = this.db
-      .prepare('SELECT session_id, owner_email, owner_name FROM session_owners WHERE deleted = 0')
+      .prepare(includeMachineScoped ? TERMINAL_OWNERS : SESSION_OWNERS)
       .all() as Row[]
-    return new Map(
-      rows.map((row) => [
-        String(row.session_id),
-        { email: String(row.owner_email), name: String(row.owner_name) },
-      ]),
-    )
+    return new Map(rows.map((row) => [String(row.session_id), sessionOwnerRow(row)]))
   }
 
   // -- Test-server previews ----------------------------------------------------
@@ -1898,7 +1933,7 @@ export class WebStore {
 
   machineShares(): MachineShare[] {
     return this.db
-      .prepare(`SELECT id, grantor, email, host, hostname, machine_fingerprint AS machineFingerprint, project,
+      .prepare(`SELECT id, grantor, email, host, hostname, machine_fingerprint AS machineFingerprint, project, scope,
           expires_at AS expiresAt, granted_at AS grantedAt FROM machine_shares`)
       .all() as unknown as MachineShare[]
   }
@@ -1906,8 +1941,8 @@ export class WebStore {
   setMachineShare(row: MachineShare): void {
     this.db
       .prepare(`INSERT OR REPLACE INTO machine_shares
-        (id, grantor, email, host, hostname, machine_fingerprint, project, expires_at, granted_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, grantor, email, host, hostname, machine_fingerprint, project, scope, expires_at, granted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         row.id,
         row.grantor,
@@ -1916,6 +1951,7 @@ export class WebStore {
         row.hostname,
         row.machineFingerprint,
         row.project,
+        row.scope,
         row.expiresAt,
         row.grantedAt,
       )
@@ -2679,17 +2715,17 @@ export class WebStore {
     })
   }
 
-  teamHasHistory(scope: string, viewer: string) {
+  teamHasHistory(scope: string, viewer: TeamViewer) {
     return !!this.db
-      .prepare('SELECT 1 FROM team_local_audience WHERE scope=? AND viewer=? LIMIT 1')
-      .get(scope, viewer)
+      .prepare('SELECT 1 FROM team_local_audience WHERE scope=? AND viewer IN (?,?) LIMIT 1')
+      .get(scope, ...viewers(viewer))
   }
 
-  teamHasFile(scope: string, id: string, viewer: string) {
+  teamHasFile(scope: string, id: string, viewer: TeamViewer) {
     return !!this.db
       .prepare(`SELECT 1 FROM team_messages AS m,json_each(m.data,'$.local') AS f
       WHERE m.scope=? AND json_extract(f.value,'$.id')=? AND ${teamVisibility} LIMIT 1`)
-      .get(scope, id, viewer)
+      .get(scope, id, ...viewers(viewer))
   }
 
   teamMessage(scope: string, id: string) {
@@ -2698,14 +2734,14 @@ export class WebStore {
       .get(scope, id)
   }
 
-  teamUnread(scope: string, reader: string, viewer: string) {
+  teamUnread(scope: string, reader: string, viewer: TeamViewer) {
     const row = this.db
       .prepare(`SELECT m.id, count(*) OVER() AS unread,
       max(EXISTS(SELECT 1 FROM json_each(m.data,'$.notify') AS n WHERE n.value=?)) OVER() AS notified
       FROM team_messages AS m WHERE m.scope=? AND m.author!=? AND ${teamVisibility} AND NOT EXISTS (
         SELECT 1 FROM team_reads AS r WHERE r.scope=m.scope AND r.message=m.id AND r.reader=?
       ) ORDER BY m.rowid DESC LIMIT 1`)
-      .get(reader, scope, reader, viewer, reader)
+      .get(reader, scope, reader, ...viewers(viewer), reader)
     return {
       unread: Number(row?.unread ?? 0),
       latestId: row ? String(row.id) : null,
@@ -2715,7 +2751,7 @@ export class WebStore {
 
   // A topic is an optional first line in the signed text. Older clients retain it,
   // and the same room ACL still applies to topic counts, history and direct links.
-  teamTopics(scope: string, reader: string, viewer: string) {
+  teamTopics(scope: string, reader: string, viewer: TeamViewer) {
     return this.db
       .prepare(`WITH visible AS (
         SELECT m.id,m.at,substr(json_extract(m.data,'$.text')||char(10),1,instr(json_extract(m.data,'$.text')||char(10),char(10))-1) AS tag,
@@ -2725,7 +2761,7 @@ export class WebStore {
         WHERE m.scope=? AND ${teamVisibility} AND json_extract(m.data,'$.text') LIKE '[#%]%'
       ) SELECT substr(tag,3,length(tag)-3) AS name,count(*) AS count,sum(unread) AS unread
         FROM visible WHERE substr(tag,-1)=']' GROUP BY tag ORDER BY max(at) DESC,tag`)
-      .all(reader, reader, scope, viewer) as unknown as {
+      .all(reader, reader, scope, ...viewers(viewer)) as unknown as {
       name: string
       count: number
       unread: number
@@ -2735,7 +2771,7 @@ export class WebStore {
   teamMessages(
     scope: string,
     reader: string,
-    viewer: string,
+    viewer: TeamViewer,
     limit: number,
     before?: string,
     topic?: string,
@@ -2747,7 +2783,7 @@ export class WebStore {
       at &&
       !this.db
         .prepare(`SELECT 1 FROM team_messages m WHERE m.scope=? AND m.id=? AND ${teamVisibility}`)
-        .get(scope, at, viewer)
+        .get(scope, at, ...viewers(viewer))
     )
       return []
     return this.db
@@ -2764,7 +2800,7 @@ export class WebStore {
         reader,
         reader,
         scope,
-        viewer,
+        ...viewers(viewer),
         ...(tag ? [tag, tag] : []),
         ...(before ? [scope, before] : []),
         ...(at ? [scope, at] : []),
@@ -2778,7 +2814,7 @@ export class WebStore {
 
   teamLatestMessages(
     scope: string,
-    viewer: string,
+    viewer: TeamViewer,
     limit: number,
     topic?: string,
   ): { messages: TeamMessageView[]; older: boolean } {
@@ -2790,7 +2826,7 @@ export class WebStore {
 
   teamMessageWindow(
     scope: string,
-    viewer: string,
+    viewer: TeamViewer,
     id: string,
     before: number,
     after: number,
@@ -2800,7 +2836,7 @@ export class WebStore {
       FROM team_messages AS m
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
       WHERE m.scope=? AND m.id=? AND ${teamVisibility}`)
-      .get(scope, id, viewer) as unknown as TeamMessageView | undefined
+      .get(scope, id, ...viewers(viewer)) as unknown as TeamMessageView | undefined
     if (!target) return null
     const prev = this.db
       .prepare(`SELECT m.id,m.author,m.at,m.data,m.version,COALESCE(p.state,'local') AS state
@@ -2808,7 +2844,13 @@ export class WebStore {
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
       WHERE m.scope=? AND ${teamVisibility} AND (m.at,m.id)<(?,?)
       ORDER BY m.at DESC,m.id DESC LIMIT ?`)
-      .all(scope, viewer, target.at, target.id, before + 1) as unknown as TeamMessageView[]
+      .all(
+        scope,
+        ...viewers(viewer),
+        target.at,
+        target.id,
+        before + 1,
+      ) as unknown as TeamMessageView[]
     const older = prev.length > before
     if (older) prev.pop()
     const next = this.db
@@ -2817,17 +2859,23 @@ export class WebStore {
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
       WHERE m.scope=? AND ${teamVisibility} AND (m.at,m.id)>(?,?)
       ORDER BY m.at ASC,m.id ASC LIMIT ?`)
-      .all(scope, viewer, target.at, target.id, after + 1) as unknown as TeamMessageView[]
+      .all(
+        scope,
+        ...viewers(viewer),
+        target.at,
+        target.id,
+        after + 1,
+      ) as unknown as TeamMessageView[]
     const newer = next.length > after
     if (newer) next.pop()
     return { messages: [...prev.reverse(), target, ...next], older, newer }
   }
 
-  readTeamMessages(scope: string, reader: string, viewer: string, ids: string[]) {
+  readTeamMessages(scope: string, reader: string, viewer: TeamViewer, ids: string[]) {
     this.transaction(() => {
       const mark = this.db.prepare(`INSERT OR IGNORE INTO team_reads(scope,reader,message)
         SELECT scope,?,id FROM team_messages AS m WHERE scope=? AND id=? AND author!=? AND ${teamVisibility}`)
-      for (const id of ids) mark.run(reader, scope, id, reader, viewer)
+      for (const id of ids) mark.run(reader, scope, id, reader, ...viewers(viewer))
     })
   }
 

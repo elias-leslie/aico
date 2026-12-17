@@ -61,6 +61,7 @@ import {
   canAccessHost,
   canAccessProject,
   canCollaboratorInteractOnHost,
+  canViewSession,
   isOwnSession,
   type RequestUser,
   sessionVisibilityFor,
@@ -544,7 +545,10 @@ export class TerminalHub {
     }
     if (!descriptor) return dead('Session not found')
     if (!open || ws.readyState !== WebSocket.OPEN) return
-    const owner = this.deps.sessionOwner?.(sessionId) ?? null
+    const owner =
+      this.deps.sessionControl?.terminalOwner(sessionId) ??
+      this.deps.sessionOwner?.(sessionId) ??
+      null
     if (!canAccessProject(user, descriptor.projectId)) {
       ws.close(
         ACCESS_DENIED_CODE,
@@ -596,7 +600,10 @@ export class TerminalHub {
         recheck: () => validRun(sharedTarget.generation ?? ''),
       })
     }
-    if (isCollab && !ownSession && !temporary && visibility === 'hidden') {
+    if (
+      !temporary &&
+      !canViewSession(user, descriptor.projectId, owner?.email, owner?.machineScoped)
+    ) {
       ws.close(
         ACCESS_DENIED_CODE,
         JSON.stringify({

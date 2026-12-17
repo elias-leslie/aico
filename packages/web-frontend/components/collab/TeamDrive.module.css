@@ -1,0 +1,43 @@
+.open,
+.row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+
+.open {
+  flex-wrap: wrap;
+  min-height: 36px;
+  padding-block: 4px;
+  color: var(--beacon);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.open:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.open small {
+  flex-basis: 100%;
+  color: var(--mist);
+  font-size: 12px;
+}
+
+.row {
+  justify-content: space-between;
+  padding-block: 6px;
+  border-top: 1px solid var(--paper-veil);
+}
+
+.row button {
+  flex: none;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  .row {
+    flex-wrap: wrap;
+  }
+}

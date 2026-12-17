@@ -168,8 +168,9 @@ export class TetherClient {
     return this.json('GET', '/v1/version')
   }
 
-  async listSessions(): Promise<SessionDescriptor[]> {
-    return (await this.json<{ items: SessionDescriptor[] }>('GET', '/v1/sessions')).items
+  async listSessions(options?: { localProject: string }): Promise<SessionDescriptor[]> {
+    const query = options ? '?local=1&project=' + encodeURIComponent(options.localProject) : ''
+    return (await this.json<{ items: SessionDescriptor[] }>('GET', '/v1/sessions' + query)).items
   }
 
   async childAgents(): Promise<ChildAgent[]> {

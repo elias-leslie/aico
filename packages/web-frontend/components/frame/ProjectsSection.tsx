@@ -98,7 +98,7 @@ function openSettingsWindow(projectId: string): boolean {
 function useProjectMenu(projectId: string) {
   const frame = useFrame()
   const closePopover = usePopoverClose()
-  const { isCollaborator, permissions } = useAuthSession()
+  const { isCollaborator, permissions, workProjects } = useAuthSession()
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
   const hasProject = projectId.length > 0
   const openMenu = useCallback((anchor: MenuAnchor) => {
@@ -111,7 +111,10 @@ function useProjectMenu(projectId: string) {
     requestNewSession(projectId)
     closePopover?.()
   }, [closePopover, projectId])
-  const canStart = !isCollaborator || permissions?.interactiveTerminals === true
+  const canStart =
+    !isCollaborator ||
+    permissions?.interactiveTerminals === true ||
+    workProjects?.includes(projectId)
 
   const menuItems = useMemo<RowActionItem[]>(() => {
     if (!hasProject) return []

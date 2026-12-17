@@ -165,7 +165,8 @@ describe('LimaVmProvider + native/lima-host end-to-end', () => {
     expect(htmlRes.headers.get('content-type')).toContain('text/html')
     const html = await htmlRes.text()
     expect(html).toContain('Aico VM Control')
-    expect(html).toContain('https://aico.summitflow.dev')
+    expect(html).toContain('class="btn primary" href="http://localhost:3002"')
+    expect(html).toContain('class="btn" href="https://aico.summitflow.dev"')
 
     const nonceMatch = /const NONCE = "([0-9a-f]{64})"/.exec(html)
     expect(nonceMatch).not.toBeNull()

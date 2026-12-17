@@ -58,11 +58,14 @@ export async function main(argv: string[], env = process.env): Promise<number> {
 }
 
 if (process.argv[1] && import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+  // Let Node drain pending pipe writes, including long Setup Assist and Team responses.
   main(process.argv.slice(2)).then(
-    (code) => process.exit(code),
+    (code) => {
+      process.exitCode = code
+    },
     (error) => {
       console.error(`aico: ${(error as Error).message}`)
-      process.exit(1)
+      process.exitCode = 1
     },
   )
 }

@@ -197,7 +197,7 @@ export function uploadTargets(
         const target = session.host?.trim() || localHostName?.trim() || 'this host'
         throw new HttpError(403, `Access to host ${target} is not granted`)
       }
-      if (!canViewSession(user, session.project_id, session.owner_email)) {
+      if (!canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) {
         throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
       }
       if (

@@ -118,8 +118,8 @@ function renderDashboardHtml(uiNonce, hubUrl) {
       <p class="sub">Start your collab VM when you work, stop it anytime to free Mac RAM &amp; battery.</p>
     </div>
     <div class="links">
-      <a class="btn primary" href="${safeHub}" target="_blank" rel="noopener">Open Aico</a>
-      <a class="btn" href="http://localhost:3002" target="_blank" rel="noopener">Local Aico</a>
+      <a class="btn primary" href="http://localhost:3002" target="_blank" rel="noopener">Open Local Aico</a>
+      <a class="btn" href="${safeHub}" target="_blank" rel="noopener">Remote Aico</a>
     </div>
   </header>
   <div id="msg" role="status"></div>

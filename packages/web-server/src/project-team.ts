@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { TetherClient } from '@aico/tether-client'
-import type { TeamMessage, TeamMessageView, WebStore } from './db'
+import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
 import { hasDesktopOpener, type launchDocument } from './desktop-file'
 import {
   objectBody,
@@ -15,16 +15,19 @@ import {
   requiredString,
 } from './http'
 import type { NoticeSink } from './notice'
-import { active, memberFor, type RecordProject } from './project-record-config'
+import { active, memberFor, type RecordProject, recordIdentity } from './project-record-config'
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
 import type { Sync } from './sync/start'
+import { registerTeamDrive } from './team-drive'
+import { TeamEvents } from './team-events'
 import {
   isLocalDesktopRequest,
   registerTeamFiles,
   safeDesktopFilename,
   type TeamFile,
 } from './team-files'
+import { TeamRelay } from './team-relay'
 import { readTeamReviewSites } from './team-review-sites'
 import { HttpError } from './tether'
 import {
@@ -61,12 +64,14 @@ interface Deps {
   pageSize?: number
   launch?: typeof launchDocument
   canOpenDesktop?: () => boolean
+  relay?: Partial<Pick<ConstructorParameters<typeof TeamRelay>[0], 'file' | 'connect'>>
+  identity?: ReturnType<typeof recordIdentity>['key']
 }
 interface Room {
   id: string
   roomId: string
   audienceId: string
-  viewer: string
+  viewer: TeamViewer
   scope: string
   config?: RecordProject
   me: string
@@ -146,6 +151,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const peerReads = new Set<string>()
   const announcedTips = new Map<string, string>()
   const loaded = new Set<string>()
+  const events = new TeamEvents()
+  let signingKey = deps.identity
 
   function room(id: string, user?: RequestUser, resolve = records.actor): Room {
     const project = registry.get(id)
@@ -196,12 +203,20 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     )
       throw denied()
     const me = account?.author ?? (collaborator ? emails.get(user.email!.toLowerCase()) : owner)
-    if (!me || !names.has(me) || (!config && names.size < 2)) throw denied()
-    const email = user?.email?.toLowerCase()
-    const viewer =
+    if (!me || !names.has(me)) throw denied()
+    // A single-person hub can have neither a directory nor an email address.
+    // This local audience must never expand when collaborators join later.
+    const loopback = !collaborator && user?.mode !== 'cloudflare-access'
+    const email = !directory.enabled && loopback ? 'local' : user?.email?.toLowerCase()
+    if (!directory.enabled && !config && email) emails.set(email, owner)
+    const namedViewer =
       email && (!collaborator || (canViewChanges(user) && canReviewChanges(user)))
         ? localId(id, email)
         : ''
+    // Keep pre-enrollment history on this machine. A remote owner with the
+    // same email and collaborators must never inherit the anonymous audience.
+    const viewer: TeamViewer =
+      loopback && directory.enabled ? [namedViewer, localId(id, 'local')] : namedViewer
     const scope = config?.scope ?? localScope(id)
     const devices =
       config &&
@@ -228,6 +243,10 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   const canOpenDesktop = (ctx: RequestContext) =>
     isLocalDesktopRequest(ctx) && (deps.canOpenDesktop ?? hasDesktopOpener)()
+
+  registerTeamDrive(router, (ctx) => {
+    confirmAudience(room(ctx.params.id, ctx.user), ctx.query.get('roomId'))
+  })
 
   const files = registerTeamFiles(router, {
     dataDir: deps.dataDir,
@@ -256,6 +275,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       ? []
       : [...team.emails.keys()].map((email) => localId(team.id, email))
     const saved = store.addTeamMessage(team.scope, { ...row, data: JSON.stringify(data) }, audience)
+    if (saved) events.notify(team.scope)
     if (!saved || row.author === team.owner || !data.notify.includes(team.owner)) return
     // A single quiet tray entry per explicitly addressed owner. Settings
     // still controls delivery. Never include message text or filenames.
@@ -311,9 +331,14 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     loaded.add(team.scope)
   }
 
-  records.onChat((id) => {
+  records.onChat((id, changed) => {
     try {
-      deliver(room(id), true)
+      const team = room(id)
+      deliver(team, true)
+      if (changed) {
+        events.notify(team.scope)
+        relay.publish(id)
+      }
     } catch {
       /* Revoked rooms cannot receive messages. */
     }
@@ -348,6 +373,72 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     return found
   }
 
+  function hint(team: Room, key: string, tip: unknown) {
+    if (
+      typeof tip !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(tip) ||
+      tip === announcedTips.get(key) ||
+      tip === store.projectCheckpoint(team.scope)?.tip
+    )
+      return
+    announcedTips.set(key, tip)
+    records.refreshChat(team.id, true)
+  }
+
+  const relay = new TeamRelay({
+    ...deps.relay,
+    now,
+    local(id) {
+      const team = room(id)
+      const project = team.config
+      const local = project?.devices.get(hostName)
+      if (!project || !active(local, now())) return
+      signingKey ??= recordIdentity(deps.dataDir, hostName).key
+      return {
+        project,
+        key: signingKey,
+        device: local.id,
+        tip: store.projectCheckpoint(team.scope)?.tip ?? null,
+        members: [...latest(team, true).values()]
+          .filter((m) => local.authors.includes(m.author))
+          .map((m) => [m.author, m.active]),
+      }
+    },
+    connected(id) {
+      records.refreshChat(id)
+    },
+    changed(id) {
+      try {
+        events.notify(room(id).scope)
+      } catch {
+        /* No longer enrolled. */
+      }
+    },
+    incoming(id, peer, tip, members) {
+      const team = room(id)
+      const views = pulses(team)
+      const prefix = 'relay:' + peer + ':'
+      const previous = [...views].filter(([key]) => key.startsWith(prefix))
+      for (const [key] of previous) views.delete(key)
+      for (const [author, active] of members) {
+        views.set(prefix + author, {
+          audienceId: team.audienceId,
+          peer,
+          author,
+          active,
+          at: now(),
+          focus: null,
+        })
+      }
+      if (
+        previous.length !== members.length ||
+        previous.some(([key, m]) => views.get(key)?.active !== m.active)
+      )
+        events.notify(team.scope)
+      hint(team, team.scope + ':' + peer, tip)
+    },
+  })
+
   function refreshRoom(team: Room, exchange: boolean) {
     const cfg = team.config
     if (!cfg) return
@@ -380,7 +471,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           )
             return
           const views = pulses(current)
-          for (const [id, pulse] of views) if (pulse.peer === name) views.delete(id)
+          for (const [id, pulse] of views)
+            if (pulse.peer === name && id.startsWith('peer:')) views.delete(id)
           for (const entry of packet.members) {
             const { author, focus, active } = objectBody(entry)
             if (
@@ -398,16 +490,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
               focus: typeof focus === 'string' ? focusText(focus) : null,
             })
           }
-          if (
-            exchange &&
-            typeof packet.tip === 'string' &&
-            /^[a-f0-9]{40}$/.test(packet.tip) &&
-            packet.tip !== announcedTips.get(key) &&
-            packet.tip !== store.projectCheckpoint(team.scope)?.tip
-          ) {
-            announcedTips.set(key, packet.tip)
-            records.refreshChat(team.id)
-          }
+          if (exchange) hint(current, key, packet.tip)
         })
         .catch(() => {})
         .finally(() => peerReads.delete(key))
@@ -442,8 +525,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const local = files.attachments(team.id, team.scope + ':' + team.me, ids)
     const data = { text, files: ids, notify }
     if (team.config) {
+      // save() synchronously notifies onChat, which already delivers the row.
       records.sendChat(team.id, user, id, data)
-      deliver(team, true)
       return
     }
     const prior = store.teamMessage(team.scope, id)
@@ -528,9 +611,14 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       params: { id },
     } = ctx
     const before = room(id, user)
-    const sessions = await deps.tether.listSessions().catch(() => [])
+    // Team shows local session labels only. Never wait on a remote Fleet
+    // inventory (or another project's sessions) to send a chat message.
+    const sessions =
+      before.names.size > 1
+        ? await deps.tether.listSessions({ localProject: id }).catch(() => [])
+        : []
     const team = room(id, user)
-    if (team.scope !== before.scope) throw denied()
+    if (team.roomId !== before.roomId) throw denied()
     deliver(team)
     const online = latest(team)
     const owners = store.sessionOwners()
@@ -582,6 +670,8 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       me: team.me,
       canSend: team.canSend,
       remote: !!team.config,
+      relay: relay.state(id, team.scope),
+      lastSyncAt: team.config ? (store.projectCheckpoint(team.scope)?.at ?? null) : null,
       desktopOpen,
       maxFileBytes: deps.maxBytes,
       members,
@@ -660,6 +750,24 @@ export function registerProjectTeam(router: Router, deps: Deps) {
 
   const path = '/api/projects/:id/team'
   router.on('GET', path, snapshot, access)
+  router.on(
+    'GET',
+    path + '/events',
+    (ctx) => {
+      const team = room(ctx.params.id, ctx.user)
+      confirmAudience(team, ctx.query.get('roomId'))
+      return events.watch(ctx, team.scope, () => {
+        let user = ctx.user
+        if (user?.mode === 'cloudflare-access') {
+          const current = users().resolve({ viaCloudflare: true, email: user.email ?? null })
+          if (!current.ok) return false
+          user = current.user
+        }
+        return room(team.id, user).roomId === team.roomId
+      })
+    },
+    access,
+  )
   router.on('GET', path + '/read', readRoom, access)
   const validTopic = (name: string) =>
     name === name.trim() && /^[\p{L}\p{N}][\p{L}\p{N} .,_&+!?()’-]{0,69}$/u.test(name)
@@ -742,6 +850,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
         const views = pulses(team)
         const view =
           team.me + ':' + (optionalString(body, 'viewId', { pattern: recordId }) ?? 'default')
+        const prior = views.get(view)
         if (action === 'leave') views.delete(view)
         else {
           if (typeof body.active !== 'boolean')
@@ -755,6 +864,11 @@ export function registerProjectTeam(router: Router, deps: Deps) {
             focus: focus === undefined ? (views.get(view)?.focus ?? null) : focusText(focus),
           })
           refreshRoom(team, true)
+        }
+        const updated = views.get(view)
+        if (prior?.active !== updated?.active || prior?.focus !== updated?.focus) {
+          events.notify(team.scope)
+          relay.publish(team.id)
         }
       } else if (action === 'send') send(team, ctx.user, body)
       else if (action === 'read')
@@ -803,5 +917,12 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     },
     access,
   )
-  return { presence }
+  return {
+    presence,
+    start: () => relay.start(),
+    stop() {
+      relay.stop()
+      events.stop()
+    },
+  }
 }

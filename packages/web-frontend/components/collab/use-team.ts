@@ -169,6 +169,7 @@ export function useProjectPresence(
   const client = useQueryClient()
   const lastInput = useRef(Date.now())
   const [viewId] = useState(() => crypto.randomUUID?.())
+  const [listening, setListening] = useState(false)
   const key = useMemo(() => ['project-team', actor, project], [actor, project])
   const query = useQuery({
     queryKey: key,
@@ -200,9 +201,51 @@ export function useProjectPresence(
     refetchInterval: (q) =>
       isPermanentRefusal(q.state.error)
         ? false
-        : (q.state.data?.heartbeatMs ?? 5000),
+        : (q.state.data?.heartbeatMs ?? 5000) * (listening ? 2 : 1),
     gcTime: 0,
   })
+  const room = isPermanentRefusal(query.error) ? undefined : query.data?.roomId
+  useEffect(() => {
+    if (!project || !room || !visible || typeof EventSource !== 'function')
+      return
+    const events = new EventSource(
+      '/api/projects/' +
+        encodeURIComponent(project) +
+        '/team/events?roomId=' +
+        encodeURIComponent(room),
+    )
+    // While a snapshot is loading, keep one trailing refresh. Repeated
+    // invalidations otherwise cancel each other on a busy connection.
+    let refreshing = false
+    let dirty = false
+    events.onmessage = async () => {
+      setListening(true)
+      dirty = true
+      if (refreshing) return
+      refreshing = true
+      try {
+        while (dirty && events.readyState !== EventSource.CLOSED) {
+          dirty = false
+          await Promise.all([
+            client.invalidateQueries({ queryKey: key }),
+            client.invalidateQueries({ queryKey: ['team-projects', actor] }),
+            client.invalidateQueries({
+              queryKey: ['team-work', project, actor],
+            }),
+          ])
+        }
+      } finally {
+        refreshing = false
+      }
+    }
+    events.onerror = () => {
+      setListening(false)
+    }
+    return () => {
+      events.close()
+      setListening(false)
+    }
+  }, [actor, client, key, project, room, visible])
   useEffect(() => {
     if (!visible || !project) return
     const active = () => {

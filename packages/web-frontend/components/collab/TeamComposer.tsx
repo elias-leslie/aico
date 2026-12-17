@@ -21,6 +21,8 @@ import {
 } from '@/lib/api/project-team'
 import { ApiError } from '@/lib/api-fetch'
 import styles from './TeamComposer.module.css'
+import { TeamDrive } from './TeamDrive'
+import { driveText } from './TeamDriveLinks'
 import { type LightboxImage, TeamImageLightbox } from './TeamImageLightbox'
 import {
   extractClipboardFiles,
@@ -51,6 +53,40 @@ export const emptyDraft: TeamDraft = { text: '', files: [], notify: [] }
 
 const MAX_MESSAGE_LENGTH = 4000
 const MAX_QUOTE_LENGTH = 170
+
+// Two small uploads can overlap. Stop taking work after a failure, but wait
+// for the other upload so its ID survives a retry in the same room and order.
+async function uploadFiles(
+  project: string,
+  roomId: string,
+  files: PendingFile[],
+  progress: () => void,
+) {
+  const attachments: string[] = []
+  const pending = files.entries()
+  let failed = false
+  async function upload() {
+    for (const [index, entry] of pending) {
+      if (failed) return
+      try {
+        const uploaded =
+          entry.uploaded ?? (await uploadTeamFile(project, entry.file, roomId))
+        attachments[index] = uploaded.id
+        if (!entry.uploaded) {
+          files[index] = { ...entry, uploaded }
+          progress()
+        }
+      } catch (error) {
+        failed = true
+        throw error
+      }
+    }
+  }
+  const results = await Promise.allSettled([upload(), upload()])
+  for (const result of results)
+    if (result.status === 'rejected') throw result.reason
+  return attachments
+}
 
 interface Mention {
   start: number
@@ -189,7 +225,9 @@ export function TeamComposer({
     (topic ? `[#${topic}]\n` : '') + (quoted ? `${quoted.line}\n\n` : '')
   const maxTextLength = Math.max(0, MAX_MESSAGE_LENGTH - prefix.length)
   const text = draft.text.trim()
-  const textTooLong = prefix.length + text.length > MAX_MESSAGE_LENGTH
+  const wire = driveText(prefix + text, 'wire')
+  const textTooLong = wire.length > MAX_MESSAGE_LENGTH
+  const uploaded = draft.files.filter((entry) => entry.uploaded).length
   const locked = draft.sending || !team.canSend
   const edit = useCallback(
     (patch: Partial<TeamDraft>) =>
@@ -211,7 +249,15 @@ export function TeamComposer({
         team.maxFileBytes,
       )
       if (!checked.ok) {
-        save({ ...draft, error: checked.error })
+        const large = Array.from(incoming).some(
+          (file) => team.maxFileBytes && file.size > team.maxFileBytes,
+        )
+        save({
+          ...draft,
+          error: large
+            ? checked.error + ' Use Drive for larger files.'
+            : checked.error,
+        })
         return
       }
       if (!checked.files.length) return
@@ -298,28 +344,26 @@ export function TeamComposer({
     const attempt =
       ((draft.attemptPrefix ?? '') === prefix && draft.attempt) ||
       crypto.randomUUID()
-    save({
+    const sending = {
       ...draft,
       sending: true,
       error: undefined,
       attempt,
       attemptPrefix: prefix,
-    })
+    }
+    save(sending)
     const files = draft.files.slice()
     try {
-      const attachments: string[] = []
-      for (const [index, entry] of files.entries()) {
-        const uploaded =
-          entry.uploaded ??
-          (await uploadTeamFile(project, entry.file, team.roomId))
-        files[index] = { ...entry, uploaded }
-        attachments.push(uploaded.id)
-      }
+      const attachments = files.length
+        ? await uploadFiles(project, team.roomId, files, () =>
+            save({ ...sending, files: files.slice() }),
+          )
+        : []
       await send({
         action: 'send',
         roomId: team.roomId,
         id: attempt,
-        text: prefix + text,
+        text: wire,
         attachments,
         notify,
       })
@@ -403,12 +447,14 @@ export function TeamComposer({
         )}
         {draft.files.length > 0 && (
           <ul aria-label="Attached files" className={styles.pending}>
-            {draft.files.map(({ file, key }, i) => (
+            {draft.files.map(({ file, key, uploaded }, i) => (
               <li key={key}>
                 <PendingThumbnail file={file} onPreview={setPreview} />
                 <div className={styles.pendingInfo}>
                   <span title={file.name}>{file.name}</span>
-                  <small>{formatFileSize(file.size)}</small>
+                  <small>
+                    {uploaded ? 'On this hub' : formatFileSize(file.size)}
+                  </small>
                 </div>
                 <button
                   type="button"
@@ -512,7 +558,7 @@ export function TeamComposer({
         {(draft.error || textTooLong) && (
           <p className={styles.error} role="alert">
             {draft.error ??
-              `Shorten your message to ${maxTextLength.toLocaleString()} characters.`}
+              `Shorten your message by ${(wire.length - MAX_MESSAGE_LENGTH).toLocaleString()} characters.`}
           </p>
         )}
         <div className={styles.editor}>
@@ -602,6 +648,17 @@ export function TeamComposer({
             >
               <Paperclip size={17} aria-hidden />
             </button>
+            <TeamDrive
+              project={project}
+              team={team}
+              disabled={locked}
+              focusComposer={() => input.current?.focus()}
+              add={(link) => {
+                edit({
+                  text: [draft.text.trimEnd(), link].filter(Boolean).join('\n'),
+                })
+              }}
+            />
             {people.length > 0 && (
               <button
                 type="button"
@@ -643,12 +700,14 @@ export function TeamComposer({
               </>
             )}
           </small>
-          <small>
-            {dragging
-              ? 'Drop files to attach.'
-              : team.remote
-                ? 'Files stay on this hub.'
-                : 'Paste or drop files to attach.'}
+          <small role="status">
+            {draft.sending && uploaded < draft.files.length
+              ? `Uploading ${uploaded} of ${draft.files.length} files…`
+              : dragging
+                ? 'Drop files to attach.'
+                : team.remote
+                  ? 'Local files stay on this hub.'
+                  : 'Paste or drop files to attach.'}
           </small>
         </div>
       </form>

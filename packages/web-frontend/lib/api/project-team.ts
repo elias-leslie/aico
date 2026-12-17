@@ -51,6 +51,8 @@ export interface Team {
   canSend: boolean
   me: string
   remote: boolean
+  relay?: 'connected' | 'fallback'
+  lastSyncAt?: number | null
   desktopOpen?: boolean
   maxFileBytes?: number
   members: TeamMember[]

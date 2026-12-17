@@ -261,7 +261,9 @@ export function ProjectDetail({
   const canStartSession =
     Boolean(project) &&
     !project?.archived &&
-    (isOwner || auth.permissions?.interactiveTerminals === true)
+    (isOwner ||
+      auth.permissions?.interactiveTerminals === true ||
+      auth.workProjects?.includes(id))
 
   return (
     <div className={styles.detail} ref={activity}>

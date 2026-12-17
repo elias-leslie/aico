@@ -1,5 +1,6 @@
 'use client'
 
+import { isLocalAddress } from '@aico/shared/project-environment'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { useEffect, useState } from 'react'
 import { watchServerReach } from '@/lib/frame/server-reach'
@@ -8,17 +9,23 @@ import { watchOffline } from '@/lib/offline'
 import { handleAppLaunches } from './launch'
 
 export function Providers({ children }: { children: React.ReactNode }) {
-  const [queryClient] = useState(
-    () =>
-      new QueryClient({
-        defaultOptions: {
-          queries: {
-            staleTime: 30000,
-            refetchOnWindowFocus: false,
-          },
+  const [queryClient] = useState(() => {
+    // Losing internet access leaves a local server or forwarded Lima guest reachable.
+    const networkMode =
+      typeof location !== 'undefined' && isLocalAddress(new URL(location.href))
+        ? 'always'
+        : 'online'
+    return new QueryClient({
+      defaultOptions: {
+        queries: {
+          networkMode,
+          staleTime: 30000,
+          refetchOnWindowFocus: false,
         },
-      }),
-  )
+        mutations: { networkMode },
+      },
+    })
+  })
 
   // The offline strip's "Can't reach Aico since ..." follows the app's own polls.
   useEffect(() => watchServerReach(queryClient), [queryClient])

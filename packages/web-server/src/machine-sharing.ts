@@ -1,5 +1,5 @@
-// A grant belongs to one hub owner and one named collaborator. It opens
-// terminal Join only. It never changes Users, Fleet or anyone's login.
+// Grants stay on the issuing hub. Work adds new project sessions to Join,
+// without changing Users, Fleet or anyone's login.
 import { randomUUID } from 'node:crypto'
 import type { MachineShare, WebStore } from './db'
 import { objectBody, type RequestContext, type Router, requiredString } from './http'
@@ -17,6 +17,7 @@ interface Machine {
   hostname: string
   machineFingerprint: string
   online: boolean
+  choiceId: string
 }
 interface Choice {
   host: string
@@ -24,6 +25,8 @@ interface Choice {
   email: string
   name: string
   project: string
+  choiceId: string
+  alreadyLaunches: boolean
 }
 export interface SharingOptions {
   users: UserDirectory
@@ -34,7 +37,7 @@ export interface SharingOptions {
   disconnect: (email: string, host: string, project: string) => void
 }
 
-function machines(roster: SharingRoster, local?: string) {
+function machines(roster: SharingRoster, previous: Map<string, Machine>, local?: string) {
   const result = new Map<string, Machine>()
   const add = (
     host: string,
@@ -52,8 +55,15 @@ function machines(roster: SharingRoster, local?: string) {
     // Lima can qualify the name of the Ubuntu guest. Never infer an identity
     // from a configured alias alone.
     const name = hostname.toLowerCase().split('.')[0]
-    if (name === host || name === 'lima-' + host)
-      result.set(host, { host, hostname, machineFingerprint, online })
+    if (name !== host && name !== 'lima-' + host) return
+    // An open picker must never authorize a same-named replacement. Keep
+    // the VM fingerprint private and send a per-machine choice ID instead.
+    const old = previous.get(host)
+    const choiceId =
+      old?.machineFingerprint === machineFingerprint && old.hostname === hostname
+        ? old.choiceId
+        : randomUUID()
+    result.set(host, { host, hostname, machineFingerprint, online, choiceId })
   }
   if (local) add(local, roster.hostname, roster.machineFingerprint, true)
   for (const peer of roster.items) {
@@ -78,7 +88,7 @@ export class MachineSharing {
   private machines = new Map<string, Machine>()
   private timer?: ReturnType<typeof setTimeout>
   private revision = 0
-  private rosterVersion = 0
+  private refreshing?: Promise<boolean>
   private stopped = false
 
   constructor(
@@ -114,6 +124,7 @@ export class MachineSharing {
 
   stop() {
     this.stopped = true
+    this.refreshing = undefined
     clearTimeout(this.timer)
     this.machines.clear()
   }
@@ -137,10 +148,18 @@ export class MachineSharing {
       if (role !== 'collaborator') continue
       const result = this.options.users.resolve({ viaCloudflare: true, email })
       if (!result.ok) continue
-      for (const { host, hostname } of this.machines.values()) {
+      for (const { host, hostname, choiceId } of this.machines.values()) {
         for (const project of projects) {
           if (this.eligible(result.user, project, host))
-            choices.push({ host, hostname, email, name, project })
+            choices.push({
+              host,
+              hostname,
+              email,
+              name,
+              project,
+              choiceId,
+              alreadyLaunches: result.user.permissions.interactiveTerminals,
+            })
         }
       }
     }
@@ -149,12 +168,12 @@ export class MachineSharing {
 
   // Disallow immediately, before a replacement connection can accept input.
   machineState(host: string, state: unknown) {
+    this.refreshing = undefined
     const machine = this.machines.get(host)
     if (state === 'connected') {
       if (this.grants.size) void this.refresh()
       return
     }
-    this.rosterVersion++
     if (machine) machine.online = false
     if (state === 'identity_changed') this.machines.delete(host)
     for (const grant of this.grants.values()) {
@@ -164,12 +183,27 @@ export class MachineSharing {
     }
   }
 
-  async refresh() {
-    const version = ++this.rosterVersion
-    const roster = await this.options.roster().catch(() => null)
-    if (this.stopped || version !== this.rosterVersion) return false
+  refresh() {
+    if (this.stopped) return Promise.resolve(false)
+    if (this.refreshing) return this.refreshing
+    // Concurrent launches can share a read. A peer event or stop invalidates it
+    // immediately, even if its replacement hasn't finished yet.
+    const pending: Promise<boolean> = this.options
+      .roster()
+      .catch(() => null)
+      .then((roster) => {
+        if (this.refreshing !== pending) return false
+        this.refreshing = undefined
+        this.applyRoster(roster)
+        return true
+      })
+    this.refreshing = pending
+    return pending
+  }
+
+  private applyRoster(roster: SharingRoster | null) {
     const previous = this.machines
-    this.machines = roster ? machines(roster, this.local) : new Map()
+    this.machines = roster ? machines(roster, previous, this.local) : new Map()
     const choices = this.choices()
     for (const grant of this.grants.values()) {
       const machine = this.machines.get(grant.host)
@@ -185,23 +219,39 @@ export class MachineSharing {
         this.options.disconnect(grant.email, grant.host, grant.project)
       }
     }
-    return true
   }
 
   async reconcile() {
     if (this.grants.size) await this.refresh()
   }
 
+  private active(grant: MachineShare) {
+    const machine = this.machines.get(grant.host)
+    return (
+      machine?.online &&
+      grant.machineFingerprint === machine.machineFingerprint &&
+      (grant.expiresAt === null || grant.expiresAt > this.options.now())
+    )
+  }
+
+  work(user: RequestUser) {
+    const email = user.email?.toLowerCase()
+    return [...this.grants.values()].filter(
+      (grant) =>
+        grant.scope === 'work' &&
+        grant.email === email &&
+        this.active(grant) &&
+        this.eligible(user, grant.project, grant.host),
+    )
+  }
+
   // Synchronous for WebSocket frames. The timer closes idle viewers too.
-  allows(email: string, grantor: string, host: string, project: string) {
-    const machine = this.machines.get(host)
-    if (!machine?.online) return false
+  allows(email: string, owner: string, host: string, project: string) {
     for (const grant of this.grants.values()) {
       if (
         matches(grant, { email, host, project }) &&
-        grant.grantor === grantor &&
-        grant.machineFingerprint === machine.machineFingerprint &&
-        (grant.expiresAt === null || grant.expiresAt > this.options.now())
+        (grant.grantor === owner || (grant.scope === 'work' && email === owner)) &&
+        this.active(grant)
       )
         return true
     }
@@ -236,6 +286,9 @@ export class MachineSharing {
       const email = requiredString(body, 'email').trim().toLowerCase()
       const host = requiredString(body, 'host')
       const project = requiredString(body, 'project')
+      const scope = body.scope === undefined ? 'join' : body.scope
+      if (scope !== 'join' && scope !== 'work')
+        throw new HttpError(422, 'Choose Join or Work access')
       const { minutes } = body
       const grantedAt = this.options.now()
       const expiresAt = typeof minutes === 'number' ? grantedAt + minutes * 60_000 : null
@@ -253,7 +306,14 @@ export class MachineSharing {
       const machine = this.machines.get(host)
       if (!choice || !machine)
         throw new HttpError(403, 'That machine, project or person is unavailable')
-      const grant = {
+      if ((scope === 'work' || body.choiceId !== undefined) && body.choiceId !== machine.choiceId)
+        throw new HttpError(409, 'This machine changed. Refresh before sharing.')
+      if (scope === 'work' && choice.alreadyLaunches)
+        throw new HttpError(
+          409,
+          'They already have permission to start sessions. Refresh before sharing.',
+        )
+      const grant: MachineShare = {
         id: randomUUID(),
         grantor,
         email,
@@ -261,6 +321,7 @@ export class MachineSharing {
         hostname: choice.hostname,
         machineFingerprint: machine.machineFingerprint,
         project,
+        scope,
         grantedAt,
         expiresAt,
       }
@@ -270,6 +331,8 @@ export class MachineSharing {
       }
       this.grants.set(grant.id, grant)
       this.revision++
+      // A downgrade to Join removes access to the recipient's own agents.
+      this.options.disconnect(email, host, project)
       this.expire()
       return content()
     }

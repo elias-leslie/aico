@@ -53,6 +53,28 @@ const renderEditor = () => {
 const click = (name: string) =>
   fireEvent.click(screen.getByRole('button', { name }))
 
+it('opts in to Best available without replacing the existing order', async () => {
+  vi.mocked(apiFetch)
+    .mockResolvedValueOnce(roster)
+    .mockResolvedValueOnce({ ...roster, bestAvailable: true, ranked: [] })
+  const close = renderEditor()
+  const option = await screen.findByRole('checkbox', { name: 'Best available' })
+  expect(option).not.toBeChecked()
+  fireEvent.click(option)
+  expect(screen.getByRole('status')).toHaveTextContent(
+    'Compare online machines',
+  )
+  click('Save order')
+  await waitFor(() => expect(close).toHaveBeenCalledOnce())
+  expect(apiFetch).toHaveBeenLastCalledWith(
+    '/api/session-hosts',
+    expect.objectContaining({
+      body: JSON.stringify({ order: roster.order, bestAvailable: true }),
+    }),
+    expect.any(String),
+  )
+})
+
 it('shows the real fallback, previews the draft, and saves only the chosen order on the current account', async () => {
   vi.mocked(apiFetch)
     .mockResolvedValueOnce(roster)

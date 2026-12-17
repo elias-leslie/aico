@@ -288,17 +288,22 @@ export function isOwnSession(
 
 /**
  * True when `user` may see a session (in lists, direct GET, or WS attach).
- * Collaborators always see their own sessions (within granted project/host);
+ * Collaborators see their own regular sessions (within granted project/host);
  * owner/other sessions require `yourSessions !== 'hidden'` for that project.
  */
 export function canViewSession(
   user: RequestUser | undefined,
   projectId: string | null | undefined,
   sessionOwnerEmail: string | null | undefined,
+  machineScoped = false,
 ): boolean {
   if (!user?.multiUser || user.role === 'owner') return true
   if (!canAccessProject(user, projectId)) return false
-  if (isOwnSession(user, sessionOwnerEmail)) return true
+  if (
+    (!machineScoped || user.permissions.interactiveTerminals) &&
+    isOwnSession(user, sessionOwnerEmail)
+  )
+    return true
   return sessionVisibilityFor(user, projectId) !== 'hidden'
 }
 

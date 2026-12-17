@@ -66,6 +66,21 @@ function Members({
       <h3 className="lantern-sec">
         People <span>{members.length}</span>
       </h3>
+      {team.remote ? (
+        <p className={styles.syncStatus}>
+          {team.relay === 'connected'
+            ? 'Live updates connected'
+            : team.relay === 'fallback'
+              ? 'Relay unavailable · periodic sync'
+              : 'Periodic sync'}
+          <br />
+          {team.lastSyncAt
+            ? 'Last sync ' + shortWhen(team.lastSyncAt)
+            : 'Waiting for first sync'}
+        </p>
+      ) : members.length === 1 ? (
+        <p className={styles.syncStatus}>Only you on this Aico</p>
+      ) : null}
       {members.map((member) => (
         <section key={member.id}>
           <TeamAvatar

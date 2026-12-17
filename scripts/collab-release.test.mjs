@@ -219,8 +219,13 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
   }
 }
 
-it('includes the optional menu sources in the Mac bootstrap bundle', () => {
+it('includes the optional menu sources and selected Team settings in the Mac bootstrap bundle', () => {
   const { home, repo, team, env, commit } = fixture()
+  const drive = { projects: { site: { folderId: '1folder-A' } } }
+  const relay = { projects: { site: { repoId: 123, origin: 'https://relay.example.org' } } }
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  put(join(team, 'team-drive.json'), JSON.stringify(drive))
+  put(join(team, 'team-relay.json'), JSON.stringify(relay))
   const bundle = join(home, 'Aico.bundle')
   const packer = join(import.meta.dirname, 'collab-bundle.py')
   execFileSync('python3', ['-B', packer, '--commit', commit, '--team', team, '--out', bundle], {
@@ -229,12 +234,91 @@ it('includes the optional menu sources in the Mac bootstrap bundle', () => {
   })
   const checkout = join(home, 'checkout')
   execFileSync('git', ['clone', '--quiet', '--template=', bundle, checkout], { env })
+  expect(json(join(checkout, 'team/team-drive.json'))).toEqual(drive)
+  expect(json(join(checkout, 'team/team-relay.json'))).toEqual(relay)
   for (const name of ['AicoMenu.swift', 'install-menu.sh']) {
     expect(read(join(checkout, 'native/lima-host', name))).toBe(
       read(join(import.meta.dirname, '../native/lima-host', name)),
     )
   }
   execFileSync('bash', ['-n', join(checkout, 'native/lima-host/install-menu.sh')])
+})
+
+it('rechecks the project, folder and relay before signing a prepared Team export', () => {
+  const { pack, team } = fixture()
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  const drive = { folderId: '1folder-A' }
+  const relay = { repoId: 123, origin: 'https://relay.example.org' }
+  for (const [name, valid, invalid] of [
+    [
+      'team-drive.json',
+      drive,
+      [
+        { ...drive, token: 'fixture-private' },
+        { folderId: `ghp_${'x'.repeat(35)}` },
+        { folderId: 'root' },
+        { folderId: 'https://drive.google.com/drive/folders/example' },
+        { folderId: '1folder?resourcekey=fixture-private' },
+        { folderId: '../fixture-private' },
+      ],
+    ],
+    [
+      'team-relay.json',
+      relay,
+      [
+        { ...relay, token: 'fixture-private' },
+        { ...relay, origin: 'http://relay.example.org' },
+        { ...relay, origin: 'https://relay.internal' },
+        { ...relay, origin: 'https://127.0.0.1' },
+        { ...relay, origin: 'https://fixture:fixture-private@example.org' },
+        { ...relay, origin: 'https://relay.example.org/?key=fixture-private' },
+        { ...relay, repoId: true },
+        { ...relay, repoId: 0 },
+        { ...relay, repoId: Number.MAX_SAFE_INTEGER + 1 },
+      ],
+    ],
+  ]) {
+    const path = join(team, name)
+    for (const projects of [
+      { site: valid, other: valid },
+      { other: valid },
+      ...invalid.map((site) => ({ site })),
+    ]) {
+      put(path, JSON.stringify({ projects }))
+      const result = pack(1)
+      expect(result.state).toBe('Fault')
+      expect(result.detail).not.toContain('fixture-private')
+    }
+    rmSync(path)
+  }
+})
+
+it('switches Team settings with the signed release and leaves guest overrides untouched', () => {
+  const { pack, enable, run, team, current, home } = fixture()
+  put(join(team, 'context.json'), JSON.stringify({ project: 'site' }))
+  const drive = { projects: { site: { folderId: '1folder-A' } } }
+  const relay = { projects: { site: { repoId: 123, origin: 'https://relay.example.org' } } }
+  const settings = { 'team-drive.json': drive, 'team-relay.json': relay }
+  for (const [name, data] of Object.entries(settings)) {
+    put(join(team, name), JSON.stringify(data))
+    put(join(home, '.config/aico', name), 'guest override')
+  }
+  expect(pack(1).sha256).toMatch(/^[0-9a-f]{64}$/)
+  expect(enable().state).toBe('Current')
+  for (const [name, data] of Object.entries(settings)) {
+    expect(json(join(current, 'team', name))).toEqual(data)
+    expect(read(join(home, '.config/aico', name))).toBe('guest override')
+    rmSync(join(team, name))
+  }
+  expect(pack(2).sha256).toMatch(/^[0-9a-f]{64}$/)
+  expect(run('update').installedSequence).toBe(2)
+  for (const name of Object.keys(settings))
+    expect(existsSync(join(current, 'team', name))).toBe(false)
+  expect(run('rollback').installedSequence).toBe(1)
+  for (const [name, data] of Object.entries(settings)) {
+    expect(json(join(current, 'team', name))).toEqual(data)
+    expect(read(join(home, '.config/aico', name))).toBe('guest override')
+  }
 })
 
 it('includes only valid selected-project preview presets in the signed guest release', () => {

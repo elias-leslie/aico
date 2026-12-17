@@ -29,6 +29,18 @@ export function machineStatus(machine: SessionMachine): string {
   return HOST_STATE_LABELS[machine.state]
 }
 
+/** A project link or selection is binding. A remembered project is only a preference. */
+export function bestMachine(
+  ranked: NonNullable<HostRoster['ranked']>,
+  project?: string | null,
+  remembered?: string | null,
+) {
+  const id = project ?? remembered
+  const match =
+    id && ranked.find((candidate) => candidate.projects.includes(id))
+  return match || (project ? undefined : ranked[0])
+}
+
 /** Use the first viable choice, never silently add another machine to the order. */
 export function preferredMachine(
   order: string[],

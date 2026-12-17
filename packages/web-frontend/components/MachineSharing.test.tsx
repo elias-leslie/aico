@@ -108,6 +108,45 @@ it('shares only an eligible machine, project and person for the selected duratio
   expect(screen.getByRole('combobox', { name: 'Duration' })).toHaveValue('60')
 })
 
+it('requires explicit permission to launch agents, explains it, then allows downgrading a standing grant', async () => {
+  const choices = [{ ...sam, choiceId: 'verified-vm' }]
+  request
+    .mockResolvedValueOnce(Response.json({ choices, grants: [] }))
+    .mockResolvedValueOnce(
+      Response.json({ choices, grants: [{ ...grant, scope: 'work' }] }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ choices, grants: [{ ...grant, scope: 'join' }] }),
+    )
+  mount()
+  expand()
+  expect(await screen.findByRole('combobox', { name: 'Access' })).toHaveValue(
+    'join',
+  )
+  select('Access', 'work')
+  select('Duration', 'standing')
+  expect(
+    screen.getByText(/start agents and shells.*own Aico name/),
+  ).toBeVisible()
+  fireEvent.click(screen.getByRole('button', { name: 'Share sessions' }))
+  await screen.findByText('Can join and start sessions')
+  expect(JSON.parse(String(request.mock.calls[1][1]?.body))).toEqual({
+    ...scope,
+    minutes: null,
+    scope: 'work',
+    choiceId: 'verified-vm',
+  })
+  select('Access', 'join')
+  fireEvent.click(screen.getByRole('button', { name: 'Update access' }))
+  await screen.findByText('Can join your sessions')
+  expect(JSON.parse(String(request.mock.calls[2][1]?.body))).toEqual({
+    ...scope,
+    minutes: null,
+    scope: 'join',
+    choiceId: 'verified-vm',
+  })
+})
+
 it('can stop sharing when a machine goes offline, with no eligible new choices', async () => {
   request
     .mockResolvedValueOnce(

@@ -49,7 +49,10 @@ import {
 } from './users'
 
 /** Derive Tether launch visibility & project/owner boundaries strictly from verified request auth. */
-function sessionAuthScope(user: RequestUser | undefined): SessionAuthScope | undefined {
+function sessionAuthScope(
+  user: RequestUser | undefined,
+  workProject?: string,
+): SessionAuthScope | undefined {
   if (!user?.multiUser) return undefined
   if (user.role === 'owner') {
     return { visibility: 'owner', ownerEmail: user.email ?? null }
@@ -58,7 +61,11 @@ function sessionAuthScope(user: RequestUser | undefined): SessionAuthScope | und
   return {
     visibility: 'collaborator',
     ownerEmail: user.email ?? null,
-    allowedProjects: Array.isArray(perms.projects) ? perms.projects : null,
+    allowedProjects: workProject
+      ? [workProject]
+      : Array.isArray(perms.projects)
+        ? perms.projects
+        : null,
   }
 }
 
@@ -190,7 +197,7 @@ export function buildApi(deps: ApiDeps): Router {
   const canSeeSession = (user: RequestUser | undefined, session: WebSession): boolean =>
     canAccessProject(user, session.project_id) &&
     canAccessHost(user, session.host, localHostName) &&
-    (canViewSession(user, session.project_id, session.owner_email) ||
+    (canViewSession(user, session.project_id, session.owner_email, session.machine_scoped) ||
       deps.sessionControl?.allows(user, session) === true)
 
   // A temporary Join authorizes the terminal alone. Don't advertise lifecycle
@@ -210,11 +217,16 @@ export function buildApi(deps: ApiDeps): Router {
 
   const requireSessionView = (
     user: RequestUser | undefined,
-    session: { project_id: string | null; host: string | null; owner_email?: string | null },
+    session: {
+      project_id: string | null
+      host: string | null
+      owner_email?: string | null
+      machine_scoped?: boolean
+    },
   ) => {
     requireProjectAccess(user, session.project_id)
     requireHostAccess(user, session.host)
-    if (!canViewSession(user, session.project_id, session.owner_email)) {
+    if (!canViewSession(user, session.project_id, session.owner_email, session.machine_scoped)) {
       throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
     }
   }
@@ -284,7 +296,18 @@ export function buildApi(deps: ApiDeps): Router {
         .map((pane, order) => ({ pane: withSessions(pane, known, byPane), order }))
         .filter(({ pane }) => pane.sessions.length > 0)
         .map(({ pane, order }) => paneResponse(pane, order))
-      return { items, total: items.length }
+      const work = deps.sessionControl?.work(ctx.user)
+      return {
+        items,
+        total: items.length,
+        ...(isCollaborator(ctx.user) &&
+          !ctx.user?.permissions.interactiveTerminals && {
+            workAccess: {
+              email: ctx.user?.email,
+              projects: [...new Set(work?.map((g) => g.project))],
+            },
+          }),
+      }
     },
     { collaborator: true },
   )
@@ -296,7 +319,8 @@ export function buildApi(deps: ApiDeps): Router {
     'POST',
     '/api/panes',
     async (ctx) => {
-      requireInteractive(ctx.user)
+      const scoped = isCollaborator(ctx.user) && !ctx.user?.permissions.interactiveTerminals
+      if (scoped && !deps.sessionControl?.work(ctx.user).length) requireInteractive(ctx.user)
       const body = objectBody(await ctx.body())
       const paneType = requiredString(body, 'pane_type')
       if (paneType !== 'project' && paneType !== 'adhoc')
@@ -306,6 +330,20 @@ export function buildApi(deps: ApiDeps): Router {
       const workingDir = optionalString(body, 'working_dir', { max: 4096 }) || null
       const toolRef = optionalString(body, 'agent_tool_slug', { max: 100, pattern: SLUG })
       const requestedHost = optionalString(body, 'host', { max: 64, pattern: HOST_NAME }) || null
+      let authorizeLaunch: (() => Promise<void>) | undefined
+      if (scoped) {
+        if (
+          !ctx.user ||
+          !deps.sessionControl ||
+          !requestedHost ||
+          !projectId ||
+          paneType !== 'project' ||
+          body.continue_from ||
+          body.resume_id
+        )
+          throw new HttpError(403, 'Choose a shared project and machine to start a new session.')
+        authorizeLaunch = deps.sessionControl.authorizeLaunch(ctx.user, projectId, requestedHost)
+      }
       let targetHost = requestedHost
       if (isCollaborator(ctx.user)) {
         const allowedHosts = ctx.user?.permissions.hosts
@@ -384,6 +422,8 @@ export function buildApi(deps: ApiDeps): Router {
           const registeredRoot = registered?.root
             ? posix.normalize(registered.root).replace(/\/+$/, '') || '/'
             : null
+          if (scoped && !registeredRoot)
+            throw new HttpError(403, 'This project is unavailable on the shared machine.')
           if (workingDir) {
             const normalizedClient = posix.normalize(workingDir).replace(/\/+$/, '') || '/'
             if (!registeredRoot || normalizedClient !== registeredRoot) {
@@ -488,13 +528,18 @@ export function buildApi(deps: ApiDeps): Router {
         continueFrom,
         resumeId,
         firstMessage,
-        authScope: sessionAuthScope(ctx.user),
+        authScope: sessionAuthScope(ctx.user, scoped && projectId ? projectId : undefined),
+        authorizeLaunch,
       })
       if (ctx.user?.multiUser && ctx.user.email) {
         for (const session of created.sessions)
-          store.setSessionOwner(session.id, ctx.user.email, ctx.user.name)
+          store.setSessionOwner(session.id, ctx.user.email, ctx.user.name, scoped)
       }
       const { pane: view, order } = await paneById(created.id, false, seenEmail(ctx.user))
+      if (scoped) {
+        requirePaneView(ctx.user, view)
+        view.sessions = view.sessions.map((session) => sessionForViewer(ctx.user, session))
+      }
       return paneResponse(view, order)
     },
     { collaborator: true },
@@ -1025,6 +1070,10 @@ export function buildApi(deps: ApiDeps): Router {
           name: ctx.user.name,
           role: ctx.user.role,
           permissions: ctx.user.permissions,
+          ...(ctx.user.role === 'collaborator' &&
+            !ctx.user.permissions.interactiveTerminals && {
+              workProjects: [...new Set(deps.sessionControl?.work(ctx.user).map((g) => g.project))],
+            }),
           ...(deps.publicHost ? { publicHost: deps.publicHost } : {}),
         }
       }

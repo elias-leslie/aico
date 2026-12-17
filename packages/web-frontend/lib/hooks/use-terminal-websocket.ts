@@ -1,5 +1,6 @@
 'use client'
 
+import { isLocalAddress } from '@aico/shared/project-environment'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ConnectionStatus } from '../../components/terminal.types'
 import {
@@ -268,14 +269,20 @@ export function useTerminalWebSocket({
       document.removeEventListener('visibilitychange', handleVisibilityChange)
   }, [canAutoReconnect, reconnect])
 
-  // The device lost its network: the socket can look open for minutes, so
-  // replace it with a fresh attempt at once and stop showing Live. If the
-  // network really is gone the attempt fails and the usual retries carry on
-  // (the server can still be reachable, e.g. on this machine, and then it
-  // simply connects); when the network is back, retry at once.
+  // Remote sockets can look open minutes after the network drops. Keep
+  // loopback sockets intact and let their own close/error events drive retries.
   useEffect(() => {
     const handleNetworkChange = () => {
-      if (canAutoReconnect()) reconnect()
+      if (!canAutoReconnect()) return
+      const ws = wsRef.current
+      if (
+        ws &&
+        (ws.readyState === WebSocket.OPEN ||
+          ws.readyState === WebSocket.CONNECTING) &&
+        isLocalAddress(new URL(ws.url))
+      )
+        return
+      reconnect()
     }
     window.addEventListener('offline', handleNetworkChange)
     window.addEventListener('online', handleNetworkChange)

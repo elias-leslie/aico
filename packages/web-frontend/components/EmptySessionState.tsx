@@ -33,7 +33,7 @@ export function EmptySessionState({
   onFiles,
 }: EmptySessionStateProps) {
   const attention = useSessionAttention()
-  const { isCollaborator, permissions } = useAuthSession()
+  const { isCollaborator, permissions, workProjects } = useAuthSession()
   // Can't reach the server: the list is its last answer, so its states are muted.
   const down = useServerReach().down
   const { isError, retry } = usePaneListError()
@@ -88,15 +88,16 @@ export function EmptySessionState({
                 Open Changes
               </a>
             )}
-            {permissions?.interactiveTerminals && onNewSession && (
-              <button
-                type="button"
-                className="lantern-btn"
-                onClick={onNewSession}
-              >
-                New session
-              </button>
-            )}
+            {(permissions?.interactiveTerminals || !!workProjects?.length) &&
+              onNewSession && (
+                <button
+                  type="button"
+                  className="lantern-btn"
+                  onClick={onNewSession}
+                >
+                  New session
+                </button>
+              )}
           </>
         ) : (
           <>

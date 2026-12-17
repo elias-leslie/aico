@@ -240,20 +240,41 @@ is_complete_collab_cache() {
 }
 
 prepare_collab_build() {
+  # This function runs in a command substitution. A failed Team check must
+  # stop the build even when the parent shell does not inherit errexit.
+  set -e
   local target_dir="$1"
   if [ -n "$COLLAB_DIR" ]; then
     printf '%s\n' "$COLLAB_DIR"
     return 0
   fi
-  local cached="$RELEASES/.collab-builds/$want"
+  local repo_root="${AICO_REPO_ROOT:-$(cd "$HERE/.." && pwd)}"
+  local team_project="${AICO_COLLAB_TEAM_PROJECT:-seeyousunday}"
+  local work="$target_dir" name file selected digest
+  local presets=()
+  # Only these optional service settings can travel. The Team exporter
+  # validates and selects one project again before writing the guest files.
+  for name in review-sites team-drive team-relay; do
+    file="$HOME/.config/aico/$name.json"
+    if [[ $name == review-sites ]]; then file="$HOME/.config/aico/team-review-sites.json"; fi
+    [[ -e $file || -L $file ]] || continue
+    if [[ ! -f $file || -L $file || ! -O $file ]] ||
+      ! selected=$(jq -r --arg id "$team_project" '.projects | select(type == "object") | has($id)' "$file" 2>/dev/null) ||
+      [[ $selected != true && $selected != false ]]; then
+      echo "peer-release: check the owner-controlled $name settings." >&2
+      return 1
+    fi
+    if [[ $selected == true ]]; then presets+=("--$name" "$file"); fi
+  done
+  bash "$HERE/collab-team.sh" --pack "$work/team" --root "$repo_root" --project "$team_project" "${presets[@]}" >&2
+  # Hash the exact export, never the operator's multi-project files. The
+  # context includes the project ID and the toolkit manifest covers its files.
+  digest=$(cd "$work/team" && sha256sum -- *.json toolkit/manifest.json | sha256sum)
+  local cached="$RELEASES/.collab-builds/$want-${digest%% *}"
   if is_complete_collab_cache "$cached"; then
     printf '%s\n' "$cached"
     return 0
   fi
-  local repo_root="${AICO_REPO_ROOT:-$(cd "$HERE/.." && pwd)}"
-  local team_project="${AICO_COLLAB_TEAM_PROJECT:-seeyousunday}"
-  local work="$target_dir"
-  bash "$HERE/collab-team.sh" --pack "$work/team" --root "$repo_root" --project "$team_project" >&2
   (cd "$repo_root" && python3 "$HERE/collab-bundle.py" --commit "$want" --team "$work/team" --out "$work/Aico.bundle") >&2
   git clone --quiet --template= "$work/Aico.bundle" "$work/build" >&2
   local isolated="$work/isolated"
@@ -270,13 +291,11 @@ prepare_collab_build() {
   mkdir -p "$RELEASES/.collab-builds"
   if [ -e "$cached" ] && ! is_complete_collab_cache "$cached"; then
     local stale="$RELEASES/.collab-builds/.stale-$want.$$"
-    if mv "$cached" "$stale" 2>/dev/null; then
+    if mv -T "$cached" "$stale" 2>/dev/null; then
       rm -rf "$stale"
-    else
-      rm -rf "$cached"
     fi
   fi
-  if [ ! -e "$cached" ] && mv "$work/build" "$cached" 2>/dev/null; then
+  if [ ! -e "$cached" ] && mv -T "$work/build" "$cached" 2>/dev/null; then
     printf '%s\n' "$cached"
   else
     printf '%s\n' "$work/build"

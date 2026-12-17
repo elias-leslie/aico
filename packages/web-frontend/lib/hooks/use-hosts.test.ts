@@ -7,6 +7,29 @@ import { useHosts } from './use-hosts'
 
 vi.mock('../api-fetch', () => ({ apiFetch: vi.fn() }))
 
+it('waits for a fresh placement read when a mounted picker reopens', async () => {
+  const client = new QueryClient()
+  vi.mocked(apiFetch)
+    .mockResolvedValueOnce({ hostname: 'lab', items: [], bestAvailable: true })
+    .mockReturnValueOnce(new Promise(() => {}))
+  const { result, rerender, unmount } = renderHook(
+    (open: boolean) => useHosts(open, false, 'reader@example.test'),
+    {
+      initialProps: true,
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client }, children),
+    },
+  )
+  await waitFor(() => expect(result.current.bestAvailable).toBe(true))
+  expect(result.current.isLoading).toBe(false)
+  rerender(false)
+  rerender(true)
+  expect(result.current.isLoading).toBe(true)
+  unmount()
+  client.clear()
+  vi.mocked(apiFetch).mockClear()
+})
+
 it('loads launch hosts separately from the owner roster and any previous collaborator', async () => {
   const client = new QueryClient()
   client.setQueryData(['hosts'], { hostname: 'personal', items: [] })

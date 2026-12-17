@@ -52,6 +52,11 @@ vi.mock('@/lib/hooks/use-auth-session', () => ({ useAuthSession: () => auth }))
 const hostState = vi.hoisted(() => ({
   hostname: 'davion-sidarli' as string | null,
   order: [] as string[],
+  bestAvailable: false,
+  ranked: [] as { host: string; measured: boolean; projects: string[] }[],
+  work: undefined as
+    | { host: string; project: string; expiresAt: number | null }[]
+    | undefined,
   unlinked: [] as string[],
   saveOrder: vi.fn<(names: string[]) => Promise<void>>(),
   refetch: vi.fn(),
@@ -155,6 +160,9 @@ describe('NewSessionDialog', () => {
     projectState.isError = false
     hostState.hosts = []
     hostState.order = []
+    hostState.bestAvailable = false
+    hostState.ranked = []
+    hostState.work = undefined
     hostState.unlinked = []
     hostState.saveOrder.mockReset().mockResolvedValue(undefined)
     auth.isCollaborator = false
@@ -375,6 +383,31 @@ describe('NewSessionDialog', () => {
     expect(onStart).not.toHaveBeenCalled()
   })
 
+  it('offers only projects shared for work on the chosen VM and sends the first task there', () => {
+    auth.isCollaborator = true
+    hostState.hostname = 'collab-hub'
+    hostState.work = [
+      { host: 'collab-hub', project: 'neri', expiresAt: null },
+      { host: 'lab', project: 'aico', expiresAt: null },
+    ]
+    const { onStart } = renderDialog()
+    expect(screen.queryByRole('button', { name: /^Aico/ })).toBeNull()
+    fireEvent.change(screen.getByRole('textbox', { name: 'First message' }), {
+      target: { value: 'Check the docs' },
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri' }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'neri',
+      '/srv/neri',
+      'claude-code',
+      'collab-hub',
+      undefined,
+      'Check the docs',
+    )
+  })
+
   it('sends a permitted local host explicitly for collaborators', () => {
     auth.isCollaborator = true
     hostState.hostname = 'collab-hub'
@@ -425,6 +458,73 @@ describe('NewSessionDialog', () => {
       expect(hostState.saveOrder).not.toHaveBeenCalled()
     },
   )
+
+  it('uses the best online machine for this project, pins a draft, and never retries a failed dispatch elsewhere', async () => {
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    hostState.order = ['davion-sidarli', 'lab']
+    hostState.bestAvailable = true
+    hostState.ranked = [
+      { host: 'davion-sidarli', projects: ['aico'], measured: true },
+      { host: 'lab', projects: ['neri'], measured: true },
+    ]
+    const onStart = vi.fn<Start>(async () => {
+      throw new Error('Lost connection')
+    })
+    renderDialog('neri', onStart)
+    expect(screen.getByText('Best available · lab')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Preferred order' }))
+    const preferences = within(
+      screen.getByRole('dialog', { name: 'Preferred order' }),
+    )
+    expect(preferences.getByRole('status')).toHaveTextContent('lab')
+    fireEvent.click(preferences.getByRole('button', { name: 'Done' }))
+    fireEvent.click(screen.getByRole('button', { name: /davion-sidarli/ }))
+    expect(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri' }),
+    ).toBeEnabled()
+    fireEvent.click(screen.getByRole('button', { name: 'Use best available' }))
+    fireEvent.change(screen.getByLabelText('First message'), {
+      target: { value: 'Check the docs' },
+    })
+    hostState.ranked[0].projects.push('neri')
+    fireEvent.change(
+      screen.getByRole('searchbox', { name: 'Find a project' }),
+      {
+        target: { value: 'ner' },
+      },
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri on lab' }),
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Lost connection',
+    )
+    expect(onStart.mock.calls).toEqual([
+      [
+        'neri',
+        '/home/u/neri',
+        'claude-code',
+        'lab',
+        undefined,
+        'Check the docs',
+      ],
+    ])
+    expect(hostState.saveOrder).not.toHaveBeenCalled()
+  })
+
+  it('explains missing readings and requires a choice if no eligible machine has the project', () => {
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    hostState.bestAvailable = true
+    hostState.ranked = [{ host: 'lab', projects: ['neri'], measured: false }]
+    renderDialog('neri')
+    expect(screen.getByText('No resource readings. Using lab.')).toBeVisible()
+    cleanup()
+    renderDialog('aico')
+    expect(screen.getByText(/No online match/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+  })
 
   it('shows the unlinked Mac and starts SeeYouSunday on the next wakeable VM without forwarding a local path', () => {
     const mac = 'collab-nate-mbp'

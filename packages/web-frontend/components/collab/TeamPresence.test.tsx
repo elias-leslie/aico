@@ -685,3 +685,34 @@ it('degrades cleanly to in-chat lightbox, browser tab, and download when viewing
     '/api/projects/app/team/files/pdf-r?download=1',
   )
 })
+
+it('refreshes once more after a burst while the current Team snapshot loads', async () => {
+  let notify: () => Promise<void> = async () => {}
+  vi.stubGlobal(
+    'EventSource',
+    class {
+      static CLOSED = 2
+      readyState = 1
+      set onmessage(handler: () => Promise<void>) {
+        notify = handler
+      }
+      close() {
+        this.readyState = 2
+      }
+    },
+  )
+  const { open, client } = fixture()
+  await open()
+  const snapshot = Promise.withResolvers<void>()
+  const refresh = vi
+    .spyOn(client, 'invalidateQueries')
+    .mockImplementation(() => snapshot.promise)
+  await act(async () => {
+    const first = notify()
+    for (let i = 0; i < 25; i++) await notify()
+    expect(refresh).toHaveBeenCalledTimes(3)
+    snapshot.resolve()
+    await first
+  })
+  expect(refresh).toHaveBeenCalledTimes(6)
+})

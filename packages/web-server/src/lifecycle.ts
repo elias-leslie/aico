@@ -69,7 +69,7 @@ export function createLifecycle(deps: LifecycleDeps) {
   async function listSessions(userEmail?: string | null): Promise<WebSession[]> {
     const links = new Map(store.listLinks().map((link) => [link.session_id, link]))
     const seen = userEmail ? store.userSeenAt(userEmail) : store.seenAt()
-    const owners = store.sessionOwners()
+    const owners = store.sessionOwners(true)
     const descriptors = await tetherCall(() => tether.listSessions())
     const sessions = descriptors
       .filter((descriptor) => typeof descriptor.id === 'string')
@@ -89,7 +89,7 @@ export function createLifecycle(deps: LifecycleDeps) {
     const descriptor = await tetherCall(() => findSession(tether, id))
     if (!descriptor) throw new HttpError(404, `Session ${id} not found`)
     const seen = userEmail ? store.userSeenAt(userEmail).get(id) : store.seenAt().get(id)
-    return fromTether(descriptor, store.getLink(id), seen ?? null, store.sessionOwner(id))
+    return fromTether(descriptor, store.getLink(id), seen ?? null, store.sessionOwner(id, true))
   }
 
   async function sessionsById(userEmail?: string | null): Promise<Map<string, WebSession>> {
@@ -267,6 +267,7 @@ export function createLifecycle(deps: LifecycleDeps) {
     firstMessage?: string | null
     /** Server-verified auth/visibility boundary forwarded to Tether. */
     authScope?: SessionAuthScope
+    authorizeLaunch?: () => Promise<void>
   }): Promise<PaneView> {
     const { paneType, paneName, projectId, workingDir } = input
     const modes = [SHELL_MODE]
@@ -281,7 +282,8 @@ export function createLifecycle(deps: LifecycleDeps) {
     })
     const created: WebSession[] = []
     try {
-      for (const [index, mode] of modes.entries())
+      for (const [index, mode] of modes.entries()) {
+        if (input.authorizeLaunch) await input.authorizeLaunch()
         created.push(
           await newSession({
             paneId: pane.id,
@@ -298,6 +300,7 @@ export function createLifecycle(deps: LifecycleDeps) {
             authScope: input.authScope,
           }),
         )
+      }
     } catch (error) {
       for (const session of created.reverse())
         await endSession(session.id).catch((cleanup) =>
@@ -308,7 +311,8 @@ export function createLifecycle(deps: LifecycleDeps) {
     }
     const activeMode = created[created.length - 1].mode
     store.updatePane(pane.id, { activeMode })
-    if (projectId) store.upsertProjectSettings(projectId, { enabled: true, activeMode })
+    if (projectId && !input.authorizeLaunch)
+      store.upsertProjectSettings(projectId, { enabled: true, activeMode })
     return (await paneById(pane.id, false)).pane
   }
 

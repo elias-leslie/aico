@@ -13,6 +13,7 @@ import { callSocket } from './client'
 import { type RunningDaemon, startDaemon } from './daemon'
 import { ProjectProvider } from './projects'
 import { createTetherServer } from './server'
+import * as capacity from './session-capacity'
 
 let dir: string
 let paths: TetherPaths
@@ -190,6 +191,25 @@ describe('control socket', () => {
 })
 
 describe('projects API', () => {
+  it('reads capacity only for a placement request and omits checkout details from that response', async () => {
+    const reading = { cpu: 2, memory: 16 * 1024 ** 3 }
+    const sample = vi.spyOn(capacity, 'sessionCapacity').mockResolvedValue(reading)
+    try {
+      const root = join(dir, 'proj')
+      mkdirSync(root)
+      await call('POST', '/v1/projects', { id: 'proj', root })
+      expect((await call('GET', '/v1/projects')).body).not.toHaveProperty('capacity')
+      expect(sample).not.toHaveBeenCalled()
+      expect((await call('GET', '/v1/projects?placement=1')).body).toEqual({
+        projects: [{ id: 'proj' }],
+        capacity: reading,
+      })
+      expect(sample).toHaveBeenCalledOnce()
+    } finally {
+      sample.mockRestore()
+    }
+  })
+
   it('registers a local project and re-reads the local file on refresh', async () => {
     const root = join(dir, 'proj')
     mkdirSync(root)

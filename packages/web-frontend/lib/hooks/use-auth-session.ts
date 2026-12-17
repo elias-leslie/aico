@@ -12,6 +12,7 @@ export interface AuthSession {
   name: string | null
   email: string | null
   permissions: UserPermissions | null
+  workProjects?: string[]
 }
 
 interface AuthSessionResponse {
@@ -22,6 +23,7 @@ interface AuthSessionResponse {
   name?: string | null
   email?: string | null
   permissions?: UserPermissions | null
+  workProjects?: string[]
 }
 
 const DEFAULT_SESSION: AuthSession = Object.freeze({
@@ -81,6 +83,7 @@ function sameSession(a: AuthSession, b: AuthSession): boolean {
     a.multiUser === b.multiUser &&
     a.name === b.name &&
     a.email === b.email &&
+    JSON.stringify(a.workProjects) === JSON.stringify(b.workProjects) &&
     samePermissions(a.permissions, b.permissions)
   )
 }
@@ -106,7 +109,22 @@ function parseAuthSession(raw: AuthSessionResponse | null): AuthSession {
     name,
     email,
     permissions,
+    workProjects: raw.workProjects,
   }
+}
+
+/** The existing pane refresh carries changes to this account's launch access. */
+export function updateWorkAccess(email: string, projects: string[]) {
+  if (
+    !email ||
+    !currentSession.isCollaborator ||
+    currentSession.email !== email
+  )
+    return
+  const next = { ...currentSession, workProjects: projects }
+  if (sameSession(currentSession, next)) return
+  currentSession = next
+  emit()
 }
 
 function loadAuthSession(): void {

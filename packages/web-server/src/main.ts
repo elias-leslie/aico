@@ -753,6 +753,7 @@ function serve(): void {
 
   background.start()
   projectRecords.start()
+  team.start()
   collabStateSync.start()
   const canaryListen = process.env.AICO_CANARY_LISTEN
   const canaryPrimary = canaryListen
@@ -796,6 +797,7 @@ function serve(): void {
     serviceApps?.close()
     serviceApps?.closeAllConnections()
     background.stop()
+    team.stop()
     projectRecords.stop()
     collabStateSync.stop()
     places.stop()

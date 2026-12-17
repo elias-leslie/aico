@@ -63,7 +63,7 @@ function site(value: unknown): ReviewSite {
 export function readTeamReviewSites(
   projectId: string,
   file = join(homedir(), '.config/aico/team-review-sites.json'),
-  bundledFile = join(homedir(), '.local/lib/aico/collab/current/team/review-sites.json'),
+  bundledFile = join(homedir(), '.local/lib/aico/ops/team/review-sites.json'),
 ): ReviewSite[] {
   try {
     const local = configContents(file)

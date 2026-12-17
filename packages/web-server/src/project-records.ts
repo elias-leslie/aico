@@ -146,7 +146,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
   const faults = new Map<string, { state: 'off' | 'blocked'; detail: string }>()
   const running = new Map<string, Promise<void>>()
   const requested = new Set<string>()
-  let onChat: ((project: string) => void) | undefined
+  let onChat: ((project: string, changed: boolean) => void) | undefined
   let started = false
   let generation = 0
   let timer: ReturnType<typeof setInterval> | undefined
@@ -277,16 +277,19 @@ export function registerProjectRecords(router: Router, deps: Deps) {
 
   async function exchange(id: string) {
     let cfg: RecordProject | undefined
+    let changedTip = false
     try {
       cfg = project(id)
       if (!cfg) return
       const snapshot = cfg
+      const previous = store.projectCheckpoint(cfg.scope)?.tip
       const run = generation
       await syncProjectRecords(cfg, git, (rows, receiving) => {
         if (run !== generation) throw unavailable()
         authorize(snapshot, rows, receiving)
       })
       faults.delete(cfg.scope)
+      changedTip = previous !== store.projectCheckpoint(cfg.scope)?.tip
     } catch (error) {
       if (!cfg) return
       const issue =
@@ -302,7 +305,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
           : { state: 'off', detail: 'Offline. Saved changes stay here.' },
       )
     } finally {
-      if (cfg) onChat?.(id)
+      if (cfg) onChat?.(id, changedTip)
     }
   }
 
@@ -397,6 +400,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
     } else {
       store.appendProjectRecord(cfg.scope, prepare)
     }
+    onChat?.(cfg.id, false)
     if (started) void sync(cfg.id, true)
   }
 
@@ -489,10 +493,10 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       const snapshot = projects()
       return (id: string, user?: RequestUser) => actor(id, user, snapshot)
     },
-    refreshChat(id: string) {
-      if (started) void sync(id)
+    refreshChat(id: string, dirty = false) {
+      if (started) void sync(id, dirty)
     },
-    onChat(callback: (id: string) => void) {
+    onChat(callback: (id: string, changed: boolean) => void) {
       onChat = callback
     },
     sendChat(id: string, user: RequestUser | undefined, message: string, data: unknown) {

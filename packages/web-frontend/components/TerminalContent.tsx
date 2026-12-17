@@ -103,7 +103,7 @@ function TerminalContentBody({
   }, [])
   const frame = useFrame()
   const router = useRouter()
-  const { isCollaborator, permissions } = useAuthSession()
+  const { isCollaborator, permissions, workProjects } = useAuthSession()
   const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const shown = getShownSession(activeSessions, activeSessionId)
   // A deep link or a session picked from the sheet shows that session.
@@ -169,7 +169,7 @@ function TerminalContentBody({
   )
 
   const newSession =
-    !isCollaborator || permissions?.interactiveTerminals
+    !isCollaborator || permissions?.interactiveTerminals || workProjects?.length
       ? handleOpenTerminalManager
       : undefined
   const currentId = shown?.id

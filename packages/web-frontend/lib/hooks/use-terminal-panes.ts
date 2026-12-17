@@ -9,6 +9,7 @@ import {
 import { useCallback, useMemo } from 'react'
 import { apiFetch } from '../api-fetch'
 import { markCreatedHere } from '../created-here'
+import { updateWorkAccess } from './use-auth-session'
 import {
   ACTIVE_PANES_QUERY_KEY,
   DETACHED_PANES_QUERY_KEY,
@@ -34,6 +35,7 @@ export interface TerminalPane {
 export interface PaneListResponse {
   items: TerminalPane[]
   total: number
+  workAccess?: { email: string; projects: string[] }
 }
 
 interface CreatePaneRequest {
@@ -72,7 +74,12 @@ interface PanePlacementOptions {
 const EMPTY_PANES: TerminalPane[] = []
 
 const api = {
-  fetchPanes: (): Promise<PaneListResponse> => apiFetch('/api/panes'),
+  fetchPanes: async (): Promise<PaneListResponse> => {
+    const data = await apiFetch<PaneListResponse>('/api/panes')
+    if (data.workAccess)
+      updateWorkAccess(data.workAccess.email, data.workAccess.projects)
+    return data
+  },
   createPane: async (request: CreatePaneRequest): Promise<TerminalPane> => {
     const pane = await apiFetch<TerminalPane>('/api/panes', {
       method: 'POST',

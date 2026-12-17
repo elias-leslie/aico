@@ -4,7 +4,7 @@ import { request, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { type AccessConfig, AccessVerifier } from './access'
 import { buildApi } from './api'
@@ -1007,6 +1007,111 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
     })
     expect((await httpRequest(port, 'PUT', put, nate, { order: [] })).json.order).toEqual([])
     expect((await httpRequest(port, 'GET', admin, owner)).json.order).toEqual([])
+  })
+
+  it('compares only permitted online machines and keeps the fallback order private to this account', async () => {
+    const multi = edgeHeaders(jwt({ email: 'multi@gmail.com' }))
+    const path = '/api/session-hosts'
+    const get = `${path}?placement=1`
+    const mac = 'collab-nate-mbp'
+    const vm = 'collab-kasadis-gem'
+    const order = [mac, vm]
+    const projects = [{ id: 'seeyousunday', root: '/work' }, { id: 'private' }]
+    const read = (host: string) => `/v1/projects?placement=1&host=${host}`
+    const respond = (host: string, capacity?: unknown) =>
+      tether.hostAnswers.set(`GET ${read(host)}`, { status: 200, body: { projects, capacity } })
+    const result = (host: string, measured: boolean) => ({
+      host,
+      measured,
+      projects: ['seeyousunday'],
+    })
+    await httpRequest(port, 'PUT', path, multi, { order })
+    await httpRequest(port, 'GET', get, multi)
+    expect(tether.callsOf('request')).toEqual([])
+    expect(
+      (await httpRequest(port, 'PUT', path, multi, { order, bestAvailable: 'yes' })).status,
+    ).toBe(422)
+    respond(mac)
+    respond(vm, { cpu: 4, memory: 8 * 1024 ** 3 })
+    const saved = await httpRequest(port, 'PUT', path, multi, { order, bestAvailable: true })
+    expect(saved.json).toMatchObject({ bestAvailable: true, order })
+    expect(saved.json.ranked).toEqual([result(vm, true), result(mac, false)])
+    expect(tether.callsOf('request')).toEqual([
+      ['GET', read(mac), undefined],
+      ['GET', read(vm), undefined],
+    ])
+    respond(vm, null)
+    expect((await httpRequest(port, 'GET', get, multi)).json.ranked).toEqual([
+      result(mac, false),
+      result(vm, false),
+    ])
+    respond(mac, 'busy')
+    tether.hostAnswers.set(`GET ${read(vm)}`, new Error('link lost'))
+    expect((await httpRequest(port, 'GET', get, multi)).json.ranked).toEqual([])
+    tether.hostRows = tether.hostRows.filter(({ name }) => name !== mac)
+    const count = tether.callsOf('request').length
+    expect(
+      (await httpRequest(port, 'PUT', path, multi, { order: [mac], bestAvailable: true })).json
+        .ranked,
+    ).toEqual([])
+    expect(tether.callsOf('request')).toHaveLength(count)
+    expect(
+      (await httpRequest(port, 'GET', get, edgeHeaders(jwt({ email: 'owner@gmail.com' })))).json
+        .bestAvailable,
+    ).toBeUndefined()
+    await httpRequest(port, 'PUT', path, multi, { order })
+    expect((await httpRequest(port, 'GET', get, multi)).json.bestAvailable).toBeUndefined()
+  })
+
+  it('compares local and remote capacity without waking a sleeping host or expanding revoked preferences', async () => {
+    const owner = edgeHeaders(jwt({ email: 'owner@gmail.com' }))
+    const path = '/api/session-hosts'
+    const get = `${path}?placement=1`
+    const mac = 'collab-nate-mbp'
+    const vm = 'collab-kasadis-gem'
+    tether.hostname = 'workstation'
+    tether.hostRows = tether.hostRows.filter(({ name }) => name !== 'aico')
+    tether.hostRows[0].state = 'powered_off'
+    const projects = [{ id: 'aico' }]
+    const read = 'GET /v1/projects?placement=1'
+    tether.hostAnswers.set(read, {
+      status: 200,
+      body: { projects, capacity: { cpu: 1, memory: 1024 ** 3 } },
+    })
+    tether.hostAnswers.set(`${read}&host=${mac}`, {
+      status: 200,
+      body: { projects, capacity: { cpu: 64, memory: 128 * 1024 ** 3 } },
+    })
+    const saved = await httpRequest(port, 'PUT', path, owner, { order: [], bestAvailable: true })
+    expect(saved.json.ranked).toEqual([
+      { host: mac, projects: ['aico'], measured: true },
+      { host: 'workstation', projects: ['aico'], measured: true },
+    ])
+    expect(tether.callsOf('request')).toHaveLength(2)
+    // Both reads begin together. A remote with more resources can still lose
+    // to loopback when its response is slow.
+    const timer = vi
+      .spyOn(performance, 'now')
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(0)
+      .mockReturnValueOnce(1)
+      .mockReturnValueOnce(200)
+    try {
+      expect((await httpRequest(port, 'GET', get, owner)).json).toMatchObject({
+        bestAvailable: true,
+        ranked: [{ host: 'workstation' }, { host: mac }],
+      })
+    } finally {
+      timer.mockRestore()
+    }
+    await httpRequest(port, 'PUT', path, owner, { order: [vm], bestAvailable: true })
+    tether.hostRows.shift()
+    expect((await httpRequest(port, 'GET', get, owner)).json).toMatchObject({
+      order: [],
+      orderUnavailable: true,
+      ranked: [],
+    })
+    expect(tether.callsOf('request')).toHaveLength(4)
   })
 
   it('uses the physical owner machine across hubs and isolates each account’s order', async () => {
