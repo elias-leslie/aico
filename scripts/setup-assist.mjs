@@ -397,6 +397,7 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
           savedReplyIds: next.savedReplyIds,
           ...(next.returnedReplyIds?.length ? { returnedReplyIds: next.returnedReplyIds } : {}),
           ...(next.connectRequest ? { connectRequest: next.connectRequest } : {}),
+          ...(next.connector ? { connector: next.connector } : {}),
         },
         hub,
       )
@@ -412,6 +413,16 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
       return
     const update = event.data
     if (update?.project !== project) return
+    if (update.type === 'aico-setup-connector') {
+      if (closed || !verifiedThread || verifiedThread !== update.threadId) return
+      await local({
+        action: 'connector',
+        id: update.id,
+        threadId: verifiedThread,
+        result: update.result,
+      }).catch(unavailable)
+      return
+    }
     if (update.type === 'aico-setup-package') {
       if (
         !requested ||
@@ -451,6 +462,7 @@ function browserRelay(hub, project, interval, switchHelp, popupId) {
           ? { action: 'refused' }
           : {
               action: 'update',
+              connectorVersion: update.connectorVersion,
               thread: update.thread,
               ack: sent && update.ack === sent.id ? sent.id : null,
               rejected: sent && update.rejected === sent.id ? sent.id : null,
@@ -525,6 +537,17 @@ async function acceptBridge(request, response, state, link) {
   }
   try {
     const data = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (data?.action === 'connector') {
+      if (
+        !connected(link) ||
+        data.threadId !== link.threadId ||
+        !link.connector ||
+        link.connector.id !== data.id
+      )
+        return json(response, 403, {})
+      link.connector.finish(data.result)
+      return json(response, 200, {})
+    }
     if (data?.action === 'next') {
       const thread = state.thread()
       const canReport =
@@ -536,6 +559,9 @@ async function acceptBridge(request, response, state, link) {
       const connectRequest = transfer && !transfer.saving ? transfer.id : null
       if (connectRequest) transfer.sent = true
       return json(response, 200, {
+        ...(canReport && link.connector
+          ? { connector: { id: link.connector.id, request: link.connector.request } }
+          : {}),
         ...(connectRequest ? { connectRequest } : {}),
         threadId: thread?.id ?? null,
         report: canReport ? (state.firstReport()?.report ?? null) : null,
@@ -550,6 +576,7 @@ async function acceptBridge(request, response, state, link) {
     }
     if (data?.action === 'refused') {
       link.transfer?.finish()
+      link.connector?.finish()
       link.threadId = null
       link.digest = null
       link.mismatch = true
@@ -557,6 +584,8 @@ async function acceptBridge(request, response, state, link) {
     }
     if (data?.action === 'update') {
       const saved = state.saveUpdate(data.thread, data.ack, data.rejected ?? null)
+      link.supportsConnector = data.connectorVersion === 1
+      if (!link.supportsConnector) link.connector?.finish()
       const digest = data.thread.connectSha256
       link.digest =
         !saved.closed &&
@@ -571,6 +600,7 @@ async function acceptBridge(request, response, state, link) {
       link.updatedAt = Date.now()
       link.mismatch = saved.mismatch === true
       link.closed = saved.closed === true
+      if (link.closed || link.mismatch) link.connector?.finish()
       return json(response, 200, saved)
     }
   } catch {
@@ -588,6 +618,41 @@ function setupLink({ hub, project, port }) {
 
 function connected(link) {
   return !!link.threadId && !link.closed && Date.now() - link.updatedAt < 3 * relayInterval
+}
+
+// A local interactive command starts this exchange. Never queue its proof
+// or sealed reply with reports, support history or downloaded packages.
+async function connectorRequest(request, response, link) {
+  let body = ''
+  for await (const part of request) {
+    body += part
+    if (body.length > 2048) return json(response, 413, {})
+  }
+  let data
+  try {
+    data = JSON.parse(body)
+  } catch {
+    return json(response, 400, {})
+  }
+  if (!connected(link) || link.connector || !['inspect', 'claim'].includes(data?.stage))
+    return json(response, 409, {})
+  if (!link.supportsConnector)
+    return json(response, 426, { error: 'Reload Setup Assist and reconnect the updated helper.' })
+  const exchange = {
+    id: randomUUID(),
+    request: data,
+    finish(result) {
+      if (exchange !== link.connector) return
+      link.connector = null
+      clearInterval(watch)
+      if (!response.destroyed) json(response, result ? 200 : 409, result ?? {})
+    },
+  }
+  link.connector = exchange
+  const watch = setInterval(() => {
+    if (!connected(link)) exchange.finish()
+  }, relayInterval)
+  response.once('close', () => exchange.finish())
 }
 
 // Only the authenticated local client can request a download. Never accept a URL,
@@ -703,6 +768,10 @@ async function start(state, printOnly, newSession) {
         canDownloadConnect: connected(link) && !!link.digest,
       })
     if (request.url === '/download-connect') return requestPackage(link, response)
+    if (request.url === '/connector') {
+      void connectorRequest(request, response, link).catch(() => response.destroy())
+      return
+    }
     if (request.url === '/stop') {
       response.once('finish', stop)
       return json(response, 200, { stopped: true })
@@ -711,6 +780,7 @@ async function start(state, printOnly, newSession) {
   })
 
   function stop() {
+    link.connector?.finish()
     link.transfer?.finish()
     if (readJson(activePath)?.key === key) rmSync(activePath, { force: true })
     process.removeListener('SIGINT', stop)

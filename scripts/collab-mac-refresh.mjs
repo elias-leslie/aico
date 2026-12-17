@@ -11,6 +11,7 @@ const files = {
   'AicoMenu.swift': 'native/lima-host/AicoMenu.swift',
   'install-menu.sh': 'native/lima-host/install-menu.sh',
   'setup-assist.mjs': 'scripts/setup-assist.mjs',
+  'setup-assist-route.mjs': 'scripts/setup-assist-route.mjs',
 }
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
@@ -60,9 +61,17 @@ Open **Aico** in the menu bar. Check Ubuntu’s power state and its CPU, RAM and
 
 ## Refresh Setup Assist
 
-Keep this verified folder as the new helper location and leave your original kit in place. Finish your current report or wait before using the old helper’s \`stop\` command. Start the new \`setup-assist.mjs\` using the same hub, project and local environment as before. The saved thread, queued reports and replies stay on this Mac. Start without \`--new-session\` to reuse the thread, then open the helper link and reconnect the existing signed-in Setup Assist tab.
+Keep this verified folder as the new helper location and leave your original kit in place. Finish your current report or wait before using the old helper’s \`stop\` command. Start the new \`setup-assist.mjs\` using the same hub, project and local environment as before. The saved thread, queued reports and replies stay on this Mac. Start without \`--new-session\` to reuse the thread, then open the helper link. Reload the signed-in Setup Assist tab before clicking Connect so it can relay the new protected browser setup.
 
 If you use the Setup Assist MCP connector, point its script argument to the absolute path of the new \`setup-assist.mjs\`. Keep the same hub and project arguments. Run \`node setup-assist.mjs status\` from the verified folder to check the connection.
+
+## Optional protected browser access
+
+Only the VM owner or their authorized helper should run this. Leave the updated helper connected to the original signed-in tab. To inspect an offer for this running Ubuntu guest, run \`node setup-assist-route.mjs --guest ${guest}\`. Check the site, project and offer fingerprint against the hub owner's offer. Review existing access at http://127.0.0.1:3002/collaborators inside Ubuntu. A person with shell or Join access can use files and signed-in tools across Ubuntu.
+
+With local permission, when the guest is idle, run \`node setup-assist-route.mjs --guest ${guest} --approve FINGERPRINT\`. The command starts one outbound connector. It leaves account, project and session permissions unchanged. Check the named sign-in from another device. Keep using loopback on this Mac.
+
+To withdraw someone's access, open People in local Collaborators and remove their launch and Join permissions or revoke the person. Running jobs can continue. To stop protected browser access for everyone on this VM, run \`node setup-assist-route.mjs --guest ${guest} --stop\`. This also disables startup of that connector. To verify and start the same installation again, run \`node setup-assist-route.mjs --guest ${guest} --resume\`.
 `
 }
 

@@ -41,6 +41,8 @@ it('signs only the committed Mac companion files against the original kit key', 
     writeFileSync(join(cwd, 'native/lima-host/AicoMenu.swift'), 'committed menu\n')
     writeFileSync(join(cwd, 'native/lima-host/install-menu.sh'), 'committed installer\n')
     const helper = join(cwd, 'scripts/setup-assist.mjs')
+    writeFileSync(join(cwd, 'scripts/setup-assist-route.mjs'), 'committed route\n')
+    writeFileSync(join(kit, 'connector.json'), 'never include device state')
     writeFileSync(helper, 'committed helper\n')
     const git = (...args) =>
       execFileSync('git', args, {
@@ -72,6 +74,7 @@ it('signs only the committed Mac companion files against the original kit key', 
       'AicoMenu.swift',
       'install-menu.sh',
       'setup-assist.mjs',
+      'setup-assist-route.mjs',
       'READ-ME.md',
       'SHA256SUMS',
       'SHA256SUMS.sig',
@@ -87,13 +90,19 @@ it('signs only the committed Mac companion files against the original kit key', 
       Object.fromEntries(expectedFiles.map((file) => [file, hash(readFileSync(join(out, file)))])),
     )
     expect(archive['setup-assist.mjs']).toBe(hash('committed helper\n'))
+    expect(archive['setup-assist-route.mjs']).toBe(hash('committed route\n'))
+    expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain('--guest collab-test --stop')
+    expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain('--guest collab-test --resume')
+    expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain(
+      'Reload the signed-in Setup Assist tab',
+    )
     expect(archive['AicoMenu.swift']).toBe(hash('committed menu\n'))
     expect(readFileSync(join(kit, 'Updates.json'), 'utf8')).toBe(original)
     expect(readFileSync(join(out, 'READ-ME.md'), 'utf8')).toContain('--guest collab-test --refresh')
     const sums = readFileSync(join(out, 'SHA256SUMS'))
     expect(sums.toString()).toBe(
       expectedFiles
-        .slice(0, 4)
+        .slice(0, 5)
         .map((name) => `${archive[name]}  ${name}\n`)
         .join(''),
     )

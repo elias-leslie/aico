@@ -453,6 +453,53 @@ it('returns a saved reply after an abrupt helper restart and consumes its cursor
   expect(JSON.parse(result.join('\n'))).toMatchObject({ thread: thread.id, reply: { id: next.id } })
 })
 
+it('relays only the matching in-memory connector exchange for the authenticated local command', async () => {
+  const { start, cli, state } = fixture()
+  const { local } = await start()
+  const browser = simulateBrowser(pageScript(await (await fetch(local)).text()), local)
+  await browser.ready
+  const thread = { id: randomUUID(), events: [], closed: false }
+  await browser.update(thread)
+  const url = new URL('/connector', local)
+  expect((await fetch(url, { method: 'POST' })).status).toBe(403)
+  const { key } = JSON.parse(readFileSync(join(state, 'active.json')))
+  const request = { stage: 'claim', guest: 'collab-mac' }
+  const outdated = await fetch(url, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key },
+    body: JSON.stringify({ stage: 'inspect', guest: 'collab-mac' }),
+  })
+  expect(outdated.status).toBe(426)
+  expect((await outdated.json()).error).toContain('Reload')
+  await browser.update(thread, { data: { connectorVersion: 1 } })
+  const pending = fetch(url, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + key },
+    body: JSON.stringify(request),
+  })
+  const connector = await vi.waitFor(async () => {
+    await browser.tick()
+    const msg = browser.outbound.at(-1).message.connector
+    expect(msg?.request).toEqual(request)
+    return msg
+  })
+  const data = {
+    type: 'aico-setup-connector',
+    threadId: thread.id,
+    id: connector.id,
+    result: { sealed: 'opaque' },
+  }
+  await browser.update(null, {
+    data: { ...data, id: randomUUID(), result: { sealed: 'unexpected' } },
+  })
+  await browser.update(null, { data })
+  expect(await (await pending).json()).toEqual(data.result)
+  expect(cli('status')).not.toContain('opaque')
+  await browser.tick()
+  expect(browser.outbound.at(-1).message.connector).toBeUndefined()
+  cli('stop')
+})
+
 it('downloads a single verified ZIP through the connected tab only on local request', async () => {
   const { start, cli, rejected, launch, state } = fixture()
   const { local, exited } = await start()
