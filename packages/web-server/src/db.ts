@@ -446,6 +446,9 @@ CREATE TABLE IF NOT EXISTS project_records (
   state TEXT NOT NULL CHECK(state IN ('saved', 'published', 'applied')),
   PRIMARY KEY (scope, version)
 );
+CREATE INDEX IF NOT EXISTS project_records_message_id
+  ON project_records(scope, json_extract(document, '$.change.id'))
+  WHERE json_extract(document, '$.change.kind') = 'message';
 
 -- Chat and per-reader acknowledgments stay local. Only the signed team text
 -- and opaque file IDs in project_records travel through the records channel.
@@ -2522,16 +2525,40 @@ export class WebStore {
     return JSON.parse(this.meta('project-records:' + scope) ?? 'null')
   }
 
+  private insertProjectRecord(scope: string, row: ProjectRecordRow | null) {
+    if (row)
+      this.db
+        .prepare("INSERT INTO project_records VALUES (?,?,?,'saved')")
+        .run(scope, row.version, row.document)
+  }
+
+  projectMessageRecords(scope: string, id: string): ProjectRecordRow[] {
+    return this.db
+      .prepare(
+        `SELECT version, document, state FROM project_records
+         WHERE scope=? AND json_extract(document, '$.change.kind') = 'message'
+           AND json_extract(document, '$.change.id') = ?
+         ORDER BY rowid`,
+      )
+      .all(scope, id) as unknown as ProjectRecordRow[]
+  }
+
   appendProjectRecord(
     scope: string,
     prepare: (rows: ProjectRecordRow[]) => ProjectRecordRow | null,
   ) {
     this.transaction(() => {
-      const row = prepare(this.projectRecords(scope))
-      if (row)
-        this.db
-          .prepare("INSERT INTO project_records VALUES (?,?,?,'saved')")
-          .run(scope, row.version, row.document)
+      this.insertProjectRecord(scope, prepare(this.projectRecords(scope)))
+    })
+  }
+
+  appendProjectMessage(
+    scope: string,
+    id: string,
+    prepare: (rows: ProjectRecordRow[]) => ProjectRecordRow | null,
+  ) {
+    this.transaction(() => {
+      this.insertProjectRecord(scope, prepare(this.projectMessageRecords(scope, id)))
     })
   }
 

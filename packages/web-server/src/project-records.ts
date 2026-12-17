@@ -350,7 +350,7 @@ export function registerProjectRecords(router: Router, deps: Deps) {
           )
     const key = identity.key
     const device = fingerprint(identity.publicKey)
-    store.appendProjectRecord(cfg.scope, (rows) => {
+    const prepare = (rows: ProjectRecordRow[]) => {
       const { items, versions } = summarize(rows)
       if (
         selected &&
@@ -390,7 +390,13 @@ export function registerProjectRecords(router: Router, deps: Deps) {
       }
       checkParents(change, versions)
       return signedRecord(change, key)
-    })
+    }
+    // Messages are always parentless; avoid loading and decoding the full scope under the write lock.
+    if (kind === 'message' && action === 'save' && !parents.length) {
+      store.appendProjectMessage(cfg.scope, id, prepare)
+    } else {
+      store.appendProjectRecord(cfg.scope, prepare)
+    }
     if (started) void sync(cfg.id, true)
   }
 

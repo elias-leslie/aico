@@ -14,6 +14,7 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { CollabStateSync } from './collab-state-sync'
 import { changeReviewVersion, WebStore } from './db'
 import { Router } from './http'
+import { signedRecord } from './project-record-format'
 import { registerProjectRecords } from './project-records'
 import { registerProjectTeam } from './project-team'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
@@ -1287,4 +1288,212 @@ it('can finish an exact preinstalled invitation with an explicit local GitHub CL
   expect(after.app.patLoginName).toBeUndefined()
   expect(after.app.devices).toEqual(current.projects.app.devices)
   await b.pairing(enrollment, owner, 409)
+})
+
+it('appends parentless messages via indexed lookup without scanning the full project while preserving duplicate, conflict, auth, signing and sync semantics', async () => {
+  const { hub, devices } = fixture()
+  const a = hub('alpha')
+  const scope = 'app:1234'
+  const device = fingerprint(devices.alpha.publicKey)
+  const seedKey = generateKeyPairSync('ed25519').privateKey
+
+  // Seed a real on-disk WebStore with 2,000 records (1,800 messages + 200 decisions).
+  const seed: { version: string; document: string; state: 'saved' | 'published' | 'applied' }[] = []
+  for (let i = 0; i < 1800; i++) {
+    seed.push(
+      signedRecord(
+        {
+          schema: 'aico.project.v1',
+          project: 'app',
+          repo: 1234,
+          kind: 'message',
+          id: randomUUID(),
+          device,
+          author: i % 2 === 0 ? 'alex' : 'ali',
+          at: 100000 + i,
+          parents: [],
+          data: {
+            text: `Seeded message #${i} checking preview deployment and records sync.`,
+            files: [],
+            notify: [],
+          },
+        },
+        seedKey,
+      ),
+    )
+  }
+  for (let i = 0; i < 200; i++) {
+    seed.push(
+      signedRecord(
+        {
+          schema: 'aico.project.v1',
+          project: 'app',
+          repo: 1234,
+          kind: 'decision',
+          id: randomUUID(),
+          device,
+          author: 'alex',
+          at: 100000 + i,
+          parents: [],
+          data: { title: `Decision #${i}`, body: 'Detailed rationale '.repeat(40) },
+        },
+        seedKey,
+      ),
+    )
+  }
+  a.store.acceptProjectRecords(scope, seed, { tip: null, at: 150000 })
+  expect(a.store.projectRecords(scope)).toHaveLength(2000)
+
+  // Verify SQLite uses the partial expression index without scanning or sorting.
+  const plan = a.store
+    .syncHandle()
+    .db.prepare(
+      `EXPLAIN QUERY PLAN
+       SELECT version, document, state FROM project_records
+       WHERE scope=? AND json_extract(document, '$.change.kind') = 'message'
+         AND json_extract(document, '$.change.id') = ?
+       ORDER BY rowid`,
+    )
+    .all(scope, randomUUID()) as { detail: string }[]
+  expect(plan.map((step) => step.detail)).toEqual([
+    expect.stringContaining('USING INDEX project_records_message_id'),
+  ])
+
+  // Same message UUID in another scope must not block appending in this scope.
+  const crossScopeId = randomUUID()
+  a.store.acceptProjectRecords(
+    'other:9999',
+    [
+      signedRecord(
+        {
+          schema: 'aico.project.v1',
+          project: 'other',
+          repo: 9999,
+          kind: 'message',
+          id: crossScopeId,
+          device,
+          author: 'alex',
+          at: 150000,
+          parents: [],
+          data: { text: 'Other scope message', files: [], notify: [] },
+        },
+        seedKey,
+      ),
+    ],
+    { tip: null, at: 150000 },
+  )
+
+  const readSpy = vi.spyOn(a.store, 'projectRecords')
+  const sentIds: string[] = [crossScopeId]
+  a.controls.sendChat('app', owner, crossScopeId, {
+    text: 'Same ID in app scope',
+    files: [],
+    notify: [],
+  })
+  for (let i = 1; i < 50; i++) {
+    const id = randomUUID()
+    sentIds.push(id)
+    a.controls.sendChat('app', owner, id, { text: `Live message #${i}`, files: [], notify: [] })
+  }
+
+  // Idempotent retries with exact same author + payload do not insert duplicates.
+  for (let i = 1; i < 10; i++) {
+    a.controls.sendChat('app', owner, sentIds[i], {
+      text: `Live message #${i}`,
+      files: [],
+      notify: [],
+    })
+  }
+
+  // Conflicting payload or different author for an existing message ID throws 409.
+  for (let i = 1; i < 10; i++) {
+    expect(() =>
+      a.controls.sendChat('app', owner, sentIds[i], {
+        text: `Conflicting edit #${i}`,
+        files: [],
+        notify: [],
+      }),
+    ).toThrow(/changed/i)
+  }
+  expect(() =>
+    a.controls.sendChat('app', editor, sentIds[1], {
+      text: 'Live message #1',
+      files: [],
+      notify: [],
+    }),
+  ).toThrow(/changed/i)
+
+  // Auth and validation errors remain enforced before writing.
+  expect(() =>
+    a.controls.sendChat('app', reader, randomUUID(), { text: 'Nope', files: [], notify: [] }),
+  ).toThrow(/access/i)
+  expect(() =>
+    a.controls.sendChat('app', owner, 'not-a-uuid', { text: 'Bad id', files: [], notify: [] }),
+  ).toThrow(/fields and version/i)
+
+  // None of the message appends, retries, conflicts, or rejections scanned the full scope.
+  expect(readSpy).not.toHaveBeenCalled()
+
+  // Other kinds remain untouched and continue to read full project records.
+  await a.call(decision)
+  expect(readSpy).toHaveBeenCalled()
+  readSpy.mockRestore()
+  expect(a.store.projectRecords(scope)).toHaveLength(2051)
+
+  // Reopening an existing DB rebuilds the index if absent and still catches prior message IDs.
+  a.store.syncHandle().db.exec('DROP INDEX project_records_message_id')
+  a.close()
+  const reopened = hub('alpha')
+  expect(reopened.store.projectMessageRecords(scope, sentIds[1])).toHaveLength(1)
+  reopened.controls.sendChat('app', owner, sentIds[1], {
+    text: 'Live message #1',
+    files: [],
+    notify: [],
+  })
+  expect(() =>
+    reopened.controls.sendChat('app', owner, sentIds[1], {
+      text: 'Mutated after reopen',
+      files: [],
+      notify: [],
+    }),
+  ).toThrow(/changed/i)
+  expect(reopened.store.projectRecords(scope)).toHaveLength(2051)
+
+  // Cross-hub signing, sync, post-publish/post-apply retry & conflict, multi-head conflict, and kind isolation.
+  const cross = fixture()
+  const c = cross.hub('alpha')
+  const d = cross.hub('beta')
+  const msgId = randomUUID()
+  const payload = { text: 'Cross-hub check', files: [], notify: [] }
+  c.controls.sendChat('app', owner, msgId, payload)
+  await c.call(sync)
+  await d.call(sync)
+  // Retry & conflict on published state (c) and applied state (d).
+  c.controls.sendChat('app', owner, msgId, payload)
+  expect(() =>
+    c.controls.sendChat('app', owner, msgId, { text: 'Mutated', files: [], notify: [] }),
+  ).toThrow(/changed/i)
+  expect(() => d.controls.sendChat('app', owner, msgId, payload)).toThrow(/changed/i)
+  expect(c.store.projectRecords(scope)).toHaveLength(1)
+  expect(d.store.projectRecords(scope)).toHaveLength(1)
+  // Same UUID used for a non-message kind does not collide with the message.
+  await c.call(save('decision', { title: 'Same ID', body: 'Distinct kind' }, msgId))
+  expect(c.store.projectRecords(scope)).toHaveLength(2)
+
+  // Two offline hubs reusing the same message ID produce two heads after sync:
+  // retrying one head stays idempotent, while a new variant still rejects with 409.
+  const sharedId = randomUUID()
+  const alphaMsg = { text: 'From alpha', files: [], notify: [] }
+  const betaMsg = { text: 'From beta', files: [], notify: [] }
+  c.controls.sendChat('app', owner, sharedId, alphaMsg)
+  d.controls.sendChat('app', owner, sharedId, betaMsg)
+  await c.call(sync)
+  await d.call(sync)
+  await c.call(sync)
+  expect(c.store.projectMessageRecords(scope, sharedId)).toHaveLength(2)
+  c.controls.sendChat('app', owner, sharedId, alphaMsg)
+  expect(() =>
+    c.controls.sendChat('app', owner, sharedId, { text: 'Third version', files: [], notify: [] }),
+  ).toThrow(/changed/i)
+  expect(c.store.projectMessageRecords(scope, sharedId)).toHaveLength(2)
 })
