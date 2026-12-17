@@ -184,7 +184,7 @@ export function CollaboratorsPage() {
 
   const handleUpdateUser = async (
     user: CollabUser,
-    nextPermissions: UserPermissions,
+    nextPermissions: Partial<UserPermissions>,
   ) => {
     setBusyKey(`user:${user.email}`)
     setError('')
@@ -268,6 +268,8 @@ export function CollaboratorsPage() {
   }
 
   const personalHost = isPersonalHub(data)
+  const current = !checking && !loadError
+  const editingDisabled = !current || !!busyKey
   const pendingApprovals = (data?.invites ?? []).filter(
     (inv) => inv.status === 'enrolled',
   )
@@ -310,7 +312,7 @@ export function CollaboratorsPage() {
         <button
           type="button"
           className="lantern-btn primary small"
-          disabled={!data || checking || !!loadError || !!busyKey}
+          disabled={!data || editingDisabled}
           onClick={() => setShowInviteForm((v) => !v)}
         >
           <Plus size={14} aria-hidden="true" />
@@ -321,15 +323,25 @@ export function CollaboratorsPage() {
       <div className={styles.directionNote}>
         <Shield size={15} className={styles.directionIcon} aria-hidden="true" />
         <span>
-          <strong>Controls what collaborators see on this hub.</strong> Pairing
-          and syncing records or Team messages don’t give you remote control of
-          their computer. They manage session access in their own Aico.{' '}
+          <strong>Controls what collaborators can do on this hub.</strong>{' '}
+          Pairing and syncing records or Team messages don’t give you remote
+          control of their computer. They manage session access in their own
+          Aico.{' '}
           <HelpTip label="What is a hub?">
             A hub is an Aico workspace with its own access rules.
           </HelpTip>
         </span>
       </div>
 
+      {current &&
+        !personalHost &&
+        typeof data?.hub.browserSignInConfigured === 'boolean' && (
+          <Quiet>
+            {data.hub.browserSignInConfigured
+              ? 'Remote sign-in is configured. Test the connection from another device.'
+              : 'Remote sign-in is not configured for this hub.'}
+          </Quiet>
+        )}
       {checking && (
         <Quiet>
           {data ? 'Refreshing collaborators…' : 'Loading collaborators…'}
@@ -361,6 +373,7 @@ export function CollaboratorsPage() {
               <button
                 type="button"
                 className="lantern-btn small"
+                disabled={editingDisabled}
                 onClick={() => void copyText('latest-invite', lastCreatedUrl)}
               >
                 {copiedId === 'latest-invite' ? (
@@ -388,7 +401,7 @@ export function CollaboratorsPage() {
             <InviteForm
               data={data}
               personalHost={personalHost}
-              busy={!!busyKey || checking || !!loadError}
+              busy={editingDisabled}
               onBusyChange={(b) => setBusyKey(b ? 'create-invite' : null)}
               onCreated={handleInviteCreated}
               onError={setError}
@@ -410,8 +423,13 @@ export function CollaboratorsPage() {
                   data={data}
                   personalHost={personalHost}
                   ownerCount={ownerCount}
-                  busyKey={busyKey}
-                  saveStatus={saved[user.email]}
+                  current={current}
+                  disabled={editingDisabled}
+                  saveStatus={
+                    busyKey === `user:${user.email}`
+                      ? 'Saving…'
+                      : saved[user.email]
+                  }
                   onUpdate={handleUpdateUser}
                   onRevoke={handleRevokeUser}
                 />
@@ -440,7 +458,7 @@ export function CollaboratorsPage() {
                     <button
                       type="button"
                       className="lantern-btn primary small"
-                      disabled={busyKey === `approve:${inv.id}`}
+                      disabled={editingDisabled}
                       onClick={() => void handleApprovePeer(inv)}
                     >
                       <ShieldCheck size={14} aria-hidden="true" />
@@ -465,8 +483,7 @@ export function CollaboratorsPage() {
                     ? findPeerForInvite(inv, linked.peers)
                     : undefined
                 const driftChip = peer ? compactPeerDriftChip(peer) : null
-                const guestHost =
-                  checking || loadError ? null : guestBrowserHost(inv, data)
+                const guestHost = current ? guestBrowserHost(inv, data) : null
                 const baseMeta = guestHost
                   ? `${guestHost} · separate sign-in`
                   : inv.permissions.linkPeerHub && inv.status !== 'revoked'
@@ -531,7 +548,11 @@ export function CollaboratorsPage() {
                       <button
                         type="button"
                         className="lantern-btn small"
-                        disabled={inv.status === 'revoked' || inv.expired}
+                        disabled={
+                          editingDisabled ||
+                          inv.status === 'revoked' ||
+                          inv.expired
+                        }
                         onClick={() => void copyText(inv.id, inv.inviteUrl)}
                       >
                         {copiedId === inv.id ? (
@@ -550,7 +571,7 @@ export function CollaboratorsPage() {
                         <button
                           type="button"
                           className="lantern-btn small"
-                          disabled={busyKey === `cancel:${inv.id}`}
+                          disabled={editingDisabled}
                           onClick={() => void handleCancelInvite(inv)}
                         >
                           Cancel setup link

@@ -43,6 +43,7 @@ import {
 import type { CollabInviteRow, WebStore } from './db'
 import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
 import { baseDomainFromHost, normalizeSlug } from './previews'
+import type { ControlDescriptor, SessionControl } from './session-control'
 import { HttpError } from './tether'
 import {
   isPersonalWorkstationHost,
@@ -104,6 +105,9 @@ export interface CollabRouteOptions {
   hostName: string
   publicHost: string | null
   accessTeamDomain: string | null
+  accessAudiences?: Readonly<Record<string, string>>
+  sessionControl?: SessionControl
+  onSessionControlChanged?: (email: string, id: string) => void
   cloudflare: CollabCloudflareClient
   fleetAllowlistPath?: string
   fleetConfigPath?: string
@@ -117,7 +121,7 @@ export interface CollabRouteOptions {
   hostsFile?: string
   /** Optional Tether client for live local busy-session counts and federated host state. */
   tether?: {
-    listSessions(): Promise<{ host?: string | null; status: string }[]>
+    listSessions(): Promise<ControlDescriptor[]>
     hosts(): Promise<TetherHostLike[]>
   }
   /** Optional SyncLoop view for linked peer release snapshots. */
@@ -748,6 +752,13 @@ function canAccessInvite(user: RequestUser | undefined, invite: CollabInviteRow)
 
 export function registerCollabRoutes(router: Router, options: CollabRouteOptions): void {
   const { store, users, usersFile, registry, hostName, publicHost, cloudflare } = options
+  if (options.tether && options.onSessionControlChanged)
+    options.sessionControl?.register(router, {
+      users,
+      store,
+      tether: options.tether,
+      disconnect: options.onSessionControlChanged,
+    })
   const now = options.now ?? Date.now
   const home = options.homeDir ?? (process.env.HOME || homedir())
   const allowlistPath = options.fleetAllowlistPath || '/etc/aico/fleet-peers.json'
@@ -909,6 +920,13 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           domain: defaultDomain,
           fleetHostname: hubFleetHostname(publicHost, hostName),
           identity: hubIdentity,
+          browserSignInConfigured: Boolean(
+            users.enabled &&
+              publicHost &&
+              options.accessTeamDomain &&
+              Object.hasOwn(options.accessAudiences ?? {}, publicHost) &&
+              options.accessAudiences?.[publicHost],
+          ),
           personalHost: isPersonalWorkstationHost(hostName),
           interactiveCollabAllowed:
             !isPersonalWorkstationHost(hostName) &&

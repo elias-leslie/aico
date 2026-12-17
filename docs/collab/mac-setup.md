@@ -12,6 +12,15 @@ Only the person running the coding session needs an agent. Both people can use A
 
 To end viewing, change the project exception to **Hidden**. Changes has separate switches. Canceling a setup link leaves existing browser access in place.
 
+## Let someone help inside Ubuntu
+
+Open **Settings → Collaborators → People** on the hub that runs the session. Expand the person’s row and check the project and the collaboration VM. A separate Ubuntu hub needs its own protected browser connection and the helper’s named sign-in. The sign-in indicator reports configuration. Test that the helper can actually open the hub. Team sync and Setup Assist do not provide terminal access.
+
+- **For this session**, start a shell or agent on the collaboration VM. Under **Join one session**, choose the session and select **Allow Join**. The other person opens the session and chooses **Join** to type. **Stop sharing** removes the exception. It also expires when the run ends or is replaced, the server restarts, or the person’s permissions change. Existing Watch access stays in place.
+- **For ongoing help**, turn on **Allow new sessions until turned off**. They can start their own shells and agents on the assigned VM. Keep other people’s sessions **Hidden** unless you also want to share them. Choose **Watch** to let them read or **Join** to let them type. A project setting overrides the default.
+
+Both options let someone act as the Ubuntu user, including using files and signed-in tools outside the project. A terminal can show earlier output. Removing access disconnects the affected terminals. Commands already started may keep running. The Mac menu controls VM power separately.
+
 ## Setup Assist
 
 Open **Setup Assist** from your invitation on the original hub. Sign in with your invited account. If you have a Mac kit, download the ZIP, extract the whole folder and open `START-HERE.md`. You can report a step in the browser even before installing Node, Lima or Aico.

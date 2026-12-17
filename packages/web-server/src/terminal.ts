@@ -55,6 +55,7 @@ import {
 import { WebSocket } from 'ws'
 import type { SessionOwner } from './db'
 import { InputLine, type TakenLine } from './input-line'
+import type { SessionControl } from './session-control'
 import { findSession } from './tether'
 import {
   canAccessHost,
@@ -109,6 +110,7 @@ export type TerminalLink = Pick<
 >
 
 export interface TerminalDeps {
+  sessionControl?: SessionControl
   tether: TetherClient
   /** Marks the session's tab as just viewed. */
   touched(sessionId: string): void
@@ -312,7 +314,7 @@ const defaultOpenLink = (
 
 export class TerminalHub {
   private readonly views = new Map<string, Set<View>>()
-  private readonly socketsByEmail = new Map<string, Set<WebSocket>>()
+  private readonly socketsByEmail = new Map<string, Map<WebSocket, string>>()
   private readonly openLink: NonNullable<TerminalDeps['openLink']>
 
   constructor(private readonly deps: TerminalDeps) {
@@ -326,12 +328,14 @@ export class TerminalHub {
   }
 
   /** Close every open terminal socket for `email` so revoked/changed permissions apply immediately. */
-  disconnectUser(email: string): number {
+  disconnectUser(email: string, sessionId?: string): number {
+    if (!sessionId) this.deps.sessionControl?.clearUser(email)
     const key = email.trim().toLowerCase()
     const sockets = this.socketsByEmail.get(key)
     if (!sockets || sockets.size === 0) return 0
     let closed = 0
-    for (const socket of [...sockets]) {
+    for (const [socket, id] of sockets) {
+      if (sessionId && id !== sessionId) continue
       // Denied connections may still be completing their close handshake.
       if (socket.readyState !== WebSocket.OPEN) continue
       try {
@@ -369,7 +373,17 @@ export class TerminalHub {
         }
       return
     }
+    if (event.type === 'session.updated' || event.type === 'session.created') {
+      const session = event.data.session as SessionDescriptor | undefined
+      if (session)
+        this.deps.sessionControl?.observe(
+          typeof event.data.host === 'string' ? { ...session, host: event.data.host } : session,
+          (email, id) => this.disconnectUser(email, id),
+        )
+      return
+    }
     const id = typeof event.data.id === 'string' ? event.data.id : null
+    if (id && event.type === 'session.ended') this.deps.sessionControl?.end(id)
     const views = id ? this.views.get(id) : undefined
     if (!views) return
     if (event.type === 'session.resized' && typeof event.data.clientPid === 'number') {
@@ -435,8 +449,8 @@ export class TerminalHub {
     let alive = true
     const userKey = user?.email ? user.email.trim().toLowerCase() : null
     if (userKey) {
-      const set = this.socketsByEmail.get(userKey) ?? new Set<WebSocket>()
-      set.add(ws)
+      const set = this.socketsByEmail.get(userKey) ?? new Map<WebSocket, string>()
+      set.set(ws, sessionId)
       this.socketsByEmail.set(userKey, set)
     }
     const beat = setInterval(() => {
@@ -508,7 +522,15 @@ export class TerminalHub {
     const isCollab = Boolean(user?.multiUser && user.role !== 'owner')
     const ownSession = isOwnSession(user, owner?.email)
     const visibility = sessionVisibilityFor(user, descriptor.projectId)
-    if (isCollab && !ownSession && visibility === 'hidden') {
+    const sharedTarget = {
+      id: sessionId,
+      generation: descriptor.generation,
+      host: sessionHost,
+      project_id: descriptor.projectId,
+      owner_email: owner?.email,
+    }
+    const temporary = this.deps.sessionControl?.allows(user, sharedTarget) === true
+    if (isCollab && !ownSession && !temporary && visibility === 'hidden') {
       ws.close(
         ACCESS_DENIED_CODE,
         JSON.stringify({
@@ -538,9 +560,10 @@ export class TerminalHub {
     }
     const canInteract = !isCollab
       ? true
-      : user?.permissions?.interactiveTerminals === true &&
-        hostAllowsInteractive &&
-        (ownSession || visibility === 'join')
+      : hostAllowsInteractive &&
+        (temporary ||
+          (user?.permissions?.interactiveTerminals === true &&
+            (ownSession || visibility === 'join')))
     const otherOwnersSession = Boolean(
       user?.multiUser && user.email && (owner?.email ? !ownSession : isCollab),
     )
@@ -624,7 +647,17 @@ export class TerminalHub {
       const taken = line?.take()
       if (taken) remember(taken, 'typed')
     }
-    const isCurrent = () => open && link !== null && !link.closed
+    const validRun = (run: string) => {
+      if (ws.readyState !== WebSocket.OPEN) return false
+      if (
+        !temporary ||
+        (run === sharedTarget.generation && this.deps.sessionControl?.allows(user, sharedTarget))
+      )
+        return true
+      ws.close(ACCESS_DENIED_CODE, 'This session is no longer shared')
+      return false
+    }
+    const isCurrent = () => open && link !== null && !link.closed && validRun(generation)
     const hostState = (state: string) => {
       if (!open || !host || state === lastHostState) return
       lastHostState = state
@@ -703,7 +736,7 @@ export class TerminalHub {
         ws.close(1011, unavailable(error))
         return
       }
-      if (!open) return
+      if (!open || !validRun(target.generation)) return
 
       const current = this.openLink(target.argv, attachEnvironment(target), size, {
         historyLines,
@@ -746,7 +779,7 @@ export class TerminalHub {
         isCurrent,
         refresh: async () => {
           const latest = await findSession(tether, sessionId)
-          if (latest?.generation) generation = latest.generation
+          if (latest?.generation && validRun(latest.generation)) generation = latest.generation
         },
         applied: (changed) => {
           notice(true, viewer)
@@ -878,6 +911,7 @@ export class TerminalHub {
     }
 
     const handle = (message: ClientMessage) => {
+      if (!validRun(generation)) return
       const control = message.kind === 'control' ? message.message : null
       if (control && typeof control.interactive === 'boolean') {
         const nextReadOnly = !canInteract ? true : !control.interactive

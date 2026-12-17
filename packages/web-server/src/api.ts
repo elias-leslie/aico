@@ -29,7 +29,8 @@ import { registerOwnerBilling } from './owner-billing'
 import { registerPaneFileRoutes } from './pane-files'
 import { registerPayerRoutes } from './payer'
 import { registerRecoveryRoutes } from './recovery'
-import { byText, SHELL_MODE } from './sessions'
+import type { SessionControl } from './session-control'
+import { byText, SHELL_MODE, type WebSession } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
 import { findSession, HttpError, listTools, type SessionAuthScope } from './tether'
 import { registerTimeRoutes, type TimeRoutesDeps } from './time'
@@ -60,6 +61,7 @@ function sessionAuthScope(user: RequestUser | undefined): SessionAuthScope | und
 }
 
 export interface ApiDeps {
+  sessionControl?: SessionControl
   tether: TetherClient
   store: WebStore
   chats?: ChatSessions
@@ -182,13 +184,26 @@ export function buildApi(deps: ApiDeps): Router {
     }
   }
 
-  const canSeeSession = (
-    user: RequestUser | undefined,
-    session: { project_id: string | null; host: string | null; owner_email?: string | null },
-  ): boolean =>
+  const canSeeSession = (user: RequestUser | undefined, session: WebSession): boolean =>
     canAccessProject(user, session.project_id) &&
     canAccessHost(user, session.host, localHostName) &&
-    canViewSession(user, session.project_id, session.owner_email)
+    (canViewSession(user, session.project_id, session.owner_email) ||
+      deps.sessionControl?.allows(user, session) === true)
+
+  // A temporary Join authorizes the terminal alone. Don't advertise lifecycle
+  // actions or include the owner's pending decisions in the recipient's sidebar.
+  const sessionForViewer = (user: RequestUser | undefined, session: WebSession): WebSession =>
+    deps.sessionControl?.allows(user, session)
+      ? {
+          ...session,
+          temporary_join: true,
+          asks: [],
+          check_ins: [],
+          can_rename: false,
+          can_respawn: false,
+          can_end: false,
+        }
+      : session
 
   const requireSessionView = (
     user: RequestUser | undefined,
@@ -231,7 +246,7 @@ export function buildApi(deps: ApiDeps): Router {
     requireProjectAccess(user, pane.project_id)
     requirePaneHostAccess(user, pane)
     for (const session of pane.sessions) {
-      if (!canViewSession(user, session.project_id, session.owner_email)) {
+      if (!canSeeSession(user, session)) {
         throw new HttpError(403, 'Owner sessions are hidden for this collaborator')
       }
     }
@@ -255,7 +270,9 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       const allKnown = await sessionsById(seenEmail(ctx.user))
       const known = new Map(
-        [...allKnown.entries()].filter(([, session]) => canSeeSession(ctx.user, session)),
+        [...allKnown.entries()]
+          .filter(([, session]) => canSeeSession(ctx.user, session))
+          .map(([id, session]) => [id, sessionForViewer(ctx.user, session)] as const),
       )
       const byPane = groupSessionsByPane(known.values())
       const items = store
@@ -477,7 +494,13 @@ export function buildApi(deps: ApiDeps): Router {
     async (ctx) => {
       const { pane, order } = await paneById(ctx.params.paneId, true, seenEmail(ctx.user))
       requirePaneView(ctx.user, pane)
-      return paneResponse(pane, order)
+      return paneResponse(
+        {
+          ...pane,
+          sessions: pane.sessions.map((session) => sessionForViewer(ctx.user, session)),
+        },
+        order,
+      )
     },
     { collaborator: true },
   )
@@ -619,7 +642,9 @@ export function buildApi(deps: ApiDeps): Router {
       const email = seenEmail(ctx.user)
       const seen = email ? store.userSeenAt(email) : store.seenAt()
       const items = [
-        ...(await listSessions(email)).filter((session) => canSeeSession(ctx.user, session)),
+        ...(await listSessions(email))
+          .filter((session) => canSeeSession(ctx.user, session))
+          .map((session) => sessionForViewer(ctx.user, session)),
       ] as unknown[]
       if (deps.chats && !isCollaborator(ctx.user)) {
         // Only open chats are listed; each summary is built once, with the asks read once.
@@ -650,8 +675,8 @@ export function buildApi(deps: ApiDeps): Router {
         )
       }
       const session = await getSession(ctx.params.sessionId, email)
-      requireSessionView(ctx.user, session)
-      return session
+      if (!canSeeSession(ctx.user, session)) requireSessionView(ctx.user, session)
+      return sessionForViewer(ctx.user, session)
     },
     { collaborator: true },
   )
@@ -804,7 +829,7 @@ export function buildApi(deps: ApiDeps): Router {
     '/api/sessions/:sessionId/agent-state',
     async (ctx) => {
       const session = await getSession(ctx.params.sessionId)
-      requireSessionView(ctx.user, session)
+      if (!canSeeSession(ctx.user, session)) requireSessionView(ctx.user, session)
       return {
         session_id: session.id,
         agent_state: session.agent_state,

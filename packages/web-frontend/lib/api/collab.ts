@@ -100,6 +100,7 @@ export interface CollabOverview {
     } | null
     personalHost?: boolean
     interactiveCollabAllowed?: boolean
+    browserSignInConfigured?: boolean
   }
   cloudflare: {
     configured: boolean
@@ -221,7 +222,11 @@ export async function createCollabInvite(input: {
 
 export async function updateCollabUser(
   email: string,
-  input: { name?: string; role?: UserRole; permissions?: UserPermissions },
+  input: {
+    name?: string
+    role?: UserRole
+    permissions?: Partial<UserPermissions>
+  },
 ): Promise<{ user: CollabUser }> {
   return readJson<{ user: CollabUser }>(
     await fetchWithAuth(`/api/collab/users/${encodeURIComponent(email)}`, {

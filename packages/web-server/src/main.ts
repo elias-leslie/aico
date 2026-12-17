@@ -95,6 +95,7 @@ import { createServiceAppsServer } from './service-apps'
 import { primaryAnswers, primaryUrl } from './service-primary'
 import { ServiceUnits } from './service-units'
 import { registerServiceRoutes } from './services'
+import { SessionControl } from './session-control'
 import { registerSetupAssist, wakeSetupSupport } from './setup-assist'
 import { registerSharedPageRoutes } from './shared-pages'
 import { Shows } from './shows'
@@ -162,7 +163,9 @@ function serve(): void {
     },
     users: () => usersRef ?? new UserDirectory(null),
   })
+  const sessionControl = new SessionControl({ localHostName: config.hostName })
   const terminals = new TerminalHub({
+    sessionControl,
     tether,
     historyLines: HISTORY_LINES,
     touched: (id) => store.touchLink(id),
@@ -318,6 +321,7 @@ function serve(): void {
     },
   })
   const api = buildApi({
+    sessionControl,
     publicHost: config.publicHost,
     tether,
     store,
@@ -684,6 +688,9 @@ function serve(): void {
     hostName: config.hostName,
     publicHost: config.publicHost,
     accessTeamDomain: config.access?.teamDomain ?? null,
+    accessAudiences: config.access?.audiences,
+    sessionControl,
+    onSessionControlChanged: (email, id) => terminals.disconnectUser(email, id),
     cloudflare: createCollabCloudflareClient(loadCollabCloudflareConfig(process.env)),
     dataDir: config.dataDir,
     standby,

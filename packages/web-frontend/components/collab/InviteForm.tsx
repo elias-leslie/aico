@@ -14,6 +14,7 @@ import {
 import { Actions, Form, Quiet, Switch } from '../settings/kit'
 import kit from '../settings/kit.module.css'
 import styles from './CollaboratorsPage.module.css'
+import { SessionAccess } from './SessionAccess'
 
 const VISIBILITY_OPTIONS: { id: SessionVisibility; label: string }[] = [
   { id: 'hidden', label: 'Hidden' },
@@ -100,6 +101,10 @@ export function InviteForm({
     personalHost &&
     !hosts.some((host) => host !== local && host.startsWith('collab-'))
   const hubName = data.hub.name
+  const canJoin = !personalHost || (!inputLocked && interactiveTerminals)
+  const effectiveSessions =
+    !canJoin && yourSessions === 'join' ? 'watch' : yourSessions
+  const joinLockReason = `Join requires an assigned VM and permission to start new sessions. ${hubName} stays watch-only.`
   const needsHost =
     role === 'collaborator' &&
     (yourSessions !== 'hidden' || viewChanges) &&
@@ -132,8 +137,6 @@ export function InviteForm({
             : []),
         ]),
       ]
-      const effectiveSessions: SessionVisibility =
-        personalHost && yourSessions === 'join' ? 'watch' : yourSessions
       const permissions: UserPermissions =
         role === 'owner'
           ? {
@@ -336,6 +339,15 @@ export function InviteForm({
               )}
             </div>
 
+            <SessionAccess
+              email={email}
+              personalHub={personalHost ? hubName : undefined}
+              locked={inputLocked}
+              enabled={interactiveTerminals}
+              disabled={busy}
+              onChange={setInteractiveTerminals}
+            />
+
             <div className={`${styles.fullSpan} ${styles.sectionBlock}`}>
               <div className={styles.blockLabel}>
                 <span>
@@ -343,21 +355,22 @@ export function InviteForm({
                   sessions on this hub
                 </span>
                 {personalHost && (
-                  <span
-                    className={styles.lockBadge}
-                    title={`Join is locked on personal workstation ${hubName} (local shells have full owner access)`}
-                  >
+                  <span className={styles.lockBadge} title={joinLockReason}>
                     <Lock size={11} aria-hidden="true" />
-                    Join locked on personal host
+                    {hubName} is watch-only
                   </span>
                 )}
               </div>
               <Quiet>
-                Hidden · Can’t see them. Watch · Can read along. Join · Can type
-                when input is allowed.
+                Hidden · Can’t see them. Watch · Can read along. Join · Can type{' '}
+                {personalHost
+                  ? 'only on assigned VMs.'
+                  : 'when input is allowed.'}
               </Quiet>
-              {yourSessions === 'join' && !interactiveTerminals && (
-                <Quiet>Watching only. Input is off on this hub.</Quiet>
+              {effectiveSessions === 'join' && !interactiveTerminals && (
+                <Quiet>
+                  Watch only until you allow new sessions or share one session.
+                </Quiet>
               )}
               <div
                 className={styles.seg}
@@ -365,8 +378,8 @@ export function InviteForm({
                 aria-label="Default visibility of your sessions"
               >
                 {VISIBILITY_OPTIONS.map((opt) => {
-                  const joinLocked = opt.id === 'join' && personalHost
-                  const active = yourSessions === opt.id && !joinLocked
+                  const joinLocked = opt.id === 'join' && !canJoin
+                  const active = effectiveSessions === opt.id
                   return (
                     <button
                       key={opt.id}
@@ -374,11 +387,7 @@ export function InviteForm({
                       role="radio"
                       aria-checked={active}
                       disabled={joinLocked}
-                      title={
-                        joinLocked
-                          ? `Join is locked on personal workstation ${hubName} (local shells have full owner access)`
-                          : undefined
-                      }
+                      title={joinLocked ? joinLockReason : undefined}
                       onClick={() => setYourSessions(opt.id)}
                       className={`${styles.segBtn} ${active ? styles.segBtnActive : ''}`}
                     >
@@ -409,18 +418,6 @@ export function InviteForm({
                 checked={managePreviews}
                 onChange={setManagePreviews}
               />
-              <Switch
-                label="Allow session input"
-                title={
-                  personalHost
-                    ? `Input applies only to selected collaboration VMs. ${hubName} remains watch-only.`
-                    : 'Allow interactive session input on this hub'
-                }
-                showLabel
-                checked={!inputLocked && interactiveTerminals}
-                disabled={inputLocked}
-                onChange={setInteractiveTerminals}
-              />
             </div>
           </>
         )}
@@ -436,7 +433,8 @@ export function InviteForm({
           {existing && (
             <p role="alert">
               This replaces all existing permissions for {existing.name} (
-              {existing.role}), including project exceptions.
+              {existing.role}), including project exceptions. It ends access you
+              granted to individual sessions.
             </p>
           )}
           <p>

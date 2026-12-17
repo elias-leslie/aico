@@ -104,6 +104,8 @@ export interface TerminalSession extends CoordinatorFields {
   can_respawn: boolean
   /** The session can be ended from the web app. */
   can_end: boolean
+  /** Show this shared run independently of the owner’s chosen pane mode. */
+  temporary_join?: boolean
   /** `aico-agent`: a chat on Aico's own agent, shown as a chat, not a terminal. */
   backend?: 'aico-agent' | null
   chat?: import('../chat').ChatSummary

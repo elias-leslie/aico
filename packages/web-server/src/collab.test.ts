@@ -16,6 +16,7 @@ import { Router } from './http'
 import { registerPreviewRoutes } from './previews'
 import { ProjectsService, registerProjectRoutes } from './projects'
 import { createWebServer } from './server'
+import { SessionControl } from './session-control'
 import { Shows } from './shows'
 import { createStaticSite } from './static'
 import { TerminalHub } from './terminal'
@@ -107,6 +108,7 @@ describe('Collab invites, permissions & peer onboarding', () => {
       hostName: 'collab-kasadis-gem',
       publicHost: 'collab-kasadis-gem.summitflow.dev',
       accessTeamDomain: 'summitflow.cloudflareaccess.com',
+      accessAudiences: { 'collab-kasadis-gem.summitflow.dev': 'a'.repeat(64) },
       cloudflare: cf.client,
       fleetAllowlistPath: allowlistPath,
       fleetConfigPath,
@@ -814,10 +816,15 @@ describe('Collab invites, permissions & peer onboarding', () => {
     expect(overviewRes.status).toBe(200)
     const overview = (await overviewRes.json()) as {
       availableHosts: string[]
-      hub: { personalHost: boolean; interactiveCollabAllowed: boolean }
+      hub: {
+        personalHost: boolean
+        interactiveCollabAllowed: boolean
+        browserSignInConfigured: boolean
+      }
     }
     expect(overview.hub.personalHost).toBe(false)
     expect(overview.hub.interactiveCollabAllowed).toBe(true)
+    expect(overview.hub.browserSignInConfigured).toBe(true)
     expect(overview.availableHosts).toEqual([
       'collab-extra',
       'collab-kasadis-gem',
@@ -1101,7 +1108,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     }
   })
 
-  it('enforces project scope and interactiveTerminals across panes, sessions, projects, and WebSockets', async () => {
+  async function scopedHub() {
     const dir = mkdtempSync(join(tmpdir(), 'aico-scope-'))
     const store = new WebStore(join(dir, 'web.db'), { hostName: 'collab-gem' })
     const registry = new Registry(openTasksDb(join(dir, 'tasks.db')))
@@ -1142,7 +1149,9 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
 
     const asks = new Asks({ tether: tether.client, publicHost: null, notices: QUIET })
     const shows = new Shows({ tether: tether.client })
+    const sessionControl = new SessionControl({ localHostName: 'collab-gem' })
     const api = buildApi({
+      sessionControl,
       tether: tether.client,
       store,
       asks,
@@ -1162,7 +1171,32 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       }),
     )
 
+    const typed: string[] = []
     const terminals = new TerminalHub({
+      sessionControl,
+      sessionOwner: (id) => store.sessionOwner(id),
+      openLink: () => ({
+        pid: 123,
+        cols: 0,
+        rows: 0,
+        closed: false,
+        refusedByHost: false,
+        ready: Promise.resolve(),
+        write: (text) => typed.push(text),
+        paste() {},
+        reseed() {},
+        repaint() {},
+        setHistoryLines() {},
+        resize() {},
+        async settleSize() {},
+        async windowState() {
+          return null
+        },
+        kill() {},
+        onData: () => () => {},
+        onExit: () => () => {},
+        delivered() {},
+      }),
       tether: tether.client,
       historyLines: 100,
       touched: () => {},
@@ -1173,6 +1207,19 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     const users = new UserDirectory({
       users: [
         { email: 'owner@example.com', name: 'Owner', role: 'owner' },
+        {
+          email: 'guest@example.com',
+          name: 'Guest',
+          role: 'collaborator',
+          permissions: {
+            projects: ['seeyousunday'],
+            hosts: ['collab-gem'],
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: false,
+            yourSessions: 'hidden',
+          },
+        },
         {
           email: 'scoped@example.com',
           name: 'Scoped',
@@ -1204,6 +1251,9 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
 
     const onUserChanged = vi.fn((email: string) => terminals.disconnectUser(email))
     registerCollabRoutes(api, {
+      sessionControl,
+      onSessionControlChanged: (email, id) => terminals.disconnectUser(email, id),
+      tether: tether.client,
       store,
       registry,
       users,
@@ -1212,7 +1262,8 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       fleetConfigPath: join(dir, 'fleet.json'),
       hostName: 'collab-gem',
       publicHost: 'collab.example',
-      accessTeamDomain: null,
+      accessTeamDomain: 'summitflow.cloudflareaccess.com',
+      accessAudiences: { 'other.example': 'b'.repeat(64) },
       cloudflare: makeFakeCloudflare().client,
       onUserChanged,
     })
@@ -1245,6 +1296,46 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         },
       })
 
+    const signIn = (email: string) => {
+      currentEmail = email
+    }
+    const sockets: WebSocket[] = []
+    const connect = (id = 'aaaa1111') => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/${id}`, {
+        headers: { host: 'collab.example', origin: 'https://collab.example' },
+      })
+      sockets.push(ws)
+      return ws
+    }
+    const control = '/api/collab/users/guest%40example.com/session-control'
+    const share = (grant: boolean, id = 'aaaa1111', generation = 'g1') =>
+      call(control, { method: 'POST', body: JSON.stringify({ id, generation, grant }) })
+    const close = async () => {
+      for (const ws of sockets) ws.terminate()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+    return {
+      dir,
+      call,
+      connect,
+      signIn,
+      pDenied,
+      terminals,
+      onUserChanged,
+      close,
+      tether,
+      store,
+      typed,
+      control,
+      share,
+    }
+  }
+
+  it('enforces project scope and interactiveTerminals across panes, sessions, projects, and WebSockets', async () => {
+    const { dir, call, connect, signIn, pDenied, terminals, onUserChanged, close } =
+      await scopedHub()
     try {
       const desktop = await call('/api/files/open-in-app', {
         method: 'POST',
@@ -1303,27 +1394,16 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect((await call('/api/reset-all', { method: 'POST' })).status).toBe(403)
 
       // WebSocket to ungranted project closes with 4003.
-      const closeCode = await new Promise<number>((resolve, reject) => {
-        const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/bbbb2222`, {
-          headers: { host: 'collab.example', origin: 'https://collab.example' },
-        })
-        ws.once('close', (code) => resolve(code))
-        ws.once('error', reject)
-      })
-      expect(closeCode).toBe(4003)
+      expect((await once(connect('bbbb2222'), 'close'))[0]).toBe(4003)
 
       // Replacing a grant must disconnect only the affected user's open views.
-      const connect = () =>
-        new WebSocket(`ws://127.0.0.1:${port}/ws/aaaa1111`, {
-          headers: { host: 'collab.example', origin: 'https://collab.example' },
-        })
       const liveWs = connect()
       await once(liveWs, 'open')
-      currentEmail = 'watcher@example.com'
+      signIn('watcher@example.com')
       const watcher = connect()
       try {
         await once(watcher, 'open')
-        currentEmail = 'owner@example.com'
+        signIn('owner@example.com')
         const disconnected = once(liveWs, 'close')
         const replaced = await call('/api/collab/invites', {
           method: 'POST',
@@ -1343,7 +1423,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         expect((await disconnected)[0]).toBe(4003)
         expect(terminals.disconnectUser('scoped@example.com')).toBe(0)
         expect(watcher.readyState).toBe(WebSocket.OPEN)
-        currentEmail = 'scoped@example.com'
+        signIn('scoped@example.com')
         expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
       } finally {
         liveWs.terminate()
@@ -1351,7 +1431,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       }
 
       // Watch-only collaborator (interactiveTerminals: false) cannot mutate panes/sessions.
-      currentEmail = 'watcher@example.com'
+      signIn('watcher@example.com')
       expect(
         (
           await call('/api/panes', {
@@ -1366,9 +1446,235 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       ).toBe(403)
       expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
     } finally {
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-      store.close()
-      rmSync(dir, { recursive: true, force: true })
+      await close()
+    }
+  })
+
+  it('lets only the owner share current linked sessions on assigned collaboration VMs', async () => {
+    const { call, signIn, close, tether, store, control, share } = await scopedHub()
+    try {
+      signIn('guest@example.com')
+      expect((await call(control)).status).toBe(403)
+      expect((await share(true)).status).toBe(403)
+      signIn('owner@example.com')
+      expect(await (await call('/api/collab')).json()).toMatchObject({
+        hub: { browserSignInConfigured: false },
+      })
+      const projectId = 'seeyousunday'
+      for (const [id, host] of [
+        ['personal', 'aico'],
+        ['other', 'collab-other'],
+        ['theirs', null],
+      ] as const) {
+        tether.sessions.set(id, descriptor({ id, host, projectId }))
+        store.link(id, store.createPane({ projectId, name: id, activeMode: 'shell' }).id, 'shell')
+      }
+      store.setSessionOwner('theirs', 'watcher@example.com', 'Watcher')
+      tether.sessions.set('unlinked', descriptor({ id: 'unlinked', projectId }))
+      const choice = { id: 'aaaa1111', generation: 'g1', host: 'collab-gem', project: projectId }
+      expect(await (await call(control)).json()).toMatchObject({
+        sessions: [{ ...choice, granted: false }],
+      })
+      expect(await (await call(control.replace('guest', 'scoped'))).json()).toEqual({
+        sessions: [],
+      })
+      for (const id of ['bbbb2222', 'cccc3333', 'personal', 'other', 'theirs', 'unlinked']) {
+        expect((await share(true, id)).status).toBe(409)
+      }
+      expect((await share(true, 'aaaa1111', 'old')).status).toBe(409)
+      expect(
+        (
+          await call(control, {
+            method: 'POST',
+            body: JSON.stringify({ ...choice, grant: 'false' }),
+          })
+        ).status,
+      ).toBe(422)
+    } finally {
+      await close()
+    }
+  })
+
+  function nextControl(ws: WebSocket, key: 'access_mode' | 'pong' = 'access_mode') {
+    return new Promise<Record<string, unknown>>((resolve, reject) => {
+      const closed = (code: number) => reject(new Error(`Closed before ${key} frame: ${code}`))
+      const read = (data: Buffer) => {
+        if (data[0] !== 0x02) return
+        const frame = JSON.parse(data.subarray(1).toString())
+        if (!frame[key]) return
+        ws.off('message', read)
+        ws.off('close', closed)
+        resolve(frame)
+      }
+      ws.on('message', read)
+      ws.once('close', closed)
+    })
+  }
+
+  it('offers Join for only the chosen session and revokes that terminal immediately', async () => {
+    const { call, signIn, close, connect, tether, terminals, store, typed, control, share } =
+      await scopedHub()
+    try {
+      const projectId = 'seeyousunday'
+      tether.sessions.set('other', descriptor({ id: 'other', projectId }))
+      store.link(
+        'other',
+        store.createPane({ projectId, name: 'Other', activeMode: 'shell' }).id,
+        'shell',
+      )
+      store.setSessionOwner('aaaa1111', 'owner@example.com', 'Owner')
+      signIn('guest@example.com')
+      expect((await call('/api/sessions/aaaa1111')).status).toBe(403)
+      expect((await once(connect(), 'close'))[0]).toBe(4003)
+      signIn('owner@example.com')
+      expect(await (await share(true)).json()).toEqual({ updated: true })
+      expect(await (await call(control)).json()).toMatchObject({
+        sessions: expect.arrayContaining([
+          expect.objectContaining({ id: 'aaaa1111', granted: true }),
+        ]),
+      })
+      signIn('guest@example.com')
+      const guestSession = {
+        id: 'aaaa1111',
+        temporary_join: true,
+        can_end: false,
+        can_respawn: false,
+        can_rename: false,
+      }
+      expect(await (await call('/api/sessions')).json()).toMatchObject({ items: [guestSession] })
+      expect(await (await call('/api/sessions/aaaa1111')).json()).toMatchObject(guestSession)
+      expect((await call('/api/sessions/other')).status).toBe(403)
+      expect((await call('/api/sessions/aaaa1111/reset', { method: 'POST' })).status).toBe(403)
+      expect(
+        (
+          await call('/api/panes', {
+            method: 'POST',
+            body: JSON.stringify({
+              pane_type: 'project',
+              project_id: projectId,
+              pane_name: 'Another',
+            }),
+          })
+        ).status,
+      ).toBe(403)
+      const shared = connect()
+      expect(await nextControl(shared)).toMatchObject({ access_mode: 'watch', can_join: true })
+      const joined = nextControl(shared)
+      shared.send('before join')
+      shared.send(JSON.stringify({ __ctrl: true, interactive: true }))
+      expect(await joined).toMatchObject({ access_mode: 'interactive' })
+      const received = nextControl(shared, 'pong')
+      shared.send('after join')
+      shared.send(JSON.stringify({ __ctrl: true, probe: true }))
+      await received
+      expect(typed).toEqual(['after join'])
+
+      signIn('watcher@example.com')
+      const watcher = connect()
+      expect(await nextControl(watcher)).toMatchObject({ access_mode: 'watch', can_join: false })
+      signIn('owner@example.com')
+      expect((await share(true, 'other')).status).toBe(200)
+      signIn('guest@example.com')
+      const other = connect('other')
+      expect(await nextControl(other)).toMatchObject({ can_join: true })
+      const otherJoined = nextControl(other)
+      other.send(JSON.stringify({ __ctrl: true, interactive: true }))
+      expect(await otherJoined).toMatchObject({ access_mode: 'interactive' })
+      signIn('owner@example.com')
+      const revoked = once(shared, 'close')
+      expect((await share(false)).status).toBe(200)
+      expect((await revoked)[0]).toBe(4003)
+      expect(watcher.readyState).toBe(WebSocket.OPEN)
+      expect(other.readyState).toBe(WebSocket.OPEN)
+      const replaced = once(other, 'close')
+      const session = descriptor({ id: 'other', projectId, generation: 'g2' })
+      tether.sessions.set('other', session)
+      terminals.event({ type: 'session.updated', data: { session }, seq: 1, bootId: 'test', at: 1 })
+      expect((await replaced)[0]).toBe(4003)
+      signIn('guest@example.com')
+      expect((await call('/api/sessions/aaaa1111')).status).toBe(403)
+      expect((await once(connect(), 'close'))[0]).toBe(4003)
+    } finally {
+      await close()
+    }
+  })
+
+  it('keeps Stop sharing available if the Tether listing fails', async () => {
+    const { call, signIn, close, tether, control, share } = await scopedHub()
+    try {
+      signIn('owner@example.com')
+      expect((await share(true)).status).toBe(200)
+      vi.spyOn(tether, 'listSessions').mockRejectedValue(new Error('Disconnected'))
+      expect(await (await call(control)).json()).toMatchObject({
+        unavailable: true,
+        sessions: [{ id: 'aaaa1111', granted: true }],
+      })
+      expect((await share(false)).status).toBe(200)
+      expect(await (await call(control)).json()).toEqual({ unavailable: true, sessions: [] })
+    } finally {
+      await close()
+    }
+  })
+
+  it('does not resurrect sharing after an edit during Allow', async () => {
+    const { call, signIn, close, tether, share } = await scopedHub()
+    try {
+      signIn('owner@example.com')
+      vi.spyOn(tether, 'listSessions').mockImplementationOnce(async () => {
+        const edited = await call('/api/collab/users/guest%40example.com', {
+          method: 'PATCH',
+          body: JSON.stringify({ permissions: { interactiveTerminals: false } }),
+        })
+        expect(edited.status).toBe(200)
+        return [...tether.sessions.values()]
+      })
+      expect((await share(true)).status).toBe(409)
+      signIn('guest@example.com')
+      expect((await call('/api/sessions/aaaa1111')).status).toBe(403)
+    } finally {
+      await close()
+    }
+  })
+
+  it('never transfers a temporary Join across a new run, session end, or permission change', async () => {
+    const { call, signIn, close, tether, terminals, share, connect, typed, control } =
+      await scopedHub()
+    const id = 'aaaa1111'
+    const path = `/api/sessions/${id}`
+    try {
+      signIn('owner@example.com')
+      expect((await share(true)).status).toBe(200)
+      signIn('guest@example.com')
+      const ws = connect()
+      expect(await nextControl(ws)).toMatchObject({ can_join: true })
+      // Tether now sees a different run between the web permission check and attach.
+      tether.sessions.set(id, descriptor({ id, projectId: 'seeyousunday', generation: 'g2' }))
+      const closed = once(ws, 'close')
+      ws.send(JSON.stringify({ __ctrl: true, interactive: true }))
+      ws.send('never deliver')
+      expect((await closed)[0]).toBe(4003)
+      expect(typed).toEqual([])
+      expect((await call(path)).status).toBe(403)
+      signIn('owner@example.com')
+      expect(await (await call(control)).json()).toMatchObject({
+        sessions: [{ id, generation: 'g2', granted: false }],
+      })
+      expect((await share(true, id, 'g2')).status).toBe(200)
+      expect((await share(false, id, 'g1')).status).toBe(409)
+      terminals.event({ type: 'session.ended', data: { id }, seq: 1, bootId: 'test', at: 1 })
+      signIn('guest@example.com')
+      expect((await call(path)).status).toBe(403)
+      signIn('owner@example.com')
+      expect((await share(true, id, 'g2')).status).toBe(200)
+      const change = await call('/api/collab/users/guest%40example.com', {
+        method: 'PATCH',
+        body: JSON.stringify({ permissions: { managePreviews: true } }),
+      })
+      expect(change.status).toBe(200)
+      signIn('guest@example.com')
+      expect((await call(path)).status).toBe(403)
+    } finally {
+      await close()
     }
   })
 

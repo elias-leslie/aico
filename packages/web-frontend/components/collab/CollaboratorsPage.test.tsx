@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetAicoReleaseForTest } from '@/lib/hooks/use-aico-release'
@@ -130,6 +131,220 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('Elias')).toBeVisible()
   })
+
+  it('distinguishes ongoing shell access from visibility and edits only the chosen email and permission', async () => {
+    const helper = {
+      name: 'Helper',
+      email: 'helper@example.org',
+      role: 'collaborator',
+      permissions: {
+        projects: ['seeyousunday'],
+        hosts: [overviewMock.hub.name],
+        interactiveTerminals: true,
+        yourSessions: 'hidden',
+        managePreviews: false,
+        linkPeerHub: false,
+      },
+    }
+    const observer = {
+      ...helper,
+      email: 'observer@example.org',
+      permissions: {
+        ...helper.permissions,
+        interactiveTerminals: false,
+        yourSessions: 'join',
+      },
+    }
+    const updates: unknown[] = []
+    const sessionRequests: string[] = []
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/collab') {
+        return Response.json({
+          ...overviewMock,
+          users: [helper, observer],
+          invites: [],
+        })
+      }
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body))
+        updates.push([url, body])
+        const permissions = { ...helper.permissions, ...body.permissions }
+        return Response.json({ user: { ...helper, permissions } })
+      }
+      if (url.endsWith('/session-control')) {
+        sessionRequests.push(url)
+        return Response.json({ sessions: [] })
+      }
+      return new Response('', { status: 404 })
+    })
+    render(<CollaboratorsPage />)
+    const row = await screen.findByRole('button', { name: /helper@example/ })
+    expect(row).toHaveTextContent('Ongoing shell and agent access on')
+    expect(row).toHaveTextContent('Others’ sessions hidden')
+    const observerRow = screen.getByRole('button', { name: /observer@example/ })
+    expect(observerRow).toHaveTextContent('Ongoing shell and agent access off')
+    expect(observerRow).toHaveTextContent(
+      'Can watch others’ sessions by default',
+    )
+    expect(screen.queryByText(/Remote sign-in/)).toBeNull()
+    expect(sessionRequests).toEqual([])
+    fireEvent.click(row)
+    expect(sessionRequests).toEqual([
+      '/api/collab/users/helper%40example.org/session-control',
+    ])
+    const controls = within(
+      screen.getByRole('group', { name: /helper@example/ }),
+    )
+    expect(controls.getByText(/shared VM account/)).toHaveTextContent(
+      /permissions.*files and signed-in tools/,
+    )
+    expect(controls.getByText(/disconnects/)).toHaveTextContent(
+      /jobs keep running/,
+    )
+    const access = controls.getByRole('switch', {
+      name: 'Allow new sessions until turned off',
+    })
+    expect(access).toBeChecked()
+    const sessionPicker = screen.getByText('Join one session')
+    fireEvent.click(access)
+    expect(sessionPicker).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: /Refresh sessions/ }),
+    ).toBeDisabled()
+    await waitFor(() => expect(access).not.toBeChecked())
+    expect(updates).toEqual([
+      [
+        '/api/collab/users/helper%40example.org',
+        { permissions: { interactiveTerminals: false } },
+      ],
+    ])
+    expect(row).toHaveTextContent('Ongoing shell and agent access off')
+    expect(row).toHaveTextContent('Others’ sessions hidden')
+    expect(screen.getByLabelText('SeeYouSunday')).toBeChecked()
+    await waitFor(() => expect(sessionRequests).toHaveLength(2))
+  })
+
+  it.each([true, false])(
+    'shows guest sign-in configuration (%s) and locks stale access controls',
+    async (configured) => {
+      const guest = {
+        ...overviewMock.invites[0],
+        permissions: {
+          ...overviewMock.invites[0].permissions,
+          hosts: [overviewMock.hub.name],
+        },
+      }
+      const overview = {
+        ...overviewMock,
+        hub: { ...overviewMock.hub, browserSignInConfigured: configured },
+        users: [guest],
+        invites: [],
+      }
+      let available = true
+      vi.stubGlobal('fetch', async (url: string) => {
+        if (url.endsWith('/session-control'))
+          return Response.json({ sessions: [] })
+        if (available && url === '/api/collab') return Response.json(overview)
+        return new Response('', { status: 503 })
+      })
+      render(<CollaboratorsPage />)
+      expect(
+        await screen.findByText(
+          configured
+            ? 'Remote sign-in is configured. Test the connection from another device.'
+            : 'Remote sign-in is not configured for this hub.',
+        ),
+      ).toBeVisible()
+      fireEvent.click(screen.getByText(guest.name))
+      const access = screen.getByRole('switch', {
+        name: 'Allow new sessions until turned off',
+      })
+      expect(access).toBeEnabled()
+      expect(await screen.findByText('Join one session')).toBeVisible()
+      available = false
+      fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+      expect(access).toBeDisabled()
+      expect(
+        await screen.findByText(/Couldn’t load collaborators/),
+      ).toBeVisible()
+      expect(screen.queryByText(/Remote sign-in/)).toBeNull()
+      expect(screen.queryByText('Join one session')).toBeNull()
+      expect(access).toBeDisabled()
+      expect(
+        screen.getByRole('button', { name: 'Revoke access' }),
+      ).toBeDisabled()
+      expect(screen.getByLabelText('SeeYouSunday')).toBeDisabled()
+      available = true
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      await waitFor(() => expect(access).toBeEnabled())
+    },
+  )
+
+  it('locks a personal workstation even when the stored VM permission is on', async () => {
+    const guest = {
+      ...overviewMock.invites[0],
+      permissions: {
+        ...overviewMock.invites[0].permissions,
+        hosts: ['workstation'],
+      },
+    }
+    const overview = {
+      ...overviewMock,
+      hub: { ...overviewMock.hub, name: 'workstation', personalHost: true },
+      users: [guest],
+      invites: [],
+    }
+    const requests: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/api/collab') return Response.json(overview)
+      if (url.endsWith('/session-control')) requests.push(url)
+      return new Response('', { status: 404 })
+    })
+    render(<CollaboratorsPage />)
+    fireEvent.click(await screen.findByText(guest.name))
+    expect(
+      screen.getByText(/Ongoing shell and agent access locked/),
+    ).toBeVisible()
+    const access = screen.getByRole('switch', {
+      name: 'Allow new sessions until turned off',
+    })
+    expect(access).not.toBeChecked()
+    expect(access).toBeDisabled()
+    expect(screen.getByText(/will enable new sessions/)).toBeVisible()
+    for (const join of screen.getAllByRole('radio', { name: 'Join' })) {
+      expect(join).toBeDisabled()
+    }
+    expect(requests).toEqual([])
+  })
+
+  it.each([
+    { hosts: [] },
+    { projects: [] },
+    { yourSessions: 'join' },
+    { yourSessionsByProject: { seeyousunday: 'join' } },
+  ])(
+    'does not offer one-session access without an eligible project and VM (%j)',
+    async (permissions) => {
+      const guest = {
+        ...overviewMock.invites[0],
+        permissions: {
+          ...overviewMock.invites[0].permissions,
+          hosts: [overviewMock.hub.name],
+          ...permissions,
+        },
+      }
+      const overview = { ...overviewMock, users: [guest], invites: [] }
+      vi.stubGlobal('fetch', async (url: string) =>
+        url === '/api/collab'
+          ? Response.json(overview)
+          : new Response('', { status: 404 }),
+      )
+      render(<CollaboratorsPage />)
+      fireEvent.click(await screen.findByText(guest.name))
+      expect(screen.getByText('Shell and agent sessions')).toBeVisible()
+      expect(screen.queryByText('Join one session')).toBeNull()
+    },
+  )
 
   it('opens only the provisioned guest sign-in and hides it after a failed refresh', async () => {
     const invite = { ...overviewMock.invites[0], status: 'setup' }
@@ -294,6 +509,8 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
         if (url === '/api/collab') {
           return new Response(JSON.stringify(withCollab), { status: 200 })
         }
+        if (url.endsWith('/session-control'))
+          return Response.json({ sessions: [] })
         if (url.startsWith('/api/collab/users/') && init?.method === 'PATCH') {
           patchBodies.push(JSON.parse(String(init.body)))
           return new Response(JSON.stringify({ user: withCollab.users[1] }), {
@@ -378,8 +595,8 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     })
   })
 
-  it('allows input on an assigned VM without granting input on the hosting workstation', async () => {
-    const posts: { permissions: { interactiveTerminals: boolean } }[] = []
+  it('allows standing Join on an assigned VM via invites and project controls while the workstation stays watch-only', async () => {
+    const posts: unknown[] = []
     const email = 'guest@example.org'
     const machine = 'collab-guest'
     const guest = {
@@ -407,11 +624,14 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     }
     vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
       if (url === '/api/collab') return Response.json(overview)
+      if (url.endsWith('/session-control'))
+        return Response.json({ sessions: [] })
       const body = JSON.parse(String(init?.body))
       posts.push(body)
+      guest.permissions = { ...guest.permissions, ...body.permissions }
       return Response.json(
         init?.method === 'PATCH'
-          ? { user: { ...guest, permissions: body.permissions } }
+          ? { user: guest }
           : {
               invite: overview.invites[0],
               inviteUrl: overview.invites[0].inviteUrl,
@@ -429,13 +649,23 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     })
     fireEvent.click(screen.getByLabelText('SeeYouSunday'))
     fireEvent.click(screen.getByLabelText('workstation (watch only)'))
-    const input = screen.getByRole('switch', { name: 'Allow session input' })
+    const input = screen.getByRole('switch', {
+      name: 'Allow new sessions until turned off',
+    })
+    expect(input).not.toBeChecked()
+    expect(screen.getByText(/shared VM account/)).toHaveTextContent(email)
     expect(input).toBeDisabled()
     expect(screen.queryByLabelText('collab-other')).toBeNull()
     fireEvent.click(screen.getByLabelText(machine))
     expect(input).toBeEnabled()
+    const inviteJoin = screen.getByRole('radio', { name: 'Join' })
+    expect(inviteJoin).toBeDisabled()
     fireEvent.click(input)
-    expect(screen.getByRole('radio', { name: 'Join' })).toBeDisabled()
+    expect(screen.getByRole('radio', { name: 'Hidden' })).toBeChecked()
+    expect(inviteJoin).toBeEnabled()
+    expect(screen.getByText(/only on assigned VMs/)).toBeVisible()
+    fireEvent.click(inviteJoin)
+    expect(inviteJoin).toBeChecked()
     fireEvent.click(
       screen.getByRole('button', { name: 'Update access & create link' }),
     )
@@ -444,18 +674,50 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
         permissions: {
           hosts: ['workstation', machine],
           interactiveTerminals: true,
-          yourSessions: 'hidden',
+          yourSessions: 'join',
         },
       }),
     )
     fireEvent.click(screen.getByText('Guest'))
-    const enabled = screen.getByRole('switch', { name: 'Allow session input' })
+    const enabled = screen.getByRole('switch', {
+      name: 'Allow new sessions until turned off',
+    })
     expect(enabled).toBeChecked()
+    expect(screen.getByText(/workstation stays watch-only/)).toBeVisible()
+    expect(screen.queryByText('Join one session')).toBeNull()
     expect(screen.queryByLabelText('collab-other')).toBeNull()
-    fireEvent.click(enabled)
-    await waitFor(() =>
-      expect(posts[1].permissions.interactiveTerminals).toBe(false),
+    const defaults = within(
+      screen.getByRole('radiogroup', {
+        name: /Your sessions visibility for Guest/,
+      }),
     )
+    const defaultJoin = defaults.getByRole('radio', { name: 'Join' })
+    expect(defaultJoin).toBeChecked()
+    fireEvent.click(defaults.getByRole('radio', { name: 'Watch' }))
+    expect(await screen.findByText('Join one session')).toBeVisible()
+    expect(posts[1]).toEqual({ permissions: { yourSessions: 'watch' } })
+    fireEvent.click(screen.getByText(/Project exceptions \(0\)/))
+    const projectJoin = within(
+      screen.getByRole('radiogroup', {
+        name: /Your sessions for SeeYouSunday/,
+      }),
+    ).getByRole('radio', { name: 'Join' })
+    expect(projectJoin).toBeEnabled()
+    fireEvent.click(projectJoin)
+    await waitFor(() => expect(projectJoin).toBeChecked())
+    expect(posts[2]).toEqual({
+      permissions: { yourSessionsByProject: { seeyousunday: 'join' } },
+    })
+    expect(screen.queryByText('Join one session')).toBeNull()
+    fireEvent.click(defaultJoin)
+    await waitFor(() => expect(defaultJoin).toBeChecked())
+    expect(posts[3]).toEqual({ permissions: { yourSessions: 'join' } })
+    fireEvent.click(enabled)
+    await waitFor(() => expect(enabled).not.toBeChecked())
+    expect(posts[4]).toEqual({ permissions: { interactiveTerminals: false } })
+    expect(defaultJoin).toBeDisabled()
+    expect(projectJoin).toBeDisabled()
+    expect(screen.getByText('Join one session')).toBeVisible()
   })
 
   it('defaults allowed execution hosts to collab-* plus custom deviceSlug in the invite form and edits per-host checkboxes on collaborators', async () => {
@@ -506,6 +768,8 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
             { status: 200 },
           )
         }
+        if (url.endsWith('/session-control'))
+          return Response.json({ sessions: [] })
         if (url.startsWith('/api/collab/users/') && init?.method === 'PATCH') {
           patchBodies.push(JSON.parse(String(init.body)))
           return new Response(JSON.stringify({ user: withCollab.users[1] }), {
@@ -735,6 +999,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
         ...overviewMock.hub,
         name: 'davion-sidarli',
         personalHost: true,
+        browserSignInConfigured: true,
         interactiveCollabAllowed: false,
       },
       users: [
@@ -758,23 +1023,22 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       ],
     }
 
+    let permissions = personalOverview.users[1].permissions
     const fetchMock = vi.fn(
       async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input)
         if (url === '/api/collab') {
           return new Response(JSON.stringify(personalOverview), { status: 200 })
         }
+        if (url.endsWith('/session-control'))
+          return Response.json({ sessions: [] })
         if (url.startsWith('/api/collab/users/') && init?.method === 'PATCH') {
-          patchBodies.push(JSON.parse(String(init.body)))
-          return new Response(
-            JSON.stringify({
-              user: {
-                ...personalOverview.users[1],
-                ...JSON.parse(String(init.body)),
-              },
-            }),
-            { status: 200 },
-          )
+          const body = JSON.parse(String(init.body))
+          patchBodies.push(body)
+          permissions = { ...permissions, ...body.permissions }
+          return Response.json({
+            user: { ...personalOverview.users[1], permissions },
+          })
         }
         if (url === '/api/collab/state-sync' && init?.method === 'PUT') {
           const body = JSON.parse(String(init.body)) as { repoUrl: string }
@@ -820,10 +1084,13 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
 
     // Explicit per-hub directionality note is visible.
     expect(
-      await screen.findByText(/Controls what collaborators see on this hub/i),
+      await screen.findByText(
+        /Controls what collaborators can do on this hub/i,
+      ),
     ).toBeVisible()
 
     // Expand Nate Freeman's permission controls.
+    expect(screen.queryByText(/Remote sign-in/)).toBeNull()
     fireEvent.click(screen.getByText('Nate Freeman'))
 
     // On personal workstation davion-sidarli, Join is locked/disabled with explanation tooltip.
@@ -846,7 +1113,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     await waitFor(() => {
       expect(patchBodies.length).toBeGreaterThanOrEqual(1)
     })
-    expect(patchBodies[0]).toMatchObject({
+    expect(patchBodies[0]).toEqual({
       permissions: { yourSessions: 'watch' },
     })
 

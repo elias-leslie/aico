@@ -68,6 +68,8 @@ export interface WebSession {
   can_rename: boolean
   can_respawn: boolean
   can_end: boolean
+  /** Show this shared run independently of the owner’s chosen pane mode. */
+  temporary_join?: boolean
   /** The remote host the session runs on; null on this computer. */
   host: string | null
   /** Set while that host cannot be reached: the session is shown as last seen. */

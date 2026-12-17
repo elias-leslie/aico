@@ -1,0 +1,11 @@
+.control {
+  overflow-wrap: anywhere;
+}
+
+.choice {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 1 15rem;
+  min-width: 0;
+}

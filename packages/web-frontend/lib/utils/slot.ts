@@ -412,7 +412,24 @@ export function buildActiveSessions(
     )
   // A shared link picks a live companion in this browser only. Never change
   // the pane's saved mode (the other viewer may be using its shell).
-  const rows = panes.map((pane) => {
+  const rows = panes.flatMap((pane) => {
+    // Watchers cannot change the owner's pane mode. Give a temporarily shared
+    // companion its own row even if the other tool is currently in front.
+    if (pane.sessions.some((s) => s.temporary_join)) {
+      const regular = pane.sessions.filter((s) => !s.temporary_join)
+      const shared = pane.sessions
+        .filter((s) => s.temporary_join)
+        .map((session) =>
+          fromSession(session, {
+            as: 'adhoc',
+            place: 'unloaded',
+            slotId: `session-${session.id}`,
+          }),
+        )
+      return regular.length
+        ? [fromPane({ ...pane, sessions: regular }), ...shared]
+        : shared
+    }
     const chosen =
       chosenSessionId && pane.pane_type === 'project'
         ? pane.sessions.find(
