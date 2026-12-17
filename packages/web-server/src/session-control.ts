@@ -4,6 +4,7 @@ import type { SessionDescriptor } from '@aico/tether-client'
 import type { WebStore } from './db'
 import { objectBody, type Router, requiredString } from './http'
 import { tetherCall } from './lifecycle'
+import { MachineSharing, type SharingOptions } from './machine-sharing'
 import type { WebSession } from './sessions'
 import { HttpError } from './tether'
 import {
@@ -16,7 +17,8 @@ import {
   type UserDirectory,
 } from './users'
 
-type Target = Pick<WebSession, 'id' | 'generation' | 'project_id' | 'host' | 'owner_email'>
+type Target = Pick<WebSession, 'id' | 'generation' | 'project_id' | 'host' | 'owner_email'> &
+  Partial<Pick<WebSession, 'is_root' | 'is_external' | 'is_alive' | 'peer' | 'status'>>
 type Share = {
   id: string
   generation: string
@@ -36,7 +38,30 @@ export class SessionControl {
 
   private readonly revisions = new Map<string, number>()
 
+  private machines?: MachineSharing
+
   constructor(private readonly boundary: InteractiveHostBoundary) {}
+
+  registerMachines(router: Router, options: SharingOptions) {
+    this.machines = new MachineSharing(
+      options,
+      this.boundary.localHostName,
+      (user, project, host) => this.eligible(user, project, host),
+    )
+    this.machines.register(router)
+  }
+
+  machineState(host: string, state: unknown) {
+    this.machines?.machineState(host, state)
+  }
+
+  refreshMachines() {
+    return this.machines?.reconcile()
+  }
+
+  stop() {
+    this.machines?.stop()
+  }
 
   private eligible(user: RequestUser, project: string, host: string) {
     return (
@@ -52,13 +77,31 @@ export class SessionControl {
 
   allows(user: RequestUser | undefined, session: Target): boolean {
     if (!user?.email) return false
-    const grant = this.grants.get(user.email.toLowerCase())?.get(session.id)
+    const email = user.email.toLowerCase()
+    const grant = this.grants.get(email)?.get(session.id)
+    const host = session.host || this.boundary.localHostName
+    const owner = session.owner_email?.toLowerCase()
+    if (
+      this.machines &&
+      owner &&
+      host &&
+      session.project_id &&
+      session.generation &&
+      session.is_alive &&
+      session.status === 'running' &&
+      session.is_root === false &&
+      session.is_external === false &&
+      !session.peer &&
+      this.eligible(user, session.project_id, host) &&
+      this.machines.allows(email, owner, host, session.project_id)
+    )
+      return true
     return (
       !!grant &&
       session.generation === grant.generation &&
       session.project_id === grant.project &&
-      (session.host || this.boundary.localHostName) === grant.host &&
-      (session.owner_email?.toLowerCase() ?? null) === grant.owner &&
+      host === grant.host &&
+      (owner ?? null) === grant.owner &&
       this.eligible(user, grant.project, grant.host)
     )
   }
@@ -66,6 +109,7 @@ export class SessionControl {
   clearUser(email: string) {
     const key = email.toLowerCase()
     this.grants.delete(key)
+    this.machines?.clearUser(key)
     this.revisions.set(key, (this.revisions.get(key) ?? 0) + 1)
   }
 

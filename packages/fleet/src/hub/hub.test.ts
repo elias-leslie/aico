@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { peerRequest } from '../peer-http'
-import type { Hub, HubDeps } from './hub'
+import { type Hub, type HubDeps, machineFingerprint } from './hub'
 import { FakePeer, frontServer, type Item, makeTestHub, session, TEST_PORTS } from './testing'
 import { NOTHING_TO_SEND, UPDATE_INSTALLING, type UpdateTarget } from './update'
 
@@ -466,9 +466,15 @@ describe('hub', () => {
 
   it('shows the last verified hostname even when the link drops', async () => {
     expect(hub.hosts()).toMatchObject([{ name: 'vm', hostname: 'vm-1', state: 'connected' }])
+    expect(hub.hosts()[0]).not.toHaveProperty('machineFingerprint')
+    const fingerprint = machineFingerprint('aaaa')
+    expect(fingerprint).toMatch(/^[a-f0-9]{64}$/)
+    expect(machineFingerprint(null)).toBeUndefined()
+    expect(hub.hosts(true)[0]?.machineFingerprint).toBe(fingerprint)
     await peer.stop()
     await vi.waitFor(() => expect(state()).toBe('offline'))
     expect(hub.hosts()).toMatchObject([{ name: 'vm', hostname: 'vm-1', state: 'offline' }])
+    expect(hub.hosts(true)[0]?.machineFingerprint).toBe(fingerprint)
   })
 
   it('keeps a down peer’s sessions as stale, never gone, and resyncs on return', async () => {
@@ -869,12 +875,15 @@ describe('hub', () => {
     await peer.start()
     await vi.waitFor(() => expect(state()).toBe('identity_changed'), { timeout: 8_000 })
     expect(hub.hosts()[0]?.error).toContain('now answers as clone')
+    expect(hub.hosts(true)[0]?.machineFingerprint).toBeUndefined()
     expect((await call('GET', '/v1/sessions/aaaa0001')).status).toBe(409)
     hub.trust('vm')
     await vi.waitFor(() => expect(state()).toBe('connected'), { timeout: 8_000 })
     expect(JSON.parse(settings.get('peer_identities') ?? '{}')).toEqual({
       vm: { hostname: 'clone', machineId: 'bbbb' },
     })
+    expect(hub.hosts(true)[0]?.machineFingerprint).toBe(machineFingerprint('bbbb'))
+    expect(hub.hosts(true)[0]?.machineFingerprint).not.toBe(machineFingerprint('aaaa'))
   })
 
   describe('a host on this API but another build of the release', () => {

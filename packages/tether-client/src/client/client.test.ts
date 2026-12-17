@@ -145,6 +145,17 @@ describe('NDJSON and event cursor', () => {
 })
 
 describe('Tether requests', () => {
+  it('requests machine identities only for the internal sharing roster', async () => {
+    const urls: (string | undefined)[] = []
+    const { client } = await fakeTether((req, res) => {
+      urls.push(req.url)
+      json(res, 200, { items: [] })
+    })
+    await client.hosts()
+    await client.hostRoster({ machineFingerprints: true })
+    expect(urls).toEqual(['/v1/hosts', '/v1/hosts?machineFingerprints=1'])
+  })
+
   it('maps stable error codes and a missing socket', async () => {
     const { client } = await fakeTether((req, res) => {
       if (req.url === '/v1/sessions/0a1b2c3d/end')

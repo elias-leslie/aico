@@ -15,6 +15,7 @@ export const WEB_SYNC_TABLES: readonly SyncTable[] = [
   { name: 'monitors', keys: ['id'], clock: 'sync_at' },
   { name: 'monitor_hours', keys: ['id'], clock: 'sync_at' },
   { name: 'notice_choices', keys: ['choice'], clock: 'sync_at' },
+  { name: 'session_host_orders', keys: ['account'], clock: 'sync_at' },
   { name: 'session_owners', keys: ['session_id'], clock: 'sync_at' },
   { name: 'user_session_seen', keys: ['user_email', 'session_id'], merge: { max: 'seen_at' } },
   { name: 'previews', keys: ['id'], clock: 'sync_at' },

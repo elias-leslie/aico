@@ -361,6 +361,17 @@ describe('agent tools API', () => {
     })
   })
 
+  it('limits machine fingerprints to local sharing requests', async () => {
+    const path = '/v1/hosts?machineFingerprints=1'
+    const health = (await call('GET', '/v1/health')).body as { host: { machineId: string | null } }
+    const internal = (await call('GET', path)).body as { machineFingerprint?: string }
+    if (health.host.machineId) expect(internal.machineFingerprint).toMatch(/^[a-f0-9]{64}$/)
+    else expect(internal.machineFingerprint).toBeUndefined()
+    expect((await call('GET', '/v1/hosts')).body).not.toHaveProperty('machineFingerprint')
+    const peer = await peerRequest(paths.socket, 'GET', path, undefined, 1000)
+    expect(peer.body).not.toHaveProperty('machineFingerprint')
+  })
+
   it('checks an executable, an absent launcher and a project-relative launcher', async () => {
     const executable = join(dir, 'test-agent')
     writeFileSync(executable, '#!/bin/sh\nexit 0\n', { mode: 0o755 })

@@ -123,7 +123,7 @@ describe('Rail', () => {
     expect(state.open).not.toHaveBeenCalled()
   })
 
-  it('scopes collaborator Rail to Search, Projects and permitted Changes', async () => {
+  it('includes My machines and hides owner controls in an interactive collaborator’s Rail', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: RequestInfo | URL) => {
@@ -136,7 +136,7 @@ describe('Rail', () => {
               email: 'nate.freeman.npi@gmail.com',
               name: 'Nate Freeman',
               role: 'collaborator',
-              permissions: { viewChanges: true },
+              permissions: { viewChanges: true, interactiveTerminals: true },
             }),
             { status: 200 },
           )
@@ -160,5 +160,6 @@ describe('Rail', () => {
     expect(screen.getByTestId('rail-projects')).toBeVisible()
     expect(screen.getByTestId('rail-changes')).toBeVisible()
     expect(screen.queryByTestId('rail-history')).toBeNull()
+    expect(screen.getByRole('button', { name: 'My machines' })).toBeVisible()
   })
 })

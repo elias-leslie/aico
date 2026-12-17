@@ -51,6 +51,9 @@ const auth = vi.hoisted(() => ({
 vi.mock('@/lib/hooks/use-auth-session', () => ({ useAuthSession: () => auth }))
 const hostState = vi.hoisted(() => ({
   hostname: 'davion-sidarli' as string | null,
+  order: [] as string[],
+  unlinked: [] as string[],
+  saveOrder: vi.fn<(names: string[]) => Promise<void>>(),
   refetch: vi.fn(),
   hosts: [] as Array<{
     name: string
@@ -151,6 +154,9 @@ describe('NewSessionDialog', () => {
     projectState.isLoading = false
     projectState.isError = false
     hostState.hosts = []
+    hostState.order = []
+    hostState.unlinked = []
+    hostState.saveOrder.mockReset().mockResolvedValue(undefined)
     auth.isCollaborator = false
     auth.status = 'ready'
     hostState.refetch.mockClear()
@@ -384,6 +390,167 @@ describe('NewSessionDialog', () => {
     )
   })
 
+  it.each(['local', 'remote'])(
+    'lets the owner override the saved first choice with a %s machine for just this session',
+    (choice) => {
+      const local = 'davion-sidarli'
+      const remote = 'agent-work'
+      const here = choice === 'local'
+      hostState.hosts = [{ name: remote, state: 'connected' }]
+      hostState.order = here ? [remote, local] : [local, remote]
+      const { onStart } = renderDialog('neri')
+      const machines = within(screen.getByRole('group', { name: 'Runs on' }))
+      const primary = machines.getByRole('button', {
+        name: here ? /agent-work/ : /davion-sidarli/,
+      })
+      const once = machines.getByRole('button', {
+        name: here ? /davion-sidarli/ : /agent-work/,
+      })
+      expect(primary).toHaveAttribute('aria-pressed', 'true')
+      fireEvent.click(once)
+      expect(once).toHaveAttribute('aria-pressed', 'true')
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Use preferred order' }),
+      )
+      expect(primary).toHaveAttribute('aria-pressed', 'true')
+      fireEvent.click(once)
+      fireEvent.click(
+        screen.getByRole('button', { name: /^Start Claude Code in Neri/ }),
+      )
+      expect(onStart.mock.calls).toEqual([
+        here
+          ? ['neri', '/srv/neri', 'claude-code']
+          : ['neri', '/home/u/neri', 'claude-code', remote],
+      ])
+      expect(hostState.saveOrder).not.toHaveBeenCalled()
+    },
+  )
+
+  it('shows the unlinked Mac and starts SeeYouSunday on the next wakeable VM without forwarding a local path', () => {
+    const mac = 'collab-nate-mbp'
+    const vm = 'collab-kasadis-gem'
+    projectState.projects = [
+      {
+        id: 'seeyousunday',
+        name: 'SeeYouSunday',
+        root_path: '/srv/owner/checkout',
+      },
+    ]
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.hosts = [{ name: vm, state: 'powered_off', canWake: true }]
+    hostState.unlinked = [mac]
+    hostState.order = [mac, vm]
+    const { onStart } = renderDialog('seeyousunday')
+    const machines = within(screen.getByRole('group', { name: 'Runs on' }))
+    expect(
+      machines.getByRole('button', { name: /collab-nate-mbp Not linked/ }),
+    ).toBeDisabled()
+    expect(
+      machines.getByRole('button', {
+        name: /collab-kasadis-gem Starts on demand/,
+      }),
+    ).toHaveAttribute('aria-pressed', 'true')
+    expect(
+      screen.getByText(
+        /collab-nate-mbp is unavailable. Using collab-kasadis-gem/,
+      ),
+    ).toBeVisible()
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Start Claude Code in SeeYouSunday on collab-kasadis-gem',
+      }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'seeyousunday',
+      null,
+      'claude-code',
+      vm,
+    )
+    expect(hostState.saveOrder).not.toHaveBeenCalled()
+  })
+
+  it('requires a manual choice when no ranked machine can start, even with an available local host', () => {
+    hostState.hosts = [
+      { name: 'lab', state: 'offline', canWake: false },
+      {
+        name: 'agent-work',
+        state: 'powered_off',
+        canWake: true,
+        wake: { state: 'failed' },
+      },
+    ]
+    hostState.order = ['lab', 'agent-work']
+    const { onStart } = renderDialog('neri')
+    expect(screen.getByText(/No preferred machine is available/)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    const local = screen.getByRole('button', { name: /davion-sidarli/ })
+    expect(local).toHaveAttribute('aria-pressed', 'false')
+    fireEvent.click(local)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri' }),
+    )
+    expect(onStart).toHaveBeenCalledWith('neri', '/srv/neri', 'claude-code')
+    expect(hostState.saveOrder).not.toHaveBeenCalled()
+  })
+
+  it('skips a preferred machine whose identity changed even if it supports wake', () => {
+    hostState.hosts = [
+      { name: 'agent-work', state: 'identity_changed', canWake: true },
+      { name: 'lab', state: 'connected' },
+    ]
+    hostState.order = ['agent-work', 'lab']
+    const { onStart } = renderDialog('neri')
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri on lab' }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'neri',
+      '/home/u/neri',
+      'claude-code',
+      'lab',
+    )
+  })
+
+  it('never auto-selects an identity-changed machine as the only host for a collaborator', () => {
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.hosts = [
+      { name: 'agent-work', state: 'identity_changed', canWake: true },
+    ]
+    const { onStart } = renderDialog('neri')
+    const changed = screen.getByRole('button', {
+      name: /agent-work Identity changed/,
+    })
+    expect(changed).toHaveAttribute('aria-pressed', 'false')
+    expect(changed).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+    expect(onStart).not.toHaveBeenCalled()
+  })
+
+  it.each(['loading', 'failed'])(
+    'prevents local or cached remote launches while the owner roster is %s',
+    (state) => {
+      hostState.hosts = [{ name: 'agent-work', state: 'connected' }]
+      hostState.order = ['agent-work', 'davion-sidarli']
+      hostState.isLoading = state === 'loading'
+      hostState.isError = state === 'failed'
+      const { onStart } = renderDialog('neri')
+      expect(
+        screen.queryByRole('button', { name: /agent-work|davion-sidarli/ }),
+      ).toBeNull()
+      if (hostState.isLoading) {
+        expect(screen.getByText('Checking available hosts…')).toBeVisible()
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry hosts' }))
+        expect(hostState.refetch).toHaveBeenCalledOnce()
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Shell' }))
+      expect(screen.getByRole('button', { name: 'Pick a host' })).toBeDisabled()
+      expect(onStart).not.toHaveBeenCalled()
+    },
+  )
+
   it('requires a choice between two peers when the server is excluded', () => {
     auth.isCollaborator = true
     hostState.hostname = null
@@ -538,6 +705,12 @@ describe('NewSessionDialog', () => {
     renderDialog('aico')
     fireEvent.click(screen.getByRole('button', { name: 'agent-work' }))
     expect(screen.queryByRole('radio', { name: /Aico/ })).toBeNull()
+    expect(
+      screen.getByRole('button', { name: 'Pick a project' }),
+    ).toBeDisabled()
+    const toolsProject = screen.getByRole('radio', { name: /Tools/ })
+    expect(toolsProject).not.toBeChecked()
+    fireEvent.click(toolsProject)
     expect(
       screen.getByRole('button', {
         name: 'Start Claude Code in Tools on agent-work',
@@ -721,6 +894,37 @@ describe('NewSessionDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: 'agent-work' }))
     expect(screen.getByRole('button', { name: 'Pick an agent' })).toBeDisabled()
     expect(onStart).not.toHaveBeenCalled()
+  })
+
+  it('does not move a draft if the preferred machine reconnects mid-message', () => {
+    hostState.order = ['lab', 'davion-sidarli']
+    hostState.hosts = [{ name: 'lab', state: 'offline', canWake: false }]
+    const onStart = vi.fn<Start>()
+    const dialog = () => (
+      <NewSessionDialog
+        isOpen
+        onClose={vi.fn()}
+        onStart={onStart}
+        defaultProjectId="neri"
+      />
+    )
+    const view = render(dialog())
+    fireEvent.change(screen.getByLabelText('First message'), {
+      target: { value: 'Continue here' },
+    })
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    view.rerender(dialog())
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Start Claude Code in Neri' }),
+    )
+    expect(onStart).toHaveBeenCalledWith(
+      'neri',
+      '/srv/neri',
+      'claude-code',
+      undefined,
+      undefined,
+      'Continue here',
+    )
   })
 
   it('keeps a vanished host choice from silently launching on the local machine', () => {

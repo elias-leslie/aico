@@ -1,6 +1,6 @@
 'use client'
 
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '../api-fetch'
 import type { ProjectSetting } from './use-project-settings'
 
@@ -38,6 +38,7 @@ export interface HostWake {
 
 /** How often the list refreshes while a host is starting. */
 const HOSTS_STARTING_POLL_MS = 2_000
+const HOSTS_REFRESH_MS = 10_000
 
 export const isStarting = (host: HostChoice) => host.wake?.state === 'starting'
 
@@ -62,30 +63,58 @@ export const HOST_STATE_LABELS: Record<HostChoice['state'], string> = {
   identity_changed: 'changed',
 }
 
-/** The hosts Tether links to; empty when it links to none. */
-/** `watch`: poll as if starting, e.g. while a create waits on a host. */
-export function useHosts(enabled = true, watch = false, collaborator?: string) {
-  // A launch picker must never reuse the owner's cached management roster.
-  const scoped = collaborator !== undefined
+export interface HostRoster {
+  hostname?: string | null
+  items: HostChoice[]
+  order?: string[]
+  orderUnavailable?: boolean
+  unlinked?: string[]
+}
+
+/** The launch picker uses an account-specific roster, separate from host administration. */
+export function useHosts(enabled = true, watch = false, account?: string) {
+  const client = useQueryClient()
+  const scoped = account !== undefined
+  const queryKey = scoped ? ['session-hosts', account] : ['hosts']
   const query = useQuery({
-    queryKey: scoped ? ['session-hosts', collaborator] : ['hosts'],
-    queryFn: () =>
-      apiFetch<{ hostname?: string | null; items: HostChoice[] }>(
-        scoped ? '/api/session-hosts' : '/api/hosts',
-        undefined,
+    queryKey,
+    queryFn: ({ signal }) =>
+      apiFetch<HostRoster>(
+        scoped ? '/api/session-hosts?placement=1' : '/api/hosts',
+        { signal },
         'Couldn’t load hosts',
       ),
     enabled,
-    staleTime: 10_000,
+    staleTime: scoped ? 0 : HOSTS_REFRESH_MS,
     refetchInterval: (current) =>
       watch || current.state.data?.items.some(isStarting)
         ? HOSTS_STARTING_POLL_MS
-        : false,
+        : scoped
+          ? HOSTS_REFRESH_MS
+          : false,
   })
   return {
     hostname: query.data?.hostname ?? undefined,
     hosts: query.data?.items ?? [],
-    isLoading: query.isLoading,
+    order: query.data?.order ?? [],
+    orderUnavailable: query.data?.orderUnavailable === true,
+    unlinked: query.data?.unlinked ?? [],
+    saveOrder: async (order: string[]) => {
+      const updated = await apiFetch<HostRoster>(
+        '/api/session-hosts',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ order }),
+        },
+        'Couldn’t save the preferred order',
+      )
+      await client.cancelQueries({ queryKey })
+      client.setQueryData(queryKey, updated)
+    },
+    isLoading:
+      query.isLoading ||
+      (scoped && query.isFetching && !query.isFetchedAfterMount),
     isError: query.isError,
     refetch: query.refetch,
   }

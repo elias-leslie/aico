@@ -35,6 +35,76 @@ describe('WebStore', () => {
     there.close()
   })
 
+  it('keeps timed and standing machine shares local across restarts and revocation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'aico-machine-share-'))
+    const path = join(dir, 'web.db')
+    const timed = {
+      id: 'timed',
+      grantor: 'owner@example.test',
+      email: 'guest@example.test',
+      host: 'collab-guest',
+      hostname: 'guest-vm',
+      machineFingerprint: 'a'.repeat(64),
+      project: 'shared',
+      grantedAt: 1000,
+      expiresAt: 2000,
+    }
+    const standing = { ...timed, id: 'standing', project: 'other', expiresAt: null }
+    let hub = new WebStore(path)
+    try {
+      hub.setMachineShare(timed)
+      hub.setMachineShare(standing)
+      hub.close()
+      hub = new WebStore(path)
+      expect(hub.machineShares()).toEqual(expect.arrayContaining([timed, standing]))
+      hub.deleteMachineShare(standing.id)
+      const renewed = { ...timed, id: 'renewed', expiresAt: 3000 }
+      hub.setMachineShare(renewed)
+      hub.deleteMachineShare(timed.id)
+      expect(hub.machineShares()).toEqual([renewed])
+      expect(changesSince(hub.syncHandle(), 0, 100).rows).toEqual([])
+    } finally {
+      hub.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('syncs each account’s session host order and resets across trusted hubs', () => {
+    const primary = new WebStore(':memory:', { hostName: 'primary' })
+    const standby = new WebStore(':memory:', { hostName: 'standby' })
+    const owner = 'owner@example.test'
+    const guest = 'guest@example.test'
+    const copy = (from: WebStore, to: WebStore) =>
+      applyPage(to.syncHandle(), changesSince(from.syncHandle(), 0, 100).rows)
+    try {
+      expect(primary.sessionHostOrder(owner)).toEqual([])
+      primary.setSessionHostOrder(owner, ['primary', 'standby'])
+      standby.setSessionHostOrder(guest, ['laptop', 'guest-vm'])
+      copy(primary, standby)
+      copy(standby, primary)
+      for (const hub of [primary, standby]) {
+        expect(hub.sessionHostOrder(owner)).toEqual(['primary', 'standby'])
+        expect(hub.sessionHostOrder(guest)).toEqual(['laptop', 'guest-vm'])
+      }
+      const seq = standby.meta('seq')
+      standby.setSessionHostOrder(owner, ['primary', 'standby'])
+      expect(standby.meta('seq')).toBe(seq)
+      standby.setSessionHostOrder(guest, ['guest-vm', 'laptop'])
+      copy(standby, primary)
+      expect(primary.sessionHostOrder(guest)).toEqual(['guest-vm', 'laptop'])
+      primary.setSessionHostOrder(guest, [])
+      copy(primary, standby)
+      expect(standby.sessionHostOrder(guest)).toEqual([])
+      expect(standby.sessionHostOrder(owner)).toEqual(['primary', 'standby'])
+      standby.setSessionHostOrder(guest, ['laptop'])
+      copy(standby, primary)
+      expect(primary.sessionHostOrder(guest)).toEqual(['laptop'])
+    } finally {
+      primary.close()
+      standby.close()
+    }
+  })
+
   it('keeps tabs, links and settings', () => {
     const store = new WebStore(':memory:')
     const pane = store.createPane({ projectId: 'aico', name: 'Aico', activeMode: 'claude' })
@@ -1001,7 +1071,7 @@ describe('WebStore.inTransaction savepoint nesting, rollback, and sync-clock con
       expect(Number(store.meta('seq'))).toBe(seqBefore + 2)
       expect(Number(store.meta('hlc_last'))).toBe(nowMs + 1)
 
-      // Invoice lock inside inTransaction throws and preserves both locked row and schema v15 / setup_threads.
+      // Invoice lock inside inTransaction throws and preserves both locked row and current schema.
       store.lockTimeEntryFromInvoice('outer-1', 'INV-2026-001')
       expect(() =>
         store.inTransaction(() => {
@@ -1009,7 +1079,7 @@ describe('WebStore.inTransaction savepoint nesting, rollback, and sync-clock con
         }),
       ).toThrow(/Invoiced time entries cannot be modified/)
       expect(store.getTimeEntry('outer-1')?.status).toBe('invoiced')
-      expect(store.meta('schema_version')).toBe('15')
+      expect(store.meta('schema_version')).toBe(String(SCHEMA_VERSION))
       store.saveSetupThread({
         id: 't1',
         project: 'seeyousunday',

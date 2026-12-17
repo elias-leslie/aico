@@ -161,6 +161,8 @@ export interface HostInfo {
   name: string
   /** The hostname last verified by Tether. */
   hostname?: string | null
+  /** Local machine-sharing authorization only. Omitted from ordinary rosters. */
+  machineFingerprint?: string
   /** The ssh Host alias the link uses. */
   ssh: string
   /** The link's ssh ControlMaster socket (`$XDG_RUNTIME_DIR/aico/fleet/<name>/exec.sock`). */

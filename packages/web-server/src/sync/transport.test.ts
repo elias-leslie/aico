@@ -1226,6 +1226,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
     })
     personal.web.link('bbbb2222', privatePane.id, 'claude')
     personal.web.saveOwnerBilling('reserve', 25)
+    personal.web.setSessionHostOrder('nate@example.com', ['collab-nate-mbp'])
     personal.web.upsertProjectSettings('seeyousunday', {
       enabled: true,
       activeMode: 'codex',
@@ -1343,6 +1344,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       expect(collab.web.getLink('bbbb2222')).toBeNull()
       expect(collab.web.getProjectSettings('private-proj')).toBeNull()
       expect(collab.web.ownerBilling('reserve')).toBeNull()
+      expect(collab.web.sessionHostOrder('nate@example.com')).toEqual([])
       expect(collab.web.getProjectSettings('seeyousunday')?.billing_client).not.toBe(
         'Secret Client LLC',
       )
@@ -1356,6 +1358,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       // 2. Personal hub pulls from collaborator hub WITH inbound rowFilter -> drops rogue private-proj pane, drops collaborator SQLite time entry, and preserves owner's billing_* columns!
       collab.clock.advance(60_000)
       collab.web.saveOwnerBilling('reserve', 1)
+      collab.web.setSessionHostOrder('nate@example.com', ['other-vm'])
       const pullToPersonal = await pullSet(
         personal.handles.web,
         unixPeer(collabProxySock, { idleMs: 2_000, fleetPeer: 'collab-nate-mbp' }),
@@ -1372,6 +1375,7 @@ describe('web-only collab peer sync filter (outbound + inbound)', () => {
       // Owner's private billing settings on seeyousunday MUST remain untouched despite collaborator's newer project_settings row!
       const ownerSettings = personal.web.getProjectSettings('seeyousunday')
       expect(personal.web.ownerBilling('reserve')).toBe('25')
+      expect(personal.web.sessionHostOrder('nate@example.com')).toEqual(['collab-nate-mbp'])
       expect(ownerSettings?.billing_client).toBe('Secret Client LLC')
       expect(ownerSettings?.billing_base_rate_cents).toBe(25000)
       expect(ownerSettings?.billing_retainer_cents).toBe(500000)

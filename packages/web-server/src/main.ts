@@ -172,6 +172,7 @@ function serve(): void {
     historyLines: HISTORY_LINES,
     touched: (id) => store.touchLink(id),
     sessionOwner: (id) => store.sessionOwner(id),
+    sessionLinked: (id) => !!store.getLink(id),
     localHostName: config.hostName,
     onActivity: (event) => {
       timeRecorder.record(event)
@@ -279,6 +280,7 @@ function serve(): void {
     maintenance: config.maintenance,
     forward: (event) => {
       terminals.event(event)
+      if (event.type === 'peer.resync') void sessionControl.refreshMachines()
       if (config.ownerTether && event.type === 'session.ended' && !event.data.host) {
         void wakeQueuedCollabInstall().catch(() =>
           console.warn('[aico-web] Could not wake the scheduled Aico install'),
@@ -307,7 +309,7 @@ function serve(): void {
           .refreshIfDue()
           .catch(() => console.warn('[aico-web] Provider catalog check failed'))
       if (config.ownerTether && !standby) await phones.reconcileApprovals()
-      await Promise.all([router.tick(), thermal.tick()])
+      await Promise.all([router.tick(), thermal.tick(), sessionControl.refreshMachines()])
       if (config.ownerTether && !standby)
         await Promise.all([runDueMilestones(), syncFeedbackNotices()]).catch(() =>
           console.warn('[aico-web] Could not prepare project milestone reminders'),
@@ -328,6 +330,7 @@ function serve(): void {
     },
   })
   const api = buildApi({
+    users: () => usersRef,
     sessionControl,
     publicHost: config.publicHost,
     tether,
@@ -702,6 +705,8 @@ function serve(): void {
     accessAudiences: config.access?.audiences,
     sessionControl,
     onSessionControlChanged: (email, id) => terminals.disconnectUser(email, id),
+    onMachineSharingChanged: (email, host, project) =>
+      terminals.disconnectMachine(email, host, project),
     cloudflare: createCollabCloudflareClient(loadCollabCloudflareConfig(process.env)),
     dataDir: config.dataDir,
     standby,
@@ -794,6 +799,7 @@ function serve(): void {
     projectRecords.stop()
     collabStateSync.stop()
     places.stop()
+    sessionControl.stop()
     registry.db.close()
     reader.stop()
     terminals.stop()

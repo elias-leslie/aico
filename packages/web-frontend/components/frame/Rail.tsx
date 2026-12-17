@@ -8,6 +8,7 @@ import { TeamButton } from '../collab/TeamPresence'
 import { LogTimeButton } from '../projects/LogTimeButton'
 import { GlobalSearch } from './GlobalSearch'
 import { GlancePopover } from './glance/GlancePopover'
+import { MyMachinesButton } from './MyMachinesButton'
 import { ProjectsSection, useProjectTree } from './ProjectsSection'
 import { RailPopover } from './RailPopover'
 import { SidebarFooter } from './SidebarFooter'
@@ -43,7 +44,7 @@ export function Rail({
     <div
       data-testid="session-sidebar"
       data-collapsed="true"
-      className="flex min-h-0 flex-1 flex-col items-center gap-0.5 py-1.5"
+      className="flex min-h-0 flex-1 flex-col items-center gap-0.5 overflow-y-auto overscroll-contain py-1.5"
     >
       {onNewSession && (
         <button
@@ -111,6 +112,7 @@ export function Rail({
           />
         </GlancePopover>
       </RailPopover>
+      <MyMachinesButton rail />
       <span className="flex-1" />
       <Divider />
       <SidebarFooter rail />

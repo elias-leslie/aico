@@ -2,10 +2,11 @@ import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { TetherError } from '@aico/tether-client'
 import { FLEET_BIN } from '@aico/tether-client/term/remote'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { Router } from './http'
 import { createWebServer } from './server'
+import { SessionControl } from './session-control'
 import {
   deviceLabel,
   historyLinesOf,
@@ -17,10 +18,12 @@ import {
   SESSION_DEAD_CODE,
   type Size,
   sizeOf,
+  type TerminalDeps,
   TerminalHub,
   type TerminalLink,
 } from './terminal'
 import { FakeTether } from './testing'
+import { UserDirectory } from './users'
 
 class FakeLink {
   pid = 4242
@@ -90,6 +93,8 @@ class FakeLink {
 
 let tether: FakeTether
 let hub: TerminalHub
+let deps: TerminalDeps
+let users: UserDirectory
 let links: FakeLink[]
 let activity: string[]
 /** What tmux says of the session's window: unclaimed unless a test says so. */
@@ -103,7 +108,8 @@ beforeEach(async () => {
   links = []
   activity = []
   windowState = { cols: 80, rows: 24, pinned: false, clients: [4242] }
-  hub = new TerminalHub({
+  users = new UserDirectory(null)
+  deps = {
     tether: tether.client,
     historyLines: 123,
     touched: () => {},
@@ -115,11 +121,15 @@ beforeEach(async () => {
       links.push(link)
       return link as unknown as TerminalLink
     },
-  })
+  }
+  hub = new TerminalHub(deps)
   server = createWebServer(
     { allowedHostnames: ['127.0.0.1'], allowedOrigins: [ORIGIN] },
     new Router(),
     hub,
+    undefined,
+    undefined,
+    users,
   )
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   port = (server.address() as AddressInfo).port
@@ -802,6 +812,113 @@ describe('terminal socket', () => {
     const error = await new Promise<Error>((resolve) => view.ws.on('error', resolve))
     expect(error.message).toMatch(/403/)
     expect(tether.callsOf('attach')).toEqual([])
+  })
+})
+
+describe('shared machine terminal', () => {
+  const host = 'collab-guest'
+  const project = 'shared'
+  const email = 'guest@example.test'
+  const grantor = 'owner@example.test'
+  let control: SessionControl
+  let allowed: boolean
+
+  beforeEach(() => {
+    const directory = new UserDirectory({
+      users: [
+        { email: grantor, name: 'Owner', role: 'owner' },
+        {
+          email,
+          name: 'Guest',
+          role: 'collaborator',
+          permissions: {
+            hosts: [host],
+            projects: [project],
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: false,
+          },
+        },
+      ],
+    })
+    vi.spyOn(users, 'resolve').mockReturnValue(directory.resolve({ email, viaCloudflare: true }))
+    deps.sessionOwner = () => ({ name: 'Owner', email: grantor })
+    deps.sessionLinked = () => true
+    control = new SessionControl({ localHostName: 'workstation' })
+    deps.sessionControl = control
+    allowed = true
+    vi.spyOn(control, 'allows').mockImplementation(() => allowed)
+  })
+
+  const join = async () => {
+    const session = tether.add({ host, projectId: project })
+    const view = open(`${session.id}?mode=join`)
+    await view.next((frame) => frame.access_mode === 'interactive')
+    view.ws.send(ctrl({ probe: true }))
+    return { session, view }
+  }
+
+  it('rechecks before sending output even when an expiry callback has not yet run', async () => {
+    const { view } = await join()
+    await until(() => links.length === 1)
+    links[0].emit('shared')
+    await until(() => view.data.includes('shared'))
+    allowed = false
+    links[0].emit('private')
+    expect((await view.closed).code).toBe(4003)
+    expect(view.data).toEqual(['shared'])
+  })
+
+  it('disconnects idle viewers for only the revoked machine and project', async () => {
+    const { view } = await join()
+    await view.next((frame) => frame.pong === true)
+    const allowedCalls = vi.mocked(control.allows)
+    allowedCalls.mockClear()
+    hub.disconnectMachine(email, host, project)
+    allowed = false
+    hub.disconnectMachine(email, host, 'other')
+    hub.disconnectMachine(email, 'other', project)
+    hub.disconnectMachine('other@example.test', host, project)
+    expect(allowedCalls).toHaveBeenCalledTimes(1)
+    hub.disconnectMachine(email, host, project)
+    expect((await view.closed).code).toBe(4003)
+    expect(tether.sessions.size).toBe(1)
+  })
+
+  it('blocks input after expiry even before the disconnect callback runs', async () => {
+    const { view } = await join()
+    await view.next((frame) => frame.pong === true)
+    allowed = false
+    view.ws.send('after expiry')
+    expect((await view.closed).code).toBe(4003)
+    expect(links[0].written).toEqual([])
+  })
+
+  it('cancels attachment when sharing ends during the Tether call', async () => {
+    const attach = tether.attach.bind(tether)
+    vi.spyOn(tether, 'attach').mockImplementation(async (id) => {
+      const result = await attach(id)
+      allowed = false
+      return result
+    })
+    const { view } = await join()
+    expect((await view.closed).code).toBe(4003)
+    expect(links).toHaveLength(0)
+  })
+
+  it('never carries a socket into the next run of a standing share', async () => {
+    const { session, view } = await join()
+    await until(() => links.length === 1)
+    hub.event({
+      type: 'session.updated',
+      data: { session: { ...session, generation: 'g2' } },
+      seq: 1,
+      bootId: 'test',
+      at: 1,
+    })
+    links[0].emit('new run')
+    expect((await view.closed).code).toBe(4003)
+    expect(view.data).toEqual([])
   })
 })
 

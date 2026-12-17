@@ -775,6 +775,7 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       store,
       asks,
       shows,
+      users: () => users,
       localHostName: 'davion-sidarli',
       uploads: { dir, remoteDir: '~/uploads', maxBytes: 4096, maxAgeMs: 60_000 },
     })
@@ -897,6 +898,167 @@ describe('Host execution pinning (allowedHosts) across panes, sessions, files, u
       })
       expect(lost).toBe(4003)
     }
+  })
+
+  it('keeps the missing Mac in the preferred order but can launch only on the linked Gem VM', async () => {
+    const mac = 'collab-nate-mbp'
+    const gem = 'collab-kasadis-gem'
+    const nate = edgeHeaders(jwt({ email: 'nate@gmail.com' }))
+    const owner = edgeHeaders(jwt({ email: 'owner@gmail.com' }))
+    const other = edgeHeaders(jwt({ email: 'multi@gmail.com' }))
+    const admin = '/api/collab/users/Nate%40gmail.com/session-hosts'
+    const get = '/api/session-hosts?placement=1'
+    const put = '/api/session-hosts'
+    users.replace({
+      dedicatedHosts: { [gem]: 'nate@gmail.com' },
+      users: users.list().map((u) =>
+        u.email === 'nate@gmail.com'
+          ? {
+              ...u,
+              permissions: {
+                ...resolvePermissions(u.role),
+                hosts: [mac, gem, 'davion-sidarli', 'aico'],
+                interactiveTerminals: true,
+              },
+            }
+          : u,
+      ),
+    })
+    const sleeping = {
+      name: gem,
+      hostname: gem,
+      state: 'powered_off',
+      canWake: true,
+      ssh: 'private',
+      sessions: 0,
+      wake: { state: 'failed', error: 'owner detail' },
+    }
+    tether.hostRows = [sleeping]
+    const expected = {
+      hostname: null,
+      items: [{ name: gem, state: 'powered_off', canWake: true, wake: { state: 'failed' } }],
+      unlinked: [mac],
+      order: [mac, gem],
+    }
+    expect(await httpRequest(port, 'PUT', admin, owner, { order: [mac, gem] })).toEqual({
+      status: 200,
+      json: expected,
+    })
+    expect((await httpRequest(port, 'GET', admin, owner)).json).toEqual(expected)
+    expect((await httpRequest(port, 'GET', get, nate)).json).toEqual(expected)
+    expect((await httpRequest(port, 'GET', get, other)).json).toEqual({
+      hostname: null,
+      items: [],
+      unlinked: [mac],
+      order: [],
+    })
+    expect((await httpRequest(port, 'GET', admin, other)).status).toBe(403)
+    expect((await httpRequest(port, 'PUT', admin, nate, { order: [] })).status).toBe(403)
+    expect((await httpRequest(port, 'GET', admin.replace('Nate', 'unknown'), owner)).status).toBe(
+      404,
+    )
+    expect((await httpRequest(port, 'PUT', put, other, { order: [gem] })).status).toBe(422)
+    expect(
+      (await httpRequest(port, 'PUT', admin, owner, { order: ['davion-sidarli'] })).status,
+    ).toBe(422)
+    const pane = { pane_type: 'project', pane_name: 'Mac', project_id: 'seeyousunday', host: mac }
+    expect((await httpRequest(port, 'POST', '/api/panes', nate, pane)).status).toBe(403)
+    tether.hostRows.push({ name: mac, state: 'connected', ssh: 'private', sessions: 0 })
+    expect((await httpRequest(port, 'GET', get, nate)).json).toEqual({
+      ...expected,
+      unlinked: [],
+      items: [...expected.items, { name: mac, state: 'connected' }],
+    })
+    expect((await httpRequest(port, 'PUT', put, nate, { order: [gem, mac] })).json.order).toEqual([
+      gem,
+      mac,
+    ])
+    users.replace({
+      dedicatedHosts: { [gem]: 'multi@gmail.com' },
+      users: users.list(),
+    })
+    expect((await httpRequest(port, 'GET', get, nate)).json).toEqual({
+      hostname: null,
+      items: [{ name: mac, state: 'connected' }],
+      unlinked: [],
+      order: [mac],
+    })
+    users.replace({
+      users: users.list().map((u) =>
+        u.email === 'nate@gmail.com'
+          ? {
+              ...u,
+              permissions: {
+                ...resolvePermissions(u.role),
+                hosts: ['other-guest'],
+                interactiveTerminals: true,
+              },
+            }
+          : u,
+      ),
+    })
+    tether.hostRows = [{ name: 'other-guest', state: 'connected', ssh: 'private', sessions: 0 }]
+    expect((await httpRequest(port, 'GET', get, nate)).json).toEqual({
+      hostname: null,
+      items: [{ name: 'other-guest', state: 'connected' }],
+      order: [],
+      unlinked: [],
+      orderUnavailable: true,
+    })
+    expect((await httpRequest(port, 'PUT', put, nate, { order: [] })).json.order).toEqual([])
+    expect((await httpRequest(port, 'GET', admin, owner)).json.order).toEqual([])
+  })
+
+  it('uses the physical owner machine across hubs and isolates each account’s order', async () => {
+    const put = '/api/session-hosts'
+    const get = '/api/session-hosts?placement=1'
+    const owner = edgeHeaders(jwt({ email: 'owner@gmail.com' }))
+    const nate = edgeHeaders(jwt({ email: 'nate@gmail.com' }))
+    const local = 'davion-sidarli'
+    const vm = 'agent-work'
+    tether.hostname = local
+    const worker = {
+      name: vm,
+      hostname: vm,
+      state: 'powered_off',
+      ssh: 'hidden',
+      sessions: 0,
+      canWake: true,
+      wake: null,
+    }
+    tether.hostRows = [worker]
+    const expected = {
+      hostname: local,
+      order: [local, vm],
+      unlinked: [],
+      items: [{ name: vm, hostname: vm, state: 'powered_off', canWake: true, wake: null }],
+    }
+    expect(
+      (await httpRequest(port, 'PUT', put, owner, { order: [local, vm.toUpperCase()] })).json,
+    ).toEqual(expected)
+    for (const order of [null, vm, [42], [vm, vm.toUpperCase()], ['other'], ['local'], ['']]) {
+      expect((await httpRequest(port, 'PUT', put, owner, { order })).status).toBe(422)
+    }
+    expect((await httpRequest(port, 'GET', get, owner)).json).toEqual(expected)
+    expect((await httpRequest(port, 'GET', get, nate)).json.order).toEqual([])
+    expect(
+      (await httpRequest(port, 'PUT', put, nate, { email: 'owner@gmail.com', order: [vm] })).status,
+    ).toBe(422)
+    expect(
+      (await httpRequest(port, 'GET', '/api/collab/users/owner%40gmail.com/session-hosts', nate))
+        .status,
+    ).toBe(403)
+    // A physical machine on the primary can be known by an alias on standby.
+    tether.hostRows.push({
+      name: 'standby',
+      hostname: 'aico',
+      state: 'connected',
+      ssh: 'hidden',
+      sessions: 0,
+    })
+    await httpRequest(port, 'PUT', put, owner, { order: ['standby', local, vm] })
+    expect(store.sessionHostOrder('owner@gmail.com')).toEqual(['aico', local, vm])
+    expect((await httpRequest(port, 'GET', get, owner)).json.order).toEqual(['standby', local, vm])
   })
 
   it('lists only permitted session hosts and starts Codex on an explicit choice', async () => {
@@ -1410,6 +1572,21 @@ describe('Directional yourSessions visibility and davion-sidarli OS boundary inv
     ]
     const choices = await httpRequest(port, 'GET', '/api/session-hosts', edgeHeaders(joinerJwt))
     expect(choices.json).toEqual({ hostname: null, items: [] })
+    const placement = await httpRequest(
+      port,
+      'GET',
+      '/api/session-hosts?placement=1',
+      edgeHeaders(joinerJwt),
+    )
+    expect(placement.json.items).toEqual([])
+    expect(placement.json.unlinked).not.toContain('collab-kasadis-gem')
+    const alias = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(joinerJwt), {
+      pane_type: 'project',
+      project_id: 'seeyousunday',
+      pane_name: 'Alias',
+      host: 'collab-kasadis-gem',
+    })
+    expect(alias.status).toBe(403)
 
     // Cannot spawn a new pane on personal workstation davion-sidarli.
     const spawnLocal = await httpRequest(port, 'POST', '/api/panes', edgeHeaders(joinerJwt), {

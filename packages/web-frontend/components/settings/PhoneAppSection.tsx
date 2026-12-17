@@ -63,7 +63,7 @@ export function PhoneAppSection() {
     <section aria-label="Phone app">
       <SectionHead
         title="Phone app"
-        sub="Install Aico Alerts on Android for notifications and questions. Access requests still need your security key in the desktop tray."
+        sub="Aico Alerts delivers notifications and questions on Android. On iPhone, open Aico in Safari and choose Share → Add to Home Screen. Eligible requests can be approved in the browser with a registered key."
       >
         <button
           className="lantern-btn small"

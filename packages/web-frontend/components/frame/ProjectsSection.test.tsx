@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   fireEvent,
   render,
@@ -259,6 +260,50 @@ describe('ProjectsSection', () => {
     expect(hooks.openFrame).toHaveBeenCalledWith('/projects')
   })
 
+  it.each(['owner', 'collaborator'])(
+    'opens My machines from Projects for an interactive %s without leaving the session',
+    async (role) => {
+      const fetcher = vi.fn(async (url: string) => {
+        if (url === '/api/auth/session')
+          return Response.json({
+            enabled: true,
+            role,
+            permissions: { interactiveTerminals: role === 'collaborator' },
+          })
+        if (url.startsWith('/api/session-hosts'))
+          return Response.json({
+            items: [{ name: 'team-vm', state: 'connected' }],
+          })
+        return new Response('{}', { status: 404 })
+      })
+      vi.stubGlobal('fetch', fetcher)
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectsSection slots={[]} onSelect={vi.fn()} />
+        </QueryClientProvider>,
+      )
+      const trigger = await screen.findByRole('button', { name: 'My machines' })
+      expect(
+        fetcher.mock.calls.some(([url]) =>
+          url.startsWith('/api/session-hosts'),
+        ),
+      ).toBe(false)
+      expect(trigger).toHaveTextContent('My machines')
+      expect(trigger).toHaveAttribute('aria-haspopup', 'dialog')
+      fireEvent.click(trigger)
+      expect(trigger).toHaveAttribute('aria-expanded', 'true')
+      const dialog = await screen.findByRole('dialog', { name: 'My machines' })
+      expect(await within(dialog).findByRole('status')).toBeVisible()
+      await waitFor(() =>
+        expect(within(dialog).getByRole('status')).toHaveTextContent('team-vm'),
+      )
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }))
+      expect(trigger).toHaveAttribute('aria-expanded', 'false')
+      await waitFor(() => expect(trigger).toHaveFocus())
+      expect(hooks.openFrame).not.toHaveBeenCalled()
+    },
+  )
+
   it('offers New session here, Open project, and owner-only Project settings in project heading menus', async () => {
     vi.stubGlobal(
       'open',
@@ -341,6 +386,7 @@ describe('ProjectsSection', () => {
     expect(
       screen.queryByRole('menuitem', { name: 'New session here' }),
     ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'My machines' })).toBeNull()
     fireEvent.keyDown(window, { key: 'Escape' })
     fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
     expect(

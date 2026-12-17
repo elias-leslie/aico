@@ -402,8 +402,8 @@ export function useSessionView({
     [createProjectPane],
   )
 
-  // A project link opens an existing session first. A new collaborator
-  // session needs the host picker to resolve the project on that machine.
+  // A fresh project link uses the same host choices as New session. Only an
+  // owner's explicit directory names a location on this machine.
   const startupKeyRef = useRef<string | null>(null)
   useEffect(() => {
     if (!projectId) {
@@ -421,8 +421,8 @@ export function useSessionView({
       if (existing !== chosenSessionId) switchToSession(existing)
       return
     }
-    if (isCollaborator) {
-      if (project && permissions?.interactiveTerminals) {
+    if (isCollaborator || !projectPath) {
+      if (project && (!isCollaborator || permissions?.interactiveTerminals)) {
         // TerminalTabs subscribes later in this same mount.
         queueMicrotask(() => requestNewSession(projectId))
       }
@@ -432,7 +432,7 @@ export function useSessionView({
     createDetachedPane(
       projectPaneName(projectId, panes),
       projectId,
-      projectPath ?? undefined,
+      projectPath,
       projectLinkStartMode(project),
     )
       .then((pane) => {
@@ -472,7 +472,8 @@ export function useSessionView({
       firstMessage?: string,
     ): Promise<void> => {
       let workingDir = rootPath
-      if (workingDir === undefined) {
+      // Only a local launch can use the hub's copy of a project path.
+      if (workingDir === undefined && !host) {
         const project = projects.find(
           (p) => p.enabled && p.id === targetProjectId,
         )

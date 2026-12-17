@@ -401,9 +401,14 @@ export class TetherClient {
   }
 
   /** The local Tether's hostname and its remote session hosts. */
-  async hostRoster(): Promise<{ hostname?: string; items: HostInfo[] }> {
+  async hostRoster(
+    options: { machineFingerprints?: boolean } = {},
+  ): Promise<{ hostname?: string; machineFingerprint?: string; items: HostInfo[] }> {
     try {
-      return await this.json('GET', '/v1/hosts')
+      return await this.json(
+        'GET',
+        options.machineFingerprints ? '/v1/hosts?machineFingerprints=1' : '/v1/hosts',
+      )
     } catch (error) {
       if (error instanceof TetherError && error.status === 404) return { items: [] }
       throw error

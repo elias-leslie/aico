@@ -4,6 +4,7 @@
 // verbatim to the owning peer, peer events are relayed with `host`, and create
 // takes a `host`. A down peer's sessions stay listed as stale, never gone.
 
+import { createHash } from 'node:crypto'
 import { statSync } from 'node:fs'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { HttpError, sendJson } from '@aico/shared/http'
@@ -138,6 +139,12 @@ function record(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+/** Bind a local sharing decision to Tether's verified machine ID, never to a host alias. */
+export function machineFingerprint(machineId: string | null | undefined): string | undefined {
+  if (typeof machineId !== 'string' || !machineId.trim()) return undefined
+  return createHash('sha256').update(machineId).digest('hex')
 }
 
 function readJson<T>(raw: string | null, fallback: T): T {
@@ -385,11 +392,15 @@ export class Hub {
   }
 
   /** `GET /v1/hosts`. */
-  hosts(): Record<string, unknown>[] {
+  hosts(machineFingerprints = false): Record<string, unknown>[] {
     const identities = this.identities()
     return [...this.peers.values()].map((peer) => ({
       name: peer.name,
       hostname: identities[peer.name]?.hostname ?? null,
+      ...(machineFingerprints &&
+        peer.state !== 'identity_changed' && {
+          machineFingerprint: machineFingerprint(identities[peer.name]?.machineId),
+        }),
       ssh: peer.entry.ssh,
       control: peer.control,
       ...(peer.entry.stateDir ? { stateDir: peer.entry.stateDir } : {}),

@@ -44,6 +44,7 @@ import {
 } from './collab-state-sync'
 import type { CollabInviteRow, WebStore } from './db'
 import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
+import type { SharingRoster } from './machine-sharing'
 import { registerMaintenance } from './maintenance'
 import { baseDomainFromHost, normalizeSlug } from './previews'
 import type { ControlDescriptor, SessionControl } from './session-control'
@@ -112,6 +113,7 @@ export interface CollabRouteOptions {
   accessAudiences?: Readonly<Record<string, string>>
   sessionControl?: SessionControl
   onSessionControlChanged?: (email: string, id: string) => void
+  onMachineSharingChanged?: (email: string, host: string, project: string) => void
   cloudflare: CollabCloudflareClient
   fleetAllowlistPath?: string
   fleetConfigPath?: string
@@ -127,6 +129,7 @@ export interface CollabRouteOptions {
   tether?: {
     listSessions(): Promise<ControlDescriptor[]>
     hosts(): Promise<TetherHostLike[]>
+    hostRoster?(options?: { machineFingerprints?: boolean }): Promise<SharingRoster>
   }
   /** Optional SyncLoop view for linked peer release snapshots. */
   syncLoop?: { status(): SyncPeerLike[] }
@@ -797,6 +800,24 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       .filter((p) => p.retired_at === null)
       .map((p) => ({ id: p.id, name: p.name, rootPath: p.root_path }))
       .sort((a, b) => a.name.localeCompare(b.name))
+
+  const roster = options.tether?.hostRoster?.bind(options.tether)
+  if (options.standby)
+    router.on(
+      'GET',
+      '/api/collab/machine-sharing',
+      () => ({ choices: [], grants: [], standby: true }),
+      { ownerOnly: true },
+    )
+  else if (roster && options.onMachineSharingChanged)
+    options.sessionControl?.registerMachines(router, {
+      users,
+      store,
+      now,
+      roster: () => roster({ machineFingerprints: true }),
+      projects: () => listAvailableProjects().map(({ id }) => id),
+      disconnect: options.onMachineSharingChanged,
+    })
 
   const listAvailableHosts = (): string[] => {
     const hosts = new Set<string>()

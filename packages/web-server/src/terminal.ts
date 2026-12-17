@@ -116,6 +116,8 @@ export interface TerminalDeps {
   touched(sessionId: string): void
   /** Who started the session (multi-user Collab hubs); null/omitted on single-owner hubs. */
   sessionOwner?(sessionId: string): SessionOwner | null
+  /** Machine sharing applies only to terminals linked to a tab on this hub. */
+  sessionLinked?(sessionId: string): boolean
   /** This hub's own host name (used for collaborator host allowlist checks on local sessions). */
   localHostName?: string
   /**
@@ -312,9 +314,19 @@ const defaultOpenLink = (
 ): TerminalLink =>
   new ControlTerminal(argv, env, size, { ...options, creditBytes: VIEWER_CREDIT_BYTES })
 
+interface SharedSocket {
+  id: string
+  email: string
+  host: string | undefined
+  project: SessionDescriptor['projectId']
+  generation: SessionDescriptor['generation']
+  recheck(): void
+}
+
 export class TerminalHub {
   private readonly views = new Map<string, Set<View>>()
   private readonly socketsByEmail = new Map<string, Map<WebSocket, string>>()
+  private readonly sharedSockets = new Map<WebSocket, SharedSocket>()
   private readonly openLink: NonNullable<TerminalDeps['openLink']>
 
   constructor(private readonly deps: TerminalDeps) {
@@ -354,6 +366,28 @@ export class TerminalHub {
     return closed
   }
 
+  /** A separate grant on one terminal can still be valid when a machine share ends. */
+  disconnectMachine(email: string, host: string, project: string): void {
+    const key = email.trim().toLowerCase()
+    for (const share of this.sharedSockets.values()) {
+      if (share.email === key && share.host === host && share.project === project) share.recheck()
+    }
+  }
+
+  /** A standing grant can cover the next run. The old socket never follows it. */
+  private checkSharedRun(id: string, updated?: SessionDescriptor): void {
+    for (const [ws, share] of this.sharedSockets) {
+      if (share.id !== id || ws.readyState !== WebSocket.OPEN) continue
+      if (
+        !updated ||
+        (updated.generation && updated.generation !== share.generation) ||
+        (updated.projectId !== undefined && updated.projectId !== share.project) ||
+        (updated.host !== undefined && (updated.host || this.deps.localHostName) !== share.host)
+      )
+        ws.close(ACCESS_DENIED_CODE, 'This shared session changed')
+    }
+  }
+
   get openCount(): number {
     let count = 0
     for (const views of this.views.values()) count += views.size
@@ -365,6 +399,8 @@ export class TerminalHub {
     if (event.type === 'peer.state' || event.type === 'peer.resync') {
       const host = typeof event.data.host === 'string' ? event.data.host : null
       if (!host) return
+      if (event.type === 'peer.state' && typeof event.data.state === 'string')
+        this.deps.sessionControl?.machineState(host, event.data.state)
       for (const views of this.views.values())
         for (const view of views) {
           if (view.host !== host) continue
@@ -375,15 +411,19 @@ export class TerminalHub {
     }
     if (event.type === 'session.updated' || event.type === 'session.created') {
       const session = event.data.session as SessionDescriptor | undefined
-      if (session)
-        this.deps.sessionControl?.observe(
-          typeof event.data.host === 'string' ? { ...session, host: event.data.host } : session,
-          (email, id) => this.disconnectUser(email, id),
-        )
+      if (session) {
+        const updated =
+          typeof event.data.host === 'string' ? { ...session, host: event.data.host } : session
+        this.deps.sessionControl?.observe(updated, (email, id) => this.disconnectUser(email, id))
+        if (!updated.peer) this.checkSharedRun(updated.id, updated)
+      }
       return
     }
     const id = typeof event.data.id === 'string' ? event.data.id : null
-    if (id && event.type === 'session.ended') this.deps.sessionControl?.end(id)
+    if (id && event.type === 'session.ended') {
+      this.deps.sessionControl?.end(id)
+      this.checkSharedRun(id)
+    }
     const views = id ? this.views.get(id) : undefined
     if (!views) return
     if (event.type === 'session.resized' && typeof event.data.clientPid === 'number') {
@@ -439,7 +479,6 @@ export class TerminalHub {
     const viewer: ViewerLabel = { app: 'web', device: deviceLabel(req.headers['user-agent']) }
     let automated = isAutomatedViewer(req.headers['user-agent'])
     const requestedMode = new URL(req.url ?? '/', 'http://localhost').searchParams.get('mode')
-    const owner = this.deps.sessionOwner?.(sessionId) ?? null
     const dead = (message: string) =>
       ws.close(SESSION_DEAD_CODE, JSON.stringify({ error: 'session_dead', message }))
     if (!SESSION_ID.test(sessionId)) return dead('Invalid session id')
@@ -463,6 +502,7 @@ export class TerminalHub {
     })
     ws.on('close', () => {
       open = false
+      this.sharedSockets.delete(ws)
       clearInterval(beat)
       if (userKey) {
         const set = this.socketsByEmail.get(userKey)
@@ -503,7 +543,8 @@ export class TerminalHub {
       return
     }
     if (!descriptor) return dead('Session not found')
-    if (!open) return
+    if (!open || ws.readyState !== WebSocket.OPEN) return
+    const owner = this.deps.sessionOwner?.(sessionId) ?? null
     if (!canAccessProject(user, descriptor.projectId)) {
       ws.close(
         ACCESS_DENIED_CODE,
@@ -528,8 +569,33 @@ export class TerminalHub {
       host: sessionHost,
       project_id: descriptor.projectId,
       owner_email: owner?.email,
+      status: descriptor.status,
+      is_root: !!descriptor.rootRequestId,
+      is_alive: !!descriptor.available && descriptor.status === 'running',
+      is_external: !isCollab || !this.deps.sessionLinked?.(sessionId),
+      peer: descriptor.peer ?? null,
     }
     const temporary = this.deps.sessionControl?.allows(user, sharedTarget) === true
+    const validRun = (run: string) => {
+      if (ws.readyState !== WebSocket.OPEN) return false
+      if (
+        !temporary ||
+        (run === sharedTarget.generation && this.deps.sessionControl?.allows(user, sharedTarget))
+      )
+        return true
+      ws.close(ACCESS_DENIED_CODE, 'This session is no longer shared')
+      return false
+    }
+    if (temporary && userKey) {
+      this.sharedSockets.set(ws, {
+        id: sessionId,
+        email: userKey,
+        host: sessionHost || this.deps.localHostName,
+        project: descriptor.projectId,
+        generation: descriptor.generation,
+        recheck: () => validRun(sharedTarget.generation ?? ''),
+      })
+    }
     if (isCollab && !ownSession && !temporary && visibility === 'hidden') {
       ws.close(
         ACCESS_DENIED_CODE,
@@ -598,7 +664,7 @@ export class TerminalHub {
       }),
     ])
     clearTimeout(waitTimer)
-    if (!open) return
+    if (!open || !validRun(sharedTarget.generation ?? '')) return
 
     let size: Size | null = null
     let browser: string | null = null
@@ -647,19 +713,9 @@ export class TerminalHub {
       const taken = line?.take()
       if (taken) remember(taken, 'typed')
     }
-    const validRun = (run: string) => {
-      if (ws.readyState !== WebSocket.OPEN) return false
-      if (
-        !temporary ||
-        (run === sharedTarget.generation && this.deps.sessionControl?.allows(user, sharedTarget))
-      )
-        return true
-      ws.close(ACCESS_DENIED_CODE, 'This session is no longer shared')
-      return false
-    }
     const isCurrent = () => open && link !== null && !link.closed && validRun(generation)
     const hostState = (state: string) => {
-      if (!open || !host || state === lastHostState) return
+      if (!open || !host || state === lastHostState || !validRun(generation)) return
       lastHostState = state
       ws.send(controlFrame({ __ctrl: true, host_state: { host, state } }))
     }
@@ -711,7 +767,7 @@ export class TerminalHub {
     }
 
     const attach = async (): Promise<void> => {
-      if (!open || attaching || isCurrent()) return
+      if (!open || attaching || isCurrent() || !validRun(generation)) return
       attaching = true
       try {
         await attachOnce()
@@ -745,7 +801,8 @@ export class TerminalHub {
           console.log(
             reseedLogLine(sessionId, report, ws.extensions.includes('permessage-deflate')),
           )
-          if (report.kind === 'repaint' || !open || link !== current) return
+          if (report.kind === 'repaint' || !open || link !== current || !validRun(generation))
+            return
           ws.send(
             controlFrame({
               __ctrl: true,
@@ -788,7 +845,7 @@ export class TerminalHub {
       })
       detach = streamToViewer(current, {
         send: (frame, done) => {
-          if (ws.readyState === WebSocket.OPEN) ws.send(frame, { binary: true }, done)
+          if (validRun(generation)) ws.send(frame, { binary: true }, done)
           else done()
         },
         // The control client exited: when the session's process did too (the

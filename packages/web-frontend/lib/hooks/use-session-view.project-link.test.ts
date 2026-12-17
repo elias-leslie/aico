@@ -5,7 +5,13 @@ import { SESSION_BASE } from '@/test-stubs/session-fixtures'
 import { useSessionView } from './use-session-view'
 import type { TerminalSession } from './use-terminal-sessions'
 
-const project = { id: 'shared', name: 'Shared', enabled: true, mode: 'codex' }
+const project = {
+  id: 'shared',
+  name: 'Shared',
+  enabled: true,
+  mode: 'codex',
+  root_path: '/owner/project',
+}
 const auth = {
   status: 'ready',
   isCollaborator: true,
@@ -38,9 +44,9 @@ vi.mock('./use-terminal-action-handlers', () => ({
   useTerminalActionHandlers: () => ({}),
 }))
 
-function renderLink(id = project.id) {
+function renderLink(projectPath?: string) {
   return renderHook(() => {
-    const view = useSessionView({ projectId: id, projectPath: '/owner/path' })
+    const view = useSessionView({ projectId: project.id, projectPath })
     // TerminalTabs registers this listener after useSessionView on first mount.
     useNewSessionRequests(open)
     return view
@@ -58,7 +64,7 @@ beforeEach(() => {
 afterEach(cleanup)
 
 it('opens the project picker once for a collaborator instead of starting implicitly on the owner host', async () => {
-  const { rerender } = renderLink()
+  const { rerender } = renderLink('/owner/path')
   await Promise.resolve()
   rerender()
   await Promise.resolve()
@@ -87,26 +93,42 @@ it('does not prompt or start without session permission', async () => {
   expect(create).not.toHaveBeenCalled()
 })
 
-it('opens a collaborator’s existing session without a second start or picker', async () => {
-  sessions.push({
-    ...SESSION_BASE,
-    id: 'existing',
-    name: 'Shared',
-    project_id: project.id,
-    mode: 'codex',
-    working_dir: '/remote/project',
-    is_alive: true,
-  })
-  const { result } = renderLink()
+it.each([true, false])(
+  'reuses an existing session without a second start or picker (collaborator: %s)',
+  async (collaborator) => {
+    auth.isCollaborator = collaborator
+    sessions.push({
+      ...SESSION_BASE,
+      id: 'existing',
+      name: 'Shared',
+      project_id: project.id,
+      mode: 'codex',
+      working_dir: '/remote/project',
+      is_alive: true,
+    })
+    const { result } = renderLink()
+    await Promise.resolve()
+    expect(result.current.activeSessionId).toBe('existing')
+    expect(open).not.toHaveBeenCalled()
+    expect(create).not.toHaveBeenCalled()
+  },
+)
+
+it('opens the same host picker for an owner following a fresh project link', async () => {
+  auth.isCollaborator = false
+  const { rerender } = renderLink()
   await Promise.resolve()
-  expect(result.current.activeSessionId).toBe('existing')
-  expect(open).not.toHaveBeenCalled()
+  rerender()
+  await Promise.resolve()
   expect(create).not.toHaveBeenCalled()
+  expect(open).toHaveBeenCalledExactlyOnceWith(project.id)
 })
 
-it('keeps the owner project link start on the local machine', () => {
+it('keeps an explicit owner directory on the local machine', async () => {
   auth.isCollaborator = false
-  renderLink()
+  renderLink('/owner/path')
+  await Promise.resolve()
+  expect(open).not.toHaveBeenCalled()
   expect(create).toHaveBeenCalledExactlyOnceWith(
     'Shared',
     project.id,
@@ -115,3 +137,27 @@ it('keeps the owner project link start on the local machine', () => {
     expect.objectContaining({ host: undefined }),
   )
 })
+
+it.each([null, undefined])(
+  'leaves an absent remote directory (%s) for the destination to resolve',
+  async (root) => {
+    const { result } = renderLink('/owner/path')
+    await Promise.resolve()
+    create.mockResolvedValueOnce({
+      sessions: [{ id: 'remote-shell', mode: 'shell' }],
+    })
+    await result.current.handleNewTerminalForProject(
+      project.id,
+      'shell',
+      root,
+      'guest',
+    )
+    expect(create).toHaveBeenCalledExactlyOnceWith(
+      'Shared',
+      project.id,
+      undefined,
+      'shell',
+      expect.objectContaining({ host: 'guest' }),
+    )
+  },
+)

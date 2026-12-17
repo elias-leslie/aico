@@ -3,15 +3,7 @@
 import { MAX_PROJECT_NAME, projectIdForName } from '@aico/shared/project-name'
 import * as Dialog from '@radix-ui/react-dialog'
 import { clsx } from 'clsx'
-import {
-  CircleAlert,
-  CircleMinus,
-  Ellipsis,
-  Plus,
-  Power,
-  Search,
-  WifiOff,
-} from 'lucide-react'
+import { CircleMinus, Plus, Search } from 'lucide-react'
 import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { modelsForTool } from '@/lib/api/provider-updates'
 import {
@@ -24,15 +16,9 @@ import {
   type AgentTool,
   useSessionAgentTools,
 } from '@/lib/hooks/use-agent-tools'
-import { retryAuthSession, useAuthSession } from '@/lib/hooks/use-auth-session'
-import {
-  HOST_STATE_LABELS,
-  startingLabel,
-  useHostProjects,
-  useHosts,
-} from '@/lib/hooks/use-hosts'
+import { retryAuthSession } from '@/lib/hooks/use-auth-session'
+import { startingLabel, useHostProjects } from '@/lib/hooks/use-hosts'
 import { useLocalStorageState } from '@/lib/hooks/use-local-storage-state'
-import { useMachineGuests } from '@/lib/hooks/use-machine-guests'
 import {
   type ProjectSetting,
   useProjectSettings,
@@ -43,21 +29,20 @@ import {
   useProjectSetup,
 } from '@/lib/hooks/use-project-setup'
 import { useModelCatalog } from '@/lib/hooks/use-provider-updates'
+import {
+  machineStatus,
+  preferredMachine,
+  useSessionMachines,
+} from '@/lib/hooks/use-session-machines'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { AgentIcon, getAgentColor } from './AgentIcon'
+import { SessionHostOrder } from './SessionHostOrder'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
 
 const SHELL_MODE = 'shell'
 const LAST_PROJECT_KEY = 'aico:new-session-project'
 const LAST_AGENT_KEY = 'aico:new-session-agent'
 const MAX_NAME = 160
-const HOST_STATE_ICON = {
-  connecting: Ellipsis,
-  offline: WifiOff,
-  powered_off: Power,
-  identity_changed: CircleAlert,
-}
-
 interface NewSessionDialogProps {
   isOpen: boolean
   onClose: () => void
@@ -180,37 +165,45 @@ export function NewSessionDialog({
   const [startError, setStartError] = useState<string | null>(null)
   const [newProjectName, setNewProjectName] = useState<string | null>(null)
   const [newProject, setNewProject] = useState<NewProject | null>(null)
-  const auth = useAuthSession()
-  const identified = auth.status === 'ready'
-  const owner = identified && !auth.isCollaborator
+  const roster = useSessionMachines(isOpen, starting)
   const {
-    hosts: roster,
-    hostname,
+    auth,
+    identified,
+    owner,
+    usableRoster,
+    hosts,
+    localName,
+    order,
+    machines,
     isLoading: hostsLoading,
     isError: hostsError,
     refetch: retryHosts,
-  } = useHosts(
-    isOpen && identified,
-    starting,
-    auth.isCollaborator ? (auth.email ?? '') : undefined,
-  )
-  // An absent local hostname on a scoped roster means local launches are forbidden.
-  const usableRoster = identified && (owner || (!hostsError && !hostsLoading))
-  const hosts = usableRoster ? roster : []
-  const localAllowed = usableRoster && (owner || !!hostname)
-  const singlePeer =
-    !localAllowed && hosts.length === 1 ? hosts[0]?.name : undefined
-  const selectedName = pickedHost ?? singlePeer ?? null
+  } = roster
+  const localAllowed = !!localName
+  const automatic = roster.orderUnavailable
+    ? null
+    : preferredMachine(order, hosts, localName)
+  const selectedName = pickedHost ?? automatic
   const selectedHost = hosts.find(
     (candidate) => candidate.name === selectedName,
   )
-  const hostMissing = !!pickedHost && !selectedHost
   const host = selectedHost?.name
-  const needsHost = hostMissing || (!localAllowed && !host)
-  const launchHost = host ?? (owner ? undefined : hostname)
-  const localHostname = hostname || 'This server'
-  const targetHostname = selectedHost?.hostname || host || localHostname
-  const { guests } = useMachineGuests(false, isOpen && owner && !!hostname)
+  const needsHost =
+    selectedHost?.state === 'identity_changed' ||
+    (!host && (!localAllowed || selectedName !== localName))
+  const launchHost = host ?? (owner ? undefined : localName)
+  const targetHostname =
+    selectedHost?.hostname || host || localName || 'This server'
+  const pickMachine = (name: string | null) => {
+    setPickedHost(name)
+    setAllModels(false)
+    setPickedModelId(null)
+    setStartError(null)
+  }
+  // A roster refresh during composition must not move a draft onto a different machine.
+  const keepDestination = () => {
+    if (!pickedHost && selectedName && !needsHost) setPickedHost(selectedName)
+  }
   const hostConnected = !selectedHost || selectedHost.state === 'connected'
   const localTools = useSessionAgentTools(
     undefined,
@@ -300,14 +293,12 @@ export function NewSessionDialog({
     () => projects.filter((p) => matchesProject(p, normalizedQuery)),
     [projects, normalizedQuery],
   )
-  // The pick, else the project in view, else the last one started here, else
-  // the first enabled one. A pick from another host's list falls back to
-  // those. A project the search hides is not the choice: nothing names it.
+  // Never substitute a different checkout for an explicit project or link.
   const inList = (id: string | null | undefined) =>
     projects.some((p) => p.id === id) ? id : null
   const projectId =
-    inList(pickedProjectId) ??
-    inList(defaultProjectId) ??
+    pickedProjectId ??
+    defaultProjectId ??
     inList(lastProjectId) ??
     projects.find((p) => p.enabled !== false)?.id ??
     null
@@ -351,6 +342,7 @@ export function NewSessionDialog({
     )
       return
     if (verifying && !canVerify) return
+    keepDestination()
     setStarting(true)
     setStartError(null)
     let freshlyCreated = false
@@ -497,7 +489,7 @@ export function NewSessionDialog({
                   </div>
                   {setup.root && newProjectId && (
                     <>
-                      <Note>New folder on {hostname || 'this server'}</Note>
+                      <Note>New folder on {localName || 'this server'}</Note>
                       <p
                         className="select-text break-all font-mono text-xs"
                         style={{ color: 'var(--mist)' }}
@@ -540,12 +532,13 @@ export function NewSessionDialog({
                       className="text-sm"
                     />
                   </label>
-                  {owner && !pickedHost && setup.root && (
+                  {owner && !host && !needsHost && setup.root && (
                     <button
                       type="button"
                       className="lantern-btn shrink-0"
                       disabled={starting}
                       onClick={() => {
+                        setPickedHost(localName ?? null)
                         setNewProjectName('')
                         setKind('agent')
                         setStartError(null)
@@ -573,6 +566,17 @@ export function NewSessionDialog({
                     `Will try to start ${targetHostname}.`}
                 </Note>
               )}
+              {!creating &&
+                !needsHost &&
+                !isLoading &&
+                !isError &&
+                projectId &&
+                !inList(projectId) && (
+                  <Note>
+                    {projectId} isn’t listed on {targetHostname}. Pick another
+                    machine or project.
+                  </Note>
+                )}
               {creating ? null : isLoading && !preparedProject ? (
                 <Note>Loading projects…</Note>
               ) : isError && !preparedProject ? (
@@ -647,85 +651,69 @@ export function NewSessionDialog({
 
             <div className="session-settings">
               <div className="flex-none pb-1">
-                <SectionTitle>Runs on</SectionTitle>
+                <div className="mr-[18px] mt-2 flex items-center justify-between gap-2">
+                  <h3 className="lantern-sec ml-[18px]">Runs on</h3>
+                  {usableRoster &&
+                    (machines.length > 1 ||
+                      order.length > 0 ||
+                      roster.orderUnavailable) && (
+                      <SessionHostOrder
+                        roster={roster}
+                        disabled={creating || starting}
+                        onSaved={() => pickMachine(null)}
+                      />
+                    )}
+                </div>
                 <fieldset
                   aria-label="Runs on"
                   aria-busy={hostsLoading || undefined}
-                  className="lantern-tools mx-[18px]"
+                  className="lantern-tools mx-[18px] mt-1.5"
                   data-testid="new-session-hosts"
                 >
-                  {[
-                    ...(localAllowed
-                      ? [
-                          {
-                            name: null,
-                            hostname: localHostname,
-                            state: 'connected' as const,
-                          },
-                        ]
-                      : []),
-                    ...hosts,
-                  ].map((candidate) => {
-                    const label =
-                      candidate.hostname || candidate.name || localHostname
-                    const guest =
-                      guests?.find((item) => item.machine === label) ??
-                      guests?.find((item) => item.machine === candidate.name)
-                    const place =
-                      guest &&
-                      `${guest.kind === 'ct' ? 'CT' : 'VM'} ${guest.vmid}${guest.node ? ` on ${guest.node}` : ''}`
-                    const note = HOST_STATE_LABELS[candidate.state]
-                    const StateIcon =
-                      candidate.state === 'connected'
-                        ? null
-                        : HOST_STATE_ICON[candidate.state]
-                    const detail =
-                      place || (!candidate.name ? 'Serving this page' : null)
+                  {machines.map((machine) => {
+                    const status = machineStatus(machine)
+                    const rank = order.indexOf(machine.name)
                     return (
                       <button
-                        key={candidate.name ?? ''}
+                        key={machine.name}
                         type="button"
-                        disabled={(creating && !!candidate.name) || starting}
-                        aria-pressed={candidate.name === selectedName}
-                        onClick={() => {
-                          if (candidate.name === selectedName) return
-                          setPickedHost(candidate.name)
-                          setAllModels(false)
-                          setPickedModelId(null)
-                          setStartError(null)
-                        }}
-                        className="lantern-tool min-w-0"
-                        title={
-                          [
-                            candidate.name ? null : 'Serving this page',
-                            place,
-                            note,
-                          ]
-                            .filter(Boolean)
-                            .join(' · ') || undefined
+                        disabled={
+                          creating ||
+                          starting ||
+                          machine.state === 'unlinked' ||
+                          machine.state === 'identity_changed'
                         }
+                        aria-pressed={machine.name === selectedName}
+                        onClick={() => pickMachine(machine.name)}
+                        className="lantern-tool min-w-0 disabled:opacity-70"
+                        title={[
+                          machine.name === localName
+                            ? 'Serving this page'
+                            : machine.label,
+                          machine.detail === 'Serving this page'
+                            ? null
+                            : machine.detail,
+                          machine.state === 'connected' ? null : status,
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       >
-                        <span className="flex min-w-0 flex-col leading-tight">
-                          <span className="truncate">{label}</span>
-                          {detail && (
-                            <span
-                              className="truncate text-xs"
-                              style={{ color: 'var(--mist)' }}
-                            >
-                              {detail}
+                        <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                          <span className="truncate">{machine.label}</span>
+                          {(machine.detail ||
+                            machine.state !== 'connected') && (
+                            <span className="truncate text-xs text-(--mist)">
+                              {status}
                             </span>
                           )}
                         </span>
-                        {StateIcon && (
-                          <>
-                            <StateIcon
-                              size={14}
-                              aria-hidden="true"
-                              className="ml-auto shrink-0"
-                              style={{ color: 'var(--mist)' }}
-                            />
-                            <span className="sr-only">{note}</span>
-                          </>
+                        {rank >= 0 && (
+                          <span
+                            aria-hidden="true"
+                            className="text-xs text-(--mist) tabular-nums"
+                          >
+                            {rank + 1}
+                          </span>
                         )}
                       </button>
                     )
@@ -742,13 +730,11 @@ export function NewSessionDialog({
                       Try again
                     </button>
                   </Note>
-                ) : !identified || (hostsLoading && !owner) ? (
+                ) : !identified || hostsLoading ? (
                   <Note>Checking available hosts…</Note>
                 ) : hostsError ? (
                   <Note>
-                    {owner
-                      ? 'Couldn’t load other hosts.'
-                      : 'Couldn’t load your session hosts.'}{' '}
+                    Couldn’t load your session hosts.{' '}
                     <button
                       type="button"
                       className="underline"
@@ -757,15 +743,40 @@ export function NewSessionDialog({
                       Retry hosts
                     </button>
                   </Note>
+                ) : pickedHost && needsHost && !selectedHost ? (
+                  <Note>
+                    {pickedHost} is no longer listed. Pick a host to continue.
+                  </Note>
                 ) : !localAllowed && !hosts.length ? (
                   <Note>
                     No session hosts are available for your account. Ask the
                     project owner to check your access.
                   </Note>
-                ) : hostMissing ? (
-                  <Note>
-                    {pickedHost} is no longer listed. Pick a host to continue.
-                  </Note>
+                ) : order.length || roster.orderUnavailable ? (
+                  <p
+                    role="status"
+                    className="mx-[18px] mt-2 text-xs text-(--mist) wrap-anywhere"
+                  >
+                    {pickedHost ? (
+                      <>
+                        Just this session.{' '}
+                        <button
+                          type="button"
+                          className="text-(--lantern) underline"
+                          disabled={creating || starting}
+                          onClick={() => pickMachine(null)}
+                        >
+                          Use preferred order
+                        </button>
+                      </>
+                    ) : !automatic ? (
+                      'No preferred machine is available. Pick a machine for this session.'
+                    ) : automatic !== order[0] ? (
+                      `${order[0]} is unavailable. Using ${targetHostname}.`
+                    ) : (
+                      'First choice · Pick another machine for just this session.'
+                    )}
+                  </p>
                 ) : null}
               </div>
 
@@ -966,7 +977,10 @@ export function NewSessionDialog({
                     <textarea
                       rows={2}
                       value={firstMessage}
-                      onChange={(event) => setFirstMessage(event.target.value)}
+                      onChange={(event) => {
+                        keepDestination()
+                        setFirstMessage(event.target.value)
+                      }}
                       placeholder="Optional"
                       className="text-sm"
                       data-testid="new-session-first-message"
@@ -983,7 +997,10 @@ export function NewSessionDialog({
                     type="text"
                     value={name}
                     maxLength={MAX_NAME}
-                    onChange={(event) => setName(event.target.value)}
+                    onChange={(event) => {
+                      keepDestination()
+                      setName(event.target.value)
+                    }}
                     onKeyDown={(event) => {
                       if (
                         event.key === 'Enter' &&

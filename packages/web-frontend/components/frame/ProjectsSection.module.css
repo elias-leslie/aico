@@ -7,7 +7,14 @@
   min-width: 0;
 }
 .headingRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   margin: 0 2px 2px;
+}
+.headingRow h2 {
+  margin: 0;
   font: inherit;
 }
 .headingLink {
@@ -33,6 +40,11 @@
 .headingLink:focus-visible {
   outline: 2px solid var(--lantern);
   outline-offset: -2px;
+}
+.machines {
+  composes: headingLink;
+  font-size: 13px;
+  font-weight: 500;
 }
 .headingChevron {
   flex: none;
@@ -147,7 +159,7 @@
   composes: note;
   padding: 4px 0 8px;
 }
-@media (max-width: 1023px) {
+@media (max-width: 1023px), (hover: none) and (pointer: coarse) {
   .headingLink,
   .head {
     min-height: 44px;

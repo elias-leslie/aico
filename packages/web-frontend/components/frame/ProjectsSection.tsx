@@ -23,6 +23,7 @@ import { waitingSessionPanelIds } from '../asks/NeedsYou'
 import { TeamActivity, TeamButton } from '../collab/TeamPresence'
 import { KeptCheckIns } from '../KeptCheckIns'
 import { useFrame } from './FrameContext'
+import { MyMachinesButton } from './MyMachinesButton'
 import styles from './ProjectsSection.module.css'
 import { usePanelFold } from './panel-folds'
 import {
@@ -393,26 +394,29 @@ export function ProjectsSection({
       data-testid="projects-section"
     >
       {!bare && (
-        <h2 className={styles.headingRow}>
-          <Link
-            href="/projects"
-            className={styles.headingLink}
-            onClick={openProjects}
-            title="Open Projects"
-          >
-            <span className="lantern-sec">
-              Projects
-              {tree.groups.length > 0 && (
-                <span className="n">{tree.groups.length}</span>
-              )}
-            </span>
-            <ChevronRight
-              className={styles.headingChevron}
-              strokeWidth={1.8}
-              aria-hidden="true"
-            />
-          </Link>
-        </h2>
+        <div className={styles.headingRow}>
+          <h2>
+            <Link
+              href="/projects"
+              className={styles.headingLink}
+              onClick={openProjects}
+              title="Open Projects"
+            >
+              <span className="lantern-sec">
+                Projects
+                {tree.groups.length > 0 && (
+                  <span className="n">{tree.groups.length}</span>
+                )}
+              </span>
+              <ChevronRight
+                className={styles.headingChevron}
+                strokeWidth={1.8}
+                aria-hidden="true"
+              />
+            </Link>
+          </h2>
+          <MyMachinesButton />
+        </div>
       )}
       {tree.groups.length === 0 && (
         <p className={styles.empty}>

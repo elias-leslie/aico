@@ -30,6 +30,7 @@ import { registerPaneFileRoutes } from './pane-files'
 import { registerPayerRoutes } from './payer'
 import { registerRecoveryRoutes } from './recovery'
 import type { SessionControl } from './session-control'
+import { registerSessionHostRoutes, sessionHosts } from './session-hosts'
 import { byText, SHELL_MODE, type WebSession } from './sessions'
 import { registerShowRoutes, type Shows } from './shows'
 import { findSession, HttpError, listTools, type SessionAuthScope } from './tether'
@@ -44,6 +45,7 @@ import {
   type RequestUser,
   resolvePermissions,
   sessionVisibilityFor,
+  type UserDirectory,
 } from './users'
 
 /** Derive Tether launch visibility & project/owner boundaries strictly from verified request auth. */
@@ -61,6 +63,7 @@ function sessionAuthScope(user: RequestUser | undefined): SessionAuthScope | und
 }
 
 export interface ApiDeps {
+  users?: () => UserDirectory | undefined
   sessionControl?: SessionControl
   tether: TetherClient
   store: WebStore
@@ -325,6 +328,15 @@ export function buildApi(deps: ApiDeps): Router {
         targetHost && localHostName && targetHost.toLowerCase() === localHostName.toLowerCase()
           ? null
           : targetHost
+      if (isCollaborator(ctx.user)) {
+        // Check the real hostname too. A permitted alias can point at a personal
+        // host or another collaborator's VM, or have disappeared since selection.
+        const roster = await tetherCall(() => tether.hostRoster())
+        const choices = sessionHosts(roster, ctx.user, interactiveBoundary)
+        if (host ? !choices.peers.some((peer) => peer.name === host) : !choices.hostname) {
+          throw new HttpError(403, 'This machine is unavailable for interactive sessions')
+        }
+      }
       const sessionName = optionalString(body, 'session_name', { max: MAX_SESSION_NAME }) || null
       const continueFrom =
         optionalString(body, 'continue_from', { max: 8, pattern: SESSION_ID }) || null
@@ -917,39 +929,7 @@ export function buildApi(deps: ApiDeps): Router {
 
   registerHostRoutes(router, tether, { localHostName })
 
-  // Session placement uses the same permissions as POST /api/panes. The full
-  // host roster (session counts, errors and administration) stays owner-only.
-  router.on(
-    'GET',
-    '/api/session-hosts',
-    async (ctx) => {
-      requireInteractive(ctx.user)
-      const roster = await tetherCall(() => tether.hostRoster())
-      const localNames = new Set([
-        'local',
-        localHostName?.toLowerCase(),
-        roster.hostname?.toLowerCase(),
-      ])
-      const localAllowed =
-        canAccessHost(ctx.user, null, localHostName) &&
-        canCollaboratorInteractOnHost(ctx.user, null, interactiveBoundary)
-      const isPeer = (name: string) =>
-        !localNames.has(name.toLowerCase()) &&
-        canCollaboratorInteractOnHost(ctx.user, name, interactiveBoundary)
-      return {
-        hostname: localAllowed && localHostName ? localHostName : null,
-        items: roster.items
-          .filter(
-            ({ name, hostname }) =>
-              canAccessHost(ctx.user, name, localHostName) &&
-              isPeer(name) &&
-              (!hostname || isPeer(hostname)),
-          )
-          .map(({ name, state, canWake }) => ({ name, state, canWake })),
-      }
-    },
-    { collaborator: true },
-  )
+  registerSessionHostRoutes(router, deps, requireInteractive)
 
   router.on(
     'GET',

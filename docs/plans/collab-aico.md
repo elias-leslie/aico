@@ -60,6 +60,16 @@ st -P site team work finish --id ID
 
 List reports a local snapshot. Check syncs before comparing paths. Start checks before and after saving so it can report a simultaneous claim and the new ID even if the exchange fails. These are advisory records across independently available machines. Resolve overlaps with the other editor, keep offline work on a separate branch and check again before sharing. Use the returned ID to finish only your own active entry.
 
+## Machine choice and covering for a teammate
+
+Open **My machines** beside Projects to see which VM is online, which can start on demand, and where the next session will run. Add machines, move them up or down and save. The order follows the signed-in account across the hub and its trusted standby. A shared project, a records pairing or a setup report alone cannot connect a VM.
+
+**New session → Runs on** overrides the order for one agent or shell. Aico skips unlinked, untrusted and unreachable choices before launch. Starting a session can wake a VM. Once a launch is submitted Aico never retries it on a different machine. Reopening a running session stays on its original machine. A checkout and uncommitted work stay on that machine too.
+
+In **My machines → Session sharing**, the owner of an eligible collaboration VM can let a named collaborator join their current and future interactive project sessions there. Choose a duration or **Until revoked**. The grant stays on the issuing hub. Stop sharing there to disconnect a viewer who relies on it. The underlying session and commands keep running. A terminal can reach the VM user's files and signed-in tools outside the project. Use the existing single-session Join control when covering only one session.
+
+An iPhone can use Aico through Safari or its Home Screen web app, with the same account permissions as the desktop browser. The person controlling a terminal can answer its prompts. Hub-level approvals and device enrollment stay with the owner. The Android notification app is optional for this workflow.
+
 ## VM support and update boundaries
 
 The guest owner can share a running session or enable ongoing access to the Ubuntu environment with the Join controls. A separate maintenance grant on Collaborators can cover status, selected coding tools and signed updates. Each scope can be off, require an approval or stay enabled until revoked. A signed profile and a working protected route must be in place first. Installing Aico alone leaves access off. The guest keeps local controls and their own provider logins.

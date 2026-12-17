@@ -180,7 +180,7 @@ function extractInvoiceMonthlyClaims(row: {
   }
 }
 
-export const SCHEMA_VERSION = 15
+export const SCHEMA_VERSION = 16
 
 const SYNC_COLUMNS = (table: string) => `
   ALTER TABLE ${table} ADD COLUMN sync_at INTEGER NOT NULL DEFAULT 0;
@@ -419,6 +419,14 @@ const MIGRATIONS: Record<number, string> = {
   // The row format changes even though the SQL columns stay the same.
   // Version 14 peers would actively probe every built-in as a custom URL.
   14: '-- Monitors now include source-backed Status checks.',
+  // A whole preference order moves together, independently for each signed-in account.
+  15: `CREATE TABLE IF NOT EXISTS session_host_orders (
+        account TEXT PRIMARY KEY, hosts TEXT NOT NULL,
+        sync_at INTEGER NOT NULL DEFAULT 0, origin TEXT NOT NULL DEFAULT '',
+        prev INTEGER, prev_origin TEXT, deleted INTEGER NOT NULL DEFAULT 0,
+        seq INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS session_host_orders_seq ON session_host_orders (seq);`,
 }
 
 /**
@@ -464,6 +472,13 @@ CREATE TABLE IF NOT EXISTS team_local_audience (
 CREATE TABLE IF NOT EXISTS team_reads (
   scope TEXT NOT NULL, reader TEXT NOT NULL, message TEXT NOT NULL,
   PRIMARY KEY (scope,reader,message)
+);
+
+-- Terminal sharing is authorized by this hub only. Never replicate grants to another hub.
+CREATE TABLE IF NOT EXISTS machine_shares (
+  id TEXT PRIMARY KEY, grantor TEXT NOT NULL, email TEXT NOT NULL,
+  host TEXT NOT NULL, hostname TEXT NOT NULL, machine_fingerprint TEXT NOT NULL, project TEXT NOT NULL,
+  expires_at INTEGER, granted_at INTEGER NOT NULL, UNIQUE(grantor,email,host,project)
 );
 
 -- Local support conversations are never replicated into project records or Team.
@@ -586,6 +601,18 @@ export interface ProjectSettings {
 export interface SessionOwner {
   email: string
   name: string
+}
+
+export interface MachineShare {
+  id: string
+  grantor: string
+  email: string
+  host: string
+  hostname: string
+  machineFingerprint: string
+  project: string
+  expiresAt: number | null
+  grantedAt: number
 }
 
 export interface PreviewRow {
@@ -1867,6 +1894,55 @@ export class WebStore {
       .prepare('SELECT value FROM notice_choices WHERE choice = ? AND deleted = 0')
       .get(`${channel}:${type}`) as Row | undefined
     return row === undefined ? null : Number(row.value) === 1
+  }
+
+  machineShares(): MachineShare[] {
+    return this.db
+      .prepare(`SELECT id, grantor, email, host, hostname, machine_fingerprint AS machineFingerprint, project,
+          expires_at AS expiresAt, granted_at AS grantedAt FROM machine_shares`)
+      .all() as unknown as MachineShare[]
+  }
+
+  setMachineShare(row: MachineShare): void {
+    this.db
+      .prepare(`INSERT OR REPLACE INTO machine_shares
+        (id, grantor, email, host, hostname, machine_fingerprint, project, expires_at, granted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(
+        row.id,
+        row.grantor,
+        row.email,
+        row.host,
+        row.hostname,
+        row.machineFingerprint,
+        row.project,
+        row.expiresAt,
+        row.grantedAt,
+      )
+  }
+
+  deleteMachineShare(id: string): void {
+    this.db.prepare('DELETE FROM machine_shares WHERE id=?').run(id)
+  }
+
+  /** Preferences never grant access. Session placement checks the current roster and grants. */
+  sessionHostOrder(account: string): string[] {
+    const row = this.db
+      .prepare('SELECT hosts FROM session_host_orders WHERE account=? AND deleted=0')
+      .get(account)
+    return row ? (JSON.parse(String(row.hosts)) as string[]) : []
+  }
+
+  setSessionHostOrder(account: string, order: string[]): void {
+    const hosts = JSON.stringify(order)
+    this.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM session_host_orders WHERE account=?').get(account)) {
+        this.edit('session_host_orders', 'account', account, {
+          hosts,
+          deleted: order.length ? 0 : 1,
+        })
+      } else if (order.length) this.insertRow('session_host_orders', { account, hosts })
+    })
   }
 
   /** Every saved choice, by type. */

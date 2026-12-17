@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { hostname } from 'node:os'
 import { dirname, join } from 'node:path'
 import { HostAdmin } from '@aico/fleet/hub/host-admin'
-import type { Hub } from '@aico/fleet/hub/hub'
+import { type Hub, machineFingerprint } from '@aico/fleet/hub/hub'
 import { installedRelease } from '@aico/fleet/hub/update'
 import { isPeerRequest } from '@aico/fleet/peer-http'
 import { getWidget } from '@aico/session-engine/catalog'
@@ -506,8 +506,14 @@ function buildRouter(context: ServerContext): Router {
     .add('GET', '/v1/events', (req, res, _params, query) => {
       streamEvents(context, req, res, query)
     })
-    .add('GET', '/v1/hosts', (_req, res) => {
-      sendJson(res, 200, { hostname: machineIdentity().name, items: context.hub?.hosts() ?? [] })
+    .add('GET', '/v1/hosts', (req, res, _params, query) => {
+      const fingerprints = !isPeerRequest(req) && query.get('machineFingerprints') === '1'
+      const local = machineIdentity()
+      sendJson(res, 200, {
+        hostname: local.name,
+        ...(fingerprints && { machineFingerprint: machineFingerprint(local.machineId) }),
+        items: context.hub?.hosts(fingerprints) ?? [],
+      })
     })
     .add('POST', '/v1/hosts/:name/trust', (_req, res, params) => {
       requireHub(context).trust(params.name ?? '')

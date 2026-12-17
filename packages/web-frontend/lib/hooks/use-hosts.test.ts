@@ -28,8 +28,8 @@ it('loads launch hosts separately from the owner roster and any previous collabo
   expect(result.current.hosts).toEqual([])
   await waitFor(() => expect(result.current.hostname).toBe('collab-hub'))
   expect(vi.mocked(apiFetch).mock.calls.map(([path]) => path)).toEqual([
-    '/api/session-hosts',
-    '/api/session-hosts',
+    '/api/session-hosts?placement=1',
+    '/api/session-hosts?placement=1',
   ])
   unmount()
   client.clear()
