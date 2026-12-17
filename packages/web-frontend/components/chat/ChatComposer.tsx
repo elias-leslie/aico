@@ -9,6 +9,7 @@ import { ChatAttachmentRows, type useChatAttachments } from './ChatAttachments'
 /** The message box with Send (Queue message while the chat is writing), Stop, the model and the effort. */
 export function ChatComposer({
   chat,
+  shared,
   draft,
   files,
   busy,
@@ -27,6 +28,7 @@ export function ChatComposer({
   onBlur,
 }: {
   chat: ChatView
+  shared: boolean
   draft: string
   files: ReturnType<typeof useChatAttachments>
   busy: boolean
@@ -52,20 +54,22 @@ export function ChatComposer({
           onSend()
         }}
       >
-        <ChatAttachmentRows queue={files} />
+        {!shared && <ChatAttachmentRows queue={files} />}
         <div className="chat-compose-box">
-          <button
-            type="button"
-            className="lantern-icon-btn chat-add"
-            aria-label="Add photos or files"
-            disabled={busy || disconnected || Boolean(chat.questions?.length)}
-            onClick={() => {
-              inputRef.current?.blur()
-              onAttach()
-            }}
-          >
-            <Plus size={20} />
-          </button>
+          {!shared && (
+            <button
+              type="button"
+              className="lantern-icon-btn chat-add"
+              aria-label="Add photos or files"
+              disabled={busy || disconnected || Boolean(chat.questions?.length)}
+              onClick={() => {
+                inputRef.current?.blur()
+                onAttach()
+              }}
+            >
+              <Plus size={20} />
+            </button>
+          )}
           <textarea
             aria-label="Message"
             ref={inputRef}
@@ -95,7 +99,7 @@ export function ChatComposer({
             <Send className="chat-send-icon" size={18} />
             <span>{working ? 'Queue message' : 'Send'}</span>
           </button>
-          {working && (
+          {working && !shared && (
             <button
               type="button"
               className="lantern-icon-btn chat-compose-stop"
@@ -108,62 +112,64 @@ export function ChatComposer({
             </button>
           )}
         </div>
-        <div className="chat-composer-bar">
-          <label>
-            Model{' '}
-            <select
-              aria-label="Model"
-              value={selectedModel}
-              disabled={working}
-              onChange={(e) => onModel(e.target.value)}
-            >
-              {chat.chain.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.id}
-                  {m.id === chat.firstModel ? ', role’s first choice' : ''}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Reasoning effort{' '}
-            <select
-              aria-label="Reasoning effort"
-              value={effort ?? chat.effort ?? ''}
-              disabled={working}
-              onChange={(e) => onEffort(e.target.value)}
-            >
-              <option value="">Role default</option>
-              {EFFORTS.map((value) => (
-                <option key={value} value={value}>
-                  {effortLabel(value)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <HelpTip label="About reasoning effort">
-            How much thinking to request from the model. Extra high uses{' '}
-            <code>xhigh</code>.
-          </HelpTip>
-          <span>
-            {files.blocked ? (
-              files.uploading ? (
-                'Sends when the upload is done'
+        {!shared && (
+          <div className="chat-composer-bar">
+            <label>
+              Model{' '}
+              <select
+                aria-label="Model"
+                value={selectedModel}
+                disabled={working}
+                onChange={(e) => onModel(e.target.value)}
+              >
+                {chat.chain.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.id}
+                    {m.id === chat.firstModel ? ', role’s first choice' : ''}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Reasoning effort{' '}
+              <select
+                aria-label="Reasoning effort"
+                value={effort ?? chat.effort ?? ''}
+                disabled={working}
+                onChange={(e) => onEffort(e.target.value)}
+              >
+                <option value="">Role default</option>
+                {EFFORTS.map((value) => (
+                  <option key={value} value={value}>
+                    {effortLabel(value)}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <HelpTip label="About reasoning effort">
+              How much thinking to request from the model. Extra high uses{' '}
+              <code>xhigh</code>.
+            </HelpTip>
+            <span>
+              {files.blocked ? (
+                files.uploading ? (
+                  'Sends when the upload is done'
+                ) : (
+                  'Retry or remove the file'
+                )
+              ) : working ? (
+                `${chat.queued.length ? `${chat.queued.length} queued · ` : ''}Sends after this reply`
               ) : (
-                'Retry or remove the file'
-              )
-            ) : working ? (
-              `${chat.queued.length ? `${chat.queued.length} queued · ` : ''}Sends after this reply`
-            ) : (
-              <>
-                <span className="chat-desktop-hint">
-                  Enter to send · Shift+Enter for a new line
-                </span>
-                <span className="chat-phone-hint">Next turn</span>
-              </>
-            )}
-          </span>
-        </div>
+                <>
+                  <span className="chat-desktop-hint">
+                    Enter to send · Shift+Enter for a new line
+                  </span>
+                  <span className="chat-phone-hint">Next turn</span>
+                </>
+              )}
+            </span>
+          </div>
+        )}
       </form>
     </div>
   )

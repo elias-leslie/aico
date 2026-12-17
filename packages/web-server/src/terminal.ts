@@ -414,7 +414,7 @@ export class TerminalHub {
       if (session) {
         const updated =
           typeof event.data.host === 'string' ? { ...session, host: event.data.host } : session
-        this.deps.sessionControl?.observe(updated, (email, id) => this.disconnectUser(email, id))
+        this.deps.sessionControl?.observe(updated)
         if (!updated.peer) this.checkSharedRun(updated.id, updated)
       }
       return
@@ -638,9 +638,9 @@ export class TerminalHub {
       localHostName: this.deps.localHostName,
       allowLocalInteractiveCollab: this.deps.allowLocalInteractiveCollab,
     })
-    // OS boundary invariant: interactive join is strictly refused on personal workstation
-    // hosts (e.g. davion-sidarli) and hubs not enabled for interactive collab shells.
-    if (isCollab && requestedMode === 'join' && !hostAllowsInteractive) {
+    // Standing permissions never allow workstation input. Only an owner grant
+    // for this exact run can enable Join there, rechecked by validRun on every frame.
+    if (isCollab && requestedMode === 'join' && !hostAllowsInteractive && !temporary) {
       ws.close(
         ACCESS_DENIED_CODE,
         JSON.stringify({
@@ -651,12 +651,12 @@ export class TerminalHub {
       )
       return
     }
-    const canInteract = !isCollab
-      ? true
-      : hostAllowsInteractive &&
-        (temporary ||
-          (user?.permissions?.interactiveTerminals === true &&
-            (ownSession || visibility === 'join')))
+    const canInteract =
+      !isCollab ||
+      temporary ||
+      (hostAllowsInteractive &&
+        user?.permissions?.interactiveTerminals === true &&
+        (ownSession || visibility === 'join'))
     const otherOwnersSession = Boolean(
       user?.multiUser && user.email && (owner?.email ? !ownSession : isCollab),
     )
@@ -678,6 +678,7 @@ export class TerminalHub {
           __ctrl: true,
           access_mode: readOnly ? 'watch' : 'interactive',
           can_join: canInteract,
+          ...(temporary ? { temporary_join: true } : {}),
           ...(owner ? { session_owner: owner } : {}),
           ...(joinRefused ? { join_refused: joinRefused } : {}),
         }),

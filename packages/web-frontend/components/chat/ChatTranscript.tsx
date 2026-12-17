@@ -104,6 +104,7 @@ function Handoff({
 
 function Message({
   chatId,
+  shared,
   message: m,
   messages,
   text,
@@ -111,6 +112,7 @@ function Message({
   onCopy,
 }: {
   chatId: string
+  shared: boolean
   message: ChatMessage
   messages: ChatMessage[]
   text: string
@@ -130,14 +132,14 @@ function Message({
               : undefined
           }
         >
-          {m.role === 'user' ? 'You' : m.model}
+          {m.role === 'user' ? (shared ? 'Shared chat' : 'You') : m.model}
         </span>
         <span>
           {m.role === 'assistant' ? `Turn ${m.turn} · ` : ''}
           {m.stop_reason === 'aborted' ? 'unfinished' : clock(m.at)}
         </span>
         <div className="chat-actions">
-          {m.role === 'assistant' && (
+          {!shared && m.role === 'assistant' && (
             <button
               className="lantern-btn ghost small"
               type="button"
@@ -158,7 +160,8 @@ function Message({
         </div>
       </div>
       <Tools message={m} messages={messages} />
-      {Array.isArray(m.content) &&
+      {!shared &&
+        Array.isArray(m.content) &&
         m.content
           .flatMap((block, index) =>
             block?.type === 'image'
@@ -290,6 +293,7 @@ function Questions({
 /** The thread: notices, each message, the reply being written, and the questions waiting on the owner. */
 export function ChatTranscript({
   chat,
+  shared,
   disconnected,
   connectedAt,
   busy,
@@ -302,6 +306,7 @@ export function ChatTranscript({
   onAnswer,
 }: {
   chat: ChatView
+  shared: boolean
   disconnected: boolean
   connectedAt: number | null
   busy: boolean
@@ -363,6 +368,7 @@ export function ChatTranscript({
           return (
             <Message
               chatId={chat.id}
+              shared={shared}
               key={m.seq}
               message={m}
               messages={chat.messages}
@@ -388,12 +394,14 @@ export function ChatTranscript({
           writing…
         </p>
       )}
-      <Questions
-        chat={chat}
-        busy={busy}
-        disconnected={disconnected}
-        onAnswer={onAnswer}
-      />
+      {!shared && (
+        <Questions
+          chat={chat}
+          busy={busy}
+          disconnected={disconnected}
+          onAnswer={onAnswer}
+        />
+      )}
       {copied && (
         <p role="status" className="chat-muted">
           {copied}

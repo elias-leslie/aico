@@ -834,6 +834,118 @@ describe('terminal socket', () => {
   })
 })
 
+describe('single-session Join on a workstation', () => {
+  const host = 'davion-sidarli'
+  const projectId = 'shared'
+  const email = 'guest@example.test'
+  const owner = { name: 'Owner', email: 'owner@example.test' }
+
+  function setup() {
+    const directory = new UserDirectory({
+      users: [
+        { ...owner, role: 'owner' },
+        {
+          email,
+          name: 'Guest',
+          role: 'collaborator',
+          permissions: {
+            hosts: [host],
+            projects: [projectId],
+            yourSessions: 'watch',
+            interactiveTerminals: false,
+            managePreviews: false,
+            linkPeerHub: false,
+          },
+        },
+      ],
+    })
+    vi.spyOn(users, 'resolve').mockReturnValue(directory.resolve({ email, viaCloudflare: true }))
+    deps.localHostName = host
+    deps.sessionOwner = () => owner
+    const session = tether.add({ projectId, tool: 'codex' })
+    const control = new SessionControl({ localHostName: host })
+    deps.sessionControl = control
+    let enabled = false
+    vi.spyOn(control, 'allows').mockImplementation(
+      (user, target) =>
+        enabled &&
+        user?.email === email &&
+        target.id === session.id &&
+        target.generation === session.generation,
+    )
+    return {
+      session,
+      share(grant: boolean) {
+        enabled = grant
+        hub.disconnectUser(email, session.id)
+      },
+    }
+  }
+
+  it('offers Join only on the selected run, requires opting in and restores Watch on Stop sharing', async () => {
+    const { session, share } = setup()
+    const watch = open(session.id)
+    expect(await watch.next((f) => 'access_mode' in f)).toMatchObject({
+      access_mode: 'watch',
+      can_join: false,
+    })
+    watch.ws.send(ctrl({ probe: true }))
+    await watch.next((f) => f.pong === true)
+    share(true)
+    expect(JSON.parse((await watch.closed).reason)).toMatchObject({ error: 'permissions_changed' })
+
+    const other = tether.add({ projectId })
+    const denied = await open(`${other.id}?mode=join`).closed
+    expect(denied.code).toBe(4003)
+    expect(JSON.parse(denied.reason).reason).toBe('personal_host')
+    const view = open(session.id)
+    expect(await view.next((f) => 'access_mode' in f)).toMatchObject({
+      access_mode: 'watch',
+      can_join: true,
+      temporary_join: true,
+    })
+    view.ws.send('before join')
+    view.ws.send(ctrl({ paste: 'read only' }))
+    view.ws.send(ctrl({ interactive: true }))
+    await view.next((f) => f.access_mode === 'interactive')
+    view.ws.send('joined\r')
+    view.ws.send(ctrl({ paste: 'pasted' }))
+    view.ws.send(ctrl({ probe: true }))
+    await view.next((f) => f.pong === true)
+    expect(links[1].written).toEqual(['joined\r'])
+    expect(links[1].pasted).toEqual(['pasted'])
+
+    share(false)
+    expect(JSON.parse((await view.closed).reason)).toMatchObject({ error: 'permissions_changed' })
+    const resumed = open(session.id)
+    expect(await resumed.next((f) => 'access_mode' in f)).toMatchObject({
+      access_mode: 'watch',
+      can_join: false,
+    })
+    resumed.ws.send(ctrl({ interactive: true }))
+    resumed.ws.send('revoked')
+    resumed.ws.send(ctrl({ probe: true }))
+    await resumed.next((f) => f.pong === true)
+    expect(links[2].written).toEqual([])
+    links[2].emit('still watching')
+    await until(() => resumed.data.includes('still watching'))
+    expect(tether.sessions.get(session.id)).toBe(session)
+  })
+
+  it('closes an explicitly joined socket as soon as the session ends', async () => {
+    const { session, share } = setup()
+    share(true)
+    const view = open(`${session.id}?mode=join`)
+    await view.next((f) => f.access_mode === 'interactive')
+    view.ws.send(ctrl({ probe: true }))
+    await view.next((f) => f.pong === true)
+    hub.event({ type: 'session.ended', data: { id: session.id }, seq: 1, bootId: 'test', at: 1 })
+    links[0].emit('after end')
+    expect((await view.closed).code).toBe(4003)
+    expect(view.data).toEqual([])
+  })
+})
+
 describe('shared machine terminal', () => {
   const host = 'collab-guest'
   const project = 'shared'

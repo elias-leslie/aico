@@ -38,6 +38,7 @@ export interface ChatQuestion {
   body: string | null
 }
 export interface ChatView extends ChatSummary {
+  temporary_join?: boolean
   questionsStatus?: 'loading' | 'ready' | 'stale' | 'failed'
   draft: string
   draftAttachments?: string[]

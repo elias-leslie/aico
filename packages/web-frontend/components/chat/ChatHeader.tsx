@@ -1,6 +1,8 @@
 'use client'
 import { ArrowLeft, Images, Info, Search } from 'lucide-react'
 import type { RefObject } from 'react'
+import type { JoinTarget } from '@/components/collab/SessionJoinPanel'
+import { PaneOverflowMenu } from '@/components/PaneOverflowMenu'
 import { CHAT_STATE, type ChatView } from '@/lib/chat'
 import { SideEdgeButton } from '../frame/SideEdgeButton'
 import { SessionTitle } from '../SessionTitle'
@@ -9,6 +11,8 @@ import { clock } from './chat-format'
 /** The chat's title bar: state, title, facts, the one action that fits the state, and the details toggle. */
 export function ChatHeader({
   chat,
+  shared,
+  joinSession,
   project,
   disconnected,
   busy,
@@ -24,6 +28,8 @@ export function ChatHeader({
   reviewing,
 }: {
   chat: ChatView
+  shared: boolean
+  joinSession?: JoinTarget
   project?: string | null
   disconnected: boolean
   busy: boolean
@@ -72,7 +78,7 @@ export function ChatHeader({
         >
           Reconnect
         </button>
-      ) : working ? (
+      ) : shared ? null : working ? (
         <button
           className="lantern-btn chat-head-action"
           type="button"
@@ -129,15 +135,20 @@ export function ChatHeader({
           <Images size={18} />
         </button>
       )}
-      <button
-        className="lantern-icon-btn chat-info"
-        type="button"
-        onClick={onDetails}
-        aria-label="Details: tokens, models, run"
-        title="Details: tokens, models, run"
-      >
-        <Info size={18} />
-      </button>
+      {!shared && (
+        <button
+          className="lantern-icon-btn chat-info"
+          type="button"
+          onClick={onDetails}
+          aria-label="Details: tokens, models, run"
+          title="Details: tokens, models, run"
+        >
+          <Info size={18} />
+        </button>
+      )}
+      {joinSession && (
+        <PaneOverflowMenu joinSession={joinSession} linkSessionId={chat.id} />
+      )}
     </header>
   )
 }

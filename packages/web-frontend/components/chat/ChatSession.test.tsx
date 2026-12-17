@@ -14,12 +14,13 @@ vi.mock('@/lib/api/captures', async (original) => ({
 }))
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }))
-class Stream {
+class Stream extends EventTarget {
   static current: Stream
   onmessage: ((event: { data: string }) => void) | null = null
   onerror: (() => void) | null = null
   close = vi.fn()
   constructor() {
+    super()
     Stream.current = this
   }
 }
@@ -89,7 +90,7 @@ const view = (extra: Partial<ChatView> = {}): ChatView => ({
   ],
   ...extra,
 })
-function show(chat: ChatView, onImages?: () => void) {
+function show(chat: ChatView, onImages?: () => void, ownerMenu = false) {
   vi.stubGlobal('EventSource', Stream)
   vi.stubGlobal('matchMedia', () => ({
     matches: false,
@@ -113,7 +114,21 @@ function show(chat: ChatView, onImages?: () => void) {
   vi.stubGlobal('fetch', fetcher)
   const rendered = render(
     <QueryClientProvider client={client}>
-      <ChatSession id={chat.id} onImages={onImages} reviewing={!!onImages} />
+      <ChatSession
+        id={chat.id}
+        onImages={onImages}
+        reviewing={!!onImages}
+        temporaryJoin={chat.temporary_join}
+        joinSession={
+          ownerMenu
+            ? {
+                id: chat.id,
+                generation: `chat:${chat.startedAt}`,
+                name: chat.title,
+              }
+            : undefined
+        }
+      />
     </QueryClientProvider>,
   )
   return { client, fetcher, rendered }
@@ -122,6 +137,81 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
+  it('shows Allow Join in the owner’s live session menu', () => {
+    show(view(), undefined, true)
+    fireEvent.click(screen.getByLabelText('Session menu'))
+    expect(screen.getByText('Allow Join')).toBeInTheDocument()
+  })
+
+  it('starts shared chats in Watch, allows only text after Join and removes the view on revocation', async () => {
+    const chat = view({ temporary_join: true, state: 'working' })
+    const { fetcher } = show(chat, vi.fn())
+    expect(screen.getByText('First question')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByLabelText('Session menu')).toBeNull()
+    expect(screen.queryByLabelText('Return to images')).toBeNull()
+    expect(screen.queryByText('Branch from here')).toBeNull()
+    expect(screen.queryByText('Stop')).toBeNull()
+    expect(screen.queryByLabelText('Details: tokens, models, run')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Join' }))
+    const input = screen.getByRole('textbox', { name: 'Message' })
+    expect(screen.queryByLabelText('Add photos or files')).toBeNull()
+    expect(screen.queryByLabelText('Stop this reply')).toBeNull()
+    expect(screen.queryByLabelText('Model')).toBeNull()
+    expect(screen.queryByLabelText('Reasoning effort')).toBeNull()
+    fireEvent.change(input, { target: { value: 'Try the next design' } })
+    fireEvent.blur(input)
+    expect(fetcher).not.toHaveBeenCalled()
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(input).toHaveValue(''))
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+      `/api/chat/${chat.id}/send`,
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({ message: 'Try the next design' }),
+      }),
+    )
+    const stream = Stream.current
+    act(() => {
+      stream.dispatchEvent(new Event('revoked'))
+    })
+    expect(stream.close).toHaveBeenCalled()
+    expect(
+      screen.getByText('This chat is no longer shared with you'),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByText('First question')).toBeNull()
+  })
+
+  it('stops input on a refused send even if the revoke event has not arrived', async () => {
+    const { fetcher } = show(view({ temporary_join: true }))
+    fetcher.mockResolvedValueOnce(new Response('{}', { status: 403 }))
+    fireEvent.click(screen.getByRole('button', { name: 'Join' }))
+    fireEvent.change(screen.getByRole('textbox'), {
+      target: { value: 'Hello' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    await screen.findByText('This chat is no longer shared with you')
+    expect(screen.queryByRole('textbox')).toBeNull()
+  })
+
+  it('removes the composer if the session list withdraws the grant first', () => {
+    const chat = view({ temporary_join: true })
+    const { rendered, client } = show(chat)
+    fireEvent.click(screen.getByRole('button', { name: 'Join' }))
+    rendered.rerender(
+      <QueryClientProvider client={client}>
+        <ChatSession id={chat.id} temporaryJoin={false} />
+      </QueryClientProvider>,
+    )
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByText('First question')).toBeNull()
+    expect(screen.queryByText('Branch from here')).toBeNull()
+    expect(
+      screen.getByText('This chat is no longer shared with you'),
+    ).toBeInTheDocument()
+  })
+
   it('keeps the working folder in the heading for chats outside a project', () => {
     const chat = view({ cwd: '/scratch/Letters/' })
     show(chat)

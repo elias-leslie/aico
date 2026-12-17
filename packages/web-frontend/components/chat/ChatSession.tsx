@@ -2,7 +2,9 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useRouter } from 'next/navigation'
 import { Component, type ReactNode, useEffect, useRef, useState } from 'react'
-import { apiFetch } from '@/lib/api-fetch'
+import type { JoinTarget } from '@/components/collab/SessionJoinPanel'
+import { WatchModeNotice } from '@/components/TerminalNotice'
+import { ApiError, apiFetch } from '@/lib/api-fetch'
 import { type ChatMessage, type ChatView, chatCall } from '@/lib/chat'
 import { useDraftInsertion } from '@/lib/insert-chat'
 import { ChatAttachmentSheet } from './ChatAttachments'
@@ -44,6 +46,8 @@ class ChatGuard extends Component<
 }
 interface ChatOptions {
   id: string
+  joinSession?: JoinTarget
+  temporaryJoin?: boolean
   project?: string | null
   onBack?: () => void
   onFind?: () => void
@@ -60,6 +64,8 @@ export function ChatSession(props: ChatOptions) {
 }
 function ChatSessionBody({
   id,
+  joinSession,
+  temporaryJoin,
   project,
   onBack,
   onFind,
@@ -88,19 +94,26 @@ function ChatSessionBody({
   const [copied, setCopied] = useState<string | null>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const chat = opened.data
-  const { disconnected, connectedAt, reconnect } = useChatStream(
-    id,
-    Boolean(opened.data),
-  )
+  // The session list and the chat stream can report Stop sharing in either order.
+  const [openedShared] = useState(temporaryJoin)
+  const shared = Boolean(openedShared || temporaryJoin || chat?.temporary_join)
+  const denied =
+    (openedShared && !temporaryJoin) ||
+    (temporaryJoin && chat && !chat.temporary_join) ||
+    (opened.error instanceof ApiError && opened.error.status === 403)
+  const [joinedRun, setJoinedRun] = useState<number | null>(null)
+  const { disconnected, connectedAt, reconnect, revoked, revoke } =
+    useChatStream(id, Boolean(chat), denied)
+  const joined = chat?.temporary_join && joinedRun === chat.startedAt
   const scroll = useChatScroll(chat)
   const { draft, setDraft, files, savingDraft, saveDraft } = useChatDraft(
     id,
-    chat,
+    shared ? undefined : chat,
     setError,
   )
   useDraftInsertion(
     chat?.title || 'Chat',
-    chat && chat.state !== 'ended' && !busy && !branch && !attaching
+    !shared && chat && chat.state !== 'ended' && !busy && !branch && !attaching
       ? async (text) => {
           const next = `${draft}${draft && !/\s$/.test(draft) ? ' ' : ''}${text} `
           setDraft(next)
@@ -113,15 +126,24 @@ function ChatSessionBody({
   useEffect(() => {
     if (chat?.state && chat.state !== 'working') setModel('')
   }, [chat?.state])
+  useEffect(() => {
+    if (disconnected) setJoinedRun(null)
+  }, [disconnected])
   const act = async (action: string, payload?: unknown) => {
+    if (shared && (!joined || disconnected || revoked || action !== 'send'))
+      return null
     setBusy(true)
     setError(null)
     try {
       const value = await chatCall(`/${id}/${action}`, payload)
-      if (value.id === id) client.setQueryData(['aico-chat', id], value)
+      // A shared send may return after revocation. Only the live stream
+      // publishes shared updates so a late response can't refill that cache.
+      if (!shared && value.id === id)
+        client.setQueryData(['aico-chat', id], value)
       await client.invalidateQueries({ queryKey: ['terminal-sessions'] })
       return value
     } catch (e) {
+      if (shared && e instanceof ApiError && e.status === 403) revoke()
       setError((e as Error).message)
       return null
     } finally {
@@ -132,21 +154,23 @@ function ChatSessionBody({
     if (!draft.trim() || busy || files.blocked) return
     await savingDraft.current
     const question = chat?.questions?.[0]
-    const value = question
-      ? await act('answer', {
-          ask: question.id,
-          message: draft,
-          ...(files.ids.length && { attachments: files.ids }),
-        })
-      : await act('send', {
-          message: draft,
-          ...(files.ids.length && { attachments: files.ids }),
-          ...(!working && model && { model }),
-          ...(!working && effort !== null && { effort: effort || null }),
-        })
+    const value = shared
+      ? await act('send', { message: draft })
+      : question
+        ? await act('answer', {
+            ask: question.id,
+            message: draft,
+            ...(files.ids.length && { attachments: files.ids }),
+          })
+        : await act('send', {
+            message: draft,
+            ...(files.ids.length && { attachments: files.ids }),
+            ...(!working && model && { model }),
+            ...(!working && effort !== null && { effort: effort || null }),
+          })
     if (value) {
       setDraft('')
-      files.clear()
+      if (!shared) files.clear()
       scroll.follow.current = true
     }
   }
@@ -173,6 +197,19 @@ function ChatSessionBody({
       setError('Couldn’t copy. Select the text and copy it.')
     }
   }
+  if (revoked)
+    return (
+      <div className="aico-chat chat-empty" role="status">
+        <h2>This chat is no longer shared with you</h2>
+        <button
+          className="lantern-btn"
+          type="button"
+          onClick={() => (onBack ? onBack() : router.push('/'))}
+        >
+          Back to sessions
+        </button>
+      </div>
+    )
   if (!chat && opened.isPending)
     return (
       <div className="aico-chat chat-empty" role="status">
@@ -222,9 +259,11 @@ function ChatSessionBody({
   return (
     <div className="aico-chat" data-typing={typing || undefined}>
       <ChatHeader
+        joinSession={shared || ended ? undefined : joinSession}
+        shared={shared}
         onFind={onFind}
         project={project}
-        onImages={onImages}
+        onImages={shared ? undefined : onImages}
         reviewing={reviewing}
         chat={chat}
         disconnected={disconnected}
@@ -252,6 +291,7 @@ function ChatSessionBody({
           >
             <ChatTranscript
               chat={chat}
+              shared={shared}
               disconnected={disconnected}
               connectedAt={connectedAt}
               busy={busy}
@@ -273,9 +313,20 @@ function ChatSessionBody({
               {error}
             </p>
           )}
-          {!ended && (
+          {!ended && shared && !joined && (
+            <WatchModeNotice
+              ownerName={null}
+              onJoin={
+                chat.temporary_join && !disconnected
+                  ? () => setJoinedRun(chat.startedAt)
+                  : undefined
+              }
+            />
+          )}
+          {!ended && (!shared || joined) && (
             <ChatComposer
               chat={chat}
+              shared={shared}
               draft={draft}
               files={files}
               busy={busy}
@@ -296,7 +347,7 @@ function ChatSessionBody({
               }}
               onBlur={() => {
                 setTyping(false)
-                saveDraft()
+                if (!shared) saveDraft()
               }}
             />
           )}
