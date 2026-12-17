@@ -23,6 +23,7 @@ ROOT_FILES = {
     "tsconfig.base.json", "tsconfig.json", "ui-spec.json",
     "native/host-steward/aico-root-watch.py", "native/host-steward/aico-due.py", "scripts/install.sh",
     "scripts/collab-release.py", "scripts/collab_release_pack.py", "scripts/collab-clis.py",
+    "scripts/collab-maintenance.py",
     "scripts/systemd/aico-web.service", "scripts/systemd/aico-jobs.service",
 }
 BOOTSTRAP = {

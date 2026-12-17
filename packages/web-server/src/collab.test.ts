@@ -2062,6 +2062,8 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         ['POST', '/api/collab/release/mode'],
         ['POST', '/api/collab/release/check'],
         ['POST', '/api/collab/release/update'],
+        ['POST', '/api/collab/release/install-when-idle'],
+        ['POST', '/api/collab/release/cancel-install'],
         ['POST', '/api/collab/release/rollback'],
         ['GET', '/api/collab/releases/peers'],
         ['POST', '/api/collab/releases/peers/collab-kasadis-gem/update'],
@@ -2097,9 +2099,25 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
         pinReason: null,
       })
 
-      // Busy session blocks update with 409; once 0, update dispatches detached systemd-run -> 202.
+      // Busy session blocks immediate update but can schedule the selected signed release.
       busyCount = 1
       expect((await call('/api/collab/release/update', { method: 'POST' })).status).toBe(409)
+      expect(
+        (
+          await call('/api/collab/release/install-when-idle', {
+            method: 'POST',
+            body: JSON.stringify({ digest: 'a'.repeat(64) }),
+          })
+        ).status,
+      ).toBe(409)
+      expect(
+        (
+          await call('/api/collab/release/cancel-install', {
+            method: 'POST',
+            body: JSON.stringify({ digest: 'a'.repeat(64) }),
+          })
+        ).status,
+      ).toBe(409)
       busyCount = 0
       const updRes = await call('/api/collab/release/update', { method: 'POST' })
       expect(updRes.status).toBe(202)

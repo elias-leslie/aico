@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useSyncExternalStore } from 'react'
 import {
+  type AicoReleaseAction,
   type AicoReleaseOp,
   type AicoReleaseStatus,
   type AicoUpdateMode,
@@ -15,7 +16,7 @@ import {
 } from '@/lib/api/aico-release'
 import { ApiError } from '@/lib/api-fetch'
 
-/** Poll while updating or waiting for the first version report after an update. */
+/** Use the same status feed for active operations and a scheduled install. */
 export const ACTIVE_OP_POLL_MS = 2_500
 const RETRY_COOLDOWN_MS = 30_000
 
@@ -96,7 +97,8 @@ function syncReleasePoll(): void {
   const needsPoll =
     releaseEnabledCount > 0 &&
     !releaseState.unavailable &&
-    releaseState.status?.activeOp?.status === 'running'
+    (releaseState.status?.activeOp?.status === 'running' ||
+      Boolean(releaseState.status?.queuedInstall))
   if (needsPoll && releasePollTimer === null) {
     releasePollTimer = setInterval(() => {
       void refreshAicoRelease(true)
@@ -159,7 +161,7 @@ async function refreshAicoRelease(
     }
     // During an active update or rollback, aico-web.service restarts mid-poll.
     // Keep the running status visible and keep polling until the server returns.
-    if (wasRunning) {
+    if (wasRunning || releaseState.status?.queuedInstall) {
       setReleaseState({
         isLoading: false,
         isRefreshing: false,
@@ -223,15 +225,15 @@ export interface UseAicoReleaseResult {
     reason?: string,
   ) => Promise<AicoReleaseStatus | null>
   triggerOp: (
-    action: 'check' | 'update' | 'rollback',
+    action: AicoReleaseAction,
+    digest?: string,
   ) => Promise<AicoReleaseOp | null>
   clearActionError: () => void
 }
 
 /**
  * Read-only cached status + mode/op controls for this Aico install.
- * Polls every 2.5s strictly while `activeOp.status === 'running'` (surviving
- * `aico-web.service` restarts with calm `reconnecting` state) and degrades
+ * Tracks running or scheduled installs through `aico-web.service` restarts and degrades
  * cleanly on `403`/`404`.
  */
 export function useAicoRelease(enabled = true): UseAicoReleaseResult {
@@ -285,10 +287,10 @@ export function useAicoRelease(enabled = true): UseAicoReleaseResult {
   }, [])
 
   const triggerOp = useCallback(
-    async (action: 'check' | 'update' | 'rollback') => {
+    async (action: AicoReleaseAction, digest?: string) => {
       setReleaseState({ opBusy: true, actionError: null })
       try {
-        const { op } = await triggerAicoReleaseOp(action)
+        const { op } = await triggerAicoReleaseOp(action, digest)
         releaseVersion += 1
         setReleaseState({
           opBusy: false,

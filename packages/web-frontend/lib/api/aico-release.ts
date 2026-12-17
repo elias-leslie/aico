@@ -33,9 +33,16 @@ export interface AicoTeamBaselineStatus {
   toolkitHash: string | null
 }
 
+export type AicoReleaseAction =
+  | 'check'
+  | 'update'
+  | 'rollback'
+  | 'install-when-idle'
+  | 'cancel-install'
+
 export interface AicoReleaseOp {
   id: string
-  action: 'check' | 'update' | 'rollback'
+  action: AicoReleaseAction
   startedAt: string
   finishedAt?: string | null
   status: 'running' | 'done' | 'failed'
@@ -56,6 +63,8 @@ export interface AicoReleaseStatus {
   installedSequence: number | null
   available: string | null
   availableCommit: string | null
+  availableDigest: string | null
+  queuedInstall: { id: string; digest: string } | null
   /** Local owner-only pin note (<=160 chars, never exported over collaborator /sync/hello). */
   pinReason: string | null
   pinnedVersion: string | null
@@ -181,6 +190,8 @@ export function normalizeAicoReleaseStatus(
     available: typeof raw?.available === 'string' ? raw.available : null,
     availableCommit:
       typeof raw?.availableCommit === 'string' ? raw.availableCommit : null,
+    availableDigest: raw?.availableDigest ?? null,
+    queuedInstall: raw?.queuedInstall ?? null,
     pinReason: typeof raw?.pinReason === 'string' ? raw.pinReason : null,
     pinnedVersion:
       typeof raw?.pinnedVersion === 'string' ? raw.pinnedVersion : null,
@@ -211,7 +222,8 @@ export interface ReleaseStateBadge {
 }
 
 export function releaseStateBadge(
-  release: Pick<AicoReleaseStatus, 'state' | 'activeOp' | 'busySessions'>,
+  release: Pick<AicoReleaseStatus, 'state' | 'activeOp' | 'busySessions'> &
+    Partial<Pick<AicoReleaseStatus, 'queuedInstall'>>,
 ): ReleaseStateBadge {
   if (release.activeOp?.status === 'running') {
     if (release.activeOp.action === 'check') {
@@ -220,7 +232,24 @@ export function releaseStateBadge(
     if (release.activeOp.action === 'rollback') {
       return { label: 'Rolling back…', tone: 'running', dataState: 'Updating' }
     }
+    if (release.activeOp.action === 'install-when-idle') {
+      return { label: 'Preparing…', tone: 'running', dataState: 'Checking' }
+    }
+    if (release.activeOp.action === 'cancel-install') {
+      return { label: 'Canceling…', tone: 'running', dataState: 'Checking' }
+    }
     return { label: 'Updating', tone: 'running', dataState: 'Updating' }
+  }
+  if (
+    release.queuedInstall &&
+    release.state !== 'Pinned' &&
+    release.state !== 'Fault'
+  ) {
+    return {
+      label: 'Install scheduled',
+      tone: 'running',
+      dataState: 'Deferred',
+    }
   }
   switch (release.state) {
     case 'Current':
@@ -502,8 +531,7 @@ export function compactPeerDriftChip(
 /**
  * Combine provider CLI indicator state with Aico's own release status for the
  * single owner-only footer `↑` button.
- * Calmly stays hidden when Aico is Disabled, Current, Pinned, Deferred, or Offline
- * (unless provider CLIs have updates).
+ * Keeps a scheduled install reachable so it can be canceled from Updates.
  */
 export function combineUpdateIndicators(
   provider: UpdateIndicatorState,
@@ -521,12 +549,13 @@ export function combineUpdateIndicators(
       : provider
   }
   if (aicoRunning && aico?.activeOp) {
-    const label =
-      aico.activeOp.action === 'rollback'
-        ? 'Rolling back Aico…'
-        : aico.activeOp.action === 'check'
-          ? 'Checking Aico updates…'
-          : 'Updating Aico…'
+    const label = {
+      rollback: 'Rolling back Aico…',
+      check: 'Checking Aico updates…',
+      update: 'Updating Aico…',
+      'install-when-idle': 'Preparing Aico release…',
+      'cancel-install': 'Canceling scheduled Aico install…',
+    }[aico.activeOp.action]
     return {
       kind: 'running',
       completed: 1,
@@ -566,6 +595,16 @@ export function combineUpdateIndicators(
       }
     }
     return provider
+  }
+  if (aico?.queuedInstall) {
+    return {
+      kind: 'available',
+      behindCount: 1,
+      label:
+        aico.mode === 'pinned'
+          ? 'Scheduled Aico install paused'
+          : 'Aico install scheduled',
+    }
   }
   if (aicoReady) {
     return {
@@ -612,17 +651,27 @@ export async function setAicoReleaseMode(
 }
 
 export async function triggerAicoReleaseOp(
-  action: 'check' | 'update' | 'rollback',
+  action: AicoReleaseAction,
+  digest?: string,
 ): Promise<{ op: AicoReleaseOp }> {
-  const fallback =
-    action === 'check'
-      ? 'Couldn’t check for Aico updates'
-      : action === 'rollback'
-        ? 'Couldn’t roll back Aico'
-        : 'Couldn’t start Aico update'
+  const fallback = {
+    check: 'Couldn’t check for Aico updates',
+    update: 'Couldn’t start Aico update',
+    rollback: 'Couldn’t roll back Aico',
+    'install-when-idle': 'Couldn’t schedule the Aico install',
+    'cancel-install': 'Couldn’t cancel the Aico install',
+  }[action]
   return apiFetch<{ op: AicoReleaseOp }>(
     `/api/collab/release/${action}`,
-    { method: 'POST' },
+    {
+      method: 'POST',
+      ...(digest
+        ? {
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ digest }),
+          }
+        : {}),
+    },
     fallback,
   )
 }

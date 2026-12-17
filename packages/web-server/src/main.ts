@@ -44,6 +44,7 @@ import {
   collabReleaseStatus,
   type PeerReleaseSnapshot,
   toPeerReleaseSnapshot,
+  wakeQueuedCollabInstall,
 } from './collab-release'
 import { CollabStateSync } from './collab-state-sync'
 import { HISTORY_LINES, loadConfig } from './config'
@@ -112,6 +113,7 @@ import {
 } from './status-actions'
 import { registerSyncRoutes, startSync } from './sync/start'
 import { TerminalHub } from './terminal'
+import { listTools } from './tether'
 import { ThermalGuardDelivery } from './thermal-guard'
 import { TimeActivityRecorder } from './time'
 import { registerTimelineShare } from './timeline-share'
@@ -277,6 +279,11 @@ function serve(): void {
     maintenance: config.maintenance,
     forward: (event) => {
       terminals.event(event)
+      if (config.ownerTether && event.type === 'session.ended' && !event.data.host) {
+        void wakeQueuedCollabInstall().catch(() =>
+          console.warn('[aico-web] Could not wake the scheduled Aico install'),
+        )
+      }
       if (
         event.type === 'session.created' ||
         event.type === 'session.updated' ||
@@ -680,7 +687,11 @@ function serve(): void {
       return null
     }
   }
-  registerCollabRoutes(api, {
+  const maintenanceExchange = registerCollabRoutes(api, {
+    readGuestTools: async () =>
+      (await listTools(tether, new URLSearchParams({ availability: '1' }))).items.flatMap((t) =>
+        typeof t.slug === 'string' && t.launchable === true && t.enabled !== false ? [t.slug] : [],
+      ),
     store,
     users,
     usersFile: config.usersFile,
@@ -714,6 +725,7 @@ function serve(): void {
     }),
     undefined,
     users,
+    maintenanceExchange,
   )
 
   const serviceApps = config.serviceApps.listen

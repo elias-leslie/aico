@@ -10,6 +10,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -170,7 +171,7 @@ if [[ "$1" == --apply && -f "$HOME/fail-team" ]]; then exit 1; fi`,
     expect(r.stderr + r.stdout).not.toContain(env.GH_TOKEN)
     const result = JSON.parse(r.stdout)
     expect(r.status, r.stderr + r.stdout).toBe(
-      result.state === 'Fault' && args[0] !== 'status' ? 1 : 0,
+      result.state === 'Fault' && args[0] !== 'status' && !result.canceled ? 1 : 0,
     )
     return result
   }
@@ -517,6 +518,102 @@ it('defaults enable to manual mode without installing, and migrates + obeys time
   pack(3)
   expect(run('timer')).toMatchObject({ enabled: false, mode: 'disabled', state: 'Disabled' })
 }, 20000)
+
+it('installs only the selected release after local sessions end, even after the channel changes', () => {
+  const { run, pack, enableDefault, home, commit, state, channel, log } = fixture()
+  pack(1)
+  const { availableDigest } = enableDefault()
+  const selection = { id: `1-${commit.slice(0, 12)}`, digest: availableDigest }
+  put(join(home, 'busy'), '')
+  expect(run('install-when-idle', '--digest', availableDigest)).toMatchObject({
+    state: 'Deferred',
+    queuedInstall: selection,
+    installed: null,
+  })
+  expect(statSync(join(state, 'queued-install.json')).mode & 0o777).toBe(0o600)
+  expect(run('status').queuedInstall).toEqual(selection)
+  expect(read(log)).not.toContain('restart')
+
+  pack(2)
+  expect(run('check')).toMatchObject({
+    state: 'Ready to update',
+    available: `2-${commit.slice(0, 12)}`,
+    queuedInstall: selection,
+  })
+  expect(run('timer')).toMatchObject({
+    state: 'Deferred',
+    queuedInstall: selection,
+    installed: null,
+  })
+  renameSync(channel, channel + '-offline')
+  rmSync(join(home, 'busy'))
+
+  // A session appearing during the build still wins over the queued activation.
+  put(join(home, 'race'), '')
+  expect(run('timer')).toMatchObject({
+    state: 'Deferred',
+    queuedInstall: selection,
+    installed: null,
+  })
+  expect(read(log)).not.toContain('restart')
+  rmSync(join(home, 'busy'))
+  rmSync(join(home, 'race'))
+  expect(run('timer')).toMatchObject({
+    state: 'Current',
+    mode: 'manual',
+    installedSequence: 1,
+    queuedInstall: null,
+  })
+  expect(existsSync(join(state, 'queued-install.tar.gz'))).toBe(false)
+})
+
+it('rejects a changed selection and allows canceling a paused install', () => {
+  const { run, pack, enableDefault, home, state, log } = fixture()
+  pack(1)
+  const first = enableDefault().availableDigest
+  pack(2)
+  put(join(home, 'busy'), '')
+  expect(run('install-when-idle', '--digest', first)).toMatchObject({
+    state: 'Fault',
+    queuedInstall: null,
+  })
+  const { availableDigest } = run('check')
+  expect(run('install-when-idle', '--digest', availableDigest).state).toBe('Deferred')
+  expect(run('mode', 'pinned').queuedInstall.digest).toBe(availableDigest)
+  rmSync(join(home, 'busy'))
+  expect(run('timer')).toMatchObject({ state: 'Pinned', installed: null })
+  expect(run('cancel-install', '--digest', first).state).toBe('Fault')
+  expect(run('cancel-install', '--digest', availableDigest)).toMatchObject({
+    state: 'Pinned',
+    queuedInstall: null,
+  })
+  expect(existsSync(join(state, 'queued-install.tar.gz'))).toBe(false)
+  run('mode', 'manual')
+  expect(run('timer')).toMatchObject({
+    state: 'Ready to update',
+    installed: null,
+    queuedInstall: null,
+  })
+  expect(read(log)).not.toContain('restart')
+})
+
+it('rejects a changed saved archive and keeps the install cancelable', () => {
+  const { run, pack, enableDefault, home, state, log } = fixture()
+  pack(1)
+  const { availableDigest } = enableDefault()
+  put(join(home, 'busy'), '')
+  expect(run('install-when-idle').state).toBe('Deferred')
+  put(join(state, 'queued-install.tar.gz'), 'corrupt release')
+  rmSync(join(home, 'busy'))
+  expect(run('timer')).toMatchObject({
+    state: 'Fault',
+    installed: null,
+    queuedInstall: { digest: availableDigest },
+    detail: expect.stringContaining('size or SHA-256 check'),
+  })
+  expect(run('cancel-install')).toMatchObject({ canceled: true, queuedInstall: null })
+  expect(read(log)).not.toContain('restart')
+})
 
 it('keeps the local pin when re-enabling or switching channels until an explicit mode change', () => {
   const { run, pack, enable, enableDefault, home, state, channel, config, keys } = fixture()

@@ -4,6 +4,7 @@ import { localTime } from '@aico/shared/time'
 import { Pin, RefreshCw, RotateCcw } from 'lucide-react'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import {
+  type AicoReleaseAction,
   type AicoReleaseStatus,
   formatAvailableVersion,
   formatInstalledVersion,
@@ -33,7 +34,7 @@ function installKindNote(status: AicoReleaseStatus): string {
 }
 
 function runningMessage(
-  action: 'check' | 'update' | 'rollback' | undefined,
+  action: AicoReleaseAction | undefined,
   reconnecting: boolean,
 ): string {
   if (reconnecting) {
@@ -44,6 +45,12 @@ function runningMessage(
   }
   if (action === 'rollback') {
     return 'Rolling back Aico… Aico will reconnect once restart finishes.'
+  }
+  if (action === 'install-when-idle') {
+    return 'Preparing the selected Aico release…'
+  }
+  if (action === 'cancel-install') {
+    return 'Canceling the scheduled install…'
   }
   return 'Updating Aico… Aico will reconnect once restart finishes.'
 }
@@ -127,11 +134,18 @@ export function AicoReleasePanel({
     release.installKind === 'collab-guest' && release.enabled
   const showUpdateButton =
     release.enabled &&
+    !release.queuedInstall &&
     (release.state === 'Ready to update' ||
       release.state === 'Deferred' ||
       (isPinned && hasNewerAvailable))
   const updateBlockedByBusy = release.busySessions > 0
-  const updateDisabled = controlsDisabled || isPinned || updateBlockedByBusy
+  const updateDisabled =
+    controlsDisabled ||
+    isPinned ||
+    updateBlockedByBusy ||
+    !release.availableDigest
+  const queueDigest =
+    updateBlockedByBusy && !isPinned && release.availableDigest
   const showRollbackButton = release.canRollback && !isPinned
 
   const openPinForm = () => {
@@ -264,6 +278,7 @@ export function AicoReleasePanel({
 
       {!opRunning &&
         release.activeOp?.status === 'done' &&
+        release.activeOp.action !== 'install-when-idle' &&
         release.activeOp.detail && (
           <p
             className={styles.opDone}
@@ -292,6 +307,32 @@ export function AicoReleasePanel({
           data-testid="aico-release-action-error"
         >
           {aico.actionError}
+        </div>
+      )}
+
+      {release.queuedInstall && (
+        <div className={styles.pinActive}>
+          <div className={styles.pinActiveBody} role="status">
+            <strong>Install scheduled for {release.queuedInstall.id}</strong>
+            <span className={styles.pinReasonText}>
+              {isPinned
+                ? 'Paused while updates are pinned.'
+                : 'Aico will install this release once local sessions finish.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="lantern-btn small ghost"
+            disabled={controlsDisabled}
+            onClick={() =>
+              void aico.triggerOp(
+                'cancel-install',
+                release.queuedInstall?.digest,
+              )
+            }
+          >
+            Cancel scheduled install
+          </button>
         </div>
       )}
 
@@ -476,10 +517,27 @@ export function AicoReleasePanel({
               data-testid="aico-release-update"
               onClick={() => {
                 setConfirmRollback(false)
-                void aico.triggerOp('update')
+                void aico.triggerOp(
+                  'update',
+                  release.availableDigest ?? undefined,
+                )
               }}
             >
               Update now
+            </button>
+          )}
+
+          {showUpdateButton && queueDigest && (
+            <button
+              type="button"
+              className="lantern-btn small primary"
+              disabled={controlsDisabled}
+              onClick={() => {
+                setConfirmRollback(false)
+                void aico.triggerOp('install-when-idle', queueDigest)
+              }}
+            >
+              Install when idle
             </button>
           )}
 

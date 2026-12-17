@@ -13,12 +13,14 @@ import { openContext } from '@aico/context'
 import { afterEach, expect, it, vi } from 'vitest'
 import {
   collabReleaseStatus,
+  collabReleaseStatusWithLiveOp,
   dispatchCollabReleaseOp,
   dispatchPeerReleaseUpdate,
   listLinkedPeerReleases,
   sanitizePeerReleaseSnapshot,
   setAicoReleaseMode,
   toPeerReleaseSnapshot,
+  wakeQueuedCollabInstall,
 } from './collab-release'
 
 const dirs: string[] = []
@@ -268,6 +270,88 @@ it('dispatches detached systemd-run with exact trusted argv, never falls back on
   ).rejects.toMatchObject({ status: 503 })
   const failedOp = JSON.parse(readFileSync(join(stateDir, 'op.json'), 'utf8'))
   expect(failedOp.status).toBe('failed')
+})
+
+it('dispatches the exact selected release while busy, wakes the existing service, and exposes only a queue receipt', async () => {
+  const home = tempHome()
+  const state = join(home, '.local/state/aico/collab-release')
+  const config = join(home, '.config/aico')
+  const digest = 'f'.repeat(64)
+  const id = '3-cccccccccccc'
+  mkdirSync(state, { recursive: true })
+  mkdirSync(config, { recursive: true })
+  writeFileSync(join(config, 'collab-release.json'), '{}')
+  writeFileSync(
+    join(state, 'status.json'),
+    JSON.stringify({
+      state: 'Ready to update',
+      available: id,
+      availableDigest: digest,
+    }),
+  )
+  const runSystemd = vi.fn(async () => {})
+  const options = { home, busySessions: 2, runSystemd }
+  await expect(
+    dispatchCollabReleaseOp('install-when-idle', {
+      ...options,
+      digest: 'a'.repeat(64),
+    }),
+  ).rejects.toMatchObject({ status: 409 })
+  await dispatchCollabReleaseOp('install-when-idle', { ...options, digest })
+  expect(runSystemd).toHaveBeenCalledWith(
+    'systemd-run',
+    expect.arrayContaining(['install-when-idle', '--digest', digest]),
+  )
+  writeFileSync(
+    join(state, 'queued-install.json'),
+    JSON.stringify({
+      id,
+      digest,
+      envelope: { payload: 'internal manifest' },
+    }),
+  )
+  expect(collabReleaseStatus(home, options).queuedInstall).toEqual({ id, digest })
+  const restarted = await collabReleaseStatusWithLiveOp(home, {
+    ...options,
+    isUnitActive: async () => false,
+  })
+  let revoked = false
+  await expect(
+    dispatchCollabReleaseOp('check', {
+      ...options,
+      isUnitActive: async () => {
+        revoked = true
+        return false
+      },
+      authorize: () => {
+        if (revoked) throw new Error('revoked')
+      },
+    }),
+  ).rejects.toThrow('revoked')
+  expect(runSystemd).toHaveBeenCalledTimes(1)
+  expect(restarted.queuedInstall).toEqual({ id, digest })
+  expect(restarted.activeOp?.status).toBe('done')
+  await wakeQueuedCollabInstall(home, runSystemd)
+  expect(runSystemd).toHaveBeenLastCalledWith('systemctl', [
+    '--user',
+    '--no-ask-password',
+    'start',
+    '--no-block',
+    'aico-collab-release.service',
+  ])
+  setAicoReleaseMode({ mode: 'pinned' }, options)
+  runSystemd.mockClear()
+  await wakeQueuedCollabInstall(home, runSystemd)
+  expect(runSystemd).not.toHaveBeenCalled()
+  await dispatchCollabReleaseOp('cancel-install', {
+    ...options,
+    digest,
+    isUnitActive: async () => false,
+  })
+  expect(runSystemd).toHaveBeenCalledWith(
+    'systemd-run',
+    expect.arrayContaining(['cancel-install', '--digest', digest]),
+  )
 })
 
 it('enforces owner-managed allowlist for peer release listing and detached remote updates', async () => {

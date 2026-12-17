@@ -22,6 +22,7 @@ import type { Registry } from '@aico/tasks'
 import type { CollabCloudflareClient } from './collab-cloudflare'
 import {
   collabReleaseStatus,
+  collabReleaseStatusWithLiveOp,
   dispatchCollabReleaseOp,
   dispatchPeerReleaseUpdate,
   listLinkedPeerReleases,
@@ -29,6 +30,7 @@ import {
   type SystemdRunner,
   setAicoReleaseMode,
   type TetherHostLike,
+  wakeQueuedCollabInstall,
 } from './collab-release'
 import {
   type CollabStateSync,
@@ -42,6 +44,7 @@ import {
 } from './collab-state-sync'
 import type { CollabInviteRow, WebStore } from './db'
 import { objectBody, optionalString, RAW, type Router, requiredString, sendJson } from './http'
+import { registerMaintenance } from './maintenance'
 import { baseDomainFromHost, normalizeSlug } from './previews'
 import type { ControlDescriptor, SessionControl } from './session-control'
 import { HttpError } from './tether'
@@ -98,6 +101,7 @@ export interface HubFleetIdentity {
 }
 
 export interface CollabRouteOptions {
+  readGuestTools?: () => Promise<string[]>
   store: WebStore
   users: UserDirectory
   usersFile: string
@@ -750,7 +754,7 @@ function canAccessInvite(user: RequestUser | undefined, invite: CollabInviteRow)
   return Boolean(user.email && user.email.toLowerCase() === invite.email.toLowerCase())
 }
 
-export function registerCollabRoutes(router: Router, options: CollabRouteOptions): void {
+export function registerCollabRoutes(router: Router, options: CollabRouteOptions) {
   const { store, users, usersFile, registry, hostName, publicHost, cloudflare } = options
   if (options.tether && options.onSessionControlChanged)
     options.sessionControl?.register(router, {
@@ -962,17 +966,52 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     }
   }
 
-  const readReleaseStatus = async (failClosedBusy = false) => {
-    const busySessions = await countLocalBusySessions(failClosedBusy)
-    return collabReleaseStatus(home, {
+  const readReleaseStatus = async (checkLiveOp = false) => {
+    const busySessions = await countLocalBusySessions(false)
+    const statusOptions = {
       hostName,
       standby: options.standby,
       dataDir: options.dataDir,
       busySessions,
       installedCommit: options.installedCommit,
-    })
+      isUnitActive: options.isUnitActive,
+    }
+    return checkLiveOp
+      ? collabReleaseStatusWithLiveOp(home, statusOptions)
+      : collabReleaseStatus(home, statusOptions)
   }
 
+  const maintenance = registerMaintenance(router, {
+    home,
+    host: hostName,
+    users,
+    now,
+    standby: options.standby,
+    publicHost,
+    teamDomain: options.accessTeamDomain,
+    audiences: options.accessAudiences,
+    release: () => readReleaseStatus(true),
+    tools: options.readGuestTools ?? (async () => []),
+    dispatch: async (action, digest, authorize) => {
+      const busySessions = await countLocalBusySessions(true)
+      authorize()
+      await dispatchCollabReleaseOp(action, {
+        authorize,
+        home,
+        hostName,
+        standby: options.standby,
+        dataDir: options.dataDir,
+        busySessions,
+        installedCommit: options.installedCommit,
+        now,
+        updaterPath: options.updaterPath,
+        runSystemd: options.runSystemd,
+        isUnitActive: options.isUnitActive,
+        digest,
+      })
+      options.onReleaseChanged?.()
+    },
+  })
   const readTetherHosts = async (): Promise<TetherHostLike[]> => {
     if (!options.tether) return []
     try {
@@ -982,7 +1021,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     }
   }
 
-  router.on('GET', '/api/collab/release', () => readReleaseStatus(false), { ownerOnly: true })
+  router.on('GET', '/api/collab/release', () => readReleaseStatus(true), { ownerOnly: true })
 
   router.on(
     'POST',
@@ -1002,18 +1041,34 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           now,
         },
       )
+      if (updated.queuedInstall && (updated.mode === 'manual' || updated.mode === 'auto')) {
+        void wakeQueuedCollabInstall(home, options.runSystemd).catch(() =>
+          console.warn('[aico-web] Could not wake the scheduled Aico install'),
+        )
+      }
       options.onReleaseChanged?.()
       return updated
     },
     { ownerOnly: true },
   )
 
-  for (const action of ['check', 'update', 'rollback'] as const) {
+  for (const action of [
+    'check',
+    'update',
+    'rollback',
+    'install-when-idle',
+    'cancel-install',
+  ] as const) {
     router.on(
       'POST',
       `/api/collab/release/${action}`,
       async (ctx) => {
-        const busySessions = await countLocalBusySessions(action !== 'check')
+        const guarded = action === 'update' || action === 'rollback'
+        const busySessions = guarded ? await countLocalBusySessions(true) : 0
+        const digest =
+          action !== 'check' && action !== 'rollback'
+            ? objectBody(await ctx.body()).digest
+            : undefined
         const op = await dispatchCollabReleaseOp(action, {
           home,
           hostName,
@@ -1025,6 +1080,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           updaterPath: options.updaterPath,
           runSystemd: options.runSystemd,
           isUnitActive: options.isUnitActive,
+          digest,
         })
         options.onReleaseChanged?.()
         sendJson(ctx.res, 202, { op })
@@ -1196,7 +1252,10 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           ? currentUsers.map((u, i) => (i === existingIdx ? nextRecord : u))
           : [...currentUsers, nextRecord]
       persistUsers(updatedUsers)
-      if (existingIdx >= 0) options.onUserChanged?.(email)
+      if (existingIdx >= 0) {
+        maintenance.clear(email)
+        options.onUserChanged?.(email)
+      }
 
       // Option 1A: automatically sync Cloudflare Access email + optional peer tunnel.
       let cloudflareResult: {
@@ -1321,6 +1380,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
           ? { email: current.email, name: nextName, role: nextRole }
           : { email: current.email, name: nextName, role: nextRole, permissions: nextPermissions }
       persistUsers(currentUsers.map((u, i) => (i === idx ? updated : u)))
+      maintenance.clear(targetEmail)
       options.onUserChanged?.(targetEmail)
       return {
         user: { ...updated, permissions: resolvePermissions(updated.role, updated.permissions) },
@@ -1342,6 +1402,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
         if (ownerCount <= 1) throw new HttpError(409, 'Cannot revoke the last owner')
       }
       persistUsers(currentUsers.filter((u) => u.email.toLowerCase() !== targetEmail))
+      maintenance.clear(targetEmail)
       options.onUserChanged?.(targetEmail)
 
       // Revoke all invites for this email, unpin both enrolled_device and device_slug,
@@ -1849,4 +1910,5 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
     },
     { collaborator: true },
   )
+  return maintenance.exchange
 }

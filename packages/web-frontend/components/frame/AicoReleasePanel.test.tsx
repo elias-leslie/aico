@@ -31,6 +31,8 @@ function makeGuestRelease(
     installedSequence: 2,
     available: '3-abcd1234ef56',
     availableCommit: 'abcd1234ef567890abcd1234ef567890abcd1234',
+    availableDigest: 'a'.repeat(64),
+    queuedInstall: null,
     pinReason: null,
     pinnedVersion: null,
     canRollback: true,
@@ -167,6 +169,54 @@ describe('AicoReleasePanel', () => {
     vi.useRealTimers()
     vi.unstubAllGlobals()
     resetAicoReleaseForTest()
+  })
+
+  it('schedules the verified release while busy and cancels the saved selection', async () => {
+    const digest = 'b'.repeat(64)
+    let status = makeGuestRelease({ availableDigest: digest, busySessions: 1 })
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (url === '/api/collab/release') return Response.json(status)
+        const action = url.split('/').pop()
+        if (action === 'install-when-idle' || action === 'cancel-install') {
+          expect(JSON.parse(String(init?.body))).toEqual({ digest })
+          status = makeGuestRelease({
+            busySessions: 1,
+            queuedInstall:
+              action === 'install-when-idle'
+                ? { id: '3-abcd1234ef56', digest }
+                : null,
+          })
+          return Response.json({
+            op: {
+              id: action,
+              action,
+              status: 'done',
+              startedAt: '2026-12-16T12:00:00Z',
+            },
+          })
+        }
+        return Response.json({}, { status: 404 })
+      },
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    render(<AicoReleasePanel open />)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Install when idle' }),
+    )
+    expect(
+      await screen.findByText('Install scheduled for 3-abcd1234ef56'),
+    ).toBeVisible()
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Cancel scheduled install' }),
+    )
+    expect(
+      await screen.findByRole('button', { name: 'Install when idle' }),
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Cancel scheduled install' }),
+    ).toBeNull()
   })
 
   it('renders source SHA, sequence, team rules, and handles Auto / Manual / Pin (+ reason) switching', async () => {

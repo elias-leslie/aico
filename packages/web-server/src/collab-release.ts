@@ -50,9 +50,16 @@ export interface AicoTeamBaselineStatus {
   toolkitHash: string | null
 }
 
+export type AicoReleaseAction =
+  | 'check'
+  | 'update'
+  | 'rollback'
+  | 'install-when-idle'
+  | 'cancel-install'
+
 export interface AicoReleaseOp {
   id: string
-  action: 'check' | 'update' | 'rollback'
+  action: AicoReleaseAction
   startedAt: string
   finishedAt?: string | null
   status: 'running' | 'done' | 'failed'
@@ -73,6 +80,8 @@ export interface AicoReleaseStatus {
   installedSequence: number | null
   available: string | null
   availableCommit: string | null
+  availableDigest: string | null
+  queuedInstall: { id: string; digest: string } | null
   /** Local owner-only pin note (<=160 chars, never exported over collaborator /sync/hello). */
   pinReason: string | null
   pinnedVersion: string | null
@@ -155,6 +164,9 @@ export interface CollabReleaseOpOptions extends CollabReleaseStatusOptions {
   now?: () => number
   updaterPath?: string
   runSystemd?: SystemdRunner
+  digest?: unknown
+  /** Recheck a delegated request after any asynchronous preflight. */
+  authorize?: () => void
   /** Optional injectable daemon-reload seam for unit migration tests. */
   reloadDaemon?: (command: string, argv: readonly string[]) => void
   /** Optional unit-liveness check (returns false only when definitely dead after crash/reboot). */
@@ -207,6 +219,7 @@ const VALID_STATES = new Set<AicoReleaseState>([
   'Fault',
 ])
 const COMMIT_RE = /^[0-9a-f]{40}$/
+const DIGEST_RE = /^[0-9a-f]{64}$/
 const RELEASE_ID_RE = /^(\d+)-[0-9a-f]{12}$/
 const AVAILABLE_RE = /^[A-Za-z0-9._-]{1,64}$/
 const HOST_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/
@@ -671,7 +684,11 @@ function readActiveOp(home: string): AicoReleaseOp | null {
     if (
       !id ||
       !startedAt ||
-      (action !== 'check' && action !== 'update' && action !== 'rollback') ||
+      (action !== 'check' &&
+        action !== 'update' &&
+        action !== 'rollback' &&
+        action !== 'install-when-idle' &&
+        action !== 'cancel-install') ||
       (status !== 'running' && status !== 'done' && status !== 'failed')
     ) {
       return null
@@ -694,6 +711,25 @@ function readActiveOp(home: string): AicoReleaseOp | null {
   } catch {
     return null
   }
+}
+
+function readQueuedInstall(home: string): AicoReleaseStatus['queuedInstall'] {
+  const path = join(stateDirOf(home), 'queued-install.json')
+  try {
+    if (!lstatSync(path).isFile()) return null
+    const { id, digest } = JSON.parse(readFileSync(path, 'utf8'))
+    if (
+      typeof id === 'string' &&
+      RELEASE_ID_RE.test(id) &&
+      typeof digest === 'string' &&
+      DIGEST_RE.test(digest)
+    ) {
+      return { id, digest }
+    }
+  } catch {
+    // Absent or unreadable queue.
+  }
+  return null
 }
 
 function readPeerOp(home: string, host: string): LinkedPeerOp | null {
@@ -764,10 +800,11 @@ export function collabReleaseStatus(
       : parseSequence(installed)
   const canRollback = Boolean(currentObj && Object.hasOwn(activeDoc, 'previous'))
   const pin = readLocalPinState(home, enabled)
+  const queuedInstall = enabled ? readQueuedInstall(home) : null
 
   const base: Omit<
     AicoReleaseStatus,
-    'state' | 'detail' | 'available' | 'availableCommit' | 'checkedAt'
+    'state' | 'detail' | 'available' | 'availableCommit' | 'availableDigest' | 'checkedAt'
   > = {
     platform,
     enabled,
@@ -780,6 +817,7 @@ export function collabReleaseStatus(
     pinnedVersion: pin.pinnedVersion,
     canRollback,
     busySessions,
+    queuedInstall: queuedInstall?.id === installed ? null : queuedInstall,
     team,
     activeOp,
   }
@@ -790,6 +828,7 @@ export function collabReleaseStatus(
       state: 'Fault',
       available: null,
       availableCommit: null,
+      availableDigest: null,
       checkedAt: null,
       detail: 'Release pin or mode state is malformed or unreadable.',
     }
@@ -812,6 +851,9 @@ export function collabReleaseStatus(
   const rawAvailCommit = text(cachedRow?.availableCommit)
   const cachedAvailableCommit =
     rawAvailCommit && COMMIT_RE.test(rawAvailCommit) ? rawAvailCommit : null
+  const rawAvailDigest = text(cachedRow?.availableDigest)
+  const cachedAvailableDigest =
+    rawAvailDigest && DIGEST_RE.test(rawAvailDigest) ? rawAvailDigest : null
   const cachedCheckedAt = text(cachedRow?.checkedAt)
 
   if (pin.pinned) {
@@ -822,6 +864,7 @@ export function collabReleaseStatus(
       state: 'Pinned',
       available: enabled && keepCached ? cachedAvailable : null,
       availableCommit: enabled && keepCached ? cachedAvailableCommit : null,
+      availableDigest: enabled && keepCached ? cachedAvailableDigest : null,
       checkedAt: enabled && keepCached ? cachedCheckedAt : null,
       detail: pinDetail,
     }
@@ -833,6 +876,7 @@ export function collabReleaseStatus(
       state: 'Disabled',
       available: null,
       availableCommit: null,
+      availableDigest: null,
       checkedAt: null,
       detail: 'Automatic updates are off.',
     }
@@ -854,6 +898,7 @@ export function collabReleaseStatus(
         detail: sanitizeDetail(text(cachedRow.detail)),
         available: cachedAvailable,
         availableCommit: cachedAvailableCommit,
+        availableDigest: cachedAvailableDigest,
         checkedAt: cachedCheckedAt,
       }
     }
@@ -864,6 +909,7 @@ export function collabReleaseStatus(
     state: 'Fault',
     available: null,
     availableCommit: null,
+    availableDigest: null,
     checkedAt: null,
     detail: 'No verified update status. Run st collab-release check.',
   }
@@ -931,6 +977,7 @@ export function setAicoReleaseMode(
           installedSequence: current.installedSequence,
           available: current.available,
           availableCommit: current.availableCommit,
+          availableDigest: current.availableDigest,
           pinReason: reason,
           pinnedVersion,
           canRollback: current.canRollback,
@@ -1015,6 +1062,7 @@ export function setAicoReleaseMode(
       installedSequence: current.installedSequence,
       available: current.available,
       availableCommit: current.availableCommit,
+      availableDigest: current.availableDigest,
       pinReason: null,
       pinnedVersion: null,
       canRollback: current.canRollback,
@@ -1078,6 +1126,26 @@ function resolveTrustedPeerReleasePath(home: string, override?: string): string 
 const defaultSystemdRunner: SystemdRunner = async (command, argv) => {
   await execFileAsync(command, [...argv], { timeout: 10_000 })
 }
+const startingOps = new Set<string>()
+
+/** Wake the regular updater after a local session ends. The timer also covers restarts. */
+export async function wakeQueuedCollabInstall(
+  home = homedir(),
+  runSystemd = defaultSystemdRunner,
+): Promise<void> {
+  if (!readQueuedInstall(home)) return
+  const enabled =
+    existsSync(join(configDirOf(home), 'collab-release.json')) &&
+    !existsSync(join(stateDirOf(home), 'disabled'))
+  if (!enabled || readLocalPinState(home, enabled).pinned) return
+  await runSystemd('systemctl', [
+    '--user',
+    '--no-ask-password',
+    'start',
+    '--no-block',
+    'aico-collab-release.service',
+  ])
+}
 
 async function defaultIsUnitActive(unit: string): Promise<boolean> {
   try {
@@ -1096,19 +1164,46 @@ async function defaultIsUnitActive(unit: string): Promise<boolean> {
   }
 }
 
+export async function collabReleaseStatusWithLiveOp(
+  home: string,
+  options: CollabReleaseOpOptions,
+): Promise<AicoReleaseStatus> {
+  const status = collabReleaseStatus(home, options)
+  const op = status.activeOp
+  const isUnitActive = options.isUnitActive ?? defaultIsUnitActive
+  if (
+    op?.status !== 'running' ||
+    (op.action !== 'install-when-idle' && op.action !== 'cancel-install') ||
+    startingOps.has(op.id) ||
+    (await isUnitActive(`aico-collab-op-${op.id}.service`))
+  )
+    return status
+  const latest = collabReleaseStatus(home, options)
+  if (latest.activeOp?.id !== op.id || latest.activeOp.status !== 'running') return latest
+  return {
+    ...latest,
+    activeOp: {
+      ...op,
+      status: latest.queuedInstall && op.action === 'install-when-idle' ? 'done' : 'failed',
+      detail: 'The scheduled install operation was interrupted.',
+    },
+  }
+}
+
 /**
- * Dispatch `check`, `update`, or `rollback` strictly as a detached transient systemd user unit
+ * Dispatch an updater action as a detached transient systemd user unit
  * outside `aico-web.service`'s cgroup (`KillMode=control-group`).
  * NEVER uses `--wait`, `--pipe`, `--scope`, `PartOf=aico-web.service`, or a Node child fallback.
  */
 export async function dispatchCollabReleaseOp(
-  action: 'check' | 'update' | 'rollback',
+  action: AicoReleaseAction,
   options: CollabReleaseOpOptions = {},
 ): Promise<AicoReleaseOp> {
   const home = options.home ?? homedir()
   const now = options.now ?? Date.now
   const status = collabReleaseStatus(home, options)
   const pin = readLocalPinState(home, status.enabled)
+  const digest = options.digest
 
   if (action !== 'rollback' && !status.enabled) {
     throw new HttpError(400, 'No signed release channel is configured on this host')
@@ -1116,10 +1211,13 @@ export async function dispatchCollabReleaseOp(
   if (action === 'rollback' && !status.canRollback) {
     throw new HttpError(409, 'There is no earlier release to roll back to')
   }
-  if (pin.corrupt) {
+  if (action !== 'cancel-install' && pin.corrupt) {
     throw new HttpError(409, 'Release pin state is malformed; unpin before running updates')
   }
-  if ((action === 'update' || action === 'rollback') && (status.mode === 'pinned' || pin.pinned)) {
+  if (
+    (action === 'update' || action === 'rollback' || action === 'install-when-idle') &&
+    pin.pinned
+  ) {
     throw new HttpError(409, 'Updates are pinned. Unpin before updating or rolling back.')
   }
   if ((action === 'update' || action === 'rollback') && status.busySessions > 0) {
@@ -1128,16 +1226,29 @@ export async function dispatchCollabReleaseOp(
       `Finish ${status.busySessions} active session${status.busySessions === 1 ? '' : 's'} before ${action === 'update' ? 'updating' : 'rolling back'}`,
     )
   }
+  if (action === 'install-when-idle' || action === 'cancel-install' || digest !== undefined) {
+    if (typeof digest !== 'string' || !DIGEST_RE.test(digest)) {
+      throw new HttpError(422, 'Choose a verified signed release')
+    }
+    const currentDigest =
+      action === 'cancel-install' ? status.queuedInstall?.digest : status.availableDigest
+    if (digest !== currentDigest) {
+      throw new HttpError(409, 'The selected release changed. Refresh Updates and choose again.')
+    }
+  }
 
   const existingOp = readActiveOp(home)
   if (existingOp?.status === 'running') {
     const checkActive = options.isUnitActive ?? defaultIsUnitActive
-    const stillRunning = await checkActive(`aico-collab-op-${existingOp.id}.service`)
+    const stillRunning =
+      startingOps.has(existingOp.id) ||
+      (await checkActive(`aico-collab-op-${existingOp.id}.service`))
     if (stillRunning) {
       throw new HttpError(409, 'Another release operation is already running')
     }
   }
 
+  options.authorize?.()
   const updaterPath = resolveTrustedUpdaterPath(home, options.updaterPath)
   const opFile = opFileOf(home)
   const id = randomBytes(8).toString('hex')
@@ -1148,12 +1259,13 @@ export async function dispatchCollabReleaseOp(
     startedAt: new Date(now()).toISOString(),
     finishedAt: null,
     status: 'running',
-    detail:
-      action === 'check'
-        ? 'Checking for signed Aico releases…'
-        : action === 'update'
-          ? 'Updating Aico… Aico will reconnect once restart finishes.'
-          : 'Rolling back Aico… Aico will reconnect once restart finishes.',
+    detail: {
+      check: 'Checking for signed Aico releases…',
+      update: 'Updating Aico… Aico will reconnect once restart finishes.',
+      rollback: 'Rolling back Aico… Aico will reconnect once restart finishes.',
+      'install-when-idle': 'Preparing the selected Aico release…',
+      'cancel-install': 'Canceling the scheduled install…',
+    }[action],
   }
   writeJsonAtomic(opFile, op, 0o600)
 
@@ -1170,9 +1282,11 @@ export async function dispatchCollabReleaseOp(
     action,
     '--op-file',
     opFile,
+    ...(typeof digest === 'string' ? ['--digest', digest] : []),
   ] as const
 
   const runner = options.runSystemd ?? defaultSystemdRunner
+  startingOps.add(id)
   try {
     await runner('systemd-run', argv)
   } catch {
@@ -1187,6 +1301,8 @@ export async function dispatchCollabReleaseOp(
       0o600,
     )
     throw new HttpError(503, 'Detached systemd user manager is unavailable')
+  } finally {
+    startingOps.delete(id)
   }
   return op
 }

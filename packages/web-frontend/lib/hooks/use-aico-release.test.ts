@@ -25,6 +25,8 @@ function makeStatus(
     installedSequence: 2,
     available: '3-aaaaaabbbbbb',
     availableCommit: 'aaaaaabbbbbbccccccddddddeeeeeeffffff0000',
+    availableDigest: null,
+    queuedInstall: null,
     pinReason: null,
     pinnedVersion: null,
     canRollback: true,

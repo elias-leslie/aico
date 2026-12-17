@@ -47,6 +47,7 @@ import { CollaboratorRow } from './CollaboratorRow'
 import styles from './CollaboratorsPage.module.css'
 import { CollabSyncCard } from './CollabSyncCard'
 import { InviteForm } from './InviteForm'
+import { MaintenancePanel } from './MaintenancePanel'
 
 const PERSONAL_HOSTS = new Set(['davion-sidarli', 'davion-gem', 'aico'])
 
@@ -658,6 +659,7 @@ export function CollaboratorsPage() {
             status={data?.collabStateSync}
             onUpdated={handleStateSyncUpdated}
           />
+          <MaintenancePanel />
         </>
       )}
     </div>

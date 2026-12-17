@@ -23,6 +23,8 @@ PIN_FILE = HOME / ".config/aico/release-pin.json"
 STATE = HOME / ".local/state/aico/collab-release"
 MODE_FILE = STATE / "mode.json"
 OP_FILE = STATE / "op.json"
+QUEUED_INSTALL = STATE / "queued-install.json"
+QUEUED_ASSET = STATE / "queued-install.tar.gz"
 BASE = HOME / ".local/lib/aico/collab"
 CURRENT = BASE / "current"
 UNITS = HOME / ".config/systemd/user"
@@ -104,6 +106,14 @@ def atomic(path, body, mode=0o600):
         os.fsync(out.fileno())
     os.chmod(out.name, mode)
     os.replace(out.name, path)
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def write(path, value, mode=0o600):
@@ -663,67 +673,120 @@ def enforce_pin_unlocked(action):
     return None
 
 
-def follow(action, active, temp):
+def queued_install():
+    row = read(QUEUED_INSTALL)
+    if not row:
+        return None
+    require(isinstance(row, dict) and parse_sequence(row.get("id")) is not None
+            and isinstance(row.get("digest"), str) and re.fullmatch(r"[0-9a-f]{64}", row["digest"]),
+            "The queued install receipt is invalid. Cancel it and check for updates again.")
+    return row
+
+
+def clear_queued_install():
+    QUEUED_INSTALL.unlink(missing_ok=True)
+    QUEUED_ASSET.unlink(missing_ok=True)
+    sync_dir(STATE)
+
+
+def verified_asset(asset, release):
+    require(asset.is_file() and not asset.is_symlink() and asset.stat().st_size == release["size"]
+            and digest(asset) == release["sha256"], "Downloaded release failed its size or SHA-256 check.")
+
+
+def follow(action, active, temp, selected_digest=None):
     current = active.get("current")
     installed = current and current["id"]
     if action == "rollback":
         enforce_pin_unlocked("rollback")
         require(current and "previous" in active, "There is no earlier release to restore.")
         if busy():
-            return "Deferred", installed, None, "Close live Tether sessions before rollback."
+            return "Deferred", {"available": installed}, "Close live Tether sessions before rollback."
         previous = active.get("previous")
         updated = dict(active, current=previous, held=installed)
         del updated["previous"]
+        clear_queued_install()
         activate(active, updated)
-        return "Ready to update", installed, current.get("commit"), "Previous version restored. Waiting for a newer release."
-    if action == "update":
-        pinned = enforce_pin_unlocked("update")
-        if pinned is not None:
-            prior = read(STATE / "status.json")
-            detail = (f"Updates are pinned: {pinned['pinReason']}"
-                      if pinned["pinReason"] else "Updates are pinned. Unpin before updating.")
-            return "Pinned", prior.get("available"), prior.get("availableCommit"), detail
+        return ("Ready to update", {"available": installed, "availableCommit": current.get("commit")},
+                "Previous version restored. Waiting for a newer release.")
+    if action != "check" and enforce_pin_unlocked("update") is not None:
+        prior = status()
+        available = {k: prior[k] for k in ("available", "availableCommit", "availableDigest")}
+        return "Pinned", available, prior["detail"]
     config = validate(read(CONFIG))
-    fetch = channel(config)
-    fetch(MANIFEST, temp / MANIFEST)
-    envelope = read(temp / MANIFEST)
+    queued = (queued_install() or {}) if action != "check" else {}
+    resume = action == "install-queued"
+    if resume:
+        require(queued, "There is no queued install.")
+        envelope = queued["envelope"]
+        selected_digest = queued["digest"]
+    else:
+        fetch = channel(config)
+        fetch(MANIFEST, temp / MANIFEST)
+        envelope = read(temp / MANIFEST)
     release = verify(envelope, config["keys"], temp)
     sequence = release["sequence"]
     sha = release["sha256"]
     commit = release["commit"]
     candidate = f"{sequence}-{commit[:12]}"
+    payload_digest = hashlib.sha256(envelope["payload"].encode()).hexdigest()
+    require(selected_digest is None or payload_digest == selected_digest,
+            "The signed release changed. Check for updates and select the release again.")
+    require(not resume or queued["id"] == candidate, "The queued install receipt does not match the signed release.")
     require(sequence > active.get("sequence", 0)
             or (sequence == active.get("sequence") and sha == active.get("sha256")
                 and candidate == active.get("id")), "Stale or conflicting release sequence.")
+    available = {"available": candidate, "availableCommit": commit}
     pin_state = read_pin_state()
     if installed == candidate:
         require(CURRENT.resolve() == BASE / "releases" / current["folder"] and CURRENT.is_dir(),
                 "The installed release pointer has changed.")
+        if queued and queued["digest"] == payload_digest:
+            clear_queued_install()
         if pin_state["pinned"] and not pin_state["corrupt"]:
             detail = (f"Pinned: {pin_state['pinReason']}"
                       if pin_state["pinReason"] else "Updates are pinned.")
-            return "Pinned", candidate, commit, detail
-        return "Current", candidate, commit, "The installed version matches the signed release."
+            return "Pinned", available, detail
+        return "Current", available, "The installed version matches the signed release."
     if candidate == active.get("held"):
+        if resume:
+            clear_queued_install()
         if pin_state["pinned"] and not pin_state["corrupt"]:
             detail = (f"Pinned: {pin_state['pinReason']}"
                       if pin_state["pinReason"] else "Updates are pinned.")
-            return "Pinned", candidate, commit, detail
-        return "Ready to update", candidate, commit, "Rolled back locally. Waiting for a newer release."
+            return "Pinned", available, detail
+        return "Ready to update", available, "Rolled back locally. Waiting for a newer release."
+    available["availableDigest"] = payload_digest
     if action == "check":
         if pin_state["corrupt"]:
             raise Fault("Release pin or mode state is unreadable or malformed. Run 'mode manual' or 'mode auto' to reset.")
         if pin_state["pinned"]:
             detail = (f"Pinned: {pin_state['pinReason']}"
                       if pin_state["pinReason"] else "Updates are pinned; newer release verified.")
-            return "Pinned", candidate, commit, detail
-        return "Ready to update", candidate, commit, "Verified a newer signed manifest."
+            return "Pinned", available, detail
+        return "Ready to update", available, "Verified a newer signed manifest."
+    if action == "install-when-idle":
+        require(not queued or queued["digest"] == payload_digest,
+                "Cancel the existing queued install before selecting another release.")
+        if not queued:
+            asset = temp / "payload"
+            fetch(f"{sha}.tar.gz", asset)
+            verified_asset(asset, release)
+            with asset.open("rb") as archive:
+                os.fsync(archive.fileno())
+            asset.replace(QUEUED_ASSET)
+            write(QUEUED_INSTALL, {"id": candidate, "digest": payload_digest, "envelope": envelope})
+            sync_dir(STATE)
+        resume = True
+    if action == "update" and queued:
+        require(queued["digest"] == payload_digest, "Cancel the queued install before selecting a different release.")
+        resume = True
     if busy():
-        return "Deferred", candidate, commit, "Waiting for live Tether sessions to finish."
-    asset = temp / "payload"
-    fetch(f"{sha}.tar.gz", asset)
-    require(asset.stat().st_size == release["size"] and digest(asset) == sha,
-            "Downloaded release failed its size or SHA-256 check.")
+        return "Deferred", available, "Waiting for live Tether sessions to finish."
+    asset = QUEUED_ASSET if resume else temp / "payload"
+    if not resume:
+        fetch(f"{sha}.tar.gz", asset)
+    verified_asset(asset, release)
     releases = BASE / "releases"
     releases.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(dir=releases, prefix=candidate + "-"))
@@ -731,11 +794,17 @@ def follow(action, active, temp):
         extract(asset, root)
         build(root, release, guest=True)
         write(root / MANIFEST, envelope)
+    except ERRORS:
+        if resume:
+            clear_queued_install()
+        shutil.rmtree(root)
+        raise
+    try:
         if busy():
-            return "Deferred", candidate, commit, "A session started during the build. Update deferred."
+            return "Deferred", available, "A session started during the build. Update deferred."
         # Re-check pin right before activation under the lock.
         if enforce_pin_unlocked("update") is not None:
-            return "Pinned", candidate, commit, "Updates were pinned during the build. Activation skipped."
+            return "Pinned", available, "Updates were pinned during the build. Activation skipped."
         updated = {
             "current": {
                 "id": candidate,
@@ -748,11 +817,19 @@ def follow(action, active, temp):
             "sha256": sha,
             "id": candidate,
         }
-        activate(active, updated)
+        try:
+            activate(active, updated)
+        except ERRORS:
+            if resume and not (STATE / "pending.json").exists():
+                clear_queued_install()
+            raise
+        if resume:
+            clear_queued_install()
     finally:
         if root != CURRENT.resolve() and not (STATE / "pending.json").exists():
             shutil.rmtree(root)
-    return "Current", candidate, commit, "Installed and verified Aico, Tether and the native guard."
+    del available["availableDigest"]
+    return "Current", available, "Installed and verified Aico, Tether and the native guard."
 
 
 def enabled():
@@ -781,6 +858,16 @@ def status():
         if isinstance(raw_avail_commit, str) and re.fullmatch(r"[0-9a-f]{40}", raw_avail_commit)
         else None
     )
+    raw_avail_digest = result.get("availableDigest")
+    available_digest = (
+        raw_avail_digest
+        if isinstance(raw_avail_digest, str) and re.fullmatch(r"[0-9a-f]{64}", raw_avail_digest)
+        else None
+    )
+    try:
+        queued = queued_install() if is_enabled else None
+    except ERRORS:
+        queued = None
     checked_at = result.get("checkedAt") if isinstance(result.get("checkedAt"), str) else None
     state = result.get("state") if isinstance(result.get("state"), str) else None
     detail = result.get("detail") if isinstance(result.get("detail"), str) else ""
@@ -798,6 +885,7 @@ def status():
         detail = "Automatic updates are off."
         available = None
         available_commit = None
+        available_digest = None
         checked_at = None
 
     return {
@@ -810,6 +898,9 @@ def status():
         "installedSequence": installed_sequence,
         "available": available,
         "availableCommit": available_commit,
+        "availableDigest": available_digest,
+        "queuedInstall": {k: queued[k] for k in ("id", "digest")}
+        if queued and queued["id"] != installed else None,
         "pinReason": pin["pinReason"],
         "pinnedVersion": pin["pinnedVersion"],
         "canRollback": can_rollback,
@@ -931,6 +1022,7 @@ def execute(args):
                     if enabled():
                         systemctl("disable", "--now", *TRIGGERS)
                         atomic(STATE / "disabled", b"")
+                        clear_queued_install()
                         write(STATE / "status.json", status())
                     result = status()
                     return result
@@ -949,11 +1041,30 @@ def execute(args):
                         }
                         return result
                 effective_action = args.action
+                selected_digest = getattr(args, "digest", None)
+                if args.action == "cancel-install":
+                    require(QUEUED_INSTALL.is_file(), "There is no queued install to cancel.")
+                    if selected_digest:
+                        queued = queued_install() or {}
+                        require(queued.get("digest") == selected_digest,
+                                "The queued install changed. Refresh its status before canceling.")
+                    clear_queued_install()
+                    result = status()
+                    if result["state"] == "Deferred" and result["availableDigest"]:
+                        result["state"] = "Ready to update"
+                        result["detail"] = "Verified a newer signed manifest."
+                    write(STATE / "status.json", result)
+                    result = dict(result, canceled=True, detail="Scheduled install canceled.")
+                    return result
+                if args.action == "install-when-idle":
+                    selected_digest = selected_digest or status()["availableDigest"]
+                    require(selected_digest, "Run check to select a signed release first.")
                 if args.action == "enable":
                     enable_mode = getattr(args, "mode", "manual") or "manual"
                     require(enable_mode in ("manual", "auto"), "Enable mode must be manual or auto.")
                     pinned = enforce_pin_unlocked("enable")
                     install_schedule(read(args.config))
+                    clear_queued_install()
                     (STATE / "disabled").unlink(missing_ok=True)
                     # Enrollment can change the channel. Only an explicit mode change can unpin.
                     if pinned is None:
@@ -974,7 +1085,10 @@ def execute(args):
                     if pin["pinned"] or pin["mode"] in ("pinned", "disabled"):
                         result = status()
                         return result
-                    effective_action = "check" if pin["mode"] == "manual" else "update"
+                    if queued_install():
+                        effective_action = "install-queued"
+                    else:
+                        effective_action = "check" if pin["mode"] == "manual" else "update"
 
                 if not enabled():
                     result = status()
@@ -983,7 +1097,7 @@ def execute(args):
                 pending = STATE / "pending.json"
                 if pending.exists():
                     if read(pending) != active:
-                        require(effective_action != "check",
+                        require(effective_action != "check" or args.action == "timer",
                                 "Interrupted activation. Run the updater to recover.")
                         # An interrupted switch may have left Tether down. If it
                         # came back up, respect sessions started in the meantime.
@@ -995,22 +1109,22 @@ def execute(args):
                         raise Fault("Recovered the previous installation after an interrupted update.")
                     pending.unlink()
                 with tempfile.TemporaryDirectory(dir=STATE) as work:
-                    state, available, available_commit, detail = follow(effective_action, active, Path(work))
+                    state, available, detail = follow(effective_action, active, Path(work), selected_digest)
             except Offline:
-                state, available, available_commit, detail = (
-                    "Offline", None, None, "Release source offline. Keeping the local installation."
+                state, available, detail = (
+                    "Offline", {}, "Release source offline. Keeping the local installation."
                 )
             except ERRORS as exc:
-                state, available, available_commit = "Fault", None, None
+                state, available = "Fault", {}
                 detail = str(exc) if isinstance(exc, Fault) else "Invalid release data or missing guest tools."
             result = dict(
                 status(),
                 state=state,
-                available=available,
-                availableCommit=available_commit,
                 detail=detail,
                 checkedAt=utc_now(),
             )
+            result.update({"available": None, "availableCommit": None, "availableDigest": None})
+            result.update(available)
             write(STATE / "status.json", result)
             return result
     finally:
@@ -1019,8 +1133,10 @@ def execute(args):
             raw_detail = result.get("detail") if isinstance(result, dict) else None
             res_detail = raw_detail if isinstance(raw_detail, str) else "Operation failed."
             failed = res_state in ("Fault", "Offline", "Disabled") or (
-                args.action in ("update", "rollback") and res_state == "Pinned"
+                args.action in ("update", "rollback", "install-when-idle") and res_state == "Pinned"
             )
+            if result and result.get("canceled"):
+                failed = False
             clean_detail = re.sub(r"[\x00-\x1f\x7f]+", " ", res_detail).strip()[:240]
             op_record.update(
                 finishedAt=utc_now(),
@@ -1049,9 +1165,11 @@ def main():
     mode_cmd.add_argument("--reason", default=None)
     for name in ("disable", "status", "timer"):
         actions.add_parser(name)
-    for name in ("check", "update", "rollback"):
+    for name in ("check", "update", "rollback", "install-when-idle", "cancel-install"):
         sub = actions.add_parser(name)
         sub.add_argument("--op-file", type=Path, default=None)
+        if name in ("update", "install-when-idle", "cancel-install"):
+            sub.add_argument("--digest", help="Fingerprint of the selected signed manifest.")
     args = parser.parse_args()
     try:
         result = pack(args) if args.action == "pack" else execute(args)
@@ -1059,7 +1177,7 @@ def main():
         detail = str(exc) if isinstance(exc, Fault) else "Cannot read release inputs or local state."
         result = {"state": "Fault", "detail": detail}
     print(json.dumps(result))
-    return 1 if result.get("state") == "Fault" and args.action != "status" else 0
+    return 1 if result.get("state") == "Fault" and args.action != "status" and not result.get("canceled") else 0
 
 
 if __name__ == "__main__":

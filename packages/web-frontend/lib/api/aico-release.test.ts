@@ -69,6 +69,17 @@ function makePeer(
 }
 
 describe('aico-release pure helpers', () => {
+  it('keeps Updates reachable while a signed install is scheduled', () => {
+    const release = makeRelease({
+      state: 'Deferred',
+      queuedInstall: { id: '4-aaaaaaaaaaaa', digest: 'a'.repeat(64) },
+    })
+    expect(combineUpdateIndicators({ kind: 'hidden' }, release)).toMatchObject({
+      kind: 'available',
+      label: 'Aico install scheduled',
+    })
+  })
+
   it('sanitizes pin reasons to one line, strips control chars, and caps at 160 chars', () => {
     expect(sanitizePinReason('  Staying\non\tv3\x00 during   demo  ')).toBe(
       'Staying on v3 during demo',

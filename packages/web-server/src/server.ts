@@ -14,6 +14,7 @@ import {
   isPhoneHost,
 } from './guard'
 import { type Router, sendJson } from './http'
+import { EXCHANGE, type Exchange } from './maintenance-link'
 import type { StaticSite } from './static'
 import { TERMINAL_PATH, type TerminalHub } from './terminal'
 import { type RequestUser, UserDirectory } from './users'
@@ -33,6 +34,7 @@ export function createWebServer(
   site?: StaticSite,
   access: AccessVerifier = new AccessVerifier(guard.access ?? null),
   users: UserDirectory = new UserDirectory(null),
+  maintenance?: Exchange,
 ): Server {
   // Terminal frames are text, and a seed is a whole screen plus history: deflate
   // shrinks a seed of code about 3.7x (0.74 MB in ~12 ms of zlib's thread
@@ -49,6 +51,12 @@ export function createWebServer(
     if (refused) return sendJson(res, 403, { error: refused })
     const url = new URL(req.url ?? '/', 'http://localhost')
     const phoneHost = isPhoneHost(req.headers.host, guard)
+    if (maintenance && req.url === EXCHANGE && !phoneHost) {
+      void maintenance(req, res).catch(() => {
+        if (!res.headersSent) sendJson(res, 503, { error: 'maintenance_unavailable' })
+      })
+      return
+    }
     access
       .verify(req.headers)
       .then((verified) => {
