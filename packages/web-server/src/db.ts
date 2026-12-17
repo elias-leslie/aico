@@ -987,7 +987,7 @@ export class WebStore {
         // Agent dispatch and reply authority is local to the hub that made the request.
         this.db.exec(`CREATE TABLE IF NOT EXISTS team_agent_requests (
           scope TEXT NOT NULL, message TEXT NOT NULL, request TEXT NOT NULL,
-          room TEXT NOT NULL, email TEXT, session TEXT, generation TEXT, delivered_to TEXT,
+          room TEXT NOT NULL, email TEXT, session TEXT, generation TEXT, delivered_to TEXT, delivery_id TEXT, read_at INTEGER,
           PRIMARY KEY (scope, message)
         )`)
         if (
@@ -998,6 +998,22 @@ export class WebStore {
             .get()
         )
           this.db.exec('ALTER TABLE team_agent_requests ADD COLUMN delivered_to TEXT')
+        if (
+          !this.db
+            .prepare(
+              "SELECT 1 FROM pragma_table_info('team_agent_requests') WHERE name = 'delivery_id'",
+            )
+            .get()
+        )
+          this.db.exec('ALTER TABLE team_agent_requests ADD COLUMN delivery_id TEXT')
+        if (
+          !this.db
+            .prepare(
+              "SELECT 1 FROM pragma_table_info('team_agent_requests') WHERE name = 'read_at'",
+            )
+            .get()
+        )
+          this.db.exec('ALTER TABLE team_agent_requests ADD COLUMN read_at INTEGER')
         // Local grants are outside the replicated schema. Keep existing grants Join-only.
         if (
           !this.db
@@ -2788,10 +2804,38 @@ export class WebStore {
       .run(session, generation, scope, message)
   }
 
-  confirmTeamAgent(scope: string, message: string, target: string) {
+  confirmTeamAgent(scope: string, message: string, target: string, deliveryId: string) {
     this.db
-      .prepare('UPDATE team_agent_requests SET delivered_to=? WHERE scope=? AND message=?')
-      .run(target, scope, message)
+      .prepare(
+        'UPDATE team_agent_requests SET delivered_to=?, delivery_id=? WHERE scope=? AND message=?',
+      )
+      .run(target, deliveryId, scope, message)
+  }
+
+  teamAgentReceipts(scope: string, room: string, email: string | null, messages: string[]) {
+    return this.db
+      .prepare(
+        `SELECT message, CASE WHEN delivered_to IS NOT NULL THEN session END AS session,
+              delivery_id AS delivery, read_at AS readAt FROM team_agent_requests
+       WHERE scope=? AND room=? AND email IS ? AND message IN (SELECT value FROM json_each(?))`,
+      )
+      .all(scope, room, email, JSON.stringify(messages)) as {
+      message: string
+      session: string | null
+      delivery: string | null
+      readAt: number | null
+    }[]
+  }
+
+  markTeamAgentRead(scope: string, message: string, session: string) {
+    return (
+      this.db
+        .prepare(
+          `UPDATE team_agent_requests SET read_at=? WHERE scope=? AND message=? AND session=?
+       AND delivered_to IS NOT NULL AND read_at IS NULL`,
+        )
+        .run(this.wall(), scope, message, session).changes !== 0
+    )
   }
 
   cancelTeamAgent(scope: string, message: string) {
@@ -2842,6 +2886,7 @@ export class WebStore {
     before?: string,
     topic?: string,
     at?: string,
+    search?: string,
   ) {
     const tag = topic ? '[#' + topic + ']' : null
     // A reference to an invisible message must not reveal even its timestamp.
@@ -2859,6 +2904,8 @@ export class WebStore {
       LEFT JOIN project_records AS p ON p.scope=m.scope AND p.version=m.version
       WHERE m.scope=? AND ${teamVisibility}
       ${tag ? "AND (json_extract(m.data,'$.text')=? OR instr(json_extract(m.data,'$.text'),?||char(10))=1)" : ''}
+      ${topic === '' ? "AND substr(json_extract(m.data,'$.text')||char(10),1,instr(json_extract(m.data,'$.text')||char(10),char(10))-1) NOT LIKE '[#%]'" : ''}
+      ${search ? "AND instr(lower(json_extract(m.data,'$.text')),lower(?))>0" : ''}
       ${before ? 'AND (m.at,m.id)<(SELECT at,id FROM team_messages WHERE scope=? AND id=?)' : ''}
       ${at ? 'AND (m.at,m.id)<=(SELECT at,id FROM team_messages WHERE scope=? AND id=?)' : ''}
       ORDER BY m.at DESC,m.id DESC LIMIT ?`)
@@ -2868,6 +2915,7 @@ export class WebStore {
         scope,
         ...viewers(viewer),
         ...(tag ? [tag, tag] : []),
+        ...(search ? [search] : []),
         ...(before ? [scope, before] : []),
         ...(at ? [scope, at] : []),
         limit,

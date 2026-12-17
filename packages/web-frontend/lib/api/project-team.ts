@@ -32,6 +32,8 @@ export interface TeamMessage {
   author: string
   name: string
   agent?: string
+  agentDelivery?: 'queued' | 'delivered' | 'read' | 'dropped' | 'unknown'
+  agentWaiting?: 'busy' | 'input'
   text: string
   attachments: TeamFile[]
   remoteFiles?: { count: number; urls: string[] }

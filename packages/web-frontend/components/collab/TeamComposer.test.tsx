@@ -113,8 +113,8 @@ function setup({
   return { input, enter, type, send, cancel }
 }
 
-it('asks an agent only after selecting a target and submitting the discussion post', async () => {
-  const request = vi.fn().mockResolvedValue(
+function agentRoom(members = team.members) {
+  const request = vi.fn().mockImplementation(async () =>
     Response.json({
       sessions: [
         { id: 'aabb1234', generation: 'generation', name: 'Release helper' },
@@ -126,29 +126,42 @@ it('asks an agent only after selecting a target and submitting the discussion po
   onTestFinished(() => {
     vi.unstubAllGlobals()
   })
-  const { type, enter, send } = setup({
-    current: { ...team, canAskAgent: true },
-    topic: 'Release plan',
-  })
+  return {
+    request,
+    ...setup({
+      current: { ...team, members, canAskAgent: true },
+      topic: 'Release plan',
+    }),
+  }
+}
+
+it('offers a project agent alongside people and asks only after target selection and submission', async () => {
+  const { input, type, enter, send, request } = agentRoom()
+  type('@')
+  const list = screen.getByRole('listbox')
+  expect(within(list).getByRole('option', { name: /@agent/ })).toBeVisible()
+  expect(
+    within(list).getByRole('option', { name: 'Nate Freeman' }),
+  ).toBeVisible()
+  type('@Ag')
+  expect(screen.getByRole('option', { name: /@agent/ })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
   type('@agent')
-  expect(send).not.toHaveBeenCalled()
+  expect(request).not.toHaveBeenCalled()
   enter()
-  await waitFor(() =>
-    expect(send).toHaveBeenCalledWith(
-      expect.objectContaining({
-        action: 'send',
-        text: '[#Release plan]\n@agent',
-      }),
-    ),
-  )
-  type('Check the release')
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Choose a project agent' }),
-  )
+  expect(input).toHaveValue('')
+  expect(screen.getByText(/earlier messages in this discussion/i)).toBeVisible()
   await screen.findByRole('option', { name: 'Release helper' })
   const picker = screen.getByRole('combobox', { name: 'Agent' })
+  expect(picker).toHaveFocus()
   fireEvent.change(picker, { target: { value: 'aabb1234' } })
-  expect(send).toHaveBeenCalledTimes(1)
+  // Native selects fire change on each arrow press. Keep focus for further choices.
+  expect(picker).toHaveFocus()
+  input.focus()
+  type('Check the release')
+  expect(send).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Post and ask agent' }))
   await waitFor(() =>
     expect(send).toHaveBeenLastCalledWith(
@@ -163,6 +176,69 @@ it('asks an agent only after selecting a target and submitting the discussion po
     '/api/projects/app/team/agents?roomId=current-room',
     expect.anything(),
   )
+})
+
+it('accepts a clicked agent suggestion in a solo room without losing text or posting', async () => {
+  const { input, type, send } = agentRoom([team.members[0]])
+  type('Check @ag')
+  fireEvent.click(screen.getByRole('option', { name: /@agent/ }))
+  expect(input).toHaveValue('Check ')
+  expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled()
+  await screen.findByRole('option', { name: 'Start a new agent' })
+  fireEvent.change(screen.getByRole('combobox', { name: 'Agent' }), {
+    target: { value: 'fresh' },
+  })
+  expect(
+    screen.getByRole('button', { name: 'Post and ask agent' }),
+  ).toBeEnabled()
+  expect(send).not.toHaveBeenCalled()
+})
+
+it('lets the sender keep typing after @agent space and explicitly return to Team only', async () => {
+  const { input, type, enter, send } = agentRoom()
+  input.focus()
+  type('@agent')
+  type('@agent ')
+  expect(input).toHaveValue('')
+  expect(input).toHaveFocus()
+  type('Is this live?')
+  enter()
+  expect(send).not.toHaveBeenCalled()
+  const picker = screen.getByRole('combobox', { name: 'Agent' })
+  fireEvent.change(picker, { target: { value: '' } })
+  expect(screen.queryByRole('combobox')).toBeNull()
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'send',
+        text: '[#Release plan]\nIs this live?',
+        notify: [],
+      }),
+    ),
+  )
+})
+
+it('keeps @agent literal on dismissal and retains the toolbar shortcut', async () => {
+  const { input, type, enter, send, request } = agentRoom()
+  type('@agent')
+  fireEvent.keyDown(input, { key: 'Escape' })
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'send',
+        text: '[#Release plan]\n@agent',
+      }),
+    ),
+  )
+  expect(request).not.toHaveBeenCalled()
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Choose a project agent' }),
+  )
+  expect(
+    await screen.findByRole('option', { name: 'Release helper' }),
+  ).toBeVisible()
 })
 
 it('suggests only other room members and selects the highlighted notification with the keyboard', async () => {
@@ -507,4 +583,42 @@ it('uses the uploaded Team attachment ID in the review and preserves it across a
   expect(
     fetch.mock.calls.filter(([url]) => String(url).includes('/files?')),
   ).toHaveLength(1)
+})
+
+it('keeps dictated items in one Team post, including a multiline insertion and an empty last item', async () => {
+  const { input, enter, type, send } = setup()
+  const list = screen.getByRole('button', { name: 'Numbered list' })
+  fireEvent.click(list)
+  expect(input.value).toBe('1. ')
+  expect(input.selectionStart).toBe(3)
+  type('1. Homepage')
+  enter()
+  expect(input.value).toBe('1. Homepage\n2. ')
+  type(input.value + 'Contact page\nSample profile')
+  expect(input.value).toBe('1. Homepage\n2. Contact page\n3. Sample profile')
+  enter()
+  expect(send).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+  await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+  expect(send).toHaveBeenCalledWith(
+    expect.objectContaining({
+      text: '1. Homepage\n2. Contact page\n3. Sample profile',
+    }),
+  )
+  await waitFor(() => expect(input.value).toBe(''))
+  expect(list.getAttribute('aria-pressed')).toBe('false')
+})
+
+it('turns an existing draft into a list and restores normal Enter without sending during composition', () => {
+  const { input, enter, type, send } = setup()
+  type('One\nTwo')
+  const list = screen.getByRole('button', { name: 'Numbered list' })
+  fireEvent.click(list)
+  expect(input.value).toBe('1. One\n2. Two')
+  fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+  expect(input.value).toBe('1. One\n2. Two')
+  fireEvent.click(list)
+  expect(input.value).toBe('One\nTwo')
+  enter()
+  expect(send).toHaveBeenCalledTimes(1)
 })

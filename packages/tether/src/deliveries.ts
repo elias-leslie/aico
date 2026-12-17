@@ -64,7 +64,7 @@ export interface Delivery {
   via: DeliveryVia | null
 }
 
-interface RawDelivery {
+type RawDelivery = {
   id: string
   session_id: string
   source: string
@@ -95,20 +95,46 @@ export class DeliveryLog {
     for (const row of rows) update.run(now, via, row.id)
   }
 
-  get(id: string): Delivery | undefined {
-    const raw = this.db.prepare('SELECT * FROM deliveries WHERE id = ?').get(id) as
-      | RawDelivery
-      | undefined
-    return raw
-      ? {
-          id: raw.id,
-          sessionId: raw.session_id,
-          source: raw.source,
-          queuedAt: raw.queued_at,
-          deliveredAt: raw.delivered_at,
-          via: raw.via,
-        }
-      : undefined
+  get(id: string): Delivery | undefined
+  /** A page of exact receipts. Older clients kept only session + source.
+   * A repeated source is ambiguous even if its newest line was delivered. */
+  get(refs: string[]): Delivery[]
+  get(refs: string | string[]): Delivery | Delivery[] | undefined {
+    const unpack = (row: RawDelivery): Delivery => ({
+      id: row.id,
+      sessionId: row.session_id,
+      source: row.source,
+      queuedAt: row.queued_at,
+      deliveredAt: row.delivered_at,
+      via: row.via,
+    })
+    if (typeof refs === 'string') {
+      const row = this.db.prepare('SELECT * FROM deliveries WHERE id = ?').get(refs) as
+        | RawDelivery
+        | undefined
+      return row && unpack(row)
+    }
+    const ids = refs.filter((ref) => DELIVERY_ID.test(ref))
+    const pairs = refs.filter((ref) => !DELIVERY_ID.test(ref))
+    const found = ids.length
+      ? (this.db
+          .prepare('SELECT * FROM deliveries WHERE id IN (SELECT value FROM json_each(?))')
+          .all(JSON.stringify(ids)) as RawDelivery[])
+      : []
+    if (pairs.length) {
+      // One pass for all legacy references. The indexed ID path above
+      // needs no source scan when every caller has kept its receipt.
+      const legacy = this.db
+        .prepare(
+          `SELECT * FROM deliveries
+         WHERE (session_id, source) IN (
+           SELECT substr(value,1,8), substr(value,10) FROM json_each(?)
+         ) GROUP BY session_id, source HAVING count(*) = 1`,
+        )
+        .all(JSON.stringify(pairs)) as RawDelivery[]
+      found.push(...legacy)
+    }
+    return found.map(unpack)
   }
 }
 
@@ -128,6 +154,7 @@ export function deliverySource(value: unknown): string | null {
 }
 
 export interface DeliveryRouteDeps {
+  heldReason?(sessionId: string): string | null
   log: () => DeliveryLog | null
   exists(id: string): boolean
   /** A session that takes delivery lines: an agent Tether delivers to. */
@@ -198,6 +225,20 @@ export function registerDeliveryRoutes(router: Router, deps: DeliveryRouteDeps):
   const session = (id: string | undefined): string => {
     if (!id || !SESSION_ID.test(id) || !deps.exists(id)) throw new HttpError(404, 'not_found')
     return id
+  }
+  const status = (delivery: Delivery) => {
+    const pending = delivery.deliveredAt === null && deps.pending(delivery.id)
+    const reason = pending && deps.heldReason?.(delivery.sessionId)
+    // Only export the broad category, never scheduler diagnostics, draft
+    // contents, state sources or the text of any queued line.
+    const waiting =
+      reason &&
+      (reason === 'the input line holds a draft' || reason.startsWith('someone typed in '))
+        ? 'input'
+        : reason && reason.startsWith('the agent is ')
+          ? 'busy'
+          : undefined
+    return { ...deliveryJson(delivery, pending), waiting }
   }
   router
     .add('POST', '/v1/sessions/:id/deliveries', async (req, res, params) => {
@@ -287,11 +328,28 @@ export function registerDeliveryRoutes(router: Router, deps: DeliveryRouteDeps):
       if (!deps.receiver(id)) throw new HttpError(409, 'delivery_unsupported')
       sendJson(res, 200, { taken: deps.confirmRide(id, token) })
     })
+    .add('GET', '/v1/deliveries', (_req, res, _params, query) => {
+      const refs = query.getAll('ref')
+      if (
+        !refs.length ||
+        refs.length > 100 ||
+        refs.some(
+          (ref) =>
+            !DELIVERY_ID.test(ref) &&
+            !(SESSION_ID.test(ref.slice(0, 8)) && ref[8] === ':' && deliverySource(ref.slice(9))),
+        )
+      )
+        throw new HttpError(400, 'invalid_query', {
+          field: 'ref',
+          detail: 'One page of delivery IDs or session:source pairs',
+        })
+      sendJson(res, 200, { items: current().get(refs).map(status) })
+    })
     .add('GET', '/v1/deliveries/:deliveryId', (_req, res, params) => {
       const id = params.deliveryId
       const delivery = id && DELIVERY_ID.test(id) ? current().get(id) : undefined
       if (!delivery) throw new HttpError(404, 'not_found')
-      sendJson(res, 200, deliveryJson(delivery, deps.pending(delivery.id)))
+      sendJson(res, 200, status(delivery))
     })
     .add('GET', '/v1/sessions/:id/due', async (_req, res, params, query) => {
       const id = session(params.id)

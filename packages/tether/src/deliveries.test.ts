@@ -375,6 +375,7 @@ describe('delivery routes', () => {
         return { withdrawn: withdrawn.length, sending }
       },
       pending: (id) => wakes.get(id) !== undefined,
+      heldReason: (id) => scheduler.heldReason(id),
       pull: (id, ms, aborted) => scheduler.pull(id, ms, aborted),
       now: () => clock.now,
     })
@@ -400,6 +401,43 @@ describe('delivery routes', () => {
     })
     return { status: response.status, body: (await response.json()) as Record<string, unknown> }
   }
+
+  it('reports queued and delivered receipts without taking lines or exposing prompts', async () => {
+    const post = (source: string) =>
+      call('POST', `/v1/sessions/${SESSION}/deliveries`, { source, line: 'Private line' })
+    const one = await post('team:one')
+    await post('team:two')
+    const path = `/v1/deliveries?ref=${one.body.id}&ref=${SESSION}:team:two`
+    state.empty = false
+    scheduler.start()
+    await scheduler.tick()
+    const held = await call('GET', path)
+    expect(held.body.items).toMatchObject([
+      { source: 'team:one', state: 'queued', waiting: 'input' },
+      { source: 'team:two', state: 'queued', waiting: 'input' },
+    ])
+    expect(JSON.stringify(held.body)).not.toContain('Private')
+    expect(wakes.forSession(SESSION)).toHaveLength(2)
+    state.idle = false
+    await scheduler.tick()
+    expect((await call('GET', '/v1/deliveries/' + one.body.id)).body.waiting).toBe('busy')
+    state.empty = state.idle = true
+    await scheduler.tick()
+    expect((await call('GET', path)).body.items).toMatchObject([
+      { source: 'team:one', state: 'delivered' },
+      { source: 'team:two', state: 'delivered' },
+    ])
+    await post('team:two')
+    expect((await call('GET', path)).body.items).toMatchObject([{ source: 'team:one' }])
+    expect((await call('GET', '/v1/deliveries?ref=' + SHELL + ':team:one')).body.items).toEqual([])
+    for (const query of [
+      '',
+      '?ref=team:one',
+      '?ref=' + SESSION + ':ask:abc',
+      '?ref=123456789abc' + '&ref=123456789abc'.repeat(100),
+    ])
+      expect((await call('GET', '/v1/deliveries' + query)).status).toBe(400)
+  })
 
   it('coalesces inbox notices and reports delivery only after a native pull', async () => {
     const queued = await call('POST', `/v1/sessions/${SESSION}/deliveries`, {

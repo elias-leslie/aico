@@ -50,6 +50,40 @@ const delivery = {
   local: 'Sent',
 }
 
+function AgentDelivery({ message }: { message: TeamMessage }) {
+  const state = message.agentDelivery
+  if (!state) return null
+  const labels = {
+    queued: 'Queued for agent',
+    delivered: 'Delivered to session',
+    read: 'Read by agent',
+    dropped: 'Agent delivery interrupted',
+    unknown: 'Agent delivery unconfirmed',
+  }
+  const detail = {
+    queued:
+      message.agentWaiting === 'busy'
+        ? 'Waiting for the agent to finish its current turn.'
+        : message.agentWaiting === 'input'
+          ? 'Waiting for a clear prompt so the request won’t interrupt typing.'
+          : 'Waiting for the session to accept input.',
+    delivered:
+      'The request reached the session. The agent hasn’t confirmed a read.',
+    read: 'The agent opened this request or replied through Team.',
+    dropped: 'The session stopped accepting the request before delivery.',
+    unknown: 'Aico couldn’t confirm whether this request reached the session.',
+  }
+  return (
+    <small
+      className={styles.agentDelivery}
+      data-state={state}
+      title={detail[state]}
+    >
+      {labels[state]}
+    </small>
+  )
+}
+
 function FileTile({
   item,
   project,
@@ -793,10 +827,14 @@ export function TeamMessages({
                       )}
                       {mine &&
                         (!joined ||
+                          message.agentDelivery ||
                           message.state !== prev?.state ||
                           message.state === 'saved') && (
                           <small>{delivery[message.state]}</small>
                         )}
+                      {mine && message.agentDelivery && (
+                        <AgentDelivery message={message} />
+                      )}
                       {message.notified && <b>Mentioned you</b>}
                     </header>
                     {text && <MessageText text={text} />}

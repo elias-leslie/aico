@@ -190,8 +190,8 @@
   {
     "surface": "st.team.agent-read",
     "tier": "reference",
-    "cmd": "st -P PROJECT team read --at MESSAGE_ID --agent",
-    "when": "read the Team request addressed to this local agent session"
+    "cmd": "st -P PROJECT team read --at MESSAGE_ID --agent [--search TEXT] [--before MESSAGE_ID]",
+    "when": "read an addressed request and recent posts, search its discussion or page back with nextBefore"
   },
   {
     "surface": "st.team.reply",

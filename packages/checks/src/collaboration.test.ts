@@ -461,6 +461,28 @@ it('reads Team chat via loopback GET with compact sanitized JSON and refuses wri
       body: JSON.stringify({ at: msgId, session: 'aabb1234' }),
     },
   )
+  request.mockResolvedValueOnce(Response.json({ ...payload, anchor: msgId, nextBefore: msgId }))
+  expect(
+    await teamRequest(
+      'site',
+      [...scoped, '--search', 'Review', '--before', localId],
+      agentEnv,
+      request,
+    ),
+  ).toBe(0)
+  expect(JSON.parse(String(request.mock.calls.at(-1)?.[1]?.body))).toEqual({
+    session: 'aabb1234',
+    at: msgId,
+    search: 'Review',
+    before: localId,
+  })
+  for (const args of [
+    [...scoped, '--before', 'invalid'],
+    [...scoped, '--search', ' '],
+    ['reply', '--at', msgId, '--search', 'text'],
+  ]) {
+    await expect(teamRequest('site', args, agentEnv, request)).rejects.toThrow()
+  }
 })
 
 it('posts a reply only from the addressed local session and takes its text from stdin', async () => {

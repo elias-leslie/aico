@@ -253,6 +253,228 @@ function fixture(alphaMachine = 'alpha') {
   return { hub, devices, keys, fetchFn }
 }
 
+it('tracks own asks with one receipt read per page, separating wait, delivery and authorized read', async () => {
+  const endpoint = '/projects/app/team'
+  const session = {
+    id: 'aabb1234',
+    generation: 'one',
+    projectId: 'app',
+    name: 'Private title',
+    tool: 'codex',
+    available: true,
+    status: 'running',
+  } as SessionDescriptor
+  const first = 'aabbccddeeff'
+  const second = 'abcdefabcdef'
+  const receipts = new Map<
+    string,
+    { id: string; sessionId: string; source: string; state: string; waiting?: string }
+  >()
+  let offline = false
+  const transport = vi.fn(async (method: string, path: string, body?: { source: string }) => {
+    if (method === 'POST' && body) {
+      const id = receipts.size ? second : first
+      const value = {
+        id,
+        sessionId: session.id,
+        source: body.source,
+        state: 'queued',
+        waiting: 'input',
+      }
+      receipts.set(id, value)
+      return { body: value }
+    }
+    if (method === 'DELETE') return { body: { withdrawn: 1 } }
+    if (offline) throw new Error('Unknown route on older Tether')
+    if (path.startsWith('/v1/deliveries?')) return { body: { items: [...receipts.values()] } }
+    return { body: receipts.get(path.split('/').at(-1)!) }
+  })
+  const agentTether: TeamAgentTether = {
+    getSession: async () => session,
+    listSessions: async () => [session],
+    projects: async () => [],
+    hostRoster: async () => ({ hostname: 'alpha', items: [] }),
+    request: transport as unknown as TeamAgentTether['request'],
+  }
+  let proven = false
+  const alpha = await fixture().hub('alpha', { agentTether, agentCaller: async () => proven })
+  alpha.local()
+  const { roomId } = await alpha.request()
+  const one = randomUUID()
+  const ask = {
+    action: 'ask-agent',
+    id: one,
+    roomId,
+    text: 'Review this page',
+    target: { kind: 'session', id: session.id, generation: session.generation },
+  }
+  const posted = await alpha.request(ask)
+  expect(posted.messages[0]).toMatchObject({ agentDelivery: 'queued', agentWaiting: 'input' })
+  expect(JSON.stringify(posted)).not.toMatch(/Private title|aabbccddeeff|aabb1234/)
+  expect((await alpha.request(undefined, owner)).messages[0]).not.toHaveProperty('agentDelivery')
+  expect((await alpha.request(undefined, editor)).messages[0]).not.toHaveProperty('agentDelivery')
+  const receipt = receipts.get(first)!
+  receipt.waiting = 'busy'
+  const heartbeat = (knownRevision: string) =>
+    alpha.request(
+      { action: 'heartbeat', knownRevision, active: true },
+      localOwner,
+      200,
+      endpoint,
+      'POST',
+    )
+  const busy = await heartbeat(posted.revision)
+  expect(busy.messages[0]).toMatchObject({ agentDelivery: 'queued', agentWaiting: 'busy' })
+  expect((await heartbeat(busy.revision)).unchanged).toBe(true)
+  const history = await alpha.request(
+    undefined,
+    localOwner,
+    200,
+    endpoint + '/history?roomId=' + roomId,
+  )
+  expect(history.messages[0].agentWaiting).toBe('busy')
+  receipt.state = 'delivered'
+  expect((await heartbeat(busy.revision)).messages[0].agentDelivery).toBe('delivered')
+  receipt.sessionId = 'deadbeef'
+  expect((await alpha.request()).messages[0].agentDelivery).toBe('unknown')
+  receipt.sessionId = session.id
+  const two = randomUUID()
+  alpha.advance(1)
+  await alpha.request({ ...ask, id: two })
+  receipts.get(second)!.state = 'dropped'
+  transport.mockClear()
+  const pair = await alpha.request()
+  expect(pair.messages).toMatchObject([
+    { agentDelivery: 'delivered' },
+    { agentDelivery: 'dropped' },
+  ])
+  expect(transport).toHaveBeenCalledTimes(1)
+  expect(transport.mock.calls[0][1]).toContain('/v1/deliveries?')
+  offline = true
+  expect((await alpha.request()).messages).toMatchObject([
+    { agentDelivery: 'unknown' },
+    { agentDelivery: 'unknown' },
+  ])
+  expect(transport).toHaveBeenCalledTimes(2)
+  offline = false
+  const saved = alpha.store.teamAgentReceipts(':hub:app', roomId, null, [one])
+  expect(saved[0].delivery).toBe(first)
+  vi.spyOn(alpha.store, 'teamAgentReceipts').mockReturnValueOnce([{ ...saved[0], delivery: null }])
+  expect(
+    (await alpha.request()).messages.find((m: { id: string }) => m.id === one).agentDelivery,
+  ).toBe('delivered')
+  expect(transport.mock.calls.at(-1)?.[1]).toContain(
+    encodeURIComponent(session.id + ':team:' + one),
+  )
+  const read = { at: one, session: session.id }
+  await alpha.request(read, localOwner, 403, endpoint + '/agent-read', 'POST')
+  expect(transport.mock.calls.filter(([method]) => method === 'DELETE')).toHaveLength(0)
+  proven = true
+  await alpha.request(read, localOwner, 200, endpoint + '/agent-read', 'POST')
+  await alpha.request(read, localOwner, 200, endpoint + '/agent-read', 'POST')
+  expect(transport.mock.calls.filter(([method]) => method === 'DELETE')).toEqual([
+    [
+      'DELETE',
+      '/v1/sessions/' + session.id + '/deliveries?source=' + encodeURIComponent('team:' + one),
+    ],
+  ])
+  await alpha.request(
+    { at: two, session: session.id, text: 'Reply' },
+    localOwner,
+    200,
+    endpoint + '/agent-reply',
+    'POST',
+  )
+  transport.mockClear()
+  expect(
+    (await alpha.request()).messages.filter(
+      (m: { agentDelivery?: string }) => m.agentDelivery === 'read',
+    ),
+  ).toHaveLength(2)
+  expect(transport).not.toHaveBeenCalled()
+})
+
+it('limits addressed reads to recent visible discussion posts and searches older items without mixing topics or later messages', async () => {
+  const endpoint = '/projects/app/team'
+  const session = {
+    id: 'aabb1234',
+    generation: 'one',
+    projectId: 'app',
+    name: 'Helper',
+    tool: 'codex',
+    available: true,
+    status: 'running',
+  } as SessionDescriptor
+  const agentTether: TeamAgentTether = {
+    getSession: async () => session,
+    listSessions: async () => [session],
+    projects: async () => [],
+    hostRoster: async () => ({ hostname: 'alpha', items: [] }),
+    request: (async () => ({
+      body: { id: '112233445566', sessionId: session.id },
+    })) as unknown as TeamAgentTether['request'],
+  }
+  const alpha = await fixture().hub('alpha', { agentTether, agentCaller: async () => true })
+  alpha.local()
+  const { roomId } = await alpha.request()
+  async function post(text: string, ask = false, context?: string) {
+    const id = randomUUID()
+    alpha.advance(1)
+    await alpha.request({
+      id,
+      text,
+      roomId,
+      ...(ask
+        ? {
+            action: 'ask-agent',
+            context,
+            target: { kind: 'session', id: session.id, generation: session.generation },
+          }
+        : { action: 'send' }),
+    })
+    return id
+  }
+  const other = await post('[#Other]\nMockup out of scope')
+  const old = await post('Mockup 100%_done')
+  const first = await post('First detail')
+  for (let n = 1; n <= 6; n++) await post('Part ' + n)
+  const topic = await post('[#Review]\nMockup inside a topic')
+  const at = await post('Review this list', true)
+  const later = await post('Mockup later')
+  const read = (params: Record<string, string> = {}, status = 200) =>
+    alpha.request(
+      { at, session: session.id, ...params },
+      localOwner,
+      status,
+      endpoint + '/agent-read',
+      'POST',
+    )
+  const ids = (response: { messages: { id: string }[] }) => response.messages.map((m) => m.id)
+  const recent = await read()
+  expect(recent.messages.map((m: { text: string }) => m.text)).toEqual([
+    'Part 1',
+    'Part 2',
+    'Part 3',
+    'Part 4',
+    'Part 5',
+    'Part 6',
+    'Review this list',
+  ])
+  expect(recent.older).toBe(true)
+  expect(ids(await read({ before: recent.nextBefore }))).toEqual([old, first, at])
+  expect(ids(await read({ search: 'mOcKuP' }))).toEqual([old, at])
+  expect(ids(await read({ search: '%_' }))).toEqual([old, at])
+  expect(ids(await read({ search: '%not a wildcard%' }))).toEqual([at])
+  for (const before of [at, later, other, topic, randomUUID()]) await read({ before }, 404)
+  await read({ search: '   ' }, 422)
+  const follow = await post('[#Review]\nWhat should change?', true)
+  expect(ids(await read({ at: follow }))).toEqual([topic, follow])
+  const linked = await post('Include the first draft', true, old)
+  const withReply = ids(await read({ at: linked }))
+  expect(withReply[0]).toBe(old)
+  expect(withReply).toHaveLength(8)
+})
+
 it('dispatches only explicit posts to authorized local project agents and attributes the signed reply', async () => {
   const session = (id: string, projectId: string, extra: Partial<SessionDescriptor> = {}) =>
     ({
@@ -278,7 +500,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
         sessions.push(fresh)
         return { body: fresh }
       }
-      return { body: { id: 'receipt', sessionId: path.split('/')[3] } }
+      return { body: { id: '123456abcdef', sessionId: path.split('/')[3] } }
     },
   )
   const agentTether: TeamAgentTether = {
@@ -334,6 +556,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
   )
   await alpha.request({ ...ask, context: randomUUID() }, localOwner, 404)
   expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(0)
+  alpha.advance(1)
   const addressed = (await alpha.request(ask)).messages.find(
     (m: { text: string }) => m.text === ask.text,
   )
@@ -392,6 +615,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     localOwner,
     422,
   )
+  alpha.advance(1)
   const sent = await alpha.request(reply, localOwner, 200, replyPath, 'POST')
   expect(await alpha.request(reply, localOwner, 200, replyPath, 'POST')).toEqual(sent)
   await alpha.syncRecords()
@@ -405,6 +629,7 @@ it('dispatches only explicit posts to authorized local project agents and attrib
     }),
   )
 
+  alpha.advance(1)
   const start = {
     ...ask,
     id: randomUUID(),

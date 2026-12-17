@@ -707,6 +707,16 @@
 .thread .messageBody {
   min-width: 0;
 }
+.thread .agentDelivery {
+  color: var(--lantern);
+  cursor: help;
+}
+.thread .agentDelivery[data-state="dropped"] {
+  color: var(--term-error-text);
+}
+.thread .agentDelivery:is([data-state="delivered"], [data-state="read"]) {
+  color: var(--jade);
+}
 .thread .messageBody > small {
   display: block;
   margin-top: 4px;

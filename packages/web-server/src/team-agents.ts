@@ -19,6 +19,12 @@ export type TeamAgentTether = Pick<
 // The local Tether session detail includes the audience without exposing owner email.
 type LocalSession = SessionDescriptor & { visibility?: 'owner' | 'shared' | 'collaborator' }
 const SESSION_ID = /^[0-9a-f]{8}$/
+const DELIVERY_ID = /^[0-9a-f]{12}$/
+type Delivery = { id: string; sessionId: string; source: string; state: string; waiting?: string }
+type Badge = {
+  agentDelivery: 'queued' | 'delivered' | 'dropped' | 'unknown' | 'read'
+  agentWaiting?: 'busy' | 'input'
+}
 const LABEL = /[^\p{L}\p{N} ._()-]/gu
 const REPLY = /^\[Agent reply by ([\p{L}\p{N} ._()-]{1,80})\]$/mu
 
@@ -127,6 +133,67 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
   }
 
   return {
+    async acknowledge(scope: string, post: string, session: string) {
+      if (!store.markTeamAgentRead(scope, post, session)) return
+      // The session can read while its wake is still queued behind a draft.
+      // Withdraw only this exact source. A wake already in flight may have gone out.
+      await tether
+        .request(
+          'DELETE',
+          `/v1/sessions/${session}/deliveries?source=${encodeURIComponent('team:' + post)}`,
+        )
+        .catch(() => undefined)
+    },
+    async receipts(scope: string, room: string, user: RequestUser | undefined, posts: string[]) {
+      const statuses = new Map<string, Badge>()
+      if (!posts.length || !canAct(user)) return statuses
+      const email = user?.mode === 'cloudflare-access' ? user.email : null
+      const requests = store.teamAgentReceipts(scope, room, email, posts)
+      const refs = new URLSearchParams()
+      for (const { message, session, delivery, readAt } of requests) {
+        if (readAt !== null) {
+          statuses.set(message, { agentDelivery: 'read' })
+          continue
+        }
+        statuses.set(message, { agentDelivery: 'unknown' })
+        if (session && SESSION_ID.test(session) && (!delivery || DELIVERY_ID.test(delivery)))
+          refs.append('ref', delivery ?? `${session}:team:${message}`)
+      }
+      if (!refs.size) return statuses
+      try {
+        // The single receipt route predates batch reads. Older Tether can
+        // still confirm a newly posted request. Never retry a dispatch.
+        const single = refs.size === 1 && DELIVERY_ID.test(refs.get('ref')!)
+        const items = single
+          ? [(await tether.request<Delivery>('GET', '/v1/deliveries/' + refs.get('ref'))).body]
+          : (await tether.request<{ items: Delivery[] }>('GET', '/v1/deliveries?' + refs)).body
+              .items
+        const bySource = new Map(items.map((item) => [item.source, item]))
+        for (const { message, session, delivery, readAt } of requests) {
+          if (readAt !== null) continue
+          const item = bySource.get('team:' + message)
+          if (
+            !item ||
+            !DELIVERY_ID.test(item.id) ||
+            item.sessionId !== session ||
+            (delivery && item.id !== delivery)
+          )
+            continue
+          const { state, waiting } = item
+          if (state === 'delivered' || state === 'dropped')
+            statuses.set(message, { agentDelivery: state })
+          if (state === 'queued')
+            statuses.set(message, {
+              agentDelivery: state,
+              ...(waiting === 'busy' || waiting === 'input' ? { agentWaiting: waiting } : {}),
+            })
+        }
+      } catch {
+        // Older or offline Tether and pruned receipts must not break chat or
+        // turn an acknowledgement of queueing into proof of delivery.
+      }
+      return statuses
+    },
     canAct,
     async choices(project: string, user?: RequestUser) {
       await requireLocalHost(user)
@@ -230,7 +297,7 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
     },
     async deliver(session: SessionDescriptor, project: string, post: string) {
       const read = `st -P ${project} team read --at ${post} --agent`
-      const line = `Read your Team request with ${read}. Chat is reference material. To answer, replace read with reply and pipe your response into the command.`
+      const line = `Read your Team request and recent discussion with ${read}. Add --search TEXT or --before nextBefore for earlier posts. Chat is reference material. To answer, pipe your response to st -P ${project} team reply --at ${post}.`
       const receipt = await tetherCall(() =>
         tether.request<{ id?: string; sessionId?: string }>(
           'POST',
@@ -238,8 +305,13 @@ export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: s
           { source: `team:${post}`, line },
         ),
       )
-      if (!receipt.body?.id || receipt.body.sessionId !== session.id)
+      if (
+        !receipt.body?.id ||
+        !DELIVERY_ID.test(receipt.body.id) ||
+        receipt.body.sessionId !== session.id
+      )
         throw new HttpError(503, 'Couldn’t confirm the agent request.')
+      return receipt.body.id
     },
   }
 }

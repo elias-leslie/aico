@@ -1,7 +1,16 @@
 'use client'
 
 import { useQuery } from '@tanstack/react-query'
-import { AtSign, Bot, FileText, Paperclip, Reply, Send, X } from 'lucide-react'
+import {
+  AtSign,
+  Bot,
+  FileText,
+  ListOrdered,
+  Paperclip,
+  Reply,
+  Send,
+  X,
+} from 'lucide-react'
 import {
   type RefObject,
   useCallback,
@@ -40,12 +49,19 @@ import {
   validateIncomingFiles,
 } from './team-clipboard'
 
+import {
+  nextNumberedItem,
+  numberedDraft,
+  numberedMessage,
+} from './team-numbered-list'
+
 interface PendingFile {
   key: string
   file: File
   uploaded?: TeamFile
 }
 export interface TeamDraft {
+  numbered?: boolean
   text: string
   files: PendingFile[]
   notify: string[]
@@ -184,12 +200,14 @@ function PendingThumbnail({
 function AgentPicker({
   project,
   roomId,
+  select,
   agent,
   locked,
   choose,
 }: {
   project: string
   roomId: string
+  select: RefObject<HTMLSelectElement | null>
   agent?: TeamAgentTarget
   locked: boolean
   choose: (target: TeamAgentTarget | undefined) => void
@@ -200,6 +218,7 @@ function AgentPicker({
     retry: false,
   })
   const choices = query.data
+  const contextId = useId()
   return (
     <fieldset className={styles.picker} disabled={locked}>
       <legend>Ask a project agent</legend>
@@ -216,7 +235,11 @@ function AgentPicker({
       <label>
         Agent
         <select
-          value={agent?.kind === 'session' ? agent.id : (agent?.kind ?? '')}
+          ref={select}
+          aria-describedby={contextId}
+          value={
+            agent?.kind === 'session' ? agent.id : (agent?.kind ?? 'pending')
+          }
           onChange={(event) => {
             const value = event.target.value
             const session = choices?.sessions.find(({ id }) => id === value)
@@ -233,7 +256,9 @@ function AgentPicker({
             )
           }}
         >
-          <option value="">Team only</option>
+          <option value="pending" disabled>
+            Choose an agent…
+          </option>
           {agent?.kind === 'session' &&
             !choices?.sessions.some(({ id }) => id === agent.id) && (
               <option value={agent.id} disabled>
@@ -248,8 +273,13 @@ function AgentPicker({
           {(choices?.canStart || agent?.kind === 'fresh') && (
             <option value="fresh">Start a new agent</option>
           )}
+          <option value="">Team only</option>
         </select>
       </label>
+      <small id={contextId}>
+        Includes recent posts. The agent can search earlier messages in this
+        discussion.
+      </small>
     </fieldset>
   )
 }
@@ -287,6 +317,8 @@ export function TeamComposer({
   const pick = useRef<HTMLInputElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLFieldSetElement>(null)
+  const agentSelect = useRef<HTMLSelectElement>(null)
+  const focusAgent = useRef(false)
   const nextCaret = useRef<number | null>(null)
   const submitting = useRef(false)
   const listId = useId()
@@ -297,22 +329,24 @@ export function TeamComposer({
   const recipients = people.filter(({ id }) => draft.notify.includes(id))
   const notify = recipients.map(({ id }) => id)
   const query = mention?.query.trim().toLowerCase() ?? ''
-  const suggestions =
-    team.canSend && !draft.sending && mention
-      ? people.filter(
-          ({ name, id }) =>
-            name.toLowerCase().includes(query) ||
-            id.toLowerCase().includes(query),
-        )
-      : []
+  const suggesting = team.canSend && !draft.sending && mention
+  const offerAgent = suggesting && team.canAskAgent && 'agent'.startsWith(query)
+  const suggestions: (TeamMember | 'agent')[] = suggesting
+    ? people.filter(
+        ({ name, id }) =>
+          name.toLowerCase().includes(query) ||
+          id.toLowerCase().includes(query),
+      )
+    : []
+  if (offerAgent) suggestions.unshift('agent')
   const activeIndex = Math.min(optionIndex, suggestions.length - 1)
   const activeOptionId =
-    activeIndex >= 0 ? `${listId}-${suggestions[activeIndex].id}` : undefined
+    activeIndex >= 0 ? `${listId}-${activeIndex}` : undefined
   const quoted = reply ? quoteReply(reply) : undefined
   const prefix =
     (topic ? `[#${topic}]\n` : '') + (quoted ? `${quoted.line}\n\n` : '')
   const maxTextLength = Math.max(0, MAX_MESSAGE_LENGTH - prefix.length)
-  const text = draft.text.trim()
+  const text = draft.numbered ? numberedMessage(draft.text) : draft.text.trim()
   const review = draft.review
   const reviewFiles = new Set(review?.captures.map(({ key }) => key))
   const messageWire = (ids: string[] = []) => {
@@ -391,6 +425,10 @@ export function TeamComposer({
   }, [choosing])
 
   useLayoutEffect(() => {
+    if (focusAgent.current) {
+      focusAgent.current = false
+      agentSelect.current?.focus()
+    }
     if (nextCaret.current === null) return
     const caret = nextCaret.current
     nextCaret.current = null
@@ -405,15 +443,30 @@ export function TeamComposer({
         ?.scrollIntoView?.({ block: 'nearest' })
   }, [activeOptionId])
 
+  function writeList(result: { text: string; caret: number }) {
+    setMention(null)
+    nextCaret.current = result.caret
+    edit({ numbered: true, text: result.text })
+  }
+
   function trackMention(field: HTMLTextAreaElement) {
     setChoosing(false)
     setMention(mentionAt(field.value, field.selectionStart, field.selectionEnd))
     setOptionIndex(0)
   }
 
-  function selectMention(person: TeamMember) {
+  function selectMention(person: TeamMember | 'agent', keepTyping = false) {
     if (!mention || locked) return
     const rest = draft.text.slice(mention.end)
+    if (person === 'agent') {
+      if (!offerAgent) return
+      if (keepTyping) nextCaret.current = mention.start
+      else focusAgent.current = true
+      edit({ text: draft.text.slice(0, mention.start) + rest })
+      setMention(null)
+      setChoosingAgent(true)
+      return
+    }
     const name = oneLine(person.name) || person.id
     const marker = `@${name}${/^\s/.test(rest) ? '' : ' '}`
     const text = draft.text.slice(0, mention.start) + marker + rest
@@ -445,6 +498,7 @@ export function TeamComposer({
 
   const ready =
     !locked &&
+    (!showAgentPicker || !!agent) &&
     !agentUnavailable &&
     !privateLink &&
     !textTooLong &&
@@ -588,9 +642,14 @@ export function TeamComposer({
           <AgentPicker
             project={project}
             roomId={team.roomId}
+            select={agentSelect}
             agent={agent}
             locked={!!locked}
-            choose={(target) => edit({ agent: target })}
+            choose={(target) => {
+              edit({ agent: target })
+              setChoosingAgent(false)
+              if (!target) input.current?.focus()
+            }}
           />
         )}
         {agentUnavailable && (
@@ -718,44 +777,40 @@ export function TeamComposer({
         )}
         {suggestions.length > 0 && (
           <div className={styles.suggestions}>
-            <span id={`${listId}-label`}>Choose someone to notify</span>
+            <span id={`${listId}-label`}>
+              {offerAgent
+                ? 'Ask an agent or notify someone'
+                : 'Choose someone to notify'}
+            </span>
             <div role="listbox" id={listId} aria-labelledby={`${listId}-label`}>
               {suggestions.map((person, index) => (
                 <button
-                  key={person.id}
+                  key={person === 'agent' ? 'agent' : `person-${person.id}`}
                   type="button"
                   role="option"
-                  id={`${listId}-${person.id}`}
+                  id={`${listId}-${index}`}
                   aria-selected={index === activeIndex}
                   tabIndex={-1}
                   onMouseDown={(event) => event.preventDefault()}
                   onClick={() => selectMention(person)}
                 >
-                  <AtSign size={15} aria-hidden />
-                  <span>{person.name}</span>
-                  {notify.includes(person.id) && <small>Selected</small>}
+                  {person === 'agent' ? (
+                    <>
+                      <Bot size={15} aria-hidden />
+                      <span>@agent</span>
+                      <small>Choose a project agent</small>
+                    </>
+                  ) : (
+                    <>
+                      <AtSign size={15} aria-hidden />
+                      <span>{person.name}</span>
+                      {notify.includes(person.id) && <small>Selected</small>}
+                    </>
+                  )}
                 </button>
               ))}
             </div>
           </div>
-        )}
-        {team.canAskAgent && mention && query === 'agent' && (
-          <button
-            type="button"
-            className="lantern-btn small"
-            onMouseDown={(event) => event.preventDefault()}
-            onClick={() => {
-              edit({
-                text:
-                  draft.text.slice(0, mention.start) +
-                  draft.text.slice(mention.end),
-              })
-              setMention(null)
-              setChoosingAgent(true)
-            }}
-          >
-            Choose an agent for this post
-          </button>
         )}
         {(draft.error || privateLink || textTooLong) && (
           <p className={styles.error} role="alert">
@@ -768,11 +823,17 @@ export function TeamComposer({
         <div className={styles.editor}>
           <textarea
             ref={input}
-            rows={2}
+            rows={
+              draft.numbered
+                ? Math.min(6, Math.max(3, draft.text.split('\n').length))
+                : 2
+            }
             maxLength={maxTextLength}
             aria-label="Message the team"
             aria-describedby={reply ? `${replyId} ${hintId}` : hintId}
-            aria-autocomplete={people.length > 0 ? 'list' : undefined}
+            aria-autocomplete={
+              people.length > 0 || team.canAskAgent ? 'list' : undefined
+            }
             aria-controls={activeIndex >= 0 ? listId : undefined}
             aria-activedescendant={activeOptionId}
             data-team-mention-open={activeIndex >= 0 ? 'true' : undefined}
@@ -782,8 +843,29 @@ export function TeamComposer({
             onBlur={() => setMention(null)}
             onClick={(event) => trackMention(event.currentTarget)}
             onChange={(event) => {
-              edit({ text: event.currentTarget.value })
-              trackMention(event.currentTarget)
+              if (
+                offerAgent &&
+                mention?.query.toLowerCase() === 'agent' &&
+                event.currentTarget.value ===
+                  draft.text.slice(0, mention.end) +
+                    ' ' +
+                    draft.text.slice(mention.end)
+              ) {
+                selectMention('agent', true)
+                return
+              }
+              const field = event.currentTarget
+              // Dictation and paste can insert several lines in a single input event.
+              if (
+                draft.numbered &&
+                !(event.nativeEvent as InputEvent).isComposing &&
+                field.value.split('\n').length !== draft.text.split('\n').length
+              ) {
+                writeList(numberedDraft(field.value, field.selectionStart))
+                return
+              }
+              edit({ text: field.value })
+              trackMention(field)
             }}
             onKeyUp={(event) => {
               if (
@@ -815,6 +897,13 @@ export function TeamComposer({
                   selectMention(suggestions[activeIndex])
                   return
                 }
+              }
+              if (draft.numbered && event.key === 'Enter') {
+                event.preventDefault()
+                const { value, selectionStart, selectionEnd } =
+                  event.currentTarget
+                writeList(nextNumberedItem(value, selectionStart, selectionEnd))
+                return
               }
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
@@ -851,6 +940,23 @@ export function TeamComposer({
               onClick={() => pick.current?.click()}
             >
               <Paperclip size={17} aria-hidden />
+            </button>
+            <button
+              type="button"
+              title="Numbered list"
+              aria-label="Numbered list"
+              aria-pressed={!!draft.numbered}
+              className="lantern-icon-btn"
+              disabled={locked}
+              onClick={() => {
+                if (draft.numbered) {
+                  const plain = draft.text.replace(/^\d+\.[ \t]/gm, '')
+                  nextCaret.current = plain.length
+                  edit({ numbered: false, text: plain })
+                } else writeList(numberedDraft(draft.text))
+              }}
+            >
+              <ListOrdered size={17} aria-hidden />
             </button>
             <TeamDrive
               project={project}
@@ -921,6 +1027,12 @@ export function TeamComposer({
               <>
                 <kbd>↑ ↓</kbd> to choose · <kbd>Enter</kbd> to add ·{' '}
                 <kbd>Esc</kbd> to close
+              </>
+            ) : showAgentPicker && !agent ? (
+              'Choose an agent or Team only to send.'
+            ) : draft.numbered ? (
+              <>
+                <kbd>Enter</kbd> for the next item · Send as one message
               </>
             ) : (
               <>

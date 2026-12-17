@@ -343,6 +343,73 @@ it('reuses idle room snapshots but still shows real presence and permission chan
   expect(after?.messages).toBe(before?.messages)
 })
 
+it('keeps the sender’s agent delivery separate from publication and follows heartbeat updates', async () => {
+  const { open, team, client } = fixture()
+  const other = team.messages[0]
+  other.agentDelivery = 'delivered'
+  const mine = {
+    ...other,
+    name: 'Me',
+    author: team.me,
+    state: 'published' as const,
+  }
+  team.messages.push(
+    {
+      ...mine,
+      id: 'second',
+      text: 'Check the design',
+      agentDelivery: 'queued',
+      agentWaiting: 'busy',
+    },
+    {
+      ...mine,
+      id: 'third',
+      text: 'Run the tests',
+      agentDelivery: 'queued',
+      agentWaiting: 'input',
+    },
+    {
+      ...mine,
+      id: 'fourth',
+      text: 'Review the logs',
+      agentDelivery: 'dropped',
+    },
+    {
+      ...mine,
+      id: 'fifth',
+      text: 'Check the preview',
+      agentDelivery: 'unknown',
+    },
+  )
+  await open()
+  expect(screen.getAllByText('Published')).toHaveLength(4)
+  expect(screen.getAllByText('Queued for agent')).toHaveLength(2)
+  expect(screen.getByTitle(/current turn/)).toBeVisible()
+  expect(screen.getByTitle(/clear prompt/)).toBeVisible()
+  expect(screen.getByText('Agent delivery interrupted')).toBeVisible()
+  expect(screen.getByText('Agent delivery unconfirmed')).toBeVisible()
+  expect(screen.queryByText('Delivered to session')).toBeNull()
+  team.revision = 'v2'
+  team.messages[1].agentDelivery = 'delivered'
+  delete team.messages[1].agentWaiting
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['project-team'] })
+  })
+  expect(await screen.findByText('Delivered to session')).toHaveAttribute(
+    'title',
+    expect.stringMatching(/read/),
+  )
+  expect(screen.getByText('Queued for agent')).toBeVisible()
+  expect(screen.queryByTitle(/current turn/)).toBeNull()
+  team.revision = 'v3'
+  team.messages[1].agentDelivery = 'read'
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['project-team'] })
+  })
+  expect(await screen.findByText('Read by agent')).toBeVisible()
+  expect(screen.queryByText('Delivered to session')).toBeNull()
+})
+
 it('keeps the scope of multi-person local messages next to the composer with People hidden', async () => {
   const { open, team, client } = fixture()
   team.remote = false
