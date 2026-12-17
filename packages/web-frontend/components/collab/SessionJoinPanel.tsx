@@ -15,6 +15,7 @@ export interface JoinTarget {
   generation: string
   name: string
   host?: string
+  publicHost?: string
 }
 
 export function SessionJoinPanel({

@@ -156,6 +156,7 @@ export function SessionView({
   const {
     isCollaborator,
     multiUser,
+    publicHost,
     permissions,
     status: authStatus,
   } = useAuthSession()
@@ -597,6 +598,7 @@ export function SessionView({
       ? {
           id: sessionId,
           generation: session.liveGeneration,
+          publicHost,
           name: session.title,
           host: session.host,
         }

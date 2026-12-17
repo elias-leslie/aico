@@ -105,50 +105,56 @@ export function ChatHeader({
           {chat.state === 'failed' ? 'Try again' : 'Finish the reply'}
         </button>
       ) : null}
-      {onFind && (
-        <button
-          type="button"
-          className="lantern-icon-btn"
-          onClick={onFind}
-          aria-label="Find in chat"
-          title="Find in chat · Alt+F"
-        >
-          <Search size={18} />
-        </button>
-      )}
-      {onImages && (
-        <button
-          type="button"
-          className="lantern-icon-btn chat-images"
-          onClick={onImages}
-          aria-label={reviewing ? 'Return to images' : 'Chat images'}
-          title={reviewing ? 'Return to images' : 'Chat images'}
-          style={
-            reviewing
-              ? {
-                  color: 'var(--lantern)',
-                  backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)',
-                }
-              : undefined
-          }
-        >
-          <Images size={18} />
-        </button>
-      )}
-      {!shared && (
-        <button
-          className="lantern-icon-btn chat-info"
-          type="button"
-          onClick={onDetails}
-          aria-label="Details: tokens, models, run"
-          title="Details: tokens, models, run"
-        >
-          <Info size={18} />
-        </button>
-      )}
-      {joinSession && (
-        <PaneOverflowMenu joinSession={joinSession} linkSessionId={chat.id} />
-      )}
+      <div className="chat-head-tools">
+        {onFind && (
+          <button
+            type="button"
+            className="lantern-icon-btn"
+            onClick={onFind}
+            aria-label="Find in chat"
+            title="Find in chat · Alt+F"
+          >
+            <Search size={18} />
+          </button>
+        )}
+        {onImages && (
+          <button
+            type="button"
+            className="lantern-icon-btn chat-images"
+            onClick={onImages}
+            aria-label={reviewing ? 'Return to images' : 'Chat images'}
+            title={reviewing ? 'Return to images' : 'Chat images'}
+            style={
+              reviewing
+                ? {
+                    color: 'var(--lantern)',
+                    backgroundColor: 'rgb(var(--lantern-rgb) / 0.12)',
+                  }
+                : undefined
+            }
+          >
+            <Images size={18} />
+          </button>
+        )}
+        {!shared && (
+          <button
+            className="lantern-icon-btn chat-info"
+            type="button"
+            onClick={onDetails}
+            aria-label="Details: tokens, models, run"
+            title="Details: tokens, models, run"
+          >
+            <Info size={18} />
+          </button>
+        )}
+        {joinSession && (
+          <PaneOverflowMenu
+            joinSession={joinSession}
+            linkSessionId={chat.id}
+            publicHost={joinSession.publicHost}
+          />
+        )}
+      </div>
     </header>
   )
 }

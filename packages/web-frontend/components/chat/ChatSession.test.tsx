@@ -125,6 +125,7 @@ function show(chat: ChatView, onImages?: () => void, ownerMenu = false) {
                 id: chat.id,
                 generation: `chat:${chat.startedAt}`,
                 name: chat.title,
+                publicHost: 'aico.example',
               }
             : undefined
         }
@@ -137,10 +138,18 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 describe('desktop chat', () => {
-  it('shows Allow Join in the owner’s live session menu', () => {
+  it('shows Allow Join and copies the public URL from a local owner chat', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
     show(view(), undefined, true)
     fireEvent.click(screen.getByLabelText('Session menu'))
     expect(screen.getByText('Allow Join')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Copy session link' }))
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(
+        'https://aico.example/?session=0123abcd',
+      ),
+    )
   })
 
   it('starts shared chats in Watch, allows only text after Join and removes the view on revocation', async () => {
