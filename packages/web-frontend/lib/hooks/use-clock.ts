@@ -82,13 +82,18 @@ function subscribeBucket(everyMs: number, listener: () => void): () => void {
 
 /** Now in ms, shared per `everyMs` bucket across all callers: ages stay true
  * while nothing else changes, timers pause while the page is hidden, and values
- * refresh immediately when the page becomes visible again. */
-export function useClock(everyMs = 30_000): number {
+ * refresh immediately when the page becomes visible again. Pass false for
+ * the stable server snapshot without subscribing while a view is closed. */
+export function useClock(everyMs: number | false = 30_000): number {
   const subscribe = useCallback(
-    (listener: () => void) => subscribeBucket(everyMs, listener),
+    (listener: () => void) =>
+      everyMs === false ? () => {} : subscribeBucket(everyMs, listener),
     [everyMs],
   )
-  const getSnapshot = useCallback(() => getBucket(everyMs).now, [everyMs])
+  const getSnapshot = useCallback(
+    () => (everyMs === false ? SERVER_NOW : getBucket(everyMs).now),
+    [everyMs],
+  )
   return useSyncExternalStore(subscribe, getSnapshot, () => SERVER_NOW)
 }
 

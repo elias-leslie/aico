@@ -320,11 +320,53 @@ it('publishes only an explicitly entered focus line', async () => {
   )
 })
 
+it('reuses idle room snapshots but still shows real presence and permission changes', async () => {
+  const { open, team, client } = fixture()
+  team.members[1].lastSeen = 100
+  await open()
+  const key = ['project-team', 'test@example.org', 'app']
+  const before = client.getQueryData<Team>(key)
+  expect(before?.messages).toHaveLength(1)
+  team.members[1].lastSeen = 200
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key })
+  })
+  expect(client.getQueryData(key)).toBe(before)
+  team.members[1].state = 'away'
+  team.canSend = false
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: key })
+  })
+  await screen.findByText('This chat is read-only for you.')
+  const after = client.getQueryData<Team>(key)
+  expect(after?.members[1]).toMatchObject({ state: 'away', lastSeen: 200 })
+  expect(after?.messages).toBe(before?.messages)
+})
+
+it('keeps the scope of multi-person local messages next to the composer with People hidden', async () => {
+  const { open, team, client } = fixture()
+  team.remote = false
+  await open()
+  fireEvent.click(screen.getByRole('button', { name: 'Hide people' }))
+  const notice = screen.getByText('Messages stay on this Aico only.')
+  expect(notice).toBeVisible()
+  expect(notice.nextElementSibling).toContainElement(
+    screen.getByLabelText('Message the team'),
+  )
+  team.members = team.members.slice(0, 1)
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['project-team'] })
+  })
+  await screen.findByText('Only you on this Aico')
+  expect(notice).not.toBeInTheDocument()
+})
+
 it('keeps history readable without sharing an earlier draft across room changes', async () => {
   const { open, team, client, actions } = fixture()
   team.older = true
   team.localHistory = true
   await open()
+  expect(screen.queryByText('Messages stay on this Aico only.')).toBeNull()
   fireEvent.change(screen.getByLabelText('Message the team'), {
     target: { value: 'Local draft' },
   })
@@ -342,6 +384,7 @@ it('keeps history readable without sharing an earlier draft across room changes'
   expect(screen.getByText('Hello team')).toBeVisible()
   fireEvent.click(screen.getByText('Earlier messages on this hub'))
   expect(await screen.findByText('Earlier local conversation')).toBeVisible()
+  expect(screen.queryByText('Messages stay on this Aico only.')).toBeNull()
   expect(screen.queryByLabelText('Message the team')).toBeNull()
   fireEvent.click(screen.getByText('Back to team chat'))
   expect(screen.getByLabelText('Message the team')).toHaveValue('Local draft')

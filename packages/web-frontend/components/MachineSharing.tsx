@@ -77,10 +77,10 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
     scope: 'join' | 'work'
   }>()
   const [duration, setDuration] = useState('60')
-  const now = useClock()
+  const active = owner && expanded
   const sharing = useQuery({
     queryKey: key,
-    enabled: owner,
+    enabled: active,
     queryFn: ({ signal }) =>
       apiFetch<Sharing>(endpoint, { signal }, 'Couldn’t load session sharing.'),
     retry: false,
@@ -104,11 +104,17 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
       client.setQueryData(key, next)
       setPickedAccess(undefined)
     },
-    onError: () => void sharing.refetch(),
+    onError: () => void client.invalidateQueries({ queryKey: key }),
   })
+  const now = useClock(
+    active && sharing.data?.grants.some((g) => g.expiresAt !== null)
+      ? undefined
+      : false,
+  )
   if (!owner) return null
-  const choices = sharing.data?.choices ?? []
-  const grants = (sharing.data?.grants ?? []).filter(
+  const current = expanded ? sharing.data : undefined
+  const choices = current?.choices ?? []
+  const grants = (current?.grants ?? []).filter(
     (g) => g.expiresAt === null || g.expiresAt > now,
   )
   const hosts = new Map(
@@ -244,7 +250,7 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
             continues.
           </p>
         )}
-        {sharing.data &&
+        {current &&
           !sharing.isError &&
           (choices.length ? (
             <div className={kit.form + ' mt-3'}>
@@ -322,7 +328,7 @@ export function MachineSharing({ machines }: { machines: SessionMachine[] }) {
             </div>
           ) : (
             <p className="mt-2 text-(--mist)">
-              {sharing.data.standby
+              {current.standby
                 ? 'Manage session sharing on the primary hub.'
                 : 'No eligible machines. A linked VM and a collaborator with access to its project are required.'}
             </p>

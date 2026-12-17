@@ -1,34 +1,15 @@
-import { ArrowUpRight } from 'lucide-react'
+import * as Dialog from '@radix-ui/react-dialog'
+import { ArrowUpRight, RefreshCw } from 'lucide-react'
 import type { HostRoster } from '@/lib/hooks/use-hosts'
-import type { useSessionMachines } from '@/lib/hooks/use-session-machines'
+import { SheetTitleBar } from './SheetChrome'
 
-export function browserHubsFor(
-  roster: ReturnType<typeof useSessionMachines>,
-  projectId?: string | null,
-) {
-  if (!roster.usableRoster || !Array.isArray(roster.browserHubs)) return []
-  return roster.browserHubs.filter((hub) => {
-    if (!hub?.project || !hub.host || (projectId && hub.project !== projectId))
-      return false
-    try {
-      const url = new URL(hub.origin)
-      return (
-        url.protocol === 'https:' &&
-        url.origin === hub.origin &&
-        !url.port &&
-        url.hostname.startsWith(hub.host + '.')
-      )
-    } catch {
-      return false
-    }
-  })
-}
+type Hubs = NonNullable<HostRoster['browserHubs']>
 
 export function BrowserHubs({
   hubs,
   className,
 }: {
-  hubs: NonNullable<HostRoster['browserHubs']>
+  hubs: Hubs
   className?: string
 }) {
   if (!hubs.length) return null
@@ -41,16 +22,63 @@ export function BrowserHubs({
           href={origin}
           target="_blank"
           rel="noopener noreferrer"
-          className="flex min-h-11 items-center justify-between gap-2 rounded-md py-1.5 text-sm text-(--lantern) hover:underline"
+          className="mt-1 flex min-h-11 items-center justify-between gap-2 rounded-lg border border-(--paper-veil) bg-(--paper) px-3 py-1.5 text-sm text-(--lantern) hover:bg-(--paper-veil)"
         >
           <span className="min-w-0 wrap-anywhere">
-            {new URL(origin).hostname}
+            {origin.slice('https://'.length)}
             <span className="block text-xs text-(--mist)">{project}</span>
-            <span className="sr-only">Opens in a new tab</span>
+            <span className="sr-only"> Opens in a new tab</span>
           </span>
           <ArrowUpRight size={16} className="shrink-0" aria-hidden />
         </a>
       ))}
     </div>
+  )
+}
+
+/** With no launch target here, put the actual next step above the fold. */
+export function BrowserMachines({
+  hubs,
+  title,
+  onClose,
+  refresh,
+}: {
+  hubs: Hubs
+  title: string
+  onClose: () => void
+  refresh: () => void
+}) {
+  return (
+    <Dialog.Root
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose()
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-[10002] bg-(--scrim)" />
+        <Dialog.Content className="lantern-sheet fixed top-1/2 left-1/2 z-[10003] flex max-h-[90dvh] w-[min(94vw,460px)] -translate-x-1/2 -translate-y-1/2 flex-col rounded-xl text-(--bone)">
+          <SheetTitleBar title={title} />
+          <div className="min-h-0 overflow-y-auto px-[18px]">
+            <Dialog.Description className="text-sm text-(--mist)">
+              {hubs.length
+                ? 'Open a machine in a new tab to start a session there.'
+                : 'No machine link for this project. Check My machines for other projects.'}
+            </Dialog.Description>
+            <BrowserHubs hubs={hubs} className="mt-3" />
+          </div>
+          <div className="flex items-center justify-between p-[18px]">
+            <button
+              type="button"
+              className="lantern-btn ghost"
+              onClick={refresh}
+            >
+              <RefreshCw size={16} aria-hidden /> Refresh machines
+            </button>
+            <Dialog.Close className="lantern-btn">Done</Dialog.Close>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   )
 }

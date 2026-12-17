@@ -10,7 +10,7 @@ import {
   Search,
   X,
 } from 'lucide-react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   openTeamFileInApp,
   type Team,
@@ -358,13 +358,14 @@ export function TeamMessages({
   // Keep the page boundary fixed only while reading older pages. If the
   // entire visible window rotated offline, start from the latest page again.
   const [scrollback, setScrollback] = useState<TeamMessage[]>([])
-  const overlap = scrollback.findIndex(
-    (message) => message.id === team.messages[0]?.id,
-  )
-  const recent =
-    overlap > 0
+  const recent = useMemo(() => {
+    const overlap = scrollback.findIndex(
+      (message) => message.id === team.messages[0]?.id,
+    )
+    return overlap > 0
       ? [...scrollback.slice(0, overlap), ...team.messages]
       : team.messages
+  }, [scrollback, team.messages])
   const first = recent[0]?.id
   const pages = useInfiniteQuery({
     queryKey: [
@@ -386,15 +387,24 @@ export function TeamMessages({
     retry: false,
   })
   const [acknowledged, setAcknowledged] = useState<Set<string>>(() => new Set())
-  const older =
-    pages.data?.pages
-      .slice()
-      .reverse()
-      .flatMap((page) => page.messages) ?? []
-  const messages = (local ? older : [...older, ...recent]).map((message) => {
-    const text = driveText(message.text, 'href')
-    return text === message.text ? message : { ...message, text }
-  })
+  const { messages, olderCount } = useMemo(() => {
+    const older =
+      pages.data?.pages
+        .slice()
+        .reverse()
+        .flatMap((page) => page.messages) ?? []
+    const messages = (local ? older : [...older, ...recent]).map((message) => {
+      const text = driveText(message.text, 'href')
+      const subject = splitTopic(text)
+      return {
+        ...message,
+        text,
+        subject,
+        hasDrive: driveLinks(subject.text).length > 0,
+      }
+    })
+    return { messages, olderCount: older.length }
+  }, [local, pages.data, recent])
   useEffect(() => {
     if (!local && pages.data && team.messages.length) {
       setScrollback((previous) => {
@@ -416,11 +426,7 @@ export function TeamMessages({
         if (sender && sender !== m.author) return false
         if (
           category === 'files' &&
-          !(
-            m.attachments.length ||
-            m.remoteFiles?.count ||
-            driveLinks(m.text).length
-          )
+          !(m.attachments.length || m.remoteFiles?.count || m.hasDrive)
         )
           return false
         if (category === 'mentions' && !m.notified) return false
@@ -493,7 +499,7 @@ export function TeamMessages({
         if (ids.length)
           void read(ids)
             .then(() => {
-              if (older.length || topic)
+              if (olderCount || topic)
                 setAcknowledged((previous) => new Set([...previous, ...ids]))
             })
             .catch(() => setFailed(true))
@@ -503,7 +509,7 @@ export function TeamMessages({
     for (const node of view.querySelectorAll('[data-unread]'))
       observer.observe(node)
     return () => observer.disconnect()
-  }, [visible, read, unread, failed, older.length, topic])
+  }, [visible, read, unread, failed, olderCount, topic])
 
   const desktopOpen = Boolean(team.desktopOpen)
   const firstUnseen = shown.findIndex(
@@ -660,7 +666,7 @@ export function TeamMessages({
           )}
           {shown.map((message, index) => {
             const mine = message.author === team.me
-            const { topic: subject, text } = splitTopic(message.text)
+            const { topic: subject, text } = message.subject
             const prev = shown[index - 1]
             const newDay = !prev || dayStamp(prev.at) !== dayStamp(message.at)
             const boundary = marker === message.id
@@ -669,7 +675,7 @@ export function TeamMessages({
               !newDay &&
               !boundary &&
               message.author === prev?.author &&
-              subject === splitTopic(prev.text).topic &&
+              subject === prev.subject.topic &&
               message.at - prev.at < 5 * 60_000
             return (
               <div key={message.id}>
@@ -724,9 +730,7 @@ export function TeamMessages({
                       {message.notified && <b>Mentioned you</b>}
                     </header>
                     {text && <MessageText text={text} />}
-                    {driveLinks(text).length > 0 && (
-                      <small>Drive access required</small>
-                    )}
+                    {message.hasDrive && <small>Drive access required</small>}
                     {mine && message.mentions?.length > 0 && (
                       <small>
                         Notified{' '}

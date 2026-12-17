@@ -3,7 +3,7 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { ArrowUpRight, FolderOpen, X } from 'lucide-react'
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { type Team, teamHistory } from '@/lib/api/project-team'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
 import styles from './TeamDrive.module.css'
@@ -66,8 +66,19 @@ function Library({ project, team, add }: Props) {
   const [live, setLive] = useState<ReturnType<typeof messageLinks>>([])
   useEffect(() => {
     const incoming = messageLinks(team.messages)
-    if (incoming.length)
-      setLive((previous) => uniqueLinks([...incoming, ...previous]))
+    if (!incoming.length) return
+    setLive((previous) => {
+      const next = uniqueLinks([...incoming, ...previous])
+      return next.length === previous.length &&
+        next.every(
+          (link, i) =>
+            link.href === previous[i].href &&
+            link.name === previous[i].name &&
+            link.author === previous[i].author,
+        )
+        ? previous
+        : next
+    })
   }, [team.messages])
   const history = useInfiniteQuery({
     queryKey: ['team-drive-history', project, roomId],
@@ -78,6 +89,16 @@ function Library({ project, team, add }: Props) {
     retry: false,
     gcTime: 0,
   })
+  const recent = useMemo(
+    () =>
+      uniqueLinks([
+        ...live,
+        ...(history.data?.pages.flatMap((page) =>
+          messageLinks(page.messages),
+        ) ?? []),
+      ]),
+    [live, history.data],
+  )
   const denied = [folder.error, history.error].some(
     (error) =>
       error instanceof ApiError && [401, 403, 409].includes(error.status),
@@ -89,12 +110,6 @@ function Library({ project, team, add }: Props) {
         project.
       </p>
     )
-  const recent = uniqueLinks([
-    ...live,
-    ...(history.data?.pages.flatMap((page) => messageLinks(page.messages)) ??
-      []),
-  ])
-
   const link = driveLink(raw)
   const invalid = !!raw.trim() && !link
   const label = name.trim()

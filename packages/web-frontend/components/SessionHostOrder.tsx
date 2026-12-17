@@ -17,7 +17,7 @@ import {
   preferredMachine,
   type useSessionMachines,
 } from '@/lib/hooks/use-session-machines'
-import { BrowserHubs, browserHubsFor } from './BrowserHubs'
+import { BrowserHubs, BrowserMachines } from './BrowserHubs'
 import { MachineSharing } from './MachineSharing'
 import { SheetTitleBar } from './SheetChrome'
 
@@ -66,12 +66,16 @@ export function SessionHostOrder({
     setError('')
     onClose?.()
   }
-  const hubs = browserHubsFor(roster, projectId)
-  const others = machines.filter(
-    (m) =>
-      !names.includes(m.name) &&
-      !(m.state === 'unlinked' && hubs.some((hub) => hub.host === m.name)),
-  )
+  if (onClose && roster.browserOnly)
+    return (
+      <BrowserMachines
+        title="My machines"
+        hubs={roster.browserHubs}
+        onClose={close}
+        refresh={() => void refetch()}
+      />
+    )
+  const others = machines.filter((m) => !names.includes(m.name))
   const move = (index: number, offset: number) => {
     const next = [...names]
     const [moved] = next.splice(index, 1)
@@ -126,8 +130,7 @@ export function SessionHostOrder({
                     machine.canWake &&
                     !machine.wake
                   ? 'Off · Starts on demand'
-                  : machine?.state === 'unlinked' &&
-                      hubs.some((hub) => hub.host === name)
+                  : roster.opensSeparately(name)
                     ? 'Opens separately'
                     : machine
                       ? machineStatus(machine)
@@ -299,7 +302,9 @@ export function SessionHostOrder({
                     <ul>{others.map((m) => row(m.name))}</ul>
                   </>
                 )}
-                {onClose && <BrowserHubs hubs={hubs} className="mt-4" />}
+                {onClose && (
+                  <BrowserHubs hubs={roster.browserHubs} className="mt-4" />
+                )}
               </>
             )}
             {onClose && roster.owner && roster.auth.multiUser && (

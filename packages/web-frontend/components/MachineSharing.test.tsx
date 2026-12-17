@@ -147,6 +147,35 @@ it('requires explicit permission to launch agents, explains it, then allows down
   })
 })
 
+it('checks sharing and watches grant expiry only while expanded', async () => {
+  const start = vi.spyOn(globalThis, 'setInterval')
+  const stop = vi.spyOn(globalThis, 'clearInterval')
+  try {
+    request.mockResolvedValueOnce(
+      Response.json({
+        choices,
+        grants: [{ ...grant, expiresAt: Date.now() + 900_000 }],
+      }),
+    )
+    mount()
+    expect(request).not.toHaveBeenCalled()
+    expect(start).not.toHaveBeenCalled()
+    expand()
+    await screen.findByText('1 active')
+    expect(request).toHaveBeenCalledOnce()
+    const tick = start.mock.results.find(
+      (_, i) => start.mock.calls[i][1] === 30_000,
+    )
+    expect(tick).toBeDefined()
+    expand()
+    expect(stop).toHaveBeenCalledWith(tick?.value)
+    expect(screen.queryByText('1 active')).toBeNull()
+  } finally {
+    start.mockRestore()
+    stop.mockRestore()
+  }
+})
+
 it('can stop sharing when a machine goes offline, with no eligible new choices', async () => {
   request
     .mockResolvedValueOnce(
@@ -157,8 +186,8 @@ it('can stop sharing when a machine goes offline, with no eligible new choices',
     )
     .mockResolvedValueOnce(Response.json({ choices: [], grants: [] }))
   mount()
-  await screen.findByText('1 active')
   expand()
+  await screen.findByText('1 active')
   expect(screen.getByText(/Work already running continues/)).toBeVisible()
   expect(screen.queryByRole('button', { name: 'Share sessions' })).toBeNull()
   fireEvent.click(

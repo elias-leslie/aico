@@ -161,6 +161,28 @@ export function useTeamProjects(
   return { summary, projects }
 }
 
+// A heartbeat can omit the current message page. Restore it only for the
+// same audience and revision. Online timestamps and the wire flag are never
+// displayed, so keep them from invalidating otherwise identical snapshots.
+function snapshot(next: Team, previous?: Team): Team {
+  const { unchanged, ...team } = next
+  return {
+    ...team,
+    members: team.members.map((member) =>
+      member.state === 'online' && member.lastSeen !== null
+        ? { ...member, lastSeen: null }
+        : member,
+    ),
+    messages:
+      unchanged &&
+      previous &&
+      next.roomId === previous.roomId &&
+      next.revision === previous.revision
+        ? previous.messages
+        : next.messages,
+  }
+}
+
 export function useProjectPresence(
   project: string,
   actor: string,
@@ -189,14 +211,7 @@ export function useProjectPresence(
         },
         signal,
       )
-      if (
-        next.unchanged &&
-        previous &&
-        next.roomId === previous.roomId &&
-        next.revision === previous.revision
-      )
-        return { ...next, messages: previous.messages }
-      return next
+      return snapshot(next, previous)
     },
     refetchInterval: (q) =>
       isPermanentRefusal(q.state.error)
@@ -289,7 +304,7 @@ export function useProjectPresence(
       )
       // A heartbeat already in flight can predate this action.
       await client.cancelQueries({ queryKey: key })
-      client.setQueryData(key, next)
+      client.setQueryData(key, snapshot(next))
       void client.invalidateQueries({ queryKey: ['team-projects', actor] })
     },
     [project, actor, key, viewId, client],

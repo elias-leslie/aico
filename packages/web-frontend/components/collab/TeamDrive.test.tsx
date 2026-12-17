@@ -155,6 +155,31 @@ it('reuses room links, finds earlier links on demand and opens them with the vie
   expect(request).toHaveBeenCalledTimes(2)
 })
 
+it('keeps a Drive link through unrelated messages and updates its name and author when shared again', async () => {
+  const { request, show } = setup()
+  request.mockResolvedValueOnce(Response.json({ folderId: null }))
+  const drive = (messages: TeamMessage[]) =>
+    show(<TeamDrive project="app" team={{ ...team, messages }} />)
+  const view = render(drive([message]))
+  open()
+  const original = await screen.findByRole('link', {
+    name: /Design.*From Nate/,
+  })
+  view.rerender(drive([message, { ...message, id: 'notes', text: 'Notes' }]))
+  expect(screen.getByRole('link', { name: /Design/ })).toBe(original)
+  view.rerender(
+    drive([
+      message,
+      { ...message, id: 'new', name: 'Sam', text: `Updated — ${wire}` },
+    ]),
+  )
+  expect(
+    await screen.findByRole('link', { name: /Updated.*From Sam/ }),
+  ).toHaveAttribute('href', doc)
+  expect(screen.queryByRole('link', { name: /Design/ })).toBeNull()
+  expect(request).toHaveBeenCalledOnce()
+})
+
 it('keeps earlier pages and links that move off the live window while the library is open', async () => {
   const { request, show } = setup()
   request

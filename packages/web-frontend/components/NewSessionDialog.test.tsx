@@ -555,9 +555,45 @@ describe('NewSessionDialog', () => {
       'href',
       'https://desk.example.org',
     )
+    expect(machines.queryByRole('button', { name: /mac/ })).toBeNull()
     expect(onStart).not.toHaveBeenCalled()
     expect(hostState.saveOrder).not.toHaveBeenCalled()
   })
+
+  it.each([false, true])(
+    'puts browser links first when no launch host exists (mobile %s)',
+    (isMobile) => {
+      auth.isCollaborator = true
+      hostState.hostname = null
+      hostState.unlinked = ['mac']
+      hostState.order = ['mac']
+      hostState.browserHubs = [
+        { host: 'mac', project: 'neri', origin: 'https://mac.example.org' },
+        { host: 'desk', project: 'aico', origin: 'https://desk.example.org' },
+      ]
+      const onStart = vi.fn<Start>()
+      const onClose = vi.fn()
+      render(
+        <NewSessionDialog
+          isOpen
+          isMobile={isMobile}
+          onClose={onClose}
+          onStart={onStart}
+          defaultProjectId="neri"
+        />,
+      )
+      expect(screen.getByRole('link')).toHaveAttribute(
+        'href',
+        'https://mac.example.org',
+      )
+      expect(screen.queryByRole('group', { name: 'Runs on' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Pick a host' })).toBeNull()
+      fireEvent.click(screen.getByRole('button', { name: 'Done' }))
+      expect(onClose).toHaveBeenCalledOnce()
+      expect(onStart).not.toHaveBeenCalled()
+      expect(hostState.saveOrder).not.toHaveBeenCalled()
+    },
+  )
 
   it.each(['loading', 'failed'])(
     'hides cached browser hubs when host lookups are %s',
@@ -1071,6 +1107,38 @@ describe('NewSessionDialog', () => {
       undefined,
       'Continue here',
     )
+  })
+
+  it('keeps a draft here if a refresh leaves only browser links', () => {
+    auth.isCollaborator = true
+    hostState.hostname = null
+    hostState.hosts = [{ name: 'lab', state: 'connected' }]
+    hostState.browserHubs = [
+      { host: 'mac', project: 'neri', origin: 'https://mac.example.org' },
+    ]
+    const onStart = vi.fn<Start>()
+    const dialog = () => (
+      <NewSessionDialog
+        isOpen
+        onClose={vi.fn()}
+        onStart={onStart}
+        defaultProjectId="neri"
+      />
+    )
+    const view = render(dialog())
+    fireEvent.change(screen.getByLabelText('First message'), {
+      target: { value: 'Stay on lab' },
+    })
+    hostState.hosts = []
+    view.rerender(dialog())
+    expect(screen.getByLabelText('First message')).toHaveValue('Stay on lab')
+    expect(screen.getByRole('link')).toHaveAttribute(
+      'href',
+      'https://mac.example.org',
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh machines' }))
+    expect(hostState.refetch).toHaveBeenCalledOnce()
+    expect(onStart).not.toHaveBeenCalled()
   })
 
   it('keeps a vanished host choice from silently launching on the local machine', () => {

@@ -468,6 +468,11 @@ export function TeamView({
                     : undefined
                 }
               />
+              {!local && !team.remote && team.members.length > 1 && (
+                <p role="status" className={styles.localScope}>
+                  Messages stay on this Aico only.
+                </p>
+              )}
               {local ? (
                 <p className={styles.empty}>
                   Only the original participants can read this history.

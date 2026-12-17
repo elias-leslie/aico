@@ -1,5 +1,6 @@
 'use client'
 
+import { useMemo } from 'react'
 import { useAuthSession } from '@/lib/hooks/use-auth-session'
 import {
   HOST_STATE_LABELS,
@@ -68,6 +69,24 @@ export function preferredMachine(
   )
 }
 
+function validHubs(hubs: HostRoster['browserHubs']) {
+  if (!Array.isArray(hubs)) return []
+  return hubs.filter((hub) => {
+    if (!hub?.project || !hub.host) return false
+    try {
+      const url = new URL(hub.origin)
+      return (
+        url.protocol === 'https:' &&
+        url.origin === hub.origin &&
+        !url.port &&
+        url.hostname.startsWith(hub.host + '.')
+      )
+    } catch {
+      return false
+    }
+  })
+}
+
 /** The picker and the sidebar always show the same personal launch destinations. */
 export function useSessionMachines(open: boolean, starting = false) {
   const auth = useAuthSession()
@@ -82,17 +101,28 @@ export function useSessionMachines(open: boolean, starting = false) {
   const hosts = usableRoster ? roster.hosts : []
   const localName = usableRoster ? roster.hostname : undefined
   const { guests } = useMachineGuests(false, open && owner && !!localName)
+  const browserHubs = useMemo(
+    () => (usableRoster ? validHubs(roster.browserHubs) : []),
+    [usableRoster, roster.browserHubs],
+  )
+  // Check the full roster before filtering links by project. Switching
+  // projects must never turn a browser bookmark into a launch candidate.
+  const opensSeparately = (name: string) =>
+    roster.unlinked.includes(name) &&
+    browserHubs.some((hub) => hub.host === name)
   const machines: SessionMachine[] = [
     ...(localName
       ? [{ name: localName, label: localName, state: 'connected' as const }]
       : []),
     ...hosts.map((item) => ({ ...item, label: item.hostname || item.name })),
     ...(usableRoster
-      ? roster.unlinked.map((name) => ({
-          name,
-          label: name,
-          state: 'unlinked' as const,
-        }))
+      ? roster.unlinked
+          .filter((name) => !opensSeparately(name))
+          .map((name) => ({
+            name,
+            label: name,
+            state: 'unlinked' as const,
+          }))
       : []),
   ]
   for (const machine of machines) {
@@ -114,5 +144,8 @@ export function useSessionMachines(open: boolean, starting = false) {
     hosts,
     localName,
     machines,
+    browserHubs,
+    opensSeparately,
+    browserOnly: !localName && !hosts.length && browserHubs.length > 0,
   }
 }

@@ -37,7 +37,7 @@ import {
 } from '@/lib/hooks/use-session-machines'
 import { useUsage } from '@/lib/hooks/use-usage'
 import { AgentIcon, getAgentColor } from './AgentIcon'
-import { BrowserHubs, browserHubsFor } from './BrowserHubs'
+import { BrowserHubs, BrowserMachines } from './BrowserHubs'
 import { SessionHostOrder } from './SessionHostOrder'
 import { SheetHandle, SheetTitleBar } from './SheetChrome'
 
@@ -320,9 +320,14 @@ export function NewSessionDialog({
     projects.find((p) => p.enabled !== false)?.id ??
     null
   const project = visibleProjects.find((p) => p.id === projectId)
-  const hubs = creating ? [] : browserHubsFor(roster, projectId)
-  const opensSeparately = (name: string) =>
-    roster.unlinked.includes(name) && hubs.some((hub) => hub.host === name)
+  const hubProject = roster.browserOnly
+    ? (pickedProjectId ?? defaultProjectId)
+    : projectId
+  const hubs = creating
+    ? []
+    : roster.browserHubs.filter(
+        (hub) => !hubProject || hub.project === hubProject,
+      )
   const focusProject = (index: number) => {
     const target = visibleProjects[index]
     const row = results.current?.children[index] as
@@ -435,6 +440,18 @@ export function NewSessionDialog({
     host && project && canStart
       ? `${startLabel} on ${targetHostname}`
       : startLabel
+
+  // A roster refresh mustn't hide a draft if its machine disappears.
+  const hasDraft = !!(name || firstMessage || creating || startError)
+  if (isOpen && roster.browserOnly && !starting && !hasDraft)
+    return (
+      <BrowserMachines
+        title="New session"
+        hubs={hubs}
+        onClose={close}
+        refresh={() => void retryHosts()}
+      />
+    )
 
   return (
     <Dialog.Root
@@ -674,6 +691,7 @@ export function NewSessionDialog({
                 <div className="mr-[18px] mt-2 flex items-center justify-between gap-2">
                   <h3 className="lantern-sec ml-[18px]">Runs on</h3>
                   {usableRoster &&
+                    !roster.browserOnly &&
                     (machines.length > 1 ||
                       bestAvailable ||
                       order.length > 0 ||
@@ -689,11 +707,14 @@ export function NewSessionDialog({
                 <fieldset
                   aria-label="Runs on"
                   aria-busy={hostsLoading || undefined}
-                  className="lantern-tools mx-[18px] mt-1.5"
+                  className={
+                    machines.length
+                      ? 'lantern-tools mx-[18px] mt-1.5'
+                      : 'hidden'
+                  }
                   data-testid="new-session-hosts"
                 >
                   {machines.map((machine) => {
-                    if (opensSeparately(machine.name)) return null
                     const status = machineStatus(machine)
                     const rank = order.indexOf(machine.name)
                     return (
@@ -766,19 +787,27 @@ export function NewSessionDialog({
                       Retry hosts
                     </button>
                   </Note>
+                ) : roster.browserOnly ? (
+                  <Note>
+                    No machine is available to start this session. Your draft
+                    stays here.{' '}
+                    <button
+                      type="button"
+                      className="underline"
+                      onClick={() => void retryHosts()}
+                    >
+                      Refresh machines
+                    </button>
+                  </Note>
                 ) : pickedHost && needsHost && !selectedHost ? (
                   <Note>
                     {pickedHost} is no longer listed. Pick a host to continue.
                   </Note>
                 ) : !localAllowed && !hosts.length ? (
-                  hubs.length ? (
-                    <Note>Open Aico on a machine below to start there.</Note>
-                  ) : (
-                    <Note>
-                      No session hosts are available for your account. Ask the
-                      project owner to check your access.
-                    </Note>
-                  )
+                  <Note>
+                    No session hosts are available for your account. Ask the
+                    project owner to check your access.
+                  </Note>
                 ) : bestAvailable || order.length || roster.orderUnavailable ? (
                   <p
                     role="status"
@@ -809,7 +838,7 @@ export function NewSessionDialog({
                     ) : !automatic ? (
                       'No preferred machine is available. Pick a machine for this session.'
                     ) : automatic !== order[0] ? (
-                      opensSeparately(order[0]) ? (
+                      roster.opensSeparately(order[0]) ? (
                         `${order[0]} opens separately. Using ${targetHostname} here.`
                       ) : (
                         `${order[0]} is unavailable. Using ${targetHostname}.`
@@ -1014,7 +1043,8 @@ export function NewSessionDialog({
               </div>
             </div>
             <div className="session-details">
-              {tool && (
+              {(tool ||
+                (roster.browserOnly && kind === 'agent' && !!firstMessage)) && (
                 <label className="flex min-w-0 items-start gap-2.5 text-xs">
                   <span
                     className="flex-none pt-2.5"

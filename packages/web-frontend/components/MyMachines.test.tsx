@@ -92,6 +92,31 @@ it('opens only exact browser origins, keeping saved machine order and rechecking
   expect(screen.queryByRole('link')).toBeNull()
 })
 
+it('shows only the browser link and refresh when there are no launch targets', async () => {
+  vi.mocked(apiFetch)
+    .mockResolvedValueOnce({
+      ...roster,
+      items: [],
+      order: ['mac'],
+      browserHubs: [
+        { host: 'mac', project: 'site', origin: 'https://mac.example.org' },
+      ],
+    })
+    .mockResolvedValueOnce(roster)
+  renderEditor()
+  expect(await screen.findByRole('link')).toHaveAttribute(
+    'href',
+    'https://mac.example.org',
+  )
+  expect(screen.queryByText('Best available')).toBeNull()
+  expect(screen.queryByText('Next session')).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Save order' })).toBeNull()
+  click('Refresh machines')
+  expect(await screen.findByRole('status')).toHaveTextContent('guest')
+  expect(screen.queryByRole('link')).toBeNull()
+  expect(apiFetch).toHaveBeenCalledTimes(2)
+})
+
 it('opts in to Best available without replacing the existing order', async () => {
   vi.mocked(apiFetch)
     .mockResolvedValueOnce(roster)
