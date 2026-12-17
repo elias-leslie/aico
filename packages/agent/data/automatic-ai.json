@@ -1,0 +1,7 @@
+{
+  "billing": true,
+  "billingDailyLimit": 0,
+  "repairs": true,
+  "diagnosis": true,
+  "providerChecks": true
+}

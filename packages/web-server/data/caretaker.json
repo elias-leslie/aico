@@ -38,6 +38,7 @@
   "fix_agent": {
     "enabled": true,
     "tools": ["claude-code", "codex", "antigravity", "pi"],
+    "routine_first": "antigravity",
     "rows": ["deploy:*", "jobs/*", "*/aico-*", "*/notify-outbox", "*/service-*", "model-repair:*"],
     "never_rows": [
       "*/backup/*",

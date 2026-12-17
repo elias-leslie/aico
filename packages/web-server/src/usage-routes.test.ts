@@ -218,4 +218,31 @@ it('refuses collaborators on multi-user hubs with 403 owner_required', async () 
   const res = await fetch(`${base}/api/usage`)
   expect(res.status).toBe(403)
   expect(await res.json()).toMatchObject({ error: 'owner_required' })
+  for (const method of ['GET', 'PATCH']) {
+    expect((await fetch(base + '/api/usage/automation', { method })).status).toBe(403)
+  }
+})
+
+it('controls remain usable before the first collection and only change submitted fields', async () => {
+  await start(() => {})
+  const path = base + '/api/usage/automation'
+  const change = (patch: unknown) =>
+    fetch(path, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    })
+  expect(await (await fetch(path)).json()).toMatchObject({
+    rows: [],
+    settings: { repairs: true, billing: true },
+  })
+  expect((await change({ billing: false, billingDailyLimit: -1 })).status).toBe(400)
+  expect(await (await change({ repairs: false })).json()).toMatchObject({
+    settings: { billing: true, repairs: false },
+  })
+  expect((await change({ billingDailyLimit: 5 })).status).toBe(200)
+  expect(await (await fetch(path)).json()).toMatchObject({
+    billingUsed: 0,
+    settings: { repairs: false, billingDailyLimit: 5, providerChecks: true },
+  })
 })

@@ -82,6 +82,8 @@ interface State {
   areas: Record<string, Area>
 }
 export interface ShoppingRepairIo {
+  repairsEnabled?(): boolean
+  recordLaunch?(project: string, provider: string, model: string): (result: string) => void
   dataDir: string
   projectRoot: string
   sshAuthSock?: string
@@ -101,6 +103,7 @@ async function chooseTool(
   failed: string[],
   project: string,
 ): Promise<{ tool: string; model: string; effort?: string } | undefined> {
+  if (io.repairsEnabled?.() === false) return undefined
   const result = await io.run([
     'st',
     'models',
@@ -435,6 +438,7 @@ export async function shoppingRepairPass(rows: ProblemRow[], io: ShoppingRepairI
                   save()
                   continue
                 }
+                if (io.repairsEnabled?.() === false) continue
                 active.after = status.lastActivityAt
                 active.phase = 'sending'
                 save() // A lost response must not cause a duplicate follow-up.
@@ -948,7 +952,7 @@ export async function shoppingRepairPass(rows: ProblemRow[], io: ShoppingRepairI
         const pending = (groups.get(area) ?? []).filter(
           (row) => !entry.handled.includes(evidenceKey(row)),
         )
-        if (!pending.length) continue
+        if (!pending.length || io.repairsEnabled?.() === false) continue
         // Never run simultaneous repairs of one request in different repositories.
         if (
           pending.some((row) =>
@@ -1001,6 +1005,7 @@ export async function shoppingRepairPass(rows: ProblemRow[], io: ShoppingRepairI
         save() // Persist the exact id and brief before the idempotent create request.
       }
       if (active.phase === 'preparing') {
+        if (io.repairsEnabled?.() === false) continue
         if (!(groups.get(area) ?? []).some((row) => active?.ids.includes(evidenceKey(row))))
           continue
         if (!active.base) {
@@ -1026,6 +1031,7 @@ export async function shoppingRepairPass(rows: ProblemRow[], io: ShoppingRepairI
         save()
       }
       if (active.phase === 'launching') {
+        if (io.repairsEnabled?.() === false) continue
         // An intentionally stopped machine, unknown state, or verified recovery is not a fault.
         if (!(groups.get(area) ?? []).some((row) => active?.ids.includes(evidenceKey(row))))
           continue
@@ -1122,6 +1128,12 @@ export async function shoppingRepairPass(rows: ProblemRow[], io: ShoppingRepairI
           )
           continue
         }
+        if (io.repairsEnabled?.() === false) continue
+        const settle = io.recordLaunch?.(
+          policy.project,
+          active.tool ?? 'antigravity',
+          active.model ?? '',
+        )
         const result = await io.run([
           'st',
           'aico',
@@ -1139,6 +1151,7 @@ export async function shoppingRepairPass(rows: ProblemRow[], io: ShoppingRepairI
           '--project-root',
           active.worktree ?? projectRoot,
         ])
+        settle?.(result.code === 0 ? 'done' : 'error')
         if (result.code === 0) {
           active.phase = 'running'
           delete active.error

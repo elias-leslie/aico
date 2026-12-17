@@ -1,4 +1,15 @@
 export { type AskOutcome, type AskResult, ask, askMain, publicSearch } from './ask'
+export {
+  AutomaticBillingPaused,
+  automaticAi,
+  automaticBillingAvailable,
+  beginModelActivity,
+  InvalidAutomaticAi,
+  inAutomaticBilling,
+  modelActivity,
+  saveAutomaticAi,
+  withAutomaticBilling,
+} from './automatic-ai'
 export { ChatError, type ChatMessage, ChatSessions, type ChatState } from './chats'
 export { dataDir, main, USAGE } from './cli'
 export {

@@ -26,6 +26,7 @@ import { Catalog, contextDbPath, route } from '@aico/context'
 import { agyAnswerFlags, agyReaderFlags } from '@aico/shared/agy-lockdown'
 import type { AssistantMessage, Models } from '@earendil-works/pi-ai'
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
+import { beginModelActivity, inAutomaticBilling, type UsageSource } from './automatic-ai'
 import { dataDir } from './cli'
 import { codexAnswer } from './codex-answer'
 import { issueOf, type ModelHealth, observeModel, recordModelHealth } from './model-health'
@@ -69,6 +70,7 @@ export interface AskResult {
 }
 
 export interface AskRequest {
+  usageSource?: UsageSource
   model: string
   question: string
   schema?: unknown
@@ -837,7 +839,7 @@ function resolveModel(
   return { entry, run: via.run }
 }
 
-/** One question. Never throws: every failure is an outcome. */
+/** Model failures are outcomes. A paused automatic billing batch stops before dispatch. */
 export async function ask(
   req: AskRequest,
   deps: AskDeps = {},
@@ -848,7 +850,9 @@ export async function ask(
   const catalog = deps.catalog ?? new Catalog()
   let project: string | undefined
   let route = req.model
+  let settle: ReturnType<typeof beginModelActivity> | undefined
   const finish = (outcome: AskOutcome, tokens = NO_TOKENS): AskResult => {
+    settle?.(outcome.kind, tokens)
     const item = observeModel(route, outcome, project)
     if (item) {
       if (req.health) req.health.push(item)
@@ -929,6 +933,15 @@ export async function ask(
   const scratch = mkdtempSync(join(tmpdir(), 'aico-ask-'))
   let answer: Answer
   try {
+    if (inAutomaticBilling() || (!deps.context && !deps.bins && !deps.models)) {
+      settle = beginModelActivity(dataDir(env), {
+        source: req.usageSource,
+        project,
+        model: entry.id,
+        provider: entry.provider,
+        transport: run,
+      })
+    }
     if (run === 'codex') {
       const watch = silenceWatch(silenceMs)
       try {
@@ -973,6 +986,9 @@ export async function ask(
               : run === 'ollama'
                 ? await viaOllama(entry.id, user, system, req, harness, silenceMs, egress, env)
                 : await viaPi(entry, user, system, req, deps, harness, silenceMs, egress)
+  } catch (error) {
+    settle?.('error')
+    throw error
   } finally {
     rmSync(scratch, { recursive: true, force: true })
   }

@@ -7,7 +7,9 @@
 //                    Antigravity, and Pi: the last 7 days by registered project), and when
 //                    usage was last collected. Owner-only on multi-user hubs. 503 when
 //                    nothing was collected yet or usage.db cannot be read; the page says so.
-import { type ProjectRef, usageReport } from '@aico/usage'
+import { InvalidAutomaticAi, modelActivity, saveAutomaticAi } from '@aico/agent'
+import { type ProjectRef, projectActivityDays, usageReport } from '@aico/usage'
+import { POLICY } from './caretaker'
 import type { Router } from './http'
 import { HttpError } from './tether'
 
@@ -19,6 +21,45 @@ export interface UsageRouteDeps {
 }
 
 export function registerUsageRoutes(router: Router, deps: UsageRouteDeps): void {
+  const path = '/api/usage/automation'
+  function activity() {
+    const now = deps.now?.() ?? new Date()
+    const since = new Date(now)
+    since.setDate(since.getDate() - projectActivityDays + 1)
+    since.setHours(0, 0, 0, 0)
+    return {
+      ...modelActivity(deps.dataDir, since.getTime(), now.getTime()),
+      days: projectActivityDays,
+      repairLimit: POLICY.fix_agent.max_wakes_per_day,
+    }
+  }
+  router.on(
+    'GET',
+    path,
+    () => {
+      try {
+        return activity()
+      } catch {
+        throw new HttpError(503, 'Can’t read automatic AI activity.')
+      }
+    },
+    { ownerOnly: true },
+  )
+  router.on(
+    'PATCH',
+    path,
+    async ({ body }) => {
+      const patch = await body()
+      try {
+        saveAutomaticAi(deps.dataDir, patch)
+        return activity()
+      } catch (error) {
+        if (error instanceof InvalidAutomaticAi) throw new HttpError(400, error.message)
+        throw new HttpError(503, 'Can’t confirm the automatic AI settings. Refresh to check.')
+      }
+    },
+    { ownerOnly: true },
+  )
   router.on(
     'GET',
     '/api/usage',

@@ -11,7 +11,13 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { ask, type ModelHealth, recordModelHealth } from '@aico/agent'
+import {
+  ask,
+  automaticAi,
+  beginModelActivity,
+  type ModelHealth,
+  recordModelHealth,
+} from '@aico/agent'
 import { Catalog, toolId } from '@aico/context'
 import { maskSecrets } from '@aico/shared/secrets'
 import { deleteStatusRow, jobSchedule, machineId, postStatusRows } from '@aico/status'
@@ -150,6 +156,7 @@ function routes(policy: Policy, io: CaretakerIo, cwd = io.repoRoot, health?: Mod
           model,
           question,
           schema,
+          usageSource: health ? 'caretaker' : 'provider-check',
           schemaInPrompt: true,
           role: policy.role,
           cwd,
@@ -177,13 +184,25 @@ function routes(policy: Policy, io: CaretakerIo, cwd = io.repoRoot, health?: Mod
                   : outcome.kind,
           }
     },
-    free: async (model: string, question: string) =>
-      (
-        await generate(model, [{ text: question }], {
+    free: async (model: string, question: string) => {
+      const settle = beginModelActivity(io.dataDir, {
+        source: health ? 'caretaker' : 'provider-check',
+        provider: 'google',
+        model,
+        transport: 'free-tier',
+      })
+      try {
+        const answer = await generate(model, [{ text: question }], {
           env: io.env,
           post: silenceBound(policy.wire_silence_seconds),
         })
-      ).text,
+        settle('done')
+        return answer.text
+      } catch (error) {
+        settle('error')
+        throw error
+      }
+    },
   }
 }
 
@@ -294,7 +313,12 @@ async function availableRoutes(
 function repairChoices(choices: Map<string, Choice>, failed: string[] = []): Choice[] {
   const catalog = new Catalog()
   const broken = new Set(failed.map((model) => catalog.resolve(model)))
-  return POLICY.fix_agent.tools
+  const first = POLICY.fix_agent.routine_first
+  const keys = POLICY.fix_agent.tools
+  // Honor explicit project routing, then prefer the configured routine tool.
+  const rank = (key: string) => (choices.get(key)?.pinned ? 0 : key === first ? 1 : 2)
+  return [...keys]
+    .sort((a, b) => rank(a) - rank(b))
     .flatMap((key) => choices.get(key) ?? [])
     .filter((choice) => !broken.has(catalog.resolve(choice.model)))
 }
@@ -398,7 +422,15 @@ export async function wakeCaretakerFixAgent(
     return { woken: false, reason: 'No eligible repair tool with available subscription usage' }
   const { tool, model, effort } = picked
 
+  if (!automaticAi(io.dataDir).repairs) return { woken: false, reason: 'Automatic repairs are off' }
   const prompt = fixAgentPrompt(request)
+  const settle = beginModelActivity(io.dataDir, {
+    source: 'repair-launch',
+    provider: tool,
+    model,
+    project: request.project,
+    transport: 'session',
+  })
   const created = await run([
     'st',
     'aico',
@@ -417,6 +449,7 @@ export async function wakeCaretakerFixAgent(
     '--project-root',
     root,
   ])
+  settle(created.code === 0 ? 'done' : 'error')
   if (created.code !== 0) {
     return {
       woken: false,
@@ -655,10 +688,23 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
       if (last?.what === 'no-model' && last.row) state.unanswered = [last.row]
     }
     const projects = io.projects ?? registryProjects(io.env)
-    const caretaker = deps({ ...io, projects }, POLICY)
+    const settings = automaticAi(io.dataDir)
+    const caretaker = deps({ ...io, projects }, POLICY, {
+      diagnosisEnabled: settings.diagnosis,
+      ...(!settings.repairs && { wakeFixAgent: undefined }),
+    })
     const rows = await caretaker.rows()
     const power = new Map<string, ReturnType<typeof shoppingMachinePower>>()
     await shoppingRepairPass(rows, {
+      repairsEnabled: () => settings.repairs && automaticAi(io.dataDir).repairs,
+      recordLaunch: (project, provider, model) =>
+        beginModelActivity(io.dataDir, {
+          source: 'repair-launch',
+          project,
+          provider,
+          model,
+          transport: 'session',
+        }),
       dataDir: io.dataDir,
       projectRoot: projectRoot(io, 'portfolio-ai', projects),
       projects,
@@ -685,7 +731,11 @@ export async function runCaretakerCli(argv: string[], io: CaretakerIo): Promise<
     // Keep any repair records durable before the independent provider check.
     if (JSON.stringify(state) !== before) save(io, state)
     const checkedAt = state.routesAt
-    await checkRoutes(io, POLICY, state)
+    if (settings.providerChecks) await checkRoutes(io, POLICY, state)
+    else if (state.routesAt) {
+      await deleteStatusRow(io.baseUrl, `${machineId()}/model-routes`, { timeoutMs: 5000 })
+      delete state.routesAt
+    }
     if (checkedAt !== state.routesAt) save(io, state)
     await report(io, state)
     return 0

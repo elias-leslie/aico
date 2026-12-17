@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { modelActivity, saveAutomaticAi } from '@aico/agent'
 import { jobEnv, type StatusRow } from '@aico/status'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { POLICY } from './caretaker'
 import { runCaretakerCli, shoppingMachinePower, wakeCaretakerFixAgent } from './caretaker-cli'
 
@@ -11,7 +12,11 @@ const { ask, recordModelHealth, generate } = vi.hoisted(() => ({
   recordModelHealth: vi.fn(),
   generate: vi.fn().mockResolvedValue({ text: 'ready' }),
 }))
-vi.mock('@aico/agent', () => ({ ask, recordModelHealth }))
+vi.mock('@aico/agent', async (original) => ({
+  ...(await original<typeof import('@aico/agent')>()),
+  ask,
+  recordModelHealth,
+}))
 vi.mock('@aico/video', () => ({
   generate,
   silenceBound: () => async () => {},
@@ -227,7 +232,8 @@ it('previews the project routes without launching, ignoring ineligible and unrel
   ])
   expect(text).toContain('Diagnosis first tries gemini-4-carbon-low')
   expect(text).toContain('then codex/gpt-6.2-sol')
-  expect(text).toContain('Repair first uses codex gpt-6.3-astra xhigh')
+  expect(text).toContain('Repair first uses agy gemini-4-neon')
+  expect(text).toContain('codex gpt-6.3-astra xhigh')
   expect(text).toContain('pi opencode-go/deepseek-v4.1-flash')
   expect(text).not.toContain('sonnet')
 })
@@ -469,4 +475,32 @@ it('wakeCaretakerFixAgent dedupes live roots, routes models, and calls st aico c
   expect(calls[1]).toContain('claude-code')
   expect(calls[1]).toContain('--project-root')
   expect(calls[1]).toContain('/srv/workspaces/projects/myapp')
+})
+
+beforeEach(() => {
+  io.dataDir = mkdtempSync(join(tmpdir(), 'caretaker-agent-test-'))
+  dirs.push(io.dataDir)
+})
+
+it('keeps the Status pass alive without probes, diagnosis or new launches', async () => {
+  saveAutomaticAi(io.dataDir, { repairs: false, diagnosis: false, providerChecks: false })
+  const posted: StatusRow[] = []
+  vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+    if (init?.body) posted.push(...JSON.parse(String(init.body)))
+    return new Response(JSON.stringify({ rows: [] }))
+  })
+  expect(await runCaretakerCli(['run'], { ...io, projects: [] })).toBe(0)
+  expect(posted.map((row) => row.what)).toEqual(['Caretaker'])
+  expect(ask).not.toHaveBeenCalled()
+  expect(generate).not.toHaveBeenCalled()
+  expect(modelActivity(io.dataDir, 0).rows).toEqual([])
+  available('agy')
+  const run = vi.fn(async () => ({
+    code: 0,
+    output: JSON.stringify({ rows: [choice('antigravity', 'gemini-4-neon')] }),
+  }))
+  expect(
+    await wakeCaretakerFixAgent(io, baseReq, run, [{ id: 'myapp', root: '/tmp/myapp' }]),
+  ).toMatchObject({ woken: false, reason: 'Automatic repairs are off' })
+  expect(run).toHaveBeenCalledTimes(1)
 })

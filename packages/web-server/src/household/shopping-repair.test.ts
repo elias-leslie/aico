@@ -801,3 +801,12 @@ it('preserves a successful job result when another revision is live and reopens 
     releaseOutcome: { result: 'success', liveCommit: live },
   })
 })
+
+it('keeps work pending with automatic repairs off and resumes when enabled', async () => {
+  const h = fixture()
+  const rows = [failure('one')]
+  await shoppingRepairPass(rows, { ...h.io, repairsEnabled: () => false })
+  expect(h.calls.filter((c) => c[2] === 'create')).toHaveLength(0)
+  await shoppingRepairPass(rows, h.io)
+  expect(h.calls.filter((c) => c[2] === 'create')).toHaveLength(1)
+})

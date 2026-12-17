@@ -27,6 +27,7 @@ export interface CaretakerAction {
 export interface FixAgentPolicy {
   enabled: boolean
   tools: string[]
+  routine_first?: string
   rows: string[]
   never_rows: string[]
   max_wakes_per_day: number
@@ -138,6 +139,7 @@ export interface Answer {
 export type ModelAnswer = Answer & { model: string }
 
 export interface CaretakerDeps {
+  diagnosisEnabled?: boolean
   now(): number
   /** The rows as a reader sees them. */
   rows(): Promise<ProblemRow[]>
@@ -660,6 +662,10 @@ export async function pass(
       const episode: Episode = { at: now, action: 'none', verifyAt: now, stage: 'done' }
       if (await maybeWakeFixAgent(row, episode, maskSecrets(row.meaning ?? row.what), ''))
         state.episodes[id] = episode
+      return
+    }
+    if (deps.diagnosisEnabled === false) {
+      if (serious) await tellUntried(row, 'Automatic diagnosis is off. No action was taken.')
       return
     }
     if (state.calls >= policy.max_model_calls_per_day) {

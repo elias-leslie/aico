@@ -120,6 +120,15 @@ export const MIGRATIONS = [
   `CREATE TABLE model_health (
      model TEXT PRIMARY KEY, issue TEXT, fallback TEXT, project TEXT, at INTEGER NOT NULL
    ) STRICT;`,
+  `CREATE TABLE automatic_ai (
+     id INTEGER PRIMARY KEY CHECK(id=1), settings TEXT NOT NULL
+   ) STRICT;
+   CREATE TABLE model_activity (
+     id INTEGER PRIMARY KEY, started INTEGER NOT NULL, source TEXT NOT NULL, project TEXT NOT NULL,
+     provider TEXT NOT NULL, model TEXT NOT NULL, transport TEXT NOT NULL,
+     result TEXT, input_tokens INTEGER, output_tokens INTEGER
+   ) STRICT;
+   CREATE INDEX model_activity_started ON model_activity(started);`,
 ]
 
 export function agentDbPath(dataDir: string): string {

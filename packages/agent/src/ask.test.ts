@@ -16,6 +16,12 @@ import {
 import { getAgentDir } from '@earendil-works/pi-coding-agent'
 import { describe, expect, it, vi } from 'vitest'
 import { ask, askMain, fileBlocks, publicSearch } from './ask'
+import {
+  AutomaticBillingPaused,
+  modelActivity,
+  saveAutomaticAi,
+  withAutomaticBilling,
+} from './automatic-ai'
 import policyData from './fixtures/policy.json' with { type: 'json' }
 import type { ModelHealth } from './model-health'
 import { HARNESS } from './rules'
@@ -976,4 +982,31 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
     expect(outcome).toMatchObject({ kind, ...(category ? { provider_unavailable: category } : {}) })
     expect(JSON.stringify(outcome)).not.toContain('do not display')
   })
+})
+
+it('meters the dispatched model once and blocks a fallback before launching its command', async () => {
+  const store = join(dir, 'billing-controls')
+  saveAutomaticAi(store, { billingDailyLimit: 1 })
+  const first = fakeBin('claude-metered', echoing(claudeResult({})))
+  const second = fakeBin('claude-paused', echoing(claudeResult({})))
+  await withAutomaticBilling(
+    'example',
+    async () => {
+      const dispatch = (claude: string) => ask(request('haiku'), { context, bins: { claude } })
+      expect((await dispatch(first)).outcome.kind).toBe('done')
+      await expect(dispatch(second)).rejects.toThrow(AutomaticBillingPaused)
+      expect(existsSync(second + '.args')).toBe(false)
+    },
+    store,
+  )
+  expect(modelActivity(store, 0).rows).toEqual([
+    expect.objectContaining({
+      source: 'automatic-billing',
+      project: 'example',
+      model: 'claude-haiku-5-5',
+      transport: 'claude',
+      attempts: 1,
+      tokens: 7,
+    }),
+  ])
 })
