@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -119,8 +120,13 @@ it('exports only the selected project from an explicitly supplied preview settin
     JSON.stringify({ projects: { site: sites, other: [{ private: 'irrelevant' }] } }),
     { mode: 0o600 },
   )
+  // Inherited filesystem permissions can override the packer's umask.
+  const acl = spawnSync('setfacl', ['-m', 'd:g::rwx,d:m::rwx', root])
+  if (!acl.error) expect(acl.status).toBe(0)
   const result = run('--pack', {}, ['--review-sites', file])
   expect(result.status, result.stderr).toBe(0)
+  for (const name of ['context.json', 'review-sites.json'])
+    expect(statSync(join(team, name)).mode & 0o777).toBe(0o600)
   expect(JSON.parse(readFileSync(join(team, 'review-sites.json'), 'utf8'))).toEqual({
     projects: { site: sites },
   })

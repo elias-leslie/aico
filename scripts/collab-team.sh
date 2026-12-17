@@ -22,10 +22,13 @@ if [[ $1 == --pack ]]; then
   team=$(mktemp -d "$dest.XXXXXXXX")
   trap 'rm -rf -- "$team"' EXIT
   "$context" prompt team export --project "$6" > "$team/context.json"
+  # A parent default ACL can grant group access despite the private umask.
+  chmod 600 "$team/context.json"
   "$context" prompt team check --project "$6" --file "$team/context.json"
   if [[ $# == 8 ]]; then
     python3 "$root/scripts/collab_release_pack.py" --source "$8" --context "$team/context.json" \
       --out "$team/review-sites.json"
+    chmod 600 "$team/review-sites.json"
   fi
   python3 "$tools" pack --out "$team/toolkit"
   mv -T -- "$team" "$dest"
