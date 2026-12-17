@@ -1,7 +1,7 @@
-// User-to-user project chat. Never enters billing, session transcripts or
-// executable workflows. Agents may read only the current authorized room on
-// explicit read-only request as untrusted reference text. Live presence stays in memory.
-import { createHash } from 'node:crypto'
+// Project chat, live presence, and explicit requests to local project agents.
+// Only the composer action dispatches a post. Agents read Team as untrusted
+// reference text and can reply to the post they were explicitly asked about.
+import { createHash, randomUUID } from 'node:crypto'
 import { maskSecrets } from '@aico/shared/secrets'
 import type { TetherClient } from '@aico/tether-client'
 import type { TeamMessage, TeamMessageView, TeamViewer, WebStore } from './db'
@@ -19,6 +19,14 @@ import { active, memberFor, type RecordProject, recordIdentity } from './project
 import { decodeChange, plainText, recordId } from './project-record-format'
 import type { registerProjectRecords } from './project-records'
 import type { Sync } from './sync/start'
+import {
+  agentReplyText,
+  signAgentReply,
+  type TeamAgentTether,
+  teamAgentLabel,
+  teamAgents,
+  verifyAgentReply,
+} from './team-agents'
 import { registerTeamDrive } from './team-drive'
 import { TeamEvents } from './team-events'
 import {
@@ -57,6 +65,7 @@ interface Deps {
   publicHost: string | null
   notifier: Pick<NoticeSink, 'receive'>
   tether: Pick<TetherClient, 'listSessions'>
+  agentTether?: TeamAgentTether
   teamPeers: Sync['teamPeers']
   now?: () => number
   heartbeatMs?: number
@@ -93,6 +102,7 @@ interface Pulse {
 }
 interface Stored {
   text: string
+  agent?: string
   notify: string[]
   files: string[]
   local: TeamFile[]
@@ -155,6 +165,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   const announcedTips = new Map<string, string>()
   const loaded = new Set<string>()
   const events = new TeamEvents()
+  const agents = deps.agentTether && teamAgents(deps.agentTether, store, hostName)
   let signingKey = deps.identity
 
   function room(id: string, user?: RequestUser, resolve = records.actor): Room {
@@ -325,10 +336,17 @@ export function registerProjectTeam(router: Router, deps: Deps) {
           /* Text survives missing files. */
         }
       }
+      const key = [...team.config.devices.values()].find(({ id }) => id === change.device)?.key
       insert(
         team,
         { author: change.author, id: row.version, version: row.version, at: change.at },
-        { text, files: ids, notify, origin: change.device, local },
+        {
+          ...verifyAgentReply(text, team.scope, change.author, change.id, key),
+          files: ids,
+          notify,
+          origin: change.device,
+          local,
+        },
       )
     }
     loaded.add(team.scope)
@@ -516,12 +534,19 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     }
   }
 
-  function send(team: Room, user: RequestUser | undefined, body: Record<string, unknown>) {
+  function send(
+    team: Room,
+    user: RequestUser | undefined,
+    body: Record<string, unknown>,
+    agent = false,
+  ) {
     if (!team.canSend) throw denied()
     confirmAudience(team, body.roomId)
     const id = requiredString(body, 'id', { pattern: recordId })
     const text = requiredString(body, 'text', { max: 4000 }).trim()
     plainText(text)
+    if (!agent && agentReplyText(text).agent)
+      throw new HttpError(422, 'Agent attribution is added by Aico.')
     const notify = stringList(body.notify ?? [])
     if (notify.some((target) => target === team.me || !team.names.has(target)))
       throw new HttpError(422, 'Choose someone on this project.')
@@ -530,14 +555,22 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     const local = files.attachments(team.id, team.scope + ':' + team.me, ids)
     const data = { text, files: ids, notify }
     if (team.config) {
+      if (agent) {
+        signingKey ??= recordIdentity(deps.dataDir, hostName).key
+        data.text = signAgentReply(text, team.scope, team.me, id, signingKey)
+      }
       // save() synchronously notifies onChat, which already delivers the row.
       records.sendChat(team.id, user, id, data)
-      return
+      const posted = store.projectMessageRecords(team.scope, id)[0]?.version
+      if (!posted) throw new HttpError(503, 'Couldn’t confirm the Team post.')
+      return posted
     }
+    const stored = { ...data, ...(agent ? agentReplyText(text) : {}), local }
     const prior = store.teamMessage(team.scope, id)
-    if (prior && (prior.author !== team.me || prior.data !== JSON.stringify({ ...data, local })))
+    if (prior && (prior.author !== team.me || prior.data !== JSON.stringify(stored)))
       throw new HttpError(409, 'That message ID is already in use.')
-    insert(team, { id, at: now(), author: team.me, version: null }, { ...data, local })
+    insert(team, { id, at: now(), author: team.me, version: null }, stored)
+    return id
   }
 
   function message(
@@ -545,7 +578,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
     row: ReturnType<WebStore['teamMessages']>[number],
     desktopOpen = false,
   ) {
-    const { text, notify, files, local, origin }: Stored = JSON.parse(row.data)
+    const { text, agent, notify, files, local, origin }: Stored = JSON.parse(row.data)
     const device = [...(team.config?.devices.values() ?? [])].find((d) => d.id === origin)
     const url = active(device, now()) ? device.hubUrl : undefined
     const remoteFiles =
@@ -570,6 +603,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       at: row.at,
       state: row.state,
       text,
+      ...(agent ? { agent } : {}),
       attachments,
       remoteFiles,
       unread: !!row.unread,
@@ -677,6 +711,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       localHistory: !!team.config && store.teamHasHistory(localScope(id), team.viewer),
       me: team.me,
       canSend: team.canSend,
+      ...(agents && team.canSend && agents.canAct(user) ? { canAskAgent: true } : {}),
       remote: !!team.config,
       relay: relay.state(id, team.scope),
       lastSyncAt: team.config ? (store.projectCheckpoint(team.scope)?.at ?? null) : null,
@@ -690,7 +725,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   }
 
   function readMessage(team: Room, row: TeamMessageView) {
-    const { text, notify, files, local }: Stored = JSON.parse(row.data)
+    const { text, agent, notify, files, local }: Stored = JSON.parse(row.data)
     const localNames = Array.isArray(local) ? local.map((item) => safeFileName(item.name)) : []
     const totalFiles = Array.isArray(files) ? files.length : 0
     const remoteFileCount = Math.max(0, totalFiles - localNames.length)
@@ -703,6 +738,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       time: new Date(row.at).toISOString(),
       state: row.state,
       text,
+      ...(agent ? { agent } : {}),
       ...(localNames.length ? { files: localNames } : {}),
       ...(remoteFileCount ? { remoteFileCount } : {}),
       ...(mentions.length ? { mentions } : {}),
@@ -779,6 +815,129 @@ export function registerProjectTeam(router: Router, deps: Deps) {
   router.on('GET', path + '/read', readRoom, access)
   const validTopic = (name: string) =>
     name === name.trim() && /^[\p{L}\p{N}][\p{L}\p{N} .,_&+!?()’-]{0,69}$/u.test(name)
+  const topicTag = (text: string) => {
+    const name = /^\[#([^\]\r\n]+)\](?:\r?\n|$)/.exec(text)?.[1]
+    return name && validTopic(name) ? `[#${name}]\n` : ''
+  }
+  const currentUser = (user?: RequestUser) => {
+    if (user?.mode !== 'cloudflare-access') return user
+    const resolved = users().resolve({ viaCloudflare: true, email: user.email })
+    if (!resolved.ok) throw denied()
+    return resolved.user
+  }
+  const requireAgents = (project: string, user: RequestUser | undefined, roomId: unknown) => {
+    const team = room(project, user)
+    if (!team.canSend || !agents?.canAct(user)) throw denied()
+    confirmAudience(team, roomId)
+    return { team, agents }
+  }
+
+  router.on(
+    'GET',
+    path + '/agents',
+    (ctx) => {
+      const user = currentUser(ctx.user)
+      const { team, agents } = requireAgents(ctx.params.id, user, ctx.query.get('roomId'))
+      return agents.choices(team.id, user)
+    },
+    access,
+  )
+
+  router.on(
+    'POST',
+    path + '/agent-reply',
+    async (ctx) => {
+      if (!isLocalDesktopRequest(ctx)) throw denied()
+      const { id } = ctx.params
+      const body = objectBody(await ctx.body())
+      if (Object.keys(body).some((key) => !['at', 'session', 'text'].includes(key)))
+        throw new HttpError(422, 'Aico sets the agent name and discussion.')
+      const post = requiredString(body, 'at', { pattern: TEAM_MESSAGE_ID })
+      const sessionId = requiredString(body, 'session', { pattern: /^[0-9a-f]{8}$/ })
+      const text = requiredString(body, 'text', { max: 3600 }).trim()
+      if (!text || topicTag(text) || agentReplyText(text).agent)
+        throw new HttpError(422, 'Write a Team reply without a discussion header.')
+      const local = room(id, ctx.user)
+      const request = store.teamAgentRequest(local.scope, post)
+      if (!agents || !request?.generation || request.session !== sessionId) throw denied()
+      const requester = () =>
+        request.email
+          ? currentUser({ ...ctx.user!, email: request.email, mode: 'cloudflare-access' })
+          : ctx.user
+      const { team } = requireAgents(id, requester(), request.room)
+      const session = await agents.session(id, sessionId, request.generation, requester())
+      const user = requester()
+      requireAgents(id, user, request.room)
+      const anchor = store.teamMessageWindow(team.scope, team.viewer, post, 0, 0)?.messages[0]
+      if (!anchor) throw denied()
+      const original = JSON.parse(anchor.data) as Stored
+      const message = send(
+        team,
+        user,
+        {
+          id: request.request,
+          roomId: team.roomId,
+          text: `${topicTag(original.text)}[Agent reply by ${teamAgentLabel(session)}]\n${text}`,
+        },
+        true,
+      )
+      return { message, at: post }
+    },
+    { ownerOnly: true },
+  )
+
+  async function askAgent(ctx: RequestContext, body: Record<string, unknown>) {
+    const { id } = ctx.params
+    const user = currentUser(ctx.user)
+    const { team, agents } = requireAgents(id, user, body.roomId)
+    const target = objectBody(body.target)
+    const context = optionalString(body, 'context', { pattern: TEAM_MESSAGE_ID })
+    if (context) {
+      const ref = store.teamMessageWindow(team.scope, team.viewer, context, 0, 0)?.messages[0]
+      const group = topicTag(requiredString(body, 'text', { max: 4000 }))
+      if (!ref || topicTag((JSON.parse(ref.data) as Stored).text) !== group)
+        throw new HttpError(404, 'The related post is unavailable in this discussion.')
+    }
+    const existing = target.kind === 'session'
+    if (!existing && target.kind !== 'fresh') throw new HttpError(422, 'Choose a project agent.')
+    const selected = existing
+      ? await agents.session(
+          id,
+          requiredString(target, 'id'),
+          requiredString(target, 'generation', { max: 128 }),
+          user,
+        )
+      : null
+    const reauthorize = () => requireAgents(id, currentUser(ctx.user), team.roomId)
+    reauthorize()
+    const post = send(team, currentUser(ctx.user), body)
+    if (
+      !store.reserveTeamAgent(
+        team.scope,
+        post,
+        randomUUID(),
+        team.roomId,
+        user?.mode === 'cloudflare-access' ? user.email : null,
+      )
+    )
+      throw new HttpError(409, 'This post already has an agent request.')
+    try {
+      const session = selected ?? (await agents.start(id, user, reauthorize))
+      reauthorize()
+      store.setTeamAgentSession(team.scope, post, session.id, session.generation)
+      await agents.deliver(session, id, post, context)
+    } catch (error) {
+      if (selected && error instanceof HttpError && error.status < 500)
+        store.cancelTeamAgent(team.scope, post)
+      throw new HttpError(
+        error instanceof HttpError ? error.status : 503,
+        error instanceof HttpError
+          ? `Message posted. ${error.detail}`
+          : 'Message posted. Couldn’t confirm the agent request.',
+      )
+    }
+    return snapshot(ctx, team)
+  }
   const openDiscussion = (ctx: RequestContext) => {
     const team = room(ctx.params.project, ctx.user)
     const { topic } = ctx.params
@@ -852,6 +1011,7 @@ export function registerProjectTeam(router: Router, deps: Deps) {
       const body = objectBody(await ctx.body())
       const team = room(ctx.params.id, ctx.user)
       const { action } = body
+      if (action === 'ask-agent') return askAgent(ctx, body)
       if (action === 'read' || (action === 'heartbeat' && body.focus !== undefined))
         confirmAudience(team, body.roomId)
       if (action === 'heartbeat' || action === 'leave') {

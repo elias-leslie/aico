@@ -737,6 +737,7 @@ export function TeamMessages({
               !newDay &&
               !boundary &&
               message.author === prev?.author &&
+              message.agent === prev.agent &&
               subject === prev.subject.topic &&
               message.at - prev.at < 5 * 60_000
             return (
@@ -747,7 +748,11 @@ export function TeamMessages({
                 {boundary && <div className={styles.newLine}>New messages</div>}
                 <article
                   data-grouped={joined}
-                  aria-label={message.name}
+                  aria-label={
+                    message.agent
+                      ? `${message.agent}, agent for ${message.name}`
+                      : message.name
+                  }
                   data-unread={
                     message.unread && !acknowledged.has(message.id)
                       ? message.id
@@ -774,6 +779,9 @@ export function TeamMessages({
                         </strong>
                       )}
                       {!joined && <SentAt at={message.at} />}
+                      {!joined && message.agent && (
+                        <small>Agent · {message.agent}</small>
+                      )}
                       {!joined && subject && !topic && !local && (
                         <button
                           type="button"

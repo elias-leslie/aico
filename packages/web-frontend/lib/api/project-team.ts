@@ -31,6 +31,7 @@ export interface TeamMessage {
   id: string
   author: string
   name: string
+  agent?: string
   text: string
   attachments: TeamFile[]
   remoteFiles?: { count: number; urls: string[] }
@@ -49,6 +50,7 @@ export interface Team {
   localHistory: boolean
   enabled: boolean
   canSend: boolean
+  canAskAgent?: boolean
   me: string
   remote: boolean
   relay?: 'connected' | 'fallback'
@@ -72,20 +74,39 @@ export type TeamAction =
     }
   | { action: 'leave'; viewId: string }
   | { action: 'read'; roomId: string; ids: string[] }
-  | {
-      action: 'send'
+  | ((
+      | { action: 'send' }
+      | { action: 'ask-agent'; target: TeamAgentTarget; context?: string }
+    ) & {
       roomId: string
       id: string
       text: string
       attachments: string[]
       notify: string[]
-    }
+    })
+
+type TeamAgentSession = { id: string; name: string; generation: string }
+export type TeamAgentTarget =
+  | { kind: 'session'; id: string; generation: string }
+  | { kind: 'fresh' }
 
 const teamPath = (project: string) =>
   `/api/projects/${encodeURIComponent(project)}/team`
 
 export const teamFileUrl = (project: string, id: string) =>
   `${teamPath(project)}/files/${encodeURIComponent(id)}`
+
+export function teamAgents(
+  project: string,
+  roomId: string,
+  signal?: AbortSignal,
+) {
+  return apiFetch<{ sessions: TeamAgentSession[]; canStart: boolean }>(
+    `${teamPath(project)}/agents?${new URLSearchParams({ roomId })}`,
+    { signal, cache: 'no-store' },
+    'Couldn’t read project agents.',
+  )
+}
 
 export async function teamProjects(signal: AbortSignal) {
   const data = await apiFetch<{ projects: TeamProject[] }>('/api/team/unread', {

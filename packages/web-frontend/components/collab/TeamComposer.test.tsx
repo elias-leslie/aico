@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   fireEvent,
   render,
@@ -57,7 +58,7 @@ const message: TeamMessage = {
   mentions: ['me'],
 }
 
-type Send = Extract<TeamAction, { action: 'send' }>
+type Send = Extract<TeamAction, { action: 'send' | 'ask-agent' }>
 
 function setup({
   initial = emptyDraft,
@@ -92,7 +93,11 @@ function setup({
       />
     )
   }
-  render(<Harness />)
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <Harness />
+    </QueryClientProvider>,
+  )
   const input = screen.getByRole<HTMLTextAreaElement>('textbox', {
     name: 'Message the team',
   })
@@ -107,6 +112,58 @@ function setup({
     })
   return { input, enter, type, send, cancel }
 }
+
+it('asks an agent only after selecting a target and submitting the discussion post', async () => {
+  const request = vi.fn().mockResolvedValue(
+    Response.json({
+      sessions: [
+        { id: 'aabb1234', generation: 'generation', name: 'Release helper' },
+      ],
+      canStart: true,
+    }),
+  )
+  vi.stubGlobal('fetch', request)
+  onTestFinished(() => {
+    vi.unstubAllGlobals()
+  })
+  const { type, enter, send } = setup({
+    current: { ...team, canAskAgent: true },
+    topic: 'Release plan',
+  })
+  type('@agent')
+  expect(send).not.toHaveBeenCalled()
+  enter()
+  await waitFor(() =>
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        action: 'send',
+        text: '[#Release plan]\n@agent',
+      }),
+    ),
+  )
+  type('Check the release')
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Choose a project agent' }),
+  )
+  await screen.findByRole('option', { name: 'Release helper' })
+  const picker = screen.getByRole('combobox', { name: 'Agent' })
+  fireEvent.change(picker, { target: { value: 'aabb1234' } })
+  expect(send).toHaveBeenCalledTimes(1)
+  fireEvent.click(screen.getByRole('button', { name: 'Post and ask agent' }))
+  await waitFor(() =>
+    expect(send).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        action: 'ask-agent',
+        target: { kind: 'session', id: 'aabb1234', generation: 'generation' },
+        text: '[#Release plan]\nCheck the release',
+      }),
+    ),
+  )
+  expect(request).toHaveBeenCalledWith(
+    '/api/projects/app/team/agents?roomId=current-room',
+    expect.anything(),
+  )
+})
 
 it('suggests only other room members and selects the highlighted notification with the keyboard', async () => {
   const { input, type, enter, send } = setup()

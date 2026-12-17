@@ -33,7 +33,7 @@ export interface SessionAuthScope {
 }
 
 export function createSession(
-  tether: TetherClient,
+  tether: Pick<TetherClient, 'request'>,
   input: {
     tool: string
     projectId?: string | null
@@ -93,7 +93,7 @@ export function respawnSession(
 
 /** Every tool in Tether's registry (the shared client's `tools()` lists enabled ones only). */
 export async function listTools(
-  tether: TetherClient,
+  tether: Pick<TetherClient, 'request'>,
   query?: URLSearchParams,
 ): Promise<{
   items: Record<string, unknown>[]

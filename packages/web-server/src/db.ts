@@ -984,6 +984,12 @@ export class WebStore {
         if (this.meta('db_id') === null) this.setMeta('db_id', randomUUID())
         if (this.meta('seq') === null) this.setMeta('seq', '0')
         this.setMeta('host_name', this.hostName)
+        // Agent dispatch and reply authority is local to the hub that made the request.
+        this.db.exec(`CREATE TABLE IF NOT EXISTS team_agent_requests (
+          scope TEXT NOT NULL, message TEXT NOT NULL, request TEXT NOT NULL,
+          room TEXT NOT NULL, email TEXT, session TEXT, generation TEXT,
+          PRIMARY KEY (scope, message)
+        )`)
         // Local grants are outside the replicated schema. Keep existing grants Join-only.
         if (
           !this.db
@@ -2732,6 +2738,51 @@ export class WebStore {
     return this.db
       .prepare('SELECT author,data FROM team_messages WHERE scope=? AND id=?')
       .get(scope, id)
+  }
+
+  teamAgentRequest(scope: string, message: string) {
+    return this.db
+      .prepare(
+        `SELECT request, room, email, session, generation FROM team_agent_requests
+       WHERE scope=? AND message=?`,
+      )
+      .get(scope, message) as
+      | {
+          request: string
+          room: string
+          email: string | null
+          session: string | null
+          generation: string | null
+        }
+      | undefined
+  }
+
+  reserveTeamAgent(
+    scope: string,
+    message: string,
+    request: string,
+    room: string,
+    email: string | null,
+  ) {
+    return (
+      this.db
+        .prepare(
+          'INSERT OR IGNORE INTO team_agent_requests (scope,message,request,room,email) VALUES (?,?,?,?,?)',
+        )
+        .run(scope, message, request, room, email).changes !== 0
+    )
+  }
+
+  setTeamAgentSession(scope: string, message: string, session: string, generation: string) {
+    this.db
+      .prepare('UPDATE team_agent_requests SET session=?,generation=? WHERE scope=? AND message=?')
+      .run(session, generation, scope, message)
+  }
+
+  cancelTeamAgent(scope: string, message: string) {
+    this.db
+      .prepare('DELETE FROM team_agent_requests WHERE scope=? AND message=?')
+      .run(scope, message)
   }
 
   teamUnread(scope: string, reader: string, viewer: TeamViewer) {

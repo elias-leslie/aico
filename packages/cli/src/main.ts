@@ -799,6 +799,10 @@ export async function main(argv: string[], options: Options = {}): Promise<numbe
       return execute([join(root, 'packages/tether/scripts/st-tether'), ...rest], env)
     if (verb === 'status')
       return execute([join(root, 'packages/web-server/scripts/st-status'), ...rest], env)
+    if (verb === 'team' && rest[0] === 'reply') {
+      cli.selectedEnv = (options.ownEnv ?? withOwnWidget)(cli.selectedEnv)
+      return delegate([verb, ...rest])
+    }
     if (verb === 'mandates')
       return delegate([
         'context',

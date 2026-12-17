@@ -163,6 +163,12 @@
     ]
   },
   {
+    "surface": "st.team.reply",
+    "tier": "reference",
+    "cmd": "st -P PROJECT team reply --at MESSAGE_ID < reply.txt",
+    "when": "reply to a Team post from the local agent session asked to answer it"
+  },
+  {
     "surface": "st.collab-release",
     "tier": "reference",
     "cmd": "st collab-release status | check | update | rollback",

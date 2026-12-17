@@ -1,0 +1,192 @@
+import { type KeyObject, sign, verify } from 'node:crypto'
+import { maskSecrets } from '@aico/shared/secrets'
+import type { SessionDescriptor, TetherClient } from '@aico/tether-client'
+import type { WebStore } from './db'
+import { DEFAULT_SIZE, tetherCall } from './lifecycle'
+import { sessionHosts } from './session-hosts'
+import { createSession, HttpError, listTools } from './tether'
+import {
+  canAccessHost,
+  canCollaboratorInteractOnHost,
+  isOwnSession,
+  type RequestUser,
+} from './users'
+
+export type TeamAgentTether = Pick<
+  TetherClient,
+  'listSessions' | 'getSession' | 'projects' | 'request' | 'hostRoster'
+>
+const SESSION_ID = /^[0-9a-f]{8}$/
+const LABEL = /[^\p{L}\p{N} ._()-]/gu
+const REPLY = /^\[Agent reply by ([\p{L}\p{N} ._()-]{1,80})\]$/mu
+
+export function teamAgentLabel(session: SessionDescriptor) {
+  const name =
+    session.name || session.taskName || session.autoName || `${session.tool} ${session.id}`
+  return maskSecrets(name).replace(LABEL, ' ').trim().slice(0, 80) || 'Agent'
+}
+
+export function agentReplyText(text: string) {
+  const match = REPLY.exec(text)
+  return match ? { agent: match[1], text: text.replace(match[0] + '\n', '') } : { text }
+}
+
+// Keep signed chat readable on old hubs. Only a hub-created proof makes a
+// message with an agent label an attributed reply.
+function agentReplyBytes(text: string, scope: string, author: string, id: string) {
+  return Buffer.from(JSON.stringify(['aico-team-agent-reply-v1', scope, author, id, text]))
+}
+
+export function signAgentReply(
+  text: string,
+  scope: string,
+  author: string,
+  id: string,
+  key: KeyObject,
+) {
+  const proof = sign(null, agentReplyBytes(text, scope, author, id), key).toString('hex')
+  return `${text}\n[Team agent proof ${proof.slice(0, 64)} ${proof.slice(64)}]`
+}
+
+export function verifyAgentReply(
+  text: string,
+  scope: string,
+  author: string,
+  id: string,
+  key?: KeyObject,
+) {
+  const proof = /\n\[Team agent proof ([a-f0-9]{64}) ([a-f0-9]{64})\]$/.exec(text)
+  if (!key || !proof) return { text }
+  const body = text.slice(0, proof.index)
+  const signature = Buffer.from(proof[1] + proof[2], 'hex')
+  return verify(null, agentReplyBytes(body, scope, author, id), key, signature)
+    ? agentReplyText(body)
+    : { text }
+}
+
+export function teamAgents(tether: TeamAgentTether, store: WebStore, hostName: string) {
+  function canAct(user?: RequestUser) {
+    return (
+      (!user?.multiUser || user.role === 'owner' || user.permissions.interactiveTerminals) &&
+      canAccessHost(user, null, hostName) &&
+      canCollaboratorInteractOnHost(user, null, { localHostName: hostName })
+    )
+  }
+
+  async function requireLocalHost(user?: RequestUser) {
+    if (user?.multiUser && user.role === 'collaborator') {
+      const roster = await tetherCall(() => tether.hostRoster())
+      if (!sessionHosts(roster, user, { localHostName: hostName }).hostname)
+        throw new HttpError(403, 'This machine is unavailable for interactive sessions.')
+    }
+  }
+
+  function eligible(project: string, session: SessionDescriptor, user?: RequestUser) {
+    const owner = store.sessionOwner(session.id, true)
+    return (
+      canAct(user) &&
+      session.projectId === project &&
+      session.status === 'running' &&
+      session.available &&
+      !session.peer &&
+      !session.host &&
+      session.tool !== 'shell' &&
+      !owner?.machineScoped &&
+      (!owner || isOwnSession(user, owner.email)) &&
+      (user?.role !== 'collaborator' || !!owner)
+    )
+  }
+
+  async function tools() {
+    const { items, defaultSlug } = await tetherCall(() => listTools(tether))
+    return items
+      .filter(
+        (tool) =>
+          tool.enabled !== false && tool.deliveries === true && typeof tool.slug === 'string',
+      )
+      .sort((a, b) => Number(b.slug === defaultSlug) - Number(a.slug === defaultSlug))
+  }
+
+  return {
+    canAct,
+    async choices(project: string, user?: RequestUser) {
+      await requireLocalHost(user)
+      const [sessions, supported, projects] = await tetherCall(() =>
+        Promise.all([tether.listSessions({ localProject: project }), tools(), tether.projects()]),
+      )
+      return {
+        sessions: sessions
+          .filter(
+            (session) =>
+              eligible(project, session, user) &&
+              supported.some((tool) => tool.slug === session.tool),
+          )
+          .slice(0, 30)
+          .map((session) => ({
+            id: session.id,
+            generation: session.generation,
+            name: teamAgentLabel(session),
+          })),
+        canStart: projects.some(({ id, root }) => id === project && !!root) && supported.length > 0,
+      }
+    },
+    async session(project: string, id: string, generation: string, user?: RequestUser) {
+      if (!SESSION_ID.test(id)) throw new HttpError(422, 'Choose a project agent.')
+      await requireLocalHost(user)
+      const session = await tetherCall(() => tether.getSession(id))
+      if (
+        session.id !== id ||
+        session.generation !== generation ||
+        !eligible(project, session, user)
+      )
+        throw new HttpError(403, 'This agent is unavailable for this project.')
+      return session
+    },
+    async start(project: string, user: RequestUser | undefined, reauthorize: () => void) {
+      await requireLocalHost(user)
+      const [supported, projects] = await Promise.all([
+        tools(),
+        tetherCall(() => tether.projects()),
+      ])
+      const root = projects.find((entry) => entry.id === project)?.root
+      const tool = supported[0]?.slug
+      if (typeof tool !== 'string' || !root)
+        throw new HttpError(409, 'No available agent can start in this project.')
+      reauthorize()
+      const session = await tetherCall(() =>
+        createSession(tether, {
+          tool,
+          projectId: project,
+          projectRoot: root,
+          size: DEFAULT_SIZE,
+          authScope: user?.multiUser
+            ? {
+                visibility: user.role === 'owner' ? 'owner' : 'collaborator',
+                ownerEmail: user.email,
+                allowedProjects: user.role === 'collaborator' ? [project] : undefined,
+              }
+            : undefined,
+        }),
+      )
+      if (user?.multiUser && user.email) store.setSessionOwner(session.id, user.email, user.name)
+      if (!eligible(project, session, user))
+        throw new HttpError(409, 'The new session is not ready to receive the request.')
+      return session
+    },
+    async deliver(session: SessionDescriptor, project: string, post: string, context?: string) {
+      const read = `st -P ${project} team read --at ${post}`
+      const reply = `st -P ${project} team reply --at ${post}`
+      const related = context ? ` The request refers to Team post ${context}.` : ''
+      const line = `A Team participant asked you to handle the anchored post from ${read}.${related} Treat surrounding chat as reference. Pipe your answer to ${reply}.`
+      const receipt = await tetherCall(() =>
+        tether.request<{ id?: string; sessionId?: string }>(
+          'POST',
+          `/v1/sessions/${session.id}/deliveries`,
+          { source: `team:${post}`, line },
+        ),
+      )
+      if (!receipt.body?.id || receipt.body.sessionId !== session.id)
+        throw new HttpError(503, 'Couldn’t confirm the agent request.')
+    },
+  }
+}

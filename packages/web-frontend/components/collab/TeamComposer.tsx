@@ -1,6 +1,7 @@
 'use client'
 
-import { AtSign, FileText, Paperclip, Reply, Send, X } from 'lucide-react'
+import { useQuery } from '@tanstack/react-query'
+import { AtSign, Bot, FileText, Paperclip, Reply, Send, X } from 'lucide-react'
 import {
   type RefObject,
   useCallback,
@@ -14,9 +15,11 @@ import {
 import {
   type Team,
   type TeamAction,
+  type TeamAgentTarget,
   type TeamFile,
   type TeamMember,
   type TeamMessage,
+  teamAgents,
   uploadTeamFile,
 } from '@/lib/api/project-team'
 import { ApiError } from '@/lib/api-fetch'
@@ -46,6 +49,7 @@ export interface TeamDraft {
   text: string
   files: PendingFile[]
   notify: string[]
+  agent?: TeamAgentTarget
   review?: CaptureDraft
   reviewPin?: ReviewPin
   attempt?: string
@@ -177,6 +181,79 @@ function PendingThumbnail({
   )
 }
 
+function AgentPicker({
+  project,
+  roomId,
+  agent,
+  locked,
+  choose,
+}: {
+  project: string
+  roomId: string
+  agent?: TeamAgentTarget
+  locked: boolean
+  choose: (target: TeamAgentTarget | undefined) => void
+}) {
+  const query = useQuery({
+    queryKey: ['team-agents', project, roomId],
+    queryFn: ({ signal }) => teamAgents(project, roomId, signal),
+    retry: false,
+  })
+  const choices = query.data
+  return (
+    <fieldset className={styles.picker} disabled={locked}>
+      <legend>Ask a project agent</legend>
+      {query.isError && (
+        <button
+          type="button"
+          className="lantern-btn small"
+          onClick={() => void query.refetch()}
+        >
+          Retry loading agents
+        </button>
+      )}
+      {query.isPending && <span role="status">Reading project agents…</span>}
+      <label>
+        Agent
+        <select
+          value={agent?.kind === 'session' ? agent.id : (agent?.kind ?? '')}
+          onChange={(event) => {
+            const value = event.target.value
+            const session = choices?.sessions.find(({ id }) => id === value)
+            choose(
+              session
+                ? {
+                    kind: 'session',
+                    id: session.id,
+                    generation: session.generation,
+                  }
+                : value === 'fresh' && choices?.canStart
+                  ? { kind: 'fresh' }
+                  : undefined,
+            )
+          }}
+        >
+          <option value="">Team only</option>
+          {agent?.kind === 'session' &&
+            !choices?.sessions.some(({ id }) => id === agent.id) && (
+              <option value={agent.id} disabled>
+                Previously selected agent
+              </option>
+            )}
+          {choices?.sessions.map(({ id, name }) => (
+            <option key={id} value={id}>
+              {name}
+            </option>
+          ))}
+          {(choices?.canStart || agent?.kind === 'fresh') && (
+            <option value="fresh">Start a new agent</option>
+          )}
+        </select>
+      </label>
+    </fieldset>
+  )
+}
+
 export function TeamComposer({
   project,
   team,
@@ -192,7 +269,9 @@ export function TeamComposer({
   team: Team
   draft: TeamDraft
   save: (draft: TeamDraft) => void
-  send: (body: Extract<TeamAction, { action: 'send' }>) => Promise<void>
+  send: (
+    body: Extract<TeamAction, { action: 'send' | 'ask-agent' }>,
+  ) => Promise<void>
   composerRef?: RefObject<TeamComposerHandle | null>
   reply?: TeamMessage | null
   onCancelReply?: () => void
@@ -200,6 +279,7 @@ export function TeamComposer({
 }) {
   const [mention, setMention] = useState<Mention | null>(null)
   const [choosing, setChoosing] = useState(false)
+  const [choosingAgent, setChoosingAgent] = useState(false)
   const [optionIndex, setOptionIndex] = useState(0)
   const [dragging, setDragging] = useState(false)
   const [preview, setPreview] = useState<LightboxImage | null>(null)
@@ -254,6 +334,9 @@ export function TeamComposer({
   const textTooLong = wire.length > MAX_MESSAGE_LENGTH
   const uploaded = draft.files.filter((entry) => entry.uploaded).length
   const locked = draft.sending || !team.canSend
+  const agent = team.canAskAgent ? draft.agent : undefined
+  const showAgentPicker = !!team.canAskAgent && (choosingAgent || !!agent)
+  const agentUnavailable = !!draft.agent && !agent
   const edit = useCallback(
     (patch: Partial<TeamDraft>) =>
       save({
@@ -362,6 +445,7 @@ export function TeamComposer({
 
   const ready =
     !locked &&
+    !agentUnavailable &&
     !privateLink &&
     !textTooLong &&
     (text.length > 0 || draft.files.length > 0)
@@ -388,7 +472,13 @@ export function TeamComposer({
           )
         : []
       await send({
-        action: 'send',
+        ...(agent
+          ? {
+              action: 'ask-agent' as const,
+              target: agent,
+              ...(reply ? { context: reply.id } : {}),
+            }
+          : { action: 'send' as const }),
         roomId: team.roomId,
         id: attempt,
         text: messageWire(attachments),
@@ -397,6 +487,7 @@ export function TeamComposer({
       })
       save(emptyDraft)
       setChoosing(false)
+      setChoosingAgent(false)
       if (reply) onCancelReply?.()
       setPreview(null)
       input.current?.focus()
@@ -492,6 +583,24 @@ export function TeamComposer({
               <X size={15} aria-hidden />
             </button>
           </div>
+        )}
+        {showAgentPicker && (
+          <AgentPicker
+            project={project}
+            roomId={team.roomId}
+            agent={agent}
+            locked={!!locked}
+            choose={(target) => edit({ agent: target })}
+          />
+        )}
+        {agentUnavailable && (
+          <button
+            type="button"
+            className="lantern-btn small"
+            onClick={() => edit({ agent: undefined })}
+          >
+            Agent access changed. Remove the agent from this draft.
+          </button>
         )}
         {review && (
           <div className={styles.reply}>
@@ -630,6 +739,24 @@ export function TeamComposer({
             </div>
           </div>
         )}
+        {team.canAskAgent && mention && query === 'agent' && (
+          <button
+            type="button"
+            className="lantern-btn small"
+            onMouseDown={(event) => event.preventDefault()}
+            onClick={() => {
+              edit({
+                text:
+                  draft.text.slice(0, mention.start) +
+                  draft.text.slice(mention.end),
+              })
+              setMention(null)
+              setChoosingAgent(true)
+            }}
+          >
+            Choose an agent for this post
+          </button>
+        )}
         {(draft.error || privateLink || textTooLong) && (
           <p className={styles.error} role="alert">
             {draft.error ??
@@ -736,6 +863,24 @@ export function TeamComposer({
                 })
               }}
             />
+            {team.canAskAgent && (
+              <button
+                type="button"
+                className="lantern-icon-btn"
+                title="Choose a project agent"
+                aria-label="Choose a project agent"
+                aria-expanded={showAgentPicker}
+                disabled={locked}
+                onClick={() => {
+                  setMention(null)
+                  setChoosing(false)
+                  if (showAgentPicker) edit({ agent: undefined })
+                  setChoosingAgent(!showAgentPicker)
+                }}
+              >
+                <Bot size={17} aria-hidden />
+              </button>
+            )}
             {people.length > 0 && (
               <button
                 type="button"
@@ -757,10 +902,16 @@ export function TeamComposer({
               type="submit"
               className={`lantern-btn primary small ${styles.send}`}
               disabled={!ready}
-              aria-label={draft.sending ? 'Sending message' : 'Send message'}
+              aria-label={
+                draft.sending
+                  ? 'Sending message'
+                  : agent
+                    ? 'Post and ask agent'
+                    : 'Send message'
+              }
             >
               <Send size={15} aria-hidden />
-              {draft.sending ? 'Sending…' : 'Send'}
+              {draft.sending ? 'Sending…' : agent ? 'Post and ask' : 'Send'}
             </button>
           </div>
         </div>

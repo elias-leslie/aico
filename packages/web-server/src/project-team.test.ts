@@ -16,6 +16,7 @@ import { Router } from './http'
 import { signedRecord } from './project-record-format'
 import { registerProjectRecords } from './project-records'
 import { registerProjectTeam } from './project-team'
+import { signAgentReply, type TeamAgentTether, verifyAgentReply } from './team-agents'
 import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
 function account(name: string, role: RequestUser['role'], projects = ['app']): RequestUser {
@@ -78,6 +79,7 @@ function fixture() {
     options: {
       users?: UserDirectory
       relayPort?: number
+      agentTether?: TeamAgentTether
       project?: { id: string; name: string; archived?: boolean; retired_at?: number | null }
     } = {},
   ) {
@@ -148,6 +150,7 @@ function fixture() {
       notifier: { receive },
       teamPeers: () => [],
       tether: { listSessions: async () => [] as SessionDescriptor[] },
+      agentTether: options.agentTether,
     })
     let caller: RequestUser | undefined = localOwner
     const server = createServer((req, res) => {
@@ -244,6 +247,163 @@ function fixture() {
 
   return { hub, devices, keys, fetchFn }
 }
+
+it('dispatches only explicit posts to authorized local project agents and attributes the signed reply', async () => {
+  const session = (id: string, projectId: string, extra: Partial<SessionDescriptor> = {}) =>
+    ({
+      id,
+      projectId,
+      name: 'Release helper',
+      tool: 'codex',
+      generation: 'generation',
+      available: true,
+      status: 'running',
+      ...extra,
+    }) as SessionDescriptor
+  const current = session('aabb1234', 'app')
+  const unrelated = session('aabb1235', 'other')
+  const privateAgent = session('aabb1236', 'app')
+  const fresh = session('aabb1237', 'app', { name: null })
+  const sessions = [current, unrelated, privateAgent]
+  const transport = vi.fn(
+    async (method: string, path: string, _body?: unknown, _options?: unknown) => {
+      if (method === 'GET' && path === '/v1/tools')
+        return { body: { items: [{ slug: 'codex', deliveries: true }], defaultSlug: 'codex' } }
+      if (path === '/v1/sessions') {
+        sessions.push(fresh)
+        return { body: fresh }
+      }
+      return { body: { id: 'receipt', sessionId: path.split('/')[3] } }
+    },
+  )
+  const agentTether: TeamAgentTether = {
+    hostRoster: async () => ({ hostname: 'alpha', items: [] }),
+    projects: async () => [{ id: 'app', name: 'App', root: '/fixture/app' }],
+    listSessions: async () => sessions,
+    getSession: async (id) => sessions.find((candidate) => candidate.id === id)!,
+    request: transport as unknown as TeamAgentTether['request'],
+  }
+  const { hub } = fixture()
+  const alpha = await hub('alpha', { agentTether })
+  const beta = await hub('beta', { users: new UserDirectory(null) })
+  alpha.store.setSessionOwner(privateAgent.id, 'editor@example.com', 'Editor')
+  const endpoint = '/projects/app/team'
+  const { roomId } = await alpha.request()
+  const picker = `${endpoint}/agents?roomId=${roomId}`
+  expect(await alpha.request(undefined, localOwner, 200, picker)).toEqual({
+    sessions: [{ id: current.id, generation: current.generation, name: 'Release helper' }],
+    canStart: true,
+  })
+  await alpha.request(undefined, editor, 403, picker)
+  const source = (
+    await alpha.request({
+      action: 'send',
+      id: randomUUID(),
+      text: '[#Release plan]\n@agent is only text',
+    })
+  ).messages[0]
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(0)
+  const ask = {
+    action: 'ask-agent',
+    id: randomUUID(),
+    text: '[#Release plan]\nSummarize the release steps.',
+    context: source.id,
+    target: { kind: 'session', id: current.id, generation: current.generation },
+  }
+  await alpha.request(
+    { ...ask, roomId, target: { ...ask.target, id: unrelated.id } },
+    localOwner,
+    403,
+  )
+  await alpha.request(
+    { ...ask, roomId, target: { ...ask.target, generation: 'old' } },
+    localOwner,
+    403,
+  )
+  await alpha.request({ ...ask, context: randomUUID() }, localOwner, 404)
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(0)
+  const addressed = (await alpha.request(ask)).messages.find(
+    (m: { text: string }) => m.text === ask.text,
+  )
+  expect(addressed.id).toMatch(/^[0-9a-f]{64}$/)
+  const delivery = transport.mock.calls.find(([method]) => method === 'POST')
+  expect(delivery).toEqual([
+    'POST',
+    `/v1/sessions/${current.id}/deliveries`,
+    {
+      source: `team:${addressed.id}`,
+      line: expect.stringContaining(`st -P app team read --at ${addressed.id}`),
+    },
+  ])
+  expect(delivery?.[2]).toMatchObject({ line: expect.stringContaining(source.id) })
+  await alpha.request(ask, localOwner, 409)
+  expect(transport.mock.calls.filter(([method]) => method === 'POST')).toHaveLength(1)
+
+  const reply = {
+    at: addressed.id,
+    session: current.id,
+    text: 'The synthetic release has two steps.',
+  }
+  const replyPath = `${endpoint}/agent-reply`
+  await alpha.request({ ...reply, name: 'Forged' }, localOwner, 422, replyPath, 'POST')
+  await alpha.request({ ...reply, session: unrelated.id }, localOwner, 403, replyPath, 'POST')
+  await alpha.request(reply, owner, 403, replyPath, 'POST')
+  await alpha.request(
+    { action: 'send', id: randomUUID(), text: '[Agent reply by Forged]\nPretend.' },
+    localOwner,
+    422,
+  )
+  const sent = await alpha.request(reply, localOwner, 200, replyPath, 'POST')
+  expect(await alpha.request(reply, localOwner, 200, replyPath, 'POST')).toEqual(sent)
+  await alpha.syncRecords()
+  await beta.syncRecords()
+  expect((await beta.read('?topic=Release+plan')).messages).toContainEqual(
+    expect.objectContaining({
+      id: sent.message,
+      agent: 'Release helper',
+      author: 'alex',
+      text: '[#Release plan]\n' + reply.text,
+    }),
+  )
+
+  const start = {
+    ...ask,
+    id: randomUUID(),
+    target: { kind: 'fresh' },
+    text: '[#Release plan]\nCheck the synthetic draft.',
+  }
+  const freshPost = (await alpha.request(start)).messages.find(
+    (m: { text: string }) => m.text === start.text,
+  )
+  expect(transport.mock.calls.filter(([method]) => method === 'POST').slice(-2)).toEqual([
+    [
+      'POST',
+      '/v1/sessions',
+      expect.objectContaining({ tool: 'codex', projectId: 'app', visibility: 'owner' }),
+      expect.anything(),
+    ],
+    [
+      'POST',
+      `/v1/sessions/${fresh.id}/deliveries`,
+      expect.objectContaining({ source: `team:${freshPost.id}` }),
+    ],
+  ])
+})
+
+it('treats copied agent labels and replayed proofs as ordinary synced chat text', () => {
+  const key = generateKeyPairSync('ed25519')
+  const id = randomUUID()
+  const text = '[Agent reply by Release helper]\nCheck the output.'
+  const signed = signAgentReply(text, 'app:1234', 'alex', id, key.privateKey)
+  expect(verifyAgentReply(signed, 'app:1234', 'alex', id, key.publicKey)).toEqual({
+    text: 'Check the output.',
+    agent: 'Release helper',
+  })
+  expect(verifyAgentReply(text, 'app:1234', 'alex', id, key.publicKey)).toEqual({ text })
+  expect(verifyAgentReply(signed, 'app:1234', 'alex', randomUUID(), key.publicKey)).toEqual({
+    text: signed,
+  })
+})
 
 it('keeps local solo messages private after another account joins and the audience changes', async () => {
   const alpha = await fixture().hub('alpha', { users: new UserDirectory(null) })

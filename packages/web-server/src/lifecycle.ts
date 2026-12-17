@@ -42,7 +42,7 @@ interface StartAgentResult {
   state: AgentState
 }
 
-const DEFAULT_SIZE = { cols: 120, rows: 30 }
+export const DEFAULT_SIZE = { cols: 120, rows: 30 }
 
 /** Run a Tether call, answering its refusals as the API's errors. */
 export async function tetherCall<T>(work: () => Promise<T>, notFound?: string): Promise<T> {
