@@ -1158,9 +1158,9 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     }
   })
 
-  async function scopedHub(now = Date.now, standby = false) {
+  async function scopedHub(now = Date.now, standby = false, localHostName = 'collab-gem') {
     const dir = mkdtempSync(join(tmpdir(), 'aico-scope-'))
-    const store = new WebStore(join(dir, 'web.db'), { hostName: 'collab-gem' })
+    const store = new WebStore(join(dir, 'web.db'), { hostName: localHostName })
     const registry = new Registry(openTasksDb(join(dir, 'tasks.db')))
     registry.register({ id: 'seeyousunday', root: dir, name: 'SeeYouSunday' })
     registry.register({ id: 'private-proj', root: dir, name: 'Private' })
@@ -1204,14 +1204,14 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
 
     const asks = new Asks({ tether: tether.client, publicHost: null, notices: QUIET })
     const shows = new Shows({ tether: tether.client })
-    const sessionControl = new SessionControl({ localHostName: 'collab-gem' })
+    const sessionControl = new SessionControl({ localHostName })
     const api = buildApi({
       sessionControl,
       tether: tether.client,
       store,
       asks,
       shows,
-      localHostName: 'collab-gem',
+      localHostName,
       uploads: { dir, remoteDir: '~/uploads', maxBytes: 1024, maxAgeMs: 60_000 },
     })
     registerProjectRoutes(
@@ -1256,7 +1256,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       tether: tether.client,
       historyLines: 100,
       touched: () => {},
-      localHostName: 'collab-gem',
+      localHostName,
     })
 
     let currentEmail = 'scoped@example.com'
@@ -1269,7 +1269,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           role: 'collaborator',
           permissions: {
             projects: ['seeyousunday'],
-            hosts: ['collab-gem'],
+            hosts: [localHostName],
             interactiveTerminals: false,
             managePreviews: false,
             linkPeerHub: false,
@@ -1282,7 +1282,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           role: 'collaborator',
           permissions: {
             projects: ['seeyousunday'],
-            hosts: ['collab-gem'],
+            hosts: [localHostName],
             interactiveTerminals: true,
             managePreviews: true,
             linkPeerHub: false,
@@ -1295,7 +1295,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
           role: 'collaborator',
           permissions: {
             projects: ['seeyousunday'],
-            hosts: ['collab-gem'],
+            hosts: [localHostName],
             interactiveTerminals: false,
             managePreviews: false,
             linkPeerHub: false,
@@ -1320,7 +1320,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       usersFile: join(dir, 'users.json'),
       fleetAllowlistPath: join(dir, 'fleet-peers.json'),
       fleetConfigPath: join(dir, 'fleet.json'),
-      hostName: 'collab-gem',
+      hostName: localHostName,
       publicHost: 'collab.example',
       accessTeamDomain: 'summitflow.cloudflareaccess.com',
       accessAudiences: { 'other.example': 'b'.repeat(64) },
@@ -1517,7 +1517,7 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
     }
   })
 
-  it('lets only the owner share current linked sessions on assigned collaboration VMs', async () => {
+  it('lets only the owner share live runs within the assigned project and hosts', async () => {
     const { call, signIn, close, tether, store, control, share } = await scopedHub()
     try {
       signIn('guest@example.com')
@@ -1540,12 +1540,15 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       tether.sessions.set('unlinked', descriptor({ id: 'unlinked', projectId }))
       const choice = { id: 'aaaa1111', generation: 'g1', host: 'collab-gem', project: projectId }
       expect(await (await call(control)).json()).toMatchObject({
-        sessions: [{ ...choice, granted: false }],
+        sessions: [
+          { ...choice, granted: false },
+          { ...choice, id: 'unlinked', granted: false },
+        ],
       })
       expect(await (await call(control.replace('guest', 'scoped'))).json()).toEqual({
         sessions: [],
       })
-      for (const id of ['bbbb2222', 'cccc3333', 'personal', 'other', 'theirs', 'unlinked']) {
+      for (const id of ['bbbb2222', 'cccc3333', 'personal', 'other', 'theirs']) {
         expect((await share(true, id)).status).toBe(409)
       }
       expect((await share(true, 'aaaa1111', 'old')).status).toBe(409)
@@ -2108,6 +2111,150 @@ describe('ensureOwnerSeeded localhost refusal and workbench/terminal project sco
       expect((await write()).status).toBe(200)
       sessionControl.clearUser('owner@example.com')
       expect(store.machineShares()).toEqual([])
+    } finally {
+      await close()
+    }
+  })
+
+  it('checks unlinked, privileged and ad hoc runs independently of machine sharing', async () => {
+    const { call, signIn, close, tether, share, users, control } = await scopedHub(
+      Date.now,
+      false,
+      'davion-sidarli',
+    )
+    try {
+      const projectId = 'seeyousunday'
+      signIn('owner@example.com')
+      tether.sessions.set('root', descriptor({ id: 'root', rootRequestId: 'approved', projectId }))
+      tether.sessions.set('offline', descriptor({ id: 'offline', available: false, projectId }))
+      expect((await share(true, 'offline')).status).toBe(409)
+      expect((await share(true, 'root')).status).toBe(200)
+      expect((await share(true, 'cccc3333')).status).toBe(409)
+      expect((await call('/api/sessions/offline/session-control')).status).toBe(409)
+      users.replace({
+        users: users.list().map((u) =>
+          u.email !== 'guest@example.com'
+            ? u
+            : {
+                ...u,
+                permissions: { ...u.permissions!, projects: 'all' },
+              },
+        ),
+      })
+      expect((await share(true, 'cccc3333')).status).toBe(200)
+      expect(await (await call(control)).json()).toMatchObject({
+        sessions: expect.arrayContaining([
+          expect.objectContaining({ id: 'cccc3333', project: '', granted: true }),
+        ]),
+      })
+      signIn('guest@example.com')
+      expect(await (await call('/api/sessions/root')).json()).toMatchObject({
+        temporary_join: true,
+        can_end: false,
+      })
+      expect(await (await call('/api/sessions/cccc3333')).json()).toMatchObject({
+        temporary_join: true,
+      })
+      expect((await call('/api/sessions/aaaa1111')).status).toBe(403)
+    } finally {
+      await close()
+    }
+  })
+
+  it('offers workstation Codex Join to one named watcher, then restores Watch without ending the run', async () => {
+    let now = Date.now()
+    const { call, signIn, close, connect, tether, store, typed, control, share, users } =
+      await scopedHub(() => now, false, 'workstation')
+    const id = 'aaaa1111'
+    const email = 'watcher@example.com'
+    const path = '/api/sessions/' + id
+    const picker = path + '/session-control'
+    const allow = (grant: boolean, minutes: number | null = null) =>
+      call(control.replace('guest', 'watcher'), {
+        method: 'POST',
+        body: JSON.stringify({ id, generation: 'g1', grant, minutes }),
+      })
+    try {
+      const projectId = 'seeyousunday'
+      // An interactive-VM user with only a Watch exception for this project.
+      users.replace({
+        users: users.list().map((u) =>
+          u.email !== email
+            ? u
+            : {
+                ...u,
+                permissions: {
+                  ...u.permissions!,
+                  interactiveTerminals: true,
+                  yourSessions: 'hidden',
+                  yourSessionsByProject: { [projectId]: 'watch' },
+                },
+              },
+        ),
+      })
+      tether.sessions.set(id, descriptor({ id, projectId, tool: 'codex' }))
+      tether.sessions.set('another', descriptor({ id: 'another', projectId, tool: 'shell' }))
+      store.setSessionOwner(id, 'owner@example.com', 'Owner')
+      signIn(email)
+      expect((await call(picker)).status).toBe(403)
+      expect((await allow(true)).status).toBe(403)
+      const watching = connect()
+      expect(await nextControl(watching)).toMatchObject({ access_mode: 'watch', can_join: false })
+      signIn('owner@example.com')
+      expect(await (await call(picker)).json()).toMatchObject({
+        generation: 'g1',
+        collaborators: expect.arrayContaining([
+          expect.objectContaining({ email, name: 'Watcher', granted: false }),
+        ]),
+      })
+      expect((await allow(true, -5)).status).toBe(422)
+      const refresh = once(watching, 'close')
+      expect((await allow(true, 15)).status).toBe(200)
+      expect((await refresh)[0]).toBe(4003)
+      expect((await share(true)).status).toBe(409)
+      expect((await share(false)).status).toBe(409)
+      expect(await (await call(picker)).json()).toMatchObject({
+        collaborators: expect.arrayContaining([
+          expect.objectContaining({ email, granted: true, expiresAt: now + 900_000 }),
+        ]),
+      })
+      signIn(email)
+      expect(await (await call(path)).json()).toMatchObject({
+        temporary_join: true,
+        can_end: false,
+        can_respawn: false,
+        can_rename: false,
+      })
+      expect((await call(path + '/reset', { method: 'POST' })).status).toBe(403)
+      const sibling = connect('another')
+      expect(await nextControl(sibling)).toMatchObject({ can_join: false })
+      const joined = connect()
+      expect(await nextControl(joined)).toMatchObject({ access_mode: 'watch', can_join: true })
+      const accepted = nextControl(joined)
+      joined.send('too early')
+      joined.send(JSON.stringify({ __ctrl: true, interactive: true }))
+      expect(await accepted).toMatchObject({ access_mode: 'interactive' })
+      const pong = nextControl(joined, 'pong')
+      joined.send('message to Codex')
+      joined.send(JSON.stringify({ __ctrl: true, probe: true }))
+      await pong
+      expect(typed).toEqual(['message to Codex'])
+      signIn('owner@example.com')
+      const revoked = once(joined, 'close')
+      expect((await allow(false)).status).toBe(200)
+      expect((await revoked)[0]).toBe(4003)
+      expect(sibling.readyState).toBe(WebSocket.OPEN)
+      signIn(email)
+      expect(await nextControl(connect())).toMatchObject({ access_mode: 'watch', can_join: false })
+      signIn('owner@example.com')
+      expect((await allow(true, 15)).status).toBe(200)
+      signIn(email)
+      const timed = connect()
+      expect(await nextControl(timed)).toMatchObject({ can_join: true })
+      now += 900_000
+      expect(await nextControl(connect())).toMatchObject({ access_mode: 'watch', can_join: false })
+      expect(await (await call(path)).json()).toMatchObject({ generation: 'g1', is_alive: true })
+      expect(typed).toEqual(['message to Codex'])
     } finally {
       await close()
     }

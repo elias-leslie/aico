@@ -233,9 +233,9 @@ export function isPersonalWorkstationHost(
 }
 
 /**
- * OS boundary invariant: collaborators may never interactively join, spawn, or mutate
- * sessions on personal workstation/primary hosts (e.g. `davion-sidarli`, `davion-gem`,
- * `aico`) or on local hubs not enabled for interactive collab shells.
+ * Standing permissions never allow interactive access on personal workstations
+ * or local hubs without collab shells. SessionControl can separately authorize
+ * input on one named run, never creation or management on the host.
  */
 export function canCollaboratorInteractOnHost(
   user: RequestUser | undefined,

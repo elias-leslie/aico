@@ -787,6 +787,7 @@ export function registerCollabRoutes(router: Router, options: CollabRouteOptions
       store,
       tether: options.tether,
       disconnect: options.onSessionControlChanged,
+      now: options.now,
     })
   const now = options.now ?? Date.now
   const home = options.homeDir ?? (process.env.HOME || homedir())
