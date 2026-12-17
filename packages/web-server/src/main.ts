@@ -505,6 +505,7 @@ function serve(): void {
   registerSetupAssist(api, {
     registry,
     store,
+    users: () => users,
     config: join(dirname(config.usersFile), 'setup-assist.json'),
     wake: (...args) => wakeSetupSupport(tether, users, ...args),
   })

@@ -209,6 +209,27 @@ function isStepState(value: unknown): value is StepState {
 
 const reportId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/
 
+export async function exchangeConnector(
+  viewer: string,
+  project: string,
+  id: string,
+  request: Record<string, unknown>,
+  signal: AbortSignal,
+) {
+  return apiFetch<{ offer?: string; sealed?: string }>(
+    endpoint + '/connector',
+    {
+      method: 'POST',
+      mode: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ viewer, project, id, request }),
+    },
+  )
+}
+
 /** A fresh helper sends a null thread ID until it has saved the first update. */
 export function readHelperMessage(data: unknown, project: string) {
   if (!record(data) || data.project !== project) return
@@ -238,12 +259,22 @@ export function readHelperMessage(data: unknown, project: string) {
     (typeof connectRequest !== 'string' || !reportId.test(connectRequest))
   )
     return
+  const raw = data.connector
+  const connector =
+    record(raw) &&
+    typeof raw.id === 'string' &&
+    reportId.test(raw.id) &&
+    record(raw.request) &&
+    (raw.request.stage === 'inspect' || raw.request.stage === 'claim')
+      ? { id: raw.id, request: raw.request }
+      : undefined
   const pulse = {
     threadId,
     popupId,
     savedReplyIds,
     returnedReplyIds,
     connectRequest,
+    connector,
   }
   if (report === null) return { ...pulse, report }
   if (threadId === null || !record(report)) return

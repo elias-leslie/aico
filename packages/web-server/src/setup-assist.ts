@@ -17,6 +17,7 @@ import {
   requiredString,
 } from './http'
 import { registerSetupWait } from './setup-assist-wait'
+import { type ConnectorRequest, requestConnector } from './setup-connector'
 import { HttpError, listTools } from './tether'
 import { canAccessProject, type UserDirectory } from './users'
 
@@ -66,6 +67,8 @@ interface Deps {
   store: WebStore
   config: string
   helperWindowMs?: number
+  connector?: (request: ConnectorRequest) => Promise<unknown>
+  users?: () => Pick<UserDirectory, 'resolve'>
   wake: (
     project: string,
     support: string,
@@ -280,6 +283,48 @@ export function registerSetupAssist(router: Router, deps: Deps) {
           )
         })
       return { owner, viewer: participant, projects, threads }
+    },
+    { collaborator: true },
+  )
+
+  router.on(
+    'POST',
+    path + '/connector',
+    async (ctx) => {
+      const body = objectBody(await ctx.body())
+      const { owner, participant } = viewer(ctx)
+      const id = requiredString(body, 'id', { pattern: uuid })
+      const thread = read(id)
+      const email = ctx.user?.email?.toLowerCase()
+      if (!email) throw denial()
+      const authorized = () => {
+        const live = deps.users?.().resolve({ viaCloudflare: true, email })
+        return (
+          live?.ok &&
+          live.user.role === 'collaborator' &&
+          live.user.permissions.linkPeerHub &&
+          canAccessProject(live.user, thread.project) &&
+          !owner &&
+          ctx.user?.mode === 'cloudflare-access' &&
+          ctx.user.permissions.linkPeerHub &&
+          participant === body.viewer &&
+          participant === thread.participant &&
+          body.project === thread.project &&
+          !read(id).closed &&
+          allowed(ctx).some((p) => p.id === thread.project) &&
+          policy(deps.config, email).has(thread.project)
+        )
+      }
+      if (!authorized()) throw denial()
+      const result = await (deps.connector ?? requestConnector)({
+        id,
+        email,
+        project: thread.project,
+        participant,
+        request: objectBody(body.request),
+      })
+      if (!authorized()) throw denial()
+      return result
     },
     { collaborator: true },
   )

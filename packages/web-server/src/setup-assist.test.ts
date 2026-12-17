@@ -9,13 +9,13 @@ import { expect, it, onTestFinished, vi } from 'vitest'
 import { WebStore } from './db'
 import { Router } from './http'
 import { registerSetupAssist, wakeSetupSupport } from './setup-assist'
-import { type RequestUser, resolvePermissions } from './users'
+import { type RequestUser, resolvePermissions, UserDirectory } from './users'
 
 function user(
   name: string,
   role: RequestUser['role'] = 'collaborator',
   projects = ['app'],
-): RequestUser {
+): RequestUser & { email: string } {
   return {
     role,
     email: name + '@example.com',
@@ -35,7 +35,10 @@ const failure = () => ({
   state: 'failed',
   detail: 'VM stopped before health check',
 })
-function fixture() {
+function fixture(connector?: Parameters<typeof registerSetupAssist>[1]['connector']) {
+  const users = new UserDirectory({
+    users: [owner, { ...alice, permissions: { ...alice.permissions, linkPeerHub: true } }],
+  })
   const dir = mkdtempSync(join(tmpdir(), 'setup-assist-'))
   const store = new WebStore(':memory:')
   const file = join(dir, 'Mac.zip')
@@ -58,6 +61,8 @@ function fixture() {
   const wake = vi.fn<Parameters<typeof registerSetupAssist>[1]['wake']>(async () => 'started')
   function boot(router = new Router()) {
     registerSetupAssist(router, {
+      connector,
+      users: () => users,
       store,
       config,
       registry: {
@@ -93,8 +98,56 @@ function fixture() {
     }
   }
   const router = new Router()
-  return { req: boot(router), boot, wake, config, file, router }
+  return { req: boot(router), boot, wake, config, file, router, users }
 }
+it('rechecks the live grant when a claim finishes after revocation', async () => {
+  const connector = vi.fn(async () => {
+    users.replace({ users: [owner, alice] })
+    return { sealed: 'must not be returned' }
+  })
+  const { req, users } = fixture(connector)
+  const caller = { ...alice, permissions: { ...alice.permissions, linkPeerHub: true } }
+  const {
+    thread: { id },
+  } = await req(caller, start)
+  const { viewer } = await req(caller)
+  const result = req(
+    caller,
+    { id, viewer, project: 'app', request: { stage: 'claim' } },
+    403,
+    '/connector',
+  )
+  expect(await result).not.toHaveProperty('sealed')
+  expect(connector).toHaveBeenCalledOnce()
+})
+it('keeps a connector exchange out of reports and restricts it to the current authenticated recipient', async () => {
+  const connector = vi.fn(async () => ({ sealed: 'opaque' }))
+  const { req, config } = fixture(connector)
+  const recipient = { ...alice, permissions: { ...alice.permissions, linkPeerHub: true } }
+  const {
+    thread: { id },
+  } = await req(recipient, start)
+  const { viewer } = await req(recipient)
+  const payload = { id, viewer, project: 'app', request: { stage: 'inspect', guest: 'collab-mac' } }
+  for (const caller of [
+    owner,
+    bob,
+    { ...recipient, permissions: { ...recipient.permissions, linkPeerHub: false } },
+    { ...recipient, permissions: { ...recipient.permissions, projects: [] } },
+  ])
+    await req(caller, payload, 403, '/connector')
+  await req(recipient, { ...payload, project: 'other' }, 403, '/connector')
+  expect(connector).not.toHaveBeenCalled()
+  expect(await req(recipient, payload, 200, '/connector')).toEqual({ sealed: 'opaque' })
+  expect((await req(recipient)).threads[0].events).toEqual([])
+  await req(recipient, { action: 'close', id })
+  await req(recipient, payload, 403, '/connector')
+  const next = await req(recipient, start)
+  writeFileSync(config, '{}')
+  await req(recipient, { ...payload, id: next.thread.id }, 403, '/connector')
+  expect(connector).toHaveBeenCalledTimes(1)
+})
+
 it('keeps the conversation private, resumes after reboot, and applies current project grants', async () => {
   const { req, boot } = fixture()
   const {

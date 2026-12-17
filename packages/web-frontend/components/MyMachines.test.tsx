@@ -60,6 +60,9 @@ it('opts in to Best available without replacing the existing order', async () =>
   const close = renderEditor()
   const option = await screen.findByRole('checkbox', { name: 'Best available' })
   expect(option).not.toBeChecked()
+  expect(option).toHaveAccessibleDescription(
+    /preferred order by response time, free CPU and memory/,
+  )
   fireEvent.click(option)
   expect(screen.getByRole('status')).toHaveTextContent(
     'Compare online machines',

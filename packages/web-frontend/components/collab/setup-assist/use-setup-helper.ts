@@ -6,6 +6,7 @@ import { ApiError, isPermanentRefusal } from '@/lib/api-fetch'
 import {
   changeSetupThread,
   connectChecksum,
+  exchangeConnector,
   fetchConnectPackage,
   loopbackOrigin,
   readHelperMessage,
@@ -32,6 +33,7 @@ type Connection = {
   lastPulse: number
   popupId?: string
   connectRequest?: string
+  connectorId?: string
   refused: 'outdated' | 'thread-mismatch' | null
 }
 
@@ -83,6 +85,7 @@ function sendUpdate(
   popup.postMessage(
     {
       type: 'aico-setup-update',
+      connectorVersion: 1,
       project,
       ack,
       ...(rejected ? { rejected } : {}),
@@ -309,6 +312,7 @@ export function useSetupHelper(
         savedReplyIds,
         returnedReplyIds,
         connectRequest,
+        connector,
       } = message
       if (active.popupId && active.popupId !== popupId) {
         refuse(active)
@@ -380,6 +384,43 @@ export function useSetupHelper(
         sendUpdate(active.popup, origin, project, active.thread, ack, {
           connectSha256,
         })
+        if (
+          threadId &&
+          !active.thread.closed &&
+          connector &&
+          active.connectorId !== connector.id
+        ) {
+          active.connectorId = connector.id
+          const target = active
+          void exchangeConnector(
+            viewer,
+            project,
+            threadId,
+            connector.request,
+            target.abort.signal,
+          )
+            .catch(() => null)
+            .then((result) => {
+              if (
+                current(target) &&
+                !target.refused &&
+                !target.popup.closed &&
+                target.thread?.id === threadId &&
+                !target.thread.closed &&
+                target.connectorId === connector.id
+              )
+                target.popup.postMessage(
+                  {
+                    type: 'aico-setup-connector',
+                    project,
+                    threadId,
+                    id: connector.id,
+                    result,
+                  },
+                  origin,
+                )
+            })
+        }
         // Downloads must not hold up the next heartbeat or progress report.
         if (
           threadId &&

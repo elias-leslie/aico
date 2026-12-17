@@ -49,7 +49,10 @@ function show(
   const download =
     vi.fn<(path: string, init?: RequestInit) => Promise<Response>>()
   const fetch = vi.fn(async (_input: string, init?: RequestInit) => {
-    if (_input.startsWith('/api/setup-assist/kit?'))
+    if (
+      _input.startsWith('/api/setup-assist/kit?') ||
+      _input === '/api/setup-assist/connector'
+    )
       return download(_input, init)
     if (init?.method !== 'POST') return Response.json(data)
     const { viewer: expected, ...action } = JSON.parse(
@@ -125,6 +128,7 @@ function helperMessage(
     popupId,
     savedReplyIds,
     connectRequest,
+    connector,
   }: {
     from?: string
     type?: string
@@ -134,6 +138,7 @@ function helperMessage(
     popupId?: string
     savedReplyIds?: string[]
     connectRequest?: string
+    connector?: unknown
   } = {},
 ) {
   const message = new MessageEvent('message', {
@@ -145,6 +150,7 @@ function helperMessage(
       popupId,
       savedReplyIds,
       connectRequest,
+      connector,
       report: body,
     },
   })
@@ -222,6 +228,7 @@ describe('Setup assistance', () => {
     expect(postMessage).toHaveBeenLastCalledWith(
       {
         type: 'aico-setup-update',
+        connectorVersion: 1,
         project,
         ack: null,
         thread: { id: thread.id, closed: false, events: [] },
@@ -242,6 +249,7 @@ describe('Setup assistance', () => {
     expect(postMessage).toHaveBeenLastCalledWith(
       {
         type: 'aico-setup-update',
+        connectorVersion: 1,
         project,
         ack: null,
         thread: {
@@ -281,6 +289,7 @@ describe('Setup assistance', () => {
     expect(postMessage).toHaveBeenLastCalledWith(
       {
         type: 'aico-setup-update',
+        connectorVersion: 1,
         project,
         ack: null,
         rejected: rejectedReport.id,
@@ -305,6 +314,7 @@ describe('Setup assistance', () => {
       expect(postMessage).toHaveBeenLastCalledWith(
         {
           type: 'aico-setup-update',
+          connectorVersion: 1,
           project,
           ack: null,
           thread: {
@@ -341,6 +351,7 @@ describe('Setup assistance', () => {
       expect(postMessage).toHaveBeenCalledWith(
         {
           type: 'aico-setup-update',
+          connectorVersion: 1,
           project,
           ack: null,
           thread: { id: thread.id, closed: true, events: [] },
@@ -391,6 +402,66 @@ describe('Setup assistance', () => {
     expect(await pulse(next.toUpperCase())).not.toHaveProperty('connectSha256')
     expect(await pulse(next.slice(1))).not.toHaveProperty('connectSha256')
     expect(await pulse()).not.toHaveProperty('connectSha256')
+  })
+
+  it('exchanges the connector only for the verified popup and current thread without echoing it in chat', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      `/setup-assist?project=${project}&port=43127`,
+    )
+    const popup = {
+      postMessage: vi.fn(),
+      close: vi.fn(),
+      closed: false,
+    } as unknown as Window
+    vi.spyOn(window, 'open').mockReturnValue(popup)
+    const { download } = show({
+      viewer,
+      owner: false,
+      projects: [projectData],
+      threads: [thread],
+    })
+    download.mockResolvedValue(Response.json({ sealed: 'opaque' }))
+    const connector = {
+      id: crypto.randomUUID(),
+      request: { stage: 'claim', guest: 'collab-mac' },
+    }
+    fireEvent.click(await screen.findByRole('button', { name: 'Connect' }))
+    helperMessage(popup, { connector })
+    expect(await screen.findByText(/Connected. This page/)).toBeVisible()
+    helperMessage(popup, {
+      connector,
+      threadId: thread.id,
+      from: 'https://other.example',
+    })
+    expect(download).not.toHaveBeenCalled()
+    helperMessage(popup, { connector, threadId: thread.id })
+    await waitFor(() =>
+      expect(popup.postMessage).toHaveBeenCalledWith(
+        {
+          type: 'aico-setup-connector',
+          project,
+          threadId: thread.id,
+          id: connector.id,
+          result: { sealed: 'opaque' },
+        },
+        origin,
+      ),
+    )
+    helperMessage(popup, { connector, threadId: thread.id })
+    await waitFor(() =>
+      expect(download).toHaveBeenCalledExactlyOnceWith(
+        '/api/setup-assist/connector',
+        expect.objectContaining({
+          method: 'POST',
+          cache: 'no-store',
+          mode: 'same-origin',
+          redirect: 'error',
+        }),
+      ),
+    )
+    expect(screen.queryByText(/opaque/)).toBeNull()
   })
 
   it.each(['valid', 'revoked', 'closed', 'altered'])(

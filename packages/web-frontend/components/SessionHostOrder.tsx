@@ -192,20 +192,30 @@ export function SessionHostOrder({
           <div className="min-h-0 overflow-y-auto px-[18px] pb-3">
             <Dialog.Description className="text-sm text-(--mist)">
               {best
-                ? 'Aico compares response time, available CPU and memory for new sessions. Your order breaks ties and covers missing readings.'
-                : 'Aico selects the first available machine for your new sessions. A VM only wakes when you start a session.'}
+                ? 'Aico compares your preferred machines for each new session. Your order breaks ties and covers missing readings.'
+                : 'New sessions use the first available machine in your order. A VM only wakes when you start a session.'}
             </Dialog.Description>
             {usableRoster && (
-              <label className="mt-3 flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  className="size-4 accent-(--lantern)"
-                  checked={best}
-                  disabled={saving || unavailable}
-                  onChange={(event) => setAuto(event.target.checked)}
-                />
-                Best available
-              </label>
+              <div className="mt-3">
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    className="size-4 accent-(--lantern)"
+                    checked={best}
+                    aria-describedby="machine-criteria"
+                    disabled={saving || unavailable}
+                    onChange={(event) => setAuto(event.target.checked)}
+                  />
+                  Best available
+                </label>
+                <p
+                  id="machine-criteria"
+                  className="mt-1 pl-6 text-xs text-(--mist)"
+                >
+                  Compare online machines in your preferred order by response
+                  time, free CPU and memory.
+                </p>
+              </div>
             )}
             <div className="my-3 flex items-center gap-3 rounded-lg border border-(--paper-veil) bg-(--paper) p-2.5">
               <Monitor
