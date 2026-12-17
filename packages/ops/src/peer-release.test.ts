@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -239,6 +240,47 @@ esac
   const corrupt = verify('yes')
   expect(corrupt.stderr).toContain('pkg/file')
   expect(corrupt.stdout).not.toContain('Ready to promote')
+})
+
+it('keeps peer releases referenced by units, links and processes even with a large unit listing', () => {
+  const home = mkdtempSync(join(tmpdir(), 'peer-prune-'))
+  dirs.push(home)
+  const releases = join(home, '.local/lib/aico/releases')
+  const units = join(home, '.config/systemd/user')
+  const dropIns = join(units, 'worker.service.d')
+  mkdirSync(dropIns, { recursive: true })
+  const sha = (digit: string) => digit.repeat(40)
+  const active = `.${sha('a')}.partial`
+  const stale = `.${sha('b')}.partial`
+  const kept = ['1', '2', '3', '4', '5', '6', '8'].map(sha)
+  for (const name of [...kept, active, stale, sha('7')]) {
+    mkdirSync(join(releases, name, 'packages'), { recursive: true })
+    utimesSync(join(releases, name), 1, 1)
+  }
+  utimesSync(join(releases, sha('6')), 10, 10)
+  // A match near the start used to close grep's input early, tripping pipefail on printf.
+  writeFileSync(
+    join(units, 'worker.service'),
+    `WorkingDirectory=${releases}/${sha('1')}/packages\n` + '# padding\n'.repeat(120_000),
+  )
+  writeFileSync(join(dropIns, 'cwd.conf'), `WorkingDirectory=${releases}/${sha('2')}\n`)
+  symlinkSync(join(releases, sha('3')), join(releases, '../ops'))
+  symlinkSync(sha('8'), join(releases, 'current'))
+  const openFile = join(releases, active, 'upload')
+  writeFileSync(openFile, 'transferring')
+  const deploy = readFileSync(new URL('../../../scripts/deploy-remote.sh', import.meta.url), 'utf8')
+  const prune = deploy.split("<<'PRUNE'\n")[1]?.split('\nPRUNE\n')[0]
+  if (!prune) throw new Error('Missing peer cleanup script')
+  // The parent shell stays in a release root and holds a partial transfer open.
+  const result = spawnSync('bash', ['-c', 'exec 9<"$UPLOAD"; bash -s; exit $?'], {
+    cwd: join(releases, sha('4')),
+    env: { PATH: process.env.PATH, HOME: home, UPLOAD: openFile, KEEP: '1', RUNNING: sha('5') },
+    encoding: 'utf8',
+    input: prune,
+  })
+  expect(result.status, result.stderr).toBe(0)
+  expect(readdirSync(releases).sort()).toEqual([active, ...kept, 'current'])
+  expect(result.stdout.trim()).toBe('2')
 })
 
 it('skips deploy calmly (exit 0) when receiver release-pin.json is pinned or malformed', () => {

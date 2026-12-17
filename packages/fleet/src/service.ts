@@ -28,6 +28,10 @@ export class FleetService {
     return this.fleet.coordinate(peer, body)
   }
 
+  retryNow(peer: string): void {
+    this.fleet?.retryNow(peer)
+  }
+
   start(): Promise<void> {
     this.working = this.attempt().finally(() => {
       this.working = null

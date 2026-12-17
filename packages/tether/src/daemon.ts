@@ -365,6 +365,7 @@ function createHub(
   return hubEnabled(env)
     ? new Hub({
         env,
+        gate: { kick: (host) => fleet.retryNow(host) },
         // A test instance doesn't speak for this machine: no Status rows, no releases sent.
         ...(context.paths.instance === 'default'
           ? { status: releaseStatusWriter(env, AICO_WEB_DEFAULT_URL) }

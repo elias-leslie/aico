@@ -158,11 +158,26 @@ check_prerequisites() {
 }
 
 install_units() {
-  local unit changed=0
+  local unit changed=0 daemon="$UNIT_DIR/tether@default.service"
   for unit in scripts/systemd/*.service scripts/systemd/*.timer; do
     [ -e "$unit" ] || continue
+    if [ "$KEEP_TETHER" = 1 ] && [ "$unit" = scripts/systemd/tether@default.service ]; then
+      continue
+    fi
     install_content "$(render "$unit")" "$UNIT_DIR/$(basename "$unit")" 0644 && changed=1
   done
+  # Signed Fleet updates use the stable installed daemon. Older guests can still
+  # have its managed unit pinned to a retired web release. Portable builds omit
+  # that unit, so migrate the installed copy while preserving its other settings.
+  if [ "$KEEP_TETHER" = 1 ] && [ -f "$daemon" ] && [ ! -L "$daemon" ] &&
+      grep -Fxq 'ExecStart=%h/.local/lib/tether/bin/tether --instance default serve' "$daemon"; then
+    local stable
+    stable="$(sed -E '
+      \|^WorkingDirectory=.*/\.local/lib/aico/releases/[a-f0-9]{40}/packages/tether$|d
+      \|^ExecStartPre=-.*/\.local/lib/aico/releases/[a-f0-9]{40}/packages/tether/scripts/install-release\.sh$|d
+    ' "$daemon")"
+    install_content "$stable" "$daemon" 0644 && changed=1
+  fi
   # The generic template, for test instances such as tether@dev.
   install_content "$(cat packages/tether/deploy/tether@.service)" "$UNIT_DIR/tether@.service" 0644 && changed=1
   # Retired: the daemon owns every fleet link. An old copy ran `tether link`,

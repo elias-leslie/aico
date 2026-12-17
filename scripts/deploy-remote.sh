@@ -188,13 +188,26 @@ pruned="$(peer "KEEP='${keep:-3}' RUNNING='$SHA' bash -s" <<'PRUNE'
 set -euo pipefail
 cd "$HOME/.local/lib/aico/releases"
 newest="$(ls -1dt -- [0-9a-f]*/ 2>/dev/null | tr -d / | grep -xE '[0-9a-f]{40}' | head -n "$KEEP" || true)"
-used="$(cat "$HOME"/.config/systemd/user/*.service 2>/dev/null || true; ls -l /proc/[0-9]*/cwd /proc/[0-9]*/exe 2>/dev/null || true)"
+units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+refs='releases/([0-9a-f]{40}|\.[0-9a-f]{40}\.partial)\b'
+used="$(
+  # Only retain release names. A working directory can be the release root itself.
+  grep -ahoE "$refs" "$units"/*.service "$units"/*.service.d/*.conf /proc/[0-9]*/cmdline 2>/dev/null || true
+  {
+    for link in * ../* ../web/* "$HOME"/.local/bin/{aico,st} "$HOME"/.pi/agent/extensions/model-guard.ts \
+      "$units"/*.service "$units"/*.service.d/*.conf; do
+      if [ -L "$link" ]; then readlink -f "$link"; fi
+    done
+    find /proc/[0-9]*/{cwd,exe,fd} -maxdepth 1 -type l -printf '%l\n'
+  } 2>/dev/null | grep -oE "$refs" || true
+)"
 n=0
 for d in * .*.partial; do
   [[ "$d" =~ ^([0-9a-f]{40}|\.[0-9a-f]{40}\.partial)$ && -d "$d" && ! -L "$d" ]] || continue
   [ "$d" = "$RUNNING" ] && continue
-  printf '%s\n' "$newest" | grep -qx -- "$d" && continue
-  printf '%s\n' "$used" | grep -qF -- "releases/$d/" && continue
+  # With pipefail, grep -q closing a large pipe early looks like a failed match.
+  grep -qxF -- "$d" <<<"$newest" && continue
+  grep -qxF -- "releases/$d" <<<"$used" && continue
   rm -rf -- "$d"
   n=$((n + 1))
 done

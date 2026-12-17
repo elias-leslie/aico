@@ -320,6 +320,17 @@ export class Fleet {
     })
   }
 
+  /** Consume only this dialer's scheduled attempt. Never dial on a passive
+   * peer, or race an in-flight handshake when a user asks to start work. */
+  retryNow(name: string): boolean {
+    const timer = this.retry.get(name)
+    if (!timer || this.stopping || this.connections.has(name)) return false
+    clearTimeout(timer)
+    this.retry.delete(name)
+    this.dial(name)
+    return true
+  }
+
   private schedule(name: string): void {
     if (this.stopping || this.retry.has(name) || this.connections.has(name)) return
     const s = this.options.settings

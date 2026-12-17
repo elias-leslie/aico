@@ -194,6 +194,21 @@ describe('pinned TLS fleet peers', () => {
     },
   )
 
+  it('lets a wake request use the pending redial once without starting another link', async () => {
+    const p = await pair()
+    p.sa.retryMinMs = p.sa.retryMaxMs = 300_000
+    await p.fb.start()
+    await p.fa.start()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+    expect(p.fa.retryNow(p.b.name)).toBe(false)
+    await p.fb.close()
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(false))
+    await p.replaceB().start()
+    expect(p.fb.retryNow(p.a.name)).toBe(false)
+    expect(p.fa.retryNow(p.b.name)).toBe(true)
+    expect(p.fa.retryNow(p.b.name)).toBe(false)
+    await vi.waitFor(() => expect(p.fa.status()[0]?.connected).toBe(true))
+  })
   it('authenticates once, multiplexes control and sync in both directions, and reconnects', async () => {
     const p = await pair()
     await echo(p.sb.controlSocket)
