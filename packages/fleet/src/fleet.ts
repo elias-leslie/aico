@@ -453,7 +453,9 @@ export class Fleet {
       return
     }
     if (request.target === 'forwards') {
-      channel.end(JSON.stringify({ ports: hosted ? [] : this.lent(peer) }))
+      // This one-shot request has no body. Older workers never finish their
+      // writable half, so release the channel once the answer has flushed.
+      channel.end(JSON.stringify({ ports: hosted ? [] : this.lent(peer) }), () => channel.destroy())
       return
     }
     if (request.target === 'tcp') {
@@ -720,7 +722,11 @@ export class Fleet {
         if (size > FORWARDS_BYTES) channel.destroy(new Error('answer too large'))
         else chunks.push(chunk)
       })
-      channel.once('end', () => done())
+      channel.once('end', () => {
+        // Older lenders send EOF but leave their readable half open.
+        channel.destroy()
+        done()
+      })
       channel.once('error', (error) => done(error))
       channel.once('close', () => done(new Error('closed before an answer')))
     })

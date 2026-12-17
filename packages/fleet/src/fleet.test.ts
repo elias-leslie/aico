@@ -667,6 +667,46 @@ it('counts only received bytes for silence, even while sending data', async () =
   expect(writes).toBeGreaterThan(1)
 })
 
+it('keeps a worker link usable after more port polls than available channels', async () => {
+  const p = await pair(undefined, () => [3040])
+  p.sb.maxChannels = 3
+  await echo(p.sb.controlSocket)
+  await p.fb.start()
+  const client = await authenticatedClient(p, { maxChannels: 3 })
+  for (let iteration = 0; iteration < 12; iteration++) {
+    // A released worker waits for the answer without sending any request body or EOF.
+    const stream = client.open({ type: 'control', target: 'forwards' })
+    const answer = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = []
+      stream.on('data', (chunk: Buffer) => chunks.push(chunk))
+      stream.once('end', () => resolve(Buffer.concat(chunks).toString()))
+      stream.once('error', reject)
+      stream.once('close', () => reject(new Error('closed before answer')))
+    })
+    expect(JSON.parse(answer)).toEqual({ ports: [3040] })
+  }
+  const stream = client.open({ type: 'control', target: 'control' })
+  stream.write('after polling')
+  const reply = await new Promise<Buffer>((resolve) => stream.once('data', resolve))
+  expect(reply.toString()).toBe('after polling')
+  stream.destroy()
+})
+
+it('releases port queries even when an older lender sends EOF without closing', async () => {
+  const p = await pair()
+  p.sb.maxChannels = 3
+  await p.fb.start()
+  const client = await authenticatedClient(p, {
+    maxChannels: 3,
+    open: (stream: import('node:stream').Duplex) => stream.end('{"ports":[]}'),
+  })
+  await vi.waitFor(() => expect(p.fb.status()[0]?.connected).toBe(true))
+  const link = p.fb['connections'].get(p.a.name)
+  if (!link) throw new Error('missing lender connection')
+  for (let i = 0; i < 12; i++) expect(await p.fb['askForwards'](link)).toEqual([])
+  expect(client.socket.destroyed).toBe(false)
+})
+
 it('caps incoming channels without dropping the peer connection', async () => {
   const p = await pair()
   Object.assign(p.sb, { maxChannels: 2 })
