@@ -162,6 +162,10 @@ install_units() {
   for unit in scripts/systemd/*.service scripts/systemd/*.timer; do
     [ -e "$unit" ] || continue
     if [ "$KEEP_TETHER" = 1 ] && [ "$unit" = scripts/systemd/tether@default.service ]; then
+      # A full hub still needs the managed environment, including its Aico URL.
+      local managed
+      managed="$(sed '/^WorkingDirectory=/d; /^ExecStartPre=/d' "$unit")"
+      install_content "$managed" "$daemon" 0644 && changed=1
       continue
     fi
     install_content "$(render "$unit")" "$UNIT_DIR/$(basename "$unit")" 0644 && changed=1
@@ -169,7 +173,8 @@ install_units() {
   # Signed Fleet updates use the stable installed daemon. Older guests can still
   # have its managed unit pinned to a retired web release. Portable builds omit
   # that unit, so migrate the installed copy while preserving its other settings.
-  if [ "$KEEP_TETHER" = 1 ] && [ -f "$daemon" ] && [ ! -L "$daemon" ] &&
+  if [ "$KEEP_TETHER" = 1 ] && [ ! -e scripts/systemd/tether@default.service ] &&
+      [ -f "$daemon" ] && [ ! -L "$daemon" ] &&
       grep -Fxq 'ExecStart=%h/.local/lib/tether/bin/tether --instance default serve' "$daemon"; then
     local stable
     stable="$(sed -E '

@@ -13,7 +13,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
 
-function setup(portable: boolean) {
+function setup(portable: boolean, existing = true) {
   const root = mkdtempSync(join(tmpdir(), 'peer-units-'))
   roots.push(root)
   function write(path: string, data: string) {
@@ -22,7 +22,7 @@ function setup(portable: boolean) {
   }
   const installed = '.config/systemd/user/' + unit
   const old = join(root, '.local/lib/aico/releases', 'a'.repeat(40))
-  write(installed, managed.replaceAll('__PROJECT_ROOT__', old))
+  if (existing) write(installed, managed.replaceAll('__PROJECT_ROOT__', old))
   if (!portable) write('scripts/systemd/' + unit, managed)
   write('packages/tether/deploy/tether@.service', 'template')
   // Exercise the installer's unit step without the build, prerequisites or a real manager.
@@ -42,6 +42,12 @@ function setup(portable: boolean) {
     return readFileSync(join(root, installed), 'utf8')
   }
 }
+
+it('retains the hub environment when a signed daemon has no prior instance unit', () => {
+  const result = setup(false, false)(true)
+  expect(result).toContain('TETHER_AICO_URL')
+  expect(result).not.toMatch(/^(WorkingDirectory|ExecStartPre)=/m)
+})
 
 it.each([true, false])(
   'keeps the signed daemon independent of rotating web releases (portable %s)',
