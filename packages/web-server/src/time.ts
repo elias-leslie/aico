@@ -3364,6 +3364,8 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
     async (ctx) => {
       const entryId = ctx.params.entryId
       if (!ENTRY_ID_RE.test(entryId)) throw new HttpError(404, 'Time entry not found')
+      // Read the row and its invoice locks only after the full request arrives.
+      const body = objectBody(await ctx.body())
       const existing = deps.store.getTimeEntry(entryId)
       if (!existing) throw new HttpError(404, 'Time entry not found')
 
@@ -3382,7 +3384,6 @@ export function registerTimeRoutes(router: Router, deps: TimeRoutesDeps): Billin
         throw new HttpError(409, 'Invoiced time entries cannot be modified')
       }
 
-      const body = objectBody(await ctx.body())
       if (body.revision !== undefined) {
         const current = deps.store.getTimeEntry(entryId)
         if (

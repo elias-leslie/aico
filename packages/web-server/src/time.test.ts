@@ -409,6 +409,15 @@ describe('TimeActivityRecorder & time routes', () => {
       expect(changed.body.note).toBe('Revised from Time')
       expect(primary.getTimeEntry(entry.id)).toEqual(approved)
       expect(appendTimeEntry).not.toHaveBeenCalled()
+
+      // The request body arrives asynchronously. A concurrent deletion must
+      // still prevent a note write even though it no longer edits the time row.
+      const inFlight = invoke(a, 'PATCH', '/api/time/entries/' + entry.id, {
+        user: OWNER,
+        body: { note: 'Too late' },
+      })
+      expect(primary.deleteTimeEntry(entry.id)).toBe(true)
+      expect((await inFlight).status).toBe(404)
     } finally {
       primary.close()
       stale.close()
