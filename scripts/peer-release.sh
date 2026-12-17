@@ -91,6 +91,7 @@ say_exit() {
 }
 
 COLLAB_TMP=""
+collab_snapshot=""
 on_exit() {
   local code=$?
   [ -z "$COLLAB_TMP" ] || rm -rf "$COLLAB_TMP"
@@ -279,25 +280,90 @@ prepare_hosted_team() {
   jq -cS "${files[@]}" '. + {presets: ($ARGS.named | map_values(.[0]))}' "$work/context.json" >"$work/overlay"
 }
 
-# Check the destination before sending even the public settings. Recheck on
-# write. The only path we replace is a generated file outside the signed team/.
-hosted_team() {
-  [[ $FLEET_SOCKET == /*/"$MACHINE"/exec.sock ]] || return 1
-  "$TETHER" fleet exec "$FLEET_SOCKET" -- python3 -I -c '
+# Git only tracks the executable bit. A checkout under a default ACL can
+# produce 0664. Replace the entry instead of chmod on a shared release inode.
+TEAM_FILES_PY='
 import hashlib, json, os, stat, subprocess, sys, tempfile
 from pathlib import Path
-machine, sha, project, digest, action = sys.argv[1:]
+
+def owned_file(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            sys.exit("Expected an owner-controlled Team file.")
+        return stat.S_IMODE(info.st_mode), stream.read()
+
+def replace_private(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        try:
+            os.fchmod(out.fileno(), 0o600)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(out.name, path)
+        finally:
+            Path(out.name).unlink(missing_ok=True)
+'
+
+protect_build_team() {
+  python3 -I -c "$TEAM_FILES_PY"'
+team, checked = (Path(p).absolute() / "team" for p in sys.argv[1:])
+if team.resolve(strict=True) != team or checked.resolve(strict=True) != checked:
+    sys.exit("Expected ordinary Team directories.")
+for name in ("context.json", "team-drive.json", "team-relay.json", "review-sites.json"):
+    path, source = team / name, checked / name
+    if path.is_symlink() or source.is_symlink():
+        sys.exit("Unexpected link in the Team export.")
+    if name != "context.json" and not path.exists() and not source.exists():
+        continue
+    mode, data = owned_file(path)
+    if data != owned_file(source)[1]:
+        sys.exit("The portable build differs from the approved Team export.")
+    if mode != 0o600:
+        replace_private(path, data)
+' "$1" "$2"
+}
+
+# Compare against a committed snapshot, never the possibly writable worktree.
+approved_context() {
+  local build digest
+  for build in "$collab_snapshot" "$RELEASES/.collab-builds/$want-"*; do
+    [[ -n $build && ! -L $build && -d $build/.git && ! -L $build/.git ]] || continue
+    is_complete_collab_cache "$build" || continue
+    [[ $(git --no-replace-objects -C "$build" log -1 --format=%s) == "Portable Aico from $want" ]] || continue
+    digest=$(git --no-replace-objects -C "$build" cat-file blob HEAD:team/context.json | sha256sum) || continue
+    if [[ ${digest%% *} == "$1" ]]; then return 0; fi
+  done
+  return 1
+}
+
+# Check the destination before sending public settings and again on write.
+hosted_team() {
+  [[ $FLEET_SOCKET == /*/"$MACHINE"/exec.sock ]] || return 1
+  "$TETHER" fleet exec "$FLEET_SOCKET" -- python3 -I -c "$TEAM_FILES_PY"'
+machine, sha, project, digest, action, approved = sys.argv[1:]
 base = Path.home() / ".local/lib/aico"
 release = base / "releases" / sha
 context = release / "team/context.json"
 dest = release / ".hosted-team.json"
 if (subprocess.check_output(["hostname", "-s"], text=True).strip() != machine
         or release.resolve(strict=True) != release or (base / "ops").resolve(strict=True) != release
-        or context.resolve(strict=True) != context or not context.is_file()
-        or json.loads(context.read_bytes()).get("project") != project):
+        or context.parent.resolve(strict=True) != context.parent):
     sys.exit("Check the hosted machine, active release and Team project.")
+mode, raw = owned_file(context)
+if json.loads(raw).get("project") != project:
+    sys.exit("Check the hosted Team project.")
 if dest.is_symlink() or (dest.exists() and (not dest.is_file() or dest.stat().st_uid != os.getuid())):
     sys.exit("Check the hosted Team settings file.")
+if mode & 0o022 or approved:
+    fingerprint = hashlib.sha256(raw).hexdigest()
+    if action == "check":
+        print("verify:" + fingerprint)
+        sys.exit(0)
+    if fingerprint != approved:
+        sys.exit("The hosted Team context changed.")
+if mode != 0o600:
+    replace_private(context, raw)
 if action == "check":
     current = (dest.exists() and stat.S_IMODE(dest.stat().st_mode) == 0o600
                and hashlib.sha256(dest.read_bytes()).hexdigest() == digest)
@@ -306,16 +372,8 @@ if action == "check":
 data = sys.stdin.buffer.read()
 if hashlib.sha256(data).hexdigest() != digest:
     sys.exit("Incomplete hosted Team settings.")
-with tempfile.NamedTemporaryFile(dir=release, delete=False) as out:
-    try:
-        os.fchmod(out.fileno(), 0o600)
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
-        os.replace(out.name, dest)
-    finally:
-        Path(out.name).unlink(missing_ok=True)
-' "$MACHINE" "$want" "$TEAM_PROJECT" "$1" "$2"
+replace_private(dest, data)
+' "$MACHINE" "$want" "$TEAM_PROJECT" "$1" "$2" "${3:-}"
 }
 
 prepare_collab_build() {
@@ -347,11 +405,13 @@ prepare_collab_build() {
   digest=$(cd "$work/team" && sha256sum -- *.json toolkit/manifest.json | sha256sum)
   local cached="$RELEASES/.collab-builds/$want-${digest%% *}"
   if is_complete_collab_cache "$cached"; then
+    protect_build_team "$cached" "$work"
     printf '%s\n' "$cached"
     return 0
   fi
   (cd "$repo_root" && python3 "$HERE/collab-bundle.py" --commit "$want" --team "$work/team" --out "$work/Aico.bundle") >&2
   git clone --quiet --template= "$work/Aico.bundle" "$work/build" >&2
+  protect_build_team "$work/build" "$work"
   local isolated="$work/isolated"
   mkdir -p "$isolated"
   local hook_id
@@ -414,8 +474,15 @@ if [[ $COLLAB_BUILD == 1 && -z $COLLAB_DIR ]]; then
     stop_if_away
     say_exit "Could not check Team settings on $MACHINE." 1
   }
+  approved=""
+  if [[ $state =~ ^verify:([a-f0-9]{64})$ ]]; then
+    approved=${BASH_REMATCH[1]}
+    approved_context "$approved" ||
+      say_exit "Cannot verify the writable Team context on $MACHINE against an accepted build." 1
+    state=update
+  fi
   if [[ $state == update ]]; then
-    hosted_team "${digest%% *}" write <"$COLLAB_TMP/overlay" || {
+    hosted_team "${digest%% *}" write "$approved" <"$COLLAB_TMP/overlay" || {
       stop_if_away
       say_exit "Could not update Team settings on $MACHINE." 1
     }

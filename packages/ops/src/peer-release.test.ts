@@ -2,6 +2,7 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -606,7 +607,8 @@ it('reconciles a reactivated release’s stale Team settings in the same deploym
   const relay = { projects: { site: { origin: 'https://relay.example.org', repoId: 42 } } }
   writeFileSync(join(config, 'team-relay.json'), JSON.stringify(relay), { mode: 0o600 })
   mkdirSync(join(release, 'team'), { recursive: true })
-  writeFileSync(join(release, 'team/context.json'), '{"project":"site"}')
+  writeFileSync(join(release, 'team/context.json'), '{"project":"site"}\n')
+  chmodSync(join(release, 'team/context.json'), 0o664)
   writeFileSync(join(release, 'team/team-drive.json'), JSON.stringify(drive))
   writeFileSync(overlay, JSON.stringify({ project: 'site', presets: { 'team-drive': drive } }), {
     mode: 0o600,
@@ -617,6 +619,7 @@ it('reconciles a reactivated release’s stale Team settings in the same deploym
   const result = run('site')
   expect(result.status, result.stderr).toBe(0)
   expect(result.stdout).toContain('now runs')
+  expect(statSync(join(release, 'team/context.json')).mode & 0o777).toBe(0o600)
   expect(JSON.parse(readFileSync(overlay, 'utf8'))).toEqual({
     project: 'site',
     presets: { 'team-relay': relay },
@@ -634,7 +637,7 @@ function currentGuest() {
   const overlay = join(release, '.hosted-team.json')
   mkdirSync(join(release, 'team'), { recursive: true })
   symlinkSync(release, ops)
-  writeFileSync(context, '{"project":"site"}')
+  writeFileSync(context, '{"project":"site"}', { mode: 0o600 })
   // A settings-only refresh needs neither a toolkit export nor a build.
   rmSync(join(workDir, 'collab-toolkit.py'))
   rmSync(join(workDir, 'collab-bundle.py'))
@@ -716,6 +719,65 @@ it('refuses a different project, a linked destination or a lookalike guest relea
 it('runs installed packers with the registered source checkout when the job has no Git tree', () => {
   const { build } = autoGuest(true)
   expect(existsSync(join(build('site'), 'team/toolkit/manifest.json'))).toBe(true)
+})
+
+it('keeps Team files private after checkout and cache hits without chmod on other links', () => {
+  const { build, config, peerHome, run } = autoGuest(true)
+  const presets = {
+    'team-drive': { folderId: 'project-folder' },
+    'team-relay': { origin: 'https://relay.example.org', repoId: 42 },
+    'team-review-sites': [{ name: 'Preview', origin: 'https://preview.example.org' }],
+  }
+  for (const [name, site] of Object.entries(presets))
+    writeFileSync(join(config, name + '.json'), JSON.stringify({ projects: { site } }), {
+      mode: 0o600,
+    })
+  const cache = build('site')
+  const files = ['context', 'team-drive', 'team-relay', 'review-sites'].map((name) =>
+    join(cache, 'team', name + '.json'),
+  )
+  const original = files.map((file) => readFileSync(file))
+  for (const file of files) {
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    chmodSync(file, 0o664)
+  }
+  const linked = join(config, 'unrelated')
+  linkSync(files[0], linked)
+  expect(build('site')).toBe(cache)
+  expect(files.map((file) => readFileSync(file))).toEqual(original)
+  for (const file of files) expect(statSync(file).mode & 0o777).toBe(0o600)
+  expect(statSync(linked).mode & 0o777).toBe(0o664)
+  rmSync(files[0])
+  symlinkSync(linked, files[0])
+  rmSync(join(peerHome, '.local/lib/aico/ops'))
+  expect(run('site').status).not.toBe(0)
+  expect(statSync(linked).mode & 0o777).toBe(0o664)
+})
+
+it('repairs a writable guest context only with matching accepted build evidence', () => {
+  const { build, run, peerHome, sha } = autoGuest(true)
+  const cache = build('site')
+  const context = join(peerHome, '.local/lib/aico/releases', sha, 'team/context.json')
+  const other = join(peerHome, 'other.json')
+  const original = readFileSync(context)
+  chmodSync(context, 0o664)
+  linkSync(context, other)
+  const refresh = run('site')
+  expect(refresh.status, refresh.stderr).toBe(0)
+  expect(refresh.stdout).toContain('already ran')
+  expect(statSync(context).mode & 0o777).toBe(0o600)
+  expect(statSync(other).mode & 0o777).toBe(0o664)
+  expect(readFileSync(context)).toEqual(original)
+  expect(readFileSync(other)).toEqual(original)
+  chmodSync(context, 0o664)
+  writeFileSync(context, '{"project":"site","extra":"changed"}')
+  writeFileSync(join(cache, 'team/context.json'), readFileSync(context))
+  expect(run('site').status).not.toBe(0)
+  expect(statSync(context).mode & 0o777).toBe(0o664)
+  writeFileSync(context, original)
+  rmSync(cache, { recursive: true })
+  expect(run('site').status).not.toBe(0)
+  expect(statSync(context).mode & 0o777).toBe(0o664)
 })
 
 it('rebuilds and replaces an incomplete cached collab build missing CLI bundles or portable hook', () => {
