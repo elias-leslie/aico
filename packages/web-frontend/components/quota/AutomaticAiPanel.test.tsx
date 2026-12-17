@@ -32,7 +32,7 @@ function mount(status = 200) {
           project: 'sample',
           model: 'light',
           provider: 'example',
-          transport: 'cli',
+          transport: 'agy',
           attempts: 2,
           completed: 1,
           unfinished: 0,
@@ -74,8 +74,11 @@ it('shows actual routes and token coverage and saves only the switch or limit th
   expect(billing).toBeChecked()
   expect(screen.getByText('55 reported tokens from 1 of 2')).toBeVisible()
   expect(screen.getByText('1 launch')).toBeVisible()
+  expect(screen.getByText('example · light · Antigravity')).toBeVisible()
+  expect(screen.getAllByText('On')).toHaveLength(4)
   fireEvent.click(billing)
   await waitFor(() => expect(billing).not.toBeChecked())
+  expect(screen.getByText('Off')).toBeVisible()
   expect(screen.getByRole('switch', { name: 'Fault diagnosis' })).toBeChecked()
   const input = screen.getByLabelText('Daily request limit')
   const save = screen.getByRole('button', { name: 'Save limit' })

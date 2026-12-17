@@ -5,6 +5,7 @@ import Link from 'next/link'
 import { useState } from 'react'
 import { Switch } from '@/components/settings/kit'
 import { ApiError, apiFetch } from '@/lib/api-fetch'
+import { toolName } from '@/lib/history'
 import { compact } from '@/lib/quota-usage'
 import styles from './AutomaticAiPanel.module.css'
 
@@ -61,7 +62,15 @@ function ActivityEntry({ row }: { row: Activity }) {
         </strong>
         {row.project && <> · {row.project}</>}
         <small>
-          {[row.provider, row.model, row.transport].filter(Boolean).join(' · ')}
+          {[
+            ...new Set([
+              toolName(row.provider),
+              row.model,
+              toolName(row.transport),
+            ]),
+          ]
+            .filter(Boolean)
+            .join(' · ')}
         </small>
       </div>
       <div>
@@ -135,12 +144,15 @@ export function AutomaticAiPanel() {
         <strong>{label}</strong>
         <small>{note}</small>
       </span>
-      <Switch
-        label={label}
-        checked={settings?.[key] ?? false}
-        disabled={disabled}
-        onChange={(on) => save.mutate({ [key]: on })}
-      />
+      <span className={styles.control}>
+        <span aria-hidden="true">{settings?.[key] ? 'On' : 'Off'}</span>
+        <Switch
+          label={label}
+          checked={settings?.[key] ?? false}
+          disabled={disabled}
+          onChange={(on) => save.mutate({ [key]: on })}
+        />
+      </span>
     </div>
   )
   const count = data?.billingUsed ?? 0

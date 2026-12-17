@@ -40,6 +40,13 @@
   gap: 14px;
   padding: 12px 0;
 }
+.control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  font-size: 12px;
+}
 .toggle + .toggle,
 .entry {
   border-top: 1px solid var(--paper-veil);
