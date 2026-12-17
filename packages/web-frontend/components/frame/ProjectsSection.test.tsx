@@ -414,7 +414,7 @@ describe('ProjectsSection', () => {
     setAttention({ a: state('working') })
     render(
       <ProjectsSection
-        slots={[slot('a', 'Tray fix', 'aico')]}
+        slots={[slot('a', 'Tray fix', 'aico', { liveGeneration: 'live' })]}
         onSelect={vi.fn()}
       />,
     )
@@ -429,6 +429,11 @@ describe('ProjectsSection', () => {
       screen.queryByRole('menuitem', { name: 'New session here' }),
     ).toBeNull()
     expect(screen.queryByRole('button', { name: 'My machines' })).toBeNull()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for Tray fix' }),
+    )
+    expect(screen.queryByRole('menuitem', { name: 'Allow Join' })).toBeNull()
     fireEvent.keyDown(window, { key: 'Escape' })
     fireEvent.click(screen.getByRole('button', { name: '2 quiet projects' }))
     expect(
@@ -463,6 +468,87 @@ describe('ProjectsSection', () => {
       'data-pinned',
       'true',
     )
+  })
+
+  it('shares and stops sharing the chosen sidebar run without opening it or changing the active session', async () => {
+    const onSelect = vi.fn()
+    const writes: unknown[] = []
+    const email = 'person@example.org'
+    const request = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        switch (String(input)) {
+          case '/api/auth/session':
+            return Response.json({ enabled: true, role: 'owner' })
+          case '/api/sessions/other/session-control':
+            return Response.json({
+              generation: 'other-run',
+              collaborators: [
+                {
+                  name: 'Alex',
+                  email,
+                  granted: writes.length === 1,
+                  expiresAt: null,
+                },
+              ],
+            })
+          case '/api/collab/users/person%40example.org/session-control':
+            writes.push(JSON.parse(String(init?.body)))
+            return Response.json({ updated: true })
+          default:
+            return new Response('{}', { status: 404 })
+        }
+      },
+    )
+    vi.stubGlobal('fetch', request)
+    setAttention({
+      selected: state('working'),
+      other: state('idle'),
+      ended: state('idle'),
+    })
+    render(
+      <ProjectsSection
+        slots={[
+          slot('selected', 'Current', 'aico', {
+            liveGeneration: 'current-run',
+          }),
+          slot('other', 'Research', 'aico', {
+            liveGeneration: 'other-run',
+            alsoRunning: ['shell'],
+          }),
+          slot('ended', 'Ended', 'aico'),
+        ]}
+        currentId="adhoc-selected"
+        onSelect={onSelect}
+      />,
+    )
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Actions for Research' }),
+    )
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Allow Join' }))
+    const dialog = within(
+      screen.getByRole('dialog', { name: 'Actions for Research' }),
+    )
+    const picker = await dialog.findByRole('combobox', { name: 'Collaborator' })
+    expect(dialog.getByRole('button', { name: 'Allow Join' })).toBeDisabled()
+    fireEvent.change(picker, { target: { value: email } })
+    expect(writes).toEqual([])
+    fireEvent.click(dialog.getByRole('button', { name: 'Allow Join' }))
+    fireEvent.click(await dialog.findByRole('button', { name: 'Stop sharing' }))
+    expect(
+      await dialog.findByRole('combobox', { name: 'Collaborator' }),
+    ).toHaveValue('')
+    expect(writes).toEqual([
+      { id: 'other', generation: 'other-run', grant: true, minutes: null },
+      { id: 'other', generation: 'other-run', grant: false },
+    ])
+    expect(onSelect).not.toHaveBeenCalled()
+    fireEvent.click(
+      dialog.getByRole('button', { name: 'Back to the session menu' }),
+    )
+    expect(screen.getByRole('menuitem', { name: 'Open' })).toBeVisible()
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for Ended' }))
+    expect(screen.queryByRole('menuitem', { name: 'Allow Join' })).toBeNull()
   })
 
   it('offers Open in Workbench in a session row action menu when wired', () => {

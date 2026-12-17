@@ -11,6 +11,7 @@ import {
   Pin,
   PinOff,
   Power,
+  UserPlus,
 } from 'lucide-react'
 import {
   type FormEvent,
@@ -42,6 +43,7 @@ import { CheckInBadge } from '../CheckInBadge'
 import { CheckInPanel } from '../CheckInPanel'
 import { ConfirmationDialog } from '../ConfirmationDialog'
 import { CoordinatorBadge } from '../CoordinatorBadge'
+import { SessionJoinPanel, sessionJoinTarget } from '../collab/SessionJoinPanel'
 import { HostBadge } from '../HostBadge'
 import { alsoRunningText, alsoRunningTip, useTeamFolds } from '../SessionList'
 import { pinKeyOf } from './project-tree'
@@ -107,7 +109,8 @@ export function SessionRow({
   showProject?: boolean
 }) {
   const { agentTools } = useAgentTools()
-  const { isCollaborator } = useAuthSession()
+  const auth = useAuthSession()
+  const { isCollaborator } = auth
   const live = useLiveSessions()
   const now = useClock(30_000)
   const closePopover = usePopoverClose()
@@ -127,7 +130,9 @@ export function SessionRow({
     pinnedStore.isPinned(pinKey) || pinnedStore.isPinned(entry.id)
 
   const [menuAnchor, setMenuAnchor] = useState<MenuAnchor | null>(null)
-  const [menuView, setMenuView] = useState<'actions' | 'check-in'>('actions')
+  const [menuView, setMenuView] = useState<'actions' | 'check-in' | 'join'>(
+    'actions',
+  )
   const [renaming, setRenaming] = useState(false)
   const [draftName, setDraftName] = useState('')
   const renameInputRef = useRef<HTMLInputElement>(null)
@@ -189,6 +194,10 @@ export function SessionRow({
         .join(' · ')
 
   const paneId = paneIdOf(slot)
+  const joinSession = menuAnchor
+    ? sessionJoinTarget(auth, slot, name)
+    : undefined
+  const canShare = !!joinSession
   const canRename =
     !isCollaborator && Boolean((slot.can?.rename && sessionId) || paneId)
   const canEnd =
@@ -361,6 +370,18 @@ export function SessionRow({
         },
       })
     }
+    if (canShare) {
+      items.push({
+        id: 'join',
+        label: 'Allow Join',
+        icon: (
+          <UserPlus className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+        ),
+        title: 'Choose who can type in this session or stop sharing',
+        keepOpen: true,
+        onSelect: () => setMenuView('join'),
+      })
+    }
     if (!isCollaborator && sessionId) {
       items.push({
         id: 'check-in',
@@ -394,6 +415,7 @@ export function SessionRow({
   }, [
     canEnd,
     canRename,
+    canShare,
     checkInUnavailable,
     closePopover,
     ctx,
@@ -551,7 +573,13 @@ export function SessionRow({
         title={name}
         items={menuItems}
         subview={
-          menuView === 'check-in' && sessionId ? (
+          menuView === 'join' && joinSession ? (
+            <SessionJoinPanel
+              key={JSON.stringify([joinSession.id, joinSession.generation])}
+              session={joinSession}
+              onBack={() => setMenuView('actions')}
+            />
+          ) : menuView === 'check-in' && sessionId ? (
             <CheckInPanel
               sessionId={sessionId}
               isMobile={isMobile}

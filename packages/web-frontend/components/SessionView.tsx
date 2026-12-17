@@ -72,6 +72,7 @@ import {
   type WorkbenchChangesScope,
   workbenchSessionKey,
 } from '@/lib/workbench-dock'
+import { sessionJoinTarget } from './collab/SessionJoinPanel'
 
 const LazyChatSession = lazy(() =>
   import('@/components/chat/ChatSession').then((mod) => ({
@@ -153,13 +154,8 @@ export function SessionView({
 }: SessionViewProps) {
   const frame = useFrame()
   const router = useRouter()
-  const {
-    isCollaborator,
-    multiUser,
-    publicHost,
-    permissions,
-    status: authStatus,
-  } = useAuthSession()
+  const auth = useAuthSession()
+  const { isCollaborator, multiUser, permissions, status: authStatus } = auth
   const viewChanges = !isCollaborator || permissions?.viewChanges === true
   const [refreshVersion, setRefreshVersion] = useState(0)
   const [findOpen, setFindOpen] = useState(false)
@@ -589,20 +585,7 @@ export function SessionView({
     />
   )
 
-  const joinSession =
-    authStatus === 'ready' &&
-    multiUser &&
-    !isCollaborator &&
-    sessionId &&
-    session.liveGeneration
-      ? {
-          id: sessionId,
-          generation: session.liveGeneration,
-          publicHost,
-          name: session.title,
-          host: session.host,
-        }
-      : undefined
+  const joinSession = sessionJoinTarget(auth, session, session.title)
 
   if (session.chat && sessionId)
     return (

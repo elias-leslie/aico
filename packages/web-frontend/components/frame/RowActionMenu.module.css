@@ -13,11 +13,19 @@
   position: fixed;
   z-index: 95;
   min-width: 196px;
+  max-height: calc(100dvh - 16px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   max-width: min(300px, calc(100vw - 16px));
   padding: 5px;
   border: 1px solid var(--frame-edge);
   border-radius: 11px;
   color: var(--bone);
+}
+
+.popover[role="dialog"] {
+  width: min(340px, calc(100vw - 16px));
+  max-width: none;
 }
 
 .sheet {

@@ -232,30 +232,39 @@ export function RowActionMenu({
       return
     }
     const el = menuRef.current
-    const width = el?.offsetWidth || 210
-    const height = el?.offsetHeight || 200
-    const vw = window.innerWidth
-    const vh = window.innerHeight
-    let x: number
-    let y: number
-    if (anchor.kind === 'point') {
-      x = anchor.x
-      y = anchor.y
-    } else {
-      const rect = anchor.element.getBoundingClientRect()
-      x = rect.right - width
-      y = rect.bottom + 4
-      if (y + height > vh - VIEWPORT_MARGIN) y = rect.top - height - 4
+    if (!el) return
+    const position = () => {
+      const width = el.offsetWidth || 210
+      const height = el.offsetHeight || 200
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      let x: number
+      let y: number
+      if (anchor.kind === 'point') {
+        x = anchor.x
+        y = anchor.y
+      } else {
+        const rect = anchor.element.getBoundingClientRect()
+        x = rect.right - width
+        y = rect.bottom + 4
+        if (y + height > vh - VIEWPORT_MARGIN) y = rect.top - height - 4
+      }
+      const left = Math.max(
+        VIEWPORT_MARGIN,
+        Math.min(x, vw - width - VIEWPORT_MARGIN),
+      )
+      const top = Math.max(
+        VIEWPORT_MARGIN,
+        Math.min(y, vh - height - VIEWPORT_MARGIN),
+      )
+      setPos({ left, top })
     }
-    const left = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(x, vw - width - VIEWPORT_MARGIN),
-    )
-    const top = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(y, vh - height - VIEWPORT_MARGIN),
-    )
-    setPos({ left, top })
+    position()
+    // The sharing panel changes size after loading people and after each action.
+    if (typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(position)
+    observer.observe(el)
+    return () => observer.disconnect()
   }, [open, isSheet, anchor])
 
   useEffect(() => {
@@ -333,7 +342,7 @@ export function RowActionMenu({
       {/* biome-ignore lint/a11y/noNoninteractiveElementInteractions: menu keyboard navigation */}
       <div
         ref={menuRef}
-        role="menu"
+        role={subview ? 'dialog' : 'menu'}
         aria-label={label}
         data-testid="row-action-menu"
         className={clsx(
@@ -343,7 +352,7 @@ export function RowActionMenu({
             : `lantern-enter ${styles.popover}`,
         )}
         style={isSheet ? undefined : pos}
-        onKeyDown={onMenuKeyDown}
+        onKeyDown={subview ? undefined : onMenuKeyDown}
         onClick={(event) => event.stopPropagation()}
       >
         {subview ? (

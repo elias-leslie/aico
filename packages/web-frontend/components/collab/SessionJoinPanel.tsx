@@ -9,6 +9,8 @@ import {
   setSessionControl,
 } from '@/lib/api/session-control'
 import { ApiError } from '@/lib/api-fetch'
+import type { AuthSession } from '@/lib/hooks/use-auth-session'
+import { getSlotSessionId, type SessionRef } from '@/lib/utils/slot'
 
 export interface JoinTarget {
   id: string
@@ -16,6 +18,24 @@ export interface JoinTarget {
   name: string
   host?: string
   publicHost?: string
+}
+
+// Both menus address the displayed run, never a companion or the selected tab.
+export function sessionJoinTarget(
+  auth: AuthSession,
+  slot: SessionRef,
+  name: string,
+): JoinTarget | undefined {
+  if (auth.status !== 'ready' || !auth.multiUser || auth.isCollaborator) return
+  const id = getSlotSessionId(slot)
+  if (!id || !slot.liveGeneration) return
+  return {
+    id,
+    generation: slot.liveGeneration,
+    name,
+    host: slot.host,
+    publicHost: auth.publicHost,
+  }
 }
 
 export function SessionJoinPanel({
