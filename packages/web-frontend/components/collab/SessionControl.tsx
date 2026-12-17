@@ -84,7 +84,7 @@ function SessionPicker({ email, disabled }: SessionControlProps) {
         other.project === project &&
         other.host === host,
     )
-    return `${name || id}${duplicate ? ` (${id})` : ''} · ${project} · ${host}`
+    return `${name || id}${duplicate ? ` (${id})` : ''} · ${project || 'No project'} · ${host}`
   }
 
   return (
@@ -116,17 +116,17 @@ function SessionPicker({ email, disabled }: SessionControlProps) {
       )}
       {!unavailable && sessions?.length === 0 && (
         <Quiet role="status">
-          No active sessions to share. Start your own session on a VM assigned
-          to them, then refresh.
+          No active sessions to share. Check their project and machine access,
+          then refresh.
         </Quiet>
       )}
       {!!sessions?.length && (
         <p className={styles.blockHint}>
           They sign in to Aico as {email}, open the session and choose Join.
-          They can run commands and use the VM account’s files and signed-in
-          tools. Access ends when the session ends, the Aico server restarts or
-          you change their permissions. Running commands may continue after you
-          stop sharing.
+          They can run commands and use the session account’s files and
+          signed-in tools. This changes only one session. Access ends when the
+          session ends, the Aico server restarts or you change their
+          permissions. Running commands may continue after you stop sharing.
         </p>
       )}
       {shared.map((session) => (

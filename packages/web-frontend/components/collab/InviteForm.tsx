@@ -104,7 +104,7 @@ export function InviteForm({
   const canJoin = !personalHost || (!inputLocked && interactiveTerminals)
   const effectiveSessions =
     !canJoin && yourSessions === 'join' ? 'watch' : yourSessions
-  const joinLockReason = `Join requires an assigned VM and permission to start new sessions. ${hubName} stays watch-only.`
+  const joinLockReason = `Ongoing Join requires an assigned VM and permission to start new sessions. On ${hubName}, use Allow Join in a session’s menu.`
   const needsHost =
     role === 'collaborator' &&
     (yourSessions !== 'hidden' || viewChanges) &&
@@ -306,8 +306,9 @@ export function InviteForm({
                 Machines for sessions and Changes
               </div>
               <p className={styles.blockHint}>
-                Choose where they can see the selected projects. They can type
-                only on eligible machines, never on your personal workstation.
+                Choose where they can see the selected projects. Your personal
+                workstation stays watch-only unless you allow Join for one
+                session.
               </p>
               <div className={styles.pillRow}>
                 {availableHosts.map((host) => (

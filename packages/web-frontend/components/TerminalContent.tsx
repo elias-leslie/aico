@@ -175,7 +175,16 @@ function TerminalContentBody({
   const currentId = shown?.id
   // Never carry another session's input permissions across a switch.
   const [inputSession, setInputSession] = useState<string | null>(null)
+  const [temporaryJoin, setTemporaryJoin] = useState(false)
+  const setInputAccess = useCallback(
+    (id: string | null, temporary: boolean) => {
+      setInputSession(id)
+      setTemporaryJoin(temporary)
+    },
+    [],
+  )
   const canType = !!inputSession && inputSession === shown?.sessionId
+  const canManage = canType && !temporaryJoin && !shown?.temporaryJoin
 
   return (
     <div
@@ -235,8 +244,8 @@ function TerminalContentBody({
           handleFileSelect={handleFileSelect}
           activeSessionId={activeSessionId}
           isMobile={isMobile}
-          canType={canType}
-          onInputSessionChange={setInputSession}
+          canUpload={canManage}
+          onInputSessionChange={setInputAccess}
           onChatBack={
             frame && !frame.docked ? () => frame.setSheetOpen(true) : undefined
           }
@@ -254,9 +263,11 @@ function TerminalContentBody({
             activeSessionId={activeSessionId}
             handleKeyboardInput={handleKeyboardInput}
             handleKeyboardPaste={handleKeyboardPaste}
-            handleFileSelect={handleFileSelect}
-            onUploadClick={() =>
-              handleUploadClick(shown.sessionId ?? undefined)
+            handleFileSelect={canManage ? handleFileSelect : undefined}
+            onUploadClick={
+              canManage
+                ? () => handleUploadClick(shown.sessionId ?? undefined)
+                : undefined
             }
             isMobile={isMobile}
           />
@@ -273,7 +284,9 @@ function TerminalContentBody({
             inert={atFull}
             onInsertPath={canType ? handleKeyboardPaste : undefined}
             onSwitchMainMode={
-              canType && shown ? (mode) => onModeSwitch(shown, mode) : undefined
+              canManage && shown
+                ? (mode) => onModeSwitch(shown, mode)
+                : undefined
             }
           />
         </Suspense>

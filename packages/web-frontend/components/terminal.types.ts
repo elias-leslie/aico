@@ -20,6 +20,7 @@ export interface TerminalProps {
 export interface AccessModeState {
   mode: 'watch' | 'interactive'
   canJoin: boolean
+  temporaryJoin?: boolean
   owner: { email: string; name: string } | null
 }
 

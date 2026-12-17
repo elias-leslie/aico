@@ -380,6 +380,7 @@ export function dispatchControlMessage(
       callbacks.onAccessMode?.({
         mode: control.access_mode,
         canJoin: control.can_join === true,
+        ...(control.temporary_join === true ? { temporaryJoin: true } : {}),
         owner,
       })
       return true

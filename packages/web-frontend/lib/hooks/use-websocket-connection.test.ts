@@ -452,7 +452,7 @@ describe('access mode', () => {
     ).toBe(true)
     expect(
       dispatchControlMessage(
-        '{"__ctrl":true,"access_mode":"interactive"}',
+        '{"__ctrl":true,"access_mode":"interactive","temporary_join":true}',
         callbacks,
       ),
     ).toBe(true)
@@ -465,7 +465,14 @@ describe('access mode', () => {
           owner: { email: 'a@b.com', name: 'Alice' },
         },
       ],
-      [{ mode: 'interactive', canJoin: false, owner: null }],
+      [
+        {
+          mode: 'interactive',
+          canJoin: false,
+          temporaryJoin: true,
+          owner: null,
+        },
+      ],
       [{ mode: 'watch', canJoin: false, owner: null }],
     ])
   })

@@ -15,6 +15,7 @@ import {
   Square,
   StickyNote,
   Type,
+  UserPlus,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useClickOutside } from '@/lib/hooks/use-click-outside'
@@ -24,10 +25,12 @@ import {
 } from '@/lib/hooks/use-terminal-settings'
 import { CheckInPanel } from './CheckInPanel'
 import { ConfirmationDialog } from './ConfirmationDialog'
+import { type JoinTarget, SessionJoinPanel } from './collab/SessionJoinPanel'
 import { MenuItemButton } from './MenuItemButton'
 
 export interface PaneOverflowMenuProps {
   linkSessionId?: string | null
+  joinSession?: JoinTarget
   publicHost?: string
   onChooseMode?: () => void
   isModeSwitching?: boolean
@@ -61,6 +64,7 @@ const ICON = 'h-[18px] w-[18px]'
  */
 export function PaneOverflowMenu({
   linkSessionId,
+  joinSession,
   publicHost,
   onChooseMode,
   isModeSwitching,
@@ -99,7 +103,7 @@ export function PaneOverflowMenu({
       setCopied('manual')
     }
   }
-  const [view, setView] = useState<'menu' | 'check-in'>('menu')
+  const [view, setView] = useState<'menu' | 'check-in' | 'join'>('menu')
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
 
@@ -171,12 +175,18 @@ export function PaneOverflowMenu({
       {isOpen && (
         <div
           ref={menuRef}
-          role="menu"
-          aria-label="Session menu"
+          role={view === 'join' ? 'dialog' : 'menu'}
+          aria-label={view === 'join' ? 'Allow Join' : 'Session menu'}
           data-testid="pane-overflow-menu-items"
-          className={`lantern-sheet lantern-enter absolute right-0 top-full z-50 mt-1.5 max-h-[calc(var(--terminal-viewport-height,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-xl p-1.5 ${view === 'check-in' || isMobile ? 'w-[min(300px,calc(100vw-16px))]' : 'min-w-[232px]'}`}
+          className={`lantern-sheet lantern-enter absolute right-0 top-full z-50 mt-1.5 max-h-[calc(var(--terminal-viewport-height,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-xl p-1.5 ${view === 'join' ? 'w-[min(340px,calc(100vw-16px))]' : view === 'check-in' || isMobile ? 'w-[min(300px,calc(100vw-16px))]' : 'min-w-[232px]'}`}
         >
-          {view === 'check-in' && checkInSessionId ? (
+          {view === 'join' && joinSession ? (
+            <SessionJoinPanel
+              key={JSON.stringify([joinSession.id, joinSession.generation])}
+              session={joinSession}
+              onBack={() => setView('menu')}
+            />
+          ) : view === 'check-in' && checkInSessionId ? (
             <CheckInPanel
               sessionId={checkInSessionId}
               isMobile={isMobile}
@@ -245,6 +255,15 @@ export function PaneOverflowMenu({
                     </p>
                   )}
                 </>
+              )}
+              {joinSession && (
+                <MenuItemButton
+                  icon={<UserPlus className={ICON} strokeWidth={1.7} />}
+                  label="Allow Join"
+                  title="Choose who can type in this session or stop sharing"
+                  onClick={() => setView('join')}
+                  isMobile={isMobile}
+                />
               )}
               {onNotes && (
                 <MenuItemButton

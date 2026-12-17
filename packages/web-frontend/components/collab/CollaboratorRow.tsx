@@ -121,7 +121,7 @@ export function CollaboratorRow({
   const defaultVis: SessionVisibility =
     user.permissions.yourSessions ?? 'hidden'
   const byProject = user.permissions.yourSessionsByProject ?? {}
-  const joinLockReason = `Join requires an assigned VM and permission to start new sessions. ${hubName} stays watch-only.`
+  const joinLockReason = `Ongoing Join requires an assigned VM and permission to start new sessions. On ${hubName}, use Allow Join in a session’s menu.`
 
   const grantedProjectList =
     user.permissions.projects === 'all'
@@ -129,12 +129,14 @@ export function CollaboratorRow({
       : data.projects.filter((p) => user.permissions.projects.includes(p.id))
   const canShareOne =
     current &&
-    hasCollabVm &&
-    grantedProjectList.some(
-      ({ id }) =>
-        !user.permissions.interactiveTerminals ||
-        (byProject[id.toLowerCase()] ?? defaultVis) !== 'join',
-    )
+    currentHosts.length > 0 &&
+    (user.permissions.projects === 'all' ||
+      grantedProjectList.some(
+        ({ id }) =>
+          (personalHost && currentHosts.includes(hubName.toLowerCase())) ||
+          !user.permissions.interactiveTerminals ||
+          (byProject[id.toLowerCase()] ?? defaultVis) !== 'join',
+      ))
 
   const updateProjectVisibility = (
     projectId: string,
@@ -151,7 +153,7 @@ export function CollaboratorRow({
     (opt) => opt.id === defaultVis,
   )?.label
   const constrained = inputLocked
-    ? 'Watch only until a collaboration VM is assigned.'
+    ? 'Use Allow Join in the session menu to let them type in one session.'
     : !user.permissions.interactiveTerminals
       ? 'Watch only until you allow new sessions or share one session.'
       : null
@@ -397,7 +399,7 @@ export function CollaboratorRow({
             <p className={styles.blockHint}>
               Choose where {user.name} can see the selected projects.
               {personalHost &&
-                ' They can watch on your personal workstation but can’t type.'}
+                ' On your workstation they can only watch unless you allow Join for one session.'}
             </p>
             <div className={styles.pillRow}>
               {hostChoices.map((host) => {

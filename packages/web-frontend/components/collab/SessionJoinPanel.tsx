@@ -1,0 +1,208 @@
+'use client'
+
+import { ChevronLeft } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import {
+  type JoinDuration,
+  listSessionCollaborators,
+  type SessionCollaborator,
+  setSessionControl,
+} from '@/lib/api/session-control'
+import { ApiError } from '@/lib/api-fetch'
+
+export interface JoinTarget {
+  id: string
+  generation: string
+  name: string
+  host?: string
+}
+
+export function SessionJoinPanel({
+  session,
+  onBack,
+}: {
+  session: JoinTarget
+  onBack: () => void
+}) {
+  const back = useRef<HTMLButtonElement>(null)
+  const [people, setPeople] = useState<SessionCollaborator[]>()
+  const [email, setEmail] = useState('')
+  const [minutes, setMinutes] = useState<JoinDuration>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const shared = people?.find((person) => person.granted)
+  const choice = people?.find((person) => person.email === email)
+  const loading = !people && !error
+
+  useEffect(() => {
+    back.current?.focus()
+  }, [])
+
+  useEffect(() => {
+    if (!loading) return
+    const controller = new AbortController()
+    const { signal } = controller
+    listSessionCollaborators(session.id, signal)
+      .then((result) => {
+        if (signal.aborted) return
+        if (result.generation !== session.generation) {
+          setError('This session changed. Reopen its menu before sharing.')
+          return
+        }
+        setPeople(result.collaborators)
+      })
+      .catch(() => {
+        if (!signal.aborted)
+          setError('Couldn’t load who can join this session.')
+      })
+    return () => controller.abort()
+  }, [loading, session.id, session.generation])
+
+  useEffect(() => {
+    if (!shared?.expiresAt) return
+    const remaining = shared.expiresAt - Date.now()
+    if (remaining <= 0) return
+    const timer = window.setTimeout(() => setPeople(undefined), remaining)
+    return () => window.clearTimeout(timer)
+  }, [shared])
+
+  async function change(person: SessionCollaborator) {
+    setSaving(true)
+    try {
+      await setSessionControl(
+        person.email,
+        session,
+        !person.granted,
+        person.granted ? undefined : minutes,
+      )
+    } catch (err) {
+      setError(
+        err instanceof ApiError && err.status === 409
+          ? 'This session or its access changed. Refresh to see who can join.'
+          : 'Couldn’t confirm the change. Refresh to check who can join.',
+      )
+    } finally {
+      setSaving(false)
+      setEmail('')
+      setPeople(undefined)
+    }
+  }
+
+  return (
+    <>
+      <button
+        ref={back}
+        type="button"
+        className="lantern-menu-item min-h-11 font-semibold"
+        aria-label="Back to the session menu"
+        onClick={onBack}
+      >
+        <ChevronLeft size={18} strokeWidth={1.7} aria-hidden="true" />
+        Allow Join
+      </button>
+      <div className="flex flex-col gap-3 px-2.5 pt-1 pb-2.5 text-[13px] leading-5 [overflow-wrap:anywhere]">
+        <p className="font-semibold">
+          {session.name || session.id}
+          {session.host && (
+            <span style={{ color: 'var(--mist)' }}> · {session.host}</span>
+          )}
+        </p>
+        {loading && <p role="status">Checking access…</p>}
+        {error && (
+          <>
+            <p role="alert">{error}</p>
+            <button
+              type="button"
+              className="lantern-btn min-h-11"
+              onClick={() => setError('')}
+            >
+              Refresh
+            </button>
+          </>
+        )}
+        {people?.length === 0 && (
+          <p role="status">
+            No eligible collaborators. Check project and machine access in
+            Settings → Collaborators.
+          </p>
+        )}
+        {shared ? (
+          <>
+            <p role="status">
+              <strong>{shared.name}</strong> ({shared.email}) can choose Join
+              and type in this session{' '}
+              {shared.expiresAt
+                ? `until ${new Date(shared.expiresAt).toLocaleTimeString([], {
+                    hour: 'numeric',
+                    minute: '2-digit',
+                  })}`
+                : 'until it ends'}
+              .
+            </p>
+            <p style={{ color: 'var(--mist)' }}>
+              Stopping sharing removes this permission. Commands already started
+              may keep running.
+            </p>
+            <button
+              type="button"
+              className="lantern-btn min-h-11"
+              disabled={saving}
+              onClick={() => void change(shared)}
+            >
+              {saving ? 'Stopping…' : 'Stop sharing'}
+            </button>
+          </>
+        ) : people?.length ? (
+          <>
+            <label className="grid min-w-0 gap-1">
+              Collaborator
+              <select
+                className="lantern-field min-h-11 w-full min-w-0"
+                value={email}
+                disabled={saving}
+                onChange={(event) => setEmail(event.target.value)}
+              >
+                <option value="">Choose a collaborator</option>
+                {people.map((person) => (
+                  <option key={person.email} value={person.email}>
+                    {person.name} · {person.email}
+                  </option>
+                ))}
+              </select>
+              {choice && <span aria-hidden="true">{choice.email}</span>}
+            </label>
+            <label className="grid min-w-0 gap-1">
+              Duration
+              <select
+                className="lantern-field min-h-11 w-full min-w-0"
+                value={minutes ?? ''}
+                disabled={saving}
+                onChange={(event) => {
+                  const value = event.target.value
+                  setMinutes(value === '15' ? 15 : value === '60' ? 60 : null)
+                }}
+              >
+                <option value="">Until session ends</option>
+                <option value="15">15 minutes</option>
+                <option value="60">1 hour</option>
+              </select>
+            </label>
+            <p style={{ color: 'var(--mist)' }}>
+              They can type in this session only. They can run commands and use
+              this account’s files and signed-in tools. Access ends if the
+              session ends, Aico restarts or you change their permissions.
+            </p>
+            <button
+              type="button"
+              className="lantern-btn primary min-h-11"
+              disabled={!choice || saving}
+              onClick={() => choice && void change(choice)}
+            >
+              {saving ? 'Allowing…' : 'Allow Join'}
+            </button>
+          </>
+        ) : null}
+      </div>
+    </>
+  )
+}

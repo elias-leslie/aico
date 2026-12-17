@@ -186,7 +186,11 @@ vi.mock('@/lib/api/pane-files', async (original) => ({
 vi.mock('@/lib/hooks/use-pane-files', () => ({ useFileContent: files.content }))
 vi.mock('./KeptCheckIns', () => ({ KeptCheckIns: () => null }))
 vi.mock('./ContinueNotice', () => ({ ContinueNotice: () => null }))
-const auth = vi.hoisted(() => ({ isCollaborator: false, multiUser: false }))
+const auth = vi.hoisted(() => ({
+  isCollaborator: false,
+  multiUser: false,
+  status: 'ready',
+}))
 vi.mock('@/lib/hooks/use-auth-session', () => ({ useAuthSession: () => auth }))
 vi.mock('./asks/SessionAsk', () => ({
   SessionAsk: () => <div data-testid="owner-ask" />,
@@ -228,6 +232,7 @@ function headersFor(
 
 describe('SessionView', () => {
   beforeEach(() => {
+    auth.status = 'ready'
     auth.isCollaborator = false
     auth.multiUser = false
     localStorage.clear()
@@ -263,6 +268,51 @@ describe('SessionView', () => {
       vi.unstubAllGlobals()
       vi.restoreAllMocks()
     }
+  })
+
+  it('offers only an owner the active run, even a workstation shell beside a different agent or a standalone root', () => {
+    auth.multiUser = true
+    const pane = projectPane('both', { generation: 'agent-run' })
+    pane.sessions.push(
+      session('shell', { mode: 'shell', generation: 'shell-run' }),
+    )
+    const shell = fromPane({ ...pane, active_mode: 'shell' })
+    const root = fromSession(
+      session('root', {
+        ...ROOT_CAN,
+        generation: 'root-run',
+        is_root: true,
+        is_external: true,
+      }),
+      { as: 'adhoc', place: 'free' },
+    )
+    const dead = fromPane(
+      projectPane('dead', { generation: 'ended', is_alive: false }),
+    )
+    const [shellHeader, agentHeader, standalone, ended] = headersFor([
+      shell,
+      fromPane(pane),
+      root,
+      dead,
+    ])
+    expect(shellHeader?.joinSession).toMatchObject({
+      id: 'shell',
+      generation: 'shell-run',
+    })
+    expect(agentHeader?.joinSession).toMatchObject({
+      id: 'both-session',
+      generation: 'agent-run',
+    })
+    expect(standalone?.joinSession).toMatchObject({
+      id: 'root',
+      generation: 'root-run',
+    })
+    expect(ended?.joinSession).toBeUndefined()
+    auth.status = 'checking'
+    expect(headersFor([shell])[0]?.joinSession).toBeUndefined()
+    auth.status = 'ready'
+    auth.isCollaborator = true
+    expect(headersFor([shell])[0]?.joinSession).toBeUndefined()
   })
 
   it('on a shared hub, waits for an interactive frame before offering phone and upload controls', async () => {
@@ -320,6 +370,27 @@ describe('SessionView', () => {
     act(() => sizeHolderHooks.accessChange?.({ ...watch, canJoin: true }))
     fireEvent.click(screen.getByRole('button', { name: 'Join' }))
     expect(sizeHolderHooks.setInteractive).toHaveBeenCalledWith(true)
+    expect(keyboard()).toBeNull()
+    act(() =>
+      sizeHolderHooks.accessChange?.({
+        ...watch,
+        mode: 'interactive',
+        canJoin: true,
+        temporaryJoin: true,
+      }),
+    )
+    expect(keyboard()).toBeInTheDocument()
+    expect(screen.queryByTestId('mobile-bar-upload')).toBeNull()
+    expect(fileInputRef.current).toBeDisabled()
+    for (const handler of [
+      'onModeSwitch',
+      'onUpload',
+      'onReset',
+      'onCloseSession',
+    ]) {
+      expect(headerProps.at(-1)?.[handler]).toBeUndefined()
+    }
+    act(() => sizeHolderHooks.accessChange?.(watch))
     expect(keyboard()).toBeNull()
     act(() =>
       sizeHolderHooks.accessChange?.({

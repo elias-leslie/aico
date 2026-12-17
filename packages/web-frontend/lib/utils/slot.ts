@@ -48,6 +48,9 @@ export interface SessionCompanion {
 
 /** Shared display and metadata fields carried by every session in the UI. */
 interface SessionMetadata {
+  /** The active run, which may be the shell beside a different paneAgent. */
+  liveGeneration?: string
+  temporaryJoin?: boolean
   /** Tether's name alone (the rename input), without the project. */
   task?: string | null
   /** Display name shared by the project list and active session header. */
@@ -205,6 +208,10 @@ function sessionMetadata(
   }
   const badge = getCoordinatorBadge(session)
   return {
+    ...(session.is_alive && session.generation
+      ? { liveGeneration: session.generation }
+      : {}),
+    ...(session.temporary_join ? { temporaryJoin: true } : {}),
     task: session.task,
     projectLabel: session.project_name ?? null,
     projectKey: session.project_id ?? null,

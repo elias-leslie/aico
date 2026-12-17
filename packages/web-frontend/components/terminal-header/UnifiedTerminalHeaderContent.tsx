@@ -37,6 +37,7 @@ const CHECK_IN_SHELL_NOTE =
 export const UnifiedTerminalHeaderContent = memo(
   function UnifiedTerminalHeaderContent({
     session,
+    joinSession,
     isActive = false,
     fontSize,
     onFontSizeChange,
@@ -70,6 +71,7 @@ export const UnifiedTerminalHeaderContent = memo(
     const pickerKey = [
       session.id,
       session.sessionId,
+      session.liveGeneration,
       session.mode,
       agent?.id,
       agent?.generation,
@@ -260,6 +262,7 @@ export const UnifiedTerminalHeaderContent = memo(
                 captureWaiting={captureWaiting}
                 onRename={canRename ? () => setIsRenaming(true) : undefined}
                 linkSessionId={session.sessionId}
+                joinSession={isCollaborator ? undefined : joinSession}
                 publicHost={publicHost}
                 checkInSessionId={
                   isCollaborator ? null : session.sessionId || null

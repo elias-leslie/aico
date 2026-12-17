@@ -280,7 +280,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     },
   )
 
-  it('locks a personal workstation even when the stored VM permission is on', async () => {
+  it('allows one session while keeping ongoing workstation input locked', async () => {
     const guest = {
       ...overviewMock.invites[0],
       permissions: {
@@ -297,7 +297,10 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     const requests: string[] = []
     vi.stubGlobal('fetch', async (url: string) => {
       if (url === '/api/collab') return Response.json(overview)
-      if (url.endsWith('/session-control')) requests.push(url)
+      if (url.endsWith('/session-control')) {
+        requests.push(url)
+        return Response.json({ sessions: [] })
+      }
       return new Response('', { status: 404 })
     })
     render(<CollaboratorsPage />)
@@ -314,7 +317,10 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     for (const join of screen.getAllByRole('radio', { name: 'Join' })) {
       expect(join).toBeDisabled()
     }
-    expect(requests).toEqual([])
+    expect(await screen.findByText('Join one session')).toBeVisible()
+    expect(requests).toEqual([
+      `/api/collab/users/${encodeURIComponent(guest.email)}/session-control`,
+    ])
   })
 
   it.each([
@@ -684,7 +690,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     })
     expect(enabled).toBeChecked()
     expect(screen.getByText(/workstation stays watch-only/)).toBeVisible()
-    expect(screen.queryByText('Join one session')).toBeNull()
+    expect(screen.getByText('Join one session')).toBeVisible()
     expect(screen.queryByLabelText('collab-other')).toBeNull()
     const defaults = within(
       screen.getByRole('radiogroup', {
@@ -694,7 +700,8 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     const defaultJoin = defaults.getByRole('radio', { name: 'Join' })
     expect(defaultJoin).toBeChecked()
     fireEvent.click(defaults.getByRole('radio', { name: 'Watch' }))
-    expect(await screen.findByText('Join one session')).toBeVisible()
+    await waitFor(() => expect(defaultJoin).not.toBeChecked())
+    expect(screen.getByText('Join one session')).toBeVisible()
     expect(posts[1]).toEqual({ permissions: { yourSessions: 'watch' } })
     fireEvent.click(screen.getByText(/Project exceptions \(0\)/))
     const projectJoin = within(
@@ -708,7 +715,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
     expect(posts[2]).toEqual({
       permissions: { yourSessionsByProject: { seeyousunday: 'join' } },
     })
-    expect(screen.queryByText('Join one session')).toBeNull()
+    expect(screen.getByText('Join one session')).toBeVisible()
     fireEvent.click(defaultJoin)
     await waitFor(() => expect(defaultJoin).toBeChecked())
     expect(posts[3]).toEqual({ permissions: { yourSessions: 'join' } })
@@ -796,7 +803,7 @@ describe('CollaboratorsPage and InviteJoinPage', () => {
       screen.getByRole('switch', { name: /Connect their own computer/i }),
     )
     expect(
-      screen.getByText(/never on your personal workstation/i),
+      screen.getByText(/unless you allow Join for one session/i),
     ).toBeVisible()
 
     const gemBox = screen.getByLabelText(

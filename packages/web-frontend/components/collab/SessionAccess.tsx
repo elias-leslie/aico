@@ -40,7 +40,8 @@ export function SessionAccess({
             (enabled
               ? 'Selecting a collaboration VM will enable new sessions. '
               : 'Select a collaboration VM to allow new sessions. ')}
-          {personalHub} stays watch-only.
+          {personalHub} stays watch-only by default. Use Allow Join in a
+          session’s menu to let them type in that session.
         </p>
       )}
       <p className={`${styles.blockHint} ${kit.meta}`}>

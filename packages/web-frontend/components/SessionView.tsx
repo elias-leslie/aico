@@ -107,7 +107,10 @@ export interface SessionViewProps {
   isMobile?: boolean
   onTerminalRef?: (sessionId: string, handle: TerminalHandle | null) => void
   onStatusChange?: (sessionId: string, status: ConnectionStatus) => void
-  onInputSessionChange?: (sessionId: string | null) => void
+  onInputSessionChange?: (
+    sessionId: string | null,
+    temporaryJoin: boolean,
+  ) => void
   terminalStatuses?: Map<string, ConnectionStatus>
   onSwitch?: (session: SessionRef) => void
   onFontSizeChange?: (size: TerminalFontSize) => void
@@ -504,6 +507,8 @@ export function SessionView({
     (authStatus === 'checking' && !access) ||
     (multiUser && !!sessionId && (status !== 'connected' || !access))
   const inputSession = !chat && !readOnly && !awayHere ? sessionId : null
+  const temporaryJoin = !!(session?.temporaryJoin || access?.temporaryJoin)
+  const canManage = !readOnly && !temporaryJoin
   useDraftInsertion(
     session?.title || 'Session',
     inputSession && !isCollaborator && status === 'connected'
@@ -516,8 +521,8 @@ export function SessionView({
       : undefined,
   )
   useEffect(() => {
-    onInputSessionChange?.(inputSession)
-  }, [inputSession, onInputSessionChange])
+    onInputSessionChange?.(inputSession, temporaryJoin)
+  }, [inputSession, temporaryJoin, onInputSessionChange])
 
   const handleTerminalRef = useCallback(
     (handle: TerminalHandle | null) => {
@@ -583,6 +588,20 @@ export function SessionView({
     />
   )
 
+  const joinSession =
+    authStatus === 'ready' &&
+    multiUser &&
+    !isCollaborator &&
+    sessionId &&
+    session.liveGeneration
+      ? {
+          id: sessionId,
+          generation: session.liveGeneration,
+          name: session.title,
+          host: session.host,
+        }
+      : undefined
+
   if (session.chat && sessionId)
     return (
       <>
@@ -591,6 +610,8 @@ export function SessionView({
           <LazyChatSession
             key={sessionId}
             id={sessionId}
+            joinSession={joinSession}
+            temporaryJoin={session.temporaryJoin === true}
             onFind={conversation ? openFind : undefined}
             findBar={conversation ? findBar : undefined}
             project={session.projectLabel}
@@ -647,21 +668,26 @@ export function SessionView({
         <UnifiedTerminalHeader
           key={session.sessionId}
           session={session}
+          joinSession={joinSession}
           isActive={true}
           fontSize={fontSize}
           onFontSizeChange={chat ? undefined : onFontSizeChange}
           onReset={
-            onReset && session.can.reset && !chat && !readOnly
+            onReset && session.can.reset && !chat && canManage
               ? handleHeaderReset
               : undefined
           }
           onCloseSession={
-            onCloseSession && session.can.end && !readOnly
+            onCloseSession && session.can.end && canManage
               ? handleHeaderClose
               : undefined
           }
           onRefresh={chat ? undefined : refresh}
-          onUpload={onUpload && inputSession ? handleHeaderUpload : undefined}
+          onUpload={
+            onUpload && inputSession && canManage
+              ? handleHeaderUpload
+              : undefined
+          }
           onOpenFind={sessionId && !chat ? openFind : undefined}
           onOpenImages={openImages}
           onResumeImages={!isCollaborator ? images.resume : undefined}
@@ -670,7 +696,7 @@ export function SessionView({
           onOpenChanges={handleOpenChanges}
           onOpenPreview={handleOpenPreview}
           onModeSwitch={
-            onModeSwitch && !readOnly ? handleModeSwitch : undefined
+            onModeSwitch && canManage ? handleModeSwitch : undefined
           }
           isModeSwitching={isModeSwitching}
           isMobile={isMobile}
@@ -722,7 +748,9 @@ export function SessionView({
               className="h-full"
               fontSize={fontSize}
               onStatusChange={handleTerminalStatusChange}
-              onFilePaste={onFilePaste ? handleTerminalFilePaste : undefined}
+              onFilePaste={
+                onFilePaste && canManage ? handleTerminalFilePaste : undefined
+              }
               onSizeHolderChange={onSizeHolderChange}
               onHostStateChange={onHostStateChange}
               onAccessModeChange={onAccessModeChange}

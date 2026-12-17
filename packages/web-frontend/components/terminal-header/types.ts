@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import type { JoinTarget } from '@/components/collab/SessionJoinPanel'
 import type { ConnectionStatus } from '@/components/terminal.types'
 import type { TerminalFontSize } from '@/lib/hooks/use-terminal-settings'
 import type { ActiveSession, ModeChoice } from '@/lib/utils/slot'
@@ -6,6 +7,7 @@ import type { WorkbenchChangesScope } from '@/lib/workbench-dock'
 
 export interface UnifiedTerminalHeaderProps {
   session: ActiveSession
+  joinSession?: JoinTarget
   isActive?: boolean
   /** Text size, stepped in the session menu */
   fontSize?: TerminalFontSize

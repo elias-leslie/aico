@@ -1,6 +1,6 @@
 import { clsx } from 'clsx'
 import { FileUploadDropzone } from '@/components/FileUploadDropzone'
-import { SessionView } from '@/components/SessionView'
+import { SessionView, type SessionViewProps } from '@/components/SessionView'
 import {
   UploadDoneToast,
   UploadErrorToast,
@@ -37,8 +37,8 @@ type TerminalFileSectionProps = Pick<
   | 'isMobile'
 > & {
   onChatBack?: () => void
-  canType: boolean
-  onInputSessionChange: (sessionId: string | null) => void
+  canUpload: boolean
+  onInputSessionChange: SessionViewProps['onInputSessionChange']
 }
 
 export function TerminalFileSection({
@@ -56,7 +56,7 @@ export function TerminalFileSection({
   onModeSwitch,
   isModeSwitching,
   onChatBack,
-  canType,
+  canUpload,
   onInputSessionChange,
   fileInputRef,
   progress,
@@ -77,8 +77,8 @@ export function TerminalFileSection({
         ref={fileInputRef}
         type="file"
         className="hidden"
-        disabled={!canType}
-        onChange={canType ? handleFileInputChange : undefined}
+        disabled={!canUpload}
+        onChange={canUpload ? handleFileInputChange : undefined}
         accept="image/*,.md,.txt,.json,.pdf"
       />
 
@@ -97,7 +97,7 @@ export function TerminalFileSection({
       {/* The session, with drag-drop upload */}
       <FileUploadDropzone
         onFileSelect={handleFileSelect}
-        disabled={isUploading || !canType}
+        disabled={isUploading || !canUpload}
         className={clsx(
           'relative flex-1 min-h-0 min-w-0 overflow-hidden',
           isMobile ? 'order-1' : 'order-2',
